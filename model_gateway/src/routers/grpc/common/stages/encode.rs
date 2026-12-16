@@ -36,7 +36,6 @@ use async_trait::async_trait;
 use axum::response::Response;
 use futures::future::try_join_all;
 use llm_multimodal::{ImageDetail, MediaContentPart};
-use rand::RngExt;
 use sha2::{Digest, Sha256};
 #[cfg(test)]
 use smg_grpc_client::sglang_managed::proto;
@@ -51,16 +50,25 @@ use smg_grpc_client::{
 #[cfg(test)]
 use smg_worker::identity::basic::WorkerType;
 use smg_worker::{
-    identity::basic::{ConnectionMode, RuntimeType, Worker, WorkerLoadGuard},
+    connection::http_client::STALE_POOL_TLS_POLICY,
+    identity::basic::{
+        is_tls_policy_current, ConnectionMode, RuntimeType, Worker, WorkerLoadGuard,
+    },
     pd::prepared_input,
+    worker::EngineDial,
 };
 use tracing::error;
 use uuid::Uuid;
 
-use super::{helpers::bootstrap_rendezvous, pd_protocol::EncodeHandoff, PipelineStage};
+use super::{
+    helpers::{bootstrap_rendezvous, mint_room},
+    pd_protocol::{DpPlacement, EncodeHandoff},
+    PipelineStage,
+};
 #[cfg(test)]
 use crate::routers::grpc::context;
 use crate::routers::{
+    common::placement::CountAtSend,
     error,
     grpc::{
         backend_client::{
@@ -236,12 +244,18 @@ impl EncodeDispatchPlan {
 }
 
 impl PreparedEncodeJob {
-    pub(crate) async fn dispatch(self) -> std::result::Result<(), String> {
+    /// Sends the job. `count` is made where the encoder's client is called.
+    pub(crate) async fn dispatch(self, count: CountAtSend) -> std::result::Result<(), String> {
         // Booked on its encode worker until the send ends, as a generate
         // call is on its worker.
         let _load = WorkerLoadGuard::with_key(Arc::clone(&self.worker), None);
         self.item
-            .dispatch(self.worker.as_ref(), self.target, self.bootstrap_room)
+            .dispatch(
+                self.worker.as_ref(),
+                self.target,
+                self.bootstrap_room,
+                count,
+            )
             .await
     }
 }
@@ -270,6 +284,7 @@ impl PreparedEncodeItem {
         worker: &dyn Worker,
         target: EncodeTarget,
         bootstrap_room: i64,
+        count: CountAtSend,
     ) -> std::result::Result<(), String> {
         match &mut self {
             Self::TokenSpeed {
@@ -308,11 +323,21 @@ impl PreparedEncodeItem {
                     .unwrap_or_default();
                 let _shm_guard = TokenSpeedShmCleanupGuard(shm_handles);
                 match target {
+                    // Refuse before checkout too, so a revoked worker cannot replace a keyed pool.
+                    EncodeTarget::Grpc if !is_tls_policy_current(worker) => {
+                        Err(STALE_POOL_TLS_POLICY.to_string())
+                    }
                     EncodeTarget::Grpc => {
-                        send_tokenspeed_encode_rpc(worker.url().to_string(), request).await
+                        send_tokenspeed_encode_rpc(
+                            worker.base_url(),
+                            EngineDial::for_worker(worker)?,
+                            request,
+                            count,
+                        )
+                        .await
                     }
                     EncodeTarget::Zmq { rendezvous } => {
-                        send_tokenspeed_encode_frame(worker, &rendezvous, request).await
+                        send_tokenspeed_encode_frame(worker, &rendezvous, request, count).await
                     }
                 }
             }
@@ -420,8 +445,7 @@ fn build_plan(
     let encode_assignments = workers
         .encode_assignments()
         .filter(|assignments| !assignments.is_empty())
-        .ok_or_else(|| anyhow!("Encode planning requires EPD worker selection"))?
-        .to_vec();
+        .ok_or_else(|| anyhow!("Encode planning requires EPD worker selection"))?;
 
     if encode_assignments.len() != items.len() {
         return Err(anyhow!(
@@ -443,11 +467,10 @@ fn build_plan(
             ));
         }
 
-        // 63-bit room: no in-flight dedup, so a 2^31 space birthday-collides
-        // under load (silent embedding cross-wire). See the proto field doc.
-        let bootstrap_room = rand::rng().random_range(0..i64::MAX);
-
         let worker = &assignment.worker;
+        // The encoder and prefill use the same room for the embedding. Its
+        // residue sends a rank-aware assignment to the selected encoder.
+        let bootstrap_room = mint_room(DpPlacement::RoomResidue, worker, i64::MAX);
         let backend = backend_client_if_initialized(worker.as_ref())?;
         let (bootstrap_host, bootstrap_port) = bootstrap_rendezvous(
             worker.bootstrap_host(),
@@ -613,7 +636,8 @@ pub(crate) fn plan_prepared_input(
     for part in plan.parts() {
         match part {
             MediaContentPart::ImageUrl { detail, .. }
-            | MediaContentPart::ImageBase64 { detail, .. } => details.push(*detail),
+            | MediaContentPart::ImageBase64 { detail, .. }
+            | MediaContentPart::VideoUrl { detail, .. } => details.push(*detail),
             MediaContentPart::AudioUrl { .. }
             | MediaContentPart::AudioBase64 { .. }
             | MediaContentPart::AudioData { .. } => {
@@ -641,9 +665,9 @@ pub(crate) fn plan_prepared_input(
     check_forwarded_references(&plan).map_err(PreparedInputError::MediaRefs)?;
     let refs = assemble_media_refs(&plan).map_err(PreparedInputError::MediaRefs)?;
     // The prepared-input wire carries a reference's URL and detail alone:
-    // an item's per-item hints have no field there, so a hinted request is
-    // refused, never served unsized.
-    if refs.items.iter().any(vllm::MediaRef::has_item_hints) {
+    // an item's sizing/sampling hints have no field there, so a hinted request
+    // is refused, never served unsized.
+    if refs.items.iter().any(vllm::MediaRef::has_sizing_hints) {
         return Err(PreparedInputError::MediaRefs(MmRefsError::HintUnsupported));
     }
     let mut total_bytes: usize = 0;
@@ -674,6 +698,15 @@ pub(crate) fn plan_prepared_input(
     }))
 }
 
+/// Convert a multimodal [`ImageDetail`] hint into the managed encoder wire enum.
+fn to_prepared_detail(detail: ImageDetail) -> PreparedDetail {
+    match detail {
+        ImageDetail::Low => PreparedDetail::Low,
+        ImageDetail::High => PreparedDetail::High,
+        ImageDetail::Auto => PreparedDetail::Auto,
+    }
+}
+
 /// Compute a deterministic SHA-256 routing digest for one media item and its OpenAI detail level.
 fn item_digest(item: &vllm::MediaRef, detail: Option<ImageDetail>) -> Vec<u8> {
     let mut hasher = Sha256::new();
@@ -690,8 +723,8 @@ fn item_digest(item: &vllm::MediaRef, detail: Option<ImageDetail>) -> Vec<u8> {
 
 impl PreparedInputPlan {
     /// Per-item routing hashes in prompt occurrence order.
-    pub(crate) fn hashes(&self) -> Vec<Vec<u8>> {
-        self.digests.clone()
+    pub(crate) fn hashes(&self) -> &[Vec<u8>] {
+        &self.digests
     }
 
     /// Freeze the workers already chosen by the common EPD policies and populate prepared metadata.
@@ -722,7 +755,7 @@ impl PreparedInputPlan {
         let mut encoders: Vec<Arc<dyn Worker>> = Vec::with_capacity(assignments.len());
         let mut encoder_receive_endpoints = Vec::with_capacity(assignments.len());
         for assignment in assignments {
-            if !seen_urls.insert(assignment.worker.url().to_owned()) {
+            if !seen_urls.insert(assignment.worker.url()) {
                 continue;
             }
             let e = assignment
@@ -767,15 +800,14 @@ impl PreparedInputPlan {
             .zip(self.details)
             .map(|(item, detail)| {
                 if item.modality == common_proto::Modality::Video as i32 {
-                    PreparedMedia::Video { url: item.url }
+                    PreparedMedia::Video {
+                        url: item.url,
+                        detail: detail.map(to_prepared_detail),
+                    }
                 } else {
                     PreparedMedia::Image {
                         url: item.url,
-                        detail: detail.map(|detail| match detail {
-                            ImageDetail::Low => PreparedDetail::Low,
-                            ImageDetail::High => PreparedDetail::High,
-                            ImageDetail::Auto => PreparedDetail::Auto,
-                        }),
+                        detail: detail.map(to_prepared_detail),
                     }
                 }
             });
@@ -834,8 +866,12 @@ pub(crate) struct PreparedInputPart {
 
 impl PreparedInputPart {
     /// Dispatch the part to its assigned encoder worker while holding its load guard.
-    async fn dispatch(self, timeout: Duration) -> Result<(), EncodeDispatchFailure> {
-        send_sglang_encode_rpc(self.worker.as_ref(), self.request, timeout).await
+    async fn dispatch(
+        self,
+        timeout: Duration,
+        count: CountAtSend,
+    ) -> Result<(), EncodeDispatchFailure> {
+        send_sglang_encode_rpc(self.worker.as_ref(), self.request, timeout, count).await
     }
 }
 
@@ -854,14 +890,20 @@ impl PreparedInputJob {
     }
 
     /// Send all modality/chunk encode parts concurrently to their assigned SGLang encoders.
-    pub(crate) async fn dispatch(mut self) -> Result<(), EncodeDispatchFailure> {
+    /// The first part handed to its encoder's client makes `count`.
+    pub(crate) async fn dispatch(
+        mut self,
+        count: CountAtSend,
+    ) -> Result<(), EncodeDispatchFailure> {
         let timeout = self.timeout;
         if self.parts.len() == 1 {
             if let Some(part) = self.parts.pop() {
-                return part.dispatch(timeout).await;
+                return part.dispatch(timeout, count).await;
             }
         }
-        try_join_all(self.parts.into_iter().map(|part| part.dispatch(timeout)))
+        let counts = count.legs(self.parts.len());
+        let sends = self.parts.into_iter().zip(counts);
+        try_join_all(sends.map(|(part, count)| part.dispatch(timeout, count)))
             .await
             .map(|_| ())
     }
@@ -897,14 +939,11 @@ pub(crate) fn test_capability(role: WorkerType, tp_size: u32) -> proto::Capabili
 pub(crate) fn test_components() -> Arc<context::SharedComponents> {
     use llm_tokenizer::TokenizerRegistry;
 
-    use crate::{
-        config::ParserChoice,
-        routers::{
-            common::snapshot::WorkerRegistry,
-            grpc::{
-                context::SharedComponents, regular::symphony::template::Templates,
-                utils::ParserResolver,
-            },
+    use crate::routers::{
+        common::snapshot::WorkerRegistry,
+        grpc::{
+            context::SharedComponents, regular::symphony::template::Templates,
+            utils::ParserResolver,
         },
     };
     let tokenizers = Arc::new(TokenizerRegistry::new());
@@ -912,13 +951,10 @@ pub(crate) fn test_components() -> Arc<context::SharedComponents> {
         templates: Arc::new(Templates::new(Arc::clone(&tokenizers))),
         tokenizer_registry: tokenizers,
         worker_registry: Arc::new(WorkerRegistry::new()),
-        tool_parser_factory: Default::default(),
-        reasoning_parser_factory: Default::default(),
         parser_resolver: ParserResolver::disabled(),
         multimodal: None,
         tokenizer_autoload: true,
         tokenizer_load_failures: Arc::default(),
-        parser: ParserChoice::Legacy,
     })
 }
 

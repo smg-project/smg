@@ -41,13 +41,16 @@ use tokio::{
 use tracing::{debug, error, info, warn};
 
 use crate::{
-    connection::engine::NO_ENGINE_CONNECTOR,
+    connection::{engine::NO_ENGINE_CONNECTOR, http_client::STALE_POOL_TLS_POLICY},
     health::{
         liveness,
         port::{HealthSink, ProbeAnswer},
     },
     identity::{
-        basic::{ConnectionMode, RuntimeType, Worker, WorkerType, WorkerTypeExt},
+        basic::{
+            is_tls_policy_current, try_http_client, ConnectionMode, RuntimeType, Worker,
+            WorkerType, WorkerTypeExt,
+        },
         endpoint::{grpc_base_url, Endpoint},
         error::WorkerResult,
     },
@@ -66,8 +69,8 @@ use crate::{
     runtime::WorkerRuntime,
     settings::UnhealthyRemovalScope,
     worker::{
-        EngineAggregateMetricsSnapshot, FlushCacheResult, HealthCheckConfig, ProfileOptions,
-        ProfileResult, SchedulerLoadSnapshot, WorkerLoadResponse, WorkerStatus,
+        EngineAggregateMetricsSnapshot, EngineDial, FlushCacheResult, HealthCheckConfig,
+        ProfileOptions, ProfileResult, SchedulerLoadSnapshot, WorkerLoadResponse, WorkerStatus,
     },
 };
 
@@ -81,10 +84,16 @@ const MAX_CONCURRENT_HEALTH_PROBES: usize = 128;
 /// hold every sum a caller's number makes.
 pub const MAX_PROBE_DELAY: Duration = Duration::from_secs(30 * 365 * 24 * 60 * 60);
 
+/// Why a fan-out HTTP request failed before or during transport.
+enum FanOutError {
+    Request(reqwest::Error),
+    Client(String),
+}
+
 /// Result of a fan-out request to a single worker
 struct WorkerResponse {
     url: String,
-    result: Result<reqwest::Response, reqwest::Error>,
+    result: Result<reqwest::Response, FanOutError>,
 }
 
 /// Fan out requests to workers in parallel
@@ -102,20 +111,29 @@ async fn fan_out(
     let futures: Vec<_> = workers
         .iter()
         .map(|worker| {
-            let client = worker.http_client().clone();
+            let worker = Arc::clone(worker);
             let url = worker.base_url().to_string();
-            let full_url = format!("{url}/{endpoint}");
+            let full_url = worker.endpoint_url(endpoint);
             let api_key = worker.api_key().cloned();
             let method = method.clone();
 
             async move {
+                let client = match try_http_client(worker.as_ref()) {
+                    Ok(client) => client,
+                    Err(reason) => {
+                        return WorkerResponse {
+                            url,
+                            result: Err(FanOutError::Client(reason.to_owned())),
+                        };
+                    }
+                };
                 let mut req = client.request(method, &full_url).timeout(REQUEST_TIMEOUT);
                 if let Some(key) = api_key {
                     req = req.bearer_auth(key);
                 }
                 WorkerResponse {
                     url,
-                    result: req.send().await,
+                    result: req.send().await.map_err(FanOutError::Request),
                 }
             }
         })
@@ -670,6 +688,18 @@ impl WorkerJobs for LoopJobs {
         self.queue.add_worker(spec, mode, asker).await
     }
 
+    async fn add_worker_with_pool_tls_digest(
+        &self,
+        spec: crate::worker::WorkerSpec,
+        mode: crate::jobs::WorkerRegistrationMode,
+        asker: WorkerJobAsker,
+        expected_pool_tls_digest: Option<[u8; 32]>,
+    ) -> Result<bool, String> {
+        self.queue
+            .add_worker_with_pool_tls_digest(spec, mode, asker, expected_pool_tls_digest)
+            .await
+    }
+
     fn job_in_flight(&self, url: &str) -> bool {
         self.queue.job_in_flight(url)
     }
@@ -1161,6 +1191,16 @@ async fn apply_probe_completion<G: Generation>(
         liveness::on_probe_passed(&worker);
     }
 
+    // Expansion runs in a label refresh, serialized with registration and
+    // removal. Keep the single pending worker out of placement until the
+    // same connected link has a worker for each of its engines.
+    #[cfg(feature = "workflow")]
+    if probe_ok && needs_rank_refresh(&worker) {
+        if let Some(queue) = refresh_queue {
+            submit_label_refresh(&worker, queue).await;
+            return ProbeAnswer::Stood(worker.status());
+        }
+    }
     let answer = sink.probe_outcome(&worker_id, probe_ok, expected_revision, launched_status);
     if answer == ProbeAnswer::Stale {
         debug!(
@@ -1327,6 +1367,15 @@ async fn apply_connect_signal_and_refresh<G: Generation>(
     config: &WorkerManagerConfig,
     job_queue: Option<&dyn WorkerJobs>,
 ) {
+    #[cfg(feature = "workflow")]
+    if let Some(queue) = job_queue {
+        if let Some(worker) = registry.get_by_url(&connected.url) {
+            if worker.revision() == connected.revision && needs_rank_refresh(&worker) {
+                submit_label_refresh(&worker, queue).await;
+                return;
+            }
+        }
+    }
     let Some((worker_id, worker)) =
         apply_connect_signal(registry, sink, connected, next_check, config)
     else {
@@ -1337,6 +1386,16 @@ async fn apply_connect_signal_and_refresh<G: Generation>(
             submit_label_refresh(&worker, jq).await;
         }
     }
+}
+
+#[cfg(feature = "workflow")]
+fn needs_rank_refresh(worker: &Arc<dyn Worker>) -> bool {
+    use crate::identity::basic::BasicWorker;
+
+    worker
+        .as_any()
+        .downcast_ref::<BasicWorker>()
+        .is_some_and(|worker| worker.discovered_zmq_ranks().is_some())
 }
 
 /// Act on a connect signal: a backend handshake that just completed, or a
@@ -1454,18 +1513,29 @@ fn engine_id_may_be_stale(launched_status: WorkerStatus, worker: &dyn Worker) ->
 /// rather than a tolerated gap: the caller must tell a read that did not
 /// complete (retry later) from an engine that reports no id (nothing to
 /// retry).
+///
+/// The call carries the worker's key. Check plaintext permission before
+/// the dial and again before the RPC in case the policy changed.
 async fn read_kv_engine_id(worker: &dyn Worker) -> Result<Option<String>, String> {
+    let policy_current = || {
+        is_tls_policy_current(worker)
+            .then_some(())
+            .ok_or_else(|| STALE_POOL_TLS_POLICY.to_string())
+    };
+    policy_current()?;
     let connected = match worker.engine_connector() {
         Some(connector) => {
             let runtime = worker.metadata().spec.runtime_type;
+            let dial = EngineDial::for_worker(worker)?;
             connector
-                .connect_grpc(&grpc_base_url(worker.base_url()), runtime)
+                .connect_grpc_with(&grpc_base_url(worker.base_url()), runtime, &dial)
                 .await
         }
         None => Err(NO_ENGINE_CONNECTOR.to_string()),
     };
-    connected
-        .map_err(|e| format!("Failed to connect to gRPC: {e}"))?
+    let connection = connected.map_err(|e| format!("Failed to connect to gRPC: {e}"))?;
+    policy_current()?;
+    connection
         .kv_engine_id()
         .await
         .map_err(|e| format!("Failed to fetch gRPC server info: {e}"))
@@ -2129,6 +2199,7 @@ impl WorkerManager {
             aggregate: EngineAggregateMetricsSnapshot::from_ranks(&loads),
             loads,
             sampled_at: None,
+            dp_rank_count_unverified: false,
         }
     }
 
@@ -2249,13 +2320,23 @@ impl WorkerManager {
                             outcome.insert(address, ScrapeOutcome::Closed(registration));
                         }
                     }
-                    Err(error) => {
+                    Err(FanOutError::Request(error)) => {
                         warn!(
                             worker_url = %address,
                             registration,
                             of,
                             error = ?error.without_url(),
                             "GET /metrics of an HTTP worker failed"
+                        );
+                        outcome.insert(address, ScrapeOutcome::Closed(registration));
+                    }
+                    Err(FanOutError::Client(reason)) => {
+                        warn!(
+                            worker_url = %address,
+                            registration,
+                            of,
+                            %reason,
+                            "GET /metrics of an HTTP worker skipped: worker HTTP client unavailable"
                         );
                         outcome.insert(address, ScrapeOutcome::Closed(registration));
                     }

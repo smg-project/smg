@@ -1,0 +1,4 @@
+apiVersion: smg.policy/v1
+profiles: { main: { pick: round-robin } }
+admissions:
+  batch: { queue_size: 8 }

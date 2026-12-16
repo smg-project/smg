@@ -360,6 +360,34 @@ pub(crate) fn invalid(
     e
 }
 
+/// The most prompts one batch may hold: a completion's `prompt`, or the
+/// `input` of an embeddings or a classify request, given as an array of
+/// prompts, or a generate request's `input_ids` or `input_embeds` given as a
+/// batch. Each prompt of a batch is one more prompt the workers serve (on
+/// the gRPC router its own request to a worker), so the bound settles how
+/// many prompts one batch can ask of the workers. The public API states the
+/// same bound for an embedding's input. The questions of a decisions request
+/// are held to it too: each is scored as a prompt of its own.
+pub(crate) const MAX_BATCH_PROMPTS: usize = 2048;
+
+/// Refuses a batch of more than [`MAX_BATCH_PROMPTS`] prompts; `field` is the
+/// request field the message names.
+pub(crate) fn validate_batch_len(
+    field: &str,
+    len: usize,
+) -> Result<(), validator::ValidationError> {
+    if len > MAX_BATCH_PROMPTS {
+        return Err(invalid(
+            "array_above_max_length",
+            format!(
+                "Invalid '{field}': array too long. Expected an array with maximum length \
+                 {MAX_BATCH_PROMPTS}, but got an array with length {len} instead."
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// The parameter under which a validation error of a rule checked across
 /// fields names the field the refusal is about: the error envelope's
 /// `param`. The validator crate files such a rule's error under the whole
@@ -461,7 +489,35 @@ pub fn validate_logit_bias(bias: &HashMap<String, f32>) -> Result<(), validator:
     Ok(())
 }
 
-/// Validates stop sequences (max 4, non-empty strings)
+/// The longest stop sequence, in bytes, any form of the API takes. Every
+/// stop sequence of a request is compiled into its stop matcher, and the
+/// output that may still begin one is matched against it, so the bound
+/// settles the memory and the work one stop sequence can ask of that
+/// matcher, and with the count bound of a form what one request can ask.
+pub(crate) const MAX_STOP_SEQUENCE_BYTES: usize = 1024;
+
+/// Refuses a stop sequence longer than [`MAX_STOP_SEQUENCE_BYTES`]; `field`
+/// is the request field the message names. Every form checks its stop
+/// sequences here.
+pub(crate) fn validate_stop_sequence_len(
+    field: &str,
+    stop: &str,
+) -> Result<(), validator::ValidationError> {
+    if stop.len() > MAX_STOP_SEQUENCE_BYTES {
+        return Err(invalid(
+            "stop_sequence_too_long",
+            format!(
+                "Invalid '{field}': each stop sequence must be at most \
+                 {MAX_STOP_SEQUENCE_BYTES} bytes, but one is {} bytes.",
+                stop.len()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Validates stop sequences (max 4, non-empty strings, each at most
+/// `MAX_STOP_SEQUENCE_BYTES` bytes)
 /// Used by both ChatCompletionRequest and ResponsesRequest
 pub fn validate_stop(stop: &StringOrArray) -> Result<(), validator::ValidationError> {
     match stop {
@@ -471,6 +527,7 @@ pub fn validate_stop(stop: &StringOrArray) -> Result<(), validator::ValidationEr
                     "stop sequences cannot be empty",
                 ));
             }
+            validate_stop_sequence_len("stop", s)?;
         }
         StringOrArray::Array(arr) => {
             if arr.len() > 4 {
@@ -488,6 +545,7 @@ pub fn validate_stop(stop: &StringOrArray) -> Result<(), validator::ValidationEr
                         "stop sequences cannot be empty",
                     ));
                 }
+                validate_stop_sequence_len("stop", s)?;
             }
         }
     }
@@ -619,8 +677,9 @@ pub struct ImageUrl {
     /// The image's URL or `data:` URL, shared with every reader of the
     /// request (the media plan among them) instead of copied.
     pub url: Arc<String>,
+    /// Detail hint (`"auto"`, `"default"`, `"low"`, or `"high"`).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub detail: Option<String>, // "auto", "low", or "high"
+    pub detail: Option<String>,
     /// MiniMax-M3 extension: cap the image's long side before preprocessing.
     ///
     /// For M3 router preprocessing, any positive cap is accepted (default 2016).
@@ -658,6 +717,15 @@ pub struct InputAudio {
 pub struct VideoUrl {
     /// The clip's URL or `data:` URL, shared with its readers.
     pub url: Arc<String>,
+    /// Detail hint (`"auto"`, `"default"`, `"low"`, or `"high"`).
+    ///
+    /// For MiniMax-M3 video clips without an explicit `max_long_side_pixel`,
+    /// `"low"` and `"high"` map to per-frame long-side caps of 504 and 1288
+    /// respectively. `"auto"` / `"default"` (or unset) defer to request-level
+    /// `mm_processor_kwargs` sizing (`request_long_sides`) when configured,
+    /// falling back to the 672 modality default otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
     /// MiniMax-M3 extension: frames per second to sample the clip at.
     ///
     /// Valid range is 0.2 to 5.0 inclusive.
@@ -2669,6 +2737,7 @@ mod tests {
             ContentPart::VideoUrl {
                 video_url: VideoUrl {
                     url: "u".to_string().into(),
+                    detail: Some("high".to_string()),
                     fps: None,
                     max_long_side_pixel: None,
                 },

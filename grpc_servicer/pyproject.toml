@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "smg-grpc-servicer"
-version = "0.16.0"
+version = "0.18.0"
 description = "SMG gRPC servicer implementations for LLM inference engines (vLLM, MLX, TokenSpeed, SGLang)"
 requires-python = ">=3.10"
 dependencies = [
@@ -39,18 +39,15 @@ classifiers = [
 vllm = ["vllm>=0.19.0", "pyzmq>=25.0.0", "msgspec>=0.18.0"]
 # Redis media-processing sidecar backend for vLLM (SMG_VLLM_MM_PROCESSOR=redis).
 vllm-redis = ["redis>=5.0", "msgspec>=0.18.0"]
-# 0.5.21 (sgl-project/sglang#40638) dropped the attn_cp_rank, moe_dp_rank and
-# moe_ep_rank parameters from run_scheduler_process(), which the launcher calls
-# positionally; the scheduler derives those ranks itself now. 0.5.20 dropped
-# the server_args parameter from start_disagg_service(), which the gRPC server
-# calls unconditionally when starting a prefill worker; it now reads the
-# per-process config instead. The floor tracks those signatures, the same way
-# it tracked 0.5.18 dropping the same parameter from
-# create_load_snapshot_reader(). (Earlier floors recorded the shmem load
-# snapshots that replaced the WatchLoadUpdateReq piggyback path in 0.5.13,
-# removed upstream in v0.5.14.) The request wire the Rust servicer speaks is
-# covered on every release the floor admits by the handshake: 0.5.22 inserted
-# `watermark` into SamplingParams before the scheduler's own fields, the
+# The floor is the SGLang release the SMG images ship (0.5.21). The scheduler
+# launcher also starts 0.5.19 and 0.5.20 for an engine installed on its own;
+# the extra does not promise the rest of the servicer on them. The floor moves
+# with the shipped release, as it did when 0.5.18 dropped the server_args
+# parameter from create_load_snapshot_reader(). (Earlier floors recorded the
+# shmem load snapshots that replaced the WatchLoadUpdateReq piggyback path in
+# 0.5.13, removed upstream in v0.5.14.) The request wire the Rust servicer
+# speaks is covered on every release the floor admits by the handshake: 0.5.22
+# inserted `watermark` into SamplingParams before the scheduler's own fields, the
 # servicer sends the API prefix through `custom_params` (the same bytes on
 # both releases) and the plugin declares each struct's field order at the
 # handshake, where the servicer checks the prefixes it fills and names a

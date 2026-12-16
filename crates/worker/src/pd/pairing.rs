@@ -201,6 +201,11 @@ impl PdPairing {
         self.explicit.as_deref()
     }
 
+    /// The prepared-input contract the worker states, when it states one.
+    pub fn prepared(&self) -> Option<&str> {
+        self.prepared.as_deref()
+    }
+
     /// The KV transport, when known.
     pub fn transport(&self) -> Option<&str> {
         self.transport.as_deref()

@@ -1,0 +1,636 @@
+//! When enabled, the link can report a target rejected by its breaker once per worker per open
+//! window in the session. The veto states the time left and precedes dispatch or release.
+//! A breaker veto needs a substitute or the controller would have to shed. The substitute must be
+//! ready by status, reachable by this gateway and free of link vetoes of any kind. It must support
+//! every wire the refused worker supports.
+
+use super::*;
+use crate::engine::LiftedVeto;
+
+fn overload_fallback(mut answer: Answer) -> Answer {
+    let Answer::Decision(decision) = &mut answer else {
+        panic!("a pick is a decision");
+    };
+    decision.trace = Some(proto::Trace {
+        lifted: proto::LiftedVeto::Overload.into(),
+        ..proto::Trace::default()
+    });
+    answer
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_controller_overload_fallback_reaches_the_host_only_when_accepted() {
+    let cases = [
+        (2, None, LiftedVeto::Overload),
+        (1, Some(GivenUp::NoTargetHeld), LiftedVeto::None),
+    ];
+    for leased in [true, false] {
+        for (targets, expected_reason, expected_veto) in cases {
+            let mut peer = Peer::new(1);
+            peer.read_hello().await;
+            let host = Host::new(2, &peer);
+            let mut answer = overload_fallback(pick_of(&host.rows[..targets]));
+            if let (false, Answer::Decision(pick)) = (leased, &mut answer) {
+                pick.leases.clear();
+            }
+            let lifted = Cell::default();
+            let request = PlaceRequest {
+                lifted_veto_kept: Some(&lifted),
+                ..host.request()
+            };
+            let (_, asked) = host.asked(&mut peer, &request, answer).await;
+            host.workers[0].set_status(WorkerStatus::NotReady);
+            let (placed, gave_up) = asked.place_saying(&request);
+            assert_eq!(gave_up, expected_reason);
+            let placement = placed.expect("a placement");
+            assert_eq!(placement.id(), worker_id(host.workers[1].as_ref()));
+            assert_eq!(
+                lifted.get(),
+                expected_veto,
+                "leased={leased}, targets={targets}"
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_later_decode_reports_only_a_new_accepted_overload_fallback() {
+    for (initial, accept) in [(false, true), (true, true), (false, false)] {
+        let mut peer = Peer::speaking(2, 2);
+        peer.read_hello().await;
+        let pair = PairHost::of(later(), 1, 0, &peer);
+        let host = &pair.host;
+        let lifted = Cell::default();
+        let request = PlaceRequest {
+            lifted_veto_kept: Some(&lifted),
+            ..again(&pair)
+        };
+        let first = pairs_under(&[pair.rows(0)], &[proto::Side::Prefill]);
+        let first = if initial {
+            overload_fallback(first)
+        } else {
+            first
+        };
+        let (_, asked) = host.asked(&mut peer, &request, first).await;
+        let mut placement = asked.place(&request).expect("a pair");
+        assert_eq!(lifted.take() == LiftedVeto::Overload, initial);
+        placement.sent(Side::Prefill);
+        assert!(matches!(report(&mut peer).await, Frame::Dispatched(_)));
+        let ask = placement.decode_asked(&host.objects, &request, WAIT);
+        let second = pairs_under(&[pair.rows(0)], &[proto::Side::Decode]);
+        let (_, asked) = host
+            .answered(&mut peer, ask, overload_fallback(second), None)
+            .await;
+        if !accept {
+            pair.workers(0).1.set_status(WorkerStatus::NotReady);
+        }
+        assert_eq!(placement.decode_placed(asked, &request).is_ok(), accept);
+        assert_eq!(lifted.get() == LiftedVeto::Overload, accept && !initial);
+    }
+}
+
+/// The next frame must be the row's breaker veto. Return its duration in microseconds.
+async fn veto_said(peer: &mut Peer, row: WorkerId) -> u32 {
+    let Frame::Veto(said) = report(peer).await else {
+        panic!("a veto comes first");
+    };
+    let breaker = proto::gateway_veto::Kind::Breaker;
+    let stated = (said.worker_id, said.kind(), said.clear);
+    assert_eq!(stated, (row.0, breaker, false));
+    said.for_micros
+}
+
+/// What is left of a breaker's open window of 30 seconds, read within a
+/// second of its opening, in the microseconds a veto of it states.
+const WINDOW_LEFT: std::ops::RangeInclusive<u32> = 29_000_001..=30_000_000;
+
+#[tokio::test(start_paused = true)]
+async fn a_target_its_breaker_refuses_says_the_hosts_veto_once_a_window() {
+    let mut peer = Peer::new(4);
+    peer.read_hello().await;
+    let host = Host::new(3, &peer);
+    trip(&host.workers[0]);
+    for (turn, id) in ["\u{1}", "\u{2}", "\u{3}", "\u{4}"].into_iter().enumerate() {
+        if turn == 1 {
+            host.link.say_breaker_vetoes();
+        }
+        let stated = || PlaceRequest {
+            request_id: Some(id),
+            ..host.request()
+        };
+        let told = pick_of(&[host.rows[0], host.rows[1]]);
+        let (_, asked) = host.asked(&mut peer, &stated(), told).await;
+        let mut placement = asked.place(&stated()).expect("a placement");
+        assert!(Arc::ptr_eq(&placement.worker, &host.workers[1]));
+        placement.sent(Side::Single);
+        if turn == 1 {
+            let left = veto_said(&mut peer, host.rows[0]).await;
+            assert!(WINDOW_LEFT.contains(&left), "the window's rest: {left}");
+        }
+        let Frame::Dispatched(sent) = report(&mut peer).await else {
+            panic!("the dispatch, and no veto ahead of it: turn {turn}");
+        };
+        assert_eq!(sent.target_index, 1);
+        placement.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+        let Frame::Completed(_) = report(&mut peer).await else {
+            panic!("the end");
+        };
+    }
+    assert!(silent(&mut peer));
+}
+
+/// A missing or unready worker can have an open breaker without the breaker causing the rejection.
+#[tokio::test(start_paused = true)]
+async fn a_target_passed_over_for_another_cause_says_no_veto() {
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    let host = Host::new(4, &peer);
+    host.link.say_breaker_vetoes();
+    let told = pick_of(&host.rows);
+    let (_, asked) = host.asked(&mut peer, &host.request(), told).await;
+
+    trip(&host.workers[0]);
+    host.workers[0].set_status(WorkerStatus::NotReady);
+    trip(&host.workers[1]);
+    let stay = [0, 2, 3].map(|at| Arc::clone(&host.workers[at]));
+    let now = PublishedList::new(stay.into_iter().collect());
+    let admits = |worker: &dyn Worker| worker.url() != host.workers[2].url();
+    let again = PlaceRequest {
+        request_id: Some(ID),
+        admits: Some(&admits),
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(now.lent()))
+    };
+    let mut placement = asked.place(&again).expect("a placement");
+    assert!(Arc::ptr_eq(&placement.worker, &host.workers[3]));
+    placement.sent(Side::Single);
+    let Frame::Dispatched(sent) = report(&mut peer).await else {
+        panic!("the dispatch, and no veto ahead of it");
+    };
+    assert_eq!(sent.target_index, 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pairs_side_its_breaker_refuses_says_the_hosts_veto() {
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    let pair = PairHost::new(3, &peer);
+    pair.host.link.say_breaker_vetoes();
+    let stated = || PairHost::request(ID, pair.lists(&Open));
+    trip(pair.workers(0).0);
+    trip(pair.workers(1).1);
+    let told = pairs_of(&[pair.rows(0), pair.rows(1), pair.rows(2)]);
+    let (_, asked) = pair.host.asked(&mut peer, &stated(), told).await;
+    let mut placement = asked.place(&stated()).expect("a placement");
+    assert!(Arc::ptr_eq(&placement.worker, pair.workers(2).0));
+    for row in [pair.rows(0).0, pair.rows(1).1] {
+        let left = veto_said(&mut peer, row).await;
+        assert!(WINDOW_LEFT.contains(&left), "the window's rest: {left}");
+    }
+    placement.sent(Side::Prefill);
+    let Frame::Dispatched(sent) = report(&mut peer).await else {
+        panic!("the prefill's dispatch, and no third veto");
+    };
+    assert_eq!(sent.target_index, 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_decode_calls_decode_its_breaker_refuses_says_the_hosts_veto() {
+    let mut peer = Peer::speaking(2, 2);
+    peer.read_hello().await;
+    let pair = PairHost::of(later(), 3, 0, &peer).paired_with_all();
+    let (host, request) = (&pair.host, again(&pair));
+    host.link.say_breaker_vetoes();
+    let mut placement = chosen(&pair, &mut peer, &request).await;
+    let ask = placement.decode_asked(&host.objects, &request, WAIT);
+    let (prefill, refused, taken) = (pair.rows(0).0, pair.rows(2).1, pair.rows(1).1);
+    let picked = [(prefill, refused), (prefill, taken)];
+    let told = pairs_under(&picked, &[proto::Side::Decode]);
+    trip(pair.workers(2).1);
+    let (_, asked) = host.answered(&mut peer, ask, told, None).await;
+    placement.decode_placed(asked, &request).expect("a decode");
+    let left = veto_said(&mut peer, refused).await;
+    assert!(WINDOW_LEFT.contains(&left), "the window's rest: {left}");
+    placement.sent(Side::Decode);
+    let Frame::Dispatched(sent) = report(&mut peer).await else {
+        panic!("the decode's dispatch, and no second veto");
+    };
+    assert_eq!(sent.target_index, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_encoder_its_breaker_refuses_says_the_hosts_veto() {
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    let pair = PairHost::with_encoders(2, 2, &peer);
+    let host = &pair.host;
+    host.link.say_breaker_vetoes();
+    let encoders = pair.encoders.lent();
+    let three = EncodeLists::of(pair.lists(&Open), encoders, &[HANDS; 2], &[1, 1]);
+    let keys = [Identity::NONE; 2];
+    let items = EncodeItems {
+        keys: &keys,
+        ..EncodeItems::default()
+    };
+    let stated = PlaceRequest {
+        request_id: Some(ID),
+        encode: Some(items),
+        ..PlaceRequest::of(MODEL, WorkerLists::Encode(three))
+    };
+    let (held, refused) = (pair.encoder(0).0, pair.encoder(1).0);
+    trip(pair.encoder(1).1);
+    let beside = Some(placed_on(&[held, refused], false));
+    let told = pairs_of(&[pair.rows(1)]);
+    let (_, asked) = host.asked_beside(&mut peer, &stated, told, beside).await;
+    let _own = asked.place(&stated);
+    let left = veto_said(&mut peer, refused).await;
+    assert!(WINDOW_LEFT.contains(&left), "the window's rest: {left}");
+    let given_up = released_whole(Reason::CommitFailed);
+    assert_eq!(report(&mut peer).await, given_up);
+}
+
+async fn given_up_with_no_veto(peer: &mut Peer) {
+    assert_eq!(report(peer).await, released(Reason::CommitFailed));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_worker_left_alone_by_the_others_status_says_no_veto() {
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    let host = Host::new(3, &peer);
+    host.link.say_breaker_vetoes();
+    trip(&host.workers[0]);
+    for other in &host.workers[1..] {
+        other.set_status(WorkerStatus::NotReady);
+    }
+    let told = pick_of(&host.rows);
+    let (_, asked) = host.asked(&mut peer, &host.request(), told).await;
+    let own = asked.place(&host.request());
+    assert!(own.is_err(), "no worker of the list can be sent to");
+    given_up_with_no_veto(&mut peer).await;
+    assert!(silent(&mut peer));
+}
+
+/// The peer still names the first worker even though resetting its breaker leaves its veto active.
+#[tokio::test(start_paused = true)]
+async fn a_worker_left_alone_by_the_links_own_veto_says_no_veto() {
+    let mut peer = Peer::new(2);
+    peer.read_hello().await;
+    let host = Host::new(2, &peer);
+    host.link.say_breaker_vetoes();
+    trip(&host.workers[0]);
+    let first = || PlaceRequest {
+        request_id: Some("\u{1}"),
+        ..host.request()
+    };
+    let told = pick_of(&host.rows);
+    let (_, asked) = host.asked(&mut peer, &first(), told).await;
+    let mut placement = asked.place(&first()).expect("a placement");
+    assert!(Arc::ptr_eq(&placement.worker, &host.workers[1]));
+    placement.sent(Side::Single);
+    let left = veto_said(&mut peer, host.rows[0]).await;
+    assert!(WINDOW_LEFT.contains(&left), "the window's rest: {left}");
+    let Frame::Dispatched(_) = report(&mut peer).await else {
+        panic!("the dispatch");
+    };
+
+    host.workers[0].reset_circuit_breaker();
+    trip(&host.workers[1]);
+    let second = || PlaceRequest {
+        request_id: Some("\u{2}"),
+        ..host.request()
+    };
+    let told = pick_of(&[host.rows[1], host.rows[0]]);
+    let (_, asked) = host.asked(&mut peer, &second(), told).await;
+    let mut placement = asked.place(&second()).expect("a placement");
+    assert!(Arc::ptr_eq(&placement.worker, &host.workers[0]));
+    placement.sent(Side::Single);
+    let Frame::Dispatched(sent) = report(&mut peer).await else {
+        panic!("the dispatch, and no veto ahead of it");
+    };
+    assert_eq!(sent.target_index, 1);
+    assert!(silent(&mut peer));
+}
+
+const SECOND_MODEL: &str = "second-model";
+
+/// The second model needs a substitute in its registry list even if this request has alternatives.
+#[tokio::test(start_paused = true)]
+async fn a_worker_of_two_models_alone_in_one_says_no_veto() {
+    for (beside, turn) in [(false, "\u{1}"), (true, "\u{2}")] {
+        let mut peer = Peer::new(1);
+        peer.read_hello().await;
+        let models = |at: usize| {
+            let mut named = vec![MODEL.to_owned()];
+            if at == 0 || (at == 1 && beside) {
+                named.push(SECOND_MODEL.to_owned());
+            }
+            named
+        };
+        let host = Host::serving(preset("round_robin"), 3, &peer, models);
+        let alone = host.objects.registry().get_by_model(SECOND_MODEL);
+        assert_eq!(alone.len(), if beside { 2 } else { 1 });
+        host.link.say_breaker_vetoes();
+        trip(&host.workers[0]);
+        let stated = || PlaceRequest {
+            request_id: Some(turn),
+            ..host.request()
+        };
+        let told = pick_of(&host.rows);
+        let (_, asked) = host.asked(&mut peer, &stated(), told).await;
+        let mut placement = asked.place(&stated()).expect("a placement");
+        assert!(Arc::ptr_eq(&placement.worker, &host.workers[1]));
+        placement.sent(Side::Single);
+        if beside {
+            let left = veto_said(&mut peer, host.rows[0]).await;
+            assert!(WINDOW_LEFT.contains(&left), "the window's rest: {left}");
+        }
+        let Frame::Dispatched(sent) = report(&mut peer).await else {
+            panic!("the dispatch, and no veto ahead of it: beside {beside}");
+        };
+        assert_eq!(sent.target_index, 1);
+        assert!(silent(&mut peer));
+    }
+}
+
+/// A liveness veto also excludes a substitute even if the test peer still names it.
+#[tokio::test(start_paused = true)]
+async fn a_worker_left_alone_by_the_hosts_veto_of_another_kind_says_no_veto() {
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    let host = Host::new(2, &peer);
+    host.link.say_breaker_vetoes();
+    let liveness = proto::gateway_veto::Kind::Liveness;
+    let minute = Duration::from_secs(60);
+    host.link
+        .veto(host.rows[1], liveness, minute)
+        .expect("the host's own veto");
+    let Frame::Veto(own) = report(&mut peer).await else {
+        panic!("the host's own veto comes first");
+    };
+    assert_eq!((own.worker_id, own.kind()), (host.rows[1].0, liveness));
+    trip(&host.workers[0]);
+    let told = pick_of(&host.rows);
+    let (_, asked) = host.asked(&mut peer, &host.request(), told).await;
+    let mut placement = asked.place(&host.request()).expect("a placement");
+    assert!(Arc::ptr_eq(&placement.worker, &host.workers[1]));
+    placement.sent(Side::Single);
+    let Frame::Dispatched(sent) = report(&mut peer).await else {
+        panic!("the dispatch, and no veto of the breaker's kind ahead of it");
+    };
+    assert_eq!(sent.target_index, 1);
+    assert!(silent(&mut peer));
+}
+
+/// The test peer names both workers. The host tracks the other gateway's local worker as ready,
+/// but the controller would offer it only to that gateway.
+#[tokio::test(start_paused = true)]
+async fn a_worker_beside_one_another_gateway_alone_dials_says_no_veto() {
+    for (own, turn) in [(false, "\u{1}"), (true, "\u{2}")] {
+        let mut peer = Peer::new(1);
+        peer.read_hello().await;
+        let here = peer.link.gateway().expect("the welcome echoes a subject");
+        let dials = if own { here } else { GatewayId(here.0 ^ 1) };
+        let reach = |at: usize| match at {
+            1 => (WireModes::HTTP, Reachability::Gateway(dials)),
+            _ => (WireModes::HTTP, Reachability::Any),
+        };
+        let models = |_| vec![MODEL.to_owned()];
+        let host = Host::reached(preset("round_robin"), 2, &peer, models, reach);
+        host.link.say_breaker_vetoes();
+        trip(&host.workers[0]);
+        let stated = || PlaceRequest {
+            request_id: Some(turn),
+            ..host.request()
+        };
+        let told = pick_of(&host.rows);
+        let (_, asked) = host.asked(&mut peer, &stated(), told).await;
+        let mut placement = asked.place(&stated()).expect("a placement");
+        assert!(Arc::ptr_eq(&placement.worker, &host.workers[1]));
+        placement.sent(Side::Single);
+        if own {
+            let left = veto_said(&mut peer, host.rows[0]).await;
+            assert!(WINDOW_LEFT.contains(&left), "the window's rest: {left}");
+        }
+        let Frame::Dispatched(sent) = report(&mut peer).await else {
+            panic!("the dispatch, and no veto ahead of it: own {own}");
+        };
+        assert_eq!(sent.target_index, 1);
+        assert!(silent(&mut peer));
+    }
+}
+
+/// A failed redial leaves the current session's gateway key in force.
+#[tokio::test(start_paused = true)]
+async fn a_redial_that_fails_under_another_name_says_no_veto_beside_one_that_name_dials() {
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    let here = peer.link.gateway().expect("the welcome echoes a subject");
+    let other = "another-gateway";
+    let dials = gateway_id(other);
+    assert_ne!(dials, here, "two names, two keys");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a listener that answers nothing");
+    let address = listener.local_addr().expect("the listener's address");
+    let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{address}"));
+    let dialed = peer.link.redial(endpoint.expect("a URI"), other).await;
+    assert!(matches!(dialed, Err(Error::NoAnswer { .. })), "{dialed:?}");
+    assert!(peer.link.stands(), "a dial that failed lets no session go");
+    assert_eq!(
+        peer.link.gateway(),
+        Some(here),
+        "the standing session's key"
+    );
+    let reach = |at: usize| match at {
+        1 => (WireModes::HTTP, Reachability::Gateway(dials)),
+        _ => (WireModes::HTTP, Reachability::Any),
+    };
+    let models = |_| vec![MODEL.to_owned()];
+    let host = Host::reached(preset("round_robin"), 2, &peer, models, reach);
+    host.link.say_breaker_vetoes();
+    trip(&host.workers[0]);
+    let told = pick_of(&host.rows);
+    let (_, asked) = host.asked(&mut peer, &host.request(), told).await;
+    let mut placement = asked.place(&host.request()).expect("a placement");
+    assert!(Arc::ptr_eq(&placement.worker, &host.workers[1]));
+    placement.sent(Side::Single);
+    let Frame::Dispatched(sent) = report(&mut peer).await else {
+        panic!("the dispatch, and no veto ahead of it");
+    };
+    assert_eq!(sent.target_index, 1);
+    assert!(silent(&mut peer));
+}
+
+/// The guard uses the gateway echoed in the new welcome.
+#[tokio::test(start_paused = true)]
+async fn a_redial_welcomed_under_another_name_says_its_veto_beside_one_that_name_dials() {
+    let other = "another-gateway";
+    for (theirs, turn) in [(false, "\u{1}"), (true, "\u{2}")] {
+        let mut peer = Peer::new(1);
+        peer.read_hello().await;
+        let first = peer.link.gateway().expect("the first session's subject");
+        drop(peer.redial_as(1, Some(other)));
+        peer.read_hello().await;
+        let here = peer.link.gateway().expect("the next session's subject");
+        assert_eq!(here, gateway_id(other));
+        assert_ne!(here, first, "two names, two keys");
+        let dials = if theirs { here } else { first };
+        let reach = |at: usize| match at {
+            1 => (WireModes::HTTP, Reachability::Gateway(dials)),
+            _ => (WireModes::HTTP, Reachability::Any),
+        };
+        let models = |_| vec![MODEL.to_owned()];
+        let host = Host::reached(preset("round_robin"), 2, &peer, models, reach);
+        host.link.say_breaker_vetoes();
+        trip(&host.workers[0]);
+        let stated = || PlaceRequest {
+            request_id: Some(turn),
+            ..host.request()
+        };
+        let told = pick_of(&host.rows);
+        let (_, asked) = host.asked(&mut peer, &stated(), told).await;
+        let mut placement = asked.place(&stated()).expect("a placement");
+        assert!(Arc::ptr_eq(&placement.worker, &host.workers[1]));
+        placement.sent(Side::Single);
+        if theirs {
+            let left = veto_said(&mut peer, host.rows[0]).await;
+            assert!(WINDOW_LEFT.contains(&left), "the window's rest: {left}");
+        }
+        let Frame::Dispatched(sent) = report(&mut peer).await else {
+            panic!("the dispatch, and no veto ahead of it: theirs {theirs}");
+        };
+        assert_eq!(sent.target_index, 1);
+        assert!(silent(&mut peer));
+    }
+}
+
+/// A replacement session awaiting its welcome may name a gateway that cannot dial the alternative.
+#[tokio::test(start_paused = true)]
+async fn an_answer_placed_ahead_of_the_next_welcome_says_no_veto() {
+    for (redialed, turn) in [(false, "\u{1}"), (true, "\u{2}")] {
+        let mut peer = Peer::new(1);
+        peer.read_hello().await;
+        let here = peer.link.gateway().expect("the welcome echoes a subject");
+        let reach = |at: usize| match at {
+            1 => (WireModes::HTTP, Reachability::Gateway(here)),
+            _ => (WireModes::HTTP, Reachability::Any),
+        };
+        let models = |_| vec![MODEL.to_owned()];
+        let host = Host::reached(preset("round_robin"), 2, &peer, models, reach);
+        host.link.say_breaker_vetoes();
+        trip(&host.workers[0]);
+        let stated = || PlaceRequest {
+            request_id: Some(turn),
+            ..host.request()
+        };
+        let told = pick_of(&host.rows);
+        let (_, asked) = host.asked(&mut peer, &stated(), told).await;
+        if !redialed {
+            let mut placement = asked.place(&stated()).expect("a placement");
+            assert!(Arc::ptr_eq(&placement.worker, &host.workers[1]));
+            placement.sent(Side::Single);
+            let left = veto_said(&mut peer, host.rows[0]).await;
+            assert!(WINDOW_LEFT.contains(&left), "the window's rest: {left}");
+            continue;
+        }
+        let place = || asked.place(&stated());
+        let (placed, sent) = Peer::ahead_of_a_welcome(&host.link, place);
+        let placement = placed.expect("a placement");
+        assert!(Arc::ptr_eq(&placement.worker, &host.workers[1]));
+        let [hello] = sent.as_slice() else {
+            panic!("the hello alone: {sent:?}");
+        };
+        assert!(matches!(hello.frame, Some(Frame::Hello(_))));
+        assert!(!host.link.vetoed(host.rows[0]), "the link bears no veto");
+    }
+}
+
+/// After a welcome without a subject, only workers reachable by every gateway qualify.
+#[tokio::test(start_paused = true)]
+async fn a_welcome_that_echoes_no_subject_says_no_veto_beside_one_a_gateway_alone_dials() {
+    for (named, turn) in [(true, "\u{1}"), (false, "\u{2}")] {
+        let mut peer = Peer::new(1);
+        peer.read_hello().await;
+        let first = peer.link.gateway().expect("the first session's subject");
+        drop(peer.redial_as(1, None));
+        peer.read_hello().await;
+        assert_eq!(peer.link.gateway(), None, "the welcome echoes no subject");
+        let from = if named {
+            Reachability::Gateway(first)
+        } else {
+            Reachability::Any
+        };
+        let reach = |at: usize| match at {
+            1 => (WireModes::HTTP, from),
+            _ => (WireModes::HTTP, Reachability::Any),
+        };
+        let models = |_| vec![MODEL.to_owned()];
+        let host = Host::reached(preset("round_robin"), 2, &peer, models, reach);
+        host.link.say_breaker_vetoes();
+        trip(&host.workers[0]);
+        let stated = || PlaceRequest {
+            request_id: Some(turn),
+            ..host.request()
+        };
+        let told = pick_of(&host.rows);
+        let (_, asked) = host.asked(&mut peer, &stated(), told).await;
+        let mut placement = asked.place(&stated()).expect("a placement");
+        assert!(Arc::ptr_eq(&placement.worker, &host.workers[1]));
+        placement.sent(Side::Single);
+        if !named {
+            let left = veto_said(&mut peer, host.rows[0]).await;
+            assert!(WINDOW_LEFT.contains(&left), "the window's rest: {left}");
+        }
+        let Frame::Dispatched(sent) = report(&mut peer).await else {
+            panic!("the dispatch, and no veto ahead of it: named {named}");
+        };
+        assert_eq!(sent.target_index, 1);
+        assert!(silent(&mut peer));
+    }
+}
+
+/// A frame naming one wire needs that wire. If the refused worker states none, any otherwise
+/// eligible substitute covers its frames, even one with no wires.
+#[tokio::test(start_paused = true)]
+async fn a_worker_beside_one_of_fewer_wires_says_no_veto() {
+    let both = WireModes::HTTP.union(WireModes::GRPC);
+    let all = both.union(WireModes::ZMQ);
+    let none = WireModes::NONE;
+    let turns = [
+        (both, WireModes::HTTP, false, "\u{1}"),
+        (both, both, true, "\u{2}"),
+        (both, all, true, "\u{3}"),
+        (none, WireModes::HTTP, true, "\u{4}"),
+        (none, none, true, "\u{5}"),
+    ];
+    for (refused, beside, said, turn) in turns {
+        let mut peer = Peer::new(1);
+        peer.read_hello().await;
+        let reach = |at: usize| match at {
+            0 => (refused, Reachability::Any),
+            _ => (beside, Reachability::Any),
+        };
+        let models = |_| vec![MODEL.to_owned()];
+        let host = Host::reached(preset("round_robin"), 2, &peer, models, reach);
+        host.link.say_breaker_vetoes();
+        trip(&host.workers[0]);
+        let stated = || PlaceRequest {
+            request_id: Some(turn),
+            ..host.request()
+        };
+        let told = pick_of(&host.rows);
+        let (_, asked) = host.asked(&mut peer, &stated(), told).await;
+        let mut placement = asked.place(&stated()).expect("a placement");
+        assert!(Arc::ptr_eq(&placement.worker, &host.workers[1]));
+        placement.sent(Side::Single);
+        if said {
+            let left = veto_said(&mut peer, host.rows[0]).await;
+            assert!(WINDOW_LEFT.contains(&left), "the window's rest: {left}");
+        }
+        let Frame::Dispatched(sent) = report(&mut peer).await else {
+            panic!("the dispatch, and no veto ahead of it: {refused:?} beside {beside:?}");
+        };
+        assert_eq!(sent.target_index, 1);
+        assert!(silent(&mut peer));
+    }
+}

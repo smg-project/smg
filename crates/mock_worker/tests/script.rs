@@ -24,18 +24,17 @@ use futures::StreamExt;
 use mock_worker::{
     config::{Config, ReplayConfig, Role, SchedulerWire},
     engine::{EngineParams, TimingModel},
-    grpc, http, script, zmq,
+    http, script, zmq,
 };
 use serde_json::{json, Value};
 use smg_grpc_client::{
     sglang_proto as sg, tokenspeed_proto as ts, vllm_proto as vllm, SglangSchedulerClient,
     TokenSpeedSchedulerClient, VllmEngineClient,
 };
-use tokio::net::TcpListener;
 use ts::generate_response::Response as GenResp;
 
 mod common;
-use common::{free_port, generate};
+use common::{free_port, generate, http_running_settles_to, start_grpc, start_http};
 
 const MODEL: &str = "script-test";
 
@@ -62,25 +61,6 @@ fn script_file(dir: &Path, name: &str, answers: &[Value]) -> anyhow::Result<Path
 }
 
 // ── gRPC ────────────────────────────────────────────────────────────────────
-
-/// Serve `cfg` as a gRPC worker on a free port: the gateway's client and the
-/// worker's name.
-async fn start_grpc(cfg: Config) -> anyhow::Result<(TokenSpeedSchedulerClient, String)> {
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .context("bind a free port")?;
-    let port = listener.local_addr().context("listener address")?.port();
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the server serves until the test process exits"
-    )]
-    let _server = tokio::spawn(grpc::serve_with_listener(Arc::new(cfg), listener));
-    let client = TokenSpeedSchedulerClient::connect(&format!("http://127.0.0.1:{port}"))
-        .await
-        .map_err(anyhow::Error::from_boxed)
-        .context("connect to the mock worker")?;
-    Ok((client, format!("grpc:{port}")))
-}
 
 fn grpc_request(id: &str, input_ids: &[u32], stream: bool, logprobs: bool) -> ts::GenerateRequest {
     ts::GenerateRequest {
@@ -546,28 +526,6 @@ async fn the_admin_api_takes_a_script_body_of_two_mebibytes_and_refuses_one_byte
 }
 
 // ── HTTP ────────────────────────────────────────────────────────────────────
-
-/// Serve `cfg` as an HTTP worker on a free port: its base URL and name.
-async fn start_http(cfg: Config) -> anyhow::Result<(String, String)> {
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .context("bind a free port")?;
-    let port = listener.local_addr().context("listener address")?.port();
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the server serves until the test process exits"
-    )]
-    let _server = tokio::spawn(http::serve_with_listener(Arc::new(cfg), listener));
-    let base = format!("http://127.0.0.1:{port}");
-    // The worker registers itself before it serves: once `/health` answers,
-    // the script store and the admin API know it.
-    common::http_client()
-        .get(format!("{base}/health"))
-        .send()
-        .await
-        .context("the worker serves")?;
-    Ok((base, format!("http:{port}")))
-}
 
 /// The `data:` payloads of an SSE body, in order.
 fn sse_data(body: &str) -> anyhow::Result<Vec<String>> {
@@ -1374,32 +1332,6 @@ async fn a_worker_reports_its_own_requests_in_flight_not_the_process_total() {
     );
     assert_eq!(idle.num_total_reqs, 0, "{idle:?}");
     assert_eq!(frames.len(), 6, "{frames:?}");
-}
-
-/// The HTTP load once its running count reads `running` (within two seconds).
-async fn http_running_settles_to(
-    http: &reqwest::Client,
-    base: &str,
-    running: u64,
-) -> anyhow::Result<Value> {
-    tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            let body: Value = http
-                .get(format!("{base}/v1/loads"))
-                .send()
-                .await
-                .context("loads")?
-                .json()
-                .await
-                .context("a JSON body")?;
-            if body["loads"][0]["num_running_reqs"].as_u64() == Some(running) {
-                return anyhow::Ok(body["loads"][0].clone());
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .with_context(|| format!("the running count never read {running}"))?
 }
 
 #[tokio::test]

@@ -11,11 +11,11 @@ use crate::engine::{
 fn ruled(word: spec::RulePlaced) -> Engine {
     let mut spec = document();
     let stock = PolicySpec::preset("manual").expect("a built-in preset");
-    let mut rule = stock.bindings[0].sessions.clone();
+    let mut rule = stock.rule(0).cloned();
     let sessions = rule.as_mut().expect("the stock rule");
     (sessions.assignment, sessions.rule_placed) = (spec::Assignment::Delegate, word);
     spec.view.headers.push(sessions.sticky_header.clone());
-    spec.bindings[0].sessions = rule;
+    spec.set_rule(0, rule);
     spec.validate().expect("a rule under the three-sided plan")
 }
 
@@ -310,7 +310,7 @@ impl framework::Filter for ClaimsLater {
                 let seen = table.lookup(session, later, &rule);
                 assert_eq!(seen, [WorkerId(0); 2], "the key idled out");
                 assert_eq!(
-                    table.claim(session, seen, worker, later),
+                    table.claim(session, seen, worker, later, &rule),
                     Claim::Made(worker)
                 );
             }

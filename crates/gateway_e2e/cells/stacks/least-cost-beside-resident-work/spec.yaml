@@ -1,0 +1,12 @@
+# Two scorers at equal weight whose orders run opposite: the queue ranks
+# a, b, c, and the resident tokens c, b, a. Each normalizes its costs over
+# the workers, and the picker takes the greatest sum.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    score:
+      - least-cost:
+          terms: { load.queued: 1 }
+          unreported: missing-as-zero
+      - resident-work: { request_tokens: 0 }
+    pick: best

@@ -1,6 +1,6 @@
 [package]
 name = "wfaas"
-version = "1.1.1"
+version = "2.0.0"
 edition = "2021"
 description = "Workflow-as-a-Service engine for managing multi-step operations"
 license = "Apache-2.0"
@@ -20,13 +20,15 @@ name = "wfaas"
 async-trait.workspace = true
 chrono = { workspace = true, features = ["serde"] }
 parking_lot.workspace = true
+rand.workspace = true
 serde = { workspace = true, features = ["derive"] }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["sync", "rt-multi-thread", "macros", "time"] }
 tracing.workspace = true
 uuid = { workspace = true, features = ["serde"] }
-# Only used by workflow
-backoff = "0.4"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

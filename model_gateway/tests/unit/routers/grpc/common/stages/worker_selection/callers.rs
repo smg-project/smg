@@ -1,22 +1,25 @@
-//! The cases of a request's caller stated to Grand Central by the regular
-//! selection: a first selection off the request's input, and a retry off
-//! the meta and the headers the build kept. The spec in force gives one
-//! tenant a profile of its own, and the bands over `default` another.
+//! When a binding matches by caller, regular selection uses the request's input. After the
+//! build drops the body, retries use the retained tenant and headers under the current spec.
 
+use axum::http::StatusCode;
 use openai_protocol::model_card::ModelCard;
+use smg_grand_central::document::PolicySpec;
 use smg_worker::{identity::basic::ConnectionMode, test_support::no_health_check};
 
 use super::{
     tests::{prepared_ctx, regular_stage, retained_plan},
     *,
 };
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use crate::routers::common::place_request::callers::{callers_spec_behind, unmatched_engine_on};
 use crate::{
+    config::{types::PolicyConfig, RouterConfig},
     middleware::TenantRequestMeta,
     routers::{
-        common::place_request::callers::{
-            asking, callers_engine_on, leasing_callers_engine_on, Said, OWN_TENANT,
+        common::{
+            place_request::callers::{
+                asking, callers_engine_on, callers_spec_behind, leasing_callers_engine_on,
+                unmatched_engine_on, Said, OWN_TENANT,
+            },
+            placement::{hold::limited_spec, tests::engine_on, POLICY_RATE_LIMIT_CODE},
         },
         grpc::backend_client::BasicWorkerBuilder,
     },
@@ -25,8 +28,6 @@ use crate::{
 
 const MODEL: &str = "test-model";
 
-/// A regular stage over two workers of [`MODEL`], with the registry a
-/// request's context is made over.
 fn workers_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     let registry = Arc::new(WorkerRegistry::new());
     for url in ["grpc://127.0.0.1:8841", "grpc://127.0.0.1:8842"] {
@@ -42,9 +43,8 @@ fn workers_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
     (regular_stage(Arc::clone(&registry)), registry)
 }
 
-/// [`workers_stage`] whose requests Grand Central decides under the spec
-/// of [`callers_engine_on`], or of [`leasing_callers_engine_on`] where
-/// `leased`. With it, what the spec's profiles said.
+/// Only the leased spec requires events for each request it decides. In that case the first
+/// answer keeps the engine's side.
 fn stage(leased: bool) -> (WorkerSelectionStage, Arc<WorkerRegistry>, Said) {
     let (stage, registry) = workers_stage();
     let said = if leased {
@@ -59,15 +59,11 @@ fn caller(tenant: &str) -> TenantRequestMeta {
     TenantRequestMeta::new(TenantKey::new(tenant))
 }
 
-/// What the profiles said since the last read.
 fn said_since(said: &Said) -> Vec<&'static str> {
     std::mem::take(&mut *said.lock().expect("the profiles said"))
 }
 
-/// A first selection states the request's caller off its input: the
-/// tenant's own profile takes the requests of its tenant and no other's,
-/// and the bands' profile another tenant's request in a band over
-/// `default`. A request whose input holds no meta states no caller.
+/// The tenant match wins. Other requests above `default` match `high` even without tenant metadata.
 #[tokio::test]
 async fn a_first_selection_is_decided_by_the_binding_its_caller_names() {
     let (stage, registry, said) = stage(false);
@@ -76,7 +72,8 @@ async fn a_first_selection_is_decided_by_the_binding_its_caller_names() {
         (Some(OWN_TENANT), Some("interactive"), "own"),
         (Some("auth:other"), None, "rest"),
         (Some("auth:other"), Some("interactive"), "high"),
-        (None, Some("interactive"), "rest"),
+        (None, Some("interactive"), "high"),
+        (None, None, "rest"),
     ] {
         let mut ctx = prepared_ctx(Arc::clone(&registry), None);
         ctx.input.tenant_request_meta = tenant.map(caller);
@@ -86,12 +83,6 @@ async fn a_first_selection_is_decided_by_the_binding_its_caller_names() {
     }
 }
 
-/// One request of each binding, selected and then retried twice, under a
-/// spec whose stages take a lease's words where `leased`. A retry holds
-/// the request no more. It states the caller again off the meta and the
-/// headers the build kept, so the binding its caller names decides each
-/// retry as it decided the first attempt. The first answer keeps the
-/// engine's side where `leased`, and none where not.
 async fn each_retry_is_decided_by_the_binding_its_caller_names(leased: bool) {
     let (stage, registry, said) = stage(leased);
     let plan = retained_plan(&[1, 2, 3]);
@@ -117,27 +108,17 @@ async fn each_retry_is_decided_by_the_binding_its_caller_names(leased: bool) {
     }
 }
 
-/// A retry is decided by the binding its caller names, where the engine
-/// is owed nothing of the request.
 #[tokio::test]
 async fn a_retry_is_decided_by_the_binding_its_caller_names() {
     each_retry_is_decided_by_the_binding_its_caller_names(false).await;
 }
 
-/// The same where the engine is owed the request's events and the answer
-/// keeps the engine's side of the request.
 #[tokio::test]
 async fn a_leased_retry_is_decided_by_the_binding_its_caller_names() {
     each_retry_is_decided_by_the_binding_its_caller_names(true).await;
 }
 
-/// A spec pushed between a request's two attempts decides the retry by
-/// the request's caller. The spec before it matched by no caller, so the
-/// first attempt stated none and read none. The retry states the caller
-/// under the spec then in force: the tenant's own profile takes its
-/// request, and the bands' profile another tenant's in a band over
-/// `default`.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+/// The first attempt neither reads nor states the caller. The pushed spec needs it on retry.
 #[tokio::test]
 async fn a_retry_behind_a_pushed_spec_is_decided_by_the_binding_its_caller_names() {
     let (stage, registry) = workers_stage();
@@ -168,4 +149,149 @@ async fn a_retry_behind_a_pushed_spec_is_decided_by_the_binding_its_caller_names
         stage.reselect(&mut retry, &plan).await.expect("a retry");
         assert_eq!(said_since(&said), [profile], "{tenant} {class:?}");
     }
+}
+
+/// The ring reads `x-talk` before `x-chat`. Below eight tokens, placement ignores the key.
+fn ring_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
+    hosting(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "view":{"headers":["x-talk","x-chat"],
+                "routing_key":{"sources":[{"header":"x-talk"},{"header":"x-chat"}]}},
+        "profiles":{
+            "ring":{"filter":["healthy"],"score":["consistent-hash"],"pick":"best"},
+            "turns":{"filter":["healthy"],"pick":"round-robin"}},
+        "bindings":[
+            {"match":{"model":"*","prompt_tokens":{"min":8}},"profile":"ring"},
+            {"match":{"model":"*"},"profile":"turns"}]}"#,
+    )
+}
+
+/// Validate against the gateway's own stage table, as at startup.
+fn hosting(text: &str) -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
+    let (stage, registry) = workers_stage();
+    let document: PolicySpec = serde_json::from_str(text).expect("a policy spec");
+    let config = RouterConfig {
+        policy: PolicyConfig::RoundRobin,
+        connection_mode: ConnectionMode::Grpc,
+        ..RouterConfig::default()
+    };
+    let table = config.stage_table(None);
+    let spec = config
+        .hosted_policy(&document, &table)
+        .unwrap_or_else(|refused| panic!("the gateway's own check takes the spec: {refused}"));
+    engine_on(&stage.policy_registry, spec);
+    (stage, registry)
+}
+
+async fn placed_on(
+    (stage, registry): &(WorkerSelectionStage, Arc<WorkerRegistry>),
+    tokens: usize,
+    name: &'static str,
+    key: &str,
+) -> String {
+    let mut ctx = prepared_ctx(Arc::clone(registry), None);
+    ctx.state.preparation = Some(PreparationOutput::Generate {
+        original_text: None,
+        token_ids: vec![7; tokens],
+    });
+    let mut headers = HeaderMap::new();
+    headers.insert(name, key.parse().expect("a header value"));
+    ctx.input.headers = Some(headers);
+    stage.execute(&mut ctx).await.expect("a selection");
+    match ctx.state.workers.as_ref().expect("a selection") {
+        WorkerSelection::Single { worker } => worker.url().to_string(),
+        WorkerSelection::Disaggregated { .. } => panic!("a single request"),
+    }
+}
+
+#[tokio::test]
+async fn a_long_prompts_key_keeps_one_worker_on_the_lent_ring() {
+    let ring = ring_stage();
+    let mut owners = Vec::new();
+    for key in ["a", "b", "c", "d", "e", "f", "g", "h"] {
+        let first = placed_on(&ring, 8, "x-talk", key).await;
+        for turn in 1..=3 {
+            let again = placed_on(&ring, 8, "x-talk", key).await;
+            assert_eq!(again, first, "the key {key}, turn {turn}");
+        }
+        owners.push(first);
+    }
+    owners.sort_unstable();
+    owners.dedup();
+    assert_eq!(owners.len(), 2, "eight keys go to both workers");
+
+    let first = placed_on(&ring, 7, "x-chat", "a").await;
+    let second = placed_on(&ring, 7, "x-chat", "a").await;
+    assert_ne!(first, second, "a short prompt takes the workers in turn");
+}
+
+/// The gateway accepts two ring profiles here when both use the same rule for this model.
+fn two_rings_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
+    hosting(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "view":{"headers":["x-talk"],"routing_key":{"sources":[{"header":"x-talk"}]}},
+        "profiles":{
+            "long":{"filter":["healthy"],"score":["consistent-hash"],"pick":"best"},
+            "short":{"filter":["healthy"],"score":["consistent-hash"],"pick":"best"}},
+        "bindings":[
+            {"match":{"model":"*","prompt_tokens":{"min":8}},"profile":"long"},
+            {"match":{"model":"*"},"profile":"short"}]}"#,
+    )
+}
+
+#[tokio::test]
+async fn a_keys_long_and_short_prompts_keep_one_worker_under_two_ring_profiles() {
+    let rings = two_rings_stage();
+    let mut owners = Vec::new();
+    for key in ["a", "b", "c", "d", "e", "f", "g", "h"] {
+        let first = placed_on(&rings, 8, "x-talk", key).await;
+        for tokens in [7, 8, 7] {
+            let again = placed_on(&rings, tokens, "x-talk", key).await;
+            assert_eq!(again, first, "the key {key}, {tokens} token ids");
+        }
+        owners.push(first);
+    }
+    owners.sort_unstable();
+    owners.dedup();
+    assert_eq!(owners.len(), 2, "eight keys go to both workers");
+}
+
+const GOLD: &str = "grpc://127.0.0.1:8842";
+
+/// The labelled binding has a rate limit but no load limit.
+fn gold_limited_stage() -> (WorkerSelectionStage, Arc<WorkerRegistry>) {
+    let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "view":{"labels":["tier=gold"]},
+        "profiles":{"turns":{"filter":["healthy"],"pick":"round-robin"}},
+        "bindings":[{"match":{"model":"*"},"labels":["tier=gold"],"profile":"turns"}]}"#;
+    let document: PolicySpec = serde_json::from_str(text).expect("a policy spec");
+    let limits = serde_json::json!([
+        { "by": "admission", "requests_per_minute": 2, "mode": "enforce" }
+    ]);
+    let limited = serde_json::to_string(&limited_spec(document, limits));
+    let (stage, registry) = hosting(&limited.expect("the spec's text"));
+    let plain = registry.get_by_url(GOLD).expect("the second worker");
+    let gold = BasicWorkerBuilder::carrying(&plain).label("tier", "gold");
+    registry.register_or_replace(Arc::new(gold.build()));
+    (stage, registry)
+}
+
+/// Both workers are free, so only the label restricts placement to `GOLD`.
+#[tokio::test]
+async fn a_labelled_places_requests_take_its_worker_until_the_limit_refuses_one() {
+    let limited = gold_limited_stage();
+    for turn in 0..2 {
+        let placed = placed_on(&limited, 3, "x-talk", "a").await;
+        assert_eq!(placed, GOLD, "turn {turn}");
+    }
+    let (stage, registry) = &limited;
+    let mut late = prepared_ctx(Arc::clone(registry), None);
+    let Err(refused) = stage.execute(&mut late).await else {
+        panic!("a third request is over the budget");
+    };
+    assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+    let code = error::extract_error_code_from_response(&refused);
+    assert_eq!(code, POLICY_RATE_LIMIT_CODE);
+    assert!(refused.headers().contains_key(RETRY_AFTER));
+    assert!(late.state.workers.is_none());
 }

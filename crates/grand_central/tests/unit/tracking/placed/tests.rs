@@ -8,10 +8,7 @@ fn worker(at: usize) -> Arc<dyn Worker> {
     ready_worker(&format!("http://worker-{at}:8000"), MODEL)
 }
 
-/// The one mapping of a status to a class: under 400 a success, 408 and
-/// 504 a timeout, any other 4xx the client's error, and a 5xx the server's
-/// error where the worker answered the request, a failed connection where
-/// it did not.
+/// Except for 504 (timeout), a 5xx with no worker response means a failed connection.
 #[test]
 fn a_status_is_classed_by_one_mapping() {
     for (status, answered, class) in [
@@ -37,10 +34,7 @@ fn a_status_is_classed_by_one_mapping() {
     }
 }
 
-/// An answer of the host's own pick is its worker and one empty word. Its
-/// guard is the plain guard of the worker and keeps nothing, the handle on
-/// its end is empty, and a report through the answer or the handle asks
-/// nothing. It owes its send nothing, and stated nothing for the engine.
+/// A host pick keeps one empty word beside the worker and owes no send or end report.
 #[test]
 fn an_answer_of_the_hosts_own_pick_keeps_nothing() {
     let picked = worker(0);
@@ -65,16 +59,14 @@ fn an_answer_of_the_hosts_own_pick_keeps_nothing() {
     assert!(asked.is_empty());
     assert!(RequestEnd::kept_by_replica_of(&guard).kept().is_none());
 
-    let (worker, unsent) = placed.unsent();
+    let (worker, unsent, _) = placed.unsent();
     assert!(Arc::ptr_eq(&worker, &picked));
     assert!(unsent.is_none());
     drop(guard);
     assert_eq!(picked.load(), 0);
 }
 
-/// A guard made ahead of its send is the guard its send hands back for an
-/// answer of the host's own pick, and such a decode is asked nothing
-/// again: the ask is not called, and the guard comes back as it went.
+/// A host pick skips the decode callback and returns the guard made before the send.
 #[test]
 fn a_decode_of_the_hosts_own_pick_is_asked_nothing_again() {
     let picked = worker(0);
@@ -90,8 +82,6 @@ fn a_decode_of_the_hosts_own_pick_is_asked_nothing_again() {
     assert!(Arc::ptr_eq(&placed.into_guarded_worker(), &picked));
 }
 
-/// Several readers share one request's end. Over an empty handle each of
-/// them takes an empty one, a failed reader and a good one alike.
 #[test]
 fn the_readers_of_an_empty_end_take_an_empty_one() {
     let shared = SharedEnd::among(RequestEnd::default());
@@ -101,9 +91,7 @@ fn the_readers_of_an_empty_end_take_an_empty_one() {
     assert!(shared.take(false).is_empty());
 }
 
-/// The two records a host builds are made by their calls: what a request
-/// stated, from the body's limit or from nothing, and a pair, from its two
-/// answers and the prefill's runtime.
+/// `PlacedPair::of` takes the selected prefill worker's runtime.
 #[test]
 fn the_records_a_host_builds_are_made_by_their_calls() {
     assert_eq!(Stated::of_limit(Some(64)).max_output_tokens, 64);
@@ -120,10 +108,7 @@ fn the_records_a_host_builds_are_made_by_their_calls() {
     assert_eq!(pair.runtime, runtime);
 }
 
-/// The decode of a pair the engine is owed nothing of keeps what its
-/// request stated and no side: it is owed its ask behind the prefill, and
-/// a guard made from it keeps nothing. Where nothing was stated under no
-/// routing value, the answer is the host's own pick's.
+/// Stated facts still require `decode_again` after prefill. With no side it skips the callback.
 #[test]
 fn an_answer_that_states_keeps_no_side() {
     let stated = Stated::of_limit(Some(64));
@@ -133,13 +118,11 @@ fn an_answer_that_states_keeps_no_side() {
     assert_eq!(placed.stated(), stated);
     assert!(placed.guard(Some("key")).kept().is_none());
 
+    // With neither facts nor a routing key, `stating` gives the same answer as a host pick.
     let plain = Placed::stating(worker(1), None, Stated::nothing());
     assert!(!plain.owed_behind_prefill());
 }
 
-/// What a request states of its caller rides with its limit: each call
-/// writes its own words and keeps the other's, in either order. A limit
-/// left out leaves the record as it came.
 #[test]
 fn a_callers_facts_ride_with_the_limit_a_request_states() {
     let caller = Stated::nothing().of_caller(7, -1);
@@ -156,19 +139,14 @@ fn a_callers_facts_ride_with_the_limit_a_request_states() {
     assert_eq!(Stated::of_limit(Some(64)).of_caller(7, -1), both);
 }
 
-/// An answer that was issued no session id is as large as it was. The word
-/// that keeps its routing value takes the room of the value's text alone,
-/// and the answer is its worker's handle and one word. An issued id stands
-/// behind that word, in a box of its own.
+/// Boxing an issued ID with its key keeps answers without an ID from growing.
 #[test]
 fn an_answer_that_was_issued_no_id_keeps_its_size() {
     assert_eq!(size_of::<Named>(), size_of::<Option<Box<str>>>());
     assert_eq!(size_of::<Placed>(), size_of::<(Arc<dyn Worker>, usize)>());
 }
 
-/// The word that keeps an answer's routing value reads as the value it was
-/// made of: none, a text, and the empty text, which no engine names. An id
-/// issued behind it leaves each as it stood.
+/// The engine never names an empty key, but `Named` must distinguish it from `None`.
 #[test]
 fn an_issued_id_leaves_an_answers_routing_value_as_it_stood() {
     let issued = IssuedId {
@@ -186,8 +164,7 @@ fn an_issued_id_leaves_an_answers_routing_value_as_it_stood() {
     }
 }
 
-/// An empty handle adds no tokens: the call pays the handle's one test.
-/// The readers of an empty end add nothing through it either.
+/// On an empty `RequestEnd`, `add_tokens` costs only the check for emptiness.
 #[test]
 fn an_empty_handle_adds_no_tokens() {
     let end = RequestEnd::default();
@@ -198,9 +175,7 @@ fn an_empty_handle_adds_no_tokens() {
     assert!(shared.take(false).is_empty());
 }
 
-/// A body's own size is the count its host states, in tokens, and it rides
-/// with what else the request states. A record whose size was never stated
-/// says zero, as one sized at zero does.
+/// The host's token count uses the same zero for an unstated body size and an explicit zero.
 #[test]
 fn a_bodys_own_size_rides_with_the_limit_and_the_caller_a_request_states() {
     let caller = Stated::of_limit(Some(64)).of_caller(7, -1);

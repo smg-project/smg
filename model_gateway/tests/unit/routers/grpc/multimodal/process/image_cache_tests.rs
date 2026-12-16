@@ -2,9 +2,10 @@ use std::sync::{Condvar, Mutex};
 
 use llm_multimodal::{
     types::{ImageDetail, ImageSize},
-    ImageSource, Tokenizer, TransformError, TransparencyPolicy, VisionPreProcessor,
+    ImageSource, ModelSpecificValue, PixelNorm, Tokenizer, TransformError, TransparencyPolicy,
+    VisionPreProcessor,
 };
-use ndarray::Array2;
+use ndarray::{s, Array2};
 
 use super::*;
 use crate::routers::grpc::multimodal::{
@@ -142,7 +143,7 @@ fn size_counted_config(calls: &Arc<Calls>) -> MultimodalModelConfig {
 /// A Qwen2-VL model config with `preprocessor_config` and `processor` in the
 /// place of the one its spec would build.
 fn config_with(
-    processor: Processor,
+    processor: impl VisionPreProcessor + 'static,
     preprocessor_config: PreProcessorConfig,
 ) -> MultimodalModelConfig {
     MultimodalModelConfig::new(
@@ -1135,6 +1136,291 @@ async fn a_pooled_buffer_is_cached_at_its_exact_length() {
     // The cache kept it: the replay views the joined allocation, without a gather.
     let replay = preprocess_modality(&batch, &ctx).await.unwrap();
     assert_eq!(replay.encoder_input.shared_allocation(), stored);
+}
+
+/// A one-image request on the per-image cache views the entry's wire
+/// allocation instead of copying it: the fill and the replay share it with
+/// the entry, and both carry the bytes of the uncached path.
+#[tokio::test]
+async fn a_one_image_request_views_the_cached_wire() {
+    let batch = MediaBatch::Images(vec![Arc::new(ImageFrame::new(
+        image::RgbImage::from_pixel(224, 224, image::Rgb([7, 21, 203])).into(),
+        Default::default(),
+        Default::default(),
+        ImageSource::InlineBytes,
+        "one".to_string(),
+    ))]);
+    let model = "qwen3_vl";
+    let (mut components, _, _) = setup(true, false);
+    let config = MultimodalModelConfig::new(
+        serde_json::json!({"model_type": model, "image_token_id": 100}),
+        PreProcessorConfig::default(),
+        None,
+    );
+    let registry = Arc::clone(&components.model_registry);
+    let spec = registry
+        .lookup(&ModelMetadata {
+            model_id: model,
+            tokenizer: &NoTokenizer,
+            config: &config.config,
+        })
+        .unwrap();
+    // Not the batch cache's dtype: one image takes the per-image cache.
+    let wire = Some(EncoderDtype::Float16);
+    let ctx = context(&components, &config, spec, model, model, wire, None);
+    let uncached = preprocess_batch(&batch, &ctx, None).await.unwrap();
+    components.pixel_cache = Some(Arc::new(PixelCache::new(64 << 20)));
+    let ctx = context(&components, &config, spec, model, model, wire, None);
+
+    let fill = preprocess_modality(&batch, &ctx).await.unwrap();
+    let replay = preprocess_modality(&batch, &ctx).await.unwrap();
+    let stored = fill.encoder_input.shared_allocation();
+    assert!(stored.is_some(), "the fill views the entry's allocation");
+    let len = uncached.encoder_input.nbytes();
+    assert_eq!(stored.map(|(_, capacity)| capacity), Some(len));
+    assert_eq!(replay.encoder_input.shared_allocation(), stored);
+    let expected = uncached.encoder_input.write_as(EncoderDtype::Float16);
+    for output in [fill, replay] {
+        let bytes = output.encoder_input.write_as(EncoderDtype::Float16);
+        assert_eq!(bytes, expected);
+    }
+}
+
+/// A processor that hands out what `output` builds, whatever the image.
+struct FixedOutput {
+    form: &'static str,
+    output: fn() -> EncoderInput,
+}
+
+impl VisionPreProcessor for FixedOutput {
+    fn default_mean(&self) -> [f64; 3] {
+        [0.0; 3]
+    }
+    fn default_std(&self) -> [f64; 3] {
+        [1.0; 3]
+    }
+    fn calculate_num_tokens(&self, _: u32, _: u32) -> Result<usize, TransformError> {
+        Ok(1)
+    }
+    fn model_name(&self) -> &'static str {
+        "fixed-output"
+    }
+    fn preprocess(
+        &self,
+        _: &[&image::DynamicImage],
+    ) -> Result<PreprocessedEncoderInputs, TransformError> {
+        use ModelSpecificValue::{
+            FloatVec, IntTensor, IntVec, Tensor, TupleVec, UintTensor, UintVec,
+        };
+
+        let shape = || with_spare_capacity([2, 4]);
+        let extras = [
+            (
+                "patch_pixel_values",
+                Tensor {
+                    data: in_spare_storage(8),
+                    shape: shape(),
+                },
+            ),
+            (
+                "int tensor",
+                IntTensor {
+                    data: in_spare_storage(8),
+                    shape: shape(),
+                },
+            ),
+            (
+                "uint tensor",
+                UintTensor {
+                    data: in_spare_storage(8),
+                    shape: shape(),
+                },
+            ),
+            ("int list", IntVec(in_spare_storage(8))),
+            ("uint list", UintVec(in_spare_storage(8))),
+            ("float list", FloatVec(in_spare_storage(8))),
+            ("tuple list", TupleVec(with_spare_capacity([(2, 4)]))),
+        ];
+        let mut output = PreprocessedEncoderInputs::new(
+            (self.output)(),
+            with_spare_capacity([1]),
+            with_spare_capacity([(1, 1)]),
+        );
+        output
+            .model_specific
+            .extend(extras.map(|(key, value)| (key.to_string(), value)));
+        Ok(output)
+    }
+}
+
+fn with_spare_capacity<T, const N: usize>(items: [T; N]) -> Vec<T> {
+    let mut values = Vec::with_capacity(2 * N);
+    values.extend(items);
+    values
+}
+
+fn spare_capacity<T>(values: &Vec<T>) -> usize {
+    values.capacity() - values.len()
+}
+
+/// `len` values counting from zero, in a buffer of twice as many: what a
+/// processor writes into a larger buffer of its thread's pool.
+fn in_spare_storage<T: From<u8>>(len: u8) -> Vec<T> {
+    let mut values = Vec::with_capacity(2 * usize::from(len));
+    values.extend((0..len).map(T::from));
+    values
+}
+
+#[tokio::test]
+async fn a_one_image_entry_holds_no_storage_beyond_its_values() {
+    const NORM: PixelNorm = PixelNorm {
+        scale: 1.0,
+        offset: [0.0; 3],
+        divisor: [1.0; 3],
+        channel_block: 1,
+    };
+    let processors = [
+        FixedOutput {
+            form: "floats",
+            output: || {
+                Array2::from_shape_vec((1, 8), in_spare_storage::<f32>(8))
+                    .unwrap()
+                    .into()
+            },
+        },
+        FixedOutput {
+            form: "pixel bytes",
+            output: || {
+                let patches = Array2::from_shape_vec((1, 8), in_spare_storage::<u8>(8)).unwrap();
+                EncoderInput::bytes(patches, NORM)
+            },
+        },
+        FixedOutput {
+            form: "floats from the second row of their storage",
+            output: || {
+                Array2::from_shape_vec((2, 8), in_spare_storage::<f32>(16))
+                    .unwrap()
+                    .slice_move(s![1.., ..])
+                    .into()
+            },
+        },
+        FixedOutput {
+            form: "floats in column order",
+            output: || {
+                Array2::from_shape_vec((8, 2), in_spare_storage::<f32>(16))
+                    .unwrap()
+                    .reversed_axes()
+                    .into()
+            },
+        },
+        FixedOutput {
+            form: "wire bytes",
+            output: || {
+                EncoderInput::wire(
+                    in_spare_storage(16),
+                    EncoderDtype::BFloat16,
+                    with_spare_capacity([1, 8]),
+                    NORM,
+                )
+                .unwrap()
+            },
+        },
+    ];
+    let none = Vec::<(&str, usize)>::new();
+    let mut spare = Vec::new();
+    for processor in processors {
+        let form = processor.form;
+        let expected = processor.preprocess(&[]).unwrap();
+        let (components, _, _) = setup(false, false);
+        let config = config_with(processor, PreProcessorConfig::default());
+        let entry = {
+            let metadata = ModelMetadata {
+                model_id: "qwen2-vl",
+                tokenizer: &NoTokenizer,
+                config: &config.config,
+            };
+            let spec = components.model_registry.lookup(&metadata).unwrap();
+            let ctx = context(
+                &components,
+                &config,
+                spec,
+                metadata.model_id,
+                "tok",
+                None,
+                None,
+            );
+            preprocess_modality(&images_of_width(&[1]), &ctx)
+                .await
+                .unwrap();
+            let key = PixelCacheKey {
+                image_hash: "1".to_string(),
+                config_fingerprint: image_cache_fingerprint(&ctx).unwrap(),
+            };
+            let cache = components.pixel_cache.as_ref().unwrap();
+            cache.get(&key).expect("the image is cached")
+        };
+        // Its cache dropped, the entry is this test's alone.
+        drop(components);
+        let cached = Arc::into_inner(entry).unwrap().preprocessed;
+        let mut spare_metadata = vec![
+            (
+                "feature token counts",
+                spare_capacity(&cached.feature_token_counts),
+            ),
+            ("item sizes", spare_capacity(&cached.item_sizes)),
+        ];
+        assert_eq!(cached.feature_token_counts, expected.feature_token_counts);
+        assert_eq!(cached.item_sizes, expected.item_sizes);
+        assert_eq!(cached.model_specific.len(), expected.model_specific.len());
+        for (key, value) in &expected.model_specific {
+            let actual = &cached.model_specific[key];
+            assert_eq!(format!("{actual:?}"), format!("{value:?}"), "{key}");
+            let spare = match actual {
+                ModelSpecificValue::Tensor { data, shape } => {
+                    spare_capacity(data) + spare_capacity(shape)
+                }
+                ModelSpecificValue::IntTensor { data, shape } => {
+                    spare_capacity(data) + spare_capacity(shape)
+                }
+                ModelSpecificValue::UintTensor { data, shape } => {
+                    spare_capacity(data) + spare_capacity(shape)
+                }
+                ModelSpecificValue::IntVec(values) => spare_capacity(values),
+                ModelSpecificValue::UintVec(values) => spare_capacity(values),
+                ModelSpecificValue::FloatVec(values) => spare_capacity(values),
+                ModelSpecificValue::TupleVec(values) => spare_capacity(values),
+                value => panic!("unexpected model-specific value {value:?}"),
+            };
+            spare_metadata.push((key.as_str(), spare));
+        }
+        let input = cached.encoder_input;
+        assert_eq!(input.shape(), expected.encoder_input.shape(), "{form}");
+        assert_eq!(
+            input.flat_f32(),
+            expected.encoder_input.flat_f32(),
+            "{form}"
+        );
+        let shared_capacity = input.shared_allocation().map(|(_, capacity)| capacity);
+        let (len, capacity) = match input {
+            EncoderInput::F32(array) => (array.len(), array.into_raw_vec_and_offset().0.capacity()),
+            EncoderInput::U8 { patches, .. } => (
+                patches.len(),
+                patches.into_raw_vec_and_offset().0.capacity(),
+            ),
+            EncoderInput::SharedWire { bytes, shape, .. } => {
+                spare_metadata.push(("wire shape", spare_capacity(&shape)));
+                (bytes.len(), shared_capacity.unwrap())
+            }
+            wire @ EncoderInput::Wire { .. } => panic!("{form}: cached as {wire:?}"),
+        };
+        if capacity != len {
+            spare.push((form, capacity - len));
+        }
+        spare_metadata.retain(|&(_, spare)| spare != 0);
+        spare_metadata.sort_unstable();
+        assert_eq!(spare_metadata, none, "{form}: spare metadata capacity");
+    }
+    assert_eq!(spare, none, "storage beyond the values, by form");
 }
 
 /// Keep newly computed images when an overlapping request cannot replace its old backing.

@@ -82,11 +82,11 @@ fn store_if_open_script_writes_the_output_item_keys_and_the_expiry_with_the_fiel
     // the check: the fields, one key per output item under the retention
     // (a plain SET without one), the hash's expiry.
     for write in [
-        "for i = 4, #ARGV - 1, 2 do redis.call('HSET', KEYS[1], ARGV[i], ARGV[i + 1]) end",
-        "for k = 2, #KEYS do",
-        "if ARGV[3] == '' then redis.call('SET', KEYS[k], ARGV[2]) \
-             else redis.call('SETEX', KEYS[k], ARGV[3], ARGV[2]) end",
-        "if ARGV[3] ~= '' then redis.call('EXPIRE', KEYS[1], ARGV[3]) end",
+        "for i = 7, #ARGV - 1, 2 do redis.call('HSET', KEYS[1], ARGV[i], ARGV[i + 1]) end",
+        "for k = 2, items do",
+        "if ARGV[5] == '' then redis.call('SET', KEYS[k], ARGV[4]) \
+             else redis.call('SETEX', KEYS[k], ARGV[5], ARGV[4]) end",
+        "if ARGV[5] ~= '' then redis.call('EXPIRE', KEYS[1], ARGV[5]) end",
     ] {
         let at = script
             .find(write)
@@ -94,6 +94,42 @@ fn store_if_open_script_writes_the_output_item_keys_and_the_expiry_with_the_fiel
         assert!(at > check, "written after the status check: {write}");
     }
     assert!(script.trim_end().ends_with("return 'stored'"));
+}
+
+#[test]
+fn store_script_writes_the_identifier_entry_in_the_run_of_the_record() {
+    let script = store_script(false);
+    let check = script.find("return 'held'").expect("the tenant check");
+    // The entry under the last key, scored by ARGV[6], with the record's
+    // expiry; the output-item keys stop short of that key.
+    for write in [
+        "if ARGV[6] ~= '' then items = items - 1 end",
+        "redis.call('ZADD', KEYS[#KEYS], ARGV[6], ARGV[4])",
+        "if ARGV[5] ~= '' then redis.call('EXPIRE', KEYS[#KEYS], ARGV[5]) end",
+    ] {
+        let at = script
+            .find(write)
+            .unwrap_or_else(|| panic!("the script writes: {write}"));
+        assert!(at > check, "written after the tenant check: {write}");
+    }
+    assert!(script.trim_end().ends_with("return 'stored'"));
+}
+
+#[test]
+fn both_store_scripts_leave_a_hash_of_another_tenant_as_it_is() {
+    let held = "if ARGV[2] ~= '' and redis.call('EXISTS', KEYS[1]) == 1 then
+  local held = redis.call('HGET', KEYS[1], ARGV[2])
+  if (held and ('=' .. held) or '') ~= ARGV[3] then return 'held' end
+end";
+    for (script, checks_status) in [(store_script(false), false), (store_if_open_script(), true)] {
+        let check = script
+            .find(held)
+            .unwrap_or_else(|| panic!("the tenant check: {script}"));
+        let first_write = script.find("redis.call('HSET'").expect("the hash write");
+        assert!(check < first_write, "the check runs before any write");
+        assert_eq!(script.contains("return 'closed'"), checks_status);
+        assert!(script.trim_end().ends_with("return 'stored'"));
+    }
 }
 
 #[test]
@@ -123,6 +159,7 @@ fn take_out_gone_script_takes_an_id_out_only_while_its_record_is_gone() {
 #[test]
 fn the_scripts_built_once_carry_the_hash_of_their_texts() {
     for (built, text) in [
+        (&*STORE, store_script(false)),
         (&*STORE_IF_OPEN, store_if_open_script()),
         (&*CREATE_ITEM, CREATE_ITEM_SCRIPT.to_string()),
     ] {

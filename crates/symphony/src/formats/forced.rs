@@ -1080,27 +1080,27 @@ mod tests {
             (
                 "a required key with a quote and a bracket",
                 vec![tool("lookup", keyed("ci\"ty<"))],
-                &["muse_spark"],
+                &["muse_spark", "beam"],
             ),
             (
                 "a required empty key",
                 vec![tool("lookup", keyed(""))],
-                &["muse_spark"],
+                &["muse_spark", "beam"],
             ),
             (
                 "a name with a space",
                 vec![tool("look up", city())],
-                &["kimi_k2", "kimi", "gpt_oss"],
+                &["kimi_k2", "kimi", "gpt_oss", "beam"],
             ),
             (
                 "a name with a newline",
                 vec![tool("look\nup", city())],
-                &["kimi_k2", "kimi", "gpt_oss"],
+                &["kimi_k2", "kimi", "gpt_oss", "beam"],
             ),
             (
                 "a name with a quote and a bracket",
                 vec![tool("look\"up<", city())],
-                &["kimi_k2", "kimi", "muse_spark", "gpt_oss"],
+                &["kimi_k2", "kimi", "muse_spark", "gpt_oss", "beam"],
             ),
             (
                 "a name with a space beside a tool every syntax writes",

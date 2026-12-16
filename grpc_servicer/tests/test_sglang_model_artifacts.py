@@ -141,7 +141,7 @@ def test_full_launcher_prepares_metadata_before_reading_model_facts(storage, mon
         pass
 
     class Launcher(rust.SglangLauncher):
-        def kv_events_default(self, args):
+        def kv_events_default(self, args, exclude=()):
             return None
 
         def facts(self, args):

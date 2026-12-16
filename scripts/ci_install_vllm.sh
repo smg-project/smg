@@ -43,14 +43,14 @@ if smg_prepared_env_matches vllm "${VIRTUAL_ENV:-}"; then
 else
     # Pinned to the release-matrix default so the CI lane tests the same engine
     # version the images ship (and stays deterministic like the sglang/trtllm
-    # installs). 0.31.0 keeps the properties the lane depends on: torchcodec is
+    # installs). 0.35.0 keeps the properties the lane depends on: torchcodec is
     # guaranteed (the import canary below deliberately validates it) and fastapi
     # is capped <0.137 (0.137 breaks the prometheus-fastapi-instrumentator health
-    # route; verified in 0.31.0's dependency constraints).
+    # route; verified in 0.35.0's dependency constraints).
     # --torch-backend=auto matches the torch CUDA variant to the pod's driver;
     # a CPU builder supplies the same driver through UV_CUDA_DRIVER_VERSION.
     echo "Installing vLLM..."
-    $RETRY 3 10 uv pip install "vllm==0.31.0" --torch-backend=auto
+    $RETRY 3 10 uv pip install "vllm==0.35.0" --torch-backend=auto
 
     # vLLM >=0.25 eagerly imports torchcodec, which dlopens the FFmpeg shared
     # libraries (libavutil/libavcodec/libavformat/...) at import time. The runner
@@ -113,10 +113,12 @@ if [ "${E2E_VLLM_KV_BACKEND:-nixl}" = "mooncake" ] \
 
         # The cuda13 wheel variant matches vLLM's cu130 torch stack, so no
         # libcudart.so.12 shim is needed (torch's bundled CUDA 13 runtime
-        # satisfies it once torch is imported first). Pinned — floating mooncake
-        # resolves have broken CI before.
+        # satisfies it once torch is imported first). Pinned to 0.3.14 so
+        # TcpTransport uses fixed pooled lanes by default under MC_FORCE_TCP=1;
+        # 0.3.11.post1 opened one socket per KV descriptor and exhausted the
+        # host ephemeral port range in TIME_WAIT during 2p2d PD suites.
         echo "Installing mooncake-transfer-engine (cuda13)..."
-        $RETRY 3 10 uv pip install "mooncake-transfer-engine-cuda13==0.3.11.post1"
+        $RETRY 3 10 uv pip install "mooncake-transfer-engine-cuda13==0.3.14"
     fi
 
     # TransferEngine links the GPU driver's libcuda.so.1, absent on CPU builders.

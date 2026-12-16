@@ -388,8 +388,10 @@ impl<H: JobHost> JobQueue<H> {
             debug!("Job dispatcher stopped");
         });
 
-        // Spawn cleanup task for old job statuses (TTL 5 minutes)
-        let cleanup_status_map = status_map.clone();
+        // Spawn cleanup task for old job statuses (TTL 5 minutes). It holds
+        // the map weakly, so it ends once the queue and every other task it
+        // started are gone.
+        let cleanup_status_map = Arc::downgrade(&status_map);
         #[expect(
             clippy::disallowed_methods,
             reason = "Status cleanup expires terminal records at regular intervals"
@@ -1044,13 +1046,18 @@ impl<H: JobHost> JobQueue<H> {
             && now.saturating_sub(status.timestamp) >= ttl
     }
 
-    /// Cleanup old terminal job statuses (TTL 5 minutes)
-    async fn cleanup_old_statuses(status_map: Arc<DashMap<String, JobStatus>>) {
+    /// Cleanup old terminal job statuses (TTL 5 minutes) until the queue and
+    /// every other task it started are gone.
+    async fn cleanup_old_statuses(status_map: Weak<DashMap<String, JobStatus>>) {
         const CLEANUP_INTERVAL: Duration = Duration::from_secs(60); // Run every minute
         const STATUS_TTL: u64 = 300; // 5 minutes in seconds
 
         loop {
             tokio::time::sleep(CLEANUP_INTERVAL).await;
+            let Some(status_map) = status_map.upgrade() else {
+                debug!("Job status cleanup stopped");
+                return;
+            };
 
             let now = SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)

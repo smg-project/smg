@@ -1,5 +1,4 @@
-//! A send told through a decision's handle, over the engine that decides
-//! over worker lists.
+//! Dispatch credit through decision handles over worker lists.
 
 use std::{
     sync::Arc,
@@ -25,7 +24,6 @@ use crate::{
     tracking::{decision_guard::DecisionGuard, CreditedDispatches},
 };
 
-/// A request stated ahead, with the list its host hands for it.
 struct Asks<'a>(Request<'a>, &'a PublishedList);
 
 impl RequestMaker for Asks<'_> {
@@ -44,8 +42,6 @@ impl LendsLists for Asks<'_> {
     }
 }
 
-/// The engine of the standing document, two ready workers as it reads
-/// their list, and the document's readers.
 fn bed() -> (InProcess, PublishedList, Readers) {
     let (catalog, readers) = catalog();
     let engine = InProcess::new(validated(&document(None), &catalog));
@@ -57,8 +53,6 @@ fn bed() -> (InProcess, PublishedList, Readers) {
     (engine, members, readers)
 }
 
-/// A decision for a request of [`TOKENS`] tokens over `members`, held
-/// by its handle.
 fn decide<'a>(
     engine: &'a InProcess,
     members: &PublishedList,
@@ -78,8 +72,6 @@ fn decide<'a>(
     DecisionGuard::decide_under(engine, GatewayId::LOCAL, &asks, now).expect("a decision")
 }
 
-/// A send told through a decision's handle is read by the profile's
-/// reader, and the engine's next decision goes to the other worker.
 #[test]
 fn a_handle_dispatch_changes_the_next_in_process_pick() {
     let (engine, members, readers) = bed();
@@ -97,9 +89,6 @@ fn a_handle_dispatch_changes_the_next_in_process_pick() {
     assert_eq!(sent.read(&clock(0), &sent_to), one(TOKENS));
 }
 
-/// A send counted under one document is read under the next: where a
-/// new document is put in force on the running engine, a profile's
-/// count takes over the standing count.
 #[test]
 fn a_send_counted_under_one_document_is_read_under_the_next() {
     let (engine, members, _) = bed();
@@ -116,15 +105,12 @@ fn a_send_counted_under_one_document_is_read_under_the_next() {
     assert_eq!(later.lock()[0].read(&clock(0), &sent_to), one(TOKENS));
 }
 
-/// [`document`] under the number behind the standing one's.
 fn next_document(limit: Option<u32>) -> PolicySpec {
     let mut next = document(limit);
     next.generation += 1;
     next
 }
 
-/// `next` put in force on `engine`, validated over a catalog of its
-/// own: the readers of that document.
 fn put(engine: &InProcess, next: &PolicySpec) -> Readers {
     let (catalog, readers) = catalog();
     let applied = engine.apply(validated(next, &catalog));
@@ -132,8 +118,6 @@ fn put(engine: &InProcess, next: &PolicySpec) -> Readers {
     readers
 }
 
-/// The engine with one send told under its standing document: the
-/// worker the send went to, the list, and the standing readers.
 fn sent_once() -> (InProcess, PublishedList, Readers, Candidate) {
     let (engine, members, readers) = bed();
     let now = Instant::now();
@@ -145,9 +129,8 @@ fn sent_once() -> (InProcess, PublishedList, Readers, Candidate) {
     (engine, members, readers, sent_to)
 }
 
-/// The next document's time limit applies to the sends its profile
-/// took over: a send ends at that limit for the new reader and stays
-/// for the standing one.
+/// The next document's time limit applies to the sends its profile took over: a send ends at that
+/// limit for the new reader and stays for the standing one.
 #[test]
 fn the_new_profiles_limit_applies_to_the_sends_it_took_over() {
     let (engine, members, readers) = bed();
@@ -167,8 +150,6 @@ fn the_new_profiles_limit_applies_to_the_sends_it_took_over() {
     assert_eq!(next.read(&clock(edge), &sent_to), nothing);
 }
 
-/// A document whose number is not above the standing one is refused,
-/// and its profile took no send from the standing one.
 #[test]
 fn a_refused_document_takes_no_sends_from_the_standing_profile() {
     let (engine, _members, readers, sent_to) = sent_once();
@@ -184,10 +165,7 @@ fn a_refused_document_takes_no_sends_from_the_standing_profile() {
     assert_eq!(readers.lock()[0].read(&clock(0), &sent_to), one(TOKENS));
 }
 
-/// The standing profile and the one that took its count over read one
-/// entry for a worker both knew. A send told to that worker under the
-/// next document is read by the standing profile's reader too, which a
-/// decision under way may still ask.
+/// An in-flight decision may still consult the old reader of the shared worker row.
 #[test]
 fn a_send_under_the_next_document_is_read_by_the_standing_profiles_reader() {
     let (engine, _members, readers, sent_to) = sent_once();
@@ -203,8 +181,7 @@ fn a_send_under_the_next_document_is_read_by_the_standing_profiles_reader() {
     }
 }
 
-/// A document with no reader keeps no count, so the document put in
-/// force behind it starts with no sends.
+/// A document without a reader keeps no count to carry forward.
 #[test]
 fn a_document_with_no_reader_leaves_the_sends_behind() {
     let (engine, _members, readers, sent_to) = sent_once();
@@ -223,10 +200,9 @@ fn a_document_with_no_reader_leaves_the_sends_behind() {
     assert_eq!(readers.lock()[0].read(&clock(0), &sent_to), one(TOKENS));
 }
 
-/// A send said behind a new document, for a decision made under the
-/// replaced one, is counted by the count in force: a send is a fact of
-/// its worker, whatever document decided it. The later document was
-/// validated over a catalog of its own, so its count is built new.
+/// A send is a fact of its worker: one said behind a new document, for a decision the replaced one
+/// made, is counted by the count in force. The new document's own catalog keeps no stage, and its
+/// count follows the standing one.
 #[test]
 fn a_send_said_behind_a_new_document_is_counted_by_the_count_in_force() {
     let (engine, members, _readers) = bed();
@@ -241,12 +217,8 @@ fn a_send_said_behind_a_new_document_is_counted_by_the_count_in_force() {
     assert_eq!(later.lock()[0].read(&clock(0), &sent_to), one(TOKENS));
 }
 
-/// A send said behind a new document, for a decision the document
-/// before made, is counted where the new document kept the profile's
-/// count: both were validated over one catalog, and the profile's text
-/// is the same. The reader the later validation built is let go, and
-/// the count it was handed follows the standing one: it reads the same
-/// send.
+/// Both documents share a catalog and the profile's text, so apply keeps the profile's count. The
+/// later validation's reader is let go; the count it was handed follows the standing one.
 #[test]
 fn a_send_said_behind_a_document_that_kept_its_count_is_counted() {
     let (catalog, readers) = catalog();
@@ -264,11 +236,7 @@ fn a_send_said_behind_a_document_that_kept_its_count_is_counted() {
     assert_eq!(readers[1].read(&clock(0), &sent_to), one(TOKENS));
 }
 
-/// A document validated and never put in force leaves the standing
-/// count as it was, over one catalog and under the same text, where
-/// an apply would keep the profile. A count follows another only
-/// where an apply keeps its reader: the count that validation built
-/// reads no send, and the standing count reads the send once.
+/// Only applying a document links its count to the standing one, even when their profiles match.
 #[test]
 fn a_document_validated_and_never_applied_leaves_the_standing_count_as_it_was() {
     let (catalog, readers) = catalog();
@@ -287,9 +255,8 @@ fn a_document_validated_and_never_applied_leaves_the_standing_count_as_it_was() 
     assert_eq!(read(0), one(TOKENS), "as it was");
 }
 
-/// A handle says its dispatch once, so a second word of the same send
-/// counts nothing. The engine files no lease: the handle is the one
-/// that tells it a word, and no entry takes a report by a lease's id.
+/// A handle says its dispatch once, so a second word of the same send counts nothing. The engine
+/// files no lease: only the handle tells it a word, and no entry takes a report by a lease's id.
 #[test]
 fn a_second_dispatch_word_of_one_handle_counts_nothing() {
     let (engine, members, readers) = bed();
@@ -301,9 +268,8 @@ fn a_second_dispatch_word_of_one_handle_counts_nothing() {
     assert_eq!(readers.lock()[0].read(&clock(0), &sent_to), one(TOKENS));
 }
 
-/// A report sampled behind a send ends the send's credit. A report
-/// sampled ahead of the send, read later, leaves the credit ended: no
-/// older report brings a send back.
+/// A report sampled behind a send ends the send's credit. A report sampled ahead of the send, read
+/// later, leaves the credit ended: no older report brings a send back.
 #[test]
 fn a_released_send_stays_retired_when_an_older_report_arrives() {
     let (engine, members, readers) = bed();
@@ -321,8 +287,6 @@ fn a_released_send_stays_retired_when_an_older_report_arrives() {
     let later = newer + Duration::from_millis(1);
     send(stages, &records.fixed()[0], time.micros(issued), TOKENS);
 
-    // The first worker's report, sampled at `sampled_at` and read at
-    // `now`: what the profile's reader counts for the worker then.
     let read = |sampled_at, running: u16, now| {
         let mut report = one_rank_load(0, 0.0, 0.0);
         report.loads[0].num_running_reqs = i32::from(running);

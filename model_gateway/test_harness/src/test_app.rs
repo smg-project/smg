@@ -72,7 +72,7 @@ pub fn create_test_app(
 
     // Create empty OnceLock for worker job queue and workflow engines
     let worker_job_queue = Arc::new(OnceLock::new());
-    let workflow_engines = Arc::new(OnceLock::new());
+    let workflow_engines = Arc::default();
 
     // Create AppContext using builder pattern
     let app_context = Arc::new(
@@ -81,8 +81,6 @@ pub fn create_test_app(
             .client(client)
             .rate_limiter(rate_limiter)
             .tokenizer_registry(Arc::new(TokenizerRegistry::new())) // tokenizer
-            .reasoning_parser_factory(None) // reasoning_parser_factory
-            .tool_parser_factory(None) // tool_parser_factory
             .worker_registry(worker_registry)
             .policy_registry(policy_registry)
             .response_storage(response_storage)
@@ -289,7 +287,7 @@ pub async fn create_test_app_context_with_config(router_config: &RouterConfig) -
 
     // Initialize empty OnceLocks
     let worker_job_queue = Arc::new(OnceLock::new());
-    let workflow_engines = Arc::new(OnceLock::new());
+    let workflow_engines = Arc::default();
 
     // Initialize MCP orchestrator with empty config
     let mcp_orchestrator_lock = Arc::new(OnceLock::new());
@@ -343,8 +341,6 @@ pub async fn create_test_app_context_with_config(router_config: &RouterConfig) -
             .client(client)
             .rate_limiter(None)
             .tokenizer_registry(Arc::new(TokenizerRegistry::new()))
-            .reasoning_parser_factory(None)
-            .tool_parser_factory(None)
             .worker_registry(worker_registry)
             .policy_registry(policy_registry)
             .response_storage(response_storage)

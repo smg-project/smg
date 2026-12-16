@@ -1,0 +1,465 @@
+//! A local placement needs a session at placement to report. If the ask found no session,
+//! reconnecting before placement does not restore reporting. Report eligible outcomes once
+//! per side under the serving row, without a dispatch or encode end. Reports share one
+//! nonzero host ID per placement with bit 63 set. Reuse the local lease ID if present,
+//! otherwise draw one from the engine's counter.
+
+use super::*;
+
+#[tokio::test(start_paused = true)]
+async fn a_request_its_host_placed_tells_its_controller_its_end() {
+    let mut peer = Peer::new(4);
+    peer.read_hello().await;
+    let host = Host::new(3, &peer);
+    let busy = || Answer::Busy(proto::Busy::default());
+    let ok = || Outcome::reported(200, TransportClass::Ok);
+    let ends = [
+        (TransportClass::Ok, Class::Ok, 200),
+        (TransportClass::ServerError, Class::ServerError, 503),
+    ];
+    for (class, said, status) in ends {
+        let (_, asked) = host.asked(&mut peer, &host.request(), busy()).await;
+        let mut placement = asked.place(&host.request()).expect("a placement");
+        assert!(host.decided_itself(&placement));
+        let next = host.engine.own_id().0;
+        let listed = |worker: &Arc<dyn Worker>| Arc::ptr_eq(worker, &placement.worker);
+        let at = host.workers.iter().position(listed);
+        placement.sent(Side::Single);
+        placement.ended(Side::Encode, ok());
+        assert!(silent(&mut peer), "no dispatch, and no encode side's end");
+        placement.ended(Side::Single, Outcome::reported(status, class));
+        let told = told_of(report(&mut peer).await);
+        assert_eq!(told.served, host.rows[at.expect("a listed worker")].0);
+        let stated = (told.side, told.class, told.status);
+        let single = i32::from(proto::Side::Single);
+        assert_eq!(stated, (single, i32::from(said), u32::from(status)));
+        assert_eq!(told.lease_id, next - 1, "one of the engine's count");
+        assert_eq!(told.lease_id >> 63, 1, "an id of the host's own");
+        assert!(!placement.owes_events(), "its end is told");
+        placement.ended(Side::Single, ok());
+        assert!(silent(&mut peer), "a side is told once");
+    }
+
+    // A pair under a lease: an encode request's placement always holds one.
+    let pair = PairHost::of(encoding(), 2, 2, &peer);
+    let keys = [Identity::NONE];
+    let items = EncodeItems {
+        keys: &keys,
+        ..EncodeItems::default()
+    };
+    let three = EncodeLists::of(
+        pair.lists(&Open),
+        pair.encoders.lent(),
+        &[HANDS; 2],
+        &[1, 1],
+    );
+    let stated = PlaceRequest {
+        request_id: Some(ID),
+        encode: Some(items),
+        ..PlaceRequest::of(MODEL, WorkerLists::Encode(three))
+    };
+    let before = pair.host.engine.own_id().0;
+    let (_, asked) = pair
+        .host
+        .asked_beside(&mut peer, &stated, busy(), None)
+        .await;
+    let mut placement = asked.place(&stated).expect("the host's own placement");
+    let after = pair.host.engine.own_id().0;
+    let named = placement.encoders.workers().len();
+    assert_eq!(named, 1, "the item's encoder stays named beside the tell");
+    let decode = placement.decode.clone().expect("a pair's decode");
+    let prefill = (0..2).find(|&at| Arc::ptr_eq(pair.workers(at).0, &placement.worker));
+    let decode = (0..2).find(|&at| Arc::ptr_eq(pair.workers(at).1, &decode));
+    let rows = (
+        pair.rows(prefill.expect("a listed prefill")).0,
+        pair.rows(decode.expect("a listed decode")).1,
+    );
+    placement.ended(Side::Prefill, ok());
+    placement.ended(Side::Decode, ok());
+    let first = told_of(report(&mut peer).await);
+    let second = told_of(report(&mut peer).await);
+    assert_eq!((first.served, second.served), (rows.0 .0, rows.1 .0));
+    let sides = (
+        i32::from(proto::Side::Prefill),
+        i32::from(proto::Side::Decode),
+    );
+    assert_eq!((first.side, second.side), sides);
+    let ids = (first.lease_id, second.lease_id, after);
+    assert_eq!(ids, (before + 1, before + 1, before + 2), "the lease's id");
+    assert!(silent(&mut peer));
+
+    let (_, asked) = host.asked(&mut peer, &host.request(), busy()).await;
+    peer.end_session().await;
+    let placement = asked.place(&host.request()).expect("a placement");
+    assert!(host.decided_itself(&placement), "nothing is owed");
+
+    let asked = host.ask(&host.request()).await;
+    drop(peer.redial(1));
+    peer.read_hello().await;
+    let mut placement = asked.place(&host.request()).expect("a placement");
+    let owed = placement.owes_events();
+    assert!(host.link.stands() && !owed, "asked while no session stood");
+    placement.ended(Side::Single, ok());
+    assert!(silent(&mut peer), "nothing is told");
+}
+
+/// Here a missing row means no reporting side and no ID drawn for the completion.
+#[tokio::test(start_paused = true)]
+async fn the_end_of_a_worker_with_no_row_is_told_nobody() {
+    let mut peer = Peer::new(4);
+    peer.read_hello().await;
+    let host = Host::new(1, &peer);
+    let stranger = ready_worker("http://stranger:8000", MODEL);
+    let strangers = PublishedList::new([stranger].into());
+    let request = PlaceRequest {
+        request_id: Some(ID),
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(strangers.lent()))
+    };
+    let busy = Answer::Busy(proto::Busy::default());
+    let (_, asked) = host.asked(&mut peer, &request, busy).await;
+    let before = host.engine.own_id().0;
+    let mut placement = asked.place(&request).expect("a placement");
+    assert_eq!(host.engine.own_id().0, before + 1, "no id is drawn");
+    assert!(!placement.owes_events(), "no row names the worker");
+    placement.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    assert!(silent(&mut peer), "no row names the worker");
+}
+
+/// Reporting by address alone could credit a replacement that never served the request.
+#[tokio::test(start_paused = true)]
+async fn the_end_of_an_object_its_holder_replaced_is_told_nobody() {
+    let mut peer = Peer::new(4);
+    peer.read_hello().await;
+    let host = Host::new(1, &peer);
+    let object = |row: WorkerId| {
+        let id = host.objects.object(row).expect("the row's object");
+        (host.objects.registry().get(&id).expect("it stands"), id)
+    };
+    let (first, id) = object(host.rows[0]);
+    let stood = host.objects.row_of(&id).expect("the first life's row");
+    let next = WorkerFacts {
+        incarnation: 2,
+        ..stood.facts
+    };
+    let written = host.objects.upsert(&host.store, next, Registrant::Control);
+    let row = written.expect("the store takes the write").id();
+    let (second, _) = object(row);
+    assert!(row != host.rows[0] && !Arc::ptr_eq(&first, &second));
+    assert_eq!(first.url(), second.url(), "one address");
+    // Keep the old object ready to model a pick just before replacement.
+    first.set_status(WorkerStatus::Ready);
+    second.set_status(WorkerStatus::Ready);
+    let busy = || Answer::Busy(proto::Busy::default());
+    let failed = || Outcome::reported(503, TransportClass::ServerError);
+    let (_, asked) = host.asked(&mut peer, &host.request(), busy()).await;
+    let mut placement = asked.place(&host.request()).expect("a placement");
+    assert!(Arc::ptr_eq(&placement.worker, &first), "the list's object");
+    assert!(!placement.owes_events(), "no row is the old object's");
+    placement.ended(Side::Single, failed());
+    assert!(silent(&mut peer), "the next life's row is told nothing");
+
+    let standing = PublishedList::new([second].into());
+    let request = PlaceRequest {
+        request_id: Some(ID),
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(standing.lent()))
+    };
+    let (_, asked) = host.asked(&mut peer, &request, busy()).await;
+    let mut placement = asked.place(&request).expect("a placement");
+    placement.ended(Side::Single, failed());
+    assert_eq!(told_of(report(&mut peer).await).served, row.0);
+}
+
+/// With neither lease nor local end tracking, only a reported outcome is forwarded,
+/// once the side and all its handles are gone.
+#[tokio::test(start_paused = true)]
+async fn the_sides_of_a_request_its_host_placed_tell_its_end() {
+    let mut peer = Peer::new(4);
+    peer.read_hello().await;
+    let host = Host::new(3, &peer);
+    let busy = || Answer::Busy(proto::Busy::default());
+    let failed = || Outcome::reported(503, TransportClass::ServerError);
+    for reported in [true, false] {
+        let (_, asked) = host.asked(&mut peer, &host.request(), busy()).await;
+        let placement = asked.place(&host.request()).expect("a placement");
+        assert!(host.decided_itself(&placement), "its host keeps the side");
+        let listed = |worker: &Arc<dyn Worker>| Arc::ptr_eq(worker, &placement.worker);
+        let at = host.workers.iter().position(listed);
+        let (mut side, _) = placement.kept().sides();
+        side.sent();
+        let end = side.side_end();
+        assert!(!end.is_empty(), "a handle that reports");
+        if reported {
+            end.reported(failed());
+        }
+        drop(side);
+        assert!(silent(&mut peer), "a handle on the end stands");
+        drop(end);
+        if reported {
+            let told = told_of(report(&mut peer).await);
+            let stated = (told.served, told.side, told.status);
+            let row = host.rows[at.expect("a listed worker")].0;
+            assert_eq!(stated, (row, i32::from(proto::Side::Single), 503));
+        }
+        assert!(silent(&mut peer), "one tell, and none with no outcome");
+    }
+
+    let pair = PairHost::of(paired(), 2, 0, &peer);
+    let request = PairHost::request(ID, pair.lists(&Open));
+    let (_, asked) = pair.host.asked(&mut peer, &request, busy()).await;
+    let placement = asked.place(&request).expect("the host's own placement");
+    assert!(pair.host.link.stands() && placement.owes_events());
+    let decode = placement.decode.clone().expect("a pair's decode");
+    let prefill = (0..2).find(|&at| Arc::ptr_eq(pair.workers(at).0, &placement.worker));
+    let decode = (0..2).find(|&at| Arc::ptr_eq(pair.workers(at).1, &decode));
+    let rows = (
+        pair.rows(prefill.expect("a listed prefill")).0,
+        pair.rows(decode.expect("a listed decode")).1,
+    );
+    let (mut prefill, decode) = placement.kept().sides();
+    let mut decode = decode.expect("a pair's decode side");
+    assert_eq!((prefill.profile(), decode.profile()), ("prefill", "decode"));
+    prefill.sent();
+    decode.sent();
+    let unchosen = Some(out_of_turn(DecodeRefused::NotChosen));
+    assert!(!decode.decode_chosen() && !prefill.decode_chosen());
+    assert_eq!(decode.decode_again(&request).err(), unchosen);
+    let ask = decode.decode_asked(&pair.host.objects, &request, WAIT);
+    let unasked = timeout(PATIENCE, ask).await.expect("nothing is asked");
+    assert_eq!(decode.decode_placed(unasked, &request).err(), unchosen);
+    assert!(silent(&mut peer), "no dispatch, and no ask");
+    let ends = (prefill.side_end(), decode.side_end());
+    assert!(
+        !ends.0.is_empty() && !ends.1.is_empty(),
+        "handles that report"
+    );
+    ends.0.reported(failed());
+    ends.1.reported(Outcome::reported(200, TransportClass::Ok));
+    drop((prefill, ends.0));
+    let first = told_of(report(&mut peer).await);
+    drop((decode, ends.1));
+    let second = told_of(report(&mut peer).await);
+    assert_eq!((first.served, first.status), (rows.0 .0, 503));
+    assert_eq!((second.served, second.status), (rows.1 .0, 200));
+    let sides = (
+        i32::from(proto::Side::Prefill),
+        i32::from(proto::Side::Decode),
+    );
+    assert_eq!((first.side, second.side), sides);
+    assert_eq!(first.lease_id, second.lease_id, "one id a placement");
+    assert!(silent(&mut peer));
+}
+
+/// The second half reads the row. Local `decode_again` reads none, so only prefill reports.
+#[tokio::test(start_paused = true)]
+async fn a_decode_its_hosts_engine_took_by_the_two_halves_is_told_under_its_row() {
+    let ok = || Outcome::reported(200, TransportClass::Ok);
+    for road in ["its own call", "two halves", "the first decode"] {
+        let mut peer = Peer::speaking(4, 2);
+        peer.read_hello().await;
+        let pair = PairHost::of(later(), 2, 0, &peer).paired_with_all();
+        let (host, request) = (&pair.host, again(&pair));
+        let busy = Answer::Busy(proto::Busy::default());
+        let (_, asked) = host.asked(&mut peer, &request, busy).await;
+        let mut placement = asked.place(&request).expect("the host's own placement");
+        assert!(placement.decode_chosen(), "a decode that stands chosen");
+        let first = placement
+            .decode
+            .clone()
+            .expect("the first decision's decode");
+        placement.sent(Side::Prefill);
+        match road {
+            "its own call" => placement.decode_again(&request).expect("a decode"),
+            "two halves" => {
+                trip(&first);
+                let ask = placement.decode_asked(&host.objects, &request, WAIT);
+                let unasked = timeout(PATIENCE, ask).await.expect("nothing is asked");
+                let taken = placement.decode_placed(unasked, &request);
+                taken.expect("the engine's own decode");
+            }
+            _ => {}
+        }
+        let sent = placement.decode.clone().expect("the decode it goes to");
+        placement.sent(Side::Decode);
+        placement.ended(Side::Prefill, ok());
+        placement.ended(Side::Decode, ok());
+        let prefill = told_of(report(&mut peer).await);
+        assert_eq!(prefill.side, i32::from(proto::Side::Prefill), "{road}");
+        if road != "its own call" {
+            let stood = Arc::ptr_eq(&sent, &first);
+            assert_eq!(stood, road == "the first decode", "{road}");
+            let at = (0..2).find(|&at| Arc::ptr_eq(pair.workers(at).1, &sent));
+            let row = pair.rows(at.expect("a listed decode")).1;
+            let told = told_of(report(&mut peer).await);
+            let stated = (told.served, told.side, told.lease_id);
+            let decode = i32::from(proto::Side::Decode);
+            assert_eq!(stated, (row.0, decode, prefill.lease_id), "{road}");
+        }
+        assert!(silent(&mut peer), "{road}");
+        assert!(!placement.owes_events(), "{road}");
+    }
+
+    let mut peer = Peer::speaking(4, 2);
+    peer.read_hello().await;
+    let pair = PairHost::of(later(), 2, 0, &peer).paired_with_all();
+    let (host, request) = (&pair.host, again(&pair));
+    let busy = Answer::Busy(proto::Busy::default());
+    let (_, asked) = host.asked(&mut peer, &request, busy).await;
+    let placement = asked.place(&request).expect("the host's own placement");
+    let first = placement
+        .decode
+        .clone()
+        .expect("the first decision's decode");
+    let (mut prefill, decode) = placement.kept().sides();
+    let mut decode = decode.expect("a pair's decode side");
+    prefill.sent();
+    trip(&first);
+    let ask = decode.decode_asked(&host.objects, &request, WAIT);
+    let unasked = timeout(PATIENCE, ask).await.expect("nothing is asked");
+    let taken = decode.decode_placed(unasked, &request);
+    let taken = taken.expect("the engine's own decode");
+    assert!(!Arc::ptr_eq(&taken, &first), "another decode is taken");
+    decode.sent();
+    let ends = (prefill.side_end(), decode.side_end());
+    ends.0.reported(ok());
+    ends.1.reported(ok());
+    drop((prefill, ends.0));
+    let told_first = told_of(report(&mut peer).await);
+    drop((decode, ends.1));
+    let told = told_of(report(&mut peer).await);
+    let at = (0..2).find(|&at| Arc::ptr_eq(pair.workers(at).1, &taken));
+    let row = pair.rows(at.expect("a listed decode")).1;
+    let sides = (
+        i32::from(proto::Side::Prefill),
+        i32::from(proto::Side::Decode),
+    );
+    assert_eq!((told_first.side, told.side), sides, "its sides");
+    let stated = (told.served, told.lease_id);
+    assert_eq!(stated, (row.0, told_first.lease_id), "its sides");
+    assert!(silent(&mut peer), "its sides");
+}
+
+/// A new session rule after prefill can change the guard's key even if the decode stays put.
+#[tokio::test(start_paused = true)]
+async fn an_answers_guard_follows_the_key_its_hosts_engine_read_by_the_two_halves() {
+    const KEY: &str = "talk-9";
+    let talks = [("x-talk", KEY)];
+    let mut peer = Peer::speaking(4, 2);
+    peer.read_hello().await;
+    let pair = PairHost::of(later(), 2, 0, &peer).paired_with_all();
+    let host = &pair.host;
+    let request = PlaceRequest {
+        headers: &talks,
+        ..again(&pair)
+    };
+    let busy = Answer::Busy(proto::Busy::default());
+    let (_, asked) = host.asked(&mut peer, &request, busy).await;
+    let placement = asked.place(&request).expect("the host's own placement");
+    let answers = PlacedPair::by_engine(placement, Stated::nothing()).expect("two answers");
+    let _prefill = answers.prefill.guard(None);
+    let ahead = answers.decode.ahead(None);
+    let keyed = || -> usize {
+        let count = |at| pair.workers(at).1.routing_key_inflight(KEY);
+        (0..2).map(count).sum()
+    };
+    assert_eq!(keyed(), 0, "the first decision read no key");
+
+    let mut ruled = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    ruled.generation = 2;
+    ruled.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    ruled.view.headers = vec!["x-talk".to_owned()];
+    let rule = serde_json::from_str(r#"{"sticky_header":"x-talk"}"#).expect("a sessions rule");
+    ruled.sessions.insert("sticky".to_owned(), rule);
+    for binding in &mut ruled.bindings {
+        binding.sessions = Some("sticky".to_owned());
+    }
+    let ruled = AppliedSpec::validate(&ruled).expect("the document validates");
+    let applied = host.engine.apply(ruled);
+    applied.expect("a number above the standing one");
+
+    let ask = answers
+        .decode
+        .decode_asked(|side, _| side.decode_asked(&host.objects, &request, WAIT));
+    let ask = ask.expect("a call is owed");
+    let unasked = timeout(PATIENCE, ask).await.expect("nothing is asked");
+    let (moved, guard) = answers.decode.decode_placed(ahead, |side, _, _| {
+        side.decode_placed(unasked, &request).ok()
+    });
+    let taken = moved.as_ref().unwrap_or(&answers.decode).worker();
+    assert!(guard.counts(taken), "the guard is on the decode taken");
+    let counted = (taken.routing_key_inflight(KEY), keyed());
+    assert_eq!(counted, (1, 1), "under the key the engine read");
+}
+
+/// Counting this request against its own pin would reach the cap of two and move the decode.
+#[tokio::test(start_paused = true)]
+async fn a_decode_taken_by_the_two_halves_is_read_without_the_request_under_its_guards_key() {
+    const KEY: &str = "talk-9";
+    let talks = [("x-talk", KEY)];
+    let mut peer = Peer::speaking(4, 2);
+    peer.read_hello().await;
+    // Load on the other decode steers both initial picks to the same worker.
+    let mut document = PolicySpec::pair_presets("round_robin", "least_load").expect("presets");
+    document.generation = 1;
+    document.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    let pair = PairHost::of(engine_of(&document), 2, 0, &peer).paired_with_all();
+    let host = &pair.host;
+    let (held, other) = (pair.workers(0).1, pair.workers(1).1);
+    let request = PlaceRequest {
+        headers: &talks,
+        ..again(&pair)
+    };
+    let busy = Answer::Busy(proto::Busy::default());
+    (0..2).for_each(|_| other.increment_load());
+    let (_, asked) = host.asked(&mut peer, &request, busy).await;
+    let placement = asked.place(&request).expect("the host's own placement");
+    let answers = PlacedPair::by_engine(placement, Stated::nothing()).expect("two answers");
+    assert!(
+        Arc::ptr_eq(answers.decode.worker(), held),
+        "the first decode"
+    );
+    let _prefill = answers.prefill.guard(None);
+    let ahead = answers.decode.ahead(Some(KEY));
+    assert_eq!(held.routing_key_inflight(KEY), 1, "under the route's key");
+
+    document.generation = 2;
+    document.view.headers = vec!["x-talk".to_owned()];
+    let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","inflight_cap":2}"#)
+        .expect("a sessions rule");
+    document.sessions.insert("sticky".to_owned(), rule);
+    for binding in &mut document.bindings {
+        binding.sessions = Some("sticky".to_owned());
+    }
+    let ruled = AppliedSpec::validate(&document).expect("the document validates");
+    let applied = host.engine.apply(ruled);
+    applied.expect("a number above the standing one");
+    let first = PlaceRequest {
+        headers: &talks,
+        ..PairHost::request("\u{2}", pair.lists(&Open))
+    };
+    let session = host.engine.place(&first).expect("the session's first");
+    (0..2).for_each(|_| other.decrement_load());
+    let session = PlacedPair::by_engine(session, Stated::nothing()).expect("two answers");
+    assert!(
+        Arc::ptr_eq(session.decode.worker(), held),
+        "the pin's decode"
+    );
+    let _guards = (session.prefill.guard(None), session.decode.guard(None));
+    assert_eq!(held.routing_key_inflight(KEY), 2, "the session's two");
+
+    let mut called = PlaceRequest {
+        headers: &talks,
+        ..again(&pair)
+    };
+    called.counted_on_decode = true;
+    let ask = answers
+        .decode
+        .decode_asked(|side, _| side.decode_asked(&host.objects, &called, WAIT));
+    let ask = ask.expect("a call is owed");
+    let unasked = timeout(PATIENCE, ask).await.expect("nothing is asked");
+    let (moved, guard) = answers.decode.decode_placed(ahead, |side, _, _| {
+        side.decode_placed(unasked, &called).ok()
+    });
+    assert!(moved.is_none() && guard.counts(held), "the pin had room");
+    let counted = [held, other].map(|decode| decode.routing_key_inflight(KEY));
+    assert_eq!(counted, [2, 0], "the key's count stands");
+}

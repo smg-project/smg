@@ -10,7 +10,7 @@ use smg_grand_central::{
         controller::{Controller, Scope, State},
         proto::{
             controller_frame, gateway_frame, grand_central_client::GrandCentralClient,
-            GatewayFrame, Hello,
+            GatewayFrame, Hello, LeaderRequest,
         },
     },
     store::{GatewayId, LeaseRecord, LeaseState, PickRecord},
@@ -58,17 +58,17 @@ async fn a_gateway_gone_past_its_grace_period_is_let_go_by_the_run_loop() {
             .await
             .expect("the stream opens")
             .into_inner();
-        let hello = Hello {
-            gateway_id: GATEWAY.to_owned(),
-            protocol_min: 2,
-            protocol_max: 2,
-            ..Hello::default()
-        };
+        let mut hello = Hello::default();
+        hello.gateway_id = GATEWAY.to_owned();
+        hello.protocol_min = 2;
+        hello.protocol_max = 2;
         frames
-            .send(GatewayFrame {
-                seq: 0,
-                term_floor: 0,
-                frame: Some(gateway_frame::Frame::Hello(hello)),
+            .send({
+                let mut built = GatewayFrame::default();
+                built.seq = 0;
+                built.term_floor = 0;
+                built.frame = Some(gateway_frame::Frame::Hello(hello));
+                built
             })
             .await
             .expect("the stream takes the Hello");
@@ -77,7 +77,7 @@ async fn a_gateway_gone_past_its_grace_period_is_let_go_by_the_run_loop() {
             .expect("a Welcome within the case's patience")
             .expect("a frame, not a status")
             .expect("a frame, not the stream's end");
-        assert_eq!(answer.term, 1, "the first take's term: {answer:?}");
+        let leading = answer.term;
         let grace = match answer.frame {
             Some(controller_frame::Frame::Welcome(welcome)) => {
                 Duration::from_millis(u64::from(welcome.grace_period_ms))
@@ -100,7 +100,7 @@ async fn a_gateway_gone_past_its_grace_period_is_let_go_by_the_run_loop() {
                 picked: PickRecord::default(),
                 decode: None,
                 untold: false,
-                term: 1,
+                term: leading,
                 issued_at: now,
                 dispatch_deadline: now + Duration::from_secs(600),
                 state: LeaseState::ISSUED,
@@ -133,16 +133,9 @@ async fn a_gateway_gone_past_its_grace_period_is_let_go_by_the_run_loop() {
     served.expect("a clean stop");
 }
 
-/// A gateway's term floor above the leader's term, through the bound
-/// controller with the election's default: one replica alone over its own
-/// lease. The `Hello` is refused as before, and the floor reaches the
-/// election: the replica gives the lease up and, alone, takes it again at
-/// its next step above the floor. The gateway's next `Hello` under the same
-/// floor is welcomed under that term.
 #[tokio::test]
-async fn a_gateways_term_floor_above_the_term_moves_the_lone_replica_above_it() {
+async fn a_future_floor_leaves_the_lone_controller_leading_until_a_retry_can_raise_its_term() {
     const GATEWAY: &str = "gateway-a";
-    const FLOOR: u64 = 7;
     let mut controller = Controller::bind(config()).await.expect("bind");
     controller
         .identity_as_told("gateway")
@@ -159,33 +152,42 @@ async fn a_gateways_term_floor_above_the_term_moves_the_lone_replica_above_it() 
         let addr = addresses
             .of(Scope::Gateway)
             .expect("every scope is mounted");
-        let client = GrandCentralClient::connect(format!("http://{addr}"))
+        let mut client = GrandCentralClient::connect(format!("http://{addr}"))
             .await
             .expect("the listener accepts");
-        // One `Hello` under the floor on a stream of its own: the term of
-        // the Welcome that answers it, `None` for another frame or the
-        // stream's end, or the status that ended the stream.
-        let hello = || {
+        let leader = client
+            .leader(LeaderRequest::default())
+            .await
+            .expect("Leader is served")
+            .into_inner();
+        let start = leader.term;
+        let hello = |gateway: &'static str, floor| {
             let mut client = client.clone();
             async move {
                 let (frames, sent) = mpsc::channel(4);
                 let mut answers = client
-                    .session(stating(Some(GATEWAY), ReceiverStream::new(sent)))
+                    .session(stating(Some(gateway), ReceiverStream::new(sent)))
                     .await?
                     .into_inner();
-                frames
-                    .send(GatewayFrame {
-                        seq: 0,
-                        term_floor: FLOOR,
-                        frame: Some(gateway_frame::Frame::Hello(Hello {
-                            gateway_id: GATEWAY.to_owned(),
-                            protocol_min: 2,
-                            protocol_max: 2,
-                            ..Hello::default()
-                        })),
+                let sent = frames
+                    .send({
+                        let mut built = GatewayFrame::default();
+                        built.seq = 0;
+                        built.term_floor = floor;
+                        built.frame = Some(gateway_frame::Frame::Hello({
+                            let mut hello = Hello::default();
+                            hello.gateway_id = gateway.to_owned();
+                            hello.protocol_min = 2;
+                            hello.protocol_max = 2;
+                            hello
+                        }));
+                        built
                     })
-                    .await
-                    .expect("the stream takes the Hello");
+                    .await;
+                // A replica between its takes may end the stream first.
+                if sent.is_err() {
+                    return Ok(None);
+                }
                 let answer = answers.message().await?;
                 Ok::<_, tonic::Status>(answer.and_then(|answer| match answer.frame {
                     Some(controller_frame::Frame::Welcome(_)) => Some(answer.term),
@@ -194,29 +196,47 @@ async fn a_gateways_term_floor_above_the_term_moves_the_lone_replica_above_it() 
             }
         };
 
-        let refused = hello()
-            .await
-            .expect_err("a floor above the first take's term");
+        let high = start + 65_536;
+        let refused = hello("gateway-b", high).await.expect_err("a future floor");
         assert_eq!(refused.code(), Code::FailedPrecondition, "{refused:?}");
         assert_eq!(
             refused.message(),
-            "the gateway's term floor 7 is above this controller's term 1"
+            format!(
+                "the gateway's term floor {high} is above this controller's term {start}. \
+                 Retry when the controller's clock reaches second {} since 2026-01-01 UTC",
+                high + 1
+            )
+        );
+        let still = client
+            .clone()
+            .leader(LeaderRequest::default())
+            .await
+            .expect("Leader")
+            .into_inner();
+        assert!(still.is_leader);
+        assert_eq!(
+            (still.controller_id, still.term),
+            (leader.controller_id, start)
+        );
+        assert_eq!(
+            hello(GATEWAY, start).await.expect("another gateway"),
+            Some(start)
         );
 
-        // Until the retake a Hello is refused again or told NotLeader.
-        let said = Instant::now();
-        let term = loop {
-            if let Ok(Some(term)) = hello().await {
-                break term;
+        let floor = start + 1;
+        let term = timeout(Duration::from_secs(30), async {
+            loop {
+                match hello(GATEWAY, floor).await {
+                    Ok(Some(term)) => break term,
+                    Err(status) => assert_eq!(status.code(), Code::FailedPrecondition, "{status}"),
+                    Ok(None) => {}
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            assert!(
-                said.elapsed() < Duration::from_secs(30),
-                "no Welcome under the floor {:?} after it was said",
-                said.elapsed()
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        };
-        assert_eq!(term, FLOOR + 1, "the take after the floor's word");
+        })
+        .await
+        .expect("a retry gets Welcome after the clock passes the floor");
+        assert_eq!(term, floor + 1, "the take after the floor's word");
 
         stop.send(()).expect("the serve is listening for the stop");
     };
@@ -256,15 +276,18 @@ async fn a_serve_dropped_under_an_open_session_closes_the_fence_at_the_drop() {
             .expect("a stream")
             .into_inner();
         frames
-            .send(GatewayFrame {
-                seq: 0,
-                term_floor: 0,
-                frame: Some(gateway_frame::Frame::Hello(Hello {
-                    gateway_id: GATEWAY.to_owned(),
-                    protocol_min: 2,
-                    protocol_max: 2,
-                    ..Hello::default()
-                })),
+            .send({
+                let mut built = GatewayFrame::default();
+                built.seq = 0;
+                built.term_floor = 0;
+                built.frame = Some(gateway_frame::Frame::Hello({
+                    let mut hello = Hello::default();
+                    hello.gateway_id = GATEWAY.to_owned();
+                    hello.protocol_min = 2;
+                    hello.protocol_max = 2;
+                    hello
+                }));
+                built
             })
             .await
             .expect("the stream takes the Hello");
@@ -377,12 +400,11 @@ async fn a_link_is_pushed_the_policy_spec_behind_its_welcome_and_at_the_files_ne
         let mut control = GrandCentralClient::connect(at(Scope::Control))
             .await
             .expect("the listener accepts");
-        let refused = GatewayAckRow {
-            gateway_id: GATEWAY.to_owned(),
-            generation: 2,
-            accepted: false,
-            error: "refused by the case".to_owned(),
-        };
+        let mut refused = GatewayAckRow::default();
+        refused.gateway_id = GATEWAY.to_owned();
+        refused.generation = 2;
+        refused.accepted = false;
+        refused.error = "refused by the case".to_owned();
         let listed = async {
             loop {
                 let read = stating(Some("operator-a"), GetPolicySpecRequest::default());
@@ -600,11 +622,13 @@ async fn a_hosts_engine_comes_to_run_each_spec_its_served_controller_pushes() {
                 listed.into_inner().acks == [answer]
             }
         };
-        let taken = |generation| GatewayAckRow {
-            gateway_id: HOST.to_owned(),
-            generation,
-            accepted: true,
-            error: String::new(),
+        let taken = |generation| {
+            let mut gateway_ack_row = GatewayAckRow::default();
+            gateway_ack_row.gateway_id = HOST.to_owned();
+            gateway_ack_row.generation = generation;
+            gateway_ack_row.accepted = true;
+            gateway_ack_row.error = String::new();
+            gateway_ack_row
         };
 
         let steps = async {
@@ -621,12 +645,11 @@ async fn a_hosts_engine_comes_to_run_each_spec_its_served_controller_pushes() {
 
             // A spec the controller takes and this host refuses.
             std::fs::write(file.path(), &reads_denied).expect("the third document is written");
-            let refused = GatewayAckRow {
-                gateway_id: HOST.to_owned(),
-                generation: 3,
-                accepted: false,
-                error: REFUSAL.to_owned(),
-            };
+            let mut refused = GatewayAckRow::default();
+            refused.gateway_id = HOST.to_owned();
+            refused.generation = 3;
+            refused.accepted = false;
+            refused.error = REFUSAL.to_owned();
             until("the refusal", || answered(refused.clone())).await;
             assert_eq!(runs(), pushed, "the spec before stands");
         };

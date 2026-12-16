@@ -88,18 +88,26 @@ impl Ledger {
     /// The next run of the output's bytes as text, with the tokens that start in it. The text
     /// keeps the bytes as given: a slice of the delta stays borrowed, an owned run stays owned.
     pub fn text<'d>(&mut self, bytes: impl Into<Cow<'d, str>>) -> Text<'d> {
-        let bytes = bytes.into();
-        let end = self.emitted + bytes.len();
+        let mut text = Text::uncounted(bytes);
+        self.count(&mut text);
+        text
+    }
+
+    /// Counts `text` where it stands as the next run of the output's bytes: the tokens that start
+    /// in it, or none when the parser was not given token ids.
+    pub fn count(&mut self, text: &mut Text<'_>) {
+        let end = self.emitted + text.text.len();
         self.emitted = end;
         if self.uncounted {
-            return Text::uncounted(bytes);
+            text.tokens = None;
+            return;
         }
         let mut count = 0;
         while self.starts.front().is_some_and(|&start| start < end) {
             self.starts.pop_front();
             count += 1;
         }
-        Text::new(bytes, count)
+        text.tokens = Some(count);
     }
 
     /// The same event with its text counted, for events another component built uncounted.
@@ -173,6 +181,32 @@ mod tests {
         assert_eq!(ledger.text("a"), Text::new("a", 1));
         assert_eq!(ledger.text("bcd"), Text::new("bcd", 1));
         assert_eq!(ledger.text("e"), Text::new("e", 1));
+    }
+
+    #[test]
+    fn a_text_counted_in_place_reads_as_the_text_built_new() {
+        // Tokens "ab", "cd", "e" over "abcde", emitted as "a" | "" | "bcd" | "e"; then a delta
+        // without token ids leaves both ledgers uncounted.
+        let mut built = Ledger::new();
+        let mut in_place = Ledger::new();
+        for ledger in [&mut built, &mut in_place] {
+            ledger.note(
+                "abcde",
+                &[span(0, 2, false), span(2, 4, false), span(4, 5, false)],
+            );
+        }
+        for run in ["a", "", "bcd", "e"] {
+            let mut text = Text::new(run, 7);
+            in_place.count(&mut text);
+            assert_eq!(text, built.text(run), "{run:?}");
+        }
+        for ledger in [&mut built, &mut in_place] {
+            ledger.note("fg", &[]);
+        }
+        let mut text = Text::new("fg", 7);
+        in_place.count(&mut text);
+        assert_eq!(text, built.text("fg"));
+        assert_eq!(text.tokens, None);
     }
 
     #[test]

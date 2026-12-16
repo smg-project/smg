@@ -22,6 +22,8 @@ use futures_util::future::{ready, Either, Ready};
 use tower::{Layer, Service};
 
 use super::{logging::AccessLogRecord, request_id::RequestId};
+#[cfg(feature = "gateway-api")]
+use crate::routers::inference_pool::InferencePoolScope;
 use crate::{
     config::{RouterConfig, TenantResolutionConfig},
     routers::error,
@@ -31,16 +33,10 @@ use crate::{
     },
 };
 
-/// When the gateway accepted the request: stamped as the route request meta
-/// is built (after the serving auth and the wasm hooks, so their time is not
-/// the request's wait), and stamped again when an admission permit is granted
-/// (by the scheduler on every admit, by the legacy limiter after a wait in its
-/// queue; [`restamp_accepted_at`]), so the bound on the wait ahead of worker
-/// selection measures the time after admission, not the admission queue's
-/// own, bounded wait. Read once: the first worker selection of a request
-/// takes the stamp ([`Self::take_for_selection`]); a later pipeline run of the
-/// same request (the Responses tool loops run the pipeline once per iteration
-/// with the same meta) finds it spent and is not bounded by it.
+/// Tenant resolution stamps the route meta after WASM request hooks and serving auth,
+/// excluding both from the wait before worker selection. Admission may reset the stamp
+/// (see [`restamp_accepted_at`]). The first selection with a wait bound consumes it
+/// via [`Self::take_for_selection`].
 #[derive(Clone, Debug)]
 pub struct AcceptedAt {
     at: Instant,
@@ -48,21 +44,16 @@ pub struct AcceptedAt {
 }
 
 impl AcceptedAt {
-    /// A stamp taken now, on the clock the bound is read on
-    /// ([`Self::clock_now`]).
     pub fn now() -> Self {
         Self::at(Self::clock_now())
     }
 
-    /// The clock an acceptance is stamped on and the bound ahead of worker
-    /// selection is read on, both ends the same: the runtime's, which is the
-    /// wall clock in production and the paused clock of a test that advances
-    /// time itself (the clock of the edge's entry stamp, `request_start`).
+    /// Use the same runtime clock as `request_start` for both acceptance and the wait bound.
+    /// It follows wall time in production and paused time in tests that advance it.
     pub fn clock_now() -> Instant {
         super::request_start::clock_now()
     }
 
-    /// A stamp taken at `at`.
     pub fn at(at: Instant) -> Self {
         Self {
             at,
@@ -70,25 +61,21 @@ impl AcceptedAt {
         }
     }
 
-    /// When the request was accepted or admitted.
     pub fn instant(&self) -> Instant {
         self.at
     }
 
-    /// The stamp, for the one selection that bounds the request's wait; `None`
-    /// once a selection has taken it, on this meta or any clone of it.
+    /// Once taken here or on any clone, the stamp yields `None`. Later Responses tool
+    /// iterations reuse the same meta, so this stamp does not bound their pipeline runs.
     pub fn take_for_selection(&self) -> Option<Instant> {
         (!self.spent.swap(true, Ordering::AcqRel)).then_some(self.at)
     }
 }
 
-/// Stamp the request's route meta with a fresh [`AcceptedAt`]: called when an
-/// admission permit is granted (by the scheduler on every admit, by the legacy
-/// limiter only after a wait in its queue), so a wait in the admission queue
-/// (bounded by its own timeout) does not count against the bound ahead of
-/// worker selection; a legacy permit granted at once leaves the stamp taken at
-/// tenant resolution as the acceptance. `false` when the request carries no
-/// route meta.
+/// Reset [`AcceptedAt`] on a permit grant to exclude queue time, which has its own timeout.
+/// The scheduler calls this on every admission. The legacy limiter calls it only after
+/// a queue wait. An immediate legacy grant keeps the tenant resolution stamp.
+/// Returns `false` if the request has no route meta.
 pub fn restamp_accepted_at(extensions: &mut Extensions) -> bool {
     match extensions.get_mut::<RouteRequestMeta>() {
         Some(meta) => {
@@ -120,10 +107,8 @@ impl TenantResolutionState {
     }
 }
 
-/// The caller's tenant key, or the 400 a trusted tenant header earns when its
-/// value is longer than [`MAX_TENANT_ID_LEN`] (the key is stored with every
-/// response and conversation; a longer one would fail on the SQL backends
-/// only, and silently dropping it would leave the request without a tenant).
+/// Every response and conversation stores the tenant key. An overlong key would fail
+/// only on SQL backends, and silently dropping the trusted header would lose the tenant.
 fn resolve_raw_tenant_key(
     state: &TenantResolutionState,
     request: &Request<Body>,
@@ -166,8 +151,7 @@ fn extract_trusted_tenant_id<'a>(
         .filter(|value| !value.is_empty())
 }
 
-/// The request's route meta, or the answer a request with an unusable tenant
-/// header gets (see `resolve_raw_tenant_key`).
+/// Returns 400 if the selected trusted tenant header exceeds `MAX_TENANT_ID_LEN` after trimming.
 pub fn resolve_route_request_meta(
     state: &TenantResolutionState,
     request: &Request<Body>,
@@ -181,8 +165,11 @@ pub fn resolve_route_request_meta(
     {
         meta = meta.with_extension(AuthenticatedTenantId::new(Arc::clone(tenant_id)));
     }
-    // Carry the middleware request id so backend request ids derive from it
-    // (RequestIdLayer runs outside this middleware).
+    #[cfg(feature = "gateway-api")]
+    if let Some(scope) = request.extensions().get::<Arc<InferencePoolScope>>() {
+        meta = meta.with_extension(Arc::clone(scope));
+    }
+    // Keep the outer RequestIdLayer's ID when present so backend IDs can derive from it.
     Ok(match request.extensions().get::<RequestId>() {
         Some(request_id) => meta.with_extension(request_id.clone()),
         None => meta,
@@ -200,14 +187,11 @@ pub async fn route_request_meta_middleware(
     next.run(request).await
 }
 
-/// The request's route meta resolved and attached (the access log told the
-/// tenant), or the response a request with an unusable tenant header gets.
 fn attach_route_request_meta(
     state: &TenantResolutionState,
     request: &mut Request<Body>,
 ) -> Result<(), Response> {
     let request_meta = resolve_route_request_meta(state, request)?;
-    // The access log, when it carries the tenant.
     if let Some(record) = request.extensions().get::<AccessLogRecord>() {
         record.tenant(request_meta.tenant_key().as_str());
     }
@@ -215,13 +199,9 @@ fn attach_route_request_meta(
     Ok(())
 }
 
-/// The request's route meta, taken off the request for a handler whose
-/// route only lends it on, as a realtime session's set-up does. No copy is
-/// made, where the `Extension` extractor clones the meta. A request that
-/// carries none gives none.
-///
-/// Nothing behind such a handler reads the request for its meta: the
-/// extractor of the body is all that follows.
+/// Takes optional route meta without the clone made by `Extension`. Use only when
+/// nothing downstream needs it on the request. Realtime setup lends it to the route
+/// and only the body extractor follows.
 pub(crate) struct TakenRouteRequestMeta(pub(crate) Option<RouteRequestMeta>);
 
 impl<S> FromRequestParts<S> for TakenRouteRequestMeta
@@ -236,12 +216,9 @@ where
 }
 
 impl TenantResolutionState {
-    /// [`route_request_meta_middleware`] as a lean route layer: the meta is
-    /// resolved and attached before the inner service is called, and the
-    /// inner service's own future is returned (no clone, no box per
-    /// request, which the `from_fn` form made: 6 allocation calls and 1.9 KiB
-    /// per request, measured 2026-10-21); a request with an unusable tenant
-    /// header gets its response at once.
+    /// Like [`route_request_meta_middleware`], attaches meta before calling the inner service
+    /// or returns the resolution error immediately. Reuses the service's future without
+    /// cloning the service or boxing the future per request.
     pub fn layer(self) -> RouteRequestMetaLayer {
         RouteRequestMetaLayer { state: self }
     }
@@ -264,7 +241,6 @@ impl<S> Layer<S> for RouteRequestMetaLayer {
     }
 }
 
-/// The service [`RouteRequestMetaLayer`] wraps a route in.
 #[derive(Clone)]
 pub struct RouteRequestMetaService<S> {
     inner: S,

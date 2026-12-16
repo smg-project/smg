@@ -105,6 +105,33 @@ async fn the_cause_of_a_failed_call_names_the_reason_and_not_the_worker() {
     assert!(!event.contains(&addr.to_string()), "{event}");
 }
 
+/// The cause of a failed call is written into the one text it returns: no
+/// error of the chain, and not the url it leaves out, takes a text of its own.
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+#[tokio::test]
+async fn the_cause_of_a_failed_call_is_written_into_one_text() {
+    use std::hint::black_box;
+
+    use crate::routers::grpc::testing::bytes_allocated_during;
+
+    let (_addr, error) = refused_call().await;
+    let outer = bytes_allocated_during(|| {
+        black_box(black_box(&error).to_string());
+    });
+    let mut text = String::new();
+    let written = bytes_allocated_during(|| text = cause(black_box(&error)));
+    let bound = outer + 2 * text.capacity() as u64;
+    assert!(
+        written <= bound,
+        "{written} bytes allocated for a cause of {} bytes, past {bound}: {text}",
+        text.len()
+    );
+}
+
 /// The rendered sample line of `family` with all of `labels`, if any.
 fn sample<'a>(rendered: &'a str, family: &str, labels: &[&str]) -> Option<&'a str> {
     rendered.lines().find(|line| {

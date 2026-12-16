@@ -1,31 +1,23 @@
-//! The cases of a pair placed under a document whose pair bindings ask a
-//! fact of the request. The call makes the request, and the binding the
-//! request takes decides the pair's first decision and names its kept
-//! record. A decode decided again on the placement finds the binding of
-//! the request it is handed, and reads that binding's sessions rule. Where
-//! that call reads another key than the first call read, the request's
-//! count follows the key.
+//! Placement labels keep the first decision's profiles. Its sample names the binding.
+//! `decode_again` matches its own request for worker labels, decode profile and session rule.
+//! A saved name can override the profile if the matched binding accepts that name.
+//! Since prefill has run, an unmatched decode uses the model's first pair binding, if any.
+//! The session rule or view supplies the key. `inflight_cap: 65535` disables the cap so the
+//! first request can stay in flight without blocking the pin.
 
 use smg_worker::identity::basic::WorkerLoadGuard;
 
 use super::*;
 use crate::{
-    document::spec::Bounds,
+    document::spec::{Bounds, ProfileNames, TenantSpec},
     engine::view::fingerprint,
     tracking::{Placed, PlacedPair, Stated},
 };
 
-/// A prompt the document's first binding takes, and one it leaves to the
-/// second.
 const LONG: &[u32] = &[7; 8];
 const SHORT: &[u32] = &[7; 7];
 
-/// The stock pair document, round robin for its prefills and the fewest
-/// requests for its decodes, stated by two bindings. A prompt of eight
-/// token ids or more pairs under the prefill profile `long`, a copy of the
-/// preset's, and every other request under `prefill`. Both bindings name
-/// the one decode profile. A pair's decode is picked after its prefill,
-/// and every decision is kept as a sample.
+/// Both sizes share the least-load decode profile. `long` differs from `prefill` only in name.
 fn sized_pairs() -> PolicySpec {
     let mut document = PolicySpec::pair_presets("round_robin", "least_load").expect("presets");
     document.generation = 1;
@@ -38,23 +30,19 @@ fn sized_pairs() -> PolicySpec {
         min: Some(8),
         max: None,
     });
-    first
-        .profiles
-        .insert("prefill".to_owned(), "long".to_owned());
+    let Some(ProfileNames::Sides(sides)) = &mut first.profile else {
+        panic!("expected profiles by side");
+    };
+    sides.insert("prefill".to_owned(), "long".to_owned());
     document.bindings.insert(0, first);
     document
 }
 
-/// [`sized_pairs`] in a host's engine.
 fn pairs_by_size() -> &'static InProcess {
     hosted(engine_of(&sized_pairs()))
 }
 
-/// A pair is placed by the binding its prompt's size names among its
-/// model's pair bindings. The placement names that binding's prefill
-/// profile by its label, beside the one decode profile the model's pair
-/// bindings name, and the record kept of the decision names the binding.
-/// A request that states no prompt has the size zero.
+/// A missing prompt counts as zero tokens.
 #[test]
 fn a_pair_is_placed_by_the_binding_its_prompt_size_names() {
     let engine = pairs_by_size();
@@ -82,18 +70,23 @@ fn a_pair_is_placed_by_the_binding_its_prompt_size_names() {
     assert_eq!(placed_by(None, "none"), ("prefill", decode, Some(1)));
 }
 
-/// The stock pair document stated by three bindings, in the engine of a
-/// host that states a request's tenant and its priority band. The first
-/// takes the pairs of the tenant `acme` under the prefill profile `tenants`,
-/// the second the pairs of band 100 and above under `banded`, and the third
-/// every other pair under `prefill`. The three name the one decode profile,
-/// and every decision is kept as a sample.
+/// The wildcard priority cap lets the test reach the band boundary without clamping.
 fn pairs_by_caller() -> &'static InProcess {
     let mut document = PolicySpec::pair_presets("round_robin", "least_load").expect("presets");
     document.generation = 1;
     document.explain.sample = 1;
+    document.tenants.insert(
+        "*".to_owned(),
+        TenantSpec {
+            max_priority: Some(200),
+            ..TenantSpec::default()
+        },
+    );
     let prefill = document.profiles["prefill"].clone();
     let mut by_tenant = document.bindings[0].clone();
+    document
+        .tenants
+        .insert("acme".to_owned(), TenantSpec::default());
     by_tenant.matcher.tenant = Some("acme".to_owned());
     let mut by_band = document.bindings[0].clone();
     by_band.matcher.priority = Some(Bounds {
@@ -102,25 +95,19 @@ fn pairs_by_caller() -> &'static InProcess {
     });
     for (binding, name) in [(&mut by_tenant, "tenants"), (&mut by_band, "banded")] {
         document.profiles.insert(name.to_owned(), prefill.clone());
-        binding
-            .profiles
-            .insert("prefill".to_owned(), name.to_owned());
+        let Some(ProfileNames::Sides(sides)) = &mut binding.profile else {
+            panic!("expected profiles by side");
+        };
+        sides.insert("prefill".to_owned(), name.to_owned());
     }
     document.bindings.insert(0, by_band);
     document.bindings.insert(0, by_tenant);
-    let catalog = StageRegistry::builtin()
-        .stating_tenants()
-        .stating_priorities();
+    let catalog = StageRegistry::builtin().stating_tenants();
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
     hosted(InProcess::new(spec.expect("the document validates")))
 }
 
-/// A pair is placed by the binding its caller names among its model's pair
-/// bindings, under a host that states the caller. A tenant is matched by
-/// its text and by its fingerprint alike, and a band by its number. The
-/// first binding that takes the request decides it, so the tenant's pair in
-/// a high band stays the tenant's. A pair that states no caller is of no
-/// tenant and in band zero, and the last binding takes it.
+/// Tenant matches precede priority here. Without a caller the pair has no tenant and priority zero.
 #[test]
 fn a_pair_is_placed_by_the_binding_its_caller_names() {
     let engine = pairs_by_caller();
@@ -152,13 +139,7 @@ fn a_pair_is_placed_by_the_binding_its_caller_names() {
     assert_eq!(placed_by(None, 0, 0, "none"), ("prefill", Some(2)));
 }
 
-/// A pair's request that names a profile is placed as one that names none,
-/// under a document whose pair bindings ask a fact of the request. A pair's
-/// binding cannot say `override: allowed` there, so the binding that takes
-/// the request ignores the name, whatever another binding says. Here a
-/// binding of one profile, of another model, says the word. The call finds
-/// the pair's binding by the request, and the pair is placed by the binding
-/// its prompt's size names.
+/// Override permission on another model's binding cannot unlock this pair's binding.
 #[test]
 fn a_pairs_name_is_ignored_beside_a_match_on_the_request() {
     let mut document = sized_pairs();
@@ -187,12 +168,6 @@ fn a_pairs_name_is_ignored_beside_a_match_on_the_request() {
     }
 }
 
-/// A pair's decode decided again on its placement runs under the binding
-/// the request its call is handed takes. The model's pair bindings name one
-/// decode profile, so a call that states a size of the other binding runs
-/// it: the decode that holds the fewest requests at the call is taken,
-/// whatever the first decision named, and the placement names its two
-/// profiles as it did.
 #[test]
 fn a_decode_decided_again_runs_the_one_decode_profile_whatever_size_its_call_states() {
     let engine = pairs_by_size();
@@ -208,8 +183,7 @@ fn a_decode_decided_again_runs_the_one_decode_profile_whatever_size_its_call_sta
     let (named, other) = (&lists.decodes[0], &lists.decodes[1]);
     for (first, again, prefill) in [(LONG, SHORT, "long"), (SHORT, LONG, "prefill")] {
         let (asked, called) = (sized(first), sized(again));
-        // At the first call the second decode holds a request. Behind the
-        // prefill's send the two change places.
+        // Swapping loads after the send distinguishes a fresh pick from the first decision.
         other.increment_load();
         let mut placement = engine.place(&asked).expect("a placement");
         assert_eq!(lists.places(&placement), (0, 0), "{prefill}");
@@ -226,22 +200,13 @@ fn a_decode_decided_again_runs_the_one_decode_profile_whatever_size_its_call_sta
     }
 }
 
-/// A pair's decode decided again on its placement runs under the sessions
-/// rule of the binding its request takes. Here the short prompts' binding
-/// states a rule, and the long prompts' binding states none. A session's
-/// first short request is sent on both sides, and pins its key there. Its
-/// second one asks its decode again behind the prefill's send, when the
-/// other decode holds the fewest requests: the key's pin answers the call,
-/// and the decode stays. A long request of the same header runs under no
-/// rule at both calls, and its decode call takes the decode that holds the
-/// fewest requests.
+/// The same header pins the decode only under the short prompt's session rule.
 #[test]
 fn a_decode_decided_again_runs_under_the_sessions_rule_of_its_requests_binding() {
     let mut document = sized_pairs();
     document.view.headers = vec!["x-talk".to_owned()];
-    // The rule states no cap: the session's first request is not ended.
     let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","inflight_cap":65535}"#);
-    document.bindings[1].sessions = Some(rule.expect("a sessions rule"));
+    document.set_rule(1, Some(rule.expect("a sessions rule")));
     let catalog = StageRegistry::builtin().asking_by_placing_calls();
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
     let engine = hosted(InProcess::new(spec.expect("the document validates")));
@@ -257,8 +222,7 @@ fn a_decode_decided_again_runs_under_the_sessions_rule_of_its_requests_binding()
         request
     };
     let (named, other) = (&lists.decodes[0], &lists.decodes[1]);
-    // The session's first request: the second decode holds a request, so
-    // the first is picked, and each side's send pins the key.
+    // Sending both sides establishes the session pins.
     other.increment_load();
     let mut first = engine.place(&sized(SHORT, false)).expect("a placement");
     assert_eq!(lists.places(&first), (0, 0));
@@ -268,8 +232,6 @@ fn a_decode_decided_again_runs_under_the_sessions_rule_of_its_requests_binding()
     for (tokens, later) in [(SHORT, (0, 0)), (LONG, (0, 1))] {
         let request = sized(tokens, true);
         let size = tokens.len();
-        // At the first call the second decode holds a request. Behind the
-        // prefill's send the two change places.
         other.increment_load();
         let mut placement = engine.place(&request).expect("a placement");
         assert_eq!(lists.places(&placement), (0, 0), "{size} token ids");
@@ -282,12 +244,6 @@ fn a_decode_decided_again_runs_under_the_sessions_rule_of_its_requests_binding()
     }
 }
 
-/// A pair's decode decided again whose request none of its model's pair
-/// bindings takes runs under the first of them: the pair's prefill has run.
-/// Here the document's one pair binding takes the long prompts alone, and a
-/// short request is shed at its first call. A long request's pair is
-/// placed, and its decode call states a short prompt: the call takes the
-/// decode that holds the fewest requests, by the one decode profile.
 #[test]
 fn a_decode_decided_again_no_binding_takes_runs_under_the_models_first_pair_binding() {
     let mut document = sized_pairs();
@@ -305,8 +261,6 @@ fn a_decode_decided_again_no_binding_takes_runs_under_the_models_first_pair_bind
     let shed = engine.place(&sized(SHORT)).err();
     assert!(matches!(shed, Some(Unplaced::Shed { .. })), "{shed:?}");
     let (named, other) = (&lists.decodes[0], &lists.decodes[1]);
-    // At the first call the second decode holds a request. Behind the
-    // prefill's send the two change places.
     other.increment_load();
     let mut placement = engine.place(&sized(LONG)).expect("a placement");
     assert_eq!(lists.places(&placement), (0, 0));
@@ -318,16 +272,192 @@ fn a_decode_decided_again_no_binding_takes_runs_under_the_models_first_pair_bind
     named.decrement_load();
 }
 
-/// The header that holds a session's key, with the one session of the cases
-/// below, and that key.
+/// Long prompts rotate decodes. Short prompts keep the least-load picker from `sized_pairs`.
+fn sized_decodes() -> PolicySpec {
+    let mut document = sized_pairs();
+    let turned = document.profiles["prefill"].clone();
+    document.profiles.insert("turned".to_owned(), turned);
+    let Some(ProfileNames::Sides(sides)) = &mut document.bindings[0].profile else {
+        panic!("expected profiles by side");
+    };
+    sides.insert("decode".to_owned(), "turned".to_owned());
+    document
+}
+
+/// Two picks of the idle decode distinguish least load from rotation.
+#[test]
+fn a_fact_of_the_request_chooses_a_pairs_decode_profile() {
+    let engine = hosted(engine_of(&sized_decodes()));
+    let lists = Lists::of(1, 2);
+    let classes = lists.every();
+    let sized = |tokens: &'static [u32]| {
+        let pair = lists.under(&classes, &Open);
+        let mut request = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
+        request.prompt.tokens = Some(tokens);
+        request.decode_again = true;
+        request
+    };
+    for (tokens, prefill, decode) in [(LONG, "long", "turned"), (SHORT, "prefill", "decode")] {
+        let placement = engine.place(&sized(tokens)).expect("a placement");
+        let labels = (placement.profile, placement.decode_profile);
+        assert_eq!(labels, (prefill, Some(decode)));
+    }
+    let loaded = &lists.decodes[0];
+    for turn in 0..2 {
+        let mut placement = engine.place(&sized(LONG)).expect("a placement");
+        placement.sent(Side::Prefill);
+        loaded.increment_load();
+        assert_eq!(placement.decode_again(&sized(SHORT)), Ok(()), "{turn}");
+        assert_eq!(lists.places(&placement), (0, 1), "{turn}");
+        assert_eq!(placement.decode_profile, Some("turned"), "{turn}");
+        loaded.decrement_load();
+    }
+}
+
+const BRIEF: &[u32] = &[7; 3];
+
+/// The first match wins, so the gold requirement takes precedence where the ranges overlap.
+fn gold_for_long_prompts() -> &'static InProcess {
+    let mut document = PolicySpec::pair_presets("round_robin", "least_load").expect("presets");
+    document.generation = 1;
+    document.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    document.view.labels = vec!["tier=gold".to_owned()];
+    let from = |min| {
+        Some(Bounds {
+            min: Some(min),
+            max: None,
+        })
+    };
+    let mut long = document.bindings[0].clone();
+    long.matcher.prompt_tokens = from(8);
+    long.labels = vec!["tier=gold".to_owned()];
+    document.bindings[0].matcher.prompt_tokens = from(4);
+    document.bindings.insert(0, long);
+    let catalog = StageRegistry::builtin().holding_labels();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
+    hosted(InProcess::new(applied.expect("the document validates")))
+}
+
+/// The gold restriction applies independently to both sides, even when the gold decode is busier.
+#[test]
+fn a_fact_of_the_request_chooses_the_labels_a_pair_is_held_to() {
+    let engine = gold_for_long_prompts();
+    let lists = named::carrying([&[false, true], &[true, false]]);
+    let classes = lists.every();
+    let loaded = &lists.decodes[0];
+    loaded.increment_load();
+    let placed = |tokens: &'static [u32]| -> BTreeSet<(usize, usize)> {
+        let pair = lists.under(&classes, &Open);
+        let mut request = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
+        request.prompt.tokens = Some(tokens);
+        let mut taken = BTreeSet::new();
+        for _ in 0..4 {
+            let placement = engine.place(&request).expect("a placement");
+            taken.insert(lists.places(&placement));
+        }
+        taken
+    };
+    assert_eq!(placed(LONG), BTreeSet::from([(1, 0)]));
+    assert_eq!(placed(SHORT), BTreeSet::from([(0, 1), (1, 1)]));
+    loaded.decrement_load();
+}
+
+/// `BRIEF` exercises the fallback to the first binding's gold requirement.
+#[test]
+fn a_decode_decided_again_is_held_to_the_labels_of_its_requests_binding() {
+    let engine = gold_for_long_prompts();
+    let lists = named::carrying([&[true], &[true, false]]);
+    let classes = lists.every();
+    let sized = |tokens: &'static [u32]| {
+        let pair = lists.under(&classes, &Open);
+        let mut request = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
+        request.prompt.tokens = Some(tokens);
+        request.decode_again = true;
+        request
+    };
+    let loaded = &lists.decodes[0];
+    for (first, again, decode) in [(LONG, SHORT, 1), (SHORT, LONG, 0), (SHORT, BRIEF, 0)] {
+        let sizes = (first.len(), again.len());
+        let mut placement = engine.place(&sized(first)).expect("a placement");
+        placement.sent(Side::Prefill);
+        loaded.increment_load();
+        assert_eq!(placement.decode_again(&sized(again)), Ok(()), "{sizes:?}");
+        assert_eq!(lists.places(&placement), (0, decode), "{sizes:?}");
+        loaded.decrement_load();
+    }
+}
+
+/// An allowed override applies one profile to both sides without changing the matched binding.
+#[test]
+fn a_pairs_binding_beside_a_match_takes_a_name() {
+    let mut document = sized_pairs();
+    document.bindings[0].profile_override = serde_json::from_str(r#""allowed""#).expect("the word");
+    let catalog = StageRegistry::builtin().naming_profiles();
+    let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
+    let engine = hosted(InProcess::new(spec.expect("the document validates")));
+    let lists = Lists::of(2, 2);
+    let classes = lists.every();
+    for (tokens, id, name, labels, binding) in [
+        (LONG, "named", Some(&b"decode"[..]), ("decode", "decode"), 0),
+        (LONG, "plain", None, ("long", "decode"), 0),
+        (
+            SHORT,
+            "locked",
+            Some(&b"decode"[..]),
+            ("prefill", "decode"),
+            1,
+        ),
+    ] {
+        let pair = lists.under(&classes, &Open);
+        let mut request = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
+        request.prompt.tokens = Some(tokens);
+        request.request_id = Some(id);
+        let placement = match name {
+            Some(name) => engine.place_overriding(&request, name),
+            None => engine.place(&request),
+        };
+        let placement = placement.expect("a placement");
+        let named = (placement.profile, placement.decode_profile);
+        assert_eq!(named, (labels.0, Some(labels.1)), "{id}");
+        let record = engine.explained(id.as_bytes());
+        let record = record.expect("the decision is kept");
+        assert_eq!(record.binding, Some(binding), "{id}");
+    }
+}
+
+/// The saved override must still beat the long binding's rotation after the prefill send.
+#[test]
+fn a_named_pairs_decode_decided_again_beside_a_match_goes_by_its_name() {
+    let mut document = sized_decodes();
+    document.bindings[0].profile_override = serde_json::from_str(r#""allowed""#).expect("the word");
+    let catalog = StageRegistry::builtin().naming_profiles();
+    let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
+    let engine = hosted(InProcess::new(spec.expect("the document validates")));
+    let lists = Lists::of(1, 2);
+    let classes = lists.every();
+    let loaded = &lists.decodes[0];
+    for turn in 0..2 {
+        let pair = lists.under(&classes, &Open);
+        let mut request = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
+        request.prompt.tokens = Some(LONG);
+        request.decode_again = true;
+        let placement = engine.place_overriding(&request, b"decode");
+        let mut placement = placement.expect("a placement");
+        let labels = (placement.profile, placement.decode_profile);
+        assert_eq!(labels, ("decode", Some("decode")), "{turn}");
+        placement.sent(Side::Prefill);
+        loaded.increment_load();
+        assert_eq!(placement.decode_again(&request), Ok(()), "{turn}");
+        assert_eq!(lists.places(&placement), (0, 1), "{turn}");
+        loaded.decrement_load();
+    }
+}
+
 const TALK: [(&str, &str); 1] = [("x-talk", "s-1")];
 const KEY: &str = "s-1";
 
-/// [`sized_pairs`] under `generation`, read by the header `x-talk`, in a
-/// host that keys a request by its own binding. With a `cap`, the short
-/// prompts' binding states a sessions rule by that header, which lets a
-/// worker hold `cap` requests of a key. The long prompts' binding states no
-/// rule under either.
+/// `Some(cap)` enables `x-talk` sessions for short prompts only. The cap counts in-flight
+/// requests per worker and key. `None` leaves both bindings without a session rule.
 fn talks(cap: Option<u16>, generation: u64) -> AppliedSpec {
     let mut document = sized_pairs();
     document.generation = generation;
@@ -335,14 +465,12 @@ fn talks(cap: Option<u16>, generation: u64) -> AppliedSpec {
     if let Some(cap) = cap {
         let rule = format!(r#"{{"sticky_header":"x-talk","inflight_cap":{cap}}}"#);
         let rule = serde_json::from_str(&rule).expect("a sessions rule");
-        document.bindings[1].sessions = Some(rule);
+        document.set_rule(1, Some(rule));
     }
     let catalog = StageRegistry::builtin().asking_by_placing_calls();
     AppliedSpec::validate_in(&document, &catalog, &[]).expect("the document validates")
 }
 
-/// A request of the session of `tokens` over `lists`. `again` says that its
-/// decode is asked again behind its prefill.
 fn talk<'a>(
     lists: &'a Lists,
     classes: &'a PartnerClasses,
@@ -356,12 +484,8 @@ fn talk<'a>(
     request
 }
 
-/// A pair of the session placed under `engine` while the second decode
-/// holds two requests, so that a decision by the fewest requests names the
-/// first: the two answers its host keeps ([`PlacedPair`]) and the two load
-/// guards its host makes, each under the key the engine names. The
-/// prefill's guard says its send. The decode's is made ahead of its send
-/// where the decode is asked `again`, and says the send where it is not.
+/// The prefill guard records its send. With `again`, the decode guard counts the request
+/// before dispatch. Otherwise it records the send too.
 fn placed(
     engine: &'static InProcess,
     lists: &Lists,
@@ -385,10 +509,9 @@ fn placed(
     (answers, [prefill, decode])
 }
 
-/// The decode call of the pair of `answers`, stated as a request of the
-/// session of `tokens` whose host counts it on its first decode, under
-/// `ahead`: the answer the request moved to, where it moved, and the guard
-/// its host keeps.
+/// Exclude this request once from the first decode's session count only if `ahead` counts it
+/// under the key this call reads. Only a move returns a new answer. The guard adopts a returned
+/// cleartext key even on the same worker and keeps its key if none is returned.
 fn called(
     answers: &PlacedPair,
     ahead: WorkerLoadGuard,
@@ -403,34 +526,14 @@ fn called(
     })
 }
 
-/// What a decode's object counts: its requests in flight, and the
-/// session's among them.
 fn counts(decode: &Arc<dyn Worker>) -> (usize, usize) {
     (decode.load(), decode.routing_key_inflight(KEY))
 }
 
-/// A decode call that reads another key than its pair's first decision read
-/// takes the request off no count of that key, and its host's guard counts
-/// the request under that key from the call on. Here the session's first
-/// request runs on the first decode, counted under the key, and a long
-/// request of the same header is counted there under no key: the long
-/// prompts' binding states no rule. Its decode call states a short prompt,
-/// so the short prompts' rule answers under the header's key.
-///
-/// Under a cap of one the key's pin stands at its cap, by the session's
-/// first request alone: the decode moves to the other decode, and the guard
-/// counts the request there under the key. The answer the request moved to
-/// names that key. Read with one of the key's requests less, the pin would
-/// hold the decode over its cap. Under a cap of two the pin holds, and the
-/// guard that stands counts the request under the key.
-///
-/// A short request is one binding's at both calls, under one key: its
-/// count is taken off its first decode once, so the pin holds under a cap
-/// of two, and its guard's key stands.
+/// Subtracting an unkeyed request from the session count would let the pin exceed a cap of one.
 #[test]
 fn an_answers_guard_counts_under_the_key_its_decode_call_read() {
-    // The cap, the size the first call states, whether the decode moves,
-    // and each decode's counts behind the call.
+    // Each decode's counts are (all requests in flight, requests in flight under `KEY`).
     let cases = [
         (1, LONG, true, [(1, 1), (1, 1)]),
         (2, LONG, false, [(2, 2), (0, 0)]),
@@ -450,8 +553,7 @@ fn an_answers_guard_counts_under_the_key_its_decode_call_read() {
         assert!(guard.counts(taken), "a cap of {cap}, {size} token ids");
         let counted = [&lists.decodes[0], &lists.decodes[1]].map(counts);
         assert_eq!(counted, behind, "a cap of {cap}, {size} token ids");
-        // The answer the request moved to names the key its guard counts
-        // under: a second guard made of it counts the request there too.
+        // A new guard must recover the same key from the moved answer.
         if let Some(moved) = &moved {
             let _twin = moved.ahead(None);
             assert_eq!(counts(taken), (2, 2), "a second guard of the answer");
@@ -459,24 +561,9 @@ fn an_answers_guard_counts_under_the_key_its_decode_call_read() {
     }
 }
 
-/// A host's guard counts a request under its route's own key where the
-/// engine names none ([`Placed::ahead`]). A decode call that reads that
-/// very key finds the request in the key's count on its first decode, and
-/// reads the pin without it. Here a long request's first call reads no key,
-/// and its guard counts it under the route's key, the session's. Its decode
-/// call states a short prompt under a cap of two, while the session's first
-/// request runs on the same decode. The pin holds one other request, so the
-/// decode stands and the guard keeps its key. Read with the request itself,
-/// the pin would stand at its cap and the decode would move.
-///
-/// A guard under another key of the route stands in no count the call
-/// reads. Under a cap of one the pin stands at its cap by the session's
-/// first request: the decode moves, and the guard counts the request under
-/// the call's key on the decode it moved to.
+/// If the engine supplies no key, `Placed::ahead` can count under the route's key instead.
 #[test]
 fn a_decode_call_reads_its_first_decode_without_the_request_under_its_guards_key() {
-    // The route's own key, the cap, whether the decode moves, and each
-    // decode's counts behind the call.
     let cases = [
         (KEY, 2, false, [(2, 2), (0, 0)]),
         ("another", 1, true, [(1, 1), (1, 1)]),
@@ -486,8 +573,6 @@ fn a_decode_call_reads_its_first_decode_without_the_request_under_its_guards_key
         let lists = Lists::of(1, 2);
         let classes = lists.every();
         let _session = placed(engine, &lists, &classes, SHORT, false);
-        // The long request, placed as [`placed`] places one, with its
-        // decode's guard made ahead under the route's own key.
         let other = &lists.decodes[1];
         (0..2).for_each(|_| other.increment_load());
         let request = talk(&lists, &classes, LONG, true);
@@ -508,18 +593,10 @@ fn a_decode_call_reads_its_first_decode_without_the_request_under_its_guards_key
     }
 }
 
-/// The placement's own call names the key its decode call read, where the
-/// pair's first decision read another or none: what a host that holds its
-/// own guard counts the decode under from that call on
-/// ([`Placement::decode_again_keyed`]). Here the long request's first call
-/// reads no key, and its decode call states a short prompt, so it names the
-/// header's key and moves off the pin that stands at its cap. A short
-/// request reads one key at both calls, and its decode call names none.
+/// Hosts managing their own guards must use the returned key even if the worker stays.
 #[test]
 fn a_decode_call_names_the_key_it_read_where_the_first_call_read_another() {
     for (first, named, later) in [(LONG, Some(KEY), (0, 1)), (SHORT, None, (0, 0))] {
-        // The long request finds the pin at its cap of one, and the short
-        // one, counted under the key, finds it under its cap of two.
         let cap = if first == LONG { 1 } else { 2 };
         let engine = hosted(InProcess::new(talks(Some(cap), 1)));
         let lists = Lists::of(1, 2);
@@ -544,18 +621,7 @@ fn a_decode_call_names_the_key_it_read_where_the_first_call_read_another() {
     }
 }
 
-/// A spec put in force between a pair's two calls changes the key its
-/// decode call reads as another binding does. Here the first spec states
-/// no rule and the second states the header's rule under a cap of one. The
-/// request's first call reads no key. The session's first request then
-/// runs under the second spec on the first decode, where the request is
-/// counted under no key. The request's decode call reads the header's key
-/// and finds the pin at its cap: the decode moves, and the guard counts
-/// the request under the key on the decode it moved to.
-///
-/// The reverse reads no key at the decode call: the spec in force states
-/// no rule. Nothing is taken off a key's count, the decode is picked by
-/// the fewest requests, and the guard keeps the key it holds.
+/// Here removing the rule leaves no key to check. Load decides and the guard keeps its key.
 #[test]
 fn a_spec_put_in_force_between_a_pairs_two_calls_moves_the_count_with_the_key() {
     let engine = hosted(InProcess::new(talks(None, 1)));
@@ -579,11 +645,136 @@ fn a_spec_put_in_force_between_a_pairs_two_calls_moves_the_count_with_the_key() 
     assert_eq!(counts(&lists.decodes[0]), (1, 1), "counted under the key");
     let applied = engine.apply(talks(None, 2));
     applied.expect("a number above the standing one");
-    // Another request holds the first decode: the fewest requests name the
-    // second.
     lists.decodes[0].increment_load();
     let (moved, guard) = called(&answers, ahead, &lists, &classes, SHORT);
     assert!(moved.is_some() && guard.counts(&lists.decodes[1]));
     let counted = [&lists.decodes[0], &lists.decodes[1]].map(counts);
     assert_eq!(counted, [(1, 0), (1, 1)]);
+}
+
+/// `Some` sets a rule for short prompts only. The view then tries `x-chat` before request ID.
+/// `None` gives each binding its own header rule.
+fn keyed_pairs(rule: Option<&str>) -> &'static InProcess {
+    let mut document = sized_pairs();
+    document.view.headers = vec!["x-talk".to_owned(), "x-chat".to_owned()];
+    if let Some(rule) = rule {
+        let key = r#"{"sources":[{"header":"x-chat"},{"rid":true}]}"#;
+        document.view.routing_key = Some(serde_json::from_str(key).expect("a routing key"));
+        let rule = serde_json::from_str(rule).expect("a sessions rule");
+        document.set_rule(1, Some(rule));
+    } else {
+        for (at, header) in ["x-talk", "x-chat"].into_iter().enumerate() {
+            let rule = format!(r#"{{"sticky_header":"{header}"}}"#);
+            let rule = serde_json::from_str(&rule).expect("a sessions rule");
+            document.set_rule(at, Some(rule));
+        }
+    }
+    let catalog = StageRegistry::builtin().asking_by_placing_calls();
+    let spec = AppliedSpec::validate_in(&document, &catalog, &[]);
+    hosted(InProcess::new(spec.expect("the document validates")))
+}
+
+const BOTH: [(&str, &str); 2] = [("x-talk", "t-1"), ("x-chat", "c-1")];
+const TALK_ALONE: [(&str, &str); 1] = [("x-talk", "t-1")];
+const CHAT_ALONE: [(&str, &str); 1] = [("x-chat", "c-1")];
+
+/// With separate rules, only the matched header counts. An unchanged key yields `None`.
+#[test]
+fn a_pairs_two_calls_read_the_routing_key_of_the_binding_each_request_takes() {
+    // Request ID, headers, both prompts, initial key and binding, then the returned key.
+    type Case = (
+        &'static str,
+        &'static dyn HeaderRead,
+        [&'static [u32]; 2],
+        Option<&'static str>,
+        u32,
+        Option<&'static str>,
+    );
+    let engine = keyed_pairs(None);
+    let lists = Lists::of(1, 2);
+    let classes = lists.every();
+    let stated = |tokens: &'static [u32], headers: &'static dyn HeaderRead, id: &'static str| {
+        let pair = lists.under(&classes, &Open);
+        let mut request = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
+        request.prompt.tokens = Some(tokens);
+        request.headers = headers;
+        request.request_id = Some(id);
+        request.decode_again = true;
+        request
+    };
+    let cases: [Case; 7] = [
+        ("long", &BOTH, [LONG, LONG], Some("t-1"), 0, None),
+        ("short", &BOTH, [SHORT, SHORT], Some("c-1"), 1, None),
+        ("plain", &CHAT_ALONE, [LONG, LONG], None, 0, None),
+        ("other-header", &TALK_ALONE, [SHORT, SHORT], None, 1, None),
+        ("cut", &BOTH, [LONG, SHORT], Some("t-1"), 0, Some("c-1")),
+        ("grown", &BOTH, [SHORT, LONG], Some("c-1"), 1, Some("t-1")),
+        (
+            "keyed-late",
+            &CHAT_ALONE,
+            [LONG, SHORT],
+            None,
+            0,
+            Some("c-1"),
+        ),
+    ];
+    for (id, headers, [first, again], key, binding, later) in cases {
+        let asked = stated(first, headers, id);
+        let mut placement = engine.place(&asked).expect("a placement");
+        assert_eq!(placement.routing_key, key, "{id}");
+        let record = engine.explained(id.as_bytes());
+        let record = record.expect("the decision is kept");
+        assert_eq!(record.binding, Some(binding), "{id}");
+        placement.sent(Side::Prefill);
+        let keyed = placement.decode_again_keyed(&stated(again, headers, id));
+        assert_eq!(keyed, Ok(later), "{id}");
+    }
+}
+
+/// With no request ID here, `x-talk` alone supplies no key. Long prompts have no session rule.
+#[test]
+fn a_rule_pins_a_pairs_routing_key_at_both_of_its_calls() {
+    const MISNAMED: [(&str, &str); 1] = [("x-talk", "c-1")];
+    type Case = (
+        &'static str,
+        &'static [u32],
+        &'static dyn HeaderRead,
+        (usize, usize),
+    );
+    let engine = keyed_pairs(Some(r#"{"inflight_cap":65535}"#));
+    let lists = Lists::of(1, 2);
+    let classes = lists.every();
+    let sized = |tokens: &'static [u32], headers: &'static dyn HeaderRead, again: bool| {
+        let pair = lists.under(&classes, &Open);
+        let mut request = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
+        request.prompt.tokens = Some(tokens);
+        request.headers = headers;
+        request.decode_again = again;
+        request
+    };
+    let (named, other) = (&lists.decodes[0], &lists.decodes[1]);
+    other.increment_load();
+    let first = engine.place(&sized(SHORT, &BOTH, false));
+    let mut first = first.expect("a placement");
+    assert_eq!(lists.places(&first), (0, 0));
+    first.sent(Side::Prefill);
+    first.sent(Side::Decode);
+    other.decrement_load();
+    let cases: [Case; 3] = [
+        ("the session's", SHORT, &BOTH, (0, 0)),
+        ("under the other header", SHORT, &MISNAMED, (0, 1)),
+        ("a long prompt's", LONG, &BOTH, (0, 1)),
+    ];
+    for (what, tokens, headers, later) in cases {
+        let request = sized(tokens, headers, true);
+        other.increment_load();
+        let mut placement = engine.place(&request).expect("a placement");
+        assert_eq!(lists.places(&placement), (0, 0), "{what}");
+        placement.sent(Side::Prefill);
+        other.decrement_load();
+        named.increment_load();
+        assert_eq!(placement.decode_again(&request), Ok(()), "{what}");
+        assert_eq!(lists.places(&placement), later, "{what}");
+        named.decrement_load();
+    }
 }

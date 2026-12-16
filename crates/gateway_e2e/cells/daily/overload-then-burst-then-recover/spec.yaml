@@ -1,0 +1,10 @@
+# Requests go to the workers in turn, among those under the overload
+# thresholds.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter: [not-overloaded]
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    profile: default

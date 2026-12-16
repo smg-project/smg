@@ -89,14 +89,22 @@ def launch(ours: argparse.Namespace, server_argv: list[str]) -> int:
     return run(prepare_server_args(server_argv), ours.zmq_handshake_address, ours.zmq_engine_index)
 
 
-def run(server_args: Any, handshake_address: str, engine_index: int = 0) -> int:
+def run(server_args: Any, handshake_address: str | None, engine_index: int = 0) -> int:
     """Run the scheduler ranks headless on prepared server args until they
     exit or a signal arrives; returns the process exit code. The Rust servicer
     starts the ranks the same way from its own process
     (:func:`smg_grpc_servicer.sglang.rust.launch_scheduler_ranks`); this
-    standalone form keeps a supervisor of its own."""
-    os.environ[HANDSHAKE_ENV] = handshake_address
-    os.environ[ENGINE_INDEX_ENV] = str(engine_index)
+    standalone form keeps a supervisor of its own. When ``handshake_address``
+    is ``None`` (a multi-node follower with no rank-zero schedulers), the ZMQ
+    plugin stays inactive and only grammar attribution is enabled."""
+    from smg_grpc_servicer.sglang import GRAMMAR_ATTRIBUTION_ENV
+
+    if handshake_address is None:
+        os.environ.pop(HANDSHAKE_ENV, None)
+        os.environ.setdefault(GRAMMAR_ATTRIBUTION_ENV, "1")
+    else:
+        os.environ[HANDSHAKE_ENV] = handshake_address
+        os.environ[ENGINE_INDEX_ENV] = str(engine_index)
 
     from sglang.srt.entrypoints.engine import Engine, _set_envs_and_config
     from sglang.srt.managers.scheduler import run_scheduler_process
@@ -105,12 +113,14 @@ def run(server_args: Any, handshake_address: str, engine_index: int = 0) -> int:
     from sglang.srt.server_args import PortArgs
     from sglang.srt.utils import configure_logger, kill_process_tree
 
+    from smg_grpc_servicer.rust_lifecycle import ensure_spawn_start_method
     from smg_grpc_servicer.sglang.rust import start_bootstrap_server
     from smg_grpc_servicer.sglang.scheduler_launcher import terminate_scheduler_processes
 
     configure_logger(server_args)
     server_args.resolve_once()
     _set_envs_and_config(server_args)
+    ensure_spawn_start_method("SGLang scheduler")
     load_plugins()
     server_args.check_server_args()
     # This process fills the tokenizer manager's role for argument resolution

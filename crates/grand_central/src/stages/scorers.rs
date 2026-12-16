@@ -23,7 +23,7 @@ use crate::{
     tracking::{
         dispatch_credit::DispatchCredit,
         lease::{EventKind, EventSet, Lease, Membership, Outcome, ReleaseReason, Side, Signal},
-        rank_credit::{Credits, DispatchCounts, HeldCredit, RankCredit, RankTable, SendSize},
+        rank_credit::{Credits, DispatchCounts, HeldCredit, RankCredit, RankRows, SendSize},
     },
 };
 
@@ -170,6 +170,10 @@ impl<S: ReadsLoad> Scorer for WithLoadReportAgeLimit<S> {
         self.stage.front_wise()
     }
 
+    fn orders_by_its_rows(&self) -> bool {
+        self.stage.orders_by_its_rows()
+    }
+
     fn owns(&self) -> bool {
         self.stage.owns()
     }
@@ -289,6 +293,12 @@ impl Scorer for LeastRequests {
         true
     }
 
+    // It costs the rows it is handed by their counts in flight: no fact of
+    // the request ([`RequestFacts::in_flight`] reads a row).
+    fn reads_request(&self) -> bool {
+        false
+    }
+
     fn score(
         &self,
         facts: &RequestFacts<'_>,
@@ -362,6 +372,13 @@ impl Scorer for FewestSessions {
     // Scores by the sessions a row holds: a late count moves the pick.
     fn refuses_by_reports(&self) -> bool {
         false
+    }
+
+    /// The rows a picker drew are scored among themselves: each row's
+    /// count of session keys is read off that row alone, and the scores
+    /// are normalized over the rows handed.
+    fn row_wise(&self) -> bool {
+        true
     }
 
     fn score(
@@ -447,15 +464,21 @@ impl ResidentWork {
         let reported = u64::from(r.running) + u64::from(r.queued);
         let unaccounted = u64::from(in_flight).saturating_sub(reported + credit_requests);
         let resident = r.resident_tokens as f32;
-        let mean_context = if reported > 0 {
-            resident / reported as f32
+        // Most reports count every request in flight: their rows divide nothing.
+        let unaccounted_work = if unaccounted > 0 {
+            let mean_context = if reported > 0 {
+                resident / reported as f32
+            } else {
+                self.mean_prefill_tokens as f32
+            };
+            unaccounted as f32 * mean_context
         } else {
-            self.mean_prefill_tokens as f32
+            0.0
         };
         let requests = reported + credit_requests + unaccounted;
         resident
             + credit_tokens as f32
-            + unaccounted as f32 * mean_context
+            + unaccounted_work
             + self.request_tokens as f32 * requests as f32
     }
 }
@@ -510,7 +533,7 @@ impl ResidentWork {
     #[inline(always)]
     fn cost_reported(
         &self,
-        tally: &RankTable,
+        ranks: RankRows<'_>,
         row: &Candidate,
         report: Option<&LoadRow>,
         in_flight: impl FnOnce() -> u32,
@@ -519,7 +542,7 @@ impl ResidentWork {
         let Some(r) = report else {
             return PENDING;
         };
-        let credit = tally.get(&(row.id, row.dp_rank));
+        let credit = ranks.get(&(row.id, row.dp_rank));
         let HeldCredit { tokens, requests } = credit.map_or(HeldCredit::NONE, |since| {
             // A row whose release has no work loads its oldest instant
             // and the word: the release is a call.
@@ -562,9 +585,10 @@ impl ResidentWork {
     ) -> usize {
         let mut reporting = 0usize;
         let tally = self.credits.tally.load();
+        let ranks = tally.rows();
         for (slot, &i) in out.iter_mut().zip(kept) {
             let c = &candidates[i as usize];
-            *slot = self.cost_reported(&tally, c, load(c), || c.in_flight, &mut reporting);
+            *slot = self.cost_reported(ranks, c, load(c), || c.in_flight, &mut reporting);
         }
         reporting
     }
@@ -623,6 +647,13 @@ impl Scorer for ResidentWork {
         true
     }
 
+    /// Yes: a row with no report, or whose report counts no resident
+    /// tokens, costs the best row that counts them, and its own requests
+    /// in flight on top.
+    fn orders_by_its_rows(&self) -> bool {
+        true
+    }
+
     fn score(
         &self,
         facts: &RequestFacts<'_>,
@@ -669,6 +700,11 @@ impl ReadsLoad for ResidentWork {
 
 /// The sum of a row's named fields times their coefficients. Rows within
 /// the cost margin of the least cost share the top score.
+///
+/// It stands on the engine's list of the scorers that only score
+/// (`ONLY_SCORES`): its score writes nothing that is read later, it hears
+/// no lease, refuses no row by a report, states no scope and owns no
+/// request.
 #[derive(Debug)]
 pub struct LeastCost {
     terms: Coefficients,
@@ -862,6 +898,14 @@ impl Scorer for LeastCost {
         true
     }
 
+    /// Yes where the stage prices a row left open over the least kept sum,
+    /// or ties the rows within a margin of the least cost: either sets a
+    /// row against the least cost of the rows handed. With no margin and
+    /// no such price each row's sum is its own, spread between the ends.
+    fn orders_by_its_rows(&self) -> bool {
+        self.request_cost.is_some() || self.margin.absolute > 0.0 || self.margin.relative > 0.0
+    }
+
     fn needs(&self) -> Needs {
         Needs {
             loads: self.loads,
@@ -924,6 +968,10 @@ impl Scorer for LeastCostWithDispatches {
 
     fn row_wise(&self) -> bool {
         self.cost.row_wise()
+    }
+
+    fn orders_by_its_rows(&self) -> bool {
+        self.cost.orders_by_its_rows()
     }
 
     // A report ends the sends before it, so the sends need the reports
@@ -1023,6 +1071,10 @@ impl Scorer for LeastCostSignals {
 
     fn row_wise(&self) -> bool {
         self.cost.row_wise()
+    }
+
+    fn orders_by_its_rows(&self) -> bool {
+        self.cost.orders_by_its_rows()
     }
 
     // A report ends the sends before it, so the sends need the reports

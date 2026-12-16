@@ -1,0 +1,10 @@
+# One profile and no bindings: its picker draws two workers and takes the
+# one with fewer requests in flight, the shorter expected wait between
+# equal counts. The filter leaves out a worker over the overload
+# thresholds.
+apiVersion: smg.policy/v1
+profiles:
+  two:
+    filter: [not-overloaded]
+    score: [least-load]
+    pick: power-of-two-count-first

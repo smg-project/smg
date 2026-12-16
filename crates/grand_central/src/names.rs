@@ -14,9 +14,6 @@ use std::{
 /// same name reuses the allocation.
 pub(crate) fn intern(name: &str) -> &'static str {
     static NAMES: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
-    // A case's count of calls: only this function sees every call.
-    #[cfg(test)]
-    tests::ASKED.with(|asked| asked.set(asked.get() + 1));
     let names = NAMES.get_or_init(|| Mutex::new(HashSet::new()));
     let mut guard = names
         .lock()
@@ -39,12 +36,6 @@ pub(crate) fn intern(name: &str) -> &'static str {
 #[cfg(feature = "in-process")]
 pub(crate) fn numbered(name: &str) -> Option<NonZeroU16> {
     static NUMBERED: OnceLock<Mutex<Numbered>> = OnceLock::new();
-    // A case's word that the numbers are spent: only this function sees
-    // every call, and no case can spend them beside the others.
-    #[cfg(test)]
-    if tests::SPENT.with(std::cell::Cell::get) {
-        return None;
-    }
     let numbered = NUMBERED.get_or_init(Mutex::default);
     let mut numbered = numbered.lock().unwrap_or_else(PoisonError::into_inner);
     number_among(&mut numbered, name)

@@ -1,0 +1,17 @@
+# A canary of 50 percent. A request with a routing key draws by the key's
+# hash, so each key's requests take one side, run after run.
+apiVersion: smg.policy/v1
+view:
+  routing_key:
+    sources: [{ header: x-conv }]
+profiles:
+  stable:
+    pick: round-robin
+  next:
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    profile: stable
+    canary:
+      profile: next
+      percent: 50

@@ -120,6 +120,7 @@ impl BuildStage for MessageRequestBuildingStage {
             ));
         };
 
+        let generation_prompt = processed_messages.generation_prompt;
         let continued_final_message = processed_messages.continued_final_message;
         let provider = ctx
             .state
@@ -133,6 +134,7 @@ impl BuildStage for MessageRequestBuildingStage {
                 utils::messages_reasoning_starts_in_prefill_for(
                     &messages_request,
                     provider,
+                    generation_prompt,
                     continued_final_message,
                     tokenizer,
                 )
@@ -200,7 +202,7 @@ impl BuildStage for MessageRequestBuildingStage {
             multimodal_data,
             self.settings,
         )?;
-        spec.reasoning_in_prefill = require_reasoning;
+
         spec.prompt_tokens = prompt_tokens;
         // The selected worker's window, for the stop reason of a `length`
         // finish (`MessagesResponseSpec::length_stop_reason`).
@@ -210,7 +212,7 @@ impl BuildStage for MessageRequestBuildingStage {
             .as_ref()
             .and_then(|workers| selection_context_length(workers, &ctx.input.model_id));
         spec.symphony = assignment;
-        spec.parser_names.clone_from(&ctx.state.parser_names);
+        spec.stop_rest.clone_from(&ctx.state.response.stop_rest);
         Ok(BuildOutput {
             plan,
             spec: ResponseSpec::Messages(spec),

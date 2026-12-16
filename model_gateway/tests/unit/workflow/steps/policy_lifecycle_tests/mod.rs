@@ -53,7 +53,7 @@ fn app_context() -> Arc<AppContext> {
     if ENGINE_ON.get() {
         return engine_on::app_context(config);
     }
-    app_context_for_tests(config, Arc::new(WorkerRegistry::new()), None)
+    app_context_for_tests(config, Arc::new(WorkerRegistry::new()))
 }
 
 fn worker(url: &str, model: &str) -> Arc<dyn Worker> {
@@ -562,12 +562,20 @@ async fn dial_pooled_encode_connection(
     use std::time::Duration;
 
     use smg_grpc_client::tokenspeed_encoder::tokenspeed_encoder_proto::EncodeRequest;
+    use smg_worker::worker::EngineDial;
 
-    use crate::routers::grpc::backend_client::send_tokenspeed_encode_rpc;
+    use crate::routers::{
+        common::placement::CountAtSend, grpc::backend_client::send_tokenspeed_encode_rpc,
+    };
 
     let send = tokio::time::timeout(
         Duration::from_millis(200),
-        send_tokenspeed_encode_rpc(url.to_string(), EncodeRequest::default()),
+        send_tokenspeed_encode_rpc(
+            url,
+            EngineDial::default(),
+            EncodeRequest::default(),
+            CountAtSend::default(),
+        ),
     );
     let accept = tokio::time::timeout(Duration::from_secs(2), listener.accept());
     let (_, dialled) = tokio::join!(send, accept);
@@ -575,6 +583,16 @@ async fn dial_pooled_encode_connection(
         .expect("the client dials inside its bound")
         .expect("the dialled connection");
     pooled
+}
+
+fn ranked_encoder(url: &str) -> Arc<dyn Worker> {
+    Arc::new(
+        BasicWorkerBuilder::new(url)
+            .model(ModelCard::new("vision"))
+            .connection_mode(ConnectionMode::Grpc)
+            .dp_config(1, 2)
+            .build(),
+    )
 }
 
 #[tokio::test]
@@ -588,7 +606,7 @@ async fn a_removal_closes_the_encode_connection_pooled_to_its_worker() {
         .expect("a loopback listener");
     let url = format!("grpc://{}", listener.local_addr().expect("its address"));
     let app_context = app_context();
-    let encoder = worker(&url, "vision");
+    let encoder = ranked_encoder(&url);
     register(&app_context, Arc::clone(&encoder), "random").await;
     let mut pooled = dial_pooled_encode_connection(&listener, &url).await;
     // Open before the removal (past the client preface), so the close below
@@ -681,17 +699,18 @@ async fn a_mesh_removal_closes_the_pooled_encode_connection(tokenizer_autoload_o
         .round_robin_policy()
         .disable_tokenizer_autoload(tokenizer_autoload_off)
         .build_unchecked();
-    let app_context = app_context_for_tests(config, Arc::new(WorkerRegistry::new()), None);
+    let app_context = app_context_for_tests(config, Arc::new(WorkerRegistry::new()));
     spawn_worker_event_reactions(&app_context);
+    let encoder = ranked_encoder(&url);
     app_context
         .worker_registry
         .on_remote_worker_state(&RemoteWorkerState {
             worker_id: "peer-encoder".to_string(),
             model_id: "vision".to_string(),
-            url: url.clone(),
+            url: encoder.url().to_owned(),
             health: true,
             version: 1,
-            spec: vec![],
+            spec: serde_json::to_vec(&encoder.metadata().spec).expect("the ranked worker"),
         });
     let mut pooled = dial_pooled_encode_connection(&listener, &url).await;
     let mut preface = Vec::new();
@@ -745,7 +764,7 @@ async fn a_worker_imported_again_under_its_url_keeps_its_pooled_encode_connectio
         .round_robin_policy()
         .disable_tokenizer_autoload(true)
         .build_unchecked();
-    let app_context = app_context_for_tests(config, Arc::new(WorkerRegistry::new()), None);
+    let app_context = app_context_for_tests(config, Arc::new(WorkerRegistry::new()));
     spawn_worker_event_reactions(&app_context);
     let import = |worker_id: &str| RemoteWorkerState {
         worker_id: worker_id.to_string(),

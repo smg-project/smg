@@ -1,19 +1,10 @@
-//! The completion stream's first token reaches the connection before the
-//! reading runs on into a burst, with the one yield of its hand-off (the
-//! stream's first frame is the first token's, so the body's own yield after
-//! it makes the two); and a chunk the tokenizer cannot decode after the first
-//! frame fails the stream as the chat stream does, after the chunks written
-//! ahead of it have left: the loop flushes what it wrote since its last frame
-//! before it returns the failure; and the finish of the open choices at the
-//! engine's end, the stream's third exit, flushes the same way ahead of a
-//! later choice's failed finish; and a batched request's later prompt, whose
-//! first-token frame is not the body's first frame, gets the two yields of
-//! its hand-off, so that frame too reaches the connection before the burst
-//! behind it is read, whether the body's first frame was an earlier prompt's
-//! first token, its finish with no token ahead of it, or the chunk writer's
-//! own send of its first chunk past the flush size, whose hand-off the
-//! writer's path pays itself: the burst behind that chunk is decoded only
-//! once the connection holds the frame.
+//! Deliver each prompt's first token to the connection before reading the burst behind it.
+//! The body contributes one yield after its first frame, which any first flush can claim,
+//! even a finish without tokens. A first token in that frame needs one hand-off yield.
+//! Any later first-token frame needs two, as in Messages, whose first frame precedes the token.
+//!
+//! As in chat, flush buffered chunks before returning a decode failure after the first frame.
+//! The same ordering applies if finishing an open choice fails at the engine's end.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -44,7 +35,6 @@ fn completion_spec() -> CompletionResponseSpec {
     CompletionResponseSpec::new(&request, Vec::new())
 }
 
-/// [`completion_spec`] with the prompt echoed in front of the first text.
 fn completion_spec_with_echo() -> CompletionResponseSpec {
     let request: openai_protocol::completion::CompletionRequest = serde_json::from_value(json!({
         "model": "eof-test", "prompt": "test", "stream": true, "max_tokens": 16, "echo": true
@@ -53,7 +43,6 @@ fn completion_spec_with_echo() -> CompletionResponseSpec {
     CompletionResponseSpec::new(&request, Vec::new())
 }
 
-/// The text of the completion events in the SSE frames, in order.
 fn text_of(frames: &[Bytes]) -> String {
     frames
         .iter()
@@ -69,9 +58,7 @@ fn text_of(frames: &[Bytes]) -> String {
         .collect()
 }
 
-/// The later prompt of a batched completion: nothing until its gate opens,
-/// then its first token with a burst (two more tokens and its finish) ready
-/// behind it. Returns the gate's sender, the stream and the server task.
+/// Opening the gate releases the later prompt's first token and its whole burst together.
 async fn later_prompt_stream() -> (oneshot::Sender<()>, ProtoStream, JoinHandle<()>) {
     let (later_tx, later) = oneshot::channel();
     let (later_stream, later_server) = staged_stream(
@@ -90,10 +77,7 @@ async fn later_prompt_stream() -> (oneshot::Sender<()>, ProtoStream, JoinHandle<
     (later_tx, later_stream, later_server)
 }
 
-/// The reading of a batched completion's two prompts, run together as the
-/// fan-out of a batched request runs its units: the first prompt under
-/// `first_spec` with `prompt_text` as its prompt, the later prompt under the
-/// plain spec, the two sharing the body's first frame.
+/// As in batch fan-out, both prompts share the body's first-frame flag.
 async fn two_prompt_reading(
     first_stream: ProtoStream,
     first_spec: CompletionResponseSpec,
@@ -102,7 +86,7 @@ async fn two_prompt_reading(
     tokenizer: Arc<dyn Tokenizer>,
     tx: SseSender,
 ) -> ReadingEnd {
-    let processor = processor(false);
+    let processor = processor();
     let spec = completion_spec();
     let body_first_frame = AtomicBool::new(false);
     let outcomes = try_join_all([
@@ -134,11 +118,7 @@ async fn two_prompt_reading(
     ReadingEnd::Complete
 }
 
-/// Open the gate of [`later_prompt_stream`]'s prompt and read its hand-off on
-/// `body`: its first-token frame (`x`) leaves alone, the pull after it is
-/// pending (the second yield of the hand-off, so the connection writes the
-/// frame before the reading runs on into the burst), and the pull after that
-/// is the burst behind it (`y`, `z`) as one frame.
+/// The second yield leaves a pull pending so the connection can write `x` before the burst.
 async fn a_later_prompts_first_token_yields_twice(
     body: &mut DrivenBody,
     gate: oneshot::Sender<()>,
@@ -170,17 +150,10 @@ async fn a_later_prompts_first_token_yields_twice(
     );
 }
 
-/// The first token's frame reaches the connection before the reading runs on
-/// into a burst: the stream's first frame is the first token's, so the body's
-/// own yield after it and the one yield of the packed read's hand-off give
-/// the connection its pending pull, and the pull after that is the burst's
-/// frame. A second yield at the hand-off (the Messages stream's, whose first
-/// frame is not the first token's) would make that pull pending as well: two
-/// polls per request for nothing on this stream.
+/// A second hand-off yield would leave the pull meant for the burst pending too.
 #[tokio::test]
 async fn the_first_tokens_frame_is_pending_to_the_connection_before_the_burst_is_read_on_the_completion_stream(
 ) {
-    // Four chunks ready at once: the first token, then a burst behind it.
     let (stream, server) = scripted_stream(
         vec![
             chunk(0, "a"),
@@ -193,7 +166,7 @@ async fn the_first_tokens_frame_is_pending_to_the_connection_before_the_burst_is
     )
     .await;
     let (tx, rx) = driven_channel();
-    let processor = processor(false);
+    let processor = processor();
     let spec = completion_spec();
     let reading = async move {
         let result = processor
@@ -223,16 +196,11 @@ async fn the_first_tokens_frame_is_pending_to_the_connection_before_the_burst_is
         first.contains(r#""text":"a""#) && !first.contains(r#""text":"b""#),
         "the body's first frame is the first token's, alone: {first}"
     );
-    // The pull after it: pending (the body's own yield after its first
-    // frame), so the connection writes the first token's frame before the
-    // reading runs on.
     let next = pull(&mut body).await;
     assert!(
         next.is_pending(),
         "the pull after the first token's frame must be pending, not a frame: {next:?}"
     );
-    // The pull after that: the burst's frame, the reading having yielded
-    // once at the hand-off. Pending here would be a second yield.
     let next = pull(&mut body).await;
     let Poll::Ready(Some(Ok(burst))) = next else {
         panic!("the pull after the pending one is the burst's frame: {next:?}");
@@ -250,15 +218,11 @@ async fn the_first_tokens_frame_is_pending_to_the_connection_before_the_burst_is
     server.abort();
 }
 
-/// A chunk the tokenizer cannot decode after the first frame fails the
-/// stream, and every chunk written ahead of it reaches the client first: the
-/// second chunk, buffered behind the first token's frame because the failing
-/// chunk was ready in the same poll, is flushed before the loop returns.
+/// The second chunk must still be buffered when decoding fails, so make both chunks after
+/// the first frame ready in the same poll.
 #[tokio::test]
 async fn a_chunk_that_fails_to_decode_after_the_first_frame_flushes_the_chunks_written_ahead_of_it()
 {
-    // The first token on its own; then, once its frame left, a second chunk
-    // and a chunk no tokenizer decodes, ready together.
     let (gate, gated) = oneshot::channel();
     let (stream, server) = staged_stream(
         vec![
@@ -277,7 +241,7 @@ async fn a_chunk_that_fails_to_decode_after_the_first_frame_flushes_the_chunks_w
     .await;
     let spec = completion_spec();
     let (tx, mut rx) = sse_channel();
-    let processor = processor(false);
+    let processor = processor();
     let reading = async {
         let result = processor
             .process_completion_streaming_chunks(
@@ -297,8 +261,6 @@ async fn a_chunk_that_fails_to_decode_after_the_first_frame_flushes_the_chunks_w
     };
     let reader = async {
         let mut frames = Vec::new();
-        // The first token's frame: the reader opens the gate only after it
-        // left.
         frames.push(rx.recv().await.expect("a frame").expect("a write"));
         gate.send(()).expect("the reader waits at the gate");
         while let Some(frame) = rx.recv().await {
@@ -322,12 +284,8 @@ async fn a_chunk_that_fails_to_decode_after_the_first_frame_flushes_the_chunks_w
     );
 }
 
-/// The character tokenizer, except that it HOLDS the surrogate id at the
-/// step, plain or eager (into the decode window, no text, no error),
-/// instead of failing it:
-/// the finish then decodes the window, as the production finish does, and
-/// fails there. The one way to reach the finish's failure exit with every
-/// chunk read, since the character tokenizer fails such an id at the read.
+/// `CharacterTokenizer` would reject the surrogate while reading. Both plain and eager steps
+/// must keep it in the decode window without text or error so only the finish fails.
 #[derive(Default)]
 struct HoldsAnUndecodableId {
     inner: CharacterTokenizer,
@@ -407,14 +365,8 @@ impl Tokenizer for HoldsAnUndecodableId {
     }
 }
 
-/// The third exit: at the engine's end without a `Complete`, the open
-/// choices finish in order and their tails are written into the buffer;
-/// a later choice's failed finish returns the failure with the earlier
-/// choice's tail already written. The flush ahead of the failure sends it,
-/// as the read's two exits send theirs: two choices, choice 0's tail held by
-/// a stop-sequence prefix, choice 1 holding an id no tokenizer decodes until
-/// its finish, and the client reads choice 0's tail before the error ends
-/// the stream.
+/// Without a `Complete`, open choices finish in order. The stop prefix holds `q` until choice 0
+/// finishes, leaving it buffered when choice 1 fails.
 #[tokio::test]
 async fn a_failed_finish_of_a_later_choice_flushes_the_earlier_choice_s_tail_written_ahead_of_it() {
     let (stream, server) = staged_stream(
@@ -436,7 +388,7 @@ async fn a_failed_finish_of_a_later_choice_flushes_the_earlier_choice_s_tail_wri
     .expect("a two-choice completion request");
     let spec = CompletionResponseSpec::new(&request, Vec::new());
     let (tx, mut rx) = sse_channel();
-    let processor = processor(false);
+    let processor = processor();
     let reading = async {
         let result = processor
             .process_completion_streaming_chunks(
@@ -483,17 +435,9 @@ async fn a_failed_finish_of_a_later_choice_flushes_the_earlier_choice_s_tail_wri
     );
 }
 
-/// A batched request's units share one body, whose own yield follows its
-/// first frame only: that frame is the first prompt's first token, so a later
-/// prompt's first-token frame is not the body's first and its hand-off yields
-/// twice, as the Messages stream's does: the pull after that frame is pending
-/// (the connection writes it) and the pull after that is its burst. One yield
-/// short, with every unit on the one-yield path, the reading runs on into the
-/// burst and the later prompt's first token reaches the client behind it.
 #[tokio::test]
 async fn a_later_prompts_first_token_is_pending_to_the_connection_before_its_burst_on_a_batched_completion_stream(
 ) {
-    // The first prompt: its first token at once, its end held back.
     let (first_end_tx, first_end) = oneshot::channel();
     let (first_stream, first_server) = gated_stream(
         vec![chunk(0, "a")],
@@ -523,16 +467,11 @@ async fn a_later_prompts_first_token_is_pending_to_the_connection_before_its_bur
         first.contains(r#""text":"a""#),
         "the body's first frame is the first prompt's first token: {first}"
     );
-    // The pull after the body's first frame: pending, the body's own yield.
     let next = pull(&mut body).await;
     assert!(
         next.is_pending(),
         "the pull after the body's first frame must be pending: {next:?}"
     );
-    // The later prompt's messages are ready: its first token's frame leaves
-    // alone and its hand-off yields twice (the body's own yield went with its
-    // first frame), so the connection writes the frame before the reading
-    // runs on into the burst.
     a_later_prompts_first_token_yields_twice(&mut body, later_tx).await;
     first_end_tx.send(()).expect("the first prompt's end");
     let rest: Vec<_> = body.collect().await;
@@ -544,16 +483,9 @@ async fn a_later_prompts_first_token_is_pending_to_the_connection_before_its_bur
     later_server.abort();
 }
 
-/// An earlier prompt that completes with no token (an immediate stop) hands
-/// the body its first frame all the same, the finish's: a later prompt's
-/// first-token frame is then not the body's first and its hand-off yields
-/// twice, the pull after it pending and the pull after that its burst. The
-/// claim of the body's first frame is made at a unit's first flush of any
-/// kind, not at a first token's alone.
 #[tokio::test]
 async fn an_earlier_prompts_token_less_finish_is_the_bodys_first_frame_and_a_later_prompts_first_token_yields_twice(
 ) {
-    // The first prompt: a Complete with no Chunk ahead of it.
     let (first_stream, first_server) = scripted_stream(vec![complete(0, "stop")], "0").await;
     let (later_tx, later_stream, later_server) = later_prompt_stream().await;
     let (tx, rx) = driven_channel();
@@ -576,14 +508,11 @@ async fn an_earlier_prompts_token_less_finish_is_the_bodys_first_frame_and_a_lat
         first.contains(r#""finish_reason":"stop""#) && !first.contains(r#""text":"x""#),
         "the body's first frame is the first prompt's finish, with no token: {first}"
     );
-    // The pull after the body's first frame: pending, the body's own yield.
     let next = pull(&mut body).await;
     assert!(
         next.is_pending(),
         "the pull after the body's first frame must be pending: {next:?}"
     );
-    // The later prompt's hand-off yields twice, the body's first frame having
-    // been the earlier prompt's finish.
     a_later_prompts_first_token_yields_twice(&mut body, later_tx).await;
     let rest: Vec<_> = body.collect().await;
     assert!(
@@ -594,10 +523,8 @@ async fn an_earlier_prompts_token_less_finish_is_the_bodys_first_frame_and_a_lat
     later_server.abort();
 }
 
-/// The character tokenizer, counting the tokens it decoded (`decoded`): a
-/// test reads how far the reading got when the body handed a frame out.
-/// `eager` counts the eager steps alone; `byte_fallback` is what it says of
-/// its vocabulary.
+/// Read the counters at frame delivery to detect read-ahead. `decoded` includes eager steps.
+/// `eager` counts only those steps. `byte_fallback` reports the vocabulary's fallback policy.
 #[derive(Default)]
 pub(super) struct CountsDecodedTokens {
     inner: CharacterTokenizer,
@@ -607,7 +534,6 @@ pub(super) struct CountsDecodedTokens {
 }
 
 impl CountsDecodedTokens {
-    /// One whose vocabulary says it falls back to bytes.
     pub(super) fn with_byte_fallback() -> Self {
         Self {
             byte_fallback: true,
@@ -689,21 +615,11 @@ impl Tokenizer for CountsDecodedTokens {
     }
 }
 
-/// An earlier prompt whose first chunk is past the flush size (the echo of a
-/// long prompt in front of its first token) leaves through the chunk writer's
-/// own send, with no flush of the read's: that frame is the body's first all
-/// the same, so a later prompt's first-token frame is not and its hand-off
-/// yields twice, the pull after it pending and the pull after that its burst;
-/// the earlier prompt's own first token went with its first frame, so no
-/// hand-off is paid on its second. The writer's send pays that frame's
-/// hand-off itself: the burst ready behind the first chunk is decoded only
-/// once the connection holds the frame, and leaves as the frame after it.
+/// An oversized echo makes the writer send the first token without a reader flush. The writer
+/// must yield there so the next chunk needs no first-token hand-off.
 #[tokio::test]
 async fn an_earlier_prompts_echo_past_the_flush_size_is_the_bodys_first_frame_and_a_later_prompts_first_token_yields_twice(
 ) {
-    // The first prompt: a long prompt echoed in front of its first token, so
-    // the first chunk's text alone fills the writer's buffer past its flush
-    // size, with a burst ready behind that chunk; its end held back.
     let prompt_text = "p".repeat(CHUNK_FLUSH_BYTES + 1);
     let (first_end_tx, first_end) = oneshot::channel();
     let (first_stream, first_server) = gated_stream(
@@ -715,8 +631,6 @@ async fn an_earlier_prompts_echo_past_the_flush_size_is_the_bodys_first_frame_an
     .await;
     let (later_tx, later_stream, later_server) = later_prompt_stream().await;
     let (tx, rx) = driven_channel();
-    // The tokenizer counts the tokens decoded: how far the reading got when
-    // the body handed a frame out.
     let tokenizer = Arc::new(CountsDecodedTokens::default());
     let decoding = Arc::clone(&tokenizer);
     let reading = two_prompt_reading(
@@ -742,21 +656,16 @@ async fn an_earlier_prompts_echo_past_the_flush_size_is_the_bodys_first_frame_an
             && !first.contains(r#""text":"b""#),
         "the body's first frame is the first prompt's echo and first token, past the flush size, alone: {first_len} bytes"
     );
-    // The writer's send of that frame paid its hand-off: the burst behind the
-    // first chunk is not decoded until the connection holds the frame.
     assert_eq!(
         tokenizer.decoded.load(Ordering::Relaxed),
         1,
         "only the first chunk's token is decoded when the body hands the first frame out"
     );
-    // The pull after the body's first frame: pending, the body's own yield.
     let next = pull(&mut body).await;
     assert!(
         next.is_pending(),
         "the pull after the body's first frame must be pending: {next:?}"
     );
-    // The pull after that: the burst behind the first chunk, as one frame
-    // (one yield at the writer's hand-off, the body's own made the second).
     let next = pull(&mut body).await;
     let Poll::Ready(Some(Ok(burst))) = next else {
         panic!("the pull after the pending one is the first prompt's burst: {next:?}");
@@ -768,8 +677,6 @@ async fn an_earlier_prompts_echo_past_the_flush_size_is_the_bodys_first_frame_an
             && !burst.contains(r#""text":"x""#),
         "the chunks ready behind the first prompt's first chunk share a frame: {burst}"
     );
-    // The later prompt's hand-off yields twice, the body's first frame having
-    // been the earlier prompt's.
     a_later_prompts_first_token_yields_twice(&mut body, later_tx).await;
     first_end_tx.send(()).expect("the first prompt's end");
     let rest: Vec<_> = body.collect().await;

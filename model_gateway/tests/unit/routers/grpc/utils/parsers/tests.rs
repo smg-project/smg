@@ -6,13 +6,9 @@ use smg_worker::identity::basic::WorkerType;
 use super::*;
 use crate::routers::grpc::{
     backend_client::BasicWorkerBuilder,
-    testing::{forced_call_on_a_thinking_prompt, worker},
+    testing::worker,
     utils::{chat_utils, message_utils},
 };
-
-/// A parser that registers a reasoning prefix, so a forced call on a
-/// thinking prompt takes the shape the worker's engine needs.
-const PARSER: &str = "glm47_moe";
 
 /// The worker's constrained-decoding policy comes off its spec first, then
 /// its `constrained_decoding` label; the decode worker's under PD; a
@@ -162,107 +158,30 @@ fn the_structural_tag_vocabulary_follows_the_label_of_the_decode_worker() {
 /// starts the grammar; no selection, no label or another value is unknown.
 #[test]
 fn grammar_start_comes_from_the_workers_label() {
-    assert_eq!(grammar_start_for(None), GrammarStart::Unknown);
-    assert_eq!(grammar_start_for(Some(&worker(&[]))), GrammarStart::Unknown);
+    assert_eq!(WorkerDecoding::of(None).start, GrammarStart::Unknown);
     assert_eq!(
-        grammar_start_for(Some(&worker(&[(
+        WorkerDecoding::of(Some(&worker(&[]))).start,
+        GrammarStart::Unknown
+    );
+    assert_eq!(
+        WorkerDecoding::of(Some(&worker(&[(
             "constrained_decoding_start",
             "after_reasoning"
-        )]))),
+        )])))
+        .start,
         GrammarStart::AfterReasoning
     );
     assert_eq!(
-        grammar_start_for(Some(&worker(&[(
+        WorkerDecoding::of(Some(&worker(&[(
             "constrained_decoding_start",
             "first_token"
-        )]))),
+        )])))
+        .start,
         GrammarStart::FirstToken
     );
     assert_eq!(
-        grammar_start_for(Some(&worker(&[("constrained_decoding_start", "later")]))),
+        WorkerDecoding::of(Some(&worker(&[("constrained_decoding_start", "later")]))).start,
         GrammarStart::Unknown
-    );
-}
-
-/// A forced call's tag on a thinking prompt takes the shape the selected
-/// worker's engine needs: the bare calls behind a reasoning parser's gate,
-/// the thought block then the calls from the first token, and the
-/// free-text prefix it was built with where the worker does not say.
-#[test]
-fn tool_constraints_take_the_shape_the_workers_engine_needs() {
-    let factory = ToolParserFactory::new();
-    let parser = Some(PARSER);
-    let built = forced_call_on_a_thinking_prompt(&factory, PARSER);
-    let built_tag: Value = serde_json::from_str(&built.1).unwrap();
-    assert_eq!(built_tag["format"]["type"], "sequence");
-
-    let shape = |labels: &[(&str, &str)]| -> (Value, bool) {
-        let (shaped, first_token) = tool_constraints_for_worker(
-            &factory,
-            parser,
-            Some(built.clone()),
-            Some(&worker(labels)),
-        )
-        .unwrap();
-        let (kind, value) = shaped.expect("the constraint stays");
-        assert_eq!(kind, "structural_tag");
-        (serde_json::from_str(&value).unwrap(), first_token)
-    };
-    let (deferred, led) = shape(&[("constrained_decoding_start", "after_reasoning")]);
-    assert!(!led, "nothing led the bare calls");
-    assert_eq!(
-        deferred["format"]["type"], "triggered_tags",
-        "nothing precedes the calls: {deferred}"
-    );
-    assert_eq!(deferred["format"]["at_least_one"], true);
-    let (first_token, led) = shape(&[("constrained_decoding_start", "first_token")]);
-    assert!(led, "the thought block led the calls for the first token");
-    assert_eq!(first_token["format"]["type"], "sequence");
-    assert_eq!(first_token["format"]["elements"][0]["type"], "tag");
-    assert_eq!(first_token["format"]["elements"][0]["end"], "</think>");
-    assert_eq!(
-        first_token["format"]["elements"][1],
-        built_tag["format"]["elements"][1]
-    );
-    assert_eq!(
-        shape(&[]),
-        (built_tag, false),
-        "a worker that does not say keeps the shape that fits both"
-    );
-
-    // A parser without a reasoning prefix leaves the tag as built, on any
-    // start: nothing led it, so it starts where the engine does.
-    assert_eq!(
-        tool_constraints_for_worker(
-            &factory,
-            Some("mistral"),
-            Some(built.clone()),
-            Some(&worker(&[("constrained_decoding_start", "first_token")]))
-        )
-        .unwrap(),
-        (Some(built.clone()), false),
-        "a parser without a prefix leads nothing"
-    );
-    // Nothing else is touched: no selection, a JSON-schema constraint, no constraint.
-    assert_eq!(
-        tool_constraints_for_worker(&factory, parser, Some(built.clone()), None).unwrap(),
-        (Some(built.clone()), false)
-    );
-    let schema = ("json_schema".to_string(), "{}".to_string());
-    assert_eq!(
-        tool_constraints_for_worker(
-            &factory,
-            parser,
-            Some(schema.clone()),
-            Some(&worker(&[("constrained_decoding_start", "first_token")]))
-        )
-        .unwrap(),
-        (Some(schema), false),
-        "a schema is not led: it starts where the engine does"
-    );
-    assert_eq!(
-        tool_constraints_for_worker(&factory, parser, None, Some(&worker(&[]))).unwrap(),
-        (None, false)
     );
 }
 
@@ -430,10 +349,14 @@ fn v41_like() -> llm_tokenizer::MockTokenizer {
     llm_tokenizer::MockTokenizer::new()
         .with_thinking_toggle(ThinkingToggle::DefaultOn)
         .with_thinking_key_name(ThinkingKeyName::Thinking)
-        .with_native_reasoning_effort_values(&["low", "high", "xhigh", "max"])
+        .with_native_reasoning_effort_values(&[
+            "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+        ])
+        .with_native_reasoning_effort_off_values(&["none"])
         .with_renderer_capabilities(llm_tokenizer::traits::RendererCapabilities {
             media_handling: llm_tokenizer::traits::MediaHandling::Preprocess,
             enable_thinking_alias: true,
+            thinking_mode_words: false,
             native_assistant_continuation: true,
             raw_tool_call_arguments: true,
             leading_system_only: false,
@@ -666,7 +589,12 @@ fn messages_prefill_continued_natively_does_not_arm() {
             ProviderProfile::for_model(&request.model),
         )
         .expect("rendered");
-        messages_reasoning_starts_in_prefill(request, processed.continued_final_message, tokenizer)
+        messages_reasoning_starts_in_prefill(
+            request,
+            processed.generation_prompt,
+            processed.continued_final_message,
+            tokenizer,
+        )
     };
 
     assert!(!armed(&prefill, &native));
@@ -703,15 +631,59 @@ fn thinking_prompt_tokenizer() -> llm_tokenizer::TiktokenTokenizer {
 /// The reasoning and the answer a fresh qwen3 parser, armed or not, finds
 /// in a completion that closes its reasoning and then answers.
 fn reasoning_and_answer(armed: bool) -> (String, String) {
-    let factory = ReasoningParserFactory::new();
-    let mut parser = create_reasoning_parser(&factory, Some("qwen3"), "m").expect("qwen3 parser");
-    if armed {
-        parser.mark_reasoning_started();
-    }
-    let parsed = parser
-        .detect_and_parse_reasoning(" check.</think>Done")
-        .expect("parsed");
-    (parsed.reasoning_text, parsed.normal_text)
+    use symphony::{
+        adapt::chat, CallSyntax, Declared, Engine, EngineFinish, Events, Input, Parser as _,
+        TokenSpan,
+    };
+    let mut engine = Engine::new(
+        symphony::formats::qwen3(CallSyntax::Json),
+        Declared::default(),
+    );
+    let mut events = Events::new();
+    let prompt = if armed {
+        "<|im_start|>assistant\n<think>\n"
+    } else {
+        "<|im_start|>assistant\n"
+    };
+    engine
+        .feed(
+            Input::Prompt {
+                token_ids: &[],
+                text: prompt,
+            },
+            &mut events,
+        )
+        .unwrap();
+    let text = " check.</think>Done";
+    let span = [TokenSpan {
+        token_id: 1,
+        start: 0,
+        end: text.len(),
+        continued: false,
+    }];
+    engine
+        .feed(
+            Input::Delta {
+                token_ids: &[1],
+                text,
+                spans: &span,
+            },
+            &mut events,
+        )
+        .unwrap();
+    engine
+        .feed(
+            Input::End {
+                finish: EngineFinish::Stop,
+            },
+            &mut events,
+        )
+        .unwrap();
+    let message = chat::message(0, &events).message;
+    (
+        message.reasoning_content.unwrap_or_default(),
+        message.content.unwrap_or_default(),
+    )
 }
 
 /// Where the template cannot continue a Messages prefill, the prompt ends
@@ -744,6 +716,7 @@ fn messages_continuation_after_a_thinking_generation_prompt_arms() {
     assert!(!processed.continued_final_message);
     let armed = messages_reasoning_starts_in_prefill(
         &request,
+        processed.generation_prompt,
         processed.continued_final_message,
         &tokenizer,
     );
@@ -861,11 +834,27 @@ fn typed_thinking_toggle_ranks_between_kwargs_and_effort() {
         ),
         Some(true)
     );
+    // Every name V4.1's renderer takes thinks, as DeepSeek's API reads it:
+    // `medium` and `minimal` (its compatibility names) alike; only `none`
+    // switches thinking off.
+    for effort in ["medium", "minimal"] {
+        assert_eq!(
+            resolve_user_thinking(
+                None,
+                Some(effort),
+                Some(false),
+                &v41,
+                ProviderProfile::Generic
+            ),
+            Some(true),
+            "{effort}"
+        );
+    }
     assert_eq!(
         resolve_user_thinking(
             None,
-            Some("medium"),
-            Some(false),
+            Some("none"),
+            Some(true),
             &v41,
             ProviderProfile::Generic
         ),
@@ -894,6 +883,363 @@ fn typed_thinking_toggle_ranks_between_kwargs_and_effort() {
         &request(serde_json::json!({"effort": "high"})),
         &v41
     ));
+}
+
+/// DeepSeek-V4.1's parser is armed from the decision the prompt was
+/// rendered with, under a served name that selects no DeepSeek profile:
+/// `none` switches thinking off, every name the renderer takes (the API's
+/// compatibility names included) switches it on ahead of the typed toggle,
+/// and an explicit template toggle wins. An integer, which DeepSeek's API
+/// refuses, renders no prompt to arm.
+#[test]
+fn v41_parser_is_armed_the_way_the_prompt_was_rendered() {
+    use crate::routers::grpc::utils::process_chat_messages;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer.json"),
+        r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":{"type":"Whitespace"},"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"[UNK]":0,"q":1},"unk_token":"[UNK]"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"architectures": ["DeepseekV41ForCausalLM"], "model_type": "deepseek_v41"}"#,
+    )
+    .unwrap();
+    let tokenizer = llm_tokenizer::HuggingFaceTokenizer::from_file(
+        dir.path().join("tokenizer.json").to_str().unwrap(),
+    )
+    .unwrap();
+    let armed_like_the_prompt = |fields: Value| -> bool {
+        let mut body = serde_json::json!({
+            "model": "served-under-an-opaque-name",
+            "messages": [{"role": "user", "content": "q"}],
+        });
+        body.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        let request: ChatCompletionRequest = serde_json::from_value(body).expect("chat request");
+        let prompt = process_chat_messages(&request, &tokenizer, None)
+            .expect("render")
+            .text;
+        let opens_think = prompt.ends_with("<think>");
+        assert!(opens_think || prompt.ends_with("</think>"), "{prompt}");
+        assert_eq!(
+            chat_reasoning_starts_in_prefill(&request, &tokenizer),
+            opens_think,
+            "{fields}: prompt {prompt:?}"
+        );
+        opens_think
+    };
+    for effort in [
+        serde_json::json!("minimal"),
+        serde_json::json!("medium"),
+        serde_json::json!("high"),
+    ] {
+        assert!(
+            armed_like_the_prompt(serde_json::json!({
+                "thinking": {"type": "disabled"}, "reasoning_effort": effort
+            })),
+            "{effort}"
+        );
+    }
+    assert!(!armed_like_the_prompt(serde_json::json!({
+        "thinking": {"type": "enabled"}, "reasoning_effort": "none"
+    })));
+    assert!(!armed_like_the_prompt(serde_json::json!({
+        "chat_template_kwargs": {"thinking": false}, "reasoning_effort": "max"
+    })));
+    // An integer is refused wherever it arrives: the top-level field (the
+    // gateway makes the string "42" of a number there) and a template kwarg,
+    // which keeps its JSON number through the merge.
+    for fields in [
+        serde_json::json!({"reasoning_effort": 42}),
+        serde_json::json!({"reasoning_effort": "42"}),
+        serde_json::json!({"chat_template_kwargs": {"reasoning_effort": 42}}),
+    ] {
+        let mut body = serde_json::json!({
+            "model": "served-under-an-opaque-name",
+            "messages": [{"role": "user", "content": "q"}],
+            "thinking": {"type": "disabled"},
+        });
+        body.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        let request: ChatCompletionRequest = serde_json::from_value(body).expect("chat request");
+        let err = process_chat_messages(&request, &tokenizer, None)
+            .err()
+            .unwrap_or_else(|| panic!("{fields}: an integer effort renders no prompt"));
+        assert!(
+            format!("{err:?}").contains("DeepSeek V4.1 reasoning_effort invalid"),
+            "{fields}: {err:?}"
+        );
+    }
+
+    // Under a DeepSeek name the profile writes the thinking decision into the
+    // kwargs: a kwarg level beside a top-level `none` leaves non-thinking mode
+    // on, and the parser unarmed, as the prompt renders.
+    for kwarg in ["minimal", "high"] {
+        let mut request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "deepseek-v4.1-flash",
+            "messages": [{"role": "user", "content": "q"}],
+            "reasoning_effort": "none",
+            "chat_template_kwargs": {"reasoning_effort": kwarg},
+        }))
+        .expect("chat request");
+        openai_protocol::validated::Normalizable::normalize(&mut request);
+        let prompt = process_chat_messages(&request, &tokenizer, None)
+            .expect("render")
+            .text;
+        assert!(prompt.ends_with("</think>"), "{kwarg}: {prompt}");
+        assert!(
+            !chat_reasoning_starts_in_prefill(&request, &tokenizer),
+            "{kwarg}"
+        );
+    }
+    assert!(armed_like_the_prompt(serde_json::json!({})));
+}
+
+/// A Jinja-rendered tokenizer over a chat template of
+/// DeepSeek-V4.1-Flash-1214's shape: it checks `thinking` first, then
+/// `enable_thinking`, then `reasoning_effort`, and sets its `"thinking"` /
+/// `"chat"` mode from the one given.
+fn v41_1214_shaped_template() -> (tempfile::TempDir, llm_tokenizer::HuggingFaceTokenizer) {
+    let template = r#"{%- if thinking_mode is not defined -%}
+    {%- if thinking is defined and thinking is not none -%}
+        {%- set thinking_mode = "thinking" if thinking else "chat" -%}
+    {%- elif enable_thinking is defined and enable_thinking is not none -%}
+        {%- set thinking_mode = "thinking" if enable_thinking else "chat" -%}
+    {%- else -%}
+        {%- set thinking_mode = "chat" if (reasoning_effort is defined and reasoning_effort == "none") else "thinking" -%}
+    {%- endif -%}
+{%- endif -%}
+{%- if thinking_mode not in ["chat", "thinking"] -%}
+    {{- raise_exception("Invalid thinking_mode") -}}
+{%- endif -%}
+{%- for m in messages -%}<U>{{ m.content }}{%- endfor -%}
+{%- if add_generation_prompt -%}<A>{%- if thinking_mode == "thinking" -%}<think>{%- else -%}</think>{%- endif -%}{%- endif -%}"#;
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer.json"),
+        r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":{"type":"Whitespace"},"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"[UNK]":0,"q":1},"unk_token":"[UNK]"}}"#,
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("chat_template.jinja"), template).unwrap();
+    let tokenizer = llm_tokenizer::HuggingFaceTokenizer::from_file(
+        dir.path().join("tokenizer.json").to_str().unwrap(),
+    )
+    .unwrap();
+    (dir, tokenizer)
+}
+
+/// A chat template of DeepSeek-V4.1-Flash-1214's shape renders through
+/// Jinja: it checks `thinking` first, then `enable_thinking`, and sets its
+/// `"thinking"` / `"chat"` mode from the one given. The gateway reads either
+/// kwarg as the template does: `thinking: false` and `enable_thinking:
+/// false` each render chat mode and leave the parser unarmed, and no kwarg
+/// renders the template's default, thinking.
+#[test]
+fn a_template_checking_thinking_then_enable_thinking_is_read_as_it_renders() {
+    use crate::routers::grpc::utils::process_chat_messages;
+
+    let (_dir, tokenizer) = v41_1214_shaped_template();
+    assert_eq!(
+        tokenizer.thinking_key_name(),
+        Some(ThinkingKeyName::Thinking)
+    );
+    assert_eq!(tokenizer.thinking_toggle(), ThinkingToggle::DefaultOn);
+
+    for (kwargs, thinks) in [
+        (serde_json::json!({"thinking": false}), false),
+        (serde_json::json!({"enable_thinking": false}), false),
+        (
+            serde_json::json!({"thinking": true, "enable_thinking": false}),
+            true,
+        ),
+        (serde_json::json!({}), true),
+    ] {
+        let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "served-under-an-opaque-name",
+            "messages": [{"role": "user", "content": "q"}],
+            "chat_template_kwargs": kwargs,
+        }))
+        .expect("chat request");
+        let read =
+            extract_thinking_from_kwargs(request.chat_template_kwargs.as_ref(), None, &tokenizer);
+        assert_eq!(read.unwrap_or(true), thinks, "{kwargs}: read {read:?}");
+        let prompt = process_chat_messages(&request, &tokenizer, None)
+            .expect("render")
+            .text;
+        let tail = if thinks { "<A><think>" } else { "<A></think>" };
+        assert!(prompt.ends_with(tail), "{kwargs}: {prompt}");
+        assert_eq!(
+            chat_reasoning_starts_in_prefill(&request, &tokenizer),
+            thinks,
+            "{kwargs}: prompt {prompt:?}"
+        );
+    }
+}
+
+/// On that template an explicit `enable_thinking` is the client's switch
+/// over the request-level ones (`reasoning_effort`, the typed `thinking`):
+/// the gateway reads it as the alias of the template's `thinking`, and the
+/// render does not hand the template a `thinking` value against it, so the
+/// prompt and the parser agree. Without it the request-level switch decides
+/// both.
+#[test]
+fn an_explicit_enable_thinking_is_read_over_the_request_level_switch() {
+    use crate::routers::grpc::utils::process_chat_messages;
+
+    let (_dir, tokenizer) = v41_1214_shaped_template();
+    for (fields, thinks) in [
+        (
+            serde_json::json!({
+                "reasoning_effort": "none",
+                "chat_template_kwargs": {"enable_thinking": true}
+            }),
+            true,
+        ),
+        (
+            serde_json::json!({
+                "thinking": {"type": "disabled"},
+                "chat_template_kwargs": {"enable_thinking": true}
+            }),
+            true,
+        ),
+        (
+            serde_json::json!({
+                "reasoning_effort": "high",
+                "chat_template_kwargs": {"enable_thinking": false}
+            }),
+            false,
+        ),
+        (serde_json::json!({"reasoning_effort": "none"}), false),
+    ] {
+        let mut body = serde_json::json!({
+            "model": "served-under-an-opaque-name",
+            "messages": [{"role": "user", "content": "q"}],
+        });
+        body.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        let request: ChatCompletionRequest = serde_json::from_value(body).expect("chat request");
+        let prompt = process_chat_messages(&request, &tokenizer, None)
+            .expect("render")
+            .text;
+        let tail = if thinks { "<A><think>" } else { "<A></think>" };
+        assert!(prompt.ends_with(tail), "{fields}: {prompt}");
+        assert_eq!(
+            chat_reasoning_starts_in_prefill(&request, &tokenizer),
+            thinks,
+            "{fields}: prompt {prompt:?}"
+        );
+    }
+}
+
+/// On that template a `thinking_mode` of `"chat"` or `"thinking"` decides
+/// the mode ahead of the booleans, and the gateway reads it first as well:
+/// `chat` with `thinking: true` renders chat mode and leaves the parser
+/// unarmed, `thinking` with `thinking: false` opens the think block and
+/// arms it.
+#[test]
+fn a_thinking_mode_word_is_read_ahead_of_the_boolean_on_that_template() {
+    use crate::routers::grpc::utils::process_chat_messages;
+
+    let (_dir, tokenizer) = v41_1214_shaped_template();
+    assert!(tokenizer.renderer_capabilities().thinking_mode_words);
+    for (kwargs, thinks) in [
+        (
+            serde_json::json!({"thinking_mode": "chat", "thinking": true}),
+            false,
+        ),
+        (
+            serde_json::json!({"thinking_mode": "thinking", "thinking": false}),
+            true,
+        ),
+        (
+            serde_json::json!({"thinking_mode": "chat", "enable_thinking": true}),
+            false,
+        ),
+    ] {
+        let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "served-under-an-opaque-name",
+            "messages": [{"role": "user", "content": "q"}],
+            "chat_template_kwargs": kwargs,
+        }))
+        .expect("chat request");
+        let prompt = process_chat_messages(&request, &tokenizer, None)
+            .expect("render")
+            .text;
+        let tail = if thinks { "<A><think>" } else { "<A></think>" };
+        assert!(prompt.ends_with(tail), "{kwargs}: {prompt}");
+        assert_eq!(
+            chat_reasoning_starts_in_prefill(&request, &tokenizer),
+            thinks,
+            "{kwargs}: prompt {prompt:?}"
+        );
+    }
+}
+
+/// A request that declares tools renders through a checkpoint's named
+/// `tool_use` template, but is prepared by the default template's answers:
+/// with a default template keyed on `thinking` alone, `enable_thinking: true`
+/// beside `reasoning_effort: "none"` is not read, and the `tool_use`
+/// template, which would read it, is handed the resolved `thinking: false`.
+/// The prompt and the parser agree.
+#[test]
+fn a_tool_use_template_renders_the_switch_the_parser_is_armed_from() {
+    use crate::routers::grpc::utils::process_chat_messages;
+
+    let turns = "{%- for m in messages -%}<U>{{ m.content }}{%- endfor -%}";
+    let default = format!(
+        "{turns}{{%- if add_generation_prompt -%}}<A>{{%- if thinking is defined and not thinking -%}}</think>{{%- else -%}}<think>{{%- endif -%}}{{%- endif -%}}"
+    );
+    let tool_use = format!(
+        "tools:{turns}{{%- if add_generation_prompt -%}}<A>\
+         {{%- if thinking is defined and thinking is not none -%}}{{%- set on = thinking -%}}\
+         {{%- elif enable_thinking is defined and enable_thinking is not none -%}}{{%- set on = enable_thinking -%}}\
+         {{%- else -%}}{{%- set on = true -%}}{{%- endif -%}}\
+         {{%- if on -%}}<think>{{%- else -%}}</think>{{%- endif -%}}{{%- endif -%}}"
+    );
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer.json"),
+        r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":{"type":"Whitespace"},"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"[UNK]":0,"q":1},"unk_token":"[UNK]"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer_config.json"),
+        serde_json::json!({"chat_template": [
+            {"name": "default", "template": default},
+            {"name": "tool_use", "template": tool_use},
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let tokenizer = llm_tokenizer::HuggingFaceTokenizer::from_file(
+        dir.path().join("tokenizer.json").to_str().unwrap(),
+    )
+    .unwrap();
+    assert!(!tokenizer.renderer_capabilities().enable_thinking_alias);
+
+    let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+        "model": "served-under-an-opaque-name",
+        "messages": [{"role": "user", "content": "q"}],
+        "tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}],
+        "reasoning_effort": "none",
+        "chat_template_kwargs": {"enable_thinking": true},
+    }))
+    .expect("chat request");
+    let prompt = process_chat_messages(&request, &tokenizer, None)
+        .expect("render")
+        .text;
+    assert!(prompt.starts_with("tools:"), "{prompt}");
+    assert_eq!(
+        prompt.ends_with("<A><think>"),
+        chat_reasoning_starts_in_prefill(&request, &tokenizer),
+        "{prompt}"
+    );
+    assert!(prompt.ends_with("<A></think>"), "{prompt}");
 }
 
 /// A K3 directory with a byte-complete stub vocabulary (every byte one
@@ -1178,106 +1524,4 @@ fn thinking_mode_kwargs_map_to_tristate_pref() {
         None
     );
     assert_eq!(extract_thinking_from_kwargs(None, None, &tok), None);
-}
-
-#[test]
-fn create_reasoning_parser_returns_independent_instances() {
-    let factory = ReasoningParserFactory::new();
-
-    // qwen3 starts with in_reasoning=false (explicit <think> required).
-    let mut a =
-        create_reasoning_parser(&factory, None, "qwen3").expect("qwen3 has a reasoning parser");
-    let mut b =
-        create_reasoning_parser(&factory, None, "qwen3").expect("qwen3 has a reasoning parser");
-
-    // Each call returns an independent instance: state mutated on one parser
-    // must not leak into the other (the shared pooled parser the non-streaming
-    // path used to take would have violated this).
-    a.mark_reasoning_started();
-    assert!(a.is_in_reasoning());
-    assert!(!b.is_in_reasoning());
-
-    // The untouched instance still parses a full document correctly.
-    let rb = b
-        .detect_and_parse_reasoning("<think>reasoning</think>answer")
-        .unwrap();
-    assert_eq!(rb.normal_text, "answer");
-    assert_eq!(rb.reasoning_text, "reasoning");
-}
-
-#[test]
-fn create_reasoning_parser_honors_configured_parser() {
-    let factory = ReasoningParserFactory::new();
-
-    let parser = create_reasoning_parser(&factory, Some("qwen3"), "unknown-model")
-        .expect("configured qwen3 parser exists");
-    assert_eq!(parser.model_type(), "qwen3");
-    assert!(check_reasoning_parser_availability(
-        &factory,
-        Some("qwen3"),
-        "unknown-model",
-    ));
-    for configured in [None, Some("unknown-parser")] {
-        assert!(!check_reasoning_parser_availability(
-            &factory,
-            configured,
-            "unknown-model",
-        ));
-    }
-}
-
-#[test]
-fn gemma4_rendered_prompt_state_follows_actual_parser_selection() {
-    let factory = ReasoningParserFactory::new();
-    for configured in [Some("gemma4"), None, Some("unknown-parser")] {
-        assert!(check_reasoning_parser_availability(
-            &factory,
-            configured,
-            "google/gemma-4-serve",
-        ));
-        for (prompt, expected) in [
-            ("<|im_start|>model\n", false),
-            ("<|im_start|>model<|channel>thought\n", true),
-            ("<|im_start|>model<|channel>thought\nplan<channel|>", false),
-        ] {
-            assert_eq!(
-                rendered_prompt_reasoning_in_prefill(
-                    &factory,
-                    configured,
-                    "google/gemma-4-serve",
-                    prompt,
-                ),
-                Some(expected),
-                "configured={configured:?}, prompt={prompt:?}"
-            );
-        }
-    }
-    // A valid override wins over the model; other models keep their defaults.
-    for (configured, model) in [(Some("qwen3"), "gemma-4"), (None, "qwen3")] {
-        assert_eq!(
-            rendered_prompt_reasoning_in_prefill(
-                &factory,
-                configured,
-                model,
-                "<|channel>thought\n",
-            ),
-            None
-        );
-    }
-}
-
-#[test]
-fn inkling_parser_requires_special_tokens() {
-    let factory = ReasoningParserFactory::new();
-
-    assert!(reasoning_parser_requires_special_tokens(
-        &factory,
-        Some("inkling"),
-        "served-model"
-    ));
-    assert!(!reasoning_parser_requires_special_tokens(
-        &factory,
-        Some("qwen3"),
-        "served-model"
-    ));
 }

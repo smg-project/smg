@@ -367,17 +367,17 @@ fn the_base_runs_under_gateway_flags_of_its_own_where_it_has_any() {
     assert_eq!(ran_under(&settings, "pr"), DEFAULT_GW_ARGS);
     assert_eq!(settings.flags_text(), "");
 
-    settings.base_gw_args = Some("--parser symphony".to_string());
-    settings.bed.gw_args = "--parser symphony --trust-tenant-header".to_string();
-    assert_eq!(ran_under(&settings, "base"), "--parser symphony");
+    settings.base_gw_args = Some("--tool-call-parser json".to_string());
+    settings.bed.gw_args = "--tool-call-parser json --trust-tenant-header".to_string();
+    assert_eq!(ran_under(&settings, "base"), "--tool-call-parser json");
     assert_eq!(
         ran_under(&settings, "pr"),
-        "--parser symphony --trust-tenant-header"
+        "--tool-call-parser json --trust-tenant-header"
     );
     assert_eq!(
         setup_text(&settings, "alloc"),
         "alloc: 10,000 requests per cell at the path's rate x 1, 64-word prompts, 4 scripted mock engines, 8 runtime threads; \
-             gateway flags before `--parser symphony`, after `--parser symphony --trust-tenant-header`"
+             gateway flags before `--tool-call-parser json`, after `--tool-call-parser json --trust-tenant-header`"
     );
 
     // Flags of its own that equal the head's are no difference to state.

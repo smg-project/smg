@@ -22,8 +22,7 @@ Responses, Messages, Interactions, the realtime entry points, health and server
 info. Every method defaults to 501, so a router implements only what its
 provider offers.
 
-The gateway hands each router an `ExternalContext`: the HTTP client, request
-timeout, retry policy, the MCP orchestrator and format registry, response and
+The gateway hands each router an `ExternalContext`: the request timeout, retry policy, the MCP orchestrator and format registry, response and
 conversation storage, the realtime registry, WebRTC settings, and `workers`, a
 `WorkerSource`. The source selects a worker for a request, reports per-model
 retry policy and fleet stats, and lists the provider-backed workers. A selected

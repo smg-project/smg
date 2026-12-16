@@ -11,9 +11,14 @@
 //!   (`request_id`, serving worker, prompt/cached/oracle tokens and the
 //!   cached tokens restored from the shared tier, queue wait), oldest first,
 //!   `seq` strictly greater than `since`.
+//! - `GET /admin/received/{worker}?since=<seq>&limit=<n>`: one receipt for
+//!   each generation request that reached the worker (`all`: every worker),
+//!   oldest first, `seq` strictly greater than `since`.
 //! - `GET /admin/cache/{worker}`: the worker's cached block keys.
-//! - `POST /admin/reset/{worker}` and `POST /admin/reset`: clear one or every
-//!   cache and publish `AllBlocksCleared` (an engine restart, to the index).
+//! - `POST /admin/reset/{worker}` and `POST /admin/reset` clear the selected
+//!   caches and publish `AllBlocksCleared` so the index sees an engine restart.
+//!   HTTP peaks reset to `in_flight` and `requests` stays cumulative. A named
+//!   reset returns 200 even for a canned HTTP worker with no cache.
 //! - `POST /admin/fault/{worker}/drop?batches=N`, `.../duplicate?batches=N`,
 //!   `.../swap?pairs=N`, `.../cut-streams`, `.../delay?ms=D`,
 //!   `.../load-lag?ms=D`, `.../load-freeze?on=B`, `.../restart-publisher`,
@@ -26,7 +31,16 @@
 //!   load report while B is `true` (see the README).
 //! - `GET /admin/ops/{worker}`: what the gateway's admin fan-out reached on
 //!   the worker: its flushes, its profiling runs and the last trace written,
-//!   and the generation requests the worker received (`all`: every worker).
+//!   and the generation requests the worker received or was told to stop
+//!   (`all`: every worker).
+//!   HTTP rows add `in_flight` (admitted requests still open) and `peak_in_flight` (most at once).
+//!   `calls` counts each call for the worker's data by method, refused ones too (see the README).
+//! - `GET` and `POST /admin/serving/{port}` read and set HTTP or gRPC health.
+//!   With `{"serving":false}`, `/health` and `/health_generate` return 503 instead of 200.
+//! - `POST /admin/load/{worker}` with the fields of a load report: what the
+//!   worker states in every load report from then on, in the place of its
+//!   own counts (`all`: every worker); `GET` reads what is stated and
+//!   `DELETE` clears it (see the README).
 //! - `POST /admin/truth/{worker}` with `{"token_ids": [...]}`: what the
 //!   worker would serve from cache for that prompt right now;
 //!   `GET /admin/truth`: per worker, what it served over every admitted
@@ -50,7 +64,7 @@
 //! addresses every worker on the routes that take it.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     future::{pending, Future},
     sync::Arc,
     time::{Duration, Instant},
@@ -71,7 +85,7 @@ use crate::{
     config::Config,
     engine::{self, Engine, FaultScope, RequestFault},
     overrides::for_port,
-    script,
+    script, stated_load,
     zmq::rank_output_counts,
 };
 
@@ -84,6 +98,7 @@ fn router(state: Arc<AdminState>) -> Router {
         .route("/admin/health", get(health))
         .route("/admin/fleet", get(fleet))
         .route("/admin/requests", get(requests))
+        .route("/admin/received/{worker}", get(received))
         .route("/admin/cache/{worker}", get(cache))
         .route("/admin/reset", post(reset_all))
         .route("/admin/reset/{worker}", post(reset_one))
@@ -108,16 +123,16 @@ fn router(state: Arc<AdminState>) -> Router {
         .route("/admin/fault/{worker}/load-fail", post(fault_load_fail))
         .route("/admin/fault/{worker}/load-mute", post(fault_load_mute))
         .route("/admin/ops/{worker}", get(ops_status))
+        .route(
+            "/admin/load/{worker}",
+            get(load_status).post(load_set).delete(load_clear),
+        )
         .route("/admin/truth", get(truth_served))
         .route("/admin/truth/{worker}", post(truth_prompt))
         .route(
             "/admin/script/{worker}",
             get(script_status).post(script_enqueue).delete(script_clear),
         )
-        // What a gRPC worker reports about itself, by port: whether its
-        // health check answers serving, and the info the gateway turns into
-        // labels. For beds that change an engine's reported settings between
-        // two health transitions.
         .route("/admin/serving/{port}", get(serving_get).post(serving_set))
         .route("/admin/zmq/{worker}", get(zmq_rank))
         .route("/admin/info/{port}", get(info_get).post(info_patch))
@@ -128,8 +143,6 @@ async fn serving_get(Path(port): Path<u16>) -> Json<Value> {
     Json(json!({ "port": port, "serving": for_port(port).serving() }))
 }
 
-/// Body `{"serving": true|false}`: whether the worker's gRPC health check
-/// answers healthy from now on.
 async fn serving_set(Path(port): Path<u16>, Json(body): Json<Value>) -> Response {
     match body.get("serving").and_then(Value::as_bool) {
         Some(serving) => {
@@ -177,27 +190,53 @@ async fn script_enqueue(Path(worker): Path<String>, Json(body): Json<Value>) -> 
             }
         }
     }
-    script_state(script::enqueue(&worker, answers))
+    worker_state(script::enqueue(&worker, answers))
 }
 
 /// The worker's queued answers, the ones filed under a text, its hits and
 /// misses, and the keyed answers of the process.
 async fn script_status(Path(worker): Path<String>) -> Response {
-    script_state(script::status(&worker))
+    worker_state(script::status(&worker))
 }
 
 /// Drop the worker's queued answers and the ones filed under a text (`all`:
 /// every worker's); keyed answers stay.
 async fn script_clear(Path(worker): Path<String>) -> Response {
-    script_state(script::clear(&worker))
+    worker_state(script::clear(&worker))
 }
 
-/// A script route's answer: the state, or 404 for a name no worker of the
-/// process has (the fault routes' answer to the same mistake).
-fn script_state(state: Option<Value>) -> Response {
+/// Like the fault routes, return 404 for a name no worker of this process has.
+fn worker_state(state: Option<Value>) -> Response {
     match state {
         Some(state) => Json(state).into_response(),
         None => (StatusCode::NOT_FOUND, "unknown worker").into_response(),
+    }
+}
+
+/// What is stated for the worker's load reports: its name with the body
+/// last posted, `null` where none stands (`all`: every worker's).
+async fn load_status(Path(worker): Path<String>) -> Response {
+    worker_state(stated_load::status(&worker))
+}
+
+/// Body: the fields of a load report the worker states from now on, in the
+/// place of its own counts ([`stated_load`] names them). It replaces what
+/// was stated before; a body it refuses is a 400 with the reason, and what
+/// was stated stands.
+async fn load_set(Path(worker): Path<String>, Json(body): Json<Value>) -> Response {
+    replace_load(&worker, Some(body))
+}
+
+/// The worker reports its own counts again (`all`: every worker).
+async fn load_clear(Path(worker): Path<String>) -> Response {
+    replace_load(&worker, None)
+}
+
+/// Sets or clears what is stated and answers as [`load_status`] does.
+fn replace_load(worker: &str, body: Option<Value>) -> Response {
+    match stated_load::replace(worker, body) {
+        Ok(state) => worker_state(state),
+        Err(why) => (StatusCode::BAD_REQUEST, why).into_response(),
     }
 }
 
@@ -484,12 +523,34 @@ fn engine_row(e: &Engine, cfg: &Config) -> Value {
     })
 }
 
-async fn requests(Query(q): Query<HashMap<String, String>>) -> Json<Value> {
+/// `since` and `limit` of a paged list: 0 and 100,000 where unset.
+fn page_params(q: &HashMap<String, String>) -> (u64, usize) {
     let since = q.get("since").and_then(|v| v.parse().ok()).unwrap_or(0u64);
     let limit = q
         .get("limit")
         .and_then(|v| v.parse().ok())
         .unwrap_or(100_000usize);
+    (since, limit)
+}
+
+/// The receipts of the generation requests that reached the worker (`all`:
+/// every worker), paged as `GET /admin/requests` is. A ZMQ rank, which
+/// counts no `requests`, is a known name with no receipts.
+async fn received(
+    Path(worker): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    if !script::knows(&worker) {
+        return (StatusCode::NOT_FOUND, "unknown worker").into_response();
+    }
+    let (since, limit) = page_params(&q);
+    let records = AdminOps::received(&worker, since, limit);
+    let next = records.last().map(|r| r.seq).unwrap_or(since);
+    Json(json!({ "records": records, "next": next })).into_response()
+}
+
+async fn requests(Query(q): Query<HashMap<String, String>>) -> Json<Value> {
+    let (since, limit) = page_params(&q);
     let records = engine::records_since(since, limit);
     let next = records.last().map(|r| r.seq).unwrap_or(since);
     let rows: Vec<Value> = records
@@ -570,17 +631,16 @@ async fn cache(Path(worker): Path<String>) -> Response {
 }
 
 async fn reset_one(Path(worker): Path<String>) -> Response {
+    if worker == "all" {
+        return reset_all().await.into_response();
+    }
+    if worker.starts_with("http:") {
+        let reset = AdminOps::find(&worker)
+            .and_then(|ops| ops.reset_http().map(|name| json!({ "reset": [name] })));
+        return worker_state(reset);
+    }
     match select(&worker) {
-        Ok(engines) => {
-            let names: Vec<String> = engines
-                .iter()
-                .map(|e| {
-                    e.reset();
-                    e.name().to_string()
-                })
-                .collect();
-            Json(json!({ "reset": names })).into_response()
-        }
+        Ok(engines) => reset_fleet(&engines, &[]).into_response(),
         Err(response) => response,
     }
 }
@@ -598,12 +658,23 @@ async fn ops_status(Path(worker): Path<String>) -> Response {
 }
 
 async fn reset_all() -> Json<Value> {
-    let names: Vec<String> = engine::fleet_engines()
+    reset_fleet(&engine::fleet_engines(), &AdminOps::all())
+}
+
+fn reset_fleet(engines: &[Engine], workers: &[Arc<AdminOps>]) -> Json<Value> {
+    let http: Vec<_> = workers.iter().filter_map(|ops| ops.reset_http()).collect();
+    let handled: HashSet<_> = http.iter().copied().collect();
+    for engine in engines {
+        if !handled.contains(engine.name()) {
+            engine.reset();
+        }
+    }
+    let mut seen = HashSet::new();
+    let names: Vec<_> = engines
         .iter()
-        .map(|e| {
-            e.reset();
-            e.name().to_string()
-        })
+        .map(Engine::name)
+        .chain(http)
+        .filter(|name| seen.insert(*name))
         .collect();
     Json(json!({ "reset": names }))
 }
@@ -876,10 +947,64 @@ async fn truth_served() -> Json<Value> {
 
 #[cfg(test)]
 mod tests {
-    use tokio::sync::oneshot;
+    use tokio::sync::{mpsc, oneshot};
 
     use super::*;
-    use crate::{config::Role, grpc::serve_with_listener, tls::install_crypto_provider};
+    use crate::{
+        config::Role,
+        engine::{GenEvent, NewRequest},
+        grpc::serve_with_listener,
+        tls::install_crypto_provider,
+    };
+
+    async fn cached_tokens(engine: &Engine) -> u32 {
+        let (events, mut answers) = mpsc::unbounded_channel();
+        engine.submit(NewRequest {
+            request_id: "cache".to_string(),
+            prompt_token_ids: vec![1; 32],
+            max_new: 1,
+            choice: 0,
+            events,
+        });
+        match answers.recv().await.expect("the engine answers") {
+            GenEvent::Token { cached_tokens, .. } | GenEvent::Done { cached_tokens, .. } => {
+                cached_tokens
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn fleet_reset_includes_a_replacement_after_the_engine_snapshot() {
+        let (ops, _, _) = AdminOps::register_http(18_101);
+        let name = ops.name();
+        let snapshot = [
+            ops.start_http_engine(Default::default()),
+            Engine::spawn_named(Default::default(), "grpc:other:r0".to_string(), false),
+        ];
+        let (_, current, _) = AdminOps::register_http(18_101);
+        let replacement = ops.start_http_engine(Default::default());
+        let engines = [
+            ("draining listener", &snapshot[0]),
+            ("gRPC rank", &snapshot[1]),
+            ("replacement", &replacement),
+        ];
+        for (label, engine) in engines {
+            assert_eq!(cached_tokens(engine).await, 0, "{label}");
+            assert!(cached_tokens(engine).await > 0, "{label}");
+        }
+        ops.count_request();
+        current.admit();
+        current.finish();
+        assert_eq!(ops.status()["peak_in_flight"], 1);
+
+        let workers = [Arc::clone(&ops), AdminOps::register("grpc:other")];
+        let Json(result) = reset_fleet(&snapshot, &workers);
+        assert_eq!(result["reset"], json!([name, "grpc:other:r0"]));
+        assert_eq!(ops.status()["peak_in_flight"], 0);
+        for (label, engine) in engines {
+            assert_eq!(cached_tokens(engine).await, 0, "{label}");
+        }
+    }
 
     fn query(pairs: &[(&str, &str)]) -> HashMap<String, String> {
         pairs

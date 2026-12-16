@@ -1,0 +1,38 @@
+shows: A request refused by a rate limit moves the refusal count alone, and no selection, no worker's request counter and no worker counts it.
+
+gateway:
+  # The tenant is the value of the `x-smg-tenant-id` header.
+  args: [--trust-tenant-header]
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # Red spends its three and is refused twice; blue stays inside its budget.
+  - send: { as: red, count: 5, headers: { x-smg-tenant-id: red } }
+  - send: { as: blue, count: 2, headers: { x-smg-tenant-id: blue } }
+
+expect:
+  - answers: { of: red, status: { 200: 3, 429: 2 } }
+  - answers: { of: red, only: 429, status: 429, code: policy_rate_limit_exceeded }
+  - answers: { of: blue, status: 200 }
+  - received: { a: { min: 2, max: 3 }, b: { min: 2, max: 3 } }
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: rpm, result: refused, amount: requests }
+      is: 2
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: rpm, result: passed }
+      is: 5
+  - metric:
+      name: smg_worker_selection_total
+      is: 5
+  - metric:
+      name: smg_worker_requests_total
+      is: 5
+  - metric:
+      name: smg_worker_overload_shed_total
+      labels: { stage: selection }
+      is: 0

@@ -1,0 +1,241 @@
+//! When a prefill worker joins, `bucket` must split sizes across all prefill workers as
+//! it would at startup. Pinning all sizes to the first worker would leave a single queue.
+//! Each `test` is one mock token, so the policy sees the prompt's word count.
+
+use std::{sync::Arc, time::Duration};
+
+use llm_tokenizer::{traits::Tokenizer, MockTokenizer, TokenizerRegistry};
+use openai_protocol::{model_card::ModelCard, worker::HealthCheckConfig};
+use smg::{
+    app_context::AppContext,
+    config::{PolicyConfig, RouterConfig, RoutingMode},
+    middleware::TenantRequestMeta,
+    routers::{grpc::backend_client::BasicWorkerBuilder, RouterFactory, RouterTrait},
+    tenant::TenantKey,
+};
+use smg_worker::identity::basic::{ConnectionMode, RuntimeType, Worker, WorkerType};
+use tokio::net::TcpListener;
+
+use super::prefill_worker_for;
+use crate::common;
+
+const MODEL: &str = "pd-prefill-addition-test-model";
+/// The initial 4096 units split at 2048 for two workers and at 1365 and 2730 for three.
+/// Each boundary starts the next bucket. The last bucket has no upper limit.
+const SMALL: usize = 100;
+const MID: usize = 2000;
+const LARGE: usize = 3000;
+
+#[expect(
+    clippy::expect_used,
+    clippy::disallowed_methods,
+    reason = "test helper - panicking on failure is intentional; the spawned \
+              mock server task is fire-and-forget for the test process's lifetime"
+)]
+async fn start_mock_grpc_worker() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock gRPC worker");
+    let port = listener
+        .local_addr()
+        .expect("mock gRPC worker address")
+        .port();
+    let cfg = Arc::new(mock_worker::config::Config {
+        admin_port: None,
+        context_length: 32768,
+        host: "127.0.0.1".to_string(),
+        http_base_port: 0,
+        http_count: 0,
+        grpc_base_port: port,
+        grpc_count: 1,
+        zmq_handshake: None,
+        zmq_count: 0,
+        zmq_start_index: 0,
+        model_id: MODEL.to_string(),
+        tokenizer_path: MODEL.to_string(),
+        gen_delay: Duration::ZERO,
+        output_tokens: 3,
+        realistic: false,
+        engine: mock_worker::engine::EngineParams::default(),
+        ..mock_worker::config::Config::default()
+    });
+    tokio::spawn(mock_worker::grpc::serve_with_listener(cfg, listener));
+    port
+}
+
+/// Match the canned mock's TokenSpeed rendezvous runtime.
+fn worker(port: u16, worker_type: WorkerType) -> Arc<dyn Worker> {
+    Arc::new(
+        BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
+            .worker_type(worker_type)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .model(ModelCard::new(MODEL))
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                drain_settle_secs: 0,
+                ..Default::default()
+            })
+            .build(),
+    )
+}
+
+struct Bed {
+    app_context: Arc<AppContext>,
+    router: Box<dyn RouterTrait>,
+    prefill_workers: Vec<Arc<dyn Worker>>,
+}
+
+impl Bed {
+    fn prefill_url(&self, index: usize) -> String {
+        self.prefill_workers[index].url().to_string()
+    }
+
+    /// Direct registration bypasses the job's worker listing. Give `bucket` the full prefill
+    /// list as `UpdatePoliciesStep` does. The removal test runs the removal job.
+    #[expect(
+        clippy::unwrap_used,
+        reason = "test helper - panicking on failure is intentional"
+    )]
+    fn add_prefill_worker(&mut self, port: u16) -> String {
+        let newcomer = worker(port, WorkerType::Prefill);
+        self.app_context
+            .worker_registry
+            .register(Arc::clone(&newcomer))
+            .unwrap();
+        self.prefill_workers.push(newcomer);
+        self.app_context
+            .policy_registry
+            .init_pd_bucket_policies(&self.prefill_workers);
+        self.prefill_url(self.prefill_workers.len() - 1)
+    }
+}
+
+#[expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test helper - panicking on failure is intentional"
+)]
+async fn build_bed(prefill_ports: &[u16], decode_port: u16) -> Bed {
+    let mut config = RouterConfig::builder()
+        .mode(RoutingMode::PrefillDecode {
+            prefill_urls: vec![],
+            decode_urls: vec![],
+            prefill_policy: Some(PolicyConfig::Bucket {
+                // Keep load spill and boundary changes out of this size test.
+                balance_abs_threshold: usize::MAX,
+                balance_rel_threshold: 1.0001,
+                bucket_adjust_interval_secs: 3600,
+            }),
+            decode_policy: None,
+        })
+        .grpc_connection()
+        .random_policy()
+        .host("127.0.0.1")
+        .port(0)
+        .max_payload_size(1024 * 1024)
+        .build_unchecked();
+    config.health_check.disable_health_check = true;
+
+    let tokenizer_registry = Arc::new(TokenizerRegistry::new());
+    let tokenizer = Arc::new(MockTokenizer::new()) as Arc<dyn Tokenizer>;
+    tokenizer_registry
+        .load(
+            "tokenizer-id",
+            MODEL,
+            "test",
+            || async move { Ok(tokenizer) },
+        )
+        .await
+        .unwrap();
+    let app_context =
+        common::create_test_context_with_tokenizer_registry(config, tokenizer_registry).await;
+
+    let mut prefill_workers: Vec<Arc<dyn Worker>> = Vec::new();
+    let roles = prefill_ports
+        .iter()
+        .map(|port| (*port, WorkerType::Prefill))
+        .chain([(decode_port, WorkerType::Decode)]);
+    for (port, worker_type) in roles {
+        let worker = worker(port, worker_type);
+        app_context
+            .worker_registry
+            .register(Arc::clone(&worker))
+            .unwrap();
+        if matches!(worker.worker_type(), WorkerType::Prefill) {
+            prefill_workers.push(worker);
+        }
+    }
+    let router = RouterFactory::create_router(&app_context)
+        .await
+        .expect("PD gRPC router should build");
+    app_context
+        .policy_registry
+        .init_pd_bucket_policies(&prefill_workers);
+    Bed {
+        app_context,
+        router,
+        prefill_workers,
+    }
+}
+
+fn tenant() -> TenantRequestMeta {
+    TenantRequestMeta::new(TenantKey::new("pd-prefill-addition-test-tenant"))
+}
+
+async fn placements(bed: &Bed, rounds: usize) -> Vec<(usize, String)> {
+    let mut placements = Vec::new();
+    for _ in 0..rounds {
+        for words in [SMALL, MID, LARGE] {
+            placements.push((
+                words,
+                prefill_worker_for(bed.router.as_ref(), &tenant(), MODEL, words).await,
+            ));
+        }
+    }
+    placements
+}
+
+#[tokio::test]
+async fn a_prefill_worker_that_joins_during_traffic_takes_its_share_of_the_sizes() {
+    let prefill = [
+        start_mock_grpc_worker().await,
+        start_mock_grpc_worker().await,
+    ];
+    let decode = start_mock_grpc_worker().await;
+    let mut bed = build_bed(&prefill, decode).await;
+    let (first, second) = (bed.prefill_url(0), bed.prefill_url(1));
+
+    assert_eq!(
+        placements(&bed, 1).await,
+        [
+            (SMALL, first.clone()),
+            (MID, first.clone()),
+            (LARGE, second.clone())
+        ],
+        "before the join: two workers split the sizes at 2048"
+    );
+
+    let third = bed.add_prefill_worker(start_mock_grpc_worker().await);
+
+    let after = placements(&bed, 3).await;
+    let expected: Vec<(usize, String)> = (0..3)
+        .flat_map(|_| {
+            [
+                (SMALL, first.clone()),
+                (MID, second.clone()),
+                (LARGE, third.clone()),
+            ]
+        })
+        .collect();
+    let tally = |url: &str| after.iter().filter(|(_, worker)| worker == url).count();
+    assert_eq!(
+        after,
+        expected,
+        "after the join: three workers split the sizes at 1365 and 2730; \
+         requests per worker: first {}, second {}, third {}",
+        tally(&first),
+        tally(&second),
+        tally(&third)
+    );
+}

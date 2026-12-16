@@ -1,8 +1,7 @@
-//! The cases of a binding's canary through a controller's deciding call. A
-//! `single` binding's canary decides its requests here as it does in a
-//! host's own process: by the key or the seed a frame carries, by the
-//! tenant it states, or by a header of the frame. So in a spec that matches
-//! by a request, for the frames of its own binding.
+//! A `single` binding's canary decides at a controller as in a host's own process. For `pd-pair`
+//! and `epd`, the lease file keeps the first decision's canary flag, also when a late dispatch
+//! files the pair again. A decode call runs the canary decode profile of the binding its frame
+//! matches, or that binding's own if the flag is clear or the binding has no canary.
 
 use smg_worker::{identity::basic::Worker, test_support::ready_worker};
 
@@ -14,24 +13,29 @@ use crate::{
         fingerprint,
         in_process::{lists::PublishedList, InProcess},
     },
-    service::{controller::Controller, proto::identity::Form},
+    service::{
+        controller::{
+            decision_slots::tests::encode::{frame_of, member_of, ENCODED, PUSHING},
+            frame_decision::decide_encode,
+            Controller,
+        },
+        proto::identity::Form,
+    },
     Draw,
 };
 
 /// The place of the binding's own profile among the document's, which
 /// orders its profiles by name.
 const LIVE: u16 = 0;
-/// The place of the canary's profile.
 const NEXT: u16 = 1;
 
-/// A document of one binding of every model. Its own profile, `live`,
-/// picks by `own`. Its canary's, `next`, picks by `second`, for the
-/// requests `by` names. The view lists the canary's header second.
+/// The canary header is the view's second header.
 fn document(own: &str, second: &str, by: &str) -> PolicySpec {
     let text = format!(
         r#"{{
           "apiVersion": "smg.policy/v1",
           "view": {{ "headers": ["x-session-id", "x-canary"] }},
+          "tenants": {{ "acme": {{}} }},
           "profiles": {{
             "live": {{ "pick": "{own}" }},
             "next": {{ "pick": "{second}" }}
@@ -47,18 +51,11 @@ fn document(own: &str, second: &str, by: &str) -> PolicySpec {
     document
 }
 
-/// The rule of the draw, written out: the first value of the canary's
-/// stream of `opened`, in a hundred, stands under the share.
 fn drawn(opened: u64, percent: u8) -> bool {
     Draw::for_stage(opened, "canary").next_u64() % 100 < u64::from(percent)
 }
 
-/// One side whoever decides. A frame that carries no key is the canary's
-/// by its seed, and one that carries a key by the key's fingerprint, at
-/// every seed. The controller's deciding call and a host's own engine
-/// under the same spec put a frame on the same side, the one the draw's
-/// rule names. About half of the seeds, and of the keys, fall to a share
-/// of fifty.
+/// A key's fingerprint fixes its side across seeds. An unkeyed request uses its seed.
 #[test]
 fn a_canary_takes_one_side_of_a_seed_and_of_a_key_at_a_controller_as_in_a_hosts_own_engine() {
     let document = document("random", "random", r#""percent": 50"#);
@@ -67,7 +64,6 @@ fn a_canary_takes_one_side_of_a_seed_and_of_a_key_at_a_controller_as_in_a_hosts_
     let objects = holder(&store);
     fleet(&store, &objects);
     store.apply(applied()).expect("above the unbound start");
-    // A host's own engine under the same spec, over a list of its own.
     let engine = InProcess::new(applied());
     let pool: Arc<[Arc<dyn Worker>]> = (0..3)
         .map(|at| ready_worker(&format!("http://worker-{at}:8000"), MODEL))
@@ -96,8 +92,6 @@ fn a_canary_takes_one_side_of_a_seed_and_of_a_key_at_a_controller_as_in_a_hosts_
         assert_eq!(sides(frame), (Some(under), Some(under)), "seed {seed}");
         taken[0] += u32::from(under == NEXT);
     }
-    // A key's side is the one its fingerprint draws, whatever the seed: the
-    // two ends agree on it, and it stands at each seed.
     for key in 1..=400 {
         let first = sides(keyed(frame_for(MODEL, 1, 1), key));
         assert_eq!(first.0, first.1, "key {key}");
@@ -113,11 +107,8 @@ fn a_canary_takes_one_side_of_a_seed_and_of_a_key_at_a_controller_as_in_a_hosts_
     );
 }
 
-/// A canary by a header reads a frame's header as a binding's
-/// `match.header` does: at the place the view lists it, by the first value
-/// where the frame carries it twice. A frame that carries it not, with
-/// another value or at another place is the binding's own profile's.
-/// Nothing is drawn: the side is the same at every seed.
+/// Like `match.header`, the canary reads the header at its view index, by its first value if sent
+/// twice. Nothing is drawn: the side is the same at every seed.
 #[test]
 fn a_canary_by_a_header_reads_a_frames_header_at_the_views_place() {
     let by = r#""header": { "name": "x-canary", "values": ["on"] }"#;
@@ -128,7 +119,6 @@ fn a_canary_by_a_header_reads_a_frames_header_at_the_views_place() {
     let spec = AppliedSpec::validate(&document).expect("the document validates");
     store.apply(spec).expect("above the unbound start");
     let now = Instant::now();
-    // A frame names a header by its place in the view: `x-canary` is at 1.
     let carrying = |seed: u64, headers: &[(u32, &str)]| {
         let mut frame = frame_for(MODEL, 1, seed);
         let facts = frame.facts.as_mut().expect("the case's frame has facts");
@@ -155,13 +145,7 @@ fn a_canary_by_a_header_reads_a_frames_header_at_the_views_place() {
     }
 }
 
-/// A canary by tenants reads the tenant a frame states, as a binding's
-/// `match.tenant` does: by its plain name and by the name's fingerprint. A
-/// frame of another tenant, of none, of an empty name or of a fingerprint
-/// of zero is the binding's own profile's. Nothing is drawn: the side is
-/// the same at every seed. The spec stands over the catalog a controller
-/// validates a document over, which says that it states each request's
-/// tenant.
+/// Like `match.tenant`, the canary accepts the name or its fingerprint, independent of seed.
 #[test]
 fn a_canary_by_tenants_reads_the_tenant_a_frame_states() {
     let document = document("random", "random", r#""tenants": ["acme"]"#);
@@ -193,10 +177,68 @@ fn a_canary_by_tenants_reads_the_tenant_a_frame_states() {
     }
 }
 
-/// A canary's decision is a live one at a controller: the lease of its
-/// pick is filed, and the canary profile's stage hears the issue under the
-/// store's hold of the file's turn, as a stage of the binding's own
-/// profile would.
+/// The controller accepts any listed tenant and priority band a frame states: no caller checks.
+#[test]
+fn a_controllers_catalog_says_no_word_of_a_caller_or_of_a_lone_requests_phase() {
+    let served = Controller::served_catalog(StageRegistry::builtin());
+    let print = format!("{served:?}");
+    assert!(print.contains("resolves_callers: false"), "{print}");
+    let answered = |bindings: &str| {
+        let text = format!(
+            r#"{{"apiVersion":"smg.policy/v1","tenants":{{"acme":{{}}}},
+                "profiles":{{"live":{{"pick":"random"}},"next":{{"pick":"random"}}}},
+                "bindings":[{bindings}]}}"#
+        );
+        let document: PolicySpec = serde_json::from_str(&text).expect("a policy document");
+        document.validate_in(&served, &[]).err()
+    };
+    for bindings in [
+        r#"{"match":{"model":"*","tenant":"acme"},"profile":"live"}"#,
+        r#"{"match":{"model":"*","priority":{"min":1,"max":99}},"profile":"live"}"#,
+        r#"{"match":{"model":"*"},"profile":"live","canary":{"profile":"next","tenants":["acme"]}}"#,
+    ] {
+        assert_eq!(answered(bindings), None, "{bindings}");
+    }
+}
+
+/// A frame's one position list serves its binding or named profile, leaving none for the canary.
+#[test]
+fn a_canary_with_a_ring_of_its_own_is_refused_at_a_controller() {
+    let preset = |name: &str| PolicySpec::preset(name).expect("a preset of this build");
+    let mut document = preset("consistent_hashing");
+    document.generation = 1;
+    let ring = document.profiles.clone().into_values().next();
+    let own = preset("random").profiles.into_values().next();
+    document.profiles.clear();
+    document
+        .profiles
+        .insert("live".into(), own.expect("the preset's profile"));
+    document
+        .profiles
+        .insert("next".into(), ring.expect("the ring preset's profile"));
+    document.view.headers.push("x-canary".to_owned());
+    let by = serde_json::json!({
+        "profile": "next",
+        "header": { "name": "x-canary", "values": ["on"] }
+    });
+    let binding = &mut document.bindings[0];
+    binding.profile = Some("live".into());
+    binding.canary = serde_json::from_value(by).ok();
+    assert!(binding.canary.is_some(), "a canary of this build");
+    let stock = StageRegistry::builtin();
+    // The bare registry accepts a canary that uses its stage's own ring.
+    assert_eq!(document.validate_in(&stock, &[]).err(), None);
+    let catalog = Controller::served_catalog(stock);
+    let refused = match document.validate_in(&catalog, &[]) {
+        Err(SpecError::NotInBuild { path, what }) => (path, what),
+        other => panic!("not refused as lacking: {:?}", other.err()),
+    };
+    let lacks = "a canary profile that reads a hash ring by a place of its own";
+    assert_eq!(refused, ("bindings[0].canary.profile".to_owned(), lacks));
+}
+
+/// The canary's pick is leased, and its stage hears the issue under the store's
+/// hold of the file's turn.
 #[test]
 fn a_canarys_pick_is_leased_and_its_stage_hears_the_issue() {
     let kept = Arc::new(Mutex::new(Vec::new()));
@@ -204,7 +246,6 @@ fn a_canarys_pick_is_leased_and_its_stage_hears_the_issue() {
     let mut catalog = StageRegistry::builtin();
     let stage = move || -> Box<dyn Picker> { Box::new(Told(Arc::clone(&told))) };
     catalog.picker("told", stage).expect("a free name");
-    // A share of a hundred: every request is the canary's.
     let document = document("random", "told", r#""percent": 100"#);
     let store = Arc::new(MemoryStore::new());
     let objects = holder(&store);
@@ -232,11 +273,8 @@ fn a_canarys_pick_is_leased_and_its_stage_hears_the_issue() {
     assert_eq!(heard[0].id, lease.id, "of the lease on file");
 }
 
-/// A binding one of whose two profiles holds a stage that may refuse by a
-/// report of leases is decided behind an apply of what waits at the other
-/// files, where its decider lent its place. The word is the binding's,
-/// whichever profile decides a request: under a canary profile that alone
-/// holds such a stage, a request the canary leaves asks the apply too.
+/// Where its decider lent its slot, a binding with a stage that may refuse by lease reports in
+/// either profile decides after applying what waits at the other files, whichever profile decides.
 #[test]
 fn a_binding_whose_canary_may_refuse_by_reports_applies_what_waits_at_the_other_files() {
     let mut catalog = StageRegistry::builtin();
@@ -248,7 +286,6 @@ fn a_binding_whose_canary_may_refuse_by_reports_applies_what_waits_at_the_other_
         (["by-reports", "random"], LookOutcome::Quiet),
         (["random", "random"], LookOutcome::Fed),
     ];
-    // A seed the canary leaves: the binding's own profile decides it.
     let left = (0..).find(|&seed| !drawn(seed, 50));
     let left = left.expect("a seed a share of fifty leaves");
     for (picks, waited) in cases {
@@ -261,7 +298,6 @@ fn a_binding_whose_canary_may_refuse_by_reports_applies_what_waits_at_the_other_
         let member = member(&store, &objects, 0);
         MemoryStore::set_term(&store, 1);
         let mut watch = a_frame_under_the_second_files_watch(&store, member);
-        // The first file's decision, its place lent.
         let _acting = DecisionSlot::new(0).enter();
         let place = store.at_work();
         let now = Instant::now();
@@ -272,10 +308,6 @@ fn a_binding_whose_canary_may_refuse_by_reports_applies_what_waits_at_the_other_
     }
 }
 
-/// A document that matches by a request. Its first binding takes a prompt
-/// of a hundred tokens or more, and its canary, `next`, every such request:
-/// it picks by `second`. The binding behind takes every other request.
-/// Both name `live` as their own profile.
 fn matched(second: &str) -> PolicySpec {
     let text = format!(
         r#"{{
@@ -296,16 +328,12 @@ fn matched(second: &str) -> PolicySpec {
     document
 }
 
-/// `frame` with its prompt's size stated.
 fn sized(mut frame: proto::DecideRequest, tokens: u32) -> proto::DecideRequest {
     let facts = frame.facts.as_mut().expect("the case's frame has facts");
     facts.prompt_tokens = tokens;
     frame
 }
 
-/// A canary in a spec that matches by a request decides the frames of its
-/// own binding, as in a host's own process: here every long prompt, and no
-/// short one.
 #[test]
 fn a_canary_beside_a_request_match_decides_the_frames_of_its_own_binding() {
     let store = Arc::new(MemoryStore::new());
@@ -325,11 +353,8 @@ fn a_canary_beside_a_request_match_decides_the_frames_of_its_own_binding() {
     }
 }
 
-/// No one binding answers for a model whose bindings match by a request,
-/// so the word of a stage that may refuse by a report of leases is the
-/// union over the bindings a request of the model can take, their canaries'
-/// among them. Under a canary profile that alone holds such a stage, a
-/// request the binding behind takes asks the apply too.
+/// A request-matched model's lease-report refusal capability is the union over the bindings a
+/// request can take and their canaries, so a request the binding behind takes applies first too.
 #[test]
 fn a_matched_models_canary_that_may_refuse_by_reports_gives_the_model_its_word() {
     let mut catalog = StageRegistry::builtin();
@@ -349,8 +374,6 @@ fn a_matched_models_canary_that_may_refuse_by_reports_gives_the_model_its_word()
         let member = member(&store, &objects, 0);
         MemoryStore::set_term(&store, 1);
         let mut watch = a_frame_under_the_second_files_watch(&store, member);
-        // The first file's decision, its place lent: a short prompt, which
-        // the binding behind takes.
         let _acting = DecisionSlot::new(0).enter();
         let place = store.at_work();
         let now = Instant::now();
@@ -365,8 +388,7 @@ fn a_matched_models_canary_that_may_refuse_by_reports_gives_the_model_its_word()
 /// whose own rows carried the stalled bit.
 type Seen = Arc<Mutex<Vec<Vec<WorkerId>>>>;
 
-/// A filter of a host's own build that opens a scope over the rows, as a
-/// plugin's stage does. It keeps every row and notes what it was shown.
+/// Models a plugin that sees candidate rows without filtering them.
 #[derive(Debug)]
 struct Shown(Seen);
 
@@ -395,19 +417,7 @@ impl Filter for Shown {
     }
 }
 
-/// A canary profile that holds a stage shown its rows, as a plugin's is,
-/// decides its frames at a controller as in a host's own process. The
-/// stage is asked for the frames the canary takes and for no other. A veto
-/// of the asking gateway is written into the rows the stage is shown, and
-/// the frame is decided: the engine declines a profile that shows its rows
-/// over a veto stated beside them.
-///
-/// That its rows are written is the binding's word, whichever profile
-/// decides a request, as its word of a late report is. The canary's
-/// profile here holds a stage of each kind, and the binding says both
-/// words. In a spec that matches by a request they are the model's, over
-/// the bindings a request of it can take: a frame the binding behind takes
-/// is decided under the veto too, by a profile that shows no row.
+/// A stage that opens over rows needs the gateway veto written into those rows to avoid a decline.
 #[test]
 fn a_canary_that_shows_its_rows_decides_a_vetoed_frame_at_a_controller() {
     let seen = Seen::default();
@@ -418,8 +428,7 @@ fn a_canary_that_shows_its_rows_decides_a_vetoed_frame_at_a_controller() {
     catalog
         .picker("by-reports", || Box::new(ByReports))
         .expect("a free name");
-    // Each profile keeps the healthy workers, as a veto asks. The canary's
-    // then shows its rows.
+    // Each profile needs the healthy filter for vetoes. Only the canary opens the row scope.
     let both = |mut document: PolicySpec| {
         for profile in document.profiles.values_mut() {
             profile.filter.push("healthy".into());
@@ -429,8 +438,8 @@ fn a_canary_that_shows_its_rows_decides_a_vetoed_frame_at_a_controller() {
         next.filter.push("shown".into());
         document
     };
-    // A share of fifty of every frame, then every long prompt of a spec
-    // that matches by a request's size.
+    // A share of fifty, then a size match: both capabilities are the binding's or the model's, so
+    // they hold even for a frame the canary leaves.
     let shared = document("random", "by-reports", r#""percent": 50"#);
     let documents = [(both(shared), false), (both(matched("by-reports")), true)];
     for (document, by_size) in documents {
@@ -461,20 +470,15 @@ fn a_canary_that_shows_its_rows_decides_a_vetoed_frame_at_a_controller() {
             assert_eq!(seen.lock().len(), taken, "seed {seed}: the canary's alone");
         }
         assert!((1..64).contains(&taken), "{taken} of 64, by size {by_size}");
-        // Each opening was shown the veto in the vetoed worker's own row.
         let seen = mem::take(&mut *seen.lock());
         assert_eq!(seen, vec![vec![vetoed]; taken], "by size {by_size}");
     }
 }
 
-/// What a controller still refuses of a canary, by the catalog it
-/// validates a document over: a canary under a pair's plan, by its path
-/// and its words, also over a catalog that says a later decode is handed
-/// its pair's first decision. A share and a list of tenants on a binding of one
-/// profile are served. The stock table alone, which says no word of its
-/// host, refuses the tenants by their path.
+/// The controller's catalog says a decode follows its pair's first decision, as the lease file
+/// keeps the canary flag, so it takes a pair's canary over whatever catalog it is handed.
 #[test]
-fn a_controller_still_refuses_a_canary_under_a_pairs_plan() {
+fn a_controller_takes_a_canary_under_a_pairs_plan_over_whatever_catalog_it_is_handed() {
     let served = Controller::served_catalog(StageRegistry::builtin());
     let stock = StageRegistry::builtin();
     let refused = |spec: &PolicySpec, over: &StageRegistry| match spec.validate_in(over, &[]) {
@@ -491,36 +495,473 @@ fn a_controller_still_refuses_a_canary_under_a_pairs_plan() {
           "profiles": { "live": { "pick": "random" }, "next": { "pick": "random" } },
           "bindings": [
             { "match": { "model": "*" }, "plan": "pd-pair",
-              "profiles": { "prefill": "live", "decode": "live" },
-              "canary": { "profiles": { "decode": "next" }, "percent": 5 } }
+              "profile": { "prefill": "live", "decode": "live" },
+              "canary": { "profile": { "decode": "next" }, "percent": 5 } }
           ]
         }"#,
     )
     .expect("a policy document");
-    let at = || "bindings[0].canary".to_owned();
+    // A bare registry lacks first-decision following and rejects pair canaries.
+    let at = "bindings[0].canary".to_owned();
     let lacks = "a canary under the pd-pair plan";
-    assert_eq!(refused(&pair, &served), (at(), lacks));
-    // The stock table refuses it too: no catalog takes a pair's canary but
-    // one that says a later decode is handed its pair's first decision.
-    assert_eq!(refused(&pair, &stock), (at(), lacks));
+    assert_eq!(refused(&pair, &stock), (at, lacks));
     let says = StageRegistry::builtin().following_first_decisions();
     assert!(pair.validate_in(&says, &[]).is_ok());
-    // The controller takes that word off whatever catalog it is handed: it
-    // decides a later decode off a file of leases, which keeps no word of
-    // the pair's first decision.
+    assert!(pair.validate_in(&served, &[]).is_ok());
     let served_over = Controller::served_catalog(says);
-    assert_eq!(refused(&pair, &served_over), (at(), lacks));
-    // An `epd` binding's canary is its pair's: a catalog that says the
-    // word takes it, and the controller refuses it in that plan's words.
+    assert!(pair.validate_in(&served_over, &[]).is_ok());
+    // The encode request uses the same capability through its pair.
     let mut epd = serde_json::to_value(&pair).expect("the document serializes");
     epd["bindings"][0]["plan"] = "epd".into();
-    epd["bindings"][0]["profiles"]["encode"] = "live".into();
+    epd["bindings"][0]["profile"]["encode"] = "live".into();
     let epd: PolicySpec = serde_json::from_value(epd).expect("a policy document");
-    let says = StageRegistry::builtin().following_first_decisions();
-    assert!(epd.validate_in(&says, &[]).is_ok());
+    let at = "bindings[0].canary".to_owned();
     let lacks = "a canary under the epd plan";
-    assert_eq!(refused(&epd, &served_over), (at(), lacks));
-    // A share on a binding of one profile is served.
+    assert_eq!(refused(&epd, &stock), (at, lacks));
+    assert!(epd.validate_in(&served, &[]).is_ok());
+    assert!(epd.validate_in(&served_over, &[]).is_ok());
     let share = document("random", "random", r#""percent": 5"#);
     assert!(share.validate_in(&served, &[]).is_ok());
+}
+
+#[test]
+fn a_pairs_canary_decides_both_calls_of_a_pair_at_a_controller() {
+    // The places of the four profiles, which a document orders by name.
+    const DECODES: u16 = 0;
+    const NEXT_DECODES: u16 = 1;
+    const NEXT_PREFILLS: u16 = 2;
+    const PREFILLS: u16 = 3;
+    let document: PolicySpec = serde_json::from_str(
+        r#"{
+          "apiVersion": "smg.policy/v1",
+          "generation": 1,
+          "profiles": {
+            "decodes": { "pick": "random" },
+            "next-decodes": { "pick": "random" },
+            "next-prefills": { "pick": "random" },
+            "prefills": { "pick": "random" }
+          },
+          "bindings": [
+            { "plan": "pd-pair",
+              "profile": { "prefill": "prefills", "decode": "decodes" },
+              "canary": { "percent": 50,
+                "profile": { "prefill": "next-prefills", "decode": "next-decodes" } } },
+            { "profile": "prefills" }
+          ]
+        }"#,
+    )
+    .expect("a policy document");
+    let served = Controller::served_catalog(StageRegistry::builtin());
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(staged(&document, &served))
+        .expect("above the unbound start");
+    side_member(&store, &objects, "p0", Role::Prefill, None);
+    side_member(&store, &objects, "d0", Role::Decode, None);
+    MemoryStore::set_term(&store, 1);
+    let mut now = Instant::now();
+    let mut taken = 0_u32;
+    for n in 1..=200_u8 {
+        let mut frame = at_prefill(n, WireModes::NONE, None);
+        frame.decode_later = true;
+        let (first, prefill, _) = leased_pair(&store, &objects, frame, now);
+        let canary = drawn(u64::from(n), 50);
+        let (prefills, decodes) = if canary {
+            (NEXT_PREFILLS, NEXT_DECODES)
+        } else {
+            (PREFILLS, DECODES)
+        };
+        assert_eq!(first.trace().made_under(), Some(prefills), "pair {n}");
+        // Expire some pairs before dispatch to exercise recovery of the original canary flag.
+        if n % 4 == 0 {
+            now += DISPATCH_TTL + Duration::from_secs(1);
+            assert!(!store.expire(now).is_empty(), "pair {n} waited out");
+            assert!(store.get(GATEWAY, prefill.id).is_none(), "pair {n}");
+        }
+        let sent = Dispatch {
+            side: Side::Prefill,
+            target_index: 0,
+            since_decision_micros: 0,
+        };
+        assert!(MemoryStore::dispatched(
+            &store, GATEWAY, prefill.id, sent, now
+        ));
+        // Change the decode seed so a fresh draw would sometimes pick the wrong profile.
+        let frame = at_call(n.wrapping_add(100), prefill.id, WireModes::NONE, None);
+        let (again, issued) = leased_call(&store, &objects, frame, now);
+        assert_eq!(again.trace().made_under(), Some(decodes), "pair {n}'s call");
+        assert!(issued.is_some(), "pair {n}'s decode side is issued");
+        taken += u32::from(canary);
+    }
+    assert!(
+        (70..=130).contains(&taken),
+        "{taken} of 200 pairs at a share of 50"
+    );
+}
+
+#[test]
+fn a_pairs_decode_call_runs_the_canary_decode_profile_of_the_binding_its_frame_finds() {
+    const DECODES: u16 = 0;
+    const LONG_DECODES: u16 = 1;
+    const PREFILLS: u16 = 2;
+    const SHORT_DECODES: u16 = 3;
+    for both in [true, false] {
+        let canary = r#", "canary": { "percent": 100, "profile": { "decode": "short-decodes" } }"#;
+        let short = if both { canary } else { "" };
+        let text = format!(
+            r#"{{
+              "apiVersion": "smg.policy/v1",
+              "generation": 1,
+              "profiles": {{
+                "decodes": {{ "pick": "random" }},
+                "long-decodes": {{ "pick": "random" }},
+                "prefills": {{ "pick": "random" }},
+                "short-decodes": {{ "pick": "random" }}
+              }},
+              "bindings": [
+                {{ "match": {{ "prompt_tokens": {{ "min": 100 }} }},
+                  "plan": "pd-pair",
+                  "profile": {{ "prefill": "prefills", "decode": "decodes" }},
+                  "canary": {{ "percent": 100, "profile": {{ "decode": "long-decodes" }} }} }},
+                {{ "plan": "pd-pair",
+                  "profile": {{ "prefill": "prefills", "decode": "decodes" }}{short} }},
+                {{ "profile": "prefills" }}
+              ]
+            }}"#
+        );
+        let document: PolicySpec = serde_json::from_str(&text).expect("a policy document");
+        let served = Controller::served_catalog(StageRegistry::builtin());
+        let store = Arc::new(MemoryStore::new());
+        let objects = holder(&store);
+        store
+            .apply(staged(&document, &served))
+            .expect("above the unbound start");
+        side_member(&store, &objects, "p0", Role::Prefill, None);
+        side_member(&store, &objects, "d0", Role::Decode, None);
+        MemoryStore::set_term(&store, 1);
+        let now = Instant::now();
+        let short_decodes = if both { SHORT_DECODES } else { DECODES };
+        let canarys = |tokens: u32| {
+            if tokens >= 100 {
+                LONG_DECODES
+            } else {
+                short_decodes
+            }
+        };
+        let sizes = [(100, 100), (100, 99), (99, 99), (99, 100)];
+        for (n, (first, again)) in (1_u8..).zip(sizes) {
+            let stated = (first, again, both);
+            let mut frame = sized(at_prefill(n, WireModes::NONE, None), first);
+            frame.decode_later = true;
+            let (decided, prefill, _) = leased_pair(&store, &objects, frame, now);
+            assert_eq!(decided.trace().made_under(), Some(PREFILLS), "{stated:?}");
+            let sent = Dispatch {
+                side: Side::Prefill,
+                target_index: 0,
+                since_decision_micros: 0,
+            };
+            assert!(MemoryStore::dispatched(
+                &store, GATEWAY, prefill.id, sent, now
+            ));
+            let frame = sized(at_call(n, prefill.id, WireModes::NONE, None), again);
+            let (called, issued) = leased_call(&store, &objects, frame, now);
+            let under = first >= 100 || both;
+            let decodes = if under { canarys(again) } else { DECODES };
+            assert_eq!(called.trace().made_under(), Some(decodes), "{stated:?}");
+            assert!(issued.is_some(), "{stated:?}: the decode side is issued");
+        }
+    }
+}
+
+#[test]
+fn an_encode_requests_canary_decides_both_calls_of_its_pair_at_a_controller() {
+    // The pair's four profiles among the document's five, ordered by name: `encoders` is second.
+    const DECODES: u16 = 0;
+    const NEXT_DECODES: u16 = 2;
+    const NEXT_PREFILLS: u16 = 3;
+    const PREFILLS: u16 = 4;
+    let document: PolicySpec = serde_json::from_str(
+        r#"{
+          "apiVersion": "smg.policy/v1",
+          "generation": 1,
+          "profiles": {
+            "decodes": { "filter": ["healthy"], "pick": "random" },
+            "encoders": { "filter": ["healthy"], "pick": "random" },
+            "next-decodes": { "filter": ["healthy"], "pick": "random" },
+            "next-prefills": { "filter": ["healthy"], "pick": "random" },
+            "prefills": { "filter": ["healthy"], "pick": "random" }
+          },
+          "bindings": [
+            { "plan": "epd",
+              "profile": { "encode": "encoders", "prefill": "prefills", "decode": "decodes" },
+              "canary": { "percent": 50,
+                "profile": { "prefill": "next-prefills", "decode": "next-decodes" } } }
+          ]
+        }"#,
+    )
+    .expect("a policy document");
+    let served = Controller::served_catalog(StageRegistry::builtin());
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(staged(&document, &served))
+        .expect("above the unbound start");
+    for (name, role) in [
+        ("p0", Role::Prefill),
+        ("d0", Role::Decode),
+        ("e0", Role::Encode),
+    ] {
+        member_of(&store, &objects, ENCODED, name, role, PUSHING);
+    }
+    MemoryStore::set_term(&store, 1);
+    let now = Instant::now();
+    let loads = Arc::new(LoadSnapshot::default());
+    let mut taken = 0_u32;
+    for n in 1..=200_u8 {
+        let mut frame = frame_of(ENCODED, n, 1, WireModes::NONE, None);
+        frame.decode_later = true;
+        let request = Checked::new(frame).expect("a frame the record holds");
+        let (mut frames, own) = (FrameBuffers::default(), Part::default());
+        let asked = taken_at(&request, GATEWAY, (now, now), None);
+        let (first, prefill) = store.deciding(|world| {
+            let decided = decide_encode(&store, world, &objects, &asked, &mut frames, &loads, &own);
+            let (decision, booked) = decided.expect("the engine decides");
+            let filed = issue_pair(&store, world, &asked, 1, &decision, booked);
+            let (prefill, _) = filed.expect("the store's own term").expect("a pick");
+            (decision, prefill)
+        });
+        let canary = drawn(u64::from(n), 50);
+        let (prefills, decodes) = if canary {
+            (NEXT_PREFILLS, NEXT_DECODES)
+        } else {
+            (PREFILLS, DECODES)
+        };
+        assert_eq!(first.trace().made_under(), Some(prefills), "request {n}");
+        let sent = Dispatch {
+            side: Side::Prefill,
+            target_index: 0,
+            since_decision_micros: 0,
+        };
+        assert!(MemoryStore::dispatched(
+            &store, GATEWAY, prefill.id, sent, now
+        ));
+        // Vary the decode seed to catch a fresh draw. Decode frames carry no encode items.
+        let mut call = frame_of(ENCODED, n.wrapping_add(100), 1, WireModes::NONE, None);
+        call.encode = None;
+        call.decode_of = Some(prefill.id.0);
+        let (again, issued) = leased_call(&store, &objects, call, now);
+        assert_eq!(
+            again.trace().made_under(),
+            Some(decodes),
+            "request {n}'s call"
+        );
+        assert!(issued.is_some(), "request {n}'s decode side is issued");
+        taken += u32::from(canary);
+    }
+    assert!(
+        (70..=130).contains(&taken),
+        "{taken} of 200 requests at a share of 50"
+    );
+}
+
+/// The stored flag wins even if the decode frame would put the tenant on the other side.
+#[test]
+fn an_encode_requests_canary_by_tenants_decides_both_calls_of_its_pair_at_a_controller() {
+    const DECODES: u16 = 0;
+    const NEXT_DECODES: u16 = 2;
+    const NEXT_PREFILLS: u16 = 3;
+    const PREFILLS: u16 = 4;
+    let document: PolicySpec = serde_json::from_str(
+        r#"{
+          "apiVersion": "smg.policy/v1",
+          "generation": 1,
+          "tenants": { "acme": {} },
+          "profiles": {
+            "decodes": { "filter": ["healthy"], "pick": "random" },
+            "encoders": { "filter": ["healthy"], "pick": "random" },
+            "next-decodes": { "filter": ["healthy"], "pick": "random" },
+            "next-prefills": { "filter": ["healthy"], "pick": "random" },
+            "prefills": { "filter": ["healthy"], "pick": "random" }
+          },
+          "bindings": [
+            { "plan": "epd",
+              "profile": { "encode": "encoders", "prefill": "prefills", "decode": "decodes" },
+              "canary": { "tenants": ["acme"],
+                "profile": { "prefill": "next-prefills", "decode": "next-decodes" } } }
+          ]
+        }"#,
+    )
+    .expect("a policy document");
+    let served = Controller::served_catalog(StageRegistry::builtin());
+    let taken = document.validate_in(&served, &[]);
+    assert!(
+        taken.is_ok(),
+        "the served catalog refuses the spec: {:?}",
+        taken.err()
+    );
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(staged(&document, &served))
+        .expect("above the unbound start");
+    for (name, role) in [
+        ("p0", Role::Prefill),
+        ("d0", Role::Decode),
+        ("e0", Role::Encode),
+    ] {
+        member_of(&store, &objects, ENCODED, name, role, PUSHING);
+    }
+    MemoryStore::set_term(&store, 1);
+    let now = Instant::now();
+    let loads = Arc::new(LoadSnapshot::default());
+    let plain = |name: &str| {
+        Some(proto::Identity {
+            form: Some(Form::Plain(name.to_owned())),
+        })
+    };
+    for n in 1..=24_u8 {
+        let listed = n % 3 == 0;
+        let tenant = match n % 3 {
+            0 => plain("acme"),
+            1 => plain("other"),
+            _ => None,
+        };
+        let mut frame = frame_of(ENCODED, n, 1, WireModes::NONE, None);
+        frame.decode_later = true;
+        frame.facts.get_or_insert_with(Default::default).tenant = tenant;
+        let request = Checked::new(frame).expect("a frame the record holds");
+        let (mut frames, own) = (FrameBuffers::default(), Part::default());
+        let asked = taken_at(&request, GATEWAY, (now, now), None);
+        let (first, prefill) = store.deciding(|world| {
+            let decided = decide_encode(&store, world, &objects, &asked, &mut frames, &loads, &own);
+            let (decision, booked) = decided.expect("the engine decides");
+            let filed = issue_pair(&store, world, &asked, 1, &decision, booked);
+            let (prefill, _) = filed.expect("the store's own term").expect("a pick");
+            (decision, prefill)
+        });
+        let (prefills, decodes) = if listed {
+            (NEXT_PREFILLS, NEXT_DECODES)
+        } else {
+            (PREFILLS, DECODES)
+        };
+        assert_eq!(first.trace().made_under(), Some(prefills), "request {n}");
+        let sent = Dispatch {
+            side: Side::Prefill,
+            target_index: 0,
+            since_decision_micros: 0,
+        };
+        assert!(MemoryStore::dispatched(
+            &store, GATEWAY, prefill.id, sent, now
+        ));
+        // Send the opposite tenant eligibility to catch a fresh lookup.
+        let mut call = frame_of(ENCODED, n.wrapping_add(100), 1, WireModes::NONE, None);
+        call.encode = None;
+        call.decode_of = Some(prefill.id.0);
+        call.facts.get_or_insert_with(Default::default).tenant = if listed {
+            plain("other")
+        } else {
+            plain("acme")
+        };
+        let (again, issued) = leased_call(&store, &objects, call, now);
+        assert_eq!(
+            again.trace().made_under(),
+            Some(decodes),
+            "request {n}'s call"
+        );
+        assert!(issued.is_some(), "request {n}'s decode side is issued");
+    }
+}
+
+#[test]
+fn an_encode_requests_decode_call_runs_the_canary_decode_profile_of_the_binding_its_frame_finds() {
+    const DECODES: u16 = 0;
+    const LONG_DECODES: u16 = 2;
+    const PREFILLS: u16 = 3;
+    const SHORT_DECODES: u16 = 4;
+    for both in [true, false] {
+        let canary = r#", "canary": { "percent": 100, "profile": { "decode": "short-decodes" } }"#;
+        let short = if both { canary } else { "" };
+        let text = format!(
+            r#"{{
+              "apiVersion": "smg.policy/v1",
+              "generation": 1,
+              "profiles": {{
+                "decodes": {{ "filter": ["healthy"], "pick": "random" }},
+                "encoders": {{ "filter": ["healthy"], "pick": "random" }},
+                "long-decodes": {{ "filter": ["healthy"], "pick": "random" }},
+                "prefills": {{ "filter": ["healthy"], "pick": "random" }},
+                "short-decodes": {{ "filter": ["healthy"], "pick": "random" }}
+              }},
+              "bindings": [
+                {{ "match": {{ "prompt_tokens": {{ "min": 100 }} }}, "plan": "epd",
+                  "profile": {{ "encode": "encoders", "prefill": "prefills", "decode": "decodes" }},
+                  "canary": {{ "percent": 100, "profile": {{ "decode": "long-decodes" }} }} }},
+                {{ "plan": "epd",
+                  "profile": {{ "encode": "encoders", "prefill": "prefills", "decode": "decodes" }}
+                  {short} }}
+              ]
+            }}"#
+        );
+        let document: PolicySpec = serde_json::from_str(&text).expect("a policy document");
+        let served = Controller::served_catalog(StageRegistry::builtin());
+        let store = Arc::new(MemoryStore::new());
+        let objects = holder(&store);
+        store
+            .apply(staged(&document, &served))
+            .expect("above the unbound start");
+        for (name, role) in [
+            ("p0", Role::Prefill),
+            ("d0", Role::Decode),
+            ("e0", Role::Encode),
+        ] {
+            member_of(&store, &objects, ENCODED, name, role, PUSHING);
+        }
+        MemoryStore::set_term(&store, 1);
+        let now = Instant::now();
+        let loads = Arc::new(LoadSnapshot::default());
+        let short_decodes = if both { SHORT_DECODES } else { DECODES };
+        let canarys = |tokens: u32| {
+            if tokens >= 100 {
+                LONG_DECODES
+            } else {
+                short_decodes
+            }
+        };
+        let sizes = [(100, 100), (100, 99), (99, 99), (99, 100)];
+        for (n, (first, again)) in (1_u8..).zip(sizes) {
+            let stated = (first, again, both);
+            let mut frame = sized(frame_of(ENCODED, n, 1, WireModes::NONE, None), first);
+            frame.decode_later = true;
+            let request = Checked::new(frame).expect("a frame the record holds");
+            let (mut frames, own) = (FrameBuffers::default(), Part::default());
+            let asked = taken_at(&request, GATEWAY, (now, now), None);
+            let (decided, prefill) = store.deciding(|world| {
+                let decided =
+                    decide_encode(&store, world, &objects, &asked, &mut frames, &loads, &own);
+                let (decision, booked) = decided.expect("the engine decides");
+                let filed = issue_pair(&store, world, &asked, 1, &decision, booked);
+                let (prefill, _) = filed.expect("the store's own term").expect("a pick");
+                (decision, prefill)
+            });
+            assert_eq!(decided.trace().made_under(), Some(PREFILLS), "{stated:?}");
+            let sent = Dispatch {
+                side: Side::Prefill,
+                target_index: 0,
+                since_decision_micros: 0,
+            };
+            assert!(MemoryStore::dispatched(
+                &store, GATEWAY, prefill.id, sent, now
+            ));
+            // Decode frames vary the prompt size without carrying encode items.
+            let mut call = sized(frame_of(ENCODED, n, 1, WireModes::NONE, None), again);
+            call.encode = None;
+            call.decode_of = Some(prefill.id.0);
+            let (called, issued) = leased_call(&store, &objects, call, now);
+            let under = first >= 100 || both;
+            let decodes = if under { canarys(again) } else { DECODES };
+            assert_eq!(called.trace().made_under(), Some(decodes), "{stated:?}");
+            assert!(issued.is_some(), "{stated:?}: the decode side is issued");
+        }
+    }
 }

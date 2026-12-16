@@ -43,6 +43,7 @@ from smg_grpc_servicer import mm_shm
 from smg_grpc_servicer.engine_status import grpc_code_for_http_status
 from smg_grpc_servicer.health_probe import await_probe
 from smg_grpc_servicer.mm_rdma import RdmaPixelPuller
+from smg_grpc_servicer.redact import redact_secrets
 from smg_grpc_servicer.tokenizer_bundle import tokenizer_bundle, tokenizer_chunks
 from smg_grpc_servicer.tokenspeed.config_view import EngineConfigView
 from smg_grpc_servicer.tokenspeed.health_servicer import TokenSpeedHealthServicer
@@ -56,7 +57,6 @@ from smg_grpc_servicer.tokenspeed.loads import (
     load_record,
     running_window,
 )
-from smg_grpc_servicer.tokenspeed.redact import redact_secrets
 
 from ..constrained_decoding import (
     grammar_backend_entry,
@@ -892,13 +892,21 @@ class TokenSpeedSchedulerServicer(tokenspeed_scheduler_pb2_grpc.TokenSpeedSchedu
             avg_token_usage=(sum(token_usages) / len(token_usages)) if token_usages else 0.0,
         )
 
-        return tokenspeed_scheduler_pb2.GetLoadsResponse(
+        dp_rank_count = (
+            1
+            if request.HasField("dp_rank")
+            else max(1, int(self._config.server_args.attention_dp_size or 1))
+        )
+        response = tokenspeed_scheduler_pb2.GetLoadsResponse(
             timestamp=datetime.now(timezone.utc).isoformat(),
             version="tokenspeed",
-            dp_rank_count=len(scheduler_loads),
+            dp_rank_count=dp_rank_count,
             loads=scheduler_loads,
             aggregate=aggregate,
         )
+        if "dp_rank_count_verified" in response.DESCRIPTOR.fields_by_name:
+            response.dp_rank_count_verified = True
+        return response
 
     # ------------------------------------------------------------------
     # SubscribeKvEvents (server-streaming) — feeds the gateway's
@@ -924,12 +932,15 @@ class TokenSpeedSchedulerServicer(tokenspeed_scheduler_pb2_grpc.TokenSpeedSchedu
         store = getattr(self.async_llm, "load_snapshot_store", None)
         if store is None:
             return None
-        return load_record(
+        record = load_record(
             store.fresh_snapshots(),
             dp_rank,
             max_total_num_tokens=self._max_total_num_tokens(),
             max_running_requests=running_window(self.async_llm.server_args),
         )
+        if record is not None and "dp_rank_count" in record.DESCRIPTOR.fields_by_name:
+            record.dp_rank_count = max(1, int(self._config.server_args.attention_dp_size or 1))
+        return record
 
     async def SubscribeKvEvents(
         self,

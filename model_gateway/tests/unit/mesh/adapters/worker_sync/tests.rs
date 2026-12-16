@@ -139,18 +139,19 @@ async fn on_worker_changed_writes_decodable_state() {
 }
 
 #[tokio::test]
-async fn on_worker_removed_tombstones_the_entry() {
-    let (ns, _registry, adapter) = setup();
-
-    let state = sample_state("w1", "http://worker-a:8080");
-    adapter.on_worker_changed("w1", &state);
-    assert!(ns.get("worker:w1").is_some());
-
-    adapter.on_worker_removed("w1");
-    assert!(
-        ns.get("worker:w1").is_none(),
-        "tombstone must hide the prior value from readers"
-    );
+async fn on_worker_removed_tombstones_only_our_own_record() {
+    for (owner, id, remove) in [
+        ("node-a", "w1", true),
+        ("node-b", "w1", false),
+        ("", "w1", false),
+        ("node-a", "w2", false),
+    ] {
+        let (ns, _registry, adapter) = setup();
+        adapter.on_worker_changed("w1", &owned_state(id, "http://worker-a:8080", owner));
+        assert!(ns.get("worker:w1").is_some());
+        adapter.on_worker_removed("w1");
+        assert_eq!(ns.get("worker:w1").is_none(), remove, "{owner}, {id}");
+    }
 }
 
 #[tokio::test]
@@ -360,6 +361,9 @@ async fn outbound_publishes_local_registration() {
     );
 }
 
+#[path = "grpc_keys.rs"]
+mod grpc_keys;
+
 #[tokio::test]
 async fn outbound_never_publishes_local_zmq_worker() {
     // ZMQ workers are host-local capacity: their `ipc://` endpoint is
@@ -401,6 +405,90 @@ async fn outbound_never_publishes_local_zmq_worker() {
         "resync must not publish a ZMQ worker"
     );
     assert!(published.contains_key(&http_id) && !published.contains_key(&zmq_id));
+}
+
+#[tokio::test]
+async fn outbound_never_publishes_https_inference_pool_worker() {
+    use smg_worker::{
+        inference_pool::{INFERENCE_POOL_DISCOVERY_PROVIDER, INFERENCE_POOL_LABEL},
+        labels::DISCOVERY_PROVIDER_LABEL,
+        worker::WorkerSpec,
+    };
+
+    // An https:// InferencePool worker carries process-local BackendTLSPolicy
+    // trust/SNI/client-cert credentials that mesh state cannot replicate, so
+    // it stays host-local like ZMQ workers.
+    let (ns, registry, adapter) = setup();
+    adapter.start();
+
+    let mut tls_pool_spec = WorkerSpec::new("https://10.0.0.21:8443");
+    tls_pool_spec.labels.insert(
+        DISCOVERY_PROVIDER_LABEL.to_string(),
+        INFERENCE_POOL_DISCOVERY_PROVIDER.to_string(),
+    );
+    tls_pool_spec
+        .labels
+        .insert(INFERENCE_POOL_LABEL.to_string(), "ml/llama".to_string());
+    let tls_pool_worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::from_spec(tls_pool_spec)
+            .model(ModelCard::new("llama-3"))
+            .build(),
+    );
+    let tls_pool_id = registry.register(tls_pool_worker).unwrap();
+
+    // Plaintext http:// InferencePool workers are also discovery-owned and
+    // must never be published (mesh state cannot carry the plaintext guard).
+    let mut http_pool_spec = WorkerSpec::new("http://10.0.0.22:8000");
+    http_pool_spec.labels.insert(
+        DISCOVERY_PROVIDER_LABEL.to_string(),
+        INFERENCE_POOL_DISCOVERY_PROVIDER.to_string(),
+    );
+    http_pool_spec
+        .labels
+        .insert(INFERENCE_POOL_LABEL.to_string(), "ml/llama".to_string());
+    let http_pool_worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::from_spec(http_pool_spec)
+            .model(ModelCard::new("llama-3"))
+            .build(),
+    );
+    let http_pool_id = registry.register(http_pool_worker).unwrap();
+
+    // Ordering fence: a regular local HTTP worker IS published.
+    let http_id = registry
+        .register(local_worker("http://local:8080"))
+        .unwrap();
+    assert!(
+        wait_for(|| ns.get(&format!("worker:{}", http_id.as_str())).is_some()).await,
+        "local HTTP registration was not published"
+    );
+    assert!(
+        ns.get(&format!("worker:{}", tls_pool_id.as_str()))
+            .is_none(),
+        "an https:// InferencePool worker must never be published to the mesh"
+    );
+    assert!(
+        ns.get(&format!("worker:{}", http_pool_id.as_str()))
+            .is_none(),
+        "a plaintext http:// InferencePool worker must never be published to the mesh"
+    );
+
+    let mut published = HashMap::new();
+    adapter.resync_local(&mut published);
+    assert!(
+        ns.get(&format!("worker:{}", tls_pool_id.as_str()))
+            .is_none(),
+        "resync must not publish an https:// InferencePool worker"
+    );
+    assert!(
+        ns.get(&format!("worker:{}", http_pool_id.as_str()))
+            .is_none(),
+        "resync must not publish a plaintext http:// InferencePool worker"
+    );
+    assert!(
+        published.contains_key(&http_id)
+            && !published.contains_key(&tls_pool_id)
+            && !published.contains_key(&http_pool_id)
+    );
 }
 
 #[tokio::test]
@@ -469,6 +557,47 @@ async fn reconcile_recovers_missed_put_and_missed_tombstone() {
         registry.get_by_url("http://remote:8080").is_none(),
         "reconcile recovers a missed tombstone"
     );
+}
+
+#[tokio::test]
+async fn a_pass_builds_one_fleet_for_its_imports_or_its_removals() {
+    let (ns, registry, adapter) = setup();
+    let put = |ids: [&str; 3]| {
+        for id in ids {
+            let state = sample_state(id, &format!("http://{id}:8080"));
+            ns.put(
+                &format!("{PREFIX}{id}"),
+                bincode::serialize(&state).unwrap(),
+            );
+        }
+    };
+    let backfill: fn(&WorkerSyncAdapter) = WorkerSyncAdapter::backfill_existing;
+    let reconcile: fn(&WorkerSyncAdapter) = WorkerSyncAdapter::reconcile_once;
+    let delete_all = || ns.keys("").iter().for_each(|key| ns.delete(key));
+    let cases: [(&str, &dyn Fn(), _, _, _); 3] = [
+        (
+            "the start's backfill imports",
+            &|| put(["w1", "w2", "w3"]),
+            backfill,
+            3,
+            1,
+        ),
+        (
+            "a reconcile pass imports",
+            &|| put(["w4", "w5", "w6"]),
+            reconcile,
+            6,
+            1,
+        ),
+        ("a reconcile pass removes", &delete_all, reconcile, 0, 1),
+    ];
+    for (case, seed, pass, standing, builds) in cases {
+        seed();
+        let before = registry.fleet_builds();
+        pass(&adapter);
+        assert_eq!(registry.len(), standing, "{case}");
+        assert_eq!(registry.fleet_builds() - before, builds, "{case}");
+    }
 }
 
 #[tokio::test]
@@ -716,10 +845,11 @@ async fn resync_publishes_local_skips_mesh_and_tombstones_stale() {
         "http://remote:8080",
     )));
     let phantom = WorkerId::from_string("gone-w9".to_string());
-    ns.put(
-        "worker:gone-w9",
-        bincode::serialize(&sample_state("gone-w9", "http://gone:8080")).unwrap(),
+    adapter.on_worker_changed(
+        "gone-w9",
+        &owned_state("gone-w9", "http://gone:8080", "node-a"),
     );
+    assert!(ns.get("worker:gone-w9").is_some());
 
     let mut published: HashMap<WorkerId, Published> = [(
         phantom,
@@ -752,18 +882,20 @@ async fn resync_publishes_local_skips_mesh_and_tombstones_stale() {
 }
 
 #[tokio::test]
-async fn published_state_names_this_node_as_owner() {
+async fn published_state_names_the_owner_and_keeps_worker_load_local() {
     let (ns, registry, adapter) = setup();
+    let worker = local_worker("http://local:8080");
+    let id = registry.register(worker.clone()).expect("new worker");
+    worker.increment_load();
 
-    let id = registry
-        .register(local_worker("http://local:8080"))
-        .unwrap();
     let mut published = HashMap::new();
     adapter.resync_local(&mut published);
 
     let stored: WorkerState =
         bincode::deserialize(&ns.get(&format!("worker:{}", id.as_str())).unwrap())
             .expect("published state decodes");
+    assert_eq!(worker.load(), 1);
+    assert_eq!(stored.load, 0.0);
     assert_eq!(stored.owner, "node-a", "a key names the node that owns it");
 }
 
@@ -1734,4 +1866,114 @@ async fn an_import_that_landed_before_the_retirement_was_recorded_is_removed() {
         registry.get_by_url(url).is_some(),
         "and the held-back key does not remove it"
     );
+}
+
+#[tokio::test]
+async fn round_trips_inference_pool_label_and_isolates_pools() {
+    use openai_protocol::worker::WorkerSpec;
+    use smg_worker::inference_pool::{
+        inference_pool_key_of, model_workers_in_inference_pool, model_workers_scoped,
+        InferencePoolKey, INFERENCE_POOL_LABEL,
+    };
+
+    use crate::mesh::adapters::pool_scope::scoped_tree_model_key;
+
+    fn pooled_worker(
+        url: &str,
+        model_id: &str,
+        pool: Option<&InferencePoolKey>,
+    ) -> Arc<dyn Worker> {
+        let mut builder = BasicWorkerBuilder::new(url).model(ModelCard::new(model_id));
+        if let Some(pool) = pool {
+            builder = builder.label(INFERENCE_POOL_LABEL, pool.to_string());
+        }
+        Arc::new(builder.build())
+    }
+
+    fn sorted_urls(workers: &[Arc<dyn Worker>]) -> Vec<String> {
+        let mut urls: Vec<String> = workers.iter().map(|w| w.url().to_string()).collect();
+        urls.sort();
+        urls
+    }
+
+    let model_id = "meta-llama/Llama-3.1-8B:lora";
+    let stable = InferencePoolKey::new("ml-serving", "llama3-stable").unwrap();
+    let canary = InferencePoolKey::new("ml-serving", "llama3-canary").unwrap();
+
+    let mesh = MeshKV::new("node-a".into());
+    let ns = worker_namespace(&mesh);
+
+    let pub_reg = Arc::new(WorkerRegistry::new());
+    adapter_as(ns.clone(), pub_reg.clone(), "node-a").start();
+    let sub_reg = Arc::new(WorkerRegistry::new());
+    adapter_as(ns.clone(), sub_reg.clone(), "node-b").start();
+
+    let cases = [
+        ("http://10.0.0.1:8000", Some(stable.clone())),
+        ("http://10.0.0.2:8000", Some(canary.clone())),
+        ("http://10.0.0.3:8000", None),
+    ];
+    let ids: Vec<_> = cases
+        .iter()
+        .map(|(url, pool)| {
+            pub_reg
+                .register(pooled_worker(url, model_id, pool.as_ref()))
+                .unwrap()
+        })
+        .collect();
+
+    assert!(
+        wait_for(|| cases
+            .iter()
+            .all(|(url, _)| sub_reg.get_by_url(url).is_some()))
+        .await,
+        "all three workers must sync across worker_sync into the peer registry"
+    );
+
+    // Wire-level: `WorkerState` bincode payload carries JSON `WorkerSpec` with
+    // `INFERENCE_POOL_LABEL` intact for pooled workers and absent when unscoped.
+    let mut tree_keys = Vec::with_capacity(cases.len());
+    for (id, (url, expected_pool)) in ids.iter().zip(&cases) {
+        let raw = ns.get(&format!("{PREFIX}{}", id.as_str())).unwrap();
+        let wire: WorkerState = bincode::deserialize(&raw).unwrap();
+        let spec: WorkerSpec = serde_json::from_slice(&wire.spec).unwrap();
+        assert_eq!(
+            spec.labels.get(INFERENCE_POOL_LABEL).cloned(),
+            expected_pool.as_ref().map(ToString::to_string)
+        );
+
+        assert_eq!(sub_reg.origin_of(id), Some(WorkerOrigin::Mesh));
+        let imported = sub_reg.get_by_url(url).unwrap();
+        let synced_pool = inference_pool_key_of(imported.as_ref());
+        assert_eq!(&synced_pool, expected_pool);
+        tree_keys
+            .push(scoped_tree_model_key(synced_pool.as_ref(), imported.model_id()).into_owned());
+    }
+
+    assert_eq!(
+        sorted_urls(&model_workers_in_inference_pool(
+            &sub_reg, model_id, &stable
+        )),
+        ["http://10.0.0.1:8000"]
+    );
+    assert_eq!(
+        sorted_urls(&model_workers_in_inference_pool(
+            &sub_reg, model_id, &canary
+        )),
+        ["http://10.0.0.2:8000"]
+    );
+    assert_eq!(
+        sorted_urls(&model_workers_scoped(&sub_reg, model_id, None)),
+        [
+            "http://10.0.0.1:8000",
+            "http://10.0.0.2:8000",
+            "http://10.0.0.3:8000"
+        ]
+    );
+
+    // Derived `td:` keys isolate both pools from each other and from unscoped.
+    assert_ne!(tree_keys[0], tree_keys[1]);
+    assert_ne!(tree_keys[0], tree_keys[2]);
+    assert_ne!(tree_keys[1], tree_keys[2]);
+    assert_eq!(tree_keys[2], model_id);
 }

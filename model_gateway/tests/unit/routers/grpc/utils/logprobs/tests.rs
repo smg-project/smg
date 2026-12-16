@@ -175,6 +175,43 @@ fn the_chat_converter_keeps_the_requested_candidates_per_position() {
     }
 }
 
+#[test]
+fn the_chat_candidate_list_is_sized_from_the_kept_candidates() {
+    // A list collected from the candidates would start at four entries for
+    // one to three of them; one and two keep exactly their room, and three
+    // keep the room of four.
+    let tokenizer: Arc<dyn Tokenizer> = Arc::new(MockTokenizer::new());
+    let four_per_position = vllm::OutputLogProbs {
+        token_logprobs: vec![-0.1, -0.2],
+        token_ids: vec![1, 2],
+        top_logprobs: (0..2u32)
+            .map(|position| vllm::TopLogProbs {
+                values: (0..4).map(|k| -(f32::from(k as u8) + 0.5)).collect(),
+                token_ids: (0..4).map(|k| 10 + position * 4 + k).collect(),
+            })
+            .collect(),
+    };
+    for (top_logprobs, room) in [(Some(1), 1), (Some(2), 2), (Some(3), 4), (Some(9), 4)] {
+        let logprobs = convert_proto_to_openai_logprobs(
+            ProtoOutputLogProbs::Vllm(&four_per_position),
+            &tokenizer,
+            top_logprobs,
+        );
+        let ChatLogProbs::Detailed {
+            content: Some(items),
+            ..
+        } = logprobs
+        else {
+            panic!("detailed logprobs expected");
+        };
+        let capacities: Vec<usize> = items
+            .iter()
+            .map(|item| item.top_logprobs.capacity())
+            .collect();
+        assert_eq!(capacities, vec![room; 2], "top_logprobs {top_logprobs:?}");
+    }
+}
+
 fn alternatives(top_logprobs: Option<u32>) -> Vec<Vec<String>> {
     let proto = proto();
     let logprobs = convert_proto_logprobs(

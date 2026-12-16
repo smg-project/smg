@@ -48,9 +48,9 @@ impl QuestionKind {
 pub(crate) async fn prepare_decisions(
     request: &DecisionsRequest,
     tokenizer: Arc<dyn Tokenizer>,
-    answers_open_reasoning: bool,
 ) -> Result<(Vec<DecisionPrompt>, DecisionScoring), String> {
     let mut adapter = SglangDecisionAdapter::new(request)?;
+    let answers_open_reasoning = starts_with_reasoning(&request.model);
     let native = adapter.request();
     let state = render_text(&native["state"]);
     let questions = native["questions"]
@@ -219,6 +219,27 @@ fn render_prompt(tokenizer: &Arc<dyn Tokenizer>, content: &str) -> Result<String
     Ok(rendered.text)
 }
 
+/// These checkpoints can generate a thought before the answer even when the
+/// template writes no marker and omits reasoning from completed turns. Decisions
+/// scores the first generated token, independent of the format used to read chat.
+fn starts_with_reasoning(model: &str) -> bool {
+    let checkpoint = model
+        .rsplit('/')
+        .next()
+        .unwrap_or(model)
+        .to_ascii_lowercase();
+    let mut parts = checkpoint.split('-');
+    match (parts.next(), parts.next()) {
+        (Some("deepseek"), Some("r1")) | (Some("step"), Some("3")) | (Some("step3"), _) => true,
+        (Some("kimi"), Some("k2")) => parts.next() == Some("thinking"),
+        (Some("minimax" | "mm"), Some(version)) => version.split('.').next() == Some("m2"),
+        (Some("qwen" | "qwen3"), Some(variant)) => {
+            variant == "thinking" || parts.any(|part| part == "thinking")
+        }
+        _ => false,
+    }
+}
+
 fn reject_reasoning(
     tokenizer: &Arc<dyn Tokenizer>,
     content: &str,
@@ -246,7 +267,7 @@ fn reject_reasoning(
         },
     );
     // HyV4 templates use a model-specific suffix on their think tags. Include
-    // either opening or closing tags, since an always-reasoning parser may
+    // either opening or closing tags, since a reasoning-first checkpoint may
     // need only an explicit closing tag at the answer position.
     let suffixed: Vec<_> = [suffix, reply.as_deref().unwrap_or_default()]
         .into_iter()

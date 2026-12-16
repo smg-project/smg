@@ -17,7 +17,6 @@ on:
       - 'model_gateway/**'
       - 'crates/**'
       - 'Cargo.toml'
-      - 'Cargo.lock'
       - 'scripts/bench/grpc_stress/bed.sh'
       - '.github/bench-gates/gateway-perf.toml'
       - '.github/workflows/benchmark-gateway-perf.yml'
@@ -29,6 +28,11 @@ on:
       - '!crates/**/*_test.rs'
       - '!crates/**/test_*.rs'
       - '!crates/**/benches/**'
+      - '!crates/tokenizer/src/hub.rs'
+      - '!crates/tokenizer/src/python_chat*'
+      - '!crates/tokenizer/src/python_chat/**'
+      - '!crates/engine_servicer/**'
+      - '!**/*.md'
   workflow_dispatch:
 
 concurrency:

@@ -197,13 +197,14 @@ def advertise(result, scheduler):
     import msgspec
 
     native.verify_contract(scheduler)
-    result = msgspec.to_builtins(result)
-    result["sglang_managed"] = {
-        "version": 1,
-        "role": os.environ[ROLE_ENV],
-        "layout": native.LAYOUT,
-    }
-    return result
+    return msgspec.structs.replace(
+        result,
+        sglang_managed={
+            "version": 1,
+            "role": os.environ[ROLE_ENV],
+            "layout": native.LAYOUT,
+        },
+    )
 
 
 def initialized(result, scheduler, *args, **kwargs):
