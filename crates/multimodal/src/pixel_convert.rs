@@ -121,6 +121,33 @@ fn write_bf16_table_channel(dst: &mut [u16; 256], src: &[f32; 256]) {
     }
 }
 
+#[cfg(test)]
+pub(crate) mod twin14_probe {
+    #[cfg(target_arch = "x86_64")]
+    use std::cell::Cell;
+
+    #[cfg(target_arch = "x86_64")]
+    thread_local! {
+        static CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(super) fn record() {
+        CALLS.with(|c| c.set(c.get() + 1));
+    }
+
+    pub(crate) fn count() -> usize {
+        #[cfg(target_arch = "x86_64")]
+        {
+            CALLS.with(Cell::get)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            0
+        }
+    }
+}
+
 /// The converter of one normalization to one wire dtype, decided once per
 /// image for the one-pass writers (the patch layout and the normalization
 /// together): the vector formula where it reproduces the tables, the tables
@@ -1124,6 +1151,8 @@ mod formula {
         ) -> bool {
             match &self.kind {
                 Bf16Kind::Affine(s, i) => {
+                    #[cfg(test)]
+                    super::twin14_probe::record();
                     vector::write_bf16_affine_twin(dst0, dst1, src, s[channel], i[channel]);
                     true
                 }
@@ -4241,7 +4270,81 @@ mod tests {
                     assert_eq!(s1, expected, "scalar dst1 len={len} ch={ch}");
                 }
             }
-            // ThreeOp norm must stay off the affine twin road and still match.
+
+            // Rounding-sensitive fixture where input byte 3 separates fused FMA
+            // (`0x3f80`) from separate multiply-and-add (`0x3f81`) across all
+            // 256 byte values on both twin destinations.
+            let split_slope = f32::from_bits(0x3f80_0001);
+            let split_intercept = f32::from_bits(0x3f80_8000) - (3.0_f32 * split_slope);
+            let all_bytes: [u8; 256] = std::array::from_fn(|i| i as u8);
+            let mut want_sep = vec![0xA5u8; 512];
+            vector::write_bf16_affine_scalar(
+                &mut want_sep,
+                &all_bytes,
+                split_slope,
+                split_intercept,
+            );
+            assert_eq!(&want_sep[6..8], &0x3f81_u16.to_le_bytes());
+            let want_fma: Vec<u8> = all_bytes
+                .iter()
+                .flat_map(|&b| {
+                    let bits = f32::from(b).mul_add(split_slope, split_intercept).to_bits();
+                    ((bits.wrapping_add(0x8000) >> 16) as u16).to_le_bytes()
+                })
+                .collect();
+            assert_eq!(&want_fma[6..8], &0x3f80_u16.to_le_bytes());
+
+            let (mut n0, mut n1) = (vec![0xA5u8; 512], vec![0xA5u8; 512]);
+            vector::write_bf16_affine_twin_nofma_for_test(
+                &mut n0,
+                &mut n1,
+                &all_bytes,
+                split_slope,
+                split_intercept,
+            );
+            assert_eq!(n0, want_sep, "nofma twin dst0 must use separate mul+add");
+            assert_eq!(n1, want_sep, "nofma twin dst1 must use separate mul+add");
+
+            let (mut s0, mut s1) = (vec![0xA5u8; 512], vec![0xA5u8; 512]);
+            vector::write_bf16_affine_twin_scalar(
+                &mut s0,
+                &mut s1,
+                &all_bytes,
+                split_slope,
+                split_intercept,
+            );
+            assert_eq!(
+                s0, want_sep,
+                "scalar twin dst0 must match bf16_affine_scalar"
+            );
+            assert_eq!(
+                s1, want_sep,
+                "scalar twin dst1 must match bf16_affine_scalar"
+            );
+
+            let (mut d0, mut d1) = (vec![0xA5u8; 512], vec![0xA5u8; 512]);
+            vector::write_bf16_affine_twin(
+                &mut d0,
+                &mut d1,
+                &all_bytes,
+                split_slope,
+                split_intercept,
+            );
+            let uses_fma =
+                std::arch::is_x86_feature_detected!("fma") && !cfg!(target_feature = "avx2");
+            let want_disp = if uses_fma { &want_fma } else { &want_sep };
+            assert_eq!(
+                &d0, want_disp,
+                "dispatched twin dst0 rounding mismatch (uses_fma={uses_fma})"
+            );
+            assert_eq!(
+                &d1, want_disp,
+                "dispatched twin dst1 rounding mismatch (uses_fma={uses_fma})"
+            );
+
+            // ThreeOp norm differs from affine at byte 128 (`0x3a70` vs `0x3a71`):
+            // test all 256 bytes so byte 128 is checked on both destinations and
+            // verify the affine twin probe is not incremented.
             let three_op_norm = PixelNorm {
                 scale: 1.0,
                 offset: [127.9; 3],
@@ -4250,13 +4353,39 @@ mod tests {
             };
             let three_op_writer = WireWriter::new(&three_op_norm, EncoderDtype::BFloat16).unwrap();
             assert!(!three_op_writer.has_bf16_affine_twin());
-            let src: Vec<u8> = (0..196).map(|i| ((i * 29 + 3) % 256) as u8).collect();
-            let mut expected = vec![0xA5u8; 392];
-            three_op_writer.write_run(&mut expected, &src, 1);
-            let (mut d0, mut d1) = (vec![0xA5u8; 392], vec![0xA5u8; 392]);
-            three_op_writer.write_run_twin(&mut d0, &mut d1, &src, 1);
-            assert_eq!(d0, expected);
-            assert_eq!(d1, expected);
+            let mut expected = vec![0xA5u8; 512];
+            three_op_writer.write_run(&mut expected, &all_bytes, 1);
+            assert_eq!(
+                &expected[128 * 2..128 * 2 + 2],
+                &0x3a70_u16.to_le_bytes(),
+                "ThreeOp byte 128 must be 0x3a70 (affine gives 0x3a71)"
+            );
+            let before = twin14_probe::count();
+            let (mut d0, mut d1) = (vec![0xA5u8; 512], vec![0xA5u8; 512]);
+            three_op_writer.write_run_twin(&mut d0, &mut d1, &all_bytes, 1);
+            assert_eq!(
+                twin14_probe::count() - before,
+                0,
+                "ThreeOp norm must not take affine twin kernel"
+            );
+            assert_eq!(d0, expected, "ThreeOp twin dst0 across all 256 bytes");
+            assert_eq!(d1, expected, "ThreeOp twin dst1 across all 256 bytes");
+
+            // Scalar twin also matches scalar single-run across all 256 bytes on
+            // the ThreeOp norm's affine coefficients.
+            let recip_t = 1.0_f32 / 109.0;
+            let mut want_t = vec![0xA5u8; 512];
+            vector::write_bf16_affine_scalar(&mut want_t, &all_bytes, recip_t, -127.9 * recip_t);
+            let (mut t0, mut t1) = (vec![0xA5u8; 512], vec![0xA5u8; 512]);
+            vector::write_bf16_affine_twin_scalar(
+                &mut t0,
+                &mut t1,
+                &all_bytes,
+                recip_t,
+                -127.9 * recip_t,
+            );
+            assert_eq!(t0, want_t);
+            assert_eq!(t1, want_t);
         }
     }
 }

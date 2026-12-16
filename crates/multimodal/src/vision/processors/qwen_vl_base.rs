@@ -2063,8 +2063,6 @@ impl QwenVLProcessorBase {
         output: &mut [u8],
         writer: &WireWriter,
     ) {
-        #[cfg(test)]
-        twin14_probe::record();
         dispatch_patch_blocks(output, n_blocks, block_bytes, |block_start, band| {
             Self::patchify_image_rgb_wire_block_band::<SplitShortRows, true>(
                 raw,
@@ -3990,6 +3988,8 @@ mod layout_tests {
     /// buffers.
     #[test]
     fn patch14_temporal2_bf16_twin_wire_respects_size_bound() {
+        use crate::pixel_convert::twin14_probe;
+
         let p14 = QwenVLProcessorBase::new(QwenVLConfig {
             patch_size: 14,
             merge_size: 2,
@@ -4030,32 +4030,39 @@ mod layout_tests {
                 .encoder_input
                 .write_as(EncoderDtype::BFloat16);
             assert_eq!(want.len(), len);
-            let before = twin14_probe::count();
-            let mut dirty = vec![0xA5u8; len];
-            p14.patchify_image_rgb_wire_into(&image, grid_h, grid_w, &mut dirty, &writer)
-                .unwrap();
-            let calls = twin14_probe::count() - before;
+            let (calls, dirty) = on_caller(|| {
+                let before = twin14_probe::count();
+                let mut dirty = vec![0xA5u8; len];
+                p14.patchify_image_rgb_wire_into(&image, grid_h, grid_w, &mut dirty, &writer)
+                    .unwrap();
+                (twin14_probe::count() - before, dirty)
+            });
+            let expected_calls = if expect_twin { grid_h * grid_w * 3 } else { 0 };
             assert_eq!(
-                calls,
-                usize::from(expect_twin),
+                calls, expected_calls,
                 "road mismatch for {w}x{h} (wire={len})"
             );
             assert_eq!(dirty, want, "bytes mismatch for {w}x{h}");
         }
     }
 
-    /// Derives the largest `qwen_vl` / `qwen_vl_b` picture at or under the
-    /// literal 16 MiB bound under `smart_resize`'s 200:1 aspect cap (`1,782`
-    /// merged `28x28` blocks = `924x1,512`, `16,765,056 B`, since `1,783` is
-    /// prime and `28x49,924` exceeds 200:1) and the smallest over it (`1,784`
-    /// blocks = `224x6,244`, `16,783,872 B`), pins the constant to `16 << 20`,
-    /// and verifies the bound is applied per picture rather than per batch.
+    /// Derives the largest `qwen_vl` picture at or under the literal 16 MiB
+    /// bound under `smart_resize`'s 200:1 aspect cap (`1,782` merged `28x28`
+    /// blocks = `924x1,512`, `16,765,056 B`, since `1,783` is prime and
+    /// `28x49,924` exceeds 200:1) and the smallest over it (`1,784` blocks =
+    /// `224x6,244`, `16,783,872 B`), pins the constant to `16 << 20`, verifies
+    /// per-picture dispatch on batches, and confirms a `ThreeOp`-only norm
+    /// stays off the twin road across every case.
     #[test]
     fn patch14_temporal2_bf16_twin_wire_bound_to_block_and_per_image_batch() {
-        use crate::vision::{processors::Qwen2VLProcessor, PreProcessorConfig};
+        use crate::{
+            pixel_convert::twin14_probe,
+            vision::{processors::Qwen2VLProcessor, PreProcessorConfig},
+        };
 
         const TWIN_MAX_WIRE_BYTES: usize = 16 << 20;
         const MAX_ASPECT_RATIO: usize = 200;
+        const CHANNELS_PER_BLOCK: usize = 2 * 2 * 3;
         assert_eq!(
             WireWriter::BF16_AFFINE_TWIN_MAX_WIRE_BYTES,
             TWIN_MAX_WIRE_BYTES
@@ -4063,12 +4070,14 @@ mod layout_tests {
 
         let configs = [
             (
-                "qwen_vl",
+                "qwen_vl_affine",
+                true,
                 r#"{"processor_class":"Qwen2VLProcessor","image_processor_type":"Qwen2VLImageProcessor","patch_size":14,"merge_size":2,"temporal_patch_size":2,"min_pixels":3136,"max_pixels":12845056,"image_mean":[0.48145466,0.4578275,0.40821073],"image_std":[0.26862954,0.26130258,0.27577711]}"#,
             ),
             (
-                "qwen_vl_b",
-                r#"{"processor_class":"Qwen2_5_VLProcessor","image_processor_type":"Qwen2VLImageProcessor","patch_size":14,"merge_size":2,"temporal_patch_size":2,"min_pixels":3136,"max_pixels":12845056,"image_mean":[0.48145466,0.4578275,0.40821073],"image_std":[0.26862954,0.26130258,0.27577711]}"#,
+                "qwen_vl_three_op",
+                false,
+                r#"{"processor_class":"Qwen2VLProcessor","image_processor_type":"Qwen2VLImageProcessor","patch_size":14,"merge_size":2,"temporal_patch_size":2,"min_pixels":3136,"max_pixels":12845056,"image_mean":[0.025,0.025,0.025],"image_std":[0.885,0.885,0.885]}"#,
             ),
         ];
 
@@ -4109,11 +4118,14 @@ mod layout_tests {
         let small_a = hashed(2 * factor, 2 * factor);
         let small_b = hashed(3 * factor, 2 * factor);
 
-        for (name, json) in configs {
+        for (name, expect_affine, json) in configs {
             let cfg = PreProcessorConfig::from_json(json).unwrap();
             let proc = Qwen2VLProcessor::from_preprocessor_config(&cfg);
             let writer = WireWriter::new(&proc.transforms.norm, EncoderDtype::BFloat16).unwrap();
             let has_twin = writer.has_bf16_affine_twin();
+            if !expect_affine {
+                assert!(!has_twin, "{name}: ThreeOp norm must stay off affine twin");
+            }
             assert_eq!(
                 writer.uses_bf16_affine_twin(14, 2, TWIN_MAX_WIRE_BYTES),
                 has_twin,
@@ -4134,7 +4146,7 @@ mod layout_tests {
                     "largest <= 16 MiB",
                     &under_img,
                     under_blocks * block_bytes,
-                    usize::from(has_twin),
+                    usize::from(has_twin) * under_blocks * CHANNELS_PER_BLOCK,
                 ),
                 ("smallest > 16 MiB", &over_img, over_blocks * block_bytes, 0),
             ] {
@@ -4180,7 +4192,7 @@ mod layout_tests {
             });
             assert_eq!(
                 calls_all_under,
-                2 * usize::from(has_twin),
+                2 * 32 * 32 * CHANNELS_PER_BLOCK * usize::from(has_twin),
                 "{name}: batch of under-bound pictures must dispatch per picture, not by batch total"
             );
             assert_eq!(got_all_under, want_all_under, "{name} batch all-under");
@@ -4215,27 +4227,10 @@ mod layout_tests {
             });
             assert_eq!(
                 calls_mixed,
-                2 * usize::from(has_twin),
+                (2 * 2 + 3 * 2) * CHANNELS_PER_BLOCK * usize::from(has_twin),
                 "{name}: mixed batch must take twin road only for the two under-bound pictures"
             );
             assert_eq!(got_mixed, want_mixed, "{name} mixed batch");
         }
-    }
-}
-
-#[cfg(test)]
-mod twin14_probe {
-    use std::cell::Cell;
-
-    thread_local! {
-        static CALLS: Cell<usize> = const { Cell::new(0) };
-    }
-
-    pub(super) fn record() {
-        CALLS.with(|c| c.set(c.get() + 1));
-    }
-
-    pub(super) fn count() -> usize {
-        CALLS.with(Cell::get)
     }
 }

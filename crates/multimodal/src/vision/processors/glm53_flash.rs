@@ -673,23 +673,6 @@ fn write_image_wire(
     write_image_wire_in_bands(rgb, geometry, params, writer, band, tasks)
 }
 
-#[cfg(test)]
-mod twin14_probe {
-    use std::cell::Cell;
-
-    thread_local! {
-        static CALLS: Cell<usize> = const { Cell::new(0) };
-    }
-
-    pub(super) fn record() {
-        CALLS.with(|c| c.set(c.get() + 1));
-    }
-
-    pub(super) fn count() -> usize {
-        CALLS.with(Cell::get)
-    }
-}
-
 /// [`write_image_wire`] in `tasks` bands, every band through the one split
 /// of whole sub-patches that [`splits_short_rows`] chooses here, once an
 /// image, from the config's patch.
@@ -722,8 +705,6 @@ fn write_image_wire_in_bands_twin14(
     band: &mut [u8],
     tasks: usize,
 ) -> Result<(), TransformError> {
-    #[cfg(test)]
-    twin14_probe::record();
     write_image_wire_in_bands_of::<true, _>(
         rgb,
         geometry,
@@ -2968,8 +2949,15 @@ mod tests {
             let len = grid_h * grid_w * params.features() * writer.element_size();
             let rgb = image.as_rgb8().unwrap().as_raw();
             let mut baseline = vec![0x5Au8; len];
-            write_image_wire_in_bands_of::<false>(rgb, geometry, params, &writer, &mut baseline, 1)
-                .unwrap();
+            write_image_wire_in_bands_of::<false, _>(
+                rgb,
+                geometry,
+                params,
+                &writer,
+                &mut baseline,
+                1,
+            )
+            .unwrap();
             for tasks in [1, 2, 4] {
                 let mut dirty = vec![0xA5u8; len];
                 write_image_wire_in_bands(rgb, geometry, params, &writer, &mut dirty, tasks)
@@ -3006,6 +2994,8 @@ mod tests {
     /// buffers.
     #[test]
     fn patch14_temporal2_bf16_twin_wire_respects_size_bound() {
+        use crate::pixel_convert::twin14_probe;
+
         let cfg = PreProcessorConfig::from_json(
             r#"{"do_resize":false,"patch_size":14,"merge_size":2,"temporal_patch_size":2,"patch_expand_factor":1,"min_pixels":1,"max_pixels":16777216}"#,
         )
@@ -3035,15 +3025,22 @@ mod tests {
             );
             let rgb = image.as_rgb8().unwrap().as_raw();
             let mut baseline = vec![0x5Au8; len];
-            write_image_wire_in_bands_of::<true>(rgb, geometry, params, &writer, &mut baseline, 1)
-                .unwrap();
+            write_image_wire_in_bands_of::<true, _>(
+                rgb,
+                geometry,
+                params,
+                &writer,
+                &mut baseline,
+                1,
+            )
+            .unwrap();
             let before = twin14_probe::count();
             let mut dirty = vec![0xA5u8; len];
             write_image_wire_in_bands(rgb, geometry, params, &writer, &mut dirty, 1).unwrap();
             let calls = twin14_probe::count() - before;
+            let expected_calls = if expect_twin { grid_h * grid_w * 3 } else { 0 };
             assert_eq!(
-                calls,
-                usize::from(expect_twin),
+                calls, expected_calls,
                 "road mismatch for {w}x{h} (wire={len})"
             );
             assert_eq!(dirty, baseline, "bytes mismatch for {w}x{h}");
@@ -3057,7 +3054,10 @@ mod tests {
     /// verifies the bound is applied per picture rather than per batch.
     #[test]
     fn patch14_temporal2_bf16_twin_wire_bound_to_block_and_per_image_batch() {
+        use crate::pixel_convert::twin14_probe;
+
         const TWIN_MAX_WIRE_BYTES: usize = 16 << 20;
+        const CHANNELS_PER_BLOCK: usize = 2 * 2 * 3;
         assert_eq!(
             WireWriter::BF16_AFFINE_TWIN_MAX_WIRE_BYTES,
             TWIN_MAX_WIRE_BYTES
@@ -3100,7 +3100,7 @@ mod tests {
                 "glm53_flash largest <= 16 MiB",
                 &under_img,
                 max_blocks * block_bytes,
-                usize::from(has_twin),
+                usize::from(has_twin) * max_blocks * CHANNELS_PER_BLOCK,
             ),
             (
                 "glm53_flash smallest > 16 MiB",
@@ -3157,7 +3157,7 @@ mod tests {
         });
         assert_eq!(
             calls_all_under,
-            2 * usize::from(has_twin),
+            2 * 32 * 32 * CHANNELS_PER_BLOCK * usize::from(has_twin),
             "batch of under-bound pictures must dispatch per picture, not by batch total"
         );
         assert_eq!(got_all_under, want_all_under);
@@ -3193,7 +3193,7 @@ mod tests {
         });
         assert_eq!(
             calls_mixed,
-            2 * usize::from(has_twin),
+            (4 * 4 + 5 * 4) * CHANNELS_PER_BLOCK * usize::from(has_twin),
             "mixed batch must take twin road only for the two under-bound pictures"
         );
         assert_eq!(got_mixed, want_mixed);
