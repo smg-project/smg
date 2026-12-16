@@ -338,57 +338,58 @@ async fn load_tokenizer(
             .or(config.model_path.as_deref())
             == Some(source)
     });
-    let local = load_from_source(
+    let local_err = match load_from_source(
         source,
         chat_template,
         trust_remote_code,
         config.chat_renderer,
     )
-    .await;
-    if let Err(error) = &local {
-        if trust_remote_code.is_some() && error.is::<ChatTemplateLoadError>() {
-            return Err(error.to_string());
+    .await
+    {
+        Ok(tokenizer) => return Ok(with_optional_cache(tokenizer, cache_cfg)),
+        Err(error) if trust_remote_code.is_some() && error.is::<ChatTemplateLoadError>() => {
+            return Err(error.to_string())
         }
-    }
-    let workers_serve = !tokenizer_workers(&app_context.worker_registry, model_id).is_empty();
-    let base_tokenizer = local_else_workers(
-        source,
-        local,
-        workers_serve,
-        fetch_tokenizer_from_worker(app_context, tokenizer_id, model_id, chat_template),
-    )
+        Err(error) => error,
+    };
+    // One list of the model's workers decides whether a refusal stands and is
+    // the list the fetch tries, so a worker that leaves in between cannot turn
+    // the refusal into a failed fetch of no worker.
+    let workers = tokenizer_workers(&app_context.worker_registry, model_id);
+    let base_tokenizer = workers_after_local(source, local_err, workers, |workers| {
+        fetch_tokenizer_from_worker(app_context, workers, tokenizer_id, model_id, chat_template)
+    })
     .await?;
 
     Ok(with_optional_cache(base_tokenizer, cache_cfg))
 }
 
-/// The local load's tokenizer, else the workers' (`fetch`, awaited only
-/// then). A local checkpoint the `--chat-renderer` choice refuses gives way
-/// to the workers' bundles too, rendered under the same choice: a worker
-/// exports the files it holds, so its bundle may carry what the local
-/// directory lacks (a chat template, under `template`). The refusal stands,
-/// typed so the step does not retry it, when no worker serves the model
-/// (`workers_serve`) or every worker's bundle is refused as well
+/// After the local load failed with `local_err`, the tokenizer of the first
+/// of `workers` whose bundle installs (`fetch`). A local checkpoint the
+/// `--chat-renderer` choice refuses gives way to the workers' bundles too,
+/// rendered under the same choice: a worker exports the files it holds, so
+/// its bundle may carry what the local directory lacks (a chat template,
+/// under `template`). The refusal stands, typed so the step does not retry
+/// it, when `workers` is empty or every worker's bundle is refused as well
 /// ([`first_installed`]); beside a worker that failed for another reason the
 /// load fails as that worker did, and is retried.
-async fn local_else_workers(
+async fn workers_after_local<W, Fut>(
     source: &str,
-    local: anyhow::Result<Arc<dyn Tokenizer>>,
-    workers_serve: bool,
-    fetch: impl Future<Output = anyhow::Result<Arc<dyn Tokenizer>>>,
-) -> Result<Arc<dyn Tokenizer>, String> {
-    let local_err = match local {
-        Ok(tokenizer) => return Ok(tokenizer),
-        Err(error) if error.is::<ChatRendererRefused>() && !workers_serve => {
-            return Err(error.to_string())
-        }
-        Err(error) => error,
-    };
+    local_err: anyhow::Error,
+    workers: Vec<W>,
+    fetch: impl FnOnce(Vec<W>) -> Fut,
+) -> Result<Arc<dyn Tokenizer>, String>
+where
+    Fut: Future<Output = anyhow::Result<Arc<dyn Tokenizer>>>,
+{
+    if workers.is_empty() && local_err.is::<ChatRendererRefused>() {
+        return Err(local_err.to_string());
+    }
     debug!(
         "Local tokenizer load failed for source '{}', attempting to fetch from worker. Error: {:?}",
         source, local_err
     );
-    fetch
+    fetch(workers)
         .await
         .map_err(|worker_err| fallback_failure(&local_err, worker_err))
 }
@@ -584,14 +585,15 @@ fn tokenizer_workers(registry: &WorkerRegistry, model_id: &str) -> Vec<Arc<dyn W
     ready
 }
 
+/// The tokenizer of the first of `workers` (the model's, from
+/// [`tokenizer_workers`]) whose bundle installs.
 async fn fetch_tokenizer_from_worker(
     app_context: &AppContext,
+    workers: Vec<Arc<dyn Worker>>,
     tokenizer_id: &str,
     model_id: &str,
     chat_template_path: Option<&str>,
 ) -> anyhow::Result<Arc<dyn Tokenizer>> {
-    let workers = tokenizer_workers(&app_context.worker_registry, model_id);
-
     if workers.is_empty() {
         return Err(anyhow::anyhow!(
             "No ready or pending gRPC worker available to fetch tokenizer for model '{model_id}'"
