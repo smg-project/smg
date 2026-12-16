@@ -1254,6 +1254,9 @@ fn finite_schemas_are_served_on_the_work_they_need() {
     item_rules.extend(vec![json!({"anyOf": [{"maxItems": 0}, false]}); 8]);
     let endless_list = json!({"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/Loop"}});
     let choices = vec![json!({"anyOf": [{}, {}]}); 12];
+    let one_name_each: Vec<_> = (0..150)
+        .map(|i| json!({"required": [format!("k{i}")]}))
+        .collect();
     let literals: Vec<_> = std::iter::once(json!([]))
         .chain((0..512).map(|i| json!(i)))
         .collect();
@@ -1367,6 +1370,11 @@ fn finite_schemas_are_served_on_the_work_they_need() {
                    "items": {"type": "object", "properties": {"next": {"$ref": "#"}}},
                    "allOf": [{"contains": true, "maxContains": 1}]}),
         ),
+        (
+            "an optional cycle beside a oneOf of many required names",
+            json!({"type": "object", "properties": {"next": {"$ref": "#"}},
+                   "oneOf": one_name_each}),
+        ),
     ];
     let refused: Vec<_> = cases
         .iter()
@@ -1446,7 +1454,32 @@ fn exits_positions_and_optional_names_are_judged_by_what_a_value_can_hold() {
             true,
         ),
         (
+            json!({"not": {"not": {"type": "object"}}, "required": ["next"],
+                   "properties": {"next": {"$ref": "#"}}}),
+            true,
+        ),
+        (
+            json!({"type": "object", "minProperties": 1, "additionalProperties": false,
+                   "properties": {"next": {}},
+                   "dependentSchemas": {"next": {"properties": {"next": {"$ref": "#"}}}}}),
+            true,
+        ),
+        (
+            json!({"type": "object", "minProperties": 2, "maxProperties": 2,
+                   "additionalProperties": false,
+                   "properties": {"a": {}, "b": {}, "x": {"$ref": "#/$defs/Link"},
+                                  "y": {"type": "object", "required": ["z"],
+                                        "properties": {"z": false}}},
+                   "dependentRequired": {"a": ["b"], "b": ["a"]}, "$defs": {"Link": link}}),
+            false,
+        ),
+        (
             json!({"type": "object", "oneOf": [true, {"maxProperties": 0}, {"maxProperties": 0}],
+                   "additionalProperties": {"$ref": "#"}}),
+            true,
+        ),
+        (
+            json!({"type": "object", "oneOf": [true, {"minProperties": 0, "maxProperties": 0}],
                    "additionalProperties": {"$ref": "#"}}),
             true,
         ),
@@ -1539,6 +1572,18 @@ fn exits_positions_and_optional_names_are_judged_by_what_a_value_can_hold() {
             true,
         ),
         (
+            json!({"type": "object", "properties": {"x": {"$ref": "#/$defs/Link"}, "y": {}},
+                   "dependentRequired": {"x": ["y"], "y": ["x"]}, "$defs": {"Link": link}}),
+            true,
+        ),
+        (
+            json!({"type": "object", "maxProperties": 3,
+                   "properties": {"x": {"$ref": "#/$defs/Link"}, "y": {}, "z": {}},
+                   "dependentRequired": {"x": ["y"], "y": ["z"], "z": ["x"]},
+                   "$defs": {"Link": link}}),
+            true,
+        ),
+        (
             json!({"type": "object", "properties": {"x": {"$ref": "#/$defs/Link"}, "y": false},
                    "dependentRequired": {"x": ["y"]}, "$defs": {"Link": link}}),
             false,
@@ -1569,6 +1614,12 @@ fn exits_positions_and_optional_names_are_judged_by_what_a_value_can_hold() {
             false,
         ),
         (
+            json!({"type": "array", "prefixItems": [{"type": "string"}],
+                   "contains": {"type": "string"}, "maxContains": 1,
+                   "items": {"type": "array", "minItems": 1, "items": {"$ref": "#/items"}}}),
+            true,
+        ),
+        (
             json!({"type": "array",
                    "items": {"type": "array", "minItems": 1, "items": {"$ref": "#/items"}},
                    "anyOf": [{"maxItems": 0}, {"items": false}]}),
@@ -1582,6 +1633,13 @@ fn exits_positions_and_optional_names_are_judged_by_what_a_value_can_hold() {
             true,
         ),
         (
+            json!({"type": "object", "minProperties": 2, "maxProperties": 2,
+                   "additionalProperties": false,
+                   "properties": {"a": {}, "c": {}, "b": {"type": "object", "required": ["tail"],
+                                  "properties": {"tail": {"$ref": "#/properties/b"}}}}}),
+            true,
+        ),
+        (
             json!({"type": "object", "properties": {"x": {"$ref": "#/$defs/Link"}},
                    "dependentRequired": {"x": ["y"]}, "$defs": {"Link": link}}),
             true,
@@ -1589,6 +1647,41 @@ fn exits_positions_and_optional_names_are_judged_by_what_a_value_can_hold() {
         (
             json!({"type": "object", "properties": {"x": {"$ref": "#/$defs/Link"}},
                    "oneOf": [true, {"required": ["x"]}], "$defs": {"Link": link}}),
+            false,
+        ),
+        (
+            json!({"type": "object", "properties": {"x": {"$ref": "#/$defs/Link"}},
+                   "not": {"required": ["x"]}, "$defs": {"Link": link}}),
+            false,
+        ),
+        (
+            json!({"type": "object", "maxProperties": 1,
+                   "properties": {"x": {"$ref": "#/$defs/Link"}},
+                   "anyOf": [{"anyOf": [{"required": ["a"]}, {"required": ["b"]}]},
+                             {"anyOf": [{"required": ["c"]}, {"required": ["d"]}]}],
+                   "$defs": {"Link": link}}),
+            false,
+        ),
+        (
+            json!({"type": "object", "required": ["next"], "properties": {"next": {
+                       "anyOf": [{"$ref": "#"}, {"type": "null"}], "not": {"type": "null"}}}}),
+            true,
+        ),
+        (
+            json!({"type": "object", "required": ["a"], "dependentRequired": {"a": ["tag"]},
+                   "dependentSchemas": {"tag": {"required": ["next"]}},
+                   "properties": {"next": {"$ref": "#"}}}),
+            true,
+        ),
+        (
+            json!({"$schema": "http://json-schema.org/draft-07/schema#", "type": "object",
+                   "required": ["tag"], "dependencies": {"tag": {"required": ["next"]}},
+                   "properties": {"next": {"$ref": "#"}}}),
+            true,
+        ),
+        (
+            json!({"type": "object", "dependentSchemas": {"tag": {"required": ["next"]}},
+                   "properties": {"next": {"$ref": "#"}}}),
             false,
         ),
         (
@@ -1670,11 +1763,67 @@ fn exits_positions_and_optional_names_are_judged_by_what_a_value_can_hold() {
                    "allOf": [{"properties": {"x": {"$ref": "#/$defs/X"}}}]}),
             false,
         ),
+        (
+            json!({"type": "array", "required": ["x"],
+                   "dependentSchemas": {"x": {"minItems": 1, "items": {"$ref": "#"}}}}),
+            false,
+        ),
+        (
+            json!({"type": "object", "required": ["tag"],
+                   "properties": {"tag": {}, "next": {"$ref": "#"}},
+                   "dependentSchemas": {"tag": {"anyOf": [{"required": ["next"]}, false]}}}),
+            true,
+        ),
+        (
+            json!({"type": "object", "properties": {"head": {"$ref": "#/$defs/Link"}},
+                   "dependentSchemas": {"head": false}, "$defs": {"Link": link}}),
+            false,
+        ),
+        (
+            json!({"type": "object", "required": ["next"],
+                   "properties": {"next": {"anyOf": [{"$ref": "#"}, {"const": "end"}],
+                                           "not": {"const": "end"}}}}),
+            true,
+        ),
+        (
+            json!({"type": "object", "required": ["next"],
+                   "properties": {"next": {"anyOf": [{"$ref": "#"}, {"const": {"a": "end"}}],
+                                           "not": {"properties": {"a": {"not": {"const": "end"}}}}}}}),
+            false,
+        ),
+        (
+            json!({"type": "array", "contains": {"type": "array"}, "items": {"$ref": "#"},
+                   "prefixItems": [{"not": {"anyOf": [{"type": "array"}, {"const": 0}]}}]}),
+            true,
+        ),
+        (
+            json!({"type": "object", "minProperties": 1, "additionalProperties": false,
+                   "properties": {"next": {}}, "dependentSchemas": {"next": {"$ref": "#/$defs/Next"}},
+                   "$defs": {"Next": {"properties": {"next": {"$ref": "#"}}}}}),
+            true,
+        ),
+        (
+            json!({"type": "object", "propertyNames": false,
+                   "properties": {"head": {"$ref": "#/$defs/Link"}}, "$defs": {"Link": link}}),
+            false,
+        ),
     ] {
         let mut graph = read(&schema);
         assert!(!graph.stopped, "{schema}");
         assert_eq!(graph.has_endless_schema(), endless, "{schema}");
     }
+}
+
+#[test]
+fn negations_of_one_enum_share_its_values_on_the_budget() {
+    const COPIES: usize = 1_000;
+    let values: Vec<Value> = (0..COPIES).map(|value| json!(value)).collect();
+    let negation = json!({"not": {"$ref": "#/$defs/Values"}});
+    let schema = json!({"type": "object", "properties": {"next": {"$ref": "#"}},
+                        "allOf": vec![negation; COPIES], "$defs": {"Values": {"enum": values}}});
+    let mut graph = read(&schema);
+    assert!(!graph.stopped);
+    assert!(!graph.has_endless_schema());
 }
 
 #[test]

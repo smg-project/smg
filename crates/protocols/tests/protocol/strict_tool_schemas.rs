@@ -53,7 +53,7 @@ fn endless_link() -> Value {
 }
 
 /// Strict tool schemas no finite value satisfies, each by its shape.
-fn endless_schemas() -> [(&'static str, Value); 49] {
+fn endless_schemas() -> [(&'static str, Value); 51] {
     let link = endless_link();
     [
         (
@@ -164,6 +164,19 @@ fn endless_schemas() -> [(&'static str, Value); 49] {
             "an optional array whose one prefix entry recurses without end",
             json!({"type": "object", "properties": {"xs": {
                        "type": "array", "prefixItems": [{"$ref": "#/$defs/Link"}]}},
+                   "$defs": {"Link": link}}),
+        ),
+        (
+            "one of seventeen size caps leaves only sixteen recursive names",
+            json!({"type": "object", "additionalProperties": {"$ref": "#"},
+                   "oneOf": (0..=16).map(|cap| json!({"maxProperties": cap}))
+                       .collect::<Vec<_>>()}),
+        ),
+        (
+            "an optional array's second prefix entry that every branch holds recurses",
+            json!({"type": "object", "properties": {"xs": {
+                       "type": "array", "prefixItems": [{}, {"$ref": "#/$defs/Link"}],
+                       "anyOf": [{}, {}]}},
                    "$defs": {"Link": link}}),
         ),
         (
@@ -1052,9 +1065,20 @@ fn strict_tool_names_that_require_each_other_fit_the_size_limits_together() {
                        "e": ["f"], "f": ["g"], "g": ["e"], "h": ["i"], "i": ["j"], "j": ["h"]});
     for (triple, refusal) in [(&recursive, true), (&json!({}), false)] {
         let schema = json!({"type": "object", "minProperties": 5, "maxProperties": 5,
-            "properties": {"a": {}, "b": {}, "c": {}, "d": {}, "k": {}, "l": {}, "e": triple,
-                           "f": triple, "g": triple, "h": triple, "i": triple, "j": triple},
+            "properties": {"a": {}, "b": {}, "c": {}, "d": {}, "k": {}, "l": {},
+                           "e": recursive, "f": recursive, "g": recursive, "h": triple,
+                           "i": triple, "j": triple},
             "dependentRequired": rings, "additionalProperties": false});
+        assert_strict_tool_verdict(&schema, refusal);
+    }
+    // Each size alone may need none of its groups while every count needs a recursive one.
+    let mixed = json!({"a": ["b"], "b": ["a"], "c": ["d"], "d": ["c"], "e": ["f"], "f": ["g"],
+                       "g": ["e"]});
+    for (single, refusal) in [(&recursive, true), (&json!({}), false)] {
+        let schema = json!({"type": "object", "minProperties": 3, "maxProperties": 3,
+            "properties": {"a": {}, "b": {}, "c": {}, "d": {}, "s": single, "e": recursive,
+                           "f": recursive, "g": recursive},
+            "dependentRequired": mixed, "additionalProperties": false});
         assert_strict_tool_verdict(&schema, refusal);
     }
     // Other names fill that gap only if one of them is finite.
