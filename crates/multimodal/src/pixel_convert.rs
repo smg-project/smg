@@ -1650,8 +1650,7 @@ mod avx2 {
             .zip(dst1.as_chunks_mut::<2>().0.iter_mut())
             .zip(src)
         {
-            let bits = (f32::from(value) * slope + intercept).to_bits();
-            let word = ((bits.wrapping_add(0x8000) >> 16) as u16).to_le_bytes();
+            let word = bf16_affine_scalar(value, slope, intercept);
             *o0 = word;
             *o1 = word;
         }
