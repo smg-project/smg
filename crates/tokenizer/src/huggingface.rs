@@ -4611,9 +4611,9 @@ fn normalize_v41_messages(messages: &mut Vec<serde_json::Value>) {
 /// tools they declare kept with them, and the first response format one
 /// declares; user turns that end up adjacent merge, joined by a blank line
 /// (an empty one adding nothing, and no line after an empty one). A message
-/// whose content is not text (content parts, or content blocks) is kept as
-/// it is, unmerged, its tools with it, an empty list of parts dropped as an
-/// empty text is.
+/// whose content is not text (content parts, or content blocks with no text
+/// beside them) is kept as it is, unmerged, its tools with it, an empty list
+/// of parts dropped as an empty text is.
 fn normalize_v4_messages(messages: &[serde_json::Value]) -> Option<Vec<serde_json::Value>> {
     let mut changes = false;
     let mut seen_other = false;
@@ -4646,9 +4646,15 @@ fn normalize_v4_messages(messages: &[serde_json::Value]) -> Option<Vec<serde_jso
         match ApiRole::of(message) {
             role if role.is_system() => {
                 // The message's text where the join takes it, `None` where it
-                // is kept as it is: content parts, or content blocks (text the
-                // join would lose).
+                // is kept as it is: content parts, or content blocks as its
+                // only content (text the join would lose). A text joins where
+                // it stands whatever blocks the message carries beside it,
+                // since this encoder reads a system message's text and never
+                // its blocks, so the instructions keep their order.
                 let text = match message.get("content") {
+                    Some(serde_json::Value::String(text)) if !text.is_empty() => {
+                        Some(text.as_str())
+                    }
                     _ if has_content_blocks(message) => None,
                     None | Some(serde_json::Value::Null) => Some(""),
                     Some(serde_json::Value::String(text)) => Some(text.as_str()),

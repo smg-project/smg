@@ -917,6 +917,43 @@ DEFAULT_REASONING_EFFORT = "high""#;
         assert!(out.contains("From blocks.<｜User｜>hi"), "{out}");
     }
 
+    /// Under V4 the system and developer instructions keep their order
+    /// beside a system message that also carries content blocks. One with
+    /// text joins where it stands, as any other does (this encoder reads a
+    /// system message's text and never its blocks); one whose blocks are its
+    /// only content renders no text and leaves the others' order alone.
+    /// Before, the first was kept apart behind the joined text, so its
+    /// instruction rendered after the developer's.
+    #[test]
+    fn v4_keeps_the_instruction_order_beside_a_system_message_with_content_blocks() {
+        let (_tmp, tok) = write_v4_model_dir("DeepSeek-V4-Pro", None);
+        let v4 = HuggingFaceTokenizer::from_file(&tok).unwrap();
+        let render = |messages: &[serde_json::Value]| {
+            v4.apply_chat_template(
+                messages,
+                ChatTemplateParams {
+                    add_generation_prompt: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        let blocks = json!([{"type": "text", "text": "From blocks."}]);
+        let out = render(&[
+            json!({"role": "system", "content": "A.", "content_blocks": blocks}),
+            json!({"role": "developer", "content": "B."}),
+            json!({"role": "user", "content": "hi"}),
+        ]);
+        assert!(out.contains("unchecked.\n\nA.\n\nB.<｜User｜>hi"), "{out}");
+        let out = render(&[
+            json!({"role": "system", "content_blocks": blocks}),
+            json!({"role": "developer", "content": "B."}),
+            json!({"role": "system", "content": "C."}),
+            json!({"role": "user", "content": "hi"}),
+        ]);
+        assert!(out.contains("unchecked.\n\nB.\n\nC.<｜User｜>hi"), "{out}");
+    }
+
     /// A function tool named `name`.
     fn named_tool(name: &str) -> serde_json::Value {
         json!({"type": "function", "function": {"name": name, "description": "d", "parameters": {}}})
