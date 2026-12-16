@@ -4532,8 +4532,10 @@ impl NativeEncoder {
                 // ends (the template's match, the block pass's cut): out of
                 // line it costs 16.5 to 18.2 of a token's 155 to 177
                 // instructions. Only its hit is compiled in; a miss is a call
-                // (`tokenize_piece_in_place`): with the whole probe there the
-                // walk kept less of its state in registers around a hit. The
+                // (`tokenize_piece_in_place` on the block-words walk,
+                // `tokenize_piece_in_place_split` on the other chain walks):
+                // with the whole probe there the walk kept less of its state in
+                // registers around a hit. The
                 // closure is `move` for `model`, an `Option<&ModelWrapper>`:
                 // without `move` it would hold a pointer to that option,
                 // while `self`, `text` and the reborrowed buffers are held
@@ -5358,7 +5360,8 @@ impl NativeEncoder {
         }
     }
 
-    /// The rest of [`Self::tokenize_piece_in_place`], for a short piece its
+    /// The rest of [`Self::tokenize_piece_in_place`] and
+    /// [`Self::tokenize_piece_in_place_split`], for a short piece its
     /// loop did not answer. `unseeded` is a miss the seed's call did not
     /// answer either: it goes to the slow path from its vacancy, found by a
     /// second probe, since a loop that kept the vacancy across the seed's
