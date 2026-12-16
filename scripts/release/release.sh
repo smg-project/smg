@@ -918,22 +918,37 @@ lock_changes() { # reads a -U0 diff of lock files, a merge's combined diff too: 
       !seen[file]++ { print file }'
 }
 publishing_tag() { # <manifest> <version> <publish time>: the release tag whose dispatch published <version>, if one did
-  # The first final tag vX.Y.Z, in version order, committed by <publish time> and whose <manifest> reads <version>.
-  # A read that fails fails the search: an unread tag must not pass for one that reads another version.
-  local tags tag committed listed text
-  tags=$(git tag --list 'v[0-9]*' --sort=version:refname) || return 1
-  for tag in $tags; do
-    version_ok "${tag#v}" || continue
-    is_final "$tag" || continue
-    committed=$(git rev-list --no-walk --before="$3" "$tag") || return 1
-    [ -n "$committed" ] || continue
-    listed=$(git ls-tree --name-only "$tag" -- "$1") || return 1
-    [ -n "$listed" ] || continue
-    text=$(git cat-file blob "$tag:$1") || return 1
-    [ "$(sed -n 's/^version = "\(.*\)"$/\1/p' <<< "$text" | head -n 1)" = "$2" ] || continue
-    printf '%s' "$tag"
-    return 0
-  done
+  # The first final tag vX.Y.Z, in version order, committed by <publish time>, whose <manifest> the version checker
+  # reads as <version>. A failed read fails the search: an unread tag must not pass for one that reads another version.
+  PYTHONPATH="$root/scripts${PYTHONPATH:+:$PYTHONPATH}" "$PYTHON" - "$@" <<'PYEOF'
+import subprocess
+import sys
+
+from check_release_versions import FINAL_TAG, Fatal, read_version, version_kind
+
+manifest, version, published = sys.argv[1:]
+
+
+def git(*args: str) -> str:
+    done = subprocess.run(["git", *args], stdout=subprocess.PIPE, text=True)
+    if done.returncode:
+        sys.exit(done.returncode)
+    return done.stdout
+
+
+for tag in git("tag", "--list", "v[0-9]*", "--sort=version:refname").split():
+    if not FINAL_TAG.match(tag) or not git("rev-list", "--no-walk", f"--before={published}", tag):
+        continue
+    if not git("ls-tree", "--name-only", tag, "--", manifest):
+        continue
+    try:
+        carried = read_version(version_kind(manifest), git("cat-file", "blob", f"{tag}:{manifest}"), manifest)
+    except Fatal:  # no version line the checker reads, so not <version>
+        continue
+    if carried == version:
+        print(tag, end="")
+        break
+PYEOF
 }
 files_changed_since() { # <tag> <ref> <path> <text diff options...>: how many files under <path> differ between <tag> and <ref>
   local tag=$1 ref=$2 path=$3 sources locks

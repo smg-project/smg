@@ -302,11 +302,11 @@ class Sandbox:
         env.update(extra)
         return env
 
-    def git(self, *args: str, cwd: Path | None = None, check: bool = True) -> str:
+    def git(self, *args: str, cwd: Path | None = None, check: bool = True, **env: str) -> str:
         done = subprocess.run(
             ["git", *args],
             cwd=cwd or self.work,
-            env=self.env(),
+            env=self.env(**env),
             check=check,
             capture_output=True,
             text=True,
@@ -2794,6 +2794,21 @@ SYMPHONY_LIB = "crates/symphony/src/lib.rs"
             "0.6.0",
             "1 file(s) changed since v1.14.0, whose dispatch published it",
         ),
+        # an older line's tag carries the version only as a dependency's requirement: it published another version
+        (
+            "1.14.0",
+            [
+                {
+                    SYMPHONY_MANIFEST: '[package]\nname = "smg-symphony"\n'
+                    'version = "0.5.0" # older\n\n[dependencies.serde]\nversion = "0.6.0"\n'
+                },
+                "v1.13.1",
+                {SYMPHONY_MANIFEST: None},
+            ],
+            3,
+            "0.6.0",
+            None,
+        ),
     ],
     ids=[
         "back-to-the-tag",
@@ -2803,6 +2818,7 @@ SYMPHONY_LIB = "crates/symphony/src/lib.rs"
         "published-before-the-tag",
         "alias-tag",
         "older-line-tagged-after-publishing",
+        "dependency-requirement-on-an-older-tag",
     ],
 )
 def test_a_version_a_final_tag_published_is_compared_with_that_tag(
@@ -2813,8 +2829,8 @@ def test_a_version_a_final_tag_published_is_compared_with_that_tag(
     held: str,
     missed: str | None,
 ) -> None:
-    """A manifest value is a version, other values a file's text, None the file as tagged; a str tags the branch head;
-    an int publishes the held version after that many steps."""
+    """A manifest value is a version (a whole text when it holds a newline), other values a file's text, None the file
+    as tagged; a str tags the branch head; an int publishes the held version after that many steps."""
     repo.cut()  # smg-symphony 0.6.0
     repo.git("switch", "--quiet", "release/1.14")
     repo.put(SYMPHONY_README, 'smg-symphony = "0.6"\n')
@@ -2826,12 +2842,15 @@ def test_a_version_a_final_tag_published_is_compared_with_that_tag(
         repo.land_on_release()
     repo.tool("tag", tag, PUSH="1")
     tagged = {path: repo.read(path) for path in (SYMPHONY_MANIFEST, SYMPHONY_README, SYMPHONY_LIB)}
+    later: dict[str, str] = {}
     for count, change in enumerate([*changes, None]):
         if count == published:
             published = utc_second_after(
                 repo.git("log", "-1", "--format=%cI", "origin/release/1.14")
             )
-            time.sleep(1.1)
+            # `--before` takes a commit dated at the publish time, so every later commit is dated after it
+            stamp = utc_second_after(published)
+            later = {"GIT_AUTHOR_DATE": stamp, "GIT_COMMITTER_DATE": stamp}
         if change is None:
             break
         if isinstance(change, str):
@@ -2842,12 +2861,12 @@ def test_a_version_a_final_tag_published_is_compared_with_that_tag(
         for path, value in change.items():
             if value is None:
                 value = tagged[path]
-            elif path == SYMPHONY_MANIFEST:
+            elif path == SYMPHONY_MANIFEST and "\n" not in value:
                 value = re.sub(
                     r'^version = ".*"$', f'version = "{value}"', tagged[path], count=1, flags=re.M
                 )
             repo.put(path, value)
-        repo.git("commit", "--quiet", "-am", f"chore(symphony): change {count + 1}")
+        repo.git("commit", "--quiet", "-am", f"chore(symphony): change {count + 1}", **later)
         repo.land_on_release()
     repo.git("switch", "--quiet", "main")
     done = repo.tool("check", tag, check=False, CRATES_STUB=f"smg-symphony={held}@{published}")
@@ -2879,6 +2898,7 @@ TAG_UNCOMPARED = "crates/symphony could not be compared with v1.14.0"
         ("git", "rev-list --no-walk --before=* v1.14.0", 128, TAGS_UNREAD),
         ("git", "ls-tree --name-only v1.14.0 -- crates/symphony/Cargo.toml", 128, TAGS_UNREAD),
         ("git", "cat-file blob v1.14.0:crates/symphony/Cargo.toml", 128, TAGS_UNREAD),
+        ("python3", "- crates/symphony/Cargo.toml 0.6.0 *", 1, TAGS_UNREAD),
         ("git", "diff --name-only * v1.14.0 *", 128, TAG_UNCOMPARED),
         ("git", "diff * -U0 v1.14.0 *", 128, TAG_UNCOMPARED),
         ("awk", "*version*", 2, TAG_UNCOMPARED),
@@ -2899,7 +2919,7 @@ def test_history_errors_block_dispatch(
     stub.write_text(
         "#!/usr/bin/env bash\n"
         f'[[ "$*" == $FAIL_ARGS ]] && exit {status}\n'
-        f'exec {shutil.which(tool)} "$@"\n'
+        f'exec {sys.executable if tool == "python3" else shutil.which(tool)} "$@"\n'
     )
     stub.chmod(0o755)
     held = "smg-symphony=0.6.0"
