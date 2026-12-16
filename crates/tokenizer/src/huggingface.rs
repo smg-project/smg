@@ -4617,8 +4617,12 @@ fn has_content_blocks(message: &serde_json::Value) -> bool {
 
 /// A V4.1 conversation as DeepSeek's API hands it to the encoder:
 /// a `developer` message is a system message, and an empty system message is
-/// dropped. One role lookup a message.
+/// dropped (save where that leaves the assistant's turn final, see
+/// [`reopen_after_the_assistant`]). One role lookup a message.
 fn normalize_v41_messages(messages: &mut Vec<serde_json::Value>) {
+    let ends_on_system = messages
+        .last()
+        .is_some_and(|message| ApiRole::of(message).is_system());
     messages.retain_mut(|message| match ApiRole::of(message) {
         ApiRole::System => !system_message_is_empty(message),
         ApiRole::Developer => {
@@ -4630,6 +4634,22 @@ fn normalize_v41_messages(messages: &mut Vec<serde_json::Value>) {
         }
         ApiRole::User | ApiRole::Other => true,
     });
+    reopen_after_the_assistant(ends_on_system, messages);
+}
+
+/// Where the request ends on system messages after the assistant's turn and
+/// the normalization left that turn final (an empty system message dropped,
+/// V4's moved ahead), an empty system message ends the conversation again.
+/// The encoders open the generation turn after a trailing system message and
+/// none after a trailing assistant one (they close it, or continue it when
+/// the request asks), so the prompt would otherwise end on the closed
+/// assistant turn with no turn opened; DeepSeek's API opens one there. The
+/// gateway reads the final role as written (no continuation for this shape),
+/// and the render agrees with it.
+fn reopen_after_the_assistant(ends_on_system: bool, messages: &mut Vec<serde_json::Value>) {
+    if ends_on_system && final_message_is_assistant(messages) {
+        messages.push(serde_json::json!({ "role": "system", "content": "" }));
+    }
 }
 
 /// A V4 conversation as DeepSeek's API hands it to the encoder, or
@@ -4640,10 +4660,12 @@ fn normalize_v41_messages(messages: &mut Vec<serde_json::Value>) {
 /// tools they declare kept with them, and the first response format one
 /// declares; user turns that end up adjacent merge, joined by a blank line
 /// (an empty one adding nothing, and no line after an empty one), except
-/// into one that carries a task, which the encoder keeps apart. A message
-/// whose content is not text (content parts, or content blocks with no text
-/// beside them) is kept as it is, unmerged, its tools with it, parts that
-/// flatten to no text dropped as an empty text is.
+/// into one that carries a task, which the encoder keeps apart; a
+/// conversation these moves leave on the assistant's turn ends on an empty
+/// system message ([`reopen_after_the_assistant`]). A message whose content
+/// is not text (content parts, or content blocks with no text beside them)
+/// is kept as it is, unmerged, its tools with it, parts that flatten to no
+/// text dropped as an empty text is.
 fn normalize_v4_messages(messages: &[serde_json::Value]) -> Option<Vec<serde_json::Value>> {
     let mut changes = false;
     let mut seen_other = false;
@@ -4762,6 +4784,12 @@ fn normalize_v4_messages(messages: &[serde_json::Value]) -> Option<Vec<serde_jso
     }
     normalized.extend(kept_systems);
     normalized.extend(rest);
+    reopen_after_the_assistant(
+        messages
+            .last()
+            .is_some_and(|message| ApiRole::of(message).is_system()),
+        &mut normalized,
+    );
     Some(normalized)
 }
 

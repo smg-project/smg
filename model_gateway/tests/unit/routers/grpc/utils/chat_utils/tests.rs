@@ -1685,6 +1685,113 @@ fn the_typed_response_format_overrides_a_chat_template_kwargs_entry() {
     assert_eq!(kwargs[RESPONSE_SCHEMA_KEY], json!({"type": "array"}));
 }
 
+/// A model directory the DeepSeek renderer of `architecture` is chosen for,
+/// with a tokenizer that loads (the render is read as text).
+fn deepseek_stand_in(architecture: &str) -> (tempfile::TempDir, Arc<dyn Tokenizer>) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        dir.path().join("tokenizer.json"),
+        r#"{"version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+                "normalizer": null, "pre_tokenizer": {"type": "Whitespace"},
+                "post_processor": null, "decoder": null,
+                "model": {"type": "BPE", "vocab": {"hello": 0}, "merges": []}}"#,
+    )
+    .expect("tokenizer.json");
+    std::fs::write(
+        dir.path().join("config.json"),
+        format!(r#"{{"architectures": ["{architecture}"]}}"#),
+    )
+    .expect("config.json");
+    let tokenizer = llm_tokenizer::create_tokenizer(dir.path().to_str().expect("utf-8 path"))
+        .expect("the stand-in");
+    (dir, tokenizer)
+}
+
+/// A conversation that ends on a system message after the assistant's
+/// turn opens a new turn after it, through the gateway (which reads the
+/// final role as written, so no continuation) and through a direct call
+/// that asks to continue alike: the prompt never ends on the closed
+/// assistant turn, both render the same text, and neither reports a
+/// continuation. V4.1 keeps an empty such message where it stands, as the
+/// renderer did before it read messages as DeepSeek's API does; V4 moves a
+/// system message's text ahead of the conversation, as the API does, and
+/// the empty one left at the end opens the turn as the API opens it.
+/// Before, the empty message was dropped (and V4's moved), so the prompt
+/// ended on the assistant's end token with no turn opened.
+#[test]
+fn a_system_message_after_the_final_assistant_turn_opens_a_new_turn() {
+    for (architecture, system, tail) in [
+        (
+            "DeepseekV41ForCausalLM",
+            "",
+            "Sure,<｜end▁of▁sentence｜><｜System｜><｜Assistant｜><think>",
+        ),
+        (
+            "DeepseekV4ForCausalLM",
+            "",
+            "Sure,<｜end▁of▁sentence｜><｜Assistant｜><think>",
+        ),
+        (
+            "DeepseekV4ForCausalLM",
+            "Be brief.",
+            "Sure,<｜end▁of▁sentence｜><｜Assistant｜><think>",
+        ),
+    ] {
+        let (_dir, tokenizer) = deepseek_stand_in(architecture);
+        let request: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "m",
+            "messages": [
+                {"role": "user", "content": "q"},
+                {"role": "assistant", "content": "Sure,"},
+                {"role": "system", "content": system}
+            ],
+            "continue_final_message": true
+        }))
+        .expect("the request");
+        let (gateway, _) = process_with_derived_profile(
+            &request,
+            tokenizer.as_ref(),
+            None,
+            MediaPartOrder::MediaFirst,
+        )
+        .expect("the gateway's render");
+        let messages = [
+            json!({"role": "user", "content": "q"}),
+            json!({"role": "assistant", "content": "Sure,"}),
+            json!({"role": "system", "content": system}),
+        ];
+        let direct = tokenizer
+            .apply_chat_template_with_encoding(
+                &messages,
+                ChatTemplateParams {
+                    add_generation_prompt: false,
+                    continue_final_message: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect("the direct render");
+        let case = format!("{architecture} {system:?}");
+        assert!(gateway.text.ends_with(tail), "{case}: {:?}", gateway.text);
+        assert_eq!(gateway.text, direct.text, "{case}");
+        assert!(
+            !gateway.continued_final_message && !direct.continued_final_message,
+            "{case}"
+        );
+        assert!(
+            gateway.generation_prompt && direct.generation_prompt,
+            "{case}"
+        );
+        if !system.is_empty() {
+            assert!(
+                gateway.text.contains("Be brief.<｜User｜>q"),
+                "{case}: {:?}",
+                gateway.text
+            );
+        }
+    }
+}
+
 /// Kimi K3's renderer writes the schema of a `json_schema` format from a
 /// `response_schema` kwarg where one is given, else from the format's own
 /// schema. Under the typed `response_format` the client's `response_schema`

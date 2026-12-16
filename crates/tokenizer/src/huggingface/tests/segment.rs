@@ -260,11 +260,12 @@ fn the_native_renderers_report_a_continuation_only_where_they_continue() {
     assert!(rendered.generation_prompt);
 }
 
-/// V4.1 reports the continuation of the conversation it renders: an empty
-/// system message after the final assistant message is dropped, as
-/// DeepSeek's API drops it, so that assistant message is continued and the
-/// report says so. Before, the report read the request's message list,
-/// whose final message is the system one, and said it was not.
+/// V4.1 reports the continuation of the conversation it renders. An empty
+/// system message after the final assistant message stays there (dropping
+/// it, as DeepSeek's API drops an empty system message elsewhere, would
+/// leave the assistant's turn closed with no turn opened), so a request
+/// that asks to continue gets a new turn after it, and the report says
+/// there is no continuation, as the text reads.
 #[test]
 fn v41_reports_the_continuation_of_the_conversation_it_renders() {
     let messages = [
@@ -285,12 +286,14 @@ fn v41_reports_the_continuation_of_the_conversation_it_renders() {
         )
         .expect("the renderer renders the conversation");
     assert!(
-        rendered.text.ends_with("<｜Assistant｜></think>Sure,"),
+        rendered
+            .text
+            .ends_with("Sure,<｜end▁of▁sentence｜><｜System｜><｜Assistant｜></think>"),
         "{}",
         rendered.text
     );
-    assert!(rendered.continued_final_message);
-    assert!(!rendered.generation_prompt);
+    assert!(!rendered.continued_final_message);
+    assert!(rendered.generation_prompt);
 }
 
 /// The report follows the text where the renderers differ on a trailing
