@@ -1700,10 +1700,10 @@ fn split_tap(tap: i32) -> (i16, i16) {
 /// where the axis ends on an even output). Split taps of a width pass over
 /// three- or four-channel pixels interleave each pair's high and low halves
 /// `[hi, lo]` in `lo` (`2 * pairs` words per output, `hi` empty) so each
-/// group of four taps is four contiguous words. Whole taps of every width pass
-/// and split taps over three or four channels of up to
-/// [`SPLIT_FOURS_MAX_GROUPS`] groups stand with `fours`, where every four
-/// outputs read ([`four_starts`]).
+/// group of four taps is four contiguous words. Whole taps over one channel
+/// of up to four sixteens, and whole or split taps over three or four channels
+/// of up to [`SPLIT_FOURS_MAX_GROUPS`] groups, stand with `fours`, where every
+/// four outputs read ([`four_starts`]); longer windows leave it empty.
 #[cfg(target_arch = "x86_64")]
 struct SplitTaps {
     hi: Vec<i32>,
