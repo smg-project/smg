@@ -775,6 +775,10 @@ async fn retiring_one_request_twice_frees_only_its_own_slot() {
         .await
         .unwrap();
     assert!(client.inner.routing.lock().has_inflight("doomed"));
+    assert_eq!(
+        client.inner.registry.lock().attempt_of("doomed"),
+        doomed.attempt
+    );
 
     // Drop races the explicit abort. Only the first retirement sends a frame.
     client
@@ -1677,9 +1681,8 @@ async fn failed_reservation_preserves_confirmed_idle_and_stranger_index_does_not
         "unconnected engine indices must not grow routing.ranks"
     );
 
-    // Overflowing `MAX_PENDING_ABORTS_PER_RANK` conservatively suppresses
-    // `confirmed_idle` until every overflow abort has been queued and an
-    // explicit `(0, 0)` snapshot reconciles it.
+    // Overflow keeps the rank out of `Idle::Confirmed` until every abort
+    // reaches the writer and an ordered idle report reconciles the batch.
     for i in 0..MAX_PENDING_ABORTS_PER_RANK {
         let id = format!("ovf-{i}");
         let (_, seq) = client.inner.select_engine(Some(0), &id, PLAIN).unwrap();
