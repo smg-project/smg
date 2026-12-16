@@ -960,6 +960,39 @@ DEFAULT_REASONING_EFFORT = "high""#;
         assert!(render(system(json!([{"type": "video", "video": "v"}]))).is_err());
     }
 
+    /// A system message that carries a task is no empty one, whatever its
+    /// text: it reaches the encoder where it stands, which writes a valid
+    /// task's token after it and refuses an invalid task, under V4.1 and V4
+    /// alike. Before, one with no text was dropped (and V4 took any into the
+    /// joined system prompt), so the prompt ended on the plain header and an
+    /// invalid task went unrefused.
+    #[test]
+    fn a_system_message_with_a_task_reaches_the_encoder_where_it_stands() {
+        let (_tmp41, tok41) = write_v41_model_dir(None);
+        let v41 = HuggingFaceTokenizer::from_file(&tok41).unwrap();
+        let (_tmp4, tok4) = write_v4_model_dir("DeepSeek-V4-Pro", None);
+        let v4 = HuggingFaceTokenizer::from_file(&tok4).unwrap();
+        for (name, tokenizer) in [("V4.1", &v41), ("V4", &v4)] {
+            for content in [json!(""), json!([{"type": "text", "text": ""}])] {
+                let render = |task: &str| {
+                    tokenizer.apply_chat_template(
+                        &[
+                            json!({"role": "user", "content": "hi"}),
+                            json!({"role": "system", "content": content, "task": task}),
+                        ],
+                        ChatTemplateParams {
+                            add_generation_prompt: true,
+                            ..Default::default()
+                        },
+                    )
+                };
+                let out = render("query").unwrap();
+                assert!(out.ends_with("<｜query｜>"), "{name} {content}: {out}");
+                assert!(render("no-such-task").is_err(), "{name} {content}");
+            }
+        }
+    }
+
     /// Under V4 the system and developer instructions keep their order
     /// beside a system message that also carries content blocks. One with
     /// text joins where it stands, as any other does (this encoder reads a

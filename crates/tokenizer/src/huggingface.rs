@@ -4564,9 +4564,9 @@ fn developer_to_system(message: &mut serde_json::Value) {
 }
 
 /// Whether a system message has no text (empty or absent content, or parts
-/// that flatten to no text, and no content blocks) and declares no tools and
-/// no response format: DeepSeek's API drops it, as deepseek-recipe's
-/// normalization does.
+/// that flatten to no text, and no content blocks) and declares no tools, no
+/// response format and no task (whose token the encoder writes after it, or
+/// refuses): DeepSeek's API drops it, as deepseek-recipe's normalization does.
 fn system_message_is_empty(message: &serde_json::Value) -> bool {
     message.get("content").is_none_or(|content| match content {
         serde_json::Value::Null => true,
@@ -4576,6 +4576,7 @@ fn system_message_is_empty(message: &serde_json::Value) -> bool {
     }) && !has_content_blocks(message)
         && message.get("tools").is_none()
         && message.get("response_format").is_none()
+        && has_no_task(message)
 }
 
 /// Whether content parts flatten to no text as the V4.1 encoder flattens
@@ -4667,7 +4668,8 @@ fn reopen_after_the_assistant(ends_on_system: bool, messages: &mut Vec<serde_jso
 /// system message ([`reopen_after_the_assistant`]). A message whose content
 /// is not text (content parts, or content blocks with no text beside them)
 /// is kept as it is, unmerged, its tools with it, parts that flatten to no
-/// text dropped as an empty text is.
+/// text dropped as an empty text is; one that carries a task stays where it
+/// stands, as it is.
 fn normalize_v4_messages(
     messages: &[serde_json::Value],
     request_tools: Option<&[serde_json::Value]>,
@@ -4712,8 +4714,12 @@ fn normalize_v4_messages(
                 // only content (text the join would lose). A text joins where
                 // it stands whatever blocks the message carries beside it,
                 // since this encoder reads a system message's text and never
-                // its blocks, so the instructions keep their order.
+                // its blocks, so the instructions keep their order. One that
+                // carries a task stays where it stands, since the encoder
+                // writes the task's token after it (or refuses the task).
+                let in_place = !has_no_task(message);
                 let text = match message.get("content") {
+                    _ if in_place => None,
                     Some(serde_json::Value::String(text)) if !text.is_empty() => {
                         Some(text.as_str())
                     }
@@ -4752,7 +4758,11 @@ fn normalize_v4_messages(
                         if let Some(object) = kept.as_object_mut().filter(|_| tools_replaced) {
                             object.remove("tools");
                         }
-                        kept_systems.push(kept);
+                        if in_place {
+                            rest.push(kept);
+                        } else {
+                            kept_systems.push(kept);
+                        }
                     }
                 }
             }
