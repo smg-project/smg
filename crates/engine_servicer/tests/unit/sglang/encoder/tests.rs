@@ -79,19 +79,19 @@ fn counting_compact_processor(calls: Arc<AtomicUsize>) -> EncoderProcessor {
     })
 }
 
-async fn recv_cmd(pull: &mut PullSocket) -> Value {
+async fn recv_cmd(pull: &Socket) -> Value {
     let message = tokio::time::timeout(Duration::from_secs(2), pull.recv())
         .await
         .expect("timed out waiting for encoder IPC command")
         .unwrap();
-    serde_json::from_slice(&message.into_vec()[0]).unwrap()
+    serde_json::from_slice(message.get(0).unwrap()).unwrap()
 }
 
 struct EncoderHarness {
     _dir: tempfile::TempDir,
     runtime: Arc<EncoderRuntime>,
-    pull: Option<PullSocket>,
-    push: PushSocket,
+    pull: Option<Socket>,
+    push: Socket,
 }
 
 impl EncoderHarness {
@@ -109,14 +109,14 @@ impl EncoderHarness {
             .await
             .unwrap();
         let pull = if connect_pull {
-            let mut pull = PullSocket::new();
-            pull.connect(&commands).await.unwrap();
+            let pull = Socket::new(SocketType::Pull, Options::default());
+            pull.connect(commands.as_str()).await.unwrap();
             Some(pull)
         } else {
             None
         };
-        let mut push = PushSocket::new();
-        push.connect(&events).await.unwrap();
+        let push = Socket::new(SocketType::Push, Options::default());
+        push.connect(events.as_str()).await.unwrap();
         let processor = processor.unwrap_or_else(|| {
             Arc::new(|_, _, _| {
                 Box::pin(async { Ok(EncoderArtifact::legacy(Bytes::from_static(b"pixels"), 4)) })
@@ -144,7 +144,7 @@ impl EncoderHarness {
     async fn send_reply(&mut self, value: Value) {
         let bytes = serde_json::to_vec(&value).unwrap();
         self.push
-            .send(ZmqMessage::from(Bytes::from(bytes)))
+            .send(omq_tokio::Message::single(Bytes::from(bytes)))
             .await
             .unwrap();
     }
@@ -184,7 +184,7 @@ async fn cancel_releases_queued_immediately_and_inflight_only_after_receipt() {
                 .await
         }
     });
-    let exec1 = recv_cmd(h.pull.as_mut().unwrap()).await;
+    let exec1 = recv_cmd(h.pull.as_ref().unwrap()).await;
     assert_eq!(exec1["operation"], "execute");
 
     // Queued request cancelled before execution releases immediately and notifies Python.
@@ -200,13 +200,13 @@ async fn cancel_releases_queued_immediately_and_inflight_only_after_receipt() {
     h2.abort();
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert_eq!(h.runtime.loads(), (1, 0));
-    let forget2 = recv_cmd(h.pull.as_mut().unwrap()).await;
+    let forget2 = recv_cmd(h.pull.as_ref().unwrap()).await;
     assert_eq!(forget2["operation"], "forget");
     assert_eq!(forget2["rid"], "req-2");
 
     // Cancelling in-flight req-1 sends cancel wakeup but retains slot until released=true.
     h1.abort();
-    let cancel1 = recv_cmd(h.pull.as_mut().unwrap()).await;
+    let cancel1 = recv_cmd(h.pull.as_ref().unwrap()).await;
     assert_eq!(cancel1["operation"], "cancel");
     assert_eq!(cancel1["rid"], "req-1");
     assert_eq!(h.runtime.loads().0, 1);
@@ -245,9 +245,9 @@ async fn cpu_memory_is_shared_and_returns_on_native_release() {
                 .await
         }
     });
-    let execute = recv_cmd(h.pull.as_mut().unwrap()).await;
+    let execute = recv_cmd(h.pull.as_ref().unwrap()).await;
     task.abort();
-    let cancel = recv_cmd(h.pull.as_mut().unwrap()).await;
+    let cancel = recv_cmd(h.pull.as_ref().unwrap()).await;
     assert_eq!(cancel["operation"], "cancel");
 
     let other = h.runtime.cpu_memory();
@@ -304,11 +304,11 @@ async fn cancel_receipt_timeout_quarantines_and_recovers_on_late_release() {
                 .await
         }
     });
-    let exec = recv_cmd(h.pull.as_mut().unwrap()).await;
+    let exec = recv_cmd(h.pull.as_ref().unwrap()).await;
     assert_eq!(exec["operation"], "execute");
 
     handle.abort();
-    let cancel = recv_cmd(h.pull.as_mut().unwrap()).await;
+    let cancel = recv_cmd(h.pull.as_ref().unwrap()).await;
     assert_eq!(cancel["operation"], "cancel");
 
     h.wait_for(|| !h.runtime.ready()).await;
@@ -360,11 +360,11 @@ async fn unconfirmed_release_receipt_marks_fatal_and_retains_slot() {
                 .await
         }
     });
-    let exec = recv_cmd(h.pull.as_mut().unwrap()).await;
+    let exec = recv_cmd(h.pull.as_ref().unwrap()).await;
     assert_eq!(exec["operation"], "execute");
 
     handle.abort();
-    let cancel = recv_cmd(h.pull.as_mut().unwrap()).await;
+    let cancel = recv_cmd(h.pull.as_ref().unwrap()).await;
     assert_eq!(cancel["operation"], "cancel");
 
     h.wait_for(|| !h.runtime.ready()).await;
@@ -399,7 +399,7 @@ async fn forget_unowned_protects_live_owner_and_notifies_while_draining() {
                 .await
         }
     });
-    let pull = h.pull.as_mut().unwrap();
+    let pull = h.pull.as_ref().unwrap();
     let exec = recv_cmd(pull).await;
     assert_eq!(exec["operation"], "execute");
     assert_eq!(exec["rid"], "req-live");
@@ -490,7 +490,7 @@ async fn item_options_forward_to_processor_and_reject_mismatches() {
             tonic::Code::InvalidArgument,
             "{rid}"
         );
-        let forget = recv_cmd(h.pull.as_mut().unwrap()).await;
+        let forget = recv_cmd(h.pull.as_ref().unwrap()).await;
         assert_eq!(forget["operation"], "forget");
         assert_eq!(forget["rid"], rid);
     }
@@ -520,7 +520,7 @@ async fn item_options_forward_to_processor_and_reject_mismatches() {
         let rt = h.runtime.clone();
         async move { rt.encode(req, Duration::from_secs(5)).await }
     });
-    let exec = recv_cmd(h.pull.as_mut().unwrap()).await;
+    let exec = recv_cmd(h.pull.as_ref().unwrap()).await;
     assert_eq!(
         (
             &exec["operation"],
@@ -550,7 +550,7 @@ async fn item_options_forward_to_processor_and_reject_mismatches() {
         let rt = h.runtime.clone();
         async move { rt.encode(video_req, Duration::from_secs(5)).await }
     });
-    let video_exec = recv_cmd(h.pull.as_mut().unwrap()).await;
+    let video_exec = recv_cmd(h.pull.as_ref().unwrap()).await;
     assert_eq!(
         (
             &video_exec["operation"],
@@ -613,7 +613,7 @@ async fn compact_artifact_and_pre_decode_cache_hit_skips_processor() {
                 .await
         }
     });
-    let cmd1 = recv_cmd(h.pull.as_mut().unwrap()).await;
+    let cmd1 = recv_cmd(h.pull.as_ref().unwrap()).await;
     assert_eq!(cmd1["artifact_v2"]["kind"], "compact");
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     let resident_key = "11".repeat(32);
@@ -632,7 +632,7 @@ async fn compact_artifact_and_pre_decode_cache_hit_skips_processor() {
                 .await
         }
     });
-    let cmd2 = recv_cmd(h.pull.as_mut().unwrap()).await;
+    let cmd2 = recv_cmd(h.pull.as_ref().unwrap()).await;
     assert_eq!(cmd2["artifact_v2"]["kind"], "cache_hit");
     assert_eq!(cmd2["artifact_v2"]["item_keys"], json!([resident_key]));
     assert_eq!(cmd2["artifact_v2"]["grid_thw"], json!([[1, 2, 2]]));
@@ -651,7 +651,7 @@ async fn compact_artifact_and_pre_decode_cache_hit_skips_processor() {
         let rt = h.runtime.clone();
         async move { rt.encode(diff_opt, Duration::from_secs(5)).await }
     });
-    let cmd3 = recv_cmd(h.pull.as_mut().unwrap()).await;
+    let cmd3 = recv_cmd(h.pull.as_ref().unwrap()).await;
     assert_eq!(cmd3["artifact_v2"]["kind"], "compact");
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     h.send_reply(json!({"sequence": cmd3["sequence"], "result": {"released": true}}))
@@ -666,7 +666,7 @@ async fn compact_artifact_and_pre_decode_cache_hit_skips_processor() {
         let rt = h.runtime.clone();
         async move { rt.encode(http_req4, Duration::from_secs(5)).await }
     });
-    let cmd4 = recv_cmd(h.pull.as_mut().unwrap()).await;
+    let cmd4 = recv_cmd(h.pull.as_ref().unwrap()).await;
     assert_eq!(cmd4["artifact_v2"]["kind"], "compact");
     h.send_reply(json!({
         "sequence": cmd4["sequence"],
@@ -680,7 +680,7 @@ async fn compact_artifact_and_pre_decode_cache_hit_skips_processor() {
         let rt = h.runtime.clone();
         async move { rt.encode(http_req, Duration::from_secs(5)).await }
     });
-    let cmd5 = recv_cmd(h.pull.as_mut().unwrap()).await;
+    let cmd5 = recv_cmd(h.pull.as_ref().unwrap()).await;
     assert_eq!(cmd5["artifact_v2"]["kind"], "compact");
     assert_eq!(calls.load(Ordering::SeqCst), 4);
     h.send_reply(json!({"sequence": cmd5["sequence"], "result": {"released": true}}))
@@ -706,7 +706,7 @@ async fn a_host_whose_item_cache_is_off_keeps_no_pre_decode_entry() {
             let rt = h.runtime.clone();
             async move { rt.encode(encode_request(rid), Duration::from_secs(5)).await }
         });
-        let cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+        let cmd = recv_cmd(h.pull.as_ref().unwrap()).await;
         assert_eq!(cmd["artifact_v2"]["kind"], "compact");
         assert_eq!(calls.load(Ordering::SeqCst), decodes);
         h.send_reply(json!({
@@ -786,7 +786,7 @@ async fn pre_decode_cache_eviction_and_race_miss_fallback_to_full_decode() {
                 .await
         }
     });
-    let cmd1 = recv_cmd(h.pull.as_mut().unwrap()).await;
+    let cmd1 = recv_cmd(h.pull.as_ref().unwrap()).await;
     h.send_reply(json!({
         "sequence": cmd1["sequence"],
         "result": {"released": true, "cache_resident": [resident_key]}
@@ -804,7 +804,7 @@ async fn pre_decode_cache_eviction_and_race_miss_fallback_to_full_decode() {
                 .await
         }
     });
-    let probe = recv_cmd(h.pull.as_mut().unwrap()).await;
+    let probe = recv_cmd(h.pull.as_ref().unwrap()).await;
     assert_eq!(probe["artifact_v2"]["kind"], "cache_hit");
     assert_eq!(probe["rid"], "race-req");
     h.send_reply(json!({
@@ -813,7 +813,7 @@ async fn pre_decode_cache_eviction_and_race_miss_fallback_to_full_decode() {
     }))
     .await;
 
-    let fallback = recv_cmd(h.pull.as_mut().unwrap()).await;
+    let fallback = recv_cmd(h.pull.as_ref().unwrap()).await;
     assert_eq!(fallback["artifact_v2"]["kind"], "compact");
     assert_eq!(fallback["rid"], "race-req");
     assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -832,7 +832,7 @@ async fn pre_decode_cache_eviction_and_race_miss_fallback_to_full_decode() {
                 .await
         }
     });
-    let hit3 = recv_cmd(h.pull.as_mut().unwrap()).await;
+    let hit3 = recv_cmd(h.pull.as_ref().unwrap()).await;
     assert_eq!(hit3["artifact_v2"]["kind"], "cache_hit");
     h.send_reply(json!({
         "sequence": hit3["sequence"],
@@ -848,7 +848,7 @@ async fn pre_decode_cache_eviction_and_race_miss_fallback_to_full_decode() {
                 .await
         }
     });
-    let miss4 = recv_cmd(h.pull.as_mut().unwrap()).await;
+    let miss4 = recv_cmd(h.pull.as_ref().unwrap()).await;
     assert_eq!(miss4["artifact_v2"]["kind"], "compact");
     assert_eq!(calls.load(Ordering::SeqCst), 3);
     h.send_reply(json!({"sequence": miss4["sequence"], "result": {"released": true}}))
@@ -897,7 +897,7 @@ async fn shm_guard_unlinks_after_release_and_on_unsent_error() {
                 .await
         }
     });
-    let cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    let cmd = recv_cmd(h.pull.as_ref().unwrap()).await;
     assert_eq!(cmd["artifact_v2"]["shm_name"], "smg-epd-test-1");
     assert!(path1.exists(), "SHM file must stay alive while in-flight");
     h.send_reply(json!({"sequence": cmd["sequence"], "result": {"released": true}}))
@@ -978,7 +978,7 @@ async fn burst_128_queues_behind_execution_capacity_without_resource_exhausted()
     let mut peak_inflight = 0usize;
     while completed < 128 {
         while in_flight.len() < 8 && completed + in_flight.len() < 128 {
-            let cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+            let cmd = recv_cmd(h.pull.as_ref().unwrap()).await;
             assert_eq!(cmd["operation"], "execute");
             in_flight.push(cmd["sequence"].as_u64().unwrap());
             peak_inflight = peak_inflight.max(in_flight.len());
@@ -1012,7 +1012,7 @@ async fn queue_enforces_hard_bound_and_releases_on_cancel_or_deadline() {
                 .await
         }
     });
-    let exec1 = recv_cmd(h.pull.as_mut().unwrap()).await;
+    let exec1 = recv_cmd(h.pull.as_ref().unwrap()).await;
     assert_eq!(exec1["operation"], "execute");
 
     let h2 = tokio::spawn({
@@ -1046,7 +1046,7 @@ async fn queue_enforces_hard_bound_and_releases_on_cancel_or_deadline() {
         .await
         .unwrap_err();
     assert_eq!(overflow.code(), tonic::Code::ResourceExhausted);
-    let forget_full = recv_cmd(h.pull.as_mut().unwrap()).await;
+    let forget_full = recv_cmd(h.pull.as_ref().unwrap()).await;
     assert_eq!(forget_full["operation"], "forget");
     assert_eq!(forget_full["rid"], "q-5-full");
 
@@ -1057,7 +1057,7 @@ async fn queue_enforces_hard_bound_and_releases_on_cancel_or_deadline() {
     assert_eq!(h.runtime.loads(), (1, 1));
     let mut cancel_forgets = Vec::new();
     for _ in 0..2 {
-        let cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+        let cmd = recv_cmd(h.pull.as_ref().unwrap()).await;
         assert_eq!(cmd["operation"], "forget");
         cancel_forgets.push(cmd["rid"].as_str().unwrap().to_owned());
     }
@@ -1076,7 +1076,7 @@ async fn queue_enforces_hard_bound_and_releases_on_cancel_or_deadline() {
     assert_eq!(err_short.code(), tonic::Code::DeadlineExceeded);
     h.wait_for(|| h.runtime.loads() == (1, 1)).await;
     assert_eq!(h.runtime.loads(), (1, 1));
-    let forget_short = recv_cmd(h.pull.as_mut().unwrap()).await;
+    let forget_short = recv_cmd(h.pull.as_ref().unwrap()).await;
     assert_eq!(forget_short["operation"], "forget");
     assert_eq!(forget_short["rid"], "q-3-short");
 
@@ -1084,7 +1084,7 @@ async fn queue_enforces_hard_bound_and_releases_on_cancel_or_deadline() {
     h.send_reply(json!({"sequence": exec1["sequence"], "result": {"released": true}}))
         .await;
     h1.await.unwrap().unwrap();
-    let exec4 = recv_cmd(h.pull.as_mut().unwrap()).await;
+    let exec4 = recv_cmd(h.pull.as_ref().unwrap()).await;
     assert_eq!(exec4["operation"], "execute");
     assert_eq!(exec4["rid"], "q-4");
     h.send_reply(json!({"sequence": exec4["sequence"], "result": {"released": true}}))
@@ -1105,7 +1105,7 @@ async fn admit_accepts_multi_encoder_part_counts_up_to_max_images() {
         let rt = h.runtime.clone();
         async move { rt.encode(req, Duration::from_secs(5)).await }
     });
-    let exec = recv_cmd(h.pull.as_mut().unwrap()).await;
+    let exec = recv_cmd(h.pull.as_ref().unwrap()).await;
     assert_eq!(
         (&exec["num_parts"], &exec["part_idx"]),
         (&json!(4), &json!(3))
@@ -1158,7 +1158,7 @@ async fn encoder_enforces_shared_queued_control_byte_budget() {
         let rt = h.runtime.clone();
         tokio::spawn(async move { rt.encode(large_req("r1"), Duration::from_secs(5)).await })
     };
-    let r1_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    let r1_cmd = recv_cmd(h.pull.as_ref().unwrap()).await;
 
     // r2 queues behind r1, consuming almost all of max_queued_control_bytes.
     let r2 = {
@@ -1180,9 +1180,9 @@ async fn encoder_enforces_shared_queued_control_byte_budget() {
     h.send_reply(json!({"sequence": r1_cmd["sequence"], "result": {"released": true}}))
         .await;
     r1.await.unwrap().unwrap();
-    let mut r2_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    let mut r2_cmd = recv_cmd(h.pull.as_ref().unwrap()).await;
     while r2_cmd["operation"] == "forget" {
-        r2_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+        r2_cmd = recv_cmd(h.pull.as_ref().unwrap()).await;
     }
     assert_eq!(r2_cmd["rid"], "r2");
 
@@ -1193,7 +1193,7 @@ async fn encoder_enforces_shared_queued_control_byte_budget() {
     h.send_reply(json!({"sequence": r2_cmd["sequence"], "result": {"released": true}}))
         .await;
     r2.await.unwrap().unwrap();
-    let r3_cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    let r3_cmd = recv_cmd(h.pull.as_ref().unwrap()).await;
     h.send_reply(json!({"sequence": r3_cmd["sequence"], "result": {"released": true}}))
         .await;
     r3.await.unwrap().unwrap();
@@ -1226,7 +1226,7 @@ async fn utf8_multibyte_url_does_not_panic_or_leak_admission_slot() {
 
 #[tokio::test]
 async fn late_not_sent_after_cancel_timeout_clears_quarantine_without_draining() {
-    // Without a connected pull socket, commands.send retries ReturnToSender for ~95ms
+    // Without a connected pull socket, a command waits 100ms for a peer
     // before emitting NativeCallError::NotSent. Using a shorter cancel_grace forces
     // the quarantine path first, then resolves late with NotSent.
     let mut h = EncoderHarness::start(false, Duration::from_millis(20), None).await;
@@ -1295,7 +1295,7 @@ async fn admit_takes_a_part_of_two_under_an_image_bound_of_one() {
         let rt = h.runtime.clone();
         async move { rt.encode(req, Duration::from_secs(5)).await }
     });
-    let exec = recv_cmd(h.pull.as_mut().unwrap()).await;
+    let exec = recv_cmd(h.pull.as_ref().unwrap()).await;
     assert_eq!(
         (&exec["num_parts"], &exec["part_idx"]),
         (&json!(2), &json!(1))
@@ -1354,7 +1354,7 @@ async fn preprocessing_media_fault_preserves_trailers_and_notifies_forget() {
         Some("invalid_multimodal_request")
     );
 
-    let cmd = recv_cmd(h.pull.as_mut().unwrap()).await;
+    let cmd = recv_cmd(h.pull.as_ref().unwrap()).await;
     assert_eq!(cmd["operation"], "forget");
     assert_eq!(cmd["rid"], "mm-fault-1");
     assert_eq!(h.runtime.loads(), (0, 0));

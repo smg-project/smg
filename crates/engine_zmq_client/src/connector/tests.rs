@@ -1,7 +1,7 @@
 use std::time::Duration;
 
-use futures::{channel::mpsc::channel as monitor_channel, FutureExt, SinkExt, StreamExt};
-use zeromq::{util::PeerIdentity, Endpoint, SocketEvent};
+use futures::{FutureExt, StreamExt};
+use omq_tokio::{MonitorEvent, MonitorStream};
 
 use super::*;
 use crate::{
@@ -22,7 +22,7 @@ use crate::{
             stats::SchedulerStats,
         },
     },
-    transport::{connect_handshake, ENGINE_CORE_DEAD_SENTINEL},
+    transport::{connect_handshake, ENGINE_CORE_DEAD_SENTINEL, INPUT_MONITOR},
 };
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -2230,10 +2230,38 @@ fn large_request(request_id: &str) -> (EngineCoreRequest, Vec<Bytes>) {
     (request, Vec::new())
 }
 
+/// More messages than a mock engine's input socket reads ahead of it.
+const ENGINE_READ_AHEAD: usize = 64;
+
+/// Fill a mock engine's read-ahead with copies of a small add, so large
+/// frames queued after them stay with the socket.
+fn fill_read_ahead<P: EngineProtocol>(client: &Client<P>, add_frame: &Bytes, payload: &[u8]) {
+    for _ in 0..ENGINE_READ_AHEAD {
+        client
+            .inner
+            .queue_frame(
+                &EngineId::from_engine_index(0),
+                add_frame.clone(),
+                payload.to_vec(),
+                Vec::new(),
+                None,
+                None,
+            )
+            .unwrap();
+    }
+}
+
 /// Queue large frames until our ownership budget stalls the writer, without
-/// depending on the upstream's private channel capacity. No engine reads.
+/// depending on how many frames the socket and the engine's read-ahead take
+/// first: small frames fill the read-ahead, so the large ones stay with the
+/// socket. No engine reads.
 async fn saturate_input(client: &EngineCoreClient) {
-    for _ in 0..3 {
+    fill_read_ahead(
+        client,
+        &VllmProtocol::add_frame(),
+        &encode_msgpack(&request_for("queue-saturation", 0)).unwrap(),
+    );
+    for _ in 0..4 {
         let (request, aux) = large_request("queue-saturation");
         client
             .inner
@@ -2246,22 +2274,25 @@ async fn saturate_input(client: &EngineCoreClient) {
                 None,
             )
             .unwrap();
-    }
-    tokio::time::timeout(TIMEOUT, async {
-        loop {
-            if client
-                .inner
-                .writing_since
-                .lock()
-                .is_some_and(|since| since.elapsed() >= Duration::from_millis(50))
-            {
-                break;
+        let stalled = tokio::time::timeout(Duration::from_millis(500), async {
+            loop {
+                if client
+                    .inner
+                    .writing_since
+                    .lock()
+                    .is_some_and(|since| since.elapsed() >= Duration::from_millis(50))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+        })
+        .await;
+        if stalled.is_ok() {
+            return;
         }
-    })
-    .await
-    .expect("transport-owned payload budget becomes full");
+    }
+    panic!("transport-owned payload budget becomes full");
 }
 
 /// The byte bound of a case whose large submit must be queued behind the
@@ -2424,7 +2455,16 @@ async fn input_budget_tracks_frame_owners_and_cancelled_reservations() {
 async fn a_stalled_peer_cannot_bypass_the_transport_byte_budget() {
     let (client, engine, _ns) = connect().await;
     client.set_send_timeout(SEND_WINDOW);
+    fill_read_ahead(
+        &client,
+        &VllmProtocol::add_frame(),
+        &encode_msgpack(&request_for("read-ahead", 0)).unwrap(),
+    );
     let (request, aux) = large_request("codec-blocker");
+    // The blocker's charge: its encoded frame's payload bytes.
+    let (payload, frames) =
+        VllmProtocol::encode_add(&request, &client.inner.engine_layouts[0]).unwrap();
+    let blocker_bytes = frames.iter().chain(&aux).map(Bytes::len).sum::<usize>() + payload.len();
     let mut streams = vec![client.submit_with_aux(request, aux).await.unwrap()];
     let mut blocked = false;
     for index in 0..32 {
@@ -2448,11 +2488,17 @@ async fn a_stalled_peer_cannot_bypass_the_transport_byte_budget() {
         "the byte budget must apply before 32 payloads are admitted"
     );
     assert!(client.is_alive());
-    let bytes = client.inner.input_budget.used.lock().bytes;
-    assert!(bytes > 0 && bytes <= ENGINE_INPUT_QUEUE_BYTES);
+    // The socket keeps a payload until it is written: either the blocker
+    // alone, the one oversized frame the budget admits, or at most 32 MiB of
+    // the others once the blocker left.
+    let used = *client.inner.input_budget.used.lock();
+    assert!(used.bytes > 0);
+    if used.bytes > ENGINE_INPUT_QUEUE_BYTES {
+        assert_eq!((used.frames, used.bytes), (1, blocker_bytes));
+    }
     assert!(streams.len() <= 17, "at most 32 MiB plus the codec blocker");
     drop(streams);
-    assert_eq!(client.inner.input_budget.used.lock().bytes, bytes);
+    assert_eq!(client.inner.input_budget.used.lock().bytes, used.bytes);
     drop(engine);
 }
 
@@ -2523,72 +2569,82 @@ async fn round_trip(client: &EngineCoreClient, engine: &mut MockEngine, request_
     assert!(output.finished());
 }
 
-/// The input monitor is opened when the frontend binds its input socket,
-/// before the handshake, and holds every peer event since; the client built
-/// from the handshake reads it from the start. A disconnect queued there
-/// before the handshake admitted the link is of a connection the handshake
-/// did not admit: the data socket of a previous engine generation, which
-/// dialed this frontend's new bind by itself and closed when that
-/// generation was replaced, under the identity the next generation
-/// registers with. Replayed on the monitor stream in the socket's order (the
-/// previous connection's accept and end, then the admitted connection's
-/// accept): queued before the client is built, it leaves the link up and
-/// serving; after, a disconnect of another identity leaves it up too, and
-/// one of the link's own engine ends it.
+/// Take the monitor of the input socket a handshake on this thread bound
+/// since the slot was last emptied.
+async fn take_input_monitor() -> MonitorStream {
+    let mut bound = INPUT_MONITOR.with(watch::Sender::subscribe);
+    tokio::time::timeout(TIMEOUT, bound.wait_for(Option::is_some))
+        .await
+        .expect("the handshake binds its input socket")
+        .expect("the monitor slot stays");
+    INPUT_MONITOR
+        .with(|monitor| monitor.send_replace(None))
+        .expect("the handshake's input monitor")
+}
+
+/// The first of the monitor's next events that `pick` takes.
+async fn next_monitored<T>(
+    monitor: &mut MonitorStream,
+    mut pick: impl FnMut(MonitorEvent) -> Option<T>,
+) -> T {
+    tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let event = monitor
+                .recv()
+                .await
+                .expect("the monitor follows the socket");
+            if let Some(picked) = pick(event) {
+                return picked;
+            }
+        }
+    })
+    .await
+    .expect("the monitored event comes")
+}
+
+/// The connection generation past `seen` the link's watcher compared next.
+async fn watcher_passes(watched: &mut watch::Receiver<u64>, seen: u64) -> u64 {
+    *tokio::time::timeout(TIMEOUT, watched.wait_for(|&generation| generation != seen))
+        .await
+        .expect("the watcher compares the change")
+        .expect("the watcher's record stays")
+}
+
+/// The input socket is shared by every peer that dials it, and the link
+/// watches only its engines' connections there. Another peer coming and
+/// going leaves the link up and serving. A connection that takes the
+/// engine's identity over ends it: the requests the replaced connection
+/// carried go with it.
 #[tokio::test]
-async fn a_disconnect_queued_before_the_link_was_admitted_does_not_end_it() {
-    let ns = IpcNamespace::new().unwrap();
-    let (handshake, input, output) = (
-        ns.handshake_endpoint(),
-        ns.input_endpoint(),
-        ns.output_endpoint(),
-    );
-    let (transport, engine) = tokio::join!(
-        connect_handshake(&handshake, 1, &input, &output, TIMEOUT),
-        connect_to_frontend(
-            &handshake,
-            EngineId::from_engine_index(0),
-            default_ready_response()
-        ),
-    );
-    let mut transport = transport.unwrap();
-    let mut engine = engine.unwrap();
+async fn only_a_change_of_its_engines_input_connection_ends_the_link() {
+    let (client, mut engine, ns) = connect().await;
+    let input = ns.input_endpoint();
+    round_trip(&client, &mut engine, "before-another-peer").await;
 
-    // The monitor stream, replayed in the order the socket reports a
-    // previous generation's connection and the admitted one: its accept, its
-    // end, then the accept of the connection that carried the registration,
-    // all queued when the client is built.
-    let own = PeerIdentity::try_from(EngineId::from_engine_index(0)).unwrap();
-    let (mut events, replay) = monitor_channel(8);
-    for event in [
-        SocketEvent::Accepted(Endpoint::Ipc(None), own.clone()),
-        SocketEvent::Disconnected(own.clone()),
-        SocketEvent::Accepted(Endpoint::Ipc(None), own.clone()),
-    ] {
-        events.try_send(event).unwrap();
-    }
-    transport.input_events = replay;
-    let client = EngineCoreClient::new(transport);
-
-    round_trip(&client, &mut engine, "after-a-disconnect-queued-before").await;
+    // A peer that is not an engine of this link dials the input socket, then
+    // goes. The link's watcher compares each change with the admission.
+    let mut watched = WATCHED_GENERATION.with(watch::Sender::subscribe);
+    let before = *watched.borrow_and_update();
+    let stranger = redial_input(&input, EngineId::from_engine_index(7))
+        .await
+        .unwrap();
+    let joined = watcher_passes(&mut watched, before).await;
+    drop(stranger);
+    watcher_passes(&mut watched, joined).await;
+    round_trip(&client, &mut engine, "after-another-peer").await;
     assert!(client.is_alive());
 
-    // After the admission: a peer that is not an engine of this link.
-    let other = PeerIdentity::try_from(EngineId::from_engine_index(7)).unwrap();
-    events.send(SocketEvent::Disconnected(other)).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    round_trip(&client, &mut engine, "after-another-peers-disconnect").await;
-    assert!(client.is_alive());
-
-    // After the admission: this link's engine.
-    events.send(SocketEvent::Disconnected(own)).await.unwrap();
+    // A connection under the engine's identity takes its route over.
+    let _usurper = redial_input(&input, EngineId::from_engine_index(0))
+        .await
+        .unwrap();
     tokio::time::timeout(TIMEOUT, async {
         while client.is_alive() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("the link ends on its own engine's disconnect");
+    .expect("the link ends when another connection takes its engine's identity over");
     assert!(matches!(
         client.submit(request_for("after-the-end", 0)).await,
         Err(Error::ClientClosed { .. })
@@ -2599,9 +2655,8 @@ async fn a_disconnect_queued_before_the_link_was_admitted_does_not_end_it() {
 /// it: the engine's input socket dials the frontend's new bind by itself (no
 /// handshake and no registration: an engine says both once), the engine is
 /// then replaced, and the next generation handshakes under the same
-/// identity. Its READY turns the frontend to its input socket, where the
-/// old connection's end is read before the new generation registers there;
-/// the link admitted then stays up.
+/// identity. The frontend has removed the old connection before the new
+/// generation registers; the link admitted then stays up.
 #[tokio::test]
 async fn a_previous_generations_disconnect_does_not_end_the_next_link() {
     let ns = IpcNamespace::new().unwrap();
@@ -2623,8 +2678,10 @@ async fn a_previous_generations_disconnect_does_not_end_the_next_link() {
 
     // The frontend restarts: its sockets go with the client, and it binds
     // again once the dropped listeners' socket files are gone (they go on
-    // the listeners' own tasks).
-    drop(client);
+    // the listeners' own tasks). The redial below stands for the engine's
+    // input socket; the mock's own sockets close here, so they do not dial
+    // the new bind as well.
+    drop((client, engine));
     tokio::time::timeout(TIMEOUT, async {
         while [&handshake, &input, &output].into_iter().any(|endpoint| {
             endpoint
@@ -2636,23 +2693,36 @@ async fn a_previous_generations_disconnect_does_not_end_the_next_link() {
     })
     .await
     .expect("the dropped listeners' socket files go");
+    INPUT_MONITOR.with(|monitor| monitor.send_replace(None));
     let (transport, next) = tokio::join!(
         connect_handshake(&handshake, 1, &input, &output, TIMEOUT),
         async {
+            let mut monitor = take_input_monitor().await;
             // The surviving engine's input socket dials the new bind by
-            // itself; then the engine is replaced and its sockets close.
+            // itself, and the frontend holds that connection.
             let reconnected = redial_input(&input, engine_id.clone()).await?;
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            let old = next_monitored(&mut monitor, |event| match event {
+                MonitorEvent::HandshakeSucceeded { peer, .. }
+                    if peer.peer_identity.as_deref() == Some(&engine_id[..]) =>
+                {
+                    Some(peer.connection_id)
+                }
+                _ => None,
+            })
+            .await;
+            // The engine is replaced: its input socket closes, and the
+            // frontend removes the connection.
             drop(reconnected);
-            drop(engine);
-            // The next generation handshakes, and registers once the
-            // frontend has turned to its input socket.
-            let ready = hello(&handshake, engine_id.clone())
+            next_monitored(&mut monitor, |event| match event {
+                MonitorEvent::Disconnected { peer, .. } if peer.connection_id == old => Some(()),
+                _ => None,
+            })
+            .await;
+            // Only then does the next generation handshake and register.
+            hello(&handshake, engine_id.clone())
                 .await?
-                .announce_ready()
-                .await?;
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            ready.register(default_ready_response()).await
+                .ready(default_ready_response())
+                .await
         },
     );
     let client = EngineCoreClient::new(transport.unwrap());
@@ -2663,12 +2733,8 @@ async fn a_previous_generations_disconnect_does_not_end_the_next_link() {
 
 /// A link of several engines admits them together, and an engine that
 /// registered first can go away while the handshake still waits for the
-/// others: its disconnect is queued on the monitor before the client is
-/// built, after its own accept, and no second event for it ever comes (the
-/// socket has forgotten the peer). Replayed: the first engine's accept, its
-/// disconnect, then the second engine's accept; the link ends at its
-/// admission (`is_alive()` false, submits refused), as the monitor arm ends
-/// it on a loss after.
+/// others. The link ends at its admission (`is_alive()` false, submits
+/// refused), as the input connection watch ends it on a loss after.
 #[tokio::test]
 async fn an_engine_lost_while_the_handshake_waited_for_the_others_ends_the_link() {
     let ns = IpcNamespace::new().unwrap();
@@ -2677,33 +2743,40 @@ async fn an_engine_lost_while_the_handshake_waited_for_the_others_ends_the_link(
         ns.input_endpoint(),
         ns.output_endpoint(),
     );
-    let (transport, first, second) = tokio::join!(
+    let lost = EngineId::from_engine_index(0);
+    INPUT_MONITOR.with(|monitor| monitor.send_replace(None));
+    let (transport, second) = tokio::join!(
         connect_handshake(&handshake, 2, &input, &output, TIMEOUT),
-        connect_to_frontend(
-            &handshake,
-            EngineId::from_engine_index(0),
-            default_ready_response()
-        ),
-        connect_to_frontend(
-            &handshake,
-            EngineId::from_engine_index(1),
-            default_ready_response()
-        ),
+        async {
+            let mut monitor = take_input_monitor().await;
+            // The first engine registers, then goes while the handshake
+            // still waits for the second.
+            let first =
+                connect_to_frontend(&handshake, lost.clone(), default_ready_response()).await?;
+            drop(first);
+            // The second's READY turns the frontend to the input socket.
+            // The socket removes the first's ended connection once it has
+            // queued the first's registration there, before the second
+            // registers.
+            let second = hello(&handshake, EngineId::from_engine_index(1))
+                .await?
+                .announce_ready()
+                .await?;
+            next_monitored(&mut monitor, |event| match event {
+                MonitorEvent::Disconnected { peer, .. }
+                    if peer.peer_identity.as_deref() == Some(&lost[..]) =>
+                {
+                    Some(())
+                }
+                _ => None,
+            })
+            .await;
+            second.register(default_ready_response()).await
+        },
     );
-    let mut transport = transport.unwrap();
-    let (_first, _second) = (first.unwrap(), second.unwrap());
-
-    let lost = PeerIdentity::try_from(EngineId::from_engine_index(0)).unwrap();
-    let other = PeerIdentity::try_from(EngineId::from_engine_index(1)).unwrap();
-    let (mut events, replay) = monitor_channel(8);
-    for event in [
-        SocketEvent::Accepted(Endpoint::Ipc(None), lost.clone()),
-        SocketEvent::Disconnected(lost),
-        SocketEvent::Accepted(Endpoint::Ipc(None), other),
-    ] {
-        events.try_send(event).unwrap();
-    }
-    transport.input_events = replay;
+    let _second = second.unwrap();
+    let transport = transport.unwrap();
+    assert_eq!(transport.input_connections.missing(), Some(&lost));
     let client = EngineCoreClient::new(transport);
 
     tokio::time::timeout(TIMEOUT, async {
@@ -2715,6 +2788,45 @@ async fn an_engine_lost_while_the_handshake_waited_for_the_others_ends_the_link(
     .expect("the link ends at its admission on a registered engine's loss");
     assert!(matches!(
         client.submit(request_for("after-the-end", 0)).await,
+        Err(Error::ClientClosed { .. })
+    ));
+}
+
+/// The input socket is public, and closing one clone of it closes the
+/// socket the link writes to. No frame reaches the engines after that, so
+/// the link ends (`is_alive()` false, submits refused).
+#[tokio::test]
+async fn closing_the_input_socket_ends_the_link() {
+    let ns = IpcNamespace::new().unwrap();
+    let (handshake, input, output) = (
+        ns.handshake_endpoint(),
+        ns.input_endpoint(),
+        ns.output_endpoint(),
+    );
+    let (transport, engine) = tokio::join!(
+        connect_handshake(&handshake, 1, &input, &output, TIMEOUT),
+        connect_to_frontend(
+            &handshake,
+            EngineId::from_engine_index(0),
+            default_ready_response()
+        ),
+    );
+    let transport = transport.unwrap();
+    let input_socket = transport.input_socket.clone();
+    let client = EngineCoreClient::new(transport);
+    let mut engine = engine.unwrap();
+    round_trip(&client, &mut engine, "before-the-close").await;
+
+    input_socket.close().await.unwrap();
+    tokio::time::timeout(TIMEOUT, async {
+        while client.is_alive() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the link ends once its input socket closes");
+    assert!(matches!(
+        client.submit(request_for("after-the-close", 0)).await,
         Err(Error::ClientClosed { .. })
     ));
 }
@@ -2785,7 +2897,7 @@ async fn a_small_request_to_a_frozen_engine_waits_and_is_served_on_resume() {
     assert!(client.is_alive());
 }
 
-/// A frame waiting behind a full zeromq peer queue
+/// A frame waiting behind a full peer queue
 /// fails its own request once the send window passes, and nothing else:
 /// the client stays up, the request already in flight keeps its stream,
 /// a request behind the blocked one fails within the window too instead
@@ -3787,6 +3899,10 @@ async fn an_abandoned_typed_tensor_submit_aborts_its_request_on_the_tagged_wire(
     // The large submit must be queued behind the stalled writer however
     // late it starts: see `QUEUED_SUBMIT_BYTES`.
     client.set_input_queue_limit(usize::MAX, QUEUED_SUBMIT_BYTES);
+    let mut small = large_tagged_request("queue-saturation");
+    small.multimodal_inputs = None;
+    let (payload, _) = TokenSpeedProtocol::encode_add(&small, &Default::default()).unwrap();
+    fill_read_ahead(&client, &TokenSpeedProtocol::add_frame(), &payload);
     for _ in 0..3 {
         let (payload, aux) = TokenSpeedProtocol::encode_add(
             &large_tagged_request("queue-saturation"),

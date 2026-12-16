@@ -2593,7 +2593,7 @@ async fn the_launchers_running_window_wins_over_the_handshakes() {
 async fn the_relay_subscribes_to_the_publisher_at_boot_before_any_gateway() {
     use crate::testing::{bound_publisher, relay_takes_the_first_two_batches};
 
-    let (mut publisher, endpoint) = bound_publisher().await;
+    let (publisher, endpoint) = bound_publisher().await;
     let mut model = model_info();
     model.kv_events_endpoint = endpoint;
     model.kv_events_topic = "kv".to_string();
@@ -2604,7 +2604,7 @@ async fn the_relay_subscribes_to_the_publisher_at_boot_before_any_gateway() {
         .shared
         .kv_relay()
         .expect("a relay for the publisher");
-    relay_takes_the_first_two_batches(&mut publisher, &relay).await;
+    relay_takes_the_first_two_batches(&publisher, &relay).await;
 
     // The first gateway gets both from the history: the engine's whole state.
     let mut stream = h
@@ -3039,11 +3039,9 @@ async fn prefill_capacity_reaches_grpc_and_push_per_rank() {
 /// usage and window at every scheduler step.
 #[tokio::test]
 async fn relayed_batches_carry_the_servicers_load_record() {
-    use zeromq::prelude::*;
-
     use crate::testing::bound_publisher;
 
-    let (mut publisher, endpoint) = bound_publisher().await;
+    let (publisher, endpoint) = bound_publisher().await;
     let mut model = model_info();
     model.kv_events_endpoint = endpoint;
     model.kv_events_topic = "kv".to_string();
@@ -3106,8 +3104,7 @@ async fn relayed_batches_carry_the_servicers_load_record() {
 async fn a_publisher_already_counting_when_the_servicer_starts_is_replayed_from_its_start() {
     use crate::testing::{publisher_and_replay_socket, replayed_from_the_publishers_start};
 
-    let (mut publisher, mut router, events_endpoint, replay_endpoint) =
-        publisher_and_replay_socket().await;
+    let (publisher, router, events_endpoint, replay_endpoint) = publisher_and_replay_socket().await;
     let mut model = model_info();
     model.kv_events_endpoint = events_endpoint;
     model.kv_events_replay_endpoint = replay_endpoint;
@@ -3119,7 +3116,7 @@ async fn a_publisher_already_counting_when_the_servicer_starts_is_replayed_from_
         .shared
         .kv_relay()
         .expect("a relay for the publisher");
-    replayed_from_the_publishers_start(&mut publisher, &mut router, &relay).await;
+    replayed_from_the_publishers_start(&publisher, &router, &relay).await;
 
     // The window is the publisher's whole life: the first gateway gets it.
     let mut stream = h
@@ -3431,7 +3428,7 @@ async fn the_relays_rank_record_is_the_get_loads_entry_of_the_rank() {
 /// servicer closes the subscription on the publisher's side.
 #[tokio::test]
 async fn subscribe_kv_events_relays_a_publisher_or_is_unimplemented() {
-    use zeromq::{prelude::*, PubSocket, SocketEvent};
+    use omq_tokio::{MonitorEvent, Options, Socket, SocketType};
 
     let mut h = harness(model_info(), None).await;
     let status = h
@@ -3444,7 +3441,7 @@ async fn subscribe_kv_events_relays_a_publisher_or_is_unimplemented() {
     assert_eq!(status.message(), kv_events::VLLM_DISABLED_MESSAGE);
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 
-    let mut publisher = PubSocket::new();
+    let publisher = Socket::new(SocketType::Pub, Options::default());
     let mut monitor = publisher.monitor();
     let port = bound_port(
         &publisher
@@ -3521,8 +3518,8 @@ async fn subscribe_kv_events_relays_a_publisher_or_is_unimplemented() {
     drop(stream);
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
     let disconnected = tokio::time::timeout(Duration::from_secs(5), async {
-        while let Some(event) = monitor.next().bounded().await {
-            if matches!(event, SocketEvent::Disconnected(_)) {
+        while let Ok(event) = monitor.recv().bounded().await {
+            if matches!(event, MonitorEvent::Disconnected { .. }) {
                 return true;
             }
         }
@@ -6868,17 +6865,14 @@ async fn a_burst_of_overlapping_prefills_reads_the_capacity_of_the_whole_batch()
 #[tokio::test]
 async fn tcp_multi_rank_servicer_routes_pins_and_discovers_per_rank_kv_events() {
     use engine_zmq_client::{codec::OpaqueValue, protocol::handshake::KvEventsConfig};
-    use zeromq::{
-        prelude::{Socket, SocketSend},
-        PubSocket, ZmqMessage,
-    };
+    use omq_tokio::{Options, Socket, SocketType};
 
     // Two independent PUB sockets on non-adjacent ephemeral ports, standing in
     // for two DP ranks running on separate hosts. Bind them before reserving
     // the handshake port so neither can reuse a just-released ephemeral port.
-    let mut pub0 = PubSocket::new();
+    let pub0 = Socket::new(SocketType::Pub, Options::default());
     let pub0_ep = pub0.bind("tcp://127.0.0.1:0").await.unwrap().to_string();
-    let mut pub1 = PubSocket::new();
+    let pub1 = Socket::new(SocketType::Pub, Options::default());
     let pub1_ep = pub1.bind("tcp://127.0.0.1:0").await.unwrap().to_string();
 
     // Reserve a free TCP port for the servicer's handshake, then release it
@@ -7039,10 +7033,12 @@ async fn tcp_multi_rank_servicer_routes_pins_and_discovers_per_rank_kv_events() 
         }], rank]);
         rmp_serde::to_vec_named(&batch).expect("encodes")
     };
-    async fn send_kv(sock: &mut PubSocket, topic: &[u8], seq: u64, body: Vec<u8>) {
-        let mut msg = ZmqMessage::from(Bytes::copy_from_slice(topic));
-        msg.push_back(Bytes::from(seq.to_be_bytes().to_vec()));
-        msg.push_back(Bytes::from(body));
+    async fn send_kv(sock: &Socket, topic: &[u8], seq: u64, body: Vec<u8>) {
+        let msg = omq_tokio::Message::multipart([
+            Bytes::copy_from_slice(topic),
+            Bytes::from(seq.to_be_bytes().to_vec()),
+            Bytes::from(body),
+        ]);
         sock.send(msg).await.expect("publish kv batch");
     }
     let stored_hashes = |batch: &common::KvEventBatch| -> Vec<i64> {
@@ -7062,10 +7058,10 @@ async fn tcp_multi_rank_servicer_routes_pins_and_discovers_per_rank_kv_events() 
     let mut seen_hashes = BTreeMap::new();
     for _ in 0..250 {
         if !seen_hashes.contains_key(&Some(0)) {
-            send_kv(&mut pub0, b"", 0, payload(0, 100)).await;
+            send_kv(&pub0, b"", 0, payload(0, 100)).await;
         }
         if !seen_hashes.contains_key(&Some(1)) {
-            send_kv(&mut pub1, b"kv", 0, payload(1, 200)).await;
+            send_kv(&pub1, b"kv", 0, payload(1, 200)).await;
         }
         while let Ok(item) =
             tokio::time::timeout(Duration::from_millis(20), kv_stream.message()).await
@@ -7091,8 +7087,8 @@ async fn tcp_multi_rank_servicer_routes_pins_and_discovers_per_rank_kv_events() 
     // With rank 1's "kv" subscription provably active, publish an off-topic
     // frame followed by an on-topic frame: the relay must drop "other" (999)
     // and deliver "kv" (201).
-    send_kv(&mut pub1, b"other", 1, payload(1, 999)).await;
-    send_kv(&mut pub1, b"kv", 1, payload(1, 201)).await;
+    send_kv(&pub1, b"other", 1, payload(1, 999)).await;
+    send_kv(&pub1, b"kv", 1, payload(1, 201)).await;
     let rank1_followup = loop {
         let next = kv_stream
             .message()

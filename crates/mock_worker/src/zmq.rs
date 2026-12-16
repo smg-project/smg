@@ -2106,7 +2106,7 @@ mod tests {
                 reason = "serve loops until the test drops its handles"
             )]
             let _engine = tokio::spawn(serve(Arc::new(cfg), handshake.clone(), u32::from(index)));
-            let mut transport =
+            let transport =
                 connect_handshake(&handshake, 1, &input, &output, Duration::from_secs(10))
                     .await
                     .expect("frontend handshake");
@@ -2126,7 +2126,7 @@ mod tests {
             };
             let (payload, aux) = VllmProtocol::encode_add(&request, &layout).expect("an add");
             send_message(
-                &mut transport.input_send,
+                &transport.input_socket,
                 &engine_id,
                 EngineCoreRequestType::Add.to_frame(),
                 payload.into(),

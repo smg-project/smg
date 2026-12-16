@@ -2089,6 +2089,7 @@ dependencies = [
  "llm-tokenizer",
  "metrics",
  "metrics-exporter-prometheus",
+ "omq-tokio",
  "openai-protocol",
  "portpicker",
  "prost",
@@ -2107,7 +2108,6 @@ dependencies = [
  "tonic-health",
  "tracing",
  "tracing-subscriber",
- "zeromq",
  "zip",
 ]
 
@@ -2121,6 +2121,7 @@ dependencies = [
  "half",
  "llm-tokenizer",
  "lru",
+ "omq-tokio",
  "openai-protocol",
  "prost",
  "prost-types",
@@ -2132,7 +2133,6 @@ dependencies = [
  "tokio",
  "tonic",
  "tracing",
- "zeromq",
 ]
 
 [[package]]
@@ -2145,6 +2145,7 @@ dependencies = [
  "futures",
  "half",
  "memchr",
+ "omq-tokio",
  "parking_lot 0.13.0",
  "rmp-serde",
  "rmpv",
@@ -2158,7 +2159,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
- "zeromq",
 ]
 
 [[package]]
@@ -2269,6 +2269,18 @@ dependencies = [
  "bit-set 0.8.0",
  "regex-automata",
  "regex-syntax",
+]
+
+[[package]]
+name = "fanring"
+version = "0.3.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a149a076f1459e62f46f016bc5b9d7acd9b88ceaadde59c7b4e181c7c8cf433b"
+dependencies = [
+ "arc-swap",
+ "atomic-waker",
+ "concurrent-queue",
+ "yring",
 ]
 
 [[package]]
@@ -4358,6 +4370,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "nix"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
+dependencies = [
+ "bitflags 2.13.2",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
+]
+
+[[package]]
 name = "nixl-sys"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4728,6 +4752,63 @@ dependencies = [
 ]
 
 [[package]]
+name = "omq-proto"
+version = "0.46.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "09e285b1bd93dc37de088177ee3455080f3d46995d5b1bd0cb05e86cf13f98b9"
+dependencies = [
+ "bytes",
+ "concurrent-queue",
+ "patricia_tree",
+ "rand 0.10.4",
+ "smallvec",
+ "socket2",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "omq-shm"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "96459f270ef2d244b673aab6af961e7995617eddb90ceb2f362802e3e0cab2d6"
+dependencies = [
+ "arc-swap",
+ "bytes",
+ "concurrent-queue",
+ "omq-proto",
+ "rand 0.10.4",
+ "rustix",
+]
+
+[[package]]
+name = "omq-tokio"
+version = "0.44.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e2e2bdf41d5221d4e1cde9b571901df4654248b2e0eacfe2b6d691b8c29f0de1"
+dependencies = [
+ "arc-swap",
+ "bytes",
+ "concurrent-queue",
+ "crossbeam-utils",
+ "fanring",
+ "futures",
+ "libc",
+ "nix 0.32.0",
+ "omq-proto",
+ "omq-shm",
+ "parking_lot 0.12.5",
+ "pin-project-lite",
+ "rand 0.10.4",
+ "rustc-hash",
+ "smallvec",
+ "socket2",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "yring",
+]
+
+[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5071,7 +5152,7 @@ checksum = "9cf20a545b305cf1da722b236b5155c9bb35f1d5ceb28c048bd96ca842f41b5b"
 dependencies = [
  "android_system_properties",
  "log",
- "nix",
+ "nix 0.31.3",
  "objc2",
  "objc2-foundation",
  "objc2-ui-kit",
@@ -5184,6 +5265,12 @@ name = "pastey"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
+
+[[package]]
+name = "patricia_tree"
+version = "0.10.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7fd106b8571932f2b8d961a296390c56f05d454ce95e2405f1d8703ca0119e8e"
 
 [[package]]
 name = "pbkdf2"
@@ -5609,7 +5696,7 @@ checksum = "1f21b97672d2dc848e7b25701ab4535618b92f4861c13cc3f7f7bed52ad3c8da"
 dependencies = [
  "futures",
  "indexmap 2.14.2",
- "nix",
+ "nix 0.31.3",
  "tokio",
  "tracing",
  "windows",
@@ -10565,6 +10652,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "yring"
+version = "0.3.24"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df6c0e638031add76603dfc0b948fcf9f0c8698df753899eeb163f96563e1e9b"
+
+[[package]]
 name = "zerocopy"
 version = "0.8.56"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10700,7 +10793,7 @@ dependencies = [
  "indexmap 2.14.2",
  "lzma-rust2",
  "memchr",
- "nix",
+ "nix 0.31.3",
  "pbkdf2",
  "ppmd-rust",
  "sha1 0.11.0",
