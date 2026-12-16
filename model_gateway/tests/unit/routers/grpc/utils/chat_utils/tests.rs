@@ -1798,8 +1798,10 @@ fn a_system_message_after_the_final_assistant_turn_opens_a_new_turn() {
 /// A renderer that takes a `response_schema` keyword (a custom Python
 /// renderer may require it) still receives the client's key under the typed
 /// `response_format`, set to the schema decoding holds the answer to: the
-/// typed format's schema, any object for `json_object`, null for a format
-/// with no JSON schema. A request with no `response_schema` gains none.
+/// typed format's schema, any object for `json_object`. Under a format with
+/// no JSON schema (text, a structural tag) it keeps the client's value,
+/// which such a renderer may read as a mapping. A request with no
+/// `response_schema` gains none.
 #[test]
 fn a_client_response_schema_reaches_the_renderer_as_the_enforced_schema() {
     let render = |format: Value, kwargs: Value| {
@@ -1821,7 +1823,11 @@ fn a_client_response_schema_reaches_the_renderer_as_the_enforced_schema() {
             json!({"type": "object", "required": ["a"]}),
         ),
         (json!({"type": "json_object"}), json!({"type": "object"})),
-        (json!({"type": "text"}), Value::Null),
+        (json!({"type": "text"}), json!({"type": "array"})),
+        (
+            json!({"type": "structural_tag", "format": {"type": "const_string", "value": "x"}}),
+            json!({"type": "array"}),
+        ),
     ] {
         let kwargs = render(format.clone(), client.clone());
         assert_eq!(kwargs.get(RESPONSE_SCHEMA_KEY), Some(&schema), "{format}");
