@@ -2140,13 +2140,13 @@ pub(crate) mod tests {
 
         let m = '\u{2581}';
         let pieces: Vec<String> = vec![
-            "<pad>".into(),                   // 0: packed special
-            format!("{m}hi"),                 // 1: packed plain text
-            format!("{m}OVER_PLAIN_TOKEN"),   // 2: len-overflow plain text
-            format!("{m}OVER_FFFD_\u{FFFD}"), // 3: len-overflow U+FFFD text
-            format!("{m}<|OVER_SPEC|>"),      // 4: len-overflow special text
-            format!("{m}tail_store"),         // 5: store-offset-overflow plain text
-            format!("{m}x\u{FFFD}"),          // 6: store-offset-overflow U+FFFD text
+            "<pad>".into(),                   // 0: packed special (5 B; store end 5)
+            format!("{m}hi"),                 // 1: packed plain text (3 B; store end 8)
+            format!("{m}OVER_PLAIN_TOKEN"), // 2: len-overflow plain text (17 B; store end 25, first packed)
+            format!("{m}OVER_FFFD_\u{FFFD}"), // 3: len-overflow U+FFFD text (14 B; store end 39, first packed)
+            format!("{m}<|OVER_SPEC|>"), // 4: len-overflow special text (14 B; store end 53, first packed)
+            format!("{m}tail_store"),    // 5: store-offset-overflow plain text (both spans spill)
+            format!("{m}x\u{FFFD}"),     // 6: store-offset-overflow U+FFFD text (both spans spill)
         ];
         let model = Unigram::from(
             pieces
@@ -2166,13 +2166,25 @@ pub(crate) mod tests {
         ])
         .expect("specials");
 
-        // Tight limits (max_end=24, max_len=8) spill ids 2..=6 into `overflow`.
-        let table = TokenTextTable::build_with_limits(&hf, 24, 8).expect("table");
-        assert!(
-            table.overflow.len() >= 5,
-            "overflow={}",
-            table.overflow.len()
-        );
+        // Limits (max_end=53, max_len=8): ids 2..=4 spill `later` on length
+        // alone (their `first` stays packed, matching a real 16 MiB entry);
+        // ids 5..=6 spill both spans on the store offset (7 overflow slots).
+        let table = TokenTextTable::build_with_limits(&hf, 53, 8).expect("table");
+        assert_eq!(table.overflow.len(), 7, "overflow={}", table.overflow.len());
+        for id in [2usize, 3, 4] {
+            assert_ne!(
+                table.first[id].0,
+                u32::MAX,
+                "id {id} first span must stay packed while later spills on length"
+            );
+        }
+        for id in [5usize, 6] {
+            assert_eq!(
+                table.first[id].0,
+                u32::MAX,
+                "id {id} first span must spill on store offset"
+            );
+        }
         for id in [2usize, 3, 4, 5, 6] {
             assert!(
                 table.later[id].flag().wrapping_sub(TEXT_PLAIN) >= 2,
@@ -2326,6 +2338,7 @@ pub(crate) mod tests {
             .expect("wordlevel metaspace");
         let table = TokenTextTable::build(&hf).expect("16 MiB entry must keep TokenTextTable");
         assert_eq!(table.overflow.len(), 1);
+        assert_ne!(table.first[4].0, u32::MAX, "first span stays packed");
         assert_eq!(table.later[4].flag(), TEXT_OVERFLOW);
 
         let smg: Arc<dyn Tokenizer> = Arc::new(HuggingFaceTokenizer::from_tokenizer(hf));
@@ -2350,14 +2363,50 @@ pub(crate) mod tests {
         assert_eq!(out, want);
         assert_eq!(seq.finish().expect("finish"), "");
 
-        // The 16 MiB token itself streams and decodes intact.
+        // The 16 MiB token itself streams intact both as first token and as a
+        // later token (reading its overflow `later` span) across direct
+        // `step_into`, `Sequence`, and `StopSequenceDecoder`.
         let mut seq_big = Sequence::new_with_options(Arc::clone(&smg), true);
         let mut big_out = String::new();
         assert!(seq_big
             .append_token_into(4, &mut big_out)
-            .expect("big token"));
+            .expect("big first"));
         assert_eq!(big_out.len(), big_len);
         assert!(big_out.bytes().all(|b| b == b'x'));
+
+        // Later-token position (`[1, 4]` -> `"a "` + 16 MiB `'x'`).
+        let check_later = |got: &str, label: &str| {
+            assert_eq!(got.len(), 2 + big_len, "{label} len");
+            assert!(got.starts_with("a "), "{label} prefix");
+            assert!(got[2..].bytes().all(|b| b == b'x'), "{label} body");
+        };
+        let mut direct = smg.sequence_decoder(true).expect("direct");
+        let mut d_out = String::new();
+        assert!(direct.step_into(1, &mut d_out).expect("direct 1"));
+        assert!(direct.step_into(4, &mut d_out).expect("direct 4"));
+        check_later(&d_out, "step_into");
+
+        let mut seq_later = Sequence::new_with_options(Arc::clone(&smg), true);
+        let mut s_out = String::new();
+        assert!(seq_later.append_token_into(1, &mut s_out).expect("seq 1"));
+        assert!(seq_later.append_token_into(4, &mut s_out).expect("seq 4"));
+        assert_eq!(seq_later.finish().expect("seq finish"), "");
+        check_later(&s_out, "Sequence");
+
+        let mut stop_later = crate::stop::StopSequenceDecoder::new(
+            Arc::clone(&smg),
+            crate::stop::StopSequenceConfig::default(),
+            true,
+        );
+        let mut st_out = String::new();
+        stop_later
+            .process_token_into(1, &mut st_out)
+            .expect("stop 1");
+        stop_later
+            .process_token_into(4, &mut st_out)
+            .expect("stop 4");
+        stop_later.finish_into(&mut st_out).expect("stop finish");
+        check_later(&st_out, "StopSequenceDecoder");
     }
 
     /// When only an entry's `first` span spills to `overflow` while its `later`
