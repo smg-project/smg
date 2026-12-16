@@ -131,27 +131,30 @@ async fn rank_width_retired_reading_keeps_its_receipt_without_an_overload_veto()
     assert!(w.is_overloaded());
 }
 
-/// Even a poll without KV capacity supplies the surviving rank's
-/// current reading when a push predates the membership change.
+/// A push that can predate a swap cannot supply admission capacity.
+/// Its request counts survive only when newer than the poll reply.
 #[tokio::test]
 async fn rank_width_mixed_poll_respects_membership_barrier() {
-    for (delay, running) in [
-        (PUSHED_ONE_WAY_MARGIN / 2, 0),
-        (PUSHED_ONE_WAY_MARGIN * 2, 1),
+    let margin = PUSHED_ONE_WAY_MARGIN;
+    for (delay, reply, running, slots) in [
+        (margin / 2, margin, 0, 0),
+        (margin / 2, Duration::ZERO, 1, 0),
+        (margin * 2, Duration::ZERO, 1, 4),
     ] {
         let (monitor, w) = rank_monitor("grpc://mixed-swap:9000");
         let t = Instant::now();
         monitor.apply_polled_load(w.url(), &poll_response(&[(0, 0), (1, 0)], 2, false), t);
         let asked = t + Duration::from_secs(1);
-        monitor.apply_pushed_load(&w, 0, &pushed(1).dp_rank_count(2), asked + delay);
-        polled_at(
+        monitor.apply_pushed_load(&w, 0, &rank_push(2, 4), asked + delay);
+        polled_between(
             &monitor,
             &w,
-            asked,
+            (asked, asked + reply),
             poll_response(&[(0, 0), (2, 0)], 2, false),
         );
         let report = published_report(&monitor, w.url());
         assert_eq!(report.loads[0].num_running_reqs, running, "delay={delay:?}");
+        assert_eq!(report.loads[0].max_running_requests, slots);
         assert!(report.lists_every_rank());
     }
 }
