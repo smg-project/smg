@@ -40,7 +40,7 @@ use ndarray::Array4;
 use crate::{
     buffer_pool,
     encoder_inputs::{EncoderDtype, EncoderInput, PixelNorm},
-    pixel_convert::{Bf16Steps, StepsWriter},
+    pixel_convert::{Bf16Steps, PatchGrid, StepsWriter},
     vision::{
         execution,
         preprocessor_config::PreProcessorConfig,
@@ -377,11 +377,15 @@ impl Llama4VisionProcessor {
     /// One image's tiles in output order, each channel of a tile handed to
     /// `run` once as bytes: the canvas tiles, then the global view behind
     /// more than one tile.
-    fn write_image(&self, image: &DynamicImage, plan: &Plan, mut run: impl FnMut(usize, &[u8])) {
-        let tile = self.tile_size as usize;
+    #[inline(always)]
+    fn resized_views<'a>(
+        &self,
+        image: &'a DynamicImage,
+        plan: &Plan,
+    ) -> (Cow<'a, [u8]>, Option<Vec<u8>>) {
         let (width, height) = plan.resized;
         let global = (self.tile_size, self.tile_size);
-        let (resized, view) = if image.dimensions() == plan.resized {
+        if image.dimensions() == plan.resized {
             // An image already at its size is its own bytes, and it has no
             // empty side: a planned size has none.
             let (_, _, rgb) = transforms::rgb_bytes(image);
@@ -399,7 +403,13 @@ impl Llama4VisionProcessor {
         } else {
             let [resized] = resized_rgb(image, [plan.resized]);
             (Cow::Owned(resized), None)
-        };
+        }
+    }
+
+    fn write_image(&self, image: &DynamicImage, plan: &Plan, mut run: impl FnMut(usize, &[u8])) {
+        let tile = self.tile_size as usize;
+        let (width, height) = plan.resized;
+        let (resized, view) = self.resized_views(image, plan);
         let size = (width as usize, height as usize);
         tile_blocks(&resized, size, plan.grid, tile, &mut run);
         // The resized bytes are the pool's: back they go behind their tiles.
@@ -408,6 +418,43 @@ impl Llama4VisionProcessor {
         }
         if let Some(view) = view {
             tile_blocks(&view, (tile, tile), (1, 1), tile, &mut run);
+            buffer_pool::recycle(view);
+        }
+    }
+
+    #[inline(never)]
+    fn write_image_patches(
+        &self,
+        image: &DynamicImage,
+        plan: &Plan,
+        writer: &StepsWriter,
+        block_bytes: usize,
+        wire: &mut [u8],
+    ) {
+        let tile = self.tile_size as usize;
+        let (width, height) = plan.resized;
+        let size = (width as usize, height as usize);
+        let (resized, view) = self.resized_views(image, plan);
+        let main_bytes = plan.grid.0 * plan.grid.1 * 3 * block_bytes;
+        let (main_dst, global_dst) = wire.split_at_mut(main_bytes);
+        let main_layout = PatchGrid {
+            image: size,
+            grid: (plan.grid.1, plan.grid.0),
+            patch: tile,
+        };
+        let wrote = writer.write_patches(main_dst, &resized, &main_layout);
+        debug_assert!(wrote, "supports_patches checked ahead of call");
+        if let Cow::Owned(resized) = resized {
+            buffer_pool::recycle(resized);
+        }
+        if let Some(view) = view {
+            let global_layout = PatchGrid {
+                image: (tile, tile),
+                grid: (1, 1),
+                patch: tile,
+            };
+            let wrote = writer.write_patches(global_dst, &view, &global_layout);
+            debug_assert!(wrote, "supports_patches checked ahead of call");
             buffer_pool::recycle(view);
         }
     }
@@ -639,11 +686,25 @@ impl VisionPreProcessor for Llama4VisionProcessor {
             Err(error) => return Some(Err(error)),
         };
         let mut written = 0;
-        for (image, plan) in images.iter().zip(&plans) {
-            self.write_image(image, plan, |channel, bytes| {
-                writer.write_run(&mut wire[written..written + block_bytes], bytes, channel);
-                written += block_bytes;
-            });
+        if writer.supports_patches() {
+            for (image, plan) in images.iter().zip(&plans) {
+                let image_bytes = plan.tiles() * 3 * block_bytes;
+                self.write_image_patches(
+                    image,
+                    plan,
+                    &writer,
+                    block_bytes,
+                    &mut wire[written..written + image_bytes],
+                );
+                written += image_bytes;
+            }
+        } else {
+            for (image, plan) in images.iter().zip(&plans) {
+                self.write_image(image, plan, |channel, bytes| {
+                    writer.write_run(&mut wire[written..written + block_bytes], bytes, channel);
+                    written += block_bytes;
+                });
+            }
         }
         debug_assert_eq!(written, wire.len(), "the tiles cover the wire");
 

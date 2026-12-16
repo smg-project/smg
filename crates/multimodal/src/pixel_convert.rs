@@ -703,6 +703,7 @@ impl StepsWriter {
     }
 
     /// [`WireWriter::write_run`] with the steps' values.
+    #[inline(always)]
     pub(crate) fn write_run(&self, dst: &mut [u8], src: &[u8], channel: usize) {
         debug_assert_eq!(dst.len(), src.len() * self.element_size());
         match self {
@@ -710,6 +711,41 @@ impl StepsWriter {
             #[cfg(target_arch = "x86_64")]
             Self::Formula(formula) => formula.write(dst, src, channel),
         }
+    }
+
+    /// Whether [`Self::write_patches`] handles this writer (`bfloat16` on
+    /// x86-64 AVX2 with a reproducing stepped formula).
+    #[inline]
+    pub(crate) fn supports_patches(&self) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        if let Self::Formula(formula) = self {
+            return !formula.single;
+        }
+        false
+    }
+
+    /// [`WireWriter::write_patches`] with the stepped `bfloat16` formula:
+    /// gathers interleaved RGB pixels directly into `[grid, 3, patch, patch]`
+    /// planes on x86-64 AVX2 without an intermediate split buffer, returning
+    /// `false` (leaving `dst` untouched) for `float16`, `float32`, non-x86,
+    /// and hosts without AVX2.
+    pub(crate) fn write_patches(&self, dst: &mut [u8], rgb: &[u8], layout: &PatchGrid) -> bool {
+        debug_assert_eq!(Some(rgb.len()), layout.image_bytes());
+        debug_assert_eq!(
+            Some(dst.len()),
+            layout
+                .cells()
+                .and_then(|cells| cells.checked_mul(self.element_size()))
+        );
+        #[cfg(target_arch = "x86_64")]
+        if let Self::Formula(formula) = self {
+            if !formula.single {
+                formula.write_patches(dst, rgb, layout);
+                return true;
+            }
+        }
+        let _ = (dst, rgb, layout);
+        false
     }
 }
 
@@ -723,6 +759,8 @@ impl StepsWriter {
 pub(crate) struct StepsFormula {
     factor: [f32; 3],
     mean: [f32; 3],
+    /// Each channel's `bfloat16` word for a black (`0`) padding pixel.
+    pad: [[u8; 2]; 3],
     /// `f32` words (each `bfloat16` widened) rather than `bfloat16` words.
     single: bool,
 }
@@ -747,9 +785,11 @@ impl StepsFormula {
             return None;
         }
         let std = steps.std.map(to_bf16);
+        let pad = [0, 1, 2].map(|ch| ((table[ch][0].to_bits() >> 16) as u16).to_le_bytes());
         let formula = Self {
             factor: std.map(|std| steps.factor / std),
             mean: std::array::from_fn(|channel| to_bf16(steps.mean[channel]) / std[channel]),
+            pad,
             single,
         };
         let input: [u8; 256] = std::array::from_fn(|value| value as u8);
@@ -796,6 +836,14 @@ impl StepsFormula {
         } else {
             avx2::write_bf16_steps(dst, src, factor, mean);
         }
+    }
+
+    /// Writes `layout`'s patches over interleaved `rgb` into `dst` as
+    /// `bfloat16` words through the stepped formula, filling margins with
+    /// `self.pad`.
+    fn write_patches(&self, dst: &mut [u8], rgb: &[u8], layout: &PatchGrid) {
+        debug_assert!(!self.single);
+        avx2::write_bf16_steps_patches(dst, rgb, layout, self.pad, self.factor, self.mean);
     }
 }
 
@@ -2047,6 +2095,140 @@ mod avx2 {
         for (out, &value) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src) {
             *out = ((f32::from(value) * scale - offset) / divisor).to_le_bytes();
         }
+    }
+
+    /// [`write_bf16_steps`] gathered directly from interleaved RGB pixels over
+    /// `layout`, filling padding cells beyond the image with `pad`.
+    #[multiversion(targets("x86_64+avx2"))]
+    pub(super) fn write_bf16_steps_patches(
+        dst: &mut [u8],
+        rgb: &[u8],
+        layout: &PatchGrid,
+        pad: [[u8; 2]; 3],
+        factor: [f32; 3],
+        mean: [f32; 3],
+    ) {
+        kernel_or_plain!(
+            write_bf16_steps_patches_avx2(dst, rgb, layout, pad, factor, mean),
+            write_bf16_steps_patches_scalar(dst, rgb, layout, pad, factor, mean)
+        );
+    }
+
+    /// Sixteen interleaved RGB pixels directly into three 32-byte stepped
+    /// `bfloat16` channel runs via 256-bit `GATHER_EO` and `vpblendw`, with no
+    /// closures so every intrinsic stays inside the `#[target_feature(enable = "avx2")]`
+    /// caller without out-of-line calls or `vzeroupper`.
+    macro_rules! steps_bits_op {
+        ($v:expr, $f:expr, $m:expr, $bias:expr, $word:expr) => {{
+            let product = _mm256_add_epi32(_mm256_castps_si256(_mm256_mul_ps($v, $f)), $bias);
+            let product = _mm256_castsi256_ps(_mm256_and_si256(product, $word));
+            _mm256_add_epi32(_mm256_castps_si256(_mm256_sub_ps(product, $m)), $bias)
+        }};
+    }
+
+    macro_rules! steps_eo_ch {
+        ($ch:expr, $ab:expr, $bc:expr, $f:expr, $m:expr, $bias:expr, $word:expr) => {{
+            let even = _mm256_cvtepi32_ps(_mm256_or_si256(
+                _mm256_shuffle_epi8($ab, bytemuck::must_cast(GATHER_EO[$ch][0][0])),
+                _mm256_shuffle_epi8($bc, bytemuck::must_cast(GATHER_EO[$ch][0][1])),
+            ));
+            let odd = _mm256_cvtepi32_ps(_mm256_or_si256(
+                _mm256_shuffle_epi8($ab, bytemuck::must_cast(GATHER_EO[$ch][1][0])),
+                _mm256_shuffle_epi8($bc, bytemuck::must_cast(GATHER_EO[$ch][1][1])),
+            ));
+            let even = _mm256_srli_epi32::<16>(steps_bits_op!(even, $f, $m, $bias, $word));
+            let odd = steps_bits_op!(odd, $f, $m, $bias, $word);
+            bytemuck::must_cast::<__m256i, [u8; 32]>(_mm256_blend_epi16::<0b1010_1010>(even, odd))
+        }};
+    }
+
+    macro_rules! steps_patch_words_eo {
+        ($pixels:expr, $f:expr, $m:expr, $bias:expr, $word:expr) => {{
+            let thirds: [__m128i; 3] = bytemuck::must_cast($pixels);
+            let ab = _mm256_set_m128i(thirds[1], thirds[0]);
+            let bc = _mm256_set_m128i(thirds[2], thirds[1]);
+            [
+                steps_eo_ch!(0, ab, bc, $f[0], $m[0], $bias, $word),
+                steps_eo_ch!(1, ab, bc, $f[1], $m[1], $bias, $word),
+                steps_eo_ch!(2, ab, bc, $f[2], $m[2], $bias, $word),
+            ]
+        }};
+    }
+
+    #[target_feature(enable = "avx2")]
+    fn write_bf16_steps_patches_avx2(
+        dst: &mut [u8],
+        rgb: &[u8],
+        layout: &PatchGrid,
+        pad: [[u8; 2]; 3],
+        factor: [f32; 3],
+        mean: [f32; 3],
+    ) {
+        let factor_v = [
+            _mm256_set1_ps(factor[0]),
+            _mm256_set1_ps(factor[1]),
+            _mm256_set1_ps(factor[2]),
+        ];
+        let mean_v = [
+            _mm256_set1_ps(mean[0]),
+            _mm256_set1_ps(mean[1]),
+            _mm256_set1_ps(mean[2]),
+        ];
+        let bias = _mm256_set1_epi32(0x8000);
+        let word = _mm256_set1_epi32(-0x1_0000);
+        layout.rows(dst, rgb, pad, |[red, green, blue], pixels| {
+            let (red_steps, red_tail) = red.as_chunks_mut::<32>();
+            let (green_steps, green_tail) = green.as_chunks_mut::<32>();
+            let (blue_steps, blue_tail) = blue.as_chunks_mut::<32>();
+            let mut rest = pixels;
+            for ((r, g), b) in red_steps.iter_mut().zip(green_steps).zip(blue_steps) {
+                let Some((window, after)) = rest.split_first_chunk::<48>() else {
+                    return;
+                };
+                [*r, *g, *b] = steps_patch_words_eo!(*window, factor_v, mean_v, bias, word);
+                rest = after;
+            }
+            if red_tail.is_empty() {
+                return;
+            }
+            if red_tail.len() < 16 {
+                let px = rest.as_chunks::<3>().0;
+                for (ch, dst_tail) in [red_tail, green_tail, blue_tail].into_iter().enumerate() {
+                    let (f, m) = (factor[ch], mean[ch]);
+                    for (out, p) in dst_tail.as_chunks_mut::<2>().0.iter_mut().zip(px) {
+                        *out = ((steps_bits_scalar(p[ch], f, m) >> 16) as u16).to_le_bytes();
+                    }
+                }
+                return;
+            }
+            let window = match rest.first_chunk::<48>() {
+                Some(window) => *window,
+                None => load_head::<48>(rest),
+            };
+            let [r, g, b] = steps_patch_words_eo!(window, factor_v, mean_v, bias, word);
+            store_head(red_tail, &r);
+            store_head(green_tail, &g);
+            store_head(blue_tail, &b);
+        });
+    }
+
+    fn write_bf16_steps_patches_scalar(
+        dst: &mut [u8],
+        rgb: &[u8],
+        layout: &PatchGrid,
+        pad: [[u8; 2]; 3],
+        factor: [f32; 3],
+        mean: [f32; 3],
+    ) {
+        layout.rows(dst, rgb, pad, |cells, pixels| {
+            let pixels = pixels.as_chunks::<3>().0;
+            for (ch, cells) in cells.into_iter().enumerate() {
+                let (f, m) = (factor[ch], mean[ch]);
+                for (out, px) in cells.as_chunks_mut::<2>().0.iter_mut().zip(pixels) {
+                    *out = ((steps_bits_scalar(px[ch], f, m) >> 16) as u16).to_le_bytes();
+                }
+            }
+        });
     }
 
     /// [`write_bf16`] for the stepped arithmetic: the `bfloat16` words of
