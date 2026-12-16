@@ -800,7 +800,8 @@ struct Withheld {
     /// `Default::default` zeroes all eight tail bytes (`0x20..0x27`) in one
     /// store.
     _pad: [u8; 3],
-    /// `fed` count recorded when `seed` left bytes withheld (`0` when none).
+    /// `fed` count recorded when `seed` left bytes withheld (`0` when none;
+    /// `seed` rejects and resets if bytes stay withheld past `u32::MAX`).
     /// While `fed` still equals it, `finish_into` resets and releases nothing;
     /// rejected steps put `fed` back on the cold error road so only an
     /// accepted `step` / `step_into` ends suppression. Kept in `Withheld`'s
@@ -1065,6 +1066,13 @@ impl ByteLevelIncremental {
         self.reset();
         anyhow!("unknown token id {id}")
     }
+
+    #[cold]
+    #[inline(never)]
+    fn reject_oversized_seed(&mut self, seed_len: usize) -> anyhow::Error {
+        self.reset();
+        anyhow!("seed of {seed_len} tokens exceeds u32::MAX token positions")
+    }
 }
 
 /// Adds `bytes` to the withheld run and, where its text settles, appends it
@@ -1222,11 +1230,14 @@ impl IncrementalDecoder for ByteLevelIncremental {
             self.seed_entry(entry, base_fed + offset);
         }
         self.fed = base_fed + ids.len();
-        self.pending.seed_fed = if self.pending.bytes.is_empty() {
-            0
+        if self.pending.bytes.is_empty() {
+            self.pending.seed_fed = 0;
         } else {
-            u32::try_from(self.fed).unwrap_or(0)
-        };
+            let Ok(seed_fed) = u32::try_from(self.fed) else {
+                return Err(self.reject_oversized_seed(ids.len()));
+            };
+            self.pending.seed_fed = seed_fed;
+        }
         Ok(())
     }
 }
@@ -3027,17 +3038,20 @@ pub(crate) mod tests {
             .expect("finish after 2^32 steps"));
         assert_eq!(out, "\u{FFFD}");
 
-        // Seeding past u32::MAX safely disables suppression (stores 0) instead
-        // of truncating and aliasing a lower token count.
+        // Seeding past u32::MAX with bytes withheld is rejected and resets the
+        // decoder so no prompt bytes can ever leak on an immediate `finish_into`.
         let mut overflow = ByteLevelIncremental::new(Arc::clone(&table), false, UnknownId::Drop);
+        overflow.seed(&[1]).expect("initial pending seed");
         overflow.fed = u32::MAX as usize;
-        overflow.seed(&[1]).expect("seed past u32::MAX");
-        assert_eq!(overflow.fed, u32::MAX as usize + 1);
+        assert!(overflow.seed(&[1]).is_err());
+        assert_eq!(overflow.fed, 0);
         assert_eq!(overflow.pending.seed_fed, 0);
+        assert!(overflow.pending().is_empty());
         let mut out = String::new();
-        assert!(overflow
+        assert!(!overflow
             .finish_into(&mut out)
-            .expect("finish after overflow seed"));
-        assert_eq!(out, "\u{FFFD}");
+            .expect("finish after rejected overflow seed"));
+        assert!(out.is_empty());
+        assert_eq!(overflow.step(2).expect("fresh step after reset"), "a");
     }
 }
