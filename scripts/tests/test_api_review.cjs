@@ -42,6 +42,13 @@ test('monitors interfaces and policy, without treating test and documentation ed
   assert.equal(apiPath('crates/kv_index/src/lib.rs'), false);
 });
 
+test('the Go SDK that release/1.16 and release/1.17 still carry stays an API surface', () => {
+  assert.ok(apiPath('bindings/golang/client.go'));
+  assert.ok(apiPath('bindings/golang/src/lib.rs'));
+  assert.equal(apiPath('bindings/golang/client_test.go'), false);
+  assert.equal(apiPath('bindings/golang/README.md'), false);
+});
+
 test('only a designated non-author approval on the current head counts; comments are not decisions', () => {
   const reviews = [review('hello-alexmcc', 'APPROVED'), review('outsider', 'APPROVED', 2),
     review('slin1237', 'APPROVED', 3, 'old')];

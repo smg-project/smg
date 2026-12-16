@@ -134,6 +134,9 @@ MIRRORS = (
     Mirror("helm chart", "deploy/helm/smg/Chart.yaml", "helm"),
     Mirror("engine-docker", ".github/workflows/release-engine-docker.yml", "workflow"),
 )
+# Mirrors only older release lines hold (the Go SDK of release/1.16 and 1.17): a version-only
+# bump may rewrite them, and nothing here reads or writes them.
+RETIRED_MIRRORS = (Mirror("smg-golang", "bindings/golang/Cargo.toml", "cargo"),)
 
 
 class Fatal(Exception):

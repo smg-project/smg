@@ -217,6 +217,7 @@ run *inside* the image, so it is not enough for it to be CUDA-capable:
 | requirement | needed by |
 | --- | --- |
 | `bash`, `pip`, `pytest` | both GPU jobs |
+| `python3` | the e2e job (`e2e-gpu-job.yml`) |
 | a usable `docker` client with daemon access | `benchmarks` |
 | CUDA runtime matching the engine under test | both |
 
