@@ -1,7 +1,39 @@
 //! A standby's sync frame across a batch that stops short of its leader's head.
 
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
+
 use super::*;
-use crate::service::controller::replication::standby::LagWriter;
+use crate::{service::controller::replication::standby::LagWriter, store::memory::seam};
+
+thread_local! {
+    /// What the log of [`watched_standby`] runs where it tells a write that landed in it.
+    static ON_WATCHED: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
+}
+
+/// A store and the log that runs [`ON_WATCHED`] as its journal takes a write.
+fn watched_store() -> (Arc<MemoryStore>, Arc<Log>) {
+    let log = Arc::new(Log::new(WATCHED_EVENTS).on_watched(|| {
+        ON_WATCHED.with_borrow(|hook| {
+            if let Some(hook) = hook {
+                hook();
+            }
+        });
+    }));
+    let journal: Arc<dyn Journal> = Arc::<Log>::clone(&log);
+    let store = Arc::new(MemoryStore::journaled(journal).with_decision_slots(1));
+    (store, log)
+}
+
+/// A standby of `POLICY` over [`watched_store`].
+fn watched_standby() -> Follower {
+    let (store, log) = watched_store();
+    let follower = Follower::new(Arc::clone(&store), log, holder(&store)).through(policies(&store));
+    follower.expect_copies(true);
+    follower
+}
 
 /// What lands on a standby of `POLICY` before a batch short of the head.
 type Short = fn(&Leader, &mut Feed, &Follower) -> proto::ReplicationBatch;
@@ -88,7 +120,7 @@ fn own_policy_after_a_snapshot(writer: &LagWriter) -> (Follower, proto::Replicat
         .expect("the leader's cut")
         .expect("a cut with no copy pages");
     let first = batch(feed.part(parts, leader.at));
-    let (store, log, _) = journaled_from(&LeasePlace::File("shared".into()), 0);
+    let (store, log) = watched_store();
     let own = policies(&store);
     own.apply(POLICY.into(), Format::Yaml)
         .expect("the standby's own limits");
@@ -134,7 +166,7 @@ fn past_baseline(writer: &LagWriter, next: Short) -> (Follower, proto::Replicati
     let leader = Leader::leading();
     let source = source(&leader);
     let mut feed = follows_from(&source, &leader, START, true);
-    let follower = standby().1.withdrawing(writer);
+    let follower = watched_standby().withdrawing(writer);
     let sent = next(&leader, &mut feed, &follower);
     (follower, sent, leader.at)
 }
@@ -208,8 +240,26 @@ fn an_event_that_leaves_a_limit_without_its_copy_withdraws_the_frame_before_it_l
         writer.of_one_take();
         writer.applied(at);
         assert!(!lag.unsynced_at(at), "{what}: synced before it");
+        // Whether the frame stood withdrawn as the policy swapped in and as the journal took a write.
+        let (turned, journaled) = (Rc::new(Cell::new(None)), Rc::new(Cell::new(None)));
+        let probe = |into: &Rc<Cell<Option<bool>>>| {
+            let (lag, into) = (Arc::clone(&lag), Rc::clone(into));
+            move || into.set(Some(lag.unsynced_at(at)))
+        };
+        seam::on_turn(probe(&turned));
+        ON_WATCHED.set(Some(Box::new(probe(&journaled))));
         follower.apply(&next, at).expect(what);
+        ON_WATCHED.set(None);
         assert!(follower.place().seq < next.head_seq, "{what}");
         assert_eq!(lag.unsynced_at(at), withdrawn, "{what}");
+        let during = [turned.get(), journaled.get()];
+        assert!(during.iter().any(Option::is_some), "{what}: nothing landed");
+        assert!(
+            during
+                .iter()
+                .flatten()
+                .all(|&unsynced| unsynced == withdrawn),
+            "{what}: withdrawn late: {during:?}"
+        );
     }
 }

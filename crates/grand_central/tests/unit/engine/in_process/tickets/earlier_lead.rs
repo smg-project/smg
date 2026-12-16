@@ -118,6 +118,8 @@ fn a_ticket_gives_back_only_where_its_request_was_charged_whatever_leaves_betwee
         };
         let own = |id| tickets.own_under(id, NORTH, ADMISSION, MODEL, 1);
         if matches!(between, Between::SweptBeforeTheLookup) {
+            // The lookup that found the ticket is this thread's last; a miss must forget it.
+            assert!(own(first).is_some(), "{case}");
             tickets.sweep(&spec, later);
         }
         assert_eq!(
