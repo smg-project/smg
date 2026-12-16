@@ -590,6 +590,12 @@ struct WidthAnchor {
     /// Last complete listing. A legacy reply can update these IDs
     /// without certifying a width in `polled`.
     polled_mask: u64,
+    /// Last membership confirmed by a poll or unanimous pushes. A
+    /// complete but unverified poll cannot by itself retire a voter.
+    confirmed_mask: u64,
+    /// A complete listing omitted these members. They may still vote
+    /// until confirmed, but rejoining requires a new reading.
+    omitted_mask: u64,
     /// A contradiction revoked verification. Keep the last announced
     /// width (zero if unknown) solely to reject overfull unions.
     conflict: Option<usize>,
@@ -599,6 +605,8 @@ struct WidthAnchor {
     /// Retractions and confirmed remaps retire every earlier reading.
     /// A contradictory poll can invalidate verification alone.
     retired_before: Option<Instant>,
+    /// Only an expansion needs distinct cutoffs for its new ranks.
+    joined_at: Option<Arc<[Option<Instant>; value_bounds::MAX_RANKS]>>,
 }
 
 impl WidthAnchor {
@@ -612,6 +620,55 @@ impl WidthAnchor {
 
     fn retire_before(&mut self, at: Instant) {
         self.retired_before = self.retired_before.max(Some(at));
+        self.joined_at = None;
+    }
+
+    /// A legacy listing can exclude a rank before the first verified
+    /// membership. A later confirmation must date that rank's return.
+    fn previous_members(&self) -> u64 {
+        if self.confirmed_mask == 0 {
+            self.polled_mask
+        } else {
+            self.confirmed_mask
+        }
+    }
+
+    fn additions(&self, current: u64) -> u64 {
+        let previous = self.previous_members();
+        if previous == 0 {
+            return 0;
+        }
+        current & (!previous | self.omitted_mask)
+    }
+
+    fn confirm_members(&mut self, current: u64, asked: Instant) {
+        let mut added = self.additions(current);
+        self.omitted_mask = 0;
+        let previous = self.previous_members();
+        self.confirmed_mask = current;
+        if previous & !current != 0 {
+            self.retire_before(asked);
+        } else if added != 0 {
+            // A pure expansion preserves the previous ranks and the dates
+            // of earlier additions. Date new and rejoining IDs at this poll.
+            let joined = self
+                .joined_at
+                .get_or_insert_with(|| Arc::new([None; value_bounds::MAX_RANKS]));
+            let dates = Arc::make_mut(joined);
+            while added != 0 {
+                dates[added.trailing_zeros() as usize] = Some(asked);
+                added &= added - 1;
+            }
+        }
+    }
+
+    fn retired(&self, rank: i32, at: Instant) -> bool {
+        self.retired_before.is_some_and(|r| at < r)
+            || self.joined_at.as_ref().is_some_and(|dates| {
+                dates
+                    .get(rank as usize)
+                    .is_some_and(|start| start.is_some_and(|t| at < t))
+            })
     }
 
     /// A poll started before a membership change cannot attest the new set.
@@ -667,6 +724,8 @@ impl WidthAnchor {
     ) {
         if w.retraction {
             self.retire_before(asked);
+            self.confirmed_mask = 0;
+            self.omitted_mask = 0;
             self.coverage = RankCoverage {
                 expected: w.declared,
                 // A retraction covers only rows older than the poll.
@@ -679,6 +738,9 @@ impl WidthAnchor {
         let previous = self.coverage;
         let full_listing = w.verified.is_some() && ranks == w.mask;
         let reset_width = w.complete || departed;
+        if w.complete {
+            self.omitted_mask |= self.confirmed_mask & !w.mask;
+        }
         if !w.pinned {
             self.coverage.observe(w, ranks, reset_width, full_listing);
             // Even an empty attestation can conflict with retained rows.
@@ -720,13 +782,16 @@ impl WidthAnchor {
             }
         }
         let swapped = (w.complete || full_listing) && w.mask != 0 && {
-            let prev = std::mem::replace(&mut self.polled_mask, w.mask);
-            // A partial poll may have observed two generations before
-            // any complete listing. Retiring the extra IDs dates that swap.
-            if full_listing && (prev & !w.mask != 0 || (departed && self.conflict.is_some())) {
-                self.retire_before(asked);
+            let remapped = self.polled_mask != 0 && self.polled_mask != w.mask;
+            if full_listing {
+                // A partial poll may have observed two generations before
+                // any complete listing. Retiring the extra IDs dates that swap.
+                if departed && self.conflict.is_some() {
+                    self.retire_before(asked);
+                }
+                self.confirm_members(w.mask, asked);
             }
-            let remapped = prev != 0 && prev != w.mask;
+            self.polled_mask = w.mask;
             self.conflict.take().is_some() || remapped
         };
         // A profiled legacy poll may shrink the width back to a previously
@@ -948,6 +1013,15 @@ impl PolledWidth {
 }
 
 impl PushedFile {
+    /// A poll-laid row has no push time and blocks push-only confirmation.
+    fn oldest_push(&self) -> Option<Instant> {
+        self.samples
+            .iter()
+            .map(|s| s.pushed_sample_at)
+            .min()
+            .flatten()
+    }
+
     fn pushed_by(&self, worker: &Arc<dyn Worker>) -> bool {
         Arc::ptr_eq(&self.pusher, worker)
     }
@@ -1012,7 +1086,7 @@ impl PushedFile {
                 // The newer advertisement still supports remaps. Its
                 // timestamp cannot make a superseded reading current.
                 let superseded = s.last_pushed_at.is_some_and(|latest| at < latest);
-                if superseded || w.retired_before.is_some_and(|cutoff| at < cutoff) {
+                if superseded || w.retired(row.dp_rank, at) {
                     mask | bit
                 } else {
                     mask
@@ -1092,6 +1166,19 @@ impl PushedFile {
         let floor = w.coverage.floor().max(observed).max(polled_w.unwrap_or(0));
         let count = rows.max(if pinned { 1 } else { floor });
         self.report.dp_rank_count = i32::try_from(count).unwrap_or(i32::MAX);
+        if unanimous
+            && !pinned
+            && w.conflict.is_none()
+            && (!different_members || w.polled_mask == 0)
+            && rows == count
+            && polled_w.is_none_or(|p| p == rows)
+        {
+            // The last unverified poll may already list these IDs. Compare
+            // against the confirmed set before retiring earlier samples.
+            if let Some(first) = self.oldest_push() {
+                self.width.confirm_members(rank_mask(&self.report), first);
+            }
+        }
     }
 
     fn take_queued(&mut self, timestamp: &mut Option<String>) -> Option<LoadOutcome> {
@@ -1887,7 +1974,10 @@ impl<G: Generation> WorkerMonitor<G> {
             && file.width.coverage.observed.count_ones() as usize > advertised;
         // Legacy records cannot advertise a wider group. A new listing
         // is the only way to reconcile ranks outside the last poll.
-        if file.outside_polled_set() || excess_ids {
+        if file.outside_polled_set()
+            || file.exceeds_conflict_width(file.report.loads.len())
+            || excess_ids
+        {
             return PollMode::Fallback;
         }
         mode
