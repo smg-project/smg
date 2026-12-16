@@ -38,15 +38,18 @@ pub struct Load {
 }
 
 impl Bed {
-    /// Starts the gateway at `place` for `cell`, with its output in
-    /// `<name>.log` of the run folder, and waits by `deadline` until it
+    /// Starts the gateways at `places` for `cell`, each with its output in
+    /// `<name>.log` of the run folder, and waits by `deadline` until every one
     /// serves every worker that has started.
-    pub(super) async fn start_gateway(
+    pub(super) async fn start_gateways(
         &mut self,
-        place: &GatewayPlace,
+        places: &[GatewayPlace],
         cell: &cell::Cell,
         deadline: Instant,
     ) -> Result<()> {
+        if places.is_empty() {
+            return Ok(());
+        }
         // The list is this bed's own gateway's when it names this bed's
         // workers: another process on the gateway's port would name others.
         let urls: Vec<String> = self
@@ -59,18 +62,25 @@ impl Bed {
             "the gateway starts with no worker: the bed tells its own gateway by the workers it lists"
         );
         let (dir, client) = (self.dir.clone(), self.client.clone());
-        let command = self.launch(&self.paths.gateway, cell, &dir, place.ports);
-        self.spawn(place.name.clone(), command, &dir)?;
-        let (port, metrics_port) = place.ports;
-        let url = format!("http://{HOST}:{port}");
-        self.gateways.push(Gateway {
-            name: place.name.clone(),
-            url: url.clone(),
-            metrics: format!("http://{HOST}:{metrics_port}/metrics"),
-        });
+        let mut started = Vec::with_capacity(places.len());
+        for place in places {
+            let command = self.launch(&self.paths.gateway, cell, &dir, place.ports);
+            self.spawn(place.name.clone(), command, &dir)?;
+            let (port, metrics_port) = place.ports;
+            let url = format!("http://{HOST}:{port}");
+            self.gateways.push(Gateway {
+                name: place.name.clone(),
+                url: url.clone(),
+                metrics: format!("http://{HOST}:{metrics_port}/metrics"),
+            });
+            started.push(url);
+        }
         let tokenizes = cell.workers.iter().any(cell::Worker::speaks_grpc);
-        self.until_serves(&client, &url, &urls, tokenizes, deadline)
-            .await
+        for url in started {
+            self.until_serves(&client, &url, &urls, tokenizes, deadline)
+                .await?;
+        }
+        Ok(())
     }
 
     /// Waits by `deadline` until the gateway at `url` reads every one of
@@ -95,15 +105,39 @@ impl Bed {
         Ok(())
     }
 
+    /// The gateways' names, in the order they started.
+    pub fn gateway_names(&self) -> Vec<String> {
+        self.gateways
+            .iter()
+            .map(|gateway| gateway.name.clone())
+            .collect()
+    }
+
+    /// The leading controller replica's name, where the bed runs one.
+    pub fn controller_name(&self) -> Option<&str> {
+        self.controller
+            .as_ref()
+            .map(|controller| controller.name.as_str())
+    }
+
     /// The address of the gateway `name`, or of the bed's first gateway
     /// where none is named.
     pub fn gateway(&self, name: Option<&str>) -> Result<&str> {
         Ok(&self.gateway_named(name)?.url)
     }
 
-    /// The address of the metrics page of the gateway `name`, or of the
-    /// bed's first gateway where none is named.
+    /// The address of the metrics page of the gateway or controller `name`,
+    /// or of the bed's first gateway where none is named.
     pub fn metrics_page(&self, name: Option<&str>) -> Result<&str> {
+        if let Some(name) = name {
+            if let Some(controller) = self
+                .controller
+                .as_ref()
+                .filter(|controller| controller.name == name)
+            {
+                return Ok(&controller.metrics);
+            }
+        }
         Ok(&self.gateway_named(name)?.metrics)
     }
 
@@ -144,7 +178,9 @@ impl Bed {
         each_bed_flag(
             &spec,
             ports,
-            self.controller.as_deref(),
+            self.controller
+                .as_ref()
+                .map(|controller| controller.address.as_str()),
             &workers,
             &harness,
             |flag, _, values| {

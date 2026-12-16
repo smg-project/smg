@@ -4,6 +4,7 @@ use serde_json::json;
 
 use super::*;
 use crate::bed::{
+    controller::Controller,
     tests::{bed_of, writing},
     topology::WorkerPlace,
 };
@@ -135,7 +136,11 @@ expect: [{{ answers: {{ of: read, status: 200 }} }}]
 #[test]
 fn a_gateway_under_the_controller_dials_it_and_is_given_no_worker() {
     let mut bed = bed_of(&[("only", "http://127.0.0.1:7001")]);
-    bed.controller = Some("127.0.0.1:7200".to_string());
+    bed.controller = Some(Controller {
+        name: "lead".to_string(),
+        address: "127.0.0.1:7200".to_string(),
+        metrics: "http://127.0.0.1:7203/metrics".to_string(),
+    });
     let text = "
 shows: A cell.
 workers: [{ name: only }]
@@ -175,6 +180,18 @@ fn a_gateway_is_reached_by_its_name_and_the_first_one_where_none_is_named() {
     assert_eq!(
         bed.metrics_page(Some("g2")).unwrap(),
         "http://127.0.0.1:7003/metrics"
+    );
+    assert_eq!(bed.gateway_names(), ["g1", "g2"]);
+    assert_eq!(bed.controller_name(), None);
+    bed.controller = Some(Controller {
+        name: "lead".to_string(),
+        address: "127.0.0.1:7200".to_string(),
+        metrics: "http://127.0.0.1:7203/metrics".to_string(),
+    });
+    assert_eq!(bed.controller_name(), Some("lead"));
+    assert_eq!(
+        bed.metrics_page(Some("lead")).unwrap(),
+        "http://127.0.0.1:7203/metrics"
     );
     // A name that no gateway carries, and a bed with no gateway.
     let gone = bed.metrics_page(Some("g3")).unwrap_err().to_string();
@@ -263,9 +280,16 @@ script: [{ send: { as: read } }]
 expect: [{ answers: { of: read, status: 200 } }]
 ";
     let cell = cell::parse(base).unwrap();
-    for controller in [None, Some("127.0.0.1:7200")] {
+    for controller in [
+        None,
+        Some(Controller {
+            name: "lead".to_string(),
+            address: "127.0.0.1:7200".to_string(),
+            metrics: "http://127.0.0.1:7203/metrics".to_string(),
+        }),
+    ] {
         let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
-        bed.controller = controller.map(str::to_string);
+        bed.controller = controller;
         let command = bed.launch(Path::new("gateway"), &cell, Path::new("run"), (7000, 7100));
         let flags: Vec<String> = command
             .as_std()
