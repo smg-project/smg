@@ -1303,7 +1303,7 @@ struct RankSample {
     last_pushed_at: Option<Instant>,
     /// Verdict ordering starts over on a policy or term change. Width
     /// history in last_pushed_at still spans those changes.
-    verdict_push_at: Option<Instant>,
+    verdict_floor: Option<Instant>,
     /// Most recent positive width by sample time. The floor may still be
     /// higher until a profiled poll retires the older evidence.
     explicit_width: Option<(usize, Instant)>,
@@ -1345,7 +1345,7 @@ impl RankSample {
     /// Replace a reading while preserving the ordering of earlier pushes.
     fn polled(
         self,
-        at: Instant,
+        (asked, at): (Instant, Instant),
         version: Option<(u64, u64)>,
         width: RowWidth,
         clear_floor: bool,
@@ -1355,11 +1355,13 @@ impl RankSample {
             received: None,
             pushed_sample_at: None,
             last_pushed_at: self.last_pushed_at,
-            verdict_push_at: if self.belongs_to(version) {
-                self.verdict_push_at
-            } else {
-                None
-            },
+            // Measured pushes are backdated by a transport margin.
+            // Only a record predating the request even with that
+            // allowance is unambiguously older than the poll.
+            verdict_floor: asked
+                .min(at)
+                .checked_sub(PUSHED_ONE_WAY_MARGIN)
+                .max(self.verdict_floor.filter(|_| self.belongs_to(version))),
             explicit_width: None,
             advertised: if clear_floor { None } else { self.advertised },
             unpublished: false,
@@ -1382,7 +1384,7 @@ impl RankSample {
         self.version = version;
         self.received = Some(received);
         self.pushed_sample_at = Some(at);
-        self.verdict_push_at = Some(at);
+        self.verdict_floor = Some(at);
         self.last_pushed_at = Some(self.last_pushed_at.map_or(at, |prev| prev.max(at)));
         self.unpublished = true;
         self.rejected = false;
@@ -1828,15 +1830,16 @@ impl<G: Generation> WorkerMonitor<G> {
         // Out-of-order pushes prove liveness but cannot replace a newer
         // push or vote down its veto. A cold placeholder must also postdate
         // a live poll row, whose timestamp is the poll's receipt time.
-        let superseded = slot.is_ok_and(|i| {
-            let sample = &file.samples[i];
-            let latest = if record.dp_rank_count() == Some(0) {
-                report.loads[i].sampled_at.max(sample.verdict_push_at)
-            } else {
-                sample.verdict_push_at
-            };
-            sample.belongs_to(version) && latest.is_some_and(|at| sampled_at < at)
-        });
+        let superseded = !retired
+            && slot.is_ok_and(|i| {
+                let sample = &file.samples[i];
+                let latest = if record.dp_rank_count() == Some(0) {
+                    report.loads[i].sampled_at.max(sample.verdict_floor)
+                } else {
+                    sample.verdict_floor
+                };
+                sample.belongs_to(version) && latest.is_some_and(|at| sampled_at < at)
+            });
         let keep_live = superseded
             || retired
                 && slot.is_ok_and(|i| {
@@ -2359,8 +2362,12 @@ impl<G: Generation> WorkerMonitor<G> {
                     let racing = sample
                         .explicit_width
                         .filter(|&(n, at)| !width.pinned && at >= asked && n != poll_target);
-                    let mut next =
-                        sample.polled(received, version, row_width(sample.width), clear_floor);
+                    let mut next = sample.polled(
+                        (asked, received),
+                        version,
+                        row_width(sample.width),
+                        clear_floor,
+                    );
                     if let Some((n, _)) = racing {
                         next.explicit_width = racing;
                         next.advertised = sample.advertised.filter(|&(_, t)| t >= asked);
