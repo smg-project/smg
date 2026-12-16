@@ -3826,4 +3826,139 @@ pub(crate) mod tests {
             assert!(dec.pending().is_empty());
         }
     }
+
+    /// Every packed non-special entry receives [`INCOMPLETE`] if and only if
+    /// `std::str::from_utf8` reports an incomplete trailing character
+    /// (`error_len().is_none()`) after a valid prefix shorter than
+    /// [`REREAD_PREFIX`]. Invalid sequences, literal U+FFFD, empty pieces,
+    /// special entries, overflow entries, and prefixes of `>= REREAD_PREFIX`
+    /// bytes never receive [`INCOMPLETE`]. Stepping or seeding an [`INCOMPLETE`]
+    /// token when `pending` is empty validates 0 bytes, while a second
+    /// [`INCOMPLETE`] token, `finish_into`, and rejected post-seed steps match
+    /// the full validation path.
+    #[test]
+    fn incomplete_flag_matches_from_utf8_and_skips_first_token_validation() {
+        let mut p31 = vec![b'a'; REREAD_PREFIX - 1];
+        p31.push(0xC3);
+        let mut p32 = vec![b'a'; REREAD_PREFIX];
+        p32.push(0xC3);
+        let mut fffd_lead = "\u{FFFD}".as_bytes().to_vec();
+        fffd_lead.push(0xC3);
+
+        // Cover every single byte 0x00..=0xFF plus multi-byte boundary cases.
+        let mut cases: Vec<(Vec<u8>, bool)> = (0u8..=255).map(|byte| (vec![byte], false)).collect();
+        cases.extend([
+            (vec![], false),                         // empty: Ok("") -> BYTES
+            (vec![0xE4, 0xB8], false),               // 3-byte incomplete prefix -> INCOMPLETE
+            (vec![0xF0, 0x9F], false),               // 4-byte incomplete prefix -> INCOMPLETE
+            (vec![0xF0, 0x9F, 0x98], false),         // 4-byte 3-byte prefix -> INCOMPLETE
+            (vec![b' ', 0xC3], false),               // 1-byte valid prefix + lead -> INCOMPLETE
+            (p31.clone(), false),                    // 31-byte valid prefix + lead -> INCOMPLETE
+            (p32.clone(), false),                    // 32-byte valid prefix + lead -> BYTES
+            (fffd_lead.clone(), false),              // literal U+FFFD + lead -> INCOMPLETE
+            (vec![0xC0, 0xAF], false),               // overlong -> BYTES
+            (vec![0xED, 0xA0, 0x80], false),         // UTF-16 surrogate -> BYTES
+            (vec![0xE4, 0xB8, 0x20], false),         // broken 3-byte -> BYTES
+            ("\u{FFFD}".as_bytes().to_vec(), false), // literal U+FFFD -> BYTES
+            (vec![0xC3], true),                      // special incomplete -> SPECIAL_BYTES
+            (b"<|s|>".to_vec(), true),               // special text -> SPECIAL_TEXT
+            (b"a".to_vec(), false),                  // plain text -> TEXT
+        ]);
+
+        let mut b = ByteLevelTableBuilder::with_capacity(cases.len());
+        for (raw, special) in &cases {
+            b.push(raw, *special);
+        }
+        let table = b.finish();
+
+        for (idx, (raw, special)) in cases.iter().enumerate() {
+            let entry = table.entries[idx];
+            let expect_incomplete = !*special
+                && matches!(
+                    std::str::from_utf8(raw),
+                    Err(e) if e.error_len().is_none() && e.valid_up_to() < REREAD_PREFIX
+                );
+            assert_eq!(
+                entry.flag() == INCOMPLETE,
+                expect_incomplete,
+                "flag mismatch at idx={idx} special={special} raw={raw:02X?}"
+            );
+            if expect_incomplete {
+                // Token 1 via `step_into` validates 0 bytes and leaves pending state exact.
+                let mut dec = ByteLevelIncremental::new(Arc::clone(&table), true, UnknownId::Drop);
+                let mut out = String::new();
+                let before = validated_bytes();
+                assert!(!dec.step_into(idx as u32, &mut out).expect("withhold"));
+                assert_eq!(validated_bytes() - before, 0, "Token 1 must skip from_utf8");
+                assert_eq!(dec.pending(), raw.as_slice());
+                assert_eq!(dec.pending.checked, 0);
+                assert_eq!(dec.fast_limit, 0);
+
+                // Token 1 via `seed` also validates 0 bytes and suppresses immediate finish.
+                let mut seeded =
+                    ByteLevelIncremental::new(Arc::clone(&table), true, UnknownId::Reject);
+                let before_s = validated_bytes();
+                seeded.seed(&[idx as u32]).expect("seed incomplete");
+                assert_eq!(validated_bytes() - before_s, 0, "seed must skip from_utf8");
+                assert_eq!(seeded.pending(), raw.as_slice());
+                assert_eq!(seeded.fast_limit, 0);
+                // Rejected step after seeding an INCOMPLETE token keeps suppression intact.
+                assert!(seeded.step_into(u32::MAX, &mut out).is_err());
+                out.clear();
+                assert!(!seeded.finish_into(&mut out).expect("suppressed finish"));
+                assert!(out.is_empty());
+                assert!(seeded.pending().is_empty());
+            }
+        }
+
+        // Overflow incomplete entry must NOT receive INCOMPLETE (uses OVERFLOW_BYTES).
+        let mut ov = ByteLevelTableBuilder::with_limits(1, 64, 2);
+        ov.push(&[b' ', b' ', 0xC3], false);
+        let ov_table = ov.finish();
+        assert_eq!(ov_table.entries[0].flag(), OVERFLOW_BYTES);
+
+        // Second INCOMPLETE token (`[0xC3]`, `[0xC3]`, `b"a"`) runs from_utf8 and emits U+FFFD,
+        // and `finish_into` right after literal-U+FFFD + lead emits `"\u{FFFD}"`.
+        let lead_c3 = 0xC3u32;
+        let cont_a9 = 0xA9u32;
+        let plain_a = (cases.len() - 1) as u32;
+        let special_s = (cases.len() - 2) as u32;
+        let fffd_lead_id = (256 + 7) as u32;
+        let invalid_80 = 0x80u32;
+
+        let mut dec = ByteLevelIncremental::new(Arc::clone(&table), true, UnknownId::Drop);
+        let mut out = String::new();
+        assert!(!dec.step_into(lead_c3, &mut out).expect("first lead"));
+        assert!(!dec.step_into(lead_c3, &mut out).expect("second lead"));
+        assert!(dec.step_into(plain_a, &mut out).expect("settle"));
+        assert_eq!(out, "\u{FFFD}\u{FFFD}a");
+
+        // Invalid token (`0x80`) still takes BYTES and emits U+FFFD.
+        out.clear();
+        assert!(!dec.step_into(invalid_80, &mut out).expect("invalid"));
+        assert!(dec.step_into(plain_a, &mut out).expect("settle invalid"));
+        assert_eq!(out, "\u{FFFD}a");
+
+        // Unseeded `finish_into` right after `"\u{FFFD}" + [0xC3]` flushes `"\u{FFFD}"`.
+        out.clear();
+        assert!(!dec.step_into(fffd_lead_id, &mut out).expect("fffd+lead"));
+        assert!(dec.finish_into(&mut out).expect("finish fffd+lead"));
+        assert_eq!(out, "\u{FFFD}");
+
+        // `skip_special_tokens` true vs false with a special token between INCOMPLETE and cont.
+        for skip in [true, false] {
+            let mut d = ByteLevelIncremental::new(Arc::clone(&table), skip, UnknownId::Drop);
+            let mut s = String::new();
+            assert!(!d.step_into(lead_c3, &mut s).expect("lead"));
+            let _ = d.step_into(special_s, &mut s).expect("special");
+            let _ = d.step_into(cont_a9, &mut s).expect("cont");
+            let _ = d.finish_into(&mut s).expect("finish");
+            let want = if skip {
+                "\u{00E9}"
+            } else {
+                "\u{FFFD}<|s|>\u{FFFD}"
+            };
+            assert_eq!(s, want, "skip={skip}");
+        }
+    }
 }
