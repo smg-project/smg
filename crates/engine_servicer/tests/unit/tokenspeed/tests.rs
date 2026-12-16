@@ -2978,6 +2978,7 @@ async fn a_disaggregated_request_is_placed_on_the_rank_of_its_rooms_residue() {
         r0.loads[0].num_waiting_uncached_tokens, 0,
         "rank 0 must not inherit rank 1's queued prompt work"
     );
+    assert!(r0.loads[0].is_placeholder);
     let r0_before_tp = r0.loads[0].gen_throughput;
     // Complete `queued-r1` with a large token batch from engine 0 (handshake
     // rank 1) and verify that only handshake rank 1 receives the throughput
@@ -3030,6 +3031,7 @@ async fn a_disaggregated_request_is_placed_on_the_rank_of_its_rooms_residue() {
         .expect("all GetLoads")
         .into_inner();
     assert!(!all.dp_rank_count_verified);
+    assert!(all.loads[0].is_placeholder && !all.loads[1].is_placeholder);
     let source = kv_events::LoadFromState(Arc::downgrade(&server.state));
     assert_eq!(
         kv_events::LoadSource::load(&source, Some(1))
