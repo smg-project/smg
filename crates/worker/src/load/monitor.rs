@@ -780,7 +780,9 @@ impl WidthAnchor {
                     0
                 });
                 load.dp_rank_count_unverified = true;
-                (self.polled, self.polled_mask) = (None, 0);
+                // A contradiction revokes width verification but cannot
+                // readmit ranks excluded by the last complete listing.
+                self.polled = None;
                 return self.bump(samples, asked, false, Some((w, rows)));
             }
         }
@@ -788,6 +790,11 @@ impl WidthAnchor {
             let prev = std::mem::replace(&mut self.polled_mask, w.mask);
             let remapped = prev != 0 && prev != w.mask;
             if full_listing {
+                // A partial poll may have observed two generations before
+                // any complete listing. Retiring the extra IDs dates that swap.
+                if departed && self.conflict.is_some() {
+                    self.retire_before(asked);
+                }
                 self.confirm_members(w.mask, asked);
             }
             self.conflict.take().is_some() || remapped
@@ -2221,7 +2228,9 @@ impl<G: Generation> WorkerMonitor<G> {
             // may already corroborate that exact set of ranks.
             let overfull = load.dp_rank_count > 0
                 && load.loads.len() > load.dp_rank_count as usize
-                && file.is_none_or(|f| f.width.polled_mask != rank_mask(load));
+                && file.is_none_or(|f| {
+                    f.width.conflict.is_some() || f.width.polled_mask != rank_mask(load)
+                });
             let invalidated = file.is_some_and(|f| {
                 f.exceeds_conflict_width(load.loads.len())
                     || f.invalidated_ranks(load.loads.len()) & rank_mask(load) != 0
