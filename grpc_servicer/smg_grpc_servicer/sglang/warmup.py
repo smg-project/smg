@@ -20,7 +20,7 @@ engine's warm-up sets in disaggregation mode: the fake-transfer host and room
 and no first request of a prompt-length class pays a kernel compile under the
 Router's prefill-liveness bound. The prefill side skips the decode staircase (:attr:`WarmupInputs.prefill_only`):
 its decode steps run on its peer. Under ``SMG_SGLANG_SERVICER_WARMUP_PREFILL_STEP``
-(default ``auto``), releases confirmed to free stand-in transfer KV slots run the
+(default ``auto``), senders that accept an empty final KV chunk enable the
 full prefill ladder (bucket grid, length classes on ``full``, odd variants,
 multi-sequence prefill batches, logprob step, and second pass) while skipping
 the decode staircase; older or unconfirmed releases keep to one small stand-in
@@ -77,7 +77,7 @@ PREFILL_STEP_ENV = "SMG_SGLANG_SERVICER_WARMUP_PREFILL_STEP"
 #: the shared :data:`~smg_grpc_servicer.warmup.OFF_VALUES`).
 PREFILL_STEP_ON_VALUES = ("on", "1", "true", "yes")
 #: The setting when :data:`PREFILL_STEP_ENV` is unset: auto-detect whether the
-#: installed SGLang frees stand-in KV slots.
+#: installed SGLang accepts an empty final KV chunk.
 DEFAULT_PREFILL_STEP = "auto"
 #: The image of the media request: the engine's own minimal warm-up image (a
 #: 32x32 black PNG, what its frontend sends its vision models at start),
@@ -128,9 +128,9 @@ def resolve_prefill_step(setting: str | bool) -> bool:
     if setting == DEFAULT_PREFILL_STEP:
         enabled = standin_kv_freed()
         reason = (
-            "SGLang frees stand-in KV slots"
+            "SGLang accepts an empty final KV chunk"
             if enabled
-            else "SGLang is not confirmed to free stand-in KV slots"
+            else "empty final KV chunk support unconfirmed"
         )
     elif setting in ("on", "off"):
         enabled = setting == "on"

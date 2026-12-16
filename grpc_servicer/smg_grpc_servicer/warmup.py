@@ -23,9 +23,7 @@ flips, so the first-time costs are paid while nothing is routed here:
   nothing and only hold a window's worth of transfers and their KV at once.
   When :attr:`WarmupInputs.prefill_only_step` is off, such an engine keeps to
   one small stand-in request per rank so releases that retain stand-in KV stay
-  bounded; when on, it runs the prefill ladder, multi-sequence prefill batches,
-  logprob step (when asked), and second pass while still skipping the decode
-  staircase;
+  bounded. When on, it runs the prefill ladder without the staircase.
 - the **prefill ladder**: one request per prefill length class the admission
   step admits (every :data:`PREFILL_CLASS_TOKENS`-token class up to the
   step's token budget at the ``full`` level; the engine tuners' coarser
@@ -33,6 +31,8 @@ flips, so the first-time costs are paid while nothing is routed here:
   the step itself;
 - **odd variants**: lengths off the compilers' alignment (one above a
   bucket), which specialise separately;
+- optional multi-sequence prefill batches and an input-logprob request on
+  each rank, including on single engines and decode workers that request them;
 - a **second pass** over the bucket grid, whose timings show what the first
   pass paid;
 - the **chunk remainders**, when the engine module asks for them
@@ -534,7 +534,8 @@ def plan_warmup(
 ) -> WarmupPlan:
     """The steps for ``inputs`` at ``level``, in the order they run: the
     decode staircase first (cheap, and every ramp's first shapes), then the
-    prefill shapes by length, the odd variants, the second pass, the media
+    prefill shapes by length, the odd variants, optional batches and logprobs,
+    the second pass, the media
     request when the inputs ask for one, and, when
     the inputs ask for every prefill length, the chunk remainders in
     :func:`spread_order` at the ``full`` level (the ``fast`` level keeps the
@@ -550,8 +551,7 @@ def plan_warmup(
     ``inputs.prefill_only_step`` is off, its plan keeps to one request of the
     smallest shape per rank (clamped to the admission step) plus the media step
     when asked for; when ``inputs.prefill_only_step`` is on, it runs the
-    prefill length ladder, multi-sequence prefill batches, optional logprob
-    step, second pass, and optional media step. ``nonce``
+    same ladder as a single engine. ``nonce``
     (:func:`draw_nonce`) marks every
     request id as this process's own, the mark the servicer constructed with
     it admits while it holds readiness."""
@@ -612,7 +612,7 @@ def plan_warmup(
     lengths |= set(odd_variants(sorted(grid), limit))
     for length in sorted(lengths):
         steps.append(_prefill_step(requests, ranks, length))
-    if inputs.prefill_batch_warmup or inputs.prefill_only:
+    if inputs.prefill_batch_warmup:
         for batch_count, batch_length in _prefill_batch_shapes(window, limit):
             steps.append(_prefill_step(requests, ranks, batch_length, count=batch_count))
     if inputs.logprob_warmup:

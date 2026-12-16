@@ -1,6 +1,7 @@
 """Adapt SGLang module moves and scheduler layouts at the engine boundary."""
 
 import importlib
+import logging
 from collections.abc import Callable
 from typing import Any
 
@@ -264,6 +265,11 @@ def standin_kv_freed() -> bool:
         # mismatch cannot shift last_chunk into the num_pages argument.
         sender = FakeKVSender.__new__(FakeKVSender)
         return sender.should_send_kv_chunk(0, True) is True
+    except (ImportError, AttributeError, TypeError) as error:
+        logging.getLogger(__name__).debug("SGLang stand-in KV probe unavailable: %r", error)
+        return False
     except Exception:
-        # Absent or incompatible SGLang must keep the single-request plan.
+        logging.getLogger(__name__).warning(
+            "SGLang stand-in KV probe failed, using minimal prefill warm-up", exc_info=True
+        )
         return False

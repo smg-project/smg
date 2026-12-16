@@ -1683,7 +1683,13 @@ def test_an_engine_that_runs_prefill_alone_runs_the_prefill_ladder_when_enabled(
         data_parallel_size=ranks,
     )
     opted_in = plan_warmup(
-        dataclasses.replace(lone, prefill_only=True, prefill_only_step=True, logprob_warmup=True),
+        dataclasses.replace(
+            lone,
+            prefill_only=True,
+            prefill_only_step=True,
+            prefill_batch_warmup=True,
+            logprob_warmup=True,
+        ),
         level,
     )
     assert not any(s.kind == "decode" for s in opted_in.steps)
@@ -1753,6 +1759,7 @@ def test_an_engine_that_runs_prefill_alone_keeps_the_media_step(level, ranks):
         dataclasses.replace(lone, prefill_only_step=True, media_leg=True), level
     )
     assert not any(s.kind == "decode" for s in with_step.steps)
+    assert all(len(step.requests) == ranks for step in with_step.steps)
     assert with_step.steps[-1].kind == "media" and with_step.steps[-1].name == media.name
     assert any(s.name == "prefill 64 tokens" for s in with_step.steps)
     assert any(s.kind == "again" for s in with_step.steps)
@@ -1785,7 +1792,11 @@ def test_prefill_shapes_fit_the_step_and_context_reserve(step, context, reserve,
     )
     minimal = plan_warmup(inputs)
     assert [s.prompt_tokens for s in minimal.steps] == [min(8, limit)]
-    ladder = plan_warmup(dataclasses.replace(inputs, prefill_only_step=True, logprob_warmup=True))
+    ladder = plan_warmup(
+        dataclasses.replace(
+            inputs, prefill_only_step=True, prefill_batch_warmup=True, logprob_warmup=True
+        )
+    )
     assert max(r.prompt_tokens for s in ladder.steps for r in s.requests) == limit
     assert all(s.prompt_tokens <= limit for s in ladder.steps)
 
@@ -1852,6 +1863,25 @@ def test_standin_probe_requires_a_confirmed_empty_final_chunk(monkeypatch):
         assert compat.standin_kv_freed() is (sender is ReclaimingSender), sender
 
 
+def test_unexpected_standin_probe_failure_logs_the_cause_and_keeps_the_small_plan(
+    monkeypatch, caplog
+):
+    """An installed sender can fail even when the method signature matches."""
+    from smg_grpc_servicer.sglang import compat
+
+    class BrokenSender:
+        def should_send_kv_chunk(self, num_pages, last_chunk):
+            raise RuntimeError("sender unavailable")
+
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.disaggregation.fake.conn",
+        SimpleNamespace(FakeKVSender=BrokenSender),
+    )
+    assert not compat.standin_kv_freed()
+    assert "RuntimeError: sender unavailable" in caplog.text
+
+
 def test_auto_selects_the_prefill_ladder_only_with_kv_reclamation(monkeypatch, caplog):
     from smg_grpc_servicer.sglang import compat
 
@@ -1870,7 +1900,10 @@ def test_auto_selects_the_prefill_ladder_only_with_kv_reclamation(monkeypatch, c
     caplog.clear()
     auto_on_inputs = sglang_warmup.warmup_inputs(args, facts)
     assert auto_on_inputs.prefill_only is True and auto_on_inputs.prefill_only_step is True
-    assert "full prefill ladder enabled" in caplog.text and "frees stand-in KV slots" in caplog.text
+    assert (
+        "full prefill ladder enabled" in caplog.text
+        and "accepts an empty final KV chunk" in caplog.text
+    )
     auto_plan = plan_warmup(auto_on_inputs, "fast")
     assert not any(s.kind == "decode" for s in auto_plan.steps)
     assert any(s.name == "prefill 65 tokens" for s in auto_plan.steps)
@@ -1893,7 +1926,7 @@ def test_auto_selects_the_prefill_ladder_only_with_kv_reclamation(monkeypatch, c
     caplog.clear()
     auto_off = plan_warmup(sglang_warmup.warmup_inputs(args, facts), "fast")
     assert [s.name for s in auto_off.steps] == ["prefill 8 tokens"]
-    assert "not confirmed to free stand-in KV slots" in caplog.text
+    assert "empty final KV chunk support unconfirmed" in caplog.text
     forced_on = plan_warmup(sglang_warmup.warmup_inputs(args, facts, prefill_step="on"), "fast")
     assert any(s.name == "prefill 4096 tokens" for s in forced_on.steps)
     assert any(s.name == "prefill batch 4x65 tokens" for s in forced_on.steps)
@@ -1982,6 +2015,7 @@ def test_the_sglang_inputs_come_from_the_server_arguments_and_the_facts(monkeypa
     # An aggregated engine of two ranks plans both on the wire that pins; on
     # the Python servicer's wire, which forwards no pin, the plan is one
     # rank's and a WARNING says the other rank pays the first-time cost.
+    caplog.clear()
     caplog.set_level(logging.WARNING, logger="smg_grpc_servicer.sglang.warmup")
     assert sglang_warmup.warmup_inputs(SimpleNamespace(dp_size=2), facts).data_parallel_size == 2
     assert not caplog.records

@@ -1114,6 +1114,7 @@ def test_managed_launcher_resolves_server_args_for_warmup_after_kv_events_defaul
     facts = {"is_generation": True, "max_context_length": 4096, "vocab_size": 32000}
 
     managed = epd_launcher.launcher({"role": "prefill"})
+    monkeypatch.delenv(managed.kv_events_env, raising=False)
     # kv_events_default mutates kv_events_config while args are still unsealed.
     assert managed.kv_events_default(args) is not None
     assert args.kv_events_config is not None
