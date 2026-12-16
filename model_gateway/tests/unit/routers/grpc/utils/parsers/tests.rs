@@ -998,16 +998,11 @@ fn v41_parser_is_armed_the_way_the_prompt_was_rendered() {
     assert!(armed_like_the_prompt(serde_json::json!({})));
 }
 
-/// A chat template of DeepSeek-V4.1-Flash-1214's shape renders through
-/// Jinja: it checks `thinking` first, then `enable_thinking`, and sets its
-/// `"thinking"` / `"chat"` mode from the one given. The gateway reads either
-/// kwarg as the template does: `thinking: false` and `enable_thinking:
-/// false` each render chat mode and leave the parser unarmed, and no kwarg
-/// renders the template's default, thinking.
-#[test]
-fn a_template_checking_thinking_then_enable_thinking_is_read_as_it_renders() {
-    use crate::routers::grpc::utils::process_chat_messages;
-
+/// A Jinja-rendered tokenizer over a chat template of
+/// DeepSeek-V4.1-Flash-1214's shape: it checks `thinking` first, then
+/// `enable_thinking`, then `reasoning_effort`, and sets its `"thinking"` /
+/// `"chat"` mode from the one given.
+fn v41_1214_shaped_template() -> (tempfile::TempDir, llm_tokenizer::HuggingFaceTokenizer) {
     let template = r#"{%- if thinking_mode is not defined -%}
     {%- if thinking is defined and thinking is not none -%}
         {%- set thinking_mode = "thinking" if thinking else "chat" -%}
@@ -1033,6 +1028,20 @@ fn a_template_checking_thinking_then_enable_thinking_is_read_as_it_renders() {
         dir.path().join("tokenizer.json").to_str().unwrap(),
     )
     .unwrap();
+    (dir, tokenizer)
+}
+
+/// A chat template of DeepSeek-V4.1-Flash-1214's shape renders through
+/// Jinja: it checks `thinking` first, then `enable_thinking`, and sets its
+/// `"thinking"` / `"chat"` mode from the one given. The gateway reads either
+/// kwarg as the template does: `thinking: false` and `enable_thinking:
+/// false` each render chat mode and leave the parser unarmed, and no kwarg
+/// renders the template's default, thinking.
+#[test]
+fn a_template_checking_thinking_then_enable_thinking_is_read_as_it_renders() {
+    use crate::routers::grpc::utils::process_chat_messages;
+
+    let (_dir, tokenizer) = v41_1214_shaped_template();
     assert_eq!(
         tokenizer.thinking_key_name(),
         Some(ThinkingKeyName::Thinking)
@@ -1066,6 +1075,62 @@ fn a_template_checking_thinking_then_enable_thinking_is_read_as_it_renders() {
             chat_reasoning_starts_in_prefill(&request, &tokenizer),
             thinks,
             "{kwargs}: prompt {prompt:?}"
+        );
+    }
+}
+
+/// On that template an explicit `enable_thinking` is the client's switch
+/// over the request-level ones (`reasoning_effort`, the typed `thinking`):
+/// the gateway reads it as the alias of the template's `thinking`, and the
+/// render does not hand the template a `thinking` value against it, so the
+/// prompt and the parser agree. Without it the request-level switch decides
+/// both.
+#[test]
+fn an_explicit_enable_thinking_is_read_over_the_request_level_switch() {
+    use crate::routers::grpc::utils::process_chat_messages;
+
+    let (_dir, tokenizer) = v41_1214_shaped_template();
+    for (fields, thinks) in [
+        (
+            serde_json::json!({
+                "reasoning_effort": "none",
+                "chat_template_kwargs": {"enable_thinking": true}
+            }),
+            true,
+        ),
+        (
+            serde_json::json!({
+                "thinking": {"type": "disabled"},
+                "chat_template_kwargs": {"enable_thinking": true}
+            }),
+            true,
+        ),
+        (
+            serde_json::json!({
+                "reasoning_effort": "high",
+                "chat_template_kwargs": {"enable_thinking": false}
+            }),
+            false,
+        ),
+        (serde_json::json!({"reasoning_effort": "none"}), false),
+    ] {
+        let mut body = serde_json::json!({
+            "model": "served-under-an-opaque-name",
+            "messages": [{"role": "user", "content": "q"}],
+        });
+        body.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        let request: ChatCompletionRequest = serde_json::from_value(body).expect("chat request");
+        let prompt = process_chat_messages(&request, &tokenizer, None)
+            .expect("render")
+            .text;
+        let tail = if thinks { "<A><think>" } else { "<A></think>" };
+        assert!(prompt.ends_with(tail), "{fields}: {prompt}");
+        assert_eq!(
+            chat_reasoning_starts_in_prefill(&request, &tokenizer),
+            thinks,
+            "{fields}: prompt {prompt:?}"
         );
     }
 }

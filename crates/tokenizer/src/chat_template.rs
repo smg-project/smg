@@ -5277,13 +5277,20 @@ impl ChatTemplateState {
         // Apply the resolved thinking preference under the template's own toggle
         // key (`enable_thinking` vs `thinking`, per detection). Skip entirely
         // (no clone) when the caller already set that key explicitly — the
-        // explicit value wins.
+        // explicit value wins. A boolean `enable_thinking` on a template that
+        // takes it as its `thinking` switch's alias is the caller's explicit
+        // value too: the template reads it where `thinking` is not given, as
+        // the gateway's parser arming does.
         if let (Some(thinking), Some(key)) = (params.thinking, self.thinking_key_name) {
             let kwarg_key = key.as_kwarg();
-            if params
-                .template_kwargs
-                .is_none_or(|k| !k.contains_key(kwarg_key))
-            {
+            let explicit = params.template_kwargs.is_some_and(|kwargs| {
+                kwargs.contains_key(kwarg_key)
+                    || (self.takes_enable_thinking_alias()
+                        && kwargs
+                            .get("enable_thinking")
+                            .is_some_and(serde_json::Value::is_boolean))
+            });
+            if !explicit {
                 let mut kwargs = params.template_kwargs.cloned().unwrap_or_default();
                 kwargs.insert(kwarg_key.to_string(), key.value(thinking));
                 let params = ChatTemplateParams {

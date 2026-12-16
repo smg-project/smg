@@ -2911,6 +2911,20 @@ fn a_template_with_thinking_and_chat_modes_takes_the_boolean() {
             )
             .expect("the template renders the switch");
         assert_eq!(out, rendered, "{thinking}");
+        // A boolean `enable_thinking` the caller set is not overruled by the
+        // resolved preference: no `thinking` is handed against it.
+        let kwargs = HashMap::from([("enable_thinking".to_string(), serde_json::json!(thinking))]);
+        let out = state
+            .apply(
+                &[],
+                ChatTemplateParams {
+                    template_kwargs: Some(&kwargs),
+                    thinking: Some(!thinking),
+                    ..Default::default()
+                },
+            )
+            .expect("the template renders the switch");
+        assert_eq!(out, rendered, "enable_thinking {thinking}");
     }
 }
 
