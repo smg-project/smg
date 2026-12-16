@@ -65,8 +65,6 @@ pub(crate) const CLIP_MEAN: [f64; 3] = [0.48145466, 0.4578275, 0.40821073];
 /// CLIP normalization std values used by LLaVA models.
 pub(crate) const CLIP_STD: [f64; 3] = [0.26862954, 0.26130258, 0.27577711];
 
-/// The reference processor's default grid pinpoints, `[[336, 672], [672, 336],
-/// [672, 672], [1008, 336], [336, 1008]]` as `[height, width]`, here as
 /// Maximum batch pixel count written directly from `LlavaTransforms::table`
 /// for `bfloat16` (above this, converting the 768-entry stack table once in a
 /// vectorizable loop beats per-pixel scalar rounding).
@@ -77,6 +75,8 @@ const DIRECT_BF16_MAX_PIXELS: usize = 64;
 /// does no more conversions than populating a 768-entry stack table.
 const DIRECT_F16_MAX_PIXELS: usize = 256;
 
+/// The reference processor's default grid pinpoints, `[[336, 672], [672, 336],
+/// [672, 672], [1008, 336], [336, 1008]]` as `[height, width]`, here as
 /// `(width, height)` in the same order: an image that fits several pinpoints
 /// with the same effective and wasted resolution takes the first of them.
 const DEFAULT_GRID_PINPOINTS: [(u32, u32); 5] =

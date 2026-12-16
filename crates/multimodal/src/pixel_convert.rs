@@ -109,10 +109,6 @@ pub(crate) fn write_f32(
     write_u32(dst, src, block, tables);
 }
 
-/// The converter of one normalization to one wire dtype, decided once per
-/// image for the one-pass writers (the patch layout and the normalization
-/// together): the vector formula where it reproduces the tables, the tables
-/// otherwise. `None` for the `uint8` wire, which has nothing to convert.
 /// Converts one 256-entry `f32` channel table into little-endian `bfloat16`
 /// bytes, vectorized on x86-64 AVX2.
 #[cfg_attr(
@@ -125,6 +121,10 @@ fn write_bf16_table_channel(dst: &mut [[u8; 2]; 256], src: &[f32; 256]) {
     }
 }
 
+/// The converter of one normalization to one wire dtype, decided once per
+/// image for the one-pass writers (the patch layout and the normalization
+/// together): the vector formula where it reproduces the tables, the tables
+/// otherwise. `None` for the `uint8` wire, which has nothing to convert.
 #[derive(Debug)]
 pub(crate) enum WireWriter {
     Half {
