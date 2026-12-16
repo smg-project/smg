@@ -964,6 +964,8 @@ fn floor_declared_rank_count(worker: &Arc<dyn Worker>, load: &mut WorkerLoadResp
 #[derive(Default)]
 struct MergedPoll {
     pushed: usize,
+    /// Rows with a polled window but an already judged push's pressure.
+    copied_pressure: usize,
     dropped_from_verdict: bool,
 }
 
@@ -2355,9 +2357,10 @@ impl<G: Generation> WorkerMonitor<G> {
         if clear_floor && !width.pinned {
             for (row, s) in file.report.loads.iter().zip(&file.samples) {
                 if width.mask & rank_bit(row.dp_rank) != 0
-                    && matches!(s.width, RowWidth::Unknown(n) if n > poll_target)
+                    && s.width.pushed_floor() > poll_target
                     && s.pushed_sample_at.is_some_and(|at| at < asked)
-                    && s.keeps_rank(version, status(&row.dp_rank, s).0)
+                    && (matches!(s.width, RowWidth::Unknown(_))
+                        || !s.keeps_rank(version, status(&row.dp_rank, s).0))
                     && !s
                         .explicit_width
                         .is_some_and(|(n, at)| at >= asked && n >= s.width.pushed_floor())
@@ -2378,6 +2381,7 @@ impl<G: Generation> WorkerMonitor<G> {
         };
         let listed = load.loads.len();
         let mut pushed = 0;
+        let mut copied_pressure = 0;
         let mut excluded = false;
         // A versioned writer must not count the same pushes twice. Keep
         // the previous decision across pruning so we can detect a change.
@@ -2412,17 +2416,18 @@ impl<G: Generation> WorkerMonitor<G> {
                     // batch publication. The transport margin can backdate
                     // it across the cutoff. Keep the newer queue and KV
                     // pressure while taking capacity from the poll.
-                    if newer
+                    let keep_pressure = newer
                         && obsolete
-                        && !sample.rejected
+                        && sample.counts_for_verdict(version)
                         && !row.is_placeholder
                         && !polled_row.is_placeholder
                         && sample.belongs_to(version)
                         && sample.pushed_sample_at.is_some_and(|at| {
                             at.checked_add(PUSHED_ONE_WAY_MARGIN)
                                 .is_some_and(|end| end > received)
-                        })
-                    {
+                        });
+                    if keep_pressure {
+                        copied_pressure += 1;
                         polled_row.num_waiting_reqs = row.num_waiting_reqs;
                         polled_row.num_waiting_uncached_tokens = row.num_waiting_uncached_tokens;
                         polled_row.num_total_reqs = polled_row
@@ -2444,6 +2449,9 @@ impl<G: Generation> WorkerMonitor<G> {
                         row_width(sample.width),
                         clear_floor,
                     );
+                    if keep_pressure {
+                        next.clear_counted = sample.clear_counted;
+                    }
                     // Even a matching advertisement can corroborate a
                     // later remap before KV profiling completes.
                     if clear_floor {
@@ -2555,7 +2563,7 @@ impl<G: Generation> WorkerMonitor<G> {
             excluded || retired_voter || departed
         } else {
             (retired_voter || departed)
-                && pushed == load.loads.len()
+                && pushed + copied_pressure == load.loads.len()
                 && prior_verdict.is_some_and(|before| {
                     before
                         != classic_sink::overload_vote(thresholds, &file.for_verdict(load, version))
@@ -2579,6 +2587,7 @@ impl<G: Generation> WorkerMonitor<G> {
         }
         MergedPoll {
             pushed,
+            copied_pressure,
             dropped_from_verdict: rejudge,
         }
     }

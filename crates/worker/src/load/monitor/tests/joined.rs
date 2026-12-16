@@ -484,6 +484,7 @@ async fn rank_width_a_versioned_writer_needs_at_least_one_surviving_reading() {
     file.samples[0].verdict_excluded = true;
     let merged = MergedPoll {
         pushed: 1,
+        copied_pressure: 0,
         dropped_from_verdict: true,
     };
     let sink = monitor.classic.as_ref().unwrap();
