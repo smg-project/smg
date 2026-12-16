@@ -10028,18 +10028,21 @@ fn the_run_bound_refuses_the_stores_a_walk_slot_by_slot_refuses() {
     }
 }
 
-/// Which walks ask by the folded key read and compare, counted where they
-/// run (`ShortPieceKey::at_folded`, `ShortPieceKey::in_window`,
-/// `Entry::holds`): over every shape, on an all-ASCII text and on one whose
-/// units go by blocks, each encoded twice, with the thread's table as it
-/// grows and again past [`ASK_AHEAD_SLOTS`]. `encode_single_stage`, the
-/// uncased block walk, and the chain walk read by the folded form and, on a
-/// text they have encoded before, compare by `Entry::holds`; the uncased walk
-/// that asks ahead reads by the folded form and compares by the masked
-/// compare; the cased block walk, the cased walk that asks ahead, and every
-/// walk not tagged do neither. Every tagged walk is reached.
+/// Which byte-level walks in [`shapes()`] ask by the folded key read and
+/// compare, counted where they run (`ShortPieceKey::at_folded`,
+/// `ShortPieceKey::in_window`, `Entry::holds`): over every byte-level shape,
+/// on an all-ASCII text and on one whose units go by blocks, each encoded
+/// twice, with the thread's table as it grows and again past
+/// [`ASK_AHEAD_SLOTS`]. `encode_single_stage`, the uncased block walk, and the
+/// chain walk read by the folded form and, on a text they have encoded before,
+/// compare by `Entry::holds`; the uncased walk that asks ahead reads by the
+/// folded form and compares by the masked compare; the cased block walk, the
+/// cased walk that asks ahead, and every untagged byte-level walk do neither
+/// (SentencePiece units are not in `shapes()`, and their untagged
+/// `tokenize_raw_piece` loop reads by `in_window` and compares by `lookup`).
+/// Every tagged walk is reached.
 #[test]
-fn only_the_single_stage_and_uncased_block_walks_ask_by_the_folded_forms() {
+fn which_walks_ask_by_the_folded_forms() {
     let mut state = 0x5C0F_E000_0000_0001u64;
     // Stretches of ASCII, so a unit is cut by blocks; not all ASCII, so
     // the lean scan does not take it.

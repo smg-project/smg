@@ -2279,9 +2279,15 @@ mod tests {
         assert!(!shrunk.keep(stale, &inline_entry));
     }
 
+    /// `ShortPieceKey::in_window` accepts lengths `1..=15` with at least 16
+    /// bytes remaining (rejecting empty, reversed, wrapped, `>= 16`-byte, and
+    /// tail ranges) and masks bytes past `end`; `ShortPieceTable::lookup_inline`
+    /// returns inline ids for `1..=4`, `Err(None)` for spilled entries, and
+    /// rejects every same-`(slot, tag)` colliding near-key differing in the
+    /// last byte, ASCII case, length alone (with a trailing zero byte), or a
+    /// prefix, forcing `Entry::holds` to decide each refusal.
     #[test]
     fn in_window_length_bounds_and_lookup_inline_folded_compare() {
-        // 1. Every length 0..=40, reversed range, wrap-around, and window-tail border.
         let mut buf = [0u8; 64];
         for (i, b) in buf.iter_mut().enumerate() {
             *b = b'a' + (i % 26) as u8;
@@ -2298,7 +2304,6 @@ mod tests {
                     ShortPieceKey::of(&buf[4..4 + len]),
                     "in_window len={len}"
                 );
-                // Changing bytes past `end` inside the 16-byte window must not change the key.
                 let mut mutated = buf;
                 mutated[4 + len] ^= 0x5A;
                 assert_eq!(
@@ -2310,7 +2315,6 @@ mod tests {
                 assert_eq!(got, None, "in_window out-of-range len={len}");
             }
         }
-        // Tail border: 15 bytes remaining -> None; 16 bytes remaining -> Some.
         assert_eq!(ShortPieceKey::in_window(&buf[..15], 0, 1), None);
         assert_eq!(
             ShortPieceKey::in_window(&buf[..16], 0, 1),
@@ -2322,28 +2326,18 @@ mod tests {
         );
         assert_eq!(ShortPieceKey::in_window(&buf[..16], 0, 16), None);
 
-        // 2. lookup_inline across inline counts (1..=4), spill (5), misses,
-        // and near-keys differing in last byte, length alone, case, and prefix.
         let mut table = ShortPieceTable::for_entries(64);
-        let p15 = b"abcdefghijklmno"; // 15 bytes
-        let p15_last = b"abcdefghijklmnp"; // differs only in byte 14 (last byte)
-        let p8 = b"abcdefgh"; // 8 bytes
-        let p8_last = b"abcdefgi"; // differs only in byte 7
-        let p8_case = b"Abcdefgh"; // differs only in case
-        let p8_null = b"abcdefgh\0"; // differs only in length (+ trailing NUL)
-        let p15_prefix = b"abcdefghijklmn"; // 14-byte prefix of p15
+        assert_eq!(table.slots(), 128);
         let spilled = b"spilled_piece";
-
-        assert!(table.insert(key(p15), &[101], 64));
-        assert!(table.insert(key(p8), &[201, 202], 64));
+        assert!(table.insert(key(b"one"), &[101], 64));
+        assert!(table.insert(key(b"two2"), &[201, 202], 64));
         assert!(table.insert(key(b"tri"), &[301, 302, 303], 64));
         assert!(table.insert(key(b"quad"), &[401, 402, 403, 404], 64));
         assert!(table.insert(key(spilled), &[501, 502, 503, 504, 505], 64));
 
-        // Hits return exact inline ids.
         for &(piece, expected) in &[
-            (&p15[..], &[101u32][..]),
-            (&p8[..], &[201, 202][..]),
+            (&b"one"[..], &[101u32][..]),
+            (&b"two2"[..], &[201, 202][..]),
             (&b"tri"[..], &[301, 302, 303][..]),
             (&b"quad"[..], &[401, 402, 403, 404][..]),
         ] {
@@ -2352,7 +2346,6 @@ mod tests {
             assert_eq!(out, expected);
         }
 
-        // Spilled entry returns Err(None) without appending.
         let mut out = Vec::new();
         assert!(matches!(
             table.lookup_inline(key(spilled), &mut out),
@@ -2360,84 +2353,77 @@ mod tests {
         ));
         assert!(out.is_empty());
 
-        // Near-keys must miss (Err(Some(vacancy))), never matching the stored entry.
-        for near in [
-            &p15_last[..],
-            &p8_last[..],
-            &p8_case[..],
-            &p8_null[..],
-            &p15_prefix[..],
-        ] {
+        // Verified same-(slot, tag) pairs in the 128-slot table so every
+        // lookup_inline miss hits `found == tag` and exercises `Entry::holds`:
+        // 15-byte last byte only, 8-byte last byte only, single ASCII character
+        // case only, length alone (extra byte is 0x00), and 14-byte prefix.
+        type CollidingPair<'a> = (&'a str, &'a [u8], &'a [u8], (usize, u8));
+        let colliding_pairs: &[CollidingPair<'_>] = &[
+            (
+                "15-byte last byte",
+                b"yerspvovijklmnl",
+                b"yerspvovijklmnu",
+                (56, 183),
+            ),
+            ("8-byte last byte", b"q000003!", b"q000003C", (91, 140)),
+            (
+                "single-char ASCII case",
+                b"b!b3Zp{5(~J+Rn1",
+                b"b!b3ZP{5(~J+Rn1",
+                (70, 158),
+            ),
+            (
+                "length alone (trailing NUL)",
+                b"\x1d]\xb6\x8b\xfa\xfc\xd8\xf5",
+                b"\x1d]\xb6\x8b\xfa\xfc\xd8\xf5\x00",
+                (13, 176),
+            ),
+            (
+                "14-byte prefix",
+                b"aivbfzhzszvedh",
+                b"aivbfzhzszvedhz",
+                (94, 241),
+            ),
+        ];
+
+        for (i, &(label, stored, near, expected_home)) in colliding_pairs.iter().enumerate() {
+            let stored_k = key(stored);
+            let near_k = key(near);
+            assert_eq!(
+                table.first_slot(stored_k),
+                expected_home,
+                "{label}: stored home mismatch"
+            );
+            assert_eq!(
+                table.first_slot(near_k),
+                expected_home,
+                "{label}: near-key must share slot and tag"
+            );
+            let stored_id = 1000 + (i as u32) * 2;
+            let near_id = stored_id + 1;
+            assert!(table.insert(stored_k, &[stored_id], 64));
+
             let mut out = Vec::new();
             assert!(
-                matches!(table.lookup_inline(key(near), &mut out), Err(Some(_))),
-                "near-key {near:?} must miss"
+                matches!(table.lookup_inline(near_k, &mut out), Err(Some(_))),
+                "{label}: same-(slot, tag) near-key must miss in lookup_inline"
             );
             assert!(out.is_empty());
-        }
 
-        // 3. Forced same-slot + same-tag collision: a distinct key sharing both
-        // home slot and 7-bit tag with a stored key must miss (kills Entry::holds
-        // returning true on hash/tag match alone, and kills ignoring the last byte).
-        let base_key = key(p15);
-        let target = table.first_slot(base_key);
-        let mut colliding_last = None;
-        let mut colliding_other = None;
-        for b14 in 0..=255u8 {
-            if b14 == p15[14] {
-                continue;
-            }
-            let mut cand = *p15;
-            cand[14] = b14;
-            let ck = key(&cand);
-            if table.first_slot(ck) == target {
-                colliding_last = Some(ck);
-                break;
-            }
-        }
-        // Search over 4-byte suffixes for a guaranteed same-(slot, tag) collision.
-        for n in 0u32..500_000 {
-            let mut cand = *p15;
-            let nb = n.to_le_bytes();
-            cand[11] = nb[0];
-            cand[12] = nb[1];
-            cand[13] = nb[2];
-            cand[14] = nb[3];
-            if &cand == p15 {
-                continue;
-            }
-            let ck = key(&cand);
-            if table.first_slot(ck) == target {
-                colliding_other = Some(ck);
-                break;
-            }
-        }
-        let ck = colliding_other.expect("same-(slot, tag) collision found in 64-slot table");
-        let mut out = Vec::new();
-        assert!(
-            matches!(table.lookup_inline(ck, &mut out), Err(Some(_))),
-            "same-(slot, tag) colliding key must not hit stored entry"
-        );
-        assert!(out.is_empty());
-        // Insert colliding key and verify both keys retrieve their own distinct ids.
-        assert!(table.insert(ck, &[999], 64));
-        let mut o1 = Vec::new();
-        let mut o2 = Vec::new();
-        assert!(table.lookup_inline(base_key, &mut o1).is_ok());
-        assert!(table.lookup_inline(ck, &mut o2).is_ok());
-        assert_eq!(o1, [101]);
-        assert_eq!(o2, [999]);
-        if let Some(cl) = colliding_last {
-            let mut o3 = Vec::new();
-            assert!(matches!(table.lookup_inline(cl, &mut o3), Err(Some(_))));
-        }
+            let entry = table.entries[expected_home.0];
+            assert!(entry.holds(stored_k), "{label}: entry must hold stored key");
+            assert!(
+                !entry.holds(near_k),
+                "{label}: entry must reject near-key directly"
+            );
 
-        // Also pin Entry::holds directly on keys differing only in the last byte
-        // (byte 14 of a 15-byte key) and on length alone (kills M3 ignoring last byte).
-        let (slot15, _) = table.first_slot(base_key);
-        let entry15 = table.entries[slot15];
-        assert!(entry15.holds(base_key));
-        assert!(!entry15.holds(key(p15_last)));
-        assert!(!entry15.holds(key(p15_prefix)));
+            assert!(table.insert(near_k, &[near_id], 64));
+            let mut o_stored = Vec::new();
+            let mut o_near = Vec::new();
+            assert!(table.lookup_inline(stored_k, &mut o_stored).is_ok());
+            assert!(table.lookup_inline(near_k, &mut o_near).is_ok());
+            assert_eq!(o_stored, [stored_id], "{label}: stored ids");
+            assert_eq!(o_near, [near_id], "{label}: near-key ids");
+        }
     }
 }
