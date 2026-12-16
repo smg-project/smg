@@ -243,7 +243,13 @@ pub(crate) async fn retrieve_model_with(
 ) -> Response {
     let canonical = registry.resolve_model_alias(model_id);
     let wanted = canonical.as_deref().unwrap_or(model_id);
-    let card = indexed_card(registry, wanted);
+    let fleet = registry.global_generation();
+    let card = fleet
+        .routing()
+        .served_cards()
+        .card(wanted)
+        .cloned()
+        .or_else(|| indexed_card(registry, wanted));
     let shape = ModelShape::from_headers(headers);
     match card {
         Some(card) => shape.single(card),
@@ -306,7 +312,8 @@ fn bearer_token(headers: &HeaderMap) -> Option<String> {
 }
 
 /// The self-hosted card of model `id` in the live model index, which a batch writes before it
-/// publishes the fleet: the name and its card come from the one source alias resolution reads.
+/// publishes the fleet. Retrieval and listing read the published card first and this one only
+/// for an id the fleet has no card of, so both answer an id with one card.
 fn indexed_card(registry: &WorkerRegistry, id: &str) -> Option<ModelCard> {
     registry
         .model_generation(id)?
@@ -315,25 +322,26 @@ fn indexed_card(registry: &WorkerRegistry, id: &str) -> Option<ModelCard> {
 }
 
 /// List cards first, then their routable aliases so clients can discover each name they can use.
-/// Each group comes sorted by id: registry order varies and cursors must work across replicas.
+/// Sort each group by id because registry order varies and cursors must work across replicas.
 /// List an alias only under the model it resolves to. This excludes registered ids, losing
 /// claims to a contested alias and the reserved wildcard.
-/// An alias a batch has registered as a model is listed with that model's card until the batch
-/// publishes it.
+/// An alias a batch has registered as a model is listed among the cards, with that model's card,
+/// before the batch publishes it, where it stands after.
 fn listed_cards(registry: &WorkerRegistry, fleet: &RoutingSnapshot) -> Vec<ModelCard> {
     let served = fleet.served_cards();
     let mut cards = served.cards().to_vec();
-    let mut aliases: Vec<_> = served
-        .aliases()
-        .filter_map(
-            |(id, alias)| match registry.resolve_model_alias(&alias.id) {
-                Some(resolved) => (*resolved == *id).then(|| alias.clone()),
-                None if served.card(&alias.id).is_none() => indexed_card(registry, &alias.id),
-                None => None,
-            },
-        )
-        .collect();
-    aliases.dedup_by(|a, b| a.id == b.id);
+    let mut aliases = Vec::new();
+    for (id, alias) in served.aliases() {
+        match registry.resolve_model_alias(&alias.id) {
+            Some(resolved) if *resolved == *id => aliases.push(alias.clone()),
+            None if served.card(&alias.id).is_none() => {
+                cards.extend(indexed_card(registry, &alias.id));
+            }
+            _ => {}
+        }
+    }
+    cards.sort_by(|a, b| a.id.cmp(&b.id));
+    cards.dedup_by(|a, b| a.id == b.id);
     cards.extend(aliases);
     cards
 }

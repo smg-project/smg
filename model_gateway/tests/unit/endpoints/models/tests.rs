@@ -949,12 +949,60 @@ async fn a_name_a_batch_registers_a_model_under_answers_it_throughout() {
             retrieve_model_with(&registry, &HeaderMap::new(), "m", rid()).await,
             list().await,
         );
+        let mut orders = Vec::new();
         for (when, (found, listed)) in [("during", during), ("after", after)] {
             let case = format!("{when} the batch, {claimants:?}, refreshed: {refreshed}");
             assert_eq!(json_of(found).await["id"], "m", "{case}");
             let listed = json_of(listed).await;
-            let named_m = listed_ids(&listed).into_iter().filter(|&id| id == "m");
-            assert_eq!(named_m.count(), 1, "{case}: {listed}");
+            let ids: Vec<String> = listed_ids(&listed).into_iter().map(str::to_owned).collect();
+            assert_eq!(
+                ids.iter().filter(|&id| id == "m").count(),
+                1,
+                "{case}: {listed}"
+            );
+            orders.push(ids);
+        }
+        assert_eq!(
+            orders[0], orders[1],
+            "{claimants:?}, refreshed: {refreshed}"
+        );
+    }
+}
+
+/// Every card the list shows is the card its id retrieves: after a refresh renames a self-hosted
+/// model, and where replicas register different cards of one id.
+#[tokio::test]
+async fn every_listed_card_is_the_card_its_id_retrieves() {
+    let renamed = WorkerRegistry::new();
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://renamed.invalid:8000")
+            .models(vec![ModelCard::new("qwen")])
+            .health_config(no_health_check())
+            .build(),
+    );
+    renamed.register(Arc::clone(&worker)).expect("register");
+    assert!(renamed.refresh_models(&worker, vec![ModelCard::new("llama")]));
+    let replicas = WorkerRegistry::new();
+    for replica in 1..=8u32 {
+        let card = ModelCard::new("m").with_context_length(1_024 * replica);
+        register_worker(
+            &replicas,
+            &format!("http://replica-{replica}.invalid:8000"),
+            vec![card],
+        );
+    }
+
+    // The Messages shape shows each card's context length, which the replicas' cards differ by.
+    let page = Default::default();
+    let mut messages = HeaderMap::new();
+    messages.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+    for (case, registry) in [("renamed", renamed), ("replicas", replicas)] {
+        let listed = registry_models_response(&registry, ModelShape::Anthropic, &page, rid()).await;
+        let listed = json_of(listed).await;
+        for entry in listed["data"].as_array().expect("a list") {
+            let id = entry["id"].as_str().expect("an id");
+            let found = retrieve_model_with(&registry, &messages, id, rid()).await;
+            assert_eq!(json_of(found).await, *entry, "{case}: {id}");
         }
     }
 }
@@ -1459,6 +1507,39 @@ async fn the_models_endpoints_read_the_served_cards_not_the_fleet() {
         reads_of_one_lookup_and_two_listings(512).await,
         reads_of_one_lookup_and_two_listings(8).await
     );
+}
+
+/// A lookup of a model a cardless self-hosted worker serves reads none of the
+/// model's external replicas, however many it has.
+#[tokio::test]
+async fn a_lookup_reads_no_external_replica_beside_a_cardless_self_hosted_worker() {
+    async fn reads_of_one_lookup(replicas: u16) -> usize {
+        let registry = WorkerRegistry::new();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let cardless = BasicWorkerBuilder::new("http://127.0.0.1:19999")
+            .label("model_id", "m")
+            .health_config(no_health_check())
+            .build();
+        registry
+            .register(counted(cardless, Arc::clone(&reads)))
+            .expect("register");
+        for port in 20000..20000 + replicas {
+            let inner = BasicWorkerBuilder::new(format!("http://127.0.0.1:{port}"))
+                .runtime_type(RuntimeType::External)
+                .models(vec![ModelCard::new("m")])
+                .health_config(no_health_check())
+                .build();
+            registry
+                .register(counted(inner, Arc::clone(&reads)))
+                .expect("register");
+        }
+        reads.store(0, Ordering::Relaxed);
+        let found = retrieve_model_with(&registry, &HeaderMap::new(), "m", rid()).await;
+        assert_eq!(found.status(), StatusCode::NOT_FOUND);
+        reads.load(Ordering::Relaxed)
+    }
+
+    assert_eq!(reads_of_one_lookup(512).await, reads_of_one_lookup(8).await);
 }
 
 /// A lookup of an alias two external models claim reads none of the

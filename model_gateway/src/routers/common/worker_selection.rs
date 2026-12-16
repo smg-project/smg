@@ -271,13 +271,13 @@ impl<'a> WorkerSelector<'a> {
             .any(|worker| worker.is_healthy())
     }
 
-    /// Only include workers the router takes, so a caller's key stays
-    /// within its provider.
+    /// Only include workers whose reached provider the router takes, as the
+    /// models listing does, so a caller's key stays within its provider.
     fn external_model_workers(&self, router: Option<&ExternalRouterSpec>) -> Vec<Arc<dyn Worker>> {
         self.registry
             .global_generation()
             .routing()
-            .external_naming(|provider| router.is_none_or(|router| router.takes(provider)))
+            .external_reaching(|provider| router.is_none_or(|router| router.takes(provider)))
             .filter(|worker| worker.is_healthy())
             .cloned()
             .collect()
@@ -398,7 +398,10 @@ async fn refresh_worker_models(
 mod tests {
     use openai_protocol::worker::{WorkerSpec, WorkerStatus};
     use smg_external_router::known;
-    use smg_worker::{identity::basic::WorkerType, test_support::no_health_check};
+    use smg_worker::{
+        identity::basic::{RuntimeType, WorkerType},
+        test_support::no_health_check,
+    };
 
     use super::*;
     use crate::routers::{
@@ -499,29 +502,32 @@ mod tests {
         }
     }
 
-    /// A worker naming no provider is taken by the fallback router and by
-    /// its URL's provider's router, whatever the other workers' status.
+    /// A worker naming no provider is taken by the fallback router and, if
+    /// external, by its URL's provider's router, whatever the other workers'
+    /// status.
     #[tokio::test]
     async fn a_router_takes_an_unnamed_worker_by_its_url_whatever_other_workers_status() {
-        let registry = WorkerRegistry::new();
-        let spec: WorkerSpec = serde_json::from_value(serde_json::json!({
-            "url": "https://api.anthropic.com",
-            "runtime_type": "external",
-        }))
-        .expect("worker spec");
-        let anthropic = BasicWorkerBuilder::from_spec(spec).health_config(no_health_check());
-        registry.register_or_replace(Arc::new(anthropic.build()));
-        let openai = provider_worker("http://127.0.0.1:18094", "openai", "gpt-4o");
-        registry.register_or_replace(Arc::clone(&openai));
+        use RuntimeType::{External, Sglang};
+        use WorkerStatus::{NotReady, Ready};
 
-        for (router, status, taken) in [
-            (known::ANTHROPIC, WorkerStatus::Ready, true),
-            (known::ANTHROPIC, WorkerStatus::NotReady, true),
-            (known::OPENAI, WorkerStatus::Ready, true),
-            (known::OPENAI, WorkerStatus::NotReady, true),
-            (known::GEMINI, WorkerStatus::Ready, false),
-            (known::GEMINI, WorkerStatus::NotReady, false),
+        for (runtime, router, status, taken) in [
+            (External, known::ANTHROPIC, Ready, true),
+            (External, known::ANTHROPIC, NotReady, true),
+            (External, known::OPENAI, Ready, true),
+            (External, known::OPENAI, NotReady, true),
+            (External, known::GEMINI, Ready, false),
+            (External, known::GEMINI, NotReady, false),
+            (Sglang, known::ANTHROPIC, Ready, false),
+            (Sglang, known::OPENAI, Ready, true),
+            (Sglang, known::GEMINI, Ready, false),
         ] {
+            let registry = WorkerRegistry::new();
+            let unnamed = BasicWorkerBuilder::new("https://api.anthropic.com")
+                .runtime_type(runtime)
+                .health_config(no_health_check());
+            registry.register_or_replace(Arc::new(unnamed.build()));
+            let openai = provider_worker("http://127.0.0.1:18094", "openai", "gpt-4o");
+            registry.register_or_replace(Arc::clone(&openai));
             openai.set_status(status);
             let picked = WorkerSelector::new(&registry)
                 .select_worker(&SelectWorkerRequest {
@@ -533,7 +539,48 @@ mod tests {
                 .ok();
             let picked = picked.as_ref().map(|worker| worker.url());
             let wanted = taken.then_some("https://api.anthropic.com");
-            assert_eq!(picked, wanted, "{} {status:?}", router.router_id);
+            assert_eq!(
+                picked, wanted,
+                "{runtime:?} {} {status:?}",
+                router.router_id
+            );
+        }
+    }
+
+    /// A miss refreshes the external workers whose reached provider the
+    /// router takes, an unnamed one by its URL's, so a caller's key stays
+    /// within its provider.
+    #[tokio::test]
+    async fn a_miss_refreshes_the_workers_that_reach_the_routers_provider() {
+        let registry = WorkerRegistry::new();
+        for url in ["https://api.anthropic.com", "http://127.0.0.1:18095"] {
+            let unnamed = BasicWorkerBuilder::new(url)
+                .runtime_type(RuntimeType::External)
+                .health_config(no_health_check());
+            registry.register_or_replace(Arc::new(unnamed.build()));
+        }
+        registry.register_or_replace(provider_worker(
+            "http://127.0.0.1:18096",
+            "openai",
+            "gpt-4o",
+        ));
+
+        for (router, wanted) in [
+            (
+                known::OPENAI,
+                &["http://127.0.0.1:18095", "http://127.0.0.1:18096"][..],
+            ),
+            (known::ANTHROPIC, &["https://api.anthropic.com"][..]),
+            (known::GEMINI, &[][..]),
+        ] {
+            let selector = WorkerSelector::new(&registry);
+            let mut refreshed: Vec<_> = selector
+                .external_model_workers(Some(&router))
+                .iter()
+                .map(|worker| worker.url().to_owned())
+                .collect();
+            refreshed.sort();
+            assert_eq!(refreshed, wanted, "{}", router.router_id);
         }
     }
 

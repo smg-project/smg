@@ -143,7 +143,8 @@ pub struct RoutingSnapshot {
     sglang_grpc: [usize; RoutingPool::COUNT],
     scoped: FxHashMap<InferencePoolKey, InferencePoolCounts>,
     several_models: bool,
-    first_self_hosted: Option<usize>,
+    /// The positions of the self-hosted members with a card.
+    carded_self_hosted: Box<[usize]>,
     fleet: FleetLookups,
 }
 
@@ -244,9 +245,15 @@ impl RoutingSnapshot {
                 *first.get_or_insert_with(|| model_id.to_owned()) != model_id
             })
         });
-        let first_self_hosted = members
+        let carded_self_hosted = members
             .iter()
-            .position(|worker| worker.metadata().spec.runtime_type != RuntimeType::External);
+            .enumerate()
+            .filter(|(_, worker)| {
+                worker.metadata().spec.runtime_type != RuntimeType::External
+                    && worker.any_model(&mut |_| true)
+            })
+            .map(|(at, _)| at)
+            .collect();
         Self {
             members,
             pools,
@@ -256,7 +263,7 @@ impl RoutingSnapshot {
             sglang_grpc,
             scoped,
             several_models,
-            first_self_hosted,
+            carded_self_hosted,
             fleet,
         }
     }
@@ -315,13 +322,12 @@ impl RoutingSnapshot {
     }
 
     /// The card of id `model_id` of the first self-hosted member that has
-    /// one. Asked of a model's generation, it reads no external member.
+    /// one. It reads only the self-hosted members with a card.
     pub fn self_hosted_card(&self, model_id: &str) -> Option<ModelCard> {
         let mut card = None;
-        self.members
-            .get(self.first_self_hosted?..)?
+        self.carded_self_hosted
             .iter()
-            .filter(|worker| worker.metadata().spec.runtime_type != RuntimeType::External)
+            .filter_map(|&at| self.members.get(at))
             .any(|worker| {
                 worker.any_model(&mut |candidate| {
                     let hit = candidate.id == model_id;
@@ -378,32 +384,17 @@ impl RoutingSnapshot {
         &self.fleet.served_cards
     }
 
-    /// The external members whose spec names a provider `wanted` takes.
-    /// `wanted` is asked once for each provider the members have.
-    pub fn external_naming(
-        &self,
-        wanted: impl Fn(Option<&ProviderType>) -> bool,
-    ) -> impl Iterator<Item = &Arc<dyn Worker>> {
-        self.external_where(move |providers| wanted(providers.named.as_ref()))
-    }
-
     /// The external members whose reached provider `wanted` takes: the one
-    /// their spec names, else their URL's. Asked as in [`Self::external_naming`].
+    /// their spec names, else their URL's. `wanted` is asked once for each
+    /// provider the members reach.
     pub fn external_reaching(
         &self,
         wanted: impl Fn(Option<&ProviderType>) -> bool,
     ) -> impl Iterator<Item = &Arc<dyn Worker>> {
-        self.external_where(move |providers| wanted(providers.reached.as_ref()))
-    }
-
-    fn external_where(
-        &self,
-        wanted: impl Fn(&Providers) -> bool,
-    ) -> impl Iterator<Item = &Arc<dyn Worker>> {
         self.fleet
             .external
             .iter()
-            .filter(move |(providers, _)| wanted(providers))
+            .filter(move |&(reached, _)| wanted(reached.as_ref()))
             .flat_map(|(_, positions)| positions.iter())
             .filter_map(|&at| self.members.get(at))
     }
@@ -415,18 +406,18 @@ impl RoutingSnapshot {
 struct FleetLookups {
     serving: ServingIndex,
     served_cards: ServedCards,
-    /// The positions of the external members, by their providers: as few
-    /// groups as there are providers, however many members each has.
-    external: Box<[(Providers, Box<[usize]>)]>,
+    /// The positions of the external members, by their reached provider: as
+    /// few groups as there are providers, however many members each has.
+    external: FxHashMap<Option<ProviderType>, Box<[usize]>>,
 }
 
 impl FleetLookups {
     fn of(members: &Workers) -> Self {
-        let mut external = FxHashMap::<Providers, Vec<usize>>::default();
+        let mut external = FxHashMap::<Option<ProviderType>, Vec<usize>>::default();
         for (at, worker) in members.iter().enumerate() {
             let spec = &worker.metadata().spec;
             if spec.runtime_type == RuntimeType::External {
-                external.entry(Providers::of(spec)).or_default().push(at);
+                external.entry(reached_provider(spec)).or_default().push(at);
             }
         }
         Self {
@@ -434,32 +425,26 @@ impl FleetLookups {
             served_cards: ServedCards::of(members),
             external: external
                 .into_iter()
-                .map(|(providers, positions)| (providers, positions.into_boxed_slice()))
+                .map(|(reached, positions)| (reached, positions.into_boxed_slice()))
                 .collect(),
         }
     }
 }
 
-/// The providers of an external worker.
-#[derive(Debug, PartialEq, Eq, Hash)]
-struct Providers {
-    /// The one its spec names.
-    named: Option<ProviderType>,
-    /// The one it reaches: the named one, else its URL's.
-    reached: Option<ProviderType>,
+/// The provider an external worker reaches: the one its spec names, else
+/// its URL's.
+fn reached_provider(spec: &WorkerSpec) -> Option<ProviderType> {
+    spec.provider.clone().or_else(|| url_provider(spec))
 }
 
-impl Providers {
-    fn of(spec: &WorkerSpec) -> Self {
-        let reached = spec
-            .provider
-            .clone()
-            .or_else(|| ProviderType::from_url(&spec.url));
-        Self {
-            named: spec.provider.clone(),
-            reached,
-        }
+/// The provider an external worker's URL reaches, where its spec names none.
+/// A self-hosted worker's host names none: the gateway speaks its engine's
+/// protocol to it, whatever the host.
+fn url_provider(spec: &WorkerSpec) -> Option<ProviderType> {
+    if spec.runtime_type != RuntimeType::External || spec.provider.is_some() {
+        return None;
     }
+    ProviderType::from_url(&spec.url)
 }
 
 /// The positions in the members of the workers that serve each model.
@@ -469,7 +454,7 @@ struct ServingIndex {
     carded: FxHashMap<String, Box<[Server]>>,
     /// The members with no card, which serve any model.
     wildcard: Box<[usize]>,
-    /// The provider of each member's URL, where its spec names none.
+    /// The provider of each external member's URL, where its spec names none.
     by_url: FxHashMap<usize, ProviderType>,
     several_providers: bool,
 }
@@ -481,10 +466,8 @@ impl ServingIndex {
         let mut by_url = FxHashMap::default();
         for (at, worker) in members.iter().enumerate() {
             let spec = &worker.metadata().spec;
-            if spec.provider.is_none() {
-                if let Some(provider) = ProviderType::from_url(&spec.url) {
-                    by_url.insert(at, provider);
-                }
+            if let Some(provider) = url_provider(spec) {
+                by_url.insert(at, provider);
             }
             let mut has_card = false;
             worker.any_model(&mut |card| {
@@ -538,7 +521,7 @@ pub struct ServedAs<'a> {
     /// Its card's for the model, else its spec's: the one the gateway picks
     /// the model's router by.
     named: Option<&'a ProviderType>,
-    /// Its URL's, where its spec names none: the one admission judges it by.
+    /// Its URL's, where it is external and its spec names none.
     by_url: Option<&'a ProviderType>,
 }
 
@@ -584,7 +567,7 @@ impl ServedCards {
         for worker in members.iter() {
             let spec = &worker.metadata().spec;
             if spec.runtime_type == RuntimeType::External {
-                let reached = Providers::of(spec).reached;
+                let reached = reached_provider(spec);
                 external.extend(spec.models.iter().map(|card| {
                     let mut card = card.clone();
                     if card.provider.is_none() {
@@ -994,7 +977,7 @@ mod tests {
     }
 
     #[test]
-    fn the_external_members_are_found_by_the_provider_named_and_reached() {
+    fn the_external_members_are_found_by_the_provider_they_reach() {
         let registry = WorkerRegistry::<RoutingSnapshot>::new();
         for (url, provider) in [
             ("https://api.anthropic.com", None),
@@ -1013,12 +996,12 @@ mod tests {
             urls.sort();
             urls
         };
-        let unnamed = urls(&mut fleet.external_naming(|provider| provider.is_none()));
-        assert_eq!(unnamed, ["http://b:1", "https://api.anthropic.com"]);
+        let unnamed = urls(&mut fleet.external_reaching(|provider| provider.is_none()));
+        assert_eq!(unnamed, ["http://b:1"]);
         let anthropic = Some(&ProviderType::Anthropic);
         let reaching = urls(&mut fleet.external_reaching(|provider| provider == anthropic));
         assert_eq!(reaching, ["https://api.anthropic.com"]);
-        assert_eq!(urls(&mut fleet.external_naming(|_| true)).len(), 3);
+        assert_eq!(urls(&mut fleet.external_reaching(|_| true)).len(), 3);
     }
 
     #[test]
@@ -1052,7 +1035,7 @@ mod tests {
             }
             let fleet = registry.global_generation();
             let asked = std::cell::Cell::new(0);
-            let taken = fleet.external_naming(|provider| {
+            let taken = fleet.external_reaching(|provider| {
                 asked.set(asked.get() + 1);
                 provider == Some(&oci)
             });
