@@ -927,20 +927,24 @@ async fn rank_width_retired_push_cannot_remove_idle_rank_from_kv_mean() {
         t,
         poll_response(&[(0, 1000), (2, 1000)], 2, false),
     );
+    monitor.apply_pushed_load(&w, 0, &rank_push(2, 4), t + Duration::from_millis(100));
     versioned_poll(
         &monitor,
         &w,
         at(1),
         poll_response(&[(0, 1000), (1, 1000)], 2, false),
     );
-    monitor.apply_pushed_load(&w, 0, &PushedRecord::default().dp_rank_count(0), at(2));
+    let mut cold = poll_response(&[(0, 1000), (1, 1000)], 2, false);
+    cold.loads[0].is_placeholder = true;
+    versioned_poll(&monitor, &w, at(2), cold);
     let loaded = pushed(1).token_usage(0.9).dp_rank_count(2);
-    monitor.apply_pushed_load(&w, 1, &loaded, at(2));
+    monitor.apply_pushed_load(&w, 1, &loaded, at(3));
     assert!(!w.is_overloaded());
+    // Sampled after rank 0's last push, but before the remap.
     let mut retired = rank_push(2, 8);
-    retired.age = Duration::from_secs(3);
-    monitor.apply_pushed_load(&w, 0, &retired, at(3));
-    monitor.apply_pushed_load(&w, 1, &loaded, at(4));
+    retired.age = Duration::from_millis(3480);
+    monitor.apply_pushed_load(&w, 0, &retired, at(4));
+    monitor.apply_pushed_load(&w, 1, &loaded, at(5));
     assert!(!w.is_overloaded());
 }
 
@@ -1031,5 +1035,23 @@ async fn rank_width_a_new_veto_resets_the_clear_counter() {
     monitor.apply_pushed_load(&w, 1, &busy, asked + Duration::from_millis(40));
     assert!(w.is_overloaded());
     versioned_poll(&monitor, &w, asked, poll_response(&[(0, 1000)], 1, false));
+    assert!(!w.is_overloaded());
+}
+
+#[tokio::test]
+async fn rank_width_an_old_idle_measurement_cannot_replace_a_busy_poll() {
+    let (monitor, w) = versioned_monitor();
+    let t = Instant::now();
+    let mut idle = rank_push(1, 4);
+    monitor.apply_pushed_load(&w, 0, &idle, t);
+    let mut poll = poll_response(&[(0, 1000)], 1, false);
+    poll.loads[0].num_waiting_reqs = 8;
+    versioned_poll(&monitor, &w, t + Duration::from_secs(1), poll);
+    assert!(w.is_overloaded());
+    idle.age = Duration::from_millis(1480);
+    monitor.apply_pushed_load(&w, 0, &idle, t + Duration::from_secs(2));
+    assert!(w.is_overloaded());
+    idle.age = Duration::ZERO;
+    monitor.apply_pushed_load(&w, 0, &idle, t + Duration::from_secs(3));
     assert!(!w.is_overloaded());
 }
