@@ -13352,6 +13352,10 @@ mod tests {
     /// 1..=65 and 1025 bytes, 1/3/4 channels, whole and split bands.
     #[test]
     fn height_pass_equals_the_i64_reference_across_every_shape_and_band() {
+        #[cfg_attr(
+            not(target_arch = "x86_64"),
+            expect(unused_mut, reason = "only the x86-64 arm is pushed")
+        )]
         let mut passes = vec![HeightPass::new()];
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
@@ -13481,6 +13485,10 @@ mod tests {
     /// and explicit `HeightPass::Avx2` when AVX2 is detected.
     #[test]
     fn height_pass_narrow_rows_1_to_70_bytes_equal_the_i64_reference() {
+        #[cfg_attr(
+            not(target_arch = "x86_64"),
+            expect(unused_mut, reason = "only the x86-64 arm is pushed")
+        )]
         let mut passes = vec![HeightPass::new()];
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
@@ -13559,6 +13567,10 @@ mod tests {
             vec![0_u8; 66]
         );
 
+        #[cfg_attr(
+            not(target_arch = "x86_64"),
+            expect(unused_mut, reason = "only the x86-64 arm is pushed")
+        )]
         let mut passes = vec![HeightPass::Portable, HeightPass::new()];
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
