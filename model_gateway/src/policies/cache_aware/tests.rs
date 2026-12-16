@@ -7724,3 +7724,152 @@ fn messages_with_distinct_images_spread_across_workers_and_keep_affinity() {
         .unwrap();
     assert_eq!(followup_worker, first_worker);
 }
+
+/// The class the request's selection tag holds for the worker `info` picks,
+/// with the decisions counter's lines.
+async fn picked_class(
+    policy: &CacheAwarePolicy,
+    workers: &[Arc<dyn Worker>],
+    info: &SelectWorkerInfo<'_>,
+) -> (usize, Option<&'static str>, Vec<String>) {
+    let recorder = PrometheusBuilder::new()
+        .set_buckets_for_metric(
+            Matcher::Full(String::from("smg_cache_aware_match_ratio")),
+            CACHE_AWARE_MATCH_RATIO_BUCKETS,
+        )
+        .unwrap()
+        .build_recorder();
+    let handle = recorder.handle();
+    let (idx, class) = selection_tag::scope(async {
+        let idx = metrics::with_local_recorder(&recorder, || {
+            policy.select_worker(workers, info).expect("a worker")
+        });
+        (idx, selection_tag::class_for(workers[idx].as_ref()))
+    })
+    .await;
+    let rendered = handle.render();
+    let lines = rendered
+        .lines()
+        .filter(|line| {
+            line.starts_with("smg_selection_decisions_total{")
+                || line.starts_with("smg_cache_aware_match_ratio_bucket{")
+        })
+        .map(str::to_owned)
+        .collect();
+    (idx, class.map(|class| class.outcome), lines)
+}
+
+/// An event decision whose deepest holder (`w1`, two blocks) is gated hot,
+/// so it spills to `w2`, which holds the first block or nothing.
+fn event_spill_off_the_deepest_holder(
+    config: CacheAwareConfig,
+    shallower: bool,
+) -> (CacheAwarePolicy, Vec<Arc<dyn Worker>>) {
+    let policy = CacheAwarePolicy::with_config(config);
+    let workers = make_workers(&["http://w1:8000", "http://w2:8000"]);
+    // avg = 50; w1 clears both gate margins (100 > 50 * 1.1, 100 > 50 + 32).
+    for _ in 0..100 {
+        workers[0].increment_load();
+    }
+    policy.init_workers(&workers);
+    let indexer = Arc::new(KvIndex::chain());
+    let deepest = indexer.intern_worker("http://w1:8000").unwrap();
+    let other = indexer.intern_worker("http://w2:8000").unwrap();
+    store_blocks(&indexer, deepest, &[1, 2, 3, 4, 5, 6, 7, 8], 4, 1);
+    if shallower {
+        store_blocks(&indexer, other, &[1, 2, 3, 4], 4, 1);
+    }
+    let monitor = Arc::new(KvEventMonitor::new());
+    monitor.indexers.insert("unknown".to_string(), indexer);
+    policy.set_kv_event_monitor(Some(monitor));
+    (policy, workers)
+}
+
+/// Whether a spill's outcome is `non_holder` or `not_deepest` turns on the
+/// gather alone: the default exact-maximum gather reads the deepest holders
+/// only, so a pick outside them has no depth of its own read, held or not;
+/// a gather of every worker (here, a selection temperature) reads each
+/// holder's depth, so a pick that holds nothing is a non-holder and one that
+/// holds a shorter prefix a shallower holder.
+#[tokio::test]
+async fn a_spill_is_classed_by_what_the_gather_read() {
+    let all_workers = CacheAwareConfig {
+        selection_temperature: 0.5,
+        ..test_config()
+    };
+    for (config, shallower, expected) in [
+        (test_config(), false, selection_tag::NOT_DEEPEST),
+        (test_config(), true, selection_tag::NOT_DEEPEST),
+        (all_workers.clone(), false, selection_tag::NON_HOLDER),
+        (all_workers, true, selection_tag::SHALLOWER_HOLDER),
+    ] {
+        let temperature = config.selection_temperature;
+        let (policy, workers) = event_spill_off_the_deepest_holder(config, shallower);
+        let tokens = [1, 2, 3, 4, 5, 6, 7, 8];
+        let info = SelectWorkerInfo {
+            tokens: Some(&tokens),
+            ..Default::default()
+        };
+        let (idx, outcome, lines) = picked_class(&policy, &workers, &info).await;
+        let case = format!("temperature {temperature}, w2 holds a block: {shallower}");
+        assert_eq!(idx, 1, "the hot deepest holder spills ({case})");
+        assert_eq!(outcome, Some(expected), "{case}");
+        let counted = format!(
+            "smg_selection_decisions_total{{selection=\"cache-aware-default\",\
+             outcome=\"{expected}\"}} 1"
+        );
+        assert!(lines.contains(&counted), "{case}: {lines:?}");
+    }
+}
+
+/// A tree decision reads the depth of the deepest match's tenants alone: a
+/// spill off them is `not_deepest`, as the tree never read the pick's own.
+#[tokio::test]
+async fn a_tree_spill_off_the_deepest_tenant_is_not_deepest() {
+    let policy = CacheAwarePolicy::with_config(test_config());
+    let workers = make_workers(&["http://w1:8000", "http://w2:8000"]);
+    let tokens: Vec<u32> = (0..32).collect();
+    seed_token_tenants(&policy, &workers, &tokens, &["http://w1:8000"]);
+    for _ in 0..100 {
+        workers[0].increment_load();
+    }
+    let info = SelectWorkerInfo {
+        tokens: Some(&tokens),
+        ..Default::default()
+    };
+    let (idx, outcome, _) = picked_class(&policy, &workers, &info).await;
+    assert_eq!(idx, 1, "the hot tenant spills");
+    assert_eq!(outcome, Some(selection_tag::NOT_DEEPEST));
+}
+
+/// The string tree reads a mixed-script prompt in UTF-8 bytes: 2,000 cached
+/// CJK chars (6,000 bytes) before 2,500 uncached ASCII ones is 6,000 of
+/// 8,500 bytes held (0.706; 0.444 in chars). The pick's class and the match
+/// ratio read the same match: its holder is the deepest holder, and the
+/// ratio lands between 0.7 and 0.8.
+#[tokio::test]
+async fn a_mixed_script_prompt_is_tagged_and_observed_in_bytes() {
+    let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+        cache_threshold: 0.5,
+        ..launcher_defaults()
+    });
+    let workers = make_workers(&["http://w1:8000", "http://w2:8000"]);
+    let prefix = "語".repeat(2_000);
+    seed_string_tenants(&policy, &workers, &prefix, &["http://w1:8000"]);
+    workers[0].increment_load();
+    let mixed = format!("{prefix}{}", "a".repeat(2_500));
+    let info = SelectWorkerInfo {
+        request_text: Some(&mixed),
+        ..Default::default()
+    };
+    let (idx, outcome, lines) = picked_class(&policy, &workers, &info).await;
+    assert_eq!(idx, 0, "the holder keeps the prompt");
+    assert_eq!(outcome, Some(selection_tag::DEEPEST_HOLDER));
+    for (edge, count) in [("0.7", 0), ("0.8", 1)] {
+        let bucket = format!(
+            "smg_cache_aware_match_ratio_bucket{{selection=\"cache-aware-default\",\
+             le=\"{edge}\"}} {count}"
+        );
+        assert!(lines.contains(&bucket), "{bucket} in {lines:?}");
+    }
+}

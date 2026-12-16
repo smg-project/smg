@@ -3139,8 +3139,8 @@ impl CacheAwarePolicy {
         // The pick's class against the deepest holder the decision read, by
         // the index's own view: a prediction of the selection's accounting
         // that a worker will hold more is not counted as held.
-        let note = |idx: usize| {
-            let outcome = selection_tag::outcome(overlap_of(idx), best_overlap, every_holder_read);
+        let note = |idx: usize, held: f64| {
+            let outcome = selection_tag::outcome(held, best_overlap, every_holder_read);
             self.note_pick(info, &workers[idx], outcome);
         };
         let thin_overlap = best_overlap / request_blocks <= f64::from(self.config.cache_threshold)
@@ -3148,8 +3148,9 @@ impl CacheAwarePolicy {
         if thin_overlap {
             if let Some(idx) = self.warmup_slice(workers, &table, indexer, info, spill) {
                 Metrics::record_worker_cache_aware_policy_branch(selection, "warmup_slice");
-                observe(overlap_of(idx));
-                note(idx);
+                let held = overlap_of(idx);
+                observe(held);
+                note(idx, held);
                 debug!(
                     worker = workers[idx].redacted_url(),
                     branch = "warmup_slice",
@@ -3167,8 +3168,9 @@ impl CacheAwarePolicy {
             best_overlap / request_blocks,
         ) {
             Metrics::record_worker_cache_aware_policy_branch(selection, "warmup_divert");
-            observe(overlap_of(idx));
-            note(idx);
+            let held = overlap_of(idx);
+            observe(held);
+            note(idx, held);
             debug!(
                 worker = workers[idx].redacted_url(),
                 branch = "warmup_divert",
@@ -3202,7 +3204,7 @@ impl CacheAwarePolicy {
         };
         Metrics::record_worker_cache_aware_policy_branch(selection, branch);
         observe(overlap);
-        note(idx);
+        note(idx, overlap);
         debug!(
             worker = workers[idx].redacted_url(),
             branch,
@@ -3580,13 +3582,15 @@ impl CacheAwarePolicy {
 
     /// [`Self::note_pick`] for a tree decision. The tree names the tenants of
     /// the deepest match alone, so a pick outside them reads no depth of its
-    /// own.
+    /// own. `matched_units` is in the unit [`Self::log_tree_decision`] read,
+    /// and `holds` is what it found: the pick is a tenant of that match.
     fn note_tree_pick(
         &self,
         workers: &[Arc<dyn Worker>],
         selected: Option<usize>,
         matched_units: usize,
         matched_tenants: &[TenantId],
+        holds: bool,
         info: &SelectWorkerInfo,
     ) {
         let Some(idx) = selected else {
@@ -3597,8 +3601,6 @@ impl CacheAwarePolicy {
         } else {
             matched_units as f64
         };
-        let url = workers[idx].url();
-        let holds = matched_tenants.iter().any(|tenant| tenant.as_ref() == url);
         let held = if holds { deepest } else { 0.0 };
         self.note_pick(
             info,
@@ -3610,6 +3612,7 @@ impl CacheAwarePolicy {
     /// One decision per tree-routed request: the branch counter and match
     /// ratio histogram always, the debug line when enabled. `selected_url ==
     /// None` means the caller fell back to `fallback_url` (first healthy).
+    /// Returns whether the selected worker is a tenant of the match.
     fn log_tree_decision(
         &self,
         selected_url: Option<&str>,
@@ -3618,7 +3621,7 @@ impl CacheAwarePolicy {
         input_units: usize,
         matched_tenants: &[TenantId],
         model_id: &str,
-    ) {
+    ) -> bool {
         // The branch mirrors the selection's f32 arithmetic; the histogram
         // divides in f64 so exact deciles stay in their bucket (widening the
         // f32 ratio would turn 1/10 into 0.100000001 > 0.1).
@@ -3630,16 +3633,13 @@ impl CacheAwarePolicy {
                 matched_units as f64 / input_units as f64,
             )
         };
+        let holds = selected_url
+            .is_some_and(|url| matched_tenants.iter().any(|tenant| tenant.as_ref() == url));
         let branch = match selected_url {
             None => "first_healthy_fallback",
             Some(_) if matched_ratio <= self.config.cache_threshold => "expected_wait_fallback",
-            Some(url) => {
-                if matched_tenants.iter().any(|tenant| tenant.as_ref() == url) {
-                    "tree_match"
-                } else {
-                    "spill"
-                }
-            }
+            Some(_) if holds => "tree_match",
+            Some(_) => "spill",
         };
         let selection = self.selection.name();
         Metrics::record_worker_cache_aware_policy_branch(selection, branch);
@@ -3675,6 +3675,7 @@ impl CacheAwarePolicy {
             credited_units,
             "Cache-aware selection"
         );
+        holds
     }
 
     /// One decision line per hash-mode selection. `level` is the matched
@@ -3958,10 +3959,11 @@ impl CacheAwarePolicy {
             selected_idx.map(|idx| workers[idx].url())
         });
 
-        self.log_tree_decision(
+        let matched_tokens = result.matched_token_count.saturating_sub(marker_len);
+        let holds = self.log_tree_decision(
             selected_idx.map(|idx| workers[idx].url()),
             healthy_indices.first().map(|&idx| workers[idx].url()),
-            result.matched_token_count.saturating_sub(marker_len),
+            matched_tokens,
             result.input_token_count.saturating_sub(marker_len),
             &result.matched_tenants,
             model_id,
@@ -3969,8 +3971,9 @@ impl CacheAwarePolicy {
         self.note_tree_pick(
             workers,
             selected_idx,
-            result.matched_token_count.saturating_sub(marker_len),
+            matched_tokens,
             &result.matched_tenants,
+            holds,
             info,
         );
 
@@ -4062,7 +4065,7 @@ impl CacheAwarePolicy {
             selected_idx.map(|idx| workers[idx].url())
         });
 
-        self.log_tree_decision(
+        let holds = self.log_tree_decision(
             selected_idx.map(|idx| workers[idx].url()),
             healthy_indices.first().map(|&idx| workers[idx].url()),
             matched_bytes_out,
@@ -4070,11 +4073,13 @@ impl CacheAwarePolicy {
             &result.matched_tenants,
             model_id,
         );
+        // In UTF-8 bytes, the unit the decision line above read.
         self.note_tree_pick(
             workers,
             selected_idx,
-            result.matched_char_count.saturating_sub(marker_len),
+            matched_bytes_out,
             &result.matched_tenants,
+            holds,
             info,
         );
 
