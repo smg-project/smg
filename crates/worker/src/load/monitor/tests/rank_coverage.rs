@@ -1161,3 +1161,26 @@ async fn rank_width_a_conflicting_old_listing_cannot_validate_a_splice() {
     assert_eq!(report.loads.len(), 2);
     assert_eq!(report.dp_rank_count, 3);
 }
+
+#[tokio::test]
+async fn rank_width_a_verified_shrink_dates_the_last_unverified_expansion() {
+    let (monitor, w) = rank_monitor("grpc://temporary-expansion:9000");
+    let t = Instant::now();
+    let at = |s| t + Duration::from_secs(s);
+    let narrow = poll_with_slots(&[(0, 1000)], 1, 4);
+    polled_at(&monitor, &w, t, narrow.clone());
+    let mut record = pushed(1);
+    record.snapshot.max_running_requests = 4;
+    monitor.apply_pushed_load(&w, 0, &record, at(1));
+    let mut expanded = poll_with_slots(&[(0, 1000), (1, 1000)], 2, 8);
+    expanded.dp_rank_count_unverified = true;
+    polled_at(&monitor, &w, at(2), expanded);
+    assert_eq!(w.max_running_requests(), Some(16));
+    polled_at(&monitor, &w, at(4), narrow);
+    record.age = Duration::from_secs(2);
+    record.snapshot.max_running_requests = 16;
+    monitor.apply_pushed_load(&w, 0, &record, at(5));
+    monitor.flush_pushed();
+    assert_eq!(w.max_running_requests(), Some(4));
+    assert!(!published_report(&monitor, w.url()).lists_every_rank());
+}

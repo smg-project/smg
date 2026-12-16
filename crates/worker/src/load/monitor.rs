@@ -661,7 +661,9 @@ impl WidthAnchor {
     fn confirm_members(&mut self, current: u64, asked: Instant) {
         let mut added = self.additions(current);
         self.omitted_mask = 0;
-        let previous = self.previous_members();
+        // Even a temporary unverified expansion dates the readings
+        // that a verified shrink must retire on surviving ranks.
+        let previous = self.confirmed_mask | self.polled_mask;
         self.confirmed_mask = current;
         if previous & !current != 0 {
             self.retire_before(asked);
@@ -2418,7 +2420,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 rejected,
             )
         };
-        let replaces_member = anchor.previous_members() & !width.mask != 0;
+        let replaces_member = (anchor.confirmed_mask | anchor.polled_mask) & !width.mask != 0;
         let obsolete_omission = |rank: i32, sample: &RankSample| {
             sample
                 .pushed_sample_at
