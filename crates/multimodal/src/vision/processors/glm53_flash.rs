@@ -2768,12 +2768,24 @@ mod tests {
                         );
                     }
                     EncoderDtype::BFloat16 => {
-                        let has_formula =
-                            WireWriter::new(&proc.pixels.norm, EncoderDtype::BFloat16)
-                                .is_some_and(|w| half_table_only(&w).is_none());
-                        if has_formula || !splits_short_rows(patch) {
-                            assert_eq!(took, 0, "patch={patch} {w}x{h} bf16 formula took={took}");
-                        }
+                        // Read from the writer's own variant: `half_table_only`
+                        // is the dispatch under test and must not supply its
+                        // own expectation.
+                        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+                        let has_formula = matches!(
+                            WireWriter::new(&proc.pixels.norm, EncoderDtype::BFloat16),
+                            Some(WireWriter::Half {
+                                formula: Some(_),
+                                ..
+                            })
+                        );
+                        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+                        let has_formula = false;
+                        assert_eq!(
+                            took,
+                            usize::from(!has_formula && splits_short_rows(patch)),
+                            "patch={patch} {w}x{h} bf16 has_formula={has_formula} took={took}"
+                        );
                     }
                 }
                 if let Some(res) = actual {
