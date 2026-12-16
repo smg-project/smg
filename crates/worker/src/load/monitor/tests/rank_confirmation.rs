@@ -1050,7 +1050,14 @@ async fn rank_width_arrival_jitter_cannot_keep_resetting_the_cutoff() {
             monitor.apply_pushed_load(&w, rank, &record, tick + delay);
         }
         monitor.flush_pushed();
-        if monitor.poll_mode_for(&w, tick + interval, interval) == PollMode::Fallback {
+        let mode = monitor.poll_mode_for(&w, tick + interval, interval);
+        if i == 1 {
+            // The second batch advances only 330 ms. Confirm that this
+            // short step triggers fallback before testing recovery.
+            assert_eq!(mode, PollMode::Fallback);
+            assert_eq!(w.max_running_requests(), Some(16));
+        }
+        if mode == PollMode::Fallback {
             polled_at(
                 &monitor,
                 &w,
