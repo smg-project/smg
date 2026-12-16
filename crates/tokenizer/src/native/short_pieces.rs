@@ -2364,6 +2364,54 @@ mod tests {
         );
         assert_eq!(ShortPieceKey::in_window(&buf[..16], 0, 16), None);
 
+        // `in_window_split` separates `Hit` (1..=15 with 16 bytes remaining),
+        // `Long` (>= 16 with `end > start`), and `Edge` (empty, reversed,
+        // wrapped, or tail < 16 bytes).
+        assert_eq!(ShortPieceKey::in_window_split(&buf, 5, 5), WindowKey::Edge);
+        assert_eq!(ShortPieceKey::in_window_split(&buf, 5, 4), WindowKey::Edge);
+        assert_eq!(
+            ShortPieceKey::in_window_split(&buf, usize::MAX, 0),
+            WindowKey::Edge
+        );
+        assert_eq!(
+            ShortPieceKey::in_window_split(&buf, usize::MAX - 3, 2),
+            WindowKey::Edge
+        );
+        for len in 0..=64usize {
+            let start = 0;
+            let got = ShortPieceKey::in_window_split(&buf, start, start + len);
+            if len == 0 {
+                assert_eq!(got, WindowKey::Edge, "split len=0");
+            } else if len <= SHORT_PIECE_MAX_BYTES {
+                assert_eq!(
+                    got,
+                    WindowKey::Hit(ShortPieceKey::of(&buf[start..start + len]).expect("key")),
+                    "split Hit len={len}"
+                );
+                let mut mutated = buf;
+                mutated[start + len] ^= 0x5A;
+                assert_eq!(
+                    ShortPieceKey::in_window_split(&mutated, start, start + len),
+                    got,
+                    "split masked past-end byte len={len}"
+                );
+            } else {
+                assert_eq!(got, WindowKey::Long, "split Long len={len}");
+            }
+        }
+        assert_eq!(
+            ShortPieceKey::in_window_split(&buf[..15], 0, 1),
+            WindowKey::Edge
+        );
+        assert_eq!(
+            ShortPieceKey::in_window_split(&buf[..16], 0, 16),
+            WindowKey::Long
+        );
+        assert_eq!(
+            ShortPieceKey::in_window_split(&buf[..16], 0, SHORT_PIECE_MAX_BYTES),
+            WindowKey::Hit(ShortPieceKey::of(&buf[..SHORT_PIECE_MAX_BYTES]).expect("key"))
+        );
+
         let mut table = ShortPieceTable::for_entries(64);
         assert_eq!(table.slots(), 128);
         let spilled = b"spilled_piece";

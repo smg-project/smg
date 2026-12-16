@@ -10227,6 +10227,7 @@ fn which_walks_ask_by_the_folded_forms() {
         for walk in 0..Walks::COUNT {
             total.units[walk] += counted.units[walk];
             total.folded_reads[walk] += counted.folded_reads[walk];
+            total.split_reads[walk] += counted.split_reads[walk];
             total.folded_compares[walk] += counted.folded_compares[walk];
         }
     }
@@ -10249,5 +10250,73 @@ fn which_walks_ask_by_the_folded_forms() {
     assert!(
         total.folded_reads[Walks::UNCASED_ASKED_AHEAD] > 0,
         "the uncased walk that asks ahead reads by the folded form: {total:?}"
+    );
+    for walk in 0..Walks::COUNT {
+        if walk != Walks::CHAIN {
+            assert_eq!(
+                total.split_reads[walk], 0,
+                "only the chain walk takes in_window_split (walk {walk}): {total:?}"
+            );
+        }
+    }
+}
+
+/// Pins that the chain walk routes template and non-word units (non-ASCII
+/// prose and short one-word texts) through `ShortPieceKey::in_window_split`
+/// alongside the folded inline compare (`Entry::holds`), while long ASCII
+/// block-words units keep `ShortPieceKey::in_window` on `pieces_by_blocks`.
+#[test]
+fn chain_walk_splits_window_long_and_edge_keys() {
+    let mut state = 0x5C0F_E000_0000_1257u64;
+    let chain_shape = shapes()
+        .into_iter()
+        .find(|shape| shape.name == "three-splits")
+        .expect("three-splits chain shape");
+    let tokenizer = tokenizer_of(&chain_shape, &mut state);
+    let native = seeded(&tokenizer);
+
+    // 1. Non-ASCII template prose (`template_pieces::<false, false>`) and a
+    //    short one-word text (`template_pieces::<true, false>`) take
+    //    `in_window_split` + folded inline compare.
+    let hebrew = "שלום עולם בדיקה של טקסט בעברית ".repeat(8);
+    Walks::reset();
+    for _ in 0..2 {
+        assert!(native
+            .encode_with(Some(tokenizer.get_model()), &hebrew, false, false)
+            .is_ok());
+    }
+    let he_counts = Walks::counted();
+    assert!(
+        he_counts.split_reads[Walks::CHAIN] > 0 && he_counts.folded_compares[Walks::CHAIN] > 0,
+        "non-ASCII chain prose must use in_window_split + folded compare: {he_counts:?}"
+    );
+
+    Walks::reset();
+    for _ in 0..2 {
+        assert!(native
+            .encode_with(Some(tokenizer.get_model()), "hello", false, false)
+            .is_ok());
+    }
+    let short_counts = Walks::counted();
+    assert!(
+        short_counts.split_reads[Walks::CHAIN] > 0,
+        "short one-word chain unit must use in_window_split: {short_counts:?}"
+    );
+
+    // 2. Long ASCII block-words input (`pieces_by_blocks::<true>`) stays on
+    //    `ShortPieceKey::in_window` (`split_reads == 0`, `folded_reads > 0`).
+    let long_ascii = "Plain words and longer vocabulary runs for block scanning. ".repeat(16);
+    Walks::reset();
+    for _ in 0..2 {
+        assert!(native
+            .encode_with(Some(tokenizer.get_model()), &long_ascii, false, false)
+            .is_ok());
+    }
+    let block_counts = Walks::counted();
+    assert!(
+        block_counts.folded_reads[Walks::CHAIN] > 0
+            && block_counts.split_reads[Walks::CHAIN] == 0
+            && block_counts.folded_compares[Walks::CHAIN] > 0,
+        "block-words chain walk must keep in_window (not in_window_split): {block_counts:?}"
     );
 }
