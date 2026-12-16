@@ -350,12 +350,11 @@ pub(crate) fn messages_thinking_kwargs(
 }
 
 /// The tools `tool_choice` leaves a request: `chat_tools` (the custom tools as
-/// chat tools) narrowed by the choice (a forced tool alone, an
-/// `allowed_tools` subset; `none` keeps them all, the choice reaching the
-/// template as a kwarg, as the engine's own server hands it); borrowed when
-/// the choice does not narrow. The constraint and the reader read this list;
-/// the prompt lists [`listed_tools`] of it, the same in the preparation stage
-/// and count_tokens.
+/// chat tools) narrowed by the choice (a forced tool alone; `none` keeps them
+/// all, the choice reaching the template as a kwarg, as the engine's own
+/// server hands it); borrowed when the choice does not narrow. The constraint
+/// and the reader read this list; the prompt lists [`listed_tools`] of it, the
+/// same in the preparation stage and count_tokens.
 pub fn template_tools<'a>(
     chat_tools: &'a [ChatTool],
     tool_choice: Option<&messages::ToolChoice>,

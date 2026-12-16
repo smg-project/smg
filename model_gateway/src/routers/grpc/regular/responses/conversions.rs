@@ -539,9 +539,9 @@ fn custom_tool_output_text(output: &CustomToolCallOutputContent) -> String {
 /// API (`utils::request_as_rendered`), so the same request renders a different
 /// prompt here: a known divergence, kept until this API's rule is decided on
 /// its own. A DeepSeek prompt lists no tool under `none` on every path, the
-/// MCP tools included (`ProviderProfile::prompt_tools`). Under the loop the list is present even when both are empty, as
-/// the loop has always sent one; the plain conversion carries none when there
-/// are no tools.
+/// MCP tools included (`ProviderProfile::prompt_tools`). Under the loop the
+/// list is present even when both are empty, as the loop has always sent one;
+/// the plain conversion carries none when there are no tools.
 fn chat_tools(
     req: &ResponsesRequest,
     mcp_chat_tools: Option<&[Tool]>,
