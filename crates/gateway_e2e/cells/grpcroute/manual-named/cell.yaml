@@ -37,6 +37,10 @@ expect:
   # A random placement of each request would reach `a` or `c`.
   - answers: { of: pinned, status: 200, worker: { b: 10 } }
   - answers: { of: fresh, status: 200, one_worker: true }
+  # One entry a key: a fresh key that took the pin of `to-b` would leave one.
+  - metric:
+      name: smg_manual_policy_cache_entries
+      is: 2
   - metric:
       name: smg_worker_selection_total
       labels: { policy: by-rule }
