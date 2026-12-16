@@ -1545,12 +1545,20 @@ fn an_unread_rule_on_a_held_value_declares_nothing_optional() {
             false,
         ),
         (
+            json!({"patternProperties": {"^x+$": {"minItems": 1}}}),
+            true,
+        ),
+        (
             json!({"dependentSchemas": {"x": {"patternProperties": {"^x+$": {"maxItems": 0}}}}}),
             false,
         ),
         (
             json!({"minProperties": 2, "dependentSchemas": {"y": empty_x}}),
             false,
+        ),
+        (
+            json!({"minProperties": 2, "dependentSchemas": {"y": {"properties": {"x": {"minItems": 1}}}}}),
+            true,
         ),
         (
             json!({"minProperties": 2, "dependentSchemas": {"x": {"dependentSchemas": {"y": empty_x}}}}),
@@ -2207,7 +2215,47 @@ fn a_chain_of_names_each_needing_the_last_settles_on_the_budget() {
     }
     let schema = json!({"type": "object", "additionalProperties": false,
                         "minProperties": FIELDS, "properties": properties});
-    let mut graph = read(&schema);
-    assert!(!graph.stopped);
-    assert!(!graph.has_endless_schema());
+    let verdict = judge(&schema, &mut WORK_PER_REQUEST.clone());
+    assert_eq!(verdict, Verdict::Finite);
+}
+
+/// A literal `propertyNames` binds only in its own resource, costs its whole
+/// list once, and lists meet at the cost of the shortest.
+#[test]
+fn a_literal_list_of_names_is_read_once_in_its_own_resource() {
+    let open = |rules: Value| {
+        let mut schema = json!({"type": "object", "minProperties": 1,
+                                "properties": {"x": {}, "next": {"$ref": "#"}}});
+        if let (Some(schema), Value::Object(rules)) = (schema.as_object_mut(), rules) {
+            schema.extend(rules);
+        }
+        schema
+    };
+    let other_dialect = json!({"$id": "urn:names", "const": "next",
+                               "$schema": "http://json-schema.org/draft-04/schema#"});
+    let mut integers: Vec<Value> = (0..65_536).map(Value::from).collect();
+    integers.push(json!("x"));
+    let names: Vec<Value> = (0..512).map(|at| json!(format!("x{at}"))).collect();
+    let names: Vec<Value> = names.into_iter().chain([json!("x")]).collect();
+    let mut long_first = vec![json!({"propertyNames": {"enum": names}})];
+    long_first.extend(std::iter::repeat_n(
+        json!({"propertyNames": {"const": "x"}}),
+        512,
+    ));
+    let mut long_last = long_first[1..].to_vec();
+    long_last.push(long_first[0].clone());
+    let rows = [
+        (json!({"propertyNames": other_dialect}), 0),
+        (
+            json!({"propertyNames": {"enum": integers}, "anyOf": vec![json!({}); 512]}),
+            65_537,
+        ),
+        (json!({"allOf": long_first}), 0),
+        (json!({"allOf": long_last}), 0),
+    ];
+    for (row, (rules, least_work)) in rows.into_iter().enumerate() {
+        let mut left = WORK_PER_REQUEST;
+        assert_eq!(judge(&open(rules), &mut left), Verdict::Finite, "row {row}");
+        assert!(WORK_PER_REQUEST - left >= least_work, "row {row}");
+    }
 }
