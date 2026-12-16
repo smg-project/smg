@@ -716,6 +716,13 @@ impl StepsWriter {
     /// Whether [`Self::write_patches`] handles this writer (`bfloat16` on
     /// x86-64 AVX2 with a reproducing stepped formula).
     #[inline]
+    #[cfg_attr(
+        not(target_arch = "x86_64"),
+        expect(
+            clippy::unused_self,
+            reason = "only the x86-64 formula arm reads the writer"
+        )
+    )]
     pub(crate) fn supports_patches(&self) -> bool {
         #[cfg(target_arch = "x86_64")]
         if let Self::Formula(formula) = self {
