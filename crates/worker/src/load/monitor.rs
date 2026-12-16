@@ -551,6 +551,9 @@ pub trait LoadConsumer: Send + Sync {
 struct PushedFile {
     report: WorkerLoadResponse,
     pusher: Arc<dyn Worker>,
+    /// A poll started before this push cannot supersede its liveness
+    /// verdict, even when the push's load row has since been replaced.
+    last_push_receipt: Option<Instant>,
     /// A failure already complete at this push cannot retire it.
     next_completion: u64,
     /// Minimum expected rank count, verified poll width, and monotonic barrier.
@@ -741,7 +744,7 @@ impl WidthAnchor {
         let full_listing = w.verified.is_some() && ranks == w.mask;
         let reset_width = w.complete || departed;
         if w.complete {
-            self.omitted_mask |= self.confirmed_mask & !w.mask;
+            self.omitted_mask |= (self.confirmed_mask | self.polled_mask) & !w.mask;
         }
         if !w.pinned {
             self.coverage.observe(w, ranks, reset_width, full_listing);
@@ -1037,6 +1040,7 @@ impl PushedFile {
             },
             width,
             pusher: Arc::clone(pusher),
+            last_push_receipt: None,
             next_completion: 0,
             samples: Vec::new(),
             series_held: false,
@@ -1870,6 +1874,7 @@ impl<G: Generation> WorkerMonitor<G> {
         report.timestamp.clear();
         file.refresh_rank_count();
         file.next_completion = NEXT_POLL_COMPLETION.load(Ordering::Relaxed);
+        file.last_push_receipt = file.last_push_receipt.max(Some(received_at));
         let report = &file.report;
         // Keep the receipt and its row under the same lock. Skip `for_verdict`
         // cloning when overload protection is disabled on this worker.
@@ -2182,6 +2187,19 @@ impl<G: Generation> WorkerMonitor<G> {
             && width.verified.is_some_and(|n| {
                 n >= floor_before && (n >= on_file || file.confirms_pushed_set(&width))
             });
+        // When the listing covers the file, the new members will be
+        // dated at poll start. Keep the poll's own reading for them if
+        // a push arrived during the RPC but was sampled before it.
+        let added = if !stale
+            && !width.pinned
+            && polled_verified.is_some()
+            && (width.complete || can_remap)
+            && rank_mask(&file.report) & !width.mask == 0
+        {
+            file.width.additions(width.mask)
+        } else {
+            0
+        };
         let listed = load.loads.len();
         let mut pushed = 0;
         let mut excluded = false;
@@ -2201,7 +2219,9 @@ impl<G: Generation> WorkerMonitor<G> {
                 None => (local.newer.contains(rank), local.leaving.contains(rank)),
             };
             let slot = load.loads.iter().position(|r| r.dp_rank == row.dp_rank);
-            if !sample.keeps_rank(version, newer) {
+            let pre_join = added & rank_bit(*rank) != 0
+                && sample.pushed_sample_at.is_some_and(|at| at < asked);
+            if !sample.keeps_rank(version, newer && !pre_join) {
                 if let Some(i) = slot {
                     let polled_row = &load.loads[i];
                     row.clone_from(polled_row);
@@ -2620,7 +2640,14 @@ impl<G: Generation> WorkerMonitor<G> {
                 continue;
             };
             // Replaying a push is no new evidence of engine progress.
-            if merged.pushed < load.loads.len() {
+            // A polled row from another rank does not override a newer
+            // worker-wide stall report received during the RPC.
+            if merged.pushed < load.loads.len()
+                && file
+                    .as_deref()
+                    .and_then(|f| f.last_push_receipt)
+                    .is_none_or(|at| at < asked)
+            {
                 let state = worker.runtime_state();
                 let waiting = load.total_waiting_reqs();
                 liveness::on_load_report(worker, state.as_deref(), waiting, None, false, None);
