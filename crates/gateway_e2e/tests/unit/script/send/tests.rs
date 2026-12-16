@@ -279,3 +279,81 @@ fn every_request_carries_a_unique_request_id_unless_the_send_states_one() {
         assert_eq!(values, ["custom-id"], "{name}");
     }
 }
+
+#[tokio::test]
+async fn failed_prerequisite_read_does_not_register_unsent_requests() {
+    let mut bed = bed();
+    let failing_admin = hanging_up(
+        "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+    );
+    with_admin(&mut bed, "busy", &failing_admin, "http:7002");
+    let client = http::client().unwrap();
+    let send: SendStep = serde_yaml::from_str("{ as: direct, to: busy, count: 3 }").unwrap();
+    let mut open = JoinSet::new();
+    let mut own = BTreeMap::new();
+    let mut held = None;
+    let mut seen = Seen::default();
+    let err = run(
+        &send, &mut bed, &client, &mut open, &mut own, &mut held, &mut seen,
+    )
+    .await
+    .expect_err("prerequisite worker count failed");
+    assert!(format!("{err:#}").contains("500"), "{err:#}");
+    assert!(
+        seen.receipts.sent.is_empty(),
+        "unsent batch must not be registered: {:?}",
+        seen.receipts.sent
+    );
+
+    // A held send whose baseline metrics read fails must also leave `receipts.sent` empty.
+    use crate::bed::tests::metrics_of;
+    *metrics_of(&mut bed) = format!("{failing_admin}/metrics");
+    let held_send: SendStep =
+        serde_yaml::from_str("{ as: queued, count: 2, open: true, held: true }").unwrap();
+    let err = run(
+        &held_send, &mut bed, &client, &mut open, &mut own, &mut held, &mut seen,
+    )
+    .await
+    .expect_err("prerequisite metrics read failed");
+    assert!(format!("{err:#}").contains("500"), "{err:#}");
+    assert!(
+        seen.receipts.sent.is_empty(),
+        "unsent held batch must not be registered: {:?}",
+        seen.receipts.sent
+    );
+}
+
+#[tokio::test]
+async fn echoed_shared_request_id_keeps_answer_ids_distinct_and_records_echoed_id() {
+    use crate::bed::tests::{gateway_of, writing};
+
+    let mut bed = bed();
+    *gateway_of(&mut bed) = writing(|_| {
+        let body = r#"{"ok":true}"#;
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nx-request-id: shared\r\n\
+             content-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    });
+    let client = http::client().unwrap();
+    let send: SendStep = serde_yaml::from_str("{ as: burst, count: 2 }").unwrap();
+    let mut open = JoinSet::new();
+    let mut own = BTreeMap::new();
+    let mut held = None;
+    let mut seen = Seen::default();
+    run(
+        &send, &mut bed, &client, &mut open, &mut own, &mut held, &mut seen,
+    )
+    .await
+    .unwrap();
+    let answers = &seen.answers["burst"];
+    assert_eq!(answers.len(), 2);
+    assert_ne!(answers[0].id, answers[1].id);
+    assert_eq!(answers[0].id, seen.receipts.sent[0].id);
+    assert_eq!(answers[1].id, seen.receipts.sent[1].id);
+    assert_eq!(seen.receipts.sent[0].echoed_id.as_deref(), Some("shared"));
+    assert_eq!(seen.receipts.sent[1].echoed_id.as_deref(), Some("shared"));
+    assert!(seen.receipts.ambiguity(&answers[0].id).is_some());
+    assert!(seen.receipts.ambiguity(&answers[1].id).is_some());
+}

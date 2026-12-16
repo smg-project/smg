@@ -795,7 +795,9 @@ impl Cell {
                 }
                 if left.send == right.send {
                     if left.kind != right.kind && left.template != right.template {
-                        if let Some(shared) = cross_index_collision(left, right) {
+                        if let Some(shared) =
+                            cross_index_collision(left, right, has_grpc).with_context(at)?
+                        {
                             bail!(
                                 "{}: the send `{of}` reuses `{shared}` across {} and {}, so \
                                  `attempts` cannot tell its requests apart",
@@ -807,7 +809,7 @@ impl Cell {
                     }
                     continue;
                 }
-                if let Some(shared) = templates_collide(left, right) {
+                if let Some(shared) = templates_collide(left, right, has_grpc).with_context(at)? {
                     let (own, other) = if left.send == of {
                         (left, right)
                     } else {
@@ -871,39 +873,156 @@ fn matches_template(literal: &str, template: &str, count: u32) -> Option<u32> {
     })
 }
 
-fn templates_collide(left: &IdTemplate<'_>, right: &IdTemplate<'_>) -> Option<String> {
+fn match_exact_or_derived(
+    candidate: &str,
+    other: &IdTemplate<'_>,
+    has_grpc: bool,
+    exclude_index: Option<u32>,
+) -> Option<String> {
+    if matches_template(candidate, other.template, other.count)
+        .is_some_and(|index| exclude_index != Some(index))
+    {
+        return Some(candidate.to_string());
+    }
+    if has_grpc {
+        for base in crate::receipts::derived_bases(candidate) {
+            if matches_template(base, other.template, other.count)
+                .is_some_and(|index| exclude_index != Some(index))
+            {
+                return Some(format!("{candidate} (derived from `{base}`)"));
+            }
+        }
+    }
+    None
+}
+
+fn literal_vs_template_collide(
+    literal: &IdTemplate<'_>,
+    templated: &IdTemplate<'_>,
+    has_grpc: bool,
+) -> Result<Option<String>> {
+    if let Some(found) = match_exact_or_derived(literal.template, templated, has_grpc, None) {
+        return Ok(Some(found));
+    }
+    if !has_grpc {
+        return Ok(None);
+    }
+    if let Some(found) = (0..templated.count.min(MAX_EXPAND_CHECK)).find_map(|n| {
+        let candidate = fill_number(templated.template, n);
+        match_exact_or_derived(&candidate, literal, true, None)
+    }) {
+        return Ok(Some(found));
+    }
+    ensure!(
+        templated.count <= MAX_EXPAND_CHECK,
+        "cannot verify that `{}` (count {}) does not overlap gRPC wire IDs derived from `{}` \
+         above {MAX_EXPAND_CHECK} requests",
+        templated.template,
+        templated.count,
+        literal.template
+    );
+    Ok(None)
+}
+
+fn templates_collide(
+    left: &IdTemplate<'_>,
+    right: &IdTemplate<'_>,
+    has_grpc: bool,
+) -> Result<Option<String>> {
     if left.template == right.template {
-        return Some(fill_number(left.template, 0));
+        return Ok(Some(fill_number(left.template, 0)));
     }
     let left_has_n = placeholders(left.template).contains(&REQUEST_NUMBER);
     let right_has_n = placeholders(right.template).contains(&REQUEST_NUMBER);
     match (left_has_n, right_has_n) {
-        (false, false) => None,
-        (false, true) => matches_template(left.template, right.template, right.count)
-            .map(|_| left.template.to_string()),
-        (true, false) => matches_template(right.template, left.template, left.count)
-            .map(|_| right.template.to_string()),
-        (true, true) => (0..left.count.min(MAX_EXPAND_CHECK))
-            .find_map(|n| {
-                let candidate = fill_number(left.template, n);
-                matches_template(&candidate, right.template, right.count).map(|_| candidate)
-            })
-            .or_else(|| {
-                (0..right.count.min(MAX_EXPAND_CHECK)).find_map(|n| {
-                    let candidate = fill_number(right.template, n);
-                    matches_template(&candidate, left.template, left.count).map(|_| candidate)
+        (false, false) => Ok(match_exact_or_derived(left.template, right, has_grpc, None)
+            .or_else(|| match_exact_or_derived(right.template, left, has_grpc, None))),
+        (false, true) => literal_vs_template_collide(left, right, has_grpc),
+        (true, false) => literal_vs_template_collide(right, left, has_grpc),
+        (true, true) if !has_grpc => {
+            let (smaller, larger) = if left.count <= right.count {
+                (left, right)
+            } else {
+                (right, left)
+            };
+            if let Some(found) = (0..smaller.count.min(MAX_EXPAND_CHECK)).find_map(|n| {
+                let candidate = fill_number(smaller.template, n);
+                matches_template(&candidate, larger.template, larger.count).map(|_| candidate)
+            }) {
+                return Ok(Some(found));
+            }
+            ensure!(
+                smaller.count <= MAX_EXPAND_CHECK,
+                "cannot verify that templated IDs `{}` (count {}) and `{}` (count {}) do not \
+                 collide above {MAX_EXPAND_CHECK} requests",
+                left.template,
+                left.count,
+                right.template,
+                right.count
+            );
+            Ok(None)
+        }
+        (true, true) => {
+            if let Some(found) = (0..left.count.min(MAX_EXPAND_CHECK))
+                .find_map(|n| {
+                    let candidate = fill_number(left.template, n);
+                    match_exact_or_derived(&candidate, right, true, None)
                 })
-            }),
+                .or_else(|| {
+                    (0..right.count.min(MAX_EXPAND_CHECK)).find_map(|n| {
+                        let candidate = fill_number(right.template, n);
+                        match_exact_or_derived(&candidate, left, true, None)
+                    })
+                })
+            {
+                return Ok(Some(found));
+            }
+            ensure!(
+                left.count <= MAX_EXPAND_CHECK && right.count <= MAX_EXPAND_CHECK,
+                "cannot verify that templated IDs `{}` (count {}) and `{}` (count {}) do not \
+                 overlap above {MAX_EXPAND_CHECK} requests",
+                left.template,
+                left.count,
+                right.template,
+                right.count
+            );
+            Ok(None)
+        }
     }
 }
 
-fn cross_index_collision(left: &IdTemplate<'_>, right: &IdTemplate<'_>) -> Option<String> {
-    (0..left.count.min(MAX_EXPAND_CHECK)).find_map(|n| {
-        let candidate = fill_number(left.template, n);
-        matches_template(&candidate, right.template, right.count)
-            .filter(|m| *m != n)
-            .map(|_| candidate)
-    })
+fn cross_index_collision(
+    left: &IdTemplate<'_>,
+    right: &IdTemplate<'_>,
+    has_grpc: bool,
+) -> Result<Option<String>> {
+    if left.count <= 1 {
+        return Ok(None);
+    }
+    if let Some(found) = (0..left.count.min(MAX_EXPAND_CHECK))
+        .find_map(|n| {
+            let candidate = fill_number(left.template, n);
+            match_exact_or_derived(&candidate, right, has_grpc, Some(n))
+        })
+        .or_else(|| {
+            has_grpc.then(|| {
+                (0..right.count.min(MAX_EXPAND_CHECK)).find_map(|n| {
+                    let candidate = fill_number(right.template, n);
+                    match_exact_or_derived(&candidate, left, true, Some(n))
+                })
+            })?
+        })
+    {
+        return Ok(Some(found));
+    }
+    ensure!(
+        left.count <= MAX_EXPAND_CHECK,
+        "cannot verify that `{}` and `{}` do not collide across indices above \
+         {MAX_EXPAND_CHECK} requests",
+        left.template,
+        right.template
+    );
+    Ok(None)
 }
 
 /// Calls `read` with every text of a JSON value, at any depth.

@@ -1933,3 +1933,137 @@ expect:
     )
     .unwrap();
 }
+
+#[test]
+fn answers_attempts_on_grpc_refuses_overlapping_derived_wire_ids() {
+    for (name, yaml) in [
+        (
+            "literal job vs literal job-p0",
+            "
+shows: Overlapping gRPC batch derived wire ID.
+workers: [{ name: a, wire: grpc }]
+script:
+  - send: { as: batch, headers: { x-request-id: job } }
+  - send: { as: other, headers: { x-request-id: job-p0 } }
+expect:
+  - answers: { of: batch, status: 200, attempts: 1 }
+  - answers: { of: other, status: 200 }
+",
+        ),
+        (
+            "literal job vs templated job-p${n}",
+            r#"
+shows: Overlapping templated gRPC batch derived wire ID.
+workers: [{ name: a, wire: grpc }]
+script:
+  - send: { as: batch, headers: { x-request-id: job } }
+  - send: { as: other, count: 2, headers: { x-request-id: "job-p${n}" } }
+expect:
+  - answers: { of: other, status: 200, attempts: 1 }
+  - answers: { of: batch, status: 200 }
+"#,
+        ),
+        (
+            "literal job vs literal job-prefill",
+            "
+shows: Overlapping gRPC pair derived wire ID.
+workers: [{ name: a, wire: grpc }]
+script:
+  - send: { as: pair, headers: { x-request-id: job } }
+  - send: { as: other, headers: { x-request-id: job-prefill } }
+expect:
+  - answers: { of: pair, status: 200, attempts: 1 }
+  - answers: { of: other, status: 200 }
+",
+        ),
+    ] {
+        let err = parse(yaml).expect_err(name);
+        let msg = format!("{err:#}");
+        assert!(msg.contains("job"), "{name}: {msg}");
+    }
+
+    // HTTP workers match exact x-request-id headers and never append gRPC suffixes.
+    parse(
+        "
+shows: HTTP job and job-p0 stay distinct.
+workers: [{ name: a }]
+script:
+  - send: { as: batch, headers: { x-request-id: job } }
+  - send: { as: other, headers: { x-request-id: job-p0 } }
+expect:
+  - answers: { of: batch, status: 200, attempts: 1 }
+  - answers: { of: other, status: 200, attempts: 1 }
+",
+    )
+    .unwrap();
+}
+
+#[test]
+fn answers_attempts_refuses_colliding_or_unverified_templates_above_expand_limit() {
+    for (name, yaml) in [
+        (
+            "cross-send collision exclusively at index 4096",
+            r#"
+shows: Two 4097-request sends colliding only at index 4096.
+workers: [{ name: a }]
+script:
+  - send: { as: first, count: 4097, headers: { x-request-id: "${n}-4096" } }
+  - send: { as: second, count: 4097, headers: { x-request-id: "4096-${n}" } }
+expect:
+  - answers: { of: first, status: 200, attempts: 1 }
+  - answers: { of: second, status: 200 }
+"#,
+        ),
+        (
+            "same-send cross-index collision exclusively at index 4096",
+            r#"
+shows: One 4097-request gRPC send colliding across indices at 4096.
+workers: [{ name: a, wire: grpc }]
+script:
+  - send:
+      as: plain
+      count: 4097
+      path: /generate
+      headers: { x-request-id: "${n}-4095" }
+      body: { model: mock-model, rid: "4096-${n}", text: hello }
+expect:
+  - answers: { of: plain, status: 200, attempts: 1 }
+"#,
+        ),
+        (
+            "same-send cross-index collision where both indices exceed 4095",
+            r#"
+shows: One 4098-request gRPC send colliding across indices 4096 and 4097.
+workers: [{ name: a, wire: grpc }]
+script:
+  - send:
+      as: plain
+      count: 4098
+      path: /generate
+      headers: { x-request-id: "${n}-4097" }
+      body: { model: mock-model, rid: "4096-${n}", text: hello }
+expect:
+  - answers: { of: plain, status: 200, attempts: 1 }
+"#,
+        ),
+    ] {
+        let err = parse(yaml).expect_err(name);
+        let msg = format!("{err:#}");
+        assert!(msg.contains("4096"), "{name}: {msg}");
+    }
+
+    // One small templated send against a large send can still be checked exhaustively on HTTP.
+    parse(
+        r#"
+shows: Disjoint small-vs-large templated sends on HTTP stay valid.
+workers: [{ name: a }]
+script:
+  - send: { as: small, count: 4, headers: { x-request-id: "a-${n}" } }
+  - send: { as: large, count: 5000, headers: { x-request-id: "b-${n}" } }
+expect:
+  - answers: { of: small, status: 200, attempts: 1 }
+  - answers: { of: large, status: 200 }
+"#,
+    )
+    .unwrap();
+}

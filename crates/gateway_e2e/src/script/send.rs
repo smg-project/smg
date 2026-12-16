@@ -50,7 +50,6 @@ pub(super) async fn run<'a>(
     held: &mut Option<(f64, u64)>,
     seen: &mut Seen,
 ) -> Result<()> {
-    let requests = requests(send, bed, client, &mut seen.receipts)?;
     // What the workers this send's requests go to have counted
     // so far: the worker a send names, or all of them together.
     // A read send to the gateway is held against no count, and
@@ -65,6 +64,7 @@ pub(super) async fn run<'a>(
         let page = page_beside(open, client, bed).await?;
         *held = Some((held_so_far(&page), sent));
     }
+    let requests = requests(send, bed, client, &mut seen.receipts)?;
     if send.open {
         for (number, (_, request)) in requests.into_iter().enumerate() {
             open.spawn(held_open(send.name.clone(), number, request));
@@ -95,7 +95,6 @@ pub(super) async fn run<'a>(
                         if let Ok(number) = u32::try_from(number) {
                             seen.receipts.rebind(&send.name, number, echoed);
                         }
-                        answer.id = echoed.clone();
                     }
                 }
             }

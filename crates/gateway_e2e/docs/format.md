@@ -154,7 +154,7 @@ Nor are `under`, the cases that read the entry, and `why`, written beside the ke
 | `one_worker` | `true`: one worker served every answer. |
 | `in_turn` | `true`: the workers served the answers in the order sent, each once a round, the round repeated. Refused for a send `at_once`. |
 | `took_ms` | How long each answer took, in milliseconds. |
-| `attempts` | How many mock-worker receipts each request left, matched by its `x-request-id` (or `body.rid` on gRPC workers): 0 for a refusal, 1 for a single send, 2 for a retry or a pair. Refused when a checked send's request IDs (or gRPC `body.rid` values) repeat within a send or across sends, or when gRPC `body.rid` is empty. |
+| `attempts` | How many mock-worker receipts each request left, matched by its `x-request-id` (or `body.rid` on gRPC workers): 0 for a refusal, 1 for a single send, 2 for a retry or a pair. Refused when checked request IDs (or gRPC `body.rid` values) repeat, overlap derived gRPC wire suffixes, cannot be verified unique above 4,096 requests, share an echoed ID, or carry an empty gRPC `body.rid`. |
 | `only` | A status: the entry reads the answers of that status alone, and its `status` names that one. So one send's refusals can carry a code and headers its other answers do not. Such an entry fails where no answer carries the status, and it does not count as the send's entry. |
 | `stream` | `{ events, done, error }`: what the client read of each streamed answer. Not supported yet. |
 | `ended_before`, `ended_after` | A send, or `{ of, status }`: every answer ended before the first, or after the last, answer of that send. Not supported yet. |

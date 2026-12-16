@@ -158,23 +158,19 @@ pub async fn explain_requests(
     gateway: &str,
     client: &Client,
     receipts: &Receipts,
-    under_controller: bool,
-    sample: u64,
 ) -> Result<BTreeMap<String, Origin>> {
     let mut explained = BTreeMap::new();
     for sent in receipts.gateway_sent() {
-        let origin = if sent.id.is_empty() {
+        let effective = sent.effective_id();
+        let origin = if effective.is_empty() {
             None
         } else {
-            explain_one(gateway, client, &sent.id, under_controller, sample).await?
+            explain_one(gateway, client, effective).await?
         };
         let origin = match (origin, sent.rid.as_deref()) {
             (Some(Origin::Gateway), _) => Some(Origin::Gateway),
-            (_, Some(rid)) if !rid.is_empty() && rid != sent.id => {
-                match explain_one(gateway, client, rid, under_controller, sample).await? {
-                    Some(Origin::Gateway) => Some(Origin::Gateway),
-                    _ => origin,
-                }
+            (_, Some(rid)) if !rid.is_empty() && rid != effective => {
+                explain_one(gateway, client, rid).await?
             }
             _ => origin,
         };
@@ -185,13 +181,7 @@ pub async fn explain_requests(
     Ok(explained)
 }
 
-async fn explain_one(
-    gateway: &str,
-    client: &Client,
-    id: &str,
-    under_controller: bool,
-    sample: u64,
-) -> Result<Option<Origin>> {
+async fn explain_one(gateway: &str, client: &Client, id: &str) -> Result<Option<Origin>> {
     let url = explain_url(gateway, id)?;
     let response = client
         .get(url.clone())
@@ -212,9 +202,6 @@ async fn explain_one(
                 .ok()
                 .and_then(|json| json["code"].as_str().map(str::to_string));
             match code.as_deref() {
-                Some("DECISION_NOT_KEPT") if under_controller && sample == 1 => {
-                    Ok(Some(Origin::Controller))
-                }
                 Some("DECISION_NOT_KEPT") => Ok(None),
                 _ => bail!("GET {url}: HTTP 404 {body}"),
             }
@@ -237,7 +224,7 @@ pub async fn check(
         return (None, Vec::new());
     }
     let mut trace = Trace::from_metrics(at_rest);
-    if let Some(sample) = sample {
+    if sample.is_some() {
         let gateway = match bed.gateway(None) {
             Ok(gateway) => gateway,
             Err(error) => {
@@ -249,7 +236,7 @@ pub async fn check(
                 )
             }
         };
-        match explain_requests(gateway, client, receipts, under_controller, sample).await {
+        match explain_requests(gateway, client, receipts).await {
             Ok(explained) => trace.explained = explained,
             Err(error) => {
                 return (

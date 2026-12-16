@@ -34,7 +34,9 @@ fn issued_ids_are_unique_header_safe_and_preserve_explicit_values() {
         );
     }
     receipts.rebind("named", 0, "minted-1");
-    assert_eq!(receipts.sent[3].id, "minted-1");
+    assert_eq!(receipts.sent[3].id, "talk-1");
+    assert_eq!(receipts.sent[3].echoed_id.as_deref(), Some("minted-1"));
+    assert_eq!(receipts.sent[3].effective_id(), "minted-1");
 }
 
 #[test]
@@ -102,11 +104,58 @@ fn generated_ids_skip_explicit_ids_issued_earlier() {
 }
 
 #[test]
-fn rebind_preserves_sent_id_so_http_receipts_still_match_under_custom_request_id_headers() {
+fn rebind_keeps_sent_id_stable_and_matches_both_http_and_grpc_receipts() {
     let mut receipts = Receipts::default();
-    let injected = receipts.issue("one", 0, None, false, None, None);
-    receipts.rebind("one", 0, "chatcmpl-minted");
-    receipts.ingest([receipt("a", 1, 100, "", Some(&injected))]);
-    assert_eq!(receipts.workers_of("chatcmpl-minted"), ["a"]);
+    let http_injected = receipts.issue("http-one", 0, None, false, None, None);
+    let grpc_injected = receipts.issue("grpc-one", 0, None, false, None, None);
+    let u1 = "01945a2b-1234-7def-89ab-cdef01234567";
+    receipts.rebind("http-one", 0, "chatcmpl-http");
+    receipts.rebind("grpc-one", 0, "chatcmpl-grpc");
+    receipts.ingest([
+        receipt("a", 1, 100, "", Some(&http_injected)),
+        receipt("b", 1, 200, &format!("chatcmpl-grpc-{u1}"), None),
+    ]);
+    assert_eq!(receipts.workers_of(&http_injected), ["a"]);
+    assert_eq!(receipts.workers_of(&grpc_injected), ["b"]);
     assert!(receipts.unmatched.is_empty(), "{:?}", receipts.unmatched);
+    assert!(receipts.ambiguity(&http_injected).is_none());
+    assert!(receipts.ambiguity(&grpc_injected).is_none());
+}
+
+#[test]
+fn literal_id_does_not_capture_another_requests_grpc_batch_receipt() {
+    let mut receipts = Receipts::default();
+    let batch_id = receipts.issue("batch", 0, None, false, Some("job"), None);
+    let literal_id = receipts.issue("other", 0, None, false, Some("job-p0"), None);
+    let u1 = "01945a2b-1234-7def-89ab-cdef01234567";
+    receipts.ingest([receipt("a", 1, 100, &format!("job-p0-{u1}"), None)]);
+    assert_eq!(
+        receipts.attempts(&literal_id),
+        0,
+        "literal `job-p0` must not capture `job`'s batch receipt"
+    );
+    assert_eq!(receipts.attempts(&batch_id), 0);
+    assert_eq!(receipts.unmatched.len(), 1);
+    assert!(receipts.ambiguity(&literal_id).is_some());
+    assert!(receipts.ambiguity(&batch_id).is_some());
+}
+
+#[test]
+fn shared_echoed_id_leaves_grpc_receipts_unmatched_and_marks_both_ambiguous() {
+    let mut receipts = Receipts::default();
+    let id_a = receipts.issue("burst", 0, None, false, None, None);
+    let id_b = receipts.issue("burst", 1, None, false, None, None);
+    receipts.rebind("burst", 0, "shared");
+    receipts.rebind("burst", 1, "shared");
+    let u1 = "01945a2b-1234-7def-89ab-cdef01234567";
+    let u2 = "01945a2b-1234-7def-89ab-cdef01234568";
+    receipts.ingest([
+        receipt("a", 1, 100, &format!("shared-{u1}"), None),
+        receipt("b", 1, 200, &format!("shared-{u2}"), None),
+    ]);
+    assert_eq!(receipts.attempts(&id_a), 0);
+    assert_eq!(receipts.attempts(&id_b), 0);
+    assert_eq!(receipts.unmatched.len(), 2);
+    assert!(receipts.ambiguity(&id_a).is_some());
+    assert!(receipts.ambiguity(&id_b).is_some());
 }

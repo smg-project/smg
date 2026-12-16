@@ -84,21 +84,42 @@ pub(super) fn answers(
         ));
     }
     if let Some(bound) = &want.attempts {
-        let mut breaking = got.iter().enumerate().filter(|(_, answer)| {
-            answer.came() && !bound.holds(receipts.attempts(&answer.id) as u64)
+        let mut ambiguous = got.iter().enumerate().filter_map(|(index, answer)| {
+            answer
+                .came()
+                .then(|| {
+                    receipts
+                        .ambiguity(&answer.id)
+                        .map(|why| (index, answer, why))
+                })
+                .flatten()
         });
-        if let Some((index, first)) = breaking.next() {
-            let workers = receipts.workers_of(&first.id);
+        if let Some((index, first, why)) = ambiguous.next() {
             findings.push(format!(
-                "`{of}`: {} of {} answers did not reach a worker {bound} time(s); the first is \
-                 answer {} (id `{}`, received {} time(s) by {:?})",
-                breaking.count() + 1,
+                "`{of}`: {} of {} answers have an ambiguous request id, so `attempts` cannot tell \
+                 their receipts apart; the first is answer {} (id `{}`: {why})",
+                ambiguous.count() + 1,
                 got.len(),
                 index + 1,
-                first.id,
-                workers.len(),
-                workers
+                first.id
             ));
+        } else {
+            let mut breaking = got.iter().enumerate().filter(|(_, answer)| {
+                answer.came() && !bound.holds(receipts.attempts(&answer.id) as u64)
+            });
+            if let Some((index, first)) = breaking.next() {
+                let workers = receipts.workers_of(&first.id);
+                findings.push(format!(
+                    "`{of}`: {} of {} answers did not reach a worker {bound} time(s); the first \
+                     is answer {} (id `{}`, received {} time(s) by {:?})",
+                    breaking.count() + 1,
+                    got.len(),
+                    index + 1,
+                    first.id,
+                    workers.len(),
+                    workers
+                ));
+            }
         }
     }
 }

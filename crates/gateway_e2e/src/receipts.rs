@@ -14,7 +14,7 @@ const UUID_LEN: usize = 36;
 pub struct Sent {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sent_id: Option<String>,
+    pub echoed_id: Option<String>,
     pub send: String,
     pub number: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -23,6 +23,13 @@ pub struct Sent {
     pub open: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rid: Option<String>,
+}
+
+impl Sent {
+    /// The gateway's effective request ID: echoed if different, else the sent ID.
+    pub fn effective_id(&self) -> &str {
+        self.echoed_id.as_deref().unwrap_or(&self.id)
+    }
 }
 
 /// One generation-request arrival recorded by a mock worker.
@@ -52,12 +59,18 @@ pub struct Receipts {
     pub by_id: BTreeMap<String, Vec<Receipt>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unmatched: Vec<Receipt>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ambiguous: BTreeMap<String, String>,
 }
 
 impl Receipts {
-    /// Reserves an explicit ID so generated IDs will not collide with it.
+    /// Reserves an explicit ID and its derived wire base prefixes so generated IDs will not collide.
     pub fn reserve(&mut self, id: impl Into<String>) {
-        self.reserved.insert(id.into());
+        let id = id.into();
+        for base in derived_bases(&id) {
+            self.reserved.insert(base.to_string());
+        }
+        self.reserved.insert(id);
     }
 
     /// Registers one request and returns its ID (explicit if given, else generated).
@@ -73,23 +86,28 @@ impl Receipts {
         let id = match explicit_id {
             Some(id) => {
                 self.next += 1;
+                self.reserve(id);
                 id.to_string()
             }
             None => loop {
                 self.next += 1;
                 let candidate = generated_id(self.next, send);
-                if !self.reserved.contains(&candidate) {
+                if !self.reserved.contains(&candidate)
+                    && derived_bases(&candidate)
+                        .iter()
+                        .all(|base| !self.reserved.contains(*base))
+                {
+                    self.reserved.insert(candidate.clone());
                     break candidate;
                 }
             },
         };
-        self.reserved.insert(id.clone());
         if let Some(rid) = rid {
-            self.reserved.insert(rid.to_string());
+            self.reserve(rid);
         }
         self.sent.push(Sent {
             id: id.clone(),
-            sent_id: None,
+            echoed_id: None,
             send: send.to_string(),
             number,
             to: to.map(str::to_string),
@@ -99,8 +117,8 @@ impl Receipts {
         id
     }
 
-    /// Updates a sent request's ID when the gateway echoed a different one,
-    /// preserving the original wire header in `sent_id` for HTTP worker receipts.
+    /// Records the gateway-echoed `x-request-id` when it differs from the sent ID,
+    /// keeping `Sent.id` stable as the per-request key.
     pub fn rebind(&mut self, send: &str, number: u32, echoed_id: &str) {
         if let Some(entry) = self
             .sent
@@ -108,9 +126,8 @@ impl Receipts {
             .find(|entry| entry.send == send && entry.number == number)
         {
             if entry.id != echoed_id {
-                entry.sent_id.get_or_insert_with(|| entry.id.clone());
-                entry.id = echoed_id.to_string();
-                self.reserved.insert(entry.id.clone());
+                entry.echoed_id = Some(echoed_id.to_string());
+                self.reserve(echoed_id);
             }
         }
     }
@@ -119,25 +136,58 @@ impl Receipts {
     pub fn ingest(&mut self, receipts: impl IntoIterator<Item = Receipt>) {
         self.by_id.clear();
         self.unmatched.clear();
-        let known: BTreeSet<&str> = self.sent.iter().map(|entry| entry.id.as_str()).collect();
-        let unique_sent_ids = unique_map(self.sent.iter().filter_map(|entry| {
-            entry
-                .sent_id
-                .as_deref()
-                .map(|sent_id| (sent_id, entry.id.as_str()))
-        }));
-        let unique_rids = unique_map(self.sent.iter().filter_map(|entry| {
-            entry
-                .rid
-                .as_deref()
-                .filter(|rid| !rid.is_empty())
-                .map(|rid| (rid, entry.id.as_str()))
-        }));
+        self.ambiguous.clear();
+
+        let mut http_owners: HashMap<&str, Vec<usize>> = HashMap::new();
+        let mut wire_owners: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (idx, entry) in self.sent.iter().enumerate() {
+            add_owner(&mut http_owners, entry.id.as_str(), idx);
+            add_owner(&mut wire_owners, entry.id.as_str(), idx);
+            if let Some(echoed) = entry.echoed_id.as_deref() {
+                add_owner(&mut http_owners, echoed, idx);
+                add_owner(&mut wire_owners, echoed, idx);
+            }
+            if let Some(rid) = entry.rid.as_deref().filter(|rid| !rid.is_empty()) {
+                add_owner(&mut wire_owners, rid, idx);
+            }
+        }
+
+        for entry in &self.sent {
+            for key in [Some(entry.id.as_str()), entry.echoed_id.as_deref()]
+                .into_iter()
+                .flatten()
+            {
+                if http_owners.get(key).is_some_and(|owners| owners.len() > 1) {
+                    self.ambiguous.entry(entry.id.clone()).or_insert_with(|| {
+                        format!("effective request id `{key}` is shared by multiple requests")
+                    });
+                }
+            }
+        }
 
         for receipt in receipts {
-            match resolve(&receipt, &known, &unique_sent_ids, &unique_rids) {
-                Some(id) => self.by_id.entry(id).or_default().push(receipt),
-                None => self.unmatched.push(receipt),
+            match resolve(&receipt, &http_owners, &wire_owners) {
+                Resolved::Matched(idx) => {
+                    let id = self.sent[idx].id.clone();
+                    self.by_id.entry(id).or_default().push(receipt);
+                }
+                Resolved::Ambiguous(indices, wire) => {
+                    let ids: Vec<&str> = indices
+                        .iter()
+                        .map(|&idx| self.sent[idx].id.as_str())
+                        .collect();
+                    let note = format!(
+                        "receipt `{wire}` matches multiple requests ({})",
+                        ids.join(", ")
+                    );
+                    for &idx in &indices {
+                        self.ambiguous
+                            .entry(self.sent[idx].id.clone())
+                            .or_insert_with(|| note.clone());
+                    }
+                    self.unmatched.push(receipt);
+                }
+                Resolved::Unmatched => self.unmatched.push(receipt),
             }
         }
         for group in self.by_id.values_mut() {
@@ -145,6 +195,39 @@ impl Receipts {
         }
         self.unmatched
             .sort_by_key(|receipt| (receipt.arrived_unix_ns, receipt.seq));
+    }
+
+    /// Reason why `id`'s receipts cannot be unambiguously attributed, if any.
+    pub fn ambiguity(&self, id: &str) -> Option<String> {
+        if let Some(reason) = self.ambiguous.get(id) {
+            return Some(reason.clone());
+        }
+        let mut own = None;
+        for (idx, entry) in self.sent.iter().enumerate() {
+            if entry.id == id {
+                if own.is_some() {
+                    return Some(format!(
+                        "effective request id `{id}` is shared by multiple requests"
+                    ));
+                }
+                own = Some((idx, entry));
+            }
+        }
+        let (my_idx, entry) = own?;
+        for key in [Some(entry.id.as_str()), entry.echoed_id.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            let shared = self.sent.iter().enumerate().any(|(idx, other)| {
+                idx != my_idx && (other.id == key || other.echoed_id.as_deref() == Some(key))
+            });
+            if shared {
+                return Some(format!(
+                    "effective request id `{key}` is shared by multiple requests"
+                ));
+            }
+        }
+        None
     }
 
     /// Worker receipts recorded for `id`, in arrival order.
@@ -198,97 +281,104 @@ fn generated_id(seq: u64, send: &str) -> String {
     }
 }
 
-fn unique_map<'a>(pairs: impl Iterator<Item = (&'a str, &'a str)>) -> HashMap<&'a str, &'a str> {
-    let mut seen: HashMap<&'a str, Option<&'a str>> = HashMap::new();
-    for (key, value) in pairs {
-        seen.entry(key)
-            .and_modify(|slot| *slot = None)
-            .or_insert(Some(value));
+fn add_owner<'a>(map: &mut HashMap<&'a str, Vec<usize>>, key: &'a str, idx: usize) {
+    let owners = map.entry(key).or_default();
+    if !owners.contains(&idx) {
+        owners.push(idx);
     }
-    seen.into_iter()
-        .filter_map(|(key, value)| value.map(|value| (key, value)))
-        .collect()
 }
 
-fn resolve(
-    receipt: &Receipt,
-    known: &BTreeSet<&str>,
-    unique_sent_ids: &HashMap<&str, &str>,
-    unique_rids: &HashMap<&str, &str>,
-) -> Option<String> {
+enum Resolved<'a> {
+    Matched(usize),
+    Ambiguous(Vec<usize>, &'a str),
+    Unmatched,
+}
+
+fn resolve<'a>(
+    receipt: &'a Receipt,
+    http_owners: &HashMap<&str, Vec<usize>>,
+    wire_owners: &HashMap<&str, Vec<usize>>,
+) -> Resolved<'a> {
     if let Some(id) = receipt.x_request_id.as_deref() {
-        if known.contains(id) {
-            return Some(id.to_string());
-        }
-        if let Some(current) = unique_sent_ids.get(id) {
-            return Some((*current).to_string());
+        if let Some(owners) = http_owners.get(id) {
+            return match owners.as_slice() {
+                [one] => Resolved::Matched(*one),
+                many => Resolved::Ambiguous(many.to_vec(), id),
+            };
         }
     }
     if receipt.request_id.is_empty() {
-        return None;
+        return Resolved::Unmatched;
     }
-    resolve_wire_id(&receipt.request_id, known, unique_rids)
-}
-
-fn match_candidate(
-    candidate: &str,
-    known: &BTreeSet<&str>,
-    unique_rids: &HashMap<&str, &str>,
-) -> Option<String> {
-    if known.contains(candidate) {
-        return Some(candidate.to_string());
-    }
-    unique_rids.get(candidate).map(|id| (*id).to_string())
+    resolve_wire_id(&receipt.request_id, wire_owners)
 }
 
 // gRPC routers append `-{uuid}` (and pair/encode/batch suffixes) to inbound IDs.
-fn resolve_wire_id(
-    wire: &str,
-    known: &BTreeSet<&str>,
-    unique_rids: &HashMap<&str, &str>,
-) -> Option<String> {
-    let mut current = wire;
-    if let Some(found) = match_candidate(current, known, unique_rids) {
-        return Some(found);
+fn resolve_wire_id<'a>(wire: &'a str, wire_owners: &HashMap<&str, Vec<usize>>) -> Resolved<'a> {
+    let mut matched = Vec::new();
+    for candidate in std::iter::once(wire).chain(derived_bases(wire)) {
+        if let Some(owners) = wire_owners.get(candidate) {
+            for &idx in owners {
+                if !matched.contains(&idx) {
+                    matched.push(idx);
+                }
+            }
+        }
     }
+    match matched.as_slice() {
+        [] => Resolved::Unmatched,
+        [one] => Resolved::Matched(*one),
+        _ => {
+            matched.sort_unstable();
+            Resolved::Ambiguous(matched, wire)
+        }
+    }
+}
+
+/// Strictly shorter base IDs that SMG's gRPC routers can derive `text` from
+/// by appending pair, sub-request, UUID, encode, or batch suffixes.
+pub(crate) fn derived_bases<'a>(text: &'a str) -> Vec<&'a str> {
+    let mut bases = Vec::new();
+    let mut push = |candidate: &'a str| {
+        if !candidate.is_empty() && candidate != text && !bases.contains(&candidate) {
+            bases.push(candidate);
+        }
+    };
+    let mut current = text;
     if let Some(stripped) = current
         .strip_suffix("-prefill")
         .or_else(|| current.strip_suffix("-decode"))
     {
+        push(stripped);
         current = stripped;
-        if let Some(found) = match_candidate(current, known, unique_rids) {
-            return Some(found);
-        }
     }
     if let Some(before_sub) = strip_digits_suffix(current) {
         if let Some(base) = strip_uuid_suffix(before_sub) {
-            if let Some(found) = match_candidate(base, known, unique_rids) {
-                return Some(found);
+            push(base);
+            if let Some(before_batch) = strip_batch_suffix(base) {
+                push(before_batch);
             }
         }
     }
     if let Some(base) = strip_uuid_suffix(current) {
+        push(base);
         current = base;
-        if let Some(found) = match_candidate(current, known, unique_rids) {
-            return Some(found);
-        }
     }
     if let Some(before_encode) = current.strip_suffix("-encode") {
-        if let Some(found) = match_candidate(before_encode, known, unique_rids) {
-            return Some(found);
-        }
+        push(before_encode);
         if let Some(base) = strip_uuid_suffix(before_encode) {
-            if let Some(found) = match_candidate(base, known, unique_rids) {
-                return Some(found);
+            push(base);
+            if let Some(before_batch) = strip_batch_suffix(base) {
+                push(before_batch);
             }
+        } else if let Some(before_batch) = strip_batch_suffix(before_encode) {
+            push(before_batch);
         }
     }
     if let Some(before_batch) = strip_batch_suffix(current) {
-        if let Some(found) = match_candidate(before_batch, known, unique_rids) {
-            return Some(found);
-        }
+        push(before_batch);
     }
-    None
+    bases
 }
 
 fn strip_uuid_suffix(text: &str) -> Option<&str> {

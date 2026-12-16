@@ -106,7 +106,7 @@ expect:
 }
 
 #[tokio::test]
-async fn explain_requests_classifies_gateway_and_controller_origins() {
+async fn explain_requests_records_gateway_hits_and_leaves_misses_unclassified() {
     let gateway = writing(|number| match number {
         0 => {
             let body = r#"{"outcome":"pick"}"#;
@@ -132,12 +132,12 @@ async fn explain_requests_classifies_gateway_and_controller_origins() {
     receipts.issue("direct", 0, Some("a"), false, None, None);
 
     let client = http::client().unwrap();
-    let explained = explain_requests(&gateway, &client, &receipts, true, 1)
+    let explained = explain_requests(&gateway, &client, &receipts)
         .await
         .unwrap();
     assert_eq!(explained.get(&local_id), Some(&Origin::Gateway));
-    assert_eq!(explained.get(&remote_id), Some(&Origin::Controller));
-    assert_eq!(explained.len(), 2);
+    assert_eq!(explained.get(&remote_id), None);
+    assert_eq!(explained.len(), 1);
 }
 
 #[tokio::test]
@@ -164,7 +164,7 @@ async fn explain_requests_checks_rid_when_gateway_ring_keys_body_rid() {
     let mut receipts = Receipts::default();
     let id = receipts.issue("burst", 0, None, false, None, Some("rid-local"));
     let client = http::client().unwrap();
-    let explained = explain_requests(&gateway, &client, &receipts, true, 1)
+    let explained = explain_requests(&gateway, &client, &receipts)
         .await
         .unwrap();
     assert_eq!(explained.get(&id), Some(&Origin::Gateway));
@@ -184,7 +184,7 @@ async fn explain_requests_fails_on_explain_sample_off_and_grand_central_off() {
         });
         let mut receipts = Receipts::default();
         receipts.issue("burst", 0, None, false, None, None);
-        let err = explain_requests(&gateway, &client, &receipts, true, 1)
+        let err = explain_requests(&gateway, &client, &receipts)
             .await
             .expect_err(code);
         assert!(format!("{err:#}").contains(code), "{code}: {err:#}");
@@ -212,7 +212,7 @@ async fn explain_requests_skips_empty_rid_and_refuses_dot_segment_ids() {
     let mut receipts = Receipts::default();
     receipts.issue("burst", 0, None, false, None, Some(""));
     let client = http::client().unwrap();
-    explain_requests(&gateway, &client, &receipts, true, 1)
+    explain_requests(&gateway, &client, &receipts)
         .await
         .unwrap();
     assert_eq!(hits.load(Ordering::SeqCst), 1);
@@ -223,4 +223,64 @@ async fn explain_requests_skips_empty_rid_and_refuses_dot_segment_ids() {
             "expected error for `{bad}`"
         );
     }
+}
+
+#[tokio::test]
+async fn explain_requests_leaves_decision_not_kept_unclassified() {
+    let gateway = writing(|_| {
+        let body = r#"{"error":"No decision of that request id is in the ring","code":"DECISION_NOT_KEPT"}"#;
+        format!(
+            "HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+             connection: close\r\n\r\n{body}",
+            body.len()
+        )
+    });
+    let mut receipts = Receipts::default();
+    let missed = receipts.issue("burst", 0, None, false, None, None);
+    let client = http::client().unwrap();
+    let explained = explain_requests(&gateway, &client, &receipts)
+        .await
+        .unwrap();
+    assert_eq!(explained.get(&missed), None, "{explained:?}");
+}
+
+#[tokio::test]
+async fn explain_requests_queries_echoed_id_when_rebound() {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        sync::mpsc,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let gateway = format!("http://{}", listener.local_addr().unwrap());
+    let (path_tx, path_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0_u8; 4096];
+        let n = stream.read(&mut buf).unwrap_or(0);
+        let req = String::from_utf8_lossy(&buf[..n]);
+        let first_line = req.lines().next().unwrap_or_default().to_string();
+        let _ = path_tx.send(first_line);
+        let body = r#"{"outcome":"pick"}"#;
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+             connection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(reply.as_bytes());
+    });
+    let mut receipts = Receipts::default();
+    let stable_id = receipts.issue("burst", 0, None, false, None, None);
+    receipts.rebind("burst", 0, "echoed-id-1");
+    let client = http::client().unwrap();
+    let explained = explain_requests(&gateway, &client, &receipts)
+        .await
+        .unwrap();
+    let req_line = path_rx.recv().unwrap();
+    assert!(
+        req_line.starts_with("GET /policy/explain/echoed-id-1 "),
+        "{req_line}"
+    );
+    assert_eq!(explained.get(&stable_id), Some(&Origin::Gateway));
 }

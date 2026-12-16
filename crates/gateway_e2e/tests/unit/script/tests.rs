@@ -324,3 +324,37 @@ expect:
     assert_eq!(second_id, "e2e-1-first");
     assert_ne!(first_id, second_id);
 }
+
+#[tokio::test]
+async fn step_error_attaches_receipt_collection_failure_as_context() {
+    let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    let failing_admin = writing(|_| {
+        "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+            .to_string()
+    });
+    with_admin(&mut bed, "a", &failing_admin, "http:7001");
+    *gateway_of(&mut bed) = serving(|_| json!({ "ok": true }));
+    *metrics_of(&mut bed) = format!(
+        "{}/metrics",
+        writing(|_| "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".into())
+    );
+    let cell = crate::cell::parse(
+        "
+shows: Script error preserves receipt collection error.
+workers: [{ name: a }]
+script:
+  - until: { metric: { name: smg_policy_admission_held, is: 99 }, within_ms: 50 }
+expect:
+  - received: { a: 0 }
+",
+    )
+    .unwrap();
+    let client = http::client().unwrap();
+    let (_, ran) = run_to_end(&cell, &mut bed, &client).await;
+    let err = format!("{:#}", ran.unwrap_err());
+    assert!(err.contains("step 1"), "{err}");
+    assert!(
+        err.contains("receipts") && err.contains("500"),
+        "missing receipt collection error: {err}"
+    );
+}

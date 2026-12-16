@@ -825,3 +825,139 @@ expect:
         serde_json::from_str(&fs::read_to_string(dir.join(SEEN_FILE)).unwrap()).unwrap();
     assert_eq!(seen["trace"]["without_controller"]["late"], 1);
 }
+
+#[tokio::test]
+async fn seen_is_written_before_invariants_and_explain_checks_can_time_out() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc, Arc, Mutex,
+    };
+
+    use serde_json::{json, Value};
+
+    use crate::bed::tests::{bed_of, gateway_of, metrics_of, serving, with_admin, writing};
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("cell");
+    bed::own_run_folder(&dir).unwrap();
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let metrics_url = writing(move |_| {
+        let read = reads.fetch_add(1, Ordering::SeqCst);
+        if read == 0 {
+            let body = "\
+smg_worker_requests_active{worker=\"http://127.0.0.1:7001\"} 0\n\
+smg_http_responses_total{path=\"/v1/chat/completions\",status_code=\"200\"} 1\n";
+            format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\n\
+                 connection: close\r\n\r\n{body}",
+                body.len()
+            )
+        } else {
+            let _ = entered_tx.send(());
+            let _ = release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5));
+            String::new()
+        }
+    });
+    let gateway = serving(|_| json!({ "ok": true }));
+    let admin = serving(|_| {
+        json!({
+            "workers": [{ "worker": "http:7001", "requests": 1 }],
+            "records": [{
+                "seq": 1, "arrived_unix_ns": 100, "worker": "http:7001",
+                "role": null, "request_id": "", "x_request_id": "e2e-1-burst"
+            }],
+            "next": 1
+        })
+    });
+    let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    *gateway_of(&mut bed) = gateway;
+    *metrics_of(&mut bed) = format!("{metrics_url}/metrics");
+    with_admin(&mut bed, "a", &admin, "http:7001");
+
+    let loaded = Loaded {
+        name: "timeout/seen".to_string(),
+        dir: dir.clone(),
+        cell: cell::parse(
+            "
+shows: Seen snapshot is published before checks can time out.
+workers: [{ name: a }]
+script: [{ send: { as: burst } }]
+expect: [{ answers: { of: burst, status: 200 } }]
+",
+        )
+        .unwrap(),
+        spec_text: b"apiVersion: smg.policy/v1\n".to_vec(),
+    };
+
+    use tokio::sync::oneshot;
+    let client = http::client().unwrap();
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = entered_rx.recv_timeout(Duration::from_secs(5));
+        let _ = cancel_tx.send(());
+    });
+    tokio::select! {
+        _ = run_on_bed(&loaded, &mut bed, &dir, &client) => panic!("expected check stall"),
+        _ = cancel_rx => {}
+    }
+    let _ = release_tx.send(());
+
+    let seen_text = fs::read_to_string(dir.join(SEEN_FILE))
+        .expect("seen.json written before invariant and explain checks");
+    let seen: Value = serde_json::from_str(&seen_text).unwrap();
+    assert_eq!(seen["answers"]["burst"][0]["status"], 200);
+    assert_eq!(seen["receipts"]["by_id"]["e2e-1-burst"][0]["worker"], "a");
+}
+
+#[tokio::test]
+async fn script_failure_attaches_seen_write_error_to_original_step_error() {
+    use serde_json::json;
+
+    use crate::bed::tests::{bed_of, gateway_of, metrics_of, serving, with_admin, writing};
+
+    let root = tempfile::tempdir().unwrap();
+    let missing_dir = root.path().join("missing-dir");
+
+    let admin = serving(
+        |_| json!({ "workers": [{ "worker": "http:7001", "requests": 0 }], "records": [], "next": 0 }),
+    );
+    let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    *gateway_of(&mut bed) = serving(|_| json!({ "ok": true }));
+    *metrics_of(&mut bed) = format!(
+        "{}/metrics",
+        writing(|_| "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".into())
+    );
+    with_admin(&mut bed, "a", &admin, "http:7001");
+
+    let loaded = Loaded {
+        name: "fail/write-seen".to_string(),
+        dir: missing_dir.clone(),
+        cell: cell::parse(
+            "
+shows: Script fails and seen.json cannot be written.
+workers: [{ name: a }]
+script:
+  - until: { metric: { name: smg_policy_admission_held, is: 99 }, within_ms: 50 }
+expect:
+  - received: { a: 0 }
+",
+        )
+        .unwrap(),
+        spec_text: b"apiVersion: smg.policy/v1\n".to_vec(),
+    };
+
+    let client = http::client().unwrap();
+    let err = run_on_bed(&loaded, &mut bed, &missing_dir, &client)
+        .await
+        .unwrap_err();
+    let text = format!("{err:#}");
+    assert!(text.contains("step 1"), "{text}");
+    assert!(text.contains(SEEN_FILE), "missing write_seen error: {text}");
+}

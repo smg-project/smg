@@ -4,7 +4,7 @@
 
 use std::{collections::BTreeMap, future::Future, time::Duration};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use reqwest::Client;
 use serde::Serialize;
 use serde_json::Value;
@@ -123,12 +123,22 @@ pub async fn run_to_end(cell: &Cell, bed: &mut Bed, client: &Client) -> (Seen, R
             let drained = open::end_open(&mut open).await;
             let (records, collected) = bed.collect_receipts(client).await;
             seen.receipts.ingest(records);
-            finished.and(drained).and(collected)
+            match (finished.and(drained), collected) {
+                (Ok(()), collected) => collected,
+                (Err(error), Ok(())) => Err(error),
+                (Err(error), Err(why)) => Err(anyhow!(
+                    "{error:#}; also failed to collect receipts: {why:#}"
+                )),
+            }
         }
         Err(error) => {
             let _ = open::end_open(&mut open).await;
-            let (records, _) = bed.collect_receipts(client).await;
+            let (records, collected) = bed.collect_receipts(client).await;
             seen.receipts.ingest(records);
+            let error = match collected {
+                Ok(()) => error,
+                Err(why) => anyhow!("{error:#}; also failed to collect receipts: {why:#}"),
+            };
             Err(error)
         }
     };

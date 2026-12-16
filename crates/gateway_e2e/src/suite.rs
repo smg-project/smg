@@ -444,6 +444,7 @@ async fn run_on_bed(
     let (mut seen, ran) = script::run_to_end(&cell.cell, bed, client).await;
     match ran {
         Ok(()) => {
+            write_seen(dir, &seen)?;
             let fill = |text: &str| script::fill(text, None, bed);
             let mut findings = expect::check(&cell.cell.expect, &seen, &fill);
             let (invariant_findings, at_rest) =
@@ -452,14 +453,19 @@ async fn run_on_bed(
             let page = at_rest.as_deref().unwrap_or(&seen.metrics);
             let (trace, trace_findings) =
                 trace::check(cell, &seen.receipts, bed, client, page).await;
-            seen.trace = trace;
             findings.extend(trace_findings);
-            write_seen(dir, &seen).map(|()| findings)
+            if trace.is_some() {
+                seen.trace = trace;
+                write_seen(dir, &seen)?;
+            }
+            Ok(findings)
         }
-        Err(error) => {
-            let _ = write_seen(dir, &seen);
-            Err(error)
-        }
+        Err(error) => match write_seen(dir, &seen) {
+            Ok(()) => Err(error),
+            Err(why) => Err(anyhow!(
+                "{error:#}; also failed to write {SEEN_FILE}: {why:#}"
+            )),
+        },
     }
 }
 
