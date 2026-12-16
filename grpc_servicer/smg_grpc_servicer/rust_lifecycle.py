@@ -757,6 +757,7 @@ def apply_kv_events_default(
     ranks: int = 1,
     unless: Callable[[], str | None] | None = None,
     exclude: Iterable[int | None] = (),
+    assign: Callable[[Any, Any], None] | None = None,
 ) -> Any | None:
     """Turn the engine's KV event publisher on when the launcher was given no
     ``--kv-events-config``; returns the configuration applied, or ``None``.
@@ -803,7 +804,10 @@ def apply_kv_events_default(
         )
     )
     try:
-        target.kv_events_config = config
+        if assign is None:
+            target.kv_events_config = config
+        else:
+            assign(target, config)
     except AttributeError:  # frozen server args: left as they are
         logger.warning(
             "kv_events_config cannot be set on %s; KV event publishing stays as configured",

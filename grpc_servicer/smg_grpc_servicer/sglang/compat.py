@@ -256,6 +256,16 @@ def resolve_server_args(server_args: Any) -> None:
         resolve_once()
 
 
+def declare_server_args(server_args: Any, source: str, **fields: Any) -> bool:
+    """Record resolved overrides on SGLang's sealed ``ServerArgs`` when installed."""
+    try:
+        from sglang.srt.arg_groups.overrides import declare_resolution
+    except ImportError:
+        return False
+    declare_resolution(server_args, source, **fields)
+    return True
+
+
 def standin_kv_freed() -> bool:
     """Only enable the ladder if a stand-in sender accepts an empty final chunk."""
     try:

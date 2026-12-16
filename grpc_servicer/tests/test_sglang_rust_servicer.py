@@ -604,6 +604,86 @@ def test_kv_event_publishing_is_on_by_default_under_the_rust_servicer():
     assert rust.default_kv_events_config(Frozen(), environ={}) is None
 
 
+def test_the_kv_events_default_declares_on_sealed_sglang_0_5_23_server_args(monkeypatch, caplog):
+    """SGLang 0.5.23 seals ServerArgs after resolve_once; declare_resolution turns publishing on."""
+
+    class _SealedServerArgs:
+        def __init__(self, **fields):
+            object.__setattr__(self, "_resolution_finished", False)
+            for key, value in fields.items():
+                object.__setattr__(self, key, value)
+            object.__setattr__(self, "_raw_input", dict(fields))
+            object.__setattr__(self, "_resolved_overrides", [])
+            object.__setattr__(self, "_resolution_finished", True)
+
+        def __setattr__(self, name, value):
+            if not name.startswith("_") and getattr(self, "_resolution_finished", False):
+                raise AttributeError(
+                    f"server_args.{name} assigned after resolution; server_args is read-only"
+                )
+            object.__setattr__(self, name, value)
+
+    class _ResolvedView:
+        def __init__(self, server_args):
+            overlay = {}
+            for _source, declared in getattr(server_args, "_resolved_overrides", ()):
+                overlay.update(declared)
+            object.__setattr__(self, "_server_args", server_args)
+            object.__setattr__(self, "_overlay", overlay)
+
+        def __getattr__(self, name):
+            overlay = object.__getattribute__(self, "_overlay")
+            if name in overlay:
+                return overlay[name]
+            return getattr(object.__getattribute__(self, "_server_args"), name)
+
+    def _declare_resolution(server_args, source, **fields):
+        server_args._resolved_overrides.append((source, dict(fields)))
+
+    _install(monkeypatch, "sglang.srt.arg_groups.model_override_base", resolved_view=_ResolvedView)
+    _install(monkeypatch, "sglang.srt.arg_groups.overrides", declare_resolution=_declare_resolution)
+    monkeypatch.delenv(rust.KV_EVENTS_ENV, raising=False)
+    monkeypatch.delenv("SMG_PAIRING_PROTOCOL", raising=False)
+
+    args = _SealedServerArgs(
+        model_path="org/model",
+        dp_size=1,
+        attn_dp_size=1,
+        enable_dp_attention=False,
+        max_running_requests=64,
+        kv_events_config=None,
+        host="127.0.0.1",
+        port=30011,
+    )
+    with caplog.at_level("WARNING", logger=rust_lifecycle.logger.name):
+        applied = rust.SglangLauncher().kv_events_default(args)
+    assert applied is not None
+    assert "kv_events_config cannot be set" not in caplog.text
+    config = json.loads(applied)
+    assert config == {"publisher": "zmq", "endpoint": config["endpoint"]}
+    assert args.kv_events_config is None
+    assert _ResolvedView(args).kv_events_config == applied
+    assert rust.kv_events_publisher(args) == (config["endpoint"], "", "")
+    facts = rust.server_facts(args)
+    assert facts["kv_events_endpoint"] == config["endpoint"]
+    assert json.loads(facts["server_args_json"])["kv_events_config"] == applied
+    assert rust.default_kv_events_config(args, environ={}) is None
+    assert len(args._resolved_overrides) == 1
+    opt_out = _SealedServerArgs(
+        model_path="org/model", dp_size=1, kv_events_config=None, port=30011
+    )
+    assert rust.default_kv_events_config(opt_out, environ={rust.KV_EVENTS_ENV: "0"}) is None
+    assert opt_out._resolved_overrides == []
+    explicit = _SealedServerArgs(
+        model_path="org/model",
+        dp_size=1,
+        kv_events_config='{"publisher": "null"}',
+        port=30011,
+    )
+    assert rust.default_kv_events_config(explicit, environ={}) is None
+    assert explicit._resolved_overrides == []
+
+
 class _FakeRankProcess:
     """A ``multiprocessing``-shaped scheduler rank SGLang's spawner started."""
 
