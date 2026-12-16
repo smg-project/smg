@@ -6,7 +6,10 @@ use llm_tokenizer::traits::Tokenizer;
 use openai_protocol::common::{ChatLogProbs, ChatLogProbsContent, LogProbs, TopLogProb};
 
 use super::in_chunks;
-use crate::routers::grpc::proto_wrapper::{ProtoInputLogProbs, ProtoOutputLogProbs};
+use crate::routers::grpc::{
+    proto_wrapper::{ProtoGenerateComplete, ProtoInputLogProbs, ProtoOutputLogProbs},
+    spec::GenerateResponseSpec,
+};
 
 /// Converts an output's logprobs, read in place on the engine message, to the OpenAI
 /// `ChatLogProbs` format. `decode_token` maps one token id to its text.
@@ -164,6 +167,63 @@ pub(crate) fn convert_generate_output_logprobs(
         ]
     }));
     rows
+}
+
+/// Check a single zero-token completion before pairing prompt logprobs with the
+/// request's per-position token id lists. A missing or extra value invalidates the reply.
+#[expect(clippy::type_complexity)]
+pub(crate) fn convert_generate_input_token_ids_logprobs(
+    responses: &[ProtoGenerateComplete],
+    spec: &GenerateResponseSpec,
+) -> Option<Vec<Option<Vec<(f64, u32, ())>>>> {
+    let [complete] = responses else { return None };
+    let ids = spec.input_ids.as_deref()?;
+    let rows = spec.token_ids_logprob_rows.as_deref()?;
+    let suffix = ids.get(usize::try_from(spec.logprob_start_len).ok()?..)?;
+    if complete.index() != 0
+        || !matches!(complete.finish_reason(), "length" | "stop")
+        || complete.prompt_tokens() as usize != ids.len()
+        || complete.cached_tokens() > complete.prompt_tokens()
+        || !complete.output_ids().is_empty()
+        || complete.completion_tokens() != 0
+    {
+        return None;
+    }
+    let ProtoInputLogProbs::Vllm(prompt) = complete.input_logprobs()? else {
+        return None;
+    };
+    let values = &prompt.token_ids_logprobs;
+    let scalars = &prompt.token_logprobs;
+    if prompt.token_ids != suffix
+        || scalars.len() != suffix.len()
+        || values.len() != suffix.len()
+        || rows.len() + 1 != suffix.len()
+        || scalars[0].value.is_some()
+        || !values[0].values.is_empty()
+    {
+        return None;
+    }
+
+    let mut result = Vec::with_capacity(suffix.len());
+    result.push(None);
+    for (index, row) in rows.iter().enumerate() {
+        let position = index + 1;
+        let scalar = scalars[position].value?;
+        let scores = &values[position].values;
+        if !scalar.is_finite() || scores.len() != row.len() {
+            return None;
+        }
+        let mut entries = Vec::with_capacity(row.len());
+        for (&id, &score) in row.iter().zip(scores) {
+            if !score.is_finite() || (id == suffix[position] && score.to_bits() != scalar.to_bits())
+            {
+                return None;
+            }
+            entries.push((f64::from(score), id, ()));
+        }
+        result.push((!entries.is_empty()).then_some(entries));
+    }
+    Some(result)
 }
 
 /// Converts an input's logprobs to the Generate format: one `[logprob, token_id]` row per token.

@@ -46,6 +46,71 @@ fn records() -> Vec<trtllm::TokenLogprob> {
 }
 
 #[test]
+fn prompt_logprobs_require_one_complete_aligned_and_finite_reply() {
+    let spec = GenerateResponseSpec {
+        return_logprob: true,
+        return_prompt_token_ids: false,
+        token_ids_logprob_rows: Some(Arc::from([vec![11, 5, 11], vec![]])),
+        logprob_start_len: 0,
+        input_ids: Some(Arc::from([10, 11, 12])),
+        expected_choices: 1,
+    };
+    let valid = vllm::GenerateComplete {
+        finish_reason: "length".into(),
+        prompt_tokens: 3,
+        input_logprobs: Some(vllm::InputLogProbs {
+            token_logprobs: [None, Some(-0.0), Some(-1.0)]
+                .map(|value| vllm::InputTokenLogProb { value })
+                .to_vec(),
+            token_ids: vec![10, 11, 12],
+            token_ids_logprobs: vec![
+                Default::default(),
+                vllm::TopLogProbs {
+                    values: vec![-0.0, -7.5, -0.0],
+                    token_ids: vec![],
+                },
+                Default::default(),
+            ],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let complete = |reply| ProtoGenerateComplete::Vllm(Box::new(reply));
+    let convert = |replies: &[_]| convert_generate_input_token_ids_logprobs(replies, &spec);
+    let good = complete(valid.clone());
+    assert!(convert(std::slice::from_ref(&good)).is_some());
+    assert!(convert(&[good.clone(), good]).is_none());
+    let invalid = |change: fn(&mut vllm::GenerateComplete)| {
+        let mut reply = valid.clone();
+        change(&mut reply);
+        assert!(convert(&[complete(reply)]).is_none());
+    };
+    invalid(|reply| reply.index = 1);
+    invalid(|reply| reply.finish_reason = "abort".into());
+    invalid(|reply| reply.prompt_tokens = 2);
+    invalid(|reply| reply.cached_tokens = 4);
+    invalid(|reply| reply.output_ids.push(1));
+    invalid(|reply| reply.completion_tokens = 1);
+    invalid(|reply| reply.input_logprobs = None);
+    let invalid_prompt = |change: fn(&mut vllm::InputLogProbs)| {
+        let mut reply = valid.clone();
+        change(reply.input_logprobs.as_mut().unwrap());
+        assert!(convert(&[complete(reply)]).is_none());
+    };
+    invalid_prompt(|p| p.token_ids.push(13));
+    invalid_prompt(|p| p.token_ids[1] = 2);
+    invalid_prompt(|p| p.token_logprobs.push(Default::default()));
+    invalid_prompt(|p| p.token_ids_logprobs.push(Default::default()));
+    invalid_prompt(|p| p.token_logprobs[0].value = Some(0.0));
+    invalid_prompt(|p| p.token_ids_logprobs[0].values.push(1.0));
+    invalid_prompt(|p| p.token_logprobs[2].value = None);
+    invalid_prompt(|p| p.token_logprobs[2].value = Some(f32::NAN));
+    invalid_prompt(|p| p.token_ids_logprobs[2].values.push(-1.0));
+    invalid_prompt(|p| p.token_ids_logprobs[1].values[1] = f32::NEG_INFINITY);
+    invalid_prompt(|p| p.token_ids_logprobs[1].values[2] = 0.0);
+}
+
+#[test]
 fn the_record_layout_reads_as_the_columns_do() {
     let proto = proto();
     let records = records();
