@@ -78,12 +78,13 @@ pub(super) async fn generate(
     let (probe, loads, metrics) = match origin {
         RequestOrigin::Client => {
             let at = Instant::now();
-            let rank = rank_of(
-                subs.iter()
-                    .find(|sub| sub.index() == 0)
-                    .or_else(|| subs.first())
-                    .and_then(TokenSpeedGenerateStream::engine_index),
-            );
+            let rank_index = subs
+                .iter()
+                .find(|sub| sub.index() == 0)
+                .or_else(|| subs.first())
+                .and_then(TokenSpeedGenerateStream::engine_index)
+                .and_then(|index| client.rank_of_engine(index));
+            let rank = rank_of(rank_index);
             (
                 state.shared.loads.submit(Submission {
                     request_id: &request_id,
@@ -92,14 +93,10 @@ pub(super) async fn generate(
                     at,
                 }),
                 Some(PendingGuard::new(Arc::clone(state), &request_id)),
-                state.shared.metrics.request(
-                    arrival,
-                    subs.first()
-                        .and_then(TokenSpeedGenerateStream::engine_index),
-                    prompt_tokens,
-                    max_tokens,
-                    n,
-                ),
+                state
+                    .shared
+                    .metrics
+                    .request(arrival, rank_index, prompt_tokens, max_tokens, n),
             )
         }
         RequestOrigin::HealthProbe => (
@@ -116,9 +113,14 @@ pub(super) async fn generate(
         // Each choice's engine request went to its own rank (an unpinned
         // fan-out is placed per choice): its tokens are credited there.
         let load = match origin {
-            RequestOrigin::Client => {
-                ChoiceLoad::new(rank_of(sub.engine_index()), sub.index(), probe)
-            }
+            RequestOrigin::Client => ChoiceLoad::new(
+                rank_of(
+                    sub.engine_index()
+                        .and_then(|index| client.rank_of_engine(index)),
+                ),
+                sub.index(),
+                probe,
+            ),
             RequestOrigin::HealthProbe => ChoiceLoad::uncounted(),
         };
         choices.push(StopMatched::new(

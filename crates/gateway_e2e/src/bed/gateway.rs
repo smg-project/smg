@@ -156,7 +156,7 @@ impl Bed {
     }
 
     /// What the gateway last read of a worker's load report, or `None`
-    /// where it has read none yet.
+    /// where it has read none yet (of a gRPC worker, none pushed).
     pub async fn load_read(&self, client: &Client, worker: &Worker) -> Result<Option<Load>> {
         let list = http::get_json(client, &format!("{}/workers", self.gateway(None)?)).await?;
         Ok(load_of(&list, &worker.url))
@@ -174,10 +174,16 @@ fn all_healthy(list: &str, urls: &[String]) -> bool {
 }
 
 /// The load the gateway's worker list states for the worker at `url`: the
-/// sum over the ranks of its last report.
+/// sum over the ranks of its last report. A gRPC worker's load counts only
+/// from its push, since the gateway's fallback poll states the same load.
 fn load_of(list: &Value, url: &str) -> Option<Load> {
     let row = rows(list).find(|row| row["url"] == url)?;
-    let ranks = row["engine_load"]["loads"].as_array()?;
+    let report = &row["engine_load"];
+    // The worker crate's mark on a report published from pushed records.
+    if row["connection_mode"] == "grpc" && report["version"] != "pushed" {
+        return None;
+    }
+    let ranks = report["loads"].as_array()?;
     let sum = |field: &str| {
         ranks
             .iter()

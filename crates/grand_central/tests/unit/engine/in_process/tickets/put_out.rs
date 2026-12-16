@@ -3,7 +3,7 @@
 //! what its ticket tells the room where its request takes the turn up.
 
 use super::*;
-use crate::engine::framework::admission::BandTerms;
+use crate::{document::spec::QueuePreemptible, engine::framework::admission::BandTerms};
 
 /// A document whose one room has no free place and holds eight tickets at
 /// the most, under `entries`.
@@ -117,6 +117,47 @@ fn an_arrival_does_what_its_room_says_there_is_to_do() {
         assert!(matches!(passed, Admitted::Passed { .. }), "{passed:?}");
     }
     assert_eq!(turns(&spec), [-10], "the one request that may be listed");
+}
+
+/// A request asked again with its number after a take of the lead looks for nobody, yet is listed.
+#[test]
+fn a_request_asked_again_after_a_take_of_the_lead_tells_its_room_of_its_turn() {
+    let entry = BandTerms {
+        bands: (-100, -100),
+        queue_timeout_ms: 10_000,
+        starvation_threshold_ms: 500,
+        queue_size: 8,
+        queue_order: QueueOrder::Fifo,
+        reserved_share: 0.0,
+    };
+    let entries = BandEntries::of([entry]).putting_out([(true, QueuePreemptible::Never)]);
+    let spec = full(entries);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let term = |term: u64| term << LeaseId::MINTED_UNDER;
+    let first = Asked {
+        minted_under: term(1),
+        ..asked(-100, 1)
+    };
+    let id = held(tickets.admit(&first, spec.pool(), &spec, now));
+    let looked = seekers(&spec);
+    assert!(tickets.lead_taken(&spec, term(3), now));
+
+    let asked_again = Asked {
+        ticket: Some(id),
+        minted_under: term(3),
+        ..asked(-100, 1)
+    };
+    assert_eq!(
+        held(tickets.admit(&asked_again, spec.pool(), &spec, now)),
+        id
+    );
+    assert_eq!(seekers(&spec), looked, "it looks for nobody");
+
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    let passed = tickets.admit(&asked_again, spec.pool(), &spec, now);
+    assert!(matches!(passed, Admitted::Passed { .. }), "{passed:?}");
+    assert_eq!(turns(&spec), [-100], "listed, so it can be put out");
 }
 
 /// An arrival behind a starved ticket asks nobody, whatever its band: room

@@ -1,0 +1,98 @@
+shows: One session key sent on three models pins one worker of each model, and each model's later requests of the key return to its own pin.
+
+workers:
+  - name: plain-1
+  - name: plain-2
+  - name: code-1
+    args: [--model, code-model]
+  - name: code-2
+    args: [--model, code-model]
+  - name: chat-1
+    args: [--model, chat-model]
+  - name: chat-2
+    args: [--model, chat-model]
+
+script:
+  # Each model's second worker is overloaded, so the key's first request of
+  # each model can go only to that model's first worker.
+  - state_load: { worker: plain-2, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  - state_load: { worker: code-2, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  - state_load: { worker: chat-2, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  - until:
+      report_read: { worker: plain-2, running: 1, waiting: 8 }
+  - until:
+      report_read: { worker: code-2, running: 1, waiting: 8 }
+  - until:
+      report_read: { worker: chat-2, running: 1, waiting: 8 }
+  - send:
+      as: plain-first
+      headers: { x-session-id: talk-1 }
+  - send:
+      as: code-first
+      headers: { x-session-id: talk-1 }
+      body: { model: code-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - send:
+      as: chat-first
+      headers: { x-session-id: talk-1 }
+      body: { model: chat-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+
+  # Each first worker now queues 40,000 tokens, under the overload
+  # thresholds, and each second worker is idle: the profile alone would
+  # place on the second, so only a pin keeps the key on the first.
+  - state_load:
+      worker: plain-1
+      load: { num_running_reqs: 1, num_waiting_reqs: 2, num_waiting_uncached_tokens: 40000 }
+  - state_load:
+      worker: code-1
+      load: { num_running_reqs: 1, num_waiting_reqs: 2, num_waiting_uncached_tokens: 40000 }
+  - state_load:
+      worker: chat-1
+      load: { num_running_reqs: 1, num_waiting_reqs: 2, num_waiting_uncached_tokens: 40000 }
+  - state_load: { worker: plain-2, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }
+  - state_load: { worker: code-2, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }
+  - state_load: { worker: chat-2, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }
+  - until:
+      report_read: { worker: plain-1, running: 1, waiting: 2 }
+  - until:
+      report_read: { worker: code-1, running: 1, waiting: 2 }
+  - until:
+      report_read: { worker: chat-1, running: 1, waiting: 2 }
+  - until:
+      report_read: { worker: plain-2, running: 0, waiting: 0 }
+  - until:
+      report_read: { worker: code-2, running: 0, waiting: 0 }
+  - until:
+      report_read: { worker: chat-2, running: 0, waiting: 0 }
+  - send:
+      as: plain-again
+      count: 3
+      headers: { x-session-id: talk-1 }
+  - send:
+      as: code-again
+      count: 3
+      headers: { x-session-id: talk-1 }
+      body: { model: code-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - send:
+      as: chat-again
+      count: 3
+      headers: { x-session-id: talk-1 }
+      body: { model: chat-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  # No key: the profile alone.
+  - send: { as: no-key }
+
+expect:
+  - answers: { of: plain-first, status: 200, worker: { plain-1: 1 } }
+  - answers: { of: code-first, status: 200, worker: { code-1: 1 } }
+  - answers: { of: chat-first, status: 200, worker: { chat-1: 1 } }
+  # One entry of the key for all three models holds two pins: chat-first's
+  # would have pushed out plain-1's, and these would have gone to plain-2.
+  - answers: { of: plain-again, status: 200, worker: { plain-1: 3 } }
+  - answers: { of: code-again, status: 200, worker: { code-1: 3 } }
+  - answers: { of: chat-again, status: 200, worker: { chat-1: 3 } }
+  - answers: { of: no-key, status: 200, worker: { plain-2: 1 } }
+  - received: { plain-1: 4, plain-2: 1, code-1: 4, code-2: 0, chat-1: 4, chat-2: 0 }
+  # No request to the gateway stays open, so it reads every body whole.
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: buffered }
+      is: 13

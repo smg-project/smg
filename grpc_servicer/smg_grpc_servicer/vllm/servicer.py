@@ -123,24 +123,36 @@ try:
     )
 except Exception:  # pragma: no cover - a release without it still starts
     _XGRAMMAR_VALIDATES = None
-# The engine's own validation of a request under each backend that compiles
-# no structural tag, by the name the engine pins it with: a release whose
-# validation refuses the tag raises by it, one whose validation names no tag
-# returns; empty on a release that has none.
-try:
-    from vllm.v1.structured_output.backend_lm_format_enforcer import (
-        validate_structured_output_request_lm_format_enforcer as _LM_FORMAT_ENFORCER_VALIDATES,
-    )
-    from vllm.v1.structured_output.backend_outlines import (
-        validate_structured_output_request_outlines as _OUTLINES_VALIDATES,
-    )
 
-    _TAGLESS_BACKEND_VALIDATES = {
-        "outlines": _OUTLINES_VALIDATES,
-        "lm-format-enforcer": _LM_FORMAT_ENFORCER_VALIDATES,
-    }
-except Exception:  # pragma: no cover - a release without them still starts
-    _TAGLESS_BACKEND_VALIDATES = {}
+
+def _tagless_backend_validates() -> dict:
+    """The engine's own validation of a request under each backend that
+    compiles no structural tag, by the name the engine pins it with: a release
+    whose validation refuses the tag raises by it, one whose validation names
+    no tag returns. Each backend is looked up on its own, since a release may
+    ship one without the other (vLLM 0.35 has outlines but no
+    lm-format-enforcer)."""
+    validates = {}
+    try:
+        from vllm.v1.structured_output.backend_outlines import (
+            validate_structured_output_request_outlines,
+        )
+
+        validates["outlines"] = validate_structured_output_request_outlines
+    except Exception:  # pragma: no cover - a release without it still starts
+        pass
+    try:
+        from vllm.v1.structured_output.backend_lm_format_enforcer import (
+            validate_structured_output_request_lm_format_enforcer,
+        )
+
+        validates["lm-format-enforcer"] = validate_structured_output_request_lm_format_enforcer
+    except Exception:  # pragma: no cover - a release without it still starts
+        pass
+    return validates
+
+
+_TAGLESS_BACKEND_VALIDATES = _tagless_backend_validates()
 
 
 def _valid_cpu_ec_handle(handle) -> bool:
@@ -1192,7 +1204,10 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
         )
         if not response.loads:
             return None
-        return engine_load_from(response.loads[0], queued_token_work=self._loads is not None)
+        record = engine_load_from(response.loads[0], queued_token_work=self._loads is not None)
+        if "dp_rank_count" in record.DESCRIPTOR.fields_by_name:
+            record.dp_rank_count = len(ranks)
+        return record
 
     async def GetTokenizer(
         self,
