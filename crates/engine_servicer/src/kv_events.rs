@@ -2045,7 +2045,6 @@ impl PendingCopy {
     }
 }
 
-/// What a subscription begins with, decided under the relay's lock.
 /// A subscription as [`KvEventRelay::open`] decided it.
 struct Opened {
     /// The live channel from the decision on; none for a queued one.
@@ -2056,6 +2055,7 @@ struct Opened {
     cursor: u64,
 }
 
+/// What a subscription begins with, decided under the relay's lock.
 enum Serve {
     History {
         batches: Vec<EncodedBatch>,
