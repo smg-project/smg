@@ -451,7 +451,7 @@ impl Owed<'_> {
 }
 
 /// Counts can run alongside plain runs because machine load affects timing but not counts.
-/// Each job has its own folder and returns its record index. On failure the other side
+/// Each count has its own folder and returns its record index. On failure the other side
 /// stops at its next cell. A counted run's error takes precedence over a plain run's.
 fn count_beside<T>(
     jobs: usize,

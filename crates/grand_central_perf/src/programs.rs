@@ -28,7 +28,7 @@ const NEXT: &str = "current.next";
 
 const BUILDS: &str = ".builds";
 
-/// Marks a harness build for cleanup. Readers share its lock for the life of the side.
+/// Marks a harness build. Readers share its lock for the life of the side so cleanup skips it.
 const HELD: &str = "held.lock";
 
 const BUILD_LOCK: &str = "build.lock";
