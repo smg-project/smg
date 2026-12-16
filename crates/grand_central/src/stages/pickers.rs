@@ -849,7 +849,8 @@ impl Picker for CountFirst {
             .saturating_sub(compared)
             .min(kept.len() - compared);
         let mut draw = Draw::new(facts.seed ^ ALTERNATES_STREAM);
-        for slot in compared..compared + alternates {
+        // The last row has no row behind it: its slot would swap it with itself.
+        for slot in compared..(compared + alternates).min(kept.len() - 1) {
             let (mut next, mut least) = (slot, count(kept[slot]));
             let mut tied = 1usize;
             for (i, &row) in kept.iter().enumerate().skip(slot + 1) {
@@ -887,8 +888,11 @@ impl Picker for CountFirst {
     ) {
         let count = |row: u32| facts.in_flight(&candidates[row as usize]);
         let mut draw = Draw::new(facts.seed);
-        let lead = kept.first().map_or(0, |&row| count(row));
-        if kept.iter().all(|&row| count(row) == lead) {
+        let level = kept.split_first().is_none_or(|(&first, rest)| {
+            let lead = count(first);
+            rest.iter().all(|&row| count(row) == lead)
+        });
+        if level {
             return Best.pick(facts, candidates, kept, scores, band, out);
         }
         let mut taken = [usize::MAX; MAX_TARGETS];
