@@ -1043,10 +1043,14 @@ fn detect_all_with_ast(
 /// it. A `set` binds in its scope (the root, a loop's body, a macro's, a
 /// `with` block's), as do a loop's targets, a macro's name and parameters
 /// and an import; an attribute (`ns.enable_thinking`) is a read of its object
-/// alone. LFM2.5's templates read `thinking` only as the loop-local they set
-/// from a history message, and NVIDIA Nemotron Nano 9B v2's reads
-/// `enable_thinking` only as an attribute of the namespace it sets from the
-/// messages' `/think`: neither name is one a request's kwargs set.
+/// alone. The walk follows the text, not a render's paths: a `set` in one
+/// branch of an `if`, in a loop's `else` body or in a block binds its name
+/// for the rest of the scope, where a render that skips it, or reads the name
+/// after the block, takes it from its context. LFM2.5's templates read
+/// `thinking` only as the loop-local they set from a history message, and
+/// NVIDIA Nemotron Nano 9B v2's reads `enable_thinking` only as an attribute
+/// of the namespace it sets from the messages' `/think`: neither name is one
+/// a request's kwargs set.
 struct ContextNames<'a> {
     scopes: Vec<HashSet<&'a str>>,
     read: HashSet<&'a str>,
