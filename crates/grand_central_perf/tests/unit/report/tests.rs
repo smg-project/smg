@@ -529,3 +529,40 @@ fn a_run_refuses_to_fail_on_a_metric_no_gate_judges_in_it() {
         assert!(format!("{error:#}").contains(metric), "{error:#}");
     }
 }
+
+#[test]
+fn a_result_line_is_a_head_ids_middle_and_spread_rounded_as_its_table_rounds() {
+    let run = results(
+        &[("plain/64/allocation_calls_per_decision", &[9.0])],
+        &[
+            ("plain/64/allocation_calls_per_decision", &[2.0, 2.5, 2.25]),
+            ("plain/64/rss_anon_peak_mb", &[1.0, 1.125, 1.25]),
+            ("plain/512/ns_per_decision", &[40.0]),
+        ],
+    );
+    assert_eq!(
+        result_lines(&run, &Scaling::of(&run)),
+        "RESULT metric=gc_perf.plain.512.ns_per_decision value=40.0 unit=ns\n\
+         RESULT metric=gc_perf.plain.64.allocation_calls_per_decision value=2.250 unit=count spread=0.500\n\
+         RESULT metric=gc_perf.plain.64.rss_anon_peak_mb value=1.13 unit=MB spread=0.25\n"
+    );
+    assert!(numbers(&run, &[]).contains("| plain | 1.13 (new) |"));
+}
+
+#[test]
+fn the_pages_print_the_result_lines_first_and_end_on_the_failures() {
+    let pages = Pages {
+        summary: "summary".to_string(),
+        numbers: "numbers".to_string(),
+        scaling: "scaling".to_string(),
+        gate: "gate".to_string(),
+        bars: "bars".to_string(),
+        failures: "failures".to_string(),
+        results: "results".to_string(),
+        code: 0,
+    };
+    assert_eq!(
+        pages.printed(),
+        "results\nnumbers\nscaling\ngate\nbars\nsummary\nfailures"
+    );
+}

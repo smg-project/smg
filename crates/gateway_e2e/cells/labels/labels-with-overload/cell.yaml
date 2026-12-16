@@ -1,0 +1,30 @@
+shows: When the only labelled worker is overloaded, the request falls back to it and never to an idle unlabelled worker.
+
+workers:
+  - name: long
+    args: [--context-length, "65536"]
+  - name: a
+  - name: b
+
+script:
+  # Eight waiting requests reach the gateway's default threshold of
+  # --worker-overload-waiting-requests.
+  - state_load: { worker: long, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  - until:
+      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 1 }
+  - send: { as: over, count: 4 }
+
+expect:
+  - answers:
+      of: over
+      status: 200
+      worker: { long: 4 }
+  - received: { long: 4, a: 0, b: 0 }
+  - metric:
+      name: smg_worker_overload_fallback_total
+      labels: { stage: selection }
+      is: 4
+  - metric:
+      name: smg_worker_overload_shed_total
+      labels: { stage: selection }
+      is: 0

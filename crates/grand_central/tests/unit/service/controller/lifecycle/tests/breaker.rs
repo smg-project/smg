@@ -1,14 +1,6 @@
-//! A request's end on the circuit breaker of the worker that served it:
-//! what a `Completed` frame of a lease on file records on the replica's
-//! worker object, and which ends record nothing. And the end of a request
-//! its gateway placed itself, which comes under the gateway's own id:
-//! what stands in the lease's place there, the bound its session keeps,
-//! and that no file is handed a frame under such an id.
-//!
-//! Each case runs over a store that holds the controller's word with its
-//! worker objects ([`tells`]) and reads the breaker as a decision's
-//! record of the worker reads it. The breaker's numbers are the worker
-//! crate's own: five failures in a row open it.
+//! The default breaker opens after five consecutive failures. Gateway-owned IDs have no lease
+//! on file. Per worker, a session can record consecutive failures under those IDs up to one
+//! short of the breaker's threshold. Another session can supply the last failure.
 
 use std::{
     cell::{Cell, RefCell},
@@ -41,8 +33,6 @@ use crate::{
     worker_host::{Members, Objects},
 };
 
-/// A store under the controller's word over its worker objects, with the
-/// least-load preset in force and two ready workers.
 fn bed() -> (Arc<MemoryStore>, Arc<Objects<Members>>, [WorkerId; 2]) {
     let store = Arc::new(MemoryStore::new());
     let objects = holder(&store);
@@ -61,17 +51,13 @@ fn bed() -> (Arc<MemoryStore>, Arc<Objects<Members>>, [WorkerId; 2]) {
     (store, objects, workers)
 }
 
-/// Whether the breaker of `worker`'s object lets a request pass, as a
-/// decision's record of the worker reads it.
+/// Read through the same routing state a decision sees.
 fn passes(objects: &Objects<Members>, worker: WorkerId) -> bool {
     let object = objects.object_of(worker).expect("the worker's object");
     object.routing_state().can_execute
 }
 
-/// One request the controller placed on `booked`, from its lease's issue
-/// to its end: the gateway's `Completed` names `served` and states
-/// `status` under `class`. The lease `id` leaves the file whatever is
-/// recorded.
+/// Even if the breaker ignores this completion, the single's lease ends.
 fn ends(
     store: &MemoryStore,
     id: u64,
@@ -91,8 +77,6 @@ fn ends(
     assert_eq!(state(store, A, id), None, "the lease {id} ended");
 }
 
-/// Five failed ends in a row open the breaker of the worker that served
-/// them, and of no other. A good end between them starts the row again.
 #[test]
 fn five_failed_ends_in_a_row_open_the_served_workers_breaker() {
     let (store, objects, [a, b]) = bed();
@@ -107,10 +91,8 @@ fn five_failed_ends_in_a_row_open_the_served_workers_breaker() {
     assert!(passes(&objects, b), "a worker that served none of them");
 }
 
-/// A failed connect and a cancel record nothing, whatever status the
-/// gateway states beside the class. Neither is a failure, which would
-/// open the breaker at the fifth end, nor a success, which would start
-/// the row again. Nor is a status the worker counts as capacity pushback.
+/// Failed connects and cancellations are neutral regardless of status, as is capacity pushback.
+/// After four failures, a miscount would open the breaker or reset the streak.
 #[test]
 fn a_failed_connect_a_cancel_and_a_capacity_status_record_nothing() {
     let (store, objects, [a, _]) = bed();
@@ -134,13 +116,11 @@ fn a_failed_connect_a_cancel_and_a_capacity_status_record_nothing() {
     );
 }
 
-/// A status under 100 is no HTTP status: a frame may state a gRPC code,
-/// or none. Such an end is read by its class. A server's error and a
-/// timeout are failures, and an end the worker answered is a success.
+/// Below 100 the status may be gRPC or absent. For non-neutral ends, the class determines
+/// failure (server error or timeout) or success (OK or client error).
 #[test]
 fn a_status_under_100_is_read_by_the_frames_class() {
     let (store, objects, workers) = bed();
-    // A good end with no status, and a client's error under a gRPC code.
     let answered = [(0, Class::Ok), (3, Class::ClientError)];
     for ((worker, good), first) in workers.into_iter().zip(answered).zip([1, 101]) {
         let ended = |id, said| ends(&store, id, (worker, worker), said);
@@ -154,22 +134,16 @@ fn a_status_under_100_is_read_by_the_frames_class() {
     }
 }
 
-/// The worker a frame says served must be the one the lease books on
-/// that side: a breaker closes its worker for every gateway. An end that
-/// names another worker records on neither, and its lease ends all the
-/// same.
+/// A breaker affects every gateway, so the served worker must match the lease on that side.
 #[test]
 fn an_end_that_names_a_worker_its_lease_does_not_book_records_nothing() {
     let (store, objects, [a, b]) = bed();
     (1..=5).for_each(|id| ends(&store, id, (a, b), (500, Class::ServerError)));
     assert!(passes(&objects, a) && passes(&objects, b));
-    // The same ends that name the worker the lease books open it.
     (6..=10).for_each(|id| ends(&store, id, (a, a), (500, Class::ServerError)));
     assert!(!passes(&objects, a) && passes(&objects, b));
 }
 
-/// A pair's lease is recorded by side: the end of its decode side counts
-/// on the decode's worker, and the prefill's on the prefill's.
 #[test]
 fn a_pairs_end_is_recorded_on_the_worker_of_the_side_it_names() {
     let (store, objects, [prefill, decode]) = bed();
@@ -200,11 +174,7 @@ fn a_pairs_end_is_recorded_on_the_worker_of_the_side_it_names() {
     assert!(!passes(&objects, decode), "the decode's five ends failed");
 }
 
-/// A pair's file answers a frame for a side that ended before, while its
-/// other side lives. Only the frame that ends a live side is the
-/// request's end: one failed completion said five times records one
-/// failure. Three more requests that fail leave the breaker closed, and
-/// the fourth opens it.
+/// While the other side lives, the file can answer replays. Only ending a live side counts.
 #[test]
 fn a_pairs_side_that_ended_before_records_nothing_again() {
     let (store, objects, [prefill, decode]) = bed();
@@ -236,16 +206,11 @@ fn a_pairs_side_that_ended_before_records_nothing_again() {
     );
 }
 
-/// The id of a request its gateway placed itself: the bit of a gateway's
-/// own ids over a count of the gateway's own.
 const fn own(count: u64) -> u64 {
     LeaseId::OWN | count
 }
 
-/// One session's ends under its gateway's own ids, one frame an end, each
-/// under an id of its own: no lease is issued for any. The arm is handed
-/// the replica's worker objects and the session's count, as a session
-/// hands them.
+/// One gateway session with a fresh own ID per completion.
 struct OwnEnds<'a> {
     store: &'a MemoryStore,
     objects: &'a Objects<Members>,
@@ -265,9 +230,7 @@ impl<'a> OwnEnds<'a> {
         }
     }
 
-    /// One end on `side` that names `served` and states `status` under
-    /// `class`: the arm's answer, the worker whose failed end is the first
-    /// the session's bound keeps from a breaker.
+    /// Return the worker for the session's first failure suppressed by its bound.
     fn says(
         &self,
         side: proto::Side,
@@ -285,29 +248,21 @@ impl<'a> OwnEnds<'a> {
         completed_here(self.store, &self.hand, self.objects, said, &frame).expect("the frame reads")
     }
 
-    /// [`Self::says`], for a case that reads the breaker alone.
     fn ends(&self, side: proto::Side, served: WorkerId, said: (u32, Class)) {
         let _named = self.says(side, served, said);
     }
 
-    /// One end of a single request on `served`.
     fn single(&self, served: WorkerId, said: (u32, Class)) {
         self.ends(proto::Side::Single, served, said);
     }
 }
 
-/// Whether `hand` handed a frame to a file: a hand notes each file it
-/// handed to, and its debug form shows the notes.
+/// The debug output includes the files this hand has contacted.
 fn handed(hand: &Hand) -> bool {
     format!("{hand:?}") != format!("{:?}", Hand::new(hand.gateway()))
 }
 
-/// A request its gateway placed itself ends under the gateway's own id,
-/// which names no lease. One session's failed ends of a worker are
-/// recorded one short of the five that open its breaker: four in a row,
-/// and none behind them. A failure under a lease is then the fifth. A good
-/// end of the session for the worker starts its count again, as it starts
-/// the breaker's row: four more are recorded.
+/// A recorded own-ID success resets the session count for that breaker and its failure streak.
 #[test]
 fn one_sessions_failed_ends_under_own_ids_stop_one_short_of_the_breaker() {
     let (store, objects, [a, b]) = bed();
@@ -336,12 +291,8 @@ fn one_sessions_failed_ends_under_own_ids_stop_one_short_of_the_breaker() {
     );
 }
 
-/// The count is one session's, of what it recorded. Another session's
-/// failed end is the fifth that opens the breaker: a gateway whose session
-/// starts again counts from nothing. And a good end under a lease starts
-/// the breaker's row again, not the session's count: it is applied at its
-/// file, away from the session, whose next failed ends stay past its
-/// bound.
+/// A leased success resets the failure streak at the file, outside the session's accounting.
+/// Reconnecting starts a fresh session count.
 #[test]
 fn the_count_of_failed_ends_under_own_ids_is_one_sessions() {
     let (store, objects, [a, b]) = bed();
@@ -367,11 +318,7 @@ fn the_count_of_failed_ends_under_own_ids_is_one_sessions() {
     assert!(!passes(&objects, b), "the fifth leased failure in a row");
 }
 
-/// The arm names a worker once a session: at the first failed end the
-/// session's bound keeps from a breaker. Its session writes one warning
-/// there, and none at a later end, of that worker or of another. The count
-/// is each worker's own: four of the second worker's were recorded beside
-/// the first's.
+/// Counts are per worker, but the warning is once per session across all workers.
 #[test]
 fn the_first_failed_end_past_a_sessions_bound_is_named_once() {
     let (store, objects, [a, b]) = bed();
@@ -391,13 +338,8 @@ fn the_first_failed_end_past_a_sessions_bound_is_named_once() {
     );
 }
 
-/// An end under an own id moves no breaker that is not closed. One failure
-/// opens a breaker on trial again and two good ends close it: neither is
-/// one gateway's to say of a worker the controller did not pick. At an
-/// open breaker and at one on trial, a failed end and a good end under an
-/// own id record nothing. The same ends under a lease move it. And the
-/// session counts nothing of an end the breaker did not take: once the
-/// breaker is closed again, four of its failed ends are recorded.
+/// In this trial one failure reopens the breaker and two successes close it. A gateway placing
+/// its own request cannot decide the trial. Ignored failures leave its session allowance intact.
 #[test]
 fn an_end_under_an_own_id_moves_no_breaker_that_is_not_closed() {
     let (store, objects, [a, b]) = bed();
@@ -411,7 +353,6 @@ fn an_end_under_an_own_id_moves_no_breaker_that_is_not_closed() {
         told.single(worker, (200, Class::Ok));
         told.single(worker, (500, Class::ServerError));
         assert_eq!(breaker(worker), CircuitState::Open);
-        // On trial, as the breaker's own timeout puts it.
         assert!(object(worker).readmit_circuit_breaker());
         assert_eq!(breaker(worker), CircuitState::HalfOpen);
     }
@@ -456,9 +397,7 @@ fn an_end_under_an_own_id_moves_no_breaker_that_is_not_closed() {
     );
 }
 
-/// The breaker's state is read as it is stored. A decision's read puts an
-/// open breaker whose timeout ran out on trial, and an end under an own id
-/// never does: failed or good, it leaves that breaker open.
+/// Read stored state directly. A routing read can put a timed-out open breaker on trial.
 #[test]
 fn an_end_under_an_own_id_puts_no_open_breaker_on_trial() {
     let settings = CircuitBreakerConfig {
@@ -486,11 +425,7 @@ fn an_end_under_an_own_id_puts_no_open_breaker_on_trial() {
     );
 }
 
-/// The bound is one short of what opens the worker's own breaker, read on
-/// its object and stated nowhere beside it. Two failed ends are recorded
-/// where three open the breaker, four where five do, and none where one
-/// does: one failure more, not the session's, then opens it. Each session
-/// names its worker once, at its first failed end past the bound.
+/// Take the threshold from the worker object, even when one failure would open the breaker.
 #[test]
 fn the_bound_is_one_short_of_what_opens_the_workers_own_breaker() {
     for opens_at in [1, 3, 5] {
@@ -520,10 +455,7 @@ fn the_bound_is_one_short_of_what_opens_the_workers_own_breaker() {
     }
 }
 
-/// A row of the count is of one life of a worker. A worker whose failed
-/// ends met its session's bound leaves the holder and comes back under its
-/// id: another object, with a breaker of its own. The session's failed
-/// ends of it count from nothing, and four are recorded again.
+/// A reused ID starts a fresh count once the previous breaker is gone.
 #[test]
 fn a_worker_that_left_and_came_back_counts_from_nothing() {
     let (store, objects, [a, _]) = bed();
@@ -552,9 +484,7 @@ fn a_worker_that_left_and_came_back_counts_from_nothing() {
     );
 }
 
-/// The count holds no more rows than the holder has objects, where a row
-/// is added: the rows of workers that left are let go there. A worker that
-/// stays keeps its row, so its failed ends stay past its session's bound.
+/// Prune departed workers only when inserting a row takes the count above the object count.
 #[test]
 fn the_count_holds_no_more_rows_than_the_holder_has_objects() {
     let (store, objects, [a, b]) = bed();
@@ -596,12 +526,8 @@ fn the_count_holds_no_more_rows_than_the_holder_has_objects() {
     );
 }
 
-/// While the breaker a row counts for lives, the session records no failed
-/// end of the worker on a second. An object laid in a standing one's place
-/// stands with a breaker of its own for a moment, before it takes its
-/// predecessor's over. A failed end said in that moment is recorded
-/// nowhere, and a good end starts no count again: once the breaker is
-/// taken over, the session's failed ends are still past its bound.
+/// During replacement, the new object may briefly have its own breaker. While the tracked
+/// breaker lives, ignore failures on that separate breaker and keep the old count on success.
 #[test]
 fn an_object_that_has_not_taken_its_breaker_over_starts_no_count_again() {
     let worker = || <BasicWorkerBuilder>::new("http://own.fleet:8000").build();
@@ -614,7 +540,6 @@ fn an_object_that_has_not_taken_its_breaker_over_starts_no_count_again() {
     assert_eq!(named, [id], "the bound is met");
     assert_eq!(streak(&first), 4, "four were recorded");
 
-    // The second object stands under the id with its own breaker.
     assert_eq!(said.record(&second, id, 500), None);
     assert_eq!(said.record(&second, id, 200), None);
     assert_eq!(
@@ -623,7 +548,6 @@ fn an_object_that_has_not_taken_its_breaker_over_starts_no_count_again() {
         "no failed end is recorded beside a breaker that holds the session's four"
     );
 
-    // It takes its predecessor's breaker over, as a replacement does.
     second
         .circuit_breaker
         .store(first.circuit_breaker.load_full());
@@ -637,19 +561,13 @@ fn an_object_that_has_not_taken_its_breaker_over_starts_no_count_again() {
     );
 }
 
-/// An end reads its worker's breaker once, and its row and its record are
-/// of the one read. Here an object takes its predecessor's breaker over
-/// between an end's read and its record. A good end is then said of the
-/// breaker that goes, and the row of the one taken over stays. A failed
-/// end is recorded on the breaker that goes, and the session's next count
-/// from nothing on the one taken over: four of them, and no fifth.
+/// Use one breaker read for both the session row and the outcome, even across a handoff.
 #[test]
 fn an_end_is_recorded_on_the_breaker_it_read() {
     let worker = || <BasicWorkerBuilder>::new("http://own.fleet:8000").build();
     let streak = |worker: &BasicWorker| worker.circuit_breaker.load().consecutive_failures();
     let id = WorkerId(1);
 
-    // A good end, of a session whose four stand on the first breaker.
     let (first, second) = (worker(), worker());
     let mut said = OwnFailed::default();
     (0..4).for_each(|_| assert_eq!(said.record(&first, id, 500), None));
@@ -671,7 +589,6 @@ fn an_end_is_recorded_on_the_breaker_it_read() {
     assert_eq!(streak(&second), 4);
     drop(read);
 
-    // A failed end, of a session that holds no row.
     let (first, second) = (worker(), worker());
     let mut said = OwnFailed::default();
     let read = second.circuit_breaker.load_full();
@@ -693,10 +610,7 @@ fn an_end_is_recorded_on_the_breaker_it_read() {
     assert_eq!(second.circuit_breaker_state(), CircuitState::Closed);
 }
 
-/// An end under an own id is read by the rules of a leased one. A failed
-/// connect, a cancel and a capacity status record nothing, whatever status
-/// stands beside the class: none starts the breaker's row again, nor the
-/// session's count. A status under 100 is read by the class.
+/// Ignored ends must preserve the session count as well as the breaker's streak.
 #[test]
 fn an_end_under_an_own_id_is_read_by_the_rules_of_a_leased_end() {
     let (store, objects, [a, b]) = bed();
@@ -725,7 +639,6 @@ fn an_end_under_an_own_id_is_read_by_the_rules_of_a_leased_end() {
         "the fifth failure, under a lease: no end between started the row again"
     );
 
-    // gRPC's UNAVAILABLE is 14: read as a status it is a success.
     (0..4).for_each(|_| told.single(b, (14, Class::ServerError)));
     told.single(b, (0, Class::Ok));
     (0..4).for_each(|_| told.single(b, (0, Class::Timeout)));
@@ -734,14 +647,8 @@ fn an_end_under_an_own_id_is_read_by_the_rules_of_a_leased_end() {
     assert!(!passes(&objects, b), "five failures in a row");
 }
 
-/// What stands in the lease's place under an own id: the worker the frame
-/// says served has an object here, and its role is the frame's side. An
-/// end that names a worker with no object, or a side that is not its
-/// worker's role, records nothing and is not refused. Nor does the encode
-/// side, of an encoder or of any worker: no lease's end records one.
-///
-/// The ends are two sessions', five of each: one session's alone stop one
-/// short of a breaker, so they would open none where they were recorded.
+/// Ignore valid own-ID completions for missing objects or wrong roles without refusal.
+/// Encode ends count toward no breaker. Two sessions can expose errors one cap would mask.
 #[test]
 fn an_end_under_an_own_id_is_held_to_its_workers_object_and_role() {
     let (store, objects, [single, _]) = bed();
@@ -774,7 +681,6 @@ fn an_end_under_an_own_id_is_held_to_its_workers_object_and_role() {
         assert!(passes(&objects, served), "the encode side records none");
     }
 
-    // The same ends on the side each worker's role names open its breaker.
     let own_role = [
         (proto::Side::Single, single),
         (proto::Side::Prefill, prefill),
@@ -787,10 +693,6 @@ fn an_end_under_an_own_id_is_held_to_its_workers_object_and_role() {
     assert!(passes(&objects, encoder));
 }
 
-/// A pair its gateway placed itself ends under one own id, one completion
-/// a side. Each is recorded on the worker of its own side. The pairs are
-/// one session's but the last, which is another's: one session's failed
-/// ends stop one short of the decode's breaker.
 #[test]
 fn a_self_placed_pairs_two_ends_come_under_one_own_id() {
     let (store, objects, _) = bed();
@@ -822,10 +724,8 @@ fn a_self_placed_pairs_two_ends_come_under_one_own_id() {
     assert!(!passes(&objects, decode), "the decode's ends failed");
 }
 
-/// No file is handed a frame under an own id: not a dispatch, a
-/// completion or a release. None could find a lease there, and each would
-/// take a slot of a file's ring. A frame under a controller's id is
-/// handed to its file as before, also where the file holds no such lease.
+/// An own ID would consume a file ring slot without any possible lease match.
+/// A controller ID still goes to its file even when the lease is absent.
 #[test]
 fn no_file_is_handed_a_frame_under_an_own_id() {
     let (store, objects, [a, _]) = bed();
@@ -850,8 +750,7 @@ fn no_file_is_handed_a_frame_under_an_own_id() {
     );
 }
 
-/// A frame under an own id is read whole before anything else, as one
-/// under a lease is: one that reads wrong is refused by its field's name.
+/// Validate the whole frame before taking the own-ID path.
 #[test]
 fn a_frame_under_an_own_id_that_reads_wrong_is_refused_by_its_fields_name() {
     let (store, objects, [a, _]) = bed();
@@ -918,11 +817,6 @@ fn a_frame_under_an_own_id_that_reads_wrong_is_refused_by_its_fields_name() {
     assert!(!handed(&hand), "a refused frame is handed nowhere");
 }
 
-/// The two halves meet. What a host's link writes of a request the host
-/// placed itself is what this door counts: five failed ends of one worker,
-/// each the frame the link's writer makes of an outcome, open that
-/// worker's breaker, and no other's. Four are one session's and the fifth
-/// another's: one session's stop one short.
 #[cfg(feature = "follower")]
 #[test]
 fn the_ends_a_hosts_link_writes_open_the_served_workers_breaker() {

@@ -1210,6 +1210,45 @@ class TestVllmWorkerLauncher:
         http = argparse.Namespace(model="/tmp/model", connection_mode="http", servicer_impl="rust")
         assert "SMG_VLLM_SERVICER_IMPL" not in launcher.gpu_env(http, 0, dict(inherited))
 
+    @pytest.mark.parametrize(
+        ("mode", "version", "cap", "refused"),
+        [
+            ("zmq", "0.35.0", None, False),
+            ("zmq", "0.35.0", "128", False),
+            ("zmq", "0.35.0", " 1_28 ", False),
+            ("zmq", "0.35.0", "256", True),
+            ("zmq", "0.35.0", "64", True),
+            ("zmq", "0.35.0", "", True),
+            ("zmq", "0.34.1rc0", "64", True),
+            ("zmq", "dev", "64", True),
+            ("zmq", None, "64", True),
+            ("zmq", "0.34.0", "64", False),
+            ("zmq", "0.31.0+cu129", "64", False),
+            ("grpc", "0.35.0", "256", False),
+            ("http", "0.35.0", "256", False),
+        ],
+    )
+    def test_a_direct_zmq_engine_reading_a_stop_id_cap_is_launched_only_at_128(
+        self, monkeypatch, mode, version, cap, refused
+    ):
+        """The gateway's direct ZMQ link holds an engine of a release past 0.34.0, or of
+        none it can read, to 128 stop ids."""
+        import sys
+        import types
+
+        module = None if version is None else types.SimpleNamespace(__version__=version)
+        monkeypatch.setitem(sys.modules, "vllm.version", module)
+        launcher = VllmWorkerLauncher()
+        args = argparse.Namespace(model="/tmp/model", connection_mode=mode)
+        env = {"CUDA_VISIBLE_DEVICES": "0"}
+        if cap is not None:
+            env["VLLM_MAX_STOP_TOKEN_IDS"] = cap
+        if refused:
+            with pytest.raises(ValueError, match="--connection-mode grpc"):
+                launcher.gpu_env(args, 0, env)
+        else:
+            assert launcher.gpu_env(args, 0, env).get("VLLM_MAX_STOP_TOKEN_IDS") == cap
+
     def test_build_zmq_command_defaults_to_single_engine(self):
         launcher = VllmWorkerLauncher()
         args = argparse.Namespace(model="/tmp/model", connection_mode="zmq")
