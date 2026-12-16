@@ -50,7 +50,7 @@ use crate::{
     encode_path::{self, EncodePath},
     encoders::{
         deepseek_v32, deepseek_v4, deepseek_v41, ends_with_generation_header, glm53, inkling2,
-        marks, PromptSegment, RendererProfile, TemplateAnswers,
+        marks, tool_results_in_call_order, PromptSegment, RendererProfile, TemplateAnswers,
     },
     eos::{load_eos_token_ids, with_tokenizer_eos},
     factory::{discover_chat_template_in_dir, processor_chat_template},
@@ -60,7 +60,7 @@ use crate::{
     traits::{
         append_step_text, AppendedStep, ChatTemplateOutput, DecodeStep, Decoder, EncodeJob,
         Encoder, Encoding, IncrementalDecoder, MediaHandling, PromptEncoding, RendererCapabilities,
-        SpecialTokens, TokenIdType, Tokenizer as TokenizerTrait,
+        SpecialTokens, TokenIdType, Tokenizer as TokenizerTrait, ToolTurn,
     },
     unigram::UnigramEncoder,
     word_cache::{LateBoundModel, Listing, LoadingTokenizer, ModelView, ReadBpe, TokenizerOf},
@@ -119,10 +119,6 @@ pub struct HuggingFaceTokenizer {
     /// `deepseek_v31`); resolved with the template and refreshed when the
     /// template is replaced.
     tools_block: bool,
-    /// V4.1's `medium` budgets from the active template, for a request
-    /// without tools, with an empty tool list and with tools
-    /// ([`template_medium_budgets`]); refreshed when the template is replaced.
-    medium_budgets: [Option<u8>; 3],
     /// What that renderer answers around a render when it has an encoder of
     /// its own ([`Renderer::profile`]), built once with it.
     profile: Option<RendererProfile>,
@@ -586,7 +582,7 @@ impl DirectEncoders {
         &mut self,
         model: &ModelWrapper,
         listing: Option<&Listing>,
-        walk: Option<&[[u32; 3]]>,
+        walk: Option<Box<[[u32; 3]]>>,
     ) {
         if let Some(native) = &mut self.native {
             native.seed_vocabulary(model, listing, walk);
@@ -1695,8 +1691,7 @@ impl HuggingFaceTokenizer {
                 .and_then(|read| read.pairs.take());
         }
         let tokenizer = HfTokenizer::from(tokenizer);
-        encoders.seed_native(tokenizer.get_model(), listing.as_deref(), walked.as_deref());
-        drop(walked);
+        encoders.seed_native(tokenizer.get_model(), listing.as_deref(), walked);
         let glm = tokenizer_path.parent().and_then(glm::Checkpoint::load);
         let renderer = glm
             .as_ref()
@@ -1718,7 +1713,6 @@ impl HuggingFaceTokenizer {
             .and_then(deepseek_v31::Checkpoint::load);
         let tools_block =
             deepseek_v31.is_some() && deepseek_v31::Checkpoint::renders_tools_block(&chat_template);
-        let medium_budgets = template_medium_budgets(renderer, &chat_template);
         let byte_level =
             ByteLevelTable::build_with_max_id(&tokenizer, model_max_id, listing.as_deref());
         let pieces = PieceTable::build_with_max_id(&tokenizer, model_max_id, listing.as_deref());
@@ -1812,7 +1806,6 @@ impl HuggingFaceTokenizer {
             media_handling,
             deepseek_v31,
             tools_block,
-            medium_budgets,
             response_template,
             eos_token_ids,
             profile: renderer.profile(),
@@ -2536,7 +2529,6 @@ impl HuggingFaceTokenizer {
             media_handling: Default::default(),
             deepseek_v31: None,
             tools_block: false,
-            medium_budgets: [None; 3],
             profile: None,
             has_byte_fallback,
             byte_fallback_values,
@@ -3997,15 +3989,7 @@ impl HuggingFaceTokenizer {
                 apply_deepseek_v4(messages, &params).map(|marked| (marked, false))
             }
             Renderer::DeepseekV41(table) => {
-                // The budget of the template this request renders through, as
-                // its tools would render it.
-                let medium_budget = self.medium_budgets[match params.tools {
-                    None => 0,
-                    Some([]) => 1,
-                    Some(_) => 2,
-                }];
-                apply_deepseek_v41(messages, &params, table, medium_budget)
-                    .map(|marked| (marked, false))
+                apply_deepseek_v41(messages, &params, table).map(|marked| (marked, false))
             }
         }
     }
@@ -4296,6 +4280,13 @@ impl TokenizerTrait for HuggingFaceTokenizer {
         crate::chat_template::rendered_message_order(roles, rewrites, media_in_text)
     }
 
+    fn rendered_tool_result_order(&self, turns: &[ToolTurn<'_>]) -> Option<Vec<usize>> {
+        match self.renderer {
+            Renderer::DeepseekV4 | Renderer::DeepseekV41(_) => tool_results_in_call_order(turns),
+            _ => None,
+        }
+    }
+
     fn thinking_toggle(&self) -> ThinkingToggle {
         self.template_answers().thinking_toggle()
     }
@@ -4327,6 +4318,10 @@ impl TokenizerTrait for HuggingFaceTokenizer {
             .renderer_capabilities(self.media_handling)
     }
 
+    fn messages_thinking_overrides_effort(&self) -> bool {
+        matches!(self.renderer, Renderer::DeepseekV41(_))
+    }
+
     fn native_thinking_mode(
         &self,
         template_kwargs: Option<&HashMap<String, serde_json::Value>>,
@@ -4340,8 +4335,8 @@ impl TokenizerTrait for HuggingFaceTokenizer {
         self.template_answers().template_reads(name)
     }
 
-    /// Refresh media handling, the tools block and V4.1's `medium` budgets
-    /// only after a replacement template compiles successfully.
+    /// Refresh media handling and the tools block only after a replacement
+    /// template compiles successfully.
     fn set_chat_template(&mut self, template: String) -> Result<()> {
         let glm_renderer = self
             .glm
@@ -4382,7 +4377,6 @@ impl TokenizerTrait for HuggingFaceTokenizer {
             });
         self.tools_block = self.deepseek_v31.is_some()
             && deepseek_v31::Checkpoint::renders_tools_block(&self.chat_template);
-        self.medium_budgets = template_medium_budgets(self.renderer, &self.chat_template);
         Ok(())
     }
 }
@@ -4466,82 +4460,6 @@ fn detect_dsv41_effort_table(dir: &Path) -> deepseek_v41::EffortTable {
         Ok(source) => deepseek_v41::EffortTable::detect_from_encoder_source(&source),
         Err(_) => deepseek_v41::EffortTable::Rescaled,
     }
-}
-
-/// V4.1's `medium` budgets from `template`, for a request without tools, with
-/// an empty tool list and with tools, each read from a render that declares
-/// tools as such a request does: a request with any tool list renders through
-/// the template for tools, and an empty one fails its `{% if tools %}`. Read
-/// only under the rescaled effort table, whose numbers the templates carry;
-/// `[None; 3]` (the table's budget stands) under the first encoder's table and
-/// for any other renderer.
-fn template_medium_budgets(renderer: Renderer, template: &ChatTemplateState) -> [Option<u8>; 3] {
-    if !matches!(
-        renderer,
-        Renderer::DeepseekV41(deepseek_v41::EffortTable::Rescaled)
-    ) {
-        return [None; 3];
-    }
-    let tool = [serde_json::json!({
-        "type": "function",
-        "function": {
-            "name": "probe",
-            "description": "probe",
-            "parameters": {"type": "object", "properties": {}},
-        },
-    })];
-    let budgets =
-        [None, Some(&[][..]), Some(&tool[..])].map(|tools| template_medium_budget(template, tools));
-    debug!(
-        ?budgets,
-        "DeepSeek V4.1 `medium` budgets from the chat template, without tools, with an \
-         empty tool list and with tools (None: the effort table's)"
-    );
-    budgets
-}
-
-/// The budget `template` writes for `reasoning_effort: "medium"`: the number
-/// after the encoder's effort label (`Reasoning Effort: ` in
-/// [`deepseek_v41::REASONING_EFFORT_TEMPLATE`]) where the template's render of
-/// a thinking `medium` turn declaring `tools` writes it. No V4.1
-/// encoder maps `medium` (DeepSeek's own refuses it), so the checkpoint's chat
-/// template is the one reference for it, and its revisions differ: 62 in
-/// DeepSeek-V4.1-Flash's, 75 in its 1017 and 1214 releases'. `None` (the
-/// effort table's budget stands) when the template refuses `medium`, writes
-/// no such label with a whole number after it, or a budget outside 1 to 100.
-fn template_medium_budget(
-    template: &ChatTemplateState,
-    tools: Option<&[serde_json::Value]>,
-) -> Option<u8> {
-    let (label, _) = deepseek_v41::REASONING_EFFORT_TEMPLATE.split_once("{budget}")?;
-    // A thinking turn, in each spelling V4.1's templates take: `thinking_mode`
-    // and its `thinking` and `enable_thinking` aliases. (`params.thinking`
-    // would set the toggle the template's source suggests, `thinking_mode:
-    // "enabled"` here, which these templates refuse.)
-    let kwargs = HashMap::from([
-        ("reasoning_effort".to_string(), "medium".into()),
-        ("thinking_mode".to_string(), "thinking".into()),
-        ("thinking".to_string(), true.into()),
-        ("enable_thinking".to_string(), true.into()),
-    ]);
-    let rendered = template
-        .apply(
-            &[serde_json::json!({"role": "user", "content": "probe"})],
-            ChatTemplateParams {
-                add_generation_prompt: true,
-                tools,
-                template_kwargs: Some(&kwargs),
-                ..Default::default()
-            },
-        )
-        .ok()?;
-    let after = &rendered[rendered.find(label)? + label.len()..];
-    after
-        .split(char::is_whitespace)
-        .next()?
-        .parse::<u8>()
-        .ok()
-        .filter(|budget| (1..=100).contains(budget))
 }
 
 // ---------------------------------------------------------------------------
@@ -4648,25 +4566,29 @@ fn explicit_thinking_kwarg(params: &ChatTemplateParams) -> Option<bool> {
         })
 }
 
-/// DeepSeek V4 chat-template shim, rendering what the engine's own server
-/// renders (its `tokenizers/deepseek_v4.py`): thinking is on unless the
-/// request says otherwise, and a thinking prompt carries the `high` effort
-/// unless `reasoning_effort` names another level.
+/// DeepSeek V4 chat-template shim, rendering the prompt of the engine's own
+/// server (its `tokenizers/deepseek_v4.py`) with the effort read as DeepSeek's
+/// API reads it: thinking is on unless the request says otherwise, and a
+/// thinking prompt carries the `high` effort unless `reasoning_effort` names
+/// another level.
 ///
 /// The thinking mode mirrors the gateway's parser-arming precedence
 /// (`resolve_thinking_pref` in `model_gateway/src/routers/grpc/utils/parsers.rs`),
 /// so the rendered prompt and the arming decision agree on every request:
 /// 1. an explicit `thinking` / `enable_thinking` kwarg decides;
 /// 2. else the `reasoning_effort` kwarg: `"none"` switches thinking off (the
-///    renderer's off word), any other string keeps it on;
+///    renderer's off word), any level keeps it on (any other value is
+///    refused);
 /// 3. else `params.thinking` (the gateway's projection of the typed
 ///    `thinking.type` toggle, else `Some(false)` for a `none`/`minimal`
 ///    effective `reasoning_effort`);
 /// 4. else on ([`ThinkingToggle::DefaultOn`]).
 ///
-/// `reasoning_effort` maps as the engine maps it: `max` is the top level, `low`,
-/// `minimal` and `medium` the bottom one (which renders no prefix), every
-/// other string and an absent value `high`. Which text a level renders is
+/// `reasoning_effort` maps as DeepSeek's API maps it: `max` is the top level,
+/// `low` and its compatibility name `minimal` the bottom one (which renders
+/// no prefix), `high`, `medium`, `xhigh` and an absent value `high`, `ultra`
+/// `max`, and any other value is refused (the engine instead reads `medium`
+/// as the bottom level and any other string as `high`). Which text a level renders is
 /// the table the engine's copy of the encoder carries for every V4
 /// checkpoint, whatever the checkpoint's own `encoding/encoding_dsv4.py`
 /// says: the engine never reads it, so neither does this renderer.
@@ -4690,16 +4612,28 @@ fn apply_deepseek_v4(
     // the conversation, so the drop is the chat path's alone.)
     let owned = inject_tools_into_messages(messages, params.tools);
     let msgs: &[serde_json::Value] = owned.as_deref().unwrap_or(messages);
+    // DeepSeek's API's reading: `none` is non-thinking mode, the encoder's
+    // `low`, `high` and `max` are levels, and the names it accepts for
+    // compatibility read as `minimal` -> `low`, `medium` and `xhigh` -> `high`,
+    // `ultra` -> `max`. Any other value is refused, as the API refuses it.
     let effort_kwarg = params
         .template_kwargs
         .and_then(|k| k.get("reasoning_effort"))
-        .and_then(serde_json::Value::as_str);
-    let (effort_mode, requested_effort) = match effort_kwarg {
+        .filter(|value| !value.is_null());
+    let (effort_mode, requested_effort) = match effort_kwarg.map(|v| (v, v.as_str())) {
         None => (None, None),
-        Some("none") => (Some(false), None),
-        Some("max") => (Some(true), Some(deepseek_v4::ReasoningEffort::Max)),
-        Some("low" | "minimal" | "medium") => (Some(true), Some(deepseek_v4::ReasoningEffort::Low)),
-        Some(_) => (Some(true), Some(deepseek_v4::ReasoningEffort::High)),
+        Some((_, Some("none"))) => (Some(false), None),
+        Some((_, Some("minimal" | "low"))) => (Some(true), Some(deepseek_v4::ReasoningEffort::Low)),
+        Some((_, Some("medium" | "high" | "xhigh"))) => {
+            (Some(true), Some(deepseek_v4::ReasoningEffort::High))
+        }
+        Some((_, Some("max" | "ultra"))) => (Some(true), Some(deepseek_v4::ReasoningEffort::Max)),
+        Some((value, _)) => {
+            return Err(Error::msg(format!(
+                "DeepSeek V4 reasoning_effort invalid: {value}, should be one of none, \
+                 minimal, low, medium, high, xhigh, max or ultra"
+            )));
+        }
     };
     let thinking_on = explicit_thinking_kwarg(params)
         .or(effort_mode)
@@ -4759,21 +4693,6 @@ fn explicit_thinking_v41(params: &ChatTemplateParams) -> Result<Option<bool>> {
     }
 }
 
-/// The gateway deserialises a top-level JSON number (`"reasoning_effort": 42`)
-/// into the string `"42"` before forwarding it as a template kwarg. Restore
-/// the number so [`deepseek_v41::parse_reasoning_effort`] sees the integer
-/// budget the client sent. Only that exact form, a non-empty string of ASCII
-/// digits, is restored: a signed or padded `"+42"` / `" 42 "` passes through
-/// untouched and is rejected there as the string it is, and an out-of-range
-/// `"101"` is restored and rejected there with the message a JSON number gets.
-fn restore_integer_reasoning_effort(value: &serde_json::Value) -> Option<serde_json::Value> {
-    let digits = value.as_str()?;
-    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    digits.parse::<u64>().ok().map(serde_json::Value::from)
-}
-
 /// Whether the conversation ends on an assistant message: the one shape the
 /// native encoders write no generation header for (closed with EOS, or
 /// continued).
@@ -4822,28 +4741,29 @@ fn continues_final_assistant_message(
 /// so the rendered prompt and the arming decision agree on every request
 /// shape:
 /// 1. an explicit `template_kwargs["thinking"]` boolean decides;
-/// 2. else the `reasoning_effort` kwarg: `"none"`/`"minimal"` (the gateway's
-///    thinking switch, `thinking_from_reasoning_effort`) switch thinking off,
-///    a native effort name (`low`/`medium`/`high`/`xhigh`/`max`) switches it
-///    on, and an integer budget has no opinion;
+/// 2. else the `reasoning_effort` kwarg: `"none"` (DeepSeek's API's switch to
+///    non-thinking mode) switches thinking off, and every other value it
+///    takes switches it on: an effort name of
+///    [`deepseek_v41::NATIVE_EFFORT_VALUES`] (`minimal` included, which the
+///    API reads as `low`). An integer budget, which the checkpoint's encoder
+///    reads, is refused as the API refuses it, whichever field carries it;
 /// 3. else `params.thinking` (the gateway's projection of the typed
-///    `thinking.type` toggle, else `Some(false)` for a `none`/`minimal`
-///    effective `reasoning_effort`);
+///    `thinking.type` toggle, else the protocol's reading of the effective
+///    `reasoning_effort`);
 /// 4. else on ([`ThinkingToggle::DefaultOn`]).
 ///
 /// Deliberate divergence from the engine's Python renderer: there `reasoning_effort: "none"`
 /// forces chat mode even over an explicit `thinking: true`. Here the explicit
 /// toggle wins, because the gateway arms the reasoning parser from the
 /// explicit toggle first, and rendering chat mode for that contradictory input
-/// would have the armed parser swallow the whole answer as reasoning. Neither
-/// switch value reaches `parse_reasoning_effort` (which rejects both, as the
-/// reference does) and both leave the effort unset, so a thinking-mode prompt
+/// would have the armed parser swallow the whole answer as reasoning. The
+/// switch value never reaches `parse_reasoning_effort` (which rejects it, as
+/// the reference does) and leaves the effort unset, so a thinking-mode prompt
 /// carries the default budget.
 fn apply_deepseek_v41(
     messages: &[serde_json::Value],
     params: &ChatTemplateParams,
     effort_table: deepseek_v41::EffortTable,
-    medium_budget: Option<u8>,
 ) -> Result<String> {
     // `template_kwargs["response_format"]` is deliberately not attached to a
     // message: the engine's Python renderer never renders V4.1's `## Response Format:` block
@@ -4861,37 +4781,33 @@ fn apply_deepseek_v41(
         .template_kwargs
         .and_then(|k| k.get("reasoning_effort"));
     let effort_name = effort_kwarg.and_then(serde_json::Value::as_str);
-    // `"none"`/`"minimal"` are the gateway's thinking switch (both project to
-    // thinking off everywhere else in SMG), not effort levels.
-    let effort_is_none = matches!(effort_name, Some("none") | Some("minimal"));
-    let reasoning_effort = if effort_is_none {
-        None
-    } else {
-        let restored = effort_kwarg.and_then(restore_integer_reasoning_effort);
-        restored
-            .as_ref()
-            .or(effort_kwarg)
-            .map(deepseek_v41::parse_reasoning_effort)
-            .transpose()
-            .map_err(|e| Error::msg(format!("DeepSeek V4.1 reasoning_effort invalid: {e}")))?
-            .flatten()
-            // `medium` is the active template's budget where it writes one.
-            .map(|effort| match (effort, medium_budget) {
-                (deepseek_v41::ReasoningEffort::Medium, Some(budget)) => {
-                    deepseek_v41::ReasoningEffort::Budget(budget)
-                }
-                (effort, _) => effort,
-            })
+    // `"none"` is DeepSeek's API's switch to non-thinking mode, not a level.
+    let effort_is_none = effort_name == Some("none");
+    // DeepSeek's API takes an effort name alone: a JSON number, and the
+    // string the gateway makes of a top-level one, is refused as the API
+    // refuses it, though the checkpoint's encoder reads an integer as a budget.
+    let reasoning_effort = match effort_kwarg {
+        Some(value) if !effort_is_none && !value.is_null() => Some(
+            value
+                .as_str()
+                .and_then(|_| deepseek_v41::parse_reasoning_effort(value).ok().flatten())
+                .ok_or_else(|| {
+                    Error::msg(format!(
+                        "DeepSeek V4.1 reasoning_effort invalid: {value}, should be one of none, \
+                         minimal, low, medium, high, xhigh, max or ultra"
+                    ))
+                })?,
+        ),
+        _ => None,
     };
-    // The effort kwarg's opinion on the mode (step 2 above). Only the names
-    // advertised through `native_reasoning_effort_values()` switch thinking
-    // on: exactly the set the gateway treats as arming the parser.
+    // The effort kwarg's opinion on the mode (step 2 above): `none` switches
+    // thinking off and every name it takes switches it on. The gateway arms
+    // the parser by the same rule (`native_effort_thinking` for a renderer
+    // that declares its off word).
     let effort_mode = if effort_is_none {
         Some(false)
     } else {
-        effort_name
-            .is_some_and(|name| deepseek_v41::NATIVE_EFFORT_VALUES.contains(&name))
-            .then_some(true)
+        reasoning_effort.is_some().then_some(true)
     };
     let thinking_on = explicit_thinking_v41(params)?
         .or(effort_mode)

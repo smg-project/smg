@@ -1,37 +1,53 @@
-use std::error::Error;
+use std::{collections::BTreeMap, error::Error};
 
 use serde_json::to_value;
-use smg_service_discovery::testing::RecordedJobs;
+use smg_service_discovery::{testing::RecordedJobs, DISCOVERY_PROVIDER_LABEL};
+use smg_worker::registry::WorkerRegistry;
 
 use super::*;
 use crate::{
     service::controller::workers::worker_objects::WorkerObjects,
-    store::{MemoryStore, Registrant, WorkerFacts},
+    store::{MemoryStore, WorkerFacts},
 };
 
 const URL: &str = "http://worker:8000";
+const CALLED: &str = "http://called:8000";
 
-/// The holder of a store's worker objects with one row written through
-/// it, and the row's object.
+/// The holder of a store's worker objects with two rows written through
+/// it: one the provider found, and a call's row that bears the provider's
+/// label. With the found row's object.
 fn a_laid_row() -> (WorkerObjects, Option<WorkerId>) {
     let store = Arc::new(MemoryStore::new());
     let workers = WorkerObjects::new(Arc::clone(&store));
-    let facts = WorkerFacts {
-        key: URL.to_owned(),
-        engine: URL.to_owned(),
+    let facts = |url: &str, labels| WorkerFacts {
+        key: url.to_owned(),
+        engine: url.to_owned(),
         models: vec!["m".to_owned()],
         dp_size: 1,
+        labels,
         ..WorkerFacts::default()
     };
-    let written = workers.objects().upsert(&store, facts, Registrant::Control);
-    let object = written.and_then(|written| workers.objects().object(written.id()));
+    let label = BTreeMap::from([(DISCOVERY_PROVIDER_LABEL.to_owned(), "file".to_owned())]);
+    let called = facts(CALLED, label);
+    let objects = workers.objects();
+    assert!(objects
+        .upsert(&store, called, Registrant::Control)
+        .is_some());
+    let found = Registrant::provider(DISCOVERY, URL).ok();
+    let written =
+        found.and_then(|maker| objects.upsert(&store, facts(URL, BTreeMap::new()), maker));
+    let object = written.and_then(|written| objects.object(written.id()));
     (workers, object)
 }
 
+fn no_rows() -> Arc<Objects<Members>> {
+    Arc::new(Objects::new(Arc::new(WorkerRegistry::new())))
+}
+
 #[test]
-fn the_host_lists_the_objects_of_the_rows_that_stand() {
+fn the_host_lists_the_objects_of_the_rows_the_provider_made() {
     let (workers, id) = a_laid_row();
-    let host = Host::new(Arc::clone(workers.objects().registry()), None);
+    let host = Host::new(workers.holder(), None);
     let actual: Vec<_> = host
         .workers()
         .into_iter()
@@ -48,7 +64,7 @@ fn the_host_lists_the_objects_of_the_rows_that_stand() {
 #[test]
 fn a_worker_owed_a_registration_is_left_out_of_one_list_once_no_job_holds_its_address() {
     let (workers, id) = a_laid_row();
-    let host = Host::new(Arc::clone(workers.objects().registry()), None);
+    let host = Host::new(workers.holder(), None);
     let listed = |host: &Host| -> Vec<_> { host.workers().into_iter().map(|(id, _)| id).collect() };
     let id = id.expect("the laid row");
     let standing = std::slice::from_ref(&id);
@@ -72,7 +88,7 @@ fn a_worker_owed_a_registration_is_left_out_of_one_list_once_no_job_holds_its_ad
 #[test]
 fn a_laid_object_has_its_origin_and_an_unknown_id_has_none() {
     let (workers, id) = a_laid_row();
-    let host = Host::new(Arc::clone(workers.objects().registry()), None);
+    let host = Host::new(workers.holder(), None);
     assert_eq!(
         host.origin_of(&id.expect("the laid row")),
         Some(WorkerOrigin::Local)
@@ -83,10 +99,7 @@ fn a_laid_object_has_its_origin_and_an_unknown_id_has_none() {
 #[test]
 fn the_host_stamps_its_credential_and_nothing_else() -> Result<(), Box<dyn Error>> {
     for key in [Some("discovery-key"), None] {
-        let host = Host::new(
-            Arc::new(WorkerRegistry::new()),
-            key.map(Credential::for_test),
-        );
+        let host = Host::new(no_rows(), key.map(Credential::for_test));
         let mut spec = WorkerSpec::new(URL);
         spec.api_key = Some("old-key".to_owned());
         spec.max_connection_attempts = 23;
@@ -102,7 +115,7 @@ fn the_host_stamps_its_credential_and_nothing_else() -> Result<(), Box<dyn Error
 
 #[test]
 fn the_host_has_no_queue_until_one_is_set_and_keeps_the_first() {
-    let host = Host::new(Arc::new(WorkerRegistry::new()), None);
+    let host = Host::new(no_rows(), None);
     let first: Arc<dyn WorkerJobs> = Arc::new(RecordedJobs::default());
     let second = Arc::new(RecordedJobs::default());
     assert!(host.jobs().is_none());

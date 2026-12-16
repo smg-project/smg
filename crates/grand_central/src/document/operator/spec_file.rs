@@ -285,7 +285,8 @@ enum Look {
 }
 
 /// Only a leader reconsiders an unchanged state. It does so when [`Door::source_stood`]
-/// is false and either the take count changed or a follower last showed the state.
+/// is false and either a take came after its last leader read or a follower last showed
+/// the state.
 /// The latter covers leadership regained by renewal without a take. This rule keeps
 /// a lagging mount from restoring an older document.
 /// A rejected file state counts once while it stands under one lead.
@@ -298,6 +299,8 @@ pub(crate) struct SpecFile {
     read_digest: Option<[u8; 32]>,
     /// Take count at startup or the last leader read.
     took: u64,
+    /// The lead of the last leader read.
+    read_under: Option<Leading>,
     /// A follower last showed this state and no leader has processed it since.
     shown: bool,
     /// Pending identity or lookup error, with the digest if bytes were read.
@@ -341,6 +344,7 @@ impl SpecFile {
             read: Seen::none_read(),
             read_digest: None,
             took: 0,
+            read_under: None,
             shown: false,
             moved: None,
             unsettled: 0,
@@ -377,6 +381,7 @@ impl SpecFile {
                     read: found,
                     read_digest,
                     took,
+                    read_under: None,
                     shown: false,
                     moved: None,
                     unsettled: 0,
@@ -404,8 +409,9 @@ impl SpecFile {
         self.door.deferred_now();
         let now = look(&self.path);
         let takes = self.door.takes();
-        let again =
-            lead.is_some() && (self.shown || takes != self.took) && !self.door.source_stood();
+        // A fence shows a take's term ahead of its count; a lead alone has only the count.
+        let taken = takes != self.took && (lead == Some(Leading::Alone) || lead != self.read_under);
+        let again = lead.is_some() && (self.shown || taken) && !self.door.source_stood();
         // Settling requires the same identity or lookup error. When bytes are available,
         // their digest must also match. A read error on a stable file preserves any pending digest.
         let document = match &now {
@@ -499,6 +505,7 @@ impl SpecFile {
         self.read = now;
         self.read_digest = digest;
         self.took = takes;
+        self.read_under = lead;
         self.shown = false;
         Look::Read(outcome.map_err(|rejected| self.door.reject(rejected)))
     }

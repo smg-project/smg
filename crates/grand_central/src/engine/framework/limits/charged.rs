@@ -201,10 +201,10 @@ pub(crate) struct EndCounts {
 ///
 /// Add the output tokens. If the end reports a prompt and the record is not [`Again::Unsized`],
 /// also adjust for the difference between reported and recorded prompt sizes.
-/// Otherwise leave all input budgets as charged.
+/// Otherwise leave all input budgets as charged; limits by kind still count a reported prompt.
 /// Refunds depend on [`Again`] and the tenant shard ([`super::Tenants::true_up`]).
 ///
-/// Read `now` once for all limits. Skip it if neither output nor prompt needs settlement.
+/// Read `now` once for all limits. Skip it if the end reports neither prompt nor output.
 /// Without a limit by kind, also skip it for a zero adjustment or a refund
 /// suppressed by [`Again::Taking`].
 pub(crate) fn true_up(
@@ -224,7 +224,7 @@ pub(crate) fn true_up(
     // Even at zero net change, a reported prompt can shift spend between input budgets
     // and limits by kind still count usage.
     if delta == 0.0 || (delta < 0.0 && charged.is(Again::Taking)) {
-        let read = by_kind && (stated || counts.tokens_out != 0);
+        let read = by_kind && (counts.tokens_in != 0 || counts.tokens_out != 0);
         if !read {
             return;
         }
@@ -232,12 +232,9 @@ pub(crate) fn true_up(
     let now = now();
     if by_kind {
         // Pass the fields separately to avoid spilling the whole record on the plain path.
-        let read = EndCounts {
-            tokens_in: if stated { counts.tokens_in } else { 0 },
-            ..counts
-        };
         let (marks, tenant, cached) = (charged.marks, charged.tenant, charged.cached());
-        true_up_by_kind(limits, marks, tenant, cached, delta, read, now);
+        let settled = stated.then_some(cached);
+        true_up_by_kind(limits, marks, tenant, settled, delta, counts, now);
         return;
     }
     let again = charged.marks & !LIMITS != 0;
@@ -248,8 +245,8 @@ pub(crate) fn true_up(
     }
 }
 
-/// `charged` is the cached portion of the charge in tokens. [`true_up`] passes zero input
-/// for an absent or ignored prompt and skips this call if there is also no output.
+/// `charged` is the cached portion of the charge in tokens, or `None` where the budgets take
+/// none of the prompt; usage by kind still counts it. [`true_up`] skips an end with no tokens.
 /// Plain limits read only the total adjustment, `delta`. Limits by kind also settle
 /// each budget and count usage by kind even when [`Again::Taking`] suppresses refunds.
 #[inline(never)]
@@ -257,19 +254,21 @@ fn true_up_by_kind(
     limits: &[Limit],
     marks: u8,
     tenant: u64,
-    charged: u32,
+    charged: Option<u32>,
     delta: f64,
     read: EndCounts,
     now: u64,
 ) {
     let input = read.tokens_in;
     let cached = read.tokens_cached.min(input);
-    let (held, output) = (f64::from(cached), f64::from(read.tokens_out));
+    let output = f64::from(read.tokens_out);
     // Integer counts below 2^53 make the subtraction exact.
     let prompt = delta - output;
     // The estimate splits the full input charge between cached and uncached budgets.
-    // Output starts at zero. Only a reported prompt can change the split here.
-    let charged = if input == 0 { 0.0 } else { f64::from(charged) };
+    // Output starts at zero. Only a settled prompt can change the split here.
+    let (held, charged) = charged.map_or((0.0, 0.0), |charged| {
+        (f64::from(cached), f64::from(charged))
+    });
     let mut deltas = [
         delta,
         output,
