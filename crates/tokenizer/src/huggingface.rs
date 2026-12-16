@@ -49,8 +49,9 @@ use crate::{
     decode_activity::note_prefix_mismatch,
     encode_path::{self, EncodePath},
     encoders::{
-        deepseek_v32, deepseek_v4, deepseek_v41, ends_with_generation_header, glm53, inkling2,
-        marks, tool_results_in_call_order, truthy, PromptSegment, RendererProfile, TemplateAnswers,
+        deepseek_api, deepseek_v32, deepseek_v4, deepseek_v41, ends_with_generation_header, glm53,
+        inkling2, marks, tool_results_in_call_order, PromptSegment, RendererProfile,
+        TemplateAnswers,
     },
     eos::{load_eos_token_ids, with_tokenizer_eos},
     factory::{discover_chat_template_in_dir, processor_chat_template},
@@ -4548,10 +4549,9 @@ fn explicit_thinking(params: &ChatTemplateParams) -> Option<bool> {
 }
 
 /// Per DeepSeek's encoding README, preserve all reasoning when a system
-/// message declares `tools`; otherwise drop earlier reasoning. (The shims read
-/// the list with the developer role as written, as the engine's renderers
-/// hand it to their tokenizer wrappers, and a request's tools ride on the
-/// system message [`inject_tools_into_messages`] attaches them to.)
+/// message declares `tools`; otherwise drop earlier reasoning. (The V3.2 and
+/// V4 shims read the list they hand the encoder, on whose first system
+/// message the request's tools ride: `deepseek_api::attach_tools`.)
 fn resolve_drop_thinking(messages: &[serde_json::Value]) -> bool {
     !messages.iter().any(|m| {
         m.get("role").and_then(|r| r.as_str()) == Some("system")
@@ -4560,327 +4560,11 @@ fn resolve_drop_thinking(messages: &[serde_json::Value]) -> bool {
                 .is_some_and(|arr| !arr.is_empty())
     })
 }
-/// The system prompt DeepSeek's V4 encoding writes for a `json_object`
-/// response format (deepseek-recipe's).
-const DEEPSEEK_V4_JSON_OBJECT_PROMPT: &str = "You are a helpful assistant designed to output JSON.\n## Response Format:\n\nReply with JSON object ONLY.";
-
-/// A `response_format` DeepSeek's API writes into the prompt.
-enum DeepseekResponseFormat<'a> {
-    JsonObject,
-    /// A `json_schema` format's schema.
-    JsonSchema(&'a serde_json::Value),
-}
-
-/// The request's `response_format` (projected into `template_kwargs`) as
-/// DeepSeek's API writes it into the prompt: `json_object`, or a
-/// `json_schema` format's schema; `None` for text and for what the API does
-/// not write (a regex, the gateway's structural tag), which the decoding
-/// constraint enforces alone.
-fn deepseek_api_response_format<'a>(
-    params: &ChatTemplateParams<'a>,
-) -> Option<DeepseekResponseFormat<'a>> {
-    let format = params.template_kwargs?.get("response_format")?;
-    match format.get("type")?.as_str()? {
-        "json_object" => Some(DeepseekResponseFormat::JsonObject),
-        "json_schema" => format
-            .get("json_schema")
-            .and_then(|json_schema| json_schema.get("schema"))
-            .map(DeepseekResponseFormat::JsonSchema),
-        _ => None,
-    }
-}
-
-/// A chat message's role as DeepSeek's API reads it: a `developer` message
-/// is a system message (it counts one as a system message's prompt tokens).
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ApiRole {
-    System,
-    Developer,
-    User,
-    Other,
-}
-
-impl ApiRole {
-    /// The role of `message`, read with one lookup.
-    fn of(message: &serde_json::Value) -> Self {
-        match message.get("role").and_then(serde_json::Value::as_str) {
-            Some("system") => Self::System,
-            Some("developer") => Self::Developer,
-            Some("user") => Self::User,
-            _ => Self::Other,
-        }
-    }
-
-    fn is_system(self) -> bool {
-        matches!(self, Self::System | Self::Developer)
-    }
-}
-
-/// Write a `developer` message as the `system` message the API reads it as.
-fn developer_to_system(message: &mut serde_json::Value) {
-    if let Some(object) = message.as_object_mut() {
-        object.insert("role".into(), "system".into());
-    }
-}
-
-/// Whether a system message has no text (empty or absent content, or parts
-/// that flatten to no text, and no content blocks) and declares no tools, no
-/// response format and no task (whose token the encoder writes after it, or
-/// refuses): DeepSeek's API drops it, as deepseek-recipe's normalization does.
-fn system_message_is_empty(message: &serde_json::Value) -> bool {
-    message.get("content").is_none_or(|content| match content {
-        serde_json::Value::Null => true,
-        serde_json::Value::String(text) => text.is_empty(),
-        serde_json::Value::Array(parts) => parts_flatten_to_no_text(parts),
-        _ => false,
-    }) && !has_content_blocks(message)
-        && message.get("tools").is_none()
-        && message.get("response_format").is_none()
-        && has_no_task(message)
-}
-
-/// Whether content parts flatten to no text as the V4.1 encoder flattens
-/// them (`flatten_content_parts`, which joins the parts with a blank line):
-/// none, or a single text part with no text. An image part is content, and
-/// so is a part of a type the encoder does not take, so the message reaches
-/// the encoder's own refusal of it.
-fn parts_flatten_to_no_text(parts: &[serde_json::Value]) -> bool {
-    match parts {
-        [] => true,
-        [part] => {
-            matches!(
-                part.get("type").and_then(serde_json::Value::as_str),
-                Some("text" | "input_text" | "output_text")
-            ) && part
-                .get("text")
-                .and_then(serde_json::Value::as_str)
-                .is_none_or(str::is_empty)
-        }
-        _ => false,
-    }
-}
-
-/// Whether a message carries no `task`: a user turn the V4 encoder's own
-/// merge folds the next user turn into (a task-bearing one stands apart, its
-/// task closing its turn), as the encoder's `merge_tool_messages` reads it.
-fn has_no_task(message: &serde_json::Value) -> bool {
-    message.get("task").is_none_or(serde_json::Value::is_null)
-}
-
-/// Whether a message carries a non-empty `content_blocks` list, text the
-/// V4.1 encoder reads where the message has no content of its own.
-fn has_content_blocks(message: &serde_json::Value) -> bool {
-    message
-        .get("content_blocks")
-        .and_then(serde_json::Value::as_array)
-        .is_some_and(|blocks| !blocks.is_empty())
-}
-
-/// A V4.1 conversation as DeepSeek's API hands it to the encoder:
-/// a `developer` message is a system message, and an empty system message is
-/// dropped (save where that leaves the assistant's turn final, see
-/// [`reopen_after_the_assistant`]). One role lookup a message.
-fn normalize_v41_messages(messages: &mut Vec<serde_json::Value>) {
-    let ends_on_system = messages
-        .last()
-        .is_some_and(|message| ApiRole::of(message).is_system());
-    messages.retain_mut(|message| match ApiRole::of(message) {
-        ApiRole::System => !system_message_is_empty(message),
-        ApiRole::Developer => {
-            let keep = !system_message_is_empty(message);
-            if keep {
-                developer_to_system(message);
-            }
-            keep
-        }
-        ApiRole::User | ApiRole::Other => true,
-    });
-    reopen_after_the_assistant(ends_on_system, messages);
-}
-
-/// Where the request ends on system messages after the assistant's turn and
-/// the normalization left that turn final (an empty system message dropped,
-/// V4's moved ahead), an empty system message ends the conversation again.
-/// The encoders open the generation turn after a trailing system message and
-/// none after a trailing assistant one (they close it, or continue it when
-/// the request asks), so the prompt would otherwise end on the closed
-/// assistant turn with no turn opened; DeepSeek's API opens one there. The
-/// gateway reads the final role as written (no continuation for this shape),
-/// and the render agrees with it.
-fn reopen_after_the_assistant(ends_on_system: bool, messages: &mut Vec<serde_json::Value>) {
-    if ends_on_system && final_message_is_assistant(messages) {
-        messages.push(serde_json::json!({ "role": "system", "content": "" }));
-    }
-}
-
-/// A V4 conversation as DeepSeek's API hands it to the encoder, or
-/// `None` where it changes nothing (one role lookup a message tells): a
-/// `developer` message is a system message; the system messages move ahead
-/// of the others, an empty one dropped, and are joined by a blank line (as
-/// one message, since this encoder joins system messages with nothing), the
-/// tools they declare kept with them (the request's `request_tools` in place
-/// of the first one's own, as [`attach_tools`] lays them on a conversation
-/// that needs no change), and the first response format one declares; user
-/// turns that end up adjacent merge, joined by a blank line (an empty one
-/// adding nothing, and no line after an empty one), except into one that
-/// carries a task, which the encoder keeps apart; a
-/// conversation these moves leave on the assistant's turn ends on an empty
-/// system message ([`reopen_after_the_assistant`]). A message whose content
-/// is not text (content parts, or content blocks with no text beside them)
-/// is kept as it is, unmerged, its tools with it, parts that flatten to no
-/// text dropped as an empty text is; one that carries a task stays where it
-/// stands, as it is.
-fn normalize_v4_messages(
-    messages: &[serde_json::Value],
-    request_tools: Option<&[serde_json::Value]>,
-) -> Option<Vec<serde_json::Value>> {
-    let mut changes = false;
-    let mut seen_other = false;
-    let mut systems = 0_usize;
-    let mut previous_takes_a_user = false;
-    for message in messages {
-        let role = ApiRole::of(message);
-        if role.is_system() {
-            systems += 1;
-            changes |= role == ApiRole::Developer
-                || seen_other
-                || systems > 1
-                || system_message_is_empty(message);
-        } else {
-            seen_other = true;
-            let is_user = role == ApiRole::User;
-            changes |= is_user && previous_takes_a_user;
-            previous_takes_a_user = is_user && has_no_task(message);
-        }
-    }
-    if !changes {
-        return None;
-    }
-    let mut system_text: Vec<&str> = Vec::new();
-    // The request's tools first, standing in for the first system message's
-    // own, then the tools of the system messages joined after it.
-    let mut system_tools: Vec<serde_json::Value> =
-        request_tools.map_or_else(Vec::new, <[_]>::to_vec);
-    let mut first_system = true;
-    let mut system_response_format: Option<&serde_json::Value> = None;
-    let mut kept_systems: Vec<serde_json::Value> = Vec::new();
-    let mut rest: Vec<serde_json::Value> = Vec::new();
-    for message in messages {
-        match ApiRole::of(message) {
-            role if role.is_system() => {
-                let tools_replaced = std::mem::take(&mut first_system) && request_tools.is_some();
-                // The message's text where the join takes it, `None` where it
-                // is kept as it is: content parts, or content blocks as its
-                // only content (text the join would lose). A text joins where
-                // it stands whatever blocks the message carries beside it,
-                // since this encoder reads a system message's text and never
-                // its blocks, so the instructions keep their order. One that
-                // carries a task stays where it stands, since the encoder
-                // writes the task's token after it (or refuses the task).
-                let in_place = !has_no_task(message);
-                let text = match message.get("content") {
-                    _ if in_place => None,
-                    Some(serde_json::Value::String(text)) if !text.is_empty() => {
-                        Some(text.as_str())
-                    }
-                    _ if has_content_blocks(message) => None,
-                    None | Some(serde_json::Value::Null) => Some(""),
-                    Some(serde_json::Value::String(text)) => Some(text.as_str()),
-                    Some(serde_json::Value::Array(parts)) if parts_flatten_to_no_text(parts) => {
-                        Some("")
-                    }
-                    Some(_) => None,
-                };
-                match text {
-                    // A joined message's tools go with the join, and the first
-                    // response format the encoder would render; a kept one keeps
-                    // its own.
-                    Some(text) => {
-                        if !text.is_empty() {
-                            system_text.push(text);
-                        }
-                        if let Some(tools) = message
-                            .get("tools")
-                            .and_then(serde_json::Value::as_array)
-                            .filter(|_| !tools_replaced)
-                        {
-                            system_tools.extend(tools.iter().cloned());
-                        }
-                        if system_response_format.is_none() {
-                            system_response_format = message
-                                .get("response_format")
-                                .filter(|format| truthy(format));
-                        }
-                    }
-                    None => {
-                        let mut kept = message.clone();
-                        developer_to_system(&mut kept);
-                        if let Some(object) = kept.as_object_mut().filter(|_| tools_replaced) {
-                            object.remove("tools");
-                        }
-                        if in_place {
-                            rest.push(kept);
-                        } else {
-                            kept_systems.push(kept);
-                        }
-                    }
-                }
-            }
-            ApiRole::User => {
-                let merged = match (rest.last_mut(), message.get("content")) {
-                    (Some(previous), Some(serde_json::Value::String(text)))
-                        if ApiRole::of(previous) == ApiRole::User && has_no_task(previous) =>
-                    {
-                        match previous.get_mut("content") {
-                            Some(serde_json::Value::String(previous_text)) => {
-                                if !text.is_empty() {
-                                    if !previous_text.is_empty() {
-                                        previous_text.push_str("\n\n");
-                                    }
-                                    previous_text.push_str(text);
-                                }
-                                true
-                            }
-                            _ => false,
-                        }
-                    }
-                    _ => false,
-                };
-                if !merged {
-                    rest.push(message.clone());
-                }
-            }
-            _ => rest.push(message.clone()),
-        }
-    }
-    let mut normalized = Vec::with_capacity(1 + kept_systems.len() + rest.len());
-    if !system_text.is_empty() || !system_tools.is_empty() || system_response_format.is_some() {
-        let mut system =
-            serde_json::json!({ "role": "system", "content": system_text.join("\n\n") });
-        if let Some(object) = system.as_object_mut() {
-            if !system_tools.is_empty() {
-                object.insert("tools".into(), serde_json::Value::Array(system_tools));
-            }
-            if let Some(format) = system_response_format {
-                object.insert("response_format".into(), format.clone());
-            }
-        }
-        normalized.push(system);
-    }
-    normalized.extend(kept_systems);
-    normalized.extend(rest);
-    reopen_after_the_assistant(
-        messages
-            .last()
-            .is_some_and(|message| ApiRole::of(message).is_system()),
-        &mut normalized,
-    );
-    Some(normalized)
-}
-
-/// `messages` with the request's `tools` attached (`attach_tools`) for the
-/// V3.2 encoder, or `None` when there are no tools, so the caller passes the
-/// input slice as it is in the common path.
+/// Attach `tools` to a leading system message so the V3.2 encoder can
+/// render the tools block (`deepseek_api::attach_tools`, the wrapper step in
+/// one engine's `tokenizers/deepseek_v32.py`).
+/// Returns `None` when no rewrite is needed so callers can pass the input
+/// slice directly in the common path.
 fn inject_tools_into_messages(
     messages: &[serde_json::Value],
     tools: Option<&[serde_json::Value]>,
@@ -4890,26 +4574,8 @@ fn inject_tools_into_messages(
         return None;
     }
     let mut owned: Vec<serde_json::Value> = messages.to_vec();
-    attach_tools(&mut owned, tools);
+    deepseek_api::attach_tools(&mut owned, tools);
     Some(owned)
-}
-
-/// Attaches `tools` to the first system message of `messages` in place,
-/// inserting an empty system message first when the conversation does not
-/// open with one.
-/// Mirrors the wrapper step in one engine's `tokenizers/deepseek_v32.py` and
-/// another engine's V4 serving path.
-fn attach_tools(messages: &mut Vec<serde_json::Value>, tools: &[serde_json::Value]) {
-    let first_role = messages
-        .first()
-        .and_then(|m| m.get("role"))
-        .and_then(|r| r.as_str());
-    if first_role != Some("system") {
-        messages.insert(0, serde_json::json!({ "role": "system", "content": "" }));
-    }
-    if let Some(obj) = messages[0].as_object_mut() {
-        obj.insert("tools".into(), serde_json::Value::Array(tools.to_vec()));
-    }
 }
 
 fn apply_deepseek_v32(
@@ -4983,55 +4649,12 @@ fn apply_deepseek_v4(
     messages: &[serde_json::Value],
     params: &ChatTemplateParams,
 ) -> Result<String> {
-    // The request reaches the encoder as DeepSeek's API hands it there: a
-    // `developer` message is a system message, the request's tools ride on
-    // the first system message in place of the tools it declares itself
-    // (ahead of the tools the system messages joined into it declare), and
-    // a JSON `response_format` is a system message of its own after the
-    // leading ones (`deepseek_api_request`).
-    // The conversation is borrowed unless the request changes it: a copy is
-    // made only where DeepSeek's API would change its messages
-    // (`normalize_v4_messages`), for the request's tools or for a response
-    // format.
-    let request_tools = params.tools.filter(|tools| !tools.is_empty());
-    let mut msgs: Cow<'_, [serde_json::Value]> =
-        match normalize_v4_messages(messages, request_tools) {
-            // The normalization lays the request's tools itself.
-            Some(normalized) => Cow::Owned(normalized),
-            None => {
-                let mut msgs = Cow::Borrowed(messages);
-                if let Some(tools) = request_tools {
-                    // In place: `to_mut` copies once.
-                    attach_tools(msgs.to_mut(), tools);
-                }
-                msgs
-            }
-        };
-    if let Some(format) = deepseek_api_response_format(params) {
-        let msgs = msgs.to_mut();
-        let text = match format {
-            DeepseekResponseFormat::JsonObject => DEEPSEEK_V4_JSON_OBJECT_PROMPT.to_string(),
-            DeepseekResponseFormat::JsonSchema(schema) => format!(
-                "## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n{}",
-                crate::json_dumps::to_string(schema)
-            ),
-        };
-        let mut index = msgs
-            .iter()
-            .position(|m| m.get("role").and_then(serde_json::Value::as_str) != Some("system"))
-            .unwrap_or(msgs.len());
-        if index == 0 {
-            msgs.insert(0, serde_json::json!({ "role": "system", "content": "" }));
-            index = 1;
-        }
-        // deepseek-recipe joins each system message after the first with a blank
-        // line, an empty first one included; this encoder joins them with
-        // nothing, so the message carries the join itself.
-        msgs.insert(
-            index,
-            serde_json::json!({ "role": "system", "content": format!("\n\n{text}") }),
-        );
-    }
+    // A request DeepSeek's API accepts reaches the encoder as the API hands
+    // it there (`deepseek_api::v4_conversation`), any other as written; the
+    // request's tools ride on the first system message either way, as the
+    // engine's wrapper step attaches them. The conversation is borrowed
+    // unless one of those changes it.
+    let msgs = deepseek_api::v4_conversation(messages, params);
     let msgs: &[serde_json::Value] = &msgs;
     // DeepSeek's API's reading: `none` is non-thinking mode, the encoder's
     // `low`, `high` and `max` are levels, and the names it accepts for
@@ -5189,27 +4812,12 @@ fn apply_deepseek_v41(
     params: &ChatTemplateParams,
     effort_table: deepseek_v41::EffortTable,
 ) -> Result<(String, bool)> {
-    // The request reaches the encoder as DeepSeek's API hands it there: a
-    // `developer` message is a system message, and a JSON `response_format`
-    // rides on the first system message (one put ahead of the conversation
-    // when none leads it), where the encoder writes its `## Response Format:`
-    // block after the tools; the request's tools go to the encoder as they
-    // stand, and it renders them on that first system message.
-    let mut msgs: Vec<serde_json::Value> = messages.to_vec();
-    normalize_v41_messages(&mut msgs);
-    let request_response_format = deepseek_api_response_format(params).map(|format| match format {
-        DeepseekResponseFormat::JsonObject => serde_json::json!({"type": "json_object"}),
-        DeepseekResponseFormat::JsonSchema(schema) => schema.clone(),
-    });
-    if request_response_format.is_some()
-        && msgs
-            .first()
-            .and_then(|m| m.get("role"))
-            .and_then(serde_json::Value::as_str)
-            != Some("system")
-    {
-        msgs.insert(0, serde_json::json!({ "role": "system", "content": "" }));
-    }
+    // A request DeepSeek's API accepts reaches the encoder as the API hands
+    // it there, its JSON `response_format` riding on the first system message
+    // (`deepseek_api::v41_conversation`), any other as written; the request's
+    // tools go to the encoder as they stand, and it renders them on the first
+    // system message.
+    let (mut msgs, request_response_format) = deepseek_api::v41_conversation(messages, params);
 
     let effort_kwarg = params
         .template_kwargs

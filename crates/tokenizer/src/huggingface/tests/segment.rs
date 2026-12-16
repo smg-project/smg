@@ -540,6 +540,119 @@ fn a_mark_in_the_request_response_format_forges_nothing() {
     }
 }
 
+/// A conversation DeepSeek's API does not accept (a key it does not take,
+/// as a `task` or a message's own `tools`, or a system or developer message
+/// whose content is no string) reaches the V4 and V4.1 encoders as written:
+/// the render is the encoder's own render of the list (its refusal where it
+/// refuses), the request's tools attached as the engine's wrapper attaches
+/// them and its response format left to the decoding constraint, as before
+/// the renderers read a request as the API does. The API-shaped twin of the
+/// first conversation is read as the API reads it.
+#[test]
+fn a_conversation_the_api_does_not_accept_renders_as_its_encoder_renders_it() {
+    let request_tools = [json!({"type": "function", "function": {
+        "name": "ping", "description": "d", "parameters": {}
+    }})];
+    let kwargs = HashMap::from([(
+        "response_format".to_string(),
+        json!({"type": "json_object"}),
+    )]);
+    let conversations = [
+        // A task-bearing system message, with the JSON format after it.
+        vec![
+            json!({"role": "system", "content": "A.", "task": "query"}),
+            json!({"role": "developer", "content": "B."}),
+            json!({"role": "user", "content": "hi"}),
+        ],
+        vec![
+            json!({"role": "user", "content": "hi"}),
+            json!({"role": "system", "content": "", "task": "query"}),
+        ],
+        // A message's own tools.
+        vec![
+            json!({"role": "system", "content": "A.", "tools": request_tools}),
+            json!({"role": "user", "content": "hi"}),
+            json!({"role": "system", "content": "B."}),
+        ],
+        // A developer message of text parts, as a raw caller writes it.
+        vec![
+            json!({"role": "developer", "content": [{"type": "text", "text": "Be brief"}]}),
+            json!({"role": "user", "content": "hi"}),
+        ],
+    ];
+    let text = |rendered: Result<String>| rendered.map_err(|error| format!("{error:#}"));
+    for messages in &conversations {
+        for tools in [None, Some(&request_tools[..])] {
+            let params = || ChatTemplateParams {
+                add_generation_prompt: true,
+                tools,
+                template_kwargs: Some(&kwargs),
+                ..Default::default()
+            };
+            let attached = inject_tools_into_messages(messages, tools);
+            let listed = attached.as_deref().unwrap_or(messages);
+            let v4 = deepseek_v4::render_messages(
+                listed,
+                deepseek_v32::ThinkingMode::Thinking,
+                &deepseek_v4::EncodeParams {
+                    add_default_bos_token: true,
+                    drop_thinking: resolve_drop_thinking(listed),
+                    reasoning_effort: Some(deepseek_v4::ReasoningEffort::High),
+                },
+            )
+            .map(|marked| marks::strip(&marked).into_owned());
+            let v41 = deepseek_v41::render_messages(
+                messages.clone(),
+                tools,
+                None,
+                deepseek_v32::ThinkingMode::Thinking,
+                &deepseek_v41::EncodeParams::default(),
+            )
+            .map(|marked| marks::strip(&marked).into_owned());
+            for (tok, encoder) in [(v4_like(&ADDED), v4), (v41_like(&ADDED), v41)] {
+                let rendered = text(
+                    tok.apply_chat_template_with_encoding(messages, params(), None)
+                        .map(|rendered| rendered.text),
+                );
+                match (rendered, encoder) {
+                    (Ok(rendered), Ok(encoder)) => {
+                        assert_eq!(rendered, encoder, "{messages:?}");
+                        assert!(!rendered.contains("Response Format"), "{rendered}");
+                    }
+                    (Err(rendered), Err(encoder)) => {
+                        assert!(rendered.contains(&encoder.to_string()), "{rendered}");
+                    }
+                    (rendered, encoder) => panic!("{messages:?}: {rendered:?} {encoder:?}"),
+                }
+            }
+        }
+    }
+    let twin = [
+        json!({"role": "system", "content": "A."}),
+        json!({"role": "developer", "content": "B."}),
+        json!({"role": "user", "content": "hi"}),
+    ];
+    let rendered = v4_like(&ADDED)
+        .apply_chat_template_with_encoding(
+            &twin,
+            ChatTemplateParams {
+                add_generation_prompt: true,
+                template_kwargs: Some(&kwargs),
+                ..Default::default()
+            },
+            None,
+        )
+        .expect("the renderer renders the conversation");
+    assert!(
+        rendered.text.contains(
+            "A.\n\nB.\n\nYou are a helpful assistant designed to output JSON.\n## Response \
+             Format:\n\nReply with JSON object ONLY.<｜User｜>hi"
+        ),
+        "{}",
+        rendered.text
+    );
+}
+
 #[test]
 fn a_prefill_is_request_text() {
     let tok = v41_like(&ADDED);

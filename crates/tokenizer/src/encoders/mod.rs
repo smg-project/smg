@@ -14,6 +14,7 @@ use crate::{
     traits::{MediaHandling, RendererCapabilities, ToolTurn},
 };
 
+pub(crate) mod deepseek_api;
 mod deepseek_common;
 pub mod deepseek_v32;
 pub mod deepseek_v4;
@@ -63,7 +64,7 @@ pub(crate) fn join_segments(segments: &[PromptSegment]) -> String {
 /// the Jinja templates put on an optional field (`if response_format:`):
 /// `null`, `false`, zero and an empty string, array or object are all
 /// nothing.
-pub(crate) fn truthy(value: &Value) -> bool {
+fn truthy(value: &Value) -> bool {
     match value {
         Value::Null => false,
         Value::Bool(value) => *value,

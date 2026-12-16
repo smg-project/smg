@@ -7,7 +7,7 @@ use std::{collections::HashMap, fs};
 use serde_json::json;
 use tempfile::TempDir;
 
-use super::{derive_thinking_mode, detect_renderer_from_config, normalize_v4_messages, Renderer};
+use super::{derive_thinking_mode, detect_renderer_from_config, Renderer};
 use crate::{
     chat_template::ChatTemplateParams,
     encode_path::EncodePath,
@@ -1026,35 +1026,6 @@ fn the_template_choice_refuses_a_checkpoint_with_only_a_tool_use_template() {
             );
         }
     }
-}
-
-/// A system message whose text is its content blocks (no `content`) is not
-/// an empty one: V4's normalization keeps it as it is, its blocks with it,
-/// behind the system messages it joins, and leaves a conversation it leads
-/// alone unchanged. Before, it was dropped as empty.
-#[test]
-fn v4_normalization_keeps_a_system_message_of_content_blocks_as_it_is() {
-    let blocks =
-        json!({"role": "system", "content_blocks": [{"type": "text", "text": "From blocks."}]});
-    let user = json!({"role": "user", "content": "hi"});
-    let normalized = normalize_v4_messages(
-        &[
-            json!({"role": "system", "content": "A."}),
-            user.clone(),
-            blocks.clone(),
-        ],
-        None,
-    )
-    .expect("a system message moves ahead");
-    assert_eq!(
-        normalized,
-        [
-            json!({"role": "system", "content": "A."}),
-            blocks.clone(),
-            user.clone()
-        ]
-    );
-    assert!(normalize_v4_messages(&[blocks, user], None).is_none());
 }
 
 /// The loader reads a configuration's named templates: `default` renders
