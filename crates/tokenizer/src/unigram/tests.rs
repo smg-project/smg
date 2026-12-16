@@ -1609,11 +1609,16 @@ fn unit_and_walk_agree_with_the_ranges_on_every_unicode_scalar_value() {
                 "after ideograph: U+{code:04X}"
             );
             super::TAKEN_BYTES.with(|count| count.set(0));
-            empty.normalized(&map, &pair, &mut out);
+            empty.mapped(&map, &pair, &mut out, 0);
             assert_eq!(
                 super::TAKEN_BYTES.with(Cell::get),
                 want_taken,
                 "mapped's own dispatch after ideograph: U+{code:04X}"
+            );
+            assert_eq!(
+                empty.normalized(&map, &pair, &mut out),
+                map.normalize_string(&pair),
+                "normalized after ideograph: U+{code:04X}"
             );
         }
     }
@@ -1836,10 +1841,16 @@ fn line_feed_and_every_split_class_splits_before_a_stop() {
     let mut out = String::new();
     for &(text, expected_taken) in cases {
         super::TAKEN_BYTES.with(|count| count.set(0));
-        let got = enc_unkept.normalized(&map_unkept, text, &mut out);
+        let got = enc_unkept.mapped(&map_unkept, text, &mut out, 0);
         let taken = super::TAKEN_BYTES.with(Cell::get);
         assert_eq!(taken, expected_taken, "taken bytes for {text:?}");
-        assert_eq!(got, map_unkept.normalize_string(text), "{text:?}");
+        let want = map_unkept.normalize_string(text);
+        assert_eq!(got, want, "mapped: {text:?}");
+        assert_eq!(
+            enc_unkept.normalized(&map_unkept, text, &mut out),
+            want,
+            "normalized: {text:?}"
+        );
     }
 
     // Kept \n after a counted character splits (taken_end preserves \n); a
@@ -1854,10 +1865,16 @@ fn line_feed_and_every_split_class_splits_before_a_stop() {
         ("abc\n\u{302a}def", 0),
     ] {
         super::TAKEN_BYTES.with(|count| count.set(0));
-        let got = enc_kept_lf.normalized(&map_kept_lf, text, &mut out);
+        let got = enc_kept_lf.mapped(&map_kept_lf, text, &mut out, 0);
         let taken = super::TAKEN_BYTES.with(Cell::get);
         assert_eq!(taken, expected_taken, "kept-LF taken bytes for {text:?}");
-        assert_eq!(got, map_kept_lf.normalize_string(text), "kept-LF: {text:?}");
+        let want = map_kept_lf.normalize_string(text);
+        assert_eq!(got, want, "kept-LF mapped: {text:?}");
+        assert_eq!(
+            enc_kept_lf.normalized(&map_kept_lf, text, &mut out),
+            want,
+            "kept-LF normalized: {text:?}"
+        );
     }
 }
 
@@ -1902,14 +1919,20 @@ fn mapped_matches_taken_on_every_pair_and_triple_of_classes() {
         let mut check = |sample: &str| {
             cases += 1;
             super::TAKEN_BYTES.with(|count| count.set(0));
-            let got = enc.normalized(map, sample, &mut out);
+            let mapped_got = enc.mapped(map, sample, &mut out, 0);
             let actual_taken = super::TAKEN_BYTES.with(Cell::get);
             let expected_taken = expected_mapped_taken_bytes(enc, sample, *count_leading_kept_lf);
             assert_eq!(
                 actual_taken, expected_taken,
                 "{name}: taken mismatch for {sample:?}"
             );
-            assert_eq!(got, map.normalize_string(sample), "{name}: {sample:?}");
+            let want = map.normalize_string(sample);
+            assert_eq!(mapped_got, want, "{name}: mapped {sample:?}");
+            assert_eq!(
+                enc.normalized(map, sample, &mut out),
+                want,
+                "{name}: normalized {sample:?}"
+            );
         };
         for &a in &classes {
             for &b in &classes {
