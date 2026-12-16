@@ -1026,41 +1026,60 @@ async fn an_alias_a_removed_model_shadowed_answers_no_card() {
     assert_eq!(found.status(), StatusCode::NOT_FOUND);
 }
 
-/// Alias `x` passes from external `a` to external `b` while the batch removes the local `b`.
+/// Alias `x` passes from external `a` to external `b` while the batch removes the local `b`, which
+/// declares `x` too in the second case. The list shows `x` exactly while `x` retrieves.
 #[tokio::test]
 async fn an_alias_handed_on_in_a_removal_batch_answers_no_removed_card() {
-    let registry = WorkerRegistry::new();
-    for (url, id) in [
-        ("http://a.invalid:8000", "a"),
-        ("http://b.invalid:8000", "b"),
-    ] {
-        registry.register(external_worker(serde_json::json!({
-            "url": url,
-            "runtime_type": "external",
-            "models": [{"id": id, "aliases": ["x"]}],
-        })));
-    }
-    register_worker(
-        &registry,
-        "http://local-b.invalid:8000",
-        vec![ModelCard::new("b")],
-    );
-    let headers = HeaderMap::new();
-    let retrieve = || retrieve_model_with(&registry, &headers, "x", rid());
+    for local_aliases in [vec![], vec!["x".to_owned()]] {
+        let registry = WorkerRegistry::new();
+        for (url, id) in [
+            ("http://a.invalid:8000", "a"),
+            ("http://b.invalid:8000", "b"),
+        ] {
+            registry.register(external_worker(serde_json::json!({
+                "url": url,
+                "runtime_type": "external",
+                "models": [{"id": id, "aliases": ["x"]}],
+            })));
+        }
+        let mut local = ModelCard::new("b");
+        local.aliases.clone_from(&local_aliases);
+        register_worker(&registry, "http://local-b.invalid:8000", vec![local]);
+        let headers = HeaderMap::new();
+        let page = Default::default();
+        let retrieve = || retrieve_model_with(&registry, &headers, "x", rid());
+        let list = || registry_models_response(&registry, ModelShape::OpenAi, &page, rid());
 
-    let before = retrieve().await.status();
-    let during = registry.batch_membership(2, || {
-        assert!(registry
-            .remove_by_url("http://local-b.invalid:8000")
-            .is_some());
-        assert!(registry.remove_by_url("http://a.invalid:8000").is_some());
-        retrieve()
-            .now_or_never()
-            .expect("an answer without waiting")
-            .status()
-    });
-    let after = retrieve().await.status();
-    assert_eq!([before, during, after], [StatusCode::NOT_FOUND; 3]);
+        let before = (retrieve().await, list().await);
+        let during = registry.batch_membership(2, || {
+            assert!(registry
+                .remove_by_url("http://local-b.invalid:8000")
+                .is_some());
+            assert!(registry.remove_by_url("http://a.invalid:8000").is_some());
+            (
+                retrieve()
+                    .now_or_never()
+                    .expect("an answer without waiting"),
+                list().now_or_never().expect("a list without waiting"),
+            )
+        });
+        let after = (retrieve().await, list().await);
+        let mut found = Vec::new();
+        for (when, (retrieved, listed)) in
+            [("before", before), ("during", during), ("after", after)]
+        {
+            let listed = json_of(listed).await;
+            let shows_x = listed["data"]
+                .as_array()
+                .is_some_and(|data| data.iter().any(|entry| entry["id"] == "x"));
+            let case = format!("{when} the batch, local aliases {local_aliases:?}: {listed}");
+            assert_eq!(shows_x, retrieved.status() == StatusCode::OK, "{case}");
+            found.push(retrieved.status());
+        }
+        if local_aliases.is_empty() {
+            assert_eq!(found, [StatusCode::NOT_FOUND; 3]);
+        }
+    }
 }
 
 /// The in-place walk skips external workers and reads past the first

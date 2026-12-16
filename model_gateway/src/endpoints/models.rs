@@ -6,7 +6,7 @@
 //! registration cards with `include_external=true` requires a recognized gateway key. This
 //! option makes no upstream request, adds no external aliases and affects only the list.
 
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::Arc};
 
 use axum::{
     http::{header, HeaderMap, HeaderValue, StatusCode},
@@ -22,7 +22,7 @@ use serde_json::Value;
 use smg_external_router::{known, ExternalRouterSpec};
 use smg_worker::{
     identity::endpoint::Endpoint,
-    registry::{Generation, RoutingSnapshot},
+    registry::{Generation, RoutingSnapshot, ServedCards},
 };
 use tracing::{debug, warn};
 
@@ -242,17 +242,8 @@ pub(crate) async fn retrieve_model_with(
     request_id: String,
 ) -> Response {
     let fleet = registry.global_generation();
-    let served = fleet.routing().served_cards();
-    let card = match registry.resolve_model_alias(model_id) {
-        // The alias table is live, so an alias answers only while a self-hosted worker serves
-        // its target in the live index; the card is the published one where the fleet has it.
-        Some(target) => indexed_card(registry, &target)
-            .map(|live| served.card(&target).cloned().unwrap_or(live)),
-        None => served
-            .card(model_id)
-            .cloned()
-            .or_else(|| indexed_card(registry, model_id)),
-    };
+    let (Answer::Alias { card, .. } | Answer::Model(card)) =
+        answer(registry, fleet.routing().served_cards(), model_id);
     let shape = ModelShape::from_headers(headers);
     match card {
         Some(card) => shape.single(card),
@@ -314,9 +305,37 @@ fn bearer_token(headers: &HeaderMap) -> Option<String> {
         })
 }
 
-/// The self-hosted card of model `id` in the live model index, which a batch writes before it
-/// publishes the fleet. Retrieval and listing read the published card first and this one only
-/// for an id the fleet has no card of, so both answer an id with one card.
+/// What a name retrieves, and so the card the list shows it with.
+enum Answer {
+    /// An alias of `model`, with its card while a self-hosted worker serves it in the live index.
+    Alias {
+        model: Arc<str>,
+        card: Option<ModelCard>,
+    },
+    /// The name's own card: the published one, else the live index's.
+    Model(Option<ModelCard>),
+}
+
+/// A batch writes the alias table and the model index before it publishes the fleet, so the
+/// published cards and the live tables can disagree. Both endpoints resolve a name here only, so
+/// the list shows a name as it retrieves.
+fn answer(registry: &WorkerRegistry, served: &ServedCards, name: &str) -> Answer {
+    match registry.resolve_model_alias(name) {
+        Some(model) => {
+            let card = indexed_card(registry, &model)
+                .map(|live| served.card(&model).cloned().unwrap_or(live));
+            Answer::Alias { model, card }
+        }
+        None => Answer::Model(
+            served
+                .card(name)
+                .cloned()
+                .or_else(|| indexed_card(registry, name)),
+        ),
+    }
+}
+
+/// The self-hosted card of model `id` in the live model index.
 fn indexed_card(registry: &WorkerRegistry, id: &str) -> Option<ModelCard> {
     registry
         .model_generation(id)?
@@ -332,15 +351,21 @@ fn indexed_card(registry: &WorkerRegistry, id: &str) -> Option<ModelCard> {
 /// before the batch publishes it, where it stands after.
 fn listed_cards(registry: &WorkerRegistry, fleet: &RoutingSnapshot) -> Vec<ModelCard> {
     let served = fleet.served_cards();
-    let mut cards = served.cards().to_vec();
+    let mut cards = Vec::with_capacity(served.cards().len());
+    for published in served.cards() {
+        if let Answer::Model(card) = answer(registry, served, &published.id) {
+            cards.extend(card);
+        }
+    }
     let mut aliases = Vec::new();
     for (id, alias) in served.aliases() {
-        match registry.resolve_model_alias(&alias.id) {
-            Some(resolved) if *resolved == *id => aliases.push(alias.clone()),
-            None if served.card(&alias.id).is_none() => {
-                cards.extend(indexed_card(registry, &alias.id));
-            }
-            _ => {}
+        match answer(registry, served, &alias.id) {
+            Answer::Alias {
+                model,
+                card: Some(_),
+            } if *model == *id => aliases.push(alias.clone()),
+            Answer::Model(card) => cards.extend(card),
+            Answer::Alias { .. } => {}
         }
     }
     cards.sort_by(|a, b| a.id.cmp(&b.id));

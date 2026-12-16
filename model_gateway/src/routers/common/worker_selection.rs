@@ -3,6 +3,7 @@
 //! Single public API: [`WorkerSelector::select_worker`].
 
 use std::{
+    collections::HashSet,
     sync::{Arc, Weak},
     time::Duration,
 };
@@ -98,7 +99,7 @@ impl<'a> WorkerSelector<'a> {
             workers
         };
         // A lazy refresh sets model cards without changing the model index,
-        // so a card counts on the workers selection takes for the model.
+        // so a card counts on the healthy workers selection takes for the model.
         let has_model = || {
             let select = SelectWorkerRequest {
                 model_id,
@@ -106,8 +107,11 @@ impl<'a> WorkerSelector<'a> {
                 ..Default::default()
             };
             self.registry.contains_model(model_id)
-                || Self::model_workers(self.registry.global_generation().routing(), &select)
-                    .any(|worker| worker.any_model(&mut |card| card.matches(model_id)))
+                || Self::model_workers(self.registry.global_generation().routing(), &select).any(
+                    |worker| {
+                        worker.is_healthy() && worker.any_model(&mut |card| card.matches(model_id))
+                    },
+                )
         };
         if has_model() {
             return Ok(());
@@ -318,9 +322,10 @@ impl<'a> WorkerSelector<'a> {
 /// Refresh a single worker's model list from its `/v1/models` pages.
 ///
 /// The caller's key is read and sent as the worker's URL's provider takes it
-/// (e.g. Anthropic's `x-api-key`), else the worker's own key is sent. Every
-/// page is read before the cards are replaced: a page with `has_more` is
-/// followed from its `last_id`.
+/// (e.g. Anthropic's `x-api-key`), else the worker's own key is sent. A page
+/// with `has_more` is followed from its `last_id`. Where a later page cannot
+/// be read, the worker keeps the cards it has beside those read, as the
+/// unread page may hold any of them.
 async fn refresh_worker_models(
     registry: &WorkerRegistry,
     worker: &Arc<dyn Worker>,
@@ -335,14 +340,14 @@ async fn refresh_worker_models(
     let mut model_cards = Vec::new();
     let mut complete = true;
     let mut after_id: Option<String> = None;
-    loop {
+    let read_every_page = loop {
         let asked = match &after_id {
             Some(after_id) => {
                 let next = ListModelsQuery {
                     after_id: Some(after_id.clone()),
                     ..Default::default()
                 };
-                format!("{url}?{}", next.to_query_string())
+                worker.endpoint_url(&format!("/v1/models?{}", next.to_query_string()))
             }
             None => url.clone(),
         };
@@ -350,23 +355,42 @@ async fn refresh_worker_models(
         if let Some(auth) = &auth {
             page_req = apply_provider_headers(page_req, &url, Some(auth));
         }
-        let page = read_models_page(page_req, &url).await?;
-        let data = page
-            .get("data")
-            .and_then(serde_json::Value::as_array)
-            .ok_or(())?;
+        let Ok(page) = read_models_page(page_req, &url).await else {
+            break false;
+        };
+        let Some(data) = page.get("data").and_then(serde_json::Value::as_array) else {
+            break false;
+        };
         let page_cards = ListModelsResponse::parse_upstream(&page, provider.clone());
         complete &= data.len() == page_cards.len();
         model_cards.extend(page_cards);
         if page.get("has_more").and_then(serde_json::Value::as_bool) != Some(true) {
-            break;
+            break true;
         }
         match page.get("last_id").and_then(serde_json::Value::as_str) {
             Some(last_id) if after_id.as_deref() != Some(last_id) => {
                 after_id = Some(last_id.to_owned());
             }
-            _ => return Err(()),
+            _ => {
+                tracing::debug!(
+                    "Model refresh found no new page cursor from {}",
+                    Endpoint::redacted_str(&url)
+                );
+                break false;
+            }
         }
+    };
+    if !read_every_page {
+        if model_cards.is_empty() {
+            return Err(());
+        }
+        let read: HashSet<String> = model_cards.iter().map(|card| card.id.clone()).collect();
+        model_cards.extend(
+            worker
+                .models()
+                .into_iter()
+                .filter(|card| !read.contains(&card.id)),
+        );
     }
 
     if !model_cards.is_empty() {
@@ -377,7 +401,7 @@ async fn refresh_worker_models(
         );
         registry.refresh_models(worker, model_cards);
     }
-    if complete {
+    if read_every_page && complete {
         Ok(())
     } else {
         Err(())
@@ -611,10 +635,16 @@ mod tests {
         }
     }
 
-    /// The worker names no provider and sits at Anthropic's URL; the OpenAI router still takes it.
+    /// The worker names no provider and sits at Anthropic's URL; the OpenAI router still takes it
+    /// while it is ready.
     #[tokio::test]
     async fn prewarm_accepts_a_cached_model_where_selection_takes_its_worker() {
-        for runtime in [RuntimeType::External, RuntimeType::Sglang] {
+        for (runtime, status) in [
+            (RuntimeType::External, WorkerStatus::Ready),
+            (RuntimeType::External, WorkerStatus::NotReady),
+            (RuntimeType::Sglang, WorkerStatus::Ready),
+            (RuntimeType::Sglang, WorkerStatus::NotReady),
+        ] {
             let registry = WorkerRegistry::new();
             let unnamed: Arc<dyn Worker> = Arc::new(
                 BasicWorkerBuilder::new("https://api.anthropic.com")
@@ -629,6 +659,7 @@ mod tests {
                 "gpt-4o",
             ));
             assert!(registry.refresh_models(&unnamed, vec![ModelCard::new("claude-x")]));
+            unnamed.set_status(status);
 
             let selector = WorkerSelector::new(&registry);
             let picked = selector
@@ -641,19 +672,23 @@ mod tests {
             let prewarmed = selector
                 .discover_openai_model("claude-x", &OpenAiInventoryRefresh::default())
                 .await;
+            let taken = status == WorkerStatus::Ready;
             assert_eq!(
                 (picked.is_ok(), prewarmed.is_ok()),
-                (true, true),
-                "{runtime:?}"
+                (taken, taken),
+                "{runtime:?} {status:?}"
             );
         }
     }
 
-    /// An upstream serving `/anthropic/v1/models` in two pages, `claude-a` then `claude-b`;
-    /// it records the `x-api-key` of each read.
+    /// An upstream serving `/anthropic/v1/models` in two pages, `claude-a` then `claude-b`, the
+    /// second a 503 where `second_fails`; it records the `x-api-key` of each read.
     #[expect(clippy::disallowed_methods, reason = "test infrastructure")]
-    async fn two_page_provider() -> (String, Arc<Mutex<Vec<String>>>) {
-        use axum::http::Uri;
+    async fn two_page_provider(second_fails: bool) -> (String, Arc<Mutex<Vec<String>>>) {
+        use axum::{
+            http::{StatusCode, Uri},
+            response::IntoResponse,
+        };
 
         let seen = Arc::new(Mutex::new(Vec::new()));
         let seen_by_app = Arc::clone(&seen);
@@ -664,13 +699,21 @@ mod tests {
                 async move {
                     let key = headers.get("x-api-key").and_then(|key| key.to_str().ok());
                     seen.lock().push(key.unwrap_or_default().to_owned());
-                    let (id, has_more) = match uri.query() {
-                        Some("after_id=claude-a") => ("claude-b", false),
-                        _ => ("claude-a", true),
+                    let second = uri
+                        .query()
+                        .is_some_and(|query| query.split('&').any(|p| p == "after_id=claude-a"));
+                    if second && second_fails {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                    let (id, has_more) = if second {
+                        ("claude-b", false)
+                    } else {
+                        ("claude-a", true)
                     };
                     axum::Json(serde_json::json!({
                         "data": [{"id": id}], "has_more": has_more, "first_id": id, "last_id": id
                     }))
+                    .into_response()
                 }
             }),
         );
@@ -687,7 +730,7 @@ mod tests {
     /// The model is on the second page; each page read carries the caller's `x-api-key`.
     #[tokio::test]
     async fn a_miss_reads_every_page_with_the_callers_key_for_the_workers_provider() {
-        let (url, seen) = two_page_provider().await;
+        let (url, seen) = two_page_provider(false).await;
         let registry = WorkerRegistry::new();
         registry.register_or_replace(provider_worker(&url, "anthropic", "claude-old"));
         let mut headers = HeaderMap::new();
@@ -703,6 +746,36 @@ mod tests {
             .await;
         assert!(picked.is_ok(), "the second page's model is found");
         assert_eq!(*seen.lock(), ["the-callers-key", "the-callers-key"]);
+    }
+
+    /// The next page is asked for after the worker URL's own query. A page that fails keeps the
+    /// worker's cards beside those read.
+    #[tokio::test]
+    async fn a_paged_refresh_keeps_the_worker_query_and_the_cards_an_unread_page_may_hold() {
+        for (query, second_fails, asked, cards) in [
+            ("", false, "claude-b", ["claude-a", "claude-b"]),
+            ("?region=west", false, "claude-b", ["claude-a", "claude-b"]),
+            ("", true, "claude-a", ["claude-a", "claude-old"]),
+        ] {
+            let (url, _) = two_page_provider(second_fails).await;
+            let registry = WorkerRegistry::new();
+            let worker = provider_worker(&format!("{url}{query}"), "anthropic", "claude-old");
+            registry.register_or_replace(Arc::clone(&worker));
+
+            let picked = WorkerSelector::new(&registry)
+                .select_worker(&SelectWorkerRequest {
+                    model_id: asked,
+                    router: Some(known::ANTHROPIC),
+                    ..Default::default()
+                })
+                .await;
+            let held: Vec<String> = worker.models().into_iter().map(|card| card.id).collect();
+            assert_eq!(
+                (picked.is_ok(), held),
+                (true, cards.map(str::to_owned).to_vec()),
+                "query {query:?}, second page fails: {second_fails}"
+            );
+        }
     }
 
     /// What one pick reads of the workers does not grow with the fleet.
