@@ -946,6 +946,36 @@ DEFAULT_REASONING_EFFORT = "high""#;
         assert_eq!(out.matches(r#""name": "ping""#).count(), 1, "{out}");
     }
 
+    /// Under V4 the system messages joined into one keep the response
+    /// format the first of them declares: its block follows the joined
+    /// text. Before, the joined message took the text and the tools alone
+    /// and the format was lost.
+    #[test]
+    fn v4_joined_system_messages_keep_a_declared_response_format() {
+        let (_tmp, tok) = write_v4_model_dir("DeepSeek-V4-Pro", None);
+        let v4 = HuggingFaceTokenizer::from_file(&tok).unwrap();
+        let out = v4
+            .apply_chat_template(
+                &[
+                    json!({"role": "system", "content": "A.", "response_format": {"type": "object"}}),
+                    json!({"role": "user", "content": "hi"}),
+                    json!({"role": "system", "content": "B."}),
+                ],
+                ChatTemplateParams {
+                    add_generation_prompt: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(
+            out.contains(
+                "A.\n\nB.\n\n## Response Format:\n\nYou MUST strictly adhere to the following \
+                 schema to reply:\n{\"type\": \"object\"}<｜User｜>hi"
+            ),
+            "{out}"
+        );
+    }
+
     /// `medium` renders `high`'s budget, as DeepSeek's API maps it, whatever
     /// the checkpoint's chat template writes for it: DeepSeek-V4.1-Flash's
     /// template writes 62, its 1017 and 1214 releases' 75, and the encoder

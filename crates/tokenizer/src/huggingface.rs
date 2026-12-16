@@ -50,7 +50,7 @@ use crate::{
     encode_path::{self, EncodePath},
     encoders::{
         deepseek_v32, deepseek_v4, deepseek_v41, ends_with_generation_header, glm53, inkling2,
-        marks, tool_results_in_call_order, PromptSegment, RendererProfile, TemplateAnswers,
+        marks, tool_results_in_call_order, truthy, PromptSegment, RendererProfile, TemplateAnswers,
     },
     eos::{load_eos_token_ids, with_tokenizer_eos},
     factory::{discover_chat_template_in_dir, processor_chat_template},
@@ -4612,11 +4612,12 @@ fn normalize_v41_messages(messages: &mut Vec<serde_json::Value>) {
 /// `developer` message is a system message; the system messages move ahead
 /// of the others, an empty one dropped, and are joined by a blank line (as
 /// one message, since this encoder joins system messages with nothing), the
-/// tools they declare kept with them; user turns that end up adjacent
-/// merge, joined by a blank line (an empty one adding nothing, and no line
-/// after an empty one). A message whose content is not text (content parts,
-/// or content blocks) is kept as it is, unmerged, its tools with it, an
-/// empty list of parts dropped as an empty text is.
+/// tools they declare kept with them, and the first response format one
+/// declares; user turns that end up adjacent merge, joined by a blank line
+/// (an empty one adding nothing, and no line after an empty one). A message
+/// whose content is not text (content parts, or content blocks) is kept as
+/// it is, unmerged, its tools with it, an empty list of parts dropped as an
+/// empty text is.
 fn normalize_v4_messages(messages: &[serde_json::Value]) -> Option<Vec<serde_json::Value>> {
     let mut changes = false;
     let mut seen_other = false;
@@ -4642,6 +4643,7 @@ fn normalize_v4_messages(messages: &[serde_json::Value]) -> Option<Vec<serde_jso
     }
     let mut system_text: Vec<&str> = Vec::new();
     let mut system_tools: Vec<serde_json::Value> = Vec::new();
+    let mut system_response_format: Option<&serde_json::Value> = None;
     let mut kept_systems: Vec<serde_json::Value> = Vec::new();
     let mut rest: Vec<serde_json::Value> = Vec::new();
     for message in messages {
@@ -4658,8 +4660,9 @@ fn normalize_v4_messages(messages: &[serde_json::Value]) -> Option<Vec<serde_jso
                     Some(_) => None,
                 };
                 match text {
-                    // A joined message's tools go with the join; a kept one
-                    // keeps its own.
+                    // A joined message's tools go with the join, and the first
+                    // response format the encoder would render; a kept one keeps
+                    // its own.
                     Some(text) => {
                         if !text.is_empty() {
                             system_text.push(text);
@@ -4668,6 +4671,11 @@ fn normalize_v4_messages(messages: &[serde_json::Value]) -> Option<Vec<serde_jso
                             message.get("tools").and_then(serde_json::Value::as_array)
                         {
                             system_tools.extend(tools.iter().cloned());
+                        }
+                        if system_response_format.is_none() {
+                            system_response_format = message
+                                .get("response_format")
+                                .filter(|format| truthy(format));
                         }
                     }
                     None => {
@@ -4705,12 +4713,15 @@ fn normalize_v4_messages(messages: &[serde_json::Value]) -> Option<Vec<serde_jso
         }
     }
     let mut normalized = Vec::with_capacity(1 + kept_systems.len() + rest.len());
-    if !system_text.is_empty() || !system_tools.is_empty() {
+    if !system_text.is_empty() || !system_tools.is_empty() || system_response_format.is_some() {
         let mut system =
             serde_json::json!({ "role": "system", "content": system_text.join("\n\n") });
-        if !system_tools.is_empty() {
-            if let Some(object) = system.as_object_mut() {
+        if let Some(object) = system.as_object_mut() {
+            if !system_tools.is_empty() {
                 object.insert("tools".into(), serde_json::Value::Array(system_tools));
+            }
+            if let Some(format) = system_response_format {
+                object.insert("response_format".into(), format.clone());
             }
         }
         normalized.push(system);
