@@ -566,7 +566,7 @@ struct PushedFile {
     /// Starts of a set of ranks the pushes name: a new stream or a new
     /// advertised width starts one.
     set: u64,
-    /// The width the pushes last advertised (`0` before the first).
+    /// The width the pushes last advertised (`0` before the first or unstated).
     set_width: usize,
 }
 
@@ -772,14 +772,15 @@ impl PushedFile {
         self.set_width = width;
     }
 
-    /// Names the rank at `at` in the set of `width` ranks the stream pushes
-    /// now. Once that set is whole, each row it does not name is from a
-    /// frontend the stream left or an engine its frontend dropped, and
-    /// leaves. Returns whether a row left.
-    fn name_rank(&mut self, at: usize, width: usize) -> bool {
-        if width == 0 || self.pusher.dp_rank().is_some() {
+    /// Names the rank at `at` in the set the stream pushes now, at the width its
+    /// record states (`None`: unstated; a placeholder names nothing). Returns
+    /// whether rows left: once a set of stated width is whole, those it does not
+    /// name are a frontend's the stream left or engines its frontend dropped.
+    fn name_rank(&mut self, at: usize, advertised: Option<u32>) -> bool {
+        if advertised == Some(0) || self.pusher.dp_rank().is_some() {
             return false;
         }
+        let width = advertised.map_or(0, |width| width as usize);
         if width != self.set_width {
             self.start_set(width);
         }
@@ -788,7 +789,7 @@ impl PushedFile {
             sample.set = set;
         }
         let rows = self.report.loads.len();
-        if rows <= width {
+        if width == 0 || rows <= width {
             return false;
         }
         let named = self
@@ -824,8 +825,8 @@ impl PushedFile {
     /// The rank count a report of `rows` rows publishes at least, from the
     /// pushes on file: the widest positive `dp_rank_count` a rank on file
     /// last pushed and, while an unpinned rank still has a placeholder row
-    /// or the rows outnumber the current set's width, not all named by it,
-    /// one more than `rows` so the report reads as partial. That count is
+    /// or a row may be another frontend's ([`Self::mixes_sets`]), one more
+    /// than `rows` so the report reads as partial. That count is
     /// no width: a single-rank worker whose engine has not reported yet
     /// publishes `1/2`.
     fn pushed_dp_ranks(&self, rows: usize) -> usize {
@@ -838,12 +839,16 @@ impl PushedFile {
         }
     }
 
-    /// Whether the rows outnumber the width last advertised and the current
-    /// set has not named them all: some are an earlier frontend's.
+    /// Whether a row the current set has not named may be another frontend's:
+    /// the rows outnumber the set's width, or the row last advertised another.
+    /// Same width reads as the same frontend, as on a reconnect to it.
     fn mixes_sets(&self) -> bool {
-        self.set_width != 0
-            && self.samples.len() > self.set_width
-            && self.samples.iter().any(|sample| sample.set != self.set)
+        let outnumbered = self.set_width != 0 && self.samples.len() > self.set_width;
+        self.samples.iter().any(|sample| {
+            sample.set != self.set
+                && (outnumbered
+                    || (sample.pushed_width != 0 && sample.pushed_width != self.set_width))
+        })
     }
 
     fn take_queued(&mut self, timestamp: &mut Option<String>) -> Option<LoadOutcome> {
@@ -973,8 +978,8 @@ struct RankSample {
     /// Latest positive `dp_rank_count` advertised by this rank's push on an
     /// unpinned worker (`0` for pinned, legacy, or confirmed poll-laid rows).
     pushed_width: usize,
-    /// The file's `set` at this rank's last push with a width (`0` on a row
-    /// a poll laid).
+    /// The file's `set` at this rank's last push that was no placeholder
+    /// (`0` on a row a poll laid).
     set: u64,
 }
 
@@ -1484,8 +1489,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 }
             }
         }
-        let width = record.dp_rank_count().map_or(0, |width| width as usize);
-        if file.name_rank(at, width) {
+        if file.name_rank(at, record.dp_rank_count()) {
             // This push named its rank in the set, so the rank stays.
             at = file
                 .report
@@ -9239,8 +9243,8 @@ mod native_loads_tests {
         }
     }
 
-    /// A row leaves once the pushes of a new stream or width name a whole
-    /// set without it; until then more rows than that width read as partial.
+    /// A row leaves once the pushes of a new stream or width name a whole set
+    /// without it; until then a row that may be another frontend's reads partial.
     #[tokio::test]
     async fn a_whole_set_of_pushed_ranks_retires_the_rows_outside_it() {
         let (reg, mon) = monitor_with_readers(LoadReaders::Aware);
@@ -9248,20 +9252,25 @@ mod native_loads_tests {
         // (ranks pushed, their width, streams opened: 1 before the next
         // pushes, 2 also before they publish, ranks pushed then at `width`,
         // ranks left, whether the report lists every rank)
-        let cases: [(&[i32], Option<u32>, usize, &[i32], u32, &[i32], bool); 13] = [
-            (&[2, 3], Some(2), 1, &[0, 1], 2, &[0, 1], true),
-            (&[2, 3], Some(0), 0, &[0, 1], 2, &[0, 1], true),
-            (&[2, 3], None, 0, &[0, 1], 2, &[0, 1], true),
-            (&[0, 1, 2, 3], Some(4), 0, &[0, 1], 2, &[0, 1], true),
-            (&[1, 2], Some(2), 1, &[2, 3], 2, &[2, 3], true),
-            (&[2, 3], Some(2), 1, &[0, 1, 2, 3], 4, &[0, 1, 2, 3], true),
-            (&[0, 1], Some(2), 1, &[1, 0], 2, &[0, 1], true),
-            (&[0, 1, 2, 3], Some(4), 0, &[0], 2, &[0, 1, 2, 3], false),
-            (&[2, 3], Some(2), 1, &[1], 2, &[1, 2, 3], false),
-            (&[2, 3], Some(2), 1, &[1, 2], 2, &[1, 2], true),
-            (&[2, 3], Some(2), 0, &[0], 2, &[0, 2, 3], true),
-            (&[0, 1], Some(2), 1, &[1], 2, &[0, 1], true),
-            (&[2, 3], Some(2), 2, &[1], 2, &[1, 2, 3], false),
+        #[rustfmt::skip]
+        let cases: [(&[i32], Option<u32>, usize, &[i32], Option<u32>, &[i32], bool); 17] = [
+            (&[2, 3], Some(2), 1, &[0, 1], Some(2), &[0, 1], true),
+            (&[2, 3], Some(0), 0, &[0, 1], Some(2), &[0, 1], true),
+            (&[2, 3], None, 0, &[0, 1], Some(2), &[0, 1], true),
+            (&[0, 1, 2, 3], Some(4), 0, &[0, 1], Some(2), &[0, 1], true),
+            (&[1, 2], Some(2), 1, &[2, 3], Some(2), &[2, 3], true),
+            (&[2, 3], Some(2), 1, &[0, 1, 2, 3], Some(4), &[0, 1, 2, 3], true),
+            (&[0, 1], Some(2), 1, &[1, 0], Some(2), &[0, 1], true),
+            (&[0, 1, 2, 3], Some(4), 0, &[0], Some(2), &[0, 1, 2, 3], false),
+            (&[2, 3], Some(2), 1, &[1], Some(2), &[1, 2, 3], false),
+            (&[2, 3], Some(2), 1, &[1, 2], Some(2), &[1, 2], true),
+            (&[2, 3], Some(2), 0, &[0], Some(2), &[0, 2, 3], true),
+            (&[0, 1], Some(2), 1, &[1], Some(2), &[0, 1], true),
+            (&[2, 3], Some(2), 2, &[1], Some(2), &[1, 2, 3], false),
+            (&[2], Some(1), 1, &[0], Some(2), &[0, 2], false),
+            (&[2], Some(1), 1, &[0, 1], Some(2), &[0, 1], true),
+            (&[0], Some(1), 1, &[1], None, &[0, 1], false),
+            (&[0], Some(1), 1, &[1, 0], None, &[0, 1], true),
         ];
         for (case, (before, old_width, opens, after, width, left, whole)) in
             cases.into_iter().enumerate()
@@ -9282,7 +9291,7 @@ mod native_loads_tests {
                 mon.note_stream_opened(&w);
             }
             for &rank in after {
-                mon.apply_pushed_load(&w, rank, &record(Some(width)), at);
+                mon.apply_pushed_load(&w, rank, &record(width), at);
             }
             if opens > 1 {
                 mon.note_stream_opened(&w);
