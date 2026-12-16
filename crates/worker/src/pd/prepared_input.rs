@@ -132,6 +132,7 @@ impl PreparedInputCapability {
     /// compatible prepared-input prefill/decode pair: the `prefill` and
     /// `decode` roles, aligned contracts ([`Self::contracts_align`]), and one
     /// cache backend.
+    #[cfg(any(feature = "runtime", test))]
     fn pairs_pd(&self, decode: &Self) -> bool {
         self.role == "prefill"
             && decode.role == "decode"
@@ -181,7 +182,7 @@ pub fn pipeline_fits(encoder: &dyn Worker, prefill: &dyn Worker, decode: &dyn Wo
 
 /// Whether a prefill and a decode worker form one compatible prepared-input
 /// pair: both carry a capability, have the prefill and decode roles, run one
-/// runtime, and their capabilities pair ([`PreparedInputCapability::pairs_pd`]).
+/// runtime, and share a prepared-input contract and KV backend.
 #[cfg(feature = "runtime")]
 pub fn pd_pair_fits(prefill: &dyn Worker, decode: &dyn Worker) -> bool {
     let (Some(p), Some(d)) = (prefill.prepared_input(), decode.prepared_input()) else {
