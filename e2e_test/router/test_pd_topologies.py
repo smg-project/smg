@@ -1019,7 +1019,9 @@ class TestPDTopology:
             primary = exc
             raise
         finally:
-            if stopped and not victim.is_alive():
+            if isinstance(primary, KeyboardInterrupt):
+                pass  # pytest stops the session here and tears down the pool
+            elif stopped and not victim.is_alive():
                 try:
                     victim.start(timeout=_RESTART_TIMEOUT)
                     # start() blocked on the worker's own health; the gateway's monitor
