@@ -12,6 +12,8 @@ use super::{Stands, Ticket};
 pub(super) struct Paid {
     /// The number of the spec whose limits charged the request ([`Ticket::under`]).
     pub(super) under: u64,
+    /// The word of the ask that filed the ticket ([`Ticket::filed_under`]).
+    pub(super) filed_under: u64,
     pub(super) cached: u32,
     pub(super) held_blocks: u16,
     /// When the ticket was issued: the wait its end counts runs from here.
@@ -95,6 +97,7 @@ impl ChargedHere {
             };
             let paid = Paid {
                 under: ticket.under,
+                filed_under: ticket.filed_under,
                 cached: ticket.charged_cached,
                 held_blocks: ticket.held_blocks,
                 issued: ticket.issued,
@@ -178,8 +181,8 @@ impl ChargedHere {
         self.0.contains_key(&id)
     }
 
-    /// The number of the spec that charged request `id`, if its dropped ticket was `gateway`'s
-    /// for this admission, model and pools.
+    /// The number of the spec that charged request `id` and the word of the ask that filed its
+    /// dropped ticket, if the ticket was `gateway`'s for this admission, model and pools.
     pub(super) fn under(
         &self,
         id: u64,
@@ -187,10 +190,10 @@ impl ChargedHere {
         admission: &str,
         model: &str,
         pools: u8,
-    ) -> Option<u64> {
+    ) -> Option<(u64, u64)> {
         let paid = self.0.get(&id)?;
         paid.is_of(gateway, admission, model, pools)
-            .then_some(paid.under)
+            .then_some((paid.under, paid.filed_under))
     }
 
     /// The count of held blocks the dropped ticket `id` kept, as `Tickets::held_blocks` reads

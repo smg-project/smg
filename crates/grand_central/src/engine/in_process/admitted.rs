@@ -769,7 +769,9 @@ fn charge_at(
         Some(asker) => asker.ticket.and_then(|id| {
             let (.., named) = admitted.limited_of(at)?;
             let (tickets, model) = (&own.tickets, facts.model);
-            tickets.own_under(id, asker.gateway, named, model, pools)
+            let (under, filed_under) = tickets.own_under(id, asker.gateway, named, model, pools)?;
+            // No refund under a later term: a copy may have replaced the counters that charged it.
+            Some((under, filed_under == asker.minted_under))
         }),
         // The engine's own call: the turn or list-ask wake of the ticket it carried.
         None => {
@@ -778,11 +780,12 @@ fn charge_at(
                 let (.., named) = admitted.limited_of(at)?;
                 own.tickets
                     .local_charged(ticket.id, named, facts.model, pools)
-                    .map(|(under, _)| under)
+                    .map(|(under, _)| (under, true))
             })
         }
     };
-    if let Some(under) = issued {
+    if let Some((under, this_term)) = issued {
+        let again = |gives| again(gives && this_term);
         return Ok(turned(under, Rooms::number(own.document), again));
     }
     let now_micros = own.clock.micros(now);
