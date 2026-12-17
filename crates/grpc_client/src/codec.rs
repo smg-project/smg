@@ -1,50 +1,9 @@
-//! The gRPC codec of the engine clients: prost's, with two writes of its own
-//! for the request shapes the gateway sends most.
+//! [`SizedProstEncoder`] must match prost byte for byte when reserving space for media
+//! or packing tokenized text prompts. Generate calls sent as body frames bypass the codec.
+//! When no payload gets a separate frame, `framed` uses the same reservation rule and
+//! prompt writer directly on the frame.
 //!
-//! A message that carries inline tensors or media references has the encode
-//! buffer reserved to its encoded length before prost writes it, so a
-//! multi-megabyte payload lands once in one allocation instead of being
-//! copied again at every doubling of tonic's growing `BytesMut`. The length
-//! walk is a few fields' worth on such a message, next to its payload.
-//!
-//! A text-only request that carries a prompt is written in one pass. prost
-//! walks a prompt's packed ids three times per request (the prompt message's
-//! length for its prefix, the packed field's length for its prefix, then the
-//! varints a byte at a time), about nine instructions per id per walk. Here
-//! the request id, the prompt text and the ids are taken out of the owned
-//! request. One walk of the ids tells whether any is wider than three bytes
-//! (none is in a vocabulary under 2^21): if none is, the ids go two to an
-//! eight-byte write (one to a four-byte write in a list under eight ids),
-//! else the list gets one length walk and one tight pass.
-//! Either way the bytes go into a per-thread
-//! scratch. The writer puts the request id and the prompt's text and ids in
-//! prost's field order into a buffer reserved to the frame's length (one
-//! walk of the few other fields gives it), the text copied once, straight
-//! from the request; prost writes the prompt message's other fields (none
-//! on most wires) and then the request's behind them, straight into the
-//! buffer. The frame is byte for byte prost's. The scratch holds the packed
-//! ids alone and keeps the room of the largest prompt it packed (three bytes
-//! an id and one, where none was wider than three), up to a
-//! cap; neither the text nor any other field (a structured-output
-//! constraint may be many kilobytes) passes through it. A
-//! request with media never reaches the writer: its one entry refuses it by
-//! the request's own fields, never by a size. A generate call that goes out
-//! as body frames (the crate's `framed` module) does not pass through this
-//! codec; its request that is one frame is written by the same rule, a
-//! text-only prompt by this same writer into the frame itself.
-//!
-//! Every other message is reserved and written as before, a few fields'
-//! worth to walk. A generate request without a tokenized prompt (a text
-//! input) and an embedding request are prost's `encode_raw` without the
-//! reservation: `encode` would only walk the message's length for a
-//! capacity check that cannot fail against a buffer that grows on demand.
-//! An embedding request carries the same prompt message; the writer has no
-//! arm for it, so its ids keep prost's three walks. tonic builds the encode
-//! buffer itself; the tests below drive the codec through tonic's own request
-//! body, as a client call does.
-//!
-//! A response is decoded by prost from the frame's own bytes
-//! ([`FrameDecoder`]), not through tonic's view of its receive buffer.
+//! [`FrameDecoder`] reads response bytes directly to avoid per-field checks on tonic's view.
 
 use std::{any::Any, cell::RefCell, marker::PhantomData};
 
@@ -60,15 +19,11 @@ use tonic::{
 
 use crate::{mlx_proto, sglang_proto, tokenspeed_proto, trtllm_proto, vllm_proto};
 
-/// tonic's eager encode buffer (`BufferSettings::default()`, whose size is
-/// private): the capacity the codec's unreserved write starts from, and the
-/// framed single-frame path with it, so a plain request grows neither.
+/// Match the private eager capacity of tonic's default `BufferSettings` so unreserved
+/// single-frame writes in `framed` start with the same room as codec writes.
 pub(crate) const EAGER_BUFFER_BYTES: usize = 8 * 1024;
 
-/// A [`Codec`] for `T` requests and `U` responses: prost's bytes, the encode
-/// buffer reserved to the encoded length of a message carrying inline tensors
-/// before prost writes it, and a text-only request that carries a prompt
-/// written by the one-pass writer, which reserves its frame's length.
+/// Engine codec with [`SizedProstEncoder`] for requests and [`FrameDecoder`] for responses.
 #[derive(Debug, Clone)]
 pub struct SizedProstCodec<T, U> {
     _pd: PhantomData<(T, U)>,
@@ -99,24 +54,13 @@ where
     }
 }
 
-/// The longest frame [`FrameDecoder`] reads in place. A split costs the same
-/// at any length, so it weighs most on the shortest frames: a streamed
-/// token's is about 85 bytes. From a slice, prost copies every `bytes` field
-/// out, a `Bytes` one too, which it would take from the split as shared: up
-/// to this length such a copy stays small, and a longer frame keeps the
-/// split.
+/// A split's fixed cost weighs most on short frames (about 85 bytes for a streamed token).
+/// Limit slice decoding because prost copies even `Bytes` fields from a slice.
 const IN_PLACE_UP_TO: usize = 1024;
 
-/// prost's decoding, read from the frame's own bytes. tonic hands a decoder
-/// a view of its receive buffer bounded to the frame, and prost reads a
-/// message through it a field at a time: every varint, string and packed id
-/// pays the view's bound check and the buffer's cursor move. The frame is
-/// one contiguous run of that buffer, so prost reads it where a read moves
-/// one pointer. A frame of up to 1 KiB is read in place, as a slice of the
-/// buffer, which is moved past it after; a longer one is split off first
-/// and prost reads the split (no copy: the split a `bytes` field of the
-/// message takes anyway). The message, and the status of a frame prost
-/// refuses, are the stock decoder's.
+/// Decodes contiguous frames up to 1 KiB in place. Larger frames split off without
+/// copying so `Bytes` fields can share the receive buffer. Messages and error statuses
+/// must agree with tonic's stock prost decoder.
 #[derive(Debug, Clone, Default)]
 pub struct FrameDecoder<U> {
     _pd: PhantomData<U>,
@@ -146,11 +90,9 @@ impl<U: Message + Default> Decoder for FrameDecoder<U> {
     }
 }
 
-/// prost's encoding: written by prost into a buffer reserved to the message's
-/// length first when the message carries inline tensors; by the one-pass
-/// writer, which reserves the frame for one walk of the request's other
-/// fields, when it is a text-only request that carries a prompt; by prost
-/// into the growing buffer otherwise.
+/// Text-only generate requests with a tokenized prompt reserve the full frame and
+/// pack ids separately. Other messages use prost, including embedding requests even
+/// when they carry the same prompt type. See `reserves_for` for preallocation.
 #[derive(Debug, Clone)]
 pub struct SizedProstEncoder<T> {
     _pd: PhantomData<T>,
@@ -164,11 +106,8 @@ impl<T: Message + 'static> Encoder for SizedProstEncoder<T> {
         if reserves_for(&item) {
             buf.reserve(item.encoded_len());
         }
-        // A text-only request that carries a prompt is the one-pass writer's;
-        // its entry refuses every other message, which is prost's write. The
-        // buffer is `BytesMut`-backed and grows on demand, so the write
-        // cannot run out of room: prost's `encode` would only walk the
-        // message's length to tell us so.
+        // The underlying `BytesMut` grows on demand. `encode_raw` skips the length
+        // walk that `encode` would make just to check capacity.
         if !encode_prompt_carrier(&mut item, buf) {
             item.encode_raw(buf);
         }
@@ -180,8 +119,7 @@ impl<T: Message + 'static> Encoder for SizedProstEncoder<T> {
     }
 }
 
-/// A buffer a request is written into: tonic's encode buffer on a codec
-/// call, the frame itself on a call sent as body frames.
+/// Shared by tonic's encode buffer and the single-frame writer in `framed`.
 pub(crate) trait ReserveBuf: BufMut {
     /// Room for `additional` more bytes, taken in one growth.
     fn reserve(&mut self, additional: usize);
@@ -200,32 +138,23 @@ impl ReserveBuf for BytesMut {
 }
 
 thread_local! {
-    /// The scratch of the one-pass writer and of [`with_packed`]: the ids'
-    /// varint bytes, kept per thread with the room of the largest prompt it
-    /// packed (three bytes an id and one, where none was wider than three), up
-    /// to [`SCRATCH_CAP`]. Nothing else of a request enters it: the writer
-    /// copies the prompt text from the request into the frame, and prost
-    /// writes every other field there.
+    /// Only packed id varints enter this scratch. Prompt text and even large constraints
+    /// go straight into the frame.
     static PACKED: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
-/// The capacity a thread keeps of the scratch between writes. Grown past it
-/// by one outsized prompt, the scratch is released after that write, so a
-/// thread holds at most this much for the requests that follow and nothing
-/// of the outsized one.
+/// Per-thread retention limit in bytes. If capacity exceeds it after a write,
+/// discard the whole buffer, even if the packed ids would fit.
 const SCRATCH_CAP: usize = 1 << 20;
 
-/// The scratch's capacity on this thread: the tests here and the framed
-/// path's read from it whether a request went through the one-pass writer.
+/// Codec and framed tests use capacity to detect use of the prompt writer.
 #[cfg(test)]
 pub(crate) fn scratch_capacity() -> usize {
     PACKED.with(|packed| packed.borrow().capacity())
 }
 
-/// Pack `ids` as prost writes a packed `uint32` list, into this thread's
-/// scratch, and lend the bytes to `read`: the request digest of the media
-/// identity hashes a prompt's ids from here, not from a buffer of its own.
-/// The scratch keeps its room for the next caller, up to [`SCRATCH_CAP`].
+/// Lend prost's packed `uint32` bytes to `read` so the media identity digest can hash
+/// prompt ids using the writer's thread-local scratch.
 pub(crate) fn with_packed<T>(ids: &[u32], read: impl FnOnce(&[u8]) -> T) -> T {
     PACKED.with(|packed| {
         let mut packed = packed.borrow_mut();
@@ -238,7 +167,6 @@ pub(crate) fn with_packed<T>(ids: &[u32], read: impl FnOnce(&[u8]) -> T) -> T {
     })
 }
 
-/// prost's encoded length of a string field: nothing when empty.
 fn string_field_len(tag: u32, value: &str) -> usize {
     if value.is_empty() {
         0
@@ -247,18 +175,14 @@ fn string_field_len(tag: u32, value: &str) -> usize {
     }
 }
 
-/// A list of this many ids or more is packed two ids a write: under it the
-/// pairs cost more to set up than they save.
+/// Below this many ids, setting up paired writes costs more than it saves.
 const PAIRED_FROM: usize = 8;
 
-/// The ids' packed bytes. No id of a vocabulary under 2^21 is wider than
-/// three bytes: such a list is written with no branch on a width, into
-/// three bytes an id and one to spare, cut to what was written, two ids to
-/// one eight-byte write from [`PAIRED_FROM`] ids on. A list with a wider id
-/// takes one walk for the length and one pass for the bytes.
+/// Prost scans prompt ids for the prompt and packed field lengths, then for the varints.
+/// [`pack_narrow`] skips both length scans when all ids are below 2^21. Otherwise
+/// one length scan sizes the buffer for the whole list.
 fn pack_ids(ids: &[u32], packed: &mut Vec<u8>) {
-    // The length is tested ahead of the ids' walk: each side is then a body
-    // of its own, and a short list pays nothing for the pairs.
+    // Select the loop before scanning so short lists skip pair setup.
     let narrow = if ids.len() < PAIRED_FROM {
         pack_narrow::<false>(ids, packed)
     } else {
@@ -287,9 +211,8 @@ fn pack_ids(ids: &[u32], packed: &mut Vec<u8>) {
     debug_assert_eq!(at, len);
 }
 
-/// [`pack_ids`] for a list with no id wider than three bytes, two ids a
-/// write where `PAIRED`; `false`, with `packed` as it stood, for a list with
-/// a wider id.
+/// Return `false` without changing `packed` if any id needs more than three bytes.
+/// The spare byte lets the last four-byte write fit even when every id needs three.
 #[inline]
 fn pack_narrow<const PAIRED: bool>(ids: &[u32], packed: &mut Vec<u8>) -> bool {
     if ids.iter().fold(0, |all, &id| all | id) >= 1 << 21 {
@@ -299,8 +222,7 @@ fn pack_narrow<const PAIRED: bool>(ids: &[u32], packed: &mut Vec<u8>) -> bool {
     packed.clear();
     packed.resize(room, 0);
     let mut out = packed.as_mut_slice();
-    // Seven bits a byte: the bits past the first seven move up by one, then
-    // those past the first fifteen; the continuation bits by width.
+    // Shift the upper seven-bit groups to make room for the continuation bits.
     let word_of = |id: u32| {
         let width = 1 + usize::from(id >= 1 << 7) + usize::from(id >= 1 << 14);
         let spread = id + (id & !0x7f);
@@ -309,9 +231,8 @@ fn pack_narrow<const PAIRED: bool>(ids: &[u32], packed: &mut Vec<u8>) -> bool {
     };
     let mut singles = ids;
     if PAIRED {
-        // Two ids a step in one eight-byte write. The last pair of an even
-        // count takes the four-byte writes: its eight bytes would end one
-        // past the room.
+        // With an even count, the last pair may have only seven bytes left for
+        // an eight-byte write. Finish it with two four-byte writes.
         let (pairs, last) = ids.split_at(ids.len().saturating_sub(1) & !1);
         for &[first, second] in pairs.as_chunks::<2>().0 {
             let (first, first_width) = word_of(first);
@@ -332,10 +253,7 @@ fn pack_narrow<const PAIRED: bool>(ids: &[u32], packed: &mut Vec<u8>) -> bool {
     true
 }
 
-/// A request's head, taken out of it for the one-pass write: its request
-/// id, the prompt message without its text and its ids, and the two with
-/// their field tags. On every wire the message's other fields have higher
-/// tags than both; the byte-identity cases pin it.
+/// The caller must strip `text` and `ids` from `message` and supply their wire tags.
 struct Prompt<'a, P> {
     request_id: &'a str,
     message: &'a P,
@@ -345,7 +263,6 @@ struct Prompt<'a, P> {
     ids: &'a [u32],
 }
 
-/// A string field as prost writes it: nothing when it is empty.
 fn put_string(tag: u32, value: &str, buf: &mut impl BufMut) {
     if !value.is_empty() {
         encode_key(tag, WireType::LengthDelimited, buf);
@@ -354,7 +271,6 @@ fn put_string(tag: u32, value: &str, buf: &mut impl BufMut) {
     }
 }
 
-/// The packed ids as prost writes the field: nothing when there are none.
 fn put_ids(tag: u32, packed: &[u8], buf: &mut impl BufMut) {
     if !packed.is_empty() {
         encode_key(tag, WireType::LengthDelimited, buf);
@@ -363,18 +279,10 @@ fn put_ids(tag: u32, packed: &[u8], buf: &mut impl BufMut) {
     }
 }
 
-/// Write `request`, its request id and its prompt message taken out, with
-/// both put back where prost writes them: the request id is field
-/// `REQUEST_ID_TAG`, the prompt message field `PROMPT_TAG` behind it, and
-/// every other field of the request has a higher tag, so prost writes that
-/// remainder behind them, straight into the buffer. Inside the prompt
-/// message the text and the ids come in tag order, then the message's other
-/// fields, which prost writes in place as well. The bytes are prost's own;
-/// the ids cost one walk and one pass of writes (one walk more where an id
-/// is wider than three bytes) instead of three walks and a
-/// byte at a time; the text and every other field are each copied once, into
-/// the frame. The scratch keeps its size for the next request, up to
-/// [`SCRATCH_CAP`].
+/// The caller must remove the request id and tokenized prompt from `request`.
+/// Every supported wire must use `REQUEST_ID_TAG` then `PROMPT_TAG` before higher tags.
+/// Within the prompt, text and ids have the two lowest tags. Write them in tag order,
+/// which varies by engine. Match prost by omitting empty request ids, text and id lists.
 fn encode_prompt_request<R: Message, P: Message, B: ReserveBuf>(
     request: &R,
     prompt: Prompt<'_, P>,
@@ -393,9 +301,7 @@ fn encode_prompt_request<R: Message, P: Message, B: ReserveBuf>(
         };
         let prompt_len = text_field + ids_field + prompt_rest;
         let prompt_field = key_len(PROMPT_TAG) + encoded_len_varint(prompt_len as u64) + prompt_len;
-        // The frame's length, for one walk of the few other fields of the
-        // request and of its prompt message: reserved, the buffer grows at
-        // most once under the puts.
+        // Sizing the remaining fields once limits the frame buffer to one growth.
         buf.reserve(id_field + prompt_field + request.encoded_len());
         put_string(REQUEST_ID_TAG, prompt.request_id, buf);
         encode_key(PROMPT_TAG, WireType::LengthDelimited, buf);
@@ -411,32 +317,20 @@ fn encode_prompt_request<R: Message, P: Message, B: ReserveBuf>(
             *packed = Vec::new();
         }
     });
-    // The prompt message's other fields, then the request's, as prost orders
-    // them: each has a higher tag than what was put by hand before it.
     prompt.message.encode_raw(buf);
     request.encode_raw(buf);
 }
 
-/// The request id's tag on every wire.
 const REQUEST_ID_TAG: u32 = 1;
 
-/// The prompt message's tag on every wire (`tokenized = 2`, behind
-/// `request_id = 1`).
 const PROMPT_TAG: u32 = 2;
 
-/// Write a text-only request that carries a prompt through
-/// [`encode_prompt_request`]; `false` for any other message, left as it was.
-/// On `true` the item is written and is left without its request id and its
-/// prompt, which the writer took: it must not be written again. The one
-/// entry to the one-pass writer, for its two callers: the codec's encoder
-/// with tonic's buffer, and the framed path's single-frame write with the
-/// frame itself. A message with inline tensors or media references is
-/// refused here, by its fields ([`reserves_for`]) and never by a size, so no
-/// caller can send one through: prost writes that message once into a
-/// reserved buffer, or its large payloads ride as frames of their own, and
-/// nothing of it reaches the scratch. Each wire names its own prompt
-/// message and the tags of its text and its ids; the request id is taken
-/// only once the prompt is known to be tokenized.
+/// Shared entry to [`encode_prompt_request`] for the codec and single-frame writes.
+/// A generate request needs a tokenized prompt to qualify. [`reserves_for`]
+/// keeps multimodal inputs and media references out of the writer regardless of size.
+///
+/// On `false`, the item is unchanged. On `true`, the writer encoded the item and
+/// took its request id and prompt. Do not encode it again.
 pub(crate) fn encode_prompt_carrier<T: 'static, B: ReserveBuf>(item: &mut T, buf: &mut B) -> bool {
     if reserves_for(&*item) {
         return false;
@@ -522,7 +416,6 @@ pub(crate) fn encode_prompt_carrier<T: 'static, B: ReserveBuf>(item: &mut T, buf
         let ids = std::mem::take(&mut prompt.input_ids);
         let text = std::mem::take(&mut prompt.original_text);
         let request_id = std::mem::take(&mut request.request_id);
-        // The ids are the prompt message's first field, the text its second.
         encode_prompt_request(
             request,
             Prompt {
@@ -562,15 +455,10 @@ pub(crate) fn encode_prompt_carrier<T: 'static, B: ReserveBuf>(item: &mut T, buf
     false
 }
 
-/// Whether `item` is written by prost into a buffer reserved to its length.
-/// A request that carries a prompt is when it also carries multimodal inputs
-/// or media references (a media reference may be a data URL of many
-/// megabytes), the shapes whose inline payloads the reservation is for and
-/// that the one-pass writer's entry refuses; every other message reserves as
-/// before. Each caller is instantiated per message type, so each type check
-/// here folds at compile time and a text request pays one field read. The
-/// framed path's single-frame write reads it too, for a request none of
-/// whose payloads rides as a frame of its own.
+/// By default, reserve the encoded length before prost writes. For the generate and
+/// embedding types below, reserve for prost only with multimodal inputs or media references.
+/// Even a data URL may span megabytes. Reserving avoids copying the payload each
+/// time the buffer doubles. The prompt writer handles its own reservation.
 pub(crate) fn reserves_for<T: 'static>(item: &T) -> bool {
     let item: &dyn Any = item;
     if let Some(request) = item.downcast_ref::<tokenspeed_proto::GenerateRequest>() {
@@ -635,9 +523,6 @@ mod tests {
         }
     }
 
-    /// The protobuf bytes of a tensor whose payload is `Bytes`: the packed
-    /// shape, the dtype string and the payload as a length-delimited field,
-    /// which is what every reader of the `bytes` field expects.
     #[test]
     fn a_bytes_payload_encodes_as_the_bytes_field() {
         let mut expected = vec![0x0a, 2, 2, 2];
@@ -647,8 +532,6 @@ mod tests {
         assert_eq!(tensor().encode_to_vec(), expected);
     }
 
-    /// An event batch as an engine publishes it: one store of `blocks` blocks
-    /// of 16 ids under a parent, with the load record that rides it.
     fn event_batch(blocks: u32) -> KvEventBatch {
         KvEventBatch {
             sequence_number: 1234,
@@ -686,7 +569,6 @@ mod tests {
         }
     }
 
-    /// One token's chunk of a generate stream.
     fn generate_chunk() -> Box<tokenspeed_proto::GenerateResponse> {
         Box::new(tokenspeed_proto::GenerateResponse {
             request_id: "chatcmpl-0123456789abcdef0123456789abcdef".to_string(),
@@ -702,7 +584,6 @@ mod tests {
         })
     }
 
-    /// A gRPC frame with the header's compressed flag and length as given.
     fn frame(flag: u8, len: usize, payload: &[u8]) -> Bytes {
         let mut frame = vec![flag];
         frame.extend_from_slice(&(len as u32).to_be_bytes());
@@ -710,11 +591,8 @@ mod tests {
         Bytes::from(frame)
     }
 
-    /// The status that ended a response stream, if one did.
     type Ended = Option<(Code, String)>;
 
-    /// What a response body of `chunks` yields through `decoder`, read as a
-    /// client call reads it: the messages in order, and how the stream ended.
     fn received<D>(
         decoder: D,
         chunks: &[Bytes],
@@ -754,8 +632,6 @@ mod tests {
         }
     }
 
-    /// The same bytes through prost's own decoder and through the frame
-    /// decoder: the messages and the stream's end are equal, and returned.
     fn through_both<U>(chunks: &[Bytes], encoding: Option<CompressionEncoding>) -> (Vec<U>, Ended)
     where
         U: Message + Default + PartialEq + Debug + Send + 'static,
@@ -770,8 +646,6 @@ mod tests {
         ours
     }
 
-    /// `messages` as one response stream, however the transport cuts its
-    /// bytes: in two at every offset, and a byte at a time.
     fn decodes_alike_however_cut<U>(messages: Vec<U>)
     where
         U: Message + Default + PartialEq + Clone + Debug + Send + 'static,
@@ -790,9 +664,7 @@ mod tests {
         assert_eq!(through_both::<U>(&single, None), (messages, None));
     }
 
-    /// Whole messages, an empty one among them, however the transport cuts
-    /// their bytes (a frame header, a varint and a packed id each cut in
-    /// two): a generate stream's, and an event stream's.
+    /// Cuts include partial headers, varints and packed ids between transport chunks.
     #[test]
     fn frames_cut_at_every_offset_decode_as_prosts_decoder_reads_them() {
         decodes_alike_however_cut(vec![generate_chunk(), Box::default(), generate_chunk()]);
@@ -803,8 +675,7 @@ mod tests {
         ]);
     }
 
-    /// `message` cut short at every length, each cut sent as one frame: how
-    /// many of the cuts prost refused, and of how many.
+    /// Returns (rejected prefixes, total proper prefixes), each sent as a complete frame.
     fn refused_cuts<U>(message: &U) -> (usize, usize)
     where
         U: Message + Default + PartialEq + Debug + Send + 'static,
@@ -819,10 +690,7 @@ mod tests {
         (refused, payload.len())
     }
 
-    /// A frame prost refuses ends the stream with prost's own status: a
-    /// message cut short (a varint, a fixed-width field and a
-    /// length-delimited field each cut in two), a wire type that does not
-    /// exist, a length that runs past the frame, and text that is not UTF-8.
+    /// Besides truncation, test an invalid wire type, a length past the frame and invalid UTF-8.
     #[test]
     fn a_frame_prost_refuses_ends_the_stream_with_prosts_status() {
         for (refused, cuts) in [
@@ -848,9 +716,7 @@ mod tests {
         }
     }
 
-    /// The largest message tonic's receive limit admits decodes as prost's
-    /// decoder reads it; a byte more is refused before either decoder sees
-    /// it, with one status.
+    /// Tonic enforces the receive limit before either decoder sees the message.
     #[test]
     fn a_message_at_the_receive_limit_decodes_and_a_byte_more_is_refused() {
         const LIMIT: usize = 4 * 1024 * 1024;
@@ -871,12 +737,7 @@ mod tests {
         assert_eq!(ended.map(|(code, _)| code), Some(Code::OutOfRange));
     }
 
-    /// A frame up to [`IN_PLACE_UP_TO`] bytes is read in place, and a longer
-    /// one from its split: a `bytes` field of the short frame is the
-    /// message's own, copied from the slice, while one of the long frame
-    /// shares tonic's receive buffer, as the stock decoder leaves it. No
-    /// response field is typed `Bytes` today; the tensor's payload stands
-    /// for one.
+    /// The tensor payload stands in for a response field typed as `Bytes`.
     #[test]
     fn a_short_frame_is_read_in_place_and_a_long_one_split_off() {
         for (len, shared) in [(IN_PLACE_UP_TO, false), (IN_PLACE_UP_TO + 1, true)] {
@@ -908,10 +769,7 @@ mod tests {
         }
     }
 
-    /// The header's compressed flag is tonic's to read, the same in front of
-    /// either decoder: set with no encoding agreed, or set to a value that
-    /// does not exist, it ends the stream with one status; with gzip agreed
-    /// the inflated frame decodes as prost's decoder reads it.
+    /// Tonic handles the compressed flag and inflates negotiated gzip before decoding.
     #[test]
     fn the_compressed_flag_is_read_as_the_stock_codec_reads_it() {
         let batch = event_batch(2);
@@ -940,10 +798,7 @@ mod tests {
         );
     }
 
-    /// The cost of one decoded frame, for the Numbers table: `DECODED_FRAMES`
-    /// frames (20,000 by default) of an event batch and of a generate chunk
-    /// through prost's own decoder and through the frame decoder; run with
-    /// `--ignored` under a counter that names the two.
+    /// Run with `--ignored` and count each decoder separately (default `DECODED_FRAMES=20000`).
     #[test]
     #[ignore = "a cost, not a check"]
     fn cost_per_decoded_frame() {
@@ -959,12 +814,7 @@ mod tests {
         assert_eq!(decoded.len(), frames);
     }
 
-    /// The cost of packing a prompt's ids, for the Numbers table: `PACK_LOOPS`
-    /// calls (100 by default) of [`pack_ids`] on `PACK_IDS` ids (3,500) of
-    /// the widths `PACK_MIX` names: `two` or `three` bytes an id, `four` or
-    /// five, `text` (3 ids in 100 of one byte, 68 of two, 29 of three, in a
-    /// drawn order) or `wide` (the text mix with one id in 100 of four or
-    /// five bytes); run with `--ignored` under a counter, at two loop counts.
+    /// Use a counter with `--ignored` at two `PACK_LOOPS` values (default 100, `PACK_IDS=3500`).
     #[test]
     #[ignore = "a cost, not a check"]
     fn cost_per_packed_id() {
@@ -974,6 +824,8 @@ mod tests {
                 .and_then(|n| n.parse().ok())
                 .unwrap_or(default)
         };
+        // In the default `text` mix, 3 of 100 draw values select one byte, 68 two and 29 three.
+        // In `wide`, one of those 29 selects four or five bytes, as `four` does.
         let mix = std::env::var("PACK_MIX").unwrap_or_else(|_| "text".to_string());
         assert!(
             ["two", "three", "four", "text", "wide"].contains(&mix.as_str()),
@@ -1010,8 +862,7 @@ mod tests {
         assert_eq!(bytes, len * loops);
     }
 
-    /// What tonic puts on the wire for one message through `codec`: the data
-    /// frames of the client request body it builds, in order.
+    /// Use tonic's client body so the test exercises its actual encode buffer and framing.
     fn wire_bytes<C, T>(codec: C, message: T) -> Vec<u8>
     where
         C: Codec<Encode = T>,
@@ -1020,7 +871,6 @@ mod tests {
         encoded_wire_bytes(codec, message, None)
     }
 
-    /// [`wire_bytes`] under the compression `encoding` names.
     fn encoded_wire_bytes<C, T>(
         mut codec: C,
         message: T,
@@ -1053,9 +903,7 @@ mod tests {
         }
     }
 
-    /// The gRPC frame of `message` as prost's own encoder writes it: the
-    /// five-byte header (no compression, the big-endian length) and the
-    /// message bytes.
+    /// Uncompressed gRPC uses a five-byte header with a big-endian payload length.
     fn prost_frame<T: Message>(message: &T) -> Vec<u8> {
         let payload = message.encode_to_vec();
         let mut frame = vec![0u8];
@@ -1064,8 +912,6 @@ mod tests {
         frame
     }
 
-    /// The codec's frame for `message` is byte for byte prost's, and byte for
-    /// byte the frame tonic's stock prost codec writes.
     fn frames_as_prost_does<T>(message: T)
     where
         T: Message + Clone + Default + Send + 'static,
@@ -1092,8 +938,6 @@ mod tests {
         Bytes::from(vec![9u8; bytes])
     }
 
-    /// Multimodal inputs on each wire that carries inline tensors: one
-    /// float32 tensor of `bytes` bytes as the payload.
     fn tokenspeed_multimodal(bytes: usize) -> tokenspeed_proto::MultimodalInputs {
         tokenspeed_proto::MultimodalInputs {
             items: vec![tokenspeed_proto::MultimodalItem {
@@ -1131,9 +975,6 @@ mod tests {
         }
     }
 
-    /// The reservation follows the message's shape: a request that carries a
-    /// prompt reserves only when it also carries multimodal inputs or media
-    /// references; every other message reserves.
     #[test]
     fn the_reservation_follows_the_message_shape() {
         assert!(!reserves_for(&tokenspeed_proto::GenerateRequest::default()));
@@ -1191,10 +1032,7 @@ mod tests {
         assert!(reserves_for(&vllm_proto::HealthCheckRequest::default()));
     }
 
-    /// Every engine's generate request, at the size of a tool-call turn (a
-    /// thousand prompt ids, a few kilobytes of rendered text), frames as
-    /// prost's bytes behind the five-byte header on all five wires: the
-    /// one-pass write changes nothing the engine reads.
+    /// The prompt sizes approximate a tool-call turn on each engine.
     #[test]
     fn a_generate_request_frames_as_prosts_bytes_behind_the_five_byte_header() {
         let request_id = "chatcmpl-0123456789abcdef0123456789abcdef".to_string();
@@ -1268,10 +1106,6 @@ mod tests {
         });
     }
 
-    /// A generate request that carries multimodal inputs, with an inline
-    /// payload beyond tonic's eager buffer, frames as prost's bytes on every
-    /// wire that carries one: prost's reserved write changes nothing the
-    /// engine reads.
     #[test]
     fn a_request_with_multimodal_inputs_frames_as_prosts_bytes() {
         let request_id = "chatcmpl-0123456789abcdef0123456789abcdef".to_string();
@@ -1318,9 +1152,6 @@ mod tests {
         });
     }
 
-    /// A message larger than tonic's eager encode buffer, as ids (a long
-    /// prompt, written into the growing buffer) and as one payload (a tensor,
-    /// written into the reserved one): both frame the same bytes.
     #[test]
     fn a_message_beyond_the_eager_buffer_frames_the_same_bytes() {
         frames_as_prost_does(tokenspeed_proto::GenerateRequest {
@@ -1337,7 +1168,6 @@ mod tests {
         });
     }
 
-    /// Every id under 2^21, two ids a write, on one wire.
     #[test]
     fn every_id_under_two_to_the_21_frames_as_prosts_bytes() {
         frames_as_prost_does(tokenspeed_proto::GenerateRequest {
@@ -1350,9 +1180,7 @@ mod tests {
         });
     }
 
-    /// A list of [`PAIRED_FROM`] ids or more goes two ids a write: every pair
-    /// of widths, the widest id of each, at the counts on both sides of that
-    /// length, even and odd, the last ids on the scratch's spare byte.
+    /// Lists of three-byte ids exercise the spare byte at even and odd lengths near `PAIRED_FROM`.
     #[test]
     fn ids_of_every_pair_of_widths_frame_as_prosts_bytes() {
         let widest = [127u32, 16_383, 2_097_151];
@@ -1372,9 +1200,6 @@ mod tests {
         }
     }
 
-    /// The ids' varints across every byte width, and an empty id list, frame
-    /// as prost's bytes on every wire that carries a prompt, behind a request
-    /// id and a prompt text on each.
     #[test]
     fn prompt_ids_of_every_varint_width_frame_as_prosts_bytes() {
         let widths = vec![
@@ -1391,8 +1216,7 @@ mod tests {
         ];
         // Without its two wide ids the list takes the paired writes.
         let narrow = widths[..8].to_vec();
-        // The widest id of three bytes, alone: its four-byte write ends on
-        // the scratch's spare byte. The next id up, alone, takes the walks.
+        // Alone, the largest three-byte id uses the spare byte. Its successor needs four bytes.
         let widest_narrow = vec![2_097_151];
         let narrowest_wide = vec![2_097_152];
         for ids in [widest_narrow, widths, narrow, narrowest_wide, Vec::new()] {
@@ -1444,8 +1268,6 @@ mod tests {
         }
     }
 
-    /// A request whose prompt is text, and one without a prompt message,
-    /// take prost's path unchanged.
     #[test]
     fn a_request_without_prompt_ids_frames_as_prosts_bytes() {
         frames_as_prost_does(vllm_proto::GenerateRequest {
@@ -1464,8 +1286,6 @@ mod tests {
         frames_as_prost_does(trtllm_proto::GenerateRequest::default());
     }
 
-    /// An empty request id is no field at all, as prost writes it, on every
-    /// wire the writer serves, behind it a prompt with a text and ids.
     #[test]
     fn a_prompt_behind_an_empty_request_id_frames_as_prosts_bytes() {
         let ids = vec![1u32, 300];
@@ -1516,11 +1336,6 @@ mod tests {
         });
     }
 
-    /// A text-only request whose other fields outweigh its prompt (a
-    /// structured-output constraint beyond the scratch cap behind a short
-    /// prompt) frames as prost's bytes, and those fields never pass through
-    /// the thread's scratch: prost writes them straight into the frame, so
-    /// the scratch holds the short prompt's packed ids and nothing else.
     #[test]
     fn a_large_constraint_behind_a_short_prompt_frames_as_prosts_bytes_outside_the_scratch() {
         std::thread::spawn(|| {
@@ -1583,8 +1398,6 @@ mod tests {
         .expect("the remainder pins hold");
     }
 
-    /// The thread's scratch outlives a request: a second, smaller request
-    /// after a large one frames its own bytes.
     #[test]
     fn a_smaller_request_after_a_large_one_frames_its_own_bytes() {
         for count in [5_000usize, 3, 700] {
@@ -1599,10 +1412,6 @@ mod tests {
         }
     }
 
-    /// A request with multimodal inputs is prost's one reserved write on
-    /// every wire that carries them: the frame is prost's and the thread's
-    /// scratch stays empty, so a payload is never copied through it or kept
-    /// by it.
     #[test]
     fn a_multimodal_request_never_reaches_the_scratch() {
         std::thread::spawn(|| {
@@ -1654,11 +1463,6 @@ mod tests {
         .expect("the multimodal pins hold");
     }
 
-    /// A text-only prompt beyond the scratch cap frames as prost's bytes
-    /// through the one-pass writer, and the thread does not keep it: the
-    /// outsized ids are released after the write, and the next request, a few
-    /// ids behind a text beyond the cap, leaves the scratch at the room of its
-    /// ids (three bytes an id and one), because the text never enters it.
     #[test]
     fn a_prompt_beyond_the_scratch_cap_frames_as_prosts_bytes_and_is_not_kept() {
         std::thread::spawn(|| {
