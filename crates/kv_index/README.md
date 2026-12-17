@@ -161,7 +161,22 @@ The servicer relays the engine's publisher into `SubscribeKvEvents` through one 
 - **Slow joiner.** A ZMQ subscriber sees nothing published before it joined, so the relay asks the
   engine's replay for everything from zero at start, after a detected publisher restart, and when
   a subscription from zero finds it holding nothing; what the replay no longer has is marked in the
-  snapshot and the gateway keeps the rank degraded until the next resync.
+  snapshot and the gateway keeps the rank degraded until the next resync. The replay is asked a
+  page at a time, each page from after the last batch the pages before brought, and each page is
+  relayed as it comes: a vLLM replay ROUTER on ZMQ's default 1,000-message send high-water mark
+  (vLLM before v0.33) drops what the mark does not hold of its one-burst answer, end marker
+  included. An end marker on a page under the mark ends the replay; one replay, every page's waits
+  included, takes at most four replay timeouts and 64 pages, and a gap's replay stops at the gap's
+  end. A start replay cut short (a page failed or went silent, the budget ran out, or a page
+  started past where the one before stopped because the engine's buffer rolled between them) is
+  not resumed, since a later page could come from a restarted engine: the rest is filled as the
+  gap before the next live batch. A roll is not marked lost at once, since the live socket may
+  still hold the batches it skipped; the page that showed the roll is dropped and asked again by
+  that gap's fill, so what the engine evicts in between becomes holes. Until the next live batch, an engine that went idle shows a
+  window that reads as whole from its first batch, and a subscriber from zero gets that prefix from the
+  history without the tail and without a degraded mark. A live batch the replay already brought
+  is a duplicate only if its payload matches the replayed one byte for byte; any other payload
+  under that sequence, the counter back at 0 or 1 included, is a restart.
 - **Publisher restarts** are read by rules that hold on every wire (the sequence goes backwards on
   the socket, the engine's startup clear arrives under a passed sequence, the counter is back at 0
   or 1 under a larger cursor); each ends live streams with `DATA_LOSS` and starts a new incarnation.
@@ -247,7 +262,18 @@ end);
 `smg_kv_event_resyncs_total{reason}`, `smg_kv_event_lag_seconds`, `smg_kv_event_degraded_ranks`,
 `smg_kv_event_subscriptions_total`; `smg_worker_stalled{reason}`,
 `smg_worker_stall_transitions_total`, `smg_worker_overload_fallback_total`,
-`smg_policy_inflight_reconciled_total{policy}`, `smg_cache_aware_policy_branch_total{branch}`.
+`smg_policy_inflight_reconciled_total{policy}`, `smg_cache_aware_policy_branch_total{selection,branch}`
+and `smg_cache_aware_match_ratio{selection}` (`selection` is the selection policy that decided,
+`cache-aware-default`, or `engine` for a placement of the policy engine);
+`smg_selection_decisions_total{selection,outcome}` (each prefill or single-worker pick of a
+tree or event decision, by its outcome against the deepest prefix a worker the decision read holds,
+as the tree or the index held it, not counting what the selection's accounting only predicts:
+`miss`, `deepest_holder`, `shallower_holder`, `non_holder`, or `not_deepest` where the decision
+gathered only the deepest holders, or a sample of them, so the pick's own prefix is unknown; it
+counts picks, a pick a later pass of the same request replaces included) and, on the gRPC router,
+`smg_selection_time_to_first_token_seconds{model,selection,outcome}` (the streamed answer's first
+token under the class of the pick its prompt went to: a single worker's, or a pair's prefill's; a
+decode pick records neither; `model` as `smg_router_ttft_seconds` labels the answer).
 
 ## Routing evidence per request
 
