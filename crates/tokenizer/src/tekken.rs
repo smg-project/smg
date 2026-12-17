@@ -1,24 +1,24 @@
-//! The `tekken.json` vocabulary file: a byte-level BPE in the tiktoken form
-//! (base64 token bytes with their ranks, the merges implied by the rank
-//! order), its own split pattern, and its special tokens in a block of ids
-//! below the ranks. The reader hands the tiktoken backend what a
-//! `tiktoken.model` hands it, laid out as the file's reference reader lays
-//! it out: an id is a rank plus `default_num_special_tokens`, the vocabulary
-//! is cut at `default_vocab_size - default_num_special_tokens`, and a
-//! special id the file does not name up to that count is a `<SPECIAL_{n}>`
-//! filler. The file's own encoder prepends `<s>` on request and frames
-//! nothing else, which the backend applies under `add_special_tokens`.
+//! The `tekken.json` vocabulary file: a byte-level BPE in the tiktoken form (base64 token
+//! bytes with their ranks, the merges implied by the rank order), its own split pattern, and its
+//! special tokens in a block of ids below the ranks.
 //!
-//! The file's own reader never matches a special token's spelling in text:
-//! it writes a request's control tokens structurally and BPE-encodes every
-//! request string as plain text. The backend renders a chat template to
-//! text and recognizes the spellings in it, so the loader asks for the
-//! backend's structural form (see `TiktokenTokenizer::controls`): the
-//! templates are compiled with the spellings marked, and the render tells
-//! the template's control tokens from the same spelling typed into a
-//! message, which stays text, as the reference reads it. The flat `encode`
-//! reads a spelling as its token, as the checkpoint's conversion does; the
-//! tests `a_control_spelling_typed_into_a_message_stays_text` and
+//! The reader hands the tiktoken backend what a `tiktoken.model` hands it, laid out as the
+//! file's reference reader lays it out:
+//! - an id is a rank plus `default_num_special_tokens`;
+//! - the vocabulary is cut at `default_vocab_size - default_num_special_tokens`;
+//! - a special id the file does not name up to that count is a `<SPECIAL_{n}>` filler.
+//!
+//! The file's own encoder prepends `<s>` on request and frames nothing else, which the backend
+//! applies under `add_special_tokens`.
+//!
+//! The file's own reader never matches a special token's spelling in text: it writes a request's
+//! control tokens structurally and BPE-encodes every request string as plain text. The backend
+//! renders a chat template to text and recognizes the spellings in it, so the loader asks for the
+//! backend's structural form (see `TiktokenTokenizer::controls`): the templates are compiled with
+//! the spellings marked, and the render tells the template's control tokens from the same
+//! spelling typed into a message, which stays text, as the reference reads it. The flat `encode`
+//! reads a spelling as its token, as the checkpoint's conversion does; the tests
+//! `a_control_spelling_typed_into_a_message_stays_text` and
 //! `encode_reads_a_special_spelling_as_its_token` pin the two readings.
 
 use std::{borrow::Cow, collections::HashMap, path::Path};
@@ -30,8 +30,7 @@ use serde::Deserialize;
 
 use crate::{tiktoken::RankFile, traits::TokenIdType};
 
-/// The file name of the layout: a checkpoint directory ships the vocabulary
-/// under it.
+/// The layout's file name in a checkpoint directory.
 pub(crate) const FILE_NAME: &str = "tekken.json";
 
 /// The spellings the reference reader looks its sentence markers up by.
@@ -40,14 +39,12 @@ pub(crate) const EOS: &str = "</s>";
 pub(crate) const UNK: &str = "<unk>";
 pub(crate) const PAD: &str = "<pad>";
 
-/// The split pattern of the real files. A test proves it against the own
-/// encoder, so a load with it skips that check (see `SHIPPED_PATTERNS` in
-/// `tiktoken.rs`).
+/// The split pattern of the real files. A test proves it against the encoder, so a load with
+/// it skips that check (see `SHIPPED_PATTERNS` in `tiktoken.rs`).
 pub(crate) const PATTERN: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
-/// The most special ids a configuration may name: a bound of this reader,
-/// beyond the checks of the reference reader. A load keeps a slot for every
-/// special id the configuration names. The files in use name 1,000.
+/// The most special ids a configuration may name: a bound of this reader, beyond the reference
+/// reader's checks. A load keeps a slot for each; the files in use name 1,000.
 const MAX_SPECIAL_TOKENS: usize = 1 << 16;
 
 /// The special tokens of a file that lists none: the reference reader's
@@ -140,17 +137,15 @@ pub(crate) struct Vocabulary {
 }
 
 impl Vocabulary {
-    /// The id of the special token spelled `spelling`, if the file has it.
     pub(crate) fn special(&self, spelling: &str) -> Option<TokenIdType> {
         self.specials.get(spelling).copied()
     }
 }
 
-/// Reads the file at `path`.
 pub(crate) fn read(path: &Path) -> Result<Vocabulary> {
     let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    // One UTF-8 check of the whole file in place of one a string; a file
-    // that is not UTF-8 in a place the reader skips is read as before.
+    // One UTF-8 check of the whole file. A file that is not UTF-8 is read from its bytes: bad
+    // bytes in a place the reader skips do not stop the load.
     let file: File = match std::str::from_utf8(&bytes) {
         Ok(text) => match written_layout(text) {
             Some(file) => Ok(file),
@@ -162,14 +157,12 @@ pub(crate) fn read(path: &Path) -> Result<Vocabulary> {
     vocabulary(file).with_context(|| format!("{} is not a valid tekken vocabulary", path.display()))
 }
 
-/// The file whose ranked tokens are written as the reference writer writes
-/// them: objects of `rank` (a plain integer), `token_bytes` (a string
-/// without an escape) and `token_str` (a string or null), in that order.
-/// The array is walked here, at a fraction of the JSON reader's pass over
-/// it; the text around it goes through the JSON reader with an empty array
-/// in its place. `None` for any other shape and for a text the JSON reader
-/// would refuse: the caller hands it the whole file, so every file reads as
-/// before and every error keeps its text.
+/// The file whose ranked tokens are written as the reference writer writes them: objects of
+/// `rank` (a plain integer), `token_bytes` (a string without an escape) and `token_str` (a
+/// string or null), in that order. The array is walked here, for speed; the text around it goes
+/// through the JSON reader with `[]` in its place. `None` for any other shape and for a text
+/// the JSON reader would refuse: the caller hands it the whole file, so the result and every
+/// error are the JSON reader's.
 fn written_layout(text: &str) -> Option<File<'_>> {
     let mut walk = Walk { text, at: 0 };
     walk.take(b"{")?;
@@ -188,8 +181,8 @@ fn written_layout(text: &str) -> Option<File<'_>> {
     walk.take(b"[")?;
     let mut vocab = Vec::new();
     if walk.take(b"]").is_none() {
-        // A writer repeats the text between two values byte for byte: it is
-        // walked token by token once and compared after that.
+        // A writer repeats the text between two values byte for byte: walked token by token
+        // once, compared after that.
         let mut seams = [None; 3];
         walk.take(b"{")?;
         walk.take(b"\"rank\"")?;
@@ -320,10 +313,9 @@ impl<'a> Walk<'a> {
                             })
                         };
                         at += match unit(at + 2)? {
-                            // A high half right before a low half is one
-                            // character to every version of the JSON
-                            // reader; whether any other half is an error
-                            // is its rule and changed between its versions.
+                            // A high half right before a low half is one character to every
+                            // version of the JSON reader; whether any other half is an error
+                            // is its rule, and it changed between its versions.
                             0xD800..=0xDBFF
                                 if matches!(bytes.get(at + 6..at + 8), Some(b"\\u"))
                                     && matches!(unit(at + 8), Some(0xDC00..=0xDFFF)) =>
@@ -515,10 +507,9 @@ fn version_at_most_v7(version: Option<&str>) -> bool {
         .is_some_and(|number| number <= 7)
 }
 
-/// A small vocabulary of the layout for the loader tests: a special block,
-/// the 256 bytes, then the merges `he`, `ll`, `hell`, `hello` (`hello` is id
-/// 259 + the block), so `hello` is one id and ` hello` the space byte's id
-/// and that one.
+/// A small vocabulary of the layout for the loader tests: a special block, the 256 bytes, then
+/// the merges `he`, `ll`, `hell`, `hello`, so `hello` is one id and ` hello` the space byte's
+/// id and that one.
 #[cfg(test)]
 pub(crate) mod testing {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -658,9 +649,8 @@ mod tests {
         assert_eq!(batch[1].token_ids(), [1, 262, 35, 262]);
     }
 
-    /// The flat `encode` reads a special token's spelling as its token, as
-    /// the checkpoint's conversion does; the render is where a typed
-    /// spelling stays text (the structural tests at the end).
+    /// The flat `encode` reads a special spelling as its token, as the checkpoint's conversion
+    /// does; the render is where a typed spelling stays text (the structural tests below).
     #[test]
     fn encode_reads_a_special_spelling_as_its_token() {
         let dir = testing::dir_with(&testing::minimal());
@@ -779,9 +769,8 @@ mod tests {
         );
     }
 
-    /// The reader skips a ranked token's `token_str`: a byte that is not
-    /// UTF-8 there does not stop the load; in a field it reads, the file is
-    /// refused.
+    /// The reader skips a ranked token's `token_str`: a byte that is not UTF-8 there does not
+    /// stop the load; in a field it reads, the file is refused.
     #[test]
     fn a_file_that_is_not_utf8_where_the_reader_skips_still_loads() {
         let text = testing::minimal();
@@ -806,9 +795,8 @@ mod tests {
         );
     }
 
-    /// The walk over the ranked tokens reads the vocabulary the JSON reader
-    /// reads; a token written any other way sends the file to the JSON
-    /// reader, which reads or refuses it as before.
+    /// The walk over the ranked tokens reads the vocabulary the JSON reader reads; a token
+    /// written any other way sends the file to the JSON reader, which reads or refuses it.
     #[test]
     fn the_walk_reads_the_ranked_tokens_as_the_json_reader_does() {
         let compact = testing::minimal();
@@ -928,9 +916,8 @@ mod tests {
         assert!(!is_tekken_file(Path::new("tekken.model")));
     }
 
-    // The structural form (see the module documentation): the template's
-    // control tokens are controls, the same spellings typed into a request
-    // stay text, as the file's own reader encodes a request.
+    // The structural form (see the module documentation): the template's control tokens are
+    // controls, the same spellings typed into a request stay text, as in the file's own reader.
 
     /// `<unk>`, `<s>`, `</s>`, `[INST]`, `[/INST]` and the four merges: ids
     /// 0..=4 the specials, 5..=260 the bytes, 261..=264 the merges.
