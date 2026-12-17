@@ -1,32 +1,13 @@
-//! A host reads its workers' cache events into its own KV tables: every
-//! replica of the controller, and a gateway that decides in its own process.
-//! A host that hands the follow a sink ([`KvFeed::set_load_sink`]) reads
-//! the load records the streams carry as well. Under a host that hands it
-//! the monitor that says whose loads are wanted
-//! ([`KvFeed::set_loads_wanted`]), a gRPC worker whose row is not indexed
-//! streams its load records alone, and so does a rank above 0 of a
-//! data-parallel worker, which opens no events feed.
+//! Each controller replica and each gateway deciding locally follows its own registry.
 //!
-//! # Limits
+//! Rows registered by control call keep the call's event signal even when the active
+//! generation reads no index. For discovered rows, `asks_events_under` uses the generation
+//! at write time. Changing generations alone does not update a standing stream. A host with
+//! its own door must write the row again for a changed signal to take effect.
 //!
-//! A row written over the controller's wire states its own signal, so such
-//! a worker keeps streaming when the active generation reads no index. A
-//! row found at a host's door is stated by the generation in force at that
-//! write ([`asks_events_under`]). The follow is told of a worker once for each
-//! object laid for it, so a later generation moves a standing worker's
-//! stream when its row is laid again at the door, and not before.
-//!
-//! One host settles that: a controller's leader, for the rows its
-//! discovery made. Behind each generation that enters, the discovery lays
-//! each such row whose signal moved over itself at the leader's door, and
-//! every replica's follow moves the stream behind that write. It lays a
-//! data-parallel engine's rank 0 row last where the signal turns on and
-//! first where it turns off, so the engine's stream starts over every
-//! rank's lane. A row a control call registered keeps the signal its call
-//! stated. The crate holds no other door: a host that writes rows at a
-//! door of its own keeps the limit unless that door lays its rows again.
-//!
-//! [`asks_events_under`]: super::membership_writer::asks_events_under
+//! After each generation change the leader rewrites its own discovery rows whose signals
+//! changed. Every replica follows those writes. Enable rank 0 last and disable it first so
+//! the shared engine stream starts with all ranks' lanes in place.
 
 use std::{
     collections::HashSet,
@@ -49,21 +30,16 @@ use super::{kv_tables::indexed_under, KvHost, Objects};
 
 /// A host's cache-event collector and the worker objects it follows.
 pub struct KvFeed<G: Generation> {
-    /// Shared with the tasks the follow hands its removals to.
     collector: Arc<KvEventCollector<KvHost<G>>>,
     registry: Arc<WorkerRegistry<G>>,
     objects: Arc<Objects<G>>,
-    /// The host's worker monitor, once handed: it says whether a worker's
-    /// loads are wanted. The collector keeps its own weak hold of the
-    /// records' sink.
+    /// The collector holds a separate weak reference to the sink.
     loads: OnceLock<Weak<WorkerMonitor<G>>>,
 }
 
 impl<G: Generation> KvFeed<G> {
-    /// The feed over a host's worker objects. [`Self::run`] starts the
-    /// streams. It writes the KV tables the holder was handed
-    /// ([`Objects::with_kv_tables`]), and reads no store: over a holder
-    /// handed none it indexes nothing.
+    /// [`Self::run`] starts the streams. The feed reads no store and indexes nothing without
+    /// [`Objects::with_kv_tables`].
     pub fn new(objects: Arc<Objects<G>>) -> Self {
         let registry = Arc::clone(objects.registry());
         let collector = Arc::new(KvEventCollector::new(Arc::new(KvHost::new(Arc::clone(
@@ -78,41 +54,28 @@ impl<G: Generation> KvFeed<G> {
         }
     }
 
-    /// Hand the follow where the load records on its streams go (once; a
-    /// later call is ignored): the host's worker monitor, or a sink of the
-    /// host's own, which hands a record on to its monitor or drops it. No
-    /// stream is opened for the records' sake: they ride the streams the
-    /// follow opens. The follow holds the sink weakly, and the caller keeps
-    /// it alive for as long as records should reach it ([`PushedLoadSink`]).
+    /// Only the first call counts. Keep the sink alive while it should receive stream records.
+    /// It can be the monitor or a host sink that forwards records to the monitor or drops them.
+    /// Setting the sink alone opens no streams.
     pub fn set_load_sink<S: PushedLoadSink + 'static>(&self, sink: &Arc<S>) {
         self.collector.set_load_sink(sink);
     }
 
-    /// Hand the follow the monitor that says whose loads are wanted (once;
-    /// a later call is ignored). A gRPC worker whose row is not indexed
-    /// then gets a stream for its load records alone where the monitor
-    /// wants them ([`WorkerMonitor::loads_wanted`]). A worker already told
-    /// keeps the stream it has, so a host calls this before [`Self::run`].
-    /// The stock controller's serve calls it at its bind, on every replica:
-    /// a standby holds such a stream too, and its sink drops the records
-    /// until the replica leads.
+    /// Call before [`Self::run`] since existing streams stay as is. Only the first call counts.
+    /// Unindexed gRPC workers can then stream loads alone if [`WorkerMonitor::loads_wanted`]
+    /// returns true. The controller sets this at bind on each replica. Standbys keep these
+    /// streams but drop their records until they lead.
     pub fn set_loads_wanted(&self, monitor: &Arc<WorkerMonitor<G>>) {
         let _ = self.loads.set(Arc::downgrade(monitor));
     }
 
-    /// Follow the registry until `stop` reads true, then end every stream.
-    ///
-    /// A removal runs on a task of its own, so one that is slow holds no
-    /// add behind it, and not the stop's word. The removals under way end
-    /// before the streams are stopped. An add is told in the loop: one
-    /// whose address has a removal under way waits there for the old
-    /// task's end, and holds the events behind it. A subscription's
-    /// opening for a row that a removal under another address still
-    /// clears waits on its own task for the rest of that removal. The
-    /// collector tells the sink of a removal on the blocking pool, so the
-    /// removal's mark can stand while a runtime's one thread opens: there
-    /// that wait holds this loop and the stop's word too. A removal that
-    /// panics takes the follow down, as a panic in the loop does.
+    /// Follow the registry until `stop` is true or either channel closes, then end all streams.
+    /// Removals run separately and finish before stream shutdown. A removal panic propagates
+    /// when the loop joins its task.
+    /// An add runs in the loop. Waiting for a removal at the same address delays later events
+    /// and stop. Opening a row still being cleared at a different address waits in the stream
+    /// task. On a single-thread runtime that wait can block the loop and stop too. The collector
+    /// runs removal notifications on the blocking pool so cleanup can still finish.
     pub async fn run(&self, mut stop: watch::Receiver<bool>) {
         let mut told = HashSet::new();
         let mut removals = JoinSet::new();
@@ -123,7 +86,6 @@ impl<G: Generation> KvFeed<G> {
             let event = tokio::select! {
                 _ = stop.wait_for(|stop| *stop) => break,
                 event = events.recv() => event,
-                // An ended removal is reaped as the loop turns.
                 Some(ended) = removals.join_next() => {
                     reaped(ended);
                     continue;
@@ -155,8 +117,6 @@ impl<G: Generation> KvFeed<G> {
         self.collector.stop().await;
     }
 
-    /// Tell the collector of each worker in the read and each URL missing
-    /// from it. Keep the read's URLs for the next turn.
     async fn reconcile(&self, told: &mut HashSet<String>, removals: &mut JoinSet<()>) {
         let mut present = HashSet::new();
         for (id, worker) in self.registry.get_all_with_ids() {
@@ -176,11 +136,8 @@ impl<G: Generation> KvFeed<G> {
         }
     }
 
-    /// The stream a worker gets: its cache events where its row is indexed,
-    /// its load records alone where the host's monitor wants them, and none
-    /// otherwise. Only a gRPC worker streams. A rank above 0 of a
-    /// data-parallel worker opens no events feed, since the host refuses it
-    /// one, so it streams as a row that is not indexed.
+    /// Only gRPC streams. The host refuses separate event feeds above rank 0, so those ranks
+    /// qualify for load-only streams on the same terms as unindexed rows.
     pub(crate) fn stream_of(
         &self,
         id: &WorkerId,
@@ -189,8 +146,7 @@ impl<G: Generation> KvFeed<G> {
         if *worker.connection_mode() != ConnectionMode::Grpc {
             return None;
         }
-        // The record beside the object answers: the facts the holder made
-        // the row's lane from. No row of the store is read.
+        // Use the same row facts the holder used to create the lane.
         let indexed = worker.dp_rank().is_none_or(|rank| rank == 0)
             && self
                 .objects
@@ -212,20 +168,15 @@ impl<G: Generation> KvFeed<G> {
         told: &mut HashSet<String>,
         removals: &mut JoinSet<()>,
     ) {
-        // A whole read may already have told the collector of the next worker
-        // under this URL. Keep tracking it while it stands.
+        // Reconciliation may already have recorded a replacement at this URL.
         if self.registry.get_by_url(url).is_none() {
             told.remove(url);
         }
         self.leave(url, removals);
     }
 
-    /// Hand `url`'s removal to a task of its own. The collector keeps one
-    /// address's calls in order by itself: each takes a turn of the
-    /// address's slot under the slot lock. An add that comes behind the
-    /// removal's turn waits for the old task's end. One that comes ahead
-    /// of it restarts the stream for the object the registry holds, and
-    /// the removal then leaves that stream alone.
+    /// The slot lock orders calls per address. An add behind a removal waits for the old task
+    /// to end. If the add wins and starts the current registry object's stream, removal spares it.
     fn leave(&self, url: &str, removals: &mut JoinSet<()>) {
         let collector = Arc::clone(&self.collector);
         let url = url.to_owned();
@@ -233,8 +184,6 @@ impl<G: Generation> KvFeed<G> {
     }
 }
 
-/// A removal's task that panicked takes the follow down, as a panic in the
-/// loop does: the panic is raised again where the task is reaped.
 fn reaped(ended: Result<(), JoinError>) {
     if let Some(panic) = ended.err().and_then(|error| error.try_into_panic().ok()) {
         std::panic::resume_unwind(panic);

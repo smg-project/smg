@@ -1,9 +1,13 @@
-use std::future::{pending, ready};
+use std::{
+    future::{pending, ready},
+    path::PathBuf,
+};
 
 use serde_json::json;
 use tokio::{sync::Notify, task::yield_now};
 
 use super::*;
+use crate::{bed::tests::bed_of, cell};
 
 fn sample(name: &str, labels: &[(&str, &str)], value: f64) -> Sample {
     Sample {
@@ -225,7 +229,7 @@ async fn a_page_that_comes_after_the_deadline_is_not_read() {
 
 #[test]
 fn two_gateways_count_their_own_sends_and_share_booked_workers_at_rest() {
-    let cell = crate::cell::parse(
+    let cell = cell::parse(
         "
 shows: Two gateways.
 controller: { replicas: [lead] }
@@ -989,6 +993,7 @@ bindings:
     admission: two
 "#
         .to_vec(),
+        specs: BTreeMap::new(),
     };
     let seen = Seen {
         metrics: metrics::parse(gw_body),
@@ -1126,6 +1131,7 @@ bindings:
     profile: default
 "#
         .to_vec(),
+        specs: BTreeMap::new(),
     };
     let seen = Seen {
         metrics: metrics::parse(gw_body),
@@ -2017,4 +2023,34 @@ fn gateway_supplied_request_id_tenant_header_does_not_false_positive() {
         &fill,
     )
     .is_empty());
+}
+
+#[tokio::test]
+async fn a_missing_final_spec_is_a_finding_and_does_not_fall_back() {
+    let cell = cell::parse(
+        "
+shows: Missing final spec.
+workers: [{ name: a }]
+script:
+  - send: { as: one }
+  - spec: { file: spec-2.yaml }
+  - spec: { file: spec-3.yaml }
+expect: [{ answers: { of: one, status: 200 } }]
+",
+    )
+    .unwrap();
+    let loaded = Loaded {
+        name: "spec/missing".to_string(),
+        dir: PathBuf::from("cells/spec/missing"),
+        cell,
+        spec_text: b"{}\n".to_vec(),
+        specs: BTreeMap::from([("spec-2.yaml".to_string(), b"{}\n".to_vec())]),
+    };
+    let bed = bed_of(&[]);
+    let client = http::client().unwrap();
+    let findings = check(&loaded, &Seen::default(), &bed, &client).await;
+    assert_eq!(
+        findings,
+        vec!["the rules could not read the cell's spec: its final spec file was not loaded"]
+    );
 }
