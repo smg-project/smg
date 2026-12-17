@@ -42,7 +42,7 @@ impl Bed {
         let program =
             (self.paths.controller.as_deref()).context("no controller program is named")?;
         let command = controller_command(program, &dir, place);
-        self.spawn(place.name.clone(), command, &dir)?;
+        self.spawn(place.name.clone(), command, &dir).await?;
         self.controller = Some(Controller {
             name: place.name.clone(),
             address: format!("{HOST}:{}", place.gateway_port),
