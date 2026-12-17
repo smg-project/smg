@@ -1272,11 +1272,16 @@ impl PushedFile {
         }
     }
 
-    fn take_queued(&mut self, timestamp: &mut Option<String>) -> Option<LoadOutcome> {
+    fn take_queued(
+        &mut self,
+        state: &LoadState<impl Generation>,
+        timestamp: &mut Option<String>,
+    ) -> Option<LoadOutcome> {
         self.queued = false;
         if self.report.loads.is_empty() {
             return None;
         }
+        let correction_only = !self.samples.iter().any(|sample| sample.unpublished);
         for sample in &mut self.samples {
             sample.unpublished = false;
         }
@@ -1286,8 +1291,40 @@ impl PushedFile {
             }
             self.series_held = false;
         }
+        // A late correction can be newer than the token counts on a
+        // copied push. Preserve the poll's queues and pressure clock.
+        if correction_only {
+            if let Some(published) = state
+                .snapshot()
+                .get(self.pusher.url())
+                .filter(|p| rank_mask(p) & !rank_mask(&self.report) != 0)
+            {
+                let mut load = published.clone();
+                for row in &mut load.loads {
+                    if let Some(source) = self.report.loads.iter().find(|r| {
+                        r.dp_rank == row.dp_rank
+                            && r.sampled_at.is_some()
+                            && r.sampled_at == row.sampled_at
+                    }) {
+                        row.num_used_tokens = source.num_used_tokens;
+                        row.max_total_num_tokens = source.max_total_num_tokens;
+                        row.kept_used_tokens_age_ms = source.kept_used_tokens_age_ms;
+                        row.kept_total_tokens_age_ms = source.kept_total_tokens_age_ms;
+                    }
+                }
+                return Some(LoadOutcome::report(Arc::new(load)));
+            }
+        }
         let mut load = self.report.clone();
         self.stamp(&mut load, timestamp);
+        if *self.pusher.connection_mode() == ConnectionMode::Zmq {
+            // Retain the width floor but keep omitted queues and their
+            // dispatch clocks out of routing after a reconnect.
+            let mut samples = self.samples.iter();
+            load.loads
+                .retain(|_| samples.next().is_some_and(|s| !s.verdict_excluded));
+            load.sampled_at = load.loads.iter().filter_map(|r| r.sampled_at).min();
+        }
         Some(LoadOutcome::report(Arc::new(load)))
     }
 
@@ -1457,16 +1494,18 @@ impl RankSample {
         fresh: &SchedulerLoadSnapshot,
         fields: LoadTelemetry,
         at: Instant,
-    ) {
+    ) -> bool {
         let Some(current) = self.pushed_sample_at else {
-            return;
+            return false;
         };
+        let mut changed = false;
         if fields.contains(LoadTelemetry::USED_TOKENS)
             && row.kept.contains(LoadTelemetry::USED_TOKENS)
             && self.used.is_none_or(|old| old.measured() < at)
         {
             row.num_used_tokens = fresh.num_used_tokens;
             self.used = Some(CountTime::pushed(at));
+            changed = true;
             row.kept_used_tokens_age_ms = age_at(&mut self.used, true, current);
         }
         if fields.contains(LoadTelemetry::TOTAL_TOKENS)
@@ -1475,8 +1514,10 @@ impl RankSample {
         {
             row.max_total_num_tokens = fresh.max_total_num_tokens;
             self.total = Some(CountTime::pushed(at));
+            changed = true;
             row.kept_total_tokens_age_ms = age_at(&mut self.total, true, current);
         }
+        changed
     }
 
     /// Splice current pressure without losing a measured poll limit
@@ -2123,11 +2164,12 @@ impl<G: Generation> WorkerMonitor<G> {
         });
         let keep_live = superseded
             || (exclude && slot.is_ok_and(|i| file.samples[i].counts_for_verdict(version)));
+        let mut corrected = false;
         let at = match slot {
             Ok(at) if file.samples[at].keeps_rank(version, false) => return,
             Ok(at) if keep_live => {
                 if !retired && record.dp_rank_count() != Some(0) {
-                    file.samples[at].merge_counts(
+                    corrected = file.samples[at].merge_counts(
                         &mut report.loads[at],
                         &fresh,
                         record.telemetry(),
@@ -2166,7 +2208,9 @@ impl<G: Generation> WorkerMonitor<G> {
                 s.explicit_width = Some((n, sampled_at));
             }
         }
-        if keep_live {
+        let count_only =
+            corrected && stated.is_none_or(|n| n > 0 && n == report.dp_rank_count as usize);
+        if keep_live && !count_only {
             // Ordering pressure against a poll must not discard the
             // first usable width advertisement after a cold start.
             if !retired
@@ -2200,7 +2244,7 @@ impl<G: Generation> WorkerMonitor<G> {
                     floor.max(stated.unwrap_or(0))
                 });
             }
-        } else {
+        } else if !keep_live {
             let stale = retired
                 || file.width.barrier.is_some_and(|b| sampled_at < b)
                 || s.last_pushed_at.is_some_and(|p| sampled_at < p);
@@ -2303,6 +2347,7 @@ impl<G: Generation> WorkerMonitor<G> {
         // A receipt alone cannot replace a newer snapshot containing
         // queues on ranks that have never pushed into this file.
         if keep_live
+            && !corrected
             && !file.queued
             && self
                 .load_snapshot()
@@ -2641,6 +2686,11 @@ impl<G: Generation> WorkerMonitor<G> {
             if (file.width.confirmed_mask | file.width.polled_mask) & !width.mask != 0
                 || (omitted != 0 && file.width.conflict.is_some())
                 || (!unresolved && file.width.dates_departure(&width, omitted != 0))
+                || (!unresolved
+                    && omitted != 0
+                    && file.report.loads.iter().zip(&file.samples).any(|(row, s)| {
+                        omitted & rank_bit(row.dp_rank) != 0 && s.advertised_width() > 0
+                    }))
             {
                 width.mask
             } else {
@@ -2672,6 +2722,16 @@ impl<G: Generation> WorkerMonitor<G> {
             let cache =
                 slot.filter(|&i| native && host.is_none() && load.loads[i].sampled_at.is_some());
             let newer = cache.map_or(newer, |i| native_order(row) > native_order(&load.loads[i]));
+            if width.pinned
+                && newer
+                && cache.is_some_and(|i| {
+                    row.sampled_at == load.loads[i].sampled_at
+                        && row.native_revision > load.loads[i].native_revision
+                })
+                && sample.belongs_to(version)
+            {
+                sample.verdict_excluded = false;
+            }
             let current_native = cache.is_some()
                 && newer
                 && !row.is_placeholder
@@ -2903,14 +2963,13 @@ impl<G: Generation> WorkerMonitor<G> {
                 row.sampled_at.get_or_insert(received);
             }
         }
-        // The cache minimum can belong to a row that the merge
-        // replaced. Date native reports from the surviving rows only.
-        if native && (pushed > 0 || copied_pressure > 0) {
+        // A discarded push cannot date the surviving pressure rows.
+        if pushed > 0 || copied_pressure > 0 {
             load.sampled_at = load.loads.iter().filter_map(|row| row.sampled_at).min();
         }
         // A rejected receipt can flush the file again. An omitted,
         // already published push does not date the new poll.
-        if !stale && (refreshed || (native && pushed > 0)) {
+        if !stale && (refreshed || pushed > 0) {
             // A replay of a mixed file must retain the oldest part of
             // the publication, even when a push arrived during the RPC.
             file.report.sampled_at = if pushed == 0 && !native {
@@ -3297,7 +3356,7 @@ impl<G: Generation> WorkerMonitor<G> {
             .get_mut(worker.url())
             .filter(|f| f.queued && f.pushed_by(worker))?;
         self.unqueue(file);
-        file.take_queued(timestamp)
+        file.take_queued(&self.load_state, timestamp)
     }
 
     /// A join takes its own queued push under the same lock as the flusher.
@@ -3340,7 +3399,7 @@ impl<G: Generation> WorkerMonitor<G> {
             if file.series_held && !self.load_state.is_current_incarnation(worker) {
                 return true;
             }
-            if let Some(report) = file.take_queued(&mut timestamp) {
+            if let Some(report) = file.take_queued(&self.load_state, &mut timestamp) {
                 fresh.push((Arc::clone(worker), report));
             }
             false

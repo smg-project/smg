@@ -1680,6 +1680,37 @@ async fn older_completion_preserves_cancelled_prefill_marker_and_id_reuse_does_n
 }
 
 #[tokio::test]
+async fn cancelling_before_admission_wakes_an_idle_rank() {
+    let (client, mut engines, _ns) = connect_ranks(1, false).await;
+    let engine_id = engines_id(&client, 0);
+    let mut first = client.submit(request_for("first", 0)).await.unwrap();
+    engines[0].recv_request().await.unwrap();
+    send_finish_with_kv(&mut engines[0], "first", 7, 0, 0.55).await;
+    while first.next().await.is_some() {}
+    let (idle, at, revision) = client.engine_load_revision(0).unwrap();
+    assert_eq!(idle.active_kv_usage, Some(0.0));
+    // Cancel an enqueued Add before writer admission, with no queue to drain.
+    client.inner.select_engine(Some(0), "early", PLAIN).unwrap();
+    let mut updates = client.load_updates();
+    client.inner.release_one(
+        &engine_id,
+        "early",
+        Some(RequestProgress {
+            started: false,
+            generated: false,
+        }),
+    );
+    tokio::time::timeout(TIMEOUT, updates.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    let (live, sampled, next) = client.engine_load_revision(0).unwrap();
+    assert_eq!(sampled, at);
+    assert!(next > revision);
+    assert_ne!(live.active_kv_usage, Some(0.0));
+}
+
+#[tokio::test]
 async fn failed_reservation_preserves_confirmed_idle_and_stranger_index_does_not_grow_ranks() {
     let (client, mut engines, _ns) = connect_ranks(1, false).await;
     let engine_id = engines_id(&client, 0);
@@ -2773,6 +2804,18 @@ async fn an_out_of_band_finish_without_a_terminal_output_ends_the_request() {
     let mut stream = client.submit(request_for("req-1", 0)).await.unwrap();
     engine.recv_request().await.unwrap();
 
+    let busy = RequestBatchOutputs {
+        scheduler_stats: Some(SchedulerStats {
+            num_running_reqs: 1,
+            kv_cache_usage: 0.6,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    send_batch_and_wait_kv(&mut engine, &client, busy, 0.6).await;
+    let mut updates = client.load_updates();
+    let (load, sampled, before) = client.engine_load_revision(0).unwrap();
+    assert_eq!(load.num_running, 1);
     let outputs = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
         engine_index: 0,
         outputs: Vec::new(),
@@ -2796,6 +2839,44 @@ async fn an_out_of_band_finish_without_a_terminal_output_ends_the_request() {
         !client.inner.routing.lock().has_inflight("req-1"),
         "the out-of-band finish should free the request's slot"
     );
+    tokio::time::timeout(TIMEOUT, updates.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    let (load, after, revision) = client.engine_load_revision(0).unwrap();
+    assert_eq!(load.num_running, 0);
+    assert_eq!(sampled, after);
+    assert!(revision > before);
+}
+
+#[tokio::test]
+async fn admitting_an_abort_wakes_subscribers_for_a_cached_idle_report() {
+    let (client, mut engines, _ns) = connect_ranks(1, false).await;
+    let id = engines_id(&client, 0);
+    let (_, seq) = client
+        .inner
+        .select_engine(Some(0), "cached", PLAIN)
+        .unwrap();
+    client.inner.mark_admitted(&id, "cached", seq, 0);
+    let rec = client.inner.release_one(&id, "cached", STARTED);
+    let admitted = Instant::now();
+    client.inner.mark_abort_queued(&id, "cached", rec, admitted);
+    // The report arrives while the writer publishes the abort admission.
+    send_idle_kv(&mut engines[0], &client, 0.55).await;
+    let mut updates = client.load_updates();
+    let (load, sampled, before) = client.engine_load_revision(0).unwrap();
+    assert_ne!(load.active_kv_usage, Some(0.0));
+    client
+        .inner
+        .mark_abort_admitted(&id, "cached", rec, admitted);
+    tokio::time::timeout(TIMEOUT, updates.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    let (load, after, revision) = client.engine_load_revision(0).unwrap();
+    assert_eq!(load.active_kv_usage, Some(0.0));
+    assert_eq!(sampled, after);
+    assert!(revision > before);
 }
 
 /// A terminal output names its request's finish by itself: with no

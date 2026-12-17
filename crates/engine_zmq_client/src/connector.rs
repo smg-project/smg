@@ -1601,25 +1601,29 @@ impl<P: EngineProtocol> ClientInner<P> {
         let Some(rank) = routing.ranks.get_mut(&index) else {
             return AbortRecorded::None;
         };
+        let was_idle = rank.idle == Idle::Confirmed;
         let mut recorded = AbortRecorded::None;
         if let Some(entry) = rank.inflight.remove(request_id) {
             if let Some(progress) = progress {
                 recorded = rank.record_abort(request_id, entry, progress, Instant::now());
             }
         }
-        if rank.inflight.is_empty() {
-            let restoring_idle = progress.is_none() && rank.idle == Idle::AwaitingReservation;
-            if restoring_idle {
-                rank.confirm_idle();
-            }
+        let empty = rank.inflight.is_empty();
+        if empty && progress.is_none() && rank.idle == Idle::AwaitingReservation {
+            rank.confirm_idle();
+        }
+        // Cancellation before writer admission can revoke the idle override
+        // even when the scheduler already reported an empty queue.
+        let mut changed = was_idle != (rank.idle == Idle::Confirmed);
+        if empty {
             if let Some(ReceivedLoad { load, .. }) = routing.load.get_mut(&index) {
-                let changed = restoring_idle || !queue_drained(load);
+                changed |= !queue_drained(load);
                 zero_queue_counts(load);
-                drop(routing);
-                if changed {
-                    self.load_changed.send_replace(());
-                }
             }
+        }
+        drop(routing);
+        if changed {
+            self.load_changed.send_replace(());
         }
         recorded
     }
