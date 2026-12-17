@@ -98,9 +98,36 @@ impl InklingAudioEncoderParams {
     }
 }
 
-/// The frames of a clip run through the FFT so many at a time: the chunk's
-/// complex frames stay in cache and one FFT call covers them all.
-const FRAMES_PER_CHUNK: usize = 32;
+/// Frames run through one FFT batch and mel dot product at a time.
+const FRAMES_PER_CHUNK: usize = 16;
+
+/// Sixteen frame lanes for one FFT bin, aligned to a cache line for AVX2.
+#[derive(Clone, Copy)]
+#[repr(align(64))]
+struct ChunkFrames([f32; FRAMES_PER_CHUNK]);
+
+/// Loop-invariant quantization bounds for `dmel_bins_into`.
+#[derive(Clone, Copy)]
+struct DmelQuant {
+    active: bool,
+    min_value: f64,
+    max_value: f64,
+    span: f64,
+    max_bin: f64,
+}
+
+impl DmelQuant {
+    fn from_params(params: &InklingAudioEncoderParams) -> Self {
+        let span = params.dmel_max_value - params.dmel_min_value;
+        Self {
+            active: params.num_dmel_bins > 1 && (span > 0.0 || span.is_nan()),
+            min_value: params.dmel_min_value,
+            max_value: params.dmel_max_value,
+            span,
+            max_bin: params.num_dmel_bins.saturating_sub(1) as f64,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct InklingAudioProcessor {
@@ -133,9 +160,8 @@ impl InklingAudioProcessor {
     }
 
     /// The dMel bin ids of a batch of decoded clips, `[tokens, n_mels]` over
-    /// the clips in order. The clips are borrowed: each is copied once, into
-    /// the batch's padded buffer, where the RMS floor is applied; a clip at
-    /// another rate is resampled into a buffer of its own first.
+    /// the clips in order. Clips at the frontend rate are windowed directly
+    /// from their borrowed samples; other rates are resampled first.
     pub fn preprocess_decoded_clips(
         &self,
         clips: &[&DecodedAudio],
@@ -160,12 +186,8 @@ impl InklingAudioProcessor {
         let values = total_tokens.checked_mul(n_mels).ok_or_else(|| {
             TransformError::ShapeError("Inkling dMel bin count overflow".to_string())
         })?;
-        let max_samples = waveforms
-            .iter()
-            .map(|waveform| waveform.len())
-            .max()
-            .unwrap_or(0);
-        let mut scratch = DmelScratch::new(frontend, max_samples);
+        validate_rms_floor(self.params.audio_rms_norm_floor)?;
+        let mut scratch = DmelScratch::new(frontend);
         let mut all_bins = vec![0.0_f32; values];
         let mut token_counts = Vec::with_capacity(clips.len());
         let mut item_sizes = Vec::with_capacity(clips.len());
@@ -202,7 +224,7 @@ impl InklingAudioProcessor {
         let waveform = self.at_frontend_rate(decoded)?;
         let frames = frontend.frame_count(waveform.len());
         let n_mels = self.params.n_mels;
-        let mut scratch = DmelScratch::new(frontend, waveform.len());
+        let mut scratch = DmelScratch::new(frontend);
         let mut bins = vec![0.0_f32; frames * n_mels];
         frontend.dmel_bins_into(&waveform, &self.params, &mut scratch, &mut bins)?;
         Array2::from_shape_vec((frames, n_mels), bins).map_err(|e| {
@@ -275,16 +297,21 @@ fn exact_sample_count(value: f64, name: &str) -> Result<usize, TransformError> {
     Ok(rounded as usize)
 }
 
-fn normalize_audio_rms(samples: &mut [f32], floor: f64) -> Result<(), TransformError> {
+fn validate_rms_floor(floor: f64) -> Result<(), TransformError> {
     if !floor.is_finite() || floor < 0.0 {
         return Err(TransformError::ShapeError(format!(
             "audio_rms_norm_floor must be finite and non-negative, got {floor}"
         )));
     }
-    if floor == 0.0 {
-        return Ok(());
-    }
+    Ok(())
+}
 
+/// Returns the RMS floor multiplier when `samples` is non-zero and below `floor`.
+fn rms_norm_scale(samples: &[f32], floor: f64) -> Result<Option<f64>, TransformError> {
+    validate_rms_floor(floor)?;
+    if floor == 0.0 {
+        return Ok(None);
+    }
     let mean_square = samples
         .iter()
         .map(|&sample| {
@@ -295,12 +322,10 @@ fn normalize_audio_rms(samples: &mut [f32], floor: f64) -> Result<(), TransformE
         / samples.len() as f64;
     let rms = mean_square.sqrt();
     if rms > 0.0 && rms < floor {
-        let scale = floor / rms;
-        for sample in samples {
-            *sample = (f64::from(*sample) * scale) as f32;
-        }
+        Ok(Some(floor / rms))
+    } else {
+        Ok(None)
     }
-    Ok(())
 }
 
 /// What the dMel frontend needs beside the samples, built once per
@@ -330,22 +355,22 @@ impl fmt::Debug for DmelFrontend {
     }
 }
 
-/// The buffers one batch reuses for every clip: the padded waveform, a chunk
-/// of complex frames, the FFT's own scratch and the chunk's magnitudes.
+/// Fixed-size chunk buffers reused across clips: complex FFT frames, FFT
+/// scratch, one magnitude row, and column-major bin magnitudes.
 struct DmelScratch {
-    padded: Vec<f32>,
     frames: Vec<Complex32>,
     fft_scratch: Vec<Complex32>,
-    magnitudes: Vec<f32>,
+    row_mag: Vec<f32>,
+    mag_cols: Vec<ChunkFrames>,
 }
 
 impl DmelScratch {
-    fn new(frontend: &DmelFrontend, max_samples: usize) -> Self {
+    fn new(frontend: &DmelFrontend) -> Self {
         Self {
-            padded: Vec::with_capacity(frontend.padding(max_samples).1),
             frames: vec![Complex32::new(0.0, 0.0); FRAMES_PER_CHUNK * frontend.n_fft],
             fft_scratch: vec![Complex32::new(0.0, 0.0); frontend.fft.get_inplace_scratch_len()],
-            magnitudes: vec![0.0_f32; FRAMES_PER_CHUNK * frontend.fft_bins],
+            row_mag: vec![0.0_f32; frontend.fft_bins],
+            mag_cols: vec![ChunkFrames([0.0; FRAMES_PER_CHUNK]); frontend.fft_bins],
         }
     }
 }
@@ -411,13 +436,8 @@ impl DmelFrontend {
         scratch: &mut DmelScratch,
         out: &mut [f32],
     ) -> Result<(), TransformError> {
+        let rms_scale = rms_norm_scale(samples, params.audio_rms_norm_floor)?;
         let (left_pad, padded_len) = self.padding(samples.len());
-        scratch.padded.clear();
-        scratch.padded.resize(padded_len, 0.0);
-        let region = &mut scratch.padded[left_pad..left_pad + samples.len()];
-        region.copy_from_slice(samples);
-        normalize_audio_rms(region, params.audio_rms_norm_floor)?;
-
         let n_fft = self.n_fft;
         let fft_bins = self.fft_bins;
         let n_mels = params.n_mels;
@@ -429,63 +449,215 @@ impl DmelFrontend {
                 frame_count * n_mels
             )));
         }
+        let quant = DmelQuant::from_params(params);
+        if params.dmel_min_value <= params.dmel_max_value && !quant.active {
+            out.fill(0.0);
+            return Ok(());
+        }
         let mut frame = 0;
         while frame < frame_count {
             let count = FRAMES_PER_CHUNK.min(frame_count - frame);
-            for k in 0..count {
-                let start = (frame + k) * self.hop_length;
-                let (windowed, rest) =
-                    scratch.frames[k * n_fft..(k + 1) * n_fft].split_at_mut(self.window_size);
-                for (slot, (&sample, &weight)) in windowed.iter_mut().zip(
-                    scratch.padded[start..start + self.window_size]
-                        .iter()
-                        .zip(&self.window),
-                ) {
-                    *slot = Complex32::new(sample * weight, 0.0);
-                }
-                rest.fill(Complex32::new(0.0, 0.0));
-            }
-            self.fft.process_with_scratch(
-                &mut scratch.frames[..count * n_fft],
-                &mut scratch.fft_scratch,
+            let chunk_frames = &mut scratch.frames[..count * n_fft];
+            window_chunk(
+                samples,
+                left_pad,
+                rms_scale,
+                self.hop_length,
+                &self.window,
+                n_fft,
+                frame,
+                chunk_frames,
             );
-            for k in 0..count {
-                let spectrum = &scratch.frames[k * n_fft..k * n_fft + fft_bins];
-                let magnitudes = &mut scratch.magnitudes[k * fft_bins..(k + 1) * fft_bins];
-                for (magnitude, bin) in magnitudes.iter_mut().zip(spectrum) {
-                    *magnitude = (bin.re.mul_add(bin.re, bin.im * bin.im)).max(1e-10).sqrt();
-                }
-            }
-            // The mel product over each filter's band: a zero weight adds
-            // nothing to a finite magnitude, so the band's sum is the full
-            // row's sum, bit for bit. Where a magnitude overflowed, a zero
-            // weight times infinity is NaN and the full row keeps it.
-            for k in 0..count {
-                let magnitudes = &scratch.magnitudes[k * fft_bins..(k + 1) * fft_bins];
-                let finite = magnitudes.iter().all(|magnitude| magnitude.is_finite());
-                let row = &mut out[(frame + k) * n_mels..(frame + k + 1) * n_mels];
-                for (mel, slot) in row.iter_mut().enumerate() {
-                    let (first, last) = if finite {
-                        self.bands[mel]
-                    } else {
-                        (0, fft_bins)
-                    };
-                    let weights = &self.filters[mel * fft_bins + first..mel * fft_bins + last];
-                    let mut value = 0.0_f32;
-                    for (weight, magnitude) in weights.iter().zip(&magnitudes[first..last]) {
-                        value += weight * magnitude;
-                    }
-                    let log_mel = f64::from(value.max(1e-10).log10())
-                        .clamp(params.dmel_min_value, params.dmel_max_value);
-                    *slot = quantize_dmel(log_mel, params) as f32;
-                }
-            }
+            self.fft
+                .process_with_scratch(chunk_frames, &mut scratch.fft_scratch);
+            mag_and_dmel_chunk(
+                chunk_frames,
+                &mut scratch.row_mag[..fft_bins],
+                &mut scratch.mag_cols[..fft_bins],
+                &self.filters,
+                &self.bands,
+                n_fft,
+                quant,
+                &mut out[frame * n_mels..(frame + count) * n_mels],
+            );
             frame += count;
         }
         Ok(())
     }
 }
 
+/// Windows `frames_out.len() / n_fft` frames directly from `samples` with zero
+/// padding outside `[left_pad, left_pad + samples.len())`.
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+fma"))
+)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "window geometry and output slice are passed flat to keep the AVX2 clone self-contained"
+)]
+fn window_chunk(
+    samples: &[f32],
+    left_pad: usize,
+    rms_scale: Option<f64>,
+    hop_length: usize,
+    window: &[f32],
+    n_fft: usize,
+    frame_start: usize,
+    frames_out: &mut [Complex32],
+) {
+    let window_size = window.len();
+    for (k, frame_dst) in frames_out.chunks_exact_mut(n_fft).enumerate() {
+        let start = (frame_start + k) * hop_length;
+        let (windowed, rest) = frame_dst.split_at_mut(window_size);
+        if let Some(src) = start
+            .checked_sub(left_pad)
+            .and_then(|offset| samples.get(offset..offset.checked_add(window_size)?))
+        {
+            if let Some(scale) = rms_scale {
+                for (slot, (&sample, &weight)) in windowed.iter_mut().zip(src.iter().zip(window)) {
+                    let scaled = (f64::from(sample) * scale) as f32;
+                    *slot = Complex32::new(scaled * weight, 0.0);
+                }
+            } else {
+                for (slot, (&sample, &weight)) in windowed.iter_mut().zip(src.iter().zip(window)) {
+                    *slot = Complex32::new(sample * weight, 0.0);
+                }
+            }
+        } else {
+            let lead = left_pad.saturating_sub(start).min(window_size);
+            windowed[..lead].fill(Complex32::new(0.0, 0.0));
+            if lead < window_size {
+                let sample_start = (start + lead) - left_pad;
+                let avail = samples
+                    .len()
+                    .saturating_sub(sample_start)
+                    .min(window_size - lead);
+                let src = &samples[sample_start..sample_start + avail];
+                let win = &window[lead..lead + avail];
+                let dst = &mut windowed[lead..lead + avail];
+                if let Some(scale) = rms_scale {
+                    for (slot, (&sample, &weight)) in dst.iter_mut().zip(src.iter().zip(win)) {
+                        let scaled = (f64::from(sample) * scale) as f32;
+                        *slot = Complex32::new(scaled * weight, 0.0);
+                    }
+                } else {
+                    for (slot, (&sample, &weight)) in dst.iter_mut().zip(src.iter().zip(win)) {
+                        *slot = Complex32::new(sample * weight, 0.0);
+                    }
+                }
+                windowed[lead + avail..].fill(Complex32::new(0.0, 0.0));
+            }
+        }
+        if !rest.is_empty() {
+            rest.fill(Complex32::new(0.0, 0.0));
+        }
+    }
+}
+
+/// Computes exact `mul_add` magnitudes, band-trimmed mel products, log10, and
+/// dMel quantization for up to `FRAMES_PER_CHUNK` FFT frames.
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+fma"))
+)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "scratch slices, filter bank, and quantization bounds stay flat for the AVX2+FMA clone"
+)]
+fn mag_and_dmel_chunk(
+    frames: &[Complex32],
+    row_mag: &mut [f32],
+    mag_cols: &mut [ChunkFrames],
+    filters: &[f32],
+    bands: &[(usize, usize)],
+    n_fft: usize,
+    quant: DmelQuant,
+    out_chunk: &mut [f32],
+) {
+    let n_mels = bands.len();
+    let fft_bins = n_fft / 2 + 1;
+    let count = (frames.len() / n_fft).min(FRAMES_PER_CHUNK);
+    debug_assert!(
+        row_mag.len() >= fft_bins
+            && mag_cols.len() >= fft_bins
+            && out_chunk.len() == count * n_mels
+    );
+    let (Some(row_mag), Some(mag_cols)) =
+        (row_mag.get_mut(..fft_bins), mag_cols.get_mut(..fft_bins))
+    else {
+        return;
+    };
+
+    let mut chunk_finite = true;
+    for (k, frame_bins) in frames.chunks_exact(n_fft).take(count).enumerate() {
+        for (slot, bin) in row_mag.iter_mut().zip(&frame_bins[..fft_bins]) {
+            *slot = bin.re.mul_add(bin.re, bin.im * bin.im).max(1e-10).sqrt();
+        }
+        chunk_finite &= row_mag.iter().fold(true, |ok, &m| ok & m.is_finite());
+        for (col, &m) in mag_cols.iter_mut().zip(row_mag.iter()) {
+            col.0[k] = m;
+        }
+    }
+    if count < FRAMES_PER_CHUNK {
+        for col in mag_cols.iter_mut() {
+            col.0[count..].fill(0.0);
+        }
+    }
+
+    let (min_v, max_v, span, max_bin) =
+        (quant.min_value, quant.max_value, quant.span, quant.max_bin);
+    for (mel, &band) in bands.iter().enumerate() {
+        // Full-row fallback keeps `0.0 * inf = NaN` without changing finite lanes.
+        let (first, last) = if chunk_finite { band } else { (0, fft_bins) };
+        let (Some(weights), Some(cols)) = (
+            filters.get(mel * fft_bins + first..mel * fft_bins + last),
+            mag_cols.get(first..last),
+        ) else {
+            continue;
+        };
+        let mut acc = ChunkFrames([0.0_f32; FRAMES_PER_CHUNK]);
+        for (&weight, col) in weights.iter().zip(cols) {
+            for (sum, &m) in acc.0.iter_mut().zip(&col.0) {
+                *sum += weight * m;
+            }
+        }
+        let mut logs = [0.0_f64; FRAMES_PER_CHUNK];
+        for (dst, &value) in logs[..count].iter_mut().zip(&acc.0[..count]) {
+            *dst = f64::from(value.max(1e-10).log10()).clamp(min_v, max_v);
+        }
+        let mut quantized = [0.0_f32; FRAMES_PER_CHUNK];
+        if quant.active {
+            if min_v.is_finite() && max_v.is_finite() && span.is_finite() && max_bin <= 16_777_216.0
+            {
+                for (dst, &log_mel) in quantized.iter_mut().zip(&logs) {
+                    let scaled = (log_mel - min_v) / span * max_bin;
+                    *dst = ((scaled - 0.5).ceil().clamp(0.0, max_bin) + 0.0) as f32;
+                }
+            } else {
+                for (dst, &log_mel) in quantized.iter_mut().zip(&logs) {
+                    let scaled = (log_mel - min_v) / span * max_bin;
+                    *dst = (scaled - 0.5).ceil().clamp(0.0, max_bin) as usize as f32;
+                }
+            }
+        }
+        for (row, &bin) in out_chunk.chunks_exact_mut(n_mels).zip(&quantized[..count]) {
+            row[mel] = bin;
+        }
+    }
+}
+
+#[cfg(test)]
+fn normalize_audio_rms(samples: &mut [f32], floor: f64) -> Result<(), TransformError> {
+    if let Some(scale) = rms_norm_scale(samples, floor)? {
+        for sample in samples {
+            *sample = (f64::from(*sample) * scale) as f32;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 fn quantize_dmel(value: f64, params: &InklingAudioEncoderParams) -> usize {
     if params.num_dmel_bins <= 1 {
         return 0;
