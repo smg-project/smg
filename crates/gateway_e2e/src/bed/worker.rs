@@ -22,6 +22,19 @@ pub struct Worker {
     pub(super) admin: String,
     /// The worker's name in its own process, which the admin API calls it by.
     pub(super) listener: String,
+    /// The cell's worker specification and reserved ports, kept for `restart`.
+    pub(super) place: WorkerPlace,
+    /// Whether the worker is currently listed on the gateways.
+    pub(super) listed: bool,
+    /// Generation requests counted before earlier restarts of this worker.
+    pub(super) prior_received: u64,
+}
+
+impl Worker {
+    /// Whether the worker is currently listed on the gateways.
+    pub(crate) fn is_listed(&self) -> bool {
+        self.listed
+    }
 }
 
 impl Bed {
@@ -31,7 +44,7 @@ impl Bed {
         places: &[WorkerPlace],
         deadline: Instant,
     ) -> Result<()> {
-        let (dir, client) = (self.dir.clone(), self.client.clone());
+        let dir = self.dir.clone();
         let mut started = Vec::with_capacity(places.len());
         for place in places {
             let command = mock_worker(&self.paths.mock_worker, &place.spec, place.ports);
@@ -43,20 +56,30 @@ impl Bed {
                 url: format!("{scheme}://{HOST}:{worker_port}"),
                 admin: format!("http://{HOST}:{admin_port}"),
                 listener: format!("{scheme}:{worker_port}"),
+                place: place.clone(),
+                listed: true,
+                prior_received: 0,
             });
         }
         self.workers.extend(started.iter().cloned());
         for worker in started {
-            // A mock worker lists a listener only once it has bound the worker's port.
-            let ops = format!("{}/admin/ops/all", worker.admin);
-            let own = |ops: &str| lists(ops, &worker.listener);
-            self.until_ready(&client, &ops, deadline, own).await?;
-            // A gRPC worker has no HTTP health route: its listing is its readiness.
-            if worker.url.starts_with("http:") {
-                let health = format!("{}/health", worker.url);
-                self.until_ready(&client, &health, deadline, |_| true)
-                    .await?;
-            }
+            self.wait_worker(&worker, deadline).await?;
+        }
+        Ok(())
+    }
+
+    /// Waits by `deadline` until `worker`'s admin API lists its listener and its HTTP health route answers.
+    pub(super) async fn wait_worker(&mut self, worker: &Worker, deadline: Instant) -> Result<()> {
+        let client = self.client.clone();
+        // A mock worker lists a listener only once it has bound the worker's port.
+        let ops = format!("{}/admin/ops/all", worker.admin);
+        let own = |ops: &str| lists(ops, &worker.listener);
+        self.until_ready(&client, &ops, deadline, own).await?;
+        // A gRPC worker has no HTTP health route: its listing is its readiness.
+        if worker.url.starts_with("http:") {
+            let health = format!("{}/health", worker.url);
+            self.until_ready(&client, &health, deadline, |_| true)
+                .await?;
         }
         Ok(())
     }
@@ -69,37 +92,68 @@ impl Bed {
             .ok_or_else(|| anyhow!("the bed has no worker `{name}`"))
     }
 
+    pub(super) fn worker_mut(&mut self, name: &str) -> Result<&mut Worker> {
+        self.workers
+            .iter_mut()
+            .find(|worker| worker.name == name)
+            .ok_or_else(|| anyhow!("the bed has no worker `{name}`"))
+    }
+
     /// The cell's name of the worker the gateway names in an answer's
     /// routed-worker header.
     pub fn name_of(&self, routed: &str) -> Option<&str> {
-        let routed = routed.trim_end_matches('/');
-        self.workers
-            .iter()
-            .find(|worker| worker.url == routed)
-            .map(|worker| worker.name.as_str())
+        name_of_url(
+            self.workers
+                .iter()
+                .map(|worker| (worker.name.as_str(), worker.url.as_str())),
+            routed,
+        )
     }
 
     /// Makes a worker state `load` in its reports from now on. The worker
     /// refuses a field it does not take.
     pub async fn state_load(&self, client: &Client, worker: &Worker, load: &Value) -> Result<()> {
-        let url = format!("{}/admin/load/{}", worker.admin, worker.listener);
-        http::post_json(client, &url, load).await.map(drop)
+        post_load(client, &worker.admin, &worker.listener, load).await
     }
 
     /// How many generation requests a worker says it received, whoever sent
-    /// them.
+    /// them, across any restarts in this bed.
     pub async fn received(&self, client: &Client, worker: &Worker) -> Result<u64> {
         let url = format!("{}/admin/ops/all", worker.admin);
         let ops = http::get_json(client, &url).await?;
         let count = rows(&ops)
             .find(|row| row["worker"] == worker.listener.as_str())
             .and_then(|row| row["requests"].as_u64());
-        count.ok_or_else(|| anyhow!("{url} states no count of {}", worker.listener))
+        let current =
+            count.ok_or_else(|| anyhow!("{url} states no count of {}", worker.listener))?;
+        Ok(worker.prior_received + current)
     }
 }
 
+/// The cell's name of the worker at `routed`.
+pub(crate) fn name_of_url<'a>(
+    mut workers: impl Iterator<Item = (&'a str, &'a str)>,
+    routed: &str,
+) -> Option<&'a str> {
+    let routed = routed.trim_end_matches('/');
+    workers
+        .find(|(_, url)| *url == routed)
+        .map(|(name, _)| name)
+}
+
+/// Posts `load` to a mock worker's admin load endpoint for `listener`.
+pub(crate) async fn post_load(
+    client: &Client,
+    admin: &str,
+    listener: &str,
+    load: &Value,
+) -> Result<()> {
+    let url = format!("{admin}/admin/load/{listener}");
+    http::post_json(client, &url, load).await.map(drop)
+}
+
 /// Whether a mock worker's admin API lists the listener called `listener`.
-fn lists(ops: &str, listener: &str) -> bool {
+pub(crate) fn lists(ops: &str, listener: &str) -> bool {
     serde_json::from_str::<Value>(ops)
         .is_ok_and(|ops| rows(&ops).any(|row| row["worker"] == listener))
 }
@@ -117,7 +171,7 @@ fn scheme(worker: &cell::Worker) -> &'static str {
 /// The command of the mock worker `program` for a worker of a cell, on
 /// loopback, a port of its wire and an admin port: the harness's own words,
 /// then the worker's.
-fn mock_worker(program: &Path, worker: &cell::Worker, ports: (u16, u16)) -> Command {
+pub(super) fn mock_worker(program: &Path, worker: &cell::Worker, ports: (u16, u16)) -> Command {
     let port = ports.0.to_string();
     let mut command = Command::new(program);
     command.args(["--host", HOST]);

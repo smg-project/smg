@@ -1,41 +1,28 @@
-//! The classic rows of a pair's placement: a prefill pool and a decode
-//! pool, the policy each side runs under, whether shedding is on, and a
-//! number of requests. Each worker has the requests a router holds on it,
-//! its state as the all-vetoed rows name it, and the transport its
-//! registration names: two workers pair when their transports are equal or
-//! one of them names none. A decode may report a running window with the
-//! rooms of it the decode admission has claimed, and a row may run behind
-//! the prefill admission, which lets one prefill hold a bound of requests.
-//! A worker that is not on the sheet's one runtime names its own, a second
-//! known runtime or none: two workers of two known runtimes never pair, on
-//! either wire, because the recorder builds its index under the lenient
-//! pairing mode, which refuses a known runtime difference. A row placed on
-//! the wire that carries one runtime's request (`grpc`) pairs a prefill of
-//! a known runtime first with its partners on that runtime
-//! ([`FirstPartners`]).
+//! The classic rows of a pair's placement: a prefill pool and a decode pool, the policy each side
+//! runs under, whether shedding is on, and a number of requests.
 //!
-//! A row's requests are placed one after another and none changes what the
-//! router holds. An answer is the pair, the prefill's place in its list and
-//! then the decode's, or no pair with the role the gateway named and why.
-//! A drawn row counts how often each pair took its one request.
-//!
-//! The replay asks the pair's decision of the engine a document builds:
-//! each side under its preset, the binding's word for a pool vetoed on
-//! every worker, and each worker's bits as a host writes them. A host
-//! answers two lists of which one is empty over no worker, and names the
-//! side of the list that holds none, the prefills' first; so does the
-//! replay. Of a refusal the replay holds why and the role: a shed names
-//! the stage that left nobody and the side it left with nobody
-//! ([`Shed::side`](smg_grand_central::engine::Shed::side)), and the
-//! gateway the pool its search failed on.
-//!
-//! On the overloaded rows in `overload_pairs` the profiles' draws
-//! replace the gateway's selection by load.
-//!
-//! A row's pair classes are numbered by the replay from the row itself
-//! ([`pairing`]). A sheet replays a second way over the classes a
-//! controller derives for the same workers, by the store's pairing rule
-//! ([`replay_rows_by_rule`]).
+//! - A worker has the requests a router holds on it, its state as the all-vetoed rows name it, and
+//!   the transport its registration names. Two workers pair when their transports are equal or one
+//!   of them names none.
+//! - A decode may report a running window with the rooms of it the decode admission has claimed. A
+//!   row may run behind the prefill admission, which lets one prefill hold a bound of requests.
+//! - A worker not on the sheet's one runtime names its own, a second known runtime or none. Two
+//!   workers of two known runtimes never pair, on either wire, because the recorder builds its
+//!   index under the lenient pairing mode, which refuses a known runtime difference. A row placed
+//!   on the wire that carries one runtime's request (`grpc`) pairs a prefill of a known runtime
+//!   first with its partners on that runtime ([`FirstPartners`]).
+//! - A row's requests are placed one after another and none changes what the router holds.
+//! - The replay asks the decision of the engine a document builds: each side under its preset, the
+//!   binding's word for a pool vetoed on every worker, and each worker's bits as a host writes
+//!   them. A host answers two lists of which one is empty over no worker and names the side of the
+//!   list that holds none, the prefills' first; so does the replay.
+//! - Of a refusal the replay holds why and the role: a shed names the stage that left nobody and
+//!   the side it left with nobody ([`Shed::side`](smg_grand_central::engine::Shed::side)), and the
+//!   gateway the pool its search failed on. On the overloaded rows in `overload_pairs` the
+//!   profiles' draws replace the gateway's selection by load.
+//! - Pair classes are numbered by the replay from the row itself ([`pairing`]); a sheet replays a
+//!   second way over the classes a controller derives by the store's pairing rule
+//!   ([`replay_rows_by_rule`]).
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -55,9 +42,8 @@ use crate::{same_shares, shares};
 /// What a sheet's head names these rows.
 pub const POLICY: &str = "pair-select";
 
-/// The policy that takes the fewest requests in flight, with no draw and no
-/// state, in the gateway's spelling: a row that must replay pick for pick
-/// runs a side under it.
+/// The policy that takes the fewest requests in flight, with no draw and no state, in the
+/// gateway's spelling: a row that must replay pick for pick runs a side under it.
 const FEWEST: &str = "power_of_two:least_requests";
 
 /// What the router holds of a worker besides its requests.
@@ -225,12 +211,11 @@ struct Classes<'a> {
     first: FirstPartners<'a>,
 }
 
-/// The pair classes of a row: each prefill is a class of its own, each
-/// decode a class numbered as the prefills' lists first name it (`0` for a
-/// decode no prefill pairs with), and the table's two slices follow. The
-/// last two slices are each prefill's first partners, laid out as the
-/// table's: its partners on its own known runtime, on the wire that carries
-/// one runtime's request. They are empty where no prefill has one.
+/// The pair classes of a row: each prefill is a class of its own, each decode a class numbered
+/// as the prefills' lists first name it (`0` for a decode no prefill pairs with), and the table's
+/// two slices. The last two slices are each prefill's first partners, laid out as the table's: its
+/// partners on its own known runtime, on the wire that carries one runtime's request. They are
+/// empty where no prefill has one.
 struct Pairing {
     prefill_classes: Vec<u32>,
     decode_classes: Vec<u32>,
@@ -251,11 +236,10 @@ impl Pairing {
     }
 }
 
-/// The pair classes of a row as a controller derives them: the store's
-/// pairing rule ([`PairClasses::derive`]) over what the row states of each
-/// worker, the wire it is placed on, its runtime and its transport, under
-/// the lenient mode the recorder builds its index under. Nothing of the
-/// replay's own numbering is read ([`pairing`]).
+/// The pair classes of a row as a controller derives them: the store's pairing rule
+/// ([`PairClasses::derive`]) over what the row states of each worker, the wire it is placed on, its
+/// runtime and its transport, under the lenient mode the recorder builds its index under. It reads
+/// nothing of the replay's own numbering ([`pairing`]).
 fn derived(row: &Row) -> PartnerClasses {
     fn members<'a>(
         pool: &'a [Worker],
@@ -386,8 +370,7 @@ fn run(row: &Row, engine: &Engine, draw: u64, classes: &Classes<'_>) -> Result<V
     first
         .within(&table)
         .map_err(|clause| format!("the row's first partners: {clause}"))?;
-    // One side alone is no pair: a host answers such lists over no worker.
-    // The engine then reads neither list and names the prefills' side, and
+    // One side alone is no pair. The engine then reads neither list and names the prefills' side;
     // the host names the decodes' where the prefills hold a record.
     let alone = prefills.is_empty() || decodes.is_empty();
     let no_decode = alone && !prefills.is_empty();
@@ -436,10 +419,8 @@ pub(super) enum Replayed {
     Counts(Vec<(Here, u32)>),
 }
 
-/// The row replayed in the form its outcome was recorded in, or the words
-/// this crate refuses its form in. Its pair classes are the replay's own
-/// numbering of the row, or the pairing rule's where `by_rule` is set
-/// ([`derived`]).
+/// The row replayed in the form its outcome was recorded in, or the words this crate refuses
+/// its form in. `by_rule` takes its pair classes from [`derived`] instead of [`pairing`].
 fn replayed(row: &Row, by_rule: bool) -> Result<Replayed, String> {
     let engine = engine(row)?;
     let (own, ruled);
@@ -507,9 +488,8 @@ pub(super) fn differences(
                 .collect()
         }
         (Outcome::Counts { draws, pairs }, Replayed::Counts(here)) => {
-            // A sheet may record a row over more draws than its replay
-            // makes. The bound is then the one of two samples of the
-            // replay's size.
+            // A sheet may record a row over more draws than its replay makes; the bound is
+            // then the one of two samples of the replay's size.
             let made: u32 = here.iter().map(|&(_, count)| count).sum();
             let listed = |answer: &Here| {
                 let pair = |&(prefill, decode, _): &(usize, usize, u32)| {
@@ -557,9 +537,8 @@ pub fn replay_rows(text: &str, source: &str) -> (usize, Vec<String>) {
     replay_by(text, source, false)
 }
 
-/// [`replay_rows`] over the pair classes a controller derives for each
-/// row's workers by the store's pairing rule ([`derived`]), where that
-/// replay numbers them from the row itself.
+/// [`replay_rows`] over the pair classes a controller derives ([`derived`]), where that replay
+/// numbers them from the row itself.
 pub fn replay_rows_by_rule(text: &str, source: &str) -> (usize, Vec<String>) {
     replay_by(text, source, true)
 }
@@ -587,20 +566,17 @@ fn replay_by(text: &str, source: &str, by_rule: bool) -> (usize, Vec<String>) {
     (sheet.rows.len(), defects)
 }
 
-/// Two recorded rows replay as recorded where the pair's decision once
-/// answered apart, and both are inline rows, so a run that reads no sheet
-/// holds them. In the first the only ready prefill's partners are all over
-/// their thresholds beside a free decode of another transport: the decode
-/// pool is not wholly over its thresholds, and the gateway answers
-/// unavailable, for the decode's role. In the second every prefill is over
-/// its thresholds under a policy that weighs load against cache affinity
-/// itself, and every decode is down: the gateway judges the prefill pool
-/// as it stood before its lift, and refuses for the prefill's role
-/// (`pair_pass` in `model_gateway/src/routers/common/placement.rs`, where
-/// no prefill is open). The pair's decision asks that selection's one
-/// question behind its prefill side's shed: it sheds as saturated where
-/// the list judged is wholly over its thresholds, under a binding that
-/// sheds, and names that list's side.
+/// Two inline rows replay as recorded where the pair's decision once answered apart:
+/// - the only ready prefill's partners are all over beside a free decode of another transport: the
+///   decode pool is not wholly over its thresholds, and the gateway answers unavailable, for the
+///   decode's role;
+/// - every prefill is over its thresholds under a policy that weighs load against cache affinity
+///   itself, and every decode is down: the gateway judges the prefill pool as it stood before its
+///   lift and refuses for the prefill's role (`pair_pass` in
+///   `model_gateway/src/routers/common/placement.rs`, where no prefill is open). The pair's
+///   decision asks that selection's one question behind its prefill side's shed: it sheds as
+///   saturated where the list judged is wholly over its thresholds, under a binding that sheds,
+///   and names that list's side.
 #[test]
 fn the_rows_a_pairs_own_shed_once_parted_replay_as_recorded() {
     let inline: Value = serde_json::from_str(INLINE).expect("the inline rows");
@@ -642,8 +618,8 @@ fn an_overload_replay_checks_both_partners_and_their_shares() {
     }
 }
 
-/// The inline rows replay by themselves, so a run that reads no sheet
-/// still replays a row of each form.
+/// The inline rows replay by themselves, so a run that reads no sheet still replays a row of
+/// each form.
 #[test]
 fn the_inline_rows_replay() {
     let (rows, found) = replay_rows(INLINE, "inline");
@@ -662,10 +638,9 @@ fn a_text_that_is_no_pair_sheet_is_a_defect() {
     );
 }
 
-/// Rows copied from the recorded sheet, whole: the row of a decode pool
-/// that is not wholly over its thresholds, the four of a prefill policy
-/// that weighs load against affinity, and one or more of each form the
-/// replay reads.
+/// Rows copied from the recorded sheet, whole: the row of a decode pool that is not wholly over
+/// its thresholds, the four of a prefill policy that weighs load against affinity, and one or more
+/// of each form the replay reads.
 pub const INLINE: &str = r#"{
   "recorded_from": "4ba2a6431357be5411a2383cdc4916b41471d722",
   "policy": "pair-select",

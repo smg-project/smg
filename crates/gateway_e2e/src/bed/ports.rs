@@ -15,10 +15,10 @@ use super::HOST;
 /// system may offer the same port again, and a bed that took it would answer
 /// in the first one's place.
 #[derive(Debug)]
-pub(super) struct Handed(Mutex<BTreeSet<u16>>);
+pub(crate) struct Handed(Mutex<BTreeSet<u16>>);
 
 /// The ports this process has handed to its beds.
-pub(super) static HANDED: Handed = Handed::new();
+pub(crate) static HANDED: Handed = Handed::new();
 
 impl Handed {
     const fn new() -> Self {
@@ -29,7 +29,7 @@ impl Handed {
     /// none handed to a bed that still stands. Every port stays bound while
     /// the others are picked, and so does a port another bed holds, so that
     /// the system does not offer it twice.
-    pub(super) fn pick(&'static self, count: usize) -> Result<Ports> {
+    pub(crate) fn pick(&'static self, count: usize) -> Result<Ports> {
         // Declared first, so that a failure gives the ports back once the
         // lock below is let go.
         let mut ports = Ports {
@@ -52,7 +52,7 @@ impl Handed {
 
 /// The ports handed to one bed. They go back when the bed is gone.
 #[derive(Debug)]
-pub(super) struct Ports {
+pub(crate) struct Ports {
     numbers: Vec<u16>,
     /// Where they were handed, and where they go back.
     from: &'static Handed,
@@ -60,12 +60,12 @@ pub(super) struct Ports {
 
 impl Ports {
     /// The port numbers, in the order they were picked.
-    pub(super) fn numbers(&self) -> &[u16] {
+    pub(crate) fn numbers(&self) -> &[u16] {
         &self.numbers
     }
 
     /// `count` ports more, picked as the first were and handed to the same bed.
-    pub(super) fn pick_more(&mut self, count: usize) -> Result<Vec<u16>> {
+    pub(crate) fn pick_more(&mut self, count: usize) -> Result<Vec<u16>> {
         let mut picked = self.from.pick(count)?;
         // Moved out, so that `picked` gives none of them back when it goes.
         let numbers = std::mem::take(&mut picked.numbers);

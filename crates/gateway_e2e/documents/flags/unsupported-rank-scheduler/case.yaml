@@ -1,0 +1,10 @@
+kind: refused
+command: smg --print-policy-spec
+flags:
+  - --policy
+  - round_robin
+  - --dp-minimum-tokens-scheduler
+exit: 1
+contains:
+  - "dp_minimum_tokens_scheduler"
+  - "the document has no rank policy"
