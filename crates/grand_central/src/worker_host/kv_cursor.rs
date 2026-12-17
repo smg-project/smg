@@ -1,3 +1,5 @@
+//! The per-rank admission cursor in front of the KV index.
+//!
 //! Each replica subscribes independently. A cursor belongs to one worker row (one rank).
 //! The row id selects it and the rank checks it. The collector reports a new connection or
 //! snapshot start to every row of the engine, including ranks absent from the snapshot.

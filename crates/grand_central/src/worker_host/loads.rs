@@ -34,7 +34,7 @@ impl<G: Generation> LoadConsumer for SnapshotReaders<G> {
     }
 }
 
-/// Keep one monitor, initially stopped. Give decisions its [`WorkerMonitor::subscribe`] snapshot.
+/// The load monitor, initially stopped. Give decisions its [`WorkerMonitor::subscribe`] snapshot.
 /// - Call [`WorkerMonitor::start_event_loop`] when decisions need it. Otherwise await
 ///   [`WorkerMonitor::stop`]. Stop awaits tasks it still owns, then clears the snapshot and
 ///   overload flags. Replaced loops may finish later, but reset rejects old fetches.

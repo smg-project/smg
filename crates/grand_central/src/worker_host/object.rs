@@ -23,7 +23,8 @@ pub(super) const KV_CONNECTOR_LABEL: &str = "kv_connector";
 /// Row label for the KV transfer engine id used to mint handoffs to this worker.
 pub(super) const KV_ENGINE_ID_LABEL: &str = "kv_engine_id";
 
-/// Start at the row's status without host aliases, credentials or an engine connector.
+/// The worker object of a row, at the row's status, without host aliases, credentials or an
+/// engine connector.
 /// The worker crate derives the bootstrap host when the transport provides a host address.
 /// Spec fields left at worker defaults include `provider`, `priority`, `cost`, `kv_role`,
 /// `pairing_protocol`, `constrained_decoding`, `max_connection_attempts`,

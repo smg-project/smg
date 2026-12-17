@@ -1,3 +1,5 @@
+//! The worker health sink of a replica that keeps its workers in the store.
+//!
 //! The registry judges probes on the object under its mutation lock. `Objects::tell_status`
 //! takes that lock again to report the current status. Readers may see a probe's move between
 //! turns even if it is rolled back. Registry subscribers hear both moves in that case.

@@ -1,3 +1,5 @@
+//! The hash ring a worker host lays over a generation's members.
+//!
 //! Use the gateway's ring rules to walk from a position in `RequestFacts.ring_positions`.
 //! The wire contract uses 150 points per address (`Worker::url`, the row key).
 //! Hash `address#n` with decimal `n` starting at zero and no padding. Positions use the first

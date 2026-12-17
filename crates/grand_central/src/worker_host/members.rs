@@ -11,10 +11,11 @@ use super::reach::{ListReach, Reach};
 #[cfg(feature = "in-process")]
 use crate::engine::{FixedFacts, LentList, PublishedList, Role};
 
-/// The registry constructs a generation under its guard. Read no member and take no lock
-/// there. With `in-process`, defer cutting role lists, facts and reach until first use.
-/// Each list keeps its own cell for the generation's lifetime. Membership changes publish
-/// a new generation with empty cells.
+/// A registry generation's members and, with `in-process`, the lists a host lends the engine.
+/// The registry constructs it under its guard. Read no member and take no lock there.
+/// With `in-process`, defer cutting role lists, facts and reach until first use. Each list
+/// keeps its own cell for the generation's lifetime. Membership changes publish a new
+/// generation with empty cells.
 #[derive(Debug)]
 pub struct Members {
     members: Arc<[Arc<dyn Worker>]>,
