@@ -840,6 +840,38 @@ fn deepseek_v41_keeps_an_empty_system_message_that_parts_an_assistant_from_the_n
     }
 }
 
+/// A JSON request under `tool_choice: none` (DeepSeek's API lists no tool
+/// under it), thinking on by default, drops only its empty system message
+/// from `[system "", system "S", developer "D", assistant "A", user "json"]`:
+/// that message carries no tool list, and no assistant message comes before
+/// it. Its prompt, with the assistant header before `A`, is pinned through
+/// the V4.1 encoder in the gateway's chat tests.
+#[test]
+fn deepseek_v41_drops_only_the_empty_system_message_of_a_json_request_under_tool_choice_none() {
+    let tools = json!([{"type": "function", "function": {"name": "get_time",
+        "parameters": {"type": "object", "properties": {}}}}]);
+    let empty = json!({"role": "system", "content": ""});
+    let kept = json!([
+        {"role": "system", "content": "S"},
+        {"role": "developer", "content": "D"},
+        {"role": "assistant", "content": "A"},
+        {"role": "user", "content": "json"},
+    ]);
+    let mut sent = vec![empty];
+    sent.extend(kept.as_array().unwrap().iter().cloned());
+    for model in ["deepseek-flash", "deepseek-v4.1-flash"] {
+        let body = json!({"model": model, "tools": tools, "tool_choice": "none",
+            "response_format": {"type": "json_object"}, "messages": sent});
+        let req = request(body);
+        assert!(req.validate().is_ok(), "{model}");
+        assert_eq!(
+            serde_json::to_value(&req.messages).unwrap(),
+            kept,
+            "{model}"
+        );
+    }
+}
+
 /// A V4 request keeps its empty system messages for now: V4's encoder writes
 /// the assistant header after a system message that ends the conversation or
 /// that an assistant follows, but not after a final assistant message, nor

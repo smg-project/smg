@@ -1619,6 +1619,81 @@ fn a_deepseek_v4_prompt_under_none_or_a_named_choice_drops_the_other_tools() {
     );
 }
 
+/// A DeepSeek V4.1 JSON request under `tool_choice: none`, thinking on by
+/// default, sending `[system "", system "S", developer "D", assistant "A",
+/// user "json"]`: the profile drops the empty system message, so `S` opens
+/// the conversation and carries the response format, and the thinking drop
+/// takes `D` before the last user turn, so `A` follows `S`. The encoder opens
+/// `A` with the assistant header DeepSeek's API writes there, after that
+/// preprocessing; before, it wrote none and the prompt read
+/// `{"type": "json_object"}A`. This is the prompt DeepSeek's API renders for
+/// the request without `D` (deepseek-recipe 0.2.3, its own conversion and
+/// encoder, 2026-12-17). With `D` the API also writes `<｜System｜>D` before
+/// the header, as its conversion reads a developer message as a system
+/// message, where this encoder drops it with the thinking, as the
+/// checkpoint's script does.
+#[test]
+fn a_deepseek_v41_json_request_keeps_the_assistant_header_after_its_dropped_empty_system_message() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer.json"),
+        r#"{"version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+                "normalizer": null, "pre_tokenizer": {"type": "Whitespace"},
+                "post_processor": null, "decoder": null,
+                "model": {"type": "BPE", "vocab": {"hello": 0}, "merges": []}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"architectures": ["DeepseekV41ForCausalLM"], "model_type": "deepseek_v41"}"#,
+    )
+    .unwrap();
+    let tokenizer = llm_tokenizer::HuggingFaceTokenizer::from_file(
+        dir.path().join("tokenizer.json").to_str().unwrap(),
+    )
+    .unwrap();
+    let render = |messages: &Value| -> String {
+        let mut request: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "deepseek-flash",
+            "tools": [{"type": "function", "function": {"name": "get_time",
+                "description": "Get the time.",
+                "parameters": {"type": "object", "properties": {}}}}],
+            "tool_choice": "none",
+            "response_format": {"type": "json_object"},
+            "messages": messages,
+        }))
+        .unwrap();
+        openai_protocol::validated::Normalizable::normalize(&mut request);
+        process_chat_messages(&request_as_rendered(&request), &tokenizer, None)
+            .unwrap_or_else(|e| panic!("{request:?}: {e}"))
+            .text
+    };
+    let prompt = concat!(
+        "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher ",
+        "the value, the more thorough the reasoning)\n\nS\n\n## Response Format:\n\n",
+        "You MUST strictly adhere to the following schema to reply:\n",
+        "{\"type\": \"json_object\"}<｜Assistant｜></think>A<｜end▁of▁sentence｜>",
+        "<｜User｜>json<｜Assistant｜><think>"
+    );
+    for messages in [
+        json!([
+            {"role": "system", "content": ""},
+            {"role": "system", "content": "S"},
+            {"role": "developer", "content": "D"},
+            {"role": "assistant", "content": "A"},
+            {"role": "user", "content": "json"}
+        ]),
+        json!([
+            {"role": "system", "content": ""},
+            {"role": "system", "content": "S"},
+            {"role": "assistant", "content": "A"},
+            {"role": "user", "content": "json"}
+        ]),
+    ] {
+        assert_eq!(render(&messages), prompt, "{messages}");
+    }
+}
+
 fn tool_choice_none_request() -> ChatCompletionRequest {
     serde_json::from_value(json!({
             "model": "m",
