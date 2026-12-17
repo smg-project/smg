@@ -10,6 +10,14 @@ fn counting_monitor(
     clears: Arc<AtomicUsize>,
     generation: Arc<AtomicUsize>,
 ) -> (Arc<WorkerMonitor>, Arc<dyn Worker>) {
+    counting_monitor_for(clears, generation, ConnectionMode::Grpc)
+}
+
+fn counting_monitor_for(
+    clears: Arc<AtomicUsize>,
+    generation: Arc<AtomicUsize>,
+    mode: ConnectionMode,
+) -> (Arc<WorkerMonitor>, Arc<dyn Worker>) {
     struct Writer(Arc<WorkerRegistry>, Arc<AtomicUsize>, Arc<AtomicUsize>);
     impl OverloadWriter for Writer {
         fn version(&self) -> Option<(u64, u64)> {
@@ -41,7 +49,7 @@ fn counting_monitor(
     ));
     let w: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("grpc://versioned-remap:9000")
-            .connection_mode(ConnectionMode::Grpc)
+            .connection_mode(mode)
             .model(ModelCard::new("m"))
             .health_config(crate::test_support::no_health_check())
             .overload_defaults(OverloadThresholds {
@@ -2245,5 +2253,65 @@ async fn rank_width_the_first_poll_must_match_the_live_generation() {
             published_report(&monitor, w.url()).verified_dp_rank_count(),
             expected
         );
+    }
+}
+
+#[tokio::test]
+async fn rank_width_an_old_generation_can_raise_a_pre_push_floor_without_verifying_it() {
+    let generation = Arc::new(AtomicUsize::new(1));
+    let (monitor, w) = counting_monitor(Arc::default(), generation.clone());
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    versioned_poll(&monitor, &w, t, poll_with_slots(&[(0, 1000)], 1, 4));
+    generation.store(2, Ordering::Relaxed);
+    let report = versioned_poll(
+        &monitor,
+        &w,
+        at(100),
+        poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4),
+    );
+    assert_eq!(report.verified_dp_rank_count(), None);
+    let mut live = pushed(1);
+    live.snapshot.max_running_requests = 16;
+    monitor.apply_pushed_load(&w, 0, &live, at(200));
+    monitor.flush_pushed();
+    let report = published_report(&monitor, w.url());
+    assert_eq!(report.dp_rank_count, 2);
+    assert_eq!(report.verified_dp_rank_count(), None);
+    assert_eq!(
+        monitor.poll_mode_for(&w, at(300), Duration::from_secs(1)),
+        PollMode::Fallback
+    );
+}
+
+#[tokio::test]
+async fn rank_width_a_versioned_poll_counts_a_native_clear_once() {
+    for delivered in [55, 65] {
+        let clears = Arc::new(AtomicUsize::new(0));
+        let (monitor, w) = counting_monitor_for(
+            clears.clone(),
+            Arc::new(AtomicUsize::new(1)),
+            ConnectionMode::Zmq,
+        );
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        let idle = rank_push(1, 0).with_requests(0, 0);
+        monitor.apply_load_observation(
+            &w,
+            0,
+            &idle,
+            at(delivered),
+            Some(LoadObservation {
+                sampled_at: at(50),
+                revision: 0,
+            }),
+        );
+        assert_eq!(clears.load(Ordering::Relaxed), 1);
+        for (asked, measured, expected) in [(60, 50, 1), (140, 50, 1), (220, 210, 2)] {
+            let mut poll = poll_response(&[(0, 0)], 1, false);
+            poll.loads[0].sampled_at = Some(at(measured));
+            versioned_poll(&monitor, &w, at(asked), poll);
+            assert_eq!(clears.load(Ordering::Relaxed), expected);
+        }
     }
 }

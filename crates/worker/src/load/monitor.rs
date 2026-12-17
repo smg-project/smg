@@ -114,7 +114,7 @@ use tracing::{debug, info, warn};
 #[cfg(feature = "workflow")]
 use crate::connection::engine::EngineConnector;
 use crate::{
-    connection::engine::LoadSource,
+    connection::engine::{LoadObservation, LoadSource},
     health::liveness,
     identity::{
         basic::{try_http_client, ConnectionMode, Worker},
@@ -551,6 +551,8 @@ pub trait LoadConsumer: Send + Sync {
 #[derive(Default)]
 struct Confirmation {
     required: bool,
+    /// A rejected wider advertisement lasts until fresh rows cover it.
+    replay_floor: usize,
     progress: Option<SampleProgress>,
 }
 
@@ -626,6 +628,10 @@ struct WidthAnchor {
     /// Last membership confirmed by a poll or unanimous pushes. A
     /// complete but unverified poll cannot by itself retire a voter.
     confirmed_mask: u64,
+    /// Oldest sample establishing the confirmed group, including pushes.
+    confirmed_at: Option<Instant>,
+    /// A previous generation expanded coverage before the first push.
+    pending: bool,
     /// A complete listing omitted these members. They may still vote
     /// until confirmed, but rejoining requires a new reading.
     omitted_mask: u64,
@@ -681,6 +687,10 @@ impl WidthAnchor {
         // Even a temporary unverified expansion dates the readings
         // that a verified shrink must retire on surviving ranks.
         let previous = self.confirmed_mask | self.polled_mask;
+        if let Some(at) = self.confirmed_at.filter(|_| self.confirmed_mask != 0) {
+            Self::advance_dates(&mut self.excluded_at, current & !self.confirmed_mask, at);
+        }
+        self.confirmed_at = self.confirmed_at.max(Some(asked));
         self.confirmed_mask = current;
         if previous & !current != 0 {
             self.retire_before(asked);
@@ -700,10 +710,20 @@ impl WidthAnchor {
 
     /// An intervening placeholder cannot readmit a pre-join limit.
     fn last_exclusion(&self, rank: i32) -> Option<Instant> {
-        if self.polled_mask != 0 && self.polled_mask & rank_bit(rank) == 0 {
-            return self.listed_at;
-        }
-        *self.excluded_at.as_ref()?.get(rank as usize)?
+        let bit = rank_bit(rank);
+        let latest = self
+            .excluded_at
+            .as_ref()
+            .and_then(|dates| *dates.get(rank as usize)?);
+        latest
+            .max(
+                self.listed_at
+                    .filter(|_| self.polled_mask != 0 && self.polled_mask & bit == 0),
+            )
+            .max(
+                self.confirmed_at
+                    .filter(|_| self.confirmed_mask != 0 && self.confirmed_mask & bit == 0),
+            )
     }
 
     /// A per-rank cutoff leaves unrelated voters and their dates intact.
@@ -1110,15 +1130,14 @@ impl PolledWidth {
     }
 }
 
-/// A native observation is ordered by the shared cache clock. The only
-/// in-place change is zero_queue_counts on the last cancellation, which
-/// clears request and resident counts without advancing that clock.
-fn native_order(row: &SchedulerLoadSnapshot) -> (Option<Instant>, bool) {
+/// Cache revisions order local KV changes without redating pressure.
+/// For an unversioned tie, clearing the last request still wins.
+fn native_order(row: &SchedulerLoadSnapshot) -> (Option<Instant>, u16, bool) {
     let drained = row.num_running_reqs == 0
         && row.num_waiting_reqs == 0
         && row.num_waiting_uncached_tokens == 0
         && row.num_resident_tokens.unwrap_or(0) == 0;
-    (row.sampled_at, drained)
+    (row.sampled_at, row.native_revision, drained)
 }
 
 impl PushedFile {
@@ -1187,6 +1206,7 @@ impl PushedFile {
 
     /// An empty report started by `pusher`, seeded with its `WidthAnchor`.
     fn started_by(pusher: &Arc<dyn Worker>, width: WidthAnchor) -> Self {
+        let required = width.pending;
         Self {
             report: WorkerLoadResponse {
                 dp_rank_count_unverified: true,
@@ -1199,7 +1219,10 @@ impl PushedFile {
             samples: Vec::new(),
             series_held: false,
             queued: false,
-            confirmation: Confirmation::default(),
+            confirmation: Confirmation {
+                required,
+                ..Default::default()
+            },
             pruned: FxHashMap::default(),
         }
     }
@@ -1245,9 +1268,13 @@ impl PushedFile {
                 };
                 // An unverified listing can rule out counting an old
                 // capacity without retiring the rank's overload vote.
-                if w.polled_mask != 0
-                    && w.polled_mask & bit == 0
-                    && w.barrier.is_some_and(|barrier| at < barrier)
+                // A rank still outside the listing can be racing the
+                // poll itself. Use the original barrier for that case.
+                if ((w.polled_mask == 0 || w.polled_mask & bit != 0)
+                    && w.last_exclusion(row.dp_rank).is_some_and(|end| at <= end))
+                    || (w.polled_mask != 0
+                        && w.polled_mask & bit == 0
+                        && w.barrier.is_some_and(|barrier| at < barrier))
                 {
                     return mask | bit;
                 }
@@ -1293,7 +1320,12 @@ impl PushedFile {
             let Some((receipt, width, at)) = s.confirmation_timing() else {
                 return false;
             };
-            if receipt <= asked || width != rows {
+            // A receipt-only replay proves stream liveness, but cannot
+            // renew the observation that earned this deferral.
+            if receipt <= asked
+                || width != rows
+                || now.saturating_duration_since(receipt) >= interval
+            {
                 return false;
             }
             oldest = oldest.min(at);
@@ -1438,6 +1470,10 @@ impl PushedFile {
             };
         self.report.dp_rank_count_unverified = !ok;
         if ok {
+            if rows >= self.confirmation.replay_floor && fresh_push && self.oldest_push().is_some()
+            {
+                self.confirmation.replay_floor = 0;
+            }
             // Poll coverage is decided after merging. Rows retained on
             // file cannot stand in for a missing row in a partial reply.
             if let Some(first) = self.oldest_push() {
@@ -2244,7 +2280,7 @@ impl<G: Generation> WorkerMonitor<G> {
         dp_rank: i32,
         record: &R,
         received_at: Instant,
-        observed_at: Option<Instant>,
+        observed_at: Option<LoadObservation>,
     ) {
         if dp_rank < 0
             || worker
@@ -2257,7 +2293,7 @@ impl<G: Generation> WorkerMonitor<G> {
         let version = self.classic.as_ref().and_then(|sink| sink.version());
         // Direct ZMQ measures age from receipt in this gateway.
         let margin = push_margin(worker.as_ref());
-        let sampled_at = observed_at.unwrap_or_else(|| {
+        let sampled_at = observed_at.map(|o| o.sampled_at).unwrap_or_else(|| {
             record
                 .age()
                 .checked_add(margin)
@@ -2326,6 +2362,7 @@ impl<G: Generation> WorkerMonitor<G> {
         fresh.dp_rank = dp_rank;
         // Each rank keeps its own sample time. The report dates its last push.
         fresh.sampled_at = Some(sampled_at);
+        fresh.native_revision = observed_at.map_or(0, |o| o.revision);
         // The values the record named and its snapshot does not hold were
         // dropped at the snapshot's bounds. They are counted here, where
         // the record and its snapshot stand together.
@@ -2337,6 +2374,7 @@ impl<G: Generation> WorkerMonitor<G> {
             .loads
             .binary_search_by_key(&dp_rank, |load| load.dp_rank);
         let mut retired = file.width.retired(dp_rank, sampled_at);
+        let mut native_width = None;
         if observed_at.is_some() && *worker.connection_mode() == ConnectionMode::Zmq {
             if let Some(i) = slot.ok().filter(|&i| file.samples[i].belongs_to(version)) {
                 let current = &report.loads[i];
@@ -2348,7 +2386,7 @@ impl<G: Generation> WorkerMonitor<G> {
                     liveness::on_load_report(
                         worker,
                         runtime.as_deref(),
-                        report.total_waiting_reqs(),
+                        file.for_verdict(&file.report, version).total_waiting_reqs(),
                         record.engine_silence(),
                         record.reports_every_step(),
                         record.prefill_pending(),
@@ -2362,6 +2400,11 @@ impl<G: Generation> WorkerMonitor<G> {
                     && !current.is_placeholder
                 {
                     retired = false;
+                    native_width = file
+                        .width
+                        .polled
+                        .map(|(n, ..)| n)
+                        .filter(|&n| record.dp_rank_count().map(|v| v as usize) == Some(n));
                 }
             }
         }
@@ -2499,8 +2542,9 @@ impl<G: Generation> WorkerMonitor<G> {
                 });
                 // A widthless successor can refresh pressure without
                 // covering this floor, even after a failed fallback.
-                if s.width.pushed_floor() > report.loads.len() {
-                    file.confirmation.required = true;
+                let floor = s.width.pushed_floor();
+                if floor > report.loads.len() {
+                    file.confirmation.replay_floor = file.confirmation.replay_floor.max(floor);
                 }
             }
         } else {
@@ -2534,7 +2578,20 @@ impl<G: Generation> WorkerMonitor<G> {
             row.is_placeholder = stated == Some(0);
             s.date(row, (sampled_at, received_at), version, width);
             s.verdict_excluded = exclude;
-            report.sampled_at = Some(sampled_at);
+            // A native cache correction updates the reading, not the
+            // membership certified by the poll or its peers' sample times.
+            if let Some(count) = native_width.filter(|_| stale) {
+                s.width = RowWidth::Verified {
+                    count,
+                    pushed_floor: 0,
+                };
+                s.pushed_sample_at = None;
+            }
+            report.sampled_at = if observed_at.is_some() {
+                report.loads.iter().filter_map(|r| r.sampled_at).min()
+            } else {
+                Some(sampled_at)
+            };
         }
         // A late receipt cannot rewind a per-rank clock and make a
         // replay of the same sample look like another advance.
@@ -2687,7 +2744,9 @@ impl<G: Generation> WorkerMonitor<G> {
             file.confirmation.required = true;
         }
         if mode == PollMode::Fallback
-            || ((file.confirmation.required || file.samples.iter().any(|s| s.rejected))
+            || ((file.confirmation.required
+                || file.confirmation.replay_floor > 0
+                || file.samples.iter().any(|s| s.rejected))
                 && !file.defer_confirmation(now, interval, classic.version()))
         {
             // Silence or contradictory evidence ends a deferral even
@@ -2721,16 +2780,30 @@ impl<G: Generation> WorkerMonitor<G> {
         worker: &Arc<dyn Worker>,
         load: &mut WorkerLoadResponse,
         (asked, received): (Instant, Instant),
+        stale: bool,
     ) {
         if !self.worker_registry.is_current_handle(worker) {
             return;
         }
         let mut polled = self.polled_dp_ranks.lock();
         let mut anchor = WidthAnchor::take(&mut polled, worker);
-        if anchor.is_older_poll(asked) {
+        let width = PolledWidth::of(worker, load);
+        if stale || anchor.is_older_poll(asked) {
             load.dp_rank_count_unverified = true;
+            if stale && !width.pinned {
+                let previous = anchor.coverage;
+                anchor.coverage.observe(&width, width.mask, false, false);
+                if anchor.coverage.floor() > previous.floor()
+                    || width.mask & !previous.observed != 0
+                {
+                    anchor.pending = true;
+                    anchor.note_floor(asked, received);
+                }
+            }
         } else {
-            let width = PolledWidth::of(worker, load);
+            if width.complete {
+                anchor.pending = false;
+            }
             anchor.observe_poll(
                 &width,
                 load,
@@ -2859,7 +2932,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 .pushed
             }
             (None, Some(worker)) => {
-                self.note_polled_width(worker, &mut load, (polled_at, polled_at));
+                self.note_polled_width(worker, &mut load, (polled_at, polled_at), false);
                 0
             }
             (None, None) => 0,
@@ -3050,7 +3123,24 @@ impl<G: Generation> WorkerMonitor<G> {
             && !width.retraction;
         // A partial poll can name the new total before its membership
         // is verified. Keep the floor checks on the outgoing report.
-        let queued_width = file.samples.len();
+        // Use the same surviving set for batch size, freshness and
+        // invalidation. A rejected replay cannot keep a departing rank.
+        let mut retiring = 0;
+        if file.queued && omitted != 0 && (partial || unprofiled_omission) {
+            for (s, row) in file.samples.iter().zip(&file.report.loads) {
+                let bit = rank_bit(row.dp_rank);
+                if omitted & bit == 0 {
+                    continue;
+                }
+                let (newer, leaving, _) = status(&row.dp_rank, s);
+                if (confirming && obsolete_omission(row.dp_rank, s))
+                    || (leaving && !newer && !s.keeps_rank(version, false))
+                {
+                    retiring |= bit;
+                }
+            }
+        }
+        let queued_width = file.samples.len() - retiring.count_ones() as usize;
         let matches_listing = poll_target == queued_width
             || (unprofiled_omission && file.report.verified_dp_rank_count().is_some())
             || (unprofiled_omission
@@ -3070,15 +3160,8 @@ impl<G: Generation> WorkerMonitor<G> {
             && (file.report.lists_every_rank() || matches_listing)
             && rank_mask(load) & !rank_mask(&file.report) == 0
             && file.samples.iter().zip(&file.report.loads).all(|(s, row)| {
-                // A rank the poll will retire contributes no slots. Its
-                // last sample may have expired while the RPC ran.
-                if omitted & rank_bit(row.dp_rank) != 0 {
-                    let (newer, leaving, _) = status(&row.dp_rank, s);
-                    if (confirming && obsolete_omission(row.dp_rank, s))
-                        || (leaving && !newer && !s.keeps_rank(version, false))
-                    {
-                        return true;
-                    }
+                if retiring & rank_bit(row.dp_rank) != 0 {
+                    return true;
                 }
                 s.belongs_to(version)
                     && row.max_running_requests > 0
@@ -3090,11 +3173,12 @@ impl<G: Generation> WorkerMonitor<G> {
                                 .is_none_or(|end| at > end)
                     })
             })
-            && file.invalidated_ranks(file.samples.len(), true) == 0
+            && file.invalidated_ranks(queued_width, true) & !retiring == 0
             && load.loads.iter().all(|r| r.max_running_requests == 0);
         let listed = load.loads.len();
         let mut pushed = 0;
         let mut replaced_push = false;
+        let mut native_covered = 0;
         let mut copied_pressure = 0;
         let mut copied_ranks = 0;
         let mut native_survivors = 0;
@@ -3127,7 +3211,8 @@ impl<G: Generation> WorkerMonitor<G> {
                 && newer
                 && !row.is_placeholder
                 && sample.counts_for_verdict(version)
-                && sample.advertised_width() == poll_target;
+                && (sample.advertised_width() == poll_target
+                    || matches!(sample.width,RowWidth::Verified{count,..} if count==poll_target));
             if newer && slot.is_some() && dated & rank_bit(*rank) != 0 {
                 sample.corroborate(poll_target, asked);
             }
@@ -3195,9 +3280,19 @@ impl<G: Generation> WorkerMonitor<G> {
                                     .checked_add(margin)
                                     .is_some_and(|end| end > pressure_cutoff)
                         });
-                    if keep_pressure {
+                    // A cache read can repeat the stream's exact verdict.
+                    // Keep the poll's membership evidence but do not count
+                    // the observation twice toward consecutive clears.
+                    let repeated = cache.is_some()
+                        && version.is_some()
+                        && sample.counts_for_verdict(version)
+                        && native_order(row) == native_order(polled_row);
+                    if keep_pressure || repeated {
                         copied_pressure += 1;
                         copied_ranks |= rank_bit(*rank);
+                    }
+                    if keep_pressure {
+                        polled_row.native_revision = row.native_revision;
                         // Dispatch credit and resident-token scoring must
                         // use the same measurement as the request counts.
                         polled_row.sampled_at = sample.pushed_sample_at;
@@ -3248,8 +3343,10 @@ impl<G: Generation> WorkerMonitor<G> {
                         polled_row.kept_used_tokens_age_ms = None;
                         polled_row.kept_total_tokens_age_ms = None;
                     }
-                    if keep_pressure {
+                    if keep_pressure || repeated {
                         next.push_clear_counted = sample.push_clear_counted;
+                    }
+                    if keep_pressure {
                         next.count_floor =
                             next.count_floor.max(pressure_cutoff.checked_sub(margin));
                         // The pressure and the two token counts can come
@@ -3334,6 +3431,15 @@ impl<G: Generation> WorkerMonitor<G> {
                 }
             }
             sample.unpublished = false;
+            // Keep the verified cache's membership independently of
+            // a newer pressure observation from the same engine.
+            if current_native && clear_floor && !stale {
+                sample.width = row_width(sample.width);
+                if sample.pushed_sample_at.is_some_and(|at| at < asked) {
+                    sample.pushed_sample_at = None;
+                }
+                native_covered += 1;
+            }
             if clear_floor
                 && slot.is_some()
                 && polled_verified.is_some()
@@ -3492,7 +3598,7 @@ impl<G: Generation> WorkerMonitor<G> {
                         != classic_sink::overload_vote(thresholds, &file.for_verdict(load, version))
                 })
         };
-        if native && !stale && width.mask & !rank_mask(&file.report) != 0 {
+        if native && !stale && (width.pinned || width.mask & !rank_mask(&file.report) != 0) {
             file.seed_native_rows(load, version);
         }
         file.refresh_verification(false);
@@ -3503,6 +3609,9 @@ impl<G: Generation> WorkerMonitor<G> {
             }
         }
         if pushed > 0 {
+            // Only the exact native listing independently verified each
+            // retained pressure row against the same connection.
+            load.dp_rank_count_unverified |= native && (native_covered != pushed || !same_members);
             load.sampled_at = Some(report.sampled_at.map_or(received, |at| at.min(received)));
         }
         if copied_pressure > 0 {
@@ -3834,10 +3943,12 @@ impl<G: Generation> WorkerMonitor<G> {
                         }
                         // Before the first push there is no file to fence an
                         // RPC started under the previous overload policy.
-                        None if self.classic.as_ref().and_then(|sink| sink.version()) > version => {
-                            load.dp_rank_count_unverified = true;
-                        }
-                        None => self.note_polled_width(worker, load, (asked, received)),
+                        None => self.note_polled_width(
+                            worker,
+                            load,
+                            (asked, received),
+                            self.classic.as_ref().and_then(|sink| sink.version()) > version,
+                        ),
                     }
                     if !load.loads.is_empty() {
                         self.floor_rank_count(
@@ -3860,6 +3971,7 @@ impl<G: Generation> WorkerMonitor<G> {
                                 && load.lists_every_rank();
                             if complete && !merged.stale {
                                 file.confirmation.required = false;
+                                file.confirmation.replay_floor = 0;
                                 if load.verified_dp_rank_count().is_some() {
                                     file.confirmation.progress = None;
                                 }
