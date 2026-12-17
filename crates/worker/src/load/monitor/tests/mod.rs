@@ -485,6 +485,11 @@ async fn a_grpc_replay_cannot_drop_a_missing_rank() {
         (30, 30, Some(3), 4, 3, 4),
         (40, 0, None, 16, 2, 4),
         (50, 0, Some(1), 6, 1, 6),
+        // The sample at 70 states no width. The one at 60 still carries
+        // the newest width even though its limit is older.
+        (70, 0, None, 6, 1, 6),
+        (80, 20, Some(2), 4, 2, 6),
+        (90, 0, None, 16, 2, 6),
     ] {
         let record = common::EngineLoad {
             dp_rank_count: width,
@@ -511,20 +516,25 @@ async fn a_grpc_replay_cannot_replace_a_polled_limit_on_a_retained_rank() {
     monitor.apply_pushed_load(&worker, 0, &record, start);
     monitor.flush_pushed();
     assert_eq!(worker.max_running_requests(), Some(8));
-    polled(
-        &monitor,
-        &worker,
-        WorkerLoadResponse {
-            dp_rank_count: 1,
-            loads: vec![SchedulerLoadSnapshot {
-                max_running_requests: 4,
-                max_total_num_tokens: 1000,
+    // A placeholder can carry the configured limit even though the engine
+    // has yet to report. Only the real poll may replace the rank's limit.
+    for (is_placeholder, max_running_requests) in [(false, 4), (true, 16)] {
+        polled(
+            &monitor,
+            &worker,
+            WorkerLoadResponse {
+                dp_rank_count: 1,
+                loads: vec![SchedulerLoadSnapshot {
+                    is_placeholder,
+                    max_running_requests,
+                    max_total_num_tokens: 1000,
+                    ..Default::default()
+                }],
                 ..Default::default()
-            }],
-            ..Default::default()
-        },
-    );
-    assert_eq!(worker.max_running_requests(), Some(4));
+            },
+        );
+        assert_eq!(worker.max_running_requests(), Some(4));
+    }
 
     for (ms, age, limit) in [(110, 120, 16), (120, 140, 8)] {
         record.age = Duration::from_millis(age);
