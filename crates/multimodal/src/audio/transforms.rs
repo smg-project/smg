@@ -1238,7 +1238,7 @@ mod tests {
                 441_usize,
                 160_usize,
                 17_usize,
-                &[1_usize, 7, 8, 9, 31, 32, 33, 63, 64, 65, 97, 129][..],
+                &[1_usize, 7, 8, 9, 31, 32, 33, 63, 64, 65, 66, 97, 129][..],
             ),
             (
                 3,
@@ -1273,7 +1273,7 @@ mod tests {
             )
             .unwrap();
             for &b in block_counts {
-                for delta in [0_usize, 1] {
+                for delta in [0_usize, 1, orig_freq - 1] {
                     let len = (b * orig_freq).saturating_sub(delta).max(1);
                     let samples = make_signal(len);
                     let target_len = (len * new_freq).div_ceil(orig_freq);
@@ -1282,6 +1282,12 @@ mod tests {
                     let by_rows =
                         convolve_rows(&mut rows, &samples, &kernel, orig_freq, width, target_len)
                             .unwrap();
+                    assert_eq!(
+                        by_rows,
+                        std::arch::is_x86_feature_detected!("avx2")
+                            && std::arch::is_x86_feature_detected!("fma"),
+                        "AVX2+FMA dispatch mismatch"
+                    );
                     if !by_rows {
                         return;
                     }
