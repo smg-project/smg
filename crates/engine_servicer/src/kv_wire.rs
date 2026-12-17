@@ -822,6 +822,15 @@ fn is_residency_agent(ownership: Option<&str>) -> bool {
     ownership.is_some_and(|owner| owner.eq_ignore_ascii_case("kvcr"))
 }
 
+/// Whether `event` is an engine-owned `AllBlocksCleared`, excluding
+/// residency-agent clears dropped by [`Normalizer::normalize`].
+pub(crate) fn is_engine_clear(event: &WireEvent) -> bool {
+    matches!(
+        event,
+        WireEvent::AllBlocksCleared { ownership } if !is_residency_agent(ownership.as_deref())
+    )
+}
+
 fn extra_key_proto(key: ExtraKey) -> Option<common::KvBlockExtraKey> {
     let key = match key {
         ExtraKey::Text(text) => kv_block_extra_key::Key::Text(text),

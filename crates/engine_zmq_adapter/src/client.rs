@@ -2162,8 +2162,15 @@ impl ZmqEngineClient {
                     }
                 }
                 Err(error) => {
+                    let status = utility_status(error);
+                    tracing::warn!(
+                        rank,
+                        code = %status.code(),
+                        error = status.message(),
+                        "vLLM rank reset_prefix_cache failed"
+                    );
                     if first_err.is_none() {
-                        first_err = Some(utility_status(error));
+                        first_err = Some(status);
                     }
                 }
             }
@@ -5161,6 +5168,103 @@ mod tests {
             rx.try_recv().ok(),
             Some(1),
             "rank 1 confirmation must still invoke on_rank_reset after rank 0 fails"
+        );
+    }
+
+    /// Every rank failure during the error drain is logged with its rank index
+    /// while remaining ranks still invoke `on_rank_reset` and the first error
+    /// is returned.
+    #[tokio::test]
+    async fn reset_prefix_cache_with_hook_logs_all_rank_errors_while_draining() {
+        use std::sync::{Arc, Mutex};
+
+        use tokio::sync::mpsc;
+        use tracing::{
+            field::{Field, Visit},
+            instrument::WithSubscriber,
+            span, Event, Metadata, Subscriber,
+        };
+
+        struct Fields(String);
+        impl Visit for Fields {
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                use std::fmt::Write;
+                let _ = write!(self.0, "{}={value:?} ", field.name());
+            }
+        }
+        struct Capture(Arc<Mutex<Vec<String>>>);
+        impl Subscriber for Capture {
+            fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+                metadata.target() == "engine_zmq_adapter::client"
+            }
+            fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
+                span::Id::from_u64(1)
+            }
+            fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+            fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+            fn event(&self, event: &Event<'_>) {
+                let mut fields = Fields(String::new());
+                event.record(&mut fields);
+                self.0.lock().unwrap().push(fields.0);
+            }
+            fn enter(&self, _: &span::Id) {}
+            fn exit(&self, _: &span::Id) {}
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (client, mut engines) = connected_ranks(dir.path(), 3).await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let events = Arc::new(Mutex::new(Vec::new()));
+
+        let (result, ()) = tokio::join!(
+            client
+                .reset_prefix_cache_with_hook(Duration::from_secs(5), |rank| {
+                    tx.send(rank).unwrap();
+                })
+                .with_subscriber(Capture(Arc::clone(&events))),
+            async {
+                let EngineInbound::Utility(call0) = engines[0].recv().await.unwrap() else {
+                    panic!("expected utility call on rank 0");
+                };
+                let EngineInbound::Utility(call1) = engines[1].recv().await.unwrap() else {
+                    panic!("expected utility call on rank 1");
+                };
+                let EngineInbound::Utility(call2) = engines[2].recv().await.unwrap() else {
+                    panic!("expected utility call on rank 2");
+                };
+                engines[0]
+                    .send_utility_reply(0, call0.call_id, Err("rank 0 boom".to_string()))
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                engines[2]
+                    .send_utility_reply(2, call2.call_id, Err("rank 2 boom".to_string()))
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                engines[1]
+                    .send_utility_reply(1, call1.call_id, Ok(OpaqueValue::from(true)))
+                    .await
+                    .unwrap();
+            }
+        );
+        let status = result.unwrap_err();
+        assert_eq!(status.code(), Code::Internal);
+        assert!(status.message().contains("rank 0 boom"));
+        assert_eq!(rx.try_recv().ok(), Some(1));
+
+        let logged = events.lock().unwrap();
+        assert!(
+            logged
+                .iter()
+                .any(|line| line.contains("rank=0") && line.contains("rank 0 boom")),
+            "expected rank 0 failure logged: {logged:?}"
+        );
+        assert!(
+            logged
+                .iter()
+                .any(|line| line.contains("rank=2") && line.contains("rank 2 boom")),
+            "expected rank 2 failure logged: {logged:?}"
         );
     }
 
