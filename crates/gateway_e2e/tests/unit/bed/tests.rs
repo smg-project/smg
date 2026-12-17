@@ -27,6 +27,20 @@ pub(crate) fn bed_of(workers: &[(&str, &str)]) -> Bed {
                 url: (*url).to_string(),
                 admin: String::new(),
                 listener: String::new(),
+                place: WorkerPlace {
+                    spec: cell::Worker {
+                        name: (*name).to_string(),
+                        args: Vec::new(),
+                        wire: None,
+                        role: None,
+                        ranks: None,
+                        provider: None,
+                        joins: None,
+                    },
+                    ports: (0, 0),
+                },
+                listed: true,
+                prior_received: 0,
             })
             .collect(),
         later: Vec::new(),
@@ -1565,6 +1579,56 @@ async fn a_worker_is_up_once_its_admin_api_lists_its_listener() {
         assert_eq!(asked.load(Ordering::SeqCst), asks, "{first:?}");
         bed.stop().await;
     }
+}
+
+#[tokio::test]
+async fn stop_program_handles_exited_child_and_keeps_child_tracked_on_error() {
+    #[expect(
+        unsafe_code,
+        reason = "reaping the test's own child to force ECHILD from waitpid"
+    )]
+    fn reap_externally(pid: u32) {
+        use std::io::{Error, ErrorKind};
+
+        let pid = libc::pid_t::try_from(pid).unwrap();
+        let mut status = 0;
+        loop {
+            // SAFETY: `pid` is the test's own child spawned above.
+            let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
+            if waited == pid {
+                return;
+            }
+            let err = Error::last_os_error();
+            assert_eq!(err.kind(), ErrorKind::Interrupted, "{err}");
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let mut bed = bed_of(&[]);
+
+    // An already-exited child is removed without error.
+    let mut done = Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap();
+    done.wait().await.unwrap();
+    bed.programs.push(Program {
+        name: "worker-done".to_string(),
+        log: root.path().join("worker-done.log"),
+        child: done,
+    });
+    bed.stop_program("worker-done").await.unwrap();
+    assert!(bed.programs.is_empty());
+
+    // A child whose wait fails stays tracked and names the program.
+    let gone = Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap();
+    let pid = gone.id().unwrap();
+    bed.programs.push(Program {
+        name: "worker-gone".to_string(),
+        log: root.path().join("worker-gone.log"),
+        child: gone,
+    });
+    reap_externally(pid);
+    let err = format!("{:#}", bed.stop_program("worker-gone").await.unwrap_err());
+    assert!(err.contains("worker-gone"), "{err}");
+    assert_eq!(bed.programs.len(), 1);
 }
 
 #[tokio::test]
