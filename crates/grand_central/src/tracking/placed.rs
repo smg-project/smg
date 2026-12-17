@@ -340,10 +340,11 @@ impl RequestEnd {
     /// The answer this handle's holder read gave its first output token at
     /// `read_at`, to a dispatch at `dispatched_at`: the time to a first token
     /// of the outcome the engine hears ([`Outcome::ttft_micros`]). A host
-    /// that streams states it ahead of its end's report. The least time
-    /// stated stands, at least one microsecond and saturating at `u32::MAX`.
-    /// A zero span states none; an end carrying a stated time falls no
-    /// earlier than `read_at`.
+    /// that streams states it ahead of its end's report. `dispatched_at` is
+    /// no earlier than the side's send, which is where the outcome's span
+    /// runs from. The least time stated stands, at least one microsecond and
+    /// saturating at `u32::MAX`. A zero span states none; an end carrying a
+    /// stated time falls no earlier than `read_at`.
     /// An end with no outcome reported, a client that left, is a cancel
     /// that carries it and none of the stated tokens.
     ///
@@ -428,10 +429,10 @@ impl SharedEnd {
     }
 
     /// One reader's time to the request's first token, stated ahead of its
-    /// own end ([`RequestEnd::state_ttft`]): the least that its readers
-    /// state stands while any reader stays open, even behind a sibling's
-    /// failure taking the handle. Once every reader has ended, a later time
-    /// is dropped.
+    /// own end ([`RequestEnd::state_ttft`]): `dispatched_at` is no earlier
+    /// than the side's send, and the least time its readers state stands
+    /// while any reader stays open, even behind a sibling's failure taking
+    /// the handle. Once every reader has ended, a later time is dropped.
     pub fn state_ttft(&self, dispatched_at: Instant, read_at: Instant) {
         self.0.lock().ttft.state_ttft(dispatched_at, read_at);
     }

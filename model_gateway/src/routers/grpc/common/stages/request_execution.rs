@@ -862,8 +862,10 @@ pub(super) trait PrefillSend {
     /// the prefill's send said, and the count the prefill's send makes.
     fn sent(self) -> (PrefillLoadGuard, CountAtSend);
 
-    /// Common dispatch instant for a batch sub-request sharing one decode
-    /// lease; `None` for a standalone pair.
+    /// Shared time-to-first-token origin for a batch sub-request on one
+    /// decode lease: the instant read just after the decode's send was said
+    /// where Grand Central placed the batch behind prefill, or the plan's
+    /// dispatch instant otherwise; `None` for a standalone pair.
     fn batch_dispatched_at(&self) -> Option<Instant> {
         None
     }
@@ -878,7 +880,9 @@ impl PrefillSend for PrefillAhead {
 
 /// A batch sub-request's prefill load, its share of the count its batch owes
 /// the first sub-request that goes out ([`CountAtSend::legs`]), and the
-/// batch's dispatch instant.
+/// batch's shared time-to-first-token origin (the instant read just after
+/// [`batch_decode_sent`] said the decode's send, or the plan's dispatch
+/// instant where none was owed).
 struct SubRequestLoad(PrefillLoadGuard, CountAtSend, Instant);
 
 impl PrefillSend for SubRequestLoad {
@@ -997,6 +1001,12 @@ fn pd_batch_refusal(
 /// A batch asks this behind its refusals ([`pd_batch_refusal`]): a batch
 /// refused there leaves the slot as it is, and its guards are dropped
 /// unsent.
+///
+/// Answers the instant read just after `map_decode` says that send, which
+/// the batch's shared time to a first token runs from, or `None` where it
+/// said nothing. Reading the clock after the send keeps the stated time
+/// within the decode outcome's span when a failed batch's end moves to a
+/// sibling's first-token read.
 // Out of line: a batch of a classic answer never comes here.
 #[inline(never)]
 fn batch_decode_sent(
@@ -8744,11 +8754,12 @@ pub(crate) mod tests {
     }
 
     /// A behind-prefill sequential PD batch placed by Grand Central anchors shared TTFT
-    /// at or after `batch_decode_sent` so `ttft_micros` never exceeds `duration_micros`.
+    /// at or after `batch_decode_sent` (so `ttft_micros <= duration_micros`) and before
+    /// each prompt's per-RPC `decode_sent` (covering the prefill delay).
     #[tokio::test]
     #[expect(
         clippy::disallowed_methods,
-        reason = "bounded test fixture; mock engine task is explicitly aborted"
+        reason = "bounded test fixture; mock engine tasks are explicitly aborted"
     )]
     async fn a_behind_prefill_pd_batch_times_ttft_at_or_after_its_decode_send() {
         use std::sync::Mutex;
@@ -8941,38 +8952,42 @@ pub(crate) mod tests {
             moved: &mut moved,
         });
 
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind mock worker");
-        let port = listener.local_addr().expect("mock worker address").port();
-        let config = Arc::new(MockConfig {
-            admin_port: None,
-            host: "127.0.0.1".to_owned(),
-            http_base_port: 0,
-            http_count: 0,
-            grpc_base_port: port,
-            grpc_count: 1,
-            grpc_wire: SchedulerWire::Vllm,
-            zmq_handshake: None,
-            zmq_count: 0,
-            zmq_start_index: 0,
-            model_id: "m".to_owned(),
-            tokenizer_path: "m".to_owned(),
-            gen_delay: Duration::ZERO,
-            output_tokens: 2,
-            realistic: false,
-            ..MockConfig::default()
-        });
-        fresh_for_port(port);
-        let engine = tokio::spawn(serve_with_listener(config, listener));
-        let url = format!("http://127.0.0.1:{port}");
-        let vllm = VllmEngineClient::connect(&url)
-            .await
-            .expect("connect mock vllm");
-        let client = BackendClient::Grpc(GrpcClient::Vllm(vllm));
+        let spawn_mock = |gen_delay| async move {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind mock worker");
+            let port = listener.local_addr().expect("mock worker address").port();
+            let config = Arc::new(MockConfig {
+                admin_port: None,
+                host: "127.0.0.1".to_owned(),
+                http_base_port: 0,
+                http_count: 0,
+                grpc_base_port: port,
+                grpc_count: 1,
+                grpc_wire: SchedulerWire::Vllm,
+                zmq_handshake: None,
+                zmq_count: 0,
+                zmq_start_index: 0,
+                model_id: "m".to_owned(),
+                tokenizer_path: "m".to_owned(),
+                gen_delay,
+                output_tokens: 2,
+                realistic: false,
+                ..MockConfig::default()
+            });
+            fresh_for_port(port);
+            let engine = tokio::spawn(serve_with_listener(config, listener));
+            let url = format!("http://127.0.0.1:{port}");
+            let vllm = VllmEngineClient::connect(&url)
+                .await
+                .expect("connect mock vllm");
+            (BackendClient::Grpc(GrpcClient::Vllm(vllm)), engine)
+        };
+        let (prefill_client, prefill_engine) = spawn_mock(Duration::from_millis(50)).await;
+        let (decode_client, decode_engine) = spawn_mock(Duration::ZERO).await;
         let clients = ClientSelection::Disaggregated {
-            prefill: client.clone(),
-            decode: client,
+            prefill: prefill_client,
+            decode: decode_client,
         };
         let req = |id: &str| {
             ProtoGenerateRequest::Vllm(Box::new(GenerateRequest {
@@ -9016,10 +9031,22 @@ pub(crate) mod tests {
             panic!("a batch");
         };
         assert_eq!(results.len(), 2);
+        let mut min_prefill_to_decode = u32::MAX;
         for result in results {
-            let ExecutionResult::PrefillDecode { decode, .. } = result else {
+            let ExecutionResult::PrefillDecode {
+                decode, pd_timing, ..
+            } = result
+            else {
                 panic!("a PD sub-result");
             };
+            let prefill_to_decode = u32::try_from(
+                pd_timing
+                    .decode_sent
+                    .duration_since(pd_timing.prefill_start)
+                    .as_micros(),
+            )
+            .unwrap_or(u32::MAX);
+            min_prefill_to_decode = min_prefill_to_decode.min(prefill_to_decode);
             let mut output = false;
             while let Some(item) = decode.next().await {
                 output |= item
@@ -9029,7 +9056,8 @@ pub(crate) mod tests {
             assert!(output, "each prompt decodes an output token");
         }
         drop((batch, guards));
-        engine.abort();
+        prefill_engine.abort();
+        decode_engine.abort();
         let outcomes = heard.lock().expect("the stage heard").clone();
         let decode = outcomes
             .iter()
@@ -9041,7 +9069,16 @@ pub(crate) mod tests {
             (TransportClass::Ok, 200),
             "decode outcome {decode:?}"
         );
-        assert!(decode.ttft_micros > 0, "decode outcome {decode:?}");
+        assert!(
+            min_prefill_to_decode >= 25_000,
+            "prefill delay did not separate decode_sent from prefill_start: {min_prefill_to_decode} us"
+        );
+        assert!(
+            decode.ttft_micros >= min_prefill_to_decode,
+            "shared behind-prefill PD batch ttft {} < shortest prefill-to-decode interval {}",
+            decode.ttft_micros,
+            min_prefill_to_decode
+        );
         assert!(
             decode.ttft_micros <= decode.duration_micros,
             "behind-prefill PD batch ttft {} > duration {}",
