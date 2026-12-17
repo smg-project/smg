@@ -215,6 +215,7 @@ async fn tick(monitor: &Arc<WorkerMonitor>, group: &WorkerGroupKey, open: &mut O
 
 fn assert_pushed(report: &WorkerLoadResponse) {
     assert_eq!(report.version, "pushed");
+    assert_eq!(report.source, LoadReportSource::Events);
     assert!(chrono::DateTime::parse_from_rfc3339(&report.timestamp).is_ok());
 }
 
@@ -298,7 +299,9 @@ async fn a_short_poll_keeps_newer_pushes_even_when_no_polled_rank_fits() {
             assert_eq!(rows(sample.load), expected);
             assert_eq!(sample.load.dp_rank_count, if listed { 65 } else { 64 });
             assert_eq!(sample.sampled_at, now - PUSHED_ONE_WAY_MARGIN);
-            if !listed {
+            if listed {
+                assert_eq!(sample.load.source, LoadReportSource::Poll);
+            } else {
                 assert_pushed(sample.load);
             }
             assert!(worker.is_overloaded());

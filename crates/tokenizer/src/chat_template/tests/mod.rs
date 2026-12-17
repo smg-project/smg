@@ -3632,3 +3632,26 @@ fn messages_handed_over_render_as_the_borrowed_slice_does() {
         "<system>[Be terse.]{\"role\": \"system\", \"content\": [{\"type\": \"text\", \"text\": \"Be terse.\"}]}",
     );
 }
+
+/// MiniMax M2's template builds its generation prompt by concatenation
+/// (`']~b]ai' ~ '\n' ~ '<think>' ~ '\n'`), and ERNIE 4.5 21B A3B Thinking's
+/// writes `<think>` after its loop, outside any `add_generation_prompt`
+/// branch: the source walk reads neither, but both prompts open the thought,
+/// so a prefill the bare turn's render shows open is open.
+#[test]
+fn a_prefill_the_rendered_bare_turn_opens_is_open() {
+    for (name, template) in [
+        (
+            "MiniMax M2",
+            include_str!("../../../tests/fixtures/minimax_m2/chat_template.jinja"),
+        ),
+        (
+            "ERNIE 4.5 21B A3B Thinking",
+            include_str!("../../../tests/fixtures/ernie45_thinking/chat_template.jinja"),
+        ),
+    ] {
+        let state = ChatTemplateState::new(Some(template.to_string())).unwrap();
+        assert_eq!(state.thinking_toggle(), ThinkingToggle::None, "{name}");
+        assert!(state.prefill_opens_think_block(), "{name}");
+    }
+}
