@@ -442,7 +442,7 @@ The scheduler uses only those that count sends.
 
 - **The running window as a limit.**
   `limit: load.max_running` reserves headroom against each worker's maximum concurrent requests.
-  A positive reported window applies within `view.max_report_age_ms` or at any age by default.
+  A complete report's positive window applies within `view.max_report_age_ms` or at any age by default.
   Otherwise the worker's `max_num_seqs` or `max_running_requests` registration label applies without expiring.
 
 - **A worker that states no window is counted and not bound.**
@@ -465,9 +465,10 @@ The scheduler uses only those that count sends.
   A label above 65,535 reads as 65,535.
   A label of zero, or one that is no number, states no window.
 
-- **A report of some ranks states their sum.**
-  A report that lists some of a worker's ranks alone states the windows and the running requests of those ranks.
-  The worker is held to them until a report lists every rank.
+- **A partial report keeps the last complete window.**
+  A partial, excluded-rank, or mixed-window report still states those ranks' running requests.
+  Its window stays the last fresh complete window, else the registration label.
+  A complete all-zero report or restart clears it.
 
 - **Which workers.**
   A load limit counts the workers a decision takes before its overload veto: ready, with no open breaker and no liveness veto.

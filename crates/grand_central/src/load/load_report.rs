@@ -6,7 +6,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use smg_worker::worker::{NamedValue, WorkerLoadResponse};
+use smg_worker::{
+    identity::running_window::{stated_running_window, StatedWindow},
+    worker::{NamedValue, WorkerLoadResponse},
+};
 
 use crate::{
     document::spec::AcrossRanks,
@@ -21,9 +24,9 @@ use crate::{
 /// the scorer prices the worker at the fleet's nominal rate. Any other
 /// role's drain is the generation rate of the ranks with a request running.
 /// A known rate under one token a second reads as one, zero being unknown.
-/// The resident tokens and `max_running` are counted by such a complete
-/// report alone: a rank the report leaves out holds tokens and capacity no
-/// sum of the others states.
+/// The resident tokens are counted by such a complete report alone: a
+/// rank the report leaves out holds tokens no sum of the others states.
+/// `max_running` additionally requires every rank to state a positive window.
 /// Their sum over the ranks is exact in any order of the ranks, in a count
 /// wider than a rank's: the row's field reads a sum past it as the most it
 /// states and one under zero as none, and nothing wraps.
@@ -54,7 +57,6 @@ pub(crate) fn sampled_row(
     let mut running: i64 = 0;
     let mut queued: i64 = 0;
     let mut uncached: i64 = 0;
-    let mut max_running: i64 = 0;
     let mut kv_usage = 0.0f64;
     let mut active_kv = 0.0f64;
     let mut live_rate = 0.0f64;
@@ -69,9 +71,6 @@ pub(crate) fn sampled_row(
         running += i64::from(rank.num_running_reqs);
         queued += i64::from(rank.num_waiting_reqs);
         uncached += i64::from(rank.num_waiting_uncached_tokens);
-        if complete {
-            max_running += i64::from(rank.max_running_requests);
-        }
         kv_usage += rank.token_usage;
         active_kv += rank.active_token_usage.unwrap_or(rank.token_usage);
         match role {
@@ -93,6 +92,10 @@ pub(crate) fn sampled_row(
     if role == Role::Prefill {
         live_rate = prefill_rate.unwrap_or(0.0);
     }
+    let max_running = match stated_running_window(report) {
+        StatedWindow::Known(window) => window,
+        StatedWindow::None | StatedWindow::Incomplete => 0,
+    };
     let ranks = counted.max(1) as f64;
     let row = LoadRow {
         running: narrow(running),
@@ -112,8 +115,7 @@ pub(crate) fn sampled_row(
         resident_counted: resident.is_some(),
         report_age_ms: 0,
         source,
-        max_running: narrow(max_running),
-        complete,
+        max_running,
     };
     (row, oldest.unwrap_or(sampled_at))
 }

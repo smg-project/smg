@@ -219,29 +219,30 @@ pub(crate) enum OwnLimit {
     RunningWindow,
 }
 
-/// A fresh nonzero `load.max_running` from a complete report takes precedence over ageless
+/// Current `LoadSample` converted onto the engine's clock.
+#[derive(Clone, Copy, Debug)]
+struct StatedReport {
+    row: LoadRow,
+    sampled_at_micros: u64,
+    running_window: Option<(u32, u64)>,
+}
+
+/// A fresh complete running window from the worker's snapshot takes precedence over ageless
 /// registration labels. `Worker::max_running_requests` can retain a window from a stale report.
 #[inline(never)]
 fn running_window(
     worker: &dyn Worker,
-    whole_window: Option<(u32, u64)>,
+    report: Option<&StatedReport>,
     now_micros: u64,
     max_age_micros: u64,
 ) -> Option<u32> {
-    let reported = whole_window
+    let reported = report
+        .and_then(|report| report.running_window)
         .filter(|&(_, sampled_at_micros)| {
             now_micros.saturating_sub(sampled_at_micros) <= max_age_micros
         })
         .map(|(window, _)| window);
     reported.or_else(|| worker.metadata().running_window.map(u32::from))
-}
-
-/// Worker and report state borrowed by [`LoadLimitRule::part`] during a restate.
-#[derive(Clone, Copy)]
-struct WorkerReport<'a> {
-    worker: &'a Arc<dyn Worker>,
-    report: Option<&'a (LoadRow, u64)>,
-    whole_window: Option<(u32, u64)>,
 }
 
 /// Whole sends and remaining tokens use separate counts. For text the latter uses bytes
@@ -310,22 +311,18 @@ impl LoadLimitRule {
         &self,
         id: WorkerId,
         ranks: (u16, u16),
-        WorkerReport {
-            worker,
-            report,
-            whole_window,
-        }: WorkerReport<'_>,
+        (worker, report): (&Arc<dyn Worker>, Option<&StatedReport>),
         cells: &[SignalCell],
         (now_micros, max_age_micros): (u64, u64),
         before_end: Option<&put_out::Restated>,
     ) -> Option<(f64, f64, f64)> {
         let mut used = 0.0;
         if self.loads {
-            let (row, sampled_at_micros) = report?;
-            if now_micros.saturating_sub(*sampled_at_micros) > max_age_micros {
+            let stated = report?;
+            if now_micros.saturating_sub(stated.sampled_at_micros) > max_age_micros {
                 return None;
             }
-            used = self.terms.report_sum(row)?;
+            used = self.terms.report_sum(&stated.row)?;
         }
         let reported = used;
         let mut sends = 0.0;
@@ -339,7 +336,7 @@ impl LoadLimitRule {
             (&self.untold, true, own),
         ];
         // A starting record, which no engine stated, ends no send.
-        let stated = report.filter(|(row, _)| row.source != SignalSource::None);
+        let stated = report.filter(|stated| stated.row.source != SignalSource::None);
         for (sent, whole, left) in counts {
             let Some(sent) = sent else {
                 continue;
@@ -352,8 +349,8 @@ impl LoadLimitRule {
             let ends = sent.takes_ends();
             let mut row = Candidate {
                 id,
-                load: stated.map(|(row, _)| *row),
-                load_sampled_at_micros: stated.map_or(0, |(_, at)| *at),
+                load: stated.map(|stated| stated.row),
+                load_sampled_at_micros: stated.map_or(0, |stated| stated.sampled_at_micros),
                 ..Candidate::default()
             };
             for rank in ranks.0..ranks.0.saturating_add(ranks.1) {
@@ -378,7 +375,7 @@ impl LoadLimitRule {
             }
         }
         let (used, bound, reported) = if !self.signals.is_empty() || self.capacity.is_some() {
-            let window = || running_window(&**worker, whole_window, now_micros, max_age_micros);
+            let window = || running_window(&**worker, report, now_micros, max_age_micros);
             self.by_own((used, reported), cells, now_micros, window)?
         } else {
             (used, self.bound, reported)
@@ -1577,10 +1574,8 @@ struct Held {
     role: Role,
     /// How many ranks the object stands for, from its first.
     ranks: u16,
-    /// The summed row and its oldest rank's sample on the engine's clock.
-    report: Option<(LoadRow, u64)>,
-    /// Last complete report's nonzero running window and its sample instant on the engine's clock.
-    whole_window: Option<(u32, u64)>,
+    /// The current snapshot's summed row and complete window on the engine's clock.
+    report: Option<StatedReport>,
     publication: u64,
     /// The report and rank samples at full precision for detecting repeats.
     samples: Vec<ReportSample>,
@@ -1598,7 +1593,6 @@ impl Held {
             role: stated_role(spec),
             ranks: u16::try_from(stated_ranks(spec)).unwrap_or(u16::MAX),
             report: None,
-            whole_window: None,
             publication: 0,
             samples: Vec::new(),
             cells: SignalCells::default(),
@@ -1609,7 +1603,6 @@ impl Held {
 
     fn forget_report(&mut self) {
         self.report = None;
-        self.whole_window = None;
         self.samples.clear();
         self.cells = SignalCells::default();
         self.valid_through = 0;
@@ -1635,7 +1628,14 @@ impl Held {
             return true;
         };
         let (report, sampled_at) = (sample.load, sample.sampled_at);
-        if !sample.starting && !report_samples(report, sampled_at, &mut self.samples) {
+        let running_window = sample
+            .running_window
+            .map(|(window, at)| (window, clock.micros(at)));
+        let same_window = self
+            .report
+            .is_some_and(|kept| kept.running_window == running_window);
+        if !sample.starting && !report_samples(report, sampled_at, &mut self.samples) && same_window
+        {
             return false;
         }
         let (mut row, at) = stated_report(report, sampled_at, self.role, clock);
@@ -1643,10 +1643,12 @@ impl Held {
             // A start supersedes previous rank samples and acknowledges no sends.
             self.samples.clear();
             row.source = SignalSource::None;
-        } else if row.complete {
-            self.whole_window = (row.max_running != 0).then_some((row.max_running, at));
         }
-        self.report = Some((row, at));
+        self.report = Some(StatedReport {
+            row,
+            sampled_at_micros: at,
+            running_window,
+        });
         if !columns.is_empty() {
             let (ranks, cells) = (usize::from(self.ranks), &mut self.cells);
             stated_signals(report, sampled_at, ranks, columns, clock, cells);
@@ -1667,7 +1669,7 @@ impl Held {
         wake_sized: bool,
     ) -> bool {
         let worker = &self.worker;
-        let (ranks, report, whole_window) = ((first, self.ranks), self.report, self.whole_window);
+        let (ranks, report) = ((first, self.ranks), self.report);
         let cells = self.cells.row(0).unwrap_or_default();
         let mut reopened_for_waiters = false;
         for member in &mut self.of {
@@ -1707,11 +1709,7 @@ impl Held {
                 *part = rule.part(
                     id,
                     ranks,
-                    WorkerReport {
-                        worker,
-                        report: report.as_ref(),
-                        whole_window,
-                    },
+                    (worker, report.as_ref()),
                     cells,
                     (now_micros, max_age_micros),
                     stated.before_end.as_deref(),

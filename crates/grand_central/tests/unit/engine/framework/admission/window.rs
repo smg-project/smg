@@ -1,6 +1,15 @@
 //! A load limit whose limit is each worker's own running window (`load.max_running`).
 
-use smg_worker::{identity::basic::ConnectionMode, model_card::ModelCard, worker::WorkerType};
+use std::collections::HashMap;
+
+use smg_worker::{
+    common_proto::EngineLoad,
+    identity::basic::ConnectionMode,
+    load::state::{LoadReceiver, TestFeed},
+    model_card::ModelCard,
+    test_support::{LoadReaders, WorkerMonitor, WorkerRegistry},
+    worker::{SchedulerLoadSnapshot, WorkerLoadResponse, WorkerType},
+};
 
 use super::*;
 use crate::{
@@ -571,30 +580,40 @@ fn a_load_limit_with_no_window_asks_no_victim_of_an_arrival() {
 
 /// A report of `dp_rank_count` declared ranks carrying `(running, max_running_requests)` per
 /// listed rank, sampled at `at`.
-fn ranked_report(
-    dp_rank_count: i32,
-    ranks: &[(i32, i32)],
-    at: Instant,
-) -> smg_worker::worker::WorkerLoadResponse {
+fn ranked_report(dp_rank_count: i32, ranks: &[(i32, i32)], at: Instant) -> WorkerLoadResponse {
     let loads = ranks
         .iter()
         .enumerate()
-        .map(
-            |(dp_rank, &(running, window))| smg_worker::worker::SchedulerLoadSnapshot {
-                dp_rank: dp_rank as i32,
-                num_running_reqs: running,
-                max_running_requests: window,
-                sampled_at: Some(at),
-                ..Default::default()
-            },
-        )
+        .map(|(dp_rank, &(running, window))| SchedulerLoadSnapshot {
+            dp_rank: dp_rank as i32,
+            num_running_reqs: running,
+            max_running_requests: window,
+            sampled_at: Some(at),
+            ..Default::default()
+        })
         .collect();
-    smg_worker::worker::WorkerLoadResponse {
+    WorkerLoadResponse {
         dp_rank_count,
         loads,
         sampled_at: Some(at),
         ..Default::default()
     }
+}
+
+fn feed_pair() -> (TestFeed, LoadReceiver) {
+    let mut rx = None;
+    let feed = TestFeed::attached_to(|channel| rx = channel);
+    (feed, rx.expect("feed receiver"))
+}
+
+fn publish_reports(
+    feed: &TestFeed,
+    rx: &LoadReceiver,
+    reports: impl IntoIterator<Item = (String, WorkerLoadResponse)>,
+) -> Arc<LoadSnapshot> {
+    let map: HashMap<String, WorkerLoadResponse> = reports.into_iter().collect();
+    feed.publish(&map);
+    rx.borrow().clone()
 }
 
 #[test]
@@ -605,11 +624,16 @@ fn a_partial_report_keeps_the_last_complete_window_or_registration_label() {
         &[None, Some(256)],
     );
     let start = Instant::now();
+    let (feed, rx) = feed_pair();
     let snap = |first, second| {
-        LoadSnapshot::from_loads_for_test(vec![
-            (room.workers[0].url().to_owned(), first),
-            (room.workers[1].url().to_owned(), second),
-        ])
+        publish_reports(
+            &feed,
+            &rx,
+            [
+                (room.workers[0].url().to_owned(), first),
+                (room.workers[1].url().to_owned(), second),
+            ],
+        )
     };
 
     // Worker 0 gets a complete 4-rank report (window 256); worker 1 starts with a partial 1-of-4
@@ -639,20 +663,32 @@ fn a_partial_report_keeps_the_last_complete_window_or_registration_label() {
     );
     assert_eq!(judged(&room), Some(Judged::Passed));
 
-    // A new complete report updates the window to 320.
+    // Mixed known/unknown rank windows keep the previous complete window rather than shrinking it.
     let t2 = start + Duration::from_secs(2);
-    let w0_wider = ranked_report(4, &[(20, 80); 4], t2);
-    let w1_same = ranked_report(4, &[(25, 64); 4], t2);
+    let w0_mixed = ranked_report(4, &[(20, 64), (20, 64), (20, 64), (20, 0)], t2);
+    let w1_neg = ranked_report(4, &[(25, 64), (25, 64), (25, 64), (25, -1)], t2);
     room.admitted
-        .reported(&snap(w0_wider, w1_same), &room.clock, t2);
+        .reported(&snap(w0_mixed, w1_neg), &room.clock, t2);
+    assert_eq!(
+        room.first(),
+        (180.0, 512.0, 2),
+        "mixed known/unknown windows must preserve previous complete windows"
+    );
+
+    // A new complete report updates the window to 320.
+    let t3 = start + Duration::from_secs(3);
+    let w0_wider = ranked_report(4, &[(20, 80); 4], t3);
+    let w1_same = ranked_report(4, &[(25, 64); 4], t3);
+    room.admitted
+        .reported(&snap(w0_wider, w1_same), &room.clock, t3);
     assert_eq!(room.first(), (180.0, 576.0, 2));
 
-    // A complete report stating zero clears the reported window back to the label (or unbound).
-    let t3 = start + Duration::from_secs(3);
-    let w0_none = ranked_report(4, &[(20, 0); 4], t3);
-    let w1_none = ranked_report(4, &[(25, 0); 4], t3);
+    // A complete report stating zero on every rank clears the window back to label (or unbound).
+    let t4 = start + Duration::from_secs(4);
+    let w0_none = ranked_report(4, &[(20, 0); 4], t4);
+    let w1_none = ranked_report(4, &[(25, 0); 4], t4);
     room.admitted
-        .reported(&snap(w0_none, w1_none), &room.clock, t3);
+        .reported(&snap(w0_none, w1_none), &room.clock, t4);
     assert_eq!(room.first(), (100.0, 256.0, 2));
     assert_eq!(without_window(&room), 1);
 }
@@ -661,8 +697,8 @@ fn a_partial_report_keeps_the_last_complete_window_or_registration_label() {
 fn a_width_change_updates_the_window_only_when_complete() {
     let room = windowed(load_limit(&[(RUNNING, 1.0)], 1.0, None), 100, &[None]);
     let start = Instant::now();
-    let report =
-        |resp| LoadSnapshot::from_loads_for_test(vec![(room.workers[0].url().to_owned(), resp)]);
+    let (feed, rx) = feed_pair();
+    let report = |resp| publish_reports(&feed, &rx, [(room.workers[0].url().to_owned(), resp)]);
 
     room.staffed(&report(ranked_report(4, &[(10, 64); 4], start)), start);
     assert_eq!(room.first(), (40.0, 256.0, 1));
@@ -697,15 +733,16 @@ fn a_width_change_updates_the_window_only_when_complete() {
 
 #[test]
 fn a_kept_window_still_ages_out_while_partial_reports_arrive() {
-    let room = windowed(load_limit(&[(RUNNING, 1.0)], 1.0, None), 100, &[Some(100)]);
     let start = Instant::now();
-    let report =
-        |resp| LoadSnapshot::from_loads_for_test(vec![(room.workers[0].url().to_owned(), resp)]);
+    let t10 = start + Duration::from_secs(10);
+    let t16 = start + MAX_AGE + Duration::from_secs(1);
 
+    // Off-request-path expiry via a partial report arriving past the window's age bound.
+    let room = windowed(load_limit(&[(RUNNING, 1.0)], 1.0, None), 100, &[Some(100)]);
+    let (feed, rx) = feed_pair();
+    let report = |resp| publish_reports(&feed, &rx, [(room.workers[0].url().to_owned(), resp)]);
     room.staffed(&report(ranked_report(4, &[(10, 64); 4], start)), start);
     assert_eq!(room.first(), (40.0, 256.0, 1));
-
-    let t10 = start + Duration::from_secs(10);
     room.admitted.reported(
         &report(ranked_report(4, &[(10, 64)], t10)),
         &room.clock,
@@ -716,12 +753,173 @@ fn a_kept_window_still_ages_out_while_partial_reports_arrive() {
         (10.0, 256.0, 1),
         "kept window still fresh at 10s"
     );
-
-    let t16 = start + MAX_AGE + Duration::from_secs(1);
-    room.admitted.refresh(&room.clock, t16);
+    room.admitted.reported(
+        &report(ranked_report(4, &[(10, 64)], t16)),
+        &room.clock,
+        t16,
+    );
     assert_eq!(
         room.first(),
         (10.0, 100.0, 1),
-        "kept window aged out and fell back to the registration label"
+        "partial report past max age expires kept window back to registration label"
     );
+
+    // Off-request-path expiry via upkeep sweep when no further report arrives after t10.
+    let swept = windowed(load_limit(&[(RUNNING, 1.0)], 1.0, None), 100, &[Some(100)]);
+    let (feed, rx) = feed_pair();
+    let report = |resp| publish_reports(&feed, &rx, [(swept.workers[0].url().to_owned(), resp)]);
+    swept.staffed(&report(ranked_report(4, &[(10, 64); 4], start)), start);
+    swept.admitted.reported(
+        &report(ranked_report(4, &[(10, 64)], t10)),
+        &swept.clock,
+        t10,
+    );
+    assert_eq!(swept.first(), (10.0, 256.0, 1));
+    swept.admitted.swept(&swept.clock, t16);
+    assert_eq!(
+        swept.first(),
+        (10.0, 100.0, 1),
+        "upkeep sweep expires kept window back to registration label"
+    );
+}
+
+#[test]
+fn a_starting_record_clears_the_retained_window_across_partial_reports() {
+    let room = windowed(load_limit(&[(RUNNING, 1.0)], 1.0, None), 100, &[Some(64)]);
+    let start = Instant::now();
+    let (feed, rx) = feed_pair();
+    let url = room.workers[0].url().to_owned();
+
+    let first = publish_reports(
+        &feed,
+        &rx,
+        [(url.clone(), ranked_report(4, &[(10, 64); 4], start))],
+    );
+    room.staffed(&first, start);
+    assert_eq!(room.first(), (40.0, 256.0, 1));
+
+    // A starting record (after restart or NotReady -> Ready) clears the retained window.
+    let t1 = start + Duration::from_secs(1);
+    feed.publish_with_starting(&HashMap::new(), &[url.as_str()]);
+    let starting = rx.borrow().clone();
+    room.admitted.reported(&starting, &room.clock, t1);
+    assert_eq!(
+        room.first(),
+        (0.0, 64.0, 1),
+        "starting record must fall back to the registration label"
+    );
+
+    // A partial report after the start must keep the label rather than restoring 256.
+    let t2 = start + Duration::from_secs(2);
+    let partial = publish_reports(&feed, &rx, [(url, ranked_report(4, &[(10, 64)], t2))]);
+    room.admitted.reported(&partial, &room.clock, t2);
+    assert_eq!(
+        room.first(),
+        (10.0, 64.0, 1),
+        "partial report after start must keep the registration label"
+    );
+}
+
+#[tokio::test]
+async fn a_coalesced_complete_report_before_a_partial_report_updates_the_window() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let built = <BasicWorkerBuilder>::new("grpc://coalesce:8000")
+        .model(ModelCard::new(MODEL))
+        .connection_mode(ConnectionMode::Grpc)
+        .health_config(no_health_check())
+        .build();
+    let worker: Arc<dyn Worker> = Arc::new(built);
+    registry.register(Arc::clone(&worker)).expect("registered");
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        3600,
+        false,
+        false,
+    ));
+    monitor.start_event_loop();
+    let (_, t0) = monitor.load_snapshot().report_for(&worker).expect("start");
+    let rule = LoadLimitRule {
+        capacity: Some(OwnLimit::RunningWindow),
+        rest: 100,
+        ..load_limit(&[(RUNNING, 1.0)], 1.0, None)
+    };
+    let mut room = room(vec![rule], 0);
+    room.workers = [Arc::clone(&worker)].into();
+    room.ids.push(worker_id(worker.as_ref()));
+
+    // Complete 2-rank report: 128 + 128 = 256.
+    let wide = EngineLoad {
+        running_requests: 10,
+        max_running_requests: 128,
+        dp_rank_count: Some(2),
+        ..EngineLoad::default()
+    };
+    monitor.apply_pushed_load(&worker, 0, &wide, t0);
+    monitor.apply_pushed_load(&worker, 1, &wide, t0);
+    monitor.flush_pushed_for_test();
+    room.staffed(&monitor.load_snapshot(), t0);
+    assert_eq!(room.first(), (20.0, 256.0, 1));
+
+    // Complete shrink to 64 + 64 = 128, NOT delivered to admission (coalesced in watch channel).
+    let t1 = t0 + Duration::from_secs(1);
+    let narrow = EngineLoad {
+        running_requests: 10,
+        max_running_requests: 64,
+        dp_rank_count: Some(2),
+        ..EngineLoad::default()
+    };
+    monitor.apply_pushed_load(&worker, 0, &narrow, t1);
+    monitor.apply_pushed_load(&worker, 1, &narrow, t1);
+    monitor.flush_pushed_for_test();
+
+    // Partial 2-of-4 report delivered to admission after the missed shrink.
+    let t2 = t0 + Duration::from_secs(2);
+    let partial = EngineLoad {
+        running_requests: 15,
+        max_running_requests: 64,
+        dp_rank_count: Some(4),
+        ..EngineLoad::default()
+    };
+    monitor.apply_pushed_load(&worker, 0, &partial, t2);
+    monitor.flush_pushed_for_test();
+    room.admitted
+        .reported(&monitor.load_snapshot(), &room.clock, t2);
+    assert_eq!(
+        room.first().1,
+        128.0,
+        "missed complete shrink must still be observed through the snapshot"
+    );
+    monitor.stop().await;
+}
+
+#[test]
+fn a_retained_window_expiry_does_not_trigger_request_path_refresh() {
+    let start = Instant::now();
+    let t10 = start + Duration::from_secs(10);
+    for rule in [
+        load_limit(&[(RUNNING, 1.0)], 100.0, None),
+        LoadLimitRule {
+            capacity: Some(OwnLimit::RunningWindow),
+            rest: 100,
+            ..load_limit(&[(RUNNING, 1.0)], 1.0, None)
+        },
+    ] {
+        let mut room = room(vec![rule], 0);
+        room.workers = [worker(0, Some(100))].into();
+        room.ids.push(worker_id(&*room.workers[0]));
+        let (feed, rx) = feed_pair();
+        let report = |resp| publish_reports(&feed, &rx, [(room.workers[0].url().to_owned(), resp)]);
+        room.staffed(&report(ranked_report(4, &[(10, 64); 4], start)), start);
+        room.admitted.reported(
+            &report(ranked_report(4, &[(10, 64)], t10)),
+            &room.clock,
+            t10,
+        );
+        assert_eq!(
+            room.admitted.valid_through.load(Relaxed),
+            room.clock.micros(t10 + MAX_AGE),
+            "retained window expiry must not pull request-path valid_through before the report deadline"
+        );
+    }
 }

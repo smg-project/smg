@@ -34,7 +34,6 @@ fn candidate_row() -> Candidate {
             report_age_ms: 15,
             source: SignalSource::Relay,
             max_running: 16,
-            complete: true,
         }),
         load_sampled_at_micros: 99,
         session_hit: true,

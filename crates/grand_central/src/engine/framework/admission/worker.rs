@@ -80,10 +80,9 @@ impl Held {
             return (self.valid_through, false);
         }
         let reopened = self.restate(key, now, age, true);
-        let report = self.report.map(|(_, sampled)| sampled.saturating_add(age));
-        let window = self
-            .whole_window
-            .map(|(_, sampled)| sampled.saturating_add(age));
+        let report = self
+            .report
+            .map(|report| report.sampled_at_micros.saturating_add(age));
         let signals = ReportSignals::new(self.cells.row(0).unwrap_or_default());
         let ends = columns.iter().filter_map(|column| {
             let cell = column.told(signals)?;
@@ -94,7 +93,6 @@ impl Held {
         });
         self.valid_through = ends
             .chain(report)
-            .chain(window)
             .filter(|&end| end >= now)
             .min()
             .unwrap_or(u64::MAX);

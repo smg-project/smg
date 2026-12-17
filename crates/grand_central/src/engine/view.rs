@@ -375,13 +375,6 @@ pub struct LoadRow {
     /// The engine's admission window (maximum running requests); `0` when
     /// unknown.
     pub max_running: u32,
-    /// Whether the report covered every rank of the worker: the host's own
-    /// reading of the report, in no plugin's view.
-    #[cfg_attr(
-        not(any(feature = "in-process", feature = "wasm", feature = "test-util")),
-        expect(dead_code, reason = "read by in-process admission and contract probes")
-    )]
-    pub(crate) complete: bool,
 }
 
 impl LoadRow {

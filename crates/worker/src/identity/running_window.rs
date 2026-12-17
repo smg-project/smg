@@ -83,19 +83,54 @@ impl Default for ReportedWindow {
     }
 }
 
-/// The sum of the ranks' windows, when `load` lists every rank and each rank
-/// states one: a zero is a rank whose window is unknown, so no sum is whole.
-fn stated_window(load: &WorkerLoadResponse) -> Option<u16> {
+/// What a load report states about a worker's running window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatedWindow {
+    /// Every rank is present and current, and every rank states a positive window.
+    Known(u32),
+    /// Every rank is present and current, and no rank states a positive window.
+    None,
+    /// Ranks are missing or excluded, or positive and non-positive windows are mixed.
+    Incomplete,
+}
+
+/// Classify the running window `load` states across its ranks.
+pub fn stated_running_window(load: &WorkerLoadResponse) -> StatedWindow {
     if !load.lists_every_rank() {
-        return None;
+        return StatedWindow::Incomplete;
     }
-    let mut window = 0;
+    let mut sum: u64 = 0;
+    let mut any_positive = false;
+    let mut any_unknown = false;
     for rank in &load.loads {
-        window += u64::try_from(rank.max_running_requests)
+        if rank.verdict_excluded {
+            return StatedWindow::Incomplete;
+        }
+        if let Some(window) = u64::try_from(rank.max_running_requests)
             .ok()
-            .filter(|&n| n > 0)?;
+            .filter(|&n| n > 0)
+        {
+            any_positive = true;
+            sum = sum.saturating_add(window);
+        } else {
+            any_unknown = true;
+        }
     }
-    Some(saturated(window))
+    match (any_positive, any_unknown) {
+        (true, false) => StatedWindow::Known(u32::try_from(sum).unwrap_or(u32::MAX)),
+        (false, true) => StatedWindow::None,
+        _ => StatedWindow::Incomplete,
+    }
+}
+
+/// The sum of the ranks' windows, when `load` lists every current rank and
+/// each rank states one: a zero is a rank whose window is unknown, so no sum
+/// is whole.
+fn stated_window(load: &WorkerLoadResponse) -> Option<u16> {
+    match stated_running_window(load) {
+        StatedWindow::Known(window) => Some(saturated(u64::from(window))),
+        StatedWindow::None | StatedWindow::Incomplete => None,
+    }
 }
 
 impl Clone for ReportedWindow {
@@ -176,5 +211,41 @@ mod tests {
         window.record(&record(&[4, 4], 2));
         window.record(&record(&[4, 0], 2));
         assert_eq!(window.get(), Some(8));
+    }
+
+    #[test]
+    fn a_verdict_excluded_rank_states_no_window() {
+        let mut excluded = record(&[4, 4], 2);
+        excluded.loads[0].verdict_excluded = true;
+        assert_eq!(stated_window(&excluded), None);
+        assert_eq!(stated_running_window(&excluded), StatedWindow::Incomplete);
+
+        let mut excluded_zero = record(&[0, 0], 2);
+        excluded_zero.loads[0].verdict_excluded = true;
+        assert_eq!(
+            stated_running_window(&excluded_zero),
+            StatedWindow::Incomplete
+        );
+    }
+
+    #[test]
+    fn stated_running_window_distinguishes_known_none_and_incomplete() {
+        for (windows, ranks, expected) in [
+            (&[4, 4][..], 2, StatedWindow::Known(8)),
+            (&[70_000], 1, StatedWindow::Known(70_000)),
+            (&[0, 0], 2, StatedWindow::None),
+            (&[0], 1, StatedWindow::None),
+            (&[-1, 0], 2, StatedWindow::None),
+            (&[4, 0], 2, StatedWindow::Incomplete),
+            (&[4, -1], 2, StatedWindow::Incomplete),
+            (&[4], 2, StatedWindow::Incomplete),
+            (&[], 0, StatedWindow::Incomplete),
+        ] {
+            assert_eq!(
+                stated_running_window(&record(windows, ranks)),
+                expected,
+                "{windows:?} of {ranks} ranks"
+            );
+        }
     }
 }
