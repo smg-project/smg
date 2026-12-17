@@ -1,5 +1,6 @@
 """The committed runner values keep API keys in the key-proxy sidecar only, and privilege in dind only."""
 
+import importlib.util
 import os
 import subprocess
 import sys
@@ -294,3 +295,15 @@ def test_organization_overlays_change_only_registration_and_bounds(name):
 def test_every_organization_overlay_is_checked():
     names = {p.name for p in RESOURCES.glob("runner-values-smg-org-*.yaml")}
     assert names == {f"runner-values-{name}.yaml" for name in ORGANIZATION_OVERLAYS}
+
+
+def test_the_health_monitor_watches_every_organization_set():
+    # A set the monitor does not list gets no Failed-runner count and no queue alert.
+    spec = importlib.util.spec_from_file_location(
+        "ci_node_health_for_policy", RESOURCES.parent / "ci_node_health.py"
+    )
+    monitor = sys.modules[spec.name] = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(monitor)
+    assert set(ORGANIZATION_OVERLAYS) == set(monitor.ORGANIZATION_RUNNER_POOLS)
+    gpu_sets = {name for name in ORGANIZATION_OVERLAYS if name.endswith("-h100")}
+    assert gpu_sets == set(monitor.ORGANIZATION_H100_LABELS)

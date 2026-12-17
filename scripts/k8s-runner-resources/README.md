@@ -412,8 +412,9 @@ The workflow extension must be present at `WORKFLOW_REF` before applying this tr
 It defaults to `main`. Merge the monitor first, then apply this trigger at once. The monitor
 accepts only this trigger's ten-set snapshot: until the trigger is applied, it refuses the
 four-set snapshot of the trigger before it and reports the runner check blind. For validation
-before merge, set it to the feature branch:
-`kubectl set env cronjob/ci-node-health-trigger -n actions-runner-system WORKFLOW_REF=codex/runner-failure-alerts`.
+before merge, set it to the pull request's branch right after `kubectl apply`, which sets it
+back to `main`:
+`kubectl set env cronjob/ci-node-health-trigger -n actions-runner-system WORKFLOW_REF=<pull-request-branch>`.
 After merging, set `WORKFLOW_REF=main` again; keep the branch until then.
 
 With `kubectl` pointed at the CI runner cluster:
