@@ -4011,15 +4011,7 @@ mod flush_cache {
             .expect("live subscriber receives an immediate clear without another engine step");
         assert_eq!(cleared.sequence_number, 1);
         assert_eq!(cleared.dp_rank, Some(0));
-        assert_eq!(
-            cleared.snapshot,
-            Some(common::KvSnapshotChunk {
-                index: 0,
-                count: 1,
-                blocks: 0,
-                unknown_before: 0,
-            })
-        );
+        assert_eq!(cleared.snapshot, None);
         assert!(
             cleared
                 .events
@@ -4088,6 +4080,11 @@ mod flush_cache {
             .expect("publish seq 2");
         assert_eq!(next_event_batch(&mut live).await.sequence_number, 2);
         assert_eq!(next_event_batch(&mut after).await.sequence_number, 2);
+        assert_eq!(
+            relay.wire_counts().duplicate_stores,
+            0,
+            "re-storing BATCH2 after FlushCache must not count as a duplicate"
+        );
 
         drop(live);
         drop(after);
@@ -4138,6 +4135,195 @@ mod flush_cache {
         );
         drop(live);
         h.server.stop(Duration::from_secs(5)).expect("clean stop");
+    }
+
+    /// Multi-rank `FlushCache` clears each rank as it confirms: a partial
+    /// `[true, false]` still clears rank 0 while returning `false`, and a
+    /// delayed rank 1 confirmation does not erase new stores rank 0 relayed
+    /// after its own reset.
+    #[tokio::test]
+    async fn flush_cache_clears_each_dp_rank_as_it_confirms_without_erasing_post_reset_stores() {
+        use engine_zmq_client::protocol::handshake::KvEventsConfig;
+        use zeromq::{prelude::*, PubSocket};
+
+        let mut pub0 = PubSocket::new();
+        let ep0 = pub0.bind("tcp://127.0.0.1:0").await.unwrap().to_string();
+        let mut pub1 = PubSocket::new();
+        let ep1 = pub1.bind("tcp://127.0.0.1:0").await.unwrap().to_string();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("free tcp port");
+        let handshake_port = listener.local_addr().unwrap().port();
+        let tcp_addr = format!("tcp://127.0.0.1:{handshake_port}");
+        drop(listener);
+
+        let mut model = model_info();
+        model.data_parallel_size = 2;
+        let mut servicer_cfg = ServicerConfig::new("127.0.0.1:0", &tcp_addr, &tcp_addr);
+        servicer_cfg.engine_count = 2;
+        servicer_cfg.engine_startup_timeout = Duration::from_secs(10);
+        servicer_cfg.engine_startup_ceiling = None;
+        let server = VllmServicerServer::start(VllmServicerConfig {
+            parallel_config: Default::default(),
+            servicer: servicer_cfg,
+            model,
+            media_processor: None,
+        })
+        .expect("servicer starts");
+
+        let kv_cfg = |endpoint: &str| KvEventsConfig {
+            enable_kv_cache_events: true,
+            publisher: "zmq".to_string(),
+            endpoint: endpoint.to_string(),
+            replay_endpoint: None,
+            buffer_steps: 1000,
+            hwm: 1000,
+            max_queue_size: 1000,
+            topic: "kv".to_string(),
+        };
+        let dial = |rank: u32, ep: &str| {
+            connect_to_frontend(
+                &tcp_addr,
+                EngineId::from_engine_index(rank),
+                EngineCoreReadyResponse {
+                    data_parallel_size: 2,
+                    data_parallel_rank: rank,
+                    kv_events_config: Some(kv_cfg(ep)),
+                    ..ready_response()
+                },
+            )
+        };
+        let (rank0, rank1) = tokio::join!(dial(0, &ep0), dial(1, &ep1));
+        let (mut rank0_in, mut rank0_out) = rank0.expect("rank 0").split();
+        let (mut rank1_in, mut rank1_out) = rank1.expect("rank 1").split();
+        wait_until(|| server.engine_ready()).await;
+        wait_until(|| server.kv_relay_subscribed()).await;
+
+        let relay = server.state.shared.kv_relay().expect("2-rank relay");
+
+        let store = |ts: f64, hash: i64| {
+            let batch = serde_json::json!([ts, [{
+                "type": "BlockStored",
+                "block_hashes": [hash],
+                "parent_block_hash": null,
+                "token_ids": [1, 2],
+                "block_size": 2,
+                "lora_id": null,
+                "medium": "GPU",
+            }], 0]);
+            rmp_serde::to_vec_named(&batch).unwrap()
+        };
+        let clear_and_store = |ts: f64, hash: i64| {
+            let batch = serde_json::json!([ts, [
+                {"type": "AllBlocksCleared"},
+                {
+                    "type": "BlockStored",
+                    "block_hashes": [hash],
+                    "parent_block_hash": null,
+                    "token_ids": [3, 4],
+                    "block_size": 2,
+                    "lora_id": null,
+                    "medium": "GPU",
+                }
+            ], 0]);
+            rmp_serde::to_vec_named(&batch).unwrap()
+        };
+
+        // Prime both ranks with sequence 0.
+        for _ in 0..250 {
+            pub0.send(kv_events::golden::frame(b"kv", 0, &store(1.0, 10)))
+                .await
+                .unwrap();
+            pub1.send(kv_events::golden::frame(b"kv", 0, &store(1.0, 20)))
+                .await
+                .unwrap();
+            if relay.counts().relayed >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(relay.live_ranks(), 2);
+
+        let mut client = VllmEngineClient::new(grpc_channel(server.address()).await);
+        let mut live = client
+            .subscribe_kv_events(common::SubscribeKvEventsRequest::default())
+            .await
+            .expect("live subscribe")
+            .into_inner();
+        let _ = next_event_batch(&mut live).await;
+        let _ = next_event_batch(&mut live).await;
+
+        // Part A: partial reset [true, false] clears rank 0 immediately while
+        // keeping rank 1 intact and returning aggregate false.
+        let (response, ()) = tokio::join!(client.flush_cache(request(0.0)), async {
+            let call0 = recv_utility(&mut rank0_in).await;
+            let call1 = recv_utility(&mut rank1_in).await;
+            assert_eq!(call0.method, RESET_CALL);
+            assert_eq!(call1.method, RESET_CALL);
+            rank0_out
+                .send_utility_reply(0, call0.call_id, Ok(OpaqueValue::from(true)))
+                .await
+                .unwrap();
+            rank1_out
+                .send_utility_reply(1, call1.call_id, Ok(OpaqueValue::from(false)))
+                .await
+                .unwrap();
+        });
+        assert!(!response.expect("partial flush").into_inner().success);
+        let cleared0 = tokio::time::timeout(Duration::from_secs(2), next_event_batch(&mut live))
+            .await
+            .expect("rank 0 clear arrives even when rank 1 refused");
+        assert_eq!(cleared0.dp_rank, Some(0));
+        assert_eq!(cleared0.sequence_number, 0);
+        assert!(cleared0
+            .events
+            .iter()
+            .any(|e| matches!(e.data, Some(common::kv_cache_event::Data::Cleared(_)))));
+        assert_eq!(
+            relay.live_ranks(),
+            1,
+            "only rank 0 cleared; rank 1 keeps its live blocks"
+        );
+
+        // Repopulate rank 0 before testing delayed all-success.
+        pub0.send(kv_events::golden::frame(b"kv", 1, &store(2.0, 30)))
+            .await
+            .unwrap();
+        let _ = next_event_batch(&mut live).await;
+        assert_eq!(relay.live_ranks(), 2);
+
+        // Part B: rank 0 confirms reset, immediately relays [AllBlocksCleared, Store(40)]
+        // BEFORE rank 1 confirms; rank 1's late confirmation must clear only rank 1.
+        let (response, ()) = tokio::join!(client.flush_cache(request(0.0)), async {
+            let call0 = recv_utility(&mut rank0_in).await;
+            let call1 = recv_utility(&mut rank1_in).await;
+            rank0_out
+                .send_utility_reply(0, call0.call_id, Ok(OpaqueValue::from(true)))
+                .await
+                .unwrap();
+            // Wait until rank 0's clear reached the relay before publishing its new step.
+            wait_until(|| relay.live_ranks() == 1).await;
+            pub0.send(kv_events::golden::frame(
+                b"kv",
+                2,
+                &clear_and_store(3.0, 40),
+            ))
+            .await
+            .unwrap();
+            wait_until(|| relay.live_ranks() == 2).await;
+            rank1_out
+                .send_utility_reply(1, call1.call_id, Ok(OpaqueValue::from(true)))
+                .await
+                .unwrap();
+        });
+        assert!(response.expect("delayed all-success").into_inner().success);
+        assert_eq!(
+            relay.live_ranks(),
+            1,
+            "rank 1 cleared while rank 0 keeps its post-reset blocks"
+        );
+
+        drop(live);
+        server.stop(Duration::from_secs(5)).expect("clean stop");
     }
 }
 

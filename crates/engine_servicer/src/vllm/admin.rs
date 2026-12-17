@@ -59,13 +59,17 @@ pub(super) async fn flush_cache(
         if budget.is_zero() {
             return Err(timed_out());
         }
-        match engine.reset_prefix_cache(budget).await {
-            Ok(true) => {
-                if let Some(relay) = state.shared.kv_relay() {
-                    relay.clear_cache();
+        let relay = state.shared.kv_relay();
+        let boundary = relay.as_ref().map(|relay| relay.begin_flush());
+        match engine
+            .reset_prefix_cache_with_hook(budget, |rank| {
+                if let Some((relay, boundary)) = relay.as_ref().zip(boundary.as_ref()) {
+                    relay.confirm_rank_flush(rank, boundary);
                 }
-                return Ok(response(true, "Local KV prefix cache flushed successfully"));
-            }
+            })
+            .await
+        {
+            Ok(true) => return Ok(response(true, "Local KV prefix cache flushed successfully")),
             Ok(false) if immediate => {
                 return Ok(response(
                     false,

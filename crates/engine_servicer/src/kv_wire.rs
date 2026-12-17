@@ -1023,6 +1023,16 @@ impl Normalizer {
         }
     }
 
+    /// Clear per-rank block metadata after a confirmed cache flush while
+    /// keeping learned cache groups and cumulative counters intact.
+    pub(crate) fn clear_blocks(&mut self, dp_rank: Option<i32>) {
+        let rank = dp_rank.unwrap_or(-1);
+        if let Some(state) = self.ranks.get_mut(&rank) {
+            state.tiers.clear();
+            state.window_forwarded.clear();
+        }
+    }
+
     /// One event as the proto the gateway should index, or why not.
     pub fn normalize(
         &mut self,
@@ -1049,10 +1059,7 @@ impl Normalizer {
                 // step) are judged under them, so the window groups' copies
                 // of the prompt are dropped as on every other step instead
                 // of forwarded as window-only ahead of the main group's.
-                if let Some(state) = self.ranks.get_mut(&rank) {
-                    state.tiers.clear();
-                    state.window_forwarded.clear();
-                }
+                self.clear_blocks(dp_rank);
                 self.counts.forwarded_cleared += 1;
                 kv_cache_event::Data::Cleared(common::KvCacheCleared { ownership })
             }

@@ -2114,22 +2114,52 @@ impl ZmqEngineClient {
     /// failure is INTERNAL, a dead engine UNAVAILABLE. TokenSpeed has no such
     /// RPC on the ZMQ wire.
     pub async fn reset_prefix_cache(&self, timeout: Duration) -> Result<bool, tonic::Status> {
+        self.reset_prefix_cache_with_hook(timeout, |_| {}).await
+    }
+
+    /// Like [`Self::reset_prefix_cache`], invoking `on_rank_reset` with each
+    /// rank's DP index as soon as that rank confirms `true`, before waiting for
+    /// slower ranks and even when another rank refuses or fails.
+    pub async fn reset_prefix_cache_with_hook<F>(
+        &self,
+        timeout: Duration,
+        mut on_rank_reset: F,
+    ) -> Result<bool, tonic::Status>
+    where
+        F: FnMut(i32),
+    {
         let ZmqBackend::Vllm(client) = &self.backend else {
             return Err(only_on("FlushCache", "a vLLM ZMQ backend"));
         };
         let args = vec![OpaqueValue::from(false), OpaqueValue::from(false)];
-        let calls = client.engines().iter().map(|engine| {
-            client.call_utility(
-                &engine.engine_id,
-                "reset_prefix_cache",
-                args.clone(),
-                timeout,
-            )
-        });
-        let results = futures::future::try_join_all(calls)
-            .await
-            .map_err(utility_status)?;
-        Ok(results.iter().all(|result| result.as_bool() == Some(true)))
+        let mut pending: futures::stream::FuturesUnordered<_> = client
+            .engines()
+            .iter()
+            .map(|engine| {
+                let rank_u32 = engine
+                    .engine_id
+                    .engine_index()
+                    .unwrap_or(engine.ready_response.data_parallel_rank);
+                let rank = i32::try_from(rank_u32).unwrap_or(i32::MAX);
+                let call = client.call_utility(
+                    &engine.engine_id,
+                    "reset_prefix_cache",
+                    args.clone(),
+                    timeout,
+                );
+                async move { (rank, call.await) }
+            })
+            .collect();
+        let mut all_reset = true;
+        while let Some((rank, outcome)) = pending.next().await {
+            let result = outcome.map_err(utility_status)?;
+            if result.as_bool() == Some(true) {
+                on_rank_reset(rank);
+            } else {
+                all_reset = false;
+            }
+        }
+        Ok(all_reset)
     }
 
     /// vLLM's `profile(is_start)` on every connected rank, as the Python
@@ -5037,6 +5067,47 @@ mod tests {
             answer_reset(&mut engines, &[Ok(true), Ok(true)])
         );
         assert!(result.unwrap());
+    }
+
+    /// Per-rank reset hooks fire as each rank confirms, even before slower
+    /// ranks reply and even when another rank refuses.
+    #[tokio::test]
+    async fn reset_prefix_cache_with_hook_reports_each_rank_as_it_confirms() {
+        use tokio::sync::mpsc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (client, mut engines) = connected_ranks(dir.path(), 2).await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        let (result, ()) = tokio::join!(
+            client.reset_prefix_cache_with_hook(Duration::from_secs(5), |rank| {
+                tx.send(rank).unwrap();
+            }),
+            async {
+                let EngineInbound::Utility(call0) = engines[0].recv().await.unwrap() else {
+                    panic!("expected utility call on rank 0");
+                };
+                let EngineInbound::Utility(call1) = engines[1].recv().await.unwrap() else {
+                    panic!("expected utility call on rank 1");
+                };
+                engines[0]
+                    .send_utility_reply(0, call0.call_id, Ok(OpaqueValue::from(true)))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                        .await
+                        .expect("rank 0 hook fires before rank 1 replies"),
+                    Some(0)
+                );
+                engines[1]
+                    .send_utility_reply(1, call1.call_id, Ok(OpaqueValue::from(false)))
+                    .await
+                    .unwrap();
+            }
+        );
+        assert!(!result.unwrap());
+        assert!(rx.try_recv().is_err());
     }
 
     /// The wait expiring is the caller's deadline; an engine failure is the
