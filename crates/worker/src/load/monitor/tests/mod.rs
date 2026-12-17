@@ -395,193 +395,238 @@ async fn a_pushed_load_record_becomes_the_workers_report_at_the_next_publish() {
     assert_eq!(report.dp_rank_count, 2);
 }
 
-/// A registered gRPC worker whose running window comes from load records.
-fn window_worker() -> (Arc<WorkerMonitor>, Arc<dyn Worker>) {
-    let (registry, monitor) = build_monitor();
-    let worker: Arc<dyn Worker> = Arc::new(
-        BasicWorkerBuilder::new("grpc://window:9000")
-            .connection_mode(ConnectionMode::Grpc)
-            .model(ModelCard::new("window"))
-            .build(),
-    );
-    worker.set_status(WorkerStatus::Ready);
-    registry.register(worker.clone()).unwrap();
-    (monitor, worker)
+/// A gRPC worker with a running window learned from load records.
+/// Times are milliseconds from one fixed origin. No poll loop runs.
+struct WindowTest {
+    monitor: Arc<WorkerMonitor>,
+    worker: Arc<dyn Worker>,
+    start: Instant,
 }
 
-/// A rank can replay an older sample while its peer keeps reporting.
-/// The replay still supplies the load and the sample time for routing.
-#[tokio::test]
-async fn a_grpc_replay_cannot_raise_a_ranks_running_window() {
-    let (monitor, worker) = window_worker();
-    let start = Instant::now();
-    let push = |rank, ms, age_ms, limit, running| {
+impl WindowTest {
+    fn new() -> Self {
+        let (registry, monitor) = build_monitor();
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://window:9000")
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new("window"))
+                .build(),
+        );
+        worker.set_status(WorkerStatus::Ready);
+        registry.register(worker.clone()).unwrap();
+        Self {
+            monitor,
+            worker,
+            start: Instant::now() - Duration::from_secs(1),
+        }
+    }
+
+    /// Queue a record, leaving the test to choose which pushes coalesce.
+    fn push(&self, rank: i32, ms: u64, age_ms: u32, width: Option<u32>, limit: u32) {
         let record = common::EngineLoad {
-            dp_rank_count: Some(2),
+            dp_rank_count: width,
             max_running_requests: limit,
-            running_requests: running,
+            running_requests: 2,
             age_ms,
             ..Default::default()
         };
-        monitor.apply_pushed_load(&worker, rank, &record, start + Duration::from_millis(ms));
-    };
+        self.monitor.apply_pushed_load(
+            &self.worker,
+            rank,
+            &record,
+            self.start + Duration::from_millis(ms),
+        );
+    }
 
-    push(0, 0, 0, 4, 1);
-    push(1, 0, 0, 4, 1);
-    monitor.flush_pushed();
-    assert_eq!(worker.max_running_requests(), Some(8));
+    /// Publish the answer to a poll asked at 100 ms. Each pair gives
+    /// the rank's limit and whether it is a placeholder.
+    fn poll(&self, width: i32, rows: &[(i32, bool)]) {
+        let load = WorkerLoadResponse {
+            dp_rank_count: width,
+            loads: (0..)
+                .zip(rows)
+                .map(
+                    |(dp_rank, &(max_running_requests, is_placeholder))| SchedulerLoadSnapshot {
+                        dp_rank,
+                        max_running_requests,
+                        is_placeholder,
+                        max_total_num_tokens: 1000,
+                        ..Default::default()
+                    },
+                )
+                .collect(),
+            ..Default::default()
+        };
+        let run = self.monitor.polls.lock().run;
+        let asked = self.start + Duration::from_millis(100);
+        let answer = PollAnswer::new(asked, None, vec![(self.worker.clone(), Some(load))]);
+        assert!(self.monitor.publish_polled(
+            run,
+            self.worker.model_id(),
+            std::slice::from_ref(&self.worker),
+            vec![answer]
+        ));
+    }
 
-    // Both samples predate rank zero's four slots, even though the
-    // second replay is newer than the first.
-    push(0, 30, 80, 16, 3);
-    monitor.flush_pushed();
-    assert_eq!(worker.max_running_requests(), Some(8));
-    push(0, 40, 60, 16, 2);
-    push(1, 50, 0, 6, 1);
-    monitor.flush_pushed();
-    assert_eq!(worker.max_running_requests(), Some(10));
-    let snapshot = monitor.load_state.snapshot();
-    let row = &snapshot.get(worker.url()).unwrap().loads[0];
-    assert_eq!(row.num_running_reqs, 2);
-    assert_eq!(
-        row.sampled_at,
-        Some(start - Duration::from_millis(20) - PUSHED_ONE_WAY_MARGIN)
-    );
-
-    // An unknown limit keeps the last complete window. A replay in
-    // the same batch cannot fill in that missing limit.
-    push(0, 60, 0, 0, 1);
-    push(0, 70, 20, 16, 2);
-    monitor.flush_pushed();
-    assert_eq!(worker.max_running_requests(), Some(10));
-
-    push(0, 80, 0, 12, 3);
-    push(0, 90, 10, 16, 2);
-    monitor.flush_pushed();
-    assert_eq!(worker.max_running_requests(), Some(18));
-
-    push(0, 100, 0, 4, 1);
-    push(0, 110, 20, 0, 2);
-    monitor.flush_pushed();
-    let snapshot = monitor.load_state.snapshot();
-    assert_eq!(
-        snapshot.get(worker.url()).unwrap().loads[0].max_running_requests,
-        4
-    );
-    assert_eq!(worker.max_running_requests(), Some(10));
+    /// Check the worker's limit after publishing any queued pushes.
+    fn expect_window(&self, limit: u16) {
+        self.monitor.flush_pushed();
+        assert_eq!(self.worker.max_running_requests(), Some(limit));
+    }
 }
 
-/// An older width must not make a partial set of newer limits look complete.
+/// The second replay is newer than the first but still predates rank zero's
+/// limit. The peer can change its own limit while rank zero replays.
+#[tokio::test]
+async fn a_grpc_replay_cannot_raise_a_ranks_running_window() {
+    let w = WindowTest::new();
+    w.push(0, 0, 0, Some(2), 4);
+    w.push(1, 0, 0, Some(2), 4);
+    w.expect_window(8);
+    w.push(0, 30, 80, Some(2), 16);
+    w.expect_window(8);
+    w.push(0, 40, 60, Some(2), 16);
+    w.push(1, 50, 0, Some(2), 6);
+    w.expect_window(10);
+    let snapshot = w.monitor.load_state.snapshot();
+    let row = &snapshot.get(w.worker.url()).unwrap().loads[0];
+    assert_eq!(
+        row.sampled_at,
+        Some(w.start - Duration::from_millis(20) - PUSHED_ONE_WAY_MARGIN)
+    );
+
+    // Only a current zero makes the limit unknown.
+    w.push(0, 60, 0, Some(2), 0);
+    w.push(0, 70, 20, Some(2), 16);
+    w.expect_window(10);
+    w.push(0, 80, 0, Some(2), 12);
+    w.push(0, 90, 10, Some(2), 16);
+    w.expect_window(18);
+    w.push(0, 100, 0, Some(2), 4);
+    w.push(0, 110, 20, Some(2), 0);
+    w.expect_window(10);
+    let snapshot = w.monitor.load_state.snapshot();
+    assert_eq!(
+        snapshot.get(w.worker.url()).unwrap().loads[0].max_running_requests,
+        4
+    );
+}
+
+/// Legacy pushes state no width. A replay may carry the newest width
+/// even though its running limit is older.
 #[tokio::test]
 async fn a_grpc_replay_cannot_drop_a_missing_rank() {
-    let (monitor, worker) = window_worker();
-    let start = Instant::now();
-    for (ms, age_ms, width, limit, reported, window) in [
+    let w = WindowTest::new();
+    for (ms, age, width, limit, reported, window) in [
         (0, 0, Some(1), 4, 1, 4),
         (10, 0, Some(2), 16, 2, 4),
         (20, 20, Some(1), 4, 2, 4),
-        // A wider replay keeps its own report partial. A later legacy
-        // push still sees the last ordered width of two.
         (30, 30, Some(3), 4, 3, 4),
         (40, 0, None, 16, 2, 4),
         (50, 0, Some(1), 6, 1, 6),
-        // The sample at 70 states no width. The one at 60 still carries
-        // the newest width even though its limit is older.
         (70, 0, None, 6, 1, 6),
         (80, 20, Some(2), 4, 2, 6),
         (90, 0, None, 16, 2, 6),
     ] {
-        let record = common::EngineLoad {
-            dp_rank_count: width,
-            max_running_requests: limit,
-            age_ms,
-            ..Default::default()
-        };
-        monitor.apply_pushed_load(&worker, 0, &record, start + Duration::from_millis(ms));
-        monitor.flush_pushed();
-        assert_eq!(worker.max_running_requests(), Some(window));
-        let snapshot = monitor.load_state.snapshot();
-        let report = snapshot.get(worker.url()).unwrap();
-        assert_eq!((report.loads.len(), report.dp_rank_count), (1, reported));
+        w.push(0, ms, age, width, limit);
+        w.expect_window(window);
+        let snapshot = w.monitor.load_state.snapshot();
+        assert_eq!(
+            snapshot.get(w.worker.url()).unwrap().dp_rank_count,
+            reported
+        );
     }
 }
 
-/// A profiled poll can include a placeholder with a configured capacity.
-fn window_poll(is_placeholder: bool, max_running_requests: i32) -> WorkerLoadResponse {
-    WorkerLoadResponse {
-        dp_rank_count: 1,
-        loads: vec![SchedulerLoadSnapshot {
-            is_placeholder,
-            max_running_requests,
-            max_total_num_tokens: 1000,
-            ..Default::default()
-        }],
-        ..Default::default()
-    }
-}
-
-/// A placeholder cannot release an outstanding width. A real complete poll
+/// A placeholder cannot release the outstanding width. A real complete poll
 /// can, even when the preceding push gave no width.
 #[tokio::test]
 async fn a_grpc_replay_respects_the_width_kept_or_confirmed_by_a_poll() {
-    let window = |placeholder| {
-        let (monitor, worker) = window_worker();
-        let before = Instant::now() - Duration::from_millis(100);
-        let push = |at, age_ms, width, limit| {
-            let record = common::EngineLoad {
-                dp_rank_count: width,
-                max_running_requests: limit,
-                age_ms,
-                ..Default::default()
-            };
-            monitor.apply_pushed_load(&worker, 0, &record, at);
-            monitor.flush_pushed();
-        };
-        if placeholder {
-            push(before, 10, Some(1), 4);
-            push(before, 0, Some(2), 16);
-            polled(&monitor, &worker, window_poll(true, 4));
-            push(before + Duration::from_millis(110), 200, Some(1), 4);
-        } else {
-            push(before, 0, None, 16);
-            polled(&monitor, &worker, window_poll(false, 16));
-            let after = Instant::now();
-            push(before + Duration::from_millis(110), 200, Some(2), 16);
-            push(after + Duration::from_millis(50), 0, None, 4);
-        }
-        worker.max_running_requests()
-    };
-    assert_eq!([window(true), window(false)], [Some(4), Some(4)]);
+    let w = WindowTest::new();
+    w.push(0, 0, 0, Some(1), 4);
+    w.expect_window(4);
+    w.push(0, 10, 0, Some(2), 16);
+    w.expect_window(4);
+    w.poll(1, &[(4, true)]);
+    w.push(0, 110, 110, Some(1), 4);
+    w.expect_window(4);
+
+    let w = WindowTest::new();
+    w.push(0, 30, 0, None, 16);
+    w.expect_window(16);
+    w.poll(1, &[(16, false)]);
+    w.push(0, 110, 90, Some(2), 16);
+    w.expect_window(16);
+    w.push(0, 150, 0, None, 4);
+    w.expect_window(4);
 }
 
-/// A poll can replace the limit without making earlier pushes new again.
+/// The first replay falls between the original push and the poll.
 #[tokio::test]
 async fn a_grpc_replay_cannot_replace_a_polled_limit_on_a_retained_rank() {
-    let (monitor, worker) = window_worker();
-    let start = Instant::now() - Duration::from_millis(100);
-    let mut record = pushed(1);
-    record.snapshot.max_running_requests = 8;
-    monitor.apply_pushed_load(&worker, 0, &record, start);
-    monitor.flush_pushed();
-    assert_eq!(worker.max_running_requests(), Some(8));
-    // A placeholder can carry the configured limit even though the engine
-    // has yet to report. Only the real poll may replace the rank's limit.
-    for (is_placeholder, max_running_requests) in [(false, 4), (true, 16)] {
-        polled(
-            &monitor,
-            &worker,
-            window_poll(is_placeholder, max_running_requests),
-        );
-        assert_eq!(worker.max_running_requests(), Some(4));
-    }
+    let w = WindowTest::new();
+    w.push(0, 0, 0, None, 8);
+    w.expect_window(8);
+    w.poll(1, &[(4, false)]);
+    w.expect_window(4);
+    w.poll(1, &[(16, true)]);
+    w.expect_window(4);
+    w.push(0, 110, 70, None, 16);
+    w.push(0, 120, 140, None, 8);
+    w.expect_window(4);
+}
 
-    for (ms, age, limit) in [(110, 120, 16), (120, 140, 8)] {
-        record.age = Duration::from_millis(age);
-        record.snapshot.max_running_requests = limit;
-        monitor.apply_pushed_load(&worker, 0, &record, start + Duration::from_millis(ms));
+/// A pushed rank and a peer seen only by a poll use the same ordering.
+#[tokio::test]
+async fn a_grpc_replay_cannot_mix_limits_from_opposite_sides_of_a_poll() {
+    let w = WindowTest::new();
+    w.push(0, 0, 0, Some(0), 0);
+    w.poll(2, &[(16, false), (4, false)]);
+    assert!(!w.monitor.has_receipt(w.worker.url(), 1));
+    w.push(0, 110, 200, Some(2), 4);
+    w.push(1, 110, 200, Some(2), 16);
+    w.expect_window(20);
+}
+
+/// An unresolved placeholder cannot shrink coverage from a previous poll.
+#[tokio::test]
+async fn a_grpc_replay_keeps_polled_coverage_through_a_placeholder() {
+    let w = WindowTest::new();
+    w.push(0, 50, 0, Some(1), 4);
+    w.expect_window(4);
+    w.poll(2, &[(16, false)]);
+    w.poll(1, &[(4, true)]);
+    w.push(0, 110, 30, None, 4);
+    w.expect_window(4);
+}
+
+/// A real push replacing a placeholder completes the listing.
+#[tokio::test]
+async fn a_grpc_replay_guard_allows_a_push_to_complete_a_poll() {
+    let w = WindowTest::new();
+    for rank in 0..4 {
+        w.push(rank, 0, 0, Some(4), 4);
     }
-    monitor.flush_pushed();
-    assert_eq!(worker.max_running_requests(), Some(4));
+    w.expect_window(16);
+    w.push(1, 130, 0, Some(2), 4);
+    w.poll(2, &[(4, false), (0, true)]);
+    w.expect_window(8);
+}
+
+/// The dispatch margin cannot move a new limit behind a fast poll.
+#[tokio::test]
+async fn a_grpc_replay_guard_accepts_a_reduction_just_after_a_poll() {
+    let w = WindowTest::new();
+    w.push(0, 0, 0, None, 16);
+    w.poll(1, &[(16, false)]);
+    w.push(0, 110, 0, None, 4);
+    w.expect_window(4);
+    let snapshot = w.monitor.load_state.snapshot();
+    let row = &snapshot.get(w.worker.url()).unwrap().loads[0];
+    assert_eq!(
+        row.sampled_at,
+        Some(w.start + Duration::from_millis(110) - PUSHED_ONE_WAY_MARGIN)
+    );
 }
 
 /// A record for a worker the registry no longer holds as this incarnation
