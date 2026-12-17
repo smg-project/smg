@@ -792,8 +792,12 @@ thread_local! {
     };
 }
 
-/// A render's hold of its thread's prompt buffer, put back cleared on every return.
-pub(super) struct PromptScratchHold(String);
+/// A render's hold of its thread's prompt buffer, put back cleared on drop.
+/// `!Send` so a hold stays on the thread that took it.
+pub(crate) struct PromptScratchHold {
+    buf: String,
+    _not_send: std::marker::PhantomData<*const ()>,
+}
 
 impl PromptScratchHold {
     /// Takes this thread's cleared buffer, or a fresh empty one on re-entry or teardown.
@@ -802,31 +806,31 @@ impl PromptScratchHold {
             .try_with(std::cell::Cell::take)
             .unwrap_or_default();
         debug_assert!(buf.is_empty());
-        Self(buf)
-    }
-
-    /// Mutable access to the render buffer.
-    pub(super) fn buf(&mut self) -> &mut String {
-        &mut self.0
-    }
-
-    /// Returns the rendered prompt with `capacity == len`.
-    pub(super) fn finish(mut self) -> String {
-        if self.0.capacity() <= PROMPT_SCRATCH_KEPT {
-            String::from(self.0.as_str())
-        } else {
-            let mut out = std::mem::take(&mut self.0);
-            out.shrink_to_fit();
-            out
+        Self {
+            buf,
+            _not_send: std::marker::PhantomData,
         }
+    }
+
+    /// Mutable access to the held prompt buffer for rendering or appending a prefix.
+    pub(crate) fn buf(&mut self) -> &mut String {
+        &mut self.buf
+    }
+}
+
+impl std::ops::Deref for PromptScratchHold {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.buf
     }
 }
 
 impl Drop for PromptScratchHold {
     fn drop(&mut self) {
-        if self.0.capacity() > 0 && self.0.capacity() <= PROMPT_SCRATCH_KEPT {
-            self.0.clear();
-            let buf = std::mem::take(&mut self.0);
+        if self.buf.capacity() > 0 && self.buf.capacity() <= PROMPT_SCRATCH_KEPT {
+            self.buf.clear();
+            let buf = std::mem::take(&mut self.buf);
             // Fails only while the thread's locals are torn down, where the buffer drops.
             let _ = PROMPT_SCRATCH.try_with(|kept| kept.set(buf));
         }
@@ -1298,24 +1302,27 @@ mod tests {
             let p41 = deepseek_v41::EncodeParams::default();
             assert_eq!(kept_prompt_scratch_capacity(), 0);
 
-            // 100 KB prompt is kept within PROMPT_SCRATCH_KEPT and returns exact capacity.
+            // 100 KB prompt is kept within PROMPT_SCRATCH_KEPT once the hold drops.
             let big = vec![json!({ "role": "user", "content": "x".repeat(102_400) })];
-            let out_big =
-                deepseek_v32::render_messages(&big, deepseek_v32::ThinkingMode::Chat, &p32)
-                    .unwrap();
-            assert_eq!(out_big.capacity(), out_big.len());
+            let big_len = {
+                let out_big =
+                    deepseek_v32::render_messages(&big, deepseek_v32::ThinkingMode::Chat, &p32)
+                        .unwrap();
+                out_big.len()
+            };
             let cap_100k = kept_prompt_scratch_capacity();
-            assert!(cap_100k >= out_big.len() && cap_100k <= PROMPT_SCRATCH_KEPT);
+            assert!(cap_100k >= big_len && cap_100k <= PROMPT_SCRATCH_KEPT);
 
-            // Shorter render after 100 KB leaves no stale tail bytes and returns exact capacity.
+            // Shorter render after 100 KB leaves no stale tail bytes.
             let short = vec![json!({ "role": "user", "content": "hi" })];
             let out_short =
                 deepseek_v32::render_messages(&short, deepseek_v32::ThinkingMode::Chat, &p32)
-                    .unwrap();
-            assert_eq!(out_short.capacity(), out_short.len());
+                    .unwrap()
+                    .to_owned();
             let fresh_short = std::thread::spawn(move || {
                 deepseek_v32::render_messages(&short, deepseek_v32::ThinkingMode::Chat, &p32)
                     .unwrap()
+                    .to_owned()
             })
             .join()
             .unwrap();
@@ -1336,7 +1343,8 @@ mod tests {
                 deepseek_v32::ThinkingMode::Chat,
                 &p32,
             )
-            .unwrap();
+            .unwrap()
+            .to_owned();
             assert_eq!(after_err, fresh_short);
 
             // Panic mid-render leaves the next render on this thread clean.
@@ -1352,9 +1360,9 @@ mod tests {
                 deepseek_v41::ThinkingMode::Chat,
                 &p41,
             )
-            .unwrap();
+            .unwrap()
+            .to_owned();
             assert!(!after_panic.contains("stale-before-panic"));
-            assert_eq!(after_panic.capacity(), after_panic.len());
 
             // V4.1 error after partial writes puts the buffer back cleared for the next render.
             let bad_v41 = vec![
@@ -1382,6 +1390,7 @@ mod tests {
                     &p41,
                 )
                 .unwrap()
+                .to_owned()
             })
             .join()
             .unwrap();
@@ -1392,16 +1401,17 @@ mod tests {
                 deepseek_v41::ThinkingMode::Chat,
                 &p41,
             )
-            .unwrap();
+            .unwrap()
+            .to_owned();
             assert_eq!(after_v41_err, fresh_v41);
-            assert_eq!(after_v41_err.capacity(), after_v41_err.len());
 
-            // Oversized 1 MiB prompt is not retained in TLS and still returns exact capacity.
+            // Oversized 1 MiB prompt is not retained in TLS once its hold drops.
             let mib = vec![json!({ "role": "user", "content": "m".repeat(1024 * 1024) })];
             let out_mib =
                 deepseek_v32::render_messages(&mib, deepseek_v32::ThinkingMode::Chat, &p32)
                     .unwrap();
-            assert_eq!(out_mib.capacity(), out_mib.len());
+            assert!(out_mib.len() > 1024 * 1024);
+            drop(out_mib);
             assert_eq!(kept_prompt_scratch_capacity(), 0);
 
             // Re-entry: inner hold gets a fresh empty buffer and neither corrupts the other.
@@ -1410,12 +1420,10 @@ mod tests {
             let mut inner = PromptScratchHold::take();
             assert!(inner.buf().is_empty());
             inner.buf().push_str("inner");
-            let inner_out = inner.finish();
-            assert_eq!(inner_out, "inner");
-            assert_eq!(inner_out.capacity(), inner_out.len());
-            let outer_out = outer.finish();
-            assert_eq!(outer_out, "outer-text");
-            assert_eq!(outer_out.capacity(), outer_out.len());
+            assert_eq!(&*inner, "inner");
+            drop(inner);
+            assert_eq!(&*outer, "outer-text");
+            drop(outer);
         })
         .join()
         .unwrap();
@@ -1429,7 +1437,8 @@ mod tests {
                 let out =
                     deepseek_v32::render_messages(&msgs, deepseek_v32::ThinkingMode::Chat, &p32)
                         .unwrap();
-                assert_eq!(out.capacity(), out.len());
+                assert!(out.len() > kib * 1024);
+                drop(out);
                 assert_eq!(
                     kept_prompt_scratch_capacity(),
                     0,
@@ -1839,7 +1848,8 @@ mod tests {
                     req_rf.clone(),
                     mode,
                     &params,
-                );
+                )
+                .map(|h| h.to_owned());
                 // Save warm buffer, run on a fresh empty TLS cell, then restore warm buffer.
                 let saved = PROMPT_SCRATCH.with(std::cell::Cell::take);
                 let fresh = deepseek_v41::render_messages(
@@ -1848,13 +1858,13 @@ mod tests {
                     req_rf,
                     mode,
                     &params,
-                );
+                )
+                .map(|h| h.to_owned());
                 PROMPT_SCRATCH.with(|c| c.set(saved));
                 match (warm, fresh) {
                     (Ok(w), Ok(f)) => {
                         ok_count += 1;
                         assert_eq!(w, f, "V4.1 warm vs fresh differed at seed={seed}");
-                        assert_eq!(w.capacity(), w.len(), "V4.1 excess cap at seed={seed}");
                     }
                     (Err(we), Err(fe)) => assert_eq!(we.to_string(), fe.to_string()),
                     (w, f) => panic!("V4.1 ok/err mismatch at seed={seed}: {w:?} vs {f:?}"),
@@ -1864,15 +1874,16 @@ mod tests {
                     add_default_bos_token: add_bos,
                     drop_thinking,
                 };
-                let warm = deepseek_v32::render_messages(&msgs, mode, &params);
+                let warm =
+                    deepseek_v32::render_messages(&msgs, mode, &params).map(|h| h.to_owned());
                 let saved = PROMPT_SCRATCH.with(std::cell::Cell::take);
-                let fresh = deepseek_v32::render_messages(&msgs, mode, &params);
+                let fresh =
+                    deepseek_v32::render_messages(&msgs, mode, &params).map(|h| h.to_owned());
                 PROMPT_SCRATCH.with(|c| c.set(saved));
                 match (warm, fresh) {
                     (Ok(w), Ok(f)) => {
                         ok_count += 1;
                         assert_eq!(w, f, "V3.2 warm vs fresh differed at seed={seed}");
-                        assert_eq!(w.capacity(), w.len(), "V3.2 excess cap at seed={seed}");
                     }
                     (Err(we), Err(fe)) => assert_eq!(we.to_string(), fe.to_string()),
                     (w, f) => panic!("V3.2 ok/err mismatch at seed={seed}: {w:?} vs {f:?}"),

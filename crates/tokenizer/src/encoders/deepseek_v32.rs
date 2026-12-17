@@ -450,7 +450,7 @@ pub(crate) fn render_messages(
     messages: &[Value],
     thinking_mode: ThinkingMode,
     params: &EncodeParams,
-) -> Result<String, DsEncodingError> {
+) -> Result<PromptScratchHold, DsEncodingError> {
     // The engine's renderer hands the conversation to this encoder with a
     // `developer` message as written (its developer-to-system rewrite belongs
     // to its template path, which this encoder never takes), so the vendor
@@ -482,7 +482,7 @@ pub(crate) fn render_messages(
         render_message(prompt, idx, full_messages, last_user_idx, thinking_mode)?;
     }
 
-    Ok(scratch.finish())
+    Ok(scratch)
 }
 
 // ---------------------------------------------------------------------------

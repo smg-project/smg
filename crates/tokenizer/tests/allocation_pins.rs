@@ -1320,13 +1320,13 @@ fn deepseek_prompt_render_reuses_per_thread_scratch() {
             )
             .expect("v32 one-turn render")
         });
-        assert_eq!(warm_calls, 12, "warm 20-turn V3.2 made {warm_calls} allocs");
+        assert_eq!(warm_calls, 11, "warm 20-turn V3.2 made {warm_calls} allocs");
         assert_eq!(
             warm_calls, one_turn_warm,
             "20-turn ({warm_calls}) vs 1-turn ({one_turn_warm}) must add 0 per-turn allocs"
         );
         assert_eq!(
-            fresh_calls, 19,
+            fresh_calls, 18,
             "fresh 20-turn V3.2 made {fresh_calls} allocs"
         );
     })

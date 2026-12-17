@@ -763,7 +763,7 @@ pub(crate) fn render_messages(
     request_response_format: Option<Value>,
     thinking_mode: ThinkingMode,
     params: &EncodeParams,
-) -> Result<String, DsEncodingError> {
+) -> Result<PromptScratchHold, DsEncodingError> {
     // The request's tools ride on the first system message, or on an empty
     // system message put ahead of the conversation when none stands (the
     // engine's rule); they are read where they lie, never copied into it.
@@ -861,7 +861,7 @@ pub(crate) fn render_messages(
             params.effort_table,
         )?;
     }
-    Ok(scratch.finish())
+    Ok(scratch)
 }
 
 // ---------------------------------------------------------------------------
@@ -1704,7 +1704,9 @@ mod tests {
     }
 
     fn render(messages: Vec<Value>, tools: Option<&[Value]>) -> String {
-        render_messages(messages, tools, None, ThinkingMode::Chat, &params(None)).unwrap()
+        render_messages(messages, tools, None, ThinkingMode::Chat, &params(None))
+            .unwrap()
+            .to_owned()
     }
 
     fn weather_tools() -> Vec<Value> {
