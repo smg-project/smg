@@ -16,16 +16,46 @@ use tracing::warn;
 
 use super::{
     fits, has_room, member_among, over_bit, reaches, uncounted_bit, under, Admitted, BandEntries,
-    Held, Key, LoadLimitRule, LoadLimits, OwnLimit, Part, Senders, Since, Stated, Tally, Update,
-    NOT_READY, SLACK, UNCOUNTED, UNDER_SLACK, UNREPORTED,
+    Held, Key, LoadLimitRule, LoadLimits, OwnLimit, Part, RefusedLinks, Senders, Since, Stated,
+    Tally, Update, NOT_READY, SLACK, UNCOUNTED, UNDER_SLACK, UNREPORTED,
 };
 use crate::{
     engine::{
         records::{DecisionClock, WorkerVerdict},
+        refused_places::RefusedSet,
         view::{Role, WorkerId},
     },
     load::{ReportSignals, SignalColumn},
 };
+
+/// Per-level refusal bitmaps for one ordered worker list under a load limit.
+#[derive(Debug)]
+pub(crate) struct ListRefused {
+    levels: Box<[RefusedSet]>,
+}
+
+impl ListRefused {
+    pub(super) fn new(places: usize, levels: usize) -> Self {
+        Self {
+            levels: (0..levels).map(|_| RefusedSet::new(places)).collect(),
+        }
+    }
+
+    pub(super) fn set(&self, level: usize, place: usize, refused: bool) {
+        if let Some(set) = self.levels.get(level) {
+            if refused {
+                set.refuse(place);
+            } else {
+                set.open(place);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn level_set(&self, level: usize) -> Option<&RefusedSet> {
+        self.levels.get(level)
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct Verdicts<'a> {
@@ -112,11 +142,7 @@ impl WorkerVerdict for Verdicts<'_> {
         if member.memberships(key) == 0 {
             return None;
         }
-        let mut word = member.load.over.load(SeqCst) & !NOT_READY;
-        if word & UNREPORTED != 0 {
-            word &= !self.limits.report_rules;
-        }
-        Some(!has_room(word, self.level))
+        Some(member.is_overloaded_word(member.load.over.load(SeqCst), self.level))
     }
 }
 
@@ -466,6 +492,100 @@ impl Since {
     }
 
     #[inline(always)]
+    pub(super) fn is_overloaded_word(&self, raw: u64, level: usize) -> bool {
+        let mut word = raw & !NOT_READY;
+        if word & UNREPORTED != 0 {
+            word &= !self.load_limits.report_rules;
+        }
+        !has_room(word, level)
+    }
+
+    #[inline(always)]
+    fn refused_level_mask(&self, raw: u64) -> u16 {
+        if raw & !(NOT_READY | UNREPORTED) == 0 {
+            return 0;
+        }
+        let levels = self.load_limits.hold.entries.levels();
+        let mut mask = 0u16;
+        for level in 0..levels {
+            if self.is_overloaded_word(raw, level) {
+                mask |= 1 << level;
+            }
+        }
+        mask
+    }
+
+    pub(super) fn set_refused(&self, entries: RefusedLinks) {
+        let current = self.refused.load();
+        if current.len() == entries.len()
+            && current
+                .iter()
+                .zip(entries.iter())
+                .all(|((a, pa), (b, pb))| pa == pb && a.ptr_eq(b))
+        {
+            return;
+        }
+        self.refused.store(Arc::new(entries));
+        fence(SeqCst);
+    }
+
+    #[inline(always)]
+    pub(super) fn sync_refused(&self, force: bool) {
+        if self.pool != 0 {
+            return;
+        }
+        let active = self.memberships.load(SeqCst) != 0;
+        let word = self.load.over.load(SeqCst);
+        let mask = if active {
+            self.refused_level_mask(word)
+        } else {
+            0
+        };
+        if mask == 0 && self.refused_levels.load(SeqCst) == 0 {
+            return;
+        }
+        self.sync_refused_slow(force);
+    }
+
+    /// Serializes per-worker bitmap updates and `overloaded_single` deltas,
+    /// looping until observed `over` and `memberships` stabilize.
+    #[cold]
+    #[inline(never)]
+    fn sync_refused_slow(&self, mut force: bool) {
+        let mut synced = self.refused_state.lock();
+        let entries = self.refused.load();
+        let levels = self.load_limits.hold.entries.levels();
+        loop {
+            let active = self.memberships.load(SeqCst) != 0;
+            let word = self.load.over.load(SeqCst);
+            let next_mask = if active {
+                self.refused_level_mask(word)
+            } else {
+                0
+            };
+            let prev_mask = *synced;
+            if next_mask != prev_mask || (force && next_mask != 0) {
+                for (weak, place) in entries.iter() {
+                    if let Some(list) = weak.upgrade() {
+                        for level in 0..levels {
+                            list.set(level, *place as usize, (next_mask & (1 << level)) != 0);
+                        }
+                    }
+                }
+                self.load_limits
+                    .record_refused_delta(next_mask & !prev_mask, prev_mask & !next_mask);
+                *synced = next_mask;
+            }
+            force = false;
+            self.refused_levels.store(next_mask, SeqCst);
+            if self.load.over.load(SeqCst) == word && (self.memberships.load(SeqCst) != 0) == active
+            {
+                return;
+            }
+        }
+    }
+
+    #[inline(always)]
     pub(super) fn picked(&self, part: Part, left: i64) {
         self.load.on.add(part, left);
         if self.load.live_worker.is_some() {
@@ -604,6 +724,7 @@ impl Since {
         if newly_set == 0 {
             return 0;
         }
+        self.sync_refused(false);
         let should_close = match pending {
             Some(pending) => pending.apply_closing(was, was | marks),
             None => {
@@ -760,6 +881,7 @@ impl Since {
                     if cleared != 0 {
                         pending.defer(mid, next);
                     }
+                    self.sync_refused(false);
                     // Full Dekker fence behind both set and clear CAS transitions so
                     // the follow-up `worker.load()` (`Acquire`) read is totally
                     // ordered against racing `SeqCst` increments and decrements.
@@ -796,6 +918,7 @@ impl Since {
                 Ok(_) => {
                     let mut cleared = was & !next & !(UNCOUNTED | UNREPORTED) != 0;
                     if was != next {
+                        self.sync_refused(false);
                         self.load_limits.moved(self.pool, was, next);
                         if cleared {
                             // A send may have seen a mark that the restate just cleared.
@@ -820,6 +943,10 @@ impl Since {
         self.load_limits.size_on(self.pool, (id, first), None);
         let was = self.load.over.fetch_or(UNCOUNTED, SeqCst);
         self.load_limits.moved(self.pool, was, was | UNCOUNTED);
+        if self.pool == 0 && self.refused_levels.load(SeqCst) != 0 {
+            self.sync_refused_slow(false);
+        }
+        self.set_refused(Box::default());
     }
 }
 

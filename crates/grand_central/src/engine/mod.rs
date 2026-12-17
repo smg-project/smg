@@ -145,6 +145,5 @@ impl dyn RefusedPlaces + '_ {
     }
 }
 
-#[cfg(test)]
-#[path = "../../tests/unit/engine/refused_places.rs"]
+#[cfg(any(test, feature = "in-process"))]
 pub(crate) mod refused_places;

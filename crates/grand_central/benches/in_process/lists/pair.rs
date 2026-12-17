@@ -294,7 +294,7 @@ impl PairAdmission for Gates {
     }
 }
 
-#[path = "../refused_places.rs"]
+#[path = "../../../src/engine/refused_places.rs"]
 mod refused_places;
 use refused_places::RefusedSet;
 
