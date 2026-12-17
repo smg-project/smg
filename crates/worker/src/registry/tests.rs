@@ -3987,6 +3987,71 @@ fn two_refreshed_workers_of_an_aliased_model(registry: &WorkerRegistry) -> (Work
     )
 }
 
+#[test]
+fn add_models_preserves_held_cards_aliases_wildcards_and_overload_counts() {
+    let registry = WorkerRegistry::new();
+
+    let wildcard: Arc<dyn Worker> =
+        Arc::new(BasicWorkerBuilder::new("http://wildcard:8080").build());
+    registry.register(Arc::clone(&wildcard)).unwrap();
+    let builds_before = registry.fleet_builds();
+    assert!(!registry.add_models(&wildcard, vec![ModelCard::new("gpt-a")]));
+    assert_eq!(registry.fleet_builds(), builds_before);
+    assert!(wildcard.models().is_empty());
+    assert!(wildcard.supports_model("any-model"));
+
+    let carded: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://carded:8080")
+            .models(vec![
+                ModelCard::new("old"),
+                ModelCard::new("a").with_alias("x"),
+            ])
+            .build(),
+    );
+    let carded_id = registry.register(Arc::clone(&carded)).unwrap();
+    assert!(registry.add_models(
+        &carded,
+        vec![
+            ModelCard::new("a"),
+            ModelCard::new("b"),
+            ModelCard::new("b"),
+        ],
+    ));
+    let cards = carded.models();
+    let summary: Vec<(&str, Vec<&str>)> = cards
+        .iter()
+        .map(|card| {
+            (
+                card.id.as_str(),
+                card.aliases.iter().map(String::as_str).collect(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        vec![("old", vec![]), ("a", vec!["x"]), ("b", vec![])]
+    );
+
+    let builds_after_add = registry.fleet_builds();
+    assert!(!registry.add_models(&carded, vec![ModelCard::new("b")]));
+    assert!(!registry.add_models(&carded, Vec::new()));
+    assert_eq!(registry.fleet_builds(), builds_after_add);
+
+    assert!(registry.set_worker_overloaded(&carded, true));
+    assert!(registry.add_models(&carded, vec![ModelCard::new("c")]));
+    assert_eq!(registry.overloaded_worker_count("old"), 1);
+    assert_eq!(registry.overloaded_worker_count("c"), 1);
+
+    let replacement: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://carded:8080")
+            .model(ModelCard::new("fresh"))
+            .build(),
+    );
+    assert!(registry.replace(&carded_id, Arc::clone(&replacement)));
+    assert!(!registry.add_models(&carded, vec![ModelCard::new("stale")]));
+    assert_eq!(replacement.models(), vec![ModelCard::new("fresh")]);
+}
+
 /// A removal frees its URL ahead of its walk of the index, so a
 /// registration of the same URL can stand in a model's slice already.
 /// The eviction takes the handle it is given, and the newcomer keeps its
