@@ -61,7 +61,7 @@ A supplied spec's record carries none.
 - A host that streams states when it dispatched and when it read the first output token: `RequestEnd::state_ttft`, or `SharedEnd::state_ttft`.
   The dispatch stated is no earlier than the side's send: the outcome's span runs from that send.
 
-- The least stated time stands, and the request's end falls no earlier than that read.
+- The least stated time to a first token stands, and the request's end falls no earlier than that token's read.
   Under a controller, a cancelled end that states one is not counted as put out.
 
 - Of a pick with no lease the host owes the engine no word.
