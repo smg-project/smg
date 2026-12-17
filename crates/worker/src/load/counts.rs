@@ -3,9 +3,8 @@
 //!
 //! The monitor writes series of its own through the process recorder. A
 //! host that renders a recorder of its own cannot read those, so the
-//! monitor keeps these counts beside them and the host reads them where it
-//! renders. Every count moves in a group's tick alone: no request, no
-//! decision and no pushed record adds to one.
+//! monitor keeps these counts beside them. Every count moves in a group's
+//! tick alone: no request, no decision and no pushed record adds to one.
 //!
 //! [`WorkerMonitor::poll_totals`]: super::monitor::WorkerMonitor::poll_totals
 
@@ -14,27 +13,15 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use super::port::PollMode;
 use crate::metrics::writers::Metrics;
 
-/// Why one fetch of an engine's load brought no report.
+/// Why one fetch of an engine's load brought no report. Each variant is counted
+/// under the field of [`FailureTotals`] with the same name, which describes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FetchFailure {
-    /// The connect, the request or the read of the answer failed on the
-    /// way: no answer of the engine's.
     Transport,
-    /// The engine, or the host's load source in its place, answered with an
-    /// error or with a body that is no load report, one past the size the
-    /// monitor reads among them.
     Answer,
-    /// The poll's deadline, or the request's own, ended the fetch.
     Deadline,
-    /// The engine's metrics state no load gauge.
     NoLoad,
-    /// The engine has no load read for the worker: the call is not
-    /// implemented, or no native load route is there and the worker has no
-    /// gauges to read instead (its runtime has no gauge table, or it is one
-    /// rank of a data-parallel engine).
     Unsupported,
-    /// The host had no client for the worker, or no word of its load source
-    /// in time: the host's failure, no engine's.
     Client,
 }
 
@@ -43,11 +30,10 @@ pub(crate) enum FetchFailure {
 #[non_exhaustive]
 pub struct FailureTotals {
     /// The connect, the request or the read of the answer failed on the
-    /// way.
+    /// way: no answer of the engine's.
     pub transport: u64,
-    /// The engine, or the host's load source in its place, answered with an
-    /// error or with a body that is no load report, one past the size the
-    /// monitor reads among them.
+    /// The engine (or the host's load source in its place) answered with an error or a
+    /// body that is no load report, among them one past the size the monitor reads.
     pub answer: u64,
     /// The poll's deadline, or the request's own, ended the fetch.
     pub deadline: u64,
@@ -59,7 +45,7 @@ pub struct FailureTotals {
     /// rank of a data-parallel engine).
     pub unsupported: u64,
     /// The host had no client for the worker, or no word of its load source
-    /// in time.
+    /// in time: not the engine's failure.
     pub client: u64,
 }
 
@@ -67,9 +53,8 @@ pub struct FailureTotals {
 /// it ([`WorkerMonitor::poll_totals`]). The numbers stand through a stop
 /// and a start of the monitor: they are the monitor's, not one run's.
 ///
-/// A worker on a connection is one that is asked over gRPC or ZMQ. A
-/// worker over HTTP has no stream and no arbitration: its read is counted
-/// by its outcome.
+/// A worker on a connection is one asked over gRPC or ZMQ. A worker over
+/// HTTP has no stream and no arbitration: its read is counted by outcome.
 ///
 /// [`WorkerMonitor::poll_totals`]: super::monitor::WorkerMonitor::poll_totals
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -1,28 +1,23 @@
-//! Execution of CPU-bound vision preprocessing: how work splits into tasks
-//! and where those tasks run.
+//! Execution of CPU-bound vision preprocessing: how work splits into tasks and where those
+//! tasks run.
 //!
-//! The crate never touches rayon's global pool. A host chooses once, at
-//! startup, between a dedicated pool of its own size ([`Parallelism::Pool`])
-//! and running every task inline on the calling thread
-//! ([`Parallelism::Inline`]), for a host that already runs requests
-//! concurrently and wants preprocessing to cost exactly one thread each.
-//! Unconfigured, the crate builds a small dedicated pool on first use.
+//! The crate never touches rayon's global pool. A host chooses once, at startup, between a
+//! dedicated pool of its own size ([`Parallelism::Pool`]) and running every task inline on the
+//! calling thread ([`Parallelism::Inline`]), for a host that already runs requests
+//! concurrently and wants preprocessing to cost exactly one thread each. Unconfigured, the
+//! crate builds a small dedicated pool on first use.
 //!
-//! Why not the global pool: its worker count follows the machine, and every
-//! entry wakes a share of those workers whether or not there is work for
-//! them. Preprocessing a single image is sub-millisecond, so on a large host
-//! the wake-ups cost several times the work itself.
+//! Why not the global pool: its worker count follows the machine, and every entry wakes a
+//! share of those workers whether or not there is work for them. Preprocessing a single image
+//! is sub-millisecond, so on a large host the wake-ups cost several times the work itself.
 //!
-//! Under load the pool is shared by every request. A split is bounded by the
-//! pool's free share, counted from the tasks spawned and not yet returned, so
-//! one image on an idle host spreads across the pool while eight concurrent
-//! images each keep their caller's thread instead of queueing behind one
-//! another's bands. The bytes do not depend on the split.
-//!
-//! The pool's size therefore bounds one image's split, not the total: an
-//! operation that finds the pool busy runs on its caller's thread, so
-//! preprocessing under load uses about the pool's threads plus one per
-//! concurrent request.
+//! Under load the pool is shared by every request. A split is bounded by the pool's free
+//! share, counted from the tasks spawned and not yet returned, so one image on an idle host
+//! spreads across the pool while eight concurrent images each keep their caller's thread
+//! instead of queueing behind one another's bands. The bytes do not depend on the split.
+//! The pool's size therefore bounds one image's split, not the total: an operation that finds
+//! the pool busy runs on its caller's thread, so preprocessing under load uses about the
+//! pool's threads plus one per concurrent request.
 
 use std::{
     cell::Cell,
@@ -39,10 +34,8 @@ const MAX_TASKS_PER_OPERATION: usize = 8;
 /// Threads in the dedicated pool when the host names no size: enough to
 /// split one large image, few enough to leave the host its cores.
 const DEFAULT_POOL_THREADS: usize = 8;
-/// Overrides the dedicated pool's size (a positive thread count): how many
-/// threads one image's stages may spread over. An operation that finds the
-/// pool busy runs on its caller's thread rather than waiting for it, so this
-/// is not a cap on the preprocessing CPU under load.
+/// Overrides the dedicated pool's size (a positive thread count): threads one image may use.
+/// Not a CPU cap under load: an operation that finds the pool busy runs on its caller's thread.
 pub const POOL_THREADS_ENV: &str = "SMG_MM_THREADS";
 /// Prefix of the dedicated pool's thread names.
 pub const POOL_THREAD_NAME_PREFIX: &str = "smg-mm-";
@@ -205,13 +198,11 @@ thread_local! {
     static ON_CALLER: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Run `operation` on the calling thread with every split it asks
-/// [`task_count`] for there read as one task, whatever the mode and the
-/// pool's load. The flag that says so is thread-local: a task spawned elsewhere
-/// does not carry it, and `operation` enters no [`scope`] on the pool, where
-/// a worker that waits would run other operations' tasks under it.
-/// For an operation whose bands on the pool would save wall time and cost
-/// more CPU time than its caller spent on it before.
+/// Run `operation` on the calling thread with every split it asks [`task_count`] for read as
+/// one task, whatever the mode and the pool's load. The flag is thread-local: a task spawned
+/// elsewhere does not carry it, and `operation` enters no [`scope`] on the pool, where a
+/// worker that waits would run other operations' tasks under it. For an operation whose bands
+/// on the pool would save wall time and cost more CPU time than its caller spent on it before.
 pub(crate) fn on_caller<R>(operation: impl FnOnce() -> R) -> R {
     struct Restore(bool);
     impl Drop for Restore {
@@ -276,12 +267,11 @@ impl Drop for WholeTasks {
     }
 }
 
-/// Whether the pool takes `tasks` whole tasks of one operation, which then
-/// count as asked of it until the guard drops. It does not where the whole
-/// tasks asked ahead number `tasks` for each of its threads: that queue
-/// takes the pool about as long as the caller needs for all of them, one
-/// after another on its own thread. Nor under `Parallelism::Inline` and
-/// inside [`on_caller`], where a task runs on its caller in any case.
+/// Whether the pool takes `tasks` whole tasks of one operation, which then count as asked of
+/// it until the guard drops. It does not where the whole tasks asked ahead number `tasks` for
+/// each of its threads: that queue takes the pool about as long as the caller needs for all
+/// of them, one after another on its own thread. Nor under `Parallelism::Inline` and inside
+/// [`on_caller`], where a task runs on its caller in any case.
 pub(crate) fn pool_takes(tasks: usize) -> Option<WholeTasks> {
     if ON_CALLER.get() {
         return None;
@@ -346,9 +336,8 @@ mod tests {
         }
     }
 
-    /// An operation run by `on_caller` is one task at any size, inside a
-    /// nested call and behind it; the flag is the calling thread's alone and
-    /// is gone when the operation returns.
+    /// `on_caller` makes an operation one task at any size, in a nested call and behind it;
+    /// the flag is the calling thread's alone and is gone when the operation returns.
     #[test]
     fn an_operation_on_its_caller_is_one_task() {
         let largest = || task_count(usize::MAX, usize::MAX, 1);
