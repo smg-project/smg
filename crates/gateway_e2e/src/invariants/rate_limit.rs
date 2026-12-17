@@ -737,6 +737,9 @@ fn check_pooled_windows(
 }
 
 fn policy_rate_limits(spec: &Value) -> Vec<PolicyRateLimit> {
+    /// Matches the four kind amounts of `AdmissionRateLimit::amounts` in
+    /// `crates/grand_central/src/document/spec.rs`: stating any one makes
+    /// `Limit::with_kinds` set the `by_kind` that `Limit::succeed` compares.
     const KIND_FIELDS: [&str; 4] = [
         "output_tokens_per_minute",
         "uncached_tokens_per_minute",
