@@ -1,0 +1,25 @@
+# One worker holds three sends across both gateways. Once full, the binding
+# sheds. A report sampled 192 s after a send ends it, so no load poll retires
+# the sends within the cell.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter: [healthy, not-overloaded]
+    score: [{ least-cost: { terms: { sent.requests: 1 } } }]
+    pick: best
+    sent_report_delay_ms: 192000
+admissions:
+  gate:
+    load_limits:
+      single:
+        - limit: 3
+          metrics: [{ name: sent.requests }]
+    scheduler:
+      mode: count-only
+      retry_after_s: { min: 1, max: 1 }
+      queues: [{ size: 1, timeout_ms: 1000 }]
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: gate
+    overload: { shed_when_all_vetoed: true }

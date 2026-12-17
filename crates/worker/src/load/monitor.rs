@@ -738,10 +738,10 @@ impl WidthAnchor {
 
     // A measured push can postdate the reply even though its transport
     // margin places capacity before the join. Only active members vote.
-    fn current_pressure(&self, rank: i32, at: Instant) -> bool {
+    fn current_pressure(&self, rank: i32, at: Instant, margin: Duration) -> bool {
         self.confirmed_mask & self.polled_mask & rank_bit(rank) != 0
             && self.floor_at.is_some_and(|(_, received)| {
-                at.checked_add(PUSHED_ONE_WAY_MARGIN)
+                at.checked_add(margin)
                     .is_some_and(|end| end > received && !self.retired(rank, end))
             })
     }
@@ -1186,7 +1186,9 @@ impl PushedFile {
             || w.polled.is_some_and(|(p, ..)| p != rows);
         let latest = w.polled.map(|(.., a)| a).max(w.floor_at.map(|(_, r)| r));
         if let Some(at) = latest.filter(|_| unanimous && supersede) {
-            let cutoff = at.checked_add(PUSHED_ONE_WAY_MARGIN).unwrap_or(at);
+            let cutoff = at
+                .checked_add(push_margin(self.pusher.as_ref()))
+                .unwrap_or(at);
             let oldest = self
                 .samples
                 .iter()
@@ -1556,6 +1558,7 @@ impl RankSample {
     fn polled(
         self,
         (asked, at): (Instant, Instant),
+        margin: Duration,
         row: &SchedulerLoadSnapshot,
         version: Option<(u64, u64)>,
         width: RowWidth,
@@ -1577,7 +1580,7 @@ impl RankSample {
             // allowance is unambiguously older than the poll.
             verdict_floor: asked
                 .min(at)
-                .checked_sub(PUSHED_ONE_WAY_MARGIN)
+                .checked_sub(margin)
                 .max(self.verdict_floor.filter(|_| self.belongs_to(version))),
             explicit_width: None,
             advertised: if clear_floor { None } else { self.advertised },
@@ -1835,6 +1838,15 @@ fn keep_telemetry(
 /// A pushed record is sampled this much before its receipt on top of its own
 /// `age_ms`: the servicer-to-gateway one-way latency.
 const PUSHED_ONE_WAY_MARGIN: Duration = Duration::from_millis(20);
+
+fn push_margin(worker: &dyn Worker) -> Duration {
+    if *worker.connection_mode() == ConnectionMode::Zmq {
+        Duration::ZERO
+    } else {
+        PUSHED_ONE_WAY_MARGIN
+    }
+}
+
 /// Pushed reports are published into the shared snapshot in one rebuild per
 /// window: the rebuild is O(fleet) pointer work, the records arrive per
 /// scheduler step from every engine, and a worker's poll-shaped copy is made
@@ -1971,7 +1983,7 @@ impl<G: Generation> WorkerMonitor<G> {
     /// already updated this rank. Overload and liveness see it immediately. Only a mix of
     /// terms or policy generations needs a filtered report for overload. Routing
     /// sees one copy per publish window. Dispatch credit uses `sampled_at`, the
-    /// receipt less the record's age and the one-way margin.
+    /// receipt less the record's age and, for remote servicers, the one-way margin.
     ///
     /// Negative ranks and other virtual workers' ranks reach no reader and update
     /// no state. Other records mark the stream live, even if the rank exceeds
@@ -1995,10 +2007,11 @@ impl<G: Generation> WorkerMonitor<G> {
         }
         // The policy or term can change while this record waits for the reports lock.
         let version = self.classic.as_ref().and_then(|sink| sink.version());
-        // Use receipt time if adding the margin overflows or the sample predates the clock.
+        // Direct ZMQ measures age from receipt in this gateway.
+        let margin = push_margin(worker.as_ref());
         let sampled_at = record
             .age()
-            .checked_add(PUSHED_ONE_WAY_MARGIN)
+            .checked_add(margin)
             .and_then(|age| received_at.checked_sub(age))
             .unwrap_or(received_at);
         let url = worker.url();
@@ -2071,7 +2084,7 @@ impl<G: Generation> WorkerMonitor<G> {
         // the receipt of the last live poll row.
         let exclude = retired
             && (record.dp_rank_count() == Some(0)
-                || !file.width.current_pressure(dp_rank, sampled_at));
+                || !file.width.current_pressure(dp_rank, sampled_at, margin));
         let superseded = !exclude
             && slot.is_ok_and(|i| {
                 let sample = &file.samples[i];
@@ -2176,7 +2189,7 @@ impl<G: Generation> WorkerMonitor<G> {
             let racing_shrink = file.width.conflict.is_some()
                 && stated.is_some_and(|n| n < prev)
                 && file.width.floor_at.is_some_and(|(_, received)| {
-                    sampled_at.saturating_duration_since(received) <= PUSHED_ONE_WAY_MARGIN
+                    sampled_at.saturating_duration_since(received) <= margin
                 });
             let width = match (stale || racing_shrink, stated) {
                 (_, Some(0)) => RowWidth::Unverified(prev),
@@ -2499,6 +2512,7 @@ impl<G: Generation> WorkerMonitor<G> {
             let url = file.pusher.url();
             classic.merge(url, load, Some(&file.report), asked, &mut local);
         }
+        let margin = push_margin(file.pusher.as_ref());
         let width = PolledWidth::of(&file.pusher, load);
         let stale_version = file.samples.iter().any(|sample| sample.version > version);
         let older_poll = file.width.is_older_poll(asked);
@@ -2647,6 +2661,7 @@ impl<G: Generation> WorkerMonitor<G> {
         let listed = load.loads.len();
         let mut pushed = 0;
         let mut copied_pressure = 0;
+        let mut copied_ranks = 0;
         let mut oldest_copied = received;
         let mut refreshed = false;
         let mut excluded = false;
@@ -2675,10 +2690,9 @@ impl<G: Generation> WorkerMonitor<G> {
                 && slot.is_some()
                 && !width.pinned
                 && polled_verified.is_some_and(|n| projected.observed.count_ones() as usize > n)
-                && sample.pushed_sample_at.is_some_and(|at| {
-                    at.checked_add(PUSHED_ONE_WAY_MARGIN)
-                        .is_some_and(|end| end < asked)
-                });
+                && sample
+                    .pushed_sample_at
+                    .is_some_and(|at| at.checked_add(margin).is_some_and(|end| end < asked));
             // Prefer a current poll row over an older membership's reading.
             let obsolete = stale_pressure
                 || !stale
@@ -2695,6 +2709,8 @@ impl<G: Generation> WorkerMonitor<G> {
             if !sample.keeps_rank(version, newer && !obsolete) {
                 if let Some(i) = slot {
                     let polled_row = &mut load.loads[i];
+                    // Capture the cached row's time before splicing pressure.
+                    let poll_at = polled_row.sampled_at.unwrap_or(received);
                     // A surviving engine can state a current limit while a
                     // swap is in flight. Its pressure still has to postdate
                     // the reply before it may replace the poll's reading.
@@ -2725,11 +2741,12 @@ impl<G: Generation> WorkerMonitor<G> {
                         && sample.pushed_sample_at.is_some_and(|at| {
                             sample.last_pushed_at == Some(at)
                                 && at
-                                    .checked_add(PUSHED_ONE_WAY_MARGIN)
+                                    .checked_add(margin)
                                     .is_some_and(|end| end > pressure_cutoff)
                         });
                     if keep_pressure {
                         copied_pressure += 1;
+                        copied_ranks |= rank_bit(*rank);
                         // Dispatch credit and resident-token scoring must
                         // use the same measurement as the request counts.
                         polled_row.sampled_at = sample.pushed_sample_at;
@@ -2750,13 +2767,14 @@ impl<G: Generation> WorkerMonitor<G> {
                         .filter(|&(n, at)| !width.pinned && at >= asked && n != poll_target);
                     refreshed = true;
                     let mut next = sample.polled(
-                        (asked, received),
+                        (asked, poll_at),
+                        margin,
                         polled_row,
                         version,
                         row_width(sample.width),
                         clear_floor,
                     );
-                    if sample.count_floor.is_some_and(|floor| received <= floor) {
+                    if sample.count_floor.is_some_and(|floor| poll_at <= floor) {
                         polled_row.num_used_tokens = 0;
                         polled_row.max_total_num_tokens = 0;
                         polled_row
@@ -2767,9 +2785,8 @@ impl<G: Generation> WorkerMonitor<G> {
                     }
                     if keep_pressure {
                         next.push_clear_counted = sample.push_clear_counted;
-                        next.count_floor = next
-                            .count_floor
-                            .max(pressure_cutoff.checked_sub(PUSHED_ONE_WAY_MARGIN));
+                        next.count_floor =
+                            next.count_floor.max(pressure_cutoff.checked_sub(margin));
                         // The pressure and the two token counts can come
                         // from different records. Check each sample against
                         // the same cutoff before copying it across a swap.
@@ -2778,7 +2795,7 @@ impl<G: Generation> WorkerMonitor<G> {
                                 Some(receipt) => receipt > pressure_cutoff,
                                 None => time
                                     .published
-                                    .checked_add(PUSHED_ONE_WAY_MARGIN)
+                                    .checked_add(margin)
                                     .is_some_and(|end| end > pressure_cutoff),
                             })
                         };
@@ -2791,7 +2808,7 @@ impl<G: Generation> WorkerMonitor<G> {
                             );
                             polled_row.kept_used_tokens_age_ms = row.kept_used_tokens_age_ms;
                             next.used = sample.used;
-                        } else if next.used.is_none() || at > received {
+                        } else if next.used.is_none() || at > poll_at {
                             polled_row.kept.insert(LoadTelemetry::USED_TOKENS);
                             polled_row.kept_used_tokens_age_ms = age_at(&mut next.used, true, at);
                         }
@@ -2803,7 +2820,7 @@ impl<G: Generation> WorkerMonitor<G> {
                             );
                             polled_row.kept_total_tokens_age_ms = row.kept_total_tokens_age_ms;
                             next.total = sample.total;
-                        } else if next.total.is_none() || at > received {
+                        } else if next.total.is_none() || at > poll_at {
                             polled_row.kept.insert(LoadTelemetry::TOTAL_TOKENS);
                             polled_row.kept_total_tokens_age_ms = age_at(&mut next.total, true, at);
                         }
@@ -2864,7 +2881,9 @@ impl<G: Generation> WorkerMonitor<G> {
                 // Splicing a live row must not let an older placeholder
                 // erase a measurement that the poll also confirmed.
                 if !stale && sample.belongs_to(version) && !load.loads[i].is_placeholder {
-                    sample.poll_receipt = sample.poll_receipt.max(Some(received));
+                    sample.poll_receipt = sample
+                        .poll_receipt
+                        .max(Some(load.loads[i].sampled_at.unwrap_or(received)));
                 }
                 if !stale
                     && sample.belongs_to(version)
@@ -2872,7 +2891,8 @@ impl<G: Generation> WorkerMonitor<G> {
                     && !load.loads[i].is_placeholder
                 {
                     if dated & rank_bit(*rank) != 0 {
-                        sample.reconcile_limits(row, &load.loads[i], (asked, received));
+                        let poll_at = load.loads[i].sampled_at.unwrap_or(received);
+                        sample.reconcile_limits(row, &load.loads[i], (asked, poll_at));
                     } else if row.max_running_requests == 0
                         && load.loads[i].max_running_requests > 0
                     {
@@ -2944,7 +2964,7 @@ impl<G: Generation> WorkerMonitor<G> {
             let pressure = sample.pushed_sample_at.or_else(|| {
                 sample
                     .push_clear_counted
-                    .filter(|_| sample.poll_receipt != Some(received))
+                    .filter(|_| copied_ranks & rank_bit(row.dp_rank) == 0)
                     .and(row.sampled_at)
             });
             if pressure.is_some_and(|at| {
@@ -3259,7 +3279,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 // A gateway rollup repeats rank numbers across downstream workers.
                 let ranks = load.ranks_are_dp_ranks();
                 capacity.push(ranks && load.has_absolute_token_data());
-                load.sampled_at = Some(received);
+                let sampled_at = *load.sampled_at.get_or_insert(received);
                 if ranks {
                     let polled_rows = load.loads.len();
                     match file.as_deref_mut() {
@@ -3268,7 +3288,7 @@ impl<G: Generation> WorkerMonitor<G> {
                                 file,
                                 load,
                                 host.as_ref(),
-                                (asked, received),
+                                (asked, sampled_at),
                                 version,
                             );
                             if merged.pushed > 0 && merged.pushed == load.loads.len() {
@@ -4215,9 +4235,9 @@ impl<G: Generation> WorkerMonitor<G> {
             version: answer.version.clone(),
             dp_rank_count: 1,
             dp_rank_count_unverified: answer.dp_rank_count_unverified || !single_unique,
+            sampled_at: loads[0].sampled_at.or(answer.sampled_at),
             loads,
             aggregate: None,
-            sampled_at: answer.sampled_at,
         })
     }
 
@@ -6882,6 +6902,10 @@ mod native_loads_tests {
         twice.version = "engine-7".to_owned();
         twice.aggregate = Some(Default::default());
         twice.sampled_at = Some(Instant::now());
+        let newer = Instant::now() + Duration::from_millis(100);
+        twice.loads[1].sampled_at = Some(newer);
+        let pinned = WorkerMonitor::copy_for_dp_rank(&twice, Some(1)).unwrap();
+        assert_eq!(pinned.sampled_at, Some(newer));
         let mut rollup = host_answer(2);
         rollup.loads[1].worker = Some("http://engine-b".to_owned());
         for answer in [host_answer(3), twice, rollup, WorkerLoadResponse::default()] {
@@ -8929,6 +8953,51 @@ mod native_loads_tests {
             Arc::ptr_eq(&snapshot, &monitor.load_state.snapshot()),
             "no record since the publish: no rebuild"
         );
+    }
+
+    #[tokio::test]
+    async fn direct_zmq_uses_the_cached_receipt_without_a_servicer_margin() {
+        let (registry, monitor) = monitor_with_readers(LoadReaders::Blind);
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("tcp://localhost:31000")
+                .connection_mode(ConnectionMode::Zmq)
+                .runtime_type(RuntimeType::TokenSpeed)
+                .build(),
+        );
+        worker.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&worker)).unwrap();
+        let at = Instant::now();
+        let record = PushedRecord {
+            age: Duration::from_millis(5),
+            ..PushedRecord::requests(1, 0)
+        };
+        monitor.apply_pushed_load(&worker, 0, &record, at + record.age);
+        monitor.flush_pushed();
+        let snapshot = monitor.load_state.snapshot();
+        let (report, sampled_at) = snapshot.report(worker.url()).unwrap();
+        assert_eq!(sampled_at, at);
+        assert_eq!(report.loads[0].sampled_at, Some(at));
+
+        // The row was measured after the oldest member of the cached
+        // report. A replay just before this row cannot replace it.
+        let mut poll = dp_poll(1, &[0], 1000);
+        poll.sampled_at = Some(at + Duration::from_millis(50));
+        let measured = at + Duration::from_millis(60);
+        poll.loads[0].sampled_at = Some(measured);
+        poll.loads[0].num_waiting_reqs = 8;
+        monitor.reconcile_engine(
+            &mut [(Arc::clone(&worker), Some(poll))],
+            at + Duration::from_millis(80),
+        );
+        let replay = PushedRecord {
+            age: Duration::from_millis(41),
+            ..PushedRecord::requests(0, 0)
+        };
+        monitor.apply_pushed_load(&worker, 0, &replay, at + Duration::from_millis(100));
+        let reports = monitor.pushed_reports.lock();
+        let row = &reports[worker.url()].report.loads[0];
+        assert_eq!(row.sampled_at, Some(measured));
+        assert_eq!(row.num_waiting_reqs, 8);
     }
 
     /// A record's age is the engine's word. One the one-way margin overflows,
