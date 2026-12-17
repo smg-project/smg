@@ -1464,3 +1464,58 @@ async fn rank_width_a_retained_push_keeps_the_replys_placeholder_cutoff() {
     monitor.apply_pushed_load(&w, 1, &cold, at(1110));
     assert!(!w.is_overloaded());
 }
+
+#[tokio::test]
+async fn rank_width_a_swap_keeps_post_reply_counts_with_pressure() {
+    let (monitor, w) = rank_monitor("grpc://post-swap-heartbeat:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    polled_at(
+        &monitor,
+        &w,
+        t,
+        poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4),
+    );
+    let busy = rank_push(2, 4).used_tokens(900).total_tokens(1000);
+    monitor.apply_pushed_load(&w, 0, &busy, at(1065));
+    polled_between(
+        &monitor,
+        &w,
+        (at(1000), at(1060)),
+        poll_response(&[(0, 0), (2, 0)], 2, false),
+    );
+    let counts = |age| {
+        let report = published_report(&monitor, w.url());
+        let row = &report.loads[0];
+        assert_eq!((row.num_used_tokens, row.max_total_num_tokens), (900, 1000));
+        assert_eq!(row.kept_used_tokens_age_ms, age);
+        assert_eq!(row.kept_total_tokens_age_ms, age);
+    };
+    counts(None);
+    monitor.apply_pushed_load(&w, 0, &rank_push(2, 4), at(1165));
+    monitor.flush_pushed();
+    counts(Some(100));
+}
+
+#[tokio::test]
+async fn rank_width_pruning_an_old_omission_preserves_fresh_pressure() {
+    let (registry, monitor) = build_monitor();
+    let w = overload_worker("http://old-omission:8000");
+    registry.register(Arc::clone(&w)).unwrap();
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    polled_at(
+        &monitor,
+        &w,
+        t,
+        poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4),
+    );
+    let one = poll_with_slots(&[(0, 1000)], 1, 4);
+    polled_at(&monitor, &w, at(500), one.clone());
+    let mut old = rank_push(2, 4);
+    old.age = Duration::from_millis(583);
+    monitor.apply_pushed_load(&w, 1, &old, at(1003));
+    polled_between(&monitor, &w, (at(1000), at(1005)), one);
+    monitor.apply_pushed_load(&w, 0, &rank_push(1, 4).with_requests(1, 8), at(1010));
+    assert!(w.is_overloaded());
+}
