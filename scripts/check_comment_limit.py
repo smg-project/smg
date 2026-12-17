@@ -9,13 +9,17 @@ are told apart by the lexer of ci_comments_only.py.
 
 A block is a run of comment lines of one kind (`//!` or `/*!`, `///` or `/**`, `//` or `/*`);
 blank lines inside it do not end it. A block is reported when it is over its cap and longer than
-the comment lines of its kind on the lines it replaced and kept, so a block the change leaves
-alone or shortens is never reported. One that was over its cap before is reported with both
-lengths: not growing it is enough.
+the longest old block of its kind it continues: one it keeps a line of; for a block that keeps
+none, one the change removed in its place or, with the same words, anywhere else (moved code).
+So a block the change leaves alone, shortens or moves is never reported. One that was over its
+cap before is reported with both lengths: not growing it is enough.
 
 The lines of a fenced code block inside a doc comment are tests and count for neither rule. A
 `// SAFETY:` comment, to the end of its block, and the `# Safety`, `# Errors` and `# Panics`
 sections of a doc comment do not count towards a block's length.
+
+A line kept by the change whose kind changed, such as a doc line whose fences were removed,
+counts as removed and added.
 
 A file that carries `@generated` in its first lines, as rustfmt reads it, is left out. A moved
 file counts only for the lines the move changed.
@@ -47,7 +51,7 @@ EXEMPT_DOC_SECTIONS = ("# Safety", "# Errors", "# Panics")
 SAFETY = "SAFETY:"
 GENERATED_MARK = "@generated"
 GENERATED_LINES = 5
-FENCES = ("```", "~~~")
+FENCE = re.compile(r"(`{3,}|~{3,})(.*)")
 MOST_FILES = 10
 MOST_ANNOTATIONS = 10
 
@@ -63,6 +67,7 @@ class Lines:
     kind: list[str]  # "code", "comment", "blank", or "doctest" (a fenced doc line)
     style: list[str | None]  # the kind of comment, a key of BLOCK_CAPS
     counted: list[bool]  # counts towards its block's length
+    words: list[str]  # a comment line without its markers
 
 
 @dataclass
@@ -82,24 +87,35 @@ class FileDiff:
 
 
 @dataclass(frozen=True)
+class Span:
+    """The lines of one comment block of a text, by index from 0."""
+
+    style: str
+    first: int
+    last: int
+    counted: int
+    words: tuple[str, ...]  # of each comment line, so that moved code matches
+
+
+@dataclass(frozen=True)
 class Block:
     path: str
     line: int  # from 1
     style: str
     length: int
-    was: int = 0  # the length of its kind on the lines it replaced and kept
+    was: int = 0  # the length of the old block it continues
 
     @property
     def cap(self) -> int:
         return BLOCK_CAPS[self.style]
 
     @property
-    def grew_past_cap(self) -> bool:
-        """Over its cap before the change too: not growing it is enough."""
+    def was_over_cap(self) -> bool:
+        """Not growing such a block is enough."""
         return self.was > self.cap
 
     def describe(self) -> str:
-        if self.grew_past_cap:
+        if self.was_over_cap:
             return (
                 f"a {self.style} block, was {self.was}, now {self.length}, cap {self.cap}: "
                 "do not make it longer"
@@ -194,7 +210,7 @@ def classify(text: str) -> Lines:
         line += span.count("\n")
 
     kinds, counted = [], []
-    block, fenced, exempt = None, False, False
+    block, fence, exempt = None, "", False
     for at in range(count):
         if code[at]:
             kinds.append("code")
@@ -203,21 +219,35 @@ def classify(text: str) -> Lines:
             kinds.append("blank")
         else:
             if style[at] != block:
-                block, fenced, exempt = style[at], False, False
+                block, fence, exempt = style[at], "", False
             said = words[at]
             if block == "//":
                 exempt = exempt or said.startswith(SAFETY)
                 kinds.append("comment")
-            elif said.startswith(FENCES) or fenced:
-                if said.startswith(FENCES):
-                    fenced = not fenced
+            elif fence:
+                if closes(fence, said):
+                    fence = ""
+                kinds.append("doctest")
+            elif opened := FENCE.fullmatch(said):
+                fence = opened.group(1)
                 kinds.append("doctest")
             else:
                 if said.startswith("#"):
                     exempt = said.rstrip(" #") in EXEMPT_DOC_SECTIONS
                 kinds.append("comment")
         counted.append(kinds[-1] == "comment" and not exempt)
-    return Lines(kinds, style, counted)
+    return Lines(kinds, style, counted, words)
+
+
+def closes(fence: str, said: str) -> bool:
+    """Markdown's rule: the fence's character, at least as many, and nothing after."""
+    found = FENCE.fullmatch(said)
+    return bool(
+        found
+        and found.group(1)[0] == fence[0]
+        and len(found.group(1)) >= len(fence)
+        and not found.group(2).strip()
+    )
 
 
 def generated(text: str) -> bool:
@@ -243,6 +273,7 @@ def diffs(repository: Path, base: str, head: str) -> list[FileDiff]:
         "-M",
         "--full-index",
         "--no-color",
+        "--text",
         "--no-ext-diff",
         "--no-textconv",
         "--no-relative",
@@ -296,8 +327,7 @@ def new_to_old(hunks: list[Hunk], length: int) -> list[int | None]:
     return mapped
 
 
-def blocks(lines: Lines) -> list[tuple[str, int, int, list[int]]]:
-    """(style, first line, last line, the counted lines) of each comment block."""
+def blocks(lines: Lines) -> list[Span]:
     found: list[list] = []
     style = None
     for at, kind in enumerate(lines.kind):
@@ -306,36 +336,82 @@ def blocks(lines: Lines) -> list[tuple[str, int, int, list[int]]]:
         elif kind != "blank":
             if lines.style[at] != style:
                 style = lines.style[at]
-                found.append([style, at, at, []])
+                found.append([style, at, at, 0, []])
             found[-1][2] = at
-            if lines.counted[at]:
-                found[-1][3].append(at)
-    return [tuple(block) for block in found]
+            found[-1][3] += lines.counted[at]
+            found[-1][4].append(lines.words[at])
+    return [
+        Span(style, first, last, counted, tuple(words))
+        for style, first, last, counted, words in found
+    ]
 
 
-def grown_blocks(path: str, old: Lines, new: Lines, hunks: list[Hunk]) -> list[Block]:
-    """The blocks of ``new`` over their cap that are longer than what they replaced and kept."""
-    mapped = new_to_old(hunks, len(new.kind))
-    found = []
-    for style, first, last, counted in blocks(new):
-        if len(counted) <= BLOCK_CAPS[style]:
-            continue
-        region = {mapped[n] for n in range(first, last + 1) if mapped[n] is not None}
-        touched = False
-        for h in hunks:
-            if h.new_count:
-                touches = h.new_start <= last and h.new_start + h.new_count > first
-            else:
-                touches = first < h.new_start <= last
-            if touches:
-                touched = True
-                region.update(range(h.old_start, h.old_start + h.old_count))
-        if not touched:
-            continue
-        before = sum(1 for o in region if old.counted[o] and old.style[o] == style)
-        if len(counted) > before:
-            found.append(Block(path, first + 1, style, len(counted), before))
-    return found
+@dataclass
+class Side:
+    """One changed file, read before and after."""
+
+    path: str
+    hunks: list[Hunk]
+    old: Lines
+    new: Lines
+    kept: list[int | None]  # for each new line, the old line it was kept from
+
+    def count(self) -> FileCount:
+        """Each removed line by its old kind and each added line by its new kind; a kept line
+        whose kind changed is both."""
+        removed = [o for h in self.hunks for o in range(h.old_start, h.old_start + h.old_count)]
+        added = []
+        for n, o in enumerate(self.kept):
+            if o is None:
+                added.append(n)
+            elif self.old.kind[o] != self.new.kind[n]:
+                removed.append(o)
+                added.append(n)
+        count = FileCount(self.path)
+        for o in removed:
+            count.comments_removed += self.old.kind[o] == "comment"
+            count.code_removed += self.old.kind[o] == "code"
+        for n in added:
+            count.comments_added += self.new.kind[n] == "comment"
+            count.code_added += self.new.kind[n] == "code"
+            if self.new.kind[n] == "comment" and not count.first_added_comment:
+                count.first_added_comment = n + 1
+        return count
+
+    def removed_whole(self) -> list[Span]:
+        """The old blocks the change kept no line of."""
+        kept = set(self.kept)
+        return [b for b in blocks(self.old) if kept.isdisjoint(range(b.first, b.last + 1))]
+
+    def grown_blocks(self, moved: dict[tuple[str, tuple[str, ...]], int]) -> list[Block]:
+        """The blocks of the new text over their cap that are longer than the old block they
+        continue; ``moved`` holds the length of each block the change removed whole, by its
+        style and words."""
+        owner: dict[int, Span] = {}
+        for b in blocks(self.old):
+            owner.update(dict.fromkeys(range(b.first, b.last + 1), b))
+        found = []
+        for b in blocks(self.new):
+            if b.counted <= BLOCK_CAPS[b.style]:
+                continue
+            sources = {self.kept[n] for n in range(b.first, b.last + 1)} - {None}
+            lengths = [0]
+            if not sources:
+                # every line of the block is in the one hunk that added it
+                sources = {
+                    o
+                    for h in self.hunks
+                    if h.new_start <= b.first < h.new_start + h.new_count
+                    for o in range(h.old_start, h.old_start + h.old_count)
+                }
+                lengths.append(moved.get((b.style, b.words), 0))
+            lengths += [
+                owner[o].counted for o in sources if o in owner and owner[o].style == b.style
+            ]
+            was = max(lengths)
+            if b.counted > was:
+                found.append(Block(self.path, b.first + 1, b.style, b.counted, was))
+        return found
 
 
 def measure(repository: Path, base: str, head: str) -> Result:
@@ -350,6 +426,7 @@ def measure(repository: Path, base: str, head: str) -> Result:
     )
     texts = dict(zip(ids, blobs(repository, ids)))
     result = Result([], [], [])
+    sides = []
     for f in changed:
         try:
             old_text = "" if NO_BLOB.match(f.old_blob) else decoded(texts[f.old_blob])
@@ -360,18 +437,15 @@ def measure(repository: Path, base: str, head: str) -> Result:
             old, new = classify(old_text), classify(new_text)
         except Unlexed as error:
             raise Unlexed(f"{f.path}: {error}") from error
-        count = FileCount(f.path)
-        for h in f.hunks:
-            for o in range(h.old_start, h.old_start + h.old_count):
-                count.comments_removed += old.kind[o] == "comment"
-                count.code_removed += old.kind[o] == "code"
-            for n in range(h.new_start, h.new_start + h.new_count):
-                count.comments_added += new.kind[n] == "comment"
-                count.code_added += new.kind[n] == "code"
-                if new.kind[n] == "comment" and not count.first_added_comment:
-                    count.first_added_comment = n + 1
-        result.files.append(count)
-        result.blocks.extend(grown_blocks(f.path, old, new, f.hunks))
+        side = Side(f.path, f.hunks, old, new, new_to_old(f.hunks, len(new.kind)))
+        result.files.append(side.count())
+        sides.append(side)
+    moved: dict[tuple[str, tuple[str, ...]], int] = {}
+    for side in sides:
+        for b in side.removed_whole():
+            moved[b.style, b.words] = max(moved.get((b.style, b.words), 0), b.counted)
+    for side in sides:
+        result.blocks.extend(side.grown_blocks(moved))
     return result
 
 

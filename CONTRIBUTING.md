@@ -118,7 +118,7 @@ A comment says what the code cannot: an invariant, a lock or ordering rule, a du
 `scripts/check_comment_limit.py` holds the amount for `.rs` files on every pull request:
 
 - **Amount.** Net new comment lines (added minus removed) may be at most 20, plus 10 for every 100 net new code lines (a net loss of code counts as zero). A comment line holds a comment and nothing else; a blank line counts as neither. A moved file counts only for what changed in it.
-- **Length.** A comment block the change adds or makes longer may be at most 25 lines for a `//!` header, 12 for `///` and 5 for `//`. A block the change leaves alone or shortens is never reported, and one that was already over its cap need not be cut to it: not making it longer is enough.
+- **Length.** A comment block the change adds or makes longer may be at most 25 lines for a `//!` header, 12 for `///` and 5 for `//`. A block the change leaves alone, shortens or moves unchanged is never reported, and one that was already over its cap need not be cut to it: not making it longer is enough.
 - The lines of a fenced code block in a doc comment count for neither rule. A `// SAFETY:` comment and the `# Safety`, `# Errors` and `# Panics` sections of a doc comment do not count towards a block's length. A file marked `@generated` is left out.
 
 Run it with `python3 scripts/check_comment_limit.py origin/main`; the pre-push hook `comment-limit` runs it too. It prints the arithmetic, the files that add the most comment lines and each block over its cap, by `path:line`. In CI it only warns for now (`COMMENT_LIMIT: warn` in the `pre-commit` job). Once it blocks, a maintainer can let one pull request through with the label `comments-ok` and a rerun of the failed `pre-commit` job.

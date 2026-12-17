@@ -19,6 +19,13 @@ SCRIPT = SCRIPTS / "check_comment_limit.py"
 REPOSITORY = SCRIPTS.parent
 WORKFLOW = REPOSITORY / ".github" / "workflows" / "pr-test-rust.yml"
 sys.path.insert(0, str(SCRIPTS))
+# The loader variable a shared-libpython build needs in a child started with an environment built
+# from scratch (see test_ci_version_only.py).
+INTERPRETER_ENV = {
+    name: os.environ[name]
+    for name in ("LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH")
+    if name in os.environ
+}
 
 import check_comment_limit as limit  # noqa: E402
 
@@ -94,7 +101,12 @@ def block(prefix: str, count: int) -> str:
 
 
 def run(tree: Tree, *args: str, **env: str) -> subprocess.CompletedProcess[str]:
-    environment = {"PATH": os.environ["PATH"], "PYTHONDONTWRITEBYTECODE": "1", **env}
+    environment = {
+        "PATH": os.environ["PATH"],
+        "PYTHONDONTWRITEBYTECODE": "1",
+        **INTERPRETER_ENV,
+        **env,
+    }
     return subprocess.run(
         [sys.executable, str(SCRIPT), "-C", str(tree.root), *args],
         capture_output=True,
@@ -161,6 +173,20 @@ def test_block_comments_count_by_their_lines_and_nest(tree) -> None:
     assert not tree.measure({"src/new.rs": header + "fn a() {}\n"}).blocks
 
 
+def test_a_kept_line_whose_kind_changes_counts_as_removed_and_added(tree) -> None:
+    example = "".join(f"/// let x{i} = {i};\n" for i in range(21))
+    fenced = "/// ```\n" + example + "/// ```\npub fn a() {}\n"
+    tree.write({"src/lib.rs": fenced})
+    tree.base = tree.commit("an example")
+    unfenced = tree.measure({"src/lib.rs": example + "pub fn a() {}\n"})
+    assert (unfenced.comments_added, unfenced.comments_removed) == (21, 0)
+    assert unfenced.over_amount
+    tree.write({"src/lib.rs": example + "pub fn a() {}\n"})
+    tree.base = tree.commit("no example")
+    fenced_again = tree.measure({"src/lib.rs": fenced})
+    assert (fenced_again.comments_added, fenced_again.comments_removed) == (0, 21)
+
+
 # --- the length of a block -----------------------------------------------------------------
 
 
@@ -224,6 +250,113 @@ def test_safety_comments_and_the_errors_section_do_not_lengthen_a_block(tree) ->
     assert tree.measure({"src/new.rs": plain}).blocks == []
 
 
+def test_a_doc_fence_ends_only_at_a_fence_of_its_character_at_least_as_long(tree) -> None:
+    inner = "/// ```\n" + "/// let x = 1;\n" * 13 + "/// ```\n"
+    nested = "/// ````text\n" + inner + "/// ````\n" + "/// ~~~\n/// ```\n/// ~~~\npub fn a() {}\n"
+    assert tree.measure({"src/new.rs": nested}).blocks == []
+    trailing = "/// ```\n/// ``` not a close\n" + "/// let x = 1;\n" * 13 + "/// ```\n"
+    assert tree.measure({"src/new.rs": trailing + "pub fn a() {}\n"}).blocks == []
+
+
+DOC = block("///", 15).splitlines(keepends=True)
+SEVEN = block("//", 7).splitlines(keepends=True)
+ADDED = "/// Added.\n"
+FN = "pub fn a() {}\n"
+EXAMPLE = "".join(f"/// let x{i} = {i};\n" for i in range(21))
+SIX = [f"// b {i}\n" for i in range(6)]
+TESTS_MODULE = "".join(f"    // step {i}\n" for i in range(7)) + "    #[test]\n    fn t() {}\n"
+OUT_OF_LINE = "".join(f"// step {i}\n" for i in range(7)) + "#[test]\nfn t() {}\n"
+
+
+def joined(*parts: list[str] | str) -> str:
+    return "".join(part if isinstance(part, str) else "".join(part) for part in parts)
+
+
+# Each row: the files before, the files after, and the blocks reported as (path, line, length,
+# was). A block is compared with the longest old block of its kind that it continues.
+CONTINUED = {
+    "left alone": ({"src/a.rs": joined(DOC, FN)}, {"src/a.rs": joined(DOC, FN, "fn b() {}\n")}, []),
+    "made longer inside": (
+        {"src/a.rs": joined(DOC, FN)},
+        {"src/a.rs": joined(DOC[:7], ADDED, DOC[7:], FN)},
+        [("src/a.rs", 1, 16, 15)],
+    ),
+    "first two cut, one appended": (
+        {"src/a.rs": joined(SEVEN, FN)},
+        {"src/a.rs": joined(SEVEN[2:], "// Added.\n", FN)},
+        [],
+    ),
+    "last two cut, one added inside": (
+        {"src/a.rs": joined(DOC, FN)},
+        {"src/a.rs": joined(DOC[:7], ADDED, DOC[7:13], FN)},
+        [],
+    ),
+    "first two cut, one added inside": (
+        {"src/a.rs": joined(DOC, FN)},
+        {"src/a.rs": joined(DOC[2:7], ADDED, DOC[7:], FN)},
+        [],
+    ),
+    "last two made an attribute, one added inside": (
+        {"src/a.rs": joined(DOC, FN)},
+        {"src/a.rs": joined(DOC[:7], ADDED, DOC[7:13], "#[must_use]\n", FN)},
+        [],
+    ),
+    "rewritten whole, one line shorter": (
+        {"src/a.rs": joined(DOC, FN)},
+        {"src/a.rs": joined([line.replace("Line", "Row") for line in DOC[:14]], FN)},
+        [],
+    ),
+    "rewritten whole, one line longer": (
+        {"src/a.rs": joined(DOC, FN)},
+        {"src/a.rs": joined(block("/// Row", 16), FN)},
+        [("src/a.rs", 1, 16, 15)],
+    ),
+    "the fences at its edges removed": (
+        {"src/a.rs": joined("/// ```\n", EXAMPLE, "/// ```\n", FN)},
+        {"src/a.rs": joined(EXAMPLE, FN)},
+        [("src/a.rs", 1, 21, 0)],
+    ),
+    "made longer where a longer block was removed": (
+        {"src/a.rs": joined(block("//", 8), "fn a() {}\n", SIX, "fn b() {}\n")},
+        {"src/a.rs": joined("// b new\n", SIX, "fn b() {}\n")},
+        [("src/a.rs", 1, 7, 6)],
+    ),
+    "two blocks joined": (
+        {"src/a.rs": joined(block("//", 4), "fn a() {}\n", SIX[:4], "fn b() {}\n")},
+        {"src/a.rs": joined(block("//", 4), SIX[:4], "fn b() {}\n")},
+        [("src/a.rs", 1, 8, 4)],
+    ),
+    "moved unchanged to a new file": (
+        {"src/a.rs": joined("fn keep() {}\n", DOC, FN)},
+        {"src/a.rs": "fn keep() {}\n", "src/b.rs": joined(DOC, FN)},
+        [],
+    ),
+    "moved over a removed block of another kind": (
+        {"src/a.rs": joined("fn keep() {}\n", DOC, FN), "src/c.rs": joined(SEVEN, "fn c() {}\n")},
+        {"src/a.rs": "fn keep() {}\n", "src/c.rs": joined(DOC, FN)},
+        [],
+    ),
+    "a test module moved out of line": (
+        {"src/x.rs": joined("pub fn x() {}\n\n#[cfg(test)]\nmod tests {\n", TESTS_MODULE, "}\n")},
+        {"src/x.rs": "pub fn x() {}\n\n#[cfg(test)]\nmod tests;\n", "src/x/tests.rs": OUT_OF_LINE},
+        [],
+    ),
+    "moved and made longer": (
+        {"src/a.rs": joined("fn keep() {}\n", DOC, FN)},
+        {"src/a.rs": "fn keep() {}\n", "src/b.rs": joined(DOC, ADDED, FN)},
+        [("src/b.rs", 1, 16, 0)],
+    ),
+}
+
+
+@pytest.mark.parametrize("before,after,reported", CONTINUED.values(), ids=CONTINUED.keys())
+def test_a_block_is_compared_with_the_old_block_it_continues(tree, before, after, reported) -> None:
+    tree.write(before)
+    tree.base = tree.commit("before")
+    result = tree.measure(after)
+    assert [(b.path, b.line, b.length, b.was) for b in result.blocks] == reported
+
+
 # --- files ---------------------------------------------------------------------------------
 
 
@@ -244,6 +377,13 @@ def test_a_generated_file_is_left_out(tree) -> None:
 
 def test_files_that_are_not_rust_are_left_out(tree) -> None:
     assert tree.measure({"README.md": "// x\n" * 50}).files == []
+
+
+def test_a_rust_file_git_calls_binary_is_read_as_text(tree) -> None:
+    tree.git("config", "core.bigFileThreshold", "1k")
+    text = block("///", 13) + "pub fn a() {}\n" + "const PAD: u8 = 0;\n" * 80
+    result = tree.measure({"src/big.rs": text})
+    assert result.blocks == [limit.Block("src/big.rs", 1, "///", 13)]
 
 
 # --- the command line ----------------------------------------------------------------------
@@ -436,13 +576,18 @@ def test_the_pre_push_hook_runs_the_wrapper() -> None:
     assert hook["verbose"] is True
 
 
-def hook(tree: Tree) -> subprocess.CompletedProcess[str]:
+def hook(tree: Tree, **env: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [str(SCRIPTS / "comment_limit_hook.sh")],
         cwd=tree.root,
         capture_output=True,
         text=True,
-        env={"PATH": os.environ["PATH"], "PYTHONDONTWRITEBYTECODE": "1"},
+        env={
+            "PATH": os.environ["PATH"],
+            "PYTHONDONTWRITEBYTECODE": "1",
+            **INTERPRETER_ENV,
+            **env,
+        },
     )
 
 
@@ -462,3 +607,12 @@ def test_the_hook_reports_and_passes_a_push_over_the_limits(tree) -> None:
     assert done.stdout.startswith(
         "comment limit over: the amount, 1 block(s) over their cap (a warning for now)."
     )
+
+
+def test_the_hook_measures_the_pushed_commit_not_the_checkout(tree) -> None:
+    tree.git("update-ref", "refs/remotes/origin/main", tree.base)
+    pushed = tree.head({"src/new.rs": block("//", 30) + "fn a() {}\n"})
+    tree.git("checkout", "--quiet", tree.base)
+    done = hook(tree, PRE_COMMIT_TO_REF=pushed)
+    assert done.returncode == 0
+    assert done.stdout.startswith("comment limit over: the amount")
