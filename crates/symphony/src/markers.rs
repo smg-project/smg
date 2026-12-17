@@ -1,31 +1,27 @@
 //! Marker strings, and the hold-back that keeps a half-arrived marker out of the content.
 //!
-//! A format recognises a model's output by marker strings: `<think>`, `</think>`, `<tool_call>`,
-//! `</tool_call>`. A marker can arrive split across chunks, so text that ends in the beginning of a
-//! marker cannot be released yet: it may be content, or the first bytes of a marker. [`Scanner`]
-//! holds exactly that much back and releases everything else as soon as it is certain, so content
-//! reaches the client with the least delay the markers allow and no marker is ever shown as text.
+//! A format recognises a model's output by marker strings (`<think>`, `</tool_call>`). A marker can
+//! arrive split across chunks, so [`Scanner`] holds back text that ends in the beginning of a
+//! marker, and releases everything else as soon as it is certain.
 //!
-//! The scanner knows nothing about what the markers mean; the format does. At a position where
-//! several markers match, the longest wins, and a marker that is a prefix of another (`ab` and
-//! `abc`) is told apart only once enough bytes are there, so `ab` at the end of the text is held.
-//! A marker is looked for only where its first two bytes stand (a newline before a newline, where
-//! a marker begins with a blank line; `<` before `t` or `/`, never `<` before a letter no marker
-//! continues with), or where the text's last byte alone begins one, so prose with a marker's first
-//! byte in it costs nothing but the byte's test.
-//!
-//! The pieces of a scan are slices: of the bytes fed when nothing was held, else of the scanner's
-//! own join of the held bytes and them. The scanner lends the buffers of that join out with the
-//! pieces ([`Scanned`]) and takes them back once they are read ([`Scanner::reclaim`]), so a stream
-//! that holds a byte at every delta allocates nothing for it after its first.
+//! - The scanner knows nothing about what the markers mean; the format does.
+//! - Where several markers match, the longest wins. A marker that is a prefix of another (`ab` and
+//!   `abc`) is told apart only once enough bytes are there, so `ab` at the end of the text is held.
+//! - A marker is looked for only where its first two bytes stand (a newline before a newline,
+//!   where a marker begins with a blank line; `<` before `t` or `/`, never `<` before a letter no
+//!   marker continues with), or where the text's last byte alone begins one. Prose with a
+//!   marker's first byte in it costs nothing but the byte's test.
+//! - The pieces of a scan are slices of the bytes fed when nothing was held, else of the
+//!   scanner's join of the held bytes and them; the buffers of that join go out with the pieces
+//!   ([`Scanned`]) and come back at [`Scanner::reclaim`].
 
 use std::{borrow::Cow, sync::Arc};
 
 /// What a piece of the model's text turned out to be.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Piece<'a> {
-    /// Text that is not part of any marker: a slice of what was scanned, or its own copy where
-    /// a caller keeps the piece past the bytes it was read from ([`Self::into_owned`]).
+    /// Text outside any marker: a slice of what was scanned, or an owned copy where a caller keeps
+    /// the piece past the bytes it was read from ([`Self::into_owned`]).
     Text(Cow<'a, str>),
     /// A marker, by its position in the list the scanner was given.
     Marker(usize),
@@ -44,22 +40,20 @@ impl Piece<'_> {
 /// Splits a growing text into content and markers, holding back only what may still be a marker.
 #[derive(Clone, Debug)]
 pub struct Scanner {
-    /// The markers, shared with every other scanner of the same list: a format builds its list
-    /// once and every request's scanner holds a reference to it, not a copy.
+    /// The markers, shared by every scanner of the same list: a format builds the list once, and
+    /// a scanner holds a reference to it, not a copy.
     markers: Arc<[String]>,
     /// The bytes held back because they may still become a marker: fewer than the longest marker.
     held: String,
-    /// The bytes the markers start with: a marker can begin at no other byte, so the scan looks
-    /// for one only there, a word of the text at a time ([`Self::next_start`]). A multi-byte
-    /// character's first byte is among them when a marker starts with it; its other bytes never
-    /// are, so the scan never cuts a character.
+    /// The bytes a marker can start with, the only places the scan looks ([`Self::next_start`]).
+    /// Only the first byte of a multi-byte character can be among them, so a scan never cuts one.
     starts: Starts,
-    /// The longest marker's length: a tail of that many bytes or more holds no half-arrived marker.
+    /// The longest marker's length: a tail at least that long holds no half-arrived marker.
     longest: usize,
-    /// Where the held bytes and the next ones are joined for a scan, on loan to the [`Scanned`] of
-    /// the last feed until it is reclaimed; empty between feeds, its capacity kept.
+    /// Join of the held and fed bytes, on loan to the last feed's [`Scanned`] until it is
+    /// reclaimed; empty between feeds, its capacity kept.
     joined: String,
-    /// The last scan's pieces, on loan and kept the same way.
+    /// The last scan's pieces, on loan the same way.
     spans: Vec<Span>,
 }
 
@@ -70,23 +64,23 @@ enum Span {
     Marker(usize),
 }
 
-/// What one feed gave: the pieces, read as slices of the bytes fed or of the scanner's join of the
-/// held bytes and them. The scanner's buffers are on loan here; [`Scanner::reclaim`] takes them
-/// back, so that the next feed allocates nothing for them.
+/// What one feed gave: the pieces, as slices of the bytes fed or of the scanner's join of the
+/// held bytes and them. The scanner's buffers are on loan here until [`Scanner::reclaim`] takes
+/// them back, so the next feed allocates nothing for them.
 #[derive(Debug)]
 pub struct Scanned<'a> {
-    /// The bytes fed: what the pieces are slices of when nothing was held before them.
+    /// The bytes fed: what the pieces slice when nothing was held before them.
     bytes: &'a str,
-    /// The held bytes joined to the bytes fed, when something was held: what the pieces are slices
-    /// of then. Empty otherwise.
+    /// The held bytes joined to the bytes fed, when something was held: what the pieces slice
+    /// then. Empty otherwise.
     joined: String,
     spans: Vec<Span>,
 }
 
 impl<'a> Scanned<'a> {
     /// The pieces, in order: text that cannot be part of a marker, and the markers found. A text
-    /// piece is a slice of the scan, of the bytes fed or of the join, so a caller that reads it as
-    /// text copies nothing; [`Self::pieces_of_delta`] for one that keeps it as long as the delta.
+    /// piece is a slice of the scan (the bytes fed or the join), so reading it as text copies
+    /// nothing; [`Self::pieces_of_delta`] for one kept as long as the delta.
     pub fn pieces(&self) -> impl Iterator<Item = Piece<'_>> + '_ {
         let bytes: &'a str = self.bytes;
         let joined = (!self.joined.is_empty()).then_some(self.joined.as_str());
@@ -99,10 +93,9 @@ impl<'a> Scanned<'a> {
         })
     }
 
-    /// [`Self::pieces`], with a text piece bound to the delta rather than to the scan: a slice of
-    /// the bytes fed where the piece lies within them, so a caller keeps it as long as the bytes;
-    /// a copy where the piece begins in the bytes held before them, the join's part (the first
-    /// piece of a feed after a hold, at most).
+    /// [`Self::pieces`], with each text piece bound to the delta rather than to the scan: a slice
+    /// of the bytes fed where the piece lies within them; a copy where it begins in the bytes
+    /// held before them (the first piece of a feed after a hold, at most).
     pub fn pieces_of_delta(&self) -> impl Iterator<Item = Piece<'a>> + '_ {
         self.spans.iter().map(move |span| match *span {
             Span::Text { start, end } => Piece::Text(self.text_of_delta(start, end)),
@@ -110,9 +103,8 @@ impl<'a> Scanned<'a> {
         })
     }
 
-    /// The text, when the pieces are one piece of text and nothing else: a caller takes it as one
-    /// without walking the pieces, as it takes a delta that reads as text whole. Bound to the
-    /// delta as a piece of [`Self::pieces_of_delta`] is.
+    /// The text, when the pieces are one piece of text and nothing else, so a caller takes it
+    /// without walking the pieces. Bound to the delta as [`Self::pieces_of_delta`]'s pieces are.
     pub fn whole_text(&self) -> Option<Cow<'a, str>> {
         match *self.spans.as_slice() {
             [Span::Text { start, end }] => Some(self.text_of_delta(start, end)),
@@ -120,9 +112,9 @@ impl<'a> Scanned<'a> {
         }
     }
 
-    /// The text at `start..end` of the scan, bound to the delta: a slice of the bytes fed where
-    /// it lies within them (the whole scan when nothing was held; past the held bytes, which the
-    /// join begins with, otherwise); a copy where it begins in the held bytes.
+    /// The text at `start..end` of the scan, bound to the delta: a slice of the bytes fed where it
+    /// lies within them (all of the scan when nothing was held, else the part past the held bytes
+    /// the join begins with); a copy where it begins in the held bytes.
     fn text_of_delta(&self, start: usize, end: usize) -> Cow<'a, str> {
         let bytes: &'a str = self.bytes;
         if self.joined.is_empty() {
@@ -137,9 +129,9 @@ impl<'a> Scanned<'a> {
     }
 }
 
-/// The bytes the markers start with, distinct, in the markers' order: in place for up to sixteen,
-/// more than any table's markers begin with, so that a scanner costs no allocation for them; on
-/// the heap past that.
+/// The bytes the markers start with, distinct, in the markers' order: in place for up to sixteen
+/// (more than any table's markers begin with), on the heap past that, so a scanner costs no
+/// allocation for them.
 #[derive(Clone, Debug)]
 enum Starts {
     Few { bytes: [u8; 16], count: u8 },
@@ -191,14 +183,13 @@ impl Starts {
 
 impl Scanner {
     /// A scanner for `markers`, each reported by its position in the list as given. With none,
-    /// every byte is text. An empty string never matches, so the scan always moves forward, and of
-    /// two equal markers the first in the list is the one reported.
+    /// every byte is text. An empty string never matches, so the scan always moves forward; of
+    /// two equal markers the first in the list is reported.
     pub fn new(markers: impl IntoIterator<Item = impl Into<String>>) -> Self {
         Self::sharing(markers.into_iter().map(Into::into).collect())
     }
 
-    /// A scanner for a list of markers built once and shared: the same scanner as [`Self::new`]
-    /// would make for them, with nothing of the list copied.
+    /// As [`Self::new`], for a list built once and shared: nothing of the list is copied.
     pub fn sharing(markers: Arc<[String]>) -> Self {
         let mut starts = Starts::default();
         for marker in markers.iter() {
@@ -228,15 +219,15 @@ impl Scanner {
         &self.held
     }
 
-    /// Takes the held bytes out, so that the next feed scans afresh, as a new scanner of the same
-    /// markers would: for a caller that reads a text again from a point of its own. What was held
-    /// comes back through [`Self::resume`], or is fed after the text read again.
+    /// Takes the held bytes out, so the next feed scans afresh, as a new scanner of the same
+    /// markers would: for a caller that reads a text again from a point of its own. They come
+    /// back through [`Self::resume`], or are fed after the text read again.
     pub fn set_aside(&mut self) -> String {
         std::mem::take(&mut self.held)
     }
 
-    /// Holds `held`, set aside before, again: the scanner stands where it stood before, once a
-    /// scan from a point of its own holds nothing.
+    /// Holds `held`, set aside before, again, once a scan from the caller's own point holds
+    /// nothing: the scanner then stands where it stood before.
     pub fn resume(&mut self, held: String) {
         debug_assert!(
             self.held.is_empty(),
@@ -253,14 +244,13 @@ impl Scanner {
         self.held.is_empty() && !self.may_begin_anywhere(bytes.as_bytes())
     }
 
-    /// Append the next bytes and give what is now certain, in order: text that cannot be part of
-    /// a marker, and the markers found. Whatever may still become a marker stays held. Bytes that
-    /// arrive while nothing is held are scanned in place, without a copy; otherwise the held bytes
-    /// and they are joined in the scanner's buffer, which the pieces are read from until
-    /// [`Self::reclaim`] takes it back. One held byte that the bytes' first does not continue a
-    /// marker from (a newline before a letter, a bracket before a space) is text before them, and
-    /// when no marker may begin in them either, the join is one piece of text without a scan: the
-    /// common case of a delta that ended in such a byte.
+    /// Appends the next bytes and gives what is now certain, in order: text that cannot be part
+    /// of a marker, and the markers found. Whatever may still become a marker stays held.
+    /// Bytes fed while nothing is held are scanned in place, without a copy; otherwise the held
+    /// bytes and they are joined in the scanner's buffer, which the pieces are read from until
+    /// [`Self::reclaim`]. Shortcut: one held byte that the bytes' first does not continue a
+    /// marker from (a newline before a letter, a bracket before a space), with no marker able
+    /// to begin in the bytes either, makes the join one piece of text without a scan.
     pub fn feed<'a>(&mut self, bytes: &'a str) -> Scanned<'a> {
         let mut joined = std::mem::take(&mut self.joined);
         let mut spans = std::mem::take(&mut self.spans);
@@ -306,8 +296,8 @@ impl Scanner {
     }
 
     /// Takes back the buffers on loan to `scanned`, once its pieces are read, emptied with their
-    /// capacity kept: the next feed then allocates nothing for them. A scan not reclaimed costs
-    /// the next one the allocation, nothing else.
+    /// capacity kept, so the next feed allocates nothing for them. A scan not reclaimed costs the
+    /// next one the allocation, nothing else.
     pub fn reclaim(&mut self, scanned: Scanned<'_>) {
         self.joined = scanned.joined;
         self.joined.clear();
@@ -315,15 +305,13 @@ impl Scanner {
         self.spans.clear();
     }
 
-    /// Split `text` into pieces, as spans of it. With `more_may_come`, a tail that could still
-    /// grow into a marker is held instead of released. Only a position where a marker may begin is
-    /// looked at: nowhere else can a marker be, or a tail be the beginning of one.
+    /// Splits `text` into pieces, as spans of it. With `more_may_come`, a tail that could still
+    /// grow into a marker is held instead of released. Only a position where a marker may begin
+    /// is looked at: nowhere else can a marker be, or a tail be the beginning of one.
     fn scan(&mut self, text: &str, more_may_come: bool, spans: &mut Vec<Span>) {
         let bytes = text.as_bytes();
         let mut released = 0;
         let mut at = 0;
-        // Only where a byte that starts some marker stands, and the next byte continues one of
-        // those from it, is there anything to decide.
         while let Some(start) = self.next_start(bytes, at) {
             at = start;
             if !self.continues(bytes, at) {
@@ -348,12 +336,11 @@ impl Scanner {
         Self::release(spans, released, bytes.len());
     }
 
-    /// Whether a marker may begin anywhere in `text`: at a byte that starts some marker and that
-    /// the next byte continues one of those from ([`Self::continues`]). The start bytes are
-    /// sought a word at a time ([`Self::next_start`]), and the pair test runs at the few found,
-    /// since nearly every delta has none. Inlined into both callers, always: this is the test
-    /// over every delta, the engine's hottest path, and a call around it, which the compiler chose
-    /// once the test had a second caller, cost two per cent on every prose delta.
+    /// Whether a marker may begin anywhere in `text`: at a start byte that the next byte
+    /// continues one of those from ([`Self::continues`]). The pair test runs only at the few
+    /// start bytes found, since nearly every delta has none. Always inlined: this is the test
+    /// over every delta, the engine's hottest path, and a call around it cost two per cent on
+    /// every prose delta.
     #[inline(always)]
     fn may_begin_anywhere(&self, text: &[u8]) -> bool {
         let mut from = 0;
@@ -373,11 +360,11 @@ impl Scanner {
         Some(from + found)
     }
 
-    /// Whether the byte after `at`, where a byte that starts some marker stands, continues one of
-    /// those (a marker of one byte needs none); the text's last byte alone may, since more bytes
-    /// may complete what it starts. A first byte the next byte continues no marker from is text,
-    /// whatever comes later, so the scan never stops there. Read off the markers' first two bytes
-    /// each time: a start byte is rare in text, and a table built per scan would cost more.
+    /// Whether the byte after `at`, where a start byte stands, continues a marker from it (a
+    /// marker of one byte needs none); the text's last byte alone may, since more bytes may
+    /// complete what it starts. A start byte the next byte continues no marker from is text,
+    /// whatever comes later. Read off the markers' first two bytes each time: a start byte is
+    /// rare in text, and a table built per scan would cost more.
     fn continues(&self, text: &[u8], at: usize) -> bool {
         let first = text[at];
         match text.get(at + 1) {
@@ -419,29 +406,26 @@ impl Scanner {
     }
 }
 
-/// Whether `a` and `b` agree on their first two bytes as far as both have them: the test before a
-/// comparison of the whole, since at a byte that starts some marker most markers differ from the
-/// text in their second byte (`<t`, `</`, a sentinel's first byte), and a comparison of the whole
-/// costs a call for each.
+/// Whether `a` and `b` agree on their first two bytes as far as both have them: the test before
+/// comparing the whole, since at a start byte most markers differ from the text in their second
+/// byte (`<t`, `</`, a sentinel's first byte), and comparing the whole costs a call each.
 fn heads_alike(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());
     a.first() == b.first() && (a.len() < 2 || b.len() < 2 || a[1] == b[1])
 }
 
-/// The lowest position in `text` of any of `bytes`, read a word of eight at a time rather than a
-/// byte: the whole words of the text in order, then its last eight bytes once more where some end
-/// past the words (the bytes read twice hold none, so a hit is among the new ones), and a text
-/// shorter than a word as the one word its bytes make. A delta of a few bytes is one word, with
-/// no loop over its bytes and no branch on each; prose fed whole is read eight bytes a step.
+/// The lowest position in `text` of any of `bytes`, read a word of eight at a time: the whole
+/// words in order, then the last eight bytes once more where some end past the words (the bytes
+/// read twice hold none, so a hit is among the new ones); a text shorter than a word is read as
+/// one word. A delta of a few bytes is one word, with no per-byte loop or branch.
 #[inline(always)]
 fn find_any(text: &[u8], bytes: &[u8]) -> Option<usize> {
-    // No start byte, a table with no terminal: nothing can be found, so nothing is read. The
-    // walk below would read the whole text to find nothing, once per prompt replayed and once
-    // per delta.
+    // No start byte (a table with no terminal): nothing can be found, and the walk below would
+    // read the whole text for nothing, once per prompt replayed and once per delta.
     if bytes.is_empty() {
         return None;
     }
-    // One or two start bytes, which the tables have, without the loop over them.
+    // One or two start bytes, which the tables have, skip the loop over them.
     let lanes = |word: u64| match *bytes {
         [byte] => lanes_with(word, byte),
         [first, second] => lanes_with(word, first) | lanes_with(word, second),
@@ -474,8 +458,8 @@ fn find_any(text: &[u8], bytes: &[u8]) -> Option<usize> {
     (hits != 0).then(|| start + lane_of(hits))
 }
 
-/// The word that one to seven bytes make, in their order, zero past them: two reads of four bytes
-/// that overlap, for four bytes or more, and three reads of one byte for fewer.
+/// The word that one to seven bytes make, in their order, zero past them: two overlapping reads
+/// of four bytes for four bytes or more, three reads of one byte for fewer.
 fn small_word(bytes: &[u8]) -> u64 {
     let len = bytes.len();
     debug_assert!(
