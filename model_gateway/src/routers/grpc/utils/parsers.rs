@@ -522,8 +522,8 @@ pub fn reasoning_starts_in_prefill(
 }
 
 /// [`chat_reasoning_starts_in_rendered_prefill_for`] with the model's provider
-/// profile derived here, as the tests ask it.
-#[cfg(test)]
+/// profile derived here, as the tests and the bellwether harness ask it.
+#[cfg(any(test, feature = "test-util"))]
 pub fn chat_reasoning_starts_in_rendered_prefill(
     request: &ChatCompletionRequest,
     generation_prompt: bool,
