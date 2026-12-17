@@ -1710,6 +1710,8 @@ async fn rank_width_a_removed_ranks_older_push_cannot_vote() {
     older.age = Duration::from_millis(800);
     monitor.apply_pushed_load(&w, 1, &older.with_requests(1, 8), at(1040));
     assert!(!w.is_overloaded());
+    monitor.apply_pushed_load(&w, 0, &rank_push(1, 4).with_requests(1, 0), at(1100));
+    assert!(!w.is_overloaded());
 }
 
 #[tokio::test]
@@ -1728,6 +1730,14 @@ async fn rank_width_a_rejected_push_cannot_backdate_a_polled_report() {
     let published = published_report(&monitor, w.url());
     assert_eq!(published.loads[0].num_running_reqs, 1);
     assert_eq!(published.sampled_at, Some(at(1200)));
+    polled_at(&monitor, &w, at(2200), poll_response(&[], 1, false));
+    idle.age = Duration::from_millis(2200);
+    monitor.apply_pushed_load(&w, 0, &idle, at(2300));
+    monitor.flush_pushed();
+    assert_eq!(
+        published_report(&monitor, w.url()).sampled_at,
+        Some(at(1200))
+    );
 }
 
 #[tokio::test]
@@ -1748,6 +1758,13 @@ async fn rank_width_corroboration_uses_the_current_limits_and_counts() {
         let report = published_report(&monitor, w.url());
         assert_eq!(report.loads[1].num_used_tokens, 100);
         assert_eq!(report.loads[1].max_total_num_tokens, 1000);
+        monitor.apply_pushed_load(&w, 1, &rank_push(2, 4), at(1300));
+        monitor.flush_pushed();
+        let report = published_report(&monitor, w.url());
+        // Keep the first published date, even when the poll that supplied
+        // these counts finished after the retained pressure was sampled.
+        assert_eq!(report.loads[0].kept_used_tokens_age_ms, Some(220));
+        assert_eq!(report.loads[0].kept_total_tokens_age_ms, Some(220));
     }
 }
 
@@ -1765,4 +1782,86 @@ async fn rank_width_the_first_shrink_keeps_a_busy_survivor() {
     full.loads[0].num_waiting_reqs = 8;
     polled_between(&monitor, &w, (at(1000), at(1030)), full);
     assert_eq!(published_report(&monitor, w.url()).total_waiting_reqs(), 8);
+}
+
+#[tokio::test]
+async fn rank_width_a_partial_listing_can_supply_the_only_departure_evidence() {
+    let (monitor, w) = rank_monitor("grpc://poll-only-member:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    polled_at(&monitor, &w, t, poll_with_slots(&[(0, 1000)], 1, 8));
+    polled_at(&monitor, &w, at(500), poll_with_slots(&[(1, 1000)], 2, 4));
+    let mut late = pushed(1);
+    late.snapshot.max_running_requests = 16;
+    late.age = Duration::from_millis(100);
+    monitor.apply_pushed_load(&w, 0, &late, at(1010));
+    monitor.apply_pushed_load(&w, 2, &rank_push(2, 0), at(1040));
+    polled_between(
+        &monitor,
+        &w,
+        (at(1000), at(1060)),
+        poll_with_slots(&[(0, 1000), (2, 1000)], 2, 4),
+    );
+    assert_eq!(w.max_running_requests(), Some(8));
+}
+
+#[tokio::test]
+async fn rank_width_a_retired_repeat_cannot_date_members_twice() {
+    let (monitor, w) = rank_monitor("grpc://repeat-retirement:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    let ranks = [(0, 1000), (1, 1000), (2, 1000)];
+    polled_at(&monitor, &w, t, poll_with_slots(&ranks, 3, 8));
+    polled_at(&monitor, &w, at(500), poll_with_slots(&ranks[..2], 2, 8));
+    let mut late = rank_push(3, 4);
+    late.age = Duration::from_millis(400);
+    monitor.apply_pushed_load(&w, 2, &late, at(700));
+    monitor.flush_pushed();
+    monitor.apply_pushed_load(&w, 0, &rank_push(2, 4), at(1010));
+    let mut poll = poll_with_slots(&ranks[..2], 2, 4);
+    poll.loads[0].max_running_requests = 0;
+    polled_between(&monitor, &w, (at(1000), at(1030)), poll);
+    assert_eq!(w.max_running_requests(), Some(8));
+}
+
+#[tokio::test]
+async fn rank_width_a_busy_push_just_after_a_join_still_votes() {
+    let (registry, monitor) = build_monitor();
+    let w = overload_worker("http://fresh-after-join:8000");
+    registry.register(Arc::clone(&w)).unwrap();
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    polled_at(&monitor, &w, t, poll_with_slots(&[(0, 1000)], 1, 4));
+    polled_between(
+        &monitor,
+        &w,
+        (at(1000), at(1005)),
+        poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4),
+    );
+    monitor.apply_pushed_load(&w, 1, &pushed(1).with_requests(1, 8), at(1010));
+    assert!(w.is_overloaded());
+}
+
+#[tokio::test]
+async fn rank_width_a_retired_push_cannot_hide_a_busy_survivor() {
+    let (registry, monitor) = build_monitor();
+    let w = overload_worker("http://busy-survivor:8000");
+    registry.register(Arc::clone(&w)).unwrap();
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    polled_at(
+        &monitor,
+        &w,
+        t,
+        poll_with_slots(&[(0, 1000), (1, 1000), (2, 1000)], 3, 4),
+    );
+    monitor.apply_pushed_load(&w, 0, &rank_push(3, 4), at(100));
+    let mut busy = poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4);
+    busy.loads[0].num_waiting_reqs = 8;
+    polled_at(&monitor, &w, at(1200), busy.clone());
+    let mut late = rank_push(2, 4).with_requests(1, 8);
+    late.age = Duration::from_millis(1500);
+    monitor.apply_pushed_load(&w, 0, &late, at(2020));
+    polled_between(&monitor, &w, (at(2000), at(2030)), busy);
+    assert!(w.is_overloaded());
 }

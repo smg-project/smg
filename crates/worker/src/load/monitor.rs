@@ -727,10 +727,19 @@ impl WidthAnchor {
 
     // A partial listing can be the only record of the old membership.
     // A resolved departure dates survivors even at constant width.
-    fn dates_departure(&self, poll: &PolledWidth) -> bool {
-        self.conflict.is_some()
-            || self.coverage.expected > poll.polled
+    fn dates_departure(&self, poll: &PolledWidth, dropped: bool) -> bool {
+        (dropped && (self.conflict.is_some() || self.coverage.expected > poll.polled))
             || (self.floor_at.is_some() && self.coverage.observed & !poll.mask != 0)
+    }
+
+    // A measured push can postdate the reply even though its transport
+    // margin places capacity before the join. Only active members vote.
+    fn current_pressure(&self, rank: i32, at: Instant) -> bool {
+        self.confirmed_mask & self.polled_mask & rank_bit(rank) != 0
+            && self.floor_at.is_some_and(|(_, received)| {
+                at.checked_add(PUSHED_ONE_WAY_MARGIN)
+                    .is_some_and(|end| end > received && !self.retired(rank, end))
+            })
     }
 
     /// Update width expectations, verified poll anchor, and barrier from one poll.
@@ -755,7 +764,7 @@ impl WidthAnchor {
             self.conflict = None;
             return self.bump(samples, asked, false, None);
         }
-        let date_departure = departed && self.dates_departure(w);
+        let date_departure = self.dates_departure(w, departed);
         let previous = self.coverage;
         let full_listing = w.verified.is_some() && ranks == w.mask;
         let reset_width = w.complete || departed;
@@ -1409,15 +1418,18 @@ impl RankSample {
             row.max_running_requests = polled.max_running_requests;
         }
         let at = row.sampled_at.unwrap_or(received);
+        // An age cannot encode a time later than this row. Keep the
+        // same absolute time the first publication could represent.
+        let measured = (polled.max_total_num_tokens > 0).then_some(received.min(at));
         if self.used.is_none_or(|t| t < asked) {
             row.num_used_tokens = polled.num_used_tokens;
-            self.used = (polled.max_total_num_tokens > 0).then_some(received);
+            self.used = measured;
             row.kept.insert(LoadTelemetry::USED_TOKENS);
             row.kept_used_tokens_age_ms = age_at(&mut self.used, true, at);
         }
         if self.total.is_none_or(|t| t < asked) {
             row.max_total_num_tokens = polled.max_total_num_tokens;
-            self.total = (polled.max_total_num_tokens > 0).then_some(received);
+            self.total = measured;
             row.kept.insert(LoadTelemetry::TOTAL_TOKENS);
             row.kept_total_tokens_age_ms = age_at(&mut self.total, true, at);
         }
@@ -1950,7 +1962,10 @@ impl<G: Generation> WorkerMonitor<G> {
         // Out-of-order pushes prove liveness but cannot replace a newer
         // push or vote down its veto. A cold placeholder must also postdate
         // the receipt of the last live poll row.
-        let superseded = !retired
+        let exclude = retired
+            && (record.dp_rank_count() == Some(0)
+                || !file.width.current_pressure(dp_rank, sampled_at));
+        let superseded = !exclude
             && slot.is_ok_and(|i| {
                 let sample = &file.samples[i];
                 let latest = if record.dp_rank_count() == Some(0) {
@@ -1961,14 +1976,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 sample.belongs_to(version) && latest.is_some_and(|at| sampled_at < at)
             });
         let keep_live = superseded
-            || retired
-                && slot.is_ok_and(|i| {
-                    let sample = &file.samples[i];
-                    sample.counts_for_verdict(version)
-                        && sample
-                            .pushed_sample_at
-                            .is_none_or(|at| !file.width.retired(dp_rank, at))
-                });
+            || (exclude && slot.is_ok_and(|i| file.samples[i].counts_for_verdict(version)));
         let at = match slot {
             Ok(at) if file.samples[at].keeps_rank(version, false) => return,
             Ok(at) if keep_live => {
@@ -2047,7 +2055,7 @@ impl<G: Generation> WorkerMonitor<G> {
                     pushed_floor: n,
                 },
             };
-            if !pinned {
+            if !pinned && !retired {
                 file.width.coverage.observed |= rank_bit(dp_rank);
             }
             if !stale && !racing_shrink {
@@ -2056,7 +2064,7 @@ impl<G: Generation> WorkerMonitor<G> {
             let row = &mut report.loads[at];
             row.is_placeholder = stated == Some(0);
             s.date(row, (sampled_at, received_at), version, width);
-            s.verdict_excluded = retired;
+            s.verdict_excluded = exclude;
             report.sampled_at = Some(sampled_at);
         }
         report.timestamp.clear();
@@ -2067,7 +2075,7 @@ impl<G: Generation> WorkerMonitor<G> {
         // Keep the receipt and its row under the same lock. Skip `for_verdict`
         // cloning when overload protection is disabled on this worker.
         if let Some(classic) = &self.classic {
-            if retired || superseded {
+            if exclude || superseded {
                 classic.record_receipt(worker.url(), dp_rank, received_at);
             } else {
                 let reading = if worker.metadata().overload.is_enabled() {
@@ -2486,7 +2494,7 @@ impl<G: Generation> WorkerMonitor<G> {
             dropped_floors
         } else if dropped_floors != 0
             || replaces_member
-            || (omitted != 0 && anchor.dates_departure(&width))
+            || anchor.dates_departure(&width, omitted != 0)
         {
             width.mask
         } else {
@@ -2789,7 +2797,12 @@ impl<G: Generation> WorkerMonitor<G> {
         // A rejected receipt can flush the file again. Preserve the
         // poll time when it replaced every push on the file.
         if !stale && file.samples.iter().all(|s| s.pushed_sample_at.is_none()) {
-            file.report.sampled_at = load.sampled_at.or(Some(received));
+            file.report.sampled_at = file
+                .report
+                .loads
+                .iter()
+                .filter_map(|row| row.sampled_at)
+                .min();
         }
         MergedPoll {
             pushed,

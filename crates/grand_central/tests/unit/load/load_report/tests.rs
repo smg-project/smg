@@ -107,6 +107,7 @@ fn a_repeat_can_compare_the_ranks_in_their_last_input_order() {
             used: (0, None),
             total: (0, None),
             kept: 0,
+            max_running: 0,
         });
         assert_eq!(samples[1..], expected);
         let storage = samples.as_ptr();
@@ -581,5 +582,8 @@ fn corrected_token_counts_change_the_signal_without_redating_pressure() {
     assert!(report_samples(&report, at, &mut samples));
     report.loads[0].kept.remove(LoadTelemetry::TOTAL_TOKENS);
     assert!(report_samples(&report, at, &mut samples));
+    report.loads[0].max_running_requests = 4;
+    assert!(report_samples(&report, at, &mut samples));
+    assert!(!report_samples(&report, at, &mut samples));
     assert_eq!(report.loads[0].sampled_at, Some(at));
 }
