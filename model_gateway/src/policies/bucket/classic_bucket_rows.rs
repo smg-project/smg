@@ -9,12 +9,13 @@
 //! again, as the registration step does), `leave`, or `unserve`/`serve` (a worker's update takes
 //! the row's model from it or gives it back). An update runs no registration step, so the policy
 //! is handed nothing: callers offer the worker no longer, or again behind the model's other
-//! workers, and the next registration step hands the policy the workers in that order.
+//! workers, but the next registration step hands the policy the workers in the order they
+//! registered in, where an updated worker keeps its place.
 //!
 //! A request carries `at_ms`, the row's clock at its placement; `Bed` stands for the policy's two
-//! clocks. A step with no clock (`ready`, `join`, `leave`) happens at the instant of the step
-//! before it. This module is a child of the policy's module: the adjustment and the window are
-//! its private state.
+//! clocks. A step with no clock (`ready`, `join`, `leave`, `unserve`, `serve`) happens at the
+//! instant of the step before it. This module is a child of the policy's module: the adjustment
+//! and the window are its private state.
 //!
 //! Run it from the repository's root:
 //!
