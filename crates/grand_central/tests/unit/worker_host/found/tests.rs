@@ -372,7 +372,8 @@ fn a_worker_offers_the_pairing_facts_it_derived() {
     assert_eq!(stated.transport.as_deref(), offered.transport());
     assert_eq!(stated.version.as_deref(), offered.version());
     let layout: Vec<_> = offered.kv_layout().map(|(_, value)| value).collect();
-    assert_eq!(layout, ["fp8", "16", "fa3", "bf16"]);
+    // `model_dtype` canonicalizes short aliases (`bf16` -> `bfloat16`).
+    assert_eq!(layout, ["fp8", "16", "fa3", "bfloat16"]);
     let slots = stated.kv_layout.iter().map(|value| value.as_deref());
     assert!(slots.eq(layout.into_iter().map(Some)));
 

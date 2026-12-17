@@ -126,7 +126,7 @@ AREAS = (
     ),
     (
         "Bindings and crates",
-        "python bindings binding golang go crate crates openai-protocol openai_protocol grpc_client"
+        "python bindings binding crate crates openai-protocol openai_protocol grpc_client"
         " grpc-client client clients sdk pyo3 launcher proto grpc_proto grpc-proto",
     ),
     ("Helm and deploy", "helm deploy docker chart k8s kubernetes compose dockerfile container"),

@@ -1,14 +1,7 @@
-//! Receiver-side chunk reassembly for oversized stream entries.
+//! Reassemble oversized values for the at-most-once stream path.
 //!
-//! Stream values that exceed the gRPC message size budget are split into
-//! bounded chunks on the sender and reassembled here on the receiver.
-//! Tree repair pages do NOT use this path — they are emitted already
-//! bounded (≤ max_tree_repair_page_bytes) and ride the single-message
-//! fast path.
-//!
-//! Semantics are at-most-once: if a chunk is lost, the partial assembly
-//! is GC'd after `timeout`, and the application regenerates the value
-//! on its next retry cycle. No retries or watermarks.
+//! The assembler has no retries or watermarks. After a lost chunk, the application must
+//! regenerate the value on retry. Gossip GC expires partials at least 30 s old.
 
 use std::{
     cmp::Ordering,
@@ -19,22 +12,17 @@ use std::{
 use bytes::Bytes;
 use dashmap::DashMap;
 
-/// Max concurrent in-flight assemblies. Prevents a peer from flooding
-/// the map with partial assemblies for unique keys that never complete.
+/// Bound partials across all peers even if a sender keeps using new keys.
 pub const DEFAULT_MAX_CONCURRENT_ASSEMBLIES: usize = 20;
 
-/// Max total bytes held across all in-flight assemblies. Caps the
-/// receiver-side memory independently of any sender-side payload choice.
+/// Receiver budget across partial assemblies, independent of sender payload limits.
 pub const DEFAULT_MAX_ASSEMBLER_BYTES: usize = 512 * 1024 * 1024;
 
-/// Hard cap on the chunk count advertised by a single chunk header.
-/// AssemblyState allocates a `chunks` vector sized to `total`, so an
-/// unvalidated peer-supplied `total = u32::MAX` would trigger a
-/// multi-GB allocation before the byte-cap enforcer can react.
+/// Check the advertised count before allocating slots. Otherwise a single header could
+/// allocate gigabytes before the byte cap applies.
 pub const MAX_TOTAL_CHUNKS: u32 = 1024;
 
-/// Composite key scoping an assembly by sender peer + application key.
-/// Two peers chunking the same key in flight don't collide.
+/// `(peer_id, key)` keeps one peer's generation reset from discarding another's partial.
 type AssemblyKey = (String, String);
 
 pub struct ChunkAssembler {
@@ -45,13 +33,8 @@ pub struct ChunkAssembler {
 
 struct AssemblyState {
     generation: u64,
-    /// Count of distinct chunk indices recorded so far. Incremented only
-    /// when a previously-empty slot is filled, so repeated receives of
-    /// the same (generation, index) don't over-count. Completion is
-    /// `received_count == chunks.len()`.
     received_count: u32,
-    /// Sum of the payload lengths the slots hold. Moved where a slot is
-    /// filled, so `bytes_held` reads it instead of walking the slots.
+    /// Maintained on fill so `bytes_held` never has to scan the slots.
     payload_bytes: usize,
     chunks: Vec<Option<Bytes>>,
     created_at: Instant,
@@ -64,8 +47,6 @@ thread_local! {
     static SLOT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The payload length a slot holds (none for an empty slot), as the byte
-/// accounting reads it.
 fn slot_len(slot: Option<&Bytes>) -> usize {
     #[cfg(test)]
     SLOT_READS.set(SLOT_READS.get() + 1);
@@ -84,9 +65,7 @@ impl AssemblyState {
         }
     }
 
-    /// Record `data` in the slot at `index`. A first fill counts the slot;
-    /// a repeat of the same `(generation, index)` replaces the payload the
-    /// slot held, so neither the count nor the byte sum counts it twice.
+    /// A duplicate index replaces its payload without double-counting the slot or its bytes.
     fn fill(&mut self, index: usize, data: Bytes) {
         let slot = &mut self.chunks[index];
         if slot.is_none() {
@@ -100,18 +79,13 @@ impl AssemblyState {
         self.received_count as usize == self.chunks.len()
     }
 
-    /// Total receiver-side memory footprint of this assembly — chunk
-    /// payloads plus the per-slot overhead of the `chunks` vector.
-    /// Included in the byte cap so the cap bounds real memory, not
-    /// just payload bytes.
+    /// The byte cap includes the vector's slot overhead, even for empty slots.
     fn bytes_held(&self) -> usize {
         let overhead = self.chunks.len() * size_of::<Option<Bytes>>();
         self.payload_bytes + overhead
     }
 
-    /// Return the assembled chunks as a fragmented buffer: each chunk
-    /// stays in its own `Bytes` handle (no contiguous memcpy of the
-    /// full payload).
+    /// Keep each `Bytes` allocation to avoid doubling peak payload memory on completion.
     fn assemble(self) -> Vec<Bytes> {
         self.chunks.into_iter().flatten().collect()
     }
@@ -133,20 +107,10 @@ impl ChunkAssembler {
         }
     }
 
-    /// Record an incoming chunk. Returns `Some(assembled)` once all chunks
-    /// for the current generation have arrived; returns `None` otherwise.
-    ///
-    /// Assemblies are scoped by `(peer_id, key)` so two senders streaming
-    /// chunked values under the same key don't collide through the
-    /// generation compare. A single node-wide assembler serves all
-    /// inbound streams; the peer-scope prevents one peer's newer-
-    /// generation reset from wiping another peer's in-flight partial.
-    ///
-    /// Generation handling is a three-way compare: a newer generation
-    /// resets the state (older partials discarded), an older generation
-    /// is dropped (newer state kept), equal continues recording.
-    /// Malformed chunks are dropped silently: `total == 0`,
-    /// `total > MAX_TOTAL_CHUNKS`, or `index >= total`.
+    /// Return fragments only if the generation is still complete when removed, otherwise `None`.
+    /// For an existing `(peer_id, key)`, replace the assembly on a newer generation and ignore
+    /// older ones. Chunks in the same generation must agree on `total`. Silently drop chunks
+    /// with `total` outside `1..=MAX_TOTAL_CHUNKS` or `index >= total`.
     pub fn receive_chunk(
         &self,
         peer_id: &str,
@@ -162,9 +126,7 @@ impl ChunkAssembler {
 
         let asm_key: AssemblyKey = (peer_id.to_string(), key.to_string());
 
-        // Record the chunk under the shard lock. Assembly happens outside
-        // the guard so the lock is not held during the allocation+copy of
-        // the full reassembled buffer.
+        // Record under the shard lock, then build the fragment vector outside the guard.
         let completed = {
             let mut entry = self
                 .assemblies
@@ -195,10 +157,7 @@ impl ChunkAssembler {
             return None;
         }
 
-        // Atomically take ownership only if the state is still our
-        // generation and still complete. If another thread has moved on
-        // (newer generation reset the state after our chunk landed), we
-        // return None — the newer generation is what matters now.
+        // Recheck atomically. A newer generation may have replaced ours since the lock dropped.
         self.assemblies
             .remove_if(&asm_key, |_, state| {
                 state.generation == generation && state.is_complete()
@@ -206,14 +165,10 @@ impl ChunkAssembler {
             .map(|(_, state)| state.assemble())
     }
 
-    /// Evict partials until the receiver-side memory bounds are satisfied.
-    /// Over the concurrent-assembly cap: drop the oldest (by created_at).
-    /// Over the byte cap: drop the largest (by total bytes held). Checked
-    /// after each non-completing receive; the completing path removes its
-    /// own entry before returning, so no enforcement is needed there.
+    /// After a fill that leaves a partial, evict the oldest by creation time for the count cap
+    /// and the largest by bytes for the byte cap. Exclude complete entries from the checks and
+    /// evictions here while `receive_chunk` takes them.
     fn enforce_bounds(&self) {
-        // Cap checks and eviction target only incomplete assemblies;
-        // transiently-complete entries awaiting remove_if must not count.
         while self.incomplete_count() > self.max_concurrent {
             let Some((k, gen)) = self.oldest_incomplete() else {
                 break;
@@ -264,12 +219,9 @@ impl ChunkAssembler {
             .map(|e| (e.key().clone(), e.value().generation))
     }
 
-    /// Drop partial assemblies older than `timeout`. Collect-then-remove
-    /// to avoid holding DashMap shard locks during mutation, and each
-    /// removal re-checks the timeout so a concurrent receive that reset
-    /// the entry to a new generation (fresh created_at) is spared.
-    /// Complete assemblies are also skipped — they belong to an in-flight
-    /// receive_chunk that is about to extract them via remove_if.
+    /// Collect keys before mutation to release the iterator's shard locks. On removal, recheck
+    /// that the assembly is at least `timeout` old and incomplete. A concurrent receive may
+    /// have started a fresh generation or completed one that `receive_chunk` is about to take.
     pub fn gc(&self, timeout: Duration) {
         let expired = self.collect_expired(timeout);
         self.remove_stale(&expired, timeout);
@@ -283,11 +235,8 @@ impl ChunkAssembler {
             .collect()
     }
 
-    /// Invalidate any pending partial assembly for `(peer_id, key)`.
-    /// The single-chunk fast path calls this so a fresh value replaces
-    /// leftover fragments from an older multi-chunk publish under the
-    /// same key, instead of waiting for the 30 s GC to clean them up.
-    /// No-op if no entry exists.
+    /// A single-chunk value supersedes any pending assembly for this peer and key without
+    /// waiting for GC. Does nothing if the entry is absent.
     pub fn drop_pending(&self, peer_id: &str, key: &str) {
         let asm_key: AssemblyKey = (peer_id.to_string(), key.to_string());
         self.assemblies.remove(&asm_key);

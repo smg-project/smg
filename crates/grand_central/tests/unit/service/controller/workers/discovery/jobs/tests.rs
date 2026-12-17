@@ -675,11 +675,11 @@ async fn a_registrations_settings_state_the_starts_thresholds_and_its_timing() {
     };
     let stock = StartTiming::default();
     let (_, jobs) = host_stating(true, ENDED_RUN_KEPT, (started, stock));
-    assert_eq!(jobs.settings.overload_defaults, started);
+    assert_eq!(jobs.settings.overload_defaults, Some(started));
     assert_eq!(timing_of(&jobs.settings), (1800, 0, 30));
     assert_eq!(jobs.registration_wait(), Duration::from_secs(1830));
     let fixed = super::settings(started, stock);
-    assert_eq!(fixed.overload_defaults, started);
+    assert_eq!(fixed.overload_defaults, Some(started));
     assert_eq!(timing_of(&fixed), (1800, 0, 30));
     assert!(fixed.upstream_http2);
     assert_eq!(fixed.health, HealthCheckConfig::default());
@@ -695,7 +695,7 @@ async fn a_registrations_settings_state_the_starts_thresholds_and_its_timing() {
     let other = super::settings(started, stated);
     assert!(other.upstream_http2);
     assert_eq!(other.health, fixed.health);
-    assert_eq!(other.overload_defaults, started);
+    assert_eq!(other.overload_defaults, Some(started));
 
     let most = StartTiming {
         timeout_secs: u64::MAX,

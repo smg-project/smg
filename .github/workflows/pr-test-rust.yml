@@ -228,35 +228,6 @@ jobs:
           python3 -c "from smg.smg_rs import Router; print('Rust extension: OK')"
           python3 -m smg.launch_router --help > /dev/null && echo "Entry point: OK"
 
-  build-go-ffi:
-    # CPU-only Go FFI compile — runs in parallel with build-wheel so Go FFI
-    # does not contend with maturin or block Python/GPU E2E jobs that only
-    # need the wheel.
-    runs-on: ${{ vars.SMG_RUNNER_CPU || 'k8s-runner-cpu' }}
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Setup Rust
-        uses: ./.github/actions/setup-rust
-        with:
-          cache-key: go-ffi
-
-      - name: Build Go FFI library
-        run: |
-          source "$HOME/.cargo/env"
-          make -C bindings/golang build CARGO_BUILD_DIR="$PWD/target" CARGO_PROFILE=ci
-          ls -lh target/ci/libsmg_go.*
-
-      - name: Upload Go FFI library artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: go-ffi-library
-          path: target/ci/libsmg_go.*
-          retention-days: 1
-          if-no-files-found: error
-
   python-unit-tests:
     needs: build-wheel
     # Run wheel consumers on hosted Linux to avoid a second queue in the CPU pool.
@@ -764,7 +735,6 @@ jobs:
           mkdir -p benchmark-logs
           bash scripts/ci_killall_sglang.sh "nuke_gpus"
           SHOW_WORKER_LOGS=0 SHOW_ROUTER_LOGS=1 pytest e2e_test/benchmarks \
-            --ignore=e2e_test/benchmarks/test_go_bindings_perf.py \
             --ignore=e2e_test/benchmarks/test_nightly_perf.py \
             -s -vv
 
@@ -906,7 +876,6 @@ jobs:
       skip-realtime: ${{ steps.lanes.outputs.skip-realtime }}
       skip-agentic: ${{ steps.lanes.outputs.skip-agentic }}
       skip-vendor: ${{ steps.lanes.outputs.skip-vendor }}
-      skip-go-bindings: ${{ steps.lanes.outputs.skip-go-bindings }}
       tokenspeed-image: ${{ steps.tokenspeed-image.outputs.image }}
     steps:
       - uses: actions/checkout@v7
@@ -976,9 +945,6 @@ jobs:
               - 'bindings/python/Cargo.toml'
               - 'bindings/python/build.rs'
               - 'bindings/python/src/**'
-              - 'bindings/golang/Cargo.toml'
-              - 'bindings/golang/src/**'
-              - 'bindings/golang/tests/**/*.rs'
               - 'clients/rust/**'
               - 'clients/openapi-gen/**'
               - '.cargo/**'
@@ -1024,8 +990,6 @@ jobs:
               - 'crates/**'
               - 'clients/openapi-gen/**'
               - 'bindings/python/src/**/*.rs'
-              - 'bindings/golang/src/**/*.rs'
-              - 'bindings/golang/tests/**/*.rs'
               - 'clients/**/*.rs'
               - 'examples/**/*.rs'
               - 'deploy/helm/smg/templates/grafana-dashboard.yaml'
@@ -1034,8 +998,6 @@ jobs:
               - 'bindings/python/Cargo.toml'
               - 'bindings/python/build.rs'
               - 'bindings/python/src/**'
-              - 'bindings/golang/Cargo.toml'
-              - 'bindings/golang/src/**'
             rust-tokenizer:
               - *rust-infra
               - 'crates/tokenizer/**'
@@ -1143,6 +1105,18 @@ jobs:
               - 'scripts/ci_cargo_audit.sh'
               - '.github/workflows/pr-test-rust.yml'
 
+      # The commit the two classify steps below compare with: on a pull request the first
+      # parent of the merge commit checked out, since main can have moved past the event's
+      # base.sha; on a push the tip it replaced. A script that fails leaves the output
+      # empty, and both steps then keep every lane.
+      - name: Find the commit this change was made on
+        id: change-base
+        env:
+          BEFORE: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          echo "base=$(scripts/ci_change_base.sh "$GITHUB_EVENT_NAME" "$BEFORE" "$HEAD_SHA")" >> "$GITHUB_OUTPUT"
+
       # The comment-only shortcut: a change that edits nothing but comments in Rust
       # sources (scripts/ci_comments_only.py; a doc comment counts only in a file where
       # no macro reads it) builds the binaries its base built. On a pull request the
@@ -1156,7 +1130,7 @@ jobs:
         id: comment-only
         env:
           FORCE_FULL: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:full') }}
-          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          BASE: ${{ steps.change-base.outputs.base }}
         run: |
           comment_only=false
           if [ "$FORCE_FULL" = "true" ]; then
@@ -1195,7 +1169,7 @@ jobs:
           # output, the summary and the lanes agree (the same expression the "Decide
           # the e2e lanes" step reads for its own shortcut).
           FORCE_FULL: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:full') }}
-          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          BASE: ${{ steps.change-base.outputs.base }}
           COMMENT_ONLY_PUSH: ${{ github.event_name == 'push' && steps.comment-only.outputs.comment-only == 'true' }}
         run: |
           from=""
@@ -1278,12 +1252,12 @@ jobs:
           #   chat-completions  the chat and router suites on every engine: the chat,
           #                     Python-servicer, worker-side multimodal, ZMQ, gateway, PD,
           #                     EPD and 4-GPU lanes
-          #   completions, embeddings, realtime, go-bindings   that suite's lane
+          #   completions, embeddings, realtime   that suite's lane
           #   agentic           the Responses suite on an engine
           #   vendor            the Responses, Messages and realtime suites on the cloud
           #                     providers (CPU)
           AREAS = ("chat-one-engine", "chat-completions", "completions",
-                   "embeddings", "realtime", "agentic", "vendor", "go-bindings")
+                   "embeddings", "realtime", "agentic", "vendor")
           # The card tier: the areas whose lanes take a GPU runner (the vendor lanes run on CPU).
           CARD_AREAS = tuple(area for area in AREAS if area != "vendor")
           FULL = " ".join(AREAS)
@@ -1292,12 +1266,9 @@ jobs:
           # Responses suite and the vendor rows read every response through it and
           # witness a regression; the other engines' rows run the
           # same gateway code and add nothing for it, and the completions,
-          # embeddings, realtime and Go suites drive paths of their own, named
+          # embeddings and realtime suites drive paths of their own, named
           # below where a change reaches them.
           CORE = "chat-one-engine agentic vendor"
-          # The core, and the Go suite: the Go library links the gateway crate whole
-          # and calls these paths itself.
-          CORE_GO = CORE + " go-bindings"
           # The core on every engine's chat family: the modules whose behaviour only
           # the other engines' rows or the PD, EPD, DP and worker-side media lanes
           # exercise (the policies the PD and EPD routers resolve, the KV index the
@@ -1305,9 +1276,8 @@ jobs:
           # worker-side and 4-GPU classes, Symphony, whose forced-call grammars
           # each engine's own backend compiles).
           CORE_EVERY_ENGINE = "chat-completions agentic vendor"
-          CORE_EVERY_ENGINE_GO = CORE_EVERY_ENGINE + " go-bindings"
           # One engine's own files reach the lanes with a row for that engine.
-          SGLANG = "chat-completions completions embeddings agentic go-bindings"
+          SGLANG = "chat-completions completions embeddings agentic"
           VLLM = "chat-completions completions embeddings realtime"
           TRTLLM = "chat-completions"
           TOKENSPEED = "chat-completions"
@@ -1403,7 +1373,6 @@ jobs:
               ("e2e_test/realtime/**",                           "realtime vendor"),
               ("e2e_test/responses/**",                          "agentic vendor"),
               ("e2e_test/messages/**",                           "agentic vendor"),
-              ("e2e_test/bindings_go/**",                        "go-bindings"),
               ("e2e_test/benchmarks/**",                         NONE),
               ("e2e_test/file_discovery/**",                     NONE),
               ("e2e_test/kind_discovery/**",                     NONE),
@@ -1418,11 +1387,10 @@ jobs:
               ("clients/python/**",                              FULL),
               ("clients/openapi-gen/**",                         FULL),
               ("clients/**",                                     NONE),
-              # the bindings: the wheel every lane installs; the Go library its lane
+              # the bindings: the wheel every lane installs
               ("bindings/python/tests/**",                       NONE),
               ("bindings/python/.coveragerc",                    NONE),
               ("bindings/python/**",                             FULL),
-              ("bindings/golang/**",                             "go-bindings"),
               # the gateway: its test trees none; the Responses and conversations
               # endpoints their lanes; the modules no suite targets the core; the
               # policies the core on every engine (the PD and EPD routers resolve
@@ -1438,9 +1406,9 @@ jobs:
               ("model_gateway/src/endpoints/conversations/**",   "agentic vendor"),
               ("model_gateway/src/endpoints/**",                 CORE),
               ("model_gateway/src/middleware/**",                CORE),
-              ("model_gateway/src/observability/**",             CORE_GO),
+              ("model_gateway/src/observability/**",             CORE),
               ("model_gateway/src/rate_limit/**",                CORE),
-              ("model_gateway/src/policies/**",                  CORE_EVERY_ENGINE_GO),
+              ("model_gateway/src/policies/**",                  CORE_EVERY_ENGINE),
               ("model_gateway/src/mesh/**",                      CORE),
               ("model_gateway/src/wasm/**",                      CORE),
               ("model_gateway/src/server/tls.rs",                CORE),
@@ -1451,11 +1419,10 @@ jobs:
               ("model_gateway/**",                               FULL),
               # the crates: test trees, benches, fuzzers, examples and tooling none (the
               # WASM fixtures directory builds the storage-hook guests); crates no lane's
-              # binary links none; the tokenizer the Go lane alone (the Go library links it
-              # directly), its oracle for the gateway's lanes being the fixture parity gate
-              # (the render and encode of every registered model against the reference
-              # fixtures, in its own workflow on every pull request that touches the crate)
-              # and the crate's tests
+              # binary links none; the tokenizer none, its oracle for the gateway's lanes
+              # being the fixture parity gate (the render and encode of every registered
+              # model against the reference fixtures, in its own workflow on every pull
+              # request that touches the crate) and the crate's tests
               ("crates/wasm/tests/fixtures/**",                  "agentic vendor"),
               ("crates/*/tests/**",                              NONE),
               ("crates/*/benches/**",                            NONE),
@@ -1464,7 +1431,6 @@ jobs:
               ("crates/*/docs/**",                               NONE),
               ("crates/*/scripts/**",                            NONE),
               ("crates/*/tools/**",                              NONE),
-              ("crates/grpc_client/go/**",                       NONE),
               ("crates/mock_worker/**",                          NONE),
               ("crates/gateway_perf/**",                         NONE),
               ("crates/grand_central_perf/**",                   NONE),
@@ -1475,10 +1441,10 @@ jobs:
               # under the gateway's own option alone, which no e2e lane sets yet (a
               # lane that sets it moves this row to the core)
               ("crates/grand_central/**",                        NONE),
-              ("crates/tokenizer/**",                            "go-bindings"),
+              ("crates/tokenizer/**",                            NONE),
               # Symphony and the response templates it compiles: the default
               # parser, read on every lane's chat, messages and responses path
-              ("crates/symphony/**",                             CORE_EVERY_ENGINE_GO),
+              ("crates/symphony/**",                             CORE_EVERY_ENGINE),
               ("crates/response_template/**",                    CORE_EVERY_ENGINE),
               # the Rust servicer and the ZMQ wire: lanes of the chat family
               ("crates/engine_servicer/**",                      "chat-completions"),
@@ -1492,9 +1458,9 @@ jobs:
               ("crates/external_router/src/anthropic/**",        "agentic vendor"),
               ("crates/external_router/src/gemini/**",           "agentic vendor"),
               ("crates/external_router/**",                      FULL),
-              # The media pipeline runs on every engine; the Go bindings also exercise KV routing.
+              # The media pipeline runs on every engine.
               ("crates/multimodal/**",                           CORE_EVERY_ENGINE),
-              ("crates/kv_index/**",                             CORE_EVERY_ENGINE_GO),
+              ("crates/kv_index/**",                             CORE_EVERY_ENGINE),
               ("crates/data_connector/**",                       CORE),
               ("crates/auth/**",                                 CORE),
               ("crates/mesh/**",                                 CORE),
@@ -2639,183 +2605,8 @@ jobs:
           bash scripts/ci_agentic_svc_deps.sh cleanup-oracle-flyway-user oracle-db
           bash scripts/ci_agentic_svc_deps.sh cleanup-oracle-user oracle-db
 
-  go-unit-tests:
-    name: go-unit-tests
-    needs: build-go-ffi
-    runs-on: ${{ vars.SMG_RUNNER_CPU || 'k8s-runner-cpu' }}
-    timeout-minutes: 15
-    permissions:
-      contents: read
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v7
-
-      - name: Setup Go
-        uses: actions/setup-go@v7
-        with:
-          go-version: '1.24'
-          cache: true
-          cache-dependency-path: bindings/golang/go.sum
-
-      - name: Install build tools
-        run: |
-          bash scripts/ci_apt_install.sh sudo -y build-essential
-
-      - name: Download build artifacts
-        uses: ./.github/actions/download-build-artifacts
-        with:
-          wheel: 'false'
-          go-ffi-library: 'true'
-
-      - name: Run Go unit tests
-        run: |
-          cd bindings/golang
-          export CGO_ENABLED=1
-          export CGO_LDFLAGS="-L$(pwd)/target/release"
-          export LD_LIBRARY_PATH="$(pwd)/target/release:$LD_LIBRARY_PATH"
-          go test -v ./...
-
-  go-bindings-e2e:
-    name: go-bindings-e2e
-    needs: [build-wheel, build-go-ffi, detect-changes]
-    if: >-
-      always()
-      && !cancelled()
-      && needs.build-wheel.result == 'success'
-      && needs.build-go-ffi.result == 'success'
-      && (github.event_name != 'pull_request' || needs.detect-changes.result == 'success')
-      && needs.detect-changes.outputs.skip-go-bindings != 'true'
-    runs-on: ${{ vars.SMG_RUNNER_GPU_1 || '1-gpu-h100' }}
-    container: ${{ vars.SMG_CI_GPU_CONTAINER_IMAGE != '' && fromJSON(format('{{"image":{0},"options":"--ulimit memlock=-1:-1"}}', toJSON(vars.SMG_CI_GPU_CONTAINER_IMAGE))) || '' }}
-    # 19 min on a quiet host (SGLang setup ~6.5 min, Go ~4 min, tests ~6.5
-    # min); under runner contention the setup step reached 10 min and the
-    # job was cancelled as the last test passed. Keep ~35% headroom.
-    timeout-minutes: 30
-    permissions:
-      contents: read
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v7
-
-      - name: Setup SGLang backend
-        uses: ./.github/actions/setup-sglang
-        with:
-          carrier_base_image: ${{ vars.SMG_CI_GPU_CARRIER_BASE_IMAGE }}
-          cuda_driver_version: ${{ vars.SMG_CI_GPU_RUNNER_CUDA_DRIVER_VERSION }}
-          image_repository: ${{ vars.SMG_CI_GPU_RUNNER_IMAGE_REPOSITORY }}
-
-      - name: Setup persistent JIT cache
-        run: bash scripts/ci_setup_jit_cache.sh sglang
-
-      - name: Setup Go
-        uses: actions/setup-go@v7
-        with:
-          go-version: '1.24'
-          cache: true
-          cache-dependency-path: bindings/golang/go.sum
-
-      - name: Download build artifacts
-        uses: ./.github/actions/download-build-artifacts
-        with:
-          go-ffi-library: 'true'
-          client-types: 'true'
-
-      - name: Install wheel and test dependencies
-        run: |
-          pip uninstall -y smg || true
-          pip install wheel/*.whl
-          bash scripts/ci_install_e2e_deps.sh
-
-      - name: Run Go OAI server E2E tests
-        run: |
-          bash scripts/ci_killall_sglang.sh "nuke_gpus"
-          export CGO_LDFLAGS="-L$(pwd)/bindings/golang/target/release"
-          export LD_LIBRARY_PATH="$(pwd)/bindings/golang/target/release:$LD_LIBRARY_PATH"
-          SHOW_WORKER_LOGS=0 SHOW_ROUTER_LOGS=1 ROUTER_LOCAL_MODEL_PATH="/models" \
-          E2E_LOG_DIR=e2e-logs \
-            pytest --reruns 2 --reruns-delay 5 e2e_test/bindings_go -s -vv
-
-      - name: Worker failure diagnostics
-        if: failure() || cancelled()
-        run: bash scripts/ci_dump_worker_logs.sh e2e-logs "e2e-worker-logs-go-bindings"
-
-      - name: Upload worker logs
-        if: failure() || cancelled()
-        uses: actions/upload-artifact@v7
-        with:
-          name: e2e-worker-logs-go-bindings
-          path: e2e-logs/
-          retention-days: 7
-          if-no-files-found: ignore
-
-      - name: Remove per-job prebuilt backend payload copy
-        if: always() && env.SMG_PREBUILT_JOB_DIR != ''
-        run: rm -rf "$SMG_PREBUILT_JOB_DIR"
-
-  go-bindings-benchmark:
-    name: go-bindings-benchmark
-    needs: [build-wheel, build-go-ffi]
-    if: false  # Disabled
-    runs-on: ${{ vars.SMG_RUNNER_GPU || 'k8s-runner-gpu' }}
-    container: ${{ vars.SMG_CI_GPU_CONTAINER_IMAGE != '' && fromJSON(format('{{"image":{0},"options":"--ulimit memlock=-1:-1"}}', toJSON(vars.SMG_CI_GPU_CONTAINER_IMAGE))) || '' }}
-    timeout-minutes: 32
-    permissions:
-      contents: read
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v7
-
-      - name: Setup SGLang backend
-        uses: ./.github/actions/setup-sglang
-        with:
-          carrier_base_image: ${{ vars.SMG_CI_GPU_CARRIER_BASE_IMAGE }}
-          cuda_driver_version: ${{ vars.SMG_CI_GPU_RUNNER_CUDA_DRIVER_VERSION }}
-          image_repository: ${{ vars.SMG_CI_GPU_RUNNER_IMAGE_REPOSITORY }}
-
-      - name: Setup persistent JIT cache
-        run: bash scripts/ci_setup_jit_cache.sh sglang
-
-      - name: Setup Go
-        uses: actions/setup-go@v7
-        with:
-          go-version: '1.24'
-          cache: true
-          cache-dependency-path: bindings/golang/go.sum
-
-      - name: Download build artifacts
-        uses: ./.github/actions/download-build-artifacts
-        with:
-          go-ffi-library: 'true'
-
-      - name: Install wheel
-        run: |
-          pip uninstall -y smg || true
-          pip install wheel/*.whl
-
-      - name: Install test dependencies
-        run: |
-          python3 -m pip install pytest pytest-rerunfailures httpx openai grpcio grpcio-health-checking numpy
-
-      - name: Pull genai-bench image
-        run: docker pull ${{ env.GENAI_BENCH_IMAGE }}
-
-      - name: Run Go bindings benchmark
-        run: |
-          bash scripts/ci_killall_sglang.sh "nuke_gpus"
-          export CGO_LDFLAGS="-L$(pwd)/bindings/golang/target/release"
-          export LD_LIBRARY_PATH="$(pwd)/bindings/golang/target/release:$LD_LIBRARY_PATH"
-          SHOW_WORKER_LOGS=0 SHOW_ROUTER_LOGS=1 ROUTER_LOCAL_MODEL_PATH="/models" \
-            pytest e2e_test/benchmarks/test_go_bindings_perf.py -s -vv
-
-      - name: Upload benchmark results
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: genai-bench-results-go-bindings
-          path: benchmark_go_bindings/
-
   finish:
-    needs: [detect-changes, pre-commit, python-lint, grpc-proto-build-check, build-wheel, build-go-ffi, python-unit-tests, cargo-audit, rust-lint, rust-tests, rust-aarch64, e2e-1gpu-chat, e2e-1gpu-chat-amd, e2e-1gpu-chat-python-servicer, e2e-1gpu-chat-mm-worker, e2e-1gpu-chat-zmq, e2e-2gpu-chat-zmq-dp, e2e-1gpu-completions, e2e-1gpu-embeddings, e2e-1gpu-realtime, e2e-1gpu-gateway, e2e-1gpu-responses, e2e-2gpu-pd, e2e-2gpu-pd-mm-worker, e2e-4gpu-chat, e2e-4gpu-gateway, e2e-4gpu-epd, e2e-4gpu-pd, e2e-cpu-mock, gateway-cells, e2e-vendor, go-unit-tests, go-bindings-e2e]
+    needs: [detect-changes, pre-commit, python-lint, grpc-proto-build-check, build-wheel, python-unit-tests, cargo-audit, rust-lint, rust-tests, rust-aarch64, e2e-1gpu-chat, e2e-1gpu-chat-amd, e2e-1gpu-chat-python-servicer, e2e-1gpu-chat-mm-worker, e2e-1gpu-chat-zmq, e2e-2gpu-chat-zmq-dp, e2e-1gpu-completions, e2e-1gpu-embeddings, e2e-1gpu-realtime, e2e-1gpu-gateway, e2e-1gpu-responses, e2e-2gpu-pd, e2e-2gpu-pd-mm-worker, e2e-4gpu-chat, e2e-4gpu-gateway, e2e-4gpu-epd, e2e-4gpu-pd, e2e-cpu-mock, gateway-cells, e2e-vendor]
     if: always()
     # A hosted runner, never a self-hosted pool: this job runs on a cancelled
     # run too, and a cancelled run is complete only once it has run. Until
@@ -2887,7 +2678,6 @@ jobs:
                 "${{ needs.python-lint.result }}" =~ $bad || \
                 "${{ needs.grpc-proto-build-check.result }}" =~ $bad || \
                 "${{ needs.build-wheel.result }}" =~ $bad || \
-                "${{ needs.build-go-ffi.result }}" =~ $bad || \
                 "${{ needs.python-unit-tests.result }}" =~ $bad || \
                 "${{ needs.rust-lint.result }}" =~ $bad || \
                 "${{ needs.rust-tests.result }}" =~ $bad || \
@@ -2912,9 +2702,7 @@ jobs:
                 "${{ needs.e2e-4gpu-pd.result }}" =~ $bad || \
                 "${{ needs.e2e-cpu-mock.result }}" =~ $bad || \
                 "${{ needs.gateway-cells.result }}" =~ $bad || \
-                "${{ needs.e2e-vendor.result }}" =~ $bad || \
-                "${{ needs.go-unit-tests.result }}" =~ $bad || \
-                "${{ needs.go-bindings-e2e.result }}" =~ $bad ]]; then
+                "${{ needs.e2e-vendor.result }}" =~ $bad ]]; then
             echo "One or more jobs failed or were cancelled"
             exit 1
           else

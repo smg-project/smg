@@ -1,6 +1,11 @@
 # Every request goes to the first worker of the gateway's list among
-# those under the host's overload thresholds.
+# those under the load limit of 8 waiting requests.
 apiVersion: smg.policy/v1
+admissions:
+  worker_load:
+    load_limits:
+      single:
+        - { limit: 8, metrics: [{ name: load.queued }] }
 profiles:
   first:
     filter: [healthy, not-overloaded]
@@ -8,3 +13,4 @@ profiles:
 bindings:
   - match: { model: "*" }
     profile: first
+    admission: worker_load

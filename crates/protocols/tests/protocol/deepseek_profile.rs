@@ -648,3 +648,83 @@ fn deepseek_sampling_and_length_fields_leave_the_profile_as_the_client_wrote_the
         }
     }
 }
+
+/// DeepSeek's prompt lists only the tools a `tool_choice` lets the model
+/// call: none under `none`, the named tool alone, an `allowed_tools` subset;
+/// every declared tool under `auto`, `required` and no choice. Other
+/// profiles leave the list to the gateway, and a request without tools has
+/// nothing to narrow.
+#[test]
+fn deepseek_prompt_lists_only_the_tools_the_choice_lets_the_model_call() {
+    let tools = request(json!({"tools": [
+        {"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {}}}},
+        {"type": "function", "function": {"name": "get_time", "parameters": {"type": "object", "properties": {}}}}
+    ]}))
+    .tools
+    .expect("tools")
+    .to_vec();
+    let choice = |value: Value| {
+        request(json!({"tools": [
+            {"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {}}}},
+            {"type": "function", "function": {"name": "get_time", "parameters": {"type": "object", "properties": {}}}}
+        ], "tool_choice": value}))
+        .tool_choice
+        .expect("tool_choice")
+    };
+    let names = |listed: Option<Vec<openai_protocol::common::Tool>>| {
+        listed.map(|tools| {
+            tools
+                .into_iter()
+                .map(|tool| tool.function.name)
+                .collect::<Vec<_>>()
+        })
+    };
+    let deepseek = ProviderProfile::DeepSeek;
+
+    assert_eq!(
+        names(deepseek.prompt_tools(&tools, Some(&choice(json!("none"))))),
+        Some(vec![])
+    );
+    assert_eq!(
+        names(deepseek.prompt_tools(
+            &tools,
+            Some(&choice(
+                json!({"type": "function", "function": {"name": "get_time"}})
+            ))
+        )),
+        Some(vec!["get_time".to_string()])
+    );
+    assert_eq!(
+        names(deepseek.prompt_tools(
+            &tools,
+            Some(&choice(json!({
+                "type": "allowed_tools", "mode": "auto",
+                "tools": [{"type": "function", "name": "get_weather"}]
+            })))
+        )),
+        Some(vec!["get_weather".to_string()])
+    );
+    for every in [json!("auto"), json!("required")] {
+        assert_eq!(
+            names(deepseek.prompt_tools(&tools, Some(&choice(every.clone())))),
+            None,
+            "{every}"
+        );
+    }
+    assert_eq!(names(deepseek.prompt_tools(&tools, None)), None);
+    assert_eq!(
+        names(deepseek.prompt_tools(&[], Some(&choice(json!("none"))))),
+        None
+    );
+    for other in [
+        ProviderProfile::Generic,
+        ProviderProfile::Kimi,
+        ProviderProfile::Minimax,
+    ] {
+        assert_eq!(
+            names(other.prompt_tools(&tools, Some(&choice(json!("none"))))),
+            None,
+            "{other:?}"
+        );
+    }
+}

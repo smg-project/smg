@@ -100,6 +100,8 @@ fn settings(
             enabled: overridden,
             ..Default::default()
         },
+        // No worker reports a load here: no load limit stands.
+        worker_overload_protection: false,
         ..Default::default()
     };
     if let Some([prefill, decode]) = sides {
@@ -613,7 +615,8 @@ async fn a_labelled_models_key_is_counted_by_the_models_own_policy() {
 #[test]
 fn beside_a_supplied_spec_the_key_is_counted_as_the_specs_rule_reads_it() {
     let mut overridden = settings(PolicyConfig::RoundRobin, None, true);
-    let document = overridden.policy_document();
+    overridden.worker_overload_protection = true;
+    let document = overridden.unreported().policy_document();
     let document = document.expect("the settings' own document");
     overridden.policy_spec = Some(document.clone());
     let own = gained(&gateway(&overridden, false), false);
