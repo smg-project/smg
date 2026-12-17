@@ -66,7 +66,7 @@ pub(super) fn read_specs(
 
 /// Checks that every `spec` step's file is in `specs` and differs from the spec
 /// in force at that point in the script.
-pub(crate) fn check_loaded(
+pub(super) fn check_loaded(
     cell: &Cell,
     spec_text: &[u8],
     specs: &BTreeMap<String, Vec<u8>>,

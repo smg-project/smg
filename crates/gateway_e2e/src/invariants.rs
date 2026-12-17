@@ -16,7 +16,7 @@ use reqwest::Client;
 use serde_json::Value;
 use tokio::{
     select,
-    time::{sleep, timeout},
+    time::{sleep, sleep_until, timeout, timeout_at, Instant},
 };
 
 use crate::{
@@ -76,8 +76,10 @@ pub(crate) async fn evaluate(
         .map_err(|error| anyhow!("the rules could not read the cell's spec: {error}"))?;
     let holds: Vec<Series> = holding(&spec).collect();
     let sent = sent_by_gateway(&cell.cell);
-    settle(
-        sleep(REST_WITHIN),
+    settle_within(
+        REST_WITHIN,
+        READ_TIMEOUT,
+        IN_FLIGHT_GRACE,
         || at_rest(seen, bed, client),
         |read: &AtRest| rules_at_rest(read, &holds, &sent),
     )
@@ -132,26 +134,49 @@ fn rules_at_rest(read: &AtRest, holds: &[Series], sent: &BTreeMap<String, u64>) 
 }
 
 /// The findings of `rules` on the first reading that breaks none, or on the
-/// last breaking reading when `deadline` fires between polls or during an
-/// in-flight read that still breaks a rule within [`IN_FLIGHT_GRACE`]. A
-/// failed or stalled read, a late clean read after `deadline`, or a deadline
-/// reached before any reading completed returns `Err`.
+/// last breaking reading when the deadline fires between polls or during an
+/// in-flight read that still breaks a rule before `deadline + in_flight_grace`.
+/// A failed or stalled read, a reading completing at or after the absolute
+/// grace cutoff, a late clean read after the deadline, or a deadline reached
+/// before any reading completed returns `Err`.
+async fn settle_within<T, F: Future<Output = Result<T>>>(
+    within: Duration,
+    read_timeout: Duration,
+    in_flight_grace: Duration,
+    read: impl FnMut() -> F,
+    rules: impl Fn(&T) -> Vec<String>,
+) -> Result<Vec<String>> {
+    let deadline_at = Instant::now() + within;
+    settle_with(
+        sleep_until(deadline_at),
+        Some(deadline_at),
+        read_timeout,
+        in_flight_grace,
+        read,
+        rules,
+    )
+    .await
+}
+
+#[cfg(test)]
 async fn settle<T, F: Future<Output = Result<T>>>(
     deadline: impl Future<Output = ()>,
     read: impl FnMut() -> F,
     rules: impl Fn(&T) -> Vec<String>,
 ) -> Result<Vec<String>> {
-    settle_with(deadline, READ_TIMEOUT, IN_FLIGHT_GRACE, read, rules).await
+    settle_with(deadline, None, READ_TIMEOUT, IN_FLIGHT_GRACE, read, rules).await
 }
 
 async fn settle_with<T, F: Future<Output = Result<T>>>(
     deadline: impl Future<Output = ()>,
+    deadline_at: Option<Instant>,
     read_timeout: Duration,
     in_flight_grace: Duration,
     mut read: impl FnMut() -> F,
     rules: impl Fn(&T) -> Vec<String>,
 ) -> Result<Vec<String>> {
     tokio::pin!(deadline);
+    let grace_cutoff = deadline_at.map(|at| at + in_flight_grace);
     let mut last: Option<Vec<String>> = None;
     loop {
         let started = AtomicBool::new(false);
@@ -172,8 +197,21 @@ async fn settle_with<T, F: Future<Output = Result<T>>>(
                 if !started.load(Ordering::Relaxed) {
                     return Ok(previous);
                 }
-                return match timeout(in_flight_grace, &mut timed).await {
+                let cutoff = grace_cutoff.unwrap_or_else(|| Instant::now() + in_flight_grace);
+                if Instant::now() >= cutoff {
+                    return Err(anyhow!(
+                        "the rules could not read the bed at rest: an at-rest read did not \
+                         finish within {in_flight_grace:?} after {REST_WITHIN:?}"
+                    ));
+                }
+                return match timeout_at(cutoff, &mut timed).await {
                     Ok(Ok(Ok(page))) => {
+                        if Instant::now() >= cutoff {
+                            return Err(anyhow!(
+                                "the rules could not read the bed at rest: an at-rest read did \
+                                 not finish within {in_flight_grace:?} after {REST_WITHIN:?}"
+                            ));
+                        }
                         let findings = rules(&page);
                         if findings.is_empty() {
                             Err(anyhow!(
@@ -206,6 +244,33 @@ async fn settle_with<T, F: Future<Output = Result<T>>>(
                 }
             }
         };
+        if let Some(deadline_at) = deadline_at {
+            let now = Instant::now();
+            if now >= deadline_at {
+                if last.is_none() {
+                    return Err(anyhow!(
+                        "the rules finished no reading at rest within {REST_WITHIN:?}: a worker's \
+                         count or the metrics page did not answer"
+                    ));
+                }
+                if now >= deadline_at + in_flight_grace {
+                    return Err(anyhow!(
+                        "the rules could not read the bed at rest: an at-rest read did not \
+                         finish within {in_flight_grace:?} after {REST_WITHIN:?}"
+                    ));
+                }
+                let findings = rules(&page);
+                return if findings.is_empty() {
+                    Err(anyhow!(
+                        "the rules could not confirm the bed came to rest within \
+                         {REST_WITHIN:?}: a read still in flight answered clean after \
+                         the deadline"
+                    ))
+                } else {
+                    Ok(findings)
+                };
+            }
+        }
         let findings = rules(&page);
         if findings.is_empty() {
             return Ok(findings);

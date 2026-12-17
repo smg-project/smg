@@ -987,3 +987,88 @@ mutants:
         report.outcomes[2].outcome.findings
     );
 }
+
+#[test]
+fn plan_refuses_mutants_on_a_cell_with_a_spec_step() {
+    let root = tempfile::tempdir().unwrap();
+    let cells = root.path().join("cells");
+
+    // 1. A mutant patching a profile with explicit default `filter: []` alongside a `spec` step.
+    let dir = cells.join("spec/equiv");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join(SPEC_FILE),
+        "apiVersion: smg.policy/v1\nprofiles:\n  rr:\n    pick: round-robin\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("spec-2.yaml"),
+        "apiVersion: smg.policy/v1\nprofiles:\n  rr:\n    pick: passthrough\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join(CELL_FILE),
+        "
+shows: Live spec edit with a mutant.
+workers: [{ name: a }]
+script:
+  - send: { as: one }
+  - spec: { file: spec-2.yaml }
+expect: [{ answers: { of: one, status: 200 } }]
+mutants:
+  - name: equiv
+    spec: { profiles: { rr: { pick: passthrough, filter: [] } } }
+",
+    )
+    .unwrap();
+    let error = format!(
+        "{:#}",
+        cell::load(&cells, &dir)
+            .and_then(|loaded| plan(&[loaded], &[]))
+            .expect_err("mutants on a cell with a spec step must be refused")
+    );
+    assert!(
+        error.contains("`mutants` with a `spec` step is not supported yet"),
+        "{error}"
+    );
+
+    // 2. A cell whose script reverts to `spec.yaml` alongside a mutant.
+    let revert = cells.join("spec/revert");
+    fs::create_dir_all(&revert).unwrap();
+    fs::write(
+        revert.join(SPEC_FILE),
+        "apiVersion: smg.policy/v1\nprofiles:\n  rr:\n    pick: round-robin\n",
+    )
+    .unwrap();
+    fs::write(
+        revert.join("spec-2.yaml"),
+        "apiVersion: smg.policy/v1\nprofiles:\n  rr:\n    pick: passthrough\n",
+    )
+    .unwrap();
+    fs::write(
+        revert.join(CELL_FILE),
+        "
+shows: Revert to spec.yaml with a mutant.
+workers: [{ name: a }]
+script:
+  - send: { as: one }
+  - spec: { file: spec-2.yaml }
+  - spec: { file: spec.yaml }
+expect: [{ answers: { of: one, status: 200 } }]
+mutants:
+  - name: random
+    spec: { profiles: { rr: { pick: random } } }
+",
+    )
+    .unwrap();
+    let error = format!(
+        "{:#}",
+        cell::load(&cells, &revert)
+            .and_then(|loaded| plan(&[loaded], &[]))
+            .expect_err("mutants on a cell reverting to spec.yaml must be refused")
+    );
+    assert!(
+        error.contains("`mutants` with a `spec` step is not supported yet"),
+        "{error}"
+    );
+}

@@ -37,7 +37,8 @@ A mutant is refused before any program starts when:
 
 - `mutants` is `null` or an empty list `[]`;
 - a `name` is not small letters, digits and dashes, or stands twice;
-- `spec` is empty, has a duplicate key or a local YAML tag, merges an empty map into an existing map, sets `null` on a key absent from `spec.yaml`, leaves `spec.yaml` unchanged, or writes a spec over 128 KiB.
+- `spec` is empty, has a duplicate key or a local YAML tag, merges an empty map into an existing map, sets `null` on a key absent from `spec.yaml`, leaves `spec.yaml` unchanged, or writes a spec over 128 KiB;
+- the cell's script has a `spec` step (`mutants` with live spec edits is not supported yet).
 
 ## What counts as a kill
 

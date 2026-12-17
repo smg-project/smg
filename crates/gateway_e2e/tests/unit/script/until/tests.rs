@@ -633,12 +633,15 @@ async fn an_of_each_sweep_does_not_start_a_second_gateway_scrape_after_the_deadl
     let client = http::client().unwrap();
     let mut bed = bed();
     // Gateway 1 mismatches immediately on sweep 1 (setting `observed`), then matches after the
-    // 100 ms deadline on sweep 2.
-    let g1 = writing(|read| {
+    // 250 ms deadline on sweep 2.
+    let g1_reads = Arc::new(AtomicUsize::new(0));
+    let seen_g1 = Arc::clone(&g1_reads);
+    let g1 = writing(move |read| {
+        seen_g1.fetch_add(1, Ordering::SeqCst);
         let body = if read == 0 {
             "smg_hosts 0\n"
         } else {
-            std::thread::sleep(Duration::from_millis(120));
+            std::thread::sleep(Duration::from_millis(300));
             "smg_hosts 2\n"
         };
         format!(
@@ -667,12 +670,25 @@ async fn an_of_each_sweep_does_not_start_a_second_gateway_scrape_after_the_deadl
     );
 
     let want: Metric = serde_yaml::from_str("{ name: smg_hosts, of: each, is: 2 }").unwrap();
-    let err = until_metric(&want, 100, None, &mut bed, &client, &mut JoinSet::new())
+    let err = until_metric(&want, 250, None, &mut bed, &client, &mut JoinSet::new())
         .await
         .unwrap_err();
-    assert!(
-        matches!(err, Failure::Harness(_)),
-        "of: each sweep crossing deadline on g1 must be Harness without scraping g2, got: {err:?}"
+    match &err {
+        Failure::Harness(error) => {
+            let text = format!("{error:#}");
+            assert!(
+                text.contains("the sweep across gateways did not finish within 250 ms"),
+                "expected interrupted-sweep diagnostic, got: {text}"
+            );
+        }
+        Failure::Behavior(error) => panic!(
+            "of: each sweep crossing deadline on g1 must be Harness without scraping g2, got: Behavior({error:#})"
+        ),
+    }
+    assert_eq!(
+        g1_reads.load(Ordering::SeqCst),
+        2,
+        "both sweep 1 and sweep 2 must scrape g1"
     );
     assert_eq!(
         g2_reads.load(Ordering::SeqCst),

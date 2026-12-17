@@ -12,7 +12,7 @@ use reqwest::Client;
 use tokio::{sync::Semaphore, task::JoinSet, time::timeout};
 
 use crate::{
-    cell::{self, Cell, Loaded},
+    cell::{Cell, Loaded},
     http,
     suite::{self, CellRun, Checks, Outcome, RunFolder, Settings},
 };
@@ -50,7 +50,6 @@ struct MutantCase {
     // Shared across siblings with `mutants` cleared so planning avoids quadratic copies.
     cell: Arc<Cell>,
     spec_text: Vec<u8>,
-    specs: Arc<BTreeMap<String, Vec<u8>>>,
 }
 
 /// How one mutant of one cell ended.
@@ -117,10 +116,8 @@ pub fn plan(cells: &[Loaded], names: &[String]) -> Result<Plan> {
         let mut base_cell = cell.cell.clone();
         base_cell.mutants = None;
         let shared_cell = Arc::new(base_cell);
-        let shared_specs = Arc::new(cell.specs.clone());
         for mutant in mutants {
             let spec_text = mutant.patch_spec(&cell.spec_text).with_context(of)?;
-            cell::check_spec_steps(&cell.cell, &spec_text, &cell.specs).with_context(of)?;
             cases.push(MutantCase {
                 cell_name: cell.name.clone(),
                 mutant: mutant.name.clone(),
@@ -128,7 +125,6 @@ pub fn plan(cells: &[Loaded], names: &[String]) -> Result<Plan> {
                 dir: cell.dir.clone(),
                 cell: Arc::clone(&shared_cell),
                 spec_text,
-                specs: Arc::clone(&shared_specs),
             });
         }
     }
@@ -195,7 +191,7 @@ async fn one(case: MutantCase, settings: &Settings, client: &Client) -> MutantOu
         dir: case.dir,
         cell: (*case.cell).clone(),
         spec_text: case.spec_text,
-        specs: (*case.specs).clone(),
+        specs: BTreeMap::new(),
     };
     let (findings, killed_by) = match timeout(
         suite::CELL_TIMEOUT,

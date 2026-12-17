@@ -263,6 +263,7 @@ async fn a_stalled_final_read_interrupted_by_deadline_is_an_error_not_old_findin
         "{:#}",
         settle_with(
             deadline.notified(),
+            None,
             Duration::from_secs(2),
             Duration::from_millis(60),
             stalled_read,
@@ -293,6 +294,7 @@ async fn a_stalled_final_read_interrupted_by_deadline_is_an_error_not_old_findin
         "{:#}",
         settle_with(
             pending(),
+            None,
             Duration::from_millis(80),
             Duration::from_millis(60),
             timed_out_read,
@@ -320,6 +322,7 @@ async fn a_stalled_final_read_interrupted_by_deadline_is_an_error_not_old_findin
     };
     let findings = settle_with(
         deadline.notified(),
+        None,
         Duration::from_millis(80),
         Duration::from_millis(60),
         between_polls,
@@ -357,6 +360,7 @@ async fn a_pending_read_interrupted_by_deadline_stops_at_deadline_without_waitin
         "{:#}",
         settle_with(
             deadline.notified(),
+            None,
             Duration::from_secs(2),
             Duration::from_millis(80),
             stalled_second,
@@ -517,4 +521,104 @@ async fn a_normal_in_flight_read_breaking_a_rule_at_the_deadline_returns_its_fin
         .expect("normal-speed in-flight read still breaking a rule must return its findings");
     assert_eq!(findings, nothing_held(&breaking, &[]));
     assert_eq!(reads, 2);
+}
+
+#[tokio::test]
+async fn in_flight_grace_uses_absolute_cutoff_from_original_deadline() {
+    let breaking = vec![sample(HELD, &[("admission", "gate")], 1.0)];
+    let rules = |page: &Vec<Sample>| nothing_held(page, &[]);
+
+    // 1. Task wakes 100 ms past the 200 ms deadline (leaving 50 ms of the 150 ms grace),
+    //    and the in-flight read answers 90 ms later (within a relative 150 ms, but past the
+    //    350 ms absolute cutoff): must be classified as Err, not Ok(findings).
+    let started_second = std::sync::Arc::new(Notify::new());
+    let answer_second = std::sync::Arc::new(Notify::new());
+    let started_task = std::sync::Arc::clone(&started_second);
+    let answer_task = std::sync::Arc::clone(&answer_second);
+    let mut blocker = tokio::task::JoinSet::new();
+    blocker.spawn(async move {
+        started_task.notified().await;
+        std::thread::sleep(Duration::from_millis(250));
+        sleep(Duration::from_millis(90)).await;
+        answer_task.notify_one();
+    });
+    let mut reads = 0;
+    let delayed_read = || {
+        reads += 1;
+        let second = reads > 1;
+        let page = breaking.clone();
+        let started = std::sync::Arc::clone(&started_second);
+        let answer = std::sync::Arc::clone(&answer_second);
+        async move {
+            if second {
+                started.notify_one();
+                answer.notified().await;
+            }
+            Ok(page)
+        }
+    };
+    let error = format!(
+        "{:#}",
+        settle_within(
+            Duration::from_millis(200),
+            Duration::from_secs(2),
+            Duration::from_millis(150),
+            delayed_read,
+            rules,
+        )
+        .await
+        .expect_err("response completing past deadline + in_flight_grace must return Err")
+    );
+    blocker.join_next().await.unwrap().unwrap();
+    assert_eq!(reads, 2);
+    assert!(
+        error.contains("an at-rest read did not finish within"),
+        "{error}"
+    );
+
+    // 2. Task wakes already past `deadline + in_flight_grace` while the in-flight read is ready:
+    //    must still return Err instead of accepting the late breaking reading.
+    let started_late = std::sync::Arc::new(Notify::new());
+    let answer_late = std::sync::Arc::new(Notify::new());
+    let started_late_task = std::sync::Arc::clone(&started_late);
+    let answer_late_task = std::sync::Arc::clone(&answer_late);
+    let mut late_blocker = tokio::task::JoinSet::new();
+    late_blocker.spawn(async move {
+        started_late_task.notified().await;
+        std::thread::sleep(Duration::from_millis(300));
+        answer_late_task.notify_one();
+    });
+    let mut reads = 0;
+    let ready_past_cutoff = || {
+        reads += 1;
+        let second = reads > 1;
+        let page = breaking.clone();
+        let started = std::sync::Arc::clone(&started_late);
+        let answer = std::sync::Arc::clone(&answer_late);
+        async move {
+            if second {
+                started.notify_one();
+                answer.notified().await;
+            }
+            Ok(page)
+        }
+    };
+    let error = format!(
+        "{:#}",
+        settle_within(
+            Duration::from_millis(200),
+            Duration::from_secs(2),
+            Duration::from_millis(100),
+            ready_past_cutoff,
+            rules,
+        )
+        .await
+        .expect_err("ready response after deadline + in_flight_grace must return Err")
+    );
+    late_blocker.join_next().await.unwrap().unwrap();
+    assert_eq!(reads, 2);
+    assert!(
+        error.contains("an at-rest read did not finish within"),
+        "{error}"
+    );
 }

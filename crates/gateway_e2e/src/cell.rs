@@ -59,9 +59,7 @@ pub use self::{
     topology::{Controller, Gateway},
     worker::{Joins, Provider, Role, Wire, Worker},
 };
-pub(crate) use self::{
-    spec_change::check_loaded as check_spec_steps, spec_yaml::read_spec, worker::is_plain_name,
-};
+pub(crate) use self::{spec_yaml::read_spec, worker::is_plain_name};
 use crate::{
     files,
     metrics::{COUNTED_AT_DECISION, EACH_GATEWAY},
@@ -683,6 +681,10 @@ impl Cell {
                 Step::Spec(spec) => {
                     if gateways.len() > 1 {
                         return Err(not_supported_yet("`spec` with more than one gateway"))
+                            .with_context(at);
+                    }
+                    if self.mutants.is_some() {
+                        return Err(not_supported_yet("`mutants` with a `spec` step"))
                             .with_context(at);
                     }
                     spec.check().with_context(at)?;
