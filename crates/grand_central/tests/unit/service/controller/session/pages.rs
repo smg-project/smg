@@ -856,6 +856,60 @@ async fn a_hello_that_states_all_and_counts_nothing_releases_what_its_gateway_le
     }
 }
 
+/// A gateway's next `Hello` lists no lease and does not say `resume`, as
+/// one whose link holds a ticket and handed a lost end back sends it: the
+/// leader keeps the dispatched lease, and its end behind the `Welcome`
+/// frees it.
+#[tokio::test]
+async fn a_lease_no_hello_lists_is_freed_by_its_end_behind_the_welcome() {
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
+    bed.store.set_term(1);
+    let gateway = told(GATEWAY).gateway();
+    let objects = Arc::clone(&bed.shared.objects);
+    let served = ready(
+        &bed.store,
+        &objects,
+        "a",
+        "m",
+        Role::Single,
+        WireModes::HTTP,
+    );
+    let load = || objects.object_of(served).expect("its object").load();
+    let live = || MemoryStore::live(&bed.store, gateway);
+    let said = proto::LeaseAssertion {
+        worker_id: served.0,
+        dispatched: true,
+        ..single(1)
+    };
+
+    let mut first = open(bed.addr).await;
+    first.send(counting(1)).await;
+    first.send(paged(0, vec![said], true)).await;
+    let answer = first.frame().await;
+    assert!(
+        matches!(answer.frame, Some(controller_frame::Frame::Welcome(_))),
+        "{answer:?}"
+    );
+    drop(first);
+
+    let mut second = open(bed.addr).await;
+    second.send(counting_nothing(false, PROTOCOL_VERSION)).await;
+    let answer = second.frame().await;
+    assert!(
+        matches!(answer.frame, Some(controller_frame::Frame::Welcome(_))),
+        "{answer:?}"
+    );
+    assert_eq!((load(), live()), (1, 1), "the Hello keeps the lease");
+    second
+        .send(frame(1, Some(Frame::Completed(a_completed(1, served)))))
+        .await;
+    // A second Hello is refused by name: the end before it was read.
+    second.send(hello(GATEWAY)).await;
+    assert_eq!(second.status().await.0, Code::FailedPrecondition);
+    assert_eq!((load(), live()), (0, 0), "its end frees it");
+}
+
 /// A gateway that keeps running holds a pin and no lease, and its leader
 /// still holds a pair of it whose end the gateway's link never reported.
 /// The gateway's next `Hello` counts the pin, and its page lists it alone.

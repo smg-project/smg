@@ -14,6 +14,7 @@ use std::{
     any::Any,
     collections::HashMap,
     fmt,
+    pin::Pin,
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
@@ -39,6 +40,10 @@ impl GrpcSendPolicy for PoolTlsPolicyGuard {
 }
 
 type ConnectionCell = OnceCell<Arc<dyn EngineConnection>>;
+
+/// Load records from a remote RPC or a native engine's cached reports.
+pub type LoadRecordStream =
+    Pin<Box<dyn futures::Stream<Item = Result<KvEventBatch, tonic::Status>> + Send>>;
 
 /// A worker's connection generation. Compatible replacements adopt the slot
 /// itself so a probe from either worker can retire its observed generation.
@@ -205,8 +210,16 @@ pub trait EngineConnection: Any + Send + Sync {
     ) -> Result<tonic::Streaming<KvEventBatch>, tonic::Status>;
 
     /// Subscribe to the engine's load records alone, no events.
-    async fn subscribe_load_records(&self)
-        -> Result<tonic::Streaming<KvEventBatch>, tonic::Status>;
+    async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status>;
+
+    /// A rank-aware source can limit work to the subscribing worker's rank.
+    /// The collector also filters records from sources that stream all ranks.
+    async fn subscribe_load_records_for(
+        &self,
+        _dp_rank: Option<usize>,
+    ) -> Result<LoadRecordStream, tonic::Status> {
+        self.subscribe_load_records().await
+    }
 }
 
 impl dyn EngineConnection {

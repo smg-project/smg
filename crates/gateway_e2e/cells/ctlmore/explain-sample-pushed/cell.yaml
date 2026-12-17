@@ -1,0 +1,26 @@
+shows: Under a controller whose spec sets explain.sample, the gateway restates x-smg-request-id to its chosen x-request-id before policy matching.
+
+controller: { replicas: [lead] }
+
+gateway:
+  args: [--grand-central-answer-wait-ms, "50"]
+
+workers:
+  - name: a
+    args: [--context-length, "65536"]
+  - name: b
+    args: [--context-length, "32768"]
+
+script:
+  - send:
+      as: sampled
+      count: 4
+      headers: { x-request-id: req-explain-ctl, x-smg-request-id: spoofed }
+
+expect:
+  - answers: { of: sampled, status: 200, worker: { a: 4 } }
+  - received: { a: 4, b: 0 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: controller }
+      is: 4

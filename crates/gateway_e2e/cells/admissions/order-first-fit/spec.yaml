@@ -1,0 +1,51 @@
+# One worker carries at most 1 running request and at most 20 resident + sent
+# tokens. With 10 resident tokens stated, 10 tokens of room remain: a 15-token
+# head ticket cannot fit, so first-fit places the earliest fitting ticket (6
+# tokens) ahead of a smaller later ticket (2 tokens) and a tighter fit (8 tokens).
+apiVersion: smg.policy/v1
+view:
+  max_report_age_ms: 5000
+  headers: [x-cell-request]
+profiles:
+  shared:
+    pick: round-robin
+  too-big:
+    pick: round-robin
+  fits-first:
+    pick: round-robin
+  fits-smallest:
+    pick: round-robin
+  fits-better:
+    pick: round-robin
+admissions:
+  gate:
+    load_limits:
+      single:
+        - limit: 1
+          metrics: [{ name: load.running }, { name: sent.requests }]
+        - limit: 20
+          metrics: [{ name: load.resident_tokens }, { name: sent.tokens }]
+    scheduler:
+      mode: enforce
+      retry_after_s: { min: 1, max: 5 }
+      queues:
+        - size: 10
+          timeout_ms: 60000
+          starvation_threshold_ms: 50000
+          order: first-fit
+bindings:
+  - match: { model: "*", header: { name: x-cell-request, values: [too-big] } }
+    profile: too-big
+    admission: gate
+  - match: { model: "*", header: { name: x-cell-request, values: [fits-first] } }
+    profile: fits-first
+    admission: gate
+  - match: { model: "*", header: { name: x-cell-request, values: [fits-smallest] } }
+    profile: fits-smallest
+    admission: gate
+  - match: { model: "*", header: { name: x-cell-request, values: [fits-better] } }
+    profile: fits-better
+    admission: gate
+  - match: { model: "*" }
+    profile: shared
+    admission: gate
