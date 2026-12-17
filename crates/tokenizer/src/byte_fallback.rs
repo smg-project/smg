@@ -1595,6 +1595,8 @@ pub(crate) mod tests {
                 for skip in [false, true] {
                     let mut sd = Seq::new_with_options(Arc::clone(&direct), skip);
                     let mut sw = Seq::new_with_options(Arc::clone(&window), skip);
+                    assert!(sd.has_direct_stream());
+                    assert!(!sw.has_direct_stream());
                     let mut bd = String::new();
                     let mut bw = String::new();
                     for &id in ids {
@@ -1616,27 +1618,31 @@ pub(crate) mod tests {
 
             // 3. Seeded streams (0, 1, 8, 1_000 ids; plain, partial byte, U+FFFD,
             //    all specials, invalid byte runs) match window step-for-step and
-            //    emit nothing on immediate finish().
-            let seeds: Vec<Vec<u32>> = vec![
-                vec![],
-                vec![4],
-                vec![4, 5, 6, 7, 4, 5, 6, 7],
-                vec![4; 1_000],
-                vec![1; 1_000],
-                vec![4, 8],
-                vec![4, 8, 9],
-                vec![4, 16],
-                vec![4, 14, 14, 14, 14],
-                vec![3],
+            //    emit nothing on immediate finish(). Each row states explicitly
+            //    whether `sd` enters `ByteFallbackStream` for `(skip=false, skip=true)`.
+            let seeds: Vec<(Vec<u32>, bool, bool)> = vec![
+                (vec![], true, true),
+                (vec![4], true, true),
+                (vec![4, 5, 6, 7, 4, 5, 6, 7], true, true),
+                (vec![4; 1_000], true, true),
+                (vec![1; 1_000], true, false), // kept SPECIAL_PLAIN when !skip; all-skipped when skip
+                (vec![4, 8], false, false),    // BYTE tail declined by seeded_plain_tail
+                (vec![4, 8, 9], false, false), // BYTE tail declined by seeded_plain_tail
+                (vec![4, 16], false, false), // TEXT_ODD (U+FFFD) tail declined by seeded_plain_tail
+                (vec![4, 14, 14, 14, 14], false, false), // BYTE tail declined by seeded_plain_tail
+                (vec![3], true, true),       // lone marker TEXT_PLAIN
             ];
             let tail = [10u32, 4, 5, 1, 8, 9, 10, 4, 3, 14, 14, 14, 14, 5];
-            for seed in &seeds {
+            for (seed, direct_keep, direct_skip) in &seeds {
                 for skip in [false, true] {
+                    let expect_direct = if skip { *direct_skip } else { *direct_keep };
                     // Immediate finish releases nothing.
                     let mut sd0 =
                         Seq::with_tokens_and_options(Arc::clone(&direct), seed.clone(), skip);
                     let mut sw0 =
                         Seq::with_tokens_and_options(Arc::clone(&window), seed.clone(), skip);
+                    assert_eq!(sd0.has_direct_stream(), expect_direct);
+                    assert!(!sw0.has_direct_stream());
                     assert_eq!(sd0.finish().unwrap(), sw0.finish().unwrap());
                     assert_eq!(sd0.finish().unwrap(), "");
 
@@ -1645,6 +1651,8 @@ pub(crate) mod tests {
                         Seq::with_tokens_and_options(Arc::clone(&direct), seed.clone(), skip);
                     let mut sw =
                         Seq::with_tokens_and_options(Arc::clone(&window), seed.clone(), skip);
+                    assert_eq!(sd.has_direct_stream(), expect_direct);
+                    assert!(!sw.has_direct_stream());
                     for &id in &tail {
                         assert_eq!(
                             sd.append_token(id).unwrap(),
@@ -2127,6 +2135,8 @@ pub(crate) mod tests {
                     } else {
                         Seq::with_tokens_and_options(Arc::clone(&w_tok), seed.clone(), skip)
                     };
+                    assert!(!sd.has_direct_stream());
+                    assert!(!sw.has_direct_stream());
                     for &id in tail {
                         assert_eq!(
                             sd.append_token(id).unwrap(),
@@ -2206,25 +2216,27 @@ pub(crate) mod tests {
         // anchor with `" "` prefix), duplicate ids (3/11, 7/12), lone space before
         // bytes (`[L, L]` anchor, unseeded & seeded), lowercase `<0xff>`, U+FFFD,
         // skipped special between lone space and bytes, and unknown id 999.
-        let direct_cases: Vec<(Vec<u32>, Vec<u32>)> = vec![
-            (vec![], vec![3, 16, 21, 21, 21, 21, 18]),
-            (vec![], vec![3, 16, 7, 3]),
-            (vec![3], vec![16, 6, 3]),
-            (vec![], vec![8, 9, 10, 6, 7, 16, 17]),
-            (vec![], vec![3, 8, 18, 19, 20]),
-            (vec![], vec![3, 9, 21, 21, 21, 21, 18]),
-            (vec![], vec![3, 10, 18, 19, 20, 21]),
-            (vec![3, 9], vec![18, 19, 20]),
-            (vec![], vec![3, 11, 7, 12, 18, 19, 20, 11]),
-            (vec![], vec![11, 12, 21, 21, 21, 21, 18]),
-            (vec![], vec![3, 7, 18, 19, 20]),
-            (vec![], vec![3, 6, 21, 21, 21, 21, 18]),
-            (vec![], vec![3, 7, 18, 19, 20, 21]),
-            (vec![], vec![21, 7, 21, 21, 21, 21, 18]),
-            (vec![3, 7], vec![18, 19, 20]),
-            (vec![3, 7], vec![21, 21, 21, 21, 18]),
-            (vec![], vec![18, 19, 20, 22, 21, 15, 999]),
-            (vec![], vec![3, 7, 1, 21, 21, 21, 21, 18]),
+        // Third element states explicitly whether `sd` must enter `ByteFallbackStream`
+        // (all 18 reach it: 14 unseeded + 4 seeded ending in `TEXT_PLAIN` ids 3, 9, 7).
+        let direct_cases: Vec<(Vec<u32>, Vec<u32>, bool)> = vec![
+            (vec![], vec![3, 16, 21, 21, 21, 21, 18], true),
+            (vec![], vec![3, 16, 7, 3], true),
+            (vec![3], vec![16, 6, 3], true),
+            (vec![], vec![8, 9, 10, 6, 7, 16, 17], true),
+            (vec![], vec![3, 8, 18, 19, 20], true),
+            (vec![], vec![3, 9, 21, 21, 21, 21, 18], true),
+            (vec![], vec![3, 10, 18, 19, 20, 21], true),
+            (vec![3, 9], vec![18, 19, 20], true),
+            (vec![], vec![3, 11, 7, 12, 18, 19, 20, 11], true),
+            (vec![], vec![11, 12, 21, 21, 21, 21, 18], true),
+            (vec![], vec![3, 7, 18, 19, 20], true),
+            (vec![], vec![3, 6, 21, 21, 21, 21, 18], true),
+            (vec![], vec![3, 7, 18, 19, 20, 21], true),
+            (vec![], vec![21, 7, 21, 21, 21, 21, 18], true),
+            (vec![3, 7], vec![18, 19, 20], true),
+            (vec![3, 7], vec![21, 21, 21, 21, 18], true),
+            (vec![], vec![18, 19, 20, 22, 21, 15, 999], true),
+            (vec![], vec![3, 7, 1, 21, 21, 21, 21, 18], true),
         ];
         for strip in [false, true] {
             let hf_tok = build_direct_odd(strip);
@@ -2238,7 +2250,7 @@ pub(crate) mod tests {
             assert_eq!(d_tok.id_to_token(7), d_tok.id_to_token(12));
             let w_tok = ForwardingTokenizer::window_only(Arc::clone(&d_tok));
             for skip in [false, true] {
-                for (seed, tail) in &direct_cases {
+                for (seed, tail, expect_direct) in &direct_cases {
                     let mut sd = if seed.is_empty() {
                         Seq::new_with_options(Arc::clone(&d_tok), skip)
                     } else {
@@ -2249,6 +2261,15 @@ pub(crate) mod tests {
                     } else {
                         Seq::with_tokens_and_options(Arc::clone(&w_tok), seed.clone(), skip)
                     };
+                    assert_eq!(
+                        sd.has_direct_stream(),
+                        *expect_direct,
+                        "direct mode strip={strip} skip={skip} seed={seed:?} tail={tail:?}"
+                    );
+                    assert!(
+                        !sw.has_direct_stream(),
+                        "window mode strip={strip} skip={skip} seed={seed:?} tail={tail:?}"
+                    );
                     for &id in tail {
                         assert_eq!(
                             sd.append_token(id).unwrap(),
