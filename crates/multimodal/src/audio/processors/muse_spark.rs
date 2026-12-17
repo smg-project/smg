@@ -547,4 +547,33 @@ mod tests {
         };
         assert!(processor.preprocess_decoded(&[nan_clip]).is_err());
     }
+
+    /// Pins exact output buffer capacity for single and multi-clip resampled batches.
+    #[test]
+    fn preprocess_decoded_reserves_exact_output_capacity() {
+        use crate::encoder_inputs::EncoderInput;
+
+        let processor = MuseSparkAudioProcessor::default();
+        for clips in [
+            vec![decoded(1_000, 48_000)],
+            vec![decoded(1_500, 44_100)],
+            vec![
+                decoded(800, 16_000),
+                decoded(900, 24_000),
+                decoded(700, 8_000),
+            ],
+        ] {
+            let out = processor.preprocess_decoded(&clips).unwrap();
+            let raw = match out.encoder_input {
+                EncoderInput::F32(array) => {
+                    let (raw, offset) = array.into_raw_vec_and_offset();
+                    assert_eq!(offset, Some(0));
+                    Some(raw)
+                }
+                _ => None,
+            };
+            let raw = raw.unwrap();
+            assert_eq!(raw.capacity(), raw.len());
+        }
+    }
 }
