@@ -1,4 +1,7 @@
-//! Storage backend configuration types.
+//! Remote backends require a positive `op_timeout_secs` (default 5 seconds). It covers
+//! pool wait, connection and execution together. The API reports timeouts as
+//! `503 storage_unavailable`. The factory checks numeric bounds before connecting for
+//! all callers, including the CLI, Python bindings and hand-built configurations.
 
 use std::time::Duration;
 
@@ -7,7 +10,6 @@ use url::Url;
 
 use crate::schema::SchemaConfig;
 
-/// History backend configuration
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum HistoryBackend {
@@ -19,24 +21,17 @@ pub enum HistoryBackend {
     Redis,
 }
 
-/// Bounds of the in-memory history backend. Its records live in the
-/// gateway's own memory, so it keeps at most `max_responses` stored responses
-/// and `max_items` conversation items and drops a record older than
-/// `retention_secs`: the oldest go first, checked on every write. The
-/// defaults hold a default deployment at a few hundred MB (a stored response
-/// of a short exchange takes about 12 KB, a conversation item about 1.5 KB).
+/// The gateway checks limits on insertion, evicting oldest first. With short exchanges,
+/// default limits use roughly a few hundred MB at about 12 KB per response and 1.5 KB per item.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct MemoryConfig {
-    /// Most stored responses kept; the oldest go first.
+    /// Count eviction spares running background responses.
     pub max_responses: usize,
-    /// Most conversation items kept; the oldest go first, unlinked from every
-    /// conversation that lists them.
+    /// Eviction unlinks the item from every conversation that lists it.
     pub max_items: usize,
-    /// How long a record is kept, in seconds; `None` (or 0) keeps a record
-    /// until a count bound drops it. Conversations follow the retention only,
-    /// counted from their last use (created, read or updated); a background
-    /// response still running is not dropped by a count bound.
+    /// Retention in seconds. `None` or 0 disables expiry. Conversations have no count limit
+    /// and age from their last use (creation, read or update).
     pub retention_secs: Option<u64>,
 }
 
@@ -68,7 +63,6 @@ impl MemoryConfig {
     }
 }
 
-/// Oracle history backend configuration
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub struct OracleConfig {
     /// ATP wallet or TLS config files directory
@@ -86,11 +80,7 @@ pub struct OracleConfig {
     pub pool_max: usize,
     #[serde(default = "default_pool_timeout_secs")]
     pub pool_timeout_secs: u64,
-    /// Bound, in seconds, on one call to the store: waiting for a pooled
-    /// connection, connecting, and the operation itself. A call that exceeds
-    /// it fails as a timeout, which the API answers as `503
-    /// storage_unavailable`, instead of holding its request for as long as
-    /// the client waits. Must be > 0.
+    /// Store call limit in seconds. See the [shared timeout rules](crate::config).
     #[serde(default = "default_op_timeout_secs")]
     pub op_timeout_secs: u64,
     /// Optional schema customization (table names, column names, extra columns).
@@ -121,16 +111,11 @@ impl OracleConfig {
         default_op_timeout_secs()
     }
 
-    /// The bound on one call to the store.
     pub fn op_timeout(&self) -> Duration {
         Duration::from_secs(self.op_timeout_secs)
     }
 
-    /// The numeric invariants every entry path must hold (the CLI, the
-    /// Python bindings, a config built by hand), checked by the factory
-    /// before any connection, as for the other remote backends; the pool's
-    /// minimum and the connect descriptor are checked where the config is
-    /// built.
+    /// The config builder must check the pool minimum and connect descriptor separately.
     pub fn validate_bounds(&self) -> Result<(), String> {
         if self.pool_max == 0 {
             return Err("pool_max must be greater than 0".to_string());
@@ -178,11 +163,7 @@ pub struct PostgresConfig {
     /// Most connections in the pool; 16 unless set. Must be > 0.
     #[serde(default = "PostgresConfig::default_pool_max")]
     pub pool_max: usize,
-    /// Bound, in seconds, on one call to the store: waiting for a pooled
-    /// connection, connecting, and the operation itself. A call that exceeds
-    /// it fails as a timeout, which the API answers as `503
-    /// storage_unavailable`, instead of holding its request for as long as
-    /// the client waits. Must be > 0.
+    /// Store call limit in seconds. See the [shared timeout rules](crate::config).
     #[serde(default = "default_op_timeout_secs")]
     pub op_timeout_secs: u64,
     /// Optional schema customization (table names, column names, extra columns).
@@ -199,16 +180,12 @@ impl PostgresConfig {
         default_op_timeout_secs()
     }
 
-    /// The bound on one call to the store.
     pub fn op_timeout(&self) -> Duration {
         Duration::from_secs(self.op_timeout_secs)
     }
 
-    /// The numeric invariants every entry path must hold (the CLI, the
-    /// Python bindings, a config built by hand), checked by the factory
-    /// before any connection. The connection string's shape is left to the
-    /// driver here: [`Self::validate`] checks it for the CLI's URLs, while a
-    /// socket path or a key=value string the driver understands passes.
+    /// Leave connection strings to the driver, including socket paths and `key=value`
+    /// strings. [`Self::validate`] checks CLI URLs.
     pub fn validate_bounds(&self) -> Result<(), String> {
         if self.pool_max == 0 {
             return Err("pool_max must be greater than 0".to_string());
@@ -256,11 +233,7 @@ pub struct RedisConfig {
     /// Most connections in the pool; 16 unless set. Must be > 0.
     #[serde(default = "default_redis_pool_max")]
     pub pool_max: usize,
-    /// Bound, in seconds, on one call to the store: waiting for a pooled
-    /// connection, connecting, and the operation itself. A call that exceeds
-    /// it fails as a timeout, which the API answers as `503
-    /// storage_unavailable`, instead of holding its request for as long as
-    /// the client waits. Must be > 0.
+    /// Store call limit in seconds. See the [shared timeout rules](crate::config).
     #[serde(default = "default_op_timeout_secs")]
     pub op_timeout_secs: u64,
     /// Optional schema customization (key prefix, field names, extra fields).
@@ -276,9 +249,7 @@ fn default_redis_pool_max() -> usize {
     16
 }
 
-/// The default bound on one store call, in seconds: a few seconds, so a store
-/// that stopped answering degrades the stateful endpoints instead of pinning
-/// their requests, while a slow store still works.
+/// Allow slow calls without tying up stateful requests indefinitely on an unresponsive store.
 fn default_op_timeout_secs() -> u64 {
     5
 }
@@ -296,16 +267,12 @@ impl RedisConfig {
         default_op_timeout_secs()
     }
 
-    /// The bound on one call to the store.
     pub fn op_timeout(&self) -> Duration {
         Duration::from_secs(self.op_timeout_secs)
     }
 
-    /// The numeric invariants every entry path must hold (the CLI, the
-    /// Python bindings, a config built by hand), checked by the factory
-    /// before any connection. The connection string's shape is left to the
-    /// driver here: [`Self::validate`] checks it for the CLI's URLs, while a
-    /// socket path the driver understands passes.
+    /// Leave connection strings, including socket paths, to the driver.
+    /// [`Self::validate`] checks CLI URLs.
     pub fn validate_bounds(&self) -> Result<(), String> {
         if self.pool_max == 0 {
             return Err("pool_max must be greater than 0".to_string());
@@ -313,8 +280,7 @@ impl RedisConfig {
         if self.op_timeout_secs == 0 {
             return Err("op_timeout_secs must be greater than 0".to_string());
         }
-        // A retention of 0 days would expire every record the moment it is
-        // written; persistent records are spelled by leaving the retention unset.
+        // Zero days would expire records on write.
         if self.retention_days == Some(0) {
             return Err(
                 "retention_days must be at least 1; persistent records are spelled -1 on the command line and in Python (unset in Rust)".to_string(),

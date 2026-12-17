@@ -25,11 +25,12 @@ use std::{
 
 use parking_lot::Mutex;
 use tokio::{
-    sync::{mpsc, watch},
+    sync::watch,
     time::{sleep_until, timeout},
 };
+use tokio_stream::{once, wrappers::WatchStream, Stream, StreamExt as _};
 use tonic::{
-    codegen::tokio_stream::wrappers::ReceiverStream,
+    metadata::MetadataMap,
     transport::{Channel, ClientTlsConfig, Endpoint, Error as DialError},
     Code, Request, Status,
 };
@@ -43,9 +44,11 @@ use super::{
         workers::worker_wire::{self, Refused},
     },
     election::{identity, ElectionObservation, Leader},
-    BEAT,
+    rate_limits::{Incoming, Progress},
+    stream_now, BEAT, RATE_LIMIT_COPIES, RATE_LIMIT_THROUGH,
 };
 use crate::{
+    document::spec::AppliedSpec,
     engine::view::fingerprint,
     service::{
         elector::{Elector, Take},
@@ -119,6 +122,10 @@ pub(crate) struct Follower {
     /// The door a leader's generation is applied through
     /// ([`Follower::through`]).
     generations: Option<Arc<Generations>>,
+    spending: Mutex<Option<Progress>>,
+    /// The sync frame an event withdraws before it leaves a limit without its copy
+    /// ([`Follower::withdrawing`]).
+    lag: Option<Arc<Lag>>,
 }
 
 impl Follower {
@@ -132,6 +139,8 @@ impl Follower {
             log,
             objects,
             generations: None,
+            spending: Mutex::default(),
+            lag: None,
         }
     }
 
@@ -144,6 +153,41 @@ impl Follower {
     pub(crate) fn through(mut self, generations: Arc<Generations>) -> Self {
         self.generations = Some(generations);
         self
+    }
+
+    /// The same, withdrawing the frame `lag` publishes before an event of a batch takes effect
+    /// that leaves a limit without its installed copy: no election reads this replica synced then.
+    #[must_use]
+    pub(crate) fn withdrawing(mut self, lag: &LagWriter) -> Self {
+        self.lag = Some(Arc::clone(&lag.lag));
+        self
+    }
+
+    /// Keep outstanding replacements across a reconnect to the same leader.
+    pub(crate) fn expect_copies(&self, enabled: bool) {
+        let mut progress = self.spending.lock();
+        if enabled {
+            progress.get_or_insert_with(Progress::default);
+        } else {
+            *progress = None;
+        }
+    }
+
+    pub(super) fn report_spending(&self, place: Position, headers: &mut MetadataMap) {
+        let spending = self.spending.lock();
+        if let Some(installed) = spending
+            .as_ref()
+            .and_then(|progress| progress.installed(place))
+        {
+            headers.insert_bin(RATE_LIMIT_THROUGH, installed);
+        }
+    }
+
+    pub(crate) fn staging(&self) -> Staged {
+        Staged {
+            spending: self.spending.lock().as_ref().map(|_| Incoming::default()),
+            ..Staged::default()
+        }
     }
 
     /// Where the standby stands: the place its next hello names. A standby
@@ -171,10 +215,9 @@ impl Follower {
         }
     }
 
-    /// The store restored from the leader's snapshot, its parts staged
-    /// whole ([`Staged`]): the standby stands at the cut's place after it.
-    /// `false` where the log refuses that place (a history that is not
-    /// ahead of its own), the store as it was.
+    /// Restore the whole [`Staged`] snapshot at the leader's position `cut.at`.
+    /// `false` if the log refuses the cut, old decisions or refunds can still
+    /// change the counts, or a take beats installation. No copy lands on a leader.
     ///
     /// The restore runs in the turn of the holder of the worker objects
     /// ([`Objects::restore_from`]): the cut's rows have their objects when
@@ -186,26 +229,76 @@ impl Follower {
     /// a document this replica does not run leaves the store as it was, by
     /// its path. A snapshot stands at one place for all it holds, so the
     /// generation journals none. With no door the generation is not
-    /// applied.
+    /// applied. Copies under no generation count this replica's, or the restore is refused.
     pub(crate) fn restore(
         &self,
         cut: StoreCheckpoint,
         told: Option<&proto::GenerationEvent>,
+        incoming: Incoming,
     ) -> Result<bool, Refused> {
+        let mut spending = self.spending.lock();
         let following = match (told, &self.generations) {
             (Some(told), Some(generations)) => Some(generations.following(told)?),
             _ => None,
         };
-        let term = cut.at.term;
+        let at = cut.at;
+        let without_policy = Refused {
+            path: "batch.snapshot.rate_limits",
+            why: "a copy without the policy it counts",
+        };
+        let prepared = {
+            let world = self.store.snapshot();
+            let standing = world.spec();
+            let spec = following
+                .as_ref()
+                .map_or(standing, |next| next.spec(standing));
+            let owed = spending.is_some() && (told.is_some() || !incoming.is_empty());
+            incoming.prepare(spec, &world, owed)?
+        };
+        if prepared.is_some()
+            && told.is_some_and(|event| following.is_none() || event.document.is_none())
+        {
+            return Err(without_policy);
+        }
         if !self.objects.restore_from(&self.store, cut) {
             return Ok(false);
         }
         match (following, &self.generations) {
             (Some(following), _) => following.land(None)?,
-            (None, Some(generations)) => generations.restored_without_generation(term),
+            (None, Some(generations)) => generations.restored_without_generation(at.term),
             (None, None) => {}
         }
-        Ok(true)
+        let Some(progress) = spending.as_mut() else {
+            return Ok(true);
+        };
+        let world = self.store.snapshot();
+        let Some(prepared) = prepared else {
+            // A leader without copies owes nothing for local limits and confirms none of them.
+            return Ok(self
+                .log
+                .restore_limits(at, || progress.restored(at, world.spec(), 0)));
+        };
+        if !progress.can_install(&self.store, &self.log) {
+            return Ok(false);
+        }
+        Ok(self
+            .log
+            .restore_limits(at, || prepared.install(&world, at, progress)))
+    }
+
+    /// Withdraws the frame unless the spending `after` an event holds, under `term`, an installed
+    /// copy of every limit of `spec`. Runs before the event takes effect.
+    fn withdraw_unless_complete(&self, after: &Progress, term: u64, spec: &AppliedSpec) {
+        if let Some(lag) = self.lag.as_ref().filter(|_| !after.complete(term, spec)) {
+            lag.withdraw();
+        }
+    }
+
+    fn awaiting_spending(&self, term: u64) -> bool {
+        self.spending.lock().as_ref().is_some_and(|progress| {
+            self.store
+                .with_snapshot(|world| !progress.complete(term, world.spec()))
+        })
     }
 
     /// A frame of a stream under the leader's `term` left this replica at its leader's head; a sync
@@ -213,9 +306,21 @@ impl Follower {
     /// read of the take starts. The term's write is sequenced before the frame's `Release`
     /// store, so a reader whose `Acquire` load saw the frame sees a term at least that new.
     pub(crate) fn at_head(&self, lag: &LagWriter, term: u64, now: Instant) {
+        if self.awaiting_spending(term) {
+            lag.forget();
+            return;
+        }
         let generations = self.generations.as_deref();
         generations.inspect(|generations| generations.streams_under(term));
         lag.applied(now);
+    }
+
+    /// A frame under the leader's `term` left this replica short of its head. The kept frame
+    /// stands, unless this is a stream's `first`, which replays, or a limit lacks its copy.
+    pub(crate) fn short_of_head(&self, lag: &LagWriter, term: u64, first: bool) {
+        if first || self.awaiting_spending(term) {
+            lag.forget();
+        }
     }
 
     /// One batch applied at `now`: each event at its position under the
@@ -223,8 +328,8 @@ impl Follower {
     /// which alone lands there: a write of the store's own that comes
     /// between takes no part in it, and the event does not land. A load row
     /// is an older leader's: the store keeps none, and its place alone is
-    /// journaled. The first event that does not
-    /// land stops the batch; the events before it stand, each at its place.
+    /// journaled. An unsolicited copy invalidates the entire batch.
+    /// Otherwise the first event that fails leaves earlier events in place.
     /// A standby that applied nothing takes its leader's first position, a
     /// term's start, wherever the leader's run drew it ([`Log::join`]); no
     /// other event lands on it. A batch that carries a part of a snapshot
@@ -238,6 +343,15 @@ impl Follower {
                 path: "batch.snapshot",
                 why: "a part of a snapshot the leader did not announce",
             }));
+        }
+        let mut spending = self.spending.lock();
+        if spending.is_none()
+            && batch
+                .events
+                .iter()
+                .any(|event| matches!(event.event, Some(Sent::RateLimits(_))))
+        {
+            return Err(Halt::Unread(UNAPPLIED));
         }
         for (event, seq) in batch.events.iter().zip(batch.first_seq..) {
             let at = Position {
@@ -273,16 +387,38 @@ impl Follower {
                 // alone is journaled and the next event follows.
                 Some(Sent::Load(_)) => adopting.mark(),
                 Some(Sent::TermStart(_)) => self.store.follow_term(at),
+                Some(Sent::RateLimits(copy)) if self.generations.is_some() => {
+                    let world = self.store.snapshot();
+                    let progress = spending.as_mut().ok_or(Halt::Unread(UNAPPLIED))?;
+                    if !progress.can_install(&self.store, &self.log) {
+                        return Err(Halt::Lost(at));
+                    }
+                    let checked = progress
+                        .check(copy, at, batch.head_seq, &world, now)
+                        .map_err(Halt::Unread)?;
+                    self.withdraw_unless_complete(checked.after(), at.term, world.spec());
+                    if !checked.land(progress, &adopting) {
+                        return Err(Halt::Lost(at));
+                    }
+                }
                 // Through the replica's door, which journals the place: the
                 // document's pass runs here, on the applier's own task.
                 Some(Sent::Generation(told)) => {
                     let Some(generations) = &self.generations else {
                         return Err(Halt::Unread(UNAPPLIED));
                     };
-                    generations
-                        .following(told)
-                        .and_then(|following| following.land(Some(at)))
-                        .map_err(Halt::Unread)?;
+                    let following = generations.following(told).map_err(Halt::Unread)?;
+                    let landed = spending.as_ref().map(Progress::landed);
+                    if let Some(after) = &landed {
+                        let world = self.store.snapshot();
+                        self.withdraw_unless_complete(
+                            after,
+                            batch.term,
+                            following.spec(world.spec()),
+                        );
+                    }
+                    following.land(Some(at)).map_err(Halt::Unread)?;
+                    *spending = landed;
                 }
                 // A kind this build does not apply, and one it does not know.
                 Some(_) | None => return Err(Halt::Unread(UNAPPLIED)),
@@ -290,6 +426,11 @@ impl Follower {
             if !adopting.landed() {
                 return Err(Halt::Lost(at));
             }
+        }
+        drop(spending);
+        let place = self.place();
+        if batch.head_seq == place.seq && self.awaiting_spending(batch.term) {
+            return Err(Halt::Lost(place));
         }
         Ok(())
     }
@@ -311,23 +452,24 @@ pub(crate) struct Staged {
     /// The leader's standing generation, as the snapshot's first part
     /// stated it: the last part hands it on with the cut.
     generation: Option<proto::GenerationEvent>,
+    spending: Option<Incoming>,
 }
+
+type Whole = (StoreCheckpoint, Option<proto::GenerationEvent>, Incoming);
 
 impl Staged {
     /// One batch of the stream inside a snapshot, read at `now`: the
     /// snapshot's next part, staged, and at the last part the snapshot
     /// whole, as [`Follower::restore`] takes it: the cut the store is
     /// restored from, and the leader's standing generation where the first
-    /// part stated one. A part is its snapshot's next where its
-    /// batch carries no event and says the place and the epoch the first
-    /// part said, under the next number. The first part alone states a
-    /// generation. Anything else is refused by its
-    /// path, and the stream is left with nothing restored.
+    /// part stated one. Parts must arrive in order at one position and epoch,
+    /// without events. Copies travel in separate parts. Only the first may
+    /// state a generation. A refusal leaves the store intact.
     pub(crate) fn take(
         &mut self,
         batch: &proto::ReplicationBatch,
         now: Instant,
-    ) -> Result<Option<(StoreCheckpoint, Option<proto::GenerationEvent>)>, Refused> {
+    ) -> Result<Option<Whole>, Refused> {
         let refused = |path, why| Err(Refused { path, why });
         let Some(part) = &batch.snapshot else {
             return refused(
@@ -355,6 +497,14 @@ impl Staged {
         if part.part != self.part {
             return refused("batch.snapshot.part", "a part out of its snapshot's order");
         }
+        if let Some(spending) = &mut self.spending {
+            spending.take(part, at, now)?;
+        } else if part.rate_limits.is_some() {
+            return refused(
+                "batch.snapshot.rate_limits",
+                "an unsolicited rate-limit copy",
+            );
+        }
         // Behind the order's test the part's number is its snapshot's own:
         // the first part alone states the generation.
         match (part.part, &part.generation) {
@@ -375,7 +525,11 @@ impl Staged {
                 epoch: part.membership_epoch,
                 rows: std::mem::take(&mut self.rows),
             };
-            (cut, self.generation.take())
+            (
+                cut,
+                self.generation.take(),
+                self.spending.take().unwrap_or_default(),
+            )
         }))
     }
 }
@@ -586,6 +740,11 @@ impl Lag {
         });
     }
 
+    /// Withdraws the frame and keeps the stream's take.
+    fn withdraw(&self) {
+        self.turning(|_| self.clear_frame());
+    }
+
     /// Both writers hold the same lock. Save the probe seed before withdrawing the frame.
     fn clear_frame(&self) -> bool {
         let frame = self.frame.load(Ordering::Relaxed);
@@ -728,7 +887,7 @@ impl LagWriter {
     /// What shows the standby behind its leader withdraws the frame and
     /// keeps the stream's take.
     pub(crate) fn forget(&self) {
-        self.lag.turning(|_| self.lag.clear_frame());
+        self.lag.withdraw();
     }
 
     /// The withdrawals the lag has counted ([`Takes::withdrawn`]).
@@ -870,7 +1029,7 @@ const MOST: Duration = Duration::from_secs(5);
 /// How many of the leader's heartbeats a stream may bring no frame for
 /// before it is left. A leader that froze, or a host that is gone with no
 /// end of its connection, sends nothing and ends nothing.
-const QUIET_BEATS: u32 = 3;
+pub(super) const QUIET_BEATS: u32 = 3;
 
 /// How often a standby asks its leader to be restored at most. A cut holds
 /// the leader's writers for its length and nothing else paces the ask: a
@@ -1032,7 +1191,10 @@ impl Standby {
         lag: LagWriter,
     ) -> Self {
         lag.follow();
-        let follower = shared.follower().through(Arc::clone(&shared.generations));
+        let follower = shared
+            .follower()
+            .through(Arc::clone(&shared.generations))
+            .withdrawing(&lag);
         Self {
             shared,
             follower,
@@ -1183,12 +1345,21 @@ impl Standby {
     }
 }
 
-/// How many frames of its own a stream holds unsent: the hello, then the
-/// acknowledgements, each of which covers the ones before it.
-const FRAMES: usize = 8;
-
-fn frame(frame: Frame) -> proto::ReplicaFrame {
-    proto::ReplicaFrame { frame: Some(frame) }
+/// Acknowledgements are cumulative. Keep the highest unsent position even if
+/// the leader sends only heartbeats while the socket is full.
+fn replica_frames(
+    hello: proto::ReplicaHello,
+) -> (impl Fn(u64), impl Stream<Item = proto::ReplicaFrame>) {
+    let (latest, changes) = watch::channel(0_u64);
+    let acknowledge = move |seq| {
+        latest.send_modify(|held| *held = (*held).max(seq));
+    };
+    let acks =
+        WatchStream::from_changes(changes).map(|seq| Frame::Ack(proto::ReplicationAck { seq }));
+    let frames = once(Frame::Hello(hello))
+        .chain(acks)
+        .map(|frame| proto::ReplicaFrame { frame: Some(frame) });
+    (acknowledge, frames)
 }
 
 impl Ended {
@@ -1254,18 +1425,14 @@ impl Ended {
 }
 
 impl Standby {
-    /// One stream's life against `leader`: the dial, the hello at the log's
-    /// head, then the leader's batches until the stream ends. A batch of
-    /// events that lands draws an acknowledgement of the place reached,
-    /// sent where the frames' channel has room; a heartbeat, the word and
-    /// a part of a snapshot draw none. Where the leader's log does not
-    /// continue this one the leader says so (`resync_required`) and sends
-    /// its snapshot on the same stream, in parts: they are staged, the
-    /// store is restored at the last one, whole, and the stream goes on
-    /// from the snapshot's place. The parts follow the word, a part a
-    /// batch, and the log follows the snapshot: a part or an event that
-    /// rides the word's own batch is refused by its path. A stream that
-    /// ends inside a snapshot leaves the store as it was.
+    /// After the dial and hello at the log's head, acknowledge the latest
+    /// applied batch of events or complete restore. A heartbeat, a resync
+    /// request and a partial snapshot earn no acknowledgement.
+    /// If the leader's log cannot continue this one, `resync_required`
+    /// starts a snapshot on the same stream. The parts follow one per
+    /// batch. A part or an event beside the word is refused by its path.
+    /// Only the last part restores the store. The log continues from
+    /// that place. An interrupted snapshot leaves the store unchanged.
     ///
     /// An event that does not land, refused by the standby's log or its
     /// tables, ends the stream, and the next one asks to be restored
@@ -1321,13 +1488,22 @@ impl Standby {
             max_backlog: 0,
             last_applied_term: place.term,
             settings_digest: self.shared.replica_digest(place.seq),
+            rate_limit_copies: true,
         };
-        let (frames, sent) = mpsc::channel(FRAMES);
-        // The hello is in the channel before the call opens.
-        let _ = frames.try_send(frame(Frame::Hello(hello)));
-        let opened = client.replicate(self.request(ReceiverStream::new(sent)));
+        let (acknowledge, frames) = replica_frames(hello);
+        let mut request = self.request(frames);
+        self.follower.report_spending(place, request.metadata_mut());
+        let opened = client.replicate(request);
         let mut batches = match timeout(self.quiet, opened).await {
-            Ok(Ok(opened)) => opened.into_inner(),
+            Ok(Ok(opened)) => {
+                self.follower.expect_copies(
+                    opened
+                        .metadata()
+                        .get(RATE_LIMIT_COPIES)
+                        .is_some_and(|value| value == "1"),
+                );
+                opened.into_inner()
+            }
             Ok(Err(status)) => return Ended::refused(&status, false),
             Err(_quiet) => return Ended::waits(false, self.silent("opened no stream")),
         };
@@ -1352,7 +1528,7 @@ impl Standby {
                 }
                 Err(_quiet) => return Ended::waits(landed, self.silent("sent no frame")),
             };
-            let now = Instant::now();
+            let now = stream_now();
             let term = match sync.accept(&mut batch, landed) {
                 Ok(term) => term,
                 Err(ended) => return ended,
@@ -1372,19 +1548,23 @@ impl Standby {
                     return sync.unread(EVENTS_BESIDE_THE_WORD, landed);
                 }
                 // A second word starts its staging over.
-                staged = Some(Staged::default());
+                staged = Some(self.follower.staging());
                 continue;
             }
             if let Some(staging) = staged.as_mut() {
-                let (cut, generation) = match staging.take(&batch, now) {
+                let (cut, generation, spending) = match staging.take(&batch, now) {
                     Ok(Some(whole)) => whole,
                     Ok(None) => continue,
                     Err(refused) => return sync.unread(refused, landed),
                 };
                 staged = None;
                 let (at, rows) = (cut.at, cut.rows.len());
-                match self.follower.restore(cut, generation.as_ref()) {
+                match self.follower.restore(cut, generation.as_ref(), spending) {
                     Ok(true) => {}
+                    // The rows landed alone. A redial must not vouch for the cut's spending.
+                    Ok(false) if self.follower.place() == at => {
+                        return self.lost(leader, at, landed);
+                    }
                     Ok(false) => return Ended::unfollowed(at, landed),
                     Err(refused) => return sync.unread(refused, landed),
                 }
@@ -1398,11 +1578,7 @@ impl Standby {
                 asks = false;
                 self.asks.store(false, Ordering::Relaxed);
                 self.fresh.store(true, Ordering::Relaxed);
-                // A restore is acknowledged as a batch of events is: the
-                // leader reads there that this standby holds the
-                // snapshot's place.
-                let seq = at.seq;
-                let _ = frames.try_send(frame(Frame::Ack(proto::ReplicationAck { seq })));
+                acknowledge(at.seq);
             } else {
                 if asks {
                     return sync.unread(MISSING_SNAPSHOT, landed);
@@ -1431,12 +1607,10 @@ impl Standby {
                         "following the leader's log"
                     );
                 }
-                if !batch.events.is_empty() {
+                if let Some(last) = batch.events.len().checked_sub(1) {
                     self.fresh.store(false, Ordering::Relaxed);
-                    // An acknowledgement names the place reached: one the
-                    // channel has no room for is covered by the next.
-                    let seq = self.follower.place().seq;
-                    let _ = frames.try_send(frame(Frame::Ack(proto::ReplicationAck { seq })));
+                    // A local take can advance the log past the batch we actually applied.
+                    acknowledge(batch.first_seq + last as u64);
                 }
             }
             applied.store(true, Ordering::Relaxed);
@@ -1446,9 +1620,8 @@ impl Standby {
             if head == 0 || (place.term != 0 && head == place.seq) {
                 head = 0;
                 self.follower.at_head(&self.lag, term, now);
-            } else if first {
-                // A new stream's replay shows the kept frame behind the head.
-                self.lag.forget();
+            } else {
+                self.follower.short_of_head(&self.lag, term, first);
             }
             first = false;
         }

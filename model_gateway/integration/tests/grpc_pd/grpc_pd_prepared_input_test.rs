@@ -500,4 +500,36 @@ async fn an_image_turn_takes_the_prepared_input_road_and_a_text_turn_the_pair_al
         "the streamed image is one more encode request of the encode worker, and the turn one \
          more request of the prefill and of the decode worker"
     );
+
+    // An encoder outage leaves the same router serving text on PD. A
+    // media turn must fail until the original encoder comes back.
+    let encoder = registry.get_by_url(&url(encode)).unwrap();
+    use smg::server::health::ProbeState;
+    let probe = ProbeState::new(app_context.inflight_tracker.clone());
+    let image = json!([{"type": "image_url", "image_url": {"url": IMAGE}}]);
+    for healthy in [false, true] {
+        use smg_worker::worker::WorkerStatus;
+        encoder.set_status(if healthy {
+            WorkerStatus::Ready
+        } else {
+            WorkerStatus::NotReady
+        });
+        probe.recompute(
+            &registry,
+            &app_context.tokenizer_registry,
+            &app_context.router_config,
+        );
+        assert_eq!(probe.readiness_response().status(), http::StatusCode::OK);
+        assert_eq!(probe.readiness().text_only, !healthy);
+        let (status, body) = chat(router.as_ref(), json!("Say hello.")).await;
+        assert_eq!(status, http::StatusCode::OK, "{body}");
+        assert_eq!(body["usage"]["completion_tokens"], OUTPUT_TOKENS);
+        let (status, body) = chat(router.as_ref(), image.clone()).await;
+        let expected = if healthy {
+            http::StatusCode::OK
+        } else {
+            http::StatusCode::SERVICE_UNAVAILABLE
+        };
+        assert_eq!(status, expected, "{body}");
+    }
 }
