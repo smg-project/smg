@@ -395,6 +395,66 @@ async fn a_pushed_load_record_becomes_the_workers_report_at_the_next_publish() {
     assert_eq!(report.dp_rank_count, 2);
 }
 
+/// A rank can replay an older sample while its peer keeps reporting.
+/// The replay still supplies the load and the sample time for routing.
+#[tokio::test]
+async fn a_grpc_replay_cannot_raise_a_ranks_running_window() {
+    let (registry, monitor) = build_monitor();
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://window:9000")
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("window"))
+            .build(),
+    );
+    worker.set_status(WorkerStatus::Ready);
+    registry.register(worker.clone()).unwrap();
+    let start = Instant::now();
+    let push = |rank, ms, age_ms, limit, running| {
+        let record = common::EngineLoad {
+            dp_rank_count: Some(2),
+            max_running_requests: limit,
+            running_requests: running,
+            age_ms,
+            ..Default::default()
+        };
+        monitor.apply_pushed_load(&worker, rank, &record, start + Duration::from_millis(ms));
+    };
+
+    push(0, 0, 0, 4, 1);
+    push(1, 0, 0, 4, 1);
+    monitor.flush_pushed();
+    assert_eq!(worker.max_running_requests(), Some(8));
+
+    // Both samples predate rank zero's four slots, even though the
+    // second replay is newer than the first.
+    push(0, 30, 80, 16, 3);
+    monitor.flush_pushed();
+    assert_eq!(worker.max_running_requests(), Some(8));
+    push(0, 40, 60, 16, 2);
+    push(1, 50, 0, 6, 1);
+    monitor.flush_pushed();
+    assert_eq!(worker.max_running_requests(), Some(10));
+    let snapshot = monitor.load_state.snapshot();
+    let row = &snapshot.get(worker.url()).unwrap().loads[0];
+    assert_eq!(row.num_running_reqs, 2);
+    assert_eq!(
+        row.sampled_at,
+        Some(start - Duration::from_millis(20) - PUSHED_ONE_WAY_MARGIN)
+    );
+
+    // An unknown limit keeps the last complete window. A replay in
+    // the same batch cannot fill in that missing limit.
+    push(0, 60, 0, 0, 1);
+    push(0, 70, 20, 16, 2);
+    monitor.flush_pushed();
+    assert_eq!(worker.max_running_requests(), Some(10));
+
+    push(0, 80, 0, 12, 3);
+    push(0, 90, 10, 16, 2);
+    monitor.flush_pushed();
+    assert_eq!(worker.max_running_requests(), Some(18));
+}
+
 /// A record for a worker the registry no longer holds as this incarnation
 /// is dropped at publish by the fence, like a late poll.
 #[tokio::test]

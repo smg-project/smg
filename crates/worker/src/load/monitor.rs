@@ -914,6 +914,9 @@ struct RankSample {
     used: Option<Instant>,
     total: Option<Instant>,
     verdict_excluded: bool,
+    /// The newest running limit this rank pushed over gRPC and its sample time.
+    /// A replay can replace the row's other readings and their timestamp.
+    pushed_window: Option<(Instant, i32)>,
     /// Latest positive `dp_rank_count` advertised by this rank's push on an
     /// unpinned worker (`0` for pinned, legacy, or confirmed poll-laid rows).
     pushed_width: usize,
@@ -942,7 +945,25 @@ impl RankSample {
             used: Some(at),
             total: Some(at),
             verdict_excluded: false,
+            pushed_window: None,
             pushed_width,
+        }
+    }
+
+    /// Keep the rank's limit in sample order across successive pushes.
+    /// A placeholder has no sample. A real sample with an unknown limit
+    /// (zero) leaves the report incomplete even if an older limit follows.
+    fn order_window(&mut self, row: &mut SchedulerLoadSnapshot, at: Instant) {
+        if row.is_placeholder {
+            return;
+        }
+        match self.pushed_window {
+            Some((latest, limit)) if at <= latest => {
+                if row.max_running_requests > 0 {
+                    row.max_running_requests = limit;
+                }
+            }
+            _ => self.pushed_window = Some((at, row.max_running_requests)),
         }
     }
 
@@ -1427,6 +1448,9 @@ impl<G: Generation> WorkerMonitor<G> {
                         stated.pushed_width = width as usize;
                     }
                 }
+            }
+            if *worker.connection_mode() == ConnectionMode::Grpc {
+                stated.order_window(&mut report.loads[at], sampled_at);
             }
         }
         let pushed_floor = file.pushed_dp_ranks(file.report.loads.len());
