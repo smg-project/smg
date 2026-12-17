@@ -1,12 +1,11 @@
-//! A call the model never finishes costs what its bytes cost. The Gemma call syntax holds a
-//! header before its brace, a key before its colon, a bare value before its end and the
-//! whitespace between them, and a hold that lasts many deltas allocates in proportion to the
-//! bytes fed: the reader keeps the buffer it holds them in and adds to it, where a fresh copy
-//! of everything held at every delta cost the square of the hold's length. A tag that ends at
-//! an angle holds its name up to the quote and its tail up to the angle, and a tail that lasts
-//! many deltas allocates in the same proportion: the name is handed on where its tag ends,
-//! where a copy of it at every delta of the tail cost its length times the tail's deltas. A
-//! separate executable, so it can declare the counting allocator the pin needs.
+//! A call the model never finishes costs what its bytes cost. The Gemma call syntax holds a header
+//! before its brace, a key before its colon, a bare value before its end and the whitespace between
+//! them; a hold lasting many deltas must allocate in proportion to the bytes fed, because the
+//! reader keeps the buffer it holds them in and adds to it (a fresh copy per delta would be
+//! quadratic). A tag that ends at an angle holds its name up to the quote and its tail up to the
+//! angle; a long tail must allocate in the same proportion: the name is handed on where its tag
+//! ends (a copy per delta of the tail would cost its length times the tail's deltas). A separate
+//! executable, so it can declare the counting allocator the pin needs.
 
 #![expect(
     unsafe_code,
@@ -24,9 +23,8 @@ use symphony::{formats::Table, Declared, Engine, Event, Events, Input, Parser};
 struct Counting;
 
 thread_local! {
-    /// The bytes the thread asked of the allocator: each test counts its own, whichever run
-    /// beside it. A constant without a destructor, so the count is reached from the allocator
-    /// without one.
+    /// The bytes this thread asked of the allocator, so each test counts its own beside the others.
+    /// A constant without a destructor, so the allocator reaches the count without one.
     static ALLOCATED: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -195,9 +193,8 @@ fn a_hold_that_lasts_many_deltas_allocates_in_proportion_to_the_bytes_fed() {
     }
 }
 
-/// The scanner hands a call its bytes piece by piece, each marker a piece of its own, so one
-/// delta that repeats the opening marker is as many pieces as it holds markers: the header
-/// they are held in is fed as often inside the one delta.
+/// The scanner hands a call's bytes piece by piece, each marker a piece, so one delta repeating the
+/// opening marker feeds the header it is held in as often inside that delta.
 #[test]
 fn a_delta_that_repeats_the_opening_marker_allocates_in_proportion_to_its_bytes() {
     for (table, opener) in TABLES {
@@ -220,9 +217,8 @@ fn a_delta_that_repeats_the_opening_marker_allocates_in_proportion_to_its_bytes(
     }
 }
 
-/// A tag's tail is held behind its name, which the tag's end hands on. The name is as long as
-/// the tail here, so a copy of it at every delta would allocate two thousand times the bytes
-/// fed.
+/// A tag's tail is held behind its name, which the tag's end hands on. The name is as long as the
+/// tail here, so a copy per delta would allocate two thousand times the bytes fed.
 #[test]
 fn a_tag_tail_that_lasts_many_deltas_allocates_in_proportion_to_the_bytes_fed() {
     let name = "n".repeat(PIECE * PIECES);
