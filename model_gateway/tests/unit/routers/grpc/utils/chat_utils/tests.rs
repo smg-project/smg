@@ -1485,6 +1485,140 @@ fn a_named_tool_choice_renders_every_tool() {
     );
 }
 
+/// A DeepSeek V4 or V4.1 prompt lists only the tools the choice lets the
+/// model call, as DeepSeek's API renders it (`ProviderProfile::prompt_tools`):
+/// a named choice renders its tool alone and `none` renders no tool, while
+/// `auto` and `required` render every tool and the constraint still reads the
+/// named tool. DeepSeek V3.2, outside the DeepSeek profile, and any other
+/// model render every tool as before.
+#[test]
+fn a_deepseek_prompt_lists_only_the_tools_the_choice_lets_the_model_call() {
+    let request = |model: &str, tool_choice: Value| -> ChatCompletionRequest {
+        serde_json::from_value(json!({
+                "model": model,
+                "messages": [{"role": "user", "content": "q"}],
+                "tools": [
+                    {"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {}}}},
+                    {"type": "function", "function": {"name": "get_time", "parameters": {"type": "object", "properties": {}}}}
+                ],
+                "tool_choice": tool_choice,
+            }))
+            .expect("chat request")
+    };
+    let names = |request: &ChatCompletionRequest| -> Vec<String> {
+        request
+            .tools
+            .as_deref()
+            .into_iter()
+            .flatten()
+            .map(|tool| tool.function.name.clone())
+            .collect()
+    };
+    let named = || json!({"type": "function", "function": {"name": "get_time"}});
+
+    for model in [
+        "deepseek-v4-pro",
+        "deepseek-v4.1-flash",
+        "deepseek-ai/DeepSeek-V4-Flash",
+    ] {
+        assert_eq!(
+            names(&request_as_rendered(&request(model, named()))),
+            ["get_time"],
+            "{model}"
+        );
+        assert!(
+            names(&request_as_rendered(&request(model, json!("none")))).is_empty(),
+            "{model}"
+        );
+        for choice in [json!("auto"), json!("required")] {
+            assert_eq!(
+                names(&request_as_rendered(&request(model, choice.clone()))),
+                ["get_weather", "get_time"],
+                "{model} {choice}"
+            );
+        }
+        let callable: Vec<String> = request(model, named())
+            .callable_tools()
+            .iter()
+            .map(|tool| tool.function.name.clone())
+            .collect();
+        assert_eq!(callable, ["get_time"], "{model}");
+    }
+    for model in ["deepseek-ai/DeepSeek-V3.2", "m"] {
+        for choice in [named(), json!("none")] {
+            assert_eq!(
+                names(&request_as_rendered(&request(model, choice.clone()))),
+                ["get_weather", "get_time"],
+                "{model} {choice}"
+            );
+        }
+    }
+}
+
+/// Through the DeepSeek V4 encoder, a DeepSeek prompt under `none` is the
+/// prompt of the same request without tools, and under a named choice the
+/// prompt of the request that declares that tool alone: the pairs DeepSeek's
+/// API counts the same prompt tokens for.
+#[test]
+fn a_deepseek_v4_prompt_under_none_or_a_named_choice_drops_the_other_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer.json"),
+        r#"{"version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+                "normalizer": null, "pre_tokenizer": {"type": "Whitespace"},
+                "post_processor": null, "decoder": null,
+                "model": {"type": "BPE", "vocab": {"hello": 0}, "merges": []}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"architectures": ["DeepseekV4ForCausalLM"], "model_type": "deepseek_v4"}"#,
+    )
+    .unwrap();
+    let tokenizer = llm_tokenizer::HuggingFaceTokenizer::from_file(
+        dir.path().join("tokenizer.json").to_str().unwrap(),
+    )
+    .unwrap();
+    let weather = json!({"type": "function", "function": {"name": "get_weather",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}});
+    let time = json!({"type": "function", "function": {"name": "get_time",
+        "parameters": {"type": "object", "properties": {"timezone": {"type": "string"}}}}});
+    let render = |tools: Option<Value>, tool_choice: Option<Value>| -> String {
+        let mut body = json!({
+            "model": "deepseek-v4-pro",
+            "messages": [{"role": "user", "content": "Weather in Paris?"}],
+        });
+        if let Some(tools) = tools {
+            body["tools"] = tools;
+        }
+        if let Some(tool_choice) = tool_choice {
+            body["tool_choice"] = tool_choice;
+        }
+        let request: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+        process_chat_messages(&request_as_rendered(&request), &tokenizer, None)
+            .unwrap_or_else(|e| panic!("{request:?}: {e}"))
+            .text
+    };
+    let both = json!([weather, time]);
+
+    let under_auto = render(Some(both.clone()), Some(json!("auto")));
+    assert!(
+        under_auto.contains("get_weather") && under_auto.contains("get_time"),
+        "{under_auto:?}"
+    );
+    assert_eq!(
+        render(Some(both.clone()), Some(json!("none"))),
+        render(None, None)
+    );
+    assert_eq!(
+        render(
+            Some(both),
+            Some(json!({"type": "function", "function": {"name": "get_time"}}))
+        ),
+        render(Some(json!([time])), Some(json!("auto")))
+    );
+}
+
 fn tool_choice_none_request() -> ChatCompletionRequest {
     serde_json::from_value(json!({
             "model": "m",

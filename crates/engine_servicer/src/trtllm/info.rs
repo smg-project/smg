@@ -135,7 +135,7 @@ fn world_of(tensor: i32, pipeline: i32, context: i32) -> i32 {
 /// first tail, with the window and the KV capacity the servicer knows; the
 /// rank the request names alone when it names one.
 pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<trt::GetLoadsResponse, Status> {
-    let client = state.shared.engine()?;
+    let client = state.shared.loads_engine()?;
     let capacity = Capacity::of(&state.shared, state.model.max_running_requests);
     let ranks = state.shared.rank_count(state.model.data_parallel_size);
     let (loads, _, dp_rank_count_verified) = rank_entries_verified(

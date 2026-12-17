@@ -1,30 +1,22 @@
 //! What a parser is fed: the prompt, decoded deltas, and the end of the stream.
 
-/// Where some bytes of the decoded text of a delta came from, as byte offsets into that text.
+/// Where some bytes of a delta's decoded text came from, as byte offsets into that text.
 ///
-/// The spans of a delta partition its text: they are in order, contiguous, and together cover
-/// every byte, which [`TokenSpan::partitions`] checks. `end` is exclusive. Boundaries fall on
-/// character boundaries, because the decoder only releases whole characters.
+/// The spans of a delta partition its text: in order, contiguous, covering every byte
+/// ([`TokenSpan::partitions`]). `end` is exclusive. Boundaries fall on character boundaries,
+/// because the decoder only releases whole characters.
 ///
 /// Each engine token is listed exactly once in `token_ids`, in the delta the engine produced it
-/// in, and has exactly one span with `continued == false` in that same delta. That is the span
-/// to count when counting tokens. It is zero-width (`start == end`) in two cases:
-///
-/// - a special token the decoder hid (`skip_special_tokens`), which parsers that match markers
-///   by token identity still see;
-/// - a token whose bytes the decoder is still holding, because they end an incomplete UTF-8
-///   sequence or a possible stop string.
-///
-/// Bytes the decoder releases later than the token that produced them appear in the later delta
-/// under a span with `continued == true` and the same `token_id`. Such a span is never counted
-/// as a token. A character completed by a later token belongs to that later token.
+/// in, and has exactly one span with `continued == false` there: count that one. It is zero-width
+/// in two cases: a special token the decoder hid (`skip_special_tokens`; marker-matching parsers
+/// still see it), or a token whose bytes the decoder holds (incomplete UTF-8 or possible stop
+/// string). Bytes released in a later delta get a span with `continued == true` and the same
+/// `token_id`, never counted; a character completed by a later token belongs to that later token.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TokenSpan {
     /// The engine's token id.
     pub token_id: u32,
-    /// First byte of this span in the delta's text.
     pub start: usize,
-    /// One past the last byte of this span in the delta's text.
     pub end: usize,
     /// Whether these bytes belong to a token listed in an earlier delta.
     pub continued: bool,
@@ -80,9 +72,8 @@ pub enum Input<'a> {
         token_ids: &'a [u32],
         /// The text the decoder released for this chunk.
         text: &'a str,
-        /// Where the bytes of `text` came from: one span with `continued == false` per entry of
-        /// `token_ids`, in the same order, plus `continued` spans for bytes released late from
-        /// earlier tokens. Together they partition `text` (see [`TokenSpan::partitions`]).
+        /// One span with `continued == false` per entry of `token_ids`, in order, plus `continued`
+        /// spans for bytes released late from earlier tokens; see [`TokenSpan::partitions`].
         spans: &'a [TokenSpan],
     },
     /// The stream ended. The parser flushes what it holds and reports the finish.

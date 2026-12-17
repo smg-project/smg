@@ -88,9 +88,8 @@ async fn woken(wake: Option<&Arc<tokio::sync::Notify>>) {
 }
 
 /// Take a contact noted before now (`notify_one` keeps one until it is
-/// awaited), so that only a contact after this point ends a wait: the
-/// connect of a stream that then failed was a contact, and says nothing
-/// about the worker now.
+/// awaited), so that only a contact after this point ends a wait: a contact
+/// from a stream that then failed says nothing about the worker now.
 fn drain_contact(wake: Option<&Arc<tokio::sync::Notify>>) {
     if let Some(notify) = wake {
         let mut notified = std::pin::pin!(notify.notified());
@@ -292,8 +291,8 @@ struct WorkerSubscription<'a, S: KvEventSink> {
 
 /// Sleep `delay`, unless the worker leaves first: `true` when it did. A
 /// contact with the worker ends the sleep early, but never before
-/// `RECONNECT_FLOOR`, and only one made after the sleep began: the connect
-/// of a stream that then failed does not count.
+/// `RECONNECT_FLOOR`, and only one made after the sleep began: a contact
+/// from a stream that then failed does not count.
 async fn sleep_or_shutdown(
     delay: Duration,
     wake: Option<&Arc<tokio::sync::Notify>>,
@@ -545,14 +544,13 @@ impl Rounds {
                     "KV event stream connected"
                 );
                 Metrics::record_kv_event_subscription(worker_url);
-                // The backoff is not reset here: a connect is no proof of
-                // a working stream (one that fails on its first message
-                // would be retried at the initial delay forever); it is
-                // reset once the stream has delivered a batch.
+                // Neither backoff nor liveness contact resets here: a connect
+                // is no proof of a working stream (one that fails on its first
+                // message would retry at the initial delay and clear an
+                // unreachable veto); both wait for a delivered batch or record.
                 if let Role::Index { sink, id } = sub.role {
                     sink.reconnected(id);
                 }
-                liveness::on_contact(sub.worker);
                 stream
             }
             Subscribed::Contacted => return Round::Again,
@@ -990,6 +988,8 @@ fn count_snapshot_chunk(
 
 #[cfg(test)]
 mod tests {
+    mod contact_tests;
+
     use std::sync::Mutex;
 
     use tonic::Status;
