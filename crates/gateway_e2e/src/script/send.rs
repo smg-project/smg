@@ -38,7 +38,10 @@ const COUNT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Sends a step's requests: read whole into `seen`, or left open in `open`
 /// until the workers have counted them. A held send waits for no count: it
 /// leaves in `held` the count of requests held before it, and how many it sends.
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the step mutates the script's open set, direct counts, held mark and seen answers"
+)]
 pub(super) async fn run<'a>(
     send: &'a SendStep,
     bed: &mut Bed,
@@ -217,10 +220,7 @@ fn requests(send: &SendStep, bed: &Bed, client: &Client) -> Result<Vec<RequestBu
         .any(|name| name.eq_ignore_ascii_case(CONTENT_TYPE.as_str()));
     let requests = (0..send.count)
         .map(|number| {
-            let body = match &send.body {
-                Some(body) => filled(body, number, bed),
-                None => chat(send.prompt_tokens),
-            };
+            let body = request_body(send, number, &|text, n| fill(text, Some(n), bed));
             let request = if typed {
                 client.post(&url).body(body.to_string())
             } else {
@@ -232,6 +232,18 @@ fn requests(send: &SendStep, bed: &Bed, client: &Client) -> Result<Vec<RequestBu
         })
         .collect();
     Ok(requests)
+}
+
+/// The JSON body of request `number` of `send`, ready to serialize.
+pub(crate) fn request_body(
+    send: &SendStep,
+    number: u32,
+    fill: &dyn Fn(&str, u32) -> String,
+) -> Value {
+    match &send.body {
+        Some(body) => filled_with(body, number, fill),
+        None => chat(send.prompt_tokens),
+    }
 }
 
 /// The chat the harness writes for a send that states no body: a prompt of
@@ -249,13 +261,21 @@ fn chat(prompt_tokens: Option<u32>) -> Value {
 }
 
 /// A body with the placeholders of its texts filled.
+#[cfg(test)]
 fn filled(body: &Value, number: u32, bed: &Bed) -> Value {
+    filled_with(body, number, &|text, n| fill(text, Some(n), bed))
+}
+
+fn filled_with(body: &Value, number: u32, fill: &dyn Fn(&str, u32) -> String) -> Value {
     match body {
-        Value::String(text) => Value::String(fill(text, Some(number), bed)),
-        Value::Array(items) => items.iter().map(|item| filled(item, number, bed)).collect(),
+        Value::String(text) => Value::String(fill(text, number)),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| filled_with(item, number, fill))
+            .collect(),
         Value::Object(fields) => fields
             .iter()
-            .map(|(key, item)| (key.clone(), filled(item, number, bed)))
+            .map(|(key, item)| (key.clone(), filled_with(item, number, fill)))
             .collect(),
         Value::Null | Value::Bool(_) | Value::Number(_) => body.clone(),
     }
@@ -291,6 +311,7 @@ async fn together(requests: Vec<RequestBuilder>, started: Instant) -> Vec<Answer
 /// Sends one request and reads its answer to the end.
 async fn answer(request: RequestBuilder, started: Instant) -> Answer {
     let start = Instant::now();
+    let sent_at = start.saturating_duration_since(started);
     let read = async {
         let response = request.timeout(ANSWER_TIMEOUT).send().await?;
         let status = response.status().as_u16();
@@ -317,6 +338,7 @@ async fn answer(request: RequestBuilder, started: Instant) -> Answer {
     let now = Instant::now();
     answer.took_ms =
         u64::try_from(now.saturating_duration_since(start).as_millis()).unwrap_or(u64::MAX);
+    answer.sent_at = sent_at;
     answer.ended_at = now.saturating_duration_since(started);
     answer
 }

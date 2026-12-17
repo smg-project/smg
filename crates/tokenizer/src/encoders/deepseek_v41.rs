@@ -29,7 +29,7 @@ pub use super::deepseek_v32::ThinkingMode;
 // own doc comments.
 use super::{
     deepseek_common::{
-        after_last_user, at_or_after_last_user, drop_thinking_messages, has_tools,
+        after_last_user, at_or_after_last_user, drop_thinking_messages_keeping, has_tools,
         merge_tool_messages, push_arguments_dsml, push_tools_and_response_format,
         render_system_message, render_v4_tools_template, sort_tool_results_by_call_order,
         task_sp_token, text, to_json, tool_schemas, tools_from_openai_format, DsmlTags,
@@ -430,6 +430,23 @@ fn find_last_turn_index(messages: &[Value]) -> Option<usize> {
     })
 }
 
+/// Whether a processed message holds an image: its content, or one of its
+/// content blocks, carries the image token the image pass wrote for it. The
+/// thinking drop keeps such a message (a developer turn before the last user
+/// turn), since the gateway plans every image a request carries: dropped,
+/// the image would leave the prompt one anchor short of the plan.
+fn holds_image(message: &Value) -> bool {
+    text(message, "content").contains(IMAGE)
+        || message
+            .get("content_blocks")
+            .and_then(Value::as_array)
+            .is_some_and(|blocks| {
+                blocks
+                    .iter()
+                    .any(|block| text(block, "text").contains(IMAGE))
+            })
+}
+
 fn holds_tool_results_alone(message: &Value) -> bool {
     message
         .get("content_blocks")
@@ -722,7 +739,7 @@ pub fn encode_messages(
     thinking_mode: ThinkingMode,
     params: &EncodeParams,
 ) -> Result<String, DsEncodingError> {
-    render_messages(messages.to_vec(), None, thinking_mode, params)
+    render_messages(messages.to_vec(), None, None, thinking_mode, params)
         .map(|marked| marks::strip(&marked).into_owned())
 }
 
@@ -737,6 +754,7 @@ pub fn encode_messages(
 pub(crate) fn render_messages(
     mut messages: Vec<Value>,
     request_tools: Option<&[Value]>,
+    request_response_format: Option<Value>,
     thinking_mode: ThinkingMode,
     params: &EncodeParams,
 ) -> Result<String, DsEncodingError> {
@@ -746,26 +764,52 @@ pub(crate) fn render_messages(
     // The carrier keeps its rank among the system turns: no step below drops
     // or moves a system turn while tools are defined, and a turn that reads
     // as a system turn only once its marks (in a key or a value) are stripped
-    // stands ahead of it.
+    // stands ahead of it. The request's response format goes on the same
+    // message, as the message's own `response_format`, which the turn writes
+    // after the tools (DeepSeek's API writes it there); without tools it goes
+    // on a system message at the very start, an empty one put first when the
+    // conversation does not open with one (DeepSeek's API's rule). System
+    // turns survive the thinking drop, so it stays with them.
     let request_tools = request_tools.filter(|tools| !tools.is_empty());
+    let request_response_format = request_response_format.filter(truthy);
     let mut carrier_rank = 0;
-    if request_tools.is_some() {
-        match messages.iter().position(|m| text(m, "role") == "system") {
-            Some(index) => {
-                carrier_rank = marks::without_marks(&messages[..index])
-                    .iter()
-                    .filter(|m| text(m, "role") == "system")
-                    .count();
-            }
-            None => messages.insert(0, json!({ "role": "system", "content": "" })),
+    let carrier_index = if request_tools.is_some() {
+        Some(
+            match messages.iter().position(|m| text(m, "role") == "system") {
+                Some(index) => {
+                    carrier_rank = marks::without_marks(&messages[..index])
+                        .iter()
+                        .filter(|m| text(m, "role") == "system")
+                        .count();
+                    index
+                }
+                None => {
+                    messages.insert(0, json!({ "role": "system", "content": "" }));
+                    0
+                }
+            },
+        )
+    } else if request_response_format.is_some() {
+        if messages.first().is_none_or(|m| text(m, "role") != "system") {
+            messages.insert(0, json!({ "role": "system", "content": "" }));
         }
+        Some(0)
+    } else {
+        None
+    };
+    if let (Some(format), Some(carrier)) = (
+        request_response_format,
+        carrier_index.and_then(|index| messages[index].as_object_mut()),
+    ) {
+        carrier.insert("response_format".into(), format);
     }
     let request_tools = request_tools.map(marks::without_marks);
     // The engine's renderer hands the conversation to this encoder with a
     // `developer` message as written (its developer-to-system rewrite belongs
     // to its template path, which this encoder never takes), so the vendor
     // encoding's own rules apply: dropped before the last user-like turn with
-    // the thinking, a user turn otherwise.
+    // the thinking (unless it holds an image, see `holds_image`), a user turn
+    // otherwise.
     let messages = marks::into_without_marks(messages);
     let normalized = process_image_messages(messages)?;
     let merged = merge_tool_messages(normalized, IncomingBlocks::Kept);
@@ -782,7 +826,8 @@ pub(crate) fn render_messages(
     }
     if thinking_mode == ThinkingMode::Thinking && effective_drop_thinking {
         let last_user_idx = find_last_turn_index(&full_messages);
-        full_messages = drop_thinking_messages(full_messages, last_user_idx, KEPT_ROLES);
+        full_messages =
+            drop_thinking_messages_keeping(full_messages, last_user_idx, KEPT_ROLES, holds_image);
     }
     let carrier = request_tools.as_ref().and_then(|_| {
         full_messages
@@ -832,6 +877,35 @@ mod tests {
             reasoning_effort: effort,
             effort_table: EffortTable::Rescaled,
         }
+    }
+
+    /// With thinking on and no tools, a developer turn before the last user
+    /// turn is dropped with the thinking, unless it holds an image: the
+    /// gateway plans every image a request carries, so the turn stays and its
+    /// image keeps its one anchor in the prompt.
+    #[test]
+    fn the_thinking_drop_keeps_a_turn_that_holds_an_image() {
+        let render = |developer: Value| {
+            let messages = [
+                json!({ "role": "developer", "content": developer }),
+                user("q"),
+            ];
+            encode_messages(&messages, ThinkingMode::Thinking, &params(None)).unwrap()
+        };
+
+        let text_only = render(json!("Be brief."));
+        assert!(!text_only.contains("Be brief."), "{text_only}");
+
+        let with_image = render(json!([
+            { "type": "text", "text": "Describe it." },
+            { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAAA" } }
+        ]));
+        assert_eq!(
+            with_image.matches(IMAGE_PLACEHOLDER).count(),
+            1,
+            "{with_image}"
+        );
+        assert!(with_image.contains("Describe it."), "{with_image}");
     }
 
     #[test]
@@ -1621,7 +1695,7 @@ mod tests {
     }
 
     fn render(messages: Vec<Value>, tools: Option<&[Value]>) -> String {
-        render_messages(messages, tools, ThinkingMode::Chat, &params(None)).unwrap()
+        render_messages(messages, tools, None, ThinkingMode::Chat, &params(None)).unwrap()
     }
 
     fn weather_tools() -> Vec<Value> {
