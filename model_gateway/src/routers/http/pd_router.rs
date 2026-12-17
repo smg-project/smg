@@ -4180,9 +4180,7 @@ impl RouterTrait for PDRouter {
             headers,
             Some(tenant_meta),
             tenant_meta,
-            super::chat_for_upstream(Arc::unwrap_or_clone(body), |model| {
-                self.worker_registry.resolve_model_alias(model)
-            }),
+            super::chat_for_upstream(Arc::unwrap_or_clone(body)),
             model_id,
         )
         .await
@@ -4437,9 +4435,7 @@ impl RouterTrait for PDRouter {
         if let Err(response) = lower_responses_request_for_local_backend(&mut body) {
             return response;
         }
-        let body = super::responses_for_upstream(body, |model| {
-            self.worker_registry.resolve_model_alias(model)
-        });
+        let body = super::responses_for_upstream(body);
         self.route_pd(headers, Some(tenant_meta), tenant_meta, body, model_id)
             .await
     }
@@ -6554,60 +6550,6 @@ mod tests {
                         "{path} side body is missing injected {key}"
                     );
                 }
-            }
-        }
-    }
-
-    /// A Responses request under a name that only the workers' model card
-    /// declares, whatever vendor the name suggests, reaches both sides under
-    /// the served model with DeepSeek's effort alias read as the level its
-    /// server knows.
-    #[tokio::test]
-    async fn responses_under_a_card_alias_send_deepseek_effort_levels() {
-        const DEEPSEEK: &str = "deepseek-ai/DeepSeek-V4.1-Flash-1214";
-        let (prefill_url, prefill_seen) = spawn_recording_stub("{}").await;
-        let (decode_url, decode_seen) = spawn_recording_stub("{}").await;
-        let router = create_test_pd_router();
-        for (url, worker_type) in [
-            (prefill_url, WorkerType::Prefill),
-            (decode_url, WorkerType::Decode),
-        ] {
-            let worker = BasicWorkerBuilder::new(url)
-                .worker_type(worker_type)
-                .model(
-                    ModelCard::new(DEEPSEEK)
-                        .with_alias("fast")
-                        .with_alias("gpt-4o"),
-                )
-                .build();
-            worker.set_status(openai_protocol::worker::WorkerStatus::Ready);
-            router.worker_registry.register(Arc::new(worker)).unwrap();
-        }
-        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
-
-        for alias in ["fast", "gpt-4o"] {
-            let responses: ResponsesRequest = serde_json::from_value(json!({
-                "model": alias,
-                "input": "hi",
-                "reasoning": { "effort": "ultra" },
-            }))
-            .expect("valid responses request");
-            let response = router
-                .route_responses(None, &tenant, responses, alias)
-                .await;
-            assert_eq!(response.status(), StatusCode::OK, "{alias}");
-
-            for seen in [&prefill_seen, &decode_seen] {
-                let mut seen = seen
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let [(path, body)] = seen.as_slice() else {
-                    panic!("{alias}: one request per side, got {}", seen.len());
-                };
-                assert_eq!(path, "/v1/responses", "{alias}");
-                assert_eq!(body["model"], DEEPSEEK, "{alias}");
-                assert_eq!(body["reasoning"]["effort"], "max", "{alias}");
-                seen.clear();
             }
         }
     }

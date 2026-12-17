@@ -13,8 +13,6 @@ pub(crate) mod tenant_rate_limit;
 pub(crate) mod test_support;
 pub(crate) mod usage;
 
-use std::sync::Arc;
-
 use axum::response::Response;
 use openai_protocol::{
     chat::ChatCompletionRequest, profile::ProviderProfile, responses::ResponsesRequest,
@@ -30,42 +28,19 @@ use crate::routers::error;
 /// `xhigh` and `ultra` efforts) goes out as the level it reads, because an
 /// upstream that renders with the model's own encoder knows only the levels;
 /// a chat-template kwarg goes out as sent. This is applied once, where the
-/// request is committed to an HTTP upstream, under [`upstream_profile`].
-pub(crate) fn chat_for_upstream(
-    mut body: ChatCompletionRequest,
-    served: impl FnOnce(&str) -> Option<Arc<str>>,
-) -> ChatCompletionRequest {
-    upstream_profile(&body.model, served).normalize_chat_for_upstream(&mut body);
+/// request is committed to an HTTP upstream. The profile is the one request
+/// validation selected, from the model the client asked for.
+pub(crate) fn chat_for_upstream(mut body: ChatCompletionRequest) -> ChatCompletionRequest {
+    ProviderProfile::for_model(&body.model).normalize_chat_for_upstream(&mut body);
     body
 }
 
 /// The Responses request as the upstream reads it, mirroring
 /// [`chat_for_upstream`]: DeepSeek's effort aliases go out as their canonical
 /// levels for both HTTP routers.
-pub(crate) fn responses_for_upstream(
-    mut body: ResponsesRequest,
-    served: impl FnOnce(&str) -> Option<Arc<str>>,
-) -> ResponsesRequest {
-    upstream_profile(&body.model, served).normalize_responses_for_upstream(&mut body);
+pub(crate) fn responses_for_upstream(mut body: ResponsesRequest) -> ResponsesRequest {
+    ProviderProfile::for_model(&body.model).normalize_responses_for_upstream(&mut body);
     body
-}
-
-/// The profile a body goes out under: that of the model the worker registry
-/// says the requested name serves, where that model selects a profile, else
-/// the requested name's own. An alias that only a worker's model card declares
-/// is not in the profile registry ([`ProviderProfile::register_model_aliases`]),
-/// so `fast` or `gpt-4o` naming `deepseek-v4-pro` would otherwise reach a
-/// DeepSeek upstream under another profile, with its effort aliases unread. A
-/// vendor-named alias of a model whose own name selects none keeps the alias's
-/// profile.
-fn upstream_profile(
-    requested: &str,
-    served: impl FnOnce(&str) -> Option<Arc<str>>,
-) -> ProviderProfile {
-    served(requested)
-        .map(|served| ProviderProfile::for_model(&served))
-        .filter(|profile| *profile != ProviderProfile::Generic)
-        .unwrap_or_else(|| ProviderProfile::for_model(requested))
 }
 
 /// Rewrite the `model` field of an outbound request body.

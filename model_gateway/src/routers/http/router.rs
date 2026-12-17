@@ -4278,9 +4278,7 @@ impl RouterTrait for Router {
         self.route_typed_request(
             headers,
             Some(tenant_meta),
-            super::chat_for_upstream(Arc::unwrap_or_clone(body), |model| {
-                self.worker_registry.resolve_model_alias(model)
-            }),
+            super::chat_for_upstream(Arc::unwrap_or_clone(body)),
             "/v1/chat/completions",
             model_id,
         )
@@ -4346,9 +4344,7 @@ impl RouterTrait for Router {
         if let Err(response) = lower_responses_request_for_local_backend(&mut body) {
             return response;
         }
-        let body = super::responses_for_upstream(body, |model| {
-            self.worker_registry.resolve_model_alias(model)
-        });
+        let body = super::responses_for_upstream(body);
         self.route_typed_request(headers, Some(tenant_meta), body, "/v1/responses", model_id)
             .await
     }
@@ -11884,38 +11880,30 @@ mod tests {
         );
     }
 
-    /// DeepSeek's effort aliases go out as the levels its server reads, on the
-    /// Chat and Responses routes alike, also under a name that only the
-    /// worker's model card declares, whatever vendor that name suggests: the
-    /// profile registry knows no such alias, so the name is read as the model
-    /// it serves. Another vendor's model keeps the effort as sent.
     #[tokio::test]
-    async fn deepseek_effort_aliases_go_out_as_levels_under_card_aliases() {
-        const DEEPSEEK: &str = "deepseek-ai/DeepSeek-V4.1-Flash-1214";
+    async fn route_responses_aliases_deepseek_effort_before_forwarding() {
         let captured = Arc::new(parking_lot::Mutex::new(None::<Value>));
-        let respond = |seen: Arc<parking_lot::Mutex<Option<Value>>>| {
-            move |Json(payload): Json<Value>| {
+        let seen = Arc::clone(&captured);
+        let app = axum::Router::new().route(
+            "/v1/responses",
+            axum::routing::post(move |Json(payload): Json<Value>| {
                 let seen = Arc::clone(&seen);
                 async move {
                     *seen.lock() = Some(payload);
                     (
                         StatusCode::OK,
                         [(CONTENT_TYPE, "application/json")],
-                        serde_json::json!({ "id": "effort", "object": "response", "output": [] })
-                            .to_string(),
+                        serde_json::json!({
+                            "id": "resp_effort",
+                            "object": "response",
+                            "status": "completed",
+                            "output": []
+                        })
+                        .to_string(),
                     )
                 }
-            }
-        };
-        let app = axum::Router::new()
-            .route(
-                "/v1/responses",
-                axum::routing::post(respond(Arc::clone(&captured))),
-            )
-            .route(
-                "/v1/chat/completions",
-                axum::routing::post(respond(Arc::clone(&captured))),
-            );
+            }),
+        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         #[expect(
@@ -11926,23 +11914,12 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
 
-        let worker = BasicWorkerBuilder::new(format!("http://{addr}"))
-            .worker_type(WorkerType::Regular)
-            .health_config(no_health_check())
-            .models(vec![
-                ModelCard::new(DEEPSEEK)
-                    .with_alias("fast")
-                    .with_alias("gpt-4o"),
-                ModelCard::new("gpt-5.4"),
-            ])
-            .build();
-        let router = streaming_router(least_load_policy(), 1024 * 1024, vec![worker]);
+        let url = format!("http://{addr}");
+        let router = streaming_router(least_load_policy(), 1024 * 1024, vec![plain_worker(&url)]);
         let tenant = TenantRequestMeta::new(TenantKey::new("test-effort"));
-        for (model, served, expected) in [
-            (DEEPSEEK, DEEPSEEK, "max"),
-            ("fast", DEEPSEEK, "max"),
-            ("gpt-4o", DEEPSEEK, "max"),
-            ("gpt-5.4", "gpt-5.4", "ultra"),
+        for (model, expected) in [
+            ("deepseek-ai/DeepSeek-V4.1-Flash-1214", "max"),
+            ("gpt-5.4", "ultra"),
         ] {
             let req: ResponsesRequest = serde_json::from_value(serde_json::json!({
                 "model": model,
@@ -11953,24 +11930,9 @@ mod tests {
             let resp = router
                 .route_responses(None, &tenant, req, UNKNOWN_MODEL_ID)
                 .await;
-            assert_eq!(resp.status(), StatusCode::OK, "responses {model}");
-            let forwarded = captured.lock().take().expect("forwarded responses body");
-            assert_eq!(
-                forwarded["reasoning"]["effort"], expected,
-                "responses {model}"
-            );
-
-            let req: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
-                "model": model,
-                "messages": [{ "role": "user", "content": "hello" }],
-                "reasoning_effort": "ultra"
-            }))
-            .unwrap();
-            let resp = router.route_chat(None, &tenant, Arc::new(req), model).await;
-            assert_eq!(resp.status(), StatusCode::OK, "chat {model}");
-            let forwarded = captured.lock().take().expect("forwarded chat body");
-            assert_eq!(forwarded["model"], served, "chat {model}");
-            assert_eq!(forwarded["reasoning_effort"], expected, "chat {model}");
+            assert_eq!(resp.status(), StatusCode::OK, "{model}");
+            let forwarded = captured.lock().take().expect("forwarded body");
+            assert_eq!(forwarded["reasoning"]["effort"], expected, "{model}");
         }
     }
 }
