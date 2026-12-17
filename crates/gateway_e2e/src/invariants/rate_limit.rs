@@ -97,8 +97,39 @@ struct PolicyRateLimit {
     rpm: u64,
     burst_s: u64,
     shared: bool,
+    by_kind: bool,
     share: Share,
     all_bindings: bool,
+}
+
+impl PolicyRateLimit {
+    /// Matches `Admission::succeed` and `Limit::succeed` in `crates/grand_central`.
+    fn retained_across(&self, next: &Self) -> bool {
+        self.admission == next.admission
+            && self.index == next.index
+            && self.shared == next.shared
+            && self.by_kind == next.by_kind
+    }
+
+    fn unchanged_across(&self, next: &Self, share: Option<f64>, next_share: Option<f64>) -> bool {
+        self.retained_across(next)
+            && self.rpm == next.rpm
+            && self.burst_s == next.burst_s
+            && share.is_some()
+            && share == next_share
+    }
+}
+
+struct SpecInterval<'a> {
+    label: String,
+    prefix: String,
+    start_page: Option<&'a [Sample]>,
+    start_at: Duration,
+    end_page: &'a [Sample],
+    end_at: Duration,
+    limits: Vec<(PolicyRateLimit, Option<f64>)>,
+    routed: Routed,
+    tenants: BTreeSet<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -369,18 +400,24 @@ fn check_edited_policy_intervals(
     }
 
     let (gw_name, final_gw_page) = gateways[0];
-    let empty = Routed::default();
     let count = edits.len();
+    let mut intervals = Vec::with_capacity(count + 1);
     for interval_index in 0..=count {
         let spec = if interval_index == 0 {
             initial_spec
         } else {
             &parsed_specs[interval_index - 1]
         };
-        let limits = policy_rate_limits(spec);
-        if limits.is_empty() {
-            continue;
-        }
+        let label = if interval_index == 0 {
+            "startup spec".to_string()
+        } else {
+            format!(
+                "`{}` from step {}",
+                accepted_edits[interval_index - 1].1,
+                edits[interval_index - 1].step_index + 1
+            )
+        };
+        let prefix = format!("{label}: ");
         let step_start = if interval_index == 0 {
             0
         } else {
@@ -406,43 +443,306 @@ fn check_edited_policy_intervals(
                 edits[interval_index].before_at,
             )
         };
-        let interval_window = end_at.saturating_sub(start_at);
         let steps = step_start..step_end;
-        let traffic = script_traffic(cell, steps.clone(), tenant_cfg, fill);
-        let (_, by_gateway) = routed_intervals(cell, steps, seen, tenant_cfg, fill);
+        let mut traffic = script_traffic(cell, steps.clone(), tenant_cfg, fill);
+        let (_, mut by_gateway) = routed_intervals(cell, steps, seen, tenant_cfg, fill);
         let tenants = traffic
             .by_gateway_tenants
-            .get(gw_name)
-            .map_or(0, BTreeSet::len) as u64;
-        let routed = by_gateway.get(gw_name).unwrap_or(&empty);
-        for limit in &limits {
-            let gw_share = match limit.share.resolve(end_page) {
-                Ok(share) => Some(share),
-                Err(err) => {
-                    push_unique(findings, err);
-                    None
-                }
-            };
+            .remove(gw_name)
+            .unwrap_or_default();
+        let routed = by_gateway.remove(gw_name).unwrap_or_default();
+        let limits: Vec<(PolicyRateLimit, Option<f64>)> = policy_rate_limits(spec)
+            .into_iter()
+            .map(|limit| {
+                let gw_share = match limit.share.resolve(end_page) {
+                    Ok(share) => Some(share),
+                    Err(err) => {
+                        push_unique(findings, format!("{prefix}{err}"));
+                        None
+                    }
+                };
+                (limit, gw_share)
+            })
+            .collect();
+        intervals.push(SpecInterval {
+            label,
+            prefix,
+            start_page,
+            start_at,
+            end_page,
+            end_at,
+            limits,
+            routed,
+            tenants,
+        });
+    }
+
+    for interval in &intervals {
+        let interval_window = interval.end_at.saturating_sub(interval.start_at);
+        let tenants = interval.tenants.len() as u64;
+        for (limit, gw_share) in &interval.limits {
             check_policy_metric(
                 limit,
-                start_page,
-                end_page,
-                gw_share,
+                interval.start_page,
+                interval.end_page,
+                *gw_share,
                 interval_window,
                 tenants,
-                "",
+                &interval.prefix,
                 findings,
             );
-            if limit.all_bindings {
-                if let Some(share) = gw_share {
-                    check_policy_windows(limit, start_page, end_page, share, routed, "", findings);
+        }
+    }
+
+    // Retained limits share counter state across compatible edits, so their counters cannot drop.
+    for (edit_index, edit) in edits.iter().enumerate() {
+        for (prev, _) in &intervals[edit_index].limits {
+            let Some((next, _)) = intervals[edit_index + 1]
+                .limits
+                .iter()
+                .find(|(cand, _)| prev.retained_across(cand))
+            else {
+                continue;
+            };
+            for result in ["no-tenant", "past-bound", "passed"] {
+                let Some(before) =
+                    rate_limit_metric(&edit.before_page, &prev.admission, prev.index, result)
+                        .filter(|v| v.is_finite())
+                else {
+                    continue;
+                };
+                let Some(after) =
+                    rate_limit_metric(&edit.after_page, &next.admission, next.index, result)
+                        .filter(|v| v.is_finite())
+                else {
+                    continue;
+                };
+                if after < before {
+                    findings.push(format!(
+                        "{}rate limit: admission `{}` rate_limit `{}` {result} decreased across \
+                         spec edit from {before} to {after}",
+                        intervals[edit_index + 1].prefix,
+                        next.admission,
+                        next.index
+                    ));
                 }
             }
         }
     }
+
+    let keys: BTreeSet<(String, usize)> = intervals
+        .iter()
+        .flat_map(|interval| {
+            interval
+                .limits
+                .iter()
+                .map(|(limit, _)| (limit.admission.clone(), limit.index))
+        })
+        .collect();
+    for (admission, index) in keys {
+        let mut cursor = 0;
+        while cursor < intervals.len() {
+            let Some((limit, share)) = find_limit(&intervals[cursor], &admission, index) else {
+                cursor += 1;
+                continue;
+            };
+            let run_start = cursor;
+            let mut run_end = cursor;
+            while run_end + 1 < intervals.len() {
+                let Some((next, next_share)) =
+                    find_limit(&intervals[run_end + 1], &admission, index)
+                else {
+                    break;
+                };
+                if !limit.unchanged_across(next, share, next_share) {
+                    break;
+                }
+                run_end += 1;
+            }
+            if let Some(share) = share {
+                check_unchanged_run(
+                    &intervals, &edits, limit, share, run_start, run_end, findings,
+                );
+            }
+            cursor = run_end + 1;
+        }
+    }
+}
+
+fn find_limit<'a>(
+    interval: &'a SpecInterval<'_>,
+    admission: &str,
+    index: usize,
+) -> Option<(&'a PolicyRateLimit, Option<f64>)> {
+    interval
+        .limits
+        .iter()
+        .find(|(limit, _)| limit.admission == admission && limit.index == index)
+        .map(|(limit, share)| (limit, *share))
+}
+
+fn passed_delta(
+    intervals: &[SpecInterval<'_>],
+    limit: &PolicyRateLimit,
+    start_idx: usize,
+    end_idx: usize,
+) -> Option<f64> {
+    let end = rate_limit_metric(
+        intervals[end_idx].end_page,
+        &limit.admission,
+        limit.index,
+        "passed",
+    )
+    .filter(|v| v.is_finite())?;
+    let start = match intervals[start_idx].start_page {
+        Some(page) => rate_limit_metric(page, &limit.admission, limit.index, "passed")
+            .filter(|v| v.is_finite())?,
+        None => 0.0,
+    };
+    (end >= start).then_some(end - start)
+}
+
+fn check_unchanged_run(
+    intervals: &[SpecInterval<'_>],
+    edits: &[&SpecEdit],
+    limit: &PolicyRateLimit,
+    share: f64,
+    run_start: usize,
+    run_end: usize,
+    findings: &mut Vec<String>,
+) {
+    // Check cross-edit counter deltas over every spanning sub-range of the unchanged run.
+    for l in run_start..run_end {
+        for r in (l + 1)..=run_end {
+            let Some(passed) = passed_delta(intervals, limit, l, r) else {
+                continue;
+            };
+            if passed_delta(intervals, limit, l + 1, r).is_some_and(|shorter| passed <= shorter)
+                || passed_delta(intervals, limit, l, r - 1).is_some_and(|shorter| passed <= shorter)
+            {
+                continue;
+            }
+            let span_window = intervals[r].end_at.saturating_sub(intervals[l].start_at);
+            let tenants = if limit.shared {
+                0
+            } else {
+                intervals[l..=r]
+                    .iter()
+                    .flat_map(|interval| interval.tenants.iter())
+                    .collect::<BTreeSet<_>>()
+                    .len() as u64
+            };
+            let prefix = format!("{}..{}: ", intervals[l].label, intervals[r].label);
+            check_passed_bound(
+                limit,
+                passed,
+                share,
+                span_window,
+                tenants,
+                &prefix,
+                findings,
+            );
+        }
+    }
+
+    if limit.shared {
+        check_pooled_windows(intervals, limit, share, run_start, run_end, findings);
+        return;
+    }
+
+    // For per-tenant limits, pool only maximal contiguous sub-runs with zero uncounted requests.
+    let mut sub_start: Option<usize> = None;
+    for k in run_start..=run_end {
+        let interval_clean = zero_uncounted(intervals[k].start_page, intervals[k].end_page, limit);
+        if !interval_clean {
+            if let Some(s) = sub_start.take() {
+                check_pooled_windows(intervals, limit, share, s, k - 1, findings);
+            }
+            continue;
+        }
+        if let Some(s) = sub_start {
+            let edit_clean = zero_uncounted(
+                Some(edits[k - 1].before_page.as_slice()),
+                &edits[k - 1].after_page,
+                limit,
+            );
+            if !edit_clean {
+                check_pooled_windows(intervals, limit, share, s, k - 1, findings);
+                sub_start = Some(k);
+            }
+        } else {
+            sub_start = Some(k);
+        }
+    }
+    if let Some(s) = sub_start {
+        check_pooled_windows(intervals, limit, share, s, run_end, findings);
+    }
+}
+
+fn check_pooled_windows(
+    intervals: &[SpecInterval<'_>],
+    limit: &PolicyRateLimit,
+    share: f64,
+    start_idx: usize,
+    end_idx: usize,
+    findings: &mut Vec<String>,
+) {
+    let all_bindings = |interval: &SpecInterval<'_>| {
+        find_limit(interval, &limit.admission, limit.index).is_some_and(|(l, _)| l.all_bindings)
+    };
+    if start_idx == end_idx {
+        if all_bindings(&intervals[start_idx]) {
+            check_policy_windows(
+                limit,
+                intervals[start_idx].start_page,
+                intervals[start_idx].end_page,
+                share,
+                &intervals[start_idx].routed,
+                &intervals[start_idx].prefix,
+                findings,
+            );
+        }
+        return;
+    }
+    let mut pooled = Routed::default();
+    for interval in &intervals[start_idx..=end_idx] {
+        if !all_bindings(interval) {
+            continue;
+        }
+        pooled.all.extend_from_slice(&interval.routed.all);
+        for (tenant, spans) in &interval.routed.by_tenant {
+            pooled
+                .by_tenant
+                .entry(tenant.clone())
+                .or_default()
+                .extend_from_slice(spans);
+        }
+    }
+    if pooled.all.is_empty() {
+        return;
+    }
+    let prefix = format!(
+        "{}..{}: ",
+        intervals[start_idx].label, intervals[end_idx].label
+    );
+    check_policy_windows(
+        limit,
+        intervals[start_idx].start_page,
+        intervals[end_idx].end_page,
+        share,
+        &pooled,
+        &prefix,
+        findings,
+    );
 }
 
 fn policy_rate_limits(spec: &Value) -> Vec<PolicyRateLimit> {
+    const KIND_FIELDS: [&str; 4] = [
+        "output_tokens_per_minute",
+        "uncached_tokens_per_minute",
+        "cached_tokens_per_minute",
+        "input_tokens_per_minute",
+    ];
     let bindings = spec["bindings"].as_array();
     let mut out = Vec::new();
     for (name, admission) in bound_admissions(spec) {
@@ -464,12 +764,16 @@ fn policy_rate_limits(spec: &Value) -> Vec<PolicyRateLimit> {
             let shared = limit["shared"]
                 .as_bool()
                 .unwrap_or_else(|| limit["by"].as_str() == Some("admission"));
+            let by_kind = KIND_FIELDS
+                .iter()
+                .any(|field| limit[field].as_u64().is_some());
             out.push(PolicyRateLimit {
                 admission: name.to_string(),
                 index,
                 rpm,
                 burst_s: limit["burst_s"].as_u64().unwrap_or(60),
                 shared,
+                by_kind,
                 share,
                 all_bindings,
             });
@@ -811,6 +1115,18 @@ fn check_policy_metric(
     let Some(share) = share else {
         return;
     };
+    check_passed_bound(limit, passed, share, window, tenants, prefix, findings);
+}
+
+fn check_passed_bound(
+    limit: &PolicyRateLimit,
+    passed: f64,
+    share: f64,
+    window: Duration,
+    tenants: u64,
+    prefix: &str,
+    findings: &mut Vec<String>,
+) {
     let per_bucket = max_admitted(limit.rpm, share, limit.burst_s, window.as_secs_f64());
     let allowed = if limit.shared {
         per_bucket

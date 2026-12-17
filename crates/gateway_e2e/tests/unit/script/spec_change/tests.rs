@@ -266,3 +266,120 @@ async fn a_spec_change_fails_on_timeout_missing_metrics_and_failed_open_request(
         "`held`: open request 1 ended with status 503"
     );
 }
+
+#[tokio::test]
+async fn an_accepted_spec_captures_a_fresh_post_apply_snapshot_for_the_same_generation() {
+    let page_with = |generation: u64, applied: u64, extra: &str| {
+        let body = format!(
+            "smg_policy_spec_generation {generation}\n\
+             smg_policy_spec_apply_total{{result=\"applied\"}} {applied}\n\
+             smg_policy_spec_apply_total{{result=\"rejected\"}} 0\n\
+             {extra}"
+        );
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\n\
+             connection: close\r\n\r\n{body}",
+            body.len()
+        )
+    };
+    let new_row =
+        "smg_policy_admission_rate_limit_requests_total{admission=\"rpm\",rate_limit=\"0\",result=\"passed\"} 0\n";
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join(SPEC_FILE), b"old spec\n").unwrap();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&reads);
+    // Read 0: baseline gen 1; read 1: gen 2 already visible while admissions still came from gen 1;
+    // read 2: fresh scrape at gen 2 containing the newly added rate-limit row.
+    let page = move |read: usize| {
+        seen.fetch_max(read + 1, Ordering::SeqCst);
+        match read {
+            0 => page_with(1, 1, ""),
+            1 => page_with(2, 2, ""),
+            _ => page_with(2, 2, new_row),
+        }
+    };
+    let mut bed = bed_of(&[]);
+    *metrics_of(&mut bed) = format!("{}/metrics", writing(page));
+    with_spec(
+        &mut bed,
+        dir.path().to_path_buf(),
+        "spec-2.yaml",
+        b"new spec\n",
+    );
+    let change = SpecChange {
+        file: "spec-2.yaml".to_string(),
+        refused: false,
+    };
+    let client = http::client().unwrap();
+    let mut open = JoinSet::new();
+    let edit = run_within(
+        &change,
+        1,
+        Duration::from_secs(5),
+        Instant::now(),
+        &mut bed,
+        &client,
+        &mut open,
+    )
+    .await
+    .unwrap()
+    .expect("accepted spec edit returns snapshots");
+    let labels = BTreeMap::from([
+        ("admission".to_string(), "rpm".to_string()),
+        ("rate_limit".to_string(), "0".to_string()),
+        ("result".to_string(), "passed".to_string()),
+    ]);
+    assert_eq!(
+        metrics::sum(
+            &edit.after_page,
+            "smg_policy_admission_rate_limit_requests_total",
+            &labels,
+        ),
+        Some(0.0),
+        "post-edit snapshot must come from a fresh scrape after generation/applied advance"
+    );
+    assert!(reads.load(Ordering::SeqCst) >= 3);
+
+    // If the generation advances again between confirmation and the fresh scrape, keep scraping
+    // until two consecutive reads agree on the same passing generation.
+    let mut bed = bed_of(&[]);
+    *metrics_of(&mut bed) = format!(
+        "{}/metrics",
+        writing(move |read| match read {
+            0 => page_with(1, 1, ""),
+            1 => page_with(2, 2, ""),
+            2 => page_with(3, 3, ""),
+            _ => page_with(3, 3, new_row),
+        })
+    );
+    with_spec(
+        &mut bed,
+        dir.path().to_path_buf(),
+        "spec-2.yaml",
+        b"new spec\n",
+    );
+    let edit = run_within(
+        &change,
+        1,
+        Duration::from_secs(5),
+        Instant::now(),
+        &mut bed,
+        &client,
+        &mut open,
+    )
+    .await
+    .unwrap()
+    .expect("accepted spec edit returns snapshots");
+    assert_eq!(
+        metrics::sum(&edit.after_page, SPEC_GENERATION, &BTreeMap::new()),
+        Some(3.0)
+    );
+    assert_eq!(
+        metrics::sum(
+            &edit.after_page,
+            "smg_policy_admission_rate_limit_requests_total",
+            &labels,
+        ),
+        Some(0.0)
+    );
+}

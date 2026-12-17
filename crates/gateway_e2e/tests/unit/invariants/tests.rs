@@ -2434,11 +2434,14 @@ bindings:
     );
     assert_eq!(findings.len(), 2, "{findings:?}");
     assert!(
-        findings[0].contains("passed 2") && findings[0].contains("above the limit's 1"),
+        findings[0].starts_with("`lower.yaml` from step 2: ")
+            && findings[0].contains("passed 2")
+            && findings[0].contains("above the limit's 1"),
         "{findings:?}"
     );
     assert!(
-        findings[1].contains("routed 2 requests")
+        findings[1].starts_with("`lower.yaml` from step 2: ")
+            && findings[1].contains("routed 2 requests")
             && findings[1].contains("above the window limit of 1"),
         "{findings:?}"
     );
@@ -2497,8 +2500,14 @@ bindings:
         &fill,
     );
     assert_eq!(findings.len(), 2, "{findings:?}");
-    assert!(findings[0].contains("passed 3"), "{findings:?}");
-    assert!(findings[1].contains("routed 3 requests"), "{findings:?}");
+    assert!(
+        findings[0].starts_with("startup spec: ") && findings[0].contains("passed 3"),
+        "{findings:?}"
+    );
+    assert!(
+        findings[1].starts_with("startup spec: ") && findings[1].contains("routed 3 requests"),
+        "{findings:?}"
+    );
 
     // A missing SpecEdit snapshot is reported as a finding rather than silently skipped.
     let missing_edit = rate_limit::check_loaded(
@@ -2729,10 +2738,12 @@ fn non_ascii_direct_tenant_header_falls_back_to_ip_without_hiding_request_id_pre
     assert!(findings[1].contains("for tenant `ip`"), "{findings:?}");
 
     // An unreadable request-ID header still counts as present and wins ID selection, leaving
-    // `x-smg-tenant-id: blue` untouched so two requests share `header:blue`.
+    // `x-smg-tenant-id: blue team` untouched. Because `blue team` contains a space, it is valid as
+    // a direct tenant header but invalid as an inbound request ID, so skipping the unreadable
+    // `x-request-id` would instead generate distinct tenants and miss the violation.
     let unreadable_id = rate_cell(
         "gateway: { args: [--trust-tenant-header, --request-id-headers, x-request-id, x-smg-tenant-id] }",
-        "  - send: { as: both, count: 2, headers: { x-request-id: \"bad\\u00a0\", x-smg-tenant-id: blue } }",
+        "  - send: { as: both, count: 2, headers: { x-request-id: \"bad\\u00a0\", x-smg-tenant-id: \"blue team\" } }",
         "  - answers: { of: both, status: 200 }",
     );
     let unreadable_seen = Seen {
@@ -2760,7 +2771,279 @@ fn non_ascii_direct_tenant_header_falls_back_to_ip_without_hiding_request_id_pre
         "{findings:?}"
     );
     assert!(
-        findings[1].contains("for tenant `header:blue`"),
+        findings[1].contains("for tenant `header:blue team`"),
         "{findings:?}"
     );
+}
+
+#[test]
+fn unchanged_retained_rate_limit_across_spec_edit_preserves_cumulative_checks() {
+    let startup_spec = br#"
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    pick: round-robin
+admissions:
+  rpm:
+    rate_limits:
+      - shared: true
+        requests_per_minute: 1
+        mode: enforce
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: rpm
+"#;
+    let picker_only_spec = br#"
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    pick: random
+admissions:
+  rpm:
+    rate_limits:
+      - shared: true
+        requests_per_minute: 1
+        mode: enforce
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: rpm
+"#;
+    let cell = rate_cell(
+        "",
+        "  - send: { as: before, count: 1 }\n  - spec: { file: picker-only.yaml }\n  - send: { as: after, count: 1 }",
+        "  - answers: { of: before, status: 200 }\n  - answers: { of: after, status: 200 }",
+    );
+    let loaded = Loaded {
+        name: "spec/picker-only".to_string(),
+        dir: PathBuf::new(),
+        cell,
+        spec_text: startup_spec.to_vec(),
+        specs: BTreeMap::from([("picker-only.yaml".to_string(), picker_only_spec.to_vec())]),
+    };
+    let fill = |text: &str, _: u32| text.to_string();
+    let page_of = |passed: u64| {
+        let mut page = vec![sample("smg_policy_hosts", &[], 0.0)];
+        page.extend(rl_rows("rpm", "0", passed as f64));
+        page
+    };
+
+    // One admission on each side of a picker-only edit 2 s apart violates 1 RPM in both counter
+    // and sliding-window checks.
+    let edit_retained = script::SpecEdit {
+        step_index: 1,
+        before_page: page_of(1),
+        before_at: Duration::from_millis(1_000),
+        after_page: page_of(1),
+        after_at: Duration::from_millis(1_050),
+    };
+    let seen = Seen {
+        answers: BTreeMap::from([
+            ("before".to_string(), vec![timed_answer(Some("a"), 0, 10)]),
+            (
+                "after".to_string(),
+                vec![timed_answer(Some("a"), 2_000, 2_010)],
+            ),
+        ]),
+        spec_edits: vec![edit_retained.clone()],
+        ..Seen::default()
+    };
+    let findings = rate_limit::check_loaded(
+        &loaded,
+        &seen,
+        &[("gateway", &page_of(2))],
+        Duration::from_millis(2_100),
+        None,
+        &fill,
+    );
+    assert_eq!(findings.len(), 2, "{findings:?}");
+    assert!(
+        findings[0].contains("passed 2") && findings[0].contains("above the limit's 1"),
+        "{findings:?}"
+    );
+    assert!(
+        findings[1].contains("routed 2 requests")
+            && findings[1].contains("above the window limit of 1"),
+        "{findings:?}"
+    );
+
+    // Admissions >60 s apart across the same picker-only edit stay legal.
+    let legal_seen = Seen {
+        answers: BTreeMap::from([
+            ("before".to_string(), vec![timed_answer(Some("a"), 0, 10)]),
+            (
+                "after".to_string(),
+                vec![timed_answer(Some("a"), 65_000, 65_010)],
+            ),
+        ]),
+        spec_edits: vec![edit_retained],
+        ..Seen::default()
+    };
+    let findings = rate_limit::check_loaded(
+        &loaded,
+        &legal_seen,
+        &[("gateway", &page_of(2))],
+        Duration::from_millis(66_000),
+        None,
+        &fill,
+    );
+    assert!(findings.is_empty(), "{findings:?}");
+
+    // A counter reset across a retained edit (`1 -> 0`) is caught even when each interval alone
+    // reports delta 1.
+    let reset_seen = Seen {
+        answers: BTreeMap::from([
+            ("before".to_string(), vec![timed_answer(Some("a"), 0, 10)]),
+            (
+                "after".to_string(),
+                vec![timed_answer(Some("a"), 2_000, 2_010)],
+            ),
+        ]),
+        spec_edits: vec![script::SpecEdit {
+            step_index: 1,
+            before_page: page_of(1),
+            before_at: Duration::from_millis(1_000),
+            after_page: page_of(0),
+            after_at: Duration::from_millis(1_050),
+        }],
+        ..Seen::default()
+    };
+    let findings = rate_limit::check_loaded(
+        &loaded,
+        &reset_seen,
+        &[("gateway", &page_of(1))],
+        Duration::from_millis(2_100),
+        None,
+        &fill,
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.contains("decreased across spec edit")),
+        "{findings:?}"
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.contains("routed 2 requests") && f.contains("above the window limit of 1")),
+        "{findings:?}"
+    );
+
+    // Changing from plain to by-kind (`output_tokens_per_minute`) legally starts fresh state in
+    // Grand Central (`Limit::succeed` checks `by` and `by_kind`), so 1 admission on each side with
+    // reset counter produces no finding.
+    let by_kind_spec = br#"
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    pick: random
+admissions:
+  rpm:
+    rate_limits:
+      - shared: true
+        requests_per_minute: 1
+        output_tokens_per_minute: 1000
+        mode: enforce
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: rpm
+"#;
+    let by_kind_loaded = Loaded {
+        specs: BTreeMap::from([("picker-only.yaml".to_string(), by_kind_spec.to_vec())]),
+        ..loaded
+    };
+    let findings = rate_limit::check_loaded(
+        &by_kind_loaded,
+        &reset_seen,
+        &[("gateway", &page_of(1))],
+        Duration::from_millis(2_100),
+        None,
+        &fill,
+    );
+    assert!(
+        findings.is_empty(),
+        "by_kind slot change resets state legally: {findings:?}"
+    );
+
+    // Per-tenant unchanged limit across an edit flags the same tenant while allowing distinct ones.
+    let tenant_startup = br#"
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    pick: round-robin
+admissions:
+  rpm:
+    rate_limits:
+      - by: tenant
+        requests_per_minute: 1
+        mode: enforce
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: rpm
+"#;
+    let tenant_edit = br#"
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    pick: random
+admissions:
+  rpm:
+    rate_limits:
+      - by: tenant
+        requests_per_minute: 1
+        mode: enforce
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: rpm
+"#;
+    let same_tenant = Loaded {
+        name: "spec/tenant-same".to_string(),
+        dir: PathBuf::new(),
+        cell: rate_cell(
+            "gateway: { args: [--trust-tenant-header] }",
+            "  - send: { as: before, count: 1, headers: { x-smg-tenant-id: alpha } }\n  - spec: { file: picker-only.yaml }\n  - send: { as: after, count: 1, headers: { x-smg-tenant-id: alpha } }",
+            "  - answers: { of: before, status: 200 }\n  - answers: { of: after, status: 200 }",
+        ),
+        spec_text: tenant_startup.to_vec(),
+        specs: BTreeMap::from([("picker-only.yaml".to_string(), tenant_edit.to_vec())]),
+    };
+    let findings = rate_limit::check_loaded(
+        &same_tenant,
+        &seen,
+        &[("gateway", &page_of(2))],
+        Duration::from_millis(2_100),
+        None,
+        &fill,
+    );
+    assert_eq!(findings.len(), 2, "{findings:?}");
+    assert!(
+        findings[0].contains("passed 2") && findings[0].contains("at most 1 tenant(s)"),
+        "{findings:?}"
+    );
+    assert!(
+        findings[1].contains("for tenant `header:alpha`"),
+        "{findings:?}"
+    );
+
+    let distinct_tenants = Loaded {
+        cell: rate_cell(
+            "gateway: { args: [--trust-tenant-header] }",
+            "  - send: { as: before, count: 1, headers: { x-smg-tenant-id: alpha } }\n  - spec: { file: picker-only.yaml }\n  - send: { as: after, count: 1, headers: { x-smg-tenant-id: beta } }",
+            "  - answers: { of: before, status: 200 }\n  - answers: { of: after, status: 200 }",
+        ),
+        ..same_tenant
+    };
+    let findings = rate_limit::check_loaded(
+        &distinct_tenants,
+        &seen,
+        &[("gateway", &page_of(2))],
+        Duration::from_millis(2_100),
+        None,
+        &fill,
+    );
+    assert!(findings.is_empty(), "{findings:?}");
 }
