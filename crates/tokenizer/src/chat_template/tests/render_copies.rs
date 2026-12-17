@@ -1,0 +1,311 @@
+use std::{thread, time::Duration};
+
+use super::*;
+
+fn apply_owned(
+    state: &ChatTemplateState,
+    messages: &[JsonValue],
+    params: ChatTemplateParams,
+) -> Result<String> {
+    state
+        .apply_messages(Cow::Owned(messages.to_vec()), params)
+        .map(|(s, _)| s)
+}
+
+fn render_with_mode(
+    template: &str,
+    messages: &[JsonValue],
+    params: ChatTemplateParams,
+    owned: bool,
+) -> Result<String> {
+    let state = ChatTemplateState::new(Some(template.to_owned()))?;
+    if owned {
+        apply_owned(&state, messages, params)
+    } else {
+        state.apply(messages, params)
+    }
+}
+
+/// Checks every observable template property of a filter's result.
+#[test]
+fn zero_copy_filters_preserve_value_semantics_and_python_edges() {
+    let probe = concat!(
+        "{% macro check(v) %}",
+        "{{ v is string }}|{{ v is safe }}|{{ v | length }}|",
+        "{{ 'T' if v else 'F' }}|{{ v | tojson }}|{{ '[' ~ v ~ ']' }}",
+        "{% endmacro %}",
+        "{{ check(messages[0].content | trim) }}\n",
+        "{{ check(messages[0].content | trim('xy')) }}\n",
+        "{{ check(messages[0].content | trim('abcdefghijklmnopqrst')) }}\n",
+        "{{ check(messages[0].content | trim('')) }}\n",
+        "{{ check(messages[0].content | replace('missing', 'Z')) }}\n",
+        "{{ check(messages[0].content | replace('a', 'a')) }}\n",
+        "{{ check(messages[0].content | replace('a', 'Z', 0)) }}\n",
+        "{{ check(messages[0].content | replace('a', 'Z', -1)) }}\n",
+        "{{ check(messages[0].content | replace('a', 'Z', 1)) }}\n",
+        "{{ check(messages[0].content | replace('', '-')) }}\n",
+        "{{ check(messages[0].content | replace('', '-', 2)) }}\n",
+        "{{ check(messages[0].content | upper) }}\n",
+        "{{ check(messages[0].content | lower) }}\n",
+        "{{ check(messages[0].items | join(',')) }}\n",
+        "{{ check(messages[0].attrs | join(':', attribute='0.k')) }}\n",
+        "{% autoescape true %}{{ (messages[0].html | safe) | trim }}|",
+        "{{ (messages[0].html | safe) | upper }}|",
+        "{{ (messages[0].html | safe) | lower }}|",
+        "{{ (messages[0].html | safe) | replace('z', 'y') }}|",
+        "{{ [messages[0].html | safe] | join(',') }}{% endautoescape %}",
+    );
+
+    let cases: &[JsonValue] = &[
+        serde_json::json!({
+            "role": "user", "content": "HELLO_123", "items": ["only"],
+            "attrs": [[{"k": "solo"}]], "html": "<b>"
+        }),
+        serde_json::json!({
+            "role": "user", "content": "already_lower_123", "items": [],
+            "attrs": [], "html": "<B>"
+        }),
+        serde_json::json!({
+            "role": "user", "content": "  xabacay  ", "items": [1, true, {"a": 2}],
+            "attrs": [[{"k": "p"}], [{"k": 7}]], "html": "<a>"
+        }),
+        serde_json::json!({
+            "role": "user", "content": "straße İSTANBUL ΟΣ", "items": [42],
+            "attrs": [[{"k": "x"}]], "html": "<i>"
+        }),
+        serde_json::json!({
+            "role": "user", "content": [1, "a"], "items": ["x", "y"],
+            "attrs": [[{"k": "m"}], [{"k": "n"}]], "html": "<p>"
+        }),
+    ];
+
+    for msg in cases {
+        let borrowed = render_with_mode(
+            probe,
+            std::slice::from_ref(msg),
+            ChatTemplateParams::default(),
+            false,
+        )
+        .unwrap();
+        let owned = render_with_mode(
+            probe,
+            std::slice::from_ref(msg),
+            ChatTemplateParams::default(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(borrowed, owned);
+    }
+
+    let edge_msg = [serde_json::json!({
+        "role": "user",
+        "content": "straße İSTANBUL ΟΣ",
+        "items": ["solo"],
+        "attrs": [[{"k": "a"}], [{"k": "b"}]],
+        "html": "<b>"
+    })];
+    let rendered = render_with_mode(probe, &edge_msg, ChatTemplateParams::default(), true).unwrap();
+    let lines: Vec<&str> = rendered.lines().collect();
+    assert!(lines[11].contains("STRASSE"), "{}", lines[11]);
+    assert!(lines[12].contains("i\u{307}stanbul"), "{}", lines[12]);
+    assert!(lines[12].contains("ος"), "{}", lines[12]);
+    assert_eq!(
+        lines[15],
+        "&lt;b&gt;|&lt;B&gt;|&lt;b&gt;|&lt;b&gt;|&lt;b&gt;"
+    );
+
+    let rep_tmpl = "{{ 'ab' | replace('', '-') }}|{{ 'ab' | replace('', '-', 2) }}|\
+                    {{ 'aaa' | replace('a', 'b', -1) }}|{{ 'aaa' | replace('a', 'b', 0) }}";
+    assert_eq!(
+        render_with_mode(rep_tmpl, &edge_msg, ChatTemplateParams::default(), true).unwrap(),
+        "-a-b-|-a-b|bbb|aaa"
+    );
+
+    let plain = Value::from("HELLO");
+    assert!(!python_trim_filter(plain.clone(), None).is_safe());
+    assert_eq!(python_trim_filter(plain.clone(), None), plain);
+    assert_eq!(python_upper_filter(plain.clone()), plain);
+    assert_eq!(
+        python_lower_filter(Value::from("hello")),
+        Value::from("hello")
+    );
+    assert_eq!(python_upper_filter(Value::from("ß")), Value::from("SS"));
+    assert_eq!(
+        python_lower_filter(Value::from("İ")),
+        Value::from("i\u{307}")
+    );
+    assert_eq!(python_lower_filter(Value::from("ΟΣ")), Value::from("ος"));
+    assert!(!python_trim_filter(Value::from_safe_string("HELLO".to_owned()), None).is_safe());
+}
+
+/// `strftime_now` reads the clock per render and preserves injected clocks and format errors.
+#[test]
+fn strftime_now_reads_clock_on_call_and_preserves_errors() {
+    let state =
+        ChatTemplateState::new(Some("{{ strftime_now('%Y-%m-%d %H:%M:%S') }}".to_owned())).unwrap();
+    let msg = [serde_json::json!({"role": "user", "content": "hi"})];
+
+    let t1 = DateTime::parse_from_rfc3339("2026-01-02T03:04:05+00:00").unwrap();
+    let t2 = DateTime::parse_from_rfc3339("2026-06-07T08:09:10+00:00").unwrap();
+    let p1 = ChatTemplateParams {
+        now: Some(t1),
+        ..Default::default()
+    };
+    let p2 = ChatTemplateParams {
+        now: Some(t2),
+        ..Default::default()
+    };
+    assert_eq!(state.apply(&msg, p1).unwrap(), "2026-01-02 03:04:05");
+    assert_eq!(
+        apply_owned(&state, &msg, p2).unwrap(),
+        "2026-06-07 08:09:10"
+    );
+
+    let r1 = state.apply(&msg, ChatTemplateParams::default()).unwrap();
+    thread::sleep(Duration::from_millis(1100));
+    let r2 = apply_owned(&state, &msg, ChatTemplateParams::default()).unwrap();
+    assert_ne!(r1, r2, "strftime_now must read the clock per render");
+
+    let bad = ChatTemplateState::new(Some("{{ strftime_now('%Q') }}".to_owned())).unwrap();
+    let err_b = bad.apply(&msg, ChatTemplateParams::default()).unwrap_err();
+    let err_o = apply_owned(&bad, &msg, ChatTemplateParams::default()).unwrap_err();
+    assert_eq!(err_b.to_string(), err_o.to_string());
+    assert!(err_o
+        .to_string()
+        .contains("strftime_now: \"%Q\" is not a valid strftime format"));
+}
+
+/// Output buffer hint bounds tiny, large, and overflow inputs while keeping `RenderedLength`.
+#[test]
+fn rendered_buffer_hint_bounds_tiny_large_and_overflow_inputs() {
+    assert_eq!(rendered_buffer_hint(150, 20), 150);
+    assert_eq!(rendered_buffer_hint(0, 128), 128);
+    assert_eq!(
+        rendered_buffer_hint(RENDERED_LENGTH_CAP, 102_400),
+        102_400 + LARGE_INPUT_SLACK
+    );
+    assert_eq!(
+        rendered_buffer_hint(0, 100 * 1024 * 1024),
+        RENDERED_INPUT_CAP
+    );
+    assert_eq!(rendered_buffer_hint(0, usize::MAX), RENDERED_INPUT_CAP);
+
+    let state = ChatTemplateState::new(Some("{{ messages[0].content }}".to_owned())).unwrap();
+    let big = [serde_json::json!({"role": "user", "content": "x".repeat(100_000)})];
+    let out = apply_owned(&state, &big, ChatTemplateParams::default()).unwrap();
+    assert_eq!(out.len(), 100_000);
+    assert_eq!(state.output_len.hint(), RENDERED_LENGTH_CAP);
+}
+
+/// Nested content parts, tool calls, numbers, nulls, and >16-key maps match `from_serialize`.
+#[test]
+fn nested_owned_and_borrowed_values_match_from_serialize() {
+    let mut big_args = serde_json::Map::new();
+    for i in 0..20 {
+        big_args.insert(format!("k{i:02}"), JsonValue::from(i as i64));
+    }
+    let msg = serde_json::json!({
+        "role": "assistant",
+        "content": [
+            {"type": "text", "text": "hello \"world\"\nline2"},
+            {"type": "meta", "n_u64": u64::MAX, "n_i64": -9_007_199_254_740_993i64,
+             "n_f": 1e-5, "n_zero": 0.0, "flag": true, "empty": null}
+        ],
+        "tool_calls": [{
+            "id": "call_1",
+            "type": "function",
+            "function": {
+                "name": "lookup",
+                "arguments": {"b": 2, "a": [1, null, false], "big": JsonValue::Object(big_args)}
+            }
+        }]
+    });
+
+    let tmpl = concat!(
+        "{% set m = messages[0] %}",
+        "keys={{ m.content[1] | list | tojson }}\n",
+        "rev={{ m.content[1] | list | reverse | list | tojson }}\n",
+        "def={{ m.content[1].missing is defined }}|{{ m.content[1].empty is none }}\n",
+        "nums={{ m.content[1].n_u64 }}|{{ m.content[1].n_i64 }}|{{ m.content[1].n_f }}|{{ m.content[1].n_zero }}\n",
+        "json={{ m.tool_calls | tojson }}\n",
+        "sorted={{ m.tool_calls | tojson(sort_keys=true, ensure_ascii=true) }}\n",
+        "big={{ m.tool_calls[0].function.arguments.big.k19 }}|{{ m.tool_calls[0].function.arguments.big | length }}",
+    );
+    let state = ChatTemplateState::new(Some(tmpl.to_owned())).unwrap();
+    let env = state.env.as_ref().unwrap();
+    let via_serialize = render_values(
+        env,
+        vec![Value::from_serialize(&msg)],
+        ChatTemplateParams::default(),
+        &state.output_len,
+    )
+    .unwrap()
+    .0;
+    let via_borrowed = state
+        .apply(std::slice::from_ref(&msg), ChatTemplateParams::default())
+        .unwrap();
+    let via_owned = apply_owned(
+        &state,
+        std::slice::from_ref(&msg),
+        ChatTemplateParams::default(),
+    )
+    .unwrap();
+    assert_eq!(via_borrowed, via_serialize);
+    assert_eq!(via_owned, via_serialize);
+}
+
+/// Template refusals, undefined failures, and wrong-type filter errors match across entries.
+#[test]
+fn errors_keep_exact_variant_and_message_across_entries() {
+    let msg = [serde_json::json!({"role": "user", "content": "hi"})];
+
+    let ref_state =
+        ChatTemplateState::new(Some("{{ raise_exception('bad role') }}".to_owned())).unwrap();
+    for owned in [false, true] {
+        let err = if owned {
+            apply_owned(&ref_state, &msg, ChatTemplateParams::default())
+        } else {
+            ref_state.apply(&msg, ChatTemplateParams::default())
+        }
+        .unwrap_err();
+        assert!(
+            err.is::<TemplateRefusal>(),
+            "expected TemplateRefusal: {err:?}"
+        );
+        assert!(err.to_string().contains("bad role"));
+    }
+
+    let type_state = ChatTemplateState::new(Some("{{ 123 | join(',') }}".to_owned())).unwrap();
+    let eb = type_state
+        .apply(&msg, ChatTemplateParams::default())
+        .unwrap_err();
+    let eo = apply_owned(&type_state, &msg, ChatTemplateParams::default()).unwrap_err();
+    assert_eq!(eb.to_string(), eo.to_string());
+    assert_eq!(eb.is::<TemplateFailure>(), eo.is::<TemplateFailure>());
+
+    let kw_state =
+        ChatTemplateState::new(Some("{{ ['a'] | join(',', bogus=1) }}".to_owned())).unwrap();
+    let kb = kw_state
+        .apply(&msg, ChatTemplateParams::default())
+        .unwrap_err();
+    let ko = apply_owned(&kw_state, &msg, ChatTemplateParams::default()).unwrap_err();
+    assert_eq!(kb.to_string(), ko.to_string());
+    assert!(!kb.is::<TemplateRefusal>() && !ko.is::<TemplateRefusal>());
+    assert_eq!(kb.is::<TemplateFailure>(), ko.is::<TemplateFailure>());
+
+    let fn_state = ChatTemplateState::new(Some("{{ no_such_fn() }}".to_owned())).unwrap();
+    let fn_b = fn_state
+        .apply(&msg, ChatTemplateParams::default())
+        .unwrap_err();
+    let fn_o = apply_owned(&fn_state, &msg, ChatTemplateParams::default()).unwrap_err();
+    assert_eq!(fn_b.to_string(), fn_o.to_string());
+    assert!(fn_b.is::<TemplateFailure>() && fn_o.is::<TemplateFailure>());
+
+    let undef_state = ChatTemplateState::new(Some("{{ missing_var['x'] }}".to_owned())).unwrap();
+    let ub = undef_state
+        .apply(&msg, ChatTemplateParams::default())
+        .unwrap_err();
+    let uo = apply_owned(&undef_state, &msg, ChatTemplateParams::default()).unwrap_err();
+    assert_eq!(ub.to_string(), uo.to_string());
+    assert_eq!(ub.is::<TemplateFailure>(), uo.is::<TemplateFailure>());
+}
