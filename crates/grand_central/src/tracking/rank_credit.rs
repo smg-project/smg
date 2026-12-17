@@ -714,9 +714,7 @@ impl RetainedPrefills {
                     }
                     return;
                 }
-                if extra.len() <= INLINE_FRONTIER_CAP
-                    && vec.len().saturating_add(extra.len()) <= vec.capacity()
-                {
+                if extra.len() <= INLINE_FRONTIER_CAP {
                     for &(s, d) in extra {
                         record_sorted_vec(vec, s, d);
                     }

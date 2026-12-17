@@ -2240,21 +2240,12 @@ fn release_of_8192_descending_prompts_runs_linearly_and_preserves_frontier() {
         scores[1] > scores[0],
         "surviving frontier must keep worker 0 penalized after report release: {scores:?}"
     );
-    // Ordinary send credit was fully released by the +820 ms report.
-    let credited = src.read(
-        &RequestFacts {
-            now_micros: 1_825_000,
-            ..RequestFacts::default()
-        },
-        &pool[0],
-    );
+    // Ordinary send credit was fully released by the timed score above (read
+    // without mutating or triggering a release).
     assert_eq!(
-        credited.requests, 0,
-        "ordinary send credit must be released through +820 ms: {credited:?}"
-    );
-    assert_eq!(
-        credited.tokens, 0,
-        "ordinary token credit must be released through +820 ms: {credited:?}"
+        src_ll.held_word_at(pool[0].id, pool[0].dp_rank),
+        (0, 0),
+        "ordinary send credit must already be released by the +820 ms score"
     );
 
     // Reloading into a 900 ms TTL tally must recompute the deadline from the
