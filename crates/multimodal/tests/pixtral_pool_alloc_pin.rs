@@ -1,8 +1,15 @@
-//! Process-wide peak memory pin for Pixtral multi-image batches under an
-//! 8-thread `Parallelism::Pool`. Lives in its own integration test binary so it
-//! owns the process-wide parallelism mode without racing `alloc_pins` (`Inline`)
-//! or `parallelism_pool` (`Pool(3)`).
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+//! Process-wide peak memory pin for Pixtral's one-pass wire under an 8-thread
+//! `Parallelism::Pool`. Lives in its own integration test binary so it owns the
+//! process-wide parallelism mode without racing `alloc_pins` (`Inline`) or
+//! `parallelism_pool` (`Pool(3)`).
+//!
+//! Measures a batch the one-pass road serves while `images[0]` resizes on the
+//! pool (`[3840x2160 RGB8, 1024x576 RGB8]`, both targeting `576x1024`),
+//! asserting the whole-process large-buffer peak stays at or below the two-pass
+//! road's on both `bfloat16` and `float32`. Also confirms that batches with a
+//! resizing or converting trailing image (`2x 3840x2160` RGB8, `2x 150x1000`
+//! grayscale) decline to two-pass (`None`).
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stdout)]
 
 mod common;
 
@@ -18,8 +25,17 @@ use llm_multimodal::{
 #[global_allocator]
 static GLOBAL: Counting = Counting;
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn pool_threads() -> std::io::Result<usize> {
+    use llm_multimodal::vision::execution::POOL_THREAD_NAME_PREFIX;
+    std::fs::read_dir("/proc/self/task")?.try_fold(0, |count, task| {
+        let name = std::fs::read_to_string(task?.path().join("comm"))?;
+        Ok(count + usize::from(name.trim().starts_with(POOL_THREAD_NAME_PREFIX)))
+    })
+}
+
 #[test]
-fn pixtral_batch_under_eight_thread_pool_stays_within_two_pass_peak() {
+fn pixtral_one_pass_batch_under_eight_thread_pool_stays_within_two_pass_peak() {
     let eight = NonZeroUsize::new(8).expect("8");
     assert_eq!(
         configure_parallelism(Parallelism::Pool(eight)),
@@ -28,13 +44,28 @@ fn pixtral_batch_under_eight_thread_pool_stays_within_two_pass_peak() {
     );
 
     let processor = PixtralProcessor::new();
-    // Warm up the lazy pool before taking peak snapshots.
-    let tiny = DynamicImage::ImageRgb8(RgbImage::new(16, 16));
-    drop(processor.preprocess(&[&tiny]).expect("warm pool"));
+    // Run a resizing image first so pooled resize tasks execute and build the
+    // lazy 8-thread pool before any measured window begins.
+    let warm = DynamicImage::ImageRgb8(RgbImage::new(2048, 1536));
+    drop(processor.preprocess(&[&warm]).expect("warm pool"));
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    assert_eq!(
+        pool_threads().expect("read Linux pool threads"),
+        8,
+        "resizing warm-up must build the 8-thread pool before measuring"
+    );
 
+    // Confirm the default processor's target shape for 3840x2160 so the
+    // trailing RGB8 image matches it exactly and passes through.
     let rgb4k = DynamicImage::ImageRgb8(RgbImage::new(3840, 2160));
-    let gray150 = DynamicImage::ImageLuma8(GrayImage::new(150, 1000));
-    let pass_rgb = DynamicImage::ImageRgb8(RgbImage::new(512, 512));
+    let single = processor.preprocess(&[&rgb4k]).expect("single 4k resize");
+    let target_shape = single.encoder_input.shape();
+    assert_eq!(target_shape, [1, 3, 576, 1024], "3840x2160 target shape");
+    let (target_h, target_w) = (target_shape[2] as u32, target_shape[3] as u32);
+    drop(single);
+
+    let pass_tail = DynamicImage::ImageRgb8(RgbImage::new(target_w, target_h));
+    let one_pass_batch = [&rgb4k, &pass_tail];
 
     let measure_process_peak = |f: &dyn Fn() -> Vec<u8>| -> usize {
         let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
@@ -45,6 +76,35 @@ fn pixtral_batch_under_eight_thread_pool_stays_within_two_pass_peak() {
         peak
     };
 
+    for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float32] {
+        let two_pass_peak = measure_process_peak(&|| {
+            processor
+                .preprocess(&one_pass_batch)
+                .expect("two-pass succeeds")
+                .encoder_input
+                .write_as(dtype)
+        });
+        let one_pass_peak = measure_process_peak(&|| {
+            let out = processor
+                .preprocess_wire(&one_pass_batch, dtype)
+                .expect("passthrough RGB8 tail must be served one-pass")
+                .expect("one-pass wire succeeds");
+            assert_eq!(out.encoder_input.shape(), [2, 3, 576, 1024]);
+            out.encoder_input.into_bytes_as(dtype).expect("wire bytes")
+        });
+        println!(
+            "pool8 [3840x2160, 1024x576] {dtype}: one_pass={one_pass_peak} two_pass={two_pass_peak}"
+        );
+        assert!(
+            one_pass_peak <= two_pass_peak,
+            "[3840x2160, 1024x576] ({dtype}) under Pool(8): one-pass peak {one_pass_peak} > two-pass peak {two_pass_peak}"
+        );
+    }
+
+    // Batches with a resizing or converting trailing image decline to the
+    // two-pass road by `batch_tail_allocates` (routing check only; their peak
+    // is the two-pass road's by construction).
+    let gray150 = DynamicImage::ImageLuma8(GrayImage::new(150, 1000));
     for (label, batch) in [
         ("2x 3840x2160 rgb", [&rgb4k, &rgb4k]),
         ("2x 150x1000 gray", [&gray150, &gray150]),
@@ -54,42 +114,6 @@ fn pixtral_batch_under_eight_thread_pool_stays_within_two_pass_peak() {
                 processor.preprocess_wire(&batch, dtype).is_none(),
                 "{label} ({dtype}): resizing/converting tail must decline to two-pass"
             );
-            let two_pass_peak = measure_process_peak(&|| {
-                processor
-                    .preprocess(&batch)
-                    .expect("two-pass succeeds")
-                    .encoder_input
-                    .write_as(dtype)
-            });
-            let actual_peak =
-                measure_process_peak(&|| match processor.preprocess_wire(&batch, dtype) {
-                    Some(res) => res
-                        .expect("wire succeeds")
-                        .encoder_input
-                        .into_bytes_as(dtype)
-                        .expect("wire bytes"),
-                    None => processor
-                        .preprocess(&batch)
-                        .expect("two-pass succeeds")
-                        .encoder_input
-                        .write_as(dtype),
-                });
-            assert!(
-                actual_peak <= two_pass_peak,
-                "{label} ({dtype}) under Pool(8): peak {actual_peak} > two-pass {two_pass_peak}"
-            );
         }
-    }
-
-    // A batch whose trailing image is already RGB8 at the target size stays on
-    // the one-pass road under Pool(8).
-    for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float32] {
-        assert!(
-            processor
-                .preprocess_wire(&[&pass_rgb, &pass_rgb], dtype)
-                .expect("passthrough RGB8 batch stays one-pass")
-                .is_ok(),
-            "2x 512x512 rgb ({dtype}) stays one-pass under Pool(8)"
-        );
     }
 }
