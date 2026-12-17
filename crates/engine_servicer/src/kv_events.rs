@@ -1110,6 +1110,13 @@ impl ReplayedAhead {
             .binary_search_by_key(&seq, |(sequence, _)| *sequence)
             .is_ok_and(|at| self.digests[at].1 == PayloadDigest::of(payload))
     }
+
+    /// Whether `seq` was replayed with a different payload than `payload`.
+    fn differs(&self, seq: u64, payload: &[u8]) -> bool {
+        self.digests
+            .binary_search_by_key(&seq, |(sequence, _)| *sequence)
+            .is_ok_and(|at| self.digests[at].1 != PayloadDigest::of(payload))
+    }
 }
 
 /// A publisher payload's identity: its length and a hash of its bytes.
@@ -1255,6 +1262,20 @@ impl RankRecord {
                     .is_some_and(|ahead| ahead.holds(seq, payload)) =>
             {
                 Admission::Duplicate
+            }
+            Admission::Duplicate
+                if self
+                    .replayed_ahead
+                    .as_ref()
+                    .is_some_and(|ahead| ahead.differs(seq, payload)) =>
+            {
+                let last = self.cursor.unwrap_or(seq);
+                let reason = if seq <= 1 {
+                    RestartReason::CounterRestarted
+                } else {
+                    RestartReason::SequenceRegression
+                };
+                Admission::Restart { reason, last }
             }
             _ => admission,
         }
@@ -2806,7 +2827,7 @@ impl Relaying<'_> {
         let Some(endpoint) = self.source.replay_endpoint.clone() else {
             return true;
         };
-        let mut replay = Replay::new(
+        let mut replay = Replay::new_overlapping(
             &endpoint,
             0,
             None,
@@ -2816,7 +2837,9 @@ impl Relaying<'_> {
         let mut first = None;
         let mut unknown_before = 0;
         let (mut expected, mut taken, mut last) = (0u64, 0u64, 0u64);
+        let mut prev_tail: Option<(u64, PayloadDigest)> = None;
         let mut rolled = false;
+        let mut anchor_confirmed = true;
         'pages: loop {
             let page = match replay.next_page().await {
                 Ok(Some(page)) => page,
@@ -2826,6 +2849,53 @@ impl Relaying<'_> {
                     return false;
                 }
             };
+            if let Some((prev_seq, prev_digest)) = prev_tail {
+                if page.is_empty() {
+                    anchor_confirmed = false;
+                    continue;
+                }
+                match page.iter().find(|(seq, _)| *seq == prev_seq) {
+                    Some((_, anchor_payload))
+                        if PayloadDigest::of(anchor_payload) == prev_digest => {}
+                    Some(_) => {
+                        let (generation, counts) = {
+                            let mut shared = lock(self.shared);
+                            let generation =
+                                shared.restart_rank(self.index, Some(self.source.rank));
+                            (generation, shared.counts.clone())
+                        };
+                        warn!(
+                            endpoint = %self.source.endpoint,
+                            rank = self.source.rank,
+                            sequence = prev_seq,
+                            generation,
+                            ?counts,
+                            "KV event publisher restarted between start replay pages; dropping \
+                             stale prefix"
+                        );
+                        let _ = self.live.send(Live::Restart { generation });
+                        self.normalizer = Normalizer::from_env();
+                        return false;
+                    }
+                    None => {
+                        if let Some(&(sequence, _)) = page.iter().find(|(seq, _)| *seq > prev_seq) {
+                            warn!(
+                                endpoint = %self.source.endpoint,
+                                rank = self.source.rank,
+                                expected,
+                                sequence,
+                                "KV event replay buffer rolled between start replay pages; the \
+                                 start replay ends before the roll, and the next live batch fills \
+                                 the rest"
+                            );
+                            rolled = true;
+                        } else {
+                            anchor_confirmed = false;
+                        }
+                        break 'pages;
+                    }
+                }
+            }
             if first.is_none() {
                 let Some(&(head, _)) = page.first() else {
                     continue;
@@ -2877,6 +2947,7 @@ impl Relaying<'_> {
                 self.relay(sequence, &payload);
                 taken += 1;
                 last = sequence;
+                prev_tail = Some((sequence, PayloadDigest::of(&payload)));
                 expected = sequence + 1;
             }
         }
@@ -2895,7 +2966,7 @@ impl Relaying<'_> {
         };
         // A replay ended at a roll may still have closed on the end marker:
         // what it skipped is not taken, so the start is not complete.
-        let complete = replay.complete() && !rolled;
+        let complete = replay.complete() && !rolled && anchor_confirmed;
         let counts = {
             let mut shared = lock(self.shared);
             shared.ranks[self.index].unknown_before = unknown_before;
@@ -3043,6 +3114,7 @@ struct Replay<'a> {
     idle: Duration,
     deadline: Instant,
     next: u64,
+    overlap: bool,
     pages: usize,
     received: usize,
     done: bool,
@@ -3057,6 +3129,30 @@ impl<'a> Replay<'a> {
         timeout: Duration,
         idle: Duration,
     ) -> Self {
+        Self::with_overlap(endpoint, from, until, timeout, idle, false)
+    }
+
+    /// Like [`Self::new`], but asks each subsequent page starting at the
+    /// previous page's last sequence so the caller can verify the overlapping
+    /// anchor digest belongs to the same publisher incarnation.
+    fn new_overlapping(
+        endpoint: &'a str,
+        from: u64,
+        until: Option<u64>,
+        timeout: Duration,
+        idle: Duration,
+    ) -> Self {
+        Self::with_overlap(endpoint, from, until, timeout, idle, true)
+    }
+
+    fn with_overlap(
+        endpoint: &'a str,
+        from: u64,
+        until: Option<u64>,
+        timeout: Duration,
+        idle: Duration,
+        overlap: bool,
+    ) -> Self {
         Self {
             endpoint,
             from,
@@ -3065,6 +3161,7 @@ impl<'a> Replay<'a> {
             idle,
             deadline: Instant::now() + timeout * REPLAY_BUDGET_TIMEOUTS,
             next: from,
+            overlap,
             pages: 0,
             received: 0,
             done: false,
@@ -3087,9 +3184,10 @@ impl<'a> Replay<'a> {
             return Ok(None);
         }
         self.pages += 1;
+        let requested = self.next;
         let (batches, end) = match replay_page(
             self.endpoint,
-            self.next,
+            requested,
             self.until,
             self.deadline,
             self.timeout,
@@ -3109,8 +3207,15 @@ impl<'a> Replay<'a> {
             }
         };
         let brought = batches.len();
+        let advanced = batches.last().is_some_and(|&(last, _)| {
+            if self.overlap && self.pages > 1 {
+                last > requested
+            } else {
+                true
+            }
+        });
         if let Some(&(last, _)) = batches.last() {
-            self.next = last + 1;
+            self.next = if self.overlap { last } else { last + 1 };
         }
         self.received += brought;
         if end == PageEnd::Marker && brought < ENGINE_REPLAY_SEND_MARK {
@@ -3131,6 +3236,8 @@ impl<'a> Replay<'a> {
             self.done = true;
         } else if brought == 0 {
             self.stop("silence");
+        } else if !advanced {
+            self.stop("no progress");
         }
         Ok(Some(batches))
     }

@@ -3664,7 +3664,7 @@ async fn live_batches_queued_while_the_start_replay_pages_are_not_a_restart() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     lab.send_truncated_replay(&request, &[(0, batch2.clone()), (1, batch2.clone())])
         .await;
-    let request = lab.replay_requested(2).await;
+    let request = lab.replay_requested(1).await;
     // The engine publishes while page two is pending: the live copies queue.
     for sequence in 0..=4 {
         lab.publish(sequence, &batch2).await;
@@ -3672,6 +3672,7 @@ async fn live_batches_queued_while_the_start_replay_pages_are_not_a_restart() {
     lab.send_replay(
         &request,
         &[
+            (1, batch2.clone()),
             (2, batch2.clone()),
             (3, batch2.clone()),
             (4, batch2.clone()),
@@ -3712,7 +3713,7 @@ async fn a_buffer_that_rolls_between_start_replay_pages_ends_the_start_replay_be
     tokio::time::sleep(Duration::from_millis(200)).await;
     lab.send_truncated_replay(&request, &[(0, batch2.clone()), (1, batch2.clone())])
         .await;
-    let request = lab.replay_requested(2).await;
+    let request = lab.replay_requested(1).await;
     for sequence in 2..=5 {
         lab.publish(sequence, &batch2).await;
     }
@@ -3752,7 +3753,7 @@ async fn a_start_replay_ended_at_a_roll_is_filled_at_the_next_live_batch() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     lab.send_truncated_replay(&request, &[(0, batch2.clone()), (1, batch2.clone())])
         .await;
-    let request = lab.replay_requested(2).await;
+    let request = lab.replay_requested(1).await;
     lab.send_replay(&request, &[(4, batch2.clone()), (5, batch2.clone())])
         .await;
     lab.publish(6, &batch2).await;
@@ -3786,7 +3787,7 @@ async fn a_start_replay_cut_short_is_filled_at_the_next_live_batch() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     lab.send_truncated_replay(&request, &[(0, batch2.clone()), (1, batch2.clone())])
         .await;
-    let request = lab.replay_requested(2).await;
+    let request = lab.replay_requested(1).await;
     // A reply the pager cannot read: page two fails.
     let mut malformed = ZmqMessage::from(request[0].clone());
     malformed.push_back(Vec::new().into());
@@ -3836,13 +3837,19 @@ async fn a_restart_between_start_replay_pages_is_a_restart() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     lab.send_truncated_replay(&request, &[(0, old.clone()), (1, old.clone())])
         .await;
-    let request = lab.replay_requested(2).await;
+    let request = lab.replay_requested(1).await;
     for sequence in 0..=4 {
         lab.publish(sequence, &new(sequence)).await;
     }
-    lab.send_replay(&request, &[(2, new(2)), (3, new(3)), (4, new(4))])
-        .await;
-    wait_relayed(&lab.relay, 10).await;
+    lab.send_replay(
+        &request,
+        &[(1, new(1)), (2, new(2)), (3, new(3)), (4, new(4))],
+    )
+    .await;
+    // Page two's anchor at sequence 1 has a different payload digest from page
+    // one's tail, so the relay restarts the rank immediately without combining
+    // the two incarnations and then relays the five queued live batches.
+    wait_relayed(&lab.relay, 7).await;
     let counts = lab.relay.counts();
     assert_eq!(
         (
@@ -3851,9 +3858,112 @@ async fn a_restart_between_start_replay_pages_is_a_restart() {
             counts.publisher_restarts,
             counts.live_duplicates,
         ),
-        (10, 5, 1, 0),
+        (7, 0, 1, 0),
         "{counts:?}"
     );
+}
+
+/// The engine restarts between two start replay pages and SUB misses the new
+/// publisher's batches 0 and 1: page two asks from the overlapping anchor (1),
+/// sees a different payload digest, discards the old prefix immediately without
+/// combining incarnations, and re-primes cleanly from 0.
+#[tokio::test]
+async fn a_restart_between_start_replay_pages_without_live_prefix_is_detected() {
+    let mut lab = start_lab_unanswered(100, true).await;
+    let old = store_payload(1.0, &[-1], None);
+    let new = |seq: u64| store_payload(100.0 + seq as f64, &[-(seq as i64) - 10], None);
+    let request = lab.replay_requested(0).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    lab.send_truncated_replay(&request, &[(0, old.clone()), (1, old.clone())])
+        .await;
+    // Page two overlaps sequence 1; the restarted publisher returns new(1..=4)
+    // and SUB delivers nothing for 0..=1.
+    let request = lab.replay_requested(1).await;
+    lab.send_replay(
+        &request,
+        &[(1, new(1)), (2, new(2)), (3, new(3)), (4, new(4))],
+    )
+    .await;
+    // The digest mismatch restarts the rank and re-primes from 0.
+    let retry = lab.replay_requested(0).await;
+    lab.send_replay(
+        &retry,
+        &[
+            (0, new(0)),
+            (1, new(1)),
+            (2, new(2)),
+            (3, new(3)),
+            (4, new(4)),
+        ],
+    )
+    .await;
+    wait_relayed(&lab.relay, 7).await;
+    let counts = lab.relay.counts();
+    assert_eq!(
+        (
+            counts.relayed,
+            counts.primed_batches,
+            counts.publisher_restarts,
+            counts.live_duplicates,
+        ),
+        (7, 5, 1, 0),
+        "{counts:?}"
+    );
+    // History from 0 must contain only the new incarnation's five batches
+    // (none from old -1).
+    let mut fresh = lab.subscribe(0).expect("resynced history");
+    let mut hashes = Vec::new();
+    for _ in 0..5 {
+        let batch = read(&mut fresh).await;
+        hashes.extend(stored_hashes(&batch).into_iter().flat_map(|(_, hs)| hs));
+    }
+    assert!(
+        !hashes.contains(&-1),
+        "stale old block survived: {hashes:?}"
+    );
+    for seq in 0..=4 {
+        assert!(
+            hashes.contains(&(-(seq as i64) - 10)),
+            "missing new block for seq {seq}: {hashes:?}"
+        );
+    }
+}
+
+/// Startup replay installs sequence 0=A, then a restarted vLLM publisher sends
+/// a non-clearing live batch 0=B: comparing the outstanding replayed-ahead
+/// digest must classify 0=B as a restart rather than a sequence-only duplicate.
+#[tokio::test]
+async fn a_restarted_vllm_batch_at_same_sequence_zero_is_a_restart() {
+    let mut lab = start_lab_unanswered(100, true).await;
+    let old_zero = store_payload(1.0, &[-11], None);
+    let new_zero = store_payload(200.0, &[-22], None);
+    let request = lab.replay_requested(0).await;
+    lab.send_replay(&request, &[(0, old_zero)]).await;
+    wait_relayed(&lab.relay, 1).await;
+
+    // Restarted publisher emits a non-clearing batch at sequence 0 with a
+    // different payload.
+    lab.publish(0, &new_zero).await;
+    wait_relayed(&lab.relay, 2).await;
+
+    let counts = lab.relay.counts();
+    assert_eq!(
+        (
+            counts.relayed,
+            counts.primed_batches,
+            counts.publisher_restarts,
+            counts.live_duplicates,
+        ),
+        (2, 1, 1, 0),
+        "{counts:?}"
+    );
+    let mut fresh = lab.subscribe(0).expect("resynced history");
+    let chunk = read(&mut fresh).await;
+    let hashes: Vec<i64> = stored_hashes(&chunk)
+        .into_iter()
+        .flat_map(|(_, hs)| hs)
+        .collect();
+    assert_eq!(hashes, vec![-22], "stale 0=A must be replaced by 0=B");
 }
 
 /// A start replay ended at a roll whose last page closed on the engine's end
@@ -3921,7 +4031,7 @@ async fn primed_line_after_a_roll(first: u64) -> String {
         &[(first, batch2.clone()), (first + 1, batch2.clone())],
     )
     .await;
-    let request = lab.replay_requested(first + 2).await;
+    let request = lab.replay_requested(first + 1).await;
     lab.send_replay(
         &request,
         &[(first + 4, batch2.clone()), (first + 5, batch2.clone())],

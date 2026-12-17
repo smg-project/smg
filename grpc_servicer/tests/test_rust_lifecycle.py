@@ -1147,6 +1147,23 @@ def test_the_kv_events_default_draws_clear_of_the_targets_grpc_port(monkeypatch)
     assert target.kv_events_config == "tcp://*:20000"
 
 
+def test_the_kv_events_pair_draw_falls_back_and_refuses(monkeypatch, caplog):
+    """The pair allocator's fallback threshold accounts for both ``ranks``-wide
+    blocks (``2 * ranks``), and exhaustion surfaces ``--kv-events-config``."""
+    rust_lifecycle._warn_inside_ephemeral_range.cache_clear()
+    # Room below the range for one 2-port block, not two: the pair falls back.
+    monkeypatch.setattr(rust_lifecycle, "_ephemeral_low", lambda: 10003)
+    with caplog.at_level("WARNING", logger=rust_lifecycle.logger.name):
+        endpoint, replay = rust_lifecycle._free_kv_events_endpoint_pair(ranks=2)
+    for port in (_port_of(endpoint), _port_of(replay)):
+        assert rust_lifecycle.KV_EVENTS_PORT_FLOOR <= port and port + 1 < 32768
+    assert sum("inside this host's ephemeral port range" in r.message for r in caplog.records) == 1
+    rust_lifecycle._warn_inside_ephemeral_range.cache_clear()
+    monkeypatch.setattr(rust_lifecycle, "_bindable", lambda port: False)
+    with pytest.raises(rust_lifecycle.ServicerConfigError, match="--kv-events-config"):
+        rust_lifecycle._free_kv_events_endpoint_pair(ranks=2)
+
+
 def test_apply_kv_events_default_with_replay_draws_non_overlapping_blocks(monkeypatch):
     """When ``replay=True``, the production pair allocator rejects publisher
     and replay candidates that overlap ``target.port``, ``exclude``, or each
