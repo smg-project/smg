@@ -296,8 +296,12 @@ impl ModelWorkerSnapshot {
                 members(encoders, &of_encoders),
                 members(prefills, &of_prefills),
             );
+            let facts: Box<[EncoderFacts]> = classes.encoder_facts(&of_encoders);
+            let prepared_input = facts
+                .iter()
+                .any(|of| of.handoff == EncodeHandoff::PreparedInput);
             EncodeColumns {
-                facts: classes.encoder_facts(&of_encoders),
+                facts,
                 // One entry a prefill, whether or not a class stands.
                 prefill_classes: (0..prefills.len())
                     .map(|at| classes.prefill_class(at))
@@ -305,9 +309,7 @@ impl ModelWorkerSnapshot {
                 pushes: of_encoders
                     .iter()
                     .any(|offer| offer.handoff == EncodeHandoff::Push),
-                prepared_input: of_encoders
-                    .iter()
-                    .any(|offer| offer.handoff == EncodeHandoff::PreparedInput),
+                prepared_input,
             }
         })
     }

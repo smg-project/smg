@@ -537,14 +537,6 @@ impl EncodeLists<'_> {
             // The word the lists were asked under is kept for the encoders, which are written
             // behind the host's admission.
             let mut asked_under = 0;
-            debug_assert!(
-                self.prepared_input
-                    || !self
-                        .facts
-                        .iter()
-                        .any(|of| of.handoff == crate::store::EncodeHandoff::PreparedInput),
-                "a host that states no prepared input lends no prepared-input encoder"
-            );
             // Rows are filled with no read of a worker object where all three lists stand and no
             // veto is stated, except for a request the pass may spread (several items, a
             // prepared-input encoder): the spread reads each encoder's count, which such rows lack.
