@@ -3591,6 +3591,10 @@ impl PairAdmission for PairGates<'_> {
             .get(decode)
             .is_some_and(|worker| pd_admission::has_free_room(worker.as_ref()))
     }
+
+    fn open_sides(&self) -> (bool, bool) {
+        (self.capacity.is_none(), pd_admission::is_disabled())
+    }
 }
 
 /// A pair's admission ([`PairGates`]) for a decode asked again by a request
@@ -3622,6 +3626,10 @@ impl PairAdmission for ClaimedGates<'_> {
             .get(decode)
             .is_some_and(|worker| self.claimed.counts(worker))
             || self.gates.has_room(decode)
+    }
+
+    fn open_sides(&self) -> (bool, bool) {
+        self.gates.open_sides()
     }
 }
 
@@ -5098,3 +5106,7 @@ mod unknown_profile;
 #[cfg(test)]
 #[path = "../../../tests/unit/routers/common/placement/tried_workers.rs"]
 mod tried_workers;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/routers/common/placement/open_sides.rs"]
+mod open_sides;

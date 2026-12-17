@@ -1,0 +1,468 @@
+//! Whole-side admission reporting for [`PairGates`] and [`ClaimedGates`].
+
+use std::{
+    collections::HashMap,
+    sync::atomic::{AtomicU32, Ordering},
+    time::Duration,
+};
+
+use openai_protocol::{
+    model_card::ModelCard,
+    worker::{HealthCheckConfig, SchedulerLoadSnapshot, WorkerLoadResponse},
+};
+use smg_grand_central::document::{DecodePick, PolicySpec};
+use smg_worker::identity::basic::{ConnectionMode, RuntimeType, WorkerType};
+
+use super::{
+    tests::{engine_on, pairs_of, pd_registry, supplied_with, MODEL},
+    *,
+};
+use crate::{
+    config::RouterConfig,
+    routers::{
+        common::prefill_admission::{PrefillAdmission, PrefillAdmissionAttempt},
+        grpc::backend_client::BasicWorkerBuilder,
+    },
+};
+
+struct CountingAdmission<'a, A: PairAdmission> {
+    inner: &'a A,
+    asked_capacity: AtomicU32,
+    asked_room: AtomicU32,
+}
+
+impl<'a, A: PairAdmission> CountingAdmission<'a, A> {
+    fn new(inner: &'a A) -> Self {
+        Self {
+            inner,
+            asked_capacity: AtomicU32::new(0),
+            asked_room: AtomicU32::new(0),
+        }
+    }
+
+    fn asked(&self) -> (u32, u32) {
+        (
+            self.asked_capacity.load(Ordering::Relaxed),
+            self.asked_room.load(Ordering::Relaxed),
+        )
+    }
+}
+
+impl<A: PairAdmission> fmt::Debug for CountingAdmission<'_, A> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CountingAdmission")
+            .field("inner", self.inner)
+            .finish()
+    }
+}
+
+impl<A: PairAdmission> PairAdmission for CountingAdmission<'_, A> {
+    fn has_capacity(&self, prefill: usize) -> bool {
+        self.asked_capacity.fetch_add(1, Ordering::Relaxed);
+        self.inner.has_capacity(prefill)
+    }
+
+    fn has_room(&self, decode: usize) -> bool {
+        self.asked_room.fetch_add(1, Ordering::Relaxed);
+        self.inner.has_room(decode)
+    }
+
+    fn open_sides(&self) -> (bool, bool) {
+        self.inner.open_sides()
+    }
+}
+
+fn pair_engine(decode_pick: DecodePick) -> PolicyRegistry {
+    let mut document = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    document.plans.pd_pair.decode = decode_pick;
+    let policies = supplied_with(&document, true);
+    let settings = RouterConfig::default();
+    let spec = settings.hosted_policy(&document, &settings.stage_table(None));
+    engine_on(&policies, spec.expect("hosted pair spec"));
+    policies
+}
+
+fn decode_with_window(url: &str, window: Option<u16>) -> Arc<dyn Worker> {
+    let mut labels = HashMap::new();
+    if let Some(window) = window {
+        labels.insert("max_running_requests".to_owned(), window.to_string());
+    }
+    Arc::new(
+        BasicWorkerBuilder::new(url)
+            .model(ModelCard::new(MODEL))
+            .worker_type(WorkerType::Decode)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .kv_connector("NixlConnector")
+            .labels(labels)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+    )
+}
+
+fn scan_with<A: PairAdmission>(
+    engine: &'static InProcess,
+    pairs: &PdPairIndex,
+    admission: &A,
+) -> (u32, u32) {
+    let counting = CountingAdmission::new(admission);
+    let ([prefill, decode], classes) = pairs.lent();
+    let lists = PairLists::of(prefill, decode, classes, &counting);
+    let inputs = PlacementInputs::default();
+    let request = place_request(
+        MODEL,
+        WorkerLists::Pair(lists),
+        &inputs,
+        &[],
+        None,
+        Stated::nothing(),
+    );
+    engine.place(&request).expect("scan places a pair");
+    counting.asked()
+}
+
+#[tokio::test]
+async fn scan_skips_open_sides_on_pair_and_claimed_gates() {
+    let registry = pd_registry(&[
+        ("grpc://p:1", WorkerType::Prefill, Some("NixlConnector")),
+        ("grpc://p:2", WorkerType::Prefill, Some("NixlConnector")),
+        ("grpc://p:3", WorkerType::Prefill, Some("NixlConnector")),
+        ("grpc://p:4", WorkerType::Prefill, Some("NixlConnector")),
+        ("grpc://d:1", WorkerType::Decode, Some("NixlConnector")),
+        ("grpc://d:2", WorkerType::Decode, Some("NixlConnector")),
+        ("grpc://d:3", WorkerType::Decode, Some("NixlConnector")),
+        ("grpc://d:4", WorkerType::Decode, Some("NixlConnector")),
+    ]);
+    let policies = pair_engine(DecodePick::WithPrefill);
+    let engine = policies.engine().expect("engine on");
+    let pairs = pairs_of(&registry, &policies);
+    let ([prefill, decode], _) = pairs.lent();
+    let claimed_guard = WorkerLoadGuard::with_key(Arc::clone(&decode.workers[0]), None);
+
+    {
+        let _off = pd_admission::disable_for_thread(true);
+        let gates = PairGates {
+            prefills: prefill.workers,
+            decodes: decode.workers,
+            capacity: None,
+        };
+        let claimed = ClaimedGates {
+            gates: &gates,
+            claimed: &claimed_guard,
+        };
+        assert_eq!(gates.open_sides(), (true, true));
+        assert_eq!(claimed.open_sides(), (true, true));
+        assert_eq!(scan_with(engine, &pairs, &gates), (0, 0));
+        assert_eq!(scan_with(engine, &pairs, &claimed), (0, 0));
+    }
+
+    {
+        let _on = pd_admission::disable_for_thread(false);
+        let gates = PairGates {
+            prefills: prefill.workers,
+            decodes: decode.workers,
+            capacity: None,
+        };
+        let claimed = ClaimedGates {
+            gates: &gates,
+            claimed: &claimed_guard,
+        };
+        assert_eq!(gates.open_sides(), (true, false));
+        assert_eq!(claimed.open_sides(), (true, false));
+        assert_eq!(scan_with(engine, &pairs, &gates), (0, 4));
+        assert_eq!(scan_with(engine, &pairs, &claimed), (0, 4));
+    }
+
+    let admission = PrefillAdmission::new(2, 4, Duration::from_secs(1));
+    let _admitted = admission
+        .admit(None, |capacity| {
+            {
+                let _off = pd_admission::disable_for_thread(true);
+                let gates = PairGates {
+                    prefills: prefill.workers,
+                    decodes: decode.workers,
+                    capacity: Some(capacity),
+                };
+                assert_eq!(gates.open_sides(), (false, true));
+                assert_eq!(scan_with(engine, &pairs, &gates), (4, 0));
+            }
+            {
+                let _on = pd_admission::disable_for_thread(false);
+                let gates = PairGates {
+                    prefills: prefill.workers,
+                    decodes: decode.workers,
+                    capacity: Some(capacity),
+                };
+                assert_eq!(gates.open_sides(), (false, false));
+                assert_eq!(scan_with(engine, &pairs, &gates), (4, 4));
+            }
+            capacity.select(Arc::clone(&prefill.workers[0]), ())
+        })
+        .await
+        .expect("admits with capacity");
+}
+
+#[tokio::test]
+async fn a_side_with_one_refusing_gate_refuses_only_that_worker() {
+    let registry = pd_registry(&[
+        ("grpc://p:1", WorkerType::Prefill, Some("NixlConnector")),
+        ("grpc://p:2", WorkerType::Prefill, Some("NixlConnector")),
+    ]);
+    let d1 = decode_with_window("grpc://d:1", Some(1));
+    let d2 = decode_with_window("grpc://d:2", Some(1));
+    registry.register(Arc::clone(&d1)).expect("d1 registers");
+    registry.register(Arc::clone(&d2)).expect("d2 registers");
+    let policies = pair_engine(DecodePick::AfterPrefill);
+    let pairs = pairs_of(&registry, &policies);
+
+    let p1 = registry.get_by_url("grpc://p:1").expect("p1");
+    p1.increment_load();
+    let admission = PrefillAdmission::new(1, 4, Duration::from_secs(1));
+    for _ in 0..3 {
+        let admitted = admission
+            .admit(None, |capacity| {
+                let _off = pd_admission::disable_for_thread(true);
+                match select_pair(
+                    &registry,
+                    &policies,
+                    MODEL,
+                    &pairs,
+                    None,
+                    Some(capacity),
+                    PlacementInputs::default(),
+                    Stated::nothing,
+                    None,
+                ) {
+                    Ok(pair) => {
+                        let worker = Arc::clone(pair.prefill.worker());
+                        capacity.select(worker, pair)
+                    }
+                    Err(_) => PrefillAdmissionAttempt::AtCapacity,
+                }
+            })
+            .await
+            .expect("prefill 2 has capacity");
+        assert_eq!(admitted.selected.prefill.url(), "grpc://p:2");
+    }
+    p1.decrement_load();
+
+    // Decode 1 is full while decode 2 has room: prefill open, decode gated.
+    let _on = pd_admission::disable_for_thread(false);
+    assert!(d1.try_admit_pd(1, 1));
+    for _ in 0..3 {
+        let pair = select_pair(
+            &registry,
+            &policies,
+            MODEL,
+            &pairs,
+            None,
+            None,
+            PlacementInputs::default(),
+            Stated::nothing,
+            None,
+        )
+        .expect("decode 2 has room");
+        assert_eq!(pair.decode.url(), "grpc://d:2");
+    }
+
+    // ClaimedGates in decode_again keeps the claimed full decode while refusing another full one.
+    d1.release_pd(1);
+    let first = select_pair(
+        &registry,
+        &policies,
+        MODEL,
+        &pairs,
+        None,
+        None,
+        PlacementInputs::default(),
+        Stated::nothing,
+        None,
+    )
+    .expect("first pick");
+    let chosen = Arc::clone(first.decode.worker());
+    let other = if chosen.url() == "grpc://d:1" {
+        &d2
+    } else {
+        &d1
+    };
+    assert!(chosen.try_admit_pd(1, 1));
+    assert!(other.try_admit_pd(1, 1));
+    drop(first.prefill.guard(None));
+    let ahead = first.decode.ahead(None);
+    let pairs_again = || pairs_of(&registry, &policies);
+    let (moved, guard) = decode_again(
+        &registry,
+        &policies,
+        MODEL,
+        &pairs_again,
+        None,
+        PlacementInputs::default(),
+        &first.decode,
+        ahead,
+        true,
+    );
+    assert!(moved.is_none(), "claimed decode stays eligible when full");
+    drop(first.decode.sent(guard));
+    chosen.release_pd(1);
+    other.release_pd(1);
+}
+
+#[tokio::test]
+async fn a_side_that_closes_between_two_decisions_is_checked_on_the_second() {
+    let registry = pd_registry(&[
+        ("grpc://p:1", WorkerType::Prefill, Some("NixlConnector")),
+        ("grpc://p:2", WorkerType::Prefill, Some("NixlConnector")),
+    ]);
+    let d1 = decode_with_window("grpc://d:1", Some(1));
+    let d2 = decode_with_window("grpc://d:2", Some(1));
+    registry.register(Arc::clone(&d1)).expect("d1 registers");
+    registry.register(Arc::clone(&d2)).expect("d2 registers");
+    let policies = pair_engine(DecodePick::WithPrefill);
+    let pairs = pairs_of(&registry, &policies);
+
+    // Decode gate off -> both decodes are open despite d1 being full.
+    assert!(d1.try_admit_pd(1, 1));
+    {
+        let _off = pd_admission::disable_for_thread(true);
+        let mut seen = [0, 1].map(|_| {
+            select_pair(
+                &registry,
+                &policies,
+                MODEL,
+                &pairs,
+                None,
+                None,
+                PlacementInputs::default(),
+                Stated::nothing,
+                None,
+            )
+            .expect("decode gate off")
+            .decode
+            .url()
+            .to_owned()
+        });
+        seen.sort();
+        assert_eq!(seen, ["grpc://d:1", "grpc://d:2"]);
+    }
+
+    // Decode gate enabled before the next decision -> d1 is now refused.
+    {
+        let _on = pd_admission::disable_for_thread(false);
+        for _ in 0..3 {
+            let pair = select_pair(
+                &registry,
+                &policies,
+                MODEL,
+                &pairs,
+                None,
+                None,
+                PlacementInputs::default(),
+                Stated::nothing,
+                None,
+            )
+            .expect("d2 stays open");
+            assert_eq!(pair.decode.url(), "grpc://d:2");
+        }
+    }
+    d1.release_pd(1);
+
+    // Prefill side open on decision 1, then gated on decision 2 with p1 at capacity.
+    let p1 = registry.get_by_url("grpc://p:1").expect("p1");
+    p1.increment_load();
+    {
+        let _off = pd_admission::disable_for_thread(true);
+        let mut seen = [0, 1].map(|_| {
+            select_pair(
+                &registry,
+                &policies,
+                MODEL,
+                &pairs,
+                None,
+                None,
+                PlacementInputs::default(),
+                Stated::nothing,
+                None,
+            )
+            .expect("prefill open")
+            .prefill
+            .url()
+            .to_owned()
+        });
+        seen.sort();
+        assert_eq!(seen, ["grpc://p:1", "grpc://p:2"]);
+    }
+    let admission = PrefillAdmission::new(1, 4, Duration::from_secs(1));
+    let admitted = admission
+        .admit(None, |capacity| {
+            let _off = pd_admission::disable_for_thread(true);
+            match select_pair(
+                &registry,
+                &policies,
+                MODEL,
+                &pairs,
+                None,
+                Some(capacity),
+                PlacementInputs::default(),
+                Stated::nothing,
+                None,
+            ) {
+                Ok(pair) => {
+                    let worker = Arc::clone(pair.prefill.worker());
+                    capacity.select(worker, pair)
+                }
+                Err(_) => PrefillAdmissionAttempt::AtCapacity,
+            }
+        })
+        .await
+        .expect("p2 has capacity");
+    assert_eq!(admitted.selected.prefill.url(), "grpc://p:2");
+    p1.decrement_load();
+
+    // A decode that starts with no running window stays gated while the decode gate is on:
+    // once a load report installs a window and fills it, the next decision refuses it.
+    let dynamic_registry = pd_registry(&[
+        ("grpc://p:1", WorkerType::Prefill, Some("NixlConnector")),
+        ("grpc://d:1", WorkerType::Decode, Some("NixlConnector")),
+        ("grpc://d:2", WorkerType::Decode, Some("NixlConnector")),
+    ]);
+    let dynamic_policies = pair_engine(DecodePick::WithPrefill);
+    let dynamic_pairs = pairs_of(&dynamic_registry, &dynamic_policies);
+    let _on = pd_admission::disable_for_thread(false);
+    let ([prefill, decode], _) = dynamic_pairs.lent();
+    let gates = PairGates {
+        prefills: prefill.workers,
+        decodes: decode.workers,
+        capacity: None,
+    };
+    assert_eq!(gates.open_sides(), (true, false));
+
+    let dyn_d1 = dynamic_registry.get_by_url("grpc://d:1").expect("dyn d1");
+    dyn_d1.record_running_window(&WorkerLoadResponse {
+        dp_rank_count: 1,
+        loads: vec![SchedulerLoadSnapshot {
+            max_running_requests: 1,
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    assert!(dyn_d1.try_admit_pd(1, 1));
+    for _ in 0..3 {
+        let pair = select_pair(
+            &dynamic_registry,
+            &dynamic_policies,
+            MODEL,
+            &dynamic_pairs,
+            None,
+            None,
+            PlacementInputs::default(),
+            Stated::nothing,
+            None,
+        )
+        .expect("dyn d2 has room");
+        assert_eq!(pair.decode.url(), "grpc://d:2");
+    }
+    dyn_d1.release_pd(1);
+}

@@ -91,13 +91,42 @@ const CLAIM_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 static PD_ADMISSION_WAIT_SECS: AtomicU64 = AtomicU64::new(DEFAULT_PD_ADMISSION_WAIT_SECS);
 static PD_ADMISSION_DISABLED: AtomicBool = AtomicBool::new(false);
 
+#[cfg(test)]
+thread_local! {
+    static DISABLED_FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct TestDisableGuard(Option<bool>);
+
+#[cfg(test)]
+impl Drop for TestDisableGuard {
+    fn drop(&mut self) {
+        DISABLED_FOR_TEST.with(|cell| cell.set(self.0));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn disable_for_thread(disabled: bool) -> TestDisableGuard {
+    let prev = DISABLED_FOR_TEST.with(|cell| cell.replace(Some(disabled)));
+    TestDisableGuard(prev)
+}
+
 pub(crate) fn configure(wait_secs: u64, disabled: bool) {
     set_pd_admission_wait_secs(wait_secs);
     PD_ADMISSION_DISABLED.store(disabled, Ordering::Relaxed);
 }
 
+pub(crate) fn is_disabled() -> bool {
+    #[cfg(test)]
+    if let Some(disabled) = DISABLED_FOR_TEST.with(std::cell::Cell::get) {
+        return disabled;
+    }
+    PD_ADMISSION_DISABLED.load(Ordering::Relaxed)
+}
+
 pub(crate) fn admission_window(worker: &dyn Worker) -> Option<u16> {
-    if PD_ADMISSION_DISABLED.load(Ordering::Relaxed) {
+    if is_disabled() {
         None
     } else {
         worker.max_running_requests()
@@ -425,7 +454,7 @@ pub(crate) fn announce_decode_window(worker: &dyn Worker) {
             worker = worker.redacted_url(),
             window, "PD admission bounds dispatch to this decode worker by its running window"
         ),
-        None if PD_ADMISSION_DISABLED.load(Ordering::Relaxed) => {}
+        None if is_disabled() => {}
         None => warn!(
             worker = worker.redacted_url(),
             "PD admission is off for this decode worker until a load record states its running \
@@ -453,7 +482,7 @@ fn publish_decode_window(worker: &dyn Worker) -> Option<u16> {
     let moves = worker.running_window_moves();
     let window = admission_window(worker);
     Metrics::set_pd_admission_window(worker.url(), window);
-    if let Some(moves) = moves.filter(|_| !PD_ADMISSION_DISABLED.load(Ordering::Relaxed)) {
+    if let Some(moves) = moves.filter(|_| !is_disabled()) {
         publish_window_moves(worker.url(), moves);
     }
     window
