@@ -47,7 +47,7 @@ A name with no folder is read in the folder the run starts in, and never on the 
 | `gateway-e2e list` | Lists the cells, each with what it shows. |
 | `gateway-e2e coverage` | Counts the cells that use each path and choice of the policy spec ([`docs/coverage.md`](docs/coverage.md)). |
 
-The exit code is 0 when every cell passed, 1 when a cell failed, and 2 when the run could not be made.
+The exit code is 0 when every cell passed, 1 when a cell failed, 2 when the run could not be made, and 130 or 143 when stopped by SIGINT or SIGTERM.
 
 Each cell gets a gateway and mock workers of its own, on free loopback ports.
 No program takes a proxy from the environment, nor a setting by which a gateway asks its callers for a key or a token.
@@ -60,6 +60,9 @@ A cell's run folder holds each program's log, the spec the gateway ran, and `see
 A run writes `seen.json` once its script has ended and the write succeeds.
 A cell that failed before then leaves the spec's copy and the logs its programs had written.
 A run writes over the files that an earlier run of the same cell left in the run folder, and removes nothing else there.
+On SIGINT or SIGTERM, the harness ends every running program, waits for it to exit, keeps the run folder, and exits with a failure.
+Each program's process id is written to `<name>.pid` in the cell's run folder as it starts and removed once the harness has reaped it.
+If the harness is killed outright (for example with SIGKILL), those `.pid` files remain so any surviving programs can be found and stopped.
 
 The harness runs on Unix only.
 Every folder and file a run makes is open to its owner alone.

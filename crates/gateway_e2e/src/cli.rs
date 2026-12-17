@@ -20,9 +20,12 @@ use gateway_e2e::{
     cell::{self, Loaded},
     coverage::Coverage,
     documents,
-    suite::{self, Outcome, Settings},
+    suite::{self, Outcome, Run, Settings},
 };
-use tokio::runtime::Builder;
+use tokio::{
+    runtime::Builder,
+    signal::unix::{signal, Signal, SignalKind},
+};
 
 use crate::NO_RUN;
 
@@ -224,15 +227,79 @@ fn run_cells(args: RunCmd) -> Result<ExitCode> {
         .enable_all()
         .build()
         .context("building the async runtime")?;
-    let outcomes = runtime.block_on(suite::run(cells, &args.names, settings))?;
-    let code = report(&outcomes);
-    // A folder that could not be removed leaves the cells' verdict as it is.
-    match suite::close_run_folder(&out, made, &outcomes) {
-        Ok(Some(line)) => println!("{line}"),
-        Ok(None) => {}
-        Err(error) => eprintln!("gateway-e2e: {error:#}"),
+    match runtime.block_on(run_until_signal(cells, &args.names, settings))? {
+        Run::Completed(outcomes) => {
+            let code = report(&outcomes);
+            // A folder that could not be removed leaves the cells' verdict as it is.
+            match suite::close_run_folder(&out, made, &outcomes) {
+                Ok(Some(line)) => println!("{line}"),
+                Ok(None) => {}
+                Err(error) => eprintln!("gateway-e2e: {error:#}"),
+            }
+            Ok(code)
+        }
+        Run::Stopped(signal) => {
+            eprintln!("gateway-e2e: interrupted by {}", signal.name());
+            println!("the run folder is kept: {}", out.display());
+            Ok(ExitCode::from(signal.exit_code()))
+        }
     }
-    Ok(code)
+}
+
+/// A termination signal that stops a run cleanly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopSignal {
+    Interrupt,
+    Terminate,
+}
+
+impl StopSignal {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Interrupt => "SIGINT",
+            Self::Terminate => "SIGTERM",
+        }
+    }
+
+    fn exit_code(self) -> u8 {
+        let number = match self {
+            Self::Interrupt => libc::SIGINT,
+            Self::Terminate => libc::SIGTERM,
+        };
+        u8::try_from(number).map_or(NO_RUN, |number| 128_u8.saturating_add(number))
+    }
+}
+
+/// Installed SIGINT and SIGTERM listeners; created before any cell starts so a
+/// signal arriving during setup is not missed.
+struct Signals {
+    interrupt: Signal,
+    terminate: Signal,
+}
+
+impl Signals {
+    fn install() -> Result<Self> {
+        Ok(Self {
+            interrupt: signal(SignalKind::interrupt()).context("listening for SIGINT")?,
+            terminate: signal(SignalKind::terminate()).context("listening for SIGTERM")?,
+        })
+    }
+
+    async fn next(&mut self) -> StopSignal {
+        tokio::select! {
+            _ = self.interrupt.recv() => StopSignal::Interrupt,
+            _ = self.terminate.recv() => StopSignal::Terminate,
+        }
+    }
+}
+
+async fn run_until_signal(
+    cells: Vec<Loaded>,
+    names: &[String],
+    settings: Settings,
+) -> Result<Run<StopSignal>> {
+    let mut signals = Signals::install()?;
+    suite::run_until(cells, names, settings, signals.next()).await
 }
 
 /// The programs a run of `cells` starts. A run of no cell under a controller

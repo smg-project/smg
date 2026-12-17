@@ -3,10 +3,13 @@
 
 use std::{
     collections::HashMap,
+    convert::Infallible,
     fs,
+    future::{pending, ready, Future},
     hash::Hash,
     io::{self, ErrorKind::NotFound},
     path::{self, Component, Path, PathBuf},
+    pin::{pin, Pin},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -330,6 +333,15 @@ pub fn known(cells: &[Loaded], names: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// How a cancellable suite run ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Run<S> {
+    /// Every named cell ran to its end.
+    Completed(Vec<Outcome>),
+    /// The run stopped before finishing; every running bed was ended first.
+    Stopped(S),
+}
+
 /// Runs the cells that `names` name, `settings.jobs` at once. The outcomes
 /// stand in the cells' order. `cells` are all the cells of their folder:
 /// every one is read for a link into the run folder, not the named ones
@@ -338,11 +350,25 @@ pub fn known(cells: &[Loaded], names: &[String]) -> Result<()> {
 /// where a name names no cell, where no cell is left to run, or where the
 /// run folder of a named cell is not its own: its name is no path of plain
 /// names, a link stands on its path, or another named cell has that folder.
-pub async fn run(
+pub async fn run(cells: Vec<Loaded>, names: &[String], settings: Settings) -> Result<Vec<Outcome>> {
+    match run_until(cells, names, settings, pending::<Infallible>()).await? {
+        Run::Completed(outcomes) => Ok(outcomes),
+        Run::Stopped(never) => match never {},
+    }
+}
+
+/// Like [`run`], stopping early when `stop` resolves. Every running cell task
+/// is cancelled and joined so its bed kills and reaps its programs before this
+/// returns [`Run::Stopped`].
+pub async fn run_until<F, S>(
     mut cells: Vec<Loaded>,
     names: &[String],
     mut settings: Settings,
-) -> Result<Vec<Outcome>> {
+    stop: F,
+) -> Result<Run<S>>
+where
+    F: Future<Output = S>,
+{
     // The run folder is made whole once: the guards and the cells read one
     // path of it, whatever part of the path given stands yet.
     settings.out = whole(&settings.out)?;
@@ -370,6 +396,12 @@ pub async fn run(
     }
     unshared(&made)?;
     let client = http::client()?;
+    let mut stop = pin!(stop);
+    tokio::select! {
+        biased;
+        signal = &mut stop => return Ok(Run::Stopped(signal)),
+        () = ready(()) => {}
+    }
     let settings = Arc::new(settings);
     let slots = Arc::new(Semaphore::new(settings.jobs.clamp(1, cells.len())));
     let mut running = JoinSet::new();
@@ -381,12 +413,49 @@ pub async fn run(
             (index, one(&cell, &settings, &client).await)
         });
     }
+    join_until(running, stop).await
+}
+
+async fn join_until<F, S>(
+    mut running: JoinSet<(usize, Outcome)>,
+    mut stop: Pin<&mut F>,
+) -> Result<Run<S>>
+where
+    F: Future<Output = S>,
+{
     let mut outcomes = Vec::new();
-    while let Some(joined) = running.join_next().await {
-        outcomes.push(joined.context("a cell's task ended on its own")?);
+    let mut stopped = None;
+    let mut join_error = None;
+    loop {
+        tokio::select! {
+            biased;
+            signal = &mut stop, if stopped.is_none() => {
+                stopped = Some(signal);
+                running.abort_all();
+            }
+            joined = running.join_next() => match joined {
+                Some(Ok(outcome)) => outcomes.push(outcome),
+                Some(Err(error)) if stopped.is_some() && error.is_cancelled() => {}
+                Some(Err(error)) => {
+                    if join_error.is_none() && stopped.is_none() {
+                        running.abort_all();
+                    }
+                    join_error.get_or_insert(error);
+                }
+                None => break,
+            }
+        }
+    }
+    if let Some(error) = join_error {
+        return Err(error).context("a cell's task ended on its own");
+    }
+    if let Some(signal) = stopped {
+        return Ok(Run::Stopped(signal));
     }
     outcomes.sort_by_key(|(index, _)| *index);
-    Ok(outcomes.into_iter().map(|(_, outcome)| outcome).collect())
+    Ok(Run::Completed(
+        outcomes.into_iter().map(|(_, outcome)| outcome).collect(),
+    ))
 }
 
 /// Runs one cell: its bed, its script, its checks. A cell that could not

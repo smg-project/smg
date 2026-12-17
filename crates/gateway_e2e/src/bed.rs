@@ -59,6 +59,10 @@ const POLL: Duration = Duration::from_millis(50);
 /// writing, and the pause between two tries.
 const BUSY_TRIES: u32 = 100;
 const BUSY_PAUSE: Duration = Duration::from_millis(10);
+/// How long a drop waits for a killed program to be reaped, and the pause
+/// between two checks.
+const REAP_TIMEOUT: Duration = Duration::from_secs(5);
+const REAP_POLL: Duration = Duration::from_millis(5);
 /// How often a bed is started again where a program found its port taken:
 /// a port is free when the harness picks it, and another process can take
 /// it before the program binds it.
@@ -116,6 +120,7 @@ pub fn program(path: &Path) -> Result<PathBuf> {
 struct Program {
     name: String,
     log: PathBuf,
+    pid: PathBuf,
     child: Child,
 }
 
@@ -177,6 +182,7 @@ impl Bed {
         own_run_folder(dir)?;
         for program in cell.cell.programs()? {
             make_way(&dir.join(format!("{program}.log")))?;
+            make_way(&dir.join(format!("{program}.pid")))?;
         }
         files::publish(&dir.join(SPEC_FILE), &cell.spec_text)?;
         let deadline = Instant::now() + START_TIMEOUT;
@@ -284,10 +290,13 @@ impl Bed {
         Ok(apart)
     }
 
-    /// Starts one program with its output in `<name>.log` of the run folder.
+    /// Starts one program with its output in `<name>.log` and its process id
+    /// in `<name>.pid` of the run folder.
     fn spawn(&mut self, name: String, mut command: Command, dir: &Path) -> Result<()> {
         let log = dir.join(format!("{name}.log"));
+        let pid_file = dir.join(format!("{name}.pid"));
         make_way(&log)?;
+        make_way(&pid_file)?;
         let out =
             files::create_own_file(&log).with_context(|| format!("creating {}", log.display()))?;
         let err = out.try_clone()?;
@@ -302,7 +311,16 @@ impl Bed {
             .kill_on_drop(true);
         let child = spawn_past_busy_file(&mut command)
             .with_context(|| format!("starting {name}: {:?}", command.as_std().get_program()))?;
-        self.programs.push(Program { name, log, child });
+        let pid = child.id();
+        self.programs.push(Program {
+            name,
+            log,
+            pid: pid_file.clone(),
+            child,
+        });
+        if let Some(pid) = pid {
+            files::publish(&pid_file, format!("{pid}\n").as_bytes())?;
+        }
         Ok(())
     }
 
@@ -345,7 +363,7 @@ impl Bed {
     fn standing(&mut self) -> Result<()> {
         let mut ended_on_a_taken_port = None;
         for (at, program) in self.programs.iter_mut().enumerate() {
-            if let Some(status) = program.child.try_wait()? {
+            if let Some(status) = program.try_wait()? {
                 ensure!(
                     program.port_taken(),
                     "{} ended: {status}\n{}",
@@ -372,7 +390,7 @@ impl Bed {
     /// Fails where a program of the bed has ended, with the end of its log.
     pub fn all_alive(&mut self) -> Result<()> {
         for program in &mut self.programs {
-            if let Some(status) = program.child.try_wait()? {
+            if let Some(status) = program.try_wait()? {
                 bail!("{} ended: {status}\n{}", program.name, program.tail());
             }
         }
@@ -386,12 +404,57 @@ impl Bed {
             let _ = program.child.start_kill();
         }
         for program in &mut self.programs {
-            let _ = program.child.wait().await;
+            let _ = program.wait().await;
+        }
+        self.programs.clear();
+    }
+}
+
+impl Drop for Bed {
+    fn drop(&mut self) {
+        for program in self.programs.iter_mut().rev() {
+            let _ = program.child.start_kill();
+        }
+        let deadline = Instant::now() + REAP_TIMEOUT;
+        for program in &mut self.programs {
+            program.reap(deadline);
         }
     }
 }
 
 impl Program {
+    /// Checks whether the program has ended, removing its pid file once reaped.
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        let status = self.child.try_wait()?;
+        if status.is_some() {
+            self.clear_pid();
+        }
+        Ok(status)
+    }
+
+    /// Waits for the program to end, removing its pid file once reaped.
+    async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        let status = self.child.wait().await?;
+        self.clear_pid();
+        Ok(status)
+    }
+
+    /// Waits until the program has been reaped, or until `deadline`.
+    fn reap(&mut self, deadline: Instant) {
+        loop {
+            match self.try_wait() {
+                Ok(Some(_)) | Err(_) => return,
+                Ok(None) if Instant::now() >= deadline => return,
+                Ok(None) => std::thread::sleep(REAP_POLL),
+            }
+        }
+    }
+
+    /// Removes the program's pid file once its child has been reaped.
+    fn clear_pid(&self) {
+        let _ = make_way(&self.pid);
+    }
+
     /// Whether the program's log says that a port it was given was taken.
     fn port_taken(&self) -> bool {
         files::log_holds(&self.log, PORT_TAKEN)

@@ -1533,3 +1533,89 @@ async fn a_worker_is_up_once_its_admin_api_lists_its_listener() {
         bed.stop().await;
     }
 }
+
+#[tokio::test]
+async fn each_program_writes_its_pid_file_and_removes_it_on_stop_or_drop() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("run");
+    own_run_folder(&dir).unwrap();
+    let kept = root.path().join("kept.txt");
+    fs::write(&kept, "kept").unwrap();
+    symlink(&kept, dir.join("worker-a.pid")).unwrap();
+
+    // `spawn` writes an owner-only pid file without following links; `stop` removes it.
+    let mut bed = bed_of(&[]);
+    let mut sleeper = Command::new("sleep");
+    sleeper.arg("30");
+    bed.spawn("worker-a".to_string(), sleeper, &dir).unwrap();
+    let pid_file = dir.join("worker-a.pid");
+    let pid = bed.programs[0].child.id().unwrap();
+    assert!(!pid_file.is_symlink());
+    assert_eq!(fs::read_to_string(&kept).unwrap(), "kept");
+    assert_eq!(fs::read_to_string(&pid_file).unwrap(), format!("{pid}\n"));
+    let mode = fs::metadata(&pid_file).unwrap().permissions().mode();
+    assert_eq!(mode & 0o077, 0);
+    bed.stop().await;
+    assert!(!pid_file.exists());
+
+    // Dropping a bed kills, reaps, and removes the pid file.
+    let mut bed = bed_of(&[]);
+    let mut sleeper = Command::new("sleep");
+    sleeper.arg("30");
+    bed.spawn("worker-a".to_string(), sleeper, &dir).unwrap();
+    assert!(pid_file.is_file());
+    drop(bed);
+    assert!(!pid_file.exists());
+
+    // A start removes stale pid files left behind by an earlier killed run.
+    let only = cell_in(
+        &root.path().join("cells/only"),
+        "apiVersion: smg.policy/v1\n",
+    );
+    fs::write(dir.join("gateway.pid"), "999999\n").unwrap();
+    let client = http::client().unwrap();
+    let Err(_) = Bed::start(&only, &stand_ins(), &dir, &client).await else {
+        panic!("a stand-in worker came up");
+    };
+    assert!(!dir.join("gateway.pid").exists());
+}
+
+#[tokio::test]
+async fn reaping_an_exited_program_in_all_alive_or_standing_removes_its_pid_file() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("run");
+    own_run_folder(&dir).unwrap();
+    let pid_file = dir.join("worker-a.pid");
+
+    let mut bed = bed_of(&[]);
+    bed.spawn("worker-a".to_string(), Command::new("true"), &dir)
+        .unwrap();
+    assert!(pid_file.is_file());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while bed.all_alive().is_ok() {
+        assert!(Instant::now() < deadline, "exited program was not reaped");
+        sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        !pid_file.exists(),
+        "all_alive left pid file behind after reaping"
+    );
+    drop(bed);
+
+    let mut bed = bed_of(&[]);
+    bed.spawn("worker-a".to_string(), Command::new("true"), &dir)
+        .unwrap();
+    assert!(pid_file.is_file());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while bed.standing().is_ok() {
+        assert!(Instant::now() < deadline, "exited program was not reaped");
+        sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        !pid_file.exists(),
+        "standing left pid file behind after reaping"
+    );
+    drop(bed);
+}

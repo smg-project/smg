@@ -634,3 +634,76 @@ fn a_passing_run_leaves_a_replacement_run_folder_alone() {
     let error = format!("{:#}", closed.unwrap_err());
     assert!(error.contains("the run folder was replaced"), "{error}");
 }
+
+#[tokio::test]
+async fn run_until_stops_before_spawning_cells_when_stop_is_ready() {
+    let root = tempfile::tempdir().unwrap();
+    let cells = cells_under(root.path());
+    let only = cell::load(&cells, &cells.join("plans/only")).unwrap();
+    let out = root.path().join("out");
+    let stopped = run_until(vec![only], &[], stand_ins(out.clone()), ready("SIGINT"))
+        .await
+        .unwrap();
+    assert_eq!(stopped, Run::Stopped("SIGINT"));
+    let made: Vec<_> = fs::read_dir(out.join("plans/only"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(made, [bed::RUN_MARKER]);
+}
+
+#[tokio::test]
+async fn join_until_surfaces_a_task_panic_during_stop() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use tokio::sync::{mpsc, oneshot};
+
+    struct PanicOnDrop;
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            panic!("boom during teardown");
+        }
+    }
+
+    struct FlagOnDrop(Arc<AtomicBool>);
+    impl Drop for FlagOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let (started_tx, mut started_rx) = mpsc::channel(2);
+    let other_dropped = Arc::new(AtomicBool::new(false));
+    let mut running = JoinSet::new();
+
+    let tx0 = started_tx.clone();
+    running.spawn(async move {
+        let _guard = PanicOnDrop;
+        tx0.send(()).await.unwrap();
+        pending::<(usize, Outcome)>().await
+    });
+
+    let flag = Arc::clone(&other_dropped);
+    running.spawn(async move {
+        let _guard = FlagOnDrop(flag);
+        started_tx.send(()).await.unwrap();
+        pending::<(usize, Outcome)>().await
+    });
+
+    started_rx.recv().await.unwrap();
+    started_rx.recv().await.unwrap();
+
+    let (stop_tx, stop_rx) = oneshot::channel();
+    stop_tx.send("SIGINT").unwrap();
+    let stop = pin!(async move { stop_rx.await.unwrap() });
+    let result = join_until(running, stop).await;
+    assert!(
+        other_dropped.load(Ordering::SeqCst),
+        "remaining task did not finish dropping before join_until returned"
+    );
+    let error = format!("{:#}", result.unwrap_err());
+    assert!(
+        error.contains("a cell's task ended on its own"),
+        "expected task panic to surface, got: {error}"
+    );
+}

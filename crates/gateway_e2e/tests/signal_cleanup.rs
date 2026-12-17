@@ -1,0 +1,541 @@
+#![cfg(unix)]
+
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::TcpListener,
+    os::unix::{
+        fs::PermissionsExt,
+        process::{CommandExt, ExitStatusExt},
+    },
+    path::{Path, PathBuf},
+    process::{Child, Command, ExitStatus, Stdio},
+    sync::{mpsc, Mutex},
+    thread,
+    time::{Duration, Instant},
+};
+
+use anyhow::{bail, ensure, Context, Result};
+use serde_json::json;
+
+const HOST: &str = "127.0.0.1";
+// Stand-in harnesses pick ports and leave them unbound until the test binds
+// them from the FIFO; serialize cases so two harnesses cannot pick one port.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+struct ChildGuard {
+    harness: Child,
+    pgid: i32,
+    pids: Vec<i32>,
+    reaped: bool,
+}
+
+impl ChildGuard {
+    fn new(harness: Child) -> Result<Self> {
+        let pgid = i32::try_from(harness.id())?;
+        Ok(Self {
+            harness,
+            pgid,
+            pids: Vec::new(),
+            reaped: false,
+        })
+    }
+
+    fn owns_alive(&self, pid: i32) -> bool {
+        !self.reaped && process_group(pid) == Some(self.pgid)
+    }
+
+    fn wait_until_exited(&self, timeout: Duration) -> Result<()> {
+        let deadline = Instant::now() + timeout;
+        let pid = self.harness.id();
+        loop {
+            if has_exited(pid)? {
+                return Ok(());
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "gateway-e2e did not exit within {} s after signal",
+                timeout.as_secs()
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn reap_clean(&mut self) -> Result<ExitStatus> {
+        self.reaped = true;
+        Ok(self.harness.wait()?)
+    }
+
+    fn kill_group_and_reap(&mut self) -> Result<ExitStatus> {
+        if !self.reaped {
+            let _ = send_signal(-self.pgid, libc::SIGKILL);
+            self.reaped = true;
+        }
+        Ok(self.harness.wait()?)
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if !self.reaped {
+            // `self.harness` is still unreaped, so `self.pgid` cannot have been
+            // reused by any process outside this harness and its children.
+            let _ = send_signal(-self.pgid, libc::SIGKILL);
+            let _ = self.harness.wait();
+            self.reaped = true;
+        }
+    }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "tests send Unix signals to the harness and clean up its process group"
+)]
+fn send_signal(pid: i32, signal: i32) -> std::io::Result<()> {
+    // SAFETY: kill(2) with a process id and signal number has no memory-safety preconditions.
+    let rc = unsafe { libc::kill(pid, signal) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "tests verify a child pid still belongs to the harness process group"
+)]
+fn process_group(pid: i32) -> Option<i32> {
+    // SAFETY: getpgid(2) is read-only and has no memory-safety preconditions.
+    let pgid = unsafe { libc::getpgid(pid) };
+    (pgid >= 0).then_some(pgid)
+}
+
+#[expect(
+    unsafe_code,
+    reason = "tests inspect harness exit with WNOWAIT so its process group stays reserved"
+)]
+fn has_exited(pid: u32) -> std::io::Result<bool> {
+    loop {
+        // SAFETY: siginfo_t is a plain C struct; zeroing it is required by POSIX for WNOHANG.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: waitid(2) writes to a valid siginfo_t pointer; WNOWAIT does not reap.
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                libc::id_t::from(pid),
+                &raw mut info,
+                libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+            )
+        };
+        if rc == 0 {
+            return Ok(info.si_signo == libc::SIGCHLD);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "tests put gateway-e2e in its own process group and reset inherited SIG_IGN before exec"
+)]
+fn spawn_harness(command: &mut Command) -> Result<Child> {
+    // SAFETY: setpgid(2) and signal(2) with SIG_DFL are async-signal-safe and
+    // have no memory-safety preconditions.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            libc::signal(libc::SIGTERM, libc::SIG_DFL);
+            Ok(())
+        });
+    }
+    command.spawn().context("spawning gateway-e2e")
+}
+
+fn port_after(words: &str, flag: &str) -> Result<u16> {
+    let mut words = words.split_whitespace();
+    words
+        .find(|word| *word == flag)
+        .with_context(|| format!("missing flag {flag}"))?;
+    words
+        .next()
+        .with_context(|| format!("missing value after {flag}"))?
+        .parse()
+        .with_context(|| format!("parsing port after {flag}"))
+}
+
+fn json_response(body: &str) -> String {
+    format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+         connection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+fn serve_json(port: u16, body: String) -> Result<()> {
+    let listener = TcpListener::bind((HOST, port))?;
+    thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut buf = [0_u8; 4096];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(json_response(&body).as_bytes());
+        }
+    });
+    Ok(())
+}
+
+fn serve_gateway(port: u16, workers_body: String, mid_cell: mpsc::Sender<()>) -> Result<()> {
+    let listener = TcpListener::bind((HOST, port))?;
+    thread::spawn(move || {
+        let mut notified = false;
+        for mut stream in listener.incoming().flatten() {
+            let mut buf = [0_u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let request = String::from_utf8_lossy(&buf[..n]);
+            if request.starts_with("GET /workers") {
+                let _ = stream.write_all(json_response(&workers_body).as_bytes());
+            } else {
+                if !notified {
+                    notified = true;
+                    let _ = mid_cell.send(());
+                }
+                let answer = json!({
+                    "id": "cmpl-1",
+                    "object": "chat.completion",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}}]
+                })
+                .to_string();
+                let _ = stream.write_all(json_response(&answer).as_bytes());
+            }
+        }
+    });
+    Ok(())
+}
+
+fn write_cells(root: &Path, names: &[&str]) -> Result<PathBuf> {
+    let cells = root.join("cells");
+    for name in names {
+        let cell = cells.join(name);
+        fs::create_dir_all(&cell)?;
+        fs::write(
+            cell.join("cell.yaml"),
+            "shows: Interrupt a running cell.\n\
+             workers:\n\
+             \x20 - name: a\n\
+             \x20 - name: b\n\
+             script:\n\
+             \x20 - send: { as: probe }\n\
+             \x20 - wait: { ms: 60000 }\n\
+             expect:\n\
+             \x20 - answers: { of: probe, status: 200 }\n",
+        )?;
+        fs::write(cell.join("spec.yaml"), "apiVersion: smg.policy/v1\n")?;
+    }
+    Ok(cells)
+}
+
+fn write_stand_in(root: &Path, fifo: &Path) -> Result<PathBuf> {
+    let path = root.join("stand-in");
+    fs::write(
+        &path,
+        format!(
+            "#!/bin/sh\necho \"$$ $*\" >> '{}'\nexec sleep 60\n",
+            fifo.display()
+        ),
+    )?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+    Ok(path)
+}
+
+fn read_pid_file(path: &Path) -> Result<i32> {
+    let mode = fs::metadata(path)?.permissions().mode();
+    ensure!(mode & 0o077 == 0, "{} is not owner-only", path.display());
+    fs::read_to_string(path)?
+        .trim()
+        .parse()
+        .with_context(|| format!("parsing {}", path.display()))
+}
+
+fn start_mid_cell(
+    root: &Path,
+    cell_names: &[&str],
+) -> Result<(ChildGuard, PathBuf, BTreeMap<PathBuf, i32>)> {
+    let cells = write_cells(root, cell_names)?;
+    let out = root.join("out");
+    let fifo = root.join("started");
+    ensure!(Command::new("mkfifo").arg(&fifo).status()?.success());
+    let stand_in = write_stand_in(root, &fifo)?;
+
+    let expected_programs = cell_names.len() * 3;
+    let (tx, rx) = mpsc::channel();
+    let fifo_for_reader = fifo.clone();
+    thread::spawn(move || {
+        let mut read = 0;
+        while read < expected_programs {
+            let Ok(file) = fs::File::open(&fifo_for_reader) else {
+                return;
+            };
+            for line in BufReader::new(file).lines() {
+                let Ok(line) = line else {
+                    return;
+                };
+                if line.is_empty() {
+                    continue;
+                }
+                let _ = tx.send(line);
+                read += 1;
+                if read >= expected_programs {
+                    break;
+                }
+            }
+        }
+    });
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_gateway-e2e"));
+    command
+        .args(["run", "--jobs", &cell_names.len().to_string(), "--cells"])
+        .arg(&cells)
+        .arg("--out")
+        .arg(&out)
+        .arg("--gateway-bin")
+        .arg(&stand_in)
+        .arg("--mock-worker-bin")
+        .arg(&stand_in)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let harness = spawn_harness(&mut command)?;
+    let mut guard = ChildGuard::new(harness)?;
+
+    let (mid_tx, mid_rx) = mpsc::channel();
+    let mut gateways_seen = 0;
+    for _ in 0..expected_programs {
+        let line = rx.recv_timeout(Duration::from_secs(15))?;
+        let (pid, args) = line
+            .split_once(' ')
+            .with_context(|| format!("unexpected fifo line: {line:?}"))?;
+        let pid: i32 = pid.parse()?;
+        guard.pids.push(pid);
+        if args.starts_with("launch ") {
+            let gateway_port = port_after(args, "--port")?;
+            let workers: Vec<&str> = args
+                .split_whitespace()
+                .skip_while(|word| *word != "--worker-urls")
+                .skip(1)
+                .take_while(|word| !word.starts_with("--"))
+                .collect();
+            let workers_body = json!({
+                "workers": workers
+                    .iter()
+                    .map(|url| json!({ "url": url, "is_healthy": true }))
+                    .collect::<Vec<_>>()
+            })
+            .to_string();
+            serve_gateway(gateway_port, workers_body, mid_tx.clone())?;
+            gateways_seen += 1;
+        } else {
+            let worker_port = port_after(args, "--http-base-port")?;
+            let admin_port = port_after(args, "--admin-port")?;
+            let ops =
+                json!({ "workers": [{ "worker": format!("http:{worker_port}") }] }).to_string();
+            serve_json(admin_port, ops)?;
+            serve_json(worker_port, "{}".to_string())?;
+        }
+    }
+    ensure!(gateways_seen == cell_names.len());
+
+    for _ in 0..cell_names.len() {
+        mid_rx
+            .recv_timeout(Duration::from_secs(15))
+            .context("cell never reached its script")?;
+    }
+
+    let mut pid_files = BTreeMap::new();
+    for name in cell_names {
+        let dir = out.join(name);
+        for program in ["worker-a", "worker-b", "gateway"] {
+            let path = dir.join(format!("{program}.pid"));
+            let recorded = read_pid_file(&path)?;
+            ensure!(
+                guard.pids.contains(&recorded),
+                "{} recorded {recorded}, not in {:?}",
+                path.display(),
+                guard.pids
+            );
+            pid_files.insert(path, recorded);
+        }
+    }
+    ensure!(pid_files.len() == expected_programs);
+
+    for &pid in &guard.pids {
+        ensure!(guard.owns_alive(pid), "child {pid} died before the signal");
+    }
+
+    Ok((guard, out, pid_files))
+}
+
+fn assert_signal_ends_every_child(
+    cell_names: &[&str],
+    signal: i32,
+    signal_name: &str,
+    expected_code: i32,
+) -> Result<()> {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let root = tempfile::tempdir()?;
+    let (mut guard, out, pid_files) = start_mid_cell(root.path(), cell_names)?;
+
+    send_signal(guard.pgid, signal)?;
+    guard.wait_until_exited(Duration::from_secs(10))?;
+
+    let survivors: Vec<i32> = guard
+        .pids
+        .iter()
+        .copied()
+        .filter(|&pid| guard.owns_alive(pid))
+        .collect();
+    if !survivors.is_empty() {
+        bail!("signal {signal} left child processes running: {survivors:?}");
+    }
+
+    let status = guard.reap_clean()?;
+    ensure!(
+        status.code() == Some(expected_code),
+        "unexpected exit status after {signal_name}: {status}"
+    );
+
+    let mut stdout = String::new();
+    let mut stderr = String::new();
+    guard
+        .harness
+        .stdout
+        .take()
+        .context("missing stdout pipe")?
+        .read_to_string(&mut stdout)?;
+    guard
+        .harness
+        .stderr
+        .take()
+        .context("missing stderr pipe")?
+        .read_to_string(&mut stderr)?;
+    ensure!(
+        stderr.contains(&format!("interrupted by {signal_name}")),
+        "stderr did not name {signal_name}: {stderr:?}"
+    );
+    ensure!(
+        stdout.contains("the run folder is kept:"),
+        "stdout did not note kept run folder: {stdout:?}"
+    );
+    ensure!(out.is_dir());
+
+    for path in pid_files.keys() {
+        ensure!(
+            !path.exists(),
+            "pid file {} remained after clean stop",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn sigint_mid_cell_ends_every_child() -> Result<()> {
+    assert_signal_ends_every_child(&["signal/mid-cell"], libc::SIGINT, "SIGINT", 130)
+}
+
+#[test]
+fn sigterm_mid_cell_ends_every_child() -> Result<()> {
+    assert_signal_ends_every_child(&["signal/mid-cell"], libc::SIGTERM, "SIGTERM", 143)
+}
+
+#[test]
+fn sigint_ends_every_child_across_concurrent_cells() -> Result<()> {
+    assert_signal_ends_every_child(
+        &["signal/first", "signal/second"],
+        libc::SIGINT,
+        "SIGINT",
+        130,
+    )
+}
+
+#[test]
+fn sigkill_leaves_pid_files_for_surviving_children() -> Result<()> {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let root = tempfile::tempdir()?;
+    let (mut guard, _out, pid_files) = start_mid_cell(root.path(), &["signal/mid-cell"])?;
+
+    send_signal(guard.pgid, libc::SIGKILL)?;
+    guard.wait_until_exited(Duration::from_secs(10))?;
+
+    for (path, pid) in &pid_files {
+        ensure!(read_pid_file(path)? == *pid);
+        ensure!(
+            guard.owns_alive(*pid),
+            "child {pid} did not survive SIGKILL"
+        );
+    }
+
+    let status = guard.kill_group_and_reap()?;
+    ensure!(status.signal() == Some(libc::SIGKILL));
+    Ok(())
+}
+
+#[test]
+fn child_guard_drop_does_not_kill_unrelated_process() -> Result<()> {
+    let mut unrelated = Command::new("sleep").arg("60").spawn()?;
+    let unrelated_pid = i32::try_from(unrelated.id())?;
+    let outcome = (|| -> Result<()> {
+        // Clean teardown: reap_clean marks the guard finished so Drop sends no signal.
+        let mut clean = ChildGuard::new(spawn_harness(&mut Command::new("true"))?)?;
+        clean.pids.push(unrelated_pid);
+        clean.wait_until_exited(Duration::from_secs(5))?;
+        let _ = clean.reap_clean()?;
+        drop(clean);
+
+        // Unclean drop: kills only the harness's process group, never unrelated pids.
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 60 >/dev/null & echo $!; wait"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut unclean = ChildGuard::new(spawn_harness(&mut cmd)?)?;
+        let stdout = unclean.harness.stdout.take().context("missing stdout")?;
+        let mut stderr = unclean.harness.stderr.take().context("missing stderr")?;
+        let mut line = String::new();
+        BufReader::new(stdout).read_line(&mut line)?;
+        let child_pid: i32 = line.trim().parse()?;
+        ensure!(unclean.owns_alive(child_pid));
+        ensure!(!unclean.owns_alive(unrelated_pid));
+        unclean.pids.push(unrelated_pid);
+        drop(unclean);
+
+        let (eof_tx, eof_rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stderr.read_to_end(&mut buf);
+            let _ = eof_tx.send(());
+        });
+        eof_rx
+            .recv_timeout(Duration::from_secs(5))
+            .context("harness child process group did not exit on drop")?;
+
+        thread::sleep(Duration::from_millis(50));
+        let exited = unrelated.try_wait()?;
+        ensure!(
+            exited.is_none(),
+            "ChildGuard::drop killed unrelated process {unrelated_pid}: {exited:?}"
+        );
+        Ok(())
+    })();
+    let _ = unrelated.kill();
+    let _ = unrelated.wait();
+    outcome
+}
