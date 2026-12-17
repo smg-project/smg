@@ -36,10 +36,7 @@ use super::{
     worker_wire,
 };
 use crate::{
-    engine::{
-        records,
-        view::{LoadRow, SignalSource},
-    },
+    engine::{records, view::LoadRow},
     load::load_row,
     service::proto::{self, OverloadRegime},
     store::GatewayId,
@@ -239,7 +236,7 @@ pub(crate) fn read(
             let report = loads.report_or_kept(worker.url());
             report.map(|(report, sampled_at)| {
                 let role = records::stated_role(&worker.metadata().spec);
-                load_row(report, role, now, sampled_at, SignalSource::Poll)
+                load_row(report, role, now, sampled_at, report.source.into())
             })
         });
         let zone = zone.unwrap_or_default();
