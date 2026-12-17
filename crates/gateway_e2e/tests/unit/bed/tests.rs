@@ -115,14 +115,6 @@ pub(crate) fn serving(answer: impl Fn(usize) -> Value + Send + 'static) -> Strin
     writing(move |number| json_answer(&answer(number)))
 }
 
-/// A server on loopback port `port` that answers every request with status
-/// 200 and `body`.
-fn serving_on(port: u16, body: Value) -> String {
-    writing_on(TcpListener::bind((HOST, port)).unwrap(), move |_| {
-        json_answer(&body)
-    })
-}
-
 /// An answer of status 200 with the JSON `body`.
 fn json_answer(body: &Value) -> String {
     let body = body.to_string();
@@ -824,6 +816,11 @@ fn port_after(words: &str, flag: &str) -> u16 {
 /// bind fails, and the bed starts again on new ports.
 #[tokio::test]
 async fn a_bed_whose_port_was_taken_before_its_worker_bound_it_starts_on_its_second_try() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
     use tokio::sync::mpsc;
 
     let root = tempfile::tempdir().unwrap();
@@ -832,8 +829,47 @@ async fn a_bed_whose_port_was_taken_before_its_worker_bound_it_starts_on_its_sec
         "apiVersion: smg.policy/v1\n",
     );
     let dir = root.path().join("run");
-    // Each program sends its words to a pipe and lives on: the test plays its
-    // part on the ports those words name.
+    // Every port for both tries is bound up front so no other process can take one.
+    let g1 = TcpListener::bind((HOST, 0)).unwrap();
+    let gm1 = TcpListener::bind((HOST, 0)).unwrap();
+    let taken = TcpListener::bind((HOST, 0)).unwrap();
+    let taken_port = taken.local_addr().unwrap().port();
+    let wa1 = port_of(&hanging_up(""));
+    let w2 = port_of(&serving(|_| json!({})));
+    let ops = json!({ "workers": [{ "worker": format!("http:{w2}") }] });
+    let worker_ready = Arc::new(AtomicBool::new(false));
+    let ready = Arc::clone(&worker_ready);
+    let wa2 = port_of(&writing(move |_| {
+        if ready.load(Ordering::Acquire) {
+            json_answer(&ops)
+        } else {
+            String::new()
+        }
+    }));
+    let url = format!("http://{HOST}:{w2}");
+    let list = json!({ "workers": [{ "url": url, "is_healthy": true }] });
+    let gateway_ready = Arc::new(AtomicBool::new(false));
+    let ready = Arc::clone(&gateway_ready);
+    let g2 = port_of(&writing(move |_| {
+        if ready.load(Ordering::Acquire) {
+            json_answer(&list)
+        } else {
+            String::new()
+        }
+    }));
+    let gm2 = TcpListener::bind((HOST, 0)).unwrap();
+    let source = ports::preset([
+        g1.local_addr().unwrap().port(),
+        gm1.local_addr().unwrap().port(),
+        taken_port,
+        wa1,
+        g2,
+        gm2.local_addr().unwrap().port(),
+        w2,
+        wa2,
+    ]);
+    // Each program sends its words to a pipe and lives on: the test checks the
+    // ports those words name and opens the matching server once it has.
     let started = root.path().join("started");
     let made = std::process::Command::new("mkfifo").arg(&started).status();
     assert!(made.unwrap().success());
@@ -858,8 +894,7 @@ async fn a_bed_whose_port_was_taken_before_its_worker_bound_it_starts_on_its_sec
     let log = dir.join("worker-only.log");
     let play = async {
         let first = words.recv().await.unwrap();
-        let taken_port = port_after(&first, "--http-base-port");
-        let taken = TcpListener::bind((HOST, taken_port)).unwrap();
+        assert_eq!(port_after(&first, "--http-base-port"), taken_port);
         let refused = TcpListener::bind((HOST, taken_port)).unwrap_err();
         let mut worker_log = fs::OpenOptions::new().append(true).open(&log).unwrap();
         writeln!(
@@ -868,31 +903,29 @@ async fn a_bed_whose_port_was_taken_before_its_worker_bound_it_starts_on_its_sec
         )
         .unwrap();
         let second = words.recv().await.unwrap();
-        let port = port_after(&second, "--http-base-port");
-        let ops = json!({ "workers": [{ "worker": format!("http:{port}") }] });
-        serving_on(port_after(&second, "--admin-port"), ops);
-        serving_on(port, json!({}));
+        assert_eq!(port_after(&second, "--http-base-port"), w2);
+        assert_eq!(port_after(&second, "--admin-port"), wa2);
+        worker_ready.store(true, Ordering::Release);
         let gateway = words.recv().await.unwrap();
-        let url = format!("http://{HOST}:{port}");
-        let list = json!({ "workers": [{ "url": url, "is_healthy": true }] });
-        serving_on(port_after(&gateway, "--port"), list);
-        (taken, url)
+        assert_eq!(port_after(&gateway, "--port"), g2);
+        gateway_ready.store(true, Ordering::Release);
     };
     let client = http::client().unwrap();
-    let start = Bed::start(&only, &programs, &dir, &client);
+    let start = Bed::start_from(&only, &programs, &dir, &client, &source);
     tokio::pin!(start);
-    let (taken, url) = tokio::select! {
+    tokio::select! {
         biased;
-        played = play => played,
+        () = play => {}
         ended = &mut start => match ended {
             Ok(_) => panic!("the bed came up on its first try"),
             Err(error) => panic!("{error:#}"),
         },
-    };
+    }
     let bed = start.await.unwrap();
     assert_eq!(bed.workers[0].url, url);
     assert_ne!(url, format!("http://{}", taken.local_addr().unwrap()));
     bed.stop().await;
+    drop((g1, gm1, gm2, taken));
     reader.join().unwrap();
 }
 
@@ -1429,6 +1462,14 @@ async fn a_later_start_that_fails_leaves_its_bed_as_it_was_and_a_taken_port_move
     for (does, expected) in cases {
         let root = tempfile::tempdir().unwrap();
         let (mut bed, kept) = bed_with_a_later_worker(root.path(), does);
+        let retry_ports: Vec<u16> = if expected.moved {
+            (0..2 * (START_TRIES as usize - 1))
+                .map(|_| port_of(&hanging_up("")))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        bed.ports = ports::preset(retry_ports).pick(0).unwrap();
         let ended = match bed.start_later("c").await {
             Ok(()) => "up".to_string(),
             Err(failed) => format!("{failed:#}").lines().take(1).collect(),
@@ -1463,34 +1504,37 @@ async fn a_later_worker_whose_start_failed_starts_when_told_again() {
 }
 
 /// The stand-in finds a port taken at its first start. At its second it writes
-/// its ports into a pipe, and servers of the test's own then answer on them.
+/// its new ports and marks itself up, and pre-bound servers answer on them.
 #[tokio::test]
 async fn a_later_worker_that_found_a_port_taken_comes_up_on_new_ports() {
     let root = tempfile::tempdir().unwrap();
-    let pipe = root.path().join("stand-in.ports");
-    let made = std::process::Command::new("mkfifo").arg(&pipe).status();
-    assert!(made.unwrap().success());
-    thread::spawn(move || {
-        let ports = fs::read_to_string(pipe).unwrap();
-        let mut ports = ports.split_whitespace().map(|port| port.parse().unwrap());
-        let (worker, admin): (u16, u16) = (ports.next().unwrap(), ports.next().unwrap());
-        for (port, answer) in [(worker, ok("")), (admin, listing(worker))] {
-            let listener = TcpListener::bind((HOST, port)).unwrap();
-            thread::spawn(move || {
-                for stream in listener.incoming() {
-                    let mut stream = stream.unwrap();
-                    let _ = stream.read(&mut [0_u8; 4096]);
-                    let _ = stream.write_all(answer.as_bytes());
-                }
-            });
-        }
-    });
-    let does = "[ -e \"$0.again\" ] && { echo \"$4 $8\" > \"$0.ports\"; exec sleep 60; }\n\
+    let up = root.path().join("stand-in.up");
+    let server = |answer: String| {
+        let up = up.clone();
+        port_of(&writing(move |_| {
+            if up.exists() {
+                answer.clone()
+            } else {
+                String::new()
+            }
+        }))
+    };
+    let next_worker = server(ok(""));
+    let next_admin = server(listing(next_worker));
+    let does =
+        "[ -e \"$0.again\" ] && { echo \"$4 $8\" > \"$0.ports\"; : > \"$0.up\"; exec sleep 60; }\n\
                 : > \"$0.again\"; echo 'bind failed: Address already in use'; exec sleep 60";
     let (mut bed, kept) = bed_with_a_later_worker(root.path(), does);
+    bed.ports = ports::preset([next_worker, next_admin]).pick(0).unwrap();
     bed.start_later("c").await.unwrap();
     assert_eq!(started(&bed), ["worker-c"]);
+    assert_eq!(
+        bed.worker("c").unwrap().url,
+        format!("http://{HOST}:{next_worker}")
+    );
     assert_ne!(port_of(&bed.worker("c").unwrap().url), kept.0);
+    let reported = fs::read_to_string(root.path().join("stand-in.ports")).unwrap();
+    assert_eq!(reported.trim(), format!("{next_worker} {next_admin}"));
     let tries = fs::read_to_string(root.path().join("stand-in.tries")).unwrap();
     assert_eq!(tries.lines().count(), 2);
     bed.stop().await;
