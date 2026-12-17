@@ -39,6 +39,17 @@ pub(in crate::openai) struct ResponsesRouterContext<'a> {
     pub responses_components: &'a Arc<ResponsesComponents>,
 }
 
+/// Shape the outbound request for the provider that receives it: DeepSeek's
+/// effort aliases go out as the levels its server reads. The provider gets the
+/// model id literally (no provider router rewrites it), so the profile is that
+/// id's own ([`ProviderProfile::for_served_model`]): a configured local alias
+/// spelled the same is not followed, or `--model-alias gpt-5=deepseek-v4-pro`
+/// would send DeepSeek's levels to a provider serving `gpt-5`.
+fn responses_for_upstream(request_body: &mut ResponsesRequest) {
+    ProviderProfile::for_served_model(&request_body.model)
+        .normalize_responses_for_upstream(request_body);
+}
+
 /// Route a responses API request to the appropriate upstream worker.
 pub(in crate::openai) async fn route_responses(
     deps: &ResponsesRouterContext<'_>,
@@ -105,8 +116,7 @@ pub(in crate::openai) async fn route_responses(
     let mut request_body = body.clone();
     request_body.model = model_id.to_string();
     request_body.conversation = None;
-    ProviderProfile::for_model(&request_body.model)
-        .normalize_responses_for_upstream(&mut request_body);
+    responses_for_upstream(&mut request_body);
 
     // The stored state as the caller's tenant may see it.
     let tenant = storage_tenant(tenant_meta);

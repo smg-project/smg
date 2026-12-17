@@ -9,6 +9,10 @@ All notable changes to `openai-protocol` are recorded here, newest first.
 - `ProviderProfile::normalize_responses_for_upstream`, the Responses counterpart of
   `normalize_chat_for_upstream`: under the DeepSeek profile it writes `reasoning.effort` as the
   level DeepSeek's server reads (`ultra` as `max`), for a router that forwards the typed request.
+- `ProviderProfile::for_served_model`, the profile of a model under its own served name: the
+  contract an opaque served model takes from its vendor-named aliases applies, a configured alias
+  spelled the same does not. A router reads the upstream's profile by it once a request's alias is
+  resolved, so a name a worker really serves is not read as the configured alias it shadows.
 
 ### Changed
 

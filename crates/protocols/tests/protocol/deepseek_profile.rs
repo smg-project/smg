@@ -890,3 +890,39 @@ fn responses_for_upstream_aliases_deepseek_efforts_only() {
         Some(ReasoningEffort::Ultra)
     );
 }
+
+#[test]
+fn a_served_name_keeps_its_own_profile_beside_a_configured_alias_of_it() {
+    // Names unique to this test: the alias table is process-wide. A
+    // configured alias spelled like an OpenAI model selects DeepSeek as the
+    // requested name, but a worker or provider that serves that name serves
+    // that model; an opaque served model still takes the DeepSeek contract
+    // of its vendor-named alias.
+    const SHADOWING_ALIAS: &str = "gpt-5.4-shadowed-by-a-deepseek-alias";
+    const OPAQUE_SERVED: &str = "/models/served-under-a-deepseek-name";
+    const VENDOR_NAME: &str = "served-test/deepseek-v4-pro";
+    ProviderProfile::register_model_aliases([
+        (SHADOWING_ALIAS, "deepseek-v4-pro"),
+        (VENDOR_NAME, OPAQUE_SERVED),
+    ]);
+    assert_eq!(
+        ProviderProfile::for_model(SHADOWING_ALIAS),
+        ProviderProfile::DeepSeek
+    );
+    assert_eq!(
+        ProviderProfile::for_served_model(SHADOWING_ALIAS),
+        ProviderProfile::OpenAi
+    );
+    assert_eq!(
+        ProviderProfile::for_served_model(OPAQUE_SERVED),
+        ProviderProfile::DeepSeek
+    );
+    assert_eq!(
+        ProviderProfile::for_served_model("deepseek-v4-pro"),
+        ProviderProfile::DeepSeek
+    );
+    assert_eq!(
+        ProviderProfile::for_served_model("/models/unregistered-checkpoint"),
+        ProviderProfile::Generic
+    );
+}

@@ -37,10 +37,33 @@ pub(crate) fn chat_for_upstream(mut body: ChatCompletionRequest) -> ChatCompleti
 
 /// The Responses request as the upstream reads it, mirroring
 /// [`chat_for_upstream`]: DeepSeek's effort aliases go out as their canonical
-/// levels for both HTTP routers.
-pub(crate) fn responses_for_upstream(mut body: ResponsesRequest) -> ResponsesRequest {
-    ProviderProfile::for_model(&body.model).normalize_responses_for_upstream(&mut body);
+/// levels for both HTTP routers. The profile is the forwarded model's
+/// ([`upstream_profile`]), read from the router's one resolution of the
+/// requested name, the same answer its dispatch writes into the body: a
+/// Responses request validates no effort per vendor, so nothing ties it to
+/// the requested name's profile.
+pub(crate) fn responses_for_upstream(
+    mut body: ResponsesRequest,
+    requested: &str,
+    canonical_model: Option<&str>,
+) -> ResponsesRequest {
+    upstream_profile(requested, canonical_model).normalize_responses_for_upstream(&mut body);
     body
+}
+
+/// The profile of the model a request reaches: `canonical_model` is the
+/// served id the router resolved `requested` to, `None` when the name is no
+/// alias. The served model is read under its own name
+/// ([`ProviderProfile::for_served_model`]), so an alias that only a worker's
+/// model card declares reads as the model it serves, and a name a worker
+/// really serves is not read as a configured alias it shadows. An alias of a
+/// served model whose name selects no profile (`deepseek-v4-pro` on
+/// `/models/DeepSeek-V4-Pro-FP8`) is read as its own name.
+fn upstream_profile(requested: &str, canonical_model: Option<&str>) -> ProviderProfile {
+    match canonical_model.map(ProviderProfile::for_served_model) {
+        Some(ProviderProfile::Generic) | None => ProviderProfile::for_served_model(requested),
+        Some(profile) => profile,
+    }
 }
 
 /// Rewrite the `model` field of an outbound request body.

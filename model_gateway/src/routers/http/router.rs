@@ -836,15 +836,49 @@ impl Router {
     where
         T: TenantCharge + serde::Serialize + Send + 'a,
     {
+        // Resolve once, here, so every registry, policy and metrics lookup
+        // is keyed by the canonical model ID. Only `get_by_model`
+        // understands aliases; retry configs, hash rings and policies do not,
+        // and an alias would silently fall back to router defaults.
+        let canonical_model = self.worker_registry.resolve_model_alias(model_id);
+        self.route_resolved_typed_request(
+            headers,
+            tenant_meta,
+            caller,
+            typed_req,
+            route,
+            model_id,
+            canonical_model,
+        )
+    }
+
+    /// [`Self::route_typed_request_of`] after the one resolution of
+    /// `model_id`: `canonical_model` is the served id the registry resolved
+    /// it to, `None` when the name is no alias. A route that shapes the body
+    /// by the model it reaches (`/v1/responses`) resolves first and hands the
+    /// same answer to its shaping and its dispatch, so the two never read
+    /// different models.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "route_typed_request_of's arguments plus its one alias resolution"
+    )]
+    fn route_resolved_typed_request<'a, T>(
+        &'a self,
+        headers: Option<&'a HeaderMap>,
+        tenant_meta: Option<&'a TenantRequestMeta>,
+        caller: Option<&'a TenantRequestMeta>,
+        typed_req: T,
+        route: &'static str,
+        model_id: &'a str,
+        canonical_model: Option<Arc<str>>,
+    ) -> impl Future<Output = Response> + Send + 'a
+    where
+        T: TenantCharge + serde::Serialize + Send + 'a,
+    {
         let start = Instant::now();
         let is_stream = typed_req.is_stream();
         let samples = typed_req.samples_per_prompt();
         let routing = self.routing_derivatives(headers, &typed_req);
-        // Resolve once, here, so every registry, policy and metrics lookup
-        // below is keyed by the canonical model ID. Only `get_by_model`
-        // understands aliases; retry configs, hash rings and policies do not,
-        // and an alias would silently fall back to router defaults.
-        let canonical_model = self.worker_registry.resolve_model_alias(model_id);
         let estimate = tenant_rate_limit::estimate(
             self.rate_limit_manager.as_deref(),
             tenant_meta,
@@ -4344,9 +4378,18 @@ impl RouterTrait for Router {
         if let Err(response) = lower_responses_request_for_local_backend(&mut body) {
             return response;
         }
-        let body = super::responses_for_upstream(body);
-        self.route_typed_request(headers, Some(tenant_meta), body, "/v1/responses", model_id)
-            .await
+        let canonical_model = self.worker_registry.resolve_model_alias(model_id);
+        let body = super::responses_for_upstream(body, model_id, canonical_model.as_deref());
+        self.route_resolved_typed_request(
+            headers,
+            Some(tenant_meta),
+            Some(tenant_meta),
+            body,
+            "/v1/responses",
+            model_id,
+            canonical_model,
+        )
+        .await
     }
 
     async fn cancel_response(
@@ -11880,8 +11923,19 @@ mod tests {
         );
     }
 
+    /// DeepSeek's effort aliases go out as the levels its server reads, under
+    /// the model's own name and under an alias that only the worker's model
+    /// card declares, whatever vendor that alias suggests: the effort follows
+    /// the model the request is forwarded to. A name a worker really serves
+    /// keeps its own reading beside a configured alias that maps it to
+    /// DeepSeek, and another vendor's model keeps the effort as sent.
     #[tokio::test]
-    async fn route_responses_aliases_deepseek_effort_before_forwarding() {
+    async fn route_responses_aliases_deepseek_effort_for_the_model_it_reaches() {
+        const DEEPSEEK: &str = "deepseek-ai/DeepSeek-V4.1-Flash-1214";
+        const OPAQUE: &str = "/models/effort-test/DeepSeek-V4-Pro-FP8";
+        // Unique to this test: the profile alias table is process-wide.
+        const SHADOWED: &str = "gpt-5.4-effort-test-shadowed";
+        ProviderProfile::register_model_aliases([(SHADOWED, DEEPSEEK)]);
         let captured = Arc::new(parking_lot::Mutex::new(None::<Value>));
         let seen = Arc::clone(&captured);
         let app = axum::Router::new().route(
@@ -11914,12 +11968,30 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
 
-        let url = format!("http://{addr}");
-        let router = streaming_router(least_load_policy(), 1024 * 1024, vec![plain_worker(&url)]);
+        // The configured alias is on the DeepSeek card too, as the gateway
+        // attaches it; the worker that serves the name wins the lookup.
+        let worker = BasicWorkerBuilder::new(format!("http://{addr}"))
+            .worker_type(WorkerType::Regular)
+            .health_config(no_health_check())
+            .models(vec![
+                ModelCard::new(DEEPSEEK)
+                    .with_alias("fast")
+                    .with_alias("gpt-4o")
+                    .with_alias(SHADOWED),
+                ModelCard::new(OPAQUE).with_alias("deepseek-v4-pro"),
+                ModelCard::new(SHADOWED),
+                ModelCard::new("gpt-5.4"),
+            ])
+            .build();
+        let router = streaming_router(least_load_policy(), 1024 * 1024, vec![worker]);
         let tenant = TenantRequestMeta::new(TenantKey::new("test-effort"));
-        for (model, expected) in [
-            ("deepseek-ai/DeepSeek-V4.1-Flash-1214", "max"),
-            ("gpt-5.4", "ultra"),
+        for (model, served, expected) in [
+            (DEEPSEEK, DEEPSEEK, "max"),
+            ("fast", DEEPSEEK, "max"),
+            ("gpt-4o", DEEPSEEK, "max"),
+            ("deepseek-v4-pro", OPAQUE, "max"),
+            (SHADOWED, SHADOWED, "ultra"),
+            ("gpt-5.4", "gpt-5.4", "ultra"),
         ] {
             let req: ResponsesRequest = serde_json::from_value(serde_json::json!({
                 "model": model,
@@ -11927,11 +11999,10 @@ mod tests {
                 "reasoning": { "effort": "ultra" }
             }))
             .unwrap();
-            let resp = router
-                .route_responses(None, &tenant, req, UNKNOWN_MODEL_ID)
-                .await;
+            let resp = router.route_responses(None, &tenant, req, model).await;
             assert_eq!(resp.status(), StatusCode::OK, "{model}");
             let forwarded = captured.lock().take().expect("forwarded body");
+            assert_eq!(forwarded["model"], served, "{model}");
             assert_eq!(forwarded["reasoning"]["effort"], expected, "{model}");
         }
     }

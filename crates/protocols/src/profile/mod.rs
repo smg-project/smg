@@ -201,6 +201,27 @@ impl ProviderProfile {
         registered.unwrap_or_else(|| Self::from_model_segments(model))
     }
 
+    /// Select the profile for a model under its own served name, as the
+    /// upstream that serves it reads it: the contract a served model takes
+    /// from its vendor-named aliases applies, a configured alias spelled the
+    /// same does not. A request is forwarded under the served name once its
+    /// alias is resolved, and a name that a worker really serves, or that a
+    /// provider receives literally, is that model, not the configured alias
+    /// it shadows (`--model-alias gpt-5.4=deepseek-v4-pro` beside a worker
+    /// serving `gpt-5.4` leaves `gpt-5.4` OpenAI's). Otherwise the name
+    /// decides, as in [`Self::for_model`].
+    pub fn for_served_model(model: &str) -> Self {
+        let registered = registry()
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(model)
+            .and_then(|registered| match registered {
+                Registered::Contract { profile, .. } => Some(*profile),
+                Registered::Alias { .. } => None,
+            });
+        registered.unwrap_or_else(|| Self::from_model_segments(model))
+    }
+
     /// Whether a model id selects the GLM-5.3-Flash Chat Completions
     /// tool-reference syntax. Opaque model names can inherit the Flash contract
     /// through the registered aliases.

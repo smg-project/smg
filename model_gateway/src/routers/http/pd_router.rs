@@ -867,6 +867,37 @@ impl PDRouter {
         body: R,
         model_id: &str,
     ) -> Response {
+        // Resolve once, here, so every registry, policy and metrics lookup
+        // of the dispatch is keyed by the canonical model ID. Only
+        // `get_by_model` understands aliases; retry configs, hash rings and
+        // policies do not.
+        let canonical_model = self.worker_registry.resolve_model_alias(model_id);
+        self.route_resolved_pd(
+            headers,
+            tenant_meta,
+            caller,
+            body,
+            model_id,
+            canonical_model,
+        )
+        .await
+    }
+
+    /// [`Self::route_pd`] after the one resolution of `model_id`:
+    /// `canonical_model` is the served id the registry resolved it to, `None`
+    /// when the name is no alias. A route that shapes the body by the model
+    /// it reaches (`/v1/responses`) resolves first and hands the same answer
+    /// to its shaping and its dispatch, so the two never read different
+    /// models.
+    async fn route_resolved_pd<R: PdRoute + TenantCharge + Serialize>(
+        &self,
+        headers: Option<&HeaderMap>,
+        tenant_meta: Option<&TenantRequestMeta>,
+        caller: &TenantRequestMeta,
+        body: R,
+        model_id: &str,
+        canonical_model: Option<Arc<str>>,
+    ) -> Response {
         // InferencePool discovery yields Regular workers only, so PD cannot form a pool-scoped pair (TLS is moot).
         if let Some(scope) = scope_of_meta(Some(caller)) {
             return pool_unsupported_mode(format!(
@@ -898,8 +929,15 @@ impl PDRouter {
             samples: body.samples_per_prompt(),
             keeps_frame: false,
         };
-        self.execute_dual_dispatch(headers, tenant_meta, body, routing, context)
-            .await
+        self.execute_dual_dispatch(
+            headers,
+            tenant_meta,
+            body,
+            routing,
+            context,
+            canonical_model,
+        )
+        .await
     }
 
     /// The dual dispatch of one request, retried as the model's retry config
@@ -907,6 +945,8 @@ impl PDRouter {
     /// reserves its estimate once, before any dispatch, and the one answer
     /// the dispatch paths converge on resolves the reservation once
     /// (`tenant_rate_limit`), as the regular HTTP router's typed route does.
+    /// `canonical_model` is the served id `context.model_id` resolved to
+    /// ([`Self::route_pd`]), `None` when the name is no alias.
     async fn execute_dual_dispatch<T: TenantCharge + Serialize + GenerationRequest>(
         &self,
         headers: Option<&HeaderMap>,
@@ -914,15 +954,12 @@ impl PDRouter {
         original_request: T,
         routing: RoutingDerivatives,
         mut context: PDRequestContext<'_>,
+        canonical_model: Option<Arc<str>>,
     ) -> Response {
         let start_time = Instant::now();
 
         let route = context.route;
         let is_stream = context.is_stream;
-        // Resolve once, here, so every registry, policy and metrics lookup
-        // below is keyed by the canonical model ID. Only `get_by_model`
-        // understands aliases; retry configs, hash rings and policies do not.
-        let canonical_model = self.worker_registry.resolve_model_alias(context.model_id);
         let model = canonical_model.as_deref().unwrap_or(context.model_id);
         context.model_id = model;
         let model_label = self.worker_registry.metric_model_label(model);
@@ -4435,9 +4472,17 @@ impl RouterTrait for PDRouter {
         if let Err(response) = lower_responses_request_for_local_backend(&mut body) {
             return response;
         }
-        let body = super::responses_for_upstream(body);
-        self.route_pd(headers, Some(tenant_meta), tenant_meta, body, model_id)
-            .await
+        let canonical_model = self.worker_registry.resolve_model_alias(model_id);
+        let body = super::responses_for_upstream(body, model_id, canonical_model.as_deref());
+        self.route_resolved_pd(
+            headers,
+            Some(tenant_meta),
+            tenant_meta,
+            body,
+            model_id,
+            canonical_model,
+        )
+        .await
     }
 
     async fn route_completion(
@@ -6550,6 +6595,60 @@ mod tests {
                         "{path} side body is missing injected {key}"
                     );
                 }
+            }
+        }
+    }
+
+    /// A Responses request reaches both sides under the served model with
+    /// DeepSeek's effort alias read as the level its server knows, under the
+    /// model's own name and under a name that only the workers' model card
+    /// declares, whatever vendor the name suggests.
+    #[tokio::test]
+    async fn responses_send_deepseek_effort_levels_to_both_sides() {
+        const DEEPSEEK: &str = "deepseek-ai/DeepSeek-V4.1-Flash-1214";
+        let (prefill_url, prefill_seen) = spawn_recording_stub("{}").await;
+        let (decode_url, decode_seen) = spawn_recording_stub("{}").await;
+        let router = create_test_pd_router();
+        for (url, worker_type) in [
+            (prefill_url, WorkerType::Prefill),
+            (decode_url, WorkerType::Decode),
+        ] {
+            let worker = BasicWorkerBuilder::new(url)
+                .worker_type(worker_type)
+                .model(
+                    ModelCard::new(DEEPSEEK)
+                        .with_alias("fast")
+                        .with_alias("gpt-4o"),
+                )
+                .build();
+            worker.set_status(openai_protocol::worker::WorkerStatus::Ready);
+            router.worker_registry.register(Arc::new(worker)).unwrap();
+        }
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+
+        for model in [DEEPSEEK, "fast", "gpt-4o"] {
+            let responses: ResponsesRequest = serde_json::from_value(json!({
+                "model": model,
+                "input": "hi",
+                "reasoning": { "effort": "ultra" },
+            }))
+            .expect("valid responses request");
+            let response = router
+                .route_responses(None, &tenant, responses, model)
+                .await;
+            assert_eq!(response.status(), StatusCode::OK, "{model}");
+
+            for seen in [&prefill_seen, &decode_seen] {
+                let mut seen = seen
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let [(path, body)] = seen.as_slice() else {
+                    panic!("{model}: one request per side, got {}", seen.len());
+                };
+                assert_eq!(path, "/v1/responses", "{model}");
+                assert_eq!(body["model"], DEEPSEEK, "{model}");
+                assert_eq!(body["reasoning"]["effort"], "max", "{model}");
+                seen.clear();
             }
         }
     }
@@ -9590,7 +9689,14 @@ mod tests {
         };
 
         let response = router
-            .execute_dual_dispatch(None, None, request, RoutingDerivatives::default(), context)
+            .execute_dual_dispatch(
+                None,
+                None,
+                request,
+                RoutingDerivatives::default(),
+                context,
+                None,
+            )
             .await;
 
         assert_eq!(response.status(), StatusCode::OK);
@@ -11113,7 +11219,7 @@ mod tests {
         };
         let (request, walks) = WalkedRequest::of("one two three");
         let routing = RoutingDerivatives::default();
-        let answer = router.execute_dual_dispatch(None, tenant, request, routing, context);
+        let answer = router.execute_dual_dispatch(None, tenant, request, routing, context, None);
         let status = answer.await.status();
         (walks.load(Ordering::SeqCst), status)
     }
