@@ -9,9 +9,10 @@ are told apart by the lexer of ci_comments_only.py.
 
 A block is a run of comment lines of one kind (`//!` or `/*!`, `///` or `/**`, `//` or `/*`);
 blank lines inside it do not end it. A block is reported when it is over its cap and longer than
-the longest old block of its kind it continues: one it keeps a line of; for a block that keeps
-none, one the change removed in its place or, with the same words, anywhere else (moved code).
-So a block the change leaves alone, shortens or moves is never reported. One that was over its
+the longest old block of its kind it continues: one it keeps a comment line of; for a block that
+keeps none, one the change removed whole, in its place or, with the same words, anywhere else
+(moved code). A removed block is continued by one new block at most. So a block the change
+leaves alone, shortens or moves is never reported. One that was over its
 cap before is reported with both lengths: not growing it is enough.
 
 The lines of a fenced code block inside a doc comment are tests and count for neither rule. A
@@ -88,11 +89,10 @@ class FileDiff:
 
 @dataclass(frozen=True)
 class Span:
-    """The lines of one comment block of a text, by index from 0."""
+    """One comment block of a text."""
 
     style: str
-    first: int
-    last: int
+    lines: tuple[int, ...]  # by index from 0, without the blank lines inside it
     counted: int
     words: tuple[str, ...]  # of each comment line, so that moved code matches
 
@@ -184,7 +184,8 @@ def comment_words(part: str) -> str:
 
 def classify(text: str) -> Lines:
     """Each line's kind, comment style and whether it counts towards its block's length."""
-    count = text.count("\n") + 1
+    # as git numbers lines: a final newline ends the last line and opens none
+    count = text.count("\n") + (bool(text) and not text.endswith("\n"))
     code = [False] * count
     style: list[str | None] = [None] * count
     words = [""] * count
@@ -336,14 +337,11 @@ def blocks(lines: Lines) -> list[Span]:
         elif kind != "blank":
             if lines.style[at] != style:
                 style = lines.style[at]
-                found.append([style, at, at, 0, []])
-            found[-1][2] = at
-            found[-1][3] += lines.counted[at]
-            found[-1][4].append(lines.words[at])
-    return [
-        Span(style, first, last, counted, tuple(words))
-        for style, first, last, counted, words in found
-    ]
+                found.append([style, [], 0, []])
+            found[-1][1].append(at)
+            found[-1][2] += lines.counted[at]
+            found[-1][3].append(lines.words[at])
+    return [Span(style, tuple(at), counted, tuple(words)) for style, at, counted, words in found]
 
 
 @dataclass
@@ -379,39 +377,73 @@ class Side:
         return count
 
     def removed_whole(self) -> list[Span]:
-        """The old blocks the change kept no line of."""
+        """The old blocks the change kept no comment line of."""
         kept = set(self.kept)
-        return [b for b in blocks(self.old) if kept.isdisjoint(range(b.first, b.last + 1))]
+        return [b for b in blocks(self.old) if kept.isdisjoint(b.lines)]
 
-    def grown_blocks(self, moved: dict[tuple[str, tuple[str, ...]], int]) -> list[Block]:
-        """The blocks of the new text over their cap that are longer than the old block they
-        continue; ``moved`` holds the length of each block the change removed whole, by its
-        style and words."""
+    def replaced(self, block: Span) -> list[int]:
+        """The old lines removed by the hunks that added a line of ``block``."""
+        return [
+            o
+            for h in self.hunks
+            if any(h.new_start <= n < h.new_start + h.new_count for n in block.lines)
+            for o in range(h.old_start, h.old_start + h.old_count)
+        ]
+
+    def grown_blocks(self, removed: RemovedBlocks) -> list[Block]:
+        """The blocks of the new text over their cap that are longer than the old blocks they
+        continue: those whose comment lines they keep, else the one ``removed`` lends them."""
         owner: dict[int, Span] = {}
         for b in blocks(self.old):
-            owner.update(dict.fromkeys(range(b.first, b.last + 1), b))
+            owner.update(dict.fromkeys(b.lines, b))
         found = []
         for b in blocks(self.new):
             if b.counted <= BLOCK_CAPS[b.style]:
                 continue
-            sources = {self.kept[n] for n in range(b.first, b.last + 1)} - {None}
-            lengths = [0]
-            if not sources:
-                # every line of the block is in the one hunk that added it
-                sources = {
-                    o
-                    for h in self.hunks
-                    if h.new_start <= b.first < h.new_start + h.new_count
-                    for o in range(h.old_start, h.old_start + h.old_count)
-                }
-                lengths.append(moved.get((b.style, b.words), 0))
-            lengths += [
-                owner[o].counted for o in sources if o in owner and owner[o].style == b.style
-            ]
-            was = max(lengths)
+            sources = {self.kept[n] for n in b.lines} - {None}
+            if sources:
+                was = max(
+                    (owner[o].counted for o in sources if o in owner and owner[o].style == b.style),
+                    default=0,
+                )
+            else:
+                was = removed.lend(self, b)
             if b.counted > was:
-                found.append(Block(self.path, b.first + 1, b.style, b.counted, was))
+                found.append(Block(self.path, b.lines[0] + 1, b.style, b.counted, was))
         return found
+
+
+class RemovedBlocks:
+    """The old blocks the change kept no comment line of, each lent to one new block at most."""
+
+    def __init__(self, sides: list[Side]) -> None:
+        self.at: dict[tuple[str, int], Span] = {}  # by path and each of its lines
+        self.by_words: dict[tuple[str, tuple[str, ...]], list[tuple[str, Span]]] = {}
+        for side in sides:
+            for b in side.removed_whole():
+                self.at.update(dict.fromkeys(((side.path, o) for o in b.lines), b))
+                self.by_words.setdefault((b.style, b.words), []).append((side.path, b))
+        self.lent: set[tuple[str, int]] = set()
+
+    def lend(self, side: Side, block: Span) -> int:
+        """The length of the longest free block of ``block``'s style that it replaced in place
+        or that has its words (moved code), the first on a tie; 0 when there is none."""
+        in_place = [
+            (side.path, self.at[side.path, o])
+            for o in side.replaced(block)
+            if (side.path, o) in self.at
+        ]
+        moved = self.by_words.get((block.style, block.words), [])
+        free = [
+            (path, b)
+            for path, b in in_place + moved
+            if b.style == block.style and (path, b.lines[0]) not in self.lent
+        ]
+        if not free:
+            return 0
+        path, b = max(free, key=lambda pair: pair[1].counted)
+        self.lent.add((path, b.lines[0]))
+        return b.counted
 
 
 def measure(repository: Path, base: str, head: str) -> Result:
@@ -440,12 +472,9 @@ def measure(repository: Path, base: str, head: str) -> Result:
         side = Side(f.path, f.hunks, old, new, new_to_old(f.hunks, len(new.kind)))
         result.files.append(side.count())
         sides.append(side)
-    moved: dict[tuple[str, tuple[str, ...]], int] = {}
+    removed = RemovedBlocks(sides)
     for side in sides:
-        for b in side.removed_whole():
-            moved[b.style, b.words] = max(moved.get((b.style, b.words), 0), b.counted)
-    for side in sides:
-        result.blocks.extend(side.grown_blocks(moved))
+        result.blocks.extend(side.grown_blocks(removed))
     return result
 
 

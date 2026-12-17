@@ -264,6 +264,7 @@ ADDED = "/// Added.\n"
 FN = "pub fn a() {}\n"
 EXAMPLE = "".join(f"/// let x{i} = {i};\n" for i in range(21))
 SIX = [f"// b {i}\n" for i in range(6)]
+NEW_SIX = [f"// n {i}\n" for i in range(6)]
 TESTS_MODULE = "".join(f"    // step {i}\n" for i in range(7)) + "    #[test]\n    fn t() {}\n"
 OUT_OF_LINE = "".join(f"// step {i}\n" for i in range(7)) + "#[test]\nfn t() {}\n"
 
@@ -346,6 +347,30 @@ CONTINUED = {
         {"src/a.rs": "fn keep() {}\n", "src/b.rs": joined(DOC, ADDED, FN)},
         [("src/b.rs", 1, 16, 0)],
     ),
+    "moved to two files": (
+        {"src/a.rs": joined("fn keep() {}\n", SIX, "fn b() {}\n")},
+        {
+            "src/a.rs": "fn keep() {}\n",
+            "src/b.rs": joined(SIX, "fn b() {}\n"),
+            "src/c.rs": joined(SIX, "fn c() {}\n"),
+        },
+        [("src/c.rs", 1, 6, 0)],
+    ),
+    "written where a kept block lost its first line": (
+        {"src/a.rs": joined(SIX, "fn b() {}\n")},
+        {"src/a.rs": joined(NEW_SIX, "fn n() {}\n", "// b 0, reworded\n", SIX[1:], "fn b() {}\n")},
+        [("src/a.rs", 1, 6, 0)],
+    ),
+    "moved, the blank inside it kept at the old place": (
+        {"src/a.rs": joined("fn keep() {}\n", SIX[:3], "\n", SIX[3:], "fn b() {}\n")},
+        {"src/a.rs": "fn keep() {}\n\nfn c() {}\n", "src/b.rs": joined(SIX[:3], "\n", SIX[3:], FN)},
+        [],
+    ),
+    "moved around a kept blank line": (
+        {"src/a.rs": joined("fn a() {}\n\n", functions(8), SIX, "fn z() {}\n")},
+        {"src/a.rs": joined("fn a() {}\n", SIX[:3], "\n", SIX[3:], functions(8), "fn z() {}\n")},
+        [],
+    ),
 }
 
 
@@ -358,6 +383,43 @@ def test_a_block_is_compared_with_the_old_block_it_continues(tree, before, after
 
 
 # --- files ---------------------------------------------------------------------------------
+
+
+# Each row: a text and the lines git numbers in it; a final newline ends the last line.
+GIT_LINES = {
+    "empty": ("", 0),
+    "one line": ("fn a() {}", 1),
+    "one line ended": ("fn a() {}\n", 1),
+    "two lines": ("fn a() {}\n// b", 2),
+    "a blank line ended": ("fn a() {}\n\n", 2),
+}
+
+
+@pytest.mark.parametrize("text,lines", GIT_LINES.values(), ids=GIT_LINES.keys())
+def test_a_text_has_the_lines_git_numbers(text, lines) -> None:
+    assert len(limit.classify(text).kind) == lines
+
+
+# Each row: the file before and after (None: absent), and its comment and code lines added and
+# removed.
+FINAL_NEWLINE = {
+    "a final newline added": ("fn a() {}\nfn b() {}", "fn a() {}\nfn b() {}\n", (0, 0, 1, 1)),
+    "a final newline removed": ("fn a() {}\nfn b() {}\n", "fn a() {}\nfn b() {}", (0, 0, 1, 1)),
+    "removed, with no final newline": ("fn a() {}\n// b", None, (0, 1, 0, 1)),
+    "added, with no final newline": (None, "fn a() {}\n// b", (1, 0, 1, 0)),
+    "emptied": ("fn a() {}\n", "", (0, 0, 0, 1)),
+}
+
+
+@pytest.mark.parametrize("before,after,counts", FINAL_NEWLINE.values(), ids=FINAL_NEWLINE.keys())
+def test_a_file_is_read_with_or_without_a_final_newline(tree, before, after, counts) -> None:
+    if before is not None:
+        tree.write({"src/a.rs": before})
+        tree.base = tree.commit("before")
+    [count] = tree.measure({"src/a.rs": after}).files
+    assert (count.comments_added, count.comments_removed, count.code_added, count.code_removed) == (
+        counts
+    )
 
 
 def test_a_moved_file_counts_only_what_changed_in_it(tree) -> None:
