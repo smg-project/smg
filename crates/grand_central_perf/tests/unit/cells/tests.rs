@@ -1553,3 +1553,157 @@ fn confirmation_checkpoint_replaces_cells_atomically_and_publishes_results_first
         serde_json::from_str(&fs::read_to_string(out_fail.join(CELLS_FILE)).unwrap()).unwrap();
     assert_eq!(warnings(&records), 2);
 }
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a run with no memory read fails; only Linux has /proc"
+)]
+fn failed_initial_cells_write_does_not_publish_results_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let table_cells = cell("plain", "", "");
+    let program = stand_in("1.0000");
+    let base = side("base", &dir.path().join("base"), &table_cells, &program);
+    let head = side("pr", &dir.path().join("head"), &table_cells, &program);
+    let out = dir.path().join("out");
+    fs::create_dir_all(out.join(CELLS_FILE).join("keep")).unwrap();
+    let asked = Settings {
+        repeats: 1,
+        ..settings(&out, base, head)
+    };
+    let gates = report::gates_of(None).unwrap();
+    let bars = Bars::default();
+    let growth = Growth::default();
+    let no_counts = |_: &Count, _: &Path| -> Result<(Executed, f64)> { bail!("no counters") };
+    assert!(run_cells_with(&asked, &gates, &bars, &growth, &no_counts).is_err());
+    assert!(
+        !out.join(RESULTS_FILE).exists(),
+        "results.json must not be published when the initial cells.json write fails"
+    );
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a run with no memory read fails; only Linux has /proc"
+)]
+fn initial_snapshot_records_pending_confirm_warnings_before_publishing_results() {
+    let dir = tempfile::tempdir().unwrap();
+    let table_cells = cell("plain", "", "");
+    let program = stand_in("1.0000");
+    let base = side("base", &dir.path().join("base"), &table_cells, &program);
+    let head = side("pr", &dir.path().join("head"), &table_cells, &program);
+    let gates = report::gates_of(None).unwrap();
+    let bars = Bars::default();
+    let growth = Growth::builtin().unwrap();
+    let failing = FailingMetrics::new(vec!["valgrind_instructions_per_decision".to_string()]);
+    let out = dir.path().join("out");
+    let asked = Settings {
+        sizes: vec![64, 512],
+        repeats: 2,
+        counters: Some(Counter::Valgrind),
+        counted_repeats: Some(1),
+        confirm_counted: true,
+        counted_jobs: Some(1),
+        failing: failing.clone(),
+        ..settings(&out, base.clone(), head.clone())
+    };
+    let counting = |count: &Count, _: &Path| -> Result<(Executed, f64)> {
+        if count.name == "pr/plain/512/r1" {
+            // Block publishing results.json on the initial snapshot after the startup lock check.
+            fs::create_dir_all(out.join(RESULTS_FILE).join("keep"))?;
+        }
+        let rate = if count.name.contains("/512/") {
+            3_150.0
+        } else {
+            3_000.0
+        };
+        Ok((executed_per_decision(count, rate), 0.01))
+    };
+    assert!(run_cells_with(&asked, &gates, &bars, &growth, &counting).is_err());
+    let records: Vec<CellRecord> =
+        serde_json::from_str(&fs::read_to_string(out.join(CELLS_FILE)).unwrap()).unwrap();
+    assert_eq!(warnings(&records), 2);
+
+    // Reporting errors still preserve the raw pass-1 snapshot when confirm_counted is enabled.
+    let out_report_err = dir.path().join("out-report-err");
+    let asked_report_err = Settings {
+        out: out_report_err.clone(),
+        failing: FailingMetrics::new(vec!["ns_per_decision".to_string()]),
+        ..asked
+    };
+    let counting_ok = |count: &Count, _: &Path| -> Result<(Executed, f64)> {
+        let rate = if count.name.contains("/512/") {
+            3_150.0
+        } else {
+            3_000.0
+        };
+        Ok((executed_per_decision(count, rate), 0.01))
+    };
+    let err = format!(
+        "{:#}",
+        run_cells_with(&asked_report_err, &gates, &bars, &growth, &counting_ok).unwrap_err()
+    );
+    assert!(err.contains("ns_per_decision"), "{err}");
+    let no_bars = dir.path().join("no-bars.toml");
+    fs::write(&no_bars, "").unwrap();
+    let (pages, warned) = finished(&out_report_err, None, Some(&no_bars), None, &failing).unwrap();
+    assert_eq!((pages.code, warned), (1, 0));
+}
+
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "a run with no memory read fails; only Linux has /proc"
+)]
+fn exact_one_percent_instruction_change_stays_ok_through_json_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let table_cells = cell("plain", "", "");
+    let program = stand_in("1.0000");
+    let base = side("base", &dir.path().join("base"), &table_cells, &program);
+    let head = side("pr", &dir.path().join("head"), &table_cells, &program);
+    let gates = report::gates_of(None).unwrap();
+    let bars = Bars::default();
+    let growth = Growth::default();
+    let no_bars = dir.path().join("no-bars.toml");
+    let no_growth = dir.path().join("no-growth.toml");
+    fs::write(&no_bars, "").unwrap();
+    fs::write(&no_growth, "").unwrap();
+    let failing = FailingMetrics::new(vec!["valgrind_instructions_per_decision".to_string()]);
+    let run_pair = |name: &str, head_delta: f64| -> (i32, i32, usize) {
+        let out = dir.path().join(name);
+        let asked = Settings {
+            sizes: vec![64],
+            repeats: 2,
+            counted_counts: Some([12_000, 24_000]),
+            counters: Some(Counter::Valgrind),
+            counted_repeats: Some(2),
+            counted_jobs: Some(1),
+            failing: failing.clone(),
+            ..settings(&out, base.clone(), head.clone())
+        };
+        let counting = |count: &Count, _: &Path| -> Result<(Executed, f64)> {
+            let delta = if count.name.starts_with("base/") {
+                36_002_600.0
+            } else {
+                head_delta
+            };
+            Ok((
+                Executed {
+                    counter: count.counter,
+                    counts: count.lengths,
+                    instructions: [0.0, delta],
+                },
+                0.01,
+            ))
+        };
+        let live_code = run_cells_with(&asked, &gates, &bars, &growth, &counting).unwrap();
+        let (replayed, warned) =
+            finished(&out, None, Some(&no_bars), Some(&no_growth), &failing).unwrap();
+        (live_code, replayed.code, warned)
+    };
+    // Exact 1% increase (36,002,600 -> 36,362,626 over 12,000 extra decisions) stays ok on replay.
+    assert_eq!(run_pair("exact-1pct", 36_362_626.0), (0, 0, 0));
+    // One extra instruction over 1% fails both live and on replay.
+    assert_eq!(run_pair("over-1-insn", 36_362_627.0), (1, 1, 0));
+}

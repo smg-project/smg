@@ -787,7 +787,14 @@ fn write_json_atomic<T: Serialize + ?Sized>(path: &Path, value: &T) -> Result<()
     Ok(())
 }
 
-fn write_raw(out: &Path, records: &[CellRecord], results: &Results) -> Result<()> {
+fn write_initial_raw(out: &Path, records: &[CellRecord], results: &Results) -> Result<()> {
+    // Publish cells before results so a failed cells write never marks the folder finished.
+    write_json_atomic(&out.join(CELLS_FILE), records)?;
+    write_json_atomic(&out.join(RESULTS_FILE), results)?;
+    Ok(())
+}
+
+fn write_confirmed_raw(out: &Path, records: &[CellRecord], results: &Results) -> Result<()> {
     // Publish results before cells so a failed write never clears pending warnings over stale results.
     write_json_atomic(&out.join(RESULTS_FILE), results)?;
     write_json_atomic(&out.join(CELLS_FILE), records)?;
@@ -947,45 +954,66 @@ fn run_cells_with(
     beside(&mut records, &plan);
     let mut results = results_of(settings, &records);
     let out = &settings.out;
-    // Save completed measurements before reporting or confirmation so errors never discard them.
-    write_raw(out, &records, &results)?;
     let (mut pages, mut warned) =
-        pages_of_loaded(&results, &records, gates, bars, growth, &settings.failing)?;
-    if settings.confirm_counted && pages.code == 1 && warned == 0 {
-        if let (Some(counter), Some(first)) = (settings.counters, settings.counted_repeats) {
-            let targets = confirm_targets(&results, gates, growth, &settings.failing, &plan)?;
-            let pending = pending_confirms(settings, &records, &targets, counter, first + 1);
-            if !pending.is_empty() {
-                // Mark pending records atomically before confirming without rewriting results.json.
-                for &(index, _) in &pending {
-                    records[index].warnings.push(CONFIRM_PENDING.to_string());
-                }
-                write_json_atomic(&out.join(CELLS_FILE), &records)?;
-                println!(
-                    "confirming {} counted runs at repeat {}",
-                    pending.len(),
-                    first + 1
-                );
-                let confirm_scratch = scratch.join("confirm");
-                let ((), more) = count_beside(jobs, &confirm_scratch, counting, |owed| {
-                    for (index, count) in pending {
-                        owed.send(index, count)?;
-                    }
-                    Ok(())
-                })?;
-                for (index, executed, seconds) in more {
-                    records[index]
-                        .warnings
-                        .retain(|warning| warning != CONFIRM_PENDING);
-                    records[index].take(executed, seconds);
-                }
-                beside(&mut records, &plan);
-                results = results_of(settings, &records);
-                write_raw(out, &records, &results)?;
-                (pages, warned) =
-                    pages_of_loaded(&results, &records, gates, bars, growth, &settings.failing)?;
+        match pages_of_loaded(&results, &records, gates, bars, growth, &settings.failing) {
+            Ok(pair) => pair,
+            Err(err) => {
+                // Preserve completed pass-1 measurements so `report` can retry with fixed options.
+                write_initial_raw(out, &records, &results)?;
+                return Err(err);
             }
+        };
+    let confirm = if settings.confirm_counted && pages.code == 1 && warned == 0 {
+        if let (Some(counter), Some(first)) = (settings.counters, settings.counted_repeats) {
+            let targets = match confirm_targets(&results, gates, growth, &settings.failing, &plan) {
+                Ok(targets) => targets,
+                Err(err) => {
+                    write_initial_raw(out, &records, &results)?;
+                    return Err(err);
+                }
+            };
+            let pending = pending_confirms(settings, &records, &targets, counter, first + 1);
+            if pending.is_empty() {
+                None
+            } else {
+                Some((first + 1, pending))
+            }
+        } else {
+            None
         }
+    } else {
+        None
+    };
+    if let Some((repeat, pending)) = confirm {
+        // Record pending warnings in the initial snapshot so no warning-free regression lands on disk.
+        for &(index, _) in &pending {
+            records[index].warnings.push(CONFIRM_PENDING.to_string());
+        }
+        write_initial_raw(out, &records, &results)?;
+        println!(
+            "confirming {} counted runs at repeat {repeat}",
+            pending.len()
+        );
+        let confirm_scratch = scratch.join("confirm");
+        let ((), more) = count_beside(jobs, &confirm_scratch, counting, |owed| {
+            for (index, count) in pending {
+                owed.send(index, count)?;
+            }
+            Ok(())
+        })?;
+        for (index, executed, seconds) in more {
+            records[index]
+                .warnings
+                .retain(|warning| warning != CONFIRM_PENDING);
+            records[index].take(executed, seconds);
+        }
+        beside(&mut records, &plan);
+        results = results_of(settings, &records);
+        write_confirmed_raw(out, &records, &results)?;
+        (pages, warned) =
+            pages_of_loaded(&results, &records, gates, bars, growth, &settings.failing)?;
+    } else {
+        write_initial_raw(out, &records, &results)?;
     }
     fs::write(out.join("summary.md"), &pages.summary)?;
     fs::write(out.join("numbers.md"), &pages.numbers)?;
