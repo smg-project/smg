@@ -24,7 +24,8 @@ pub struct SchemaConfig {
     pub version: Option<u32>,
 
     /// Run pending migrations at startup. When `false` and some are pending, startup fails and
-    /// lists the SQL to apply by hand. Default `false`; env `DB_AUTO_MIGRATE` `true`/`1` enables.
+    /// lists the SQL to apply by hand. Default `false`, or `true` when env `DB_AUTO_MIGRATE` is
+    /// `true` (any case) or `1`; an `auto_migrate` set in the YAML wins over the env var.
     #[serde(default = "default_auto_migrate")]
     pub auto_migrate: bool,
 

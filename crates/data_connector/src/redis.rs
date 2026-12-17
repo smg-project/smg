@@ -1253,9 +1253,9 @@ impl RedisResponseStorage {
 
     /// One run of `script` (a script of [`store_script`]) on the hash under `key`, answered with
     /// its verdict. Keys after `key`: the output-item keys of `raw_response`, then the index of the
-    /// `identifier` entry (its key and score; none: no entry). Then the tenant check (`writer`, the
-    /// tenant of the write; none: no check), the response id, the retention and the hash's
-    /// `fields`.
+    /// `identifier` entry (none: no entry). The arguments then carry the tenant check (`writer`,
+    /// the tenant of the write; none: no check), the response id, the retention, the entry's score
+    /// and the hash's `fields`.
     #[expect(
         clippy::too_many_arguments,
         reason = "one run of a store script: its keys and arguments, each named"
