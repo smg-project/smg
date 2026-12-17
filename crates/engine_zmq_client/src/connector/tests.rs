@@ -451,6 +451,7 @@ async fn dropping_the_client_errors_live_streams() {
 #[tokio::test]
 async fn scheduler_stats_surface_as_load_signal() {
     let (client, mut engine, _ns) = connect().await;
+    let mut updates = client.load_updates();
     let mut stream = client
         .submit(EngineCoreRequest {
             request_id: "r".into(),
@@ -484,10 +485,40 @@ async fn scheduler_stats_surface_as_load_signal() {
         .unwrap();
 
     let chunk = stream.next().await.expect("mid-stream chunk").unwrap();
+    updates.changed().await.unwrap();
     assert!(!chunk.finished());
     let load = client.engine_load(0).expect("load recorded");
     assert_eq!(load.num_running, 3);
     assert_eq!(load.num_waiting, 5);
+    let (observed, received_at) = client.engine_load_observation(0).unwrap();
+    assert_eq!(observed, load);
+    assert_eq!(client.engine_load_observation(0).unwrap().1, received_at);
+    assert!(!updates.has_changed().unwrap());
+
+    let outputs = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+        engine_index: 0,
+        outputs: vec![EngineCoreOutput {
+            request_id: "r".into(),
+            new_token_ids: vec![8],
+            ..Default::default()
+        }],
+        scheduler_stats: Some(SchedulerStats {
+            num_running_reqs: 4,
+            num_waiting_reqs: 6,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    engine
+        .send_output(vec![Bytes::from(encode_msgpack(&outputs).unwrap())])
+        .await
+        .unwrap();
+    stream.next().await.unwrap().unwrap();
+    updates.changed().await.unwrap();
+    let (updated, updated_at) = client.engine_load_observation(0).unwrap();
+    assert_eq!(updated.num_running, 4);
+    assert_eq!(updated.num_waiting, 6);
+    assert!(updated_at > received_at);
 }
 
 /// A load report and a transfer sample are kept under the index of an
@@ -1983,9 +2014,12 @@ async fn tokenspeed_pre_commit_reconciliation_and_sglang_cache_window() {
         let mut routing = sg_client.inner.routing.lock();
         routing.load.insert(
             0,
-            EngineLoad {
-                kv_cache_usage: 0.55,
-                ..Default::default()
+            ReceivedLoad {
+                load: EngineLoad {
+                    kv_cache_usage: 0.55,
+                    ..Default::default()
+                },
+                received_at: base.into_std(),
             },
         );
         let pending = routing
@@ -6008,6 +6042,7 @@ async fn a_sign_of_progress_noted_outside_the_wire_ends_the_silence_like_an_outp
 #[tokio::test]
 async fn with_no_prefill_allowance_a_long_prompt_is_given_up_on_at_the_window() {
     let (client, mut engine, _ns) = connect().await;
+    let mut updates = client.load_updates();
     let window = Duration::from_millis(400);
     client.set_silence_death_timeout(window);
     client.set_prefill_tokens_per_sec(0);
@@ -6026,6 +6061,10 @@ async fn with_no_prefill_allowance_a_long_prompt_is_given_up_on_at_the_window() 
     let elapsed = started.elapsed();
     assert!(elapsed >= window && elapsed < 3 * window, "{elapsed:?}");
     assert!(!client.is_alive());
+    tokio::time::timeout(TIMEOUT, updates.changed())
+        .await
+        .expect("watchdog wakes load subscribers")
+        .expect("client still owns the sender");
 }
 
 /// A long prompt withdrawn mid-prefill (its client gave up on it) leaves

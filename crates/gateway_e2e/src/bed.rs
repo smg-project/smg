@@ -287,7 +287,7 @@ impl Bed {
     }
 
     /// Starts one program with its output in `<name>.log` of the run folder.
-    fn spawn(&mut self, name: String, mut command: Command, dir: &Path) -> Result<()> {
+    async fn spawn(&mut self, name: String, mut command: Command, dir: &Path) -> Result<()> {
         let log = dir.join(format!("{name}.log"));
         make_way(&log)?;
         let out =
@@ -303,26 +303,27 @@ impl Bed {
             .stderr(err)
             .kill_on_drop(true);
         let child = spawn_past_busy_file(&mut command)
+            .await
             .with_context(|| format!("starting {name}: {:?}", command.as_std().get_program()))?;
         self.programs.push(Program { name, log, child });
         Ok(())
     }
 
-    /// Waits until `url` answers and `ready` takes the answer. It fails
-    /// when a program has ended, or at `deadline`, the bed's time to come
-    /// up, whatever a probe still on its way would answer.
-    async fn until_ready(
+    /// Waits until `url` answers and `ready` takes the answer, returning that
+    /// answer. It fails when a program has ended, or at `deadline`, the bed's
+    /// time to come up, whatever a probe still on its way would answer.
+    async fn until_ready_answer(
         &mut self,
         client: &Client,
         url: &str,
         deadline: Instant,
         ready: impl Fn(&str) -> bool,
-    ) -> Result<()> {
+    ) -> Result<String> {
         let waited = timeout_at(deadline.into(), async {
             loop {
                 if let Ok(answer) = http::get_text(client, url).await {
                     if ready(&answer) {
-                        return Ok(());
+                        return Ok(answer);
                     }
                 }
                 self.standing()?;
@@ -337,6 +338,19 @@ impl Bed {
                 self.program_tails()
             )
         })
+    }
+
+    /// Waits until `url` answers and `ready` takes the answer.
+    async fn until_ready(
+        &mut self,
+        client: &Client,
+        url: &str,
+        deadline: Instant,
+        ready: impl Fn(&str) -> bool,
+    ) -> Result<()> {
+        self.until_ready_answer(client, url, deadline, ready)
+            .await
+            .map(|_| ())
     }
 
     /// Fails where a program has ended or found a port taken. An end counts as
@@ -464,7 +478,7 @@ fn rows(answer: &Value) -> impl Iterator<Item = &Value> {
 /// be held open for writing by a child that another thread forked and that
 /// has not yet become its own program: the start then fails with "text file
 /// busy" until that child has gone on, which takes no more than a moment.
-fn spawn_past_busy_file(command: &mut Command) -> std::io::Result<Child> {
+pub(crate) async fn spawn_past_busy_file(command: &mut Command) -> std::io::Result<Child> {
     let mut tries = 0;
     loop {
         match command.spawn() {
@@ -472,7 +486,7 @@ fn spawn_past_busy_file(command: &mut Command) -> std::io::Result<Child> {
                 if error.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < BUSY_TRIES =>
             {
                 tries += 1;
-                std::thread::sleep(BUSY_PAUSE);
+                sleep(BUSY_PAUSE).await;
             }
             started => return started,
         }

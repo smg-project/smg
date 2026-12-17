@@ -153,6 +153,7 @@ async fn a_program_that_ended_is_named_with_the_end_of_its_log() {
     // A program that ends at once, and thirty lines in its log.
     let mut bed = bed_of(&[]);
     bed.spawn("gateway".to_string(), Command::new("true"), dir.path())
+        .await
         .unwrap();
     let lines: Vec<String> = (1..=30).map(|n| format!("line {n}")).collect();
     fs::write(dir.path().join("gateway.log"), lines.join("\n")).unwrap();
@@ -170,6 +171,7 @@ async fn a_program_that_ended_is_named_with_the_end_of_its_log() {
     let mut sleeper = Command::new("sleep");
     sleeper.arg("30");
     bed.spawn("worker-a".to_string(), sleeper, dir.path())
+        .await
         .unwrap();
     bed.all_alive().unwrap();
     assert!(dir.path().join("worker-a.log").is_file());
@@ -189,6 +191,7 @@ async fn a_run_writes_through_no_link_that_its_run_folder_holds() {
     symlink(&kept, &log).unwrap();
     let mut bed = bed_of(&[]);
     bed.spawn("gateway".to_string(), Command::new("true"), &dir)
+        .await
         .unwrap();
     bed.programs[0].child.wait().await.unwrap();
     // The log is a file of the run's own, and the linked file is whole.
@@ -604,6 +607,7 @@ async fn a_program_that_lives_on_without_its_port_ends_the_wait_at_once() {
     let mut sleeper = Command::new("sleep");
     sleeper.arg("30");
     bed.spawn("worker-a".to_string(), sleeper, dir.path())
+        .await
         .unwrap();
     fs::write(
         dir.path().join("worker-a.log"),
@@ -656,6 +660,7 @@ async fn a_program_is_handed_no_proxy_and_no_gateway_key_of_the_environment() {
     printer.env_clear().env("KEPT", "c");
     printer.envs(names.map(|name| (name, "a")));
     bed.spawn("gateway".to_string(), printer, dir.path())
+        .await
         .unwrap();
     bed.programs[0].child.wait().await.unwrap();
     let handed = fs::read_to_string(dir.path().join("gateway.log")).unwrap();
@@ -993,7 +998,9 @@ async fn a_bed_is_started_again_only_where_each_end_is_of_a_taken_port() {
             if !ends {
                 command.arg("30");
             }
-            bed.spawn((*name).to_string(), command, dir.path()).unwrap();
+            bed.spawn((*name).to_string(), command, dir.path())
+                .await
+                .unwrap();
             let mut log = format!("{name} log\n");
             if matches!(
                 stand_in,

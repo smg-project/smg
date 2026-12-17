@@ -364,6 +364,7 @@ impl ResponseProcessor {
             input_tokens: Some(u64::from(counts.prompt)),
             cached_tokens: Some(u64::from(counts.cached)),
             output_tokens: u64::from(counts.completion),
+            selection: dispatch.selection,
         });
         Ok((response, counts))
     }
@@ -465,6 +466,7 @@ impl ResponseProcessor {
             input_tokens: Some(u64::from(counts.prompt)),
             cached_tokens: Some(u64::from(counts.cached)),
             output_tokens: u64::from(counts.completion),
+            selection: dispatch.selection,
         });
         Ok(result_array)
     }
@@ -534,6 +536,7 @@ impl ResponseProcessor {
                 input_tokens: Some(u64::from(counts.prompt)),
                 cached_tokens: Some(u64::from(counts.cached)),
                 output_tokens: u64::from(counts.completion),
+                selection: dispatch.selection,
             });
         };
         let assignment = &messages_request.symphony;
@@ -733,6 +736,7 @@ impl ResponseProcessor {
             input_tokens: Some(u64::from(total_prompt)),
             cached_tokens: Some(u64::from(total_cached)),
             output_tokens: u64::from(total_completion),
+            selection: dispatch.selection,
         });
 
         Ok(CompletionResponse {
