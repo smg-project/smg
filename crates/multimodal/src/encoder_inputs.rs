@@ -1066,7 +1066,7 @@ thread_local! {
 #[cold]
 #[inline(never)]
 fn write_f16_floats(dst: &mut [u8], src: &[f32]) {
-    let done = if src.len() >= F16_WORDS_OUT_OF_LINE {
+    let done = if src.len() >= F16_WORDS_DISPATCH_MIN {
         write_f16_words(dst, src)
     } else {
         0
@@ -1085,8 +1085,9 @@ fn write_f16_floats(dst: &mut [u8], src: &[f32]) {
 /// inline loop, by count.
 const BF16_WORDS_OUT_OF_LINE: usize = 32;
 
-/// The shortest `float16` run [`write_floats`] sends to [`write_f16_words`].
-const F16_WORDS_OUT_OF_LINE: usize = 8;
+/// Shortest `float16` run [`write_f16_floats`] sends through [`write_f16_words`]; every `float16`
+/// run is already out of line there, and shorter runs skip the dispatch call for its scalar loop.
+const F16_WORDS_DISPATCH_MIN: usize = 8;
 
 /// [`f32_to_bf16_bits`] of every float of `src`, in turn, as the two-byte
 /// words of `dst`. The rounding is integer steps on each value alone, which
@@ -1983,11 +1984,11 @@ mod tests {
         assert_eq!(wire, expected, "the whole run");
         const {
             assert!(
-                F16_WORDS_OUT_OF_LINE >= 8,
-                "lengths below 8 stay on the inline scalar loop"
+                F16_WORDS_DISPATCH_MIN >= 8,
+                "runs below 8 skip F16C dispatch and take write_f16_floats' scalar loop"
             );
         };
-        let max_len = 2 * F16_WORDS_OUT_OF_LINE + 25;
+        let max_len = 2 * F16_WORDS_DISPATCH_MIN + 25;
         for start in (0..values.len() - max_len).step_by(61) {
             for len in 0..=max_len {
                 let src = &values[start..start + len];
