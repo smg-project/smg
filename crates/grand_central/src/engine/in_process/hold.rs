@@ -1417,16 +1417,20 @@ fn single_sized<'a>(
             own, request, members, maker, late, loads, now, said, unstepped,
         );
     }
-    let ticket = asker
-        .and_then(|asker| asker.ticket)
-        .or_else(|| late.and_then(Made::ticket).map(|ticket| ticket.id));
-    let own = match (own.reserved, ticket) {
-        (None, Some(id)) => own.for_ticket(Some(id), asker.map_or(GatewayId::LOCAL, |a| a.gateway)),
+    let mut taken = load_limits
+        .filter(|_| owing.is_none())
+        .and_then(|load_limits| {
+            step_ticket(own, load_limits, &request.facts, FIRST, late, asker, now)
+        });
+    if let Some(Step::Answer(answer)) = taken {
+        return answer;
+    }
+    let own = match &taken {
+        Some(Step::Booked(booked)) => booked.loaded(own),
         _ => own,
     };
-    let mut taken = None;
     let stepped = single::SteppedBy(|facts: &RequestFacts<'_>, cx: &Constraints<'_>| {
-        if let Some(answer) = once(&mut taken, || {
+        once(&mut taken, || {
             let share = holders_share(own, facts, cx, owing.is_some());
             match (owing, load_limits) {
                 (None, Some(load_limits)) => {
@@ -1437,16 +1441,7 @@ fn single_sized<'a>(
                     owing_step(own, load_limits, owing, facts, late, asker, now, share)
                 }
             }
-        }) {
-            return single::StepResult::Answer(answer);
-        }
-        // An aged turn granted after `worker_verdicts` ran lifts only the verdict level.
-        if let Some(Step::Booked(booking)) = &taken {
-            if booking.turn && booking.aged && !own.reserved(booking.load_limits.number()) {
-                return single::StepResult::LiftVerdicts(booking.load_limits);
-            }
-        }
-        single::StepResult::Proceed
+        })
     });
     let mut decision = binding_labels::decide(
         own, request, members, maker, late, loads, now, said, stepped,
@@ -1562,10 +1557,9 @@ pub(super) fn single_charged<'a>(
         fn drop(&mut self) {
             if let Some(word) = self.word.take() {
                 // If this charge came from a granted ticket that was not yet
-                // consumed by `admit` (e.g. a custom worker panic in
-                // `single_sized -> worker_verdicts`), clear the ticket's stored
-                // cached estimate before calling `untrued` so a resubmission of
-                // the same ticket cannot apply the same correction a second time.
+                // consumed on file, clear the ticket's stored cached estimate
+                // before calling `untrued` so a resubmission of the same ticket
+                // cannot apply the same correction a second time.
                 let should_untrue = match self.ticket {
                     Some(id) => self.tickets.take_charged_cached(id) != Some(0),
                     None => true,
@@ -1799,8 +1793,8 @@ pub(super) fn pair_estimate(
 /// Pool mask for a pair's two pools (`FIRST | DECODES`).
 pub(super) const PAIR: u8 = FIRST | DECODES;
 
-/// Resolves a returning own ticket ahead of a sized pair or encode decision so worker
-/// verdicts observe any aged booking; returns `None` when the request must size as an arrival.
+/// Resolves a returning ticket ahead of a sized decision so worker verdicts and holder
+/// filtering observe any aged booking; returns `None` when the request must size as an arrival.
 #[cold]
 #[inline(never)]
 pub(super) fn step_ticket<'m>(
@@ -1809,17 +1803,20 @@ pub(super) fn step_ticket<'m>(
     facts: &RequestFacts<'_>,
     road: u8,
     late: Option<&Made<'_, '_>>,
+    asker: Option<&Asker>,
     now: Instant,
 ) -> Option<Step<'m>> {
     let enforce = load_limits.hold().keeps() && load_limits.hold().enforce;
     if facts.attempt != 0
         || !first_ask(late)
-        || stated(late, None, enforce).is_none()
+        || stated(late, asker, enforce).is_none()
         || (unjudged(late) && load_limits.needs_reports_to_hold())
     {
         return None;
     }
-    let asker = Asker::own(late.and_then(Made::ticket));
+    let asker = asker
+        .copied()
+        .unwrap_or_else(|| Asker::own(late.and_then(Made::ticket)));
     let asked = asked_of(
         load_limits.name(),
         facts,

@@ -47,7 +47,7 @@ use crate::{
         decision::{Decision, Shed, ShedReason, Trace, MAX_TARGETS, NO_STAGE, SUBSET_HINT, WIRES},
         decision_engine::{AlonePick, DecideOutcome, Leased, Plain, Request, RequestMaker},
         demands::UnmetDemand,
-        framework::{admission::LoadLimits, undecided, AloneAsks, Engine, PoolWord, RowTest},
+        framework::{undecided, AloneAsks, Engine, PoolWord, RowTest},
         lease_events,
         records::{self, DecisionClock, PoolRecords},
         sticky_sessions::SessionVerdict,
@@ -607,7 +607,7 @@ pub(super) trait WholeDecision {
         live: &records::Live<'_>,
         facts: &mut RequestFacts<'_>,
         cx: &Constraints<'_>,
-        _: impl FnOnce(&records::Live<'_>, &mut RequestFacts<'_>) -> Option<Decision>,
+        _: impl FnOnce(&mut RequestFacts<'_>) -> Option<Decision>,
     ) -> Decision {
         self.decide(engine, records, workers, live, facts, cx)
     }
@@ -760,29 +760,14 @@ impl Stepped for Unstepped {
     }
 }
 
-/// What a step taken inside a whole decision ([`SteppedBy`]) returns to [`BehindStep`].
-#[expect(
-    clippy::large_enum_variant,
-    reason = "matched immediately in BehindStep::decide_keyed without heap allocation"
-)]
-pub(super) enum StepResult<'m> {
-    /// The step answered the request directly (`Queue` or `Shed`).
-    Answer(Decision),
-    /// The step passed at the current verdict level.
-    Proceed,
-    /// An aged turn arrived after `worker_verdicts` ran: reuse the narrowed candidates and lift
-    /// only the verdict level to reserved headroom on these load limits.
-    LiftVerdicts(&'m Arc<LoadLimits>),
-}
-
 /// A step taken where the whole decision is handed its rows: the function
 /// is asked with the facts the decision is made over and its constraints,
-/// and returns [`StepResult`].
+/// and answers a decision in the whole decision's place, or none.
 pub(super) struct SteppedBy<F>(pub(super) F);
 
-impl<'m, F> Stepped for SteppedBy<F>
+impl<F> Stepped for SteppedBy<F>
 where
-    F: FnMut(&RequestFacts<'_>, &Constraints<'_>) -> StepResult<'m>,
+    F: FnMut(&RequestFacts<'_>, &Constraints<'_>) -> Option<Decision>,
 {
     type Whole<W: WholeDecision> = BehindStep<F, W>;
 
@@ -807,9 +792,9 @@ pub(super) struct BehindStep<F, W> {
     whole: W,
 }
 
-impl<'m, F, W: WholeDecision> WholeDecision for BehindStep<F, W>
+impl<F, W: WholeDecision> WholeDecision for BehindStep<F, W>
 where
-    F: FnMut(&RequestFacts<'_>, &Constraints<'_>) -> StepResult<'m>,
+    F: FnMut(&RequestFacts<'_>, &Constraints<'_>) -> Option<Decision>,
 {
     const KEYED: bool = false;
     const KEYED_BEHIND: bool = W::KEYED;
@@ -830,7 +815,7 @@ where
         facts: &mut RequestFacts<'_>,
         cx: &Constraints<'_>,
     ) -> Decision {
-        self.decide_keyed(engine, records, workers, live, facts, cx, |_, _| None)
+        self.decide_keyed(engine, records, workers, live, facts, cx, |_| None)
     }
 
     /// The step, then the keyed entry where the wrapped form is keyed, then
@@ -845,26 +830,17 @@ where
         live: &records::Live<'_>,
         facts: &mut RequestFacts<'_>,
         cx: &Constraints<'_>,
-        keyed: impl FnOnce(&records::Live<'_>, &mut RequestFacts<'_>) -> Option<Decision>,
+        keyed: impl FnOnce(&mut RequestFacts<'_>) -> Option<Decision>,
     ) -> Decision {
-        let lifted = match (self.step)(&*facts, cx) {
-            StepResult::Answer(answer) => return answer,
-            StepResult::Proceed => None,
-            StepResult::LiftVerdicts(limits) => engine
-                .admitted()
-                .map(|admitted| admitted.verdicts(limits, None)),
-        };
-        let live = match lifted.as_ref() {
-            Some(verdicts) => live.judged_by(Role::Single, Some(verdicts)),
-            None => *live,
-        };
+        if let Some(answer) = (self.step)(&*facts, cx) {
+            return answer;
+        }
         if Self::KEYED_BEHIND {
-            if let Some(keyed) = keyed(&live, facts) {
+            if let Some(keyed) = keyed(facts) {
                 return keyed;
             }
         }
-        self.whole
-            .decide(engine, records, workers, &live, facts, cx)
+        self.whole.decide(engine, records, workers, live, facts, cx)
     }
 }
 
@@ -1103,7 +1079,7 @@ fn by_facts<const RETRY: bool, W: WholeDecision>(
                 // The entry runs over the facts the form decides by, only where it
                 // can answer at all (`Engine::may_key`). Its answer is returned as it
                 // stands, as the whole pass's pick is on this road.
-                let entry = |live: &records::Live<'_>, facts: &mut RequestFacts<'_>| {
+                let entry = |facts: &mut RequestFacts<'_>| {
                     if !engine.may_key(facts) {
                         return None;
                     }
@@ -1139,7 +1115,7 @@ fn by_facts<const RETRY: bool, W: WholeDecision>(
                     if RETRY && turns_retries(&whole) {
                         records::decide_retried(engine, records, workers, live, facts, cx)
                     } else {
-                        let entry = |live: &records::Live<'_>, _: &mut RequestFacts<'_>| {
+                        let entry = |_: &mut RequestFacts<'_>| {
                             keys::decide(engine, records, workers, live, &mut ahead, cx, late)
                         };
                         whole.decide_keyed(engine, records, workers, live, facts, cx, entry)

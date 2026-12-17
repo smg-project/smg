@@ -2249,7 +2249,15 @@ fn decided_sizing<'p, 'h>(
     word: Option<Charged>,
     answer: &mut DecideOutcome,
 ) {
-    let mut taken = hold::step_ticket(own, load_limits, &request.facts, hold::PAIR, late, now);
+    let mut taken = hold::step_ticket(
+        own,
+        load_limits,
+        &request.facts,
+        hold::PAIR,
+        late,
+        None,
+        now,
+    );
     if let Some(Step::Answer(decision)) = taken {
         answer.decision = decision;
         issued(own, request, answer, None, now, false);

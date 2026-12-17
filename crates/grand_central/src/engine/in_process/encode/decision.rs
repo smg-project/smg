@@ -938,7 +938,7 @@ fn decided_sizing<'p>(
         },
     };
     let mut taken =
-        super::super::hold::step_ticket(own, load_limits, &request.facts, road, late, now);
+        super::super::hold::step_ticket(own, load_limits, &request.facts, road, late, None, now);
     if let Some(Step::Answer(decision)) = taken {
         placed.clear();
         answer.decision = decision;

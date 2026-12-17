@@ -614,8 +614,8 @@ fn a_sized_asked_ticket_swept_aged_at_the_file_takes_reserved_headroom() {
         let t51 = t0 + Duration::from_millis(51);
         engine.sweep(t49);
 
-        // First file lock is staffing's `reported`; second is `admit_with_aged` after
-        // `worker_verdicts` already judged the request at the ordinary band.
+        // First file lock is staffing's `reported`; second is `take_ticket` ahead of
+        // `worker_verdicts` and holder filtering.
         let swept = Arc::new(AtomicBool::new(false));
         let swept_cb = Arc::clone(&swept);
         at_the_file(move || {
@@ -627,7 +627,7 @@ fn a_sized_asked_ticket_swept_aged_at_the_file_takes_reserved_headroom() {
         let decision = ask(&members, Some(id), t49);
         assert!(
             swept.load(Ordering::SeqCst),
-            "pushed={pushed}: sweep must fire between worker_verdicts and admit_with_aged"
+            "pushed={pushed}: sweep must fire before take_ticket locks the file"
         );
         assert!(
             matches!(decision, Decision::Pick(_)),
@@ -927,8 +927,8 @@ fn closing_admission_preserves_an_aged_turns_reserved_headroom() {
     assert!(aged, "take_ticket must preserve aged=true across close");
 }
 
-/// A sized single retry whose ticket receives a late aged turn reuses the narrowed candidates
-/// and lifts only the verdict level so the decision runs once instead of repeating its scan.
+/// A sized single retry resolves its returning ticket ahead of holder filtering and verdicts
+/// so a late aged turn runs one decision pass instead of repeating candidate scans.
 #[test]
 fn a_sized_single_with_late_aged_turn_runs_one_decision_pass() {
     use smg_worker::load::state::LoadSnapshot;
@@ -1045,5 +1045,165 @@ fn a_sized_single_with_late_aged_turn_runs_one_decision_pass() {
         retry.keyed.get(),
         1,
         "sized single with late aged turn must run one decision pass, not repeat candidate work"
+    );
+}
+
+/// A sized single retry swept aged at the file lock must resolve its ticket before holder
+/// filtering so a placement-map head whose only holder needs reserved headroom is kept and
+/// `sent.uncached_tokens` credits the cached prefix.
+#[test]
+fn a_sized_single_with_late_aged_turn_credits_its_placement_map_head() {
+    use smg_worker::load::state::LoadSnapshot;
+
+    use crate::engine::{
+        decision::{Decision, Overlap},
+        framework::admission::{booked::Key, Part, FIRST},
+        in_process::{
+            single::tests::{hashed_document, lending_map_of},
+            tickets::tests::at_the_file,
+        },
+    };
+
+    const PROMPT: u32 = 4_096;
+    const HEAD: u32 = 256;
+    const EXPECTED_UNCACHED: u32 = PROMPT - HEAD;
+
+    let snapshot = |runs: &[i32], at: Instant| {
+        let mut map = HashMap::new();
+        for (i, &r) in runs.iter().enumerate() {
+            let mut report = WorkerLoadResponse {
+                sampled_at: Some(at),
+                ..one_rank_load_reqs_only(0, 0.0, 0.0)
+            };
+            report.loads[0].num_running_reqs = r;
+            map.insert(url(i), report);
+        }
+        LoadSnapshot::from_loads_for_test(map.into_iter().collect())
+    };
+
+    let load_limits = json!({
+        "single": [{
+            "limit": 10_000,
+            "metrics": [
+                { "name": "load.running", "multiplier": 5_000.0 },
+                { "name": "sent.uncached_tokens" }
+            ]
+        }]
+    });
+    let queues = json!([
+        { "priority": -100, "size": 4, "timeout_ms": 60_000, "starvation_threshold_ms": 50 },
+        { "priority": -1, "size": 4, "timeout_ms": 60_000, "reserved_share": 0.75 },
+    ]);
+    let spec_for = |generation: u64| {
+        let mut doc = fresh(queued(
+            holding(hashed_document(None), generation, load_limits.clone(), 4),
+            queues.clone(),
+        ));
+        doc.bindings[0]
+            .overload
+            .get_or_insert_default()
+            .shed_when_all_vetoed = true;
+        doc
+    };
+
+    let (engine, map) = lending_map_of(validated(&spec_for(1)));
+    let engine: &'static InProcess = Box::leak(Box::new(engine));
+    let members = PublishedList::new(pool(1));
+    let t0 = Instant::now();
+    let t1 = t0 + Duration::from_millis(1);
+    let loads_idle = snapshot(&[0], t0);
+    let loads_busy = snapshot(&[1], t1);
+    let tokens: Vec<u32> = (0..PROMPT).collect();
+
+    let ask = |priority: i32,
+               ticket: Option<u64>,
+               loads: &Arc<LoadSnapshot>,
+               at: Instant|
+     -> (Decision, u32) {
+        let mut asks = Asks::of(stated(), Some(&members));
+        asks.request.facts.priority = priority;
+        asks.request.facts.prompt_tokens = PROMPT;
+        asks.key = Some(&tokens);
+        asks.loads = Some(Arc::clone(loads));
+        let asker = Asker {
+            ticket,
+            wait_left: None,
+            minted_under: LeaseId::OWN,
+            holds: true,
+            gateway: GatewayId::LOCAL,
+            body_tokens: 0,
+        };
+        let doc = engine.in_force();
+        let own = engine.under(&doc).for_ticket(ticket, GatewayId::LOCAL);
+        let decision = own
+            .decide_without_lease_beside(&asks, Some(&asker), at, None)
+            .expect("decision succeeds")
+            .0;
+        (decision, asks.keyed.get())
+    };
+
+    // Populate the placement map with a 256-token head on worker 0 while idle.
+    engine.reported(&loads_idle, t0);
+    let (warmup, _) = ask(0, None, &loads_idle, t0);
+    assert!(
+        matches!(warmup, Decision::Pick(_)),
+        "idle warmup must pick worker 0 to populate the placement map, got {warmup:?}"
+    );
+    assert!(!map.is_empty(), "warmup must populate the placement map");
+
+    // Raise load to 5,000 (>= band -100 ceiling 2,500, < whole limit 10,000) so band -100 waits.
+    engine.reported(&loads_busy, t1);
+    let (Decision::Queue(queued), _) = ask(-100, None, &loads_busy, t1) else {
+        panic!("band -100 must be held at load 1");
+    };
+    let id = queued.ticket;
+
+    engine
+        .apply(validated(&spec_for(2)))
+        .expect("gen 2 applies");
+    let t49 = t1 + Duration::from_millis(49);
+    let t51 = t1 + Duration::from_millis(51);
+    engine.sweep(t49);
+
+    at_the_file(move || {
+        at_the_file(move || {
+            engine.sweep(t51);
+        });
+    });
+
+    let (decision, passes) = ask(-100, Some(id), &loads_busy, t49);
+    assert_eq!(passes, 1, "sized single retry must run one decision pass");
+    let Decision::Pick(pick) = decision else {
+        panic!("sized ticket swept aged at the file must pick reserved headroom, got {decision:?}");
+    };
+    let overlap = pick.overlap();
+    assert_eq!(
+        overlap,
+        Overlap::in_map(HEAD, PROMPT),
+        "holder filtering must run at the reserved level so the 256-token head survives"
+    );
+
+    let target = pick.targets.first().expect("pick names worker 0");
+    let doc = engine.in_force();
+    let admitted = doc.spec.engine().admitted().expect("admission active");
+    let part = Part {
+        tokens: PROMPT,
+        uncached: 0,
+    };
+    let held_tokens = overlap.share().held_of(PROMPT);
+    assert!(
+        admitted.sent_booked(
+            Key::Seed(pick.trace.seed),
+            FIRST,
+            (target.id, target.dp_rank),
+            (part, Some(held_tokens)),
+        ),
+        "booking must transfer to the dispatched send"
+    );
+    let (loads_after, _) = stood(engine);
+    assert_eq!(
+        loads_after[0],
+        vec![5_000.0 + f64::from(EXPECTED_UNCACHED)],
+        "sent.uncached_tokens must count 3,840 uncached tokens (4,096 - 256 head)"
     );
 }

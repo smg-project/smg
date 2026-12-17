@@ -6656,11 +6656,11 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
 
             // 3c) `single_sized` (`sent.uncached_tokens` + `sent.in_flight` on
             //     a dual-budget token rate limit): a custom worker panic in
-            //     `worker_verdicts` before `admit` consumes the granted ticket
-            //     must clear `ticket.charged_cached` on file before running
-            //     `untrued`, so resubmitting the same granted ticket (whether
-            //     it panics again or succeeds) never moves the same cached
-            //     estimate into the uncached budget twice.
+            //     `holding_limits` (before `single_charged` runs) leaves `t_sized`
+            //     granted on file without moving budgets; once `single_sized`
+            //     consumes `t_sized` ahead of `worker_verdicts`, a panic in
+            //     `worker_verdicts` releases the turn and moves the cached
+            //     estimate to uncached once without leaking the 1/1 slot.
             {
                 const BODY_TOKENS: u32 = 4_096;
                 const BUDGET_SLACK: f64 = 1_000.0;
@@ -6762,8 +6762,30 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                 assert_eq!(stood(engine_sized).1, 1);
                 assert_eq!(turn_s.as_mut().poll(&mut noop_cx), Poll::Ready(Turn::Now));
 
-                // 1st attempt: panic inside `single_sized -> worker_verdicts`
-                // BEFORE `admit` consumes `t_sized`.
+                // 1st attempt: panic inside `holding_limits` before `single_charged`
+                // enters `step_ticket` — `t_sized` remains granted with budgets intact.
+                let panicked_s0 = Arc::new(AtomicBool::new(false));
+                let panicked_s0_cb = Arc::clone(&panicked_s0);
+                at_the_unobservable_recheck(move |_| {
+                    panicked_s0_cb.store(true, Ordering::SeqCst);
+                    panic!("simulated Worker::load panic in holding_limits before single_sized");
+                });
+                assert!(place_sized(-100, Some(t_sized)).is_err());
+                assert!(panicked_s0.load(Ordering::SeqCst));
+                assert_eq!(
+                    stood(engine_sized).1,
+                    1,
+                    "t_sized remains granted on file when holding_limits panics before single_charged"
+                );
+                assert_budgets(
+                    whole,
+                    whole,
+                    "after holding_limits unwind before single_charged",
+                );
+
+                // 2nd attempt: `single_sized` consumes `t_sized` via `step_ticket`
+                // ahead of `worker_verdicts`; a panic in `worker_verdicts` releases
+                // the turn and moves the cached estimate to uncached once.
                 let panicked_s1 = Arc::new(AtomicBool::new(false));
                 let panicked_s1_cb = Arc::clone(&panicked_s1);
                 at_the_unobservable_recheck(move |_| {
@@ -6777,40 +6799,19 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                 assert!(panicked_s1.load(Ordering::SeqCst));
                 assert_eq!(
                     stood(engine_sized).1,
-                    1,
-                    "t_sized remains granted on file because worker_verdicts panicked before admit"
+                    0,
+                    "step_ticket consumed t_sized before worker_verdicts, so unwind releases its turn"
                 );
                 assert_budgets(
                     2.0 * whole,
                     0.0,
-                    "after 1st worker_verdicts unwind (untrued moves estimate once)",
+                    "after worker_verdicts unwind (untrued moves estimate once)",
                 );
 
-                // 2nd attempt: resubmit the SAME granted ticket and panic in
-                // `worker_verdicts` again — budgets must NOT move a second time.
-                let panicked_s2 = Arc::new(AtomicBool::new(false));
-                let panicked_s2_cb = Arc::clone(&panicked_s2);
-                at_the_unobservable_recheck(move |_| {
-                    at_the_unobservable_recheck(move |_| {
-                        panicked_s2_cb.store(true, Ordering::SeqCst);
-                        panic!(
-                            "simulated 2nd Worker::load panic in single_sized -> worker_verdicts"
-                        );
-                    });
-                });
-                assert!(place_sized(-100, Some(t_sized)).is_err());
-                assert!(panicked_s2.load(Ordering::SeqCst));
-                assert_eq!(stood(engine_sized).1, 1);
-                assert_budgets(
-                    2.0 * whole,
-                    0.0,
-                    "after 2nd worker_verdicts unwind (cleared estimate must not be untrued twice)",
-                );
-
-                // 3rd attempt: resubmit `t_sized` cleanly and complete as fully
-                // uncached — budgets remain exact at 2 * whole uncached, 0 cached.
-                let mut placed_s = place_sized(-100, Some(t_sized))
-                    .expect("resubmitted granted t_sized places cleanly");
+                // 3rd attempt: the 1/1 slot is not leaked — a fresh request places
+                // cleanly and completes as fully uncached.
+                let mut placed_s = place_sized(-100, None)
+                    .expect("fresh request places cleanly after single_sized unwind");
                 placed_s.sent(Side::Single);
                 let mut ok_s = Outcome::reported(200, TransportClass::Ok);
                 ok_s.tokens_in = BODY_TOKENS;
@@ -6820,9 +6821,9 @@ async fn sent_in_flight_observer_deadlock_freedom_races_and_unobservable_workers
                 drop(placed_s);
                 assert_eq!(stood(engine_sized).1, 0);
                 assert_budgets(
-                    2.0 * whole,
+                    3.0 * whole,
                     0.0,
-                    "after clean resubmission completion of t_sized",
+                    "after clean follow-up placement completion",
                 );
             }
 
