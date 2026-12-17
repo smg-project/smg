@@ -1617,20 +1617,99 @@ fn an_unread_rule_on_a_held_value_declares_nothing_optional() {
             json!({"required": ["x", "z"], "patternProperties": {"^x+$": {"minItems": 1}}}),
             false,
         ),
+        (
+            json!({"anyOf": [{"patternProperties": {"^x+$": {"maxItems": 0}}},
+                             {"patternProperties": {"^x+$": {"items": false}}}]}),
+            false,
+        ),
     ] {
         let schema = held_x(rules);
         let mut graph = read(&schema);
         assert!(!graph.stopped, "{schema}");
         assert_eq!(graph.has_endless_schema(), endless, "{schema}");
     }
-    let mut held = held_x(json!({"propertyNames": false}));
-    let defs = held
-        .as_object_mut()
-        .and_then(|schema| schema.remove("$defs"));
-    let boxed = json!({"type": "object", "properties": {"box": held}, "$defs": defs});
-    let mut graph = read(&boxed);
-    assert!(!graph.stopped, "{boxed}");
-    assert!(!graph.has_endless_schema(), "{boxed}");
+    let ruled_out_boxes = [
+        json!({"propertyNames": false}),
+        json!({"required": ["x", "z"], "patternProperties": {"^x+$": true},
+               "additionalProperties": {"type": "integer"},
+               "allOf": [{"properties": {"z": {"type": "string"}}}]}),
+    ];
+    for rules in ruled_out_boxes {
+        let mut held = held_x(rules);
+        let defs = held
+            .as_object_mut()
+            .and_then(|schema| schema.remove("$defs"));
+        let boxed = json!({"type": "object", "properties": {"box": held}, "$defs": defs});
+        let mut graph = read(&boxed);
+        assert!(!graph.stopped, "{boxed}");
+        assert!(!graph.has_endless_schema(), "{boxed}");
+    }
+}
+
+/// A negation keeps a declaration unsettled only where it may drop what an
+/// `unevaluated*` keyword reads, and a conditional the walk does not read
+/// settles none.
+#[test]
+fn only_what_the_walk_cannot_read_unsettles_a_declaration() {
+    let link = json!({"type": "object", "properties": {"tail": {"$ref": "#/$defs/Link"}},
+                      "required": ["tail"]});
+    let head = |rules: Value| {
+        let mut schema = json!({"type": "object", "properties": {"head": {"$ref": "#/$defs/Link"}},
+                                "$defs": {"Link": link}});
+        if let (Some(schema), Value::Object(rules)) = (schema.as_object_mut(), rules) {
+            schema.extend(rules);
+        }
+        schema
+    };
+    let lists = json!({"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/Loop"}});
+    let twice_negated_loop =
+        json!({"not": {"not": {"properties": {"next": {"$ref": "#/$defs/Loop"}}}}});
+    let node = json!({"type": "object", "unevaluatedProperties": false,
+                      "anyOf": [false, twice_negated_loop]});
+    for (shape, schema, verdict) in [
+        (
+            "a twice negated true beside an unevaluated reader",
+            head(json!({"minProperties": 1, "unevaluatedProperties": false,
+                        "allOf": [{"not": {"not": true}}]})),
+            Verdict::Endless,
+        ),
+        (
+            "a conditional that caps the object",
+            head(json!({"if": true, "then": {"maxProperties": 0}})),
+            Verdict::Finite,
+        ),
+        (
+            "the same conditional twice negated",
+            head(json!({"allOf": [{"not": {"not": {"if": true, "then": {"maxProperties": 0}}}}]})),
+            Verdict::Finite,
+        ),
+        (
+            "an unevaluated reader a pointer outside the definitions reaches",
+            json!({"type": "object", "properties": {"n": {"$ref": "#/components/schemas/Node"}},
+                   "components": {"schemas": {"Node": node}}, "$defs": {"Loop": lists}}),
+            Verdict::Finite,
+        ),
+    ] {
+        assert_eq!(
+            judge(&schema, &mut WORK_PER_REQUEST.clone()),
+            verdict,
+            "{shape}"
+        );
+    }
+}
+
+/// Each required name reads each unread pattern once.
+#[test]
+fn a_required_name_reads_each_unread_pattern_once() {
+    let names: Vec<String> = (0..512).map(|index| format!("p{index}")).collect();
+    let patterns: Keywords = (0..256)
+        .map(|index| (format!("^q{index}+$"), json!({"$ref": "#"})))
+        .collect();
+    let schema = json!({"type": "object", "required": names, "patternProperties": patterns});
+    assert_eq!(
+        judge(&schema, &mut WORK_PER_REQUEST.clone()),
+        Verdict::Finite
+    );
 }
 
 /// Each finite alone, two such tools outgrow the request's work together.

@@ -585,7 +585,10 @@ fn twice_negated(negation: &Value) -> Option<&Value> {
             || matches!(key.as_str(), "minProperties" | "maxProperties")
             || matches!(key.as_str(), "minItems" | "maxItems")
     };
-    inner.as_object()?.keys().all(plain).then_some(inner)
+    match inner {
+        Value::Bool(_) => Some(inner),
+        _ => inner.as_object()?.keys().all(plain).then_some(inner),
+    }
 }
 
 fn reads_annotations(schema: &Keywords) -> bool {
@@ -697,6 +700,8 @@ struct SchemaGraph<'a> {
     branches: HashMap<*const Keywords, Vec<Rc<Branches<'a>>>>,
     /// The names each literal `propertyNames` admits, by rule.
     name_lists: HashMap<*const Value, Option<Rc<IndexSet<&'a str>>>>,
+    /// What a schema that may apply to a required name may change, by schema.
+    unread_effects: HashMap<*const Value, UnreadRule>,
     siblings: HashMap<(*const Branches<'a>, Kinds), Rc<[&'a Value]>>,
     /// Up to two members of a list a value may take, by list, kind and size.
     fitting: HashMap<FittingKey<'a>, Rc<[&'a Value]>>,
@@ -1025,6 +1030,7 @@ enum Property {
 }
 
 /// What a rule the walk cannot read may change about a required name.
+#[derive(Clone, Copy)]
 enum UnreadRule {
     Harmless,
     /// The name's value: nothing below it is declared optional.
@@ -1288,6 +1294,17 @@ impl<'a> SchemaGraph<'a> {
             let (targets, local) = self.reference_and_keywords(schema)?;
             pending.extend(targets.into_iter().flatten());
             let Some(part) = local else { continue };
+            // The walk reads no `if`, so its `then` or `else` may rule out what the value declares.
+            if self.dialect.defines("if") && part.contains_key("if") {
+                let dialect = self.dialect;
+                let narrows = |word| {
+                    part.get(word)
+                        .is_some_and(|b| !only_raises_a_length(b, dialect))
+                };
+                if narrows("then") || narrows("else") {
+                    self.nodes[index].unsettled_miss = true;
+                }
+            }
             parts.push(part);
             held_schemas.push(schema);
             if named == OBJECT {
@@ -2492,10 +2509,15 @@ impl<'a> SchemaGraph<'a> {
                 continue;
             }
             let mut unsettled_value = false;
-            if !self.apply_rules(&name, &mut schemas, rules)? {
-                match self.unread_rule(id, rules)? {
-                    UnreadRule::MayForbidName => self.nodes[owner].unsettled_miss = true,
-                    UnreadRule::MayNarrowValue => unsettled_value = true,
+            let mut unread = Vec::new();
+            if !self.read_rules(&name, &mut schemas, rules, &mut unread)? {
+                // Narrowed beside what else the name holds, its value may hold nothing.
+                let alone = schemas.is_empty() && excluded.is_empty();
+                match self.unread_rule(id, rules, &unread)? {
+                    UnreadRule::MayNarrowValue if alone => unsettled_value = true,
+                    UnreadRule::MayNarrowValue | UnreadRule::MayForbidName => {
+                        self.nodes[owner].unsettled_miss = true;
+                    }
                     UnreadRule::Harmless => {}
                 }
             }
@@ -2950,9 +2972,13 @@ impl<'a> SchemaGraph<'a> {
     /// `propertyNames` that lists no such name, or a pattern or fallback that
     /// may apply and accepts nothing; or else rule out a child of its value,
     /// where such a schema narrows.
-    fn unread_rule(&mut self, id: usize, rules: &[&'a Keywords]) -> WalkResult<UnreadRule> {
+    fn unread_rule(
+        &mut self,
+        id: usize,
+        rules: &[&'a Keywords],
+        unread: &[&'a Value],
+    ) -> WalkResult<UnreadRule> {
         let name = self.property_names[id];
-        let mut found = UnreadRule::Harmless;
         for &rule in rules {
             if limits_names(rule, self.dialect)
                 && !self
@@ -2961,30 +2987,27 @@ impl<'a> SchemaGraph<'a> {
             {
                 return Ok(UnreadRule::MayForbidName);
             }
-            let mut covered = rule
-                .get("properties")
-                .and_then(|named| named.get(name))
-                .is_some();
-            let mut unread = Vec::new();
-            for (pattern, schema) in patterns(rule).into_iter().flatten() {
-                self.spend(1 + (pattern.len() + name.len()) / BYTES_PER_STEP)?;
-                match literal_match(pattern, name) {
-                    Some(matched) => covered |= matched,
-                    None => unread.push(schema),
+        }
+        let mut found = UnreadRule::Harmless;
+        for &schema in unread {
+            let effect = match self.unread_effects.get(&from_ref(schema)) {
+                Some(&effect) => effect,
+                None => {
+                    let effect = if self.named_bounds(schema)?.kinds.possible == 0 {
+                        UnreadRule::MayForbidName
+                    } else if only_raises_a_length(schema, self.dialect) {
+                        UnreadRule::Harmless
+                    } else {
+                        UnreadRule::MayNarrowValue
+                    };
+                    self.unread_effects.insert(from_ref(schema), effect);
+                    effect
                 }
-            }
-            if unread.is_empty() {
-                continue;
-            }
-            // A name a declaration or a literal pattern covers never takes the fallback.
-            let fallback = additional(rule).filter(|_| !covered);
-            for schema in unread.into_iter().chain(fallback) {
-                if self.named_bounds(schema)?.kinds.possible == 0 {
-                    return Ok(UnreadRule::MayForbidName);
-                }
-                if !only_raises_a_length(schema, self.dialect) {
-                    found = UnreadRule::MayNarrowValue;
-                }
+            };
+            match effect {
+                UnreadRule::MayForbidName => return Ok(effect),
+                UnreadRule::MayNarrowValue => found = effect,
+                UnreadRule::Harmless => {}
             }
         }
         Ok(found)
@@ -2997,6 +3020,19 @@ impl<'a> SchemaGraph<'a> {
         schemas: &mut Vec<&'a Value>,
         rules: &[&'a Keywords],
     ) -> WalkResult<bool> {
+        self.read_rules(name, schemas, rules, &mut Vec::new())
+    }
+
+    /// As `apply_rules`, noting each schema that may apply to the name: an
+    /// unread pattern's, and the fallback of a part none of whose
+    /// declarations or literal patterns covers the name.
+    fn read_rules(
+        &mut self,
+        name: &Property,
+        schemas: &mut Vec<&'a Value>,
+        rules: &[&'a Keywords],
+        unread: &mut Vec<&'a Value>,
+    ) -> WalkResult<bool> {
         let mut certain = true;
         let candidate = match name {
             Property::Named(id) => self.property_names[*id],
@@ -3007,14 +3043,24 @@ impl<'a> SchemaGraph<'a> {
             certain &= !limits_names(rule, self.dialect);
             let declared = rule.get("properties").and_then(|p| p.get(candidate));
             let mut covered = matches!(name, Property::Named(_)) && declared.is_some();
+            let (mut surely_covered, unread_before) = (covered, unread.len());
             for (pattern, schema) in patterns(rule).into_iter().flatten() {
                 self.spend(1 + (pattern.len() + candidate.len()) / BYTES_PER_STEP)?;
                 match literal_match(pattern, candidate) {
                     Some(false) => continue,
-                    Some(true) => schemas.push(schema),
-                    None => certain = false,
+                    Some(true) => {
+                        schemas.push(schema);
+                        surely_covered = true;
+                    }
+                    None => {
+                        certain = false;
+                        unread.push(schema);
+                    }
                 }
                 covered = true;
+            }
+            if unread.len() > unread_before && !surely_covered {
+                unread.extend(additional(rule));
             }
             if !covered {
                 schemas.extend(additional(rule));
@@ -3144,6 +3190,8 @@ impl<'a> SchemaGraph<'a> {
         let (targets, local) = self.reference_and_keywords(value)?;
         let mut next: Vec<_> = targets.into_iter().flatten().collect();
         if let Some(schema) = local {
+            // A pointer may reach a schema outside those the resources index.
+            self.resources.annotations_read |= reads_annotations(schema);
             self.dialect.push_subschemas(schema, false, &mut next);
         }
         Ok(next)
@@ -3862,8 +3910,10 @@ impl<'a> SchemaGraph<'a> {
                 self.spend(branch.needs.len() + branch.optional.len() + filling)?;
                 let branch = &self.nodes[id];
                 let narrowed = self.held.get(&id).and_then(Option::as_ref);
-                // A branch's own choices may narrow a required child as well.
-                let children = (branch.needs.iter().copied().chain(branch.declarable(gates)))
+                // A branch's own choices, or a rule it does not read, may narrow a required child.
+                let needs = branch.needs.iter().copied();
+                let settled = needs.filter(|child| !branch.unsettled_needs.contains(child));
+                let children = (settled.chain(branch.declarable(gates)))
                     .filter(|child| narrowed.is_none_or(|narrowed| narrowed.contains(child)));
                 held = Some(match held {
                     None => children.collect(),
