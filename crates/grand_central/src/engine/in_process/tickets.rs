@@ -111,6 +111,10 @@ pub(crate) trait Room {
     /// Whether an arrival of `band` passes now: a worker of each pool has room beyond the
     /// turns out. It takes no turn. Before the first host count it can spend the one pass.
     fn arrives(&self, part: Part, pools: u8, band: i32) -> bool;
+    /// Whether a returning booked turn may proceed on `pools` for `band` (`None` at the full
+    /// ceiling): either every enforced pool still has a free worker (ignoring `turns_out`, which
+    /// already counts this turn) or the pool is unstaffed.
+    fn turn_stands(&self, pools: u8, band: Option<i32>) -> bool;
     /// Ends a turn taken by [`Self::book`].
     fn unbook(&self, part: Part, pools: u8);
     /// Keeps the latch and room capacity closed across an unobservable
@@ -192,6 +196,10 @@ impl<P: Deref<Target: Room>> Room for P {
 
     fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
         (**self).arrives(part, pools, band)
+    }
+
+    fn turn_stands(&self, pools: u8, band: Option<i32>) -> bool {
+        (**self).turn_stands(pools, band)
     }
 
     fn measure(&self, band: i32) -> Measure {
@@ -295,6 +303,10 @@ impl Room for Handed<'_> {
 
     fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
         self.left.get() && Room::arrives(self.room, part, pools, band)
+    }
+
+    fn turn_stands(&self, pools: u8, band: Option<i32>) -> bool {
+        Room::turn_stands(self.room, pools, band)
     }
 
     fn measure(&self, band: i32) -> Measure {
@@ -2042,6 +2054,47 @@ impl File {
             .map(|id| DeferredSeek(id, rooms.number(), room))
     }
 
+    /// Releases a booked turn whose pool lost its free workers before the request returned,
+    /// keeping `WAITS` closed across the unbook so no arrival passes ahead of it, and returns
+    /// its charge and timing state for re-admission under the same ticket number.
+    #[cold]
+    #[inline(never)]
+    fn release_stale_turn(
+        &mut self,
+        ticket: Ticket,
+        room: &dyn Room,
+        rooms: &impl Rooms,
+    ) -> (Paid, Stale) {
+        room.waits(true);
+        let mut cleanup = LeftCleanup {
+            room,
+            part: ticket.part,
+            pools: ticket.pools,
+            unbook: true,
+            unbook_hold: false,
+            clear_waits: false,
+        };
+        cleanup.unbook_hold = room.begin_unbook_hold();
+        cleanup.unbook = false;
+        room.unbook(ticket.part, ticket.pools);
+        if cleanup.unbook_hold {
+            if let Some(own) = rooms.room(&ticket.admission, &ticket.model, ticket.pools) {
+                rooms.refresh_unobservable(&own);
+            }
+            cleanup.unbook_hold = false;
+            room.end_unbook_hold();
+        }
+        drop(cleanup);
+        let paid = Paid::from_stale(&ticket);
+        let info = Stale {
+            issued: ticket.issued,
+            deadline: ticket.waiter.deadline,
+            counts: ticket.counts,
+        };
+        self.spare_waiters.keep(ticket.waiter);
+        (paid, info)
+    }
+
     /// Every order, and its rings, keeps only the tickets that wait ([`Order::keep_waiting`]).
     fn keep_waiting(&mut self) {
         let tickets = &self.tickets;
@@ -2417,13 +2470,15 @@ impl Tickets {
         // not hold, or that of its ticket a take of the lead dropped.
         let older = |id: &u64| of_an_older_term(*id, asked.minted_under);
         let free = |id: &u64| !file.tickets.contains_key(id) && !file.charged_here.holds(*id);
-        let kept = asked
+        let mut kept = asked
             .ticket
             .filter(|id| paid.is_some() || (older(id) && free(id)));
         // A request an earlier lead held keeps the charge it paid there, and was counted held
         // there unless a later spec counted its end.
-        let returned = paid.as_ref().is_some_and(Paid::owed);
-        let listable = asked.ticket.is_none() || paid.as_ref().is_some_and(|paid| !paid.starved());
+        let mut returned = paid.as_ref().is_some_and(Paid::owed);
+        let mut listable =
+            asked.ticket.is_none() || paid.as_ref().is_some_and(|paid| !paid.starved());
+        let mut stale = None;
         let mut deferred_left = None;
         match stated {
             Some((id, true, true, deadline, Stands::Waiting)) => {
@@ -2447,26 +2502,36 @@ impl Tickets {
                     let on = room.number();
                     let booked = matches!(ticket.stands, Stands::Turned(_, Some(of)) if of == on);
                     if own && booked {
-                        ticket.taken_up(room, now, asked.seed);
-                        let booked = Some((ticket.part, ticket.pools));
-                        file.spare_waiters.keep(ticket.waiter);
-                        return Admitted::Passed { booked };
-                    }
-                    // The ask took the turn up if the ticket is the request's own: a turn,
-                    // counted on the ticket's room. Any other ticket handed back is given up.
-                    let end = if own {
-                        TicketEnd::Turn
+                        let band = (!ticket.starved).then_some(ticket.band);
+                        if room.turn_stands(ticket.pools, band) {
+                            ticket.taken_up(room, now, asked.seed);
+                            let booked = Some((ticket.part, ticket.pools));
+                            file.spare_waiters.keep(ticket.waiter);
+                            return Admitted::Passed { booked };
+                        }
+                        let (paid_back, info) = file.release_stale_turn(ticket, room, rooms);
+                        kept = Some(id);
+                        returned = paid_back.owed();
+                        listable = !paid_back.starved();
+                        paid = Some(paid_back);
+                        stale = Some(info);
                     } else {
-                        TicketEnd::Client
-                    };
-                    let deferred = file.left(&ticket, emptied, (end, now), rooms, now);
-                    file.spare_waiters.keep(ticket.waiter);
-                    if own {
-                        drop(locked);
-                        self.seek_deferred(deferred, now);
-                        return Admitted::Passed { booked: None };
+                        // The ask took the turn up if the ticket is the request's own: a turn,
+                        // counted on the ticket's room. Any other ticket handed back is given up.
+                        let end = if own {
+                            TicketEnd::Turn
+                        } else {
+                            TicketEnd::Client
+                        };
+                        let deferred = file.left(&ticket, emptied, (end, now), rooms, now);
+                        file.spare_waiters.keep(ticket.waiter);
+                        if own {
+                            drop(locked);
+                            self.seek_deferred(deferred, now);
+                            return Admitted::Passed { booked: None };
+                        }
+                        deferred_left = deferred;
                     }
-                    deferred_left = deferred;
                 }
             }
             None => {}
@@ -2476,6 +2541,14 @@ impl Tickets {
             // passes here), over both caps for the wait left to it, and by no entry's words.
             let back = asked.minted_under == PUT_BACK;
             if room.unstaffed() && !back {
+                if stale.is_some() {
+                    let waits = file
+                        .held
+                        .get(asked.admission)
+                        .and_then(|held| held.orders.get(asked.model))
+                        .is_some_and(|order| !order.is_empty());
+                    room.waits(waits);
+                }
                 break 'admit Admitted::Arrived {
                     booked: None,
                     returned,
@@ -2560,7 +2633,7 @@ impl Tickets {
                     listable,
                 };
             }
-            if file.closed || full || !asked.holds {
+            if file.closed || (full && stale.is_none()) || !asked.holds {
                 room.waits(first.is_some());
                 let retry_after_secs = terms.hint(asked.seed);
                 break 'admit if file.closed {
@@ -2620,9 +2693,12 @@ impl Tickets {
                 .entry(Arc::clone(&model))
                 .or_default()
                 .join((Reverse(band), id), asked);
-            let wait = asked
-                .wait_left
-                .map_or(terms.queue_timeout, |left| left.min(terms.queue_timeout));
+            let wait = match stale {
+                Some(info) => info.deadline.saturating_duration_since(now),
+                None => asked
+                    .wait_left
+                    .map_or(terms.queue_timeout, |left| left.min(terms.queue_timeout)),
+            };
             let waiter = file.spare_waiters.take(Waiter {
                 end: AtomicU32::new(0),
                 wake: Notify::new(),
@@ -2642,10 +2718,10 @@ impl Tickets {
                     pools: asked.pools,
                     gateway: asked.gateway,
                     stands: Stands::Waiting,
-                    issued: now,
+                    issued: stale.map_or(now, |info| info.issued),
                     under,
                     filed_under,
-                    counts: Counts::End,
+                    counts: stale.map_or(Counts::End, |info| info.counts),
                     starved,
                     seek: Seek::Idle,
                     held_blocks,
@@ -3718,10 +3794,19 @@ impl Tickets {
     }
 }
 
+/// Timing and accounting carried from a returning booked turn whose pool lost its free workers
+/// before the ask arrived.
+#[derive(Clone, Copy)]
+struct Stale {
+    issued: Instant,
+    deadline: Instant,
+    counts: Counts,
+}
+
 /// Ensures a leaving ticket's booked turn, unbook latch hold, and empty-order
 /// `WAITS` flag are still released if a refresh on a custom unobservable worker
 /// panics.
-struct LeftCleanup<'a, R: Room> {
+struct LeftCleanup<'a, R: Room + ?Sized> {
     room: &'a R,
     part: Part,
     pools: u8,
@@ -3730,7 +3815,7 @@ struct LeftCleanup<'a, R: Room> {
     clear_waits: bool,
 }
 
-impl<R: Room> Drop for LeftCleanup<'_, R> {
+impl<R: Room + ?Sized> Drop for LeftCleanup<'_, R> {
     fn drop(&mut self) {
         let mut held = self.unbook_hold;
         if self.unbook {

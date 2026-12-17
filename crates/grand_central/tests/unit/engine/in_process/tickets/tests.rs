@@ -276,6 +276,14 @@ impl Room for Pool {
         self.book(part, pools, Some(band))
     }
 
+    fn turn_stands(&self, _: u8, band: Option<i32>) -> bool {
+        if self.unstaffed.get() {
+            return true;
+        }
+        let level = band.map_or(0, |band| self.entries.level_of(band));
+        !self.unbooking.get() && self.entries.ceiling_of(level, f64::from(self.free.get())) > 0.0
+    }
+
     /// The room's one load limit: its ceiling for the band less what is
     /// booked, in requests or in tokens, as the load limit counts.
     fn measure(&self, band: i32) -> Measure {
@@ -1321,4 +1329,84 @@ fn a_turned_ticket_is_not_held_again_under_another_admission() {
         [(-100, TicketEnd::Turn, Duration::ZERO)]
     );
     assert!(ended(other).is_empty());
+}
+
+#[test]
+fn a_turned_ticket_waits_again_when_room_disappeared_before_its_return() {
+    let spec = Spec::of(0);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let first = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+    let second = held(tickets.admit(&asked(-100, 2), spec.pool(), &spec, now));
+
+    spec.pool().free.set(2);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    assert_eq!(
+        (
+            stands(&tickets, first),
+            stands(&tickets, second),
+            spec.pool().booked.get(),
+        ),
+        (Some(Wait::Now), Some(Wait::Now), 2)
+    );
+
+    // Room vanishes while both turned tickets are returning.
+    spec.pool().free.set(0);
+    let later = now + Duration::from_millis(10);
+    let first_again = Asked {
+        ticket: Some(first),
+        ..asked(-100, 1)
+    };
+    let second_again = Asked {
+        ticket: Some(second),
+        ..asked(-100, 2)
+    };
+    assert!(
+        matches!(
+            tickets.admit(&first_again, spec.pool(), &spec, later),
+            Admitted::Held {
+                id,
+                filed: false,
+                ..
+            } if id == first
+        ),
+        "first turned ticket must wait again under its id when no worker has room"
+    );
+    assert_eq!(spec.pool().booked.get(), 1, "stale turn released");
+    assert!(spec.pool().waits.get(), "room marked waiting");
+    assert_eq!(stands(&tickets, first), None, "first has a fresh waiter");
+
+    assert!(
+        matches!(
+            tickets.admit(&second_again, spec.pool(), &spec, later),
+            Admitted::Held {
+                id,
+                filed: false,
+                ..
+            } if id == second
+        ),
+        "second turned ticket must wait again under its id when no worker has room"
+    );
+    assert_eq!(spec.pool().booked.get(), 0, "both stale turns released");
+    assert!(ended(spec.pool()).is_empty(), "neither turn ended yet");
+
+    // When one worker reopens, the first ticket goes ahead of the second and passes.
+    spec.pool().free.set(1);
+    let reopened = later + Duration::from_millis(10);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), reopened);
+    assert_eq!(
+        (
+            stands(&tickets, first),
+            stands(&tickets, second),
+            spec.pool().booked.get(),
+        ),
+        (Some(Wait::Now), None, 1)
+    );
+    assert!(matches!(
+        tickets.admit(&first_again, spec.pool(), &spec, reopened),
+        Admitted::Passed { booked: Some(_) }
+    ));
+    assert_eq!(
+        ended(spec.pool()),
+        [(-100, TicketEnd::Turn, Duration::from_millis(20))]
+    );
 }

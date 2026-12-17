@@ -1908,7 +1908,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 }
                 true
             });
-            let times = (answer.asked, answer.received);
+            let times = (answer.asked, answer.sampled);
             let capacity =
                 self.merge_poll(&mut reports, &mut engine, times, answer.version, &failures);
             for ((worker, response), carries_capacity) in engine.into_iter().zip(capacity) {
@@ -3878,7 +3878,7 @@ async fn group_monitor_loop<G: Generation>(
 
 struct PollAnswer {
     asked: Instant,
-    received: Instant,
+    sampled: Instant,
     version: Option<(u64, u64)>,
     engine: EngineAnswer,
     completed: u64,
@@ -3887,10 +3887,25 @@ struct PollAnswer {
 static NEXT_POLL_COMPLETION: AtomicU64 = AtomicU64::new(1);
 
 impl PollAnswer {
+    #[cfg(test)]
     fn new(asked: Instant, version: Option<(u64, u64)>, engine: EngineAnswer) -> Self {
+        Self::sampled_at(
+            asked,
+            tokio::time::Instant::now().into_std(),
+            version,
+            engine,
+        )
+    }
+
+    fn sampled_at(
+        asked: Instant,
+        sampled: Instant,
+        version: Option<(u64, u64)>,
+        engine: EngineAnswer,
+    ) -> Self {
         Self {
             asked,
-            received: tokio::time::Instant::now().into_std(),
+            sampled,
             version,
             engine,
             completed: NEXT_POLL_COMPLETION.fetch_add(1, Ordering::Relaxed),
@@ -4089,6 +4104,7 @@ impl OpenFetches {
             let counts = Arc::clone(&monitor.poll_counts);
             let connection_mode = group_key.connection_mode;
             self.answers.push(Box::pin(async move {
+                let sampled = tokio::time::Instant::now().into_std();
                 let answer = WorkerMonitor::<G>::fetch_engine_loads(
                     members,
                     connection_mode,
@@ -4096,7 +4112,7 @@ impl OpenFetches {
                     &counts,
                 )
                 .await;
-                PollAnswer::new(now, version, answer)
+                PollAnswer::sampled_at(now, sampled, version, answer)
             }));
         }
     }

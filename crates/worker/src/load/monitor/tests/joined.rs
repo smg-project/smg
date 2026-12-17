@@ -1160,3 +1160,67 @@ async fn a_worker_that_turns_ready_holding_no_record_starts_idle() {
         monitor.stop().await;
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_polled_report_is_sampled_when_the_poll_begins_not_when_its_answer_arrives() {
+    use axum::{routing::get, Router};
+    use tokio::{net::TcpListener, sync::oneshot, task::JoinSet};
+
+    let (entered_tx, entered_rx) = oneshot::channel::<()>();
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let entered = Arc::new(Mutex::new(Some(entered_tx)));
+    let release = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
+    let app = Router::new().route(
+        "/v1/loads",
+        get(move || {
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            async move {
+                if let Some(tx) = entered.lock().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release.lock().await.take() {
+                    let _ = rx.await;
+                }
+                r#"{"dp_rank_count":1,"loads":[{"dp_rank":0,"num_running_reqs":3,"num_total_reqs":3}]}"#
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let mut server = JoinSet::new();
+    server.spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let (registry, monitor) = build_monitor();
+    let url = format!("http://{addr}");
+    let worker = ready_worker(&url, "m");
+    registry.register(Arc::clone(&worker)).expect("registered");
+    let key = WorkerGroupKey {
+        model_id: "m".to_string(),
+        worker_type: WorkerType::Regular,
+        connection_mode: ConnectionMode::Http,
+    };
+    let interval = Duration::from_secs(10);
+    let tick = time::Instant::now().into_std();
+    let poll = poll_group_once(&monitor, &key, interval, tick);
+    let gate = async {
+        entered_rx.await.expect("poll reached worker");
+        let after_read = time::Instant::now().into_std();
+        time::advance(Duration::from_millis(15)).await;
+        let _ = release_tx.send(());
+        after_read
+    };
+    let ((), after_read) = tokio::join!(poll, gate);
+    let sampled_at = monitor
+        .load_snapshot()
+        .sample_for(&worker)
+        .expect("published sample")
+        .sampled_at;
+    server.abort_all();
+    assert!(
+        sampled_at <= after_read,
+        "poll sampled_at ({sampled_at:?}) must precede response delivery after worker read ({after_read:?})"
+    );
+}

@@ -2,9 +2,9 @@ use std::{mem, sync::Arc, time::Instant};
 
 use rustc_hash::FxHashMap;
 
-use super::{Asked, Counts, GatewayId, Room, Rooms, TicketEnd, DISPATCH_TTL};
 #[cfg(any(test, feature = "controller"))]
-use super::{Stands, Ticket};
+use super::Stands;
+use super::{Asked, Counts, GatewayId, Room, Rooms, Ticket, TicketEnd, DISPATCH_TTL};
 
 /// What a request paid on this replica's counters, as its dropped ticket stated it, and what
 /// that ticket's end still counts.
@@ -34,6 +34,27 @@ pub(super) struct Paid {
 }
 
 impl Paid {
+    /// Carries the charge and wait history of a booked turn whose pool lost its free workers
+    /// before the request returned, so the ticket can be re-admitted without double-counting.
+    pub(super) fn from_stale(ticket: &Ticket) -> Self {
+        Self {
+            under: ticket.under,
+            filed_under: ticket.filed_under,
+            cached: ticket.charged_cached,
+            held_blocks: ticket.held_blocks,
+            issued: ticket.issued,
+            gateway: ticket.gateway,
+            admission: Arc::clone(&ticket.admission),
+            band: ticket.stated,
+            model: Arc::clone(&ticket.model),
+            pools: ticket.pools,
+            turned: None,
+            deadline: ticket.waiter.deadline,
+            counts: ticket.counts,
+            starved: ticket.starved,
+        }
+    }
+
     /// Whether `gateway` asks for this request as `Tickets::own_under` reads a ticket on file.
     fn is_of(&self, gateway: GatewayId, admission: &str, model: &str, pools: u8) -> bool {
         let named = self.turned.is_some() || *self.admission == *admission;

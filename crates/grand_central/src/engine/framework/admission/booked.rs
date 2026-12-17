@@ -294,6 +294,29 @@ impl LoadLimits {
         })
     }
 
+    /// Whether every enforced pool in `pools` still has at least one free worker at `level`,
+    /// ignoring `turns_out` because the returning ticket already holds a turn.
+    #[inline(always)]
+    pub(crate) fn has_room(&self, pools: u8, level: usize) -> bool {
+        if self.unbooking_closed() {
+            return false;
+        }
+        let on = pools & self.enforced_queue_pools() & (FIRST | DECODES);
+        if on == FIRST {
+            return self.pools[0]
+                .free
+                .get(level)
+                .is_some_and(|free| free.load(SeqCst) > 0);
+        }
+        self.pools.iter().enumerate().all(|(pool, room)| {
+            on & (1 << pool) == 0
+                || room
+                    .free
+                    .get(level)
+                    .is_some_and(|free| free.load(SeqCst) > 0)
+        })
+    }
+
     /// Ends a turn on the pools of `pools`: the request's placing call
     /// picked its workers, or gave the request up. Where a level stands
     /// closed the latch is set by the counts again ([`Self::latched`]),

@@ -1797,3 +1797,106 @@ fn a_close_is_said_under_an_admission_and_is_silent_with_none() {
     let engine = hosted(&stock("round_robin"));
     assert_eq!(logged(|| engine.close_admission()), "");
 }
+
+#[test]
+fn a_turned_ticket_does_not_overadmit_when_a_worker_leaves_before_its_return() {
+    use std::time::Duration;
+
+    use smg_worker::load::state::{one_rank_load_reqs_only, LoadSnapshot};
+
+    let spec: PolicySpec = serde_yaml::from_str(
+        r#"apiVersion: smg.policy/v1
+view:
+  max_report_age_ms: 5000
+profiles:
+  default:
+    filter: [healthy, not-overloaded]
+    score: [least-load]
+    pick: best
+admissions:
+  gate:
+    load_limits:
+      single:
+        - limit: 4
+          metrics: [{ name: load.running }, { name: sent.requests }]
+    scheduler:
+      mode: enforce
+      retry_after_s: { min: 1, max: 5 }
+      queues:
+        - size: 64
+          timeout_ms: 60000
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: gate
+    overload: { enabled: true, shed_when_all_vetoed: false }
+"#,
+    )
+    .expect("valid policy");
+    let engine = hosted(&spec);
+    let w1 = ready_worker(&url(1), MODEL);
+    let w2 = ready_worker(&url(2), MODEL);
+    let two = PublishedList::new(Arc::from([Arc::clone(&w1), Arc::clone(&w2)]));
+    let now = Instant::now();
+    let snap = |at: Instant, r1: i32, r2: Option<i32>| {
+        let mut rows = Vec::new();
+        let mut l1 = one_rank_load_reqs_only(0, 0.0, 0.0);
+        l1.sampled_at = Some(at);
+        l1.loads[0].num_running_reqs = r1;
+        rows.push((url(1), l1));
+        if let Some(r2) = r2 {
+            let mut l2 = one_rank_load_reqs_only(0, 0.0, 0.0);
+            l2.sampled_at = Some(at);
+            l2.loads[0].num_running_reqs = r2;
+            rows.push((url(2), l2));
+        }
+        Arc::new(LoadSnapshot::from_loads_for_test(rows))
+    };
+
+    // Both workers are full at 4/4, so two arrivals take tickets.
+    engine.reported(&snap(now, 4, Some(4)), now);
+    let ask_req = |ticket| PlaceRequest {
+        ticket,
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(two.lent()))
+    };
+    let t1 = match engine.place(&ask_req(None)) {
+        Err(Unplaced::Held(ticket)) => ticket,
+        other => panic!("expected first ticket, got {other:?}"),
+    };
+    let t2 = match engine.place(&ask_req(None)) {
+        Err(Unplaced::Held(ticket)) => ticket,
+        other => panic!("expected second ticket, got {other:?}"),
+    };
+
+    // Both workers drop to 3/4, granting turns to both tickets (`turns_out == 2`).
+    let t_open = now + Duration::from_millis(10);
+    engine.reported(&snap(t_open, 3, Some(3)), t_open);
+
+    // Worker 2 departs while both turned tickets are returning.
+    let one = PublishedList::new(Arc::from([Arc::clone(&w1)]));
+    drop(two);
+    let t_left = t_open + Duration::from_millis(10);
+    engine.reported(&snap(t_left, 3, None), t_left);
+    engine.upkeep(t_left);
+
+    let ask_one = |ticket| PlaceRequest {
+        ticket,
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(one.lent()))
+    };
+    // First turned ticket fills worker 1's one remaining slot (3 -> 4).
+    let p1 = engine
+        .place(&ask_one(Some(t1)))
+        .expect("first turn takes worker 1's fourth slot");
+    assert_eq!(p1.worker.url(), w1.url());
+
+    // Worker 1 is now at 4/4: the second turned ticket must re-queue, not over-admit a 5th pick.
+    match engine.place(&ask_one(Some(t2))) {
+        Err(Unplaced::Held(ticket)) => assert_eq!(ticket.id, t2.id),
+        Ok(picked) => panic!(
+            "over-admitted 5th pick onto full worker {}",
+            picked.worker.url()
+        ),
+        Err(other) => panic!("expected re-queued ticket, got {other:?}"),
+    }
+    drop(p1);
+}
