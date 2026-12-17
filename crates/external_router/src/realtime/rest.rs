@@ -22,7 +22,7 @@ use crate::{
 /// auth, load tracking, metrics, and proxy.
 ///
 /// The caller is responsible for worker selection; this function receives
-/// the already selected worker (or an error response).
+/// the pre-selected worker (or an error response).
 pub async fn forward_realtime_rest(
     labels: RealtimeLabels,
     worker: Result<Arc<dyn ExternalWorker>, Response>,

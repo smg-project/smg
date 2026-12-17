@@ -201,6 +201,42 @@ struct Shared {
 }
 
 impl Shared {
+    fn new() -> Self {
+        Self {
+            registry: WorkerRegistry::new(),
+            urls: (0..=EMPTIED_URL)
+                .map(|url| format!("http://127.0.0.1:{}", PORT_BASE + url))
+                .collect(),
+            models: (0..=EMPTIED)
+                .map(|model| format!("model-{model:02}"))
+                .collect(),
+            stop: AtomicBool::new(false),
+            hold: AtomicBool::new(false),
+            parked: AtomicUsize::new(0),
+            quiet_round: AtomicUsize::new(0),
+            drained_round: AtomicUsize::new(0),
+            round: AtomicUsize::new(1),
+            touched: (0..=EMPTIED_URL).map(|_| AtomicUsize::new(0)).collect(),
+            view: RwLock::new(Arc::new(View::default())),
+            next_life: AtomicU64::new(0),
+            flights: (0..=EMPTIED).map(|_| Mutex::new(HashMap::new())).collect(),
+            next_ticket: AtomicU64::new(0),
+            emptied: AtomicU64::new(0),
+            on_url: (0..URLS).map(|_| AtomicUsize::new(0)).collect(),
+            meetings: AtomicU64::new(0),
+            overlapped_reads: AtomicU64::new(0),
+            reads: AtomicU64::new(0),
+            writes: AtomicU64::new(0),
+            removals: AtomicU64::new(0),
+            upserts: AtomicU64::new(0),
+            slowest_call_us: AtomicU64::new(0),
+            failed: Default::default(),
+            notes: Mutex::new(Vec::new()),
+            upserted: (0..WRITERS).map(|_| Mutex::new(Vec::new())).collect(),
+            events: Mutex::new(Events::default()),
+        }
+    }
+
     fn broke(&self, check: usize, what: String) {
         if self.failed[check].fetch_add(1, Ordering::SeqCst) < NOTES_A_CHECK {
             self.notes
@@ -266,6 +302,20 @@ impl Shared {
             self.overlapped_reads.fetch_add(reads, Ordering::Relaxed);
         }
         changed
+    }
+
+    /// Runs `reads`, reads of `model`'s entry. A write of the model in flight
+    /// before them and after them was in flight across them.
+    fn reading<T>(&self, model: usize, reads: impl FnOnce() -> T) -> T {
+        let in_flight: Vec<u64> = self.flights[model].lock().keys().copied().collect();
+        let answer = reads();
+        let mut flights = self.flights[model].lock();
+        for ticket in &in_flight {
+            if let Some(across) = flights.get_mut(ticket) {
+                *across += 1;
+            }
+        }
+        answer
     }
 
     /// Waits until `done`, within `WAIT_BOUND`; past it, promise 6 breaks.
@@ -567,18 +617,12 @@ fn reader(shared: &Shared, seed: u64) {
             rng.below(MODELS)
         };
         let name = shared.models[model].as_str();
-        let in_flight: Vec<u64> = shared.flights[model].lock().keys().copied().collect();
-        let generation = shared.timed(|| registry.generation(name));
-        let by_model = shared.timed(|| registry.get_by_model(name));
-        // A write in flight before the first read and after the second was in
-        // flight across both.
-        let mut flights = shared.flights[model].lock();
-        for ticket in &in_flight {
-            if let Some(reads) = flights.get_mut(ticket) {
-                *reads += 1;
-            }
-        }
-        drop(flights);
+        let (generation, by_model) = shared.reading(model, || {
+            (
+                shared.timed(|| registry.generation(name)),
+                shared.timed(|| registry.get_by_model(name)),
+            )
+        });
         check_members(shared, &view, generation.members(), Some(model));
         check_members(shared, &view, &by_model, Some(model));
         if let Some(member) = by_model.first() {
@@ -964,39 +1008,7 @@ fn churn(seed: u64, run_for: Duration, run: usize, runs: usize) -> Run {
          pair's two and the emptied model's one, \
          {WRITERS} writers, {READERS} readers, {run_for:?}"
     );
-    let shared = Arc::new(Shared {
-        registry: WorkerRegistry::new(),
-        urls: (0..=EMPTIED_URL)
-            .map(|url| format!("http://127.0.0.1:{}", PORT_BASE + url))
-            .collect(),
-        models: (0..=EMPTIED)
-            .map(|model| format!("model-{model:02}"))
-            .collect(),
-        stop: AtomicBool::new(false),
-        hold: AtomicBool::new(false),
-        parked: AtomicUsize::new(0),
-        quiet_round: AtomicUsize::new(0),
-        drained_round: AtomicUsize::new(0),
-        round: AtomicUsize::new(1),
-        touched: (0..=EMPTIED_URL).map(|_| AtomicUsize::new(0)).collect(),
-        view: RwLock::new(Arc::new(View::default())),
-        next_life: AtomicU64::new(0),
-        flights: (0..=EMPTIED).map(|_| Mutex::new(HashMap::new())).collect(),
-        next_ticket: AtomicU64::new(0),
-        emptied: AtomicU64::new(0),
-        on_url: (0..URLS).map(|_| AtomicUsize::new(0)).collect(),
-        meetings: AtomicU64::new(0),
-        overlapped_reads: AtomicU64::new(0),
-        reads: AtomicU64::new(0),
-        writes: AtomicU64::new(0),
-        removals: AtomicU64::new(0),
-        upserts: AtomicU64::new(0),
-        slowest_call_us: AtomicU64::new(0),
-        failed: Default::default(),
-        notes: Mutex::new(Vec::new()),
-        upserted: (0..WRITERS).map(|_| Mutex::new(Vec::new())).collect(),
-        events: Mutex::new(Events::default()),
-    });
+    let shared = Arc::new(Shared::new());
 
     let events = shared.registry.subscribe_events();
     for url in 0..WORKERS {
@@ -1252,6 +1264,54 @@ fn membership_promises_hold_under_churn() {
             "what a check claims occurred in no round (seed {:#018x}): {}",
             run.seed,
             run.uncovered.join(", ")
+        );
+    }
+}
+
+/// Where a read runs against a write, in the overlap table below.
+#[derive(Clone, Copy, Debug)]
+enum Order {
+    ReadInsideWrite,
+    WriteInsideRead,
+    ReadThenWrite,
+}
+
+/// A read overlaps a write only where the write was in flight across the
+/// read and changed the model read.
+#[test]
+fn a_read_overlaps_only_a_write_across_it_that_changed_its_model() {
+    use Order::{ReadInsideWrite, ReadThenWrite, WriteInsideRead};
+    // (where the read of model 3 runs, the model the write is meant to
+    // change, the model it changed, the overlaps the read counts)
+    let cases = [
+        (ReadInsideWrite, Some(3), Some(3), 1),
+        (ReadInsideWrite, Some(3), None, 0),
+        (ReadInsideWrite, Some(3), Some(4), 0),
+        (ReadInsideWrite, Some(4), Some(4), 0),
+        (ReadInsideWrite, None, Some(3), 0),
+        (WriteInsideRead, Some(3), Some(3), 0),
+        (ReadThenWrite, Some(3), Some(3), 0),
+    ];
+    for (order, meant, changed, overlaps) in cases {
+        let shared = Shared::new();
+        let write = |during: &dyn Fn()| {
+            shared.changing(meant, || {
+                during();
+                changed
+            });
+        };
+        match order {
+            ReadInsideWrite => write(&|| shared.reading(3, || ())),
+            WriteInsideRead => shared.reading(3, || write(&|| ())),
+            ReadThenWrite => {
+                shared.reading(3, || ());
+                write(&|| ());
+            }
+        }
+        assert_eq!(
+            shared.overlapped_reads.load(Ordering::SeqCst),
+            overlaps,
+            "{order:?}, a write meant for model {meant:?} that changed model {changed:?}"
         );
     }
 }

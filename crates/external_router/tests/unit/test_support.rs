@@ -8,7 +8,7 @@
 
 use std::{
     fmt,
-    net::{Ipv4Addr, SocketAddr, TcpListener as StdTcpListener, TcpStream},
+    net::{Ipv4Addr, SocketAddr},
     sync::Arc,
     time::Duration,
 };
@@ -23,7 +23,7 @@ use openai_protocol::worker::ProviderType;
 use rustls::crypto::ring::default_provider;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
+    net::{TcpListener, TcpSocket},
 };
 
 use crate::{
@@ -236,43 +236,33 @@ impl WorkerSource for StubWorkers {
 }
 
 /// A loopback address nothing answers at, refused for as long as this value
-/// lives.
+/// lives (the shape of the gRPC client's `channel::testing::RefusedEndpoint`).
 ///
-/// The port is the local end of a connection the value holds open to a
-/// listener of its own, which never accepts it. Nothing listens at the port,
-/// so the host's own stack refuses every connection to it at once, the way
-/// an unreachable peer's port does. The port stays taken: on Linux no other
-/// test's `bind("127.0.0.1:0")` can draw it in the meantime; macOS refuses a
-/// plain bind of it, but lets a bind with `SO_REUSEADDR` (a listener's)
-/// share a connected socket's port. A socket that is only bound holds the
-/// port from every bind, but macOS drops a connection to a bound socket that
-/// does not listen instead of refusing it, and the connect waits out its
-/// timeout. A listener bound and dropped for the same purpose gives its port
-/// back, and a neighbouring test's stub then answers in the unreachable
-/// peer's place.
+/// The socket behind it is bound and never listening: the host's own stack
+/// refuses every connection at once, the way an unreachable peer's port
+/// does, and the port stays taken, so no other test's `bind("127.0.0.1:0")`
+/// can draw it in the meantime. A listener bound and dropped for the same
+/// purpose gives its port back, and a neighbouring test's stub then answers
+/// in the unreachable peer's place.
 ///
 /// Keep the value in a named binding for the whole case: a `_` pattern or a
 /// temporary drops it, and the port is free again.
 #[must_use = "the address is refused only while this value lives"]
 pub(crate) struct RefusedAddress {
-    /// The connection whose local end is the refused port.
-    _holder: TcpStream,
-    /// The listener the connection waits at; it keeps the connection open.
-    _peer: StdTcpListener,
+    _reservation: TcpSocket,
     addr: SocketAddr,
 }
 
 impl RefusedAddress {
     /// Reserve a loopback port of the system's choice, and refuse it.
     pub(crate) fn reserve() -> Self {
-        let peer = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .expect("a loopback listener for the holding connection");
-        let holder = TcpStream::connect(peer.local_addr().expect("the listener's address"))
-            .expect("a connection that waits at the listener");
-        let addr = holder.local_addr().expect("the connection's local address");
+        let socket = TcpSocket::new_v4().expect("a TCP socket");
+        socket
+            .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .expect("a loopback port of the system's choice");
+        let addr = socket.local_addr().expect("the bound address");
         Self {
-            _holder: holder,
-            _peer: peer,
+            _reservation: socket,
             addr,
         }
     }
@@ -290,30 +280,22 @@ impl RefusedAddress {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(target_os = "linux")]
-    use std::net::TcpListener;
-    use std::{io::ErrorKind, net::TcpStream};
-
-    use tokio::net::TcpSocket;
+    use std::{
+        io::ErrorKind,
+        net::{TcpListener, TcpStream},
+    };
 
     use super::RefusedAddress;
 
     /// A connection to the address is refused at once, and no other bind
-    /// takes the port while the value lives: a plain bind on every host, and
-    /// on Linux a listener's bind with `SO_REUSEADDR` too.
+    /// takes the port while the value lives.
     #[test]
     fn the_address_refuses_connections_and_keeps_its_port() {
         let refused = RefusedAddress::reserve();
         let error = TcpStream::connect(refused.addr()).expect_err("nothing answers there");
         assert_eq!(error.kind(), ErrorKind::ConnectionRefused, "{error}");
-        let socket = TcpSocket::new_v4().expect("a TCP socket");
-        let taken = socket.bind(refused.addr()).expect_err("the port is held");
+        let taken = TcpListener::bind(refused.addr()).expect_err("the port is held");
         assert_eq!(taken.kind(), ErrorKind::AddrInUse, "{taken}");
-        #[cfg(target_os = "linux")]
-        {
-            let taken = TcpListener::bind(refused.addr()).expect_err("the port is held");
-            assert_eq!(taken.kind(), ErrorKind::AddrInUse, "{taken}");
-        }
         assert_eq!(refused.addr().port(), refused.port());
     }
 }
