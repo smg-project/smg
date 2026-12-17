@@ -269,6 +269,17 @@ pub(crate) fn normalize_costs(out: &mut [f32]) -> f32 {
     }
 }
 
+/// The tie band for a normalized cost span: a microsecond of expected wait on
+/// the normalized scale, or [`TieBand::NORMALIZED`] when the span is zero.
+#[inline(always)]
+pub(crate) fn band_of(span: f32) -> TieBand {
+    if span > 0.0 {
+        TieBand((TIE_EPSILON_SECS / span).min(1.0))
+    } else {
+        TieBand::NORMALIZED
+    }
+}
+
 /// Fewest requests in flight on the host.
 #[derive(Debug, Default)]
 #[expect(clippy::exhaustive_structs, reason = "no field: its name is its value")]
@@ -689,12 +700,7 @@ impl ReadsLoad for ResidentWork {
         }
         // The least-load scorer's band, on a score in tokens: equal work is
         // a tie, drawn by the picker.
-        let span = normalize_costs(out);
-        if span > 0.0 {
-            TieBand((TIE_EPSILON_SECS / span).min(1.0))
-        } else {
-            TieBand::NORMALIZED
-        }
+        band_of(normalize_costs(out))
     }
 }
 

@@ -8,7 +8,7 @@ use crate::{
         pickers::{target_of, Best},
         scorers::{
             tests::{candidate, kept, report, unlike_the_default},
-            SessionAffinity,
+            SessionAffinity, TIE_EPSILON_SECS,
         },
     },
     tracking::rank_credit::{tests::take_lane, HeldCredit, RANK_CREDIT_KEPT},
@@ -1402,67 +1402,100 @@ fn single_rows_drain_at_default_throughput_and_ignore_live_rate() {
 
 #[test]
 fn pair_fast_path_matches_general_scoring_across_roles_and_reports() {
-    let ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let make_ll = |limited: bool| {
+        let settings = if limited {
+            SentSettings {
+                ttl_ms: Some(50),
+                report_delay_ms: Some(5),
+                ..SentSettings::default()
+            }
+        } else {
+            SentSettings::default()
+        };
+        LeastLoad {
+            feeds: true,
+            ..LeastLoad::of_profile(0.15, 1024, 2000.0, Arc::new(DispatchCredit::new(settings)))
+        }
+    };
+    fn general_unreported_or_mixed(
+        ll: &LeastLoad,
+        facts: &RequestFacts<'_>,
+        pool: &[Candidate; 2],
+        load: impl Fn(&Candidate) -> Option<&LoadRow> + Copy,
+    ) -> ([f32; 2], TieBand) {
+        let mut walked = Walked::default();
+        let mut out = [0.0f32; 2];
+        if ll.sent.limited() {
+            let pass = ll.sent.pass(facts);
+            ll.walk::<true>(
+                facts,
+                pool,
+                &[0, 1],
+                &mut out,
+                load,
+                &pass.rows(),
+                &mut walked,
+            );
+        } else {
+            let pass = ll.sent.reads_unlimited();
+            ll.walk::<true>(
+                facts,
+                pool,
+                &[0, 1],
+                &mut out,
+                load,
+                &pass.rows(),
+                &mut walked,
+            );
+        }
+        let mut mean = None;
+        if let Some(places) = &walked.places {
+            let drain = walked.mean(ll.default_throughput);
+            mean = Some(drain);
+            for &at in &places[..walked.waits] {
+                if let Some(r) = load(&pool[at as usize]) {
+                    out[at as usize] = ll.wait_of(r, out[at as usize], drain);
+                }
+            }
+        }
+        if walked.pending > 0 {
+            let fleet_has_loads = walked.pending < 2;
+            let rate = if fleet_has_loads {
+                mean.unwrap_or_else(|| walked.mean(ll.default_throughput))
+            } else {
+                ll.default_throughput
+            };
+            ll.cost_pending(facts, pool, &[0, 1], &mut out, rate, fleet_has_loads);
+        }
+        let band = band_of(normalize_costs(&mut out));
+        (out, band)
+    }
+
+    // Unreported (None, None), mixed (Some, None)/(None, Some), and cutoff-filtered stale reports.
+    let ll = make_ll(false);
     let facts = RequestFacts::default();
-    let cases = [
+    let sample_report = LoadRow {
+        running: 2,
+        queued: 1,
+        active_kv_permille: 600,
+        live_rate: 1500,
+        ..LoadRow::default()
+    };
+    let unreported_and_mixed = [
         (Role::Single, None, 2, Role::Single, None, 5),
         (Role::Single, None, 3, Role::Single, None, 3),
+        (Role::Prefill, None, 0, Role::Decode, None, u32::MAX),
         (
-            Role::Single,
-            Some(LoadRow {
-                running: 1,
-                queued: 0,
-                live_rate: 500,
-                ..LoadRow::default()
-            }),
-            1,
-            Role::Single,
-            Some(LoadRow {
-                running: 3,
-                queued: 1,
-                live_rate: 3000,
-                ..LoadRow::default()
-            }),
+            Role::Prefill,
+            Some(sample_report),
             4,
-        ),
-        (
             Role::Prefill,
-            Some(LoadRow {
-                running: 2,
-                queued: 1,
-                live_rate: 1000,
-                ..LoadRow::default()
-            }),
-            2,
-            Role::Prefill,
-            Some(LoadRow {
-                running: 2,
-                queued: 1,
-                live_rate: 0,
-                ..LoadRow::default()
-            }),
-            2,
-        ),
-        (
-            Role::Prefill,
-            Some(LoadRow {
-                running: 1,
-                queued: 0,
-                live_rate: 0,
-                ..LoadRow::default()
-            }),
+            None,
             1,
-            Role::Prefill,
-            Some(LoadRow {
-                running: 2,
-                queued: 0,
-                live_rate: 4000,
-                ..LoadRow::default()
-            }),
-            2,
         ),
+        (Role::Single, None, 2, Role::Single, Some(sample_report), 3),
     ];
-    for (r0, l0, f0, r1, l1, f1) in cases {
+    for (r0, l0, f0, r1, l1, f1) in unreported_and_mixed {
         let mut c0 = candidate(0, f0);
         c0.role = r0;
         c0.load = l0;
@@ -1472,43 +1505,211 @@ fn pair_fast_path_matches_general_scoring_across_roles_and_reports() {
         let pool = [c0, c1];
         let mut pair_scores = [0.0f32; 2];
         let pair_band = ll.score(&facts, &pool, &[0, 1], &mut pair_scores);
-        let mut walked = Walked::default();
-        let mut general_scores = [0.0f32; 2];
-        let pass = ll.sent.reads_unlimited();
-        ll.walk::<true>(
-            &facts,
-            &pool,
-            &[0, 1],
-            &mut general_scores,
-            |c| c.load.as_ref(),
-            &pass.rows(),
-            &mut walked,
-        );
-        if let Some(places) = &walked.places {
-            let drain = walked.mean(ll.default_throughput);
-            for &at in &places[..walked.waits] {
-                if let Some(r) = pool[at as usize].load.as_ref() {
-                    general_scores[at as usize] = ll.wait_of(r, general_scores[at as usize], drain);
+        let (general_scores, general_band) =
+            general_unreported_or_mixed(&ll, &facts, &pool, |c| c.load.as_ref());
+        assert_eq!((pair_scores, pair_band), (general_scores, general_band));
+    }
+    // Stale reports filtered to None by the load closure (as WithLoadReportAgeLimit does).
+    let mut stale0 = candidate(0, 2);
+    stale0.load = Some(sample_report);
+    stale0.load_sampled_at_micros = 100;
+    let mut stale1 = candidate(1, 5);
+    stale1.load = Some(sample_report);
+    stale1.load_sampled_at_micros = 500;
+    for cutoff in [600u64, 300] {
+        let pool = [stale0, stale1];
+        let mut pair_scores = [0.0f32; 2];
+        let pair_band = ll.score_with(&facts, &pool, &[0, 1], &mut pair_scores, |c| {
+            (c.load_sampled_at_micros >= cutoff)
+                .then_some(c.load.as_ref())
+                .flatten()
+        });
+        let (general_scores, general_band) = general_unreported_or_mixed(&ll, &facts, &pool, |c| {
+            (c.load_sampled_at_micros >= cutoff)
+                .then_some(c.load.as_ref())
+                .flatten()
+        });
+        assert_eq!((pair_scores, pair_band), (general_scores, general_band));
+    }
+
+    // Reported pairs: compare `score` (pair fast path) against `score_front` (`WHOLE = false`,
+    // general path) on identically-fed stages across mixed roles, sends, KV pressure, excess
+    // in-flight counts, and both unlimited and limited send credits.
+    let roles = [Role::Single, Role::Decode, Role::Prefill, Role::Encode];
+    let explicit_reported = [
+        (
+            Role::Prefill,
+            LoadRow {
+                running: 2,
+                queued: 1,
+                active_kv_permille: 750,
+                live_rate: 0,
+                ..LoadRow::default()
+            },
+            5,
+            Role::Single,
+            LoadRow {
+                running: 1,
+                queued: 0,
+                active_kv_permille: 200,
+                live_rate: 4000,
+                ..LoadRow::default()
+            },
+            1,
+        ),
+        (
+            Role::Prefill,
+            LoadRow {
+                running: 2,
+                queued: 1,
+                waiting_uncached_tokens: 2048,
+                active_kv_permille: 999,
+                live_rate: 0,
+                ..LoadRow::default()
+            },
+            6,
+            Role::Decode,
+            LoadRow {
+                running: 3,
+                queued: 1,
+                active_kv_permille: 1000,
+                live_rate: 3000,
+                ..LoadRow::default()
+            },
+            4,
+        ),
+        (
+            Role::Encode,
+            LoadRow {
+                running: 1,
+                queued: 0,
+                live_rate: 0,
+                ..LoadRow::default()
+            },
+            3,
+            Role::Prefill,
+            LoadRow {
+                running: 2,
+                queued: 0,
+                live_rate: 4000,
+                ..LoadRow::default()
+            },
+            2,
+        ),
+    ];
+    for limited in [false, true] {
+        let req_facts = RequestFacts {
+            now_micros: 30_000,
+            ..RequestFacts::default()
+        };
+        for &(r0, l0, f0, r1, l1, f1) in &explicit_reported {
+            let ll_pair = make_ll(limited);
+            let ll_general = make_ll(limited);
+            let mut c0 = candidate(0, f0);
+            c0.role = r0;
+            c0.load = Some(l0);
+            c0.load_sampled_at_micros = 10_000;
+            let mut c1 = candidate(1, f1);
+            c1.role = r1;
+            c1.load = Some(l1);
+            c1.load_sampled_at_micros = 10_000;
+            let pool = [c0, c1];
+            for (row, ts, tok) in [(0, 12_000, 1500), (0, 13_000, 0), (1, 8_000, 900)] {
+                send_to(&ll_pair, &pool[row], ts, tok);
+                send_to(&ll_general, &pool[row], ts, tok);
+            }
+            let mut pair_scores = [0.0f32; 2];
+            let pair_band = ll_pair.score(&req_facts, &pool, &[0, 1], &mut pair_scores);
+            let mut general_scores = [0.0f32; 2];
+            let (general_band, front) =
+                ll_general.score_front(&req_facts, &pool, &[0, 1], &[0, 1], &mut general_scores);
+            assert_eq!(front, ScoreFront::Unsaid);
+            assert_eq!((pair_scores, pair_band), (general_scores, general_band));
+        }
+
+        // Drawn reported pairs over all roles, KV barriers, excess in-flight, and sized/unsized sends.
+        let mut state = 0x517c_c1b7_2722_0a95_u64 ^ u64::from(limited);
+        let mut draw = move |below: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) % below
+        };
+        for case in 0..200 {
+            let ll_pair = make_ll(limited);
+            let ll_general = make_ll(limited);
+            let mut make_row = |at: u32| {
+                let running = draw(8) as u32;
+                let queued = draw(5) as u32;
+                let mut row = candidate(at, running + queued + draw(4) as u32);
+                row.role = roles[draw(roles.len() as u64) as usize];
+                row.load = Some(LoadRow {
+                    running,
+                    queued,
+                    waiting_uncached_tokens: if draw(2) == 0 { 0 } else { draw(8_192) as u32 },
+                    active_kv_permille: draw(1_001) as u16,
+                    live_rate: if draw(2) == 0 {
+                        0
+                    } else {
+                        500 + draw(3_500) as u32
+                    },
+                    ..LoadRow::default()
+                });
+                row.load_sampled_at_micros = 10_000;
+                row
+            };
+            let pool = [make_row(0), make_row(1)];
+            for row in &pool {
+                for _ in 0..draw(4) {
+                    let ts = 6_000 + draw(20_000);
+                    let tok = if draw(2) == 0 {
+                        0
+                    } else {
+                        1 + draw(4_096) as u32
+                    };
+                    send_to(&ll_pair, row, ts, tok);
+                    send_to(&ll_general, row, ts, tok);
                 }
             }
-        }
-        if walked.pending > 0 {
-            ll.cost_pending(
-                &facts,
-                &pool,
-                &[0, 1],
-                &mut general_scores,
-                ll.default_throughput,
-                false,
+            let mut pair_scores = [0.0f32; 2];
+            let pair_band = ll_pair.score(&req_facts, &pool, &[0, 1], &mut pair_scores);
+            let mut general_scores = [0.0f32; 2];
+            let (general_band, front) =
+                ll_general.score_front(&req_facts, &pool, &[0, 1], &[0, 1], &mut general_scores);
+            assert_eq!(front, ScoreFront::Unsaid);
+            assert_eq!(
+                (pair_scores, pair_band),
+                (general_scores, general_band),
+                "limited={limited} case={case}"
             );
         }
-        let span = normalize_costs(&mut general_scores);
-        let general_band = if span > 0.0 {
-            TieBand((TIE_EPSILON_SECS / span).min(1.0))
-        } else {
-            TieBand::NORMALIZED
-        };
-        assert_eq!(pair_scores, general_scores);
-        assert_eq!(pair_band, general_band);
+    }
+
+    // Special float values: normalize_pair matches normalize_costs + band_of to the bit.
+    let edges = [
+        0.0f32,
+        -0.0,
+        1e-45,
+        f32::MIN_POSITIVE,
+        1.0,
+        f32::MAX,
+        -f32::MAX,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+    ];
+    for &a in &edges {
+        for &b in &edges {
+            let (mut o0, mut o1) = (0.0f32, 0.0f32);
+            let pair_band = LeastLoad::normalize_pair(a, b, &mut o0, &mut o1);
+            let pair_scores = [o0, o1];
+            let mut general_scores = [a, b];
+            let general_band = band_of(normalize_costs(&mut general_scores));
+            assert_eq!(
+                (pair_scores, pair_band),
+                (general_scores, general_band),
+                "a={a:?} b={b:?}"
+            );
+        }
     }
 }

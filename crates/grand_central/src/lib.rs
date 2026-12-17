@@ -113,6 +113,9 @@ impl Draw {
         self.0
     }
 
+    /// Skips `count` draws: the state `count` calls to [`Self::next_u64`] leave,
+    /// without mixing the values they would return. A stream that skips two
+    /// draws next the third value of its seed.
     pub(crate) const fn skip(self, count: u64) -> Self {
         Self(
             self.0
