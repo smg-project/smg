@@ -33,7 +33,7 @@ def tree(root, bounds="", edges="", settings="", library=LIBRARY_TESTS, gateway=
         "model_gateway/src/lib.rs": gateway,
         PAGE: "A page.\n",
         "crates/gateway_e2e/cells/a-cell/cell.yaml": "name: a-cell\n",
-        "crates/gateway_e2e/documents/a-case/case.yaml": "name: a-case\n",
+        "crates/gateway_e2e/documents/a-group/a-case/case.yaml": "name: a-case\n",
     }
     for name, text in files.items():
         path = root / name
@@ -49,6 +49,14 @@ def faults(root):
 
 def bounds_faults(tmp_path, row, **files):
     return faults(tree(tmp_path, bounds=row, **files))
+
+
+def not_defined(test):
+    """The fault of row 1 of the bounds when the source does not define `test`."""
+    return (
+        f"{LISTS}/fault-bounds.tsv:2: row 1 names {test}, which the source does not define: "
+        f"rename it in `{LISTS}/fault-bounds.tsv`, or drop it and mark the row `part` or `none`"
+    )
 
 
 def test_the_repositorys_own_lists_have_no_fault():
@@ -95,6 +103,21 @@ def test_the_verdicts_are_written_where_asked(tmp_path):
         where.read_text()
         == "edge-cases.tsv\t1\town act, not counted\nedge-cases.tsv\t2\theld, with a hand\n"
     )
+    joined = tmp_path / "joined.tsv"
+    assert stated.main([str(root), f"--verdicts={joined}"]) == 0
+    assert joined.read_text() == where.read_text()
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [["--verdicts"], [".", "another"], ["--counts", "out.tsv"]],
+    ids=["no-file", "two-roots", "unknown-flag"],
+)
+def test_arguments_the_script_does_not_take_are_refused(arguments, capsys):
+    with pytest.raises(SystemExit) as refused:
+        stated.main(arguments)
+    assert refused.value.code == 2
+    assert "error:" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
@@ -105,24 +128,46 @@ def test_the_verdicts_are_written_where_asked(tmp_path):
         ("lib:a_helper", False),
         ("lib:a_test_nobody_wrote", False),
         ("gw:a_bound_holds", False),
-        ("e2e:a-cell", True),
-        ("e2e:no-cell", False),
-        ("doc:a-case", True),
-        ("doc:a-cell", False),
-        ("doc:no-case", False),
     ],
 )
 def test_a_named_test_is_found_where_its_prefix_says(tmp_path, tests, found):
     library = LIBRARY_TESTS + "fn a_helper() {}\n"
     got = bounds_faults(tmp_path, f"1\tOne.\t\t{tests}\tpart\n", library=library)
-    assert got == (
-        []
-        if found
-        else [
-            f"{LISTS}/fault-bounds.tsv:2: row 1 names {tests}, which the source does not define: "
-            f"rename it in `{LISTS}/fault-bounds.tsv`, or drop it and mark the row `part` or `none`"
-        ]
-    )
+    assert got == ([] if found else [not_defined(tests)])
+
+
+@pytest.mark.parametrize(
+    ("test", "found"),
+    [
+        ("e2e:a-cell", True),
+        ("e2e:a-group/a-cell", True),
+        ("e2e:no-cell", False),
+        ("e2e:a-group", False),
+        ("e2e:a-cell/inside", False),
+        ("e2e:a-group/../a-cell", False),
+        ("e2e:./a-cell", False),
+        ("e2e:a-group//a-cell", False),
+        ("e2e:/a-cell", False),
+        ("doc:a-group/a-case", True),
+        ("doc:a-case", False),
+        ("doc:a-group/a-case/inside", False),
+        ("doc:a-group/../a-group/a-case", False),
+        ("doc:a-group/no-case", False),
+        ("doc:a-group/a-cell", False),
+    ],
+)
+def test_a_cell_or_a_document_case_is_found_only_where_the_harness_looks(tmp_path, test, found):
+    for folder, file in [
+        ("cells/a-group/a-cell", "cell.yaml"),
+        ("cells/a-cell/inside", "cell.yaml"),
+        ("documents/a-case", "case.yaml"),
+        ("documents/a-group/a-case/inside", "case.yaml"),
+    ]:
+        path = tmp_path / "crates/gateway_e2e" / folder / file
+        path.parent.mkdir(parents=True)
+        path.write_text("name: a-case\n")
+    got = bounds_faults(tmp_path, f"1\tOne.\t\t{test}\tpart\n")
+    assert got == ([] if found else [not_defined(test)])
 
 
 def test_a_test_of_the_gateway_is_found_under_the_gateways_folder(tmp_path):
@@ -155,6 +200,9 @@ def test_a_name_without_a_known_place_is_a_fault(tmp_path):
         "#[cfg(test)]\nfn only_a_comment_holds() {}\n",
         "#[test]\nfn only_a_comment_holds_not() {}\n",
         "#[test]\nfn prefix_only_a_comment_holds() {}\n",
+        "const TEXT: &str = stringify!(\n    #[test]\n    fn only_a_comment_holds() {}\n);\n",
+        "macro_rules! cases {\n    () => {\n        #[test]\n        fn only_a_comment_holds() {}\n"
+        "    };\n}\n",
     ],
     ids=[
         "line-comment",
@@ -165,6 +213,8 @@ def test_a_name_without_a_known_place_is_a_fault(tmp_path):
         "other-attribute",
         "longer-name",
         "name-with-a-prefix",
+        "stringify",
+        "macro-rules",
     ],
 )
 def test_a_name_that_only_a_comment_or_a_string_or_a_plain_function_holds_is_not_a_test(
@@ -187,6 +237,8 @@ def test_a_name_that_only_a_comment_or_a_string_or_a_plain_function_holds_is_not
         "#[rstest::test]\nunsafe fn a_case() {}\n",
         "'a: loop {}\n#[test]\nfn a_case() {}\n",
         "#[test]\nfn a_case<'a>(_: &'a str) {}\n",
+        "const TEXT: &str = stringify!(fn x() {});\n#[test]\nfn a_case() {}\n",
+        "macro_rules! m {\n    () => {};\n}\n#[test]\nfn a_case() {}\n",
     ],
 )
 def test_a_function_that_a_test_attribute_marks_is_a_test(tmp_path, library):
@@ -324,3 +376,11 @@ def test_a_tree_without_the_gateway_is_a_fault(tmp_path):
     (root / "model_gateway").rmdir()
     [fault] = faults(root)
     assert "model_gateway" in fault
+
+
+def test_a_source_file_that_is_not_utf_8_is_a_fault_that_names_it(tmp_path):
+    root = tree(tmp_path)
+    unread = root / "model_gateway/src/fixture.rs"
+    unread.write_bytes(b"\xff")
+    [fault] = faults(root)
+    assert fault.startswith(f"{unread}: ")

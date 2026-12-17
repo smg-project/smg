@@ -19,15 +19,17 @@ pages that state the row, from the repository's root. `tests` names each test
 as `<where>:<name>`: `lib` for a test function under `crates/grand_central`,
 `gw` for one under `model_gateway`, `e2e` for a cell under
 `crates/gateway_e2e/cells` and `doc` for a case under
-`crates/gateway_e2e/documents`, each by its folder. Both lists are separated by
-spaces.
+`crates/gateway_e2e/documents`, each by its folder from there. A cell counts
+where it is the first folder on that path to hold `cell.yaml`, and a case
+where it is `<group>/<case>` and holds `case.yaml`: there the end-to-end
+harness finds them. Both lists are separated by spaces.
 
 A fault is a page that is not there, a test that the source does not define, a
 `none` row that names a test or another row that names none, a wrong word in a
 fixed column, a missing or extra field, or an id stated twice. A test function
 is a function that `#[test]` or a path that ends in `::test` marks, outside
-comments and the insides of string and character literals; a macro's output
-is not read.
+comments, the insides of string and character literals and the input of a
+`macro_rules!` or `stringify!`; a macro's output is not read.
 
 Usage: check_stated_lists.py [--verdicts FILE] [ROOT]. ROOT is the repository's
 folder, by default the one that holds this script's folder. Each fault is one
@@ -36,7 +38,9 @@ a fault the script prints how many rows each list holds, and with `--verdicts`
 it writes each row's verdict to FILE.
 """
 
+import argparse
 import os
+import re
 import sys
 from pathlib import Path
 from typing import NamedTuple
@@ -57,6 +61,10 @@ WORDS = {
 }
 # What may stand before `fn` and still leave a test function marked.
 QUALIFIERS = ("async", "unsafe", "const", "pub")
+# A macro whose input is not compiled where it stands: the rules of a
+# `macro_rules!`, and what `stringify!` turns into a string.
+QUOTING = re.compile(r"\b(?:macro_rules\s*!\s*(?:r#)?[A-Za-z_]\w*|stringify\s*!)\s*[({\[]")
+BRACKET = re.compile(r"[()\[\]{}]")
 
 
 class StatedList(NamedTuple):
@@ -189,8 +197,9 @@ def character(text, start):
 
 
 def code_of(text):
-    """`text` with its comments and the insides of its string and character
-    literals blanked, so that a name quoted in either is not read as code."""
+    """`text` with its comments, the insides of its string and character
+    literals and each `QUOTING` macro blanked, so that a name quoted in any of
+    them is not read as code."""
     code = []
     at = 0
     while at < len(text):
@@ -213,7 +222,27 @@ def code_of(text):
         else:
             code.append(" ")
             at += length
-    return "".join(code)
+    return without_quoting_macros("".join(code))
+
+
+def without_quoting_macros(code):
+    kept = []
+    at = 0
+    for found in QUOTING.finditer(code):
+        if found.start() >= at:
+            kept += [code[at : found.start()], " "]
+            at = closing(code, found.end() - 1)
+    return "".join(kept + [code[at:]])
+
+
+def closing(code, at):
+    """The place behind the bracket that closes the one at `at`."""
+    depth = 0
+    for found in BRACKET.finditer(code, at):
+        depth += 1 if found.group() in "([{" else -1
+        if depth == 0:
+            return found.end()
+    return len(code)
 
 
 def last_word(code):
@@ -296,7 +325,11 @@ def tests_under(folder):
         for file in files:
             if file.endswith(".rs") and file != ".rs":
                 path = Path(where, file)
-                names.update(tests_in(code_of(path.read_text(encoding="utf-8"))))
+                try:
+                    text = path.read_text(encoding="utf-8")
+                except UnicodeDecodeError as error:
+                    raise OSError(f"{path}: {error}") from error
+                names.update(tests_in(code_of(text)))
     return names
 
 
@@ -314,16 +347,23 @@ class Sources:
         place, _, name = test.partition(":")
         if not name:
             return None
-        e2e = self.root / E2E
         if place == "lib":
             return name in self.library
         if place == "gw":
             return name in self.gateway
-        if place == "e2e":
-            return (e2e / "cells" / name / "cell.yaml").is_file()
+        if place not in ("e2e", "doc"):
+            return None
+        folders = name.split("/")
+        if any(folder in ("", ".", "..") for folder in folders):
+            return False
         if place == "doc":
-            return (e2e / "documents" / name / "case.yaml").is_file()
-        return None
+            documents = self.root / E2E / "documents"
+            return len(folders) == 2 and (documents / name / "case.yaml").is_file()
+        cells = self.root / E2E / "cells"
+        above = (cells.joinpath(*folders[:end]) for end in range(len(folders)))
+        return (cells / name / "cell.yaml").is_file() and not any(
+            os.path.lexists(folder / "cell.yaml") for folder in above
+        )
 
 
 def faults_of(row, file, sources):
@@ -385,7 +425,7 @@ def check(root):
     keeps its source from being read."""
     try:
         sources = Sources(root)
-    except (OSError, UnicodeDecodeError) as error:
+    except OSError as error:
         return None, [f"{error}"]
     readings = [
         read(root, stated, sources) for stated in (FAULT_BOUNDS, EDGE_CASES, WRONG_SETTINGS)
@@ -394,14 +434,21 @@ def check(root):
 
 
 def main(arguments):
-    arguments = list(arguments)
-    verdicts = None
-    if "--verdicts" in arguments:
-        at = arguments.index("--verdicts")
-        verdicts = Path(arguments[at + 1])
-        del arguments[at : at + 2]
-    root = Path(arguments[0]) if arguments else Path(__file__).resolve().parents[1]
-    readings, faults = check(root.resolve())
+    parser = argparse.ArgumentParser(
+        description="Hold Grand Central's stated lists against the tests they name."
+    )
+    parser.add_argument(
+        "root",
+        nargs="?",
+        type=Path,
+        default=Path(__file__).resolve().parents[1],
+        help="the repository's folder",
+    )
+    parser.add_argument(
+        "--verdicts", type=Path, metavar="FILE", help="where to write each row's verdict"
+    )
+    options = parser.parse_args(arguments)
+    readings, faults = check(options.root.resolve())
     for fault in faults:
         print(fault)
     if faults:
@@ -409,8 +456,8 @@ def main(arguments):
         print(f"{count} of the stated lists: the rule stands at the head of {RULE}")
         return 1
     bounds, edge_cases, settings = readings
-    if verdicts:
-        verdicts.write_text("".join(reading.verdicts for reading in readings))
+    if options.verdicts:
+        options.verdicts.write_text("".join(reading.verdicts for reading in readings))
     print(f"bounds held: {bounds.held} of {bounds.counted}")
     print(f"edge cases held with no hand: {edge_cases.held} of {edge_cases.counted}")
     print(f"wrong settings held: {settings.held} of {settings.counted}")
