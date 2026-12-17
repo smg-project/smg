@@ -71,11 +71,10 @@ spec:
               command: [ruby, -rjson, -rnet/http, -ropenssl, -rbase64, -rtime, -e]
               args:
                 - |
-                  POOLS_BY_REPOSITORY = {
-                    "smg" => %w[1-gpu-h100 2-gpu-h100 4-gpu-h100 k8s-runner-cpu k8s-runner-review],
-                    "" => %w[smg-org-1-gpu-h100 smg-org-2-gpu-h100 smg-org-4-gpu-h100
-                             smg-org-ci-cpu smg-org-review]
-                  }.freeze
+                  REPOSITORY_POOLS = %w[1-gpu-h100 2-gpu-h100 4-gpu-h100 k8s-runner-cpu k8s-runner-review].freeze
+                  # Organization sets can serve other repositories, so they report counts only.
+                  ORGANIZATION_POOLS = %w[smg-org-1-gpu-h100 smg-org-2-gpu-h100 smg-org-4-gpu-h100
+                                          smg-org-ci-cpu smg-org-review].freeze
 
                   def api(method, path, token, body = nil, base: "https://api.github.com", ca_file: nil)
                     uri = URI("#{base}#{path}")
@@ -103,28 +102,28 @@ spec:
                   end
 
                   def summarize_runners(items)
-                    pools = POOLS_BY_REPOSITORY.transform_values do |names|
-                      names.to_h { |name| [name, { "name" => name, "failed" => 0, "examples" => [] }] }
+                    pools = (REPOSITORY_POOLS + ORGANIZATION_POOLS).to_h do |name|
+                      [name, { "name" => name, "failed" => 0, "examples" => [] }]
                     end
                     items.each do |runner|
                       metadata = runner.fetch("metadata", {})
                       labels = metadata.fetch("labels", {})
                       status = runner.fetch("status", {})
-                      next unless status["phase"] == "Failed"
-                      next unless labels["actions.github.com/organization"] == "smg-project"
-                      repo = labels["actions.github.com/repository"].to_s
-                      pool = pools.dig(repo, labels["actions.github.com/scale-set-name"])
+                      next unless labels["actions.github.com/organization"] == "smg-project" && status["phase"] == "Failed"
+                      name = labels["actions.github.com/scale-set-name"]
+                      shared = ORGANIZATION_POOLS.include?(name)
+                      next unless shared || labels["actions.github.com/repository"] == "smg"
+                      pool = pools[name]
                       next unless pool
                       pool["failed"] += 1
-                      # Shared runners can carry another repository's error text into a public issue.
-                      next if repo.empty? || pool["examples"].length >= 3
+                      next if shared || pool["examples"].length >= 3
                       pool["examples"] << {
                         "name" => metadata["name"].to_s[0, 100],
                         "reason" => status["reason"].to_s[0, 100],
                         "message" => status["message"].to_s[0, 500]
                       }
                     end
-                    pools.values.flat_map(&:values)
+                    pools.values
                   end
 
                   def runner_snapshot

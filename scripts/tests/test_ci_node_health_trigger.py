@@ -1,18 +1,23 @@
 """Exercise the actual Ruby program embedded in the cluster trigger manifest."""
 
 import base64
+import importlib.util
 import json
 import shutil
 import subprocess
+import sys
 from datetime import datetime
 from pathlib import Path
 
 import pytest
 import yaml
 
-from scripts import ci_node_health
-
 MANIFEST = Path(__file__).resolve().parents[1] / "k8s-runner-resources/ci-node-health-trigger.yaml"
+_spec = importlib.util.spec_from_file_location(
+    "ci_node_health_for_trigger", MANIFEST.parents[1] / "ci_node_health.py"
+)
+ci_node_health = sys.modules[_spec.name] = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(ci_node_health)
 pytestmark = pytest.mark.skipif(
     shutil.which("ruby") is None, reason="Ruby is required by the trigger"
 )
@@ -75,27 +80,18 @@ def test_summary_counts_all_failures_but_bounds_examples_and_omits_credentials(t
     assert "must-not-be-forwarded" not in json.dumps(pools)
 
 
-def test_summary_counts_only_the_matching_registration_and_keeps_shared_errors_private(trigger):
-    shared = "smg-org-2-gpu-h100"
-    failed = _runner("shared", pool=shared)
-    del failed["metadata"]["labels"]["actions.github.com/repository"]
-    foreign = _runner("foreign", pool=shared, repo="")
-    foreign["metadata"]["labels"]["actions.github.com/organization"] = "other"
+def test_summary_counts_organization_pools_without_examples(trigger):
     items = [
-        failed,
-        _runner("shared-cpu", pool="smg-org-ci-cpu", repo=""),
-        _runner("old", pool="2-gpu-h100"),
-        _runner("wrong-repo", pool=shared, repo="other"),
-        _runner("repository-copy", pool=shared),
-        _runner("wrong-scope", pool="2-gpu-h100", repo=""),
-        foreign,
+        _runner("org-gpu", repo="", pool="smg-org-2-gpu-h100"),
+        _runner("org-review", repo="", pool="smg-org-review"),
+        _runner("review", pool="k8s-runner-review"),
+        _runner("other-org", repo="", pool="smg-org-ci-cpu"),
     ]
+    items[-1]["metadata"]["labels"]["actions.github.com/organization"] = "other"
     pools = trigger('puts JSON.generate(summarize_runners(input.fetch("items")))', items=items)
-    assert {p["name"]: p["failed"] for p in pools if p["failed"]} == {
-        "2-gpu-h100": 1,
-        shared: 1,
-        "smg-org-ci-cpu": 1,
-    }
+    assert [p["name"] for p in pools] == list(ci_node_health.RUNNER_POOLS)
+    failed = {p["name"]: p["failed"] for p in pools if p["failed"]}
+    assert failed == {"smg-org-2-gpu-h100": 1, "smg-org-review": 1, "k8s-runner-review": 1}
     assert all(not p["examples"] for p in pools if p["name"].startswith("smg-org-"))
 
 
@@ -222,18 +218,9 @@ def test_dispatch_failure_still_revokes_installation_token(trigger):
     assert result["requests"][-1]["path"] == "/installation/token"
 
 
-def test_monitor_accepts_a_bounded_snapshot_with_unicode_errors_in_every_pool(trigger):
-    pools = {}
-    for path in MANIFEST.parent.glob("runner-values-*.yaml"):
-        values = yaml.safe_load(path.read_text())
-        name = values.get("runnerScaleSetName")
-        if name and name not in {"bellwether-record", "smg-org-runner-cpu"}:
-            pools[name] = "" if values.get("runnerGroup") else "smg"
-    items = [
-        _runner(f"{pool}-{i}", pool=pool, repo=repo)
-        for pool, repo in pools.items()
-        for i in range(3)
-    ]
+def test_snapshot_input_stays_bounded_with_unicode_in_every_example(trigger):
+    pools = ci_node_health.RUNNER_POOLS
+    items = [_runner(f"runner-{pool}-{i}", pool=pool) for pool in pools for i in range(3)]
     for item in items:
         item["status"]["message"] = "😀" * 500
     serialized = trigger(
@@ -248,9 +235,9 @@ def test_monitor_accepts_a_bounded_snapshot_with_unicode_errors_in_every_pool(tr
     assert all(p["failed"] == 3 for p in snapshot["pools"])
     assert snapshot["pools"][0]["examples"][0]["message"] == "😀" * 500
     now = datetime.fromisoformat(snapshot["checked_at"])
-    findings, evaluated, _ = ci_node_health.runner_failure_findings(serialized, now, [], {})
-    assert {f.scope for f in findings if f.check.key == "runner_failed"} == pools.keys()
-    assert evaluated == {"runner_failed", "runner_monitor_blind"}
+    findings, evaluated = ci_node_health.runner_failure_findings(serialized, now)
+    assert [f.scope for f in findings] == list(pools)
+    assert evaluated == ci_node_health.RUNNER_FAILURE_CHECKS
 
 
 def test_oversize_snapshot_reports_blindness_without_blocking_dispatch(trigger):

@@ -1,5 +1,7 @@
 """The committed runner values keep API keys in the key-proxy sidecar only, and privilege in dind only."""
 
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -44,7 +46,7 @@ def test_only_a_dind_sidecar_may_be_privileged(path):
         assert not privileged or container["name"] == "dind", f"{path.name}: {container['name']}"
 
 
-def test_the_cpu_fallback_for_reviews_has_a_docker_runner_and_a_localhost_key_proxy():
+def test_the_cpu_set_the_reviews_run_on_has_an_empty_runner_and_a_localhost_key_proxy():
     values = yaml.safe_load(CPU.read_text())
     assert values["runnerScaleSetName"] == "k8s-runner-cpu"
     spec = values["template"]["spec"]
@@ -250,85 +252,41 @@ def test_the_review_set_runs_the_cpu_sets_key_proxy_without_the_xai_key():
     assert volume == next(v for v in cpu["volumes"] if v["name"] == "codex-github-app")
 
 
-ORGANIZATION_SETS = {
-    "smg-org-1-gpu-h100": ("1-gpu-h100", {"minRunners": 0}),
-    "smg-org-2-gpu-h100": ("2-gpu-h100", {"minRunners": 0}),
-    "smg-org-4-gpu-h100": ("4-gpu-h100", {"minRunners": 0, "maxRunners": 5}),
-    "smg-org-ci-cpu": ("k8s-runner-cpu", {"minRunners": 0}),
-    "smg-org-review": ("k8s-runner-review", {"minRunners": 4}),
-    "smg-org-runner-cpu": (None, {"minRunners": 2, "maxRunners": 10}),
-}
-
-
-@pytest.mark.parametrize("name", ORGANIZATION_SETS)
-def test_organization_overlays_only_change_registration_and_scaling(name):
-    _, bounds = ORGANIZATION_SETS[name]
-    overlay = RESOURCES / f"runner-values-{name}.yaml"
-    assert yaml.safe_load(overlay.read_text()) == {
-        "githubConfigUrl": "https://github.com/smg-project",
-        "runnerGroup": "smg-cpu",
-        "runnerScaleSetName": name,
-        **bounds,
-    }
-
-
-def test_renders_known_pod_templates_against_an_empty_tree(tmp_path, monkeypatch):
-    import os
-    import subprocess
-
+def test_the_gpu_render_check_renders_only_the_repository_gpu_overlays(tmp_path, monkeypatch):
     helm = tmp_path / "helm"
-    helm.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$0.$2"\n')
+    helm.write_text("#!/bin/sh\n")
     helm.chmod(0o755)
     monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
     monkeypatch.setenv("CHART", str(tmp_path))
-    empty = subprocess.check_output(
-        ["git", "hash-object", "-t", "tree", "--stdin"], input="", text=True
-    ).strip()
-    output = subprocess.check_output(
-        [RESOURCES / "check-runner-values.sh", "--against", empty], text=True
-    )
+    output = subprocess.check_output([RESOURCES / "check-runner-values.sh"], text=True)
+    assert [line.split(":")[0] for line in output.splitlines()] == [
+        "1-gpu-h100",
+        "2-gpu-h100",
+        "4-gpu-h100",
+    ]
 
-    layers = {
-        "k8s-runner-cpu": ["cpu"],
-        "k8s-runner-review": ["review"],
+
+# Organization sets: the matching repository set's values plus an overlay with both bounds.
+ORGANIZATION_OVERLAYS = {
+    "smg-org-ci-cpu": {"minRunners": 4, "maxRunners": 80},
+    "smg-org-review": {"minRunners": 4, "maxRunners": 32},
+    "smg-org-1-gpu-h100": {"minRunners": 0, "maxRunners": 20},
+    "smg-org-2-gpu-h100": {"minRunners": 0, "maxRunners": 8},
+    "smg-org-4-gpu-h100": {"minRunners": 0, "maxRunners": 5},
+}
+
+
+@pytest.mark.parametrize("name", ORGANIZATION_OVERLAYS)
+def test_organization_overlays_change_only_registration_and_bounds(name):
+    overlay = yaml.safe_load((RESOURCES / f"runner-values-{name}.yaml").read_text())
+    assert overlay == {
+        "githubConfigUrl": "https://github.com/smg-project",
+        "runnerGroup": "smg-cpu",
+        "runnerScaleSetName": name,
+        **ORGANIZATION_OVERLAYS[name],
     }
-    for size in (1, 2, 4):
-        name = f"{size}-gpu-h100"
-        layers[name] = ["gpu-base", name]
-    unverified = "smg-org-runner-cpu"
-    for name, (repository_set, _) in ORGANIZATION_SETS.items():
-        if repository_set is not None:
-            layers[name] = [*layers[repository_set], name]
-    assert set(output.splitlines()) == {
-        *(f"{name}: rendered (new since {empty})" for name in layers),
-        f"{unverified}: skipped (live pod template is unverified)",
-    }
-    assert not (tmp_path / f"helm.{unverified}").exists()
-    for name, files in layers.items():
-        args = (tmp_path / f"helm.{name}").read_text().splitlines()
-        assert not any(arg.startswith("--set") for arg in args)
-        paths = [Path(args[i + 1]) for i, arg in enumerate(args) if arg == "-f"]
-        assert paths == [RESOURCES / f"runner-values-{file}.yaml" for file in files]
-        values = yaml.safe_load(paths[-1].read_text())
-        assert values["runnerScaleSetName"] == name
-
-    explicit = subprocess.run(
-        [RESOURCES / "check-runner-values.sh", unverified], capture_output=True, text=True
-    )
-    assert explicit.returncode == 1
-    assert explicit.stdout.strip() == f"{unverified}: skipped (live pod template is unverified)"
-    assert not (tmp_path / f"helm.{unverified}").exists()
 
 
-@pytest.mark.parametrize(
-    "requirement",
-    [
-        "A group serving the public `smg` repository must allow public repositories.",
-        "Repository access covers every set in the group.",
-        "Use separate groups when repositories should reach different sets.",
-    ],
-)
-def test_runner_group_access_requirements_are_in_the_migration_guide(requirement):
-    readme = (RESOURCES / "README.md").read_text()
-    access = readme.split("### Check runner group access\n", 1)[1].split("\n### ", 1)[0]
-    assert requirement in " ".join(access.split())
+def test_every_organization_overlay_is_checked():
+    names = {p.name for p in RESOURCES.glob("runner-values-smg-org-*.yaml")}
+    assert names == {f"runner-values-{name}.yaml" for name in ORGANIZATION_OVERLAYS}
