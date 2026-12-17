@@ -1115,6 +1115,51 @@ fn tool_choice_none_renders_the_tools_as_auto_does() {
     );
 }
 
+/// Under `tool_choice: {"type": "none"}` a DeepSeek V4 or V4.1 prompt lists
+/// no tool, as DeepSeek's API renders it on its Anthropic endpoint (the
+/// request counts the prompt tokens of the same request without tools), while
+/// the list the constraint and the reader read keeps the tool. `auto` lists
+/// it, and so does every other model under `none`, DeepSeek V3.2 included.
+#[test]
+fn a_deepseek_prompt_lists_no_tool_under_none() {
+    let request = |model: &str, tool_choice: Value| -> CountMessageTokensRequest {
+        serde_json::from_value(json!({
+            "model": model,
+            "tools": [{
+                "name": "get_weather",
+                "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}}
+            }],
+            "tool_choice": tool_choice,
+            "messages": [{"role": "user", "content": "Weather in Paris?"}]
+        }))
+        .unwrap()
+    };
+    let listed = |request: &CountMessageTokensRequest| -> (usize, usize) {
+        let chat_tools = request.chat_tools();
+        let narrowed = template_tools(&chat_tools, request.tool_choice.as_ref());
+        let provider = ProviderProfile::for_model(&request.model);
+        let choice = request.tool_choice.as_ref().map(ChatToolChoice::from);
+        let listed = listed_tools(&narrowed, choice.as_ref(), provider).len();
+        (narrowed.len(), listed)
+    };
+
+    for model in ["deepseek-v4-pro", "deepseek-v4.1-flash"] {
+        assert_eq!(
+            listed(&request(model, json!({"type": "none"}))),
+            (1, 0),
+            "{model}: the prompt lists no tool, the constraint keeps it"
+        );
+        assert_eq!(listed(&request(model, json!({"type": "auto"}))), (1, 1));
+    }
+    for model in ["deepseek-ai/DeepSeek-V3.2", "m"] {
+        assert_eq!(
+            listed(&request(model, json!({"type": "none"}))),
+            (1, 1),
+            "{model}"
+        );
+    }
+}
+
 /// The Messages path tells the template the request's tool choice as the
 /// chat path tells it, whatever the renderer: the chat value under the
 /// chat path's kwarg (`any` as `required`, a named tool as its function
