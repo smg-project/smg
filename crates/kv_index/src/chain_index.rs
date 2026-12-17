@@ -821,10 +821,11 @@ impl ChainIndex {
                 // Populate the fresh table with its first child before publishing `run.children`
                 // and `root_nonempty`, so `is_empty()` never reports non-empty ahead of the first
                 // child being searchable.
-                let Some(fresh) = self.arena.table_from(&[(key, child, generation)]) else {
+                let Some(fresh) = self.arena.alloc_table(MIN_TABLE_SLOTS) else {
                     run.end_update();
                     return Err(AtCap);
                 };
+                self.arena.table_put(fresh, key, child, generation);
                 run.children.store(fresh, Ordering::Relaxed);
                 if is_root(run_id) {
                     self.root_nonempty

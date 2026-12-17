@@ -475,6 +475,10 @@ fn root_shards_hold_beyond_a_single_child_table_cap() {
     // so the test stays deterministic under every random `child_key_xor`.
     let mut next_i = 0usize;
     while stored.len() < 200 {
+        assert!(
+            next_i < 10_000,
+            "root sharding did not spread 200 distinct hashes across >= 25 shards"
+        );
         let hash = content(77, next_i);
         next_i += 1;
         let shard = index.root_for(hash.0) as usize;
@@ -756,8 +760,8 @@ fn many_children_grow_the_table_and_stay_findable() {
     assert_eq!(index.debug_blocks(), reference.blocks());
 }
 
-/// First hashes that differ only above their low 32 bits share every low bit of the unkeyed
-/// mix, so they would share one home slot of the root table and lie in one probe run. Under
+/// Child hashes that differ only above their low 32 bits share every low bit of the unkeyed
+/// mix, so they would share one home slot of a child table and lie in one probe run. Under
 /// each of a fixed set of index key words, the keyed mix spreads them over the table, and
 /// every one stays findable.
 #[test]
@@ -781,7 +785,8 @@ fn a_keyed_index_spreads_its_children(index: &ChainIndex, firsts: &[ContentHash]
     let w = index.intern_worker("w").expect("id");
     let mut map = ChainBlockMap::default();
     let parent = content(99, 0);
-    // Hang all 512 children off one non-root run so they land in a single 1,024-slot child table,
+    // Hang the remaining 511 children off one non-root run (`firsts[0]` stays inside the parent
+    // run, so the other 511 branch at offset 1) so they land in a single 1,024-slot child table,
     // exercising the full low 10-bit spread of `child_key`.
     for &first in firsts {
         index
