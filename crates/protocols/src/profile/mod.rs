@@ -460,6 +460,9 @@ impl ProviderProfile {
     /// backend or a chat template. Runs from `Normalizable::normalize`, so it
     /// covers every request that enters through `ValidatedJson`; the HTTP
     /// router's streamed pass-through forwards the raw body and skips it.
+    /// `normalize` calls it after migrating the deprecated `functions` and
+    /// `function_call`, so a rule reads the tools and the tool choice from
+    /// `tools` and `tool_choice` alone; a direct caller migrates first.
     /// Only message-level extension structs
     /// are covered; see the module docs. Dropped extensions are logged once
     /// per request. The profile then applies its contract defaults to fields

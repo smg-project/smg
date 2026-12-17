@@ -1348,7 +1348,7 @@ impl Drop for StopOnPanic<'_> {
 }
 
 /// Match `ValidatedJson` for the manifest model. Ignore unknown keys and normalize before
-/// validation for provider rewrites, deprecated fields and the `tool_choice` default.
+/// validation for deprecated fields, provider rewrites and the `tool_choice` default.
 /// Count a request the gateway would reject with HTTP 400 as a difference.
 /// `process_chat_messages` handles argument parsing for renderers that do not take raw arguments.
 fn render(tok: &dyn Tokenizer, model: &str, request: &Value) -> Result<Rendered, String> {
