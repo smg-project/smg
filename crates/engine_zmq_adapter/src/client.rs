@@ -2151,13 +2151,25 @@ impl ZmqEngineClient {
             })
             .collect();
         let mut all_reset = true;
+        let mut first_err: Option<tonic::Status> = None;
         while let Some((rank, outcome)) = pending.next().await {
-            let result = outcome.map_err(utility_status)?;
-            if result.as_bool() == Some(true) {
-                on_rank_reset(rank);
-            } else {
-                all_reset = false;
+            match outcome {
+                Ok(result) => {
+                    if result.as_bool() == Some(true) {
+                        on_rank_reset(rank);
+                    } else {
+                        all_reset = false;
+                    }
+                }
+                Err(error) => {
+                    if first_err.is_none() {
+                        first_err = Some(utility_status(error));
+                    }
+                }
             }
+        }
+        if let Some(status) = first_err {
+            return Err(status);
         }
         Ok(all_reset)
     }
@@ -5108,6 +5120,48 @@ mod tests {
         );
         assert!(!result.unwrap());
         assert!(rx.try_recv().is_err());
+    }
+
+    /// A failure from one rank must not drop reset confirmations from the
+    /// remaining ranks while still returning the aggregate error.
+    #[tokio::test]
+    async fn reset_prefix_cache_with_hook_drains_remaining_ranks_after_error() {
+        use tokio::sync::mpsc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (client, mut engines) = connected_ranks(dir.path(), 2).await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        let (result, ()) = tokio::join!(
+            client.reset_prefix_cache_with_hook(Duration::from_secs(5), |rank| {
+                tx.send(rank).unwrap();
+            }),
+            async {
+                let EngineInbound::Utility(call0) = engines[0].recv().await.unwrap() else {
+                    panic!("expected utility call on rank 0");
+                };
+                let EngineInbound::Utility(call1) = engines[1].recv().await.unwrap() else {
+                    panic!("expected utility call on rank 1");
+                };
+                engines[0]
+                    .send_utility_reply(0, call0.call_id, Err("rank 0 failed".to_string()))
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                engines[1]
+                    .send_utility_reply(1, call1.call_id, Ok(OpaqueValue::from(true)))
+                    .await
+                    .unwrap();
+            }
+        );
+        let status = result.unwrap_err();
+        assert_eq!(status.code(), Code::Internal);
+        assert!(status.message().contains("rank 0 failed"));
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(1),
+            "rank 1 confirmation must still invoke on_rank_reset after rank 0 fails"
+        );
     }
 
     /// The wait expiring is the caller's deadline; an engine failure is the

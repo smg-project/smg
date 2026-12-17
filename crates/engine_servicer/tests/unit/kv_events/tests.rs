@@ -1388,6 +1388,7 @@ fn restart_rules_read_the_same_on_every_wire() {
         unknown_before: 0,
         cleared: false,
         flushed_at: None,
+        unprimed_flushed_at: None,
         flush_epoch: 0,
         clear_epoch: 0,
         flushed_unprimed: false,
@@ -4860,10 +4861,13 @@ async fn clear_cache_drops_delayed_gap_replay_and_held_live_batch_across_flush()
     assert!(stored_hashes(&snap).is_empty());
 
     let err = lab
-        .subscribe(4)
+        .subscribe(1)
         .err()
-        .expect("cursor at held pre-flush batch is refused");
+        .expect("cursor at flush point is refused");
     assert_eq!(err.code(), tonic::Code::OutOfRange);
+    let _resumed = lab
+        .subscribe(4)
+        .expect("cursor past flush point resumes from recorded empty history");
 
     lab.publish(5, &store_payload(5.0, &[50], None)).await;
     wait_relayed(&lab.relay, 6).await;
@@ -5061,4 +5065,185 @@ async fn confirm_rank_flush_preserves_blocks_after_wire_clear_since_boundary() {
     let batch = read(&mut resumed).await;
     assert_eq!(batch.sequence_number, 2);
     assert_eq!(stored_hashes(&batch), vec![(None, vec![99])]);
+}
+
+/// A cache flush confirming while a live batch is being decoded must discard
+/// that pre-flush batch instead of capturing the post-flush epoch afterward.
+#[tokio::test]
+async fn clear_cache_drops_live_batch_flushed_during_decode() {
+    let mut lab = start_rank_lab(1, 100).await;
+    lab.prime().await;
+    lab.publish(0, 1, &store_payload(1.0, &[10], None)).await;
+    wait_relayed(&lab.relay, 2).await;
+
+    let relay = Arc::clone(&lab.relay);
+    lab.relay.set_on_live_decode(move |seq| {
+        if seq == 2 {
+            relay.clear_cache();
+        }
+    });
+
+    lab.publish(0, 2, &store_payload(2.0, &[20], Some(10)))
+        .await;
+    wait_relayed(&lab.relay, 3).await;
+
+    assert_eq!(
+        lab.relay.live_ranks(),
+        0,
+        "live batch decoded across a flush must not repopulate live state"
+    );
+
+    lab.publish(0, 3, &store_payload(3.0, &[30], None)).await;
+    wait_relayed(&lab.relay, 4).await;
+    assert_eq!(lab.relay.live_ranks(), 1);
+}
+
+/// When a flush confirms before a lazy-started relay primes, the start replay
+/// drops pre-reset batches but resumes relaying from the engine's own
+/// `AllBlocksCleared` batch onward so post-reset blocks are not lost.
+#[tokio::test]
+async fn clear_cache_unprimed_start_replay_keeps_batches_from_engine_clear() {
+    let mut publisher = PubSocket::new();
+    let endpoint = publisher
+        .bind("tcp://127.0.0.1:0")
+        .await
+        .expect("publisher binds")
+        .to_string();
+    let mut router = RouterSocket::new();
+    let replay_endpoint = router
+        .bind("tcp://127.0.0.1:0")
+        .await
+        .expect("router binds")
+        .to_string();
+    let relay = KvEventRelay::new(RelayConfig {
+        sources: vec![RankSource {
+            rank: 0,
+            endpoint,
+            replay_endpoint: Some(replay_endpoint),
+            topic: None,
+        }],
+        topic: "kv".to_string(),
+        history_batches: 100,
+        history_bytes: 64 << 20,
+        replay_timeout: Duration::from_secs(2),
+        replay_idle: Duration::from_millis(250),
+        load_tick: DEFAULT_LOAD_TICK,
+        heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
+        heartbeat_backoff: DEFAULT_HEARTBEAT_BACKOFF,
+    });
+    // Flush runs before the first SubscribeKvEvents starts the relay.
+    relay.clear_cache();
+    relay.start();
+    let mut lab = Lab {
+        publisher,
+        router: Some(router),
+        relay,
+    };
+
+    let clear_and_store = rmp_serde::to_vec_named(&serde_json::json!([1.0, [
+        {"type": "AllBlocksCleared"},
+        {
+            "type": "BlockStored",
+            "block_hashes": [20],
+            "parent_block_hash": null,
+            "token_ids": [1, 2],
+            "block_size": 2,
+            "lora_id": null,
+            "medium": "GPU",
+        }
+    ], 0]))
+    .expect("encodes");
+    lab.answer_replay(
+        0,
+        &[
+            (0, store_payload(0.0, &[10], None)),
+            (1, clear_and_store),
+            (2, store_payload(2.0, &[30], Some(20))),
+        ],
+    )
+    .await;
+    wait_relayed(&lab.relay, 3).await;
+
+    assert_eq!(
+        lab.relay.live_ranks(),
+        1,
+        "post-reset batches starting at AllBlocksCleared must be kept"
+    );
+    let mut sub = lab.subscribe(0).expect("subscribe from zero");
+    let mut stored = Vec::new();
+    for _ in 0..3 {
+        let batch = read(&mut sub).await;
+        for (_, hashes) in stored_hashes(&batch) {
+            stored.extend(hashes);
+        }
+    }
+    assert_eq!(stored, vec![20, 30]);
+}
+
+/// Discarded pre-flush sequences recorded as empty batches in history keep
+/// `flushed_at` at the real flush point, so a subscriber that already observed
+/// the clear refills across them without DATA_LOSS and single-rank resume past
+/// the flush point succeeds.
+#[tokio::test]
+async fn clear_cache_allows_lag_refill_and_resume_across_flushed_empty_batches() {
+    LIVE_CHANNEL_FOR_TEST.with(|capacity| capacity.set(2));
+    let mut lab = start_lab(100, true).await;
+    LIVE_CHANNEL_FOR_TEST.with(|capacity| capacity.set(LIVE_CHANNEL));
+
+    lab.prime().await;
+    lab.publish(1, &store_payload(1.0, &[10], None)).await;
+    wait_relayed(&lab.relay, 2).await;
+
+    let mut live = lab.subscribe(0).expect("live");
+    assert_eq!(read(&mut live).await.sequence_number, 0);
+    assert_eq!(read(&mut live).await.sequence_number, 1);
+
+    // Trigger gap replay for 2..=3 while holding live batch 4.
+    lab.publish(4, &store_payload(4.0, &[40], Some(30))).await;
+    let frames = lab.replay_requested(2).await;
+
+    // Flush at cursor 1; live subscriber receives and observes the clear.
+    lab.relay.clear_cache();
+    let clear = read(&mut live).await;
+    assert_eq!(clear.sequence_number, 1);
+    assert!(is_cleared(&clear.events[0]));
+
+    // Delayed replay (2, 3), held batch (4), and post-flush batch (5) overflow
+    // the 2-slot live channel.
+    lab.send_replay(
+        &frames,
+        &[
+            (2, store_payload(2.0, &[20], Some(10))),
+            (3, store_payload(3.0, &[30], Some(20))),
+        ],
+    )
+    .await;
+    wait_relayed(&lab.relay, 5).await;
+    lab.publish(5, &store_payload(5.0, &[50], None)).await;
+    wait_relayed(&lab.relay, 6).await;
+
+    // Refill across empty batches 2..=4 and normal batch 5 must succeed.
+    let mut seqs = Vec::new();
+    let mut hashes = Vec::new();
+    for _ in 0..4 {
+        let batch = read(&mut live).await;
+        seqs.push(batch.sequence_number);
+        for (_, h) in stored_hashes(&batch) {
+            hashes.extend(h);
+        }
+    }
+    assert_eq!(seqs, vec![2, 3, 4, 5]);
+    assert_eq!(hashes, vec![50]);
+
+    // Single-rank resume at the flush point is refused, while past it succeeds.
+    assert_eq!(
+        lab.subscribe(1).err().expect("flush point refused").code(),
+        tonic::Code::OutOfRange
+    );
+    let mut resumed = lab.subscribe(2).expect("resume at T+1 succeeds");
+    assert_eq!(read(&mut resumed).await.sequence_number, 3);
+    assert_eq!(read(&mut resumed).await.sequence_number, 4);
+    let b5 = read(&mut resumed).await;
+    assert_eq!(b5.sequence_number, 5);
+    assert_eq!(stored_hashes(&b5), vec![(None, vec![50])]);
 }
