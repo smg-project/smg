@@ -75,8 +75,8 @@ pub(super) struct CompletionStreamOutcome {
     pub(super) completion_tokens: u32,
     pub(super) first_token_time: Option<Instant>,
     /// Whether *every* expected `n>1` choice in this unit closed, by its `Complete` message
-    /// (the only source of authoritative usage) or its local stop. A clean EOF partway through
-    /// leaves it `false`, so a partial result is never taken for full usage.
+    /// or its local stop (both settle usage). A clean EOF partway through leaves it `false`,
+    /// so a partial result is never taken for full usage.
     pub(super) saw_complete: bool,
 }
 
@@ -140,8 +140,8 @@ struct ChoiceState {
     /// Characters so far, where the next chunk's logprobs offsets start (the echoed prompt's
     /// first); read only when the request asked for logprobs.
     text_offset: u32,
-    /// The local stop decoder fired. By design "stop" is emitted even if the backend's
-    /// eventual Complete carries "length"; later engine output for the choice is ignored.
+    /// The local stop decoder fired; later engine output for the choice is ignored. "stop" is
+    /// emitted even if the backend's eventual Complete carries "length": the stop fired first.
     stopped: bool,
     /// The engine's `Complete` came. A choice closes by its Complete or its local stop (usage
     /// settled in `read_chunk`); the completeness gate counts the closed choices.
