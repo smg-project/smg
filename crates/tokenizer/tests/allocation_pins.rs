@@ -1285,19 +1285,18 @@ fn stopping_classes_go_to_the_library_and_cjk_stretches_walk_whole() {
 }
 
 /// Warm 20-turn DeepSeek V3.2 makes 11 allocs (all in `marks::strip`'s unhinted `collect()`),
-/// 0 per turn; warm V4.1 pins 223 allocs and skips all 7 fresh prompt-buffer growths.
+/// 0 per turn; warm V4.1 pins 423 allocs (with `content_blocks`) and skips all 7 fresh growths.
 #[test]
 fn deepseek_prompt_render_reuses_per_thread_scratch() {
     use llm_tokenizer::encoders::{deepseek_v32, deepseek_v41};
     use serde_json::json;
 
-    let mut turns20 = vec![json!({ "role": "system", "content": "s".repeat(300) })];
+    let mut turns_v32 = vec![json!({ "role": "system", "content": "s".repeat(300) })];
     for i in 0..19 {
         let role = if i % 2 == 0 { "user" } else { "assistant" };
-        turns20.push(json!({ "role": role, "content": "m".repeat(300) }));
+        turns_v32.push(json!({ "role": role, "content": "m".repeat(300) }));
     }
 
-    let turns_v32 = turns20.clone();
     std::thread::spawn(move || {
         let p32 = deepseek_v32::EncodeParams::default();
         let (first, fresh_calls) = allocations_during(|| {
@@ -1335,19 +1334,34 @@ fn deepseek_prompt_render_reuses_per_thread_scratch() {
 
     std::thread::spawn(move || {
         let p41 = deepseek_v41::EncodeParams::default();
+        // Include multi-block user turns so restoring per-turn Vec<String>/join in
+        // `deepseek_v41::render_user` breaks the warm count pin below.
+        let mut turns_v41 = vec![json!({ "role": "system", "content": "s".repeat(300) })];
+        for i in 0..19 {
+            if i % 2 == 0 {
+                turns_v41.push(json!({
+                    "role": "user",
+                    "content": "",
+                    "content_blocks": [
+                        { "type": "text", "text": "a".repeat(150) },
+                        { "type": "text", "text": "b".repeat(150) },
+                    ],
+                }));
+            } else {
+                turns_v41.push(json!({ "role": "assistant", "content": "m".repeat(300) }));
+            }
+        }
         let (first, fresh_calls) = allocations_during(|| {
-            deepseek_v41::encode_messages(&turns20, deepseek_v41::ThinkingMode::Chat, &p41)
+            deepseek_v41::encode_messages(&turns_v41, deepseek_v41::ThinkingMode::Chat, &p41)
                 .expect("v41 fresh render")
         });
         let (second, warm_calls) = allocations_during(|| {
-            deepseek_v41::encode_messages(&turns20, deepseek_v41::ThinkingMode::Chat, &p41)
+            deepseek_v41::encode_messages(&turns_v41, deepseek_v41::ThinkingMode::Chat, &p41)
                 .expect("v41 warm render")
         });
         assert_eq!(first, second);
-        // Warm V4.1 render skips all 7 prompt-buffer growths seen on the fresh render and
-        // pins the warm total (223) so restoring per-turn Vec<String>/join breaks the pin.
         assert_eq!(
-            warm_calls, 223,
+            warm_calls, 423,
             "warm 20-turn V4.1 made {warm_calls} allocs"
         );
         assert!(

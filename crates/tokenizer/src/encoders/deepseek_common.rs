@@ -1406,17 +1406,17 @@ mod tests {
             assert_eq!(after_v41_err, fresh_v41);
 
             // Caller error after appending a continuation prefix still clears the buffer.
-            let caller_err: Result<(), &'static str> = (|| {
+            fn run_failing_caller(p32: &deepseek_v32::EncodeParams) -> Result<(), &'static str> {
                 let mut hold = deepseek_v32::render_messages(
                     &[json!({ "role": "user", "content": "hi" })],
                     deepseek_v32::ThinkingMode::Chat,
-                    &p32,
+                    p32,
                 )
                 .unwrap();
                 hold.buf().push_str("stale-continuation-prefix-err");
                 Err("caller failed")
-            })();
-            assert!(caller_err.is_err());
+            }
+            assert!(run_failing_caller(&p32).is_err());
             assert!(kept_prompt_scratch_capacity() > 0);
             let after_caller_err = deepseek_v32::render_messages(
                 &[json!({ "role": "user", "content": "hi" })],
