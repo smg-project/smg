@@ -9,7 +9,7 @@ use super::qwen_vl_base::pixel_norm;
 use crate::{
     buffer_pool,
     encoder_inputs::{EncoderDtype, EncoderInput, ModelSpecificValue, PixelNorm},
-    pixel_convert::WireWriter,
+    pixel_convert::{F16Formula, WireWriter},
     types::{Modality, RgbFrameRef},
     vision::{
         execution,
@@ -793,6 +793,37 @@ impl RunWriter for WireWriter {
     }
 }
 
+impl RunWriter for F16Formula {
+    #[inline(always)]
+    fn element_size(&self) -> usize {
+        F16Formula::element_size(self)
+    }
+
+    #[inline(always)]
+    fn write_run(&self, dst: &mut [u8], src: &[u8], channel: usize) {
+        F16Formula::write_run(self, dst, src, channel);
+    }
+}
+
+/// Out-of-line `float16` formula band writer keeping `WireWriter`'s `bfloat16`
+/// code untouched.
+#[inline(never)]
+fn write_image_wire_f16(
+    rgb: &[u8],
+    geometry: Geometry,
+    params: Params,
+    formula: &F16Formula,
+    band: &mut [u8],
+) -> Result<(), TransformError> {
+    let (grid_h, grid_w) = params.patch_grid(geometry);
+    let tasks = execution::task_count(band.len(), grid_h * grid_w, 32);
+    if splits_short_rows(params.patch) {
+        write_image_wire_in_bands_of::<true, _>(rgb, geometry, params, formula, band, tasks)
+    } else {
+        write_image_wire_in_bands_of::<false, _>(rgb, geometry, params, formula, band, tasks)
+    }
+}
+
 /// Patch-14 temporal-2 `bfloat16` affine twin writer: monomorphizing
 /// [`write_image_wire_in_bands_of`] over this type fuses both temporal copies
 /// without touching [`WireWriter`] or [`HalfTables`].
@@ -1258,6 +1289,19 @@ impl Glm53FlashProcessor {
         dtype: EncoderDtype,
         writer: &WireWriter,
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
+        self.preprocess_into_wire_with(images, dtype, writer.element_size(), |rgb, g, p, band| {
+            write_image_wire(rgb, g, p, writer, band)
+        })
+    }
+
+    #[inline(never)]
+    fn preprocess_into_wire_with(
+        &self,
+        images: &[&DynamicImage],
+        dtype: EncoderDtype,
+        element_size: usize,
+        write_band: impl Fn(&[u8], Geometry, Params, &mut [u8]) -> Result<(), TransformError>,
+    ) -> Result<PreprocessedEncoderInputs, TransformError> {
         TransformError::if_empty(images)?;
         let params = self.params_for(Modality::Image)?;
         let geometries = images
@@ -1268,7 +1312,7 @@ impl Glm53FlashProcessor {
             .iter()
             .map(|&geometry| canvas_elements(params, geometry))
             .collect::<Result<Vec<_>, _>>()?;
-        let len = wire_len(&elements, writer.element_size())?;
+        let len = wire_len(&elements, element_size)?;
         // A pooled buffer: its bytes are a previous request's until every
         // image's band is written, and the bands cover it.
         let mut wire = buffer_pool::try_take(len).map_err(|error| {
@@ -1280,10 +1324,10 @@ impl Glm53FlashProcessor {
             let mut rest = wire.as_mut_slice();
             for ((image, &geometry), elements) in images.iter().zip(&geometries).zip(elements) {
                 // A part of `len`, whose sum and product are checked.
-                let (band, tail) = rest.split_at_mut(elements * writer.element_size());
+                let (band, tail) = rest.split_at_mut(elements * element_size);
                 rest = tail;
                 let rgb = prepare(*image, geometry, self.pixels.filter, self.pixels.do_resize)?;
-                write_image_wire(&rgb, geometry, params, writer, band)?;
+                write_band(&rgb, geometry, params, band)?;
                 let (grid_h, grid_w) = params.patch_grid(geometry);
                 let count = grid_h * grid_w;
                 patches += count;
@@ -1404,6 +1448,16 @@ impl VisionPreProcessor for Glm53FlashProcessor {
     ) -> Option<Result<PreprocessedEncoderInputs, TransformError>> {
         if self.modality != Modality::Image {
             return None;
+        }
+        if dtype == EncoderDtype::Float16 {
+            if let Some(formula) = F16Formula::for_norm(&self.pixels.norm) {
+                return Some(self.preprocess_into_wire_with(
+                    images,
+                    EncoderDtype::Float16,
+                    formula.element_size(),
+                    |rgb, g, p, band| write_image_wire_f16(rgb, g, p, &formula, band),
+                ));
+            }
         }
         // Made per call: the processor keeps its normalization rather than a
         // table, and `new` takes the vector formula from it where the core
@@ -2785,10 +2839,11 @@ mod tests {
                 let took = TOOK_SHORT_HALF_TABLE.get();
                 match dtype {
                     EncoderDtype::Float16 => {
+                        let has_formula = F16Formula::for_norm(&proc.pixels.norm).is_some();
                         assert_eq!(
                             took,
-                            usize::from(splits_short_rows(patch)),
-                            "patch={patch} {w}x{h} f16 took={took}"
+                            usize::from(!has_formula && splits_short_rows(patch)),
+                            "patch={patch} {w}x{h} f16 has_formula={has_formula} took={took}"
                         );
                     }
                     EncoderDtype::Float32 | EncoderDtype::Uint8 => {

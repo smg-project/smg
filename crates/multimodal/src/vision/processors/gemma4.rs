@@ -28,7 +28,7 @@ use ndarray::Array3;
 use crate::{
     buffer_pool,
     encoder_inputs::{EncoderDtype, EncoderInput, ModelSpecificValue, PixelNorm},
-    pixel_convert::WireWriter,
+    pixel_convert::{F16Formula, WireWriter},
     types::{Modality, RgbFrameRef},
     vision::{
         preprocessor_config::PreProcessorConfig,
@@ -446,16 +446,46 @@ fn encode<F: RgbSource>(
     Ok(layout.num_patches() / (params.pool * params.pool))
 }
 
+/// Strip writer parameterizing [`encode_wire`] for `WireWriter` and `F16Formula`.
+trait WireRun {
+    fn element_size(&self) -> usize;
+    fn write_run(&self, dst: &mut [u8], src: &[u8], channel: usize);
+}
+
+impl WireRun for WireWriter {
+    #[inline(always)]
+    fn element_size(&self) -> usize {
+        WireWriter::element_size(self)
+    }
+
+    #[inline(always)]
+    fn write_run(&self, dst: &mut [u8], src: &[u8], channel: usize) {
+        WireWriter::write_run(self, dst, src, channel);
+    }
+}
+
+impl WireRun for F16Formula {
+    #[inline(always)]
+    fn element_size(&self) -> usize {
+        F16Formula::element_size(self)
+    }
+
+    #[inline(always)]
+    fn write_run(&self, dst: &mut [u8], src: &[u8], channel: usize) {
+        F16Formula::write_run(self, dst, src, channel);
+    }
+}
+
 /// [`encode`] straight into the wire: the patches of one image or frame
 /// written once in `writer`'s dtype into `band` (the padding patches as
 /// zeros after them) and its positions into `positions`; the soft-token
 /// count. The channels share one table ([`Pixels::one_table`]), so each
 /// patch row's interleaved bytes convert as one run.
-fn encode_wire<F: RgbSource>(
+fn encode_wire<F: RgbSource, W: WireRun>(
     frame: &F,
     params: Params,
     pixels: &Pixels,
-    writer: &WireWriter,
+    writer: &W,
     band: &mut [u8],
     positions: &mut [i64],
 ) -> Result<usize, TransformError> {
@@ -638,11 +668,12 @@ impl Gemma4Processor {
     /// a pooled wire buffer with one band per image, each image's patches and
     /// their zero padding written once in the wire's dtype, the positions
     /// beside them.
-    fn preprocess_into_wire(
+    #[inline(never)]
+    fn preprocess_into_wire<W: WireRun>(
         &self,
         images: &[&DynamicImage],
         dtype: EncoderDtype,
-        writer: &WireWriter,
+        writer: &W,
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
         TransformError::if_empty(images)?;
         let params = self.params_for(Modality::Image)?;
@@ -746,6 +777,11 @@ impl VisionPreProcessor for Gemma4Processor {
     ) -> Option<Result<PreprocessedEncoderInputs, TransformError>> {
         if !self.pixels.one_table() {
             return None;
+        }
+        if dtype == EncoderDtype::Float16 {
+            if let Some(formula) = F16Formula::for_norm(&self.pixels.norm) {
+                return Some(self.preprocess_into_wire(images, EncoderDtype::Float16, &formula));
+            }
         }
         let writer = WireWriter::new(&self.pixels.norm, dtype)?;
         Some(self.preprocess_into_wire(images, dtype, &writer))
