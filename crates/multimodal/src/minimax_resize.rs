@@ -21,11 +21,8 @@ pub const MIN_SHORT_SIDE: u32 = 112;
 const ALIGNED_FLOOR: u32 = 168;
 /// Hard limit on aligned image pixels, checked before decoding.
 pub const IMAGE_MAX_TOTAL_PIXELS: u64 = 12_845_056;
-/// Hard limit on temporal-merged video pixels per request from MiniMax's
-/// multimodal API specification (MiniMax-M3 / M3.1-Flash):
-/// `scaled_width * scaled_height * ceil(frames / 2) <= 301,056,000`
-/// (`temporal_patch_size = 2` merges frame pairs, matching 384,000 vision
-/// tokens at `28 x 28` pixels per token).
+/// Hard limit on temporal-merged video pixels per request (MiniMax-M3 / M3.1-Flash API spec):
+/// `scaled_width * scaled_height * ceil(frames / 2)`; `temporal_patch_size = 2` merges frame pairs.
 pub const VIDEO_MAX_TOTAL_PIXELS: u64 = 301_056_000;
 /// Default image long-side cap.
 pub const IMAGE_DEFAULT_LONG_SIDE: u32 = 2016;
@@ -33,9 +30,8 @@ pub const IMAGE_DEFAULT_LONG_SIDE: u32 = 2016;
 pub(crate) const VIDEO_DEFAULT_LONG_SIDE: u32 = 672;
 /// Internal processor marker for images whose source geometry was already planned.
 pub const RESIZED_KEY: &str = "minimax_media_resized";
-/// Internal selector for the SGLang MiniMax M3.1 day-0 resize contract. On a
-/// video preprocessor config it also decides whether a clip's prompt carries
-/// time stamps: the family's registry entry stamps a clip only under it.
+/// Internal selector for the SGLang MiniMax M3.1 day-0 resize contract. On a video config the
+/// family's registry entry stamps a clip's prompt with time stamps only under it.
 pub const SGLANG_RESIZE_KEY: &str = "minimax_sglang_resize";
 /// Long-side caps the model's processor gives the `detail` word of a request
 /// (`low`, `auto`/`default`, `high`), for an image.
@@ -74,20 +70,17 @@ pub(crate) const fn video_detail_long_side_override(detail: ImageDetail) -> Opti
     }
 }
 
-/// The long-side caps a request's own size words give its parts that name
-/// none: of an image, then of a clip's frames. `detail` picks a tier of each
-/// modality (`auto` or `default` where absent or empty); a stated `cap` goes
-/// ahead of it, but a cap equal to a modality's default counts as unstated
-/// there, as the model's processor reads it, so one word can bind images and
+/// The long-side caps a request's own size words give its parts that name none: of an image,
+/// then of a clip's frames. `detail` picks a tier of each modality (`auto` or `default` where
+/// absent or empty); a stated `cap` goes ahead of it, but a cap equal to a modality's default
+/// counts as unstated there, as the model's processor reads it, so one word can bind images and
 /// not clips.
 ///
-/// `None` leaves the parts of a modality sized as without the words: for the
-/// default itself; for a `detail` the processor refuses (both modalities);
-/// and for a cap outside the bounds held here: an image cap under one patch
-/// cell or over the largest tier, the one the pixel budget is cut for (a
-/// part's own cap is held to neither: it is refused at zero alone), a clip
-/// cap outside the range of a part's own once cut to the patch grid as the
-/// processor cuts it.
+/// `None` leaves the parts of a modality sized as without the words: for the default itself; for
+/// a `detail` the processor refuses (both modalities); and for a cap outside the bounds held here:
+/// an image cap under one patch cell or over the largest tier, the one the pixel budget is cut for
+/// (a part's own cap is held to neither: it is refused at zero alone), a clip cap outside the
+/// range of a part's own once cut to the patch grid as the processor cuts it.
 pub fn request_long_sides(detail: Option<&str>, cap: Option<u32>) -> (Option<u32>, Option<u32>) {
     let tier = match detail {
         None | Some("" | "auto" | "default") => 1,
@@ -138,10 +131,9 @@ pub(crate) fn dimensions(
     {
         return Ok((w, h));
     }
-    // The model processor sizes no source over 200:1, and a size over the
-    // budget or over 200:1 would be refused. The nearest-grid size, which can
-    // round a side down and does not scale an enlarged source back under the
-    // cap, serves what it served before.
+    // The model processor sizes no source over 200:1, and a size over the budget or over 200:1
+    // would be refused. The nearest-grid size can round a side down and does not scale an
+    // enlarged source back under the cap.
     let long = width.max(height);
     let short = width.min(height);
     let (numerator, denominator) = if long > cap {
@@ -173,12 +165,11 @@ pub(crate) fn dimensions(
     Ok((w as u32, h as u32))
 }
 
-/// The model processor's aligned size. A source under the area floor, then one
-/// under the short-side floor, is enlarged in proportion, each side rounded
-/// up; both sides are rounded up to the patch grid; and where one is over the
-/// cap, both are scaled back by `cap / long`, cut to whole pixels and rounded
-/// up to the grid again. The cap is first rounded down to the grid, so no
-/// side ends above it but for the one cell a side keeps.
+/// The model processor's aligned size. A source under the area floor, then one under the
+/// short-side floor, is enlarged in proportion, each side rounded up; both sides are rounded up
+/// to the patch grid; and where one is over the cap, both are scaled back by `cap / long`, cut to
+/// whole pixels and rounded up to the grid again. The cap is first rounded down to the grid, so
+/// no side ends above it but for the one cell a side keeps.
 pub(crate) fn aligned(width: u32, height: u32, cap: u32) -> (u32, u32) {
     // The floors are the processor's float arithmetic, operation for
     // operation: 153 * (168.0 / 153) lands above 168 and rounds up to 169.
@@ -247,8 +238,7 @@ pub(crate) fn sglang_dimensions(
 }
 
 /// Reject a MiniMax video clip whose temporal-merged pixel volume exceeds
-/// [`VIDEO_MAX_TOTAL_PIXELS`]:
-/// `scaled_width * scaled_height * ceil(frame_count / 2) <= 301,056,000`.
+/// [`VIDEO_MAX_TOTAL_PIXELS`].
 pub(crate) fn check_video_pixel_budget(
     width: u32,
     height: u32,
@@ -314,11 +304,10 @@ fn resized_hash(hash: &str, width: u32, height: u32, sglang: bool) -> String {
     hasher.finalize().to_hex().to_string()
 }
 
-/// Include the size the processor gives a clip's frames in its identity, as
-/// [`image`] does for an image: a cache keyed off the identity then never
-/// answers for the same clip sized by another rule. Output pixel-budget
-/// admission is deferred to [`MiniMaxM3VisionProcessor`], which knows explicit
-/// `max_pixels` / `min_pixels` processor overrides.
+/// Include the size the processor gives a clip's frames in its identity, as [`image`] does for an
+/// image: a cache keyed off the identity then never answers for the same clip sized by another
+/// rule. Output pixel-budget admission is deferred to [`MiniMaxM3VisionProcessor`], which knows
+/// explicit `max_pixels` / `min_pixels` processor overrides.
 pub(crate) fn clip(clip: &mut VideoClip, cap: Option<u32>) {
     let frame = clip
         .frames

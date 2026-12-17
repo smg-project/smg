@@ -5,8 +5,6 @@
 //!
 //! # Architecture
 //!
-//! The vision module is structured as follows:
-//!
 //! - `transforms`: Core image transformations (resize, normalize, crop, etc.)
 //! - `preprocessor_config`: HuggingFace config parsing
 //! - `processor`: Vision processor trait
@@ -47,8 +45,7 @@ pub(crate) mod scratch;
 mod torch_resample;
 pub mod transforms;
 
-// Re-export commonly used types, including compatibility paths for shared
-// preprocessing outputs.
+// Re-exports, including compatibility paths for shared preprocessing outputs.
 pub use preprocessor_config::PreProcessorConfig;
 pub use processor::{
     ModelSpecificValue, PreprocessedEncoderInputs, VideoClipOptions, VisionPreProcessor,
