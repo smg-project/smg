@@ -1,51 +1,28 @@
-//! Slurm worker discovery: a worker on every node of each running job whose
-//! name maps to a worker type.
+//! Slurm worker discovery: a worker on every node of each running job with a mapped name.
 //!
-//! Each poll runs three commands, without a shell, each within
-//! [`COMMAND_TIMEOUT`]:
+//! Each poll runs, without a shell and each within [`COMMAND_TIMEOUT`], `squeue --json`
+//! (scoped to one user, `--me` unless one is configured, and to the configured account and
+//! partition), `scontrol show hostnames` per job (Slurm's own grammar expands `gpu[01-04]`)
+//! and one `scontrol --json show nodes`. `squeue`'s answer is filtered again here, by
+//! cluster, state, name, user, account and partition: under `--json`, Slurm 23.11 ignores
+//! every one of those filters but `--user`.
 //!
-//! 1. `squeue --json --local --states=RUNNING --name=<every mapped name>`,
-//!    scoped to one user (`--me` unless one is configured) and to the
-//!    configured account and partition;
-//! 2. `scontrol show hostnames <nodes>` for each job, so Slurm's own hostlist
-//!    grammar expands an allocation such as `gpu[01-04]`;
-//! 3. `scontrol --json show nodes <name,...>` once, for every node named.
+//! A node's worker listens on the configured port at the node's `NodeAddr` (Slurm defaults it
+//! to `NodeHostname`, then the node's name). Every selected job's nodes run one server each
+//! on that port, so worker jobs should run `--exclusive` (or on nodes of their own): Slurm
+//! otherwise shares a node between jobs.
 //!
-//! A node's worker listens on the configured port at the node's `NodeAddr`,
-//! which Slurm defaults to `NodeHostname` and that to the node's name. Every
-//! selected job's nodes run one server each on that port, so worker jobs
-//! should run `--exclusive` (or on nodes of their own): Slurm otherwise shares
-//! a node between jobs.
-//!
-//! The provider starts only with both commands on `PATH`: the published router
-//! image has none of the Slurm clients, its `-slurm` variant carries them, and
-//! an image without them would otherwise fail every poll. A command that
-//! fails or times out, or an answer that does not parse,
-//! rejects the whole poll, and the last good one stays. A job that cannot be
-//! placed is left out alone: one whose hostlist does not expand, with a node
-//! `scontrol` does not know or without a usable address, or running with no
-//! start time. An address two placements claim stays with the job that
-//! started first, whose server holds the port since a later one cannot bind
-//! it, and is left out for the others. What a poll leaves out is counted on
+//! The provider starts only with both commands on `PATH` (the published router image has none;
+//! its `-slurm` variant does), else every poll would fail. A command that fails or times out,
+//! or an answer that does not parse, rejects the whole poll and the last good one stays. A job
+//! that cannot be placed is left out alone (see `poll`); what a poll leaves out is counted on
 //! `smg_discovery_skipped_total` and logged when it first appears.
 //!
-//! `squeue`'s answer is filtered again here, by cluster, state, name, user,
-//! account and partition: under `--json`, Slurm 23.11 ignores every one of
-//! those filters but `--user`, so a pending job, or another user's job with a
-//! mapped name, would otherwise become a worker.
-//!
-//! Discovery stays within the local cluster, the one `squeue` reports running
-//! in. A federation can show its other clusters' jobs by default
-//! (`FederationParameters=fed_display`, or `SQUEUE_FEDERATION`), but
-//! `scontrol` resolves node names in the local cluster only: a remote job's
-//! `gpu01` would take the local `gpu01`'s address. `--local` asks for local
-//! jobs, and the cluster each job names is checked as well. 23.11 is the oldest release this reads;
-//! `squeue` reports its release, and older ones are refused (21.08, for one,
-//! has no `scontrol --json`).
-//!
-//! A worker's id is its job's cluster, id, start time and restart count, plus
-//! the node and the worker type. A requeued job keeps its id but starts again,
-//! so its workers are new instances at the same addresses.
+//! Discovery stays within the local cluster, the one `squeue` reports running in: a federation
+//! can list other clusters' jobs, but `scontrol` resolves node names locally only, so a remote
+//! job's `gpu01` would take the local `gpu01`'s address. Releases older than 23.11 are refused
+//! (21.08 has no `scontrol --json`). A worker's id includes its job's start time and restart
+//! count: a requeued job keeps its id but starts again, so its workers are new instances.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -158,14 +135,11 @@ impl SlurmProviderConfig {
         args
     }
 
-    /// Whether `job` is one `squeue`'s filters ask for: in `cluster`, running,
-    /// submitted by `user` (a name, or a numeric id), and in the configured
-    /// account and partition. Its name is checked against the mapping
-    /// separately.
-    ///
-    /// Slurm stores a job's account lowercased (`-A ML-Team` runs as
-    /// `ml-team`) and `squeue --account` matches it in any case, so the
-    /// account is compared the same way. Partition names are case-sensitive.
+    /// Whether `job` is one `squeue`'s filters ask for: in `cluster`, running, submitted by
+    /// `user` (a name or a numeric id), in the configured account and partition; its name
+    /// is checked separately. Slurm stores an account lowercased and `squeue --account`
+    /// matches in any case, so accounts compare case-insensitively. Partition names are
+    /// case-sensitive.
     fn selects(&self, job: &Job, cluster: &str, user: &str) -> bool {
         job.cluster == cluster
             && job.states.iter().any(|state| state == "RUNNING")
@@ -222,8 +196,7 @@ struct Node {
     hostname: String,
 }
 
-/// The three questions a poll asks Slurm. The commands answer them today;
-/// `slurmrestd` could, behind the same interface.
+/// The three questions a poll asks Slurm.
 #[async_trait]
 trait SlurmClient: Send + Sync {
     /// The jobs `squeue` lists for this configuration, filtered or not.
@@ -276,16 +249,11 @@ impl Skip {
     }
 }
 
-/// One poll: a worker on every node of every selected job, or why there is
-/// no answer.
-///
-/// An answer that cannot be read rejects the poll: a command that fails or
-/// times out, or one whose output does not parse. A job that cannot be placed
-/// is left out alone, and the rest of the poll stands: one whose hostlist does
-/// not expand, with a node `scontrol` does not know or that has no usable
-/// address, or running with no start time. An address two placements claim
-/// stays with the job that started first (the lower id within a second),
-/// whose server holds the port, and is left out for the later ones.
+/// One poll: a worker on every node of every selected job, or why there is no answer.
+/// A job that cannot be placed is left out alone, and the rest of the poll stands: its
+/// hostlist does not expand, a node is unknown to `scontrol` or has no usable address, or
+/// it runs with no start time. An address two placements claim stays with the job that
+/// started first.
 async fn poll(
     client: &dyn SlurmClient,
     config: &SlurmProviderConfig,
@@ -393,10 +361,9 @@ async fn poll(
         placed.extend(workers.into_iter().map(|worker| (started, worker)));
     }
 
-    // Two placements at one address: Slurm shares a node between jobs unless
-    // they run `--exclusive`, but only one server can listen on the port. The
-    // job that started first (the lower id within a second) holds it, as a
-    // later server cannot bind a port in use, so it keeps the address.
+    // Two placements at one address: Slurm shares a node between jobs unless they run
+    // `--exclusive`, but only one server can listen on the port. The job that started first
+    // (the lower id within a second) holds it, as a later server cannot bind a port in use.
     let mut holders: HashMap<EndpointKey, ((i64, u64), String)> = HashMap::new();
     for (started, worker) in &placed {
         let holder = holders
@@ -441,9 +408,7 @@ fn node_endpoint(node: &Node, port: u16) -> Result<Endpoint, String> {
     })
 }
 
-// ---------------------------------------------------------------------------
 // The commands, and the JSON they print.
-// ---------------------------------------------------------------------------
 
 /// [`SlurmClient`] over the `squeue` and `scontrol` commands.
 struct SlurmCli {
@@ -816,9 +781,7 @@ fn parse_nodes(stdout: &[u8]) -> Result<Vec<Node>, String> {
         .collect())
 }
 
-// ---------------------------------------------------------------------------
 // The provider's loop.
-// ---------------------------------------------------------------------------
 
 /// Poll Slurm now and on every tick, reconciling the last good answer each
 /// time. Without the commands on `PATH` the provider is refused at start,
