@@ -5745,7 +5745,7 @@ fn a_v4_request_that_ends_with_an_assistant_message_renders_and_reports_the_gene
 /// on that render keeps the engine's ending, no header after a final
 /// assistant message and none alone, where the header would open the
 /// thought and put the text inside it. The tokenizer's thinking switch then
-/// starts in content, and the DeepSeek V4 table that reads the response
+/// starts in content, and the DeepSeek V4 table that reads the response starts
 /// inside the thought, as it starts every turn no opener begins (DeepSeek's
 /// API instead writes an empty thought before a prefix and the text after
 /// it). With thinking off the render ends with the header and the text,
