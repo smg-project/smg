@@ -21,18 +21,15 @@ use crate::{
 
 /// Step to remove workers from the worker registry.
 ///
-/// A pinned removal (`WorkerRemovalRequest::expected_revisions`) removes the
-/// incarnation it selected: an id pinned at a revision while the worker is
-/// at that revision or still reads `Draining` under a mark entered at or
-/// below the pinned revision (this job's, or an earlier removal's that never
-/// completed; a rebuild under the id inherits it and a registration of the
-/// URL alone starts without it),
-/// an id pinned at no revision (a `DELETE`'s) as it stands. A replacement
-/// that stands on its own (a registration's, one never drained, or one a
-/// later removal drains again) and a registration under the URL since the
-/// selection are left standing and leave the job, so the policy step touches
-/// nothing of them. An unguarded removal removes whatever stands under each
-/// URL.
+/// A pinned removal (`WorkerRemovalRequest::expected_revisions`) removes the incarnation it
+/// selected: an id pinned at a revision, while the worker is at that revision or still reads
+/// `Draining` under a mark entered at or below it (this job's, or an earlier removal's that
+/// never completed; a rebuild under the id inherits it, a registration of the URL alone starts
+/// without it); an id pinned at no revision (a `DELETE`'s), as it stands. A replacement that
+/// stands on its own (a registration's, one never drained, or one a later removal drains again)
+/// and a registration under the URL since the selection are left standing and leave the job, so
+/// the policy step touches nothing of them. An unguarded removal removes whatever stands under
+/// each URL.
 pub struct RemoveFromWorkerRegistryStep;
 
 #[async_trait]
@@ -51,16 +48,13 @@ impl<H: WorkflowHost> StepExecutor<WorkerRemovalWorkflowData<H>> for RemoveFromW
             worker_urls.len()
         );
 
-        // The worker removed can differ from the worker found (a rebuild
-        // under its id during the drain); the policy step asks after the
-        // models of both. A URL whose worker is left standing leaves the job
-        // below, so that step touches nothing of it.
+        // The worker removed can differ from the worker found (a rebuild under its id during
+        // the drain); the policy step asks after the models of both.
         let mut removed: Vec<Arc<dyn Worker>> = Vec::with_capacity(worker_urls.len());
         let mut standing: Vec<&str> = Vec::new();
         registry.batch_membership(worker_urls.len(), || {
             for worker_url in &worker_urls {
                 let outcome = match &pins {
-                    // An unguarded removal takes whatever stands under the URL.
                     None => registry.remove_by_url(worker_url),
                     Some(pins) => {
                         let Some(worker_id) = registry.get_id_by_url(worker_url) else {
@@ -78,20 +72,11 @@ impl<H: WorkflowHost> StepExecutor<WorkerRemovalWorkflowData<H>> for RemoveFromW
                             }
                             // The `DELETE`'s pin: the id as it stands.
                             Some(None) => registry.remove(&worker_id),
-                            // The incarnation selected: at its pinned revision, or
-                            // a rebuild of it that still reads `Draining`. That
-                            // state is a removal's own mark, this job's drain's or
-                            // an earlier removal's that never completed; a rebuild
-                            // inherits it and only a registration of the URL starts
-                            // without it, so a
-                            // worker still reading it is the drained worker
-                            // continued, and this removal's to take. A worker the
-                            // drain never marked (it was not `Ready`) that was
-                            // replaced since, and a registration's replacement,
-                            // read neither the revision nor the mark: they stand
-                            // on their own and keep their place. So does one a
-                            // later removal drains: a mark entered above the pin
-                            // is that removal's, and its window still runs.
+                            // The incarnation selected: at the pinned revision, or a rebuild
+                            // still reading `Draining`, the drained worker continued. A
+                            // replacement that read neither the revision nor the mark stands
+                            // on its own; so does one a later removal drains (a mark above
+                            // the pin), whose window still runs.
                             Some(Some(pinned)) => {
                                 let pinned = *pinned;
                                 let removed = registry.remove_if(&worker_id, |worker| {
@@ -115,10 +100,9 @@ impl<H: WorkflowHost> StepExecutor<WorkerRemovalWorkflowData<H>> for RemoveFromW
                         }
                     }
                 };
-                // A pinned removal that took nothing: a worker standing under the
-                // URL now (the pinned id gone and a registration under the URL
-                // since, inside the window between the lookup above and the
-                // removal) is not this job's, and the URL leaves the job with it.
+                // A pinned removal that took nothing, with a worker under the URL now (the pinned
+                // id gone and a registration since, between the lookup and the removal): not
+                // this job's, so the URL leaves the job.
                 if outcome.is_none()
                     && pins.is_some()
                     && standing.last().copied() != Some(worker_url.as_str())
@@ -132,7 +116,6 @@ impl<H: WorkflowHost> StepExecutor<WorkerRemovalWorkflowData<H>> for RemoveFromW
         let removed_count = removed.len();
         let expected = worker_urls.len() - standing.len();
 
-        // Log if some workers were already removed (e.g., by another process)
         if removed_count == expected {
             debug!(
                 "Removed {} worker(s) from registry, {} left standing",
@@ -169,9 +152,8 @@ impl<H: WorkflowHost> StepExecutor<WorkerRemovalWorkflowData<H>> for RemoveFromW
     }
 }
 
-/// Up to this many URLs left standing, each worker is searched in the list
-/// itself; above it, in a set of the list, so that a removal that leaves
-/// many URLs standing does not compare every pair.
+/// Up to this many URLs left standing are searched as a list; above it, as a set, so a removal
+/// that leaves many standing does not compare every pair.
 const STANDING_LIST_MAX: usize = 32;
 
 /// The workers whose URL is not among the URLs left `standing`.
@@ -248,10 +230,8 @@ mod tests {
         WorkflowContext::new(WorkflowInstanceId::new(), data)
     }
 
-    /// A pinned removal takes the worker it selected and nothing else: the
-    /// worker found left the registry after the selection and a registration
-    /// landed under the URL since, which the step leaves standing. Removed by
-    /// URL, the step took the new worker for the old one's removal.
+    /// A pinned removal takes the worker it selected and nothing else: the worker found left
+    /// after the selection and a registration landed under the URL since, which stays standing.
     #[tokio::test]
     async fn a_pinned_removal_leaves_a_worker_registered_under_the_url_since_its_selection() {
         let url = "http://w1:8080";
@@ -317,9 +297,8 @@ mod tests {
         );
     }
 
-    /// A rebuild under a revision-pinned id that still reads `Draining` is the
-    /// drained worker continued (the rebuild inherited the drain's mark and
-    /// nothing re-activated it): it goes with the removal, by id.
+    /// A rebuild under a revision-pinned id that still reads `Draining` (it inherited the
+    /// drain's mark; nothing re-activated it) goes with the removal, by id.
     #[tokio::test]
     async fn a_rebuild_that_still_drains_goes_with_a_revision_pinned_removal() {
         let url = "http://w1:8080";
@@ -374,15 +353,9 @@ mod tests {
         );
     }
 
-    /// A replacement under a revision-pinned id that stands on its own is left
-    /// standing and leaves the job: one a registration installed during the
-    /// drain wait (`Pending` at once: it starts without the mark, so the
-    /// removal leaves it before any activation), the same once its
-    /// activation put it in service, one put back in service that a later
-    /// removal then drains again, and one of a worker the drain never marked
-    /// (it was not `Ready`, so nothing was written). Removed by id at any
-    /// revision, the step took a successful replacement for the old worker's
-    /// removal.
+    /// A replacement that stands on its own under a revision-pinned id is left standing and
+    /// leaves the job: a registration's during the drain wait (activated or not), one a later
+    /// removal drains again, one of a worker the drain never marked.
     #[tokio::test]
     async fn a_replacement_that_stands_on_its_own_survives_a_revision_pinned_removal() {
         let as_installed: &[WorkerStatus] = &[];
@@ -469,9 +442,8 @@ mod tests {
         }
     }
 
-    /// An id pinned at no revision (a `DELETE`'s pin) is removed as it
-    /// stands: a rebuild under the id goes whether it still drains or its
-    /// own workflow activated it, since the `DELETE` named the id.
+    /// An id pinned at no revision (a `DELETE`'s) is removed as it stands, a rebuild under the
+    /// id too, drained or activated: the `DELETE` named the id.
     #[tokio::test]
     async fn a_no_revision_pin_removes_the_rebuild_under_its_id_as_it_stands() {
         for after in [WorkerStatus::Draining, WorkerStatus::Ready] {
@@ -515,8 +487,7 @@ mod tests {
         }
     }
 
-    /// An unguarded removal (no pins) takes whatever stands under the URL, as
-    /// before.
+    /// An unguarded removal (no pins) takes whatever stands under the URL.
     #[tokio::test]
     async fn an_unguarded_removal_takes_the_worker_under_the_url() {
         let url = "http://w1:8080";
@@ -557,8 +528,8 @@ mod tests {
         );
     }
 
-    /// A removal that leaves more URLs standing than the list bound keeps
-    /// the workers it removed, and only those, as one below the bound does.
+    /// A removal that leaves more URLs standing than the list bound keeps the workers it
+    /// removed, and only those, as one below the bound does.
     #[tokio::test]
     async fn a_removal_that_leaves_many_urls_standing_keeps_the_workers_it_removed() {
         let registry = Arc::new(WorkerRegistry::new());
@@ -609,8 +580,8 @@ mod tests {
         assert_eq!(kept, removed);
     }
 
-    /// Every worker of a URL left standing leaves the job, also where the
-    /// URL repeats, whether the URLs are searched as a list or as a set.
+    /// Every worker of a URL left standing leaves the job, also where the URL repeats, whether
+    /// the URLs are searched as a list or as a set.
     #[test]
     fn a_repeated_url_left_standing_takes_each_worker_of_it() {
         let workers = vec![

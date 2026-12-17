@@ -12,29 +12,24 @@ use crate::{
 
 /// Find the registered workers a query address selects.
 ///
-/// Matching is on [`EndpointKey`](crate::identity::endpoint::EndpointKey), so
-/// every spelling of one backend — bare `host:port`, any scheme, either IPv6
-/// form — selects the same group. Two narrowings apply on top of the key:
+/// Matching is on [`EndpointKey`](crate::identity::endpoint::EndpointKey), so every spelling of
+/// one backend (bare `host:port`, any scheme, either IPv6 form) selects the same group. Two
+/// narrowings apply on top of the key:
+/// - A query naming a scheme selects only registrations under it (`http://h:p` leaves a
+///   `grpc://h:p` sibling alone). A scheme-less query, as discovery and the reconciler submit,
+///   selects every scheme.
+/// - A `@rank` suffix selects only that rank. Without one, a base address selects its plain
+///   registration and every expanded rank.
 ///
-/// - A query naming a scheme selects only registrations under that scheme, so
-///   `http://h:p` leaves a `grpc://h:p` sibling alone. A scheme-less query, as
-///   discovery and the reconciler submit, selects every scheme.
-/// - A query carrying a `@rank` suffix selects only that rank. Without one, a
-///   base address selects its plain registration and every expanded rank.
-///
-/// On a network address a trailing `@digits` is always a rank: the URL check
-/// refuses the suffix on a posted address. A socket path may end the same way
-/// by itself. An IPC query names the socket path as written, including a
-/// numeric suffix: `w@0` and `w@00` are distinct sockets. It selects workers
-/// registered at that path and ranks whose stored base is that path. An exact
+/// On a network address a trailing `@digits` is always a rank: the URL check refuses the suffix
+/// on a posted address. A socket path may end the same way by itself. An IPC query names the
+/// socket path as written, numeric suffix included (`w@0` and `w@00` are distinct sockets): it
+/// selects workers registered at that path and ranks whose stored base is that path. An exact
 /// logical rank URL selects that rank alone.
 ///
-/// The group is read from what is registered, never from the host's global
-/// DP setting: a rank exists in the registry or it does not, and a removal
-/// must find the same set either way.
-///
-/// An address neither side can parse selects nothing rather than falling back
-/// to a string comparison that could match the wrong backend.
+/// The group is read from what is registered, never from the host's global DP setting, so a
+/// removal must find the same set either way. An address neither side can parse selects nothing
+/// rather than falling back to a string comparison that could match the wrong backend.
 pub fn find_workers_by_url<G: Generation>(
     registry: &WorkerRegistry<G>,
     url: &str,
@@ -121,14 +116,10 @@ mod tests {
         urls
     }
 
-    /// Two registrations spelling one IPv6 address differently are one
-    /// backend, so either spelling now selects both. Exact string matching
-    /// returned only the spelling that was asked for.
-    ///
-    /// This matters beyond lookup: `DELETE`/`PUT /workers/{id}` resolve an id
-    /// to a URL and come back through here, so an id naming one of these
-    /// selects both. Resolving those by id instead would keep the caller's
-    /// choice intact — see the worker-removal identity follow-up.
+    /// Two registrations spelling one IPv6 address differently are one backend, so either
+    /// spelling selects both. `DELETE`/`PUT /workers/{id}` resolve an id to a URL and come
+    /// back through here, so an id naming one selects both (resolving by id would keep the
+    /// caller's choice; see the worker-removal identity follow-up).
     #[test]
     fn one_address_spelled_two_ways_selects_both_registrations() {
         let registry = WorkerRegistry::new();
@@ -140,11 +131,9 @@ mod tests {
         assert_eq!(urls(&registry, "http://[0:0:0:0:0:0:0:1]:8080"), both);
     }
 
-    /// `validate_worker_url` accepts a path prefix and `endpoint_url` appends
-    /// the route to it, so workers really are registered behind one. Rejecting
-    /// those addresses made them unfindable: `DELETE`/`PATCH` failed with
-    /// "not found", and health-check removal took the stale-removal branch and
-    /// reported success without removing anything.
+    /// Workers are registered behind a path prefix (`validate_worker_url` accepts one and
+    /// `endpoint_url` appends the route), so `DELETE`/`PATCH` and health-check removal must
+    /// find them.
     #[test]
     fn a_path_prefixed_registration_is_still_found() {
         let registry = WorkerRegistry::new();
@@ -235,11 +224,10 @@ mod tests {
         );
     }
 
-    /// A socket path may itself end in `@` and digits. On a worker that
-    /// carries no data-parallel rank those characters are the path's own:
-    /// the path without them is another socket, a path that writes the
-    /// digits another way is a third, and none of them selects another
-    /// worker, a real rank included. A real rank still leaves with its base.
+    /// A socket path may itself end in `@` and digits. On a worker with no data-parallel rank
+    /// those characters are the path's own: the path without them and a path that writes the
+    /// digits another way are other sockets, and none selects another worker, a real rank
+    /// included. A real rank still leaves with its base.
     #[test]
     fn a_socket_path_that_ends_like_a_rank_is_its_own_address() {
         let registry = WorkerRegistry::new();
