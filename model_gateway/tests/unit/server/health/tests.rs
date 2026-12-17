@@ -854,8 +854,9 @@ async fn a_ready_encoder_without_media_processing_does_not_restore_image_service
 #[tokio::test]
 async fn image_and_text_admit_different_revisions() {
     use openai_protocol::worker::RuntimeType;
+    use smg_worker::runtime::StallReason;
 
-    use crate::config::types::PolicyConfig;
+    use crate::{config::types::PolicyConfig, routers::grpc::common::stages::WorkerSelectionStage};
 
     let registry = prepared_pool("mooncake");
     for (port, role) in [
@@ -893,6 +894,20 @@ async fn image_and_text_admit_different_revisions() {
     config.grand_central = true;
     recompute(&state, &registry, &config);
     assert!(state.readiness().workers_ready && !state.readiness().text_only);
+
+    // A liveness update between the two passes must not empty their intersection.
+    let workers = registry.get_routing_snapshot(PREPARED_MODEL);
+    let pairs = workers.pd_pairs(PdWire::Grpc, PdPairingMode::Lenient);
+    let select = WorkerSelectionStage::reference_candidates(&workers, &pairs, false);
+    let first = select(true);
+    let encoder = registry.get_by_url(PREPARED_ENCODER).unwrap();
+    encoder.set_stall(Some(StallReason::Unreachable));
+    let retry = select(false);
+    for url in ["grpc://127.0.0.1:9502", PREPARED_DECODE] {
+        assert!(first.contains(url) && retry.contains(url));
+    }
+    encoder.set_stall(None);
+
     // A late encoder loss must not borrow the media-only overload lift.
     other.set_status(WorkerStatus::NotReady);
     let workers = registry.get_routing_snapshot(PREPARED_MODEL);

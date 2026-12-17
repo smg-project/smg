@@ -1042,8 +1042,9 @@ fn epd_capacity(
     };
 
     let mut engine = config.engine_decides();
-    let mut served = check_media
-        .then(|| WorkerSelectionStage::reference_candidates(workers, &pairs, engine, shed));
+    let candidates =
+        check_media.then(|| WorkerSelectionStage::reference_candidates(workers, &pairs, shed));
+    let mut served = candidates.as_ref().map(|select| select(engine));
     loop {
         let media = served.is_some();
         let eligible =
@@ -1079,12 +1080,11 @@ fn epd_capacity(
         }
         // A placement miss retries with Classic's filter, but Grand Central
         // still enforces the original encoder classes on the second ask.
-        let Some(pool) = &served else {
+        let (Some(pool), Some(select)) = (&served, &candidates) else {
             return EpdCapacity::Unavailable;
         };
         if engine && !open && pairs.prefill.iter().any(eligible) {
-            let mut retry =
-                WorkerSelectionStage::reference_candidates(workers, &pairs, false, shed);
+            let mut retry = select(false);
             retry.retain(|url| pool.contains(url));
             served = Some(retry);
             engine = false;

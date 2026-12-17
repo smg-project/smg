@@ -24,6 +24,7 @@ use smg_worker::{
         sampling_defaults::DEFAULT_SAMPLING_PARAMS_LABEL,
     },
     pd::{encode, prepared_input},
+    runtime::RoutingState,
 };
 use tracing::{debug, error, warn};
 
@@ -245,7 +246,23 @@ impl WorkerSelectionStage {
     /// Grand Central lifts overload only when no eligible class is open.
     /// Classic can also lift when the open encoders feed no usable pair.
     pub(crate) fn reference_candidates<'a>(
+        snapshot: &'a ModelWorkerSnapshot,
+        pairs: &'a PdPairIndex,
+        shed: bool,
+    ) -> impl Fn(bool) -> std::collections::HashSet<&'a str> + 'a {
+        // A retry narrows the first pass. Reading a different set of encoder
+        // vetoes on the retry can leave two viable passes with no overlap.
+        let states: Vec<_> = snapshot
+            .pool(RoutingPool::GrpcEncode)
+            .iter()
+            .map(|w| w.routing_state())
+            .collect();
+        move |engine| Self::candidates_for_pass(snapshot, &states, pairs, engine, shed)
+    }
+
+    fn candidates_for_pass<'a>(
         snapshot: &ModelWorkerSnapshot,
+        states: &[RoutingState],
         pairs: &'a PdPairIndex,
         engine: bool,
         shed: bool,
@@ -272,9 +289,10 @@ impl WorkerSelectionStage {
                 continue;
             }
             registered.push(w);
-            if w.is_available() {
+            let state = states[i];
+            if state.eligible() {
                 open.push(w);
-            } else if !shed && overload::vetoed_by_overload_alone(w) {
+            } else if !shed && state.eligible_ignoring_overload() {
                 overloaded.push(w);
             }
         }
