@@ -226,6 +226,102 @@ async fn a_page_that_comes_after_the_deadline_is_not_read() {
     );
 }
 
+#[tokio::test]
+async fn a_stalled_final_read_interrupted_by_deadline_is_an_error_not_old_findings() {
+    let breaking = vec![sample(HELD, &[("admission", "gate")], 1.0)];
+    let rules = |page: &Vec<Sample>| nothing_held(page, &[]);
+
+    // 1. A stalled read interrupted by the deadline hits `read_timeout` and returns Err.
+    let deadline = Notify::new();
+    let mut reads = 0;
+    let stalled_read = || {
+        reads += 1;
+        let second = reads > 1;
+        let page = breaking.clone();
+        let deadline = &deadline;
+        async move {
+            if second {
+                deadline.notify_one();
+                yield_now().await;
+                return pending::<Result<Vec<Sample>>>().await;
+            }
+            Ok(page)
+        }
+    };
+    let error = format!(
+        "{:#}",
+        settle_with(
+            deadline.notified(),
+            Duration::from_millis(80),
+            stalled_read,
+            rules,
+        )
+        .await
+        .expect_err("stalled read interrupted by deadline must return Err, not old findings")
+    );
+    assert!(
+        error.contains("at-rest read did not answer within"),
+        "{error}"
+    );
+
+    // 2. A failing read interrupted by the deadline returns Err rather than old findings.
+    let deadline = Notify::new();
+    let mut reads = 0;
+    let failing_read = || {
+        reads += 1;
+        let second = reads > 1;
+        let page = breaking.clone();
+        let deadline = &deadline;
+        async move {
+            if second {
+                deadline.notify_one();
+                yield_now().await;
+                return Err(anyhow!("connection refused"));
+            }
+            Ok(page)
+        }
+    };
+    let error = format!(
+        "{:#}",
+        settle_with(
+            deadline.notified(),
+            Duration::from_millis(80),
+            failing_read,
+            rules,
+        )
+        .await
+        .expect_err("failing read interrupted by deadline must return Err")
+    );
+    assert_eq!(
+        error,
+        "the rules could not read the bed at rest: connection refused"
+    );
+
+    // 3. A deadline reached between polls (during `POLL`) returns the last findings as Ok.
+    let mut reads = 0;
+    let between_polls = || {
+        reads += 1;
+        let second = reads > 1;
+        let page = breaking.clone();
+        async move {
+            if second {
+                return pending::<Result<Vec<Sample>>>().await;
+            }
+            Ok(page)
+        }
+    };
+    let findings = settle_with(
+        sleep(Duration::from_millis(20)),
+        Duration::from_millis(80),
+        between_polls,
+        rules,
+    )
+    .await
+    .unwrap();
+    assert_eq!(findings, nothing_held(&breaking, &[]));
+    assert_eq!(reads, 1);
+}
+
 #[test]
 fn two_gateways_count_their_own_sends_and_share_booked_workers_at_rest() {
     let cell = crate::cell::parse(

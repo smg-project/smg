@@ -52,31 +52,31 @@ async fn until_reads(
     open: &mut JoinSet<Result<(), Failure>>,
 ) -> Result<(), Failure> {
     let worker = bed.worker(&want.worker).map_err(Failure::Harness)?.clone();
-    let mut last;
     let within = Duration::from_millis(within_ms);
     let deadline = Instant::now() + within;
     // The step's time bounds every read and every pause: a report read
     // after it does not end the wait.
-    loop {
-        last = observe(
+    let last = loop {
+        let read = observe(
             open,
             "reading the gateway's worker list",
+            deadline,
             bed.load_read(client, &worker),
         )
         .await?;
-        if last.is_some_and(|load| holds(want, load)) && Instant::now() < deadline {
+        if read.is_some_and(|load| holds(want, load)) {
             return Ok(());
         }
         bed.all_alive().map_err(Failure::Harness)?;
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            break;
+            break read;
         }
         beside_open(open, sleep(POLL.min(remaining))).await?;
         if Instant::now() >= deadline {
-            break;
+            break read;
         }
-    }
+    };
     let last = last.map_or_else(
         || "no report".to_string(),
         |load| format!("{} running and {} waiting", load.running, load.waiting),
@@ -93,11 +93,13 @@ async fn read_page(
     client: &Client,
     bed: &Bed,
     of: Option<&str>,
+    deadline: Instant,
 ) -> Result<Vec<Sample>, Failure> {
     let url = bed.metrics_page(of).map_err(Failure::Harness)?;
     let page = observe(
         open,
         "reading the metrics page",
+        deadline,
         http::get_text(client, url),
     )
     .await?;
@@ -131,68 +133,59 @@ async fn until_metric(
     }
     let within = Duration::from_millis(within_ms);
     let deadline = Instant::now() + within;
-    let mut last;
-    loop {
-        if each {
+    let last = loop {
+        let mismatch = if each {
             let gateways = bed.gateway_names();
             if gateways.is_empty() {
                 return Err(Failure::Harness(anyhow!("the bed has no gateway")));
             }
             let mut mismatch = None;
             for name in &gateways {
-                let page = read_page(open, client, bed, Some(name)).await?;
+                let page = read_page(open, client, bed, Some(name), deadline).await?;
                 if let Some(finding) = metrics::series(want, &page, &|text| fill(text, None, bed)) {
                     mismatch = Some(format!("`{name}`: {finding}"));
                     break;
                 }
             }
-            last = mismatch;
-            if last.is_none() && Instant::now() < deadline {
-                return Ok(());
-            }
+            mismatch
         } else {
-            let page = read_page(open, client, bed, of).await?;
+            let page = read_page(open, client, bed, of, deadline).await?;
             // A page renders the held gauge before the counts, so the page
             // that first counts the requests held may show them in no queue
             // yet: the condition is read on later pages alone.
             if let Some((before, held)) = rise {
                 let now = held_so_far(&page);
-                if now >= before + held as f64 && Instant::now() < deadline {
+                if now >= before + held as f64 {
                     rise = None;
                     continue;
                 }
-                last = Some(format!(
+                Some(format!(
                     "{EVER_HELD}{{result=\"held\"}} read {before} before the {held} held \
                      requests of the step before, and {now} now"
-                ));
+                ))
             } else {
-                last = metrics::series(want, &page, &|text| fill(text, None, bed)).map(|finding| {
-                    match of {
+                metrics::series(want, &page, &|text| fill(text, None, bed)).map(
+                    |finding| match of {
                         Some(name) => format!("`{name}`: {finding}"),
                         None => finding,
-                    }
-                });
-                if last.is_none() && Instant::now() < deadline {
-                    return Ok(());
-                }
+                    },
+                )
             }
-        }
+        };
+        let Some(reason) = mismatch else {
+            return Ok(());
+        };
         bed.all_alive().map_err(Failure::Harness)?;
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            break;
+            break reason;
         }
         beside_open(open, sleep(POLL.min(remaining))).await?;
         if Instant::now() >= deadline {
-            break;
+            break reason;
         }
-    }
-    match last {
-        Some(reason) => Err(Failure::Behavior(anyhow!("within {within_ms} ms {reason}"))),
-        None => Err(Failure::Behavior(anyhow!(
-            "within {within_ms} ms the series did not hold"
-        ))),
-    }
+    };
+    Err(Failure::Behavior(anyhow!("within {within_ms} ms {last}")))
 }
 
 /// Whether a load is the one a step waits for.

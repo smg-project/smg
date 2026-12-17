@@ -67,11 +67,7 @@ pub(crate) async fn evaluate(
     let sent = sent_by_gateway(&cell.cell);
     settle(
         sleep(REST_WITHIN),
-        || async {
-            timeout(READ_TIMEOUT, at_rest(seen, bed, client))
-                .await
-                .map_err(|_| anyhow!("at-rest read did not answer within {READ_TIMEOUT:?}"))?
-        },
+        || at_rest(seen, bed, client),
         |read: &AtRest| rules_at_rest(read, &holds, &sent),
     )
     .await
@@ -125,40 +121,69 @@ fn rules_at_rest(read: &AtRest, holds: &[Series], sent: &BTreeMap<String, u64>) 
 }
 
 /// The findings of `rules` on the first reading that breaks none, or on the
-/// last one read before `deadline`. A failed read or a deadline reached before
-/// any reading completed returns `Err`.
+/// last one read before `deadline`. A failed or stalled read (including one
+/// already in flight when `deadline` fires) or a deadline reached before any
+/// reading completed returns `Err`.
 async fn settle<T, F: Future<Output = Result<T>>>(
     deadline: impl Future<Output = ()>,
+    read: impl FnMut() -> F,
+    rules: impl Fn(&T) -> Vec<String>,
+) -> Result<Vec<String>> {
+    settle_with(deadline, READ_TIMEOUT, read, rules).await
+}
+
+async fn settle_with<T, F: Future<Output = Result<T>>>(
+    deadline: impl Future<Output = ()>,
+    read_timeout: Duration,
     mut read: impl FnMut() -> F,
     rules: impl Fn(&T) -> Vec<String>,
 ) -> Result<Vec<String>> {
+    tokio::pin!(deadline);
     let mut last = None;
-    let reads = async {
-        loop {
-            let page = read()
-                .await
-                .map_err(|error| anyhow!("the rules could not read the bed at rest: {error:#}"))?;
-            let findings = rules(&page);
-            if findings.is_empty() {
-                return Ok(findings);
+    loop {
+        let timed = timeout(read_timeout, read());
+        tokio::pin!(timed);
+        let page = select! {
+            biased;
+            () = &mut deadline => {
+                let Some(findings) = last else {
+                    return Err(anyhow!(
+                        "the rules finished no reading at rest within {REST_WITHIN:?}: a worker's \
+                         count or the metrics page did not answer"
+                    ));
+                };
+                return match (&mut timed).await {
+                    Ok(Ok(_)) => Ok(findings),
+                    Ok(Err(error)) => Err(anyhow!(
+                        "the rules could not read the bed at rest: {error:#}"
+                    )),
+                    Err(_) => Err(anyhow!(
+                        "the rules could not read the bed at rest: at-rest read did not answer \
+                         within {read_timeout:?}"
+                    )),
+                };
             }
-            last = Some(findings);
-            sleep(POLL).await;
+            page = &mut timed => match page {
+                Ok(result) => result.map_err(|error| {
+                    anyhow!("the rules could not read the bed at rest: {error:#}")
+                })?,
+                Err(_) => {
+                    return Err(anyhow!(
+                        "the rules could not read the bed at rest: at-rest read did not answer \
+                         within {read_timeout:?}"
+                    ));
+                }
+            }
+        };
+        let findings = rules(&page);
+        if findings.is_empty() {
+            return Ok(findings);
         }
-    };
-    let settled = select! {
-        biased;
-        () = deadline => None,
-        findings = reads => Some(findings),
-    };
-    match settled {
-        Some(result) => result,
-        None => last.ok_or_else(|| {
-            anyhow!(
-                "the rules finished no reading at rest within {REST_WITHIN:?}: a worker's \
-                 count or the metrics page did not answer"
-            )
-        }),
+        select! {
+            biased;
+            () = &mut deadline => return Ok(findings),
+            () = sleep(POLL) => last = Some(findings),
+        }
     }
 }
 

@@ -428,12 +428,26 @@ struct StopDriver {
     handle: Option<thread::JoinHandle<()>>,
 }
 
-impl Drop for StopDriver {
-    fn drop(&mut self) {
+impl StopDriver {
+    fn stop(&mut self, propagate: bool) {
         self.done.store(true, Ordering::SeqCst);
         if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+            if let Err(payload) = handle.join() {
+                if propagate {
+                    std::panic::resume_unwind(payload);
+                }
+            }
         }
+    }
+
+    fn finish(mut self) {
+        self.stop(true);
+    }
+}
+
+impl Drop for StopDriver {
+    fn drop(&mut self) {
+        self.stop(!thread::panicking());
     }
 }
 
@@ -533,7 +547,7 @@ async fn run_fake_mutant_bed(
         jobs: 1,
     };
     let report = run(vec![loaded], &[], settings).await.unwrap();
-    drop(driver);
+    driver.finish();
     report
 }
 
@@ -622,7 +636,9 @@ async fn harness_observation_failures_fail_the_mutant_instead_of_killing_it() {
     );
     assert!(
         report.outcomes[0].outcome.findings[0]
-            .starts_with("the harness could not observe mutant `break-pick`:"),
+            .starts_with("the harness could not observe mutant `break-pick`:")
+            && report.outcomes[0].outcome.findings[0]
+                .contains("the rules could not read the bed at rest"),
         "{:?}",
         report.outcomes[0].outcome.findings
     );
@@ -861,6 +877,10 @@ expect:
             &serving(|_| json!({ "workers": [{ "worker": "http:7001", "requests": 0 }] })),
             "http:7001",
         );
+        *metrics_of(&mut bed) = format!(
+            "{}/metrics",
+            writing(|_| http_response("200 OK", "text/plain", ""))
+        );
         let direct = cell::parse(&format!(
             "
 shows: Direct non-open request to a worker.
@@ -885,7 +905,9 @@ expect:
         let (findings, killed_by) = verdict("m", run);
         assert!(killed_by.is_none(), "{suffix}: {killed_by:?}");
         assert!(
-            findings[0].starts_with("the harness could not observe mutant `m`:"),
+            findings[0].starts_with("the harness could not observe mutant `m`:")
+                && findings[0].contains("`direct`: request ")
+                && findings[0].contains("to `only` got no answer"),
             "{suffix}: {findings:?}"
         );
     }

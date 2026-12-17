@@ -163,7 +163,13 @@ async fn until_counted(
     let deadline = Instant::now() + COUNT_TIMEOUT;
     loop {
         // A failure read with the count fails the step, though the count was reached.
-        let count = observe(open, "reading worker counts", counted(bed, client, to)).await?;
+        let count = observe(
+            open,
+            "reading worker counts",
+            deadline,
+            counted(bed, client, to),
+        )
+        .await?;
         let mut failed = Ok(());
         while let Some(ended) = open.try_join_next() {
             let ended = ended
@@ -172,8 +178,7 @@ async fn until_counted(
             merge_failure(&mut failed, ended);
         }
         failed?;
-        // A count read after the step's time does not end the wait.
-        if count >= at_least && Instant::now() < deadline {
+        if count >= at_least {
             return Ok(());
         }
         bed.all_alive().map_err(Failure::Harness)?;

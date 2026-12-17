@@ -415,3 +415,59 @@ async fn a_stalled_report_or_metric_read_after_an_initial_poll_is_a_harness_erro
         );
     }
 }
+
+#[tokio::test]
+async fn a_delayed_first_report_or_metric_response_past_within_ms_is_a_harness_error() {
+    let client = http::client().unwrap();
+
+    // 1. `until_reads`: first response matches, but arrives after `within_ms`.
+    let gateway = writing(|_| {
+        std::thread::sleep(Duration::from_millis(250));
+        let body = json!({ "workers": [{
+            "url": "http://127.0.0.1:7002",
+            "engine_load": { "loads": [{ "num_running_reqs": 1, "num_waiting_reqs": 5 }] },
+        }] })
+        .to_string();
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+             connection: close\r\n\r\n{body}",
+            body.len()
+        )
+    });
+    let mut load_bed = bed();
+    *gateway_of(&mut load_bed) = gateway;
+    let want_load: LoadRead = serde_yaml::from_str("{ worker: busy, waiting: 5 }").unwrap();
+    let err = until_reads(&want_load, 150, &mut load_bed, &client, &mut JoinSet::new())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Failure::Harness(_)),
+        "delayed first load response must be Harness, got: {err:?}"
+    );
+
+    // 2. `until_metric`: first response matches, but arrives after `within_ms`.
+    let mut metric_bed = bed();
+    *metrics_of(&mut metric_bed) = format!(
+        "{}/metrics",
+        writing(page_after(
+            Duration::from_millis(250),
+            "smg_held{admission=\"gate\"} 8\n",
+        ))
+    );
+    let want_metric: Metric =
+        serde_yaml::from_str("{ name: smg_held, labels: { admission: gate }, is: 8 }").unwrap();
+    let err = until_metric(
+        &want_metric,
+        150,
+        None,
+        &mut metric_bed,
+        &client,
+        &mut JoinSet::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, Failure::Harness(_)),
+        "delayed first metric response must be Harness, got: {err:?}"
+    );
+}

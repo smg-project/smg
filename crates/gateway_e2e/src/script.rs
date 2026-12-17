@@ -2,7 +2,12 @@
 //! the run saw: every answer, each worker's own count of the requests the
 //! gateway sent it, and the gateway's metrics page once the script has ended.
 
-use std::{collections::BTreeMap, fmt, future::Future, time::Duration};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    future::Future,
+    time::{Duration, Instant},
+};
 
 use anyhow::{anyhow, Context, Result};
 use reqwest::Client;
@@ -325,17 +330,31 @@ async fn beside_open<T>(
     }
 }
 
-/// Runs one observation read beside open requests with a bounded per-read
-/// timeout, classifying both transport errors and stalls as harness failures.
+/// Runs one observation read beside open requests, bounded by both
+/// [`OBSERVATION_TIMEOUT`] and the remaining time before `deadline`.
+/// Transport errors and expired observations are classified as harness
+/// failures.
 async fn observe<T>(
     open: &mut JoinSet<Result<(), Failure>>,
     what: &str,
+    deadline: Instant,
     work: impl Future<Output = Result<T>>,
 ) -> Result<T, Failure> {
-    match beside_open(open, timeout(OBSERVATION_TIMEOUT, work)).await? {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let limit = OBSERVATION_TIMEOUT.min(remaining);
+    let timed = async {
+        if limit.is_zero() {
+            return Err(());
+        }
+        timeout(limit, work).await.map_err(|_| ())
+    };
+    match beside_open(open, timed).await? {
         Ok(result) => result.map_err(Failure::Harness),
-        Err(_) => Err(Failure::Harness(anyhow!(
-            "{what} did not answer within {OBSERVATION_TIMEOUT:?}"
+        Err(()) if limit.is_zero() => Err(Failure::Harness(anyhow!(
+            "{what} had no time left before the step deadline"
+        ))),
+        Err(()) => Err(Failure::Harness(anyhow!(
+            "{what} did not answer within {limit:?}"
         ))),
     }
 }
