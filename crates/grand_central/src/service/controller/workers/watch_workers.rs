@@ -959,7 +959,7 @@ impl Asked {
                         .any(|row| self.serves(row))
             }
             Event::Status { models, .. } => serves_models(&self.models, models),
-            Event::Term | Event::Generation { .. } => false,
+            Event::Term | Event::Generation { .. } | Event::RateLimits { .. } => false,
         }
     }
 
