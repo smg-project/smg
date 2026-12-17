@@ -3511,15 +3511,10 @@ mod tests {
         );
     }
 
-    /// Through `preprocess_wire`, kept-grid `bfloat16` images take the direct
-    /// split-and-write road (one `split_rows` call a patch), resized `bfloat16`
-    /// images take the direct strip writer on x86-64 hosts with AVX2
-    /// (`write_resized_bf16_patches`), and `float32` (plus non-AVX2 resized
-    /// images) keep the float normalization walk (`whole == 0`,
-    /// `resized == 0`), including mixed batches and calls reusing a larger
-    /// pooled buffer.
+    /// Kept-grid `bfloat16` and `float32` wires take the direct split-and-write roads,
+    /// and resized wires take their direct AVX2 strip writers on x86-64 hosts with AVX2.
     #[test]
-    fn bfloat16_wire_takes_direct_kept_and_resized_roads_while_float32_keeps_floats() {
+    fn bfloat16_and_float32_wires_take_direct_kept_and_resized_roads() {
         use crate::{test_support::lcg_rgb_image, vision::rgb_runs::split_counts};
 
         let processor = NemotronOmniProcessor::new();
@@ -3607,35 +3602,42 @@ mod tests {
                 2,
             ),
         ];
-        for (label, batch, expected_bf16_splits, expected_bf16_resized) in cases {
+        for (label, batch, expected_kept_splits, expected_resized_imgs) in cases {
             for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float32] {
                 let before = split_counts();
-                let before_resized = resized_bf16_entries();
+                let before_bf16 = resized_bf16_entries();
+                let before_f32 = resized_f32_entries();
                 let one_pass = processor
                     .preprocess_wire(batch, dtype)
                     .expect("packed layout serves bf16 and f32")
                     .unwrap();
                 let after = split_counts();
-                let after_resized = resized_bf16_entries();
-                let expected_splits = if dtype == EncoderDtype::BFloat16 {
-                    *expected_bf16_splits
+                let after_bf16 = resized_bf16_entries();
+                let after_f32 = resized_f32_entries();
+                let expected_bf16 = if dtype == EncoderDtype::BFloat16 && has_avx2 {
+                    *expected_resized_imgs
                 } else {
                     0
                 };
-                let expected_resized = if dtype == EncoderDtype::BFloat16 && has_avx2 {
-                    *expected_bf16_resized
+                let expected_f32 = if dtype == EncoderDtype::Float32 && has_avx2 {
+                    *expected_resized_imgs
                 } else {
                     0
                 };
                 assert_eq!(
                     after.whole - before.whole,
-                    expected_splits,
+                    *expected_kept_splits,
                     "{label} {dtype}: whole-row split calls"
                 );
                 assert_eq!(
-                    after_resized - before_resized,
-                    expected_resized,
+                    after_bf16 - before_bf16,
+                    expected_bf16,
                     "{label} {dtype}: resized direct bf16 calls"
+                );
+                assert_eq!(
+                    after_f32 - before_f32,
+                    expected_f32,
+                    "{label} {dtype}: resized direct f32 calls"
                 );
                 let two_pass = processor.preprocess(batch).unwrap();
                 let expected = two_pass.encoder_input.into_bytes_as(dtype).unwrap();
@@ -4126,6 +4128,179 @@ mod tests {
                 .unwrap_err()
                 .to_string();
             assert_eq!(got_err, want_err, "zero {w}x{h}");
+        }
+    }
+
+    /// Pins direct `float32` kept-grid and resized strip roads against two-pass
+    /// `preprocess()`, covering dirty-pool reuse, mixed batches, scalar parity, and zero sides.
+    #[test]
+    fn direct_f32_wire_pins_kept_resized_mixed_scalar_and_zero_refusals() {
+        use crate::test_support::{assert_same_bytes, lcg_rgb_image};
+
+        let proc = NemotronOmniProcessor::new();
+        static F32_DIRTY_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
+        #[cfg(target_arch = "x86_64")]
+        let has_avx2 = std::arch::is_x86_feature_detected!("avx2");
+        #[cfg(not(target_arch = "x86_64"))]
+        let has_avx2 = false;
+
+        // Kept-grid shapes (already on their planned PATCH_SIZE grid).
+        for (w, h) in [(512u32, 512u32), (640, 480), (1024, 256), (256, 1024)] {
+            let img = lcg_rgb_image(w, h, w * 13 + h);
+            let want = proc
+                .preprocess(&[&img])
+                .unwrap()
+                .encoder_input
+                .write_as(EncoderDtype::Float32);
+            let (before_kept, before_res, before_bf) = (
+                kept_f32_entries(),
+                resized_f32_entries(),
+                resized_bf16_entries(),
+            );
+            buffer_pool::with_pool(&F32_DIRTY_POOL, || {
+                let mut dirty = buffer_pool::take(want.len());
+                dirty.fill(0xA5);
+                let dirty_ptr = dirty.as_ptr();
+                buffer_pool::recycle(dirty);
+                let got = proc
+                    .preprocess_wire(&[&img], EncoderDtype::Float32)
+                    .unwrap()
+                    .unwrap()
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::Float32)
+                    .unwrap();
+                assert_eq!(got.as_ptr(), dirty_ptr, "kept f32 reused dirty {w}x{h}");
+                assert_same_bytes(&got, &want, &format!("kept f32 {w}x{h}"));
+            });
+            assert_eq!(kept_f32_entries() - before_kept, 1, "kept road {w}x{h}");
+            assert_eq!(resized_f32_entries() - before_res, 0, "no resize {w}x{h}");
+            assert_eq!(resized_bf16_entries() - before_bf, 0, "no bf16 {w}x{h}");
+        }
+
+        // Resized shapes: upscale, kept-width, strips, odd dimensions, downscale.
+        for (w, h) in [
+            (1u32, 1u32),
+            (1, 320),
+            (320, 1),
+            (256, 256),
+            (512, 500),
+            (513, 511),
+            (1000, 600),
+        ] {
+            let img = lcg_rgb_image(w, h, w * 31 + h);
+            let want = proc
+                .preprocess(&[&img])
+                .unwrap()
+                .encoder_input
+                .write_as(EncoderDtype::Float32);
+            let (before_kept, before_res, before_bf) = (
+                kept_f32_entries(),
+                resized_f32_entries(),
+                resized_bf16_entries(),
+            );
+            buffer_pool::with_pool(&F32_DIRTY_POOL, || {
+                let mut dirty = buffer_pool::take(want.len());
+                dirty.fill(0xA5);
+                let dirty_ptr = dirty.as_ptr();
+                buffer_pool::recycle(dirty);
+                let got = proc
+                    .preprocess_wire(&[&img], EncoderDtype::Float32)
+                    .unwrap()
+                    .unwrap()
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::Float32)
+                    .unwrap();
+                assert_eq!(got.as_ptr(), dirty_ptr, "resized f32 reused dirty {w}x{h}");
+                assert_same_bytes(&got, &want, &format!("resized f32 {w}x{h}"));
+            });
+            assert_eq!(kept_f32_entries() - before_kept, 0, "no kept {w}x{h}");
+            assert_eq!(
+                resized_f32_entries() - before_res,
+                usize::from(has_avx2),
+                "resized road {w}x{h}"
+            );
+            assert_eq!(resized_bf16_entries() - before_bf, 0, "no bf16 {w}x{h}");
+        }
+
+        // Mixed batch: kept + resized + kept dispatches per image.
+        let k0 = lcg_rgb_image(512, 512, 101);
+        let r0 = lcg_rgb_image(256, 256, 202);
+        let k1 = lcg_rgb_image(640, 480, 303);
+        let batch = [&k0, &r0, &k1];
+        let want_batch = proc
+            .preprocess(&batch)
+            .unwrap()
+            .encoder_input
+            .write_as(EncoderDtype::Float32);
+        let (bk, br) = (kept_f32_entries(), resized_f32_entries());
+        let got_batch = proc
+            .preprocess_wire(&batch, EncoderDtype::Float32)
+            .unwrap()
+            .unwrap()
+            .encoder_input
+            .into_bytes_as(EncoderDtype::Float32)
+            .unwrap();
+        assert_eq!(kept_f32_entries() - bk, 2);
+        assert_eq!(resized_f32_entries() - br, usize::from(has_avx2));
+        assert_same_bytes(&got_batch, &want_batch, "mixed f32 batch");
+
+        // All 256 byte values match scalar on kept-grid planes; strip helper matches scalar.
+        let all_bytes: [u8; PATCH_SIZE * PATCH_SIZE] = std::array::from_fn(|i| i as u8);
+        for c in 0..3 {
+            let (m, s) = (CLIP_MEAN[c] as f32, CLIP_STD[c] as f32);
+            let mut want = [0xA5u8; PATCH_SIZE * PATCH_SIZE * 4];
+            write_kept_f32_plane_scalar(&mut want, &all_bytes, m, s);
+            #[cfg(target_arch = "x86_64")]
+            {
+                let mut got = [0xA5u8; PATCH_SIZE * PATCH_SIZE * 4];
+                avx2::write_kept_f32_plane(&mut got, &all_bytes, m, s);
+                assert_same_bytes(&got, &want, &format!("kept f32 all 256 ch={c}"));
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            let cols = 3usize;
+            let run_bytes = PATCH_VALUES * EncoderDtype::Float32.element_size();
+            let strip: Vec<f32> = (0..PATCH_SIZE * cols * PATCH_SIZE * 3)
+                .map(|i| ((i * 37 + 11) % 256) as f32 + 0.125)
+                .collect();
+            let mut a = vec![0xA5u8; cols * run_bytes];
+            let mut b = vec![0xA5u8; cols * run_bytes];
+            assert!(write_resized_f32_strip_scalar(
+                &strip,
+                cols,
+                &mut a.chunks_exact_mut(run_bytes),
+            ));
+            assert!(avx2::write_resized_f32_strip(
+                &strip,
+                cols,
+                &mut b.chunks_exact_mut(run_bytes),
+            ));
+            assert_same_bytes(&b, &a, "resized f32 strip avx2 vs scalar");
+            // Short strip and short runs return false cleanly.
+            assert!(!avx2::write_resized_f32_strip(
+                &strip[..12],
+                cols,
+                &mut b.chunks_exact_mut(run_bytes),
+            ));
+            let mut short_out = vec![0xA5u8; run_bytes];
+            assert!(!avx2::write_resized_f32_strip(
+                &strip,
+                cols,
+                &mut short_out.chunks_exact_mut(run_bytes),
+            ));
+        }
+
+        // Zero-row and zero-column refusals on float32 into a dirty pool match preprocess().
+        for (w, h) in [(0u32, 0u32), (0, 16), (16, 0)] {
+            let empty = DynamicImage::new_rgb8(w, h);
+            let want_err = proc.preprocess(&[&empty]).unwrap_err().to_string();
+            let got_err = proc
+                .preprocess_wire(&[&empty], EncoderDtype::Float32)
+                .unwrap()
+                .unwrap_err()
+                .to_string();
+            assert_eq!(got_err, want_err, "zero f32 {w}x{h}");
         }
     }
 }
