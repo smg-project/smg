@@ -158,6 +158,8 @@ struct Cell {
     /// `--cache-index hash` replaces the default tree. A 1,024-token prompt reaches both
     /// boundaries (256 and 512 tokens) in the map of sent prompts.
     hashed: bool,
+    /// Skip dropping built routing state on exit so teardown does not bias two-length diffs.
+    no_drop: bool,
 }
 
 fn cell() -> Cell {
@@ -194,11 +196,19 @@ fn cell() -> Cell {
         selection_accounting_ttl_ms: 0,
         balance_uncached_credit: false,
         hashed: false,
+        no_drop: false,
     };
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args().skip(1).peekable();
     while let Some(flag) = args.next() {
         // Cargo's own word to a bench binary.
         if flag == "--bench" {
+            continue;
+        }
+        if flag == "--no-drop" {
+            cell.no_drop = match args.peek().map(String::as_str) {
+                Some("true" | "false") => args.next().unwrap().parse().unwrap(),
+                _ => true,
+            };
             continue;
         }
         let value = args
@@ -1221,6 +1231,7 @@ fn main() {
     let busy_nanos = AtomicU64::new(0);
     let placed = AtomicU64::new(0);
     let allocated = AtomicU64::new(0);
+    let allocated_tracked = AtomicBool::new(true);
     let publications = AtomicU64::new(0);
     let published = AtomicBool::new(false);
     let callers = AtomicU32::new(0);
@@ -1280,6 +1291,8 @@ fn main() {
                         (allocated_before, thread_allocated_bytes())
                     {
                         allocated.fetch_add(after - before, Ordering::Relaxed);
+                    } else {
+                        allocated_tracked.store(false, Ordering::Relaxed);
                     }
                     busy_nanos.fetch_add(took.as_nanos() as u64, Ordering::Relaxed);
                     placed.fetch_add(took_placed, Ordering::Relaxed);
@@ -1311,7 +1324,15 @@ fn main() {
     );
     let per_second = total as f64 / wall.as_secs_f64();
     let nanos = busy.as_nanos() as f64 / total as f64;
-    let allocated_each = allocated.into_inner() as f64 / total as f64;
+    let allocated_total = allocated.into_inner();
+    let allocated_tracked = allocated_tracked.into_inner();
+    let allocated_each = allocated_total as f64 / total as f64;
+    let (allocated_bytes_field, allocated_field) =
+        if allocated_tracked && allocated_each.is_finite() {
+            (allocated_total.to_string(), format!("{allocated_each:.2}"))
+        } else {
+            ("unavailable".to_owned(), "unavailable".to_owned())
+        };
     let (turns, returned) = (turns.into_inner(), returned.into_inner());
     let return_rate = if turns == 0 {
         0.0
@@ -1345,7 +1366,7 @@ fn main() {
         println!("override=true");
     }
     println!(
-        "path={} route={:?} policy={} workers={} callers={} reports={} not_ready={} ready={} overloaded={} models={} pair={} encode_side={} encode={} end={} keys={} prompts={} grow={} turns={} returned={} return_rate={:.4} publish_ms={} publications={} alloc_bytes_per_decision={:.2} decisions={} wall_s={:.3} decisions_per_s={:.0} ns_per_decision={:.1}",
+        "path={} route={:?} policy={} workers={} callers={} reports={} not_ready={} ready={} overloaded={} models={} pair={} encode_side={} encode={} end={} keys={} prompts={} grow={} turns={} returned={} return_rate={:.4} publish_ms={} publications={} alloc_bytes={} alloc_bytes_per_decision={} decisions={} wall_s={:.3} decisions_per_s={:.0} ns_per_decision={:.1}",
         cell.path,
         cell.route,
         cell.policy,
@@ -1359,8 +1380,7 @@ fn main() {
         cell.pair,
         cell.encode_side,
         cell.encode,
-        cell
-            .end
+        cell.end
             .map_or_else(|| "dropped".to_owned(), |end| format!("{end:?}").to_lowercase()),
         cell.keys,
         cell.prompts,
@@ -1370,10 +1390,14 @@ fn main() {
         return_rate,
         cell.publish_ms,
         publications.into_inner(),
-        allocated_each,
+        allocated_bytes_field,
+        allocated_field,
         total,
         wall.as_secs_f64(),
         per_second,
         nanos
     );
+    if cell.no_drop {
+        std::mem::forget((cell, routing, feed, _engine_runtime, prompts, recorder));
+    }
 }
