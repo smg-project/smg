@@ -1,6 +1,5 @@
-//! The operators' snapshot: what the leader serves, what a standby that is
-//! synced with its log serves, what each refuses, and how a snapshot takes
-//! its turn among the feed's readers.
+//! Redacted operator snapshots cannot seed replication. An empty slice list requests all slices
+//! with keys and skips sessions without keys. Explicit session requests require keys.
 
 use tokio::sync::OwnedMutexGuard;
 use tonic::{Response, Status};
@@ -10,10 +9,8 @@ use crate::service::{
     controller::workers::worker_wire, proto::replication_event::Event as Sent, replication::Event,
 };
 
-/// What a `GetSnapshot` call answers.
 type Answered = Result<Response<proto::Snapshot>, Status>;
 
-/// A `GetSnapshot` call from `operator-a` for `slices`.
 fn snapshot(slices: &[proto::snapshot_request::Slice]) -> Request<proto::SnapshotRequest> {
     from(
         "operator-a",
@@ -24,40 +21,42 @@ fn snapshot(slices: &[proto::snapshot_request::Slice]) -> Request<proto::Snapsho
     )
 }
 
-/// The name a standby of these cases answers under: not its leader's.
 const STANDBY: &str = "controller-2";
 
-/// A leader of term 1 and a standby under a name of its own, each a
-/// control listener's service over an election no case outlasts. The
-/// standby never took the lease: its last look saw `controller-1` hold it
-/// under term 4, and it applied no frame of a leader's yet.
+/// The leader starts in term 1. The standby saw term 4 on the lease but has never led
+/// or applied a frame. Its snapshot term must come from the log it follows.
 struct Pair {
-    /// The leader's candidate, for a case that takes its lease again.
     leading: Elector,
     leader: Service,
-    /// The standby's candidate, for a case in which it takes the lease.
     candidate: Elector,
     standby: Arc<Service>,
-    /// The one writer of the lag the standby's state reads.
     lag: LagWriter,
     _sights: [watch::Sender<ElectionObservation>; 2],
 }
 
 impl Pair {
-    /// The two. Where `sourced`, each has the same file's document as its
-    /// spec source, read at its own start: `LEAST_LOAD`.
+    /// With a source, each replica applies the same file independently at startup.
     fn new(sourced: bool) -> Self {
         let (leading, led, leader) = electing(true);
         let candidate = Elector::alone("controller-2@10.0.0.9:30100", outlasting())
             .expect("the settings are in order");
-        let named = (STANDBY, "10.0.0.9:30100");
-        let (candidate, sight, standby, lag) = written_as(
-            named,
-            candidate,
-            &[Scope::Control],
-            StageRegistry::builtin(),
+        let (standing, stood) = watch::channel(ElectionObservation::default());
+        let (stood, stop, role, _) = bed::unserved(stood);
+        // A sync no case outlasts: the clock cannot add this bound to a frame.
+        let (lag, read) = Lag::new(Duration::MAX);
+        lag.of_one_take();
+        let standby = Shared::new(
+            STANDBY.to_owned(),
+            "10.0.0.9:30100".to_owned(),
+            &candidate,
+            (stood, stop, role, read),
+            bed::followed(journaled_at(&LeasePlace::Process, 0, 2)),
+            (Arc::new(StageRegistry::builtin()), &LeasePlace::Process),
+            2,
         );
-        sight.send_replace(saw("controller-1@10.0.0.8:30100", 4));
+        let standby = standby.expect("the deciders start");
+        let standby = Service::new(vec![Scope::Control], Arc::new(standby));
+        standing.send_replace(saw("controller-1@10.0.0.8:30100", 4));
         if sourced {
             for control in [&leader, &standby] {
                 let door = &control.shared.generations;
@@ -71,14 +70,12 @@ impl Pair {
             candidate,
             standby: Arc::new(standby),
             lag,
-            _sights: [led, sight],
+            _sights: [led, standing],
         }
     }
 
-    /// The standby applies what its leader's log holds past its own place,
-    /// an entry a batch, as the leader's stream sends each: a generation
-    /// with the document the leader's door holds for it at the send. It
-    /// stands synced behind the last.
+    /// Match the replication stream by attaching the document held for each generation at send
+    /// time. Mark the standby synced only after applying the remaining entries.
     fn follow(&self) {
         let door = Arc::clone(&self.standby.shared.generations);
         let follower = self.standby.shared.follower().through(door);
@@ -118,12 +115,7 @@ impl Pair {
     }
 }
 
-/// The operators' snapshot on the leader, under a spec store: the
-/// header, the rows as an operator reads them and the spec's status. A
-/// row registered under a URL with userinfo is told by the id and the
-/// revision a patch names, its address without the userinfo. The status
-/// lists the generation a rollback can name. A slice that was not asked
-/// for is absent, and the answer names no place of the log.
+/// The worker ID and revision identify a row for patches. Retained generations allow rollback.
 #[tokio::test]
 async fn the_leader_serves_the_snapshot_of_its_rows_and_its_spec() {
     use proto::snapshot_request::Slice;
@@ -176,8 +168,7 @@ async fn the_leader_serves_the_snapshot_of_its_rows_and_its_spec() {
     let [row] = answer.workers.as_slice() else {
         panic!("one row: {answer:?}");
     };
-    // The snapshot tells the row to any operator: by what a patch names
-    // it, and without the userinfo.
+    // Other operators may read this row, so its URL, key and engine must omit userinfo.
     assert_eq!((row.id, row.revision), (stated.id, stated.revision));
     let clean = "grpc://10.0.0.5:8000";
     assert_eq!(
@@ -197,7 +188,6 @@ async fn the_leader_serves_the_snapshot_of_its_rows_and_its_spec() {
     assert_eq!(status.source, "api");
     assert_eq!(status.mode, proto::ApplyMode::Enforce as i32);
     assert!(status.applied_unix_micros > 0, "{status:?}");
-    // Redacted, and no base a standby starts from.
     assert_eq!(
         (
             answer.replication_seq,
@@ -208,7 +198,6 @@ async fn the_leader_serves_the_snapshot_of_its_rows_and_its_spec() {
     );
     assert!(answer.ids.is_none() && answer.documents.is_empty());
 
-    // One slice asked for: the other is absent.
     let rows = control
         .get_snapshot(snapshot(&[Slice::Workers]))
         .await
@@ -226,11 +215,7 @@ async fn the_leader_serves_the_snapshot_of_its_rows_and_its_spec() {
     assert!(status.workers.is_empty() && status.spec.is_some());
 }
 
-/// A replica that does not lead and is not synced with a leader's log
-/// serves no snapshot: it refuses as it refuses a watch's open, in the
-/// same words and with the `NotLeader` that names the holder, before it
-/// reads the request's fields. A replica that follows no leader refuses
-/// so, and a standby whose sync is forgotten refuses so again.
+/// An unsynced nonleader returns the watch refusal before inspecting snapshot fields.
 #[tokio::test]
 async fn a_replica_that_is_not_synced_serves_no_snapshot() {
     use proto::snapshot_request::Slice;
@@ -238,10 +223,8 @@ async fn a_replica_that_is_not_synced_serves_no_snapshot() {
     let refuses = async |control: &Service| {
         for request in [
             snapshot(&[Slice::Workers, Slice::Spec]),
-            // A slice no standby serves: the sync is read first.
             snapshot(&[Slice::Gateways]),
             snapshot(&[Slice::KvIndex]),
-            // A request no leader serves either: the sync is read first.
             from("operator-a", proto::SnapshotRequest::default()),
         ] {
             let refused = control.get_snapshot(request).await.expect_err("refused");
@@ -255,20 +238,12 @@ async fn a_replica_that_is_not_synced_serves_no_snapshot() {
     pair.follow();
     let rows = pair.standby.get_snapshot(snapshot(&[Slice::Workers]));
     rows.await.expect("a synced standby answers");
-    // The lease names another leader's term: the standby's loop forgets
-    // the sync, and the next call is refused until that leader's frame.
+    // Forgetting sync models a change of leader term. A frame from that leader is needed again.
     pair.lag.forget();
     refuses(&pair.standby).await;
 }
 
-/// A standby that is synced with its leader's log answers four slices
-/// under its own name. The worker rows and the spec's status are its
-/// leader's, row for row and field for field, as the log told them. The
-/// header's term is the one its store follows, which the log told it:
-/// its last look at the lease saw term 4, and the header says 1. The
-/// cache index's summary is of its own tables: it tells the blocks its
-/// own streams wrote, which its leader's tables do not hold. The plugins
-/// are the ones its own catalog was handed: none in these cases.
+/// A synced standby gets rows and spec status from the log but uses local plugins and KV tables.
 #[tokio::test]
 async fn a_synced_standby_serves_its_leaders_rows_and_status_and_its_own_summary() {
     use proto::snapshot_request::Slice;
@@ -323,8 +298,7 @@ async fn a_synced_standby_serves_its_leaders_rows_and_status_and_its_own_summary
         |answer: &proto::Snapshot| (answer.term, answer.generation, answer.controller_id.clone());
     assert_eq!(header(&led), (1, 2, ID.to_owned()));
     assert_eq!(header(&followed), (1, 2, STANDBY.to_owned()));
-    // The rows but for their ages: each replica tells an age by its own
-    // clock.
+    // Each replica measures row age on its own clock.
     let rows = |answer: &proto::Snapshot| {
         let mut rows = answer.workers.clone();
         for row in &mut rows {
@@ -344,8 +318,6 @@ async fn a_synced_standby_serves_its_leaders_rows_and_status_and_its_own_summary
         (summed.blocks, summed.ranks_live)
     };
     assert_eq!((blocks(&led), blocks(&followed)), ((0, 0), (2, 1)));
-    // No base a standby starts from, as on the leader, and no slice that
-    // was not asked.
     assert_eq!(
         (
             followed.replication_seq,
@@ -360,16 +332,7 @@ async fn a_synced_standby_serves_its_leaders_rows_and_status_and_its_own_summary
     assert!(followed.plugins.is_empty() && led.plugins.is_empty());
 }
 
-/// A standby holds none of its leader's own state: the health of the
-/// workers, their load reports, the leases in flight and the gateways.
-/// Read off its own objects, each would say that all is well: workers
-/// nobody there observed, and no report, no lease and no session. So a
-/// synced standby refuses a request that names one, whole and by the
-/// slices' names, with the `NotLeader` that names the holder: no slice is
-/// answered beside a refused one. A request that names no slice asks the
-/// four, and is refused so. Its leader serves the four, and it serves the
-/// request that names no slice: every slice, and no session row where no
-/// key is stated.
+/// Local data could hide the leader's health observations, load reports, leases and sessions.
 #[tokio::test]
 async fn a_synced_standby_refuses_its_leaders_own_state_by_the_slices_names() {
     use proto::snapshot_request::Slice;
@@ -378,13 +341,12 @@ async fn a_synced_standby_refuses_its_leaders_own_state_by_the_slices_names() {
     pair.follow();
     let all = "SLICE_HEALTH, SLICE_LOADS, SLICE_LEASES, SLICE_GATEWAYS";
     let cases: [(&[Slice], &str); 8] = [
-        // No slice named is every slice: the four among them.
         (&[], all),
         (&[Slice::Health], "SLICE_HEALTH"),
         (&[Slice::Loads], "SLICE_LOADS"),
         (&[Slice::Leases], "SLICE_LEASES"),
         (&[Slice::Gateways], "SLICE_GATEWAYS"),
-        // Beside slices a standby serves: the request is refused whole.
+        // A single leader-only slice rules out a partial answer.
         (&[Slice::Workers, Slice::Health], "SLICE_HEALTH"),
         (
             &[Slice::Gateways, Slice::Spec, Slice::KvIndex],
@@ -426,14 +388,7 @@ async fn a_synced_standby_refuses_its_leaders_own_state_by_the_slices_names() {
     assert_eq!((every.controller_id.as_str(), every.truncated), (ID, false));
 }
 
-/// The sessions' pins are a leader's own state too: no entry of the log
-/// carries one, and a standby's table holds none of its leader's. So a
-/// synced standby refuses a request that asks keys of the sessions slice,
-/// whole and by the slice's name, and its leader answers the same request.
-/// The request's own rule comes first there too: the slice named with no
-/// key is refused by `session_keys`, in the leader's words. A request that
-/// names no slice and states a key asks the sessions beside the rest of
-/// its leader's state.
+/// The log carries no session pins, so a standby cannot report the leader's pins.
 #[tokio::test]
 async fn a_synced_standby_refuses_the_sessions_slice_by_its_name() {
     use proto::snapshot_request::Slice;
@@ -453,9 +408,7 @@ async fn a_synced_standby_refuses_the_sessions_slice_by_its_name() {
             "SLICE_HEALTH, SLICE_LOADS, SLICE_SESSIONS, SLICE_LEASES, SLICE_GATEWAYS",
         ),
         (&[Slice::Sessions], "SLICE_SESSIONS"),
-        // Beside a slice a standby serves: the request is refused whole.
         (&[Slice::Workers, Slice::Sessions], "SLICE_SESSIONS"),
-        // Beside another slice of its leader's, in the contract's order.
         (
             &[Slice::Sessions, Slice::Health],
             "SLICE_HEALTH, SLICE_SESSIONS",
@@ -481,12 +434,7 @@ async fn a_synced_standby_refuses_the_sessions_slice_by_its_name() {
     served.await.expect("the leader tells the sessions asked");
 }
 
-/// A synced standby reads the request's own rules first, as a leader
-/// does, and answers each in the leader's words: identifiers in clear,
-/// and the spec slice of a controller with no spec source, which a
-/// request that names no slice asks too. Each comes ahead of the
-/// standby's own refusal, where the request asks a slice of its leader's
-/// state too. Its plugins are its own to tell.
+/// Request errors take precedence even when a synced standby cannot serve another slice.
 #[tokio::test]
 async fn a_synced_standby_refuses_a_snapshot_by_its_requests_field_first() {
     use proto::snapshot_request::Slice;
@@ -514,8 +462,6 @@ async fn a_synced_standby_refuses_a_snapshot_by_its_requests_field_first() {
     };
     let plain = refused(from("operator-a", plain)).await;
     assert!(plain.starts_with("plain_identifiers: "), "{plain}");
-    // No spec source: the spec slice is refused by its name, and the rows
-    // are served.
     for slices in [
         &[Slice::Workers, Slice::Spec][..],
         &[Slice::Leases, Slice::Spec],
@@ -538,11 +484,6 @@ async fn a_synced_standby_refuses_a_snapshot_by_its_requests_field_first() {
     );
 }
 
-/// On the leader a snapshot is refused by its request's fields:
-/// identifiers in clear, and the sessions slice named with no key. A
-/// leader with no spec source serves its rows and its plugins, and
-/// refuses the spec slice by its name. So it refuses a request that names
-/// no slice, which asks the spec's status too.
 #[tokio::test]
 async fn the_leader_refuses_a_snapshot_by_its_requests_field() {
     use proto::snapshot_request::Slice;
@@ -589,7 +530,6 @@ async fn the_leader_refuses_a_snapshot_by_its_requests_field() {
         refused.message()
     );
 
-    // No spec source: the rows alone.
     let spec = control
         .get_snapshot(snapshot(&[Slice::Workers, Slice::Spec]))
         .await
@@ -610,9 +550,7 @@ async fn the_leader_refuses_a_snapshot_by_its_requests_field() {
     assert_eq!(rows.spec, None);
 }
 
-/// The leader's snapshot tells where an asked session is pinned, by the
-/// session table of its store's engine: one row for the key's pin, and
-/// none for a key that table does not hold. The rows alone are told.
+/// Only requested keys pinned in the store engine's session table produce session rows.
 #[tokio::test]
 async fn the_leader_tells_where_an_asked_session_is_pinned() {
     use proto::snapshot_request::Slice;
@@ -664,9 +602,7 @@ async fn the_leader_tells_where_an_asked_session_is_pinned() {
     assert!(answer.workers.is_empty() && !answer.truncated);
 }
 
-/// One snapshot is taken at a time, and no more calls are let in than
-/// the turn has places: the call past them is told to ask again. A call
-/// refused by the lead or by its request's field takes no place.
+/// Before queuing for the single active snapshot, check leadership or sync and request fields.
 #[tokio::test]
 async fn a_snapshot_past_the_ones_that_wait_is_told_to_ask_again() {
     use proto::snapshot_request::Slice;
@@ -685,7 +621,6 @@ async fn a_snapshot_past_the_ones_that_wait_is_told_to_ask_again() {
             "32 snapshots wait their turn: ask again later"
         )
     );
-    // A request refused by its field is refused by it, with no place.
     let plain = proto::SnapshotRequest {
         plain_identifiers: true,
         ..snapshot(&[Slice::Workers]).into_inner()
@@ -700,8 +635,6 @@ async fn a_snapshot_past_the_ones_that_wait_is_told_to_ask_again() {
         .await
         .expect_err("refused");
     assert_eq!(sessions.code(), Code::InvalidArgument);
-    // So is the spec slice of a controller with no spec source: the
-    // source is read ahead of the turn.
     let spec = control
         .get_snapshot(snapshot(&[Slice::Spec]))
         .await
@@ -721,7 +654,6 @@ async fn a_snapshot_past_the_ones_that_wait_is_told_to_ask_again() {
     assert_eq!(rows.into_inner().term, 1);
     assert_eq!(control.shared.readers.snapshots().let_in(), 0);
 
-    // A replica that does not lead refuses by its lead, places or none.
     let (_elector, _standing, follower) = electing(false);
     let _places = follower.shared.readers.snapshots().fill();
     let refused = follower
@@ -731,13 +663,7 @@ async fn a_snapshot_past_the_ones_that_wait_is_told_to_ask_again() {
     assert_eq!(refused.code(), Code::Unavailable);
 }
 
-/// A snapshot that states no limit and no models reads the rows as a
-/// watch's start does. It shares the cut the feed keeps at the log's
-/// head and keeps the one it takes, so calls one behind another copy
-/// the rows once a write, and the call behind a write tells it. The
-/// last call out lets the cut go where no watch is open: a lone call's
-/// cut goes with it, and a call beside another that is let in keeps it
-/// for that one.
+/// An unlimited read of all models takes the feed's cut. Keep it only while readers can share it.
 #[tokio::test]
 async fn a_snapshot_shares_the_feeds_cut_and_keeps_none_with_no_watch_open() {
     use proto::snapshot_request::Slice;
@@ -753,12 +679,9 @@ async fn a_snapshot_shares_the_feeds_cut_and_keeps_none_with_no_watch_open() {
             .workers
             .len()
     };
-    // No watch is open: the lone call's cut goes with it.
     assert_eq!(told().await, 0);
     assert!(feed.kept().is_none(), "no reader can share the cut");
 
-    // Another call is let in beside it: the cut stays for that one, the
-    // next call shares it, and the last call out lets it go.
     let beside = control
         .shared
         .readers
@@ -776,7 +699,6 @@ async fn a_snapshot_shares_the_feeds_cut_and_keeps_none_with_no_watch_open() {
     assert_eq!(told().await, 0);
     assert!(feed.kept().is_none(), "the last call out let it go");
 
-    // A watch is open: the snapshot shares the cut its start took.
     let gateways = Service::new(vec![Scope::Gateway], Arc::clone(&control.shared));
     let mut watching = gateways
         .watch_workers(from("gateway-a", proto::WatchWorkersRequest::default()))
@@ -795,8 +717,7 @@ async fn a_snapshot_shares_the_feeds_cut_and_keeps_none_with_no_watch_open() {
         "the snapshot shared the watch's cut"
     );
 
-    // A write moves the log past that cut: the next snapshot tells the
-    // row and keeps the cut it took, and the call behind it shares it.
+    // Registration advances the log. The next full snapshot refreshes the shared cut.
     let request = proto::RegisterWorkerRequest {
         spec: Some(proto::WorkerSpec {
             url: "grpc://10.0.0.5:8000".to_owned(),
@@ -820,19 +741,12 @@ async fn a_snapshot_shares_the_feeds_cut_and_keeps_none_with_no_watch_open() {
         "one copy a write"
     );
 
-    // The last watch leaves, and the next snapshot keeps no cut.
     drop(watching);
     assert_eq!(told().await, 1);
     assert!(feed.kept().is_none(), "no watch can share the cut");
 }
 
-/// A lone call with no watch open that states a limit or its models
-/// takes no cut of every row: it reads the rows it may tell. One that
-/// states neither would copy every row anyway, so it takes the feed's
-/// cut, which a call let in while it runs shares. Beside another call
-/// each takes the cut the two share, once: the first of them takes it,
-/// whatever it states. So does a call beside an open watch, where no cut
-/// stands at the log's head: the watch can share it.
+/// A lone limited or filtered read with no open watch avoids taking a cut of every row.
 #[tokio::test]
 async fn a_lone_snapshot_takes_a_cut_only_where_it_tells_every_row() {
     use proto::snapshot_request::Slice;
@@ -871,9 +785,7 @@ async fn a_lone_snapshot_takes_a_cut_only_where_it_tells_every_row() {
             .into_inner();
         (answer.workers.len(), answer.truncated)
     };
-    // The road a lone call's rows come by: whether its take shares the
-    // feed's cut. The take runs in the route's own turn, so the call
-    // holds its place among the readers as a call through the route does.
+    // Use the route's turn so the reader count includes this call.
     let shares = async |limit, models: &[&str]| {
         let query = asked(proto::SnapshotRequest {
             slices: vec![i32::from(Slice::Workers)],
@@ -898,8 +810,6 @@ async fn a_lone_snapshot_takes_a_cut_only_where_it_tells_every_row() {
     assert!(shares(0, &[]).await, "a call for every row takes the cut");
     assert!(feed.kept().is_none(), "no reader can share the cut");
 
-    // A lone call for one model with no limit reads that model's rows
-    // alone, and takes no cut.
     let mut request = snapshot(&[Slice::Workers]);
     request.get_mut().models = vec!["model-a".to_owned()];
     let answer = control
@@ -913,8 +823,7 @@ async fn a_lone_snapshot_takes_a_cut_only_where_it_tells_every_row() {
         "a lone call for its models took the cut"
     );
 
-    // Another call is let in beside it: the call for one row takes the
-    // cut the two share, and the call behind it shares that one.
+    // With two calls admitted, the first takes their shared cut regardless of its filters.
     let beside = control
         .shared
         .readers
@@ -930,8 +839,7 @@ async fn a_lone_snapshot_takes_a_cut_only_where_it_tells_every_row() {
     );
     drop(beside);
 
-    // A watch is open, and no cut stands at the log's head: the call
-    // for one row takes the cut the watch can share, and keeps it.
+    // An open watch can share a new cut even if it has none at the log head.
     assert_eq!(told(0).await, (4, false));
     assert!(feed.kept().is_none(), "the last call out let the cut go");
     let gateways = Service::new(vec![Scope::Gateway], Arc::clone(&control.shared));
@@ -948,9 +856,7 @@ async fn a_lone_snapshot_takes_a_cut_only_where_it_tells_every_row() {
     drop(watching);
 }
 
-/// A snapshot that waited its turn through a later take of the lease is
-/// told to retry: the lead is read again behind the wait, and no answer
-/// is told under a term the store has since passed.
+/// Recheck leadership after waiting. The store may have passed the admission term.
 #[tokio::test]
 async fn a_snapshot_that_waited_through_a_later_take_is_told_to_retry() {
     use proto::snapshot_request::Slice;
@@ -963,7 +869,6 @@ async fn a_snapshot_that_waited_through_a_later_take_is_told_to_retry() {
         let control = Arc::clone(&control);
         async move { control.get_snapshot(snapshot(&[Slice::Workers])).await }
     });
-    // The call is let in and waits behind the held turn.
     let began = Instant::now();
     while control.shared.readers.snapshots().let_in() < 1 {
         assert!(
@@ -972,7 +877,6 @@ async fn a_snapshot_that_waited_through_a_later_take_is_told_to_retry() {
         );
         tokio::task::yield_now().await;
     }
-    // The store is told a later take than the call was admitted under.
     control.shared.store.set_term(2);
     drop(held);
     let refused = calls
@@ -987,11 +891,7 @@ async fn a_snapshot_that_waited_through_a_later_take_is_told_to_retry() {
     );
 }
 
-/// A snapshot admitted under one term waits its turn while the replica
-/// gives its lease up and takes it again, its store told the new term.
-/// The fence and the store both stand in the later term: the lead read
-/// again names a term, and it is not the call's, so the compare itself
-/// tells the call to retry.
+/// Even if the fence and store agree, compare their term with the admission term.
 #[tokio::test]
 async fn a_snapshot_that_waited_through_a_take_its_store_follows_is_told_to_retry() {
     use proto::snapshot_request::Slice;
@@ -1033,8 +933,7 @@ async fn a_snapshot_that_waited_through_a_take_its_store_follows_is_told_to_retr
     );
 }
 
-/// One call for the worker rows of `standby`, let in and waiting behind a
-/// held turn: the turn, to let go, and the call's task.
+/// Drop the returned guard to release the admitted call for worker rows.
 async fn waiting(standby: &Arc<Service>) -> (OwnedMutexGuard<()>, JoinSet<Answered>) {
     use proto::snapshot_request::Slice;
 
@@ -1055,12 +954,7 @@ async fn waiting(standby: &Arc<Service>) -> (OwnedMutexGuard<()>, JoinSet<Answer
     (held, calls)
 }
 
-/// A standby's header and its rows are of one moment. A snapshot admitted
-/// while the standby's store follows term 1 waits its turn, and its
-/// leader gives the lease up and takes it again: the log tells the start
-/// of term 2, and the standby applies it under the wait. The standing is
-/// read again behind the wait: no header names term 1 over rows that
-/// were read under term 2, and the call is told to retry.
+/// Recheck the followed term after waiting so a term 1 header cannot cover term 2 rows.
 #[tokio::test]
 async fn a_standbys_snapshot_that_waited_through_a_terms_start_is_told_to_retry() {
     let mut pair = Pair::new(false);
@@ -1089,10 +983,7 @@ async fn a_standbys_snapshot_that_waited_through_a_terms_start_is_told_to_retry(
     );
 }
 
-/// A snapshot admitted on a synced standby waits its turn while that
-/// replica takes the lease, its store told the new term. The standing
-/// read again behind the wait is a leader's, and not the call's: the call
-/// is told to retry, in the words of a take.
+/// A synced standby that takes the lease and enters the new term during the wait reports takeover.
 #[tokio::test]
 async fn a_standbys_snapshot_that_waited_through_its_own_take_is_told_to_retry() {
     let mut pair = Pair::new(false);
@@ -1121,10 +1012,7 @@ async fn a_standbys_snapshot_that_waited_through_its_own_take_is_told_to_retry()
     );
 }
 
-/// The snapshot's header names the term its call was admitted under,
-/// whichever term that is. A replica that gave its lease up and took it
-/// again leads its second term, its store told it: the header that named
-/// one names two.
+/// The header must name the term at admission.
 #[tokio::test]
 async fn a_snapshot_under_a_second_take_names_the_second_term() {
     use proto::snapshot_request::Slice;
@@ -1151,9 +1039,6 @@ async fn a_snapshot_under_a_second_take_names_the_second_term() {
     assert_eq!(second.term, 2);
 }
 
-/// A row's age in the snapshot is its age at the call. A worker is
-/// registered, a moment passes and the snapshot is asked for: the age it
-/// tells lies between the two spans the case measures around it.
 #[tokio::test]
 async fn a_snapshot_tells_a_rows_age_at_the_call() {
     use proto::snapshot_request::Slice;
@@ -1187,8 +1072,7 @@ async fn a_snapshot_tells_a_rows_age_at_the_call() {
     let [row] = answer.workers.as_slice() else {
         panic!("one row: {answer:?}");
     };
-    // The row was admitted between `before` and `admitted`, and the
-    // snapshot read its clock between `asked` and `told`.
+    // Bound age by pairing the earliest admission with the latest read and vice versa.
     let age = u128::from(row.admitted_age_ms);
     let least = asked.duration_since(admitted).as_millis();
     let most = told.duration_since(before).as_millis();
@@ -1198,10 +1082,7 @@ async fn a_snapshot_tells_a_rows_age_at_the_call() {
     );
 }
 
-/// The leader serves the health and the loads of the rows its door
-/// registered, each under its worker row's id. A worker made ready and
-/// under an overload verdict reads both bits, as a decision reads its
-/// object. The load monitor holds no report here: no sample is told.
+/// Health bits must match the decision's worker object even here, with no report to sample.
 #[tokio::test]
 async fn the_leader_serves_the_health_and_the_loads_of_its_rows() {
     use proto::snapshot_request::Slice;
@@ -1264,9 +1145,7 @@ async fn the_leader_serves_the_health_and_the_loads_of_its_rows() {
     assert!(judged.workers.is_empty() && judged.loads.is_empty());
 }
 
-/// The leader serves the leases in flight on its store's files: a lease
-/// a decision of its term issued, under the name its presence table holds
-/// of the lease's gateway. The slices that are not asked stay empty.
+/// The presence table supplies the gateway name for a lease in flight.
 #[tokio::test]
 async fn the_leader_serves_the_leases_in_flight() {
     use proto::snapshot_request::Slice;
@@ -1321,10 +1200,7 @@ async fn the_leader_serves_the_leases_in_flight() {
     assert!(answer.workers.is_empty() && answer.health.is_empty() && !answer.truncated);
 }
 
-/// The leader serves the gateways it holds, by name: each under the
-/// protocol and the zone its `Hello` said, with the decide streams it
-/// holds open. A `Hello` that states no locality leaves the zone empty.
-/// The slices that are not asked stay empty.
+/// A `Hello` without locality leaves the zone empty.
 #[tokio::test]
 async fn the_leader_serves_the_gateways_it_holds() {
     use proto::snapshot_request::Slice;
@@ -1369,9 +1245,6 @@ async fn the_leader_serves_the_gateways_it_holds() {
     assert!(answer.workers.is_empty() && answer.leases.is_empty() && !answer.truncated);
 }
 
-/// The leader serves its cache index's summary: the blocks its workers'
-/// cache events wrote, the rows that write them, and the rows heard from.
-/// The slices that are not asked stay empty.
 #[tokio::test]
 async fn the_leader_serves_its_cache_indexs_summary() {
     use proto::snapshot_request::Slice;

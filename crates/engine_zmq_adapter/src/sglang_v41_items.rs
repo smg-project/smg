@@ -1,14 +1,7 @@
-//! DeepSeek-V4.1 image batches as SGLang's own processor lays them out.
-//!
-//! The Router sends a V4.1 image batch as one tensor of every image's
-//! patches, with each image's patch grid (`vit_grid`), patch count
-//! (`patches_per_image`) and token count (`types_per_image`) beside it: the
-//! layout a vLLM engine splits by the batch's field layouts. SGLang's V4.1
-//! model encodes one image per item and reads its grid as `n_vit_h` /
-//! `n_vit_w` (its `multimodal/processors/deepseek_v41.py` and
-//! `models/deepseek_v4.py`), so the batch is cut into those items here, by
-//! the Python servicer's rule (`_deepseek_v41_items`). A batch whose counts
-//! disagree is refused before the scheduler, where it would stop the engine.
+//! The Router packs DeepSeek-V4.1 patches into one tensor for vLLM to split by field layout.
+//! SGLang's V4.1 model encodes one image per item with scalar `n_vit_h` and `n_vit_w`.
+//! Match the Python servicer's `_deepseek_v41_items` split and reject inconsistent counts
+//! before they can stop the engine in the scheduler.
 
 use std::collections::BTreeMap;
 
@@ -25,16 +18,12 @@ use smg_grpc_client::sglang_proto;
 
 const PREFIX: &str = "DeepSeek-V4.1 image batch:";
 
-/// The grid only the Router's DeepSeek-V4.1 preprocessor sends with an image
-/// batch; GLM-5.3 Flash sends `patches_per_image` as well.
+/// Only the Router's V4.1 images carry this grid. GLM-5.3 Flash also uses `patches_per_image`.
 const MARKER: &str = "vit_grid";
 
-/// A batch that goes to the scheduler as one item an image, as one
-/// connection takes it: what its ranks declared to check such a batch
-/// against. Read from the handshakes once ([`Self::declared`]); every
-/// translated batch is then put to it ([`Self::cut`]). Which batch is such
-/// a batch is read off the batch alone ([`Self::claims`]), whatever the
-/// ranks declared.
+/// Read the ranks' shared geometry once per connection with [`Self::declared`].
+/// [`Self::claims`] identifies batches independently of that geometry.
+/// Pass every translated batch to [`Self::cut`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct PerImageItems {
     vision: Option<V41Vision>,
@@ -47,15 +36,14 @@ impl PerImageItems {
         }
     }
 
-    /// Whether a payload's model tensors lay its images out one by one. Its
-    /// other fields are then required, so a batch missing one is refused, not
-    /// sent on as one item.
+    /// Reject marked payloads missing required fields instead of sending them as one item.
     pub(crate) fn claims(payload: &sglang_proto::MultimodalInputs) -> bool {
         payload.model_specific_tensors.contains_key(MARKER)
     }
 
-    /// The items a translated `batch` is cut into, one an image; `None` for
-    /// a batch that is not laid out so, which stays one item.
+    /// Without `vit_grid`, return `None` so the batch stays one item and needs no image token ID
+    /// here. Otherwise split by image. Token counts (`types_per_image`) are optional, as in Python.
+    /// Only shared geometry enables the model-specific row width and grid-to-span checks.
     pub(crate) fn cut(
         self,
         batch: &SglangWireMmItem,
@@ -64,15 +52,11 @@ impl PerImageItems {
         if !batch.model_specific_data.contains_key(MARKER) {
             return Ok(None);
         }
-        // Only an image batch is cut into V4.1 items. Under the video label the
-        // batch would go on as a video item, which SGLang's V4.1 model has no
-        // embedder for.
+        // SGLang's V4.1 model has no video embedder.
         if batch.modality != SglangWireModality::Image {
             return Err(format!("{PREFIX} vit_grid on a video batch"));
         }
-        // SGLang pads the image positions only when the id is set. Without it
-        // the model finds no position for the items' embeddings and fails in
-        // the scheduler.
+        // Without this ID SGLang skips padding, leaving no positions for image embeddings.
         if im_token_id.is_none() {
             return Err(format!("{PREFIX} no im_token_id"));
         }
@@ -86,11 +70,7 @@ impl PerImageItems {
     }
 }
 
-/// The served DeepSeek-V4.1 model's patch size and downsample ratio, as its
-/// SGLang model reads them (`vision_patch_size`, `vision_downsample_ratio`).
-/// The scheduler declares them at its handshake, off the model config it
-/// loads, so model overrides are in them; the Python servicer loads that
-/// config the same way.
+/// The scheduler and Python servicer both load the model config with overrides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct V41Vision {
     patch_size: u64,
@@ -98,10 +78,8 @@ struct V41Vision {
 }
 
 impl V41Vision {
-    /// From a scheduler's handshake: `None` unless it declared both values,
-    /// each above zero. A scheduler declares none when its model is not a
-    /// V4.1 or its config does not hold both, or when its plugin predates the
-    /// fields.
+    /// Both values must be positive. Non-V4.1 models, incomplete configs and older plugins
+    /// may omit the geometry.
     fn from_handshake(ready: &EngineCoreReadyResponse) -> Option<Self> {
         let declared = |value: Option<u64>| value.filter(|&value| value > 0);
         Some(Self {
@@ -110,10 +88,8 @@ impl V41Vision {
         })
     }
 
-    /// The geometry every rank of a connection declared: `None` unless each
-    /// declared the same one. A request without a pin is placed on a rank at
-    /// submit, by load, after its batch is checked, so a batch is checked
-    /// only against a geometry all the ranks share.
+    /// Unpinned requests get a rank by load at submit, after validation.
+    /// Only geometry declared identically by all ranks can constrain the batch.
     fn from_handshakes(ranks: &[ConnectedEngine]) -> Option<Self> {
         let mut declared = ranks
             .iter()
@@ -122,17 +98,14 @@ impl V41Vision {
         declared.all(|rank| rank == Some(first)).then_some(first)
     }
 
-    /// The values one patch row holds: three channels of a square patch. The
-    /// model's patch embedding is a `Linear(3 * patch_size^2, ..)` over each
-    /// flattened row.
+    /// The model's linear embedding takes a flattened square patch with three channels.
     fn row_values(self) -> u64 {
         3u64.saturating_mul(self.patch_size)
             .saturating_mul(self.patch_size)
     }
 
-    /// How many prompt positions SGLang's V4.1 model fills for a patch grid:
-    /// the length of its `image_token_types` for the downsampled grid, a start
-    /// token, each line's tokens and a newline, and an end token.
+    /// Match SGLang's `image_token_types` with start and end tokens per image
+    /// and a newline per downsampled row.
     fn image_tokens(self, height: u64, width: u64) -> u64 {
         let lines = height.div_ceil(self.downsample_ratio);
         let tokens_per_line = width.div_ceil(self.downsample_ratio);
@@ -142,12 +115,8 @@ impl V41Vision {
     }
 }
 
-/// One item per image: its rows of the feature (viewed, not copied), its
-/// placeholder range, and its grid as the 0-d integers `n_vit_h` and
-/// `n_vit_w`. The batch's hash named every image's bytes at once, so the items
-/// carry none: the scheduler, or the opt-in hasher, hashes each. With the
-/// served model's `vision`, a batch whose patch rows or spans do not fit that
-/// model is refused as well.
+/// Each item views its patch rows. The batch hash covers all images together,
+/// so leave each item's hash to the scheduler or the opt-in hasher.
 fn deepseek_v41_items(
     feature: Option<&SglangWireTensor>,
     tensors: &BTreeMap<String, SglangWireTensor>,
@@ -182,7 +151,7 @@ fn deepseek_v41_items(
             return Err(format!("{PREFIX} {images} images but {count} {name}"));
         }
     }
-    // A patch row holds at least one value.
+    // Patch rows must contain values even when the model geometry is unknown.
     let (rows, row_dims) = match feature.shape.split_first() {
         Some((&rows, row_dims)) if !row_dims.is_empty() && !row_dims.contains(&0) => {
             (rows, row_dims)
@@ -236,8 +205,7 @@ fn deepseek_v41_items(
                 "{PREFIX} image {index} has a {height}x{width} grid but {count} patches"
             ));
         }
-        // SGLang writes the items' embeddings over the placeholders in prompt
-        // order, so the ranges must be in prompt order and must not overlap.
+        // SGLang fills in prompt order. Ranges must increase without overlap and may be adjacent.
         if let Some(previous) = previous_last.filter(|&previous| first <= previous) {
             return Err(format!(
                 "{PREFIX} image {index}'s placeholder {first}..={last} does not start after \
@@ -284,8 +252,7 @@ fn deepseek_v41_items(
     Ok(items)
 }
 
-/// An integer tensor's values, as the Router writes its grids (`int64`, or
-/// `uint32`).
+/// The Router writes grids as `int64` or `uint32`.
 fn ints(tensors: &BTreeMap<String, SglangWireTensor>, name: &str) -> Result<Vec<u64>, String> {
     let tensor = tensors
         .get(name)
@@ -316,8 +283,7 @@ fn ints(tensors: &BTreeMap<String, SglangWireTensor>, name: &str) -> Result<Vec<
     }
 }
 
-/// A 0-d `int64` tensor: the scheduler reads it with `int(item.n_vit_h)`, as
-/// it reads the plain integer SGLang's own processor stores.
+/// The scheduler reads a scalar tensor with `int(item.n_vit_h)`, like a native integer.
 fn scalar(value: u64) -> SglangWireTensor {
     SglangWireTensor {
         dtype: "int64".to_string(),
@@ -350,10 +316,8 @@ mod tests {
         test_support::connected_pair_declaring,
     };
 
-    /// Two images: a 2x3 and a 1x2 patch grid, 6 + 2 patches of 3x2x2 floats,
-    /// filling token spans of 5 and 4 positions in a 12-token prompt. The
-    /// served model takes 2x2 patches and merges 2x2 of them per token
-    /// (`VISION`): the grids make 1*(2+1)+2 = 5 and 1*(1+1)+2 = 4 tokens.
+    /// `VISION` merges 2x2 patches per token. With line breaks and delimiters,
+    /// these grids need `1*(2+1)+2 = 5` and `1*(1+1)+2 = 4` positions.
     const GRIDS: [(i64, i64); 2] = [(2, 3), (1, 2)];
     const PATCHES: [i64; 2] = [6, 2];
     const SPANS: [(u32, u32); 2] = [(1, 5), (7, 4)];
@@ -364,7 +328,6 @@ mod tests {
         downsample_ratio: 2,
     };
 
-    /// The batch alone, translated for the served model `VISION`.
     fn translate(batch: sglang_proto::MultimodalInputs) -> Result<SglangWireMmInputs, String> {
         translate_sglang_multimodal(
             batch,
@@ -376,7 +339,6 @@ mod tests {
         )
     }
 
-    /// `batch` with `rows` patch rows of zeros, each of `row_shape`.
     fn with_pixel_rows(
         mut batch: sglang_proto::MultimodalInputs,
         rows: u32,
@@ -406,8 +368,6 @@ mod tests {
         )
     }
 
-    /// A V4.1 image batch as the Router assembles it: every float of patch
-    /// row `i` is `i`.
     fn v41_batch(
         grids: &[(i64, i64)],
         patches: &[i64],
@@ -446,7 +406,6 @@ mod tests {
         }
     }
 
-    /// A video batch, the primary batch of a mixed request.
     fn video_batch() -> sglang_proto::MultimodalInputs {
         sglang_proto::MultimodalInputs {
             modalities: vec!["video".to_string()],
@@ -460,7 +419,6 @@ mod tests {
         }
     }
 
-    /// A generate request of `PROMPT_LEN` tokens carrying `batch`.
     fn generate_request(batch: sglang_proto::MultimodalInputs) -> sglang_proto::GenerateRequest {
         sglang_proto::GenerateRequest {
             request_id: "v41".into(),
@@ -480,8 +438,6 @@ mod tests {
         i64::from_le_bytes(bytes.as_ref().try_into().unwrap())
     }
 
-    /// Each image's patches, span and grid make one item SGLang's V4.1 model
-    /// can encode; the feature bytes are views of the request's, not copies.
     #[test]
     fn each_image_is_its_own_item() {
         let batch = v41_batch(&GRIDS, &PATCHES, &SPANS);
@@ -521,8 +477,6 @@ mod tests {
         }
     }
 
-    /// A batch whose grids, patch counts, token counts and placeholders
-    /// disagree never reaches the scheduler.
     #[test]
     fn counts_that_disagree_are_refused() {
         let refused = |batch: sglang_proto::MultimodalInputs, needle: &str| {
@@ -587,10 +541,6 @@ mod tests {
         );
     }
 
-    /// SGLang writes the items' embeddings over the placeholders in prompt
-    /// order: a shared position, or a range before the one of the image
-    /// ahead of it, would put one image's embeddings on another's positions.
-    /// A range may start right after the one before it ends.
     #[test]
     fn placeholders_out_of_prompt_order_are_refused() {
         for (spans, needle) in [
@@ -617,8 +567,6 @@ mod tests {
         assert_eq!(offsets, [&Some(vec![(1, 5)]), &Some(vec![(6, 9)])]);
     }
 
-    /// SGLang's V4.1 patch embedding takes rows of 3 x patch_size x
-    /// patch_size values and fails on any other width, in the scheduler.
     #[test]
     fn patch_rows_must_fit_the_models_patches() {
         for (row_shape, values) in [(&[3, 2, 3][..], 18), (&[1][..], 1)] {
@@ -634,10 +582,7 @@ mod tests {
         }
     }
 
-    /// SGLang sizes an image's embedding from its grid alone. A span of
-    /// another length is refused, also when the token counts agree with the
-    /// spans or are absent. A 1x1 grid makes a start, one token, a newline
-    /// and an end.
+    /// The grid alone sizes embeddings even if token counts match the spans or are absent.
     #[test]
     fn span_length_must_match_the_grid() {
         let twins = with_pixel_rows(
@@ -659,9 +604,6 @@ mod tests {
         assert_eq!(output.mm_items[0].offsets, Some(vec![(2, 5)]));
     }
 
-    /// Without the served model's geometry (its scheduler declared none: it
-    /// serves another model, or its plugin predates the two fields) the width
-    /// and grid checks are skipped.
     #[test]
     fn without_the_models_vision_its_checks_are_skipped() {
         let batch = with_pixel_rows(
@@ -675,8 +617,6 @@ mod tests {
         assert_eq!(output.mm_items.len(), 2);
     }
 
-    /// The geometry is what the scheduler declared at its handshake: both
-    /// values, each above zero; none when one is missing or zero.
     #[test]
     fn the_models_vision_is_what_the_scheduler_declared() {
         let declared = |patch_size, downsample_ratio| {
@@ -708,8 +648,6 @@ mod tests {
         }
     }
 
-    /// A connection's geometry is the one every rank declared: none when two
-    /// ranks declare different values, or one declares none.
     #[test]
     fn the_connections_vision_is_what_every_rank_declared() {
         let vision_of = |declared: &[Option<(u64, u64)>]| {
@@ -740,11 +678,7 @@ mod tests {
         }
     }
 
-    /// The geometry a batch is checked against is the scheduler's own,
-    /// whatever the model id is (here not a local directory): a scheduler
-    /// that declared 2x2 patches has a batch of wider rows refused before it
-    /// is sent, and a fitting batch sent on as two items; a scheduler that
-    /// declared nothing has the wider rows sent on.
+    /// Only the handshake determines geometry, even when the model ID is not a local directory.
     #[tokio::test]
     async fn a_batch_is_checked_against_the_geometry_its_scheduler_declared() {
         let request = generate_request;
@@ -785,9 +719,6 @@ mod tests {
         }
     }
 
-    /// Ranks that declare different geometry leave a batch's rows and spans
-    /// unchecked, whichever rank takes it: rows the first rank's patches do
-    /// not take are sent on, here to the second rank, which declared nothing.
     #[tokio::test]
     async fn ranks_that_declare_different_geometry_skip_the_geometry_checks() {
         let dir = tempfile::tempdir().unwrap();
@@ -796,7 +727,7 @@ mod tests {
         let declared = EngineCoreReadyResponse {
             vision_patch_size: Some(2),
             vision_downsample_ratio: Some(2),
-            ..default_ready_response()
+            ..engine_zmq_client::mock_engine::sglang_ready_response()
         };
         let (client, _first, second) = tokio::join!(
             ZmqEngineClient::connect(
@@ -813,7 +744,7 @@ mod tests {
             connect_to_frontend(
                 &handshake,
                 EngineId::from_engine_index(1),
-                default_ready_response()
+                engine_zmq_client::mock_engine::sglang_ready_response()
             ),
         );
         let client = client.expect("adapter connect");
@@ -829,9 +760,6 @@ mod tests {
         assert_eq!(wire.mm_inputs.expect("the items").mm_items.len(), 2);
     }
 
-    /// A patch row holds at least one value. A pixel tensor with a row
-    /// dimension of zero is refused when the model's geometry is not known,
-    /// where an empty tensor would otherwise reach the scheduler.
     #[test]
     fn patch_rows_without_values_are_refused() {
         for row_shape in [&[0][..], &[3, 0, 2]] {
@@ -850,10 +778,6 @@ mod tests {
         }
     }
 
-    /// Only an image batch is cut into V4.1 items. A batch that carries
-    /// `vit_grid` under the video label would go on as a video item, which
-    /// SGLang's V4.1 model has no embedder for, so it is refused: alone, and
-    /// as the extra batch after an image batch.
     #[test]
     fn a_grid_on_a_video_batch_is_refused() {
         let mut video = v41_batch(&GRIDS, &PATCHES, &SPANS);
@@ -874,10 +798,6 @@ mod tests {
         assert!(error.contains(needle), "{error:?}");
     }
 
-    /// SGLang pads the image positions only when the request names the image
-    /// token id. Without it the model finds no position for the items'
-    /// embeddings and fails in the scheduler, so the batch is refused. A
-    /// batch without `vit_grid` is sent on without one, as before.
     #[test]
     fn a_batch_without_its_image_token_id_is_refused() {
         let mut batch = v41_batch(&GRIDS, &PATCHES, &SPANS);
@@ -885,7 +805,6 @@ mod tests {
         let needle = "DeepSeek-V4.1 image batch: no im_token_id";
         let error = translate(batch.clone()).unwrap_err();
         assert!(error.contains(needle), "{error:?}");
-        // Also as the extra batch of a mixed request, after a video batch.
         let extras = vec![batch.clone()];
         let error = translate_sglang_multimodal(
             video_batch(),
@@ -902,9 +821,7 @@ mod tests {
         assert_eq!((output.mm_items.len(), output.im_token_id), (1, None));
     }
 
-    /// Empty grids make no items. Refused alone, and refused, not a panic,
-    /// as the extra batch after a video batch, where the caller reads the
-    /// first item of each batch.
+    /// The mixed request path reads the first item of each batch, so an empty one could panic.
     #[test]
     fn a_batch_without_images_is_refused() {
         let empty = v41_batch(&[], &[], &[]);
@@ -925,8 +842,6 @@ mod tests {
         assert!(error.contains("no images"), "{error:?}");
     }
 
-    /// The token counts are optional, as in the Python servicer; a batch hash
-    /// is not passed on to items it no longer names.
     #[test]
     fn without_token_counts_or_with_a_batch_hash_the_items_are_the_same() {
         let mut batch = v41_batch(&GRIDS, &PATCHES, &SPANS);
@@ -937,9 +852,6 @@ mod tests {
         assert!(output.mm_items.iter().all(|item| item.hash.is_none()));
     }
 
-    /// A batch without `vit_grid` stays one item: a Qwen-style
-    /// `image_grid_thw`, or GLM-5.3 Flash's, which carries `patches_per_image`
-    /// as well.
     #[test]
     fn other_families_keep_one_item_per_batch() {
         let qwen = [(

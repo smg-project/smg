@@ -1,5 +1,4 @@
-//! The cases of a pair's frame that names its worker through the deciding
-//! threads: the later decode it states, and the decode call behind it.
+//! The decode profile in force at call time determines whether the call's own number matters.
 
 use std::{sync::atomic::Ordering, time::Duration};
 
@@ -19,22 +18,17 @@ use crate::{
     tracking::lease::{LeaseId, Side, DISPATCH_TTL},
 };
 
-/// The preset whose profile is the plain hash ring: the one a side reads
-/// the number under.
+/// The plain hash ring reads the worker number.
 const RING: &str = "consistent_hashing";
 
-/// The stock pair of the presets `prefill` and `decode` as `generation`. A
-/// side that is the hash ring brings the view its target source.
+/// A ring on either side adds its target source to the view.
 fn pair_spec(prefill: &str, decode: &str, generation: u64) -> AppliedSpec {
     let mut document = PolicySpec::pair_presets(prefill, decode).expect("presets of this build");
     document.generation = generation;
     applied(&document)
 }
 
-/// A leader under the stock pair of two hash rings, behind one decider,
-/// over two prefills and two decodes. With the bed: the prefills and then
-/// the decodes, each side in the order of the list the bed's holder lends,
-/// the order a number counts in.
+/// Worker numbers index each role's list in the order the holder lends it.
 fn rings_bed() -> (Bed, [Vec<WorkerId>; 2]) {
     let bed = bed(Some(pair_spec(RING, RING, 1)), true, (1, 8), []);
     for (name, role) in [("p1", Role::Prefill), ("d1", Role::Decode)] {
@@ -62,22 +56,17 @@ fn rings_bed() -> (Bed, [Vec<WorkerId>; 2]) {
     (bed, listed)
 }
 
-/// `frame` with its request's worker named by `number`.
 fn naming(mut frame: proto::DecideRequest, number: u32) -> proto::DecideRequest {
     frame.named_worker = Some(number);
     frame
 }
 
-/// `frame`'s answer, handed over and decided `at` after the take: the
-/// case's clock shows that instant.
+/// The caller sets the scripted clock to `at`, the receipt offset from the election take.
 async fn asked_at(bed: &mut Bed, frame: proto::DecideRequest, at: Duration) -> proto::DecideAnswer {
     assert_eq!(bed.submit_at(frame, GATEWAY, at), None);
     bed.answer().await
 }
 
-/// A pair asked under `id` with its decode later, which names its worker
-/// by `number` where the case names one, and its prefill dispatched: the
-/// lease's id.
 async fn held_later(bed: &mut Bed, id: u8, number: Option<u32>) -> u64 {
     let frame = pair_frame(id, true);
     let frame = match number {
@@ -87,8 +76,7 @@ async fn held_later(bed: &mut Bed, id: u8, number: Option<u32>) -> u64 {
     held(bed, frame).await
 }
 
-/// A pair asked by `frame`, which states its decode later, and its prefill
-/// dispatched: the lease's id.
+/// Pass a frame with deferred decode. Returns its lease ID after prefill dispatch.
 async fn held(bed: &mut Bed, frame: proto::DecideRequest) -> u64 {
     let answer = bed.ask(frame).await;
     let lease = sides_of(&answer).first().expect("the prefill's lease").0;
@@ -99,10 +87,7 @@ async fn held(bed: &mut Bed, frame: proto::DecideRequest) -> u64 {
     lease
 }
 
-/// The stock pair of two hash rings as `generation`, stated by two
-/// bindings over a catalog that says its host keys a request by its own
-/// binding. A prompt of eight token ids or more pairs under the first,
-/// and every other request under the second.
+/// The host keys by binding. Prompts of eight or more tokens use the first binding.
 fn rings_by_size(generation: u64) -> AppliedSpec {
     let mut document = PolicySpec::pair_presets(RING, RING).expect("presets of this build");
     document.generation = generation;
@@ -117,25 +102,13 @@ fn rings_by_size(generation: u64) -> AppliedSpec {
     applied.expect("the document validates")
 }
 
-/// `frame` with a prompt of `tokens` token ids.
 fn sized(mut frame: proto::DecideRequest, tokens: u32) -> proto::DecideRequest {
     let facts = frame.facts.as_mut().expect("the case's frame has facts");
     facts.prompt_tokens = tokens;
     frame
 }
 
-/// A pair's frame that names its two workers keeps its word of its later
-/// decode. The frame's decision is held to the two workers, and its answer
-/// carries the prefill side's lease alone: the decode side is filed chosen
-/// with the one decode the request named, and books nothing. The same
-/// frame with no later decode is issued with both sides, as any pair's is.
-///
-/// The prefill is dispatched and the clock passes the dispatch deadline. A
-/// decision behind it ends the pair that was issued whole and never
-/// dispatched, and the chosen side still stands: no deadline bounds it.
-/// The decode call that names the worker is refused as one whose decode
-/// never stood chosen, and moves nothing. A dispatch that names the decode
-/// then books the side on the worker the request named.
+/// After prefill dispatch, the named decode has no dispatch deadline while chosen.
 #[tokio::test]
 async fn a_named_pairs_later_decode_stands_chosen_past_the_dispatch_deadline() {
     let (mut bed, [prefills, decodes]) = rings_bed();
@@ -187,19 +160,7 @@ async fn a_named_pairs_later_decode_stands_chosen_past_the_dispatch_deadline() {
     assert_eq!(booked(&bed, [decode]), before.map(|held| held + 1));
 }
 
-/// A decode call that names its worker is refused where the decode side of
-/// the binding in force at the call reads the number, and is judged by
-/// nothing else: not by what the pair's first frame stated, and not by the
-/// spec that decided it.
-///
-/// Under the pair of two hash rings a call whose frame leaves the number
-/// out is decided again as any pair's decode, though its pair's first
-/// frame named its worker. A call that names its worker is refused as one
-/// whose decode never stood chosen, though its pair's first frame named
-/// none, and its side stands chosen. Behind a spec whose decode side is no
-/// ring, a call that names its worker is decided again. Behind the two
-/// rings again, such a call is refused. Each refusal is counted once, at
-/// its reason.
+/// The ring refuses a numbered call and leaves the side chosen. Round robin ignores the number.
 #[tokio::test]
 async fn a_decode_call_that_names_its_worker_is_judged_by_the_spec_in_force_at_the_call() {
     let (mut bed, _) = rings_bed();
@@ -231,12 +192,7 @@ async fn a_decode_call_that_names_its_worker_is_judged_by_the_spec_in_force_at_t
     assert_eq!(counted, 2, "each refusal at its reason");
 }
 
-/// A frame that names its worker is held to the two workers at its
-/// number. A number past them sheds it, and a frame that omits the
-/// number takes a pick. A decode call states its own number. A numbered
-/// call is refused as one whose decode never stood chosen, and its side
-/// stands chosen. A call that omits the number is decided again under
-/// either binding.
+/// An out-of-range number sheds this pair. Either binding can decide an unnumbered decode again.
 #[tokio::test]
 async fn a_pairs_first_frame_and_its_decode_call_each_state_their_own_number() {
     let (mut bed, [prefills, decodes]) = rings_bed();
@@ -271,12 +227,9 @@ async fn a_pairs_first_frame_and_its_decode_call_each_state_their_own_number() {
     decided(&bed.ask(sized(call(9, third), 8)).await, third);
 }
 
-/// The plain hash ring and the rotation as `generation`, under the names
-/// `ring` and `turns`, over the catalog a stock controller serves. The
-/// view names the ring's target source. The pair's binding runs `own` on
-/// both sides and lets a request name its profile. Where `by_size`, it
-/// takes a prompt of eight token ids or more, and a second, locked binding
-/// takes every other request.
+/// The ring preset supplies the view's target source. Both sides default to `own`.
+/// The first binding allows overrides. With `by_size`, prompts below eight tokens
+/// use a second binding that locks the profile.
 fn rings_allowed(own: &str, by_size: bool, generation: u64) -> AppliedSpec {
     let mut document = PolicySpec::pair_presets(RING, RING).expect("presets of this build");
     document.generation = generation;
@@ -302,14 +255,12 @@ fn rings_allowed(own: &str, by_size: bool, generation: u64) -> AppliedSpec {
     applied.expect("the document validates")
 }
 
-/// `frame` with its request's profile named `name`.
 fn named_to(mut frame: proto::DecideRequest, name: &str) -> proto::DecideRequest {
     frame.named_profile = name.as_bytes().to_vec();
     frame
 }
 
-/// `frame` under a session key that hashes to `key`: the routing value a
-/// hash ring places it by.
+/// `key` is the ring's routing value.
 fn keyed_by(mut frame: proto::DecideRequest, key: u64) -> proto::DecideRequest {
     let facts = frame.facts.as_mut().expect("the case's frame has facts");
     facts.session_key = Some(proto::Identity {
@@ -318,7 +269,6 @@ fn keyed_by(mut frame: proto::DecideRequest, key: u64) -> proto::DecideRequest {
     frame
 }
 
-/// The reason `answer` is `Busy` under, and `None` for a decision.
 fn refusal(answer: &proto::DecideAnswer) -> Option<Reason> {
     match &answer.answer {
         Some(Answer::Busy(busy)) => Some(busy.reason()),
@@ -326,31 +276,13 @@ fn refusal(answer: &proto::DecideAnswer) -> Option<Reason> {
     }
 }
 
-/// A decode call that names a profile is judged under that profile, as its
-/// pair's first frame was decided under it: under a spec that matches by
-/// the model alone, and under one whose pair bindings ask a prompt's size.
-///
-/// The binding's own profile takes turns and reads no number. A pair that
-/// names the plain hash ring and its worker is held to the two workers at
-/// its number, and its decode side is filed chosen on the decode it named:
-/// here a decode its routing value does not own. Its decode call states
-/// the name and the number again. It is refused as one whose decode never
-/// stood chosen, and the side stands on that decode: a call decided again
-/// would move it to the routing value's owner. A call that names no
-/// profile goes by the binding's own, and is decided again.
-///
-/// Under a binding whose own profile is the ring, a call that names the
-/// rotation is decided again: the profile that decides it reads no number.
-/// One that names no profile is refused, as under any spec of two rings.
+/// A permitted override controls whether the decode call reads the number.
 #[tokio::test]
 async fn a_decode_call_that_names_a_profile_is_judged_under_that_profile() {
     for by_size in [false, true] {
         let (mut bed, [_, decodes]) = rings_bed();
         let turns = rings_allowed("turns", by_size, 2);
         bed.store.apply(turns).expect("a later generation");
-        // The case's frames, each under an id of its own: a long prompt
-        // under one routing value, a pair's first frame or the decode call
-        // of `lease`.
         let mut asked = 0_u8;
         let mut pair = |later: bool, lease: Option<u64>| {
             asked += 1;
@@ -360,8 +292,7 @@ async fn a_decode_call_that_names_a_profile_is_judged_under_that_profile() {
             };
             keyed_by(sized(frame, 8), 17)
         };
-        // The decode the routing value owns under the ring, and the number
-        // of one it does not own.
+        // Choose a non-owner so a second ring decision would visibly move the decode.
         let owned = bed.ask(named_to(pair(false, None), "ring")).await;
         let owner = pair_of(&owned).0[0].1.expect("a pair's decode");
         let number = decodes.iter().position(|decode| decode.0 != owner);

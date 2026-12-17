@@ -4,6 +4,7 @@ use serde_json::json;
 
 use super::*;
 use crate::bed::{
+    controller::Controller,
     tests::{bed_of, writing},
     topology::WorkerPlace,
 };
@@ -60,6 +61,31 @@ fn a_workers_load_is_the_sum_over_the_ranks_of_its_last_report() {
 }
 
 #[test]
+fn a_grpc_workers_load_is_read_from_its_push_alone() {
+    let read = |mode: &str, version: &str| {
+        let list = json!({ "workers": [{
+            "url": "http://127.0.0.1:7001", "connection_mode": mode,
+            "engine_load": { "version": version, "loads": [{ "num_waiting_reqs": 5 }] },
+        }] });
+        load_of(&list, "http://127.0.0.1:7001").map(|load| load.waiting)
+    };
+    // (the worker's wire, the version of its last report, the read)
+    let cases = [
+        ("grpc", "pushed", Some(5)),
+        ("grpc", "mock", None),
+        ("http", "mock", Some(5)),
+        ("http", "pushed", Some(5)),
+    ];
+    for (mode, version, want) in cases {
+        assert_eq!(
+            read(mode, version),
+            want,
+            "{mode} worker, `{version}` report"
+        );
+    }
+}
+
+#[test]
 fn a_gateways_command_holds_one_attempt_where_its_cell_leaves_requests_to_it_open() {
     let bed = bed_of(&[("only", "http://127.0.0.1:7001")]);
     // The words of the gateway's command behind the harness's fixed ones,
@@ -110,7 +136,11 @@ expect: [{{ answers: {{ of: read, status: 200 }} }}]
 #[test]
 fn a_gateway_under_the_controller_dials_it_and_is_given_no_worker() {
     let mut bed = bed_of(&[("only", "http://127.0.0.1:7001")]);
-    bed.controller = Some("127.0.0.1:7200".to_string());
+    bed.controller = Some(Controller {
+        name: "lead".to_string(),
+        address: "127.0.0.1:7200".to_string(),
+        metrics: "http://127.0.0.1:7203/metrics".to_string(),
+    });
     let text = "
 shows: A cell.
 workers: [{ name: only }]
@@ -150,6 +180,18 @@ fn a_gateway_is_reached_by_its_name_and_the_first_one_where_none_is_named() {
     assert_eq!(
         bed.metrics_page(Some("g2")).unwrap(),
         "http://127.0.0.1:7003/metrics"
+    );
+    assert_eq!(bed.gateway_names(), ["g1", "g2"]);
+    assert_eq!(bed.controller_name(), None);
+    bed.controller = Some(Controller {
+        name: "lead".to_string(),
+        address: "127.0.0.1:7200".to_string(),
+        metrics: "http://127.0.0.1:7203/metrics".to_string(),
+    });
+    assert_eq!(bed.controller_name(), Some("lead"));
+    assert_eq!(
+        bed.metrics_page(Some("lead")).unwrap(),
+        "http://127.0.0.1:7203/metrics"
     );
     // A name that no gateway carries, and a bed with no gateway.
     let gone = bed.metrics_page(Some("g3")).unwrap_err().to_string();

@@ -53,7 +53,7 @@
 //! `(frames, 3, H, W)` with `video_num_patches`, the sampled `frames_indices`
 //! and `frame_duration_ms`.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, sync::Arc};
 
 use image::DynamicImage;
 use ndarray::{Array2, ArrayD, IxDyn};
@@ -61,8 +61,11 @@ use serde_json::{json, Value};
 
 use crate::{
     buffer_pool,
-    encoder_inputs::{write_floats, EncoderDtype, EncoderInput, ModelSpecificValue, PixelNorm},
+    encoder_inputs::{
+        f32_to_bf16_bits, write_floats, EncoderDtype, EncoderInput, ModelSpecificValue, PixelNorm,
+    },
     media::video_max_decoded_bytes,
+    pixel_convert::WireWriter,
     types::{RgbFrameRef, VideoSamplingInfo},
     vision::{
         preprocessor_config::PreProcessorConfig,
@@ -70,6 +73,7 @@ use crate::{
             PreprocessedEncoderInputs, VideoClipOptions, VisionPreProcessor,
             VisionPreprocessingContext,
         },
+        rgb_runs::RgbSplitter,
         scratch,
         transforms::{
             resize_bicubic_torch_aa_f32, rgb_bytes, torch_bicubic_source, TorchAaBicubicWeights,
@@ -548,11 +552,353 @@ impl Resized<'_> {
     }
 }
 
+/// The `bfloat16` wire writer for a kept-grid image normalized by `mean` and
+/// `std`, where a [`PixelNorm`] produces the same `bfloat16` words as
+/// `(x / 255 - mean) / std` for every byte of every channel (3 x 256 values).
+/// Returns `None` where no exact match holds, so the caller keeps the `f32`
+/// normalization walk.
+fn kept_bf16_writer(mean: [f64; 3], std: [f64; 3]) -> Option<WireWriter> {
+    let mean = mean.map(|m| m as f32);
+    let std = std.map(|s| s as f32);
+    let reference: [[u16; 256]; 3] = std::array::from_fn(|channel| {
+        std::array::from_fn(|value| {
+            f32_to_bf16_bits((value as f32 / 255.0 - mean[channel]) / std[channel])
+        })
+    });
+    let packed = PixelNorm {
+        scale: 1.0,
+        offset: mean.map(|m| m * 255.0),
+        divisor: std.map(|s| s * 255.0),
+        channel_block: PATCH_SIZE * PATCH_SIZE,
+    };
+    let scaled = PixelNorm {
+        scale: 1.0 / 255.0,
+        offset: mean,
+        divisor: std,
+        channel_block: PATCH_SIZE * PATCH_SIZE,
+    };
+    for norm in [packed, scaled] {
+        let matches = norm
+            .table_f32()
+            .map(|channel| channel.map(f32_to_bf16_bits))
+            == reference;
+        if matches {
+            return WireWriter::new(&norm, EncoderDtype::BFloat16);
+        }
+    }
+    None
+}
+
+/// Writes a kept-grid RGB image's `PATCH_SIZE x PATCH_SIZE` patches directly
+/// into `runs` as `bfloat16` words using `writer`: each patch is split into
+/// three contiguous `PATCH_SIZE x PATCH_SIZE` channel planes on the stack with
+/// [`RgbSplitter::split_rows`], then each plane is converted by
+/// [`WireWriter::write_run`]. Refuses a source whose length does not match
+/// `width x height x 3`, or a `runs` iterator shorter than the image's patches.
+///
+/// `#[inline(never)]`: keeps the stack planes and patch loop out of
+/// [`NemotronOmniProcessor::preprocess_into_wire`], which resized images and
+/// `float32` requests share.
+#[inline(never)]
+fn write_kept_bf16_patches(
+    raw: &[u8],
+    (width, height): (usize, usize),
+    cols: usize,
+    runs: &mut std::slice::ChunksExactMut<'_, u8>,
+    writer: &WireWriter,
+    planned_values: usize,
+) -> Result<(), TransformError> {
+    debug_assert_eq!(
+        width,
+        cols * PATCH_SIZE,
+        "a kept image is its grid's width: its strips would be cut across patches"
+    );
+    debug_assert_eq!(
+        height % PATCH_SIZE,
+        0,
+        "a kept image is its grid's height: its last rows would be left out of every patch"
+    );
+    torch_bicubic_source(raw, width, height)?;
+    const PLANE_BYTES: usize = PATCH_SIZE * PATCH_SIZE * 2;
+    let splitter = RgbSplitter::detect();
+    let mut planes = [[0_u8; PATCH_SIZE * PATCH_SIZE]; 3];
+    for strip in raw.chunks_exact(PATCH_SIZE * width * 3) {
+        for j in 0..cols {
+            let Some(run) = runs.next() else {
+                return Err(TransformError::ShapeError(format!(
+                    "more Nemotron-H Omni patch values than the {planned_values} planned"
+                )));
+            };
+            debug_assert_eq!(run.len(), 3 * PLANE_BYTES);
+            let first = j * PATCH_SIZE * 3;
+            let end = ((PATCH_SIZE - 1) * width + (j + 1) * PATCH_SIZE) * 3;
+            let [r, g, b] = &mut planes;
+            splitter.split_rows(&strip[first..end], width, r, g, b, PATCH_SIZE);
+            for (channel, (plane, dst)) in planes
+                .iter()
+                .zip(run.as_chunks_mut::<PLANE_BYTES>().0)
+                .enumerate()
+            {
+                writer.write_run(dst, plane, channel);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+thread_local! {
+    /// Entries of `write_resized_bf16_patches` on this thread: one for every
+    /// resized `bfloat16` image the direct strip road writes.
+    static RESIZED_BF16_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// `RESIZED_BF16_ENTRIES` on this thread; 0 off x86-64, where the resized
+/// `bfloat16` road does not exist.
+#[cfg(test)]
+fn resized_bf16_entries() -> usize {
+    #[cfg(target_arch = "x86_64")]
+    {
+        RESIZED_BF16_ENTRIES.get()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        0
+    }
+}
+
+/// Resizes `raw` on `weights` and writes its `PATCH_SIZE x PATCH_SIZE`
+/// normalized `bfloat16` patches straight into `runs`, without an intermediate
+/// float patch buffer: one AVX2 strip call per `PATCH_SIZE` output rows
+/// deinterleaves RGB floats, applies `(x / 255 - mean) / std` in exact `f32`
+/// order, rounds to `bfloat16` (ties to even), and stores each channel row as
+/// one 32-byte vector directly into the wire.
+///
+/// `#[inline(never)]`: keeps the resized `bfloat16` path out of
+/// [`NemotronOmniProcessor::preprocess_into_wire`], leaving `float32`,
+/// kept-grid, reference-layout, and non-AVX2 callers on the base code.
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+fn write_resized_bf16_patches(
+    raw: &[u8],
+    weights: &TorchAaBicubicWeights,
+    cols: usize,
+    runs: &mut std::slice::ChunksExactMut<'_, u8>,
+    planned_values: usize,
+) -> Result<(), TransformError> {
+    #[cfg(test)]
+    RESIZED_BF16_ENTRIES.set(RESIZED_BF16_ENTRIES.get() + 1);
+    let mut short = false;
+    weights.resize_strips(raw, PATCH_SIZE, |strip: &[f32]| {
+        if !avx2::write_resized_bf16_strip(strip, cols, runs) {
+            short = true;
+        }
+    })?;
+    if short {
+        return Err(TransformError::ShapeError(format!(
+            "more Nemotron-H Omni patch values than the {planned_values} planned"
+        )));
+    }
+    Ok(())
+}
+
+/// Portable fallback for `avx2::write_resized_bf16_strip`: writes one
+/// `PATCH_SIZE`-row resized strip into `runs` as normalized `bfloat16` patch
+/// planes. Returns `false` if `strip` holds fewer than
+/// `PATCH_SIZE * cols * PATCH_SIZE` pixels, if `runs` runs out before `cols`
+/// patches, or if a run is shorter than one patch (`3 * PATCH_SIZE^2 * 2`
+/// bytes); `write_resized_bf16_patches` turns all three into a `ShapeError`.
+#[cfg(target_arch = "x86_64")]
+fn write_resized_bf16_strip_scalar(
+    strip: &[f32],
+    cols: usize,
+    runs: &mut std::slice::ChunksExactMut<'_, u8>,
+) -> bool {
+    const PLANE_BYTES: usize = PATCH_SIZE * PATCH_SIZE * 2;
+    const ROW_BYTES: usize = PATCH_SIZE * 2;
+    let out_w = cols * PATCH_SIZE;
+    let (pixels, _) = strip.as_chunks::<3>();
+    if pixels.len() < PATCH_SIZE * out_w {
+        return false;
+    }
+    let mean = CLIP_MEAN.map(|m| m as f32);
+    let std = CLIP_STD.map(|s| s as f32);
+    for j in 0..cols {
+        let Some(run) = runs.next() else {
+            return false;
+        };
+        let Some((planes, _)) = run
+            .get_mut(..3 * PLANE_BYTES)
+            .map(|r| r.as_chunks_mut::<PLANE_BYTES>())
+        else {
+            return false;
+        };
+        for (c, plane) in planes.iter_mut().enumerate() {
+            for (dy, dst_row) in plane.as_chunks_mut::<ROW_BYTES>().0.iter_mut().enumerate() {
+                let row = &pixels[dy * out_w + j * PATCH_SIZE..][..PATCH_SIZE];
+                let block = normalized_block(row, c, mean[c], std[c]);
+                for (dst, &v) in dst_row.as_chunks_mut::<2>().0.iter_mut().zip(&block) {
+                    *dst = f32_to_bf16_bits(v).to_le_bytes();
+                }
+            }
+        }
+    }
+    true
+}
+
+#[cfg(target_arch = "x86_64")]
+#[cfg_attr(
+    target_feature = "avx2",
+    expect(
+        dead_code,
+        reason = "a build with AVX2 enabled globally runs the plain path via kernel_or_plain!"
+    )
+)]
+mod avx2 {
+    use core::arch::x86_64::{
+        __m256, __m256i, _mm256_add_epi32, _mm256_and_si256, _mm256_castps_si256, _mm256_div_ps,
+        _mm256_packus_epi32, _mm256_permute2f128_ps, _mm256_permute4x64_epi64, _mm256_set1_epi32,
+        _mm256_set1_ps, _mm256_shuffle_ps, _mm256_srli_epi32, _mm256_sub_ps,
+    };
+
+    use super::{CLIP_MEAN, CLIP_STD, PATCH_SIZE};
+
+    /// Dispatches one `PATCH_SIZE`-row resized strip to the AVX2 direct-to-wire
+    /// writer, or to the portable writer when compiled without runtime AVX2
+    /// dispatch.
+    #[multiversion::multiversion(targets("x86_64+avx2"))]
+    pub(super) fn write_resized_bf16_strip(
+        strip: &[f32],
+        cols: usize,
+        runs: &mut std::slice::ChunksExactMut<'_, u8>,
+    ) -> bool {
+        crate::vision::rgb_runs::avx2::kernel_or_plain!(
+            write_resized_bf16_strip_avx2(strip, cols, runs),
+            super::write_resized_bf16_strip_scalar(strip, cols, runs)
+        )
+    }
+
+    /// Deinterleaves eight consecutive `[f32; 3]` RGB pixels into three
+    /// 8-lane channel vectors `[R, G, B]`.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn deinterleave_8_rgb_avx2(half: &[[f32; 3]; 8]) -> [__m256; 3] {
+        let [v0, v1, v2]: [__m256; 3] = bytemuck::must_cast(*half);
+        let p0 = _mm256_permute2f128_ps::<0x30>(v0, v1);
+        let p1 = _mm256_permute2f128_ps::<0x21>(v0, v2);
+        let p2 = _mm256_permute2f128_ps::<0x30>(v1, v2);
+        let t0 = _mm256_shuffle_ps::<0b10_01_11_10>(p1, p2);
+        let t1 = _mm256_shuffle_ps::<0b01_00_10_01>(p0, p1);
+        [
+            _mm256_shuffle_ps::<0b10_00_11_00>(p0, t0),
+            _mm256_shuffle_ps::<0b11_01_10_00>(t1, t0),
+            _mm256_shuffle_ps::<0b11_00_11_01>(t1, p2),
+        ]
+    }
+
+    /// Normalizes `[R, G, B]` in exact `(x / 255 - mean) / std` `f32` order,
+    /// rounds ties-to-even to `bfloat16`, and logically shifts right by 16 so
+    /// every signed `i32` lane lies in `0..=0xFFFF`; that guarantees the
+    /// downstream `_mm256_packus_epi32` is lossless (an arithmetic shift would
+    /// produce negative lanes for values below `255 * mean`, which `packus`
+    /// would saturate to `0x0000`).
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn norm_to_bf16_u32_avx2(chans: [__m256; 3]) -> [__m256i; 3] {
+        let inv_scale = _mm256_set1_ps(255.0);
+        let c7fff = _mm256_set1_epi32(0x7fff);
+        let ones = _mm256_set1_epi32(1);
+        let mean = CLIP_MEAN.map(|m| _mm256_set1_ps(m as f32));
+        let std = CLIP_STD.map(|s| _mm256_set1_ps(s as f32));
+        let s0 = _mm256_div_ps(chans[0], inv_scale);
+        let s1 = _mm256_div_ps(chans[1], inv_scale);
+        let s2 = _mm256_div_ps(chans[2], inv_scale);
+        let n0 = _mm256_div_ps(_mm256_sub_ps(s0, mean[0]), std[0]);
+        let n1 = _mm256_div_ps(_mm256_sub_ps(s1, mean[1]), std[1]);
+        let n2 = _mm256_div_ps(_mm256_sub_ps(s2, mean[2]), std[2]);
+        [n0, n1, n2].map(|n| {
+            let bits = _mm256_castps_si256(n);
+            let bias =
+                _mm256_add_epi32(c7fff, _mm256_and_si256(_mm256_srli_epi32::<16>(bits), ones));
+            _mm256_srli_epi32::<16>(_mm256_add_epi32(bits, bias))
+        })
+    }
+
+    /// AVX2 direct-to-wire writer for one `PATCH_SIZE`-row resized strip:
+    /// packs each channel row's two 8-lane `0..=0xFFFF` vectors losslessly
+    /// with `_mm256_packus_epi32` (guaranteed non-negative by the logical
+    /// shift in [`norm_to_bf16_u32_avx2`]) and `_mm256_permute4x64_epi64`.
+    /// Returns `false` if `strip` has fewer than
+    /// `PATCH_SIZE * cols * PATCH_SIZE` pixels, if `runs` runs out before
+    /// `cols` patches, or if a run is shorter than one patch.
+    #[target_feature(enable = "avx2")]
+    fn write_resized_bf16_strip_avx2(
+        strip: &[f32],
+        cols: usize,
+        runs: &mut std::slice::ChunksExactMut<'_, u8>,
+    ) -> bool {
+        const PLANE_BYTES: usize = PATCH_SIZE * PATCH_SIZE * 2;
+        const ROW_BYTES: usize = PATCH_SIZE * 2;
+        let out_w = cols * PATCH_SIZE;
+        let (pixels, _) = strip.as_chunks::<3>();
+        let Some(pixels) = pixels.get(..PATCH_SIZE * out_w) else {
+            return false;
+        };
+
+        for j in 0..cols {
+            let Some(run) = runs.next() else {
+                return false;
+            };
+            let Some([p_r, p_g, p_b]) = run
+                .get_mut(..3 * PLANE_BYTES)
+                .and_then(|r| r.as_chunks_mut::<PLANE_BYTES>().0.first_chunk_mut::<3>())
+            else {
+                return false;
+            };
+            let (r_rows, _) = p_r.as_chunks_mut::<ROW_BYTES>();
+            let (g_rows, _) = p_g.as_chunks_mut::<ROW_BYTES>();
+            let (b_rows, _) = p_b.as_chunks_mut::<ROW_BYTES>();
+            let col_off = j * PATCH_SIZE;
+            for (dy, ((dst_r, dst_g), dst_b)) in r_rows
+                .iter_mut()
+                .zip(g_rows.iter_mut())
+                .zip(b_rows.iter_mut())
+                .enumerate()
+            {
+                let row_start = dy * out_w + col_off;
+                let Some([h0, h1]) = pixels
+                    .get(row_start..row_start + PATCH_SIZE)
+                    .and_then(|r| r.as_chunks::<8>().0.first_chunk::<2>())
+                else {
+                    return false;
+                };
+                let lo = norm_to_bf16_u32_avx2(deinterleave_8_rgb_avx2(h0));
+                let hi = norm_to_bf16_u32_avx2(deinterleave_8_rgb_avx2(h1));
+                *dst_r = bytemuck::must_cast(_mm256_permute4x64_epi64::<0xD8>(
+                    _mm256_packus_epi32(lo[0], hi[0]),
+                ));
+                *dst_g = bytemuck::must_cast(_mm256_permute4x64_epi64::<0xD8>(
+                    _mm256_packus_epi32(lo[1], hi[1]),
+                ));
+                *dst_b = bytemuck::must_cast(_mm256_permute4x64_epi64::<0xD8>(
+                    _mm256_packus_epi32(lo[2], hi[2]),
+                ));
+            }
+        }
+        true
+    }
+}
+
 /// C-RADIO image and video preprocessor for the Nemotron VL / Omni family.
 #[derive(Debug, Clone)]
 pub struct NemotronOmniProcessor {
     geometry: NemotronGeometry,
     layout: Layout,
+    /// The `bfloat16` wire writer for a kept-grid image in the packed layout,
+    /// built once from `CLIP_MEAN` and `CLIP_STD`, the constants the packed
+    /// walk reads. `None` for the reference layout (which has no one-pass wire)
+    /// or where no exact [`PixelNorm`] matches.
+    kept_bf16: Option<Arc<WireWriter>>,
 }
 
 impl Default for NemotronOmniProcessor {
@@ -566,23 +912,26 @@ impl NemotronOmniProcessor {
     /// for that checkpoint's 16-pixel patch, so the geometry is not a
     /// parameter.
     pub fn new() -> Self {
-        Self {
-            geometry: NemotronGeometry {
-                patch_size: PATCH_SIZE,
-                downsample_ratio: 0.5,
-                image_size: 512,
-                use_thumbnail: true,
-                norm_mean: CLIP_MEAN,
-                norm_std: CLIP_STD,
-                dynamic: Some((MIN_NUM_PATCHES, MAX_NUM_PATCHES)),
-                video_frame_size: VideoFrameSize::Patches {
-                    patches: VIDEO_TARGET_PATCHES,
-                    keep_aspect: true,
-                },
-                video_temporal_patch_size: VIDEO_TEMPORAL_PATCH_SIZE,
-                max_num_tiles: DEFAULT_MAX_NUM_TILES,
+        let geometry = NemotronGeometry {
+            patch_size: PATCH_SIZE,
+            downsample_ratio: 0.5,
+            image_size: 512,
+            use_thumbnail: true,
+            norm_mean: CLIP_MEAN,
+            norm_std: CLIP_STD,
+            dynamic: Some((MIN_NUM_PATCHES, MAX_NUM_PATCHES)),
+            video_frame_size: VideoFrameSize::Patches {
+                patches: VIDEO_TARGET_PATCHES,
+                keep_aspect: true,
             },
+            video_temporal_patch_size: VIDEO_TEMPORAL_PATCH_SIZE,
+            max_num_tiles: DEFAULT_MAX_NUM_TILES,
+        };
+        let kept_bf16 = kept_bf16_writer(CLIP_MEAN, CLIP_STD).map(Arc::new);
+        Self {
+            geometry,
             layout: Layout::Packed,
+            kept_bf16,
         }
     }
 
@@ -591,6 +940,7 @@ impl NemotronOmniProcessor {
         Self {
             geometry,
             layout: Layout::Reference,
+            kept_bf16: None,
         }
     }
 
@@ -1373,11 +1723,17 @@ impl NemotronOmniProcessor {
     }
 
     /// Packed: [`VisionPreProcessor::preprocess`] written once in `dtype`
-    /// (`bfloat16` or `float32`) into a pooled wire: each patch's normalized values go
-    /// through [`write_floats`] as one run, so every word is the one the float
-    /// tensor written in `dtype` holds, and no float tensor is made. The batch
-    /// is planned as [`preprocess`](VisionPreProcessor::preprocess) plans it,
-    /// with no token budget.
+    /// (`bfloat16` or `float32`) into a pooled wire: a kept-grid image in
+    /// `bfloat16` writes its patches straight from pixel bytes through
+    /// [`write_kept_bf16_patches`] where the processor holds an exact wire
+    /// writer; a resized image in `bfloat16` on an x86-64 host with AVX2
+    /// writes its resized strips straight into the wire through
+    /// `write_resized_bf16_patches`; other resized images and `float32`
+    /// requests send each patch's normalized floats through [`write_floats`],
+    /// so every word is the one the float tensor written in `dtype` holds, and
+    /// no float tensor is made. The batch is planned as
+    /// [`preprocess`](VisionPreProcessor::preprocess) plans it, with no token
+    /// budget.
     fn preprocess_into_wire(
         &self,
         images: &[&DynamicImage],
@@ -1409,11 +1765,30 @@ impl NemotronOmniProcessor {
         for (image, &(rows, cols)) in images.iter().zip(&grids) {
             let (width, height, raw) = Self::rgb_on_white(image);
             let size = (width as u32, height as u32);
+            let kept = Self::keeps_grid(size.0, size.1, rows, cols);
+            if kept && dtype == EncoderDtype::BFloat16 {
+                if let Some(writer) = self.kept_bf16.as_deref() {
+                    write_kept_bf16_patches(
+                        &raw,
+                        (width, height),
+                        cols,
+                        &mut sink.runs,
+                        writer,
+                        values,
+                    )?;
+                    continue;
+                }
+            }
             let resize;
-            let weights = if Self::keeps_grid(size.0, size.1, rows, cols) {
+            let weights = if kept {
                 None
             } else {
                 resize = Self::patch_weights(size.0, size.1, rows, cols)?;
+                #[cfg(target_arch = "x86_64")]
+                if dtype == EncoderDtype::BFloat16 && std::arch::is_x86_feature_detected!("avx2") {
+                    write_resized_bf16_patches(&raw, &resize, cols, &mut sink.runs, values)?;
+                    continue;
+                }
                 Some(&resize)
             };
             let sink = &mut sink;
@@ -2750,6 +3125,707 @@ mod tests {
                     if message.ends_with(": its size overflows usize")),
                 "{dtype}: {wire:?}"
             );
+        }
+    }
+
+    /// Every byte value of every channel through [`kept_bf16_writer`] and
+    /// [`write_kept_bf16_patches`] writes the `bfloat16` bits of
+    /// `(x / 255 - mean) / std`, across one patch, wide and tall grids, and
+    /// sentinel-filled output; a wrong source length or a short run slice is
+    /// refused with a shape error.
+    #[test]
+    fn a_kept_grid_bfloat16_wire_writes_every_byte_value_and_edge_grid() {
+        let writer = kept_bf16_writer(CLIP_MEAN, CLIP_STD)
+            .expect("CLIP normalization reproduces every reference bfloat16 word");
+        // Every byte value 0..=255 in every channel directly through the
+        // writer, then kept grids of hashed bytes (each past one patch holds
+        // every byte value in every channel) through the patch walk.
+        let mut single = [0xAA_u8; 512];
+        let ramp: [u8; 256] = std::array::from_fn(|i| i as u8);
+        for channel in 0..3 {
+            writer.write_run(&mut single, &ramp, channel);
+            let mean = CLIP_MEAN[channel] as f32;
+            let std = CLIP_STD[channel] as f32;
+            for (value, word) in single.as_chunks::<2>().0.iter().enumerate() {
+                let expected = f32_to_bf16_bits((value as f32 / 255.0 - mean) / std).to_le_bytes();
+                assert_eq!(*word, expected, "channel {channel}, byte {value}");
+            }
+        }
+        let run_bytes = PATCH_VALUES * EncoderDtype::BFloat16.element_size();
+        for (rows, cols) in [(1, 1), (1, 7), (5, 1), (2, 2), (3, 11), (12, 2), (4, 6)] {
+            let (width, height) = (cols * PATCH_SIZE, rows * PATCH_SIZE);
+            let raw: Vec<u8> = (0..width * height * 3)
+                .map(|i| ((i as u32).wrapping_mul(2_654_435_761) >> 24) as u8)
+                .collect();
+            let expected_floats =
+                resized_patches(&raw, (width as u32, height as u32), (rows, cols));
+            let mut expected = vec![0_u8; expected_floats.len() * 2];
+            write_floats(&mut expected, &expected_floats, EncoderDtype::BFloat16);
+            let mut actual = vec![0xAA_u8; expected.len()];
+            let mut runs = actual.chunks_exact_mut(run_bytes);
+            write_kept_bf16_patches(
+                &raw,
+                (width, height),
+                cols,
+                &mut runs,
+                &writer,
+                expected_floats.len(),
+            )
+            .unwrap();
+            assert!(runs.next().is_none(), "{rows}x{cols}: every run consumed");
+            assert!(actual == expected, "{rows}x{cols} kept-grid bytes");
+        }
+        // Wrong source length refuses with torch_bicubic_source's exact message.
+        let mut out = vec![0_u8; run_bytes];
+        let mut runs = out.chunks_exact_mut(run_bytes);
+        let err = write_kept_bf16_patches(
+            &[0; 16 * 16 * 3 - 3],
+            (16, 16),
+            1,
+            &mut runs,
+            &writer,
+            PATCH_VALUES,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, TransformError::ShapeError(msg)
+                if msg == "torch bicubic RGB source has 765 bytes, expected 768 for 16x16"),
+            "{err:?}"
+        );
+        // Short output runs slice refuses rather than dropping patches.
+        let mut short_out = vec![0_u8; run_bytes];
+        let mut short_runs = short_out.chunks_exact_mut(run_bytes);
+        let err = write_kept_bf16_patches(
+            &vec![7; 32 * 16 * 3],
+            (32, 16),
+            2,
+            &mut short_runs,
+            &writer,
+            PATCH_VALUES,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, TransformError::ShapeError(msg)
+                if msg.contains("more Nemotron-H Omni patch values")),
+            "{err:?}"
+        );
+    }
+
+    /// Through `preprocess_wire`, kept-grid `bfloat16` images take the direct
+    /// split-and-write road (one `split_rows` call a patch), resized `bfloat16`
+    /// images take the direct strip writer on x86-64 hosts with AVX2
+    /// (`write_resized_bf16_patches`), and `float32` (plus non-AVX2 resized
+    /// images) keep the float normalization walk (`whole == 0`,
+    /// `resized == 0`), including mixed batches and calls reusing a larger
+    /// pooled buffer.
+    #[test]
+    fn bfloat16_wire_takes_direct_kept_and_resized_roads_while_float32_keeps_floats() {
+        use crate::{test_support::lcg_rgb_image, vision::rgb_runs::split_counts};
+
+        let processor = NemotronOmniProcessor::new();
+        let kept_512 = lcg_rgb_image(512, 512, 10);
+        let kept_640 = lcg_rgb_image(640, 480, 11);
+        let kept_tall = lcg_rgb_image(480, 640, 12);
+        let off_w_lo = lcg_rgb_image(511, 512, 14);
+        let off_h_lo = lcg_rgb_image(512, 511, 15);
+        let off_w_hi = lcg_rgb_image(513, 512, 16);
+        let off_h_hi = lcg_rgb_image(512, 513, 17);
+        let resized_256 = lcg_rgb_image(256, 256, 18);
+        let resized_small = lcg_rgb_image(16, 16, 19);
+
+        // Recycle a 640x480 bfloat16 wire (1,843,200 bytes) into an isolated
+        // pool, then take a smaller 512x512 wire (1,572,864 bytes) from the
+        // same 2 MiB class and verify the allocation is reused and overwritten.
+        static REUSE_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
+        buffer_pool::with_pool(&REUSE_POOL, || {
+            let larger = processor
+                .preprocess_wire(&[&kept_640], EncoderDtype::BFloat16)
+                .unwrap()
+                .unwrap()
+                .encoder_input
+                .into_bytes_as(EncoderDtype::BFloat16)
+                .unwrap();
+            let recycled_ptr = larger.as_ptr();
+            let recycled_cap = larger.capacity();
+            buffer_pool::recycle(larger);
+            assert_eq!(
+                REUSE_POOL.held(),
+                recycled_cap,
+                "pool holds the recycled 640x480 wire"
+            );
+            let reused = processor
+                .preprocess_wire(&[&kept_512], EncoderDtype::BFloat16)
+                .unwrap()
+                .unwrap()
+                .encoder_input
+                .into_bytes_as(EncoderDtype::BFloat16)
+                .unwrap();
+            assert_eq!(
+                REUSE_POOL.held(),
+                0,
+                "smaller 512x512 wire took the pooled buffer"
+            );
+            assert_eq!(
+                reused.as_ptr(),
+                recycled_ptr,
+                "smaller 512x512 wire reused the recycled allocation"
+            );
+            let expected = processor
+                .preprocess(&[&kept_512])
+                .unwrap()
+                .encoder_input
+                .into_bytes_as(EncoderDtype::BFloat16)
+                .unwrap();
+            assert!(reused == expected, "reused 512x512 wire bytes");
+        });
+
+        #[cfg(target_arch = "x86_64")]
+        let has_avx2 = std::arch::is_x86_feature_detected!("avx2");
+        #[cfg(not(target_arch = "x86_64"))]
+        let has_avx2 = false;
+
+        let cases: &[(&str, Vec<&DynamicImage>, usize, usize)] = &[
+            ("kept 512x512", vec![&kept_512], 32 * 32, 0),
+            ("kept 640x480", vec![&kept_640], 30 * 40, 0),
+            ("kept 480x640", vec![&kept_tall], 40 * 30, 0),
+            ("resized 511x512", vec![&off_w_lo], 0, 1),
+            ("resized 512x511", vec![&off_h_lo], 0, 1),
+            ("resized 513x512", vec![&off_w_hi], 0, 1),
+            ("resized 512x513", vec![&off_h_hi], 0, 1),
+            ("resized 256x256", vec![&resized_256], 0, 1),
+            ("resized 16x16", vec![&resized_small], 0, 1),
+            (
+                "mixed kept-resized-kept",
+                vec![&kept_512, &resized_256, &kept_640],
+                32 * 32 + 30 * 40,
+                1,
+            ),
+            (
+                "mixed resized-kept-resized",
+                vec![&off_h_lo, &kept_512, &resized_small],
+                32 * 32,
+                2,
+            ),
+        ];
+        for (label, batch, expected_bf16_splits, expected_bf16_resized) in cases {
+            for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float32] {
+                let before = split_counts();
+                let before_resized = resized_bf16_entries();
+                let one_pass = processor
+                    .preprocess_wire(batch, dtype)
+                    .expect("packed layout serves bf16 and f32")
+                    .unwrap();
+                let after = split_counts();
+                let after_resized = resized_bf16_entries();
+                let expected_splits = if dtype == EncoderDtype::BFloat16 {
+                    *expected_bf16_splits
+                } else {
+                    0
+                };
+                let expected_resized = if dtype == EncoderDtype::BFloat16 && has_avx2 {
+                    *expected_bf16_resized
+                } else {
+                    0
+                };
+                assert_eq!(
+                    after.whole - before.whole,
+                    expected_splits,
+                    "{label} {dtype}: whole-row split calls"
+                );
+                assert_eq!(
+                    after_resized - before_resized,
+                    expected_resized,
+                    "{label} {dtype}: resized direct bf16 calls"
+                );
+                let two_pass = processor.preprocess(batch).unwrap();
+                let expected = two_pass.encoder_input.into_bytes_as(dtype).unwrap();
+                let actual = one_pass.encoder_input.into_bytes_as(dtype).unwrap();
+                assert!(actual == expected, "{label} {dtype}: bytes");
+            }
+        }
+    }
+
+    /// Kept-grid `bfloat16` wires match the float path bit for bit across every
+    /// `DynamicImage` pixel format and alpha value the loader can hand over.
+    #[test]
+    fn kept_grid_bfloat16_wire_matches_float_path_across_formats_and_alpha() {
+        use crate::test_support::lcg_bytes;
+
+        let (w, h) = (512_u32, 512_u32);
+        let n = (w * h) as usize;
+        let b8 = lcg_bytes(n * 4, 21);
+        let b16: Vec<u16> = lcg_bytes(n * 8, 22)
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| u16::from_le_bytes(pair))
+            .collect();
+        let bf32: Vec<f32> = lcg_bytes(n * 4, 23)
+            .iter()
+            .map(|&v| f32::from(v) / 255.0)
+            .collect();
+        let mut rgba = b8[..n * 4].to_vec();
+        for (i, px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            px[3] = match i % 5 {
+                0 => 0,
+                1 => 1,
+                2 => 128,
+                3 => 254,
+                _ => 255,
+            };
+        }
+        let images: Vec<(&str, DynamicImage)> = vec![
+            (
+                "rgb8",
+                DynamicImage::ImageRgb8(
+                    image::RgbImage::from_raw(w, h, b8[..n * 3].to_vec()).unwrap(),
+                ),
+            ),
+            (
+                "rgba8",
+                DynamicImage::ImageRgba8(image::RgbaImage::from_raw(w, h, rgba).unwrap()),
+            ),
+            (
+                "luma8",
+                DynamicImage::ImageLuma8(
+                    image::GrayImage::from_raw(w, h, b8[..n].to_vec()).unwrap(),
+                ),
+            ),
+            (
+                "luma_a8",
+                DynamicImage::ImageLumaA8(
+                    image::GrayAlphaImage::from_raw(w, h, b8[..n * 2].to_vec()).unwrap(),
+                ),
+            ),
+            (
+                "rgb16",
+                DynamicImage::ImageRgb16(
+                    image::ImageBuffer::from_raw(w, h, b16[..n * 3].to_vec()).unwrap(),
+                ),
+            ),
+            (
+                "rgba16",
+                DynamicImage::ImageRgba16(
+                    image::ImageBuffer::from_raw(w, h, b16[..n * 4].to_vec()).unwrap(),
+                ),
+            ),
+            (
+                "luma16",
+                DynamicImage::ImageLuma16(
+                    image::ImageBuffer::from_raw(w, h, b16[..n].to_vec()).unwrap(),
+                ),
+            ),
+            (
+                "luma_a16",
+                DynamicImage::ImageLumaA16(
+                    image::ImageBuffer::from_raw(w, h, b16[..n * 2].to_vec()).unwrap(),
+                ),
+            ),
+            (
+                "rgb32f",
+                DynamicImage::ImageRgb32F(
+                    image::ImageBuffer::from_raw(w, h, bf32[..n * 3].to_vec()).unwrap(),
+                ),
+            ),
+            (
+                "rgba32f",
+                DynamicImage::ImageRgba32F(
+                    image::ImageBuffer::from_raw(w, h, bf32[..n * 4].to_vec()).unwrap(),
+                ),
+            ),
+        ];
+        for (label, image) in &images {
+            assert_the_one_pass_wire_is_the_written_tensor(&[image], label);
+        }
+    }
+
+    /// Another normalization builds its own writer (matching its own 768
+    /// `bfloat16` words rather than CLIP's); a normalization neither
+    /// [`PixelNorm`] form reproduces returns `None` and falls back cleanly to
+    /// the float walk. The reference layout holds no wire writer and keeps its
+    /// tiled grids on the float path.
+    #[test]
+    fn a_processor_with_another_normalization_gets_its_own_writer_or_falls_back() {
+        use crate::{test_support::lcg_rgb_image, vision::rgb_runs::split_counts};
+
+        let ramp: [u8; 256] = std::array::from_fn(|i| i as u8);
+        let clip_writer = kept_bf16_writer(CLIP_MEAN, CLIP_STD).unwrap();
+        let mut clip_words = [0_u8; 512];
+        clip_writer.write_run(&mut clip_words, &ramp, 0);
+
+        for (label, mean, std) in [
+            ("half", [0.5; 3], [0.5; 3]),
+            ("distinct", [0.1, 0.2, 0.3], [0.4, 0.5, 0.6]),
+            // Channel 0 overflows `std * 255` in `f32`, so the packed form
+            // disagrees and the scaled form serves it.
+            (
+                "scaled_fallback",
+                [0.5, CLIP_MEAN[1], CLIP_MEAN[2]],
+                [1e37, CLIP_STD[1], CLIP_STD[2]],
+            ),
+        ] {
+            let writer = kept_bf16_writer(mean, std).expect(label);
+            let mut written = [0_u8; 512];
+            for channel in 0..3 {
+                writer.write_run(&mut written, &ramp, channel);
+                let m = mean[channel] as f32;
+                let s = std[channel] as f32;
+                for (value, word) in written.as_chunks::<2>().0.iter().enumerate() {
+                    let expected = f32_to_bf16_bits((value as f32 / 255.0 - m) / s).to_le_bytes();
+                    assert_eq!(*word, expected, "{label} channel {channel} byte {value}");
+                }
+            }
+            writer.write_run(&mut written, &ramp, 0);
+            assert_ne!(written, clip_words, "{label}: distinct from CLIP");
+        }
+
+        // Channel 0 overflows `std * 255` (packed fails); channel 1 hits a
+        // cancellation where `3 / 255.0` and `3 * (1.0 / 255.0)` differ in
+        // `bfloat16` (scaled fails): `kept_bf16_writer` declines.
+        let unmatchable_mean = [0.5, f64::from(3.0_f32 / 255.0), 0.5];
+        let unmatchable_std = [1e37, 1e-7, 0.5];
+        assert!(kept_bf16_writer(unmatchable_mean, unmatchable_std).is_none());
+
+        // When `kept_bf16` is `None`, a kept-grid `bfloat16` wire falls back to
+        // `grid_patches` (`whole == 0`) with the exact same bytes.
+        let mut fallback = NemotronOmniProcessor::new();
+        fallback.kept_bf16 = None;
+        let image = lcg_rgb_image(512, 512, 30);
+        let before = split_counts();
+        let wire = fallback
+            .preprocess_wire(&[&image], EncoderDtype::BFloat16)
+            .unwrap()
+            .unwrap();
+        let after = split_counts();
+        assert_eq!(after.whole - before.whole, 0, "fallback skips split_rows");
+        let floats = fallback.preprocess(&[&image]).unwrap();
+        let expected_bf16 = floats
+            .encoder_input
+            .into_bytes_as(EncoderDtype::BFloat16)
+            .unwrap();
+        assert!(
+            wire.encoder_input
+                .into_bytes_as(EncoderDtype::BFloat16)
+                .unwrap()
+                == expected_bf16
+        );
+
+        // Table-only writer (as on a host without AVX2 or NEON): runs the
+        // direct kept-grid path (`whole == 32 * 32`) through `write_run`'s
+        // table lookup and writes the float path's exact `bfloat16` bytes.
+        let reference_table: [[f32; 256]; 3] = std::array::from_fn(|channel| {
+            std::array::from_fn(|value| {
+                (value as f32 / 255.0 - CLIP_MEAN[channel] as f32) / CLIP_STD[channel] as f32
+            })
+        });
+        let mut tables_only = NemotronOmniProcessor::new();
+        tables_only.kept_bf16 = Some(Arc::new(
+            WireWriter::of_table(&reference_table, EncoderDtype::BFloat16).unwrap(),
+        ));
+        let before = split_counts();
+        let table_wire = tables_only
+            .preprocess_wire(&[&image], EncoderDtype::BFloat16)
+            .unwrap()
+            .unwrap();
+        let after = split_counts();
+        assert_eq!(
+            after.whole - before.whole,
+            32 * 32,
+            "table-only writer runs the direct kept-grid path"
+        );
+        assert!(
+            table_wire
+                .encoder_input
+                .into_bytes_as(EncoderDtype::BFloat16)
+                .unwrap()
+                == expected_bf16,
+            "table-only writer matches the float path"
+        );
+
+        // Reference layout holds no wire writer and keeps tiled grids (1 tile,
+        // max tiles with thumbnail, 1 px off tile size) on the float path.
+        let tiled = processor("v2");
+        assert!(tiled.kept_bf16.is_none());
+        for (w, h) in [(512, 512), (511, 512), (513, 512), (2048, 1536)] {
+            let img = lcg_rgb_image(w, h, w + h);
+            assert!(tiled
+                .preprocess_wire(&[&img], EncoderDtype::BFloat16)
+                .is_none());
+            assert!(matches!(
+                tiled.preprocess(&[&img]).unwrap().encoder_input,
+                EncoderInput::F32(_)
+            ));
+        }
+    }
+
+    /// One shared processor (by reference and cloned handles) produces the
+    /// exact float-path bytes across eight concurrent threads on kept-grid and
+    /// resized images in both wire dtypes.
+    #[test]
+    fn one_shared_processor_writes_kept_and_resized_wires_across_eight_threads() {
+        use crate::test_support::lcg_rgb_image;
+
+        let processor = Arc::new(NemotronOmniProcessor::new());
+        let specs: [(u32, u32, EncoderDtype); 8] = [
+            (512, 512, EncoderDtype::BFloat16),
+            (640, 480, EncoderDtype::BFloat16),
+            (480, 640, EncoderDtype::BFloat16),
+            (512, 512, EncoderDtype::Float32),
+            (256, 256, EncoderDtype::BFloat16),
+            (511, 512, EncoderDtype::BFloat16),
+            (640, 479, EncoderDtype::Float32),
+            (512, 513, EncoderDtype::BFloat16),
+        ];
+        let images: Vec<_> = specs
+            .iter()
+            .enumerate()
+            .map(|(i, &(w, h, _))| lcg_rgb_image(w, h, 100 + i as u32))
+            .collect();
+        let expected: Vec<Vec<u8>> = images
+            .iter()
+            .zip(&specs)
+            .map(|(img, &(_, _, dtype))| {
+                processor
+                    .preprocess(&[img])
+                    .unwrap()
+                    .encoder_input
+                    .into_bytes_as(dtype)
+                    .unwrap()
+            })
+            .collect();
+
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = images
+                .iter()
+                .zip(&specs)
+                .zip(&expected)
+                .enumerate()
+                .map(|(i, ((img, &(_, _, dtype)), expected))| {
+                    let shared = Arc::clone(&processor);
+                    let cloned = (*processor).clone();
+                    scope.spawn(move || {
+                        let proc_ref: &NemotronOmniProcessor =
+                            if i % 2 == 0 { &shared } else { &cloned };
+                        for _ in 0..3 {
+                            let actual = proc_ref
+                                .preprocess_wire(&[img], dtype)
+                                .unwrap()
+                                .unwrap()
+                                .encoder_input
+                                .into_bytes_as(dtype)
+                                .unwrap();
+                            assert!(actual == *expected, "thread {i} {dtype}");
+                        }
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().expect("worker thread");
+            }
+        });
+    }
+
+    /// Pins direct resized `bfloat16` strip writing (both AVX2 and portable)
+    /// against `(x / 255 - mean) / std` with exact even- and odd-LSB
+    /// tie-to-even midpoints into `0xA5` dirty buffers, isolated dirty-pool
+    /// pointer reuse, dispatch entry counts, dtypes, and zero-sided refusals.
+    #[test]
+    fn resized_bf16_direct_wire_matches_float_path_across_edges_and_dirty_buffers() {
+        use crate::test_support::{assert_same_bytes, lcg_rgb_image};
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            let patch_bytes = PATCH_VALUES * 2;
+            let cols = 3usize;
+            let out_w = cols * PATCH_SIZE;
+            let mut strip: Vec<f32> = (0..PATCH_SIZE * out_w * 3)
+                .map(|i| {
+                    let base = ((i * 73 + 17) % 256) as f32;
+                    if i % 5 == 0 {
+                        base + 0.5
+                    } else {
+                        base + ((i % 7) as f32) * 0.125
+                    }
+                })
+                .collect();
+            let mean = CLIP_MEAN.map(|m| m as f32);
+            let std = CLIP_STD.map(|s| s as f32);
+            // Exact bfloat16 midpoints (normalized low 16 bits == 0x8000):
+            // even-LSB ties separate tie-to-even from half-up (+0x8000);
+            // odd-LSB ties separate tie-to-even from dropping the lsb term (+0x7fff).
+            let midpoints: [(usize, f32, u32, u16); 6] = [
+                (0, 19_530.0 / 4096.0, 0xbfdc_8000, 0xbfdc),
+                (1, 72_002.0 / 4096.0, 0xbfbe_8000, 0xbfbe),
+                (2, 11_180.0 / 4096.0, 0xbfb8_8000, 0xbfb8),
+                (0, 21_722.0 / 4096.0, 0xbfdb_8000, 0xbfdc),
+                (1, 99_721.0 / 4096.0, 0xbfb1_8000, 0xbfb2),
+                (2, 103_444.0 / 4096.0, 0xbf8f_8000, 0xbf90),
+            ];
+            for (idx, &(c, x, want_bits, want_bf16)) in midpoints.iter().enumerate() {
+                let norm = (x / 255.0 - mean[c]) / std[c];
+                assert_eq!(norm.to_bits(), want_bits, "midpoint ch={c} x={x}");
+                assert_eq!(norm.to_bits() & 0xffff, 0x8000, "exact tie ch={c} x={x}");
+                assert_eq!(f32_to_bf16_bits(norm), want_bf16, "to-even ch={c} x={x}");
+                // Place every midpoint in both the low and high 8-pixel halves of a row.
+                let row = idx / 3;
+                let lo_px = row * out_w + (idx % 3);
+                let hi_px = row * out_w + 8 + (idx % 3);
+                strip[lo_px * 3 + c] = x;
+                strip[hi_px * 3 + c] = x;
+            }
+            let (pixels, _) = strip.as_chunks::<3>();
+            let mut expected = Vec::with_capacity(cols * patch_bytes);
+            for col in 0..cols {
+                for c in 0..3 {
+                    for dy in 0..PATCH_SIZE {
+                        let row = &pixels[dy * out_w + col * PATCH_SIZE..][..PATCH_SIZE];
+                        for v in normalized_block(row, c, mean[c], std[c]) {
+                            expected.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
+                        }
+                    }
+                }
+            }
+
+            let mut dirty_avx = vec![0xA5u8; cols * patch_bytes + 13];
+            assert!(avx2::write_resized_bf16_strip(
+                &strip,
+                cols,
+                &mut dirty_avx[..cols * patch_bytes].chunks_exact_mut(patch_bytes),
+            ));
+            assert_same_bytes(
+                &dirty_avx[..cols * patch_bytes],
+                &expected,
+                "avx2 strip with midpoints",
+            );
+            assert!(dirty_avx[cols * patch_bytes..].iter().all(|&b| b == 0xA5));
+
+            let mut dirty_scalar = vec![0xA5u8; cols * patch_bytes + 13];
+            assert!(write_resized_bf16_strip_scalar(
+                &strip,
+                cols,
+                &mut dirty_scalar[..cols * patch_bytes].chunks_exact_mut(patch_bytes),
+            ));
+            assert_same_bytes(
+                &dirty_scalar[..cols * patch_bytes],
+                &expected,
+                "scalar strip with midpoints",
+            );
+            assert!(dirty_scalar[cols * patch_bytes..]
+                .iter()
+                .all(|&b| b == 0xA5));
+
+            let mut short_runs = vec![0xA5u8; (cols - 1) * patch_bytes];
+            assert!(!avx2::write_resized_bf16_strip(
+                &strip,
+                cols,
+                &mut short_runs.chunks_exact_mut(patch_bytes),
+            ));
+            assert!(!write_resized_bf16_strip_scalar(
+                &strip,
+                cols,
+                &mut short_runs.chunks_exact_mut(patch_bytes),
+            ));
+            assert!(!avx2::write_resized_bf16_strip(
+                &strip[..strip.len() - 3],
+                cols,
+                &mut vec![0u8; cols * patch_bytes].chunks_exact_mut(patch_bytes),
+            ));
+            assert!(!write_resized_bf16_strip_scalar(
+                &strip[..strip.len() - 3],
+                cols,
+                &mut vec![0u8; cols * patch_bytes].chunks_exact_mut(patch_bytes),
+            ));
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        let expect_direct = std::arch::is_x86_feature_detected!("avx2");
+        #[cfg(not(target_arch = "x86_64"))]
+        let expect_direct = false;
+
+        let proc = NemotronOmniProcessor::new();
+        static RESIZED_DIRTY_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
+        for (w, h) in [
+            (1u32, 1u32),
+            (1, 17),
+            (17, 1),
+            (15, 15),
+            (16, 16),
+            (17, 17),
+            (65, 15),
+            (256, 256),
+            (640, 479),
+        ] {
+            let img = lcg_rgb_image(w, h, w * 41 + h);
+            let floats = proc.preprocess(&[&img]).unwrap().encoder_input;
+            let want = floats.write_as(EncoderDtype::BFloat16);
+            buffer_pool::with_pool(&RESIZED_DIRTY_POOL, || {
+                let mut dirty = buffer_pool::take(want.len());
+                dirty.fill(0xA5);
+                let dirty_ptr = dirty.as_ptr();
+                let dirty_cap = dirty.capacity();
+                buffer_pool::recycle(dirty);
+                assert_eq!(
+                    RESIZED_DIRTY_POOL.held(),
+                    dirty_cap,
+                    "pool holds dirty {w}x{h}"
+                );
+                let before_entries = resized_bf16_entries();
+                let got = proc
+                    .preprocess_wire(&[&img], EncoderDtype::BFloat16)
+                    .unwrap()
+                    .unwrap()
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::BFloat16)
+                    .unwrap();
+                assert_eq!(
+                    resized_bf16_entries() - before_entries,
+                    usize::from(expect_direct),
+                    "resized bf16 entry {w}x{h}"
+                );
+                assert_eq!(
+                    RESIZED_DIRTY_POOL.held(),
+                    0,
+                    "resized bf16 wire took pooled buffer {w}x{h}"
+                );
+                assert_eq!(
+                    got.as_ptr(),
+                    dirty_ptr,
+                    "resized bf16 wire reused dirty allocation {w}x{h}"
+                );
+                assert_same_bytes(&got, &want, &format!("dirty pool resized bf16 {w}x{h}"));
+            });
+            let before_f32 = resized_bf16_entries();
+            assert_same_bytes(
+                &proc
+                    .preprocess_wire(&[&img], EncoderDtype::Float32)
+                    .unwrap()
+                    .unwrap()
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::Float32)
+                    .unwrap(),
+                &floats.write_as(EncoderDtype::Float32),
+                &format!("resized f32 {w}x{h}"),
+            );
+            assert_eq!(
+                resized_bf16_entries(),
+                before_f32,
+                "float32 stays off resized bf16 road {w}x{h}"
+            );
+            assert!(proc
+                .preprocess_wire(&[&img], EncoderDtype::Float16)
+                .is_none());
+            assert!(proc.preprocess_wire(&[&img], EncoderDtype::Uint8).is_none());
+        }
+
+        for (w, h) in [(0u32, 0u32), (0, 16), (16, 0)] {
+            let empty = DynamicImage::new_rgb8(w, h);
+            let want_err = proc.preprocess(&[&empty]).unwrap_err().to_string();
+            let got_err = proc
+                .preprocess_wire(&[&empty], EncoderDtype::BFloat16)
+                .unwrap()
+                .unwrap_err()
+                .to_string();
+            assert_eq!(got_err, want_err, "zero {w}x{h}");
         }
     }
 }

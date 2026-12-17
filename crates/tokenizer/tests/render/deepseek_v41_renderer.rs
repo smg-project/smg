@@ -124,8 +124,8 @@ fn as_the_generator_folded(messages: &[Value]) -> Vec<Value> {
 }
 
 /// The template kwargs the gateway forwards for a case. `reasoning_effort`
-/// is passed exactly as recorded (an effort name or an integer budget) and
-/// omitted when the fixture has none.
+/// is passed exactly as recorded (an effort name or an integer budget, which
+/// the renderer refuses) and omitted when the fixture has none.
 fn template_kwargs(case: &Case) -> HashMap<String, Value> {
     let mut kwargs = HashMap::from([
         (
@@ -189,8 +189,11 @@ fn load(dir: &Path) -> HuggingFaceTokenizer {
 /// encode, and encoding that text yields the recorded ids. Each case renders
 /// through the tokenizer files beside the encoder table of the revision that
 /// recorded it. Thinking-mode cases with a native effort name render again
-/// without the `thinking` kwarg, and `thinking_int_42` again with the budget
-/// as the string the gateway forwards; both must reproduce the text.
+/// without the `thinking` kwarg and must reproduce the text. A case recorded
+/// with an integer budget is refused, as a number and as the string the
+/// gateway makes of one, since DeepSeek's API takes effort names alone; the
+/// encoder's own test holds its text (`render_fixtures_match_recorded_text`)
+/// and its ids are checked on that text.
 #[test]
 #[expect(
     clippy::print_stderr,
@@ -229,7 +232,7 @@ fn deepseek_v41_render_text_matches_reference_fixtures_and_vendor_token_ids() {
     ];
 
     let mut effort_name_second_renders = 0;
-    let mut string_budget_second_render = false;
+    let mut integer_budget_refused = false;
     let mut current_revision_cases = 0;
     for (case, expected) in fixtures.cases.iter().zip(&id_fixtures.cases) {
         let name = &case.name;
@@ -249,7 +252,7 @@ fn deepseek_v41_render_text_matches_reference_fixtures_and_vendor_token_ids() {
             });
         let kwargs = template_kwargs(case);
         let messages = as_the_generator_folded(&case.messages);
-        let render = |kwargs: &HashMap<String, Value>| {
+        let try_render = |kwargs: &HashMap<String, Value>| {
             let params = ChatTemplateParams {
                 // A case recorded with `wo_eos` on its final assistant message
                 // renders through `continue_final_message` with no generation
@@ -264,8 +267,39 @@ fn deepseek_v41_render_text_matches_reference_fixtures_and_vendor_token_ids() {
                 ..Default::default()
             };
             tok.apply_chat_template_with_encoding(&messages, params, None)
-                .unwrap_or_else(|e| panic!("case {name}: render failed: {e}"))
         };
+        let render = |kwargs: &HashMap<String, Value>| {
+            try_render(kwargs).unwrap_or_else(|e| panic!("case {name}: render failed: {e}"))
+        };
+
+        if let Some(budget) = case.reasoning_effort.as_ref().filter(|e| e.is_number()) {
+            for effort in [budget.clone(), json!(budget.to_string())] {
+                let mut refused = kwargs.clone();
+                refused.insert("reasoning_effort".to_string(), effort.clone());
+                let err = try_render(&refused)
+                    .map(|rendered| rendered.text)
+                    .expect_err("an integer budget is refused")
+                    .to_string();
+                assert_eq!(
+                    err,
+                    format!(
+                        "DeepSeek V4.1 reasoning_effort invalid: {effort}, should be one of none, \
+                         minimal, low, medium, high, xhigh, max or ultra"
+                    ),
+                    "case {name}"
+                );
+            }
+            let encoded = tok
+                .encode(&case.text, false)
+                .unwrap_or_else(|e| panic!("case {name}: encode failed: {e}"));
+            assert_eq!(
+                encoded.token_ids(),
+                expected.ids.as_slice(),
+                "case {name}: token ids differ from the reference"
+            );
+            integer_budget_refused = true;
+            continue;
+        }
 
         let rendered = render(&kwargs);
         assert_eq!(
@@ -296,18 +330,6 @@ fn deepseek_v41_render_text_matches_reference_fixtures_and_vendor_token_ids() {
             );
             effort_name_second_renders += 1;
         }
-        // The gateway forwards a top-level integer budget as the string
-        // "42"; the shim restores the number before parsing it.
-        if name == "thinking_int_42" {
-            let mut string_budget = kwargs.clone();
-            string_budget.insert("reasoning_effort".to_string(), json!("42"));
-            assert_eq!(
-                render(&string_budget).text,
-                case.text,
-                "case {name}: the gateway's string form of the budget must render the same text"
-            );
-            string_budget_second_render = true;
-        }
 
         let encoded = tok
             .encode(&rendered.text, false)
@@ -324,8 +346,8 @@ fn deepseek_v41_render_text_matches_reference_fixtures_and_vendor_token_ids() {
         "no thinking-mode case with a native effort name was rendered without the thinking kwarg"
     );
     assert!(
-        string_budget_second_render,
-        "the thinking_int_42 case was not rendered with the string budget"
+        integer_budget_refused,
+        "no case recorded with an integer budget was checked for its refusal"
     );
     assert!(
         current_revision_cases > 0,
