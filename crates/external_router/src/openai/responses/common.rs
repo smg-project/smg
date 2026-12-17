@@ -1,6 +1,4 @@
-//! Common SSE parsing and processing utilities for OpenAI responses
-//!
-//! This module contains shared helpers used by both streaming and accumulator modules.
+//! Shared SSE parsing for response streaming and persistence.
 
 use std::borrow::Cow;
 
@@ -8,13 +6,12 @@ use serde_json::Value;
 
 use crate::sse::parse_block;
 
-/// Extract output_index from a JSON value
 #[inline]
 pub(crate) fn extract_output_index(value: &Value) -> Option<usize> {
     value.get("output_index")?.as_u64().map(|v| v as usize)
 }
 
-/// Get event type from event name or parsed JSON, returning a reference to avoid allocation
+/// Prefer the SSE event name to JSON `type`. Default to an empty string.
 #[inline]
 pub(crate) fn get_event_type<'a>(event_name: Option<&'a str>, parsed: &'a Value) -> &'a str {
     event_name
@@ -22,28 +19,17 @@ pub(crate) fn get_event_type<'a>(event_name: Option<&'a str>, parsed: &'a Value)
         .unwrap_or("")
 }
 
-/// Processes incoming byte chunks into complete SSE blocks.
-/// Handles buffering of partial chunks and CRLF normalization.
-///
-/// Network chunk boundaries are arbitrary: a multi-byte UTF-8 character (or a
-/// `\r\n` pair) may be split across two chunks. Such a split must not be
-/// decoded on its own, otherwise a large event (e.g. `response.output_text.done`
-/// carrying the full text) gets U+FFFD in place of the split character, both
-/// in what is forwarded to the client and in what is stored. An incomplete
-/// UTF-8 sequence at the end of a chunk is therefore carried over to the next
-/// chunk, and a trailing `\r` is held back until we know whether `\n` follows.
+/// A chunk may split a UTF-8 character or CRLF pair. Carry incomplete UTF-8 across chunks
+/// to avoid corrupting relayed and stored text. Replace invalid bytes with U+FFFD.
+/// Hold a trailing `\r` until the next character or EOF to normalize CRLF to LF.
 pub(super) struct ChunkProcessor {
     pending: String,
-    /// Bytes of an incomplete UTF-8 sequence at the end of the last chunk.
     carry: Vec<u8>,
-    /// The last decoded text ended with `\r` that has not been emitted yet.
     pending_cr: bool,
-    /// Where the next block starts in `pending`: the blocks before it were
-    /// handed out already and are dropped at the next chunk.
+    /// Start of the next unread block in `pending`.
     read: usize,
-    /// How far the search for the end of the next block has gone: no blank
-    /// line starts between `read` and this offset, so a block that arrives
-    /// in many chunks is searched once and not once per chunk.
+    /// No block delimiter starts in `read..searched`. Resume here to avoid rescanning
+    /// a large block on each chunk.
     searched: usize,
     /// Bytes handed to the search for the end of a block: read by the tests alone.
     #[cfg(test)]
@@ -63,8 +49,7 @@ impl ChunkProcessor {
         }
     }
 
-    /// Drop the blocks handed out so far: one move of the unread tail per
-    /// pushed chunk, not one per block.
+    /// Compact on new text so the unread tail moves at most once per chunk.
     fn compact(&mut self) {
         if self.read > 0 {
             self.pending.drain(..self.read);
@@ -73,7 +58,6 @@ impl ChunkProcessor {
         }
     }
 
-    /// Append a chunk to the buffer, normalizing line endings
     pub fn push_chunk(&mut self, chunk: &[u8]) {
         let joined;
         let mut rest: &[u8] = if self.carry.is_empty() {
@@ -95,12 +79,10 @@ impl ChunkProcessor {
                     // `valid_up_to` guarantees this prefix is valid UTF-8.
                     self.push_text(std::str::from_utf8(valid).unwrap_or_default());
                     match e.error_len() {
-                        // Incomplete sequence at the end: wait for the next chunk.
                         None => {
                             self.carry = after.to_vec();
                             break;
                         }
-                        // Genuinely invalid bytes: replace them, keep going.
                         Some(n) => {
                             self.push_text("\u{FFFD}");
                             rest = &after[n..];
@@ -111,7 +93,6 @@ impl ChunkProcessor {
         }
     }
 
-    /// Append decoded text, normalizing `\r\n` to `\n` across chunk boundaries.
     fn push_text(&mut self, s: &str) {
         if s.is_empty() {
             return;
@@ -136,8 +117,7 @@ impl ChunkProcessor {
         }
     }
 
-    /// End of stream: whatever is still held back becomes plain text
-    /// (an incomplete UTF-8 tail is replaced, a lone `\r` is kept).
+    /// At EOF replace incomplete UTF-8 but keep a lone `\r`.
     fn flush_held(&mut self) {
         if !self.carry.is_empty() {
             let tail = String::from_utf8_lossy(&std::mem::take(&mut self.carry)).into_owned();
@@ -148,9 +128,8 @@ impl ChunkProcessor {
         }
     }
 
-    /// The next complete SSE block in the buffer, if any, borrowed from it:
-    /// no copy of the block and no move of the rest. The borrow ends at the
-    /// next call; the block is dropped from the buffer at the next chunk.
+    /// Borrow the next complete nonempty block without moving the tail. Release the borrow
+    /// before the next call. Consumed blocks are discarded on compaction.
     pub fn next_block(&mut self) -> Option<&str> {
         loop {
             let from = self.searched.max(self.read);
@@ -159,8 +138,7 @@ impl ChunkProcessor {
                 self.searched_bytes += self.pending.len() - from;
             }
             let Some(pos) = memchr::memmem::find(&self.pending.as_bytes()[from..], b"\n\n") else {
-                // The blank line may lie across this chunk and the next: its
-                // first byte is searched again.
+                // Recheck the last byte in case the delimiter spans chunks.
                 self.searched = self.pending.len().saturating_sub(1).max(from);
                 return None;
             };
@@ -175,12 +153,10 @@ impl ChunkProcessor {
         }
     }
 
-    /// Check if there's remaining content in the buffer
     pub fn has_remaining(&self) -> bool {
         !self.pending[self.read..].trim().is_empty() || !self.carry.is_empty()
     }
 
-    /// Take any remaining content from the buffer
     pub fn take_remaining(&mut self) -> String {
         self.flush_held();
         self.compact();
@@ -189,15 +165,9 @@ impl ChunkProcessor {
     }
 }
 
-/// Parse an SSE block into event name and data.
-///
-/// Delegates field parsing to the shared [`parse_block`] codec. Returns
-/// borrowed strings for the common single-line `data:` case (zero
-/// allocation); multi-line `data:` joins into an owned `String`.
-///
-/// All callers treat an empty `data` as "skip", so the shared codec's
-/// behavior of dropping data-less control blocks (returning no frame) is
-/// equivalent to the previous `(event_name, "")` result.
+/// [`parse_block`] borrows single-line data and joins multiple data lines into an owned
+/// string. Callers skip empty data, including the empty result for a control block
+/// without data.
 pub(super) fn parse_sse_block(block: &str) -> (Option<&str>, Cow<'_, str>) {
     match parse_block(block) {
         Some(frame) => {

@@ -18,7 +18,6 @@
 
 use crate::format::{CallSyntax, Emits, Format};
 
-/// The Llama Nemotron table.
 pub fn llama_nemotron() -> Format {
     Format::new("llama_nemotron")
         .terminal("think_open", "<think>")
@@ -122,10 +121,9 @@ mod tests {
         assert!(dropped(&events).contains(&", "));
     }
 
-    /// A marker the table ignores is dropped inside a call's object too where markers frame the
-    /// list, as it is between the objects: the list reader keeps such a marker as the call's
-    /// text only for a list with no markers around it. No table of the registry that reads a
-    /// list between markers ignores one, so the case builds its own.
+    /// A marker the table ignores is dropped inside a call's object where markers frame the list;
+    /// with no markers around the list the reader keeps it as the call's text. No registry table
+    /// that frames its list ignores a marker, so the case builds its own.
     #[test]
     fn a_marker_the_table_ignores_is_dropped_inside_a_call_of_the_list_between_markers() {
         let format = llama_nemotron().ignores("pad", "<pad>");
@@ -200,9 +198,8 @@ mod tests {
         );
     }
 
-    /// A string value whose text reads as JSON is the string the model wrote: a number, a
-    /// literal, a list and an object in quotes are no values of their own, and a quote, the close
-    /// of the list and a second call written inside a string end neither the call nor the list.
+    /// A string value that reads as JSON stays the string the model wrote; a quote, the close of
+    /// the list or a second call written inside a string ends neither the call nor the list.
     #[test]
     fn string_values_that_read_as_json_stay_the_strings_the_model_wrote() {
         let arguments = "{\"count\": \"42\", \"exact\": \"true\", \"cursor\": \"null\", \
@@ -270,12 +267,8 @@ mod tests {
         assert_eq!(dropped(&events), ["<TOOLCALL>", "[", "]", "</TOOLCALL>"]);
     }
 
-    /// A call whose arguments are not JSON (an expression where a number was due) is not cut at
-    /// the bad token with the rest of the block leaking into content: the call carries the
-    /// arguments exactly as the model wrote them, one `Malformed { InvalidArguments }` event of
-    /// no bytes says where they stopped being JSON, the content stays empty, and the stream of
-    /// small pieces says the same as the whole. A block the model closes with one bracket too
-    /// many keeps its whole call; the residue is reported as a block without a complete call.
+    /// Arguments that are not JSON stay the call's own, as written, with one empty `Malformed
+    /// { InvalidArguments }` event; one bracket too many keeps the call and reports the residue.
     #[test]
     fn arguments_that_are_not_json_stay_the_calls_own_and_are_said_to_be_no_json() {
         let block = "<TOOLCALL>[{\"name\": \"plot_sine_wave\", \"arguments\": {\"start_range\": 0, \"end_range\": 2.0 * Math.PI, \"frequency\": 5}}]</TOOLCALL>";
@@ -366,8 +359,7 @@ mod tests {
     #[test]
     fn the_prompt_after_a_tool_result_or_with_the_thought_closed_leaves_the_output_in_content() {
         // After a tool result the Super template writes a tool turn and the assistant header: the
-        // replay starts at that header and finds nothing. The Nano template writes the result as a
-        // user turn, the same for the replay.
+        // replay starts at that header and finds nothing. The Nano template writes a user turn.
         let prompt = concat!(
             "<|start_header_id|>user<|end_header_id|>\n\nWeather in Paris?<|eot_id|>",
             "<|start_header_id|>assistant<|end_header_id|>\n\n",

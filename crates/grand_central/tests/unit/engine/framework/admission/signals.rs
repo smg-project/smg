@@ -366,3 +366,38 @@ fn two_far_apart_limits_restated_small_hold_each_worker_to_its_own() {
     room.send(&tally, 1, 1, at);
     assert_eq!(judged(), Some(Judged::WouldHold), "each at its own");
 }
+
+/// One send over each limit, on a worker the engine holds no record of.
+#[test]
+fn a_worker_with_no_record_is_vetoed_only_by_limits_that_read_no_report() {
+    const SENT: CostTerm = CostTerm::SentRequests;
+    let cases = [
+        ("load", reading(&[(QUEUED, 1.0)], None, 1.0, None), false),
+        ("signal", reading(&[], Some(1.0), 1.0, None), false),
+        (
+            "load and sends",
+            reading(&[(QUEUED, 1.0), (SENT, 1.0)], None, 1.0, None),
+            false,
+        ),
+        (
+            "signal and sends",
+            reading(&[(SENT, 1.0)], Some(1.0), 1.0, None),
+            false,
+        ),
+        (
+            "sends against a signalled capacity",
+            reading(&[(SENT, 1.0)], None, 1.0, Some(50)),
+            false,
+        ),
+        ("sends", reading(&[(SENT, 1.0)], None, 1.0, None), true),
+    ];
+    let at = Instant::now();
+    for (limit, rule, vetoed) in cases {
+        let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+        let sent = Some(Arc::clone(&tally));
+        let room = naming(vec![LoadLimitRule { sent, ..rule }], 1);
+        room.staffed(&LoadSnapshot::default(), at);
+        room.send(&tally, 0, 1, at);
+        assert_eq!(room.overloaded(0), vetoed, "{limit}");
+    }
+}

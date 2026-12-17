@@ -3,6 +3,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
     path::Path,
     time::Instant,
 };
@@ -35,7 +36,7 @@ const LOG_OVERRIDES: [&str; 3] = ["RUST_LOG", "FORCE_COLOR", "CLICOLOR_FORCE"];
 /// How often the gateway, or the controller above it, reads the workers'
 /// load reports, in milliseconds: a cell waits for a report to be read, so
 /// the read is frequent.
-pub(super) const LOAD_READ_MS: &str = "100";
+pub(crate) const LOAD_READ_MS: &str = "100";
 
 /// One gateway of a bed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -227,40 +228,42 @@ impl Bed {
     /// the harness sets for the cell stand among its own words, ahead of
     /// the cell's: none of those can take one for a value.
     fn launch(&self, program: &Path, cell: &cell::Cell, dir: &Path, ports: (u16, u16)) -> Command {
-        let harness = cell.harness_flags().flat_map(|flag| {
-            let value = match flag {
-                HarnessFlag::OneAttempt => "1",
-                HarnessFlag::Tokenizer => TOKENIZER,
-            };
-            [flag.word(), value]
-        });
+        let harness: Vec<_> = cell
+            .harness_flags()
+            .map(|flag| {
+                let value = match flag {
+                    HarnessFlag::OneAttempt => "1",
+                    HarnessFlag::Tokenizer => TOKENIZER,
+                };
+                (flag.word(), value)
+            })
+            .collect();
+        let spec = dir.join(SPEC_FILE);
+        let workers: Vec<&str> = self
+            .workers
+            .iter()
+            .map(|worker| worker.url.as_str())
+            .collect();
         let mut command = Command::new(program);
-        command
-            .arg("launch")
-            .args(["--host", HOST, "--port", &ports.0.to_string()])
-            .args(["--prometheus-host", HOST])
-            .args(["--prometheus-port", &ports.1.to_string()])
-            .args(["--grand-central", "on", "--policy-spec"])
-            .arg(dir.join(SPEC_FILE))
-            .arg("--debug-headers");
-        let Some(controller) = &self.controller else {
-            if debug_ring_logs(&cell.gateway.args) {
-                for name in LOG_OVERRIDES {
-                    command.env_remove(name);
-                }
+        command.arg("launch");
+        if self.controller.is_none() && debug_ring_logs(&cell.gateway.args) {
+            for name in LOG_OVERRIDES {
+                command.env_remove(name);
             }
-            command
-                .args(["--load-monitor-interval-ms", LOAD_READ_MS])
-                .args(harness)
-                .arg("--worker-urls")
-                .args(self.workers.iter().map(|worker| worker.url.as_str()))
-                .args(&cell.gateway.args);
-            return command;
-        };
-        command
-            .args(harness)
-            .args(["--grand-central-address", &controller.address])
-            .args(&cell.gateway.args);
+        }
+        each_bed_flag(
+            &spec,
+            ports,
+            self.controller
+                .as_ref()
+                .map(|controller| controller.address.as_str()),
+            &workers,
+            &harness,
+            |flag, _, values| {
+                command.arg(flag).args(values);
+            },
+        );
+        command.args(&cell.gateway.args);
         command
     }
 
@@ -272,9 +275,78 @@ impl Bed {
     }
 }
 
+/// Emits every gateway flag the bed sets itself, in command order: the flag,
+/// any other CLI word the gateway reads as the same setting, and its values.
+/// Both `Bed::launch` and `owned_flags` read from here so they cannot drift.
+/// The cell's `harness` flags come with no other words: `owned_flags` leaves
+/// them out, and `Cell::check` refuses them, and theirs, from `HarnessFlag`.
+fn each_bed_flag<'a>(
+    spec: &'a Path,
+    ports: (u16, u16),
+    controller: Option<&'a str>,
+    workers: &[&'a str],
+    harness: &[(&'static str, &'static str)],
+    mut emit: impl FnMut(&'static str, &'static [&'static str], &[&OsStr]),
+) {
+    let port = ports.0.to_string();
+    let metrics_port = ports.1.to_string();
+    emit("--host", &[], &[HOST.as_ref()]);
+    emit("--port", &[], &[port.as_ref()]);
+    emit("--prometheus-host", &[], &[HOST.as_ref()]);
+    emit("--prometheus-port", &[], &[metrics_port.as_ref()]);
+    emit(
+        "--grand-central",
+        &["--policy-controller"],
+        &["on".as_ref()],
+    );
+    emit("--policy-spec", &[], &[spec.as_os_str()]);
+    emit("--debug-headers", &[], &[]);
+    match controller {
+        None => {
+            emit(
+                "--load-monitor-interval-ms",
+                &["--load-monitor-interval"],
+                &[LOAD_READ_MS.as_ref()],
+            );
+            for &(flag, value) in harness {
+                emit(flag, &[], &[value.as_ref()]);
+            }
+            let urls: Vec<&OsStr> = workers.iter().map(OsStr::new).collect();
+            emit("--worker-urls", &[], &urls);
+        }
+        Some(address) => {
+            for &(flag, value) in harness {
+                emit(flag, &[], &[value.as_ref()]);
+            }
+            emit("--grand-central-address", &[], &[address.as_ref()]);
+        }
+    }
+}
+
+/// Every gateway flag the bed sets itself (standalone or under a controller),
+/// paired with any other CLI word the gateway reads as the same setting.
+pub(crate) fn owned_flags() -> Vec<(&'static str, &'static [&'static str])> {
+    let mut flags = Vec::new();
+    for controller in [None, Some("")] {
+        each_bed_flag(
+            Path::new(""),
+            (0, 0),
+            controller,
+            &[],
+            &[],
+            |flag, aliases, _| {
+                if !flags.iter().any(|&(seen, _)| seen == flag) {
+                    flags.push((flag, aliases));
+                }
+            },
+        );
+    }
+    flags
+}
+
 /// Whether the gateway's worker list names every one of `urls` as a healthy
 /// worker.
-fn all_healthy(list: &str, urls: &[String]) -> bool {
+pub(super) fn all_healthy(list: &str, urls: &[String]) -> bool {
     serde_json::from_str::<Value>(list).is_ok_and(|list| {
         urls.iter().all(|url| {
             rows(&list).any(|row| row["url"] == url.as_str() && row["is_healthy"] == true)

@@ -1,3 +1,12 @@
 kind: printed
 flags: [--policy, power_of_two, --power-of-two-load-metric, "resident_tokens:256"]
 expected: spec.yaml
+decisions:
+  workers:
+    - name: light
+      load: { num_running_reqs: 1, num_waiting_reqs: 0, num_resident_tokens: 100, token_usage: 0.1 }
+    - name: heavy
+      load: { num_running_reqs: 1, num_waiting_reqs: 0, num_resident_tokens: 5000, token_usage: 0.1 }
+  requests:
+    - count: 4
+      worker: light

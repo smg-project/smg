@@ -1324,6 +1324,13 @@ pub struct WorkerInfo {
 
     /// Job status for async operations (if available).
     pub job_status: Option<JobStatus>,
+
+    /// Operator-owned bootstrap port (explicit `spec.bootstrap_port` or an
+    /// operator-supplied `disaggregation_bootstrap_port` label override), used
+    /// by manifest export without pinning engine-discovered ports or changing
+    /// the public `/workers` JSON shape.
+    #[serde(skip)]
+    pub operator_bootstrap_port: Option<u16>,
 }
 
 impl WorkerInfo {
@@ -1341,6 +1348,7 @@ impl WorkerInfo {
             stalled: None,
             engine_load: None,
             job_status,
+            operator_bootstrap_port: None,
         }
     }
 }
@@ -1947,6 +1955,12 @@ pub struct SchedulerLoadSnapshot {
     #[serde(skip)]
     #[schemars(skip)]
     pub sampled_at: Option<std::time::Instant>,
+    /// A newer poll of the worker left this rank out, and the rank has not
+    /// pushed since: its counts stay on file, and no overload verdict
+    /// reads them. The load monitor sets it. Not serialized.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub verdict_excluded: bool,
 }
 
 impl SchedulerLoadSnapshot {
@@ -2359,6 +2373,14 @@ impl WorkerLoadResponse {
             .iter()
             .map(|l| l.num_waiting_uncached_tokens as i64)
             .sum()
+    }
+
+    /// The ranks whose counts are current. A rank a newer poll left out and
+    /// that has not pushed since is on file but in no load reading: the
+    /// busy test, the report served onward and the load limits skip it. The
+    /// `total_*` sums here still add every row.
+    pub fn current_ranks(&self) -> impl Iterator<Item = &SchedulerLoadSnapshot> {
+        self.loads.iter().filter(|rank| !rank.verdict_excluded)
     }
 
     /// Whether the report lists at least one entry and as many as the ranks it
