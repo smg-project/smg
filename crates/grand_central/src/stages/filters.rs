@@ -7,6 +7,7 @@ use crate::{
     document::spec::Needs,
     engine::{
         framework::Filter,
+        masks::AscendingMask,
         view::{Candidate, Constraints, LoadReportCutoff, LoadRow, Phase, RequestFacts},
     },
     load::signals::{SignalColumn, SignalSums, SignalTerm},
@@ -80,7 +81,21 @@ impl Filter for OwnBits {
 /// one.
 #[inline(never)]
 fn retain_masked(candidates: &[Candidate], cx: &Constraints<'_>, kept: &mut Vec<u32>) {
-    kept.retain(|&i| candidates[i as usize].health.routable_ignoring_overload() && !cx.masks(i));
+    let mut mask = AscendingMask::new(cx.stalled);
+    let mut prev = 0u32;
+    let mut ascending = true;
+    kept.retain(|&i| {
+        if ascending && i < prev {
+            ascending = false;
+        }
+        prev = i;
+        let masked = if ascending {
+            mask.contains(i)
+        } else {
+            cx.masks(i)
+        };
+        !masked && candidates[i as usize].health.routable_ignoring_overload()
+    });
 }
 
 /// Not over the overload thresholds, unless the host lifted the veto.

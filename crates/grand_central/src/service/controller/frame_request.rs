@@ -44,6 +44,7 @@ pub(crate) struct FrameRequest<'a, const UNKEYED: bool = false, const NAMES_DECO
     places: Option<&'a [u32]>,
     stalled: &'a [u32],
     held: &'a [u32],
+    masked_bits: bool,
     ring: Option<&'a dyn LentRing>,
 }
 
@@ -72,6 +73,7 @@ impl<'a> FrameRequest<'a> {
             places: None,
             stalled: &[],
             held: &[],
+            masked_bits: false,
             ring: None,
         }
     }
@@ -108,6 +110,14 @@ impl<'a> FrameRequest<'a> {
             places,
             stalled,
             held,
+            ..self
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn masked_by(self, masked_bits: bool) -> Self {
+        Self {
+            masked_bits,
             ..self
         }
     }
@@ -168,6 +178,7 @@ impl<'a> FrameRequest<'a> {
             places,
             stalled,
             held,
+            masked_bits,
             ring,
         } = self;
         FrameRequest {
@@ -179,6 +190,7 @@ impl<'a> FrameRequest<'a> {
             places,
             stalled,
             held,
+            masked_bits,
             ring,
         }
     }
@@ -239,6 +251,7 @@ impl<const UNKEYED: bool, const NAMES_DECODE: bool> FrameRequest<'_, UNKEYED, NA
                 places: self.places,
                 stalled: self.stalled,
                 held: self.held,
+                masked_bits: self.masked_bits,
                 target_worker: frame.named_worker().filter(|_| NAMES_DECODE),
                 ..frame.constraints(self.lists)
             },

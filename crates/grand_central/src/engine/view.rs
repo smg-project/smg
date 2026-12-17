@@ -1841,16 +1841,13 @@ pub struct Constraints<'a> {
     /// paid the copy of each side's record. The word fits where the
     /// record's last field ended.
     pub(crate) counted: bool,
-}
-
-impl Constraints<'_> {
-    /// Whether a standing veto of this host masks the row at `position`,
-    /// beside the row's own stalled bit. A decision under no such veto pays
-    /// the first test alone.
-    #[inline]
-    pub fn masks(&self, position: u32) -> bool {
-        !self.stalled.is_empty() && self.stalled.binary_search(&position).is_ok()
-    }
+    /// Whether the calling thread installed O(1) bitsets for [`Self::stalled`] and [`Self::held`].
+    /// Fits in existing padding beside `counted`, keeping `Constraints` size unchanged.
+    #[cfg_attr(
+        not(any(feature = "controller", test)),
+        expect(dead_code, reason = "read when controller veto bitsets are installed")
+    )]
+    pub(crate) masked_bits: bool,
 }
 
 /// Healthy capacity of one zone, by the zone's position.

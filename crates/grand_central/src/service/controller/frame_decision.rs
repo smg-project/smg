@@ -378,7 +378,9 @@ fn decide_at(
                 Taken::Held(held) => {
                     let list = WorkerLists::Single(lent);
                     let maker = FrameRequest::new(frame, &read, left, list);
-                    let maker = maker.held_to(held.places, held.stalled, held.held);
+                    let maker = maker
+                        .held_to(held.places, held.stalled, held.held)
+                        .masked_by(held.masked_bits);
                     let ring = lent_ring(world, (frame, &read), objects, generation, spec, phase);
                     let maker = maker.lending(ring);
                     let maker = if hands_reports(spec) {
@@ -835,7 +837,9 @@ fn decide_named(
     match reached {
         Reached::Place(place) => {
             let one = [place];
-            let maker = maker.held_to(Some(&one), held.stalled, held.held);
+            let maker = maker
+                .held_to(Some(&one), held.stalled, held.held)
+                .masked_by(held.masked_bits);
             let (decision, said) = front.decide_without_lease_asked(&maker, &asker, now)?;
             let answer = named_worker::held_answer(decision);
             Ok(booked(answer, said, frame, read, true))
@@ -1018,6 +1022,7 @@ fn decide_sides(
                         places: None,
                         stalled: &[],
                         held: &[],
+                        masked_bits: false,
                     })
                 };
                 // Under an admission that may put a placed request out, the thread decides in the

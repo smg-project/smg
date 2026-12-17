@@ -56,6 +56,7 @@ use super::wire::Checked;
 use crate::{
     engine::{
         decision::{SUBSET_HINT, WIRES},
+        masks::{clear_veto_masks, install_veto_masks},
         view::{WireModes, WorkerId},
     },
     service::protocol::frame_ranges::VETOES_MAX,
@@ -113,6 +114,8 @@ pub(crate) struct Held<'a> {
     pub(crate) stalled: &'a [u32],
     /// Those of `stalled` whose veto no rule lifts.
     pub(crate) held: &'a [u32],
+    /// Whether this thread installed O(1) bitsets for `stalled` and `held`.
+    pub(crate) masked_bits: bool,
 }
 
 /// One deciding thread's buffers for the places of its frames: kept from
@@ -123,8 +126,15 @@ pub(crate) struct GatewayPlaces {
     places: Vec<u32>,
     stalled: Vec<u32>,
     held: Vec<u32>,
+    installed_ptr: usize,
     /// What [`Self::undialed`] answers: written by each [`Self::taken`].
     undialed: u64,
+}
+
+impl Drop for GatewayPlaces {
+    fn drop(&mut self) {
+        clear_veto_masks(self.installed_ptr);
+    }
 }
 
 impl GatewayPlaces {
@@ -139,6 +149,10 @@ impl GatewayPlaces {
         vetoes: impl Iterator<Item = StandingVeto>,
     ) -> Taken<'a> {
         self.places.clear();
+        if self.installed_ptr != 0 {
+            clear_veto_masks(self.installed_ptr);
+            self.installed_ptr = 0;
+        }
         self.stalled.clear();
         self.held.clear();
         self.undialed = 0;
@@ -175,10 +189,15 @@ impl GatewayPlaces {
         // The vetoes come by worker id, the positions go by place.
         self.stalled.sort_unstable();
         self.held.sort_unstable();
+        let masked_bits = !self.stalled.is_empty();
+        if masked_bits {
+            self.installed_ptr = install_veto_masks(&self.stalled, &self.held);
+        }
         Taken::Held(Held {
             places: narrowed.then_some(self.places.as_slice()),
             stalled: &self.stalled,
             held: &self.held,
+            masked_bits,
         })
     }
 

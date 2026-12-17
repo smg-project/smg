@@ -606,6 +606,12 @@ const CELLS: &[Cell] = &[
         ..Cell::PLAIN
     },
     Cell {
+        name: "least_load_stalled",
+        document: || preset("least_load"),
+        request: stalled_half,
+        ..Cell::PLAIN
+    },
+    Cell {
         name: "least_load_beside_a_keyed_ring",
         document: || beside_a_keyed_ring("least_load"),
         ..Cell::PLAIN
@@ -1674,6 +1680,14 @@ fn retried(seed: u64) -> Request<'static> {
     request
 }
 
+fn stalled_half(seed: u64) -> Request<'static> {
+    let mut request = plain(seed);
+    if let Some(stalled) = STALLED.get() {
+        request.constraints.stalled = stalled;
+    }
+    request
+}
+
 const KEYS: u64 = 1_024;
 
 /// Stand in for a host ring to exclude host lookup and hashing during the walk.
@@ -1722,10 +1736,14 @@ impl ListOrder {
 
 /// The run's ring, made of its list before the first request ([`lend`]).
 static RING: OnceLock<ListOrder> = OnceLock::new();
+/// Every even row position, ascending, for standing-veto measurements.
+static STALLED: OnceLock<Vec<u32>> = OnceLock::new();
 
 fn lend(workers: &[Arc<dyn Worker>]) {
     let lent = RING.set(ListOrder::of(workers));
     lent.expect("one list a run");
+    let half: Vec<u32> = (0..workers.len() as u32).step_by(2).collect();
+    STALLED.set(half).expect("one list a run");
 }
 
 /// Simulate the host's cached ring lookup with the key number as its position.

@@ -96,6 +96,7 @@ impl From<Taken<'_>> for Answer {
                 places,
                 stalled,
                 held,
+                ..
             }) => Self::Held {
                 places: places.map(<[u32]>::to_vec),
                 stalled: stalled.to_vec(),

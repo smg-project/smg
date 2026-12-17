@@ -48,6 +48,7 @@ use crate::{
             PARTNERED, PARTNERS, SHADOW_FRAMES, TARGET_WORKER, TRACE_TOP, VISION, WRITTEN_ROWS,
         },
         explain::shadow::SHADOW_FLOOR,
+        masks::AscendingMask,
         sticky_sessions::{self, Claim, SessionRule, SessionTable, SessionVerdict},
         view::{
             mean_in_flight, AffinityRows, Candidate, Constraints, LoadReportCutoff, Phase,
@@ -5097,6 +5098,7 @@ fn side_pass_over<'r, const HELD: bool>(
     masked: bool,
     of_class: impl Fn(&Candidate) -> bool,
 ) -> bool {
+    let mut stalled = AscendingMask::new(cx.stalled);
     let mut refused = 0;
     loop {
         let Some((i, c)) = rows.next() else {
@@ -5110,7 +5112,7 @@ fn side_pass_over<'r, const HELD: bool>(
             if refused == FOLD_LEAD {
                 return false;
             }
-        } else if !(masked && cx.masks(i)) {
+        } else if !(masked && stalled.contains(i)) {
             kept.push(i);
             break;
         }
@@ -5119,7 +5121,7 @@ fn side_pass_over<'r, const HELD: bool>(
     // would cost them more than it spares ([`ROOM_PAYS`]).
     if !HELD || places::count(cx) <= ROOM_PAYS {
         for (i, c) in rows {
-            if of_class(c) && tests.keeps(facts, c, cx) && !(masked && cx.masks(i)) {
+            if of_class(c) && tests.keeps(facts, c, cx) && !(masked && stalled.contains(i)) {
                 kept.push(i);
             }
         }
@@ -5139,7 +5141,7 @@ fn side_pass_over<'r, const HELD: bool>(
     );
     let mut len = 0;
     for (i, c) in rows {
-        if of_class(c) && tests.keeps(facts, c, cx) && !(masked && cx.masks(i)) {
+        if of_class(c) && tests.keeps(facts, c, cx) && !(masked && stalled.contains(i)) {
             let Some(slot) = room.get_mut(len) else {
                 break;
             };
@@ -5555,8 +5557,9 @@ fn keep_folded(
     kept.clear();
     if tests.masked(cx) {
         if cx.stalled.len() < candidates.len() {
+            let mut stalled = AscendingMask::new(cx.stalled);
             for (i, c) in (0u32..).zip(candidates) {
-                if tests.keeps(facts, c, cx) && !cx.masks(i) {
+                if !stalled.contains(i) && tests.keeps(facts, c, cx) {
                     kept.push(i);
                 }
             }

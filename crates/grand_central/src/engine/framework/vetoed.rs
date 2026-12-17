@@ -33,6 +33,7 @@ use super::{
 use crate::{
     engine::{
         decision::{Decision, LiftedVeto, Pick, Survivors, Targets, Trace, PARTNERS},
+        masks::AscendingMask,
         sticky_sessions::SessionVerdict,
         view::{Candidate, Constraints, Health, PoolFacts, RequestFacts, Role, WorkerId},
     },
@@ -388,8 +389,9 @@ pub(super) fn emptied(
     // only for a row the request may take that the doubt alone refuses and
     // no hold of the host stands on: lifting the doubt gains no other row.
     let own = || {
+        let mut held = AscendingMask::new(cx.held);
         places::rows(candidates, cx)
-            .any(|row| doubted_alone(row.health) && cx.held.binary_search(&row.position).is_err())
+            .any(|row| doubted_alone(row.health) && !held.contains(row.position))
     };
     if set.vetoed != AllVetoed::Unasked && veto_ran(profile, Healthy.name(), ended) {
         let own = own();
@@ -607,11 +609,11 @@ const fn doubted_alone(health: Health) -> bool {
 /// places where the request is held to any. The lists are sorted. Asked only of
 /// a pool the rule was put to, and only where the mask is longer than the held list.
 fn mask_doubts(candidates: &[Candidate], cx: &Constraints<'_>) -> bool {
+    let mut held = AscendingMask::new(cx.held);
+    let mut places = cx.places.map(AscendingMask::new);
     cx.stalled.iter().any(|&at| {
-        cx.held.binary_search(&at).is_err()
-            && cx
-                .places
-                .is_none_or(|places| places.binary_search(&at).is_ok())
+        !held.contains(at)
+            && places.as_mut().is_none_or(|places| places.contains(at))
             && candidates
                 .get(at as usize)
                 .is_some_and(|row| row.health.routable_ignoring_overload())
