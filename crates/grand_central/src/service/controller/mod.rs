@@ -293,6 +293,7 @@ impl Controller {
             .lending_no_rings()
             .answering_no_refusal_blocks()
             .counting_no_worker_load()
+            .asking_no_controller()
             .stating_places_by_frames()
     }
 

@@ -22,7 +22,7 @@ script:
   # Decisions read a report a moment after the worker list shows it.
   - wait: { ms: 200 }
   - send: { as: hold, count: 40, open: true }
-  # 100 running each, under the overload thresholds: by score alone slow,
+  # 100 running each, under the load limit: by score alone slow,
   # with its 40, is the lighter of any pair it is drawn in.
   - state_load: { worker: a, load: { num_running_reqs: 100, num_waiting_reqs: 0 } }
   - state_load: { worker: b, load: { num_running_reqs: 100, num_waiting_reqs: 0 } }
@@ -30,7 +30,9 @@ script:
       report_read: { worker: a, running: 100, waiting: 0 }
   - until:
       report_read: { worker: b, running: 100, waiting: 0 }
-  - wait: { ms: 200 }
+  # The engine reads the report after the gateway shows it: 0 of 24.
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: worker_load, load_limit: "0" }, is: 0 }
   - send: { as: burst, count: 40, at_once: true }
 
 expect:
