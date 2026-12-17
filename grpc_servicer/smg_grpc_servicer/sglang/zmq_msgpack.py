@@ -1285,7 +1285,7 @@ def scheduler_kv_events_config(
     if kv_wrapper is not None and not getattr(kv_wrapper, "enable_kv_cache_events", True):
         return None
 
-    raw = getattr(scheduler.server_args, "kv_events_config", None)
+    raw = getattr(resolved_server_args(scheduler.server_args), "kv_events_config", None)
     if not raw:
         return None
     try:
