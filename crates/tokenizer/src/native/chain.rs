@@ -341,9 +341,9 @@ impl Scanner {
     /// (`Pattern::by_blocks`): [`block`]'s pass cuts as this scanner does, the text is no
     /// shorter than the pass's bound, and one of the places it is asked at
     /// ([`block::has_stretch`]) begins an ASCII stretch. A text of under one step between two
-    /// such places is asked at its opening alone; if it also takes no word scans (`words`), it
-    /// is not asked at all and is not read by blocks. A longer text in another script pays the
-    /// test and keeps the scanner's own loop.
+    /// such places is asked at its opening alone, and one that takes no word scans (`words`) has
+    /// answered that (it does not open as ASCII text): it is not asked and is not read by blocks.
+    /// A longer text in another script pays the test and keeps the scanner's own loop.
     #[inline]
     pub(super) fn by_blocks(&self, text: &str, words: bool) -> bool {
         self.blocks
@@ -931,7 +931,9 @@ mod tests {
     }
 
     /// The walk by blocks cuts as the scanner alone does, on ASCII stretches shaped around the
-    /// chain's three rules (`block::chain_pieces`), with text beyond the pass's classes mixed in.
+    /// chain's three rules (`block::chain_pieces`), with text beyond the pass's classes mixed in
+    /// never, rarely or often (`odd_every`), so the pass begins and hands back at every kind of
+    /// piece start and at every block edge.
     #[test]
     fn the_walk_by_blocks_cuts_as_the_scanner_alone() {
         const PLAIN: &[&str] = &[
@@ -1133,8 +1135,8 @@ mod tests {
         assert!(scanner.by_blocks(&ascii, true));
         assert!(!scanner.by_blocks(&ascii[..block::MIN_BYTES - 1], true));
         // A text under one step between two places is asked at its opening
-        // alone: one that takes no word scans has answered, and is not
-        // asked.
+        // alone: one that takes no word scans has answered that it does not
+        // open as ASCII, and is not asked.
         assert!(ascii.len() < block::SAMPLE);
         assert!(!scanner.by_blocks(&ascii, false));
         let cyrillic = "слово ".repeat(block::MIN_BYTES);

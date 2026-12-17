@@ -11,7 +11,9 @@
 //! vocabularies that carry the split (counted), with the same pieces:
 //!
 //! 1. a clitic: the first leading alternative whose characters follow in order;
-//! 2-4. a letter, digit or punctuation run, with the lead-in when a run character follows it;
+//! 2. a letter run, with the lead-in when a letter follows it;
+//! 3. a digit run, with the lead-in when a digit follows it;
+//! 4. a punctuation run, with the lead-in when punctuation follows it;
 //! 5. whitespace before a non-space: the run short of its last character, or whole at the end of
 //!    the text, when it has a character to give;
 //! 6. the whitespace run.
