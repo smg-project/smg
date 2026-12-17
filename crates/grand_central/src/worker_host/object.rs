@@ -58,7 +58,7 @@ pub(super) fn builder(row: &WorkerRow, aliases: &HashMap<String, String>) -> Bas
         pairing: _,
         encode: _,
         vision: _,
-        max_running: _,
+        max_running,
         kv_block_size,
         bootstrap_port,
         priority: _,
@@ -128,7 +128,11 @@ pub(super) fn builder(row: &WorkerRow, aliases: &HashMap<String, String>) -> Bas
         spec.dp_rank = (!whole).then(|| usize::from(*dp_rank));
         spec.dp_size = Some(usize::from(*dp_size));
     }
+    let running_window = max_running
+        .filter(|&window| window > 0)
+        .map(|window| u16::try_from(window).unwrap_or(u16::MAX));
     <BasicWorkerBuilder>::from_spec(spec)
+        .running_window(running_window)
         .health_config(checks(health, *drain_settle_secs))
         .status(status(row.status))
 }

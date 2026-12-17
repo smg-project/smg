@@ -2,10 +2,13 @@
 //! events for a worker with no workflow here: one imported from a mesh peer,
 //! or one a controller's worker list told (`--grand-central-address`).
 
-use std::sync::Arc;
+use std::{
+    collections::{hash_map::Entry, HashMap, HashSet},
+    sync::{Arc, Weak},
+};
 
 use smg_worker::{
-    identity::basic::Worker,
+    identity::basic::{Worker, WorkerType},
     registry::{event::WorkerEvent, WorkerId, WorkerOrigin},
 };
 use tokio::sync::broadcast::error::RecvError;
@@ -13,14 +16,14 @@ use tokio::sync::broadcast::error::RecvError;
 use super::steps::local::{
     submit_tokenizer_job::submit_tokenizer_job, ReleaseTokenizerStep, RemoveFromPolicyRegistryStep,
 };
-use crate::app_context::AppContext;
+use crate::{app_context::AppContext, routers::common::pd_admission};
 
-/// Spawns the task that follows the registry's events. With tokenizer
-/// autoload on it also walks the registry at its start and after a lag, when
-/// an event had no reader; with autoload off it walks nothing.
+/// Spawns the task that follows the registry's events: PD decode window
+/// announcements, encode-pool cleanup on removal, and tokenizer autoload when
+/// enabled. Walks the registry at start and after any channel lag.
 pub(crate) fn spawn_worker_event_reactions(app_context: &Arc<AppContext>) {
-    // With autoload off the gateway manages no tokenizer: the task then
-    // follows the removals alone.
+    // With autoload off the gateway manages no tokenizer: the task still
+    // announces followed decode windows and closes removed encode pools.
     let manages_tokenizers = !app_context.router_config.disable_tokenizer_autoload;
     let mut events = app_context.worker_registry.subscribe_events();
     let app_context = Arc::downgrade(app_context);
@@ -30,10 +33,12 @@ pub(crate) fn spawn_worker_event_reactions(app_context: &Arc<AppContext>) {
     )]
     tokio::spawn(async move {
         let mut event = None;
+        let mut announced_decodes: HashMap<WorkerId, Weak<dyn Worker>> = HashMap::new();
         loop {
             let Some(context) = app_context.upgrade() else {
                 break;
             };
+            sync_decode_windows(&context, event.as_ref(), &mut announced_decodes);
             // A peer's tombstone skips the removal workflow. Use its cleanup
             // check here too, since the dial URL may have been registered again.
             // The walk after a lag cannot name removed URLs to close their pools.
@@ -82,6 +87,72 @@ pub(crate) fn spawn_worker_event_reactions(app_context: &Arc<AppContext>) {
     });
 }
 
+fn sync_decode_windows(
+    context: &AppContext,
+    event: Option<&WorkerEvent>,
+    announced: &mut HashMap<WorkerId, Weak<dyn Worker>>,
+) {
+    match event {
+        None => {
+            let mut seen = HashSet::new();
+            for (worker_id, _) in context.worker_registry.get_all_with_ids() {
+                if sync_decode_window(context, &worker_id, announced) {
+                    seen.insert(worker_id);
+                }
+            }
+            announced.retain(|id, _| seen.contains(id));
+        }
+        Some(
+            WorkerEvent::Registered { worker_id, .. } | WorkerEvent::Replaced { worker_id, .. },
+        ) => {
+            sync_decode_window(context, worker_id, announced);
+        }
+        Some(WorkerEvent::Removed { worker_id, worker }) => {
+            if announced
+                .get(worker_id)
+                .is_some_and(|prev| prev.upgrade().is_none_or(|held| Arc::ptr_eq(&held, worker)))
+            {
+                announced.remove(worker_id);
+            }
+        }
+        Some(WorkerEvent::StatusChanged { .. }) => {}
+    }
+}
+
+fn sync_decode_window(
+    context: &AppContext,
+    worker_id: &WorkerId,
+    announced: &mut HashMap<WorkerId, Weak<dyn Worker>>,
+) -> bool {
+    let Some(worker) = context.worker_registry.get(worker_id) else {
+        announced.remove(worker_id);
+        return false;
+    };
+    if !registered_by_no_workflow(context, worker_id)
+        || !matches!(worker.worker_type(), WorkerType::Decode)
+    {
+        announced.remove(worker_id);
+        return false;
+    }
+    match announced.entry(worker_id.clone()) {
+        Entry::Vacant(slot) => {
+            slot.insert(Arc::downgrade(&worker));
+            pd_admission::announce_decode_window(worker.as_ref());
+        }
+        Entry::Occupied(mut slot) => {
+            let same = slot
+                .get()
+                .upgrade()
+                .is_some_and(|prev| Arc::ptr_eq(&prev, &worker));
+            if !same {
+                slot.insert(Arc::downgrade(&worker));
+                pd_admission::follow_rebuilt_decode_window(worker.as_ref());
+            }
+        }
+    }
+    true
+}
+
 /// Whether no workflow here registered the worker: a mesh peer's import, and
 /// every worker of a gateway under a controller, whose list alone writes the
 /// registry.
@@ -121,3 +192,7 @@ async fn load_tokenizer_of_import(
     };
     submit_tokenizer_job(context, job_queue, model_id, &spec.labels, chat_template).await;
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/workflow/worker_events/tests.rs"]
+mod tests;

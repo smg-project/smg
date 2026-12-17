@@ -48,7 +48,7 @@ pub(crate) struct RowRemainder {
     pub pairing: Option<Arc<PairingDescriptor>>,
     pub encode: EncodeOffer,
     pub vision: bool,
-    /// The engine's admission window. The object reads its own from a label.
+    /// Full u32 admission window; the object carries it saturated to u16.
     pub max_running: Option<u32>,
     /// The object's priority is unsigned.
     pub priority: i32,

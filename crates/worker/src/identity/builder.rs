@@ -106,6 +106,8 @@ pub struct BasicWorkerBuilder<D = NoConnector> {
     /// The labels discovery read from the engine, recorded on the worker so a
     /// later refresh replaces exactly these; empty when none were discovered.
     discovered_labels: HashMap<String, String>,
+    /// Fallback running window used when no label names one.
+    running_window: Option<u16>,
 }
 
 impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
@@ -140,6 +142,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             connect_signal_tx: None,
             overload_defaults: OverloadThresholds::default(),
             discovered_labels: HashMap::new(),
+            running_window: None,
         }
     }
 
@@ -252,6 +255,12 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
     /// Set labels for worker identification
     pub fn labels(mut self, labels: HashMap<String, String>) -> Self {
         self.spec.labels = labels;
+        self
+    }
+
+    /// Set a fallback running window used when no window label names one.
+    pub fn running_window(mut self, window: Option<u16>) -> Self {
+        self.running_window = window.filter(|&w| w > 0);
         self
     }
 
@@ -521,7 +530,8 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         let metadata = WorkerMetadata {
             overload: OverloadThresholds::resolve(&self.spec.overload, self.overload_defaults),
             pd_pairing: PdPairing::derive(&self.spec),
-            running_window: running_window(&self.spec.labels, &redacted_url),
+            running_window: running_window(&self.spec.labels, &redacted_url)
+                .or(self.running_window),
             redacted_url,
             decoding: DecodingLabels::of(&self.spec),
             spec: Arc::new(self.spec),
@@ -1379,5 +1389,25 @@ mod tests {
             .connection_mode(ConnectionMode::Zmq)
             .build();
         assert_eq!(tcp.base_url(), "tcp://127.0.0.1:5555/");
+    }
+
+    /// A fallback running window applies when no label names one; a valid label wins and zero is ignored.
+    #[test]
+    fn running_window_fallback_applies_without_label() {
+        let fallback = BasicWorkerBuilder::new("grpc://w:50051")
+            .running_window(Some(64))
+            .build();
+        assert_eq!(fallback.max_running_requests(), Some(64));
+
+        let label_wins = BasicWorkerBuilder::new("grpc://w:50051")
+            .label("max_running_requests", "32")
+            .running_window(Some(64))
+            .build();
+        assert_eq!(label_wins.max_running_requests(), Some(32));
+
+        let zero = BasicWorkerBuilder::new("grpc://w:50051")
+            .running_window(Some(0))
+            .build();
+        assert_eq!(zero.max_running_requests(), None);
     }
 }

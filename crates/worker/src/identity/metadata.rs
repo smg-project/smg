@@ -86,9 +86,9 @@ pub struct WorkerMetadata {
     /// of the model on every request, so nothing on a request path looks a
     /// label up.
     pub decoding: DecodingLabels,
-    /// The running window the labels name
-    /// (`running_window::running_window`), parsed once at construction: a
-    /// pair placement asks the decode workers of the model for it on every
+    /// The running window the labels name (`running_window::running_window`),
+    /// or an explicit fallback set on the builder, resolved once at construction:
+    /// a pair placement asks the decode workers of the model for it on every
     /// request, so nothing on a request path looks a label up.
     pub running_window: Option<u16>,
 }
