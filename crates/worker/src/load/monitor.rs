@@ -787,36 +787,57 @@ impl PushedFile {
         }
     }
 
-    /// Order only a complete set of real gRPC pushes agreeing on its width.
+    /// Order matching ranks in a complete set of real gRPC pushes.
     /// The file stays in receipt order for routing and for merging polls.
     fn order_running_limits(&mut self, load: &mut WorkerLoadResponse) {
         let width = load.loads.len();
         if *self.pusher.connection_mode() != ConnectionMode::Grpc || !load.lists_every_rank() {
             return;
         }
-        let mut difference = 0_i64;
+        let pinned = self.pusher.dp_rank().is_some();
+        let matches_width = |sample: &RankSample| {
+            (pinned || sample.pushed_width == width)
+                && sample
+                    .pushed_limit
+                    .is_some_and(|limit| limit.width == width)
+        };
+        let mut newest = 0_i64;
+        let mut ceiling = 0_i64;
+        let mut incoming = 0_i64;
+        let mut confirmed = true;
+        let mut conflict = false;
         let mut known = true;
         for (row, sample) in load.loads.iter().zip(&self.samples) {
             let Some(limit) = sample.pushed_limit else {
                 return;
             };
-            if row.is_placeholder
-                || row.verdict_excluded
-                || row.max_running_requests <= 0
-                || sample.pushed_width != width
-                || limit.width != width
-            {
+            if row.is_placeholder || row.verdict_excluded || row.max_running_requests <= 0 {
                 return;
             }
+            // A conflicting rank contributes its original value to both sums.
+            if !matches_width(sample) {
+                conflict = true;
+                continue;
+            }
+            confirmed &= limit.ceiling.is_some();
             known &= limit.newest > 0;
-            difference += i64::from(limit.newest)
-                - i64::from(limit.ceiling.unwrap_or(row.max_running_requests));
+            newest += i64::from(limit.newest);
+            ceiling += i64::from(limit.ceiling.unwrap_or(row.max_running_requests));
+            incoming += i64::from(row.max_running_requests);
+        }
+        // With a conflicting peer, only a tied redistribution can establish
+        // a baseline. An established one can cap, never raise, the subtotal.
+        if conflict && ((!confirmed && newest != incoming) || newest.min(ceiling) > incoming) {
+            return;
         }
         // Choose one whole set of contributions. Per-rank minima would
         // turn a redistribution from [16, 4] to [4, 16] into eight slots.
         for (row, sample) in load.loads.iter_mut().zip(&mut self.samples) {
+            if !matches_width(sample) {
+                continue;
+            }
             if let Some(limit) = &mut sample.pushed_limit {
-                if difference <= 0 || limit.newest == 0 {
+                if newest <= ceiling || limit.newest == 0 {
                     row.max_running_requests = limit.newest;
                 } else if let Some(ceiling) = limit.ceiling {
                     row.max_running_requests = ceiling;
@@ -974,11 +995,6 @@ struct RankSample {
 
 impl RankSample {
     fn note_limit(&mut self, sampled_at: Instant, width: usize, newest: i32) {
-        if width == 0 {
-            // A placeholder or a legacy push gives no matching width.
-            self.pushed_limit = None;
-            return;
-        }
         if let Some(old) = self.pushed_limit {
             if sampled_at <= old.sampled_at {
                 return;
@@ -1498,16 +1514,22 @@ impl<G: Generation> WorkerMonitor<G> {
         };
         if let Some(stated) = file.samples.get_mut(at) {
             stated.date(&mut report.loads[at], (sampled_at, received_at), version);
-            if file.pusher.dp_rank().is_none() {
-                file.coverage.observed |= rank_bit(dp_rank);
-                let width = record.dp_rank_count();
-                if *worker.connection_mode() == ConnectionMode::Grpc {
-                    stated.note_limit(
+            let pinned = file.pusher.dp_rank().is_some();
+            let width = record.dp_rank_count();
+            if *worker.connection_mode() == ConnectionMode::Grpc {
+                match width {
+                    // A placeholder says nothing about the last real limit.
+                    Some(0) => {}
+                    Some(n) => stated.note_limit(
                         sampled_at,
-                        width.unwrap_or_default() as usize,
+                        if pinned { 1 } else { n as usize },
                         report.loads[at].max_running_requests,
-                    );
+                    ),
+                    None => stated.pushed_limit = None,
                 }
+            }
+            if !pinned {
+                file.coverage.observed |= rank_bit(dp_rank);
                 if let Some(width) = width {
                     report.loads[at].is_placeholder = width == 0;
                     if width > 0 {
@@ -1777,11 +1799,6 @@ impl<G: Generation> WorkerMonitor<G> {
         let mut pushed = 0;
         let mut excluded = false;
         file.retain_rows(|row, sample| {
-            // The poll consumes queued rows without a push publication.
-            // A later replay cannot confirm a limit from that batch.
-            if sample.unpublished {
-                sample.pushed_limit = None;
-            }
             let rank = &row.dp_rank;
             let (newer, leaving) = match host {
                 Some(host) => {
@@ -1807,6 +1824,11 @@ impl<G: Generation> WorkerMonitor<G> {
                     };
                     *sample = RankSample::polled(at, version, pushed_width);
                     return true;
+                }
+                // A queued row omitted by the poll did not establish a
+                // limit. Keep the evidence for pushes that won the merge.
+                if sample.unpublished {
+                    sample.pushed_limit = None;
                 }
                 // An omitted pre-poll row stays out of overload verdicts until
                 // refreshed, unless the poll listed no row on an

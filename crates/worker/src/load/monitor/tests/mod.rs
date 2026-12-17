@@ -622,6 +622,30 @@ async fn a_grpc_replay_does_not_promote_a_stale_limit_in_a_lower_total() {
     check_window(&monitor, &worker, 16);
 }
 
+#[tokio::test]
+async fn a_grpc_replay_of_a_tied_redistribution_is_repeatable() {
+    let (monitor, worker) = window_worker();
+    let at = Instant::now();
+    push_window(&monitor, &worker, at, 50, &[4, 16]);
+    monitor.apply_pushed_load(&worker, 1, &window_record(3, 16, 25), at);
+    for _ in 0..2 {
+        push_window(&monitor, &worker, at, 100, &[16, 4]);
+        check_window(&monitor, &worker, 20);
+    }
+}
+
+#[tokio::test]
+async fn a_grpc_replay_after_a_partial_poll_cannot_double_count_slots() {
+    let (monitor, worker) = window_worker();
+    let at = Instant::now() - Duration::from_secs(1);
+    push_window(&monitor, &worker, at, 50, &[16, 4]);
+    check_window(&monitor, &worker, 20);
+    poll_window(&monitor, &worker, 2, &[(1, 4)]);
+    monitor.apply_pushed_load(&worker, 1, &window_record(3, 16, 0), at);
+    push_window(&monitor, &worker, at, 100, &[4, 16]);
+    check_window(&monitor, &worker, 20);
+}
+
 /// Conflicting advertisements must not combine both halves of a
 /// redistribution into one larger window.
 #[tokio::test]
@@ -635,6 +659,8 @@ async fn a_grpc_replay_does_not_double_count_a_tied_three_rank_transfer() {
     check_window(&monitor, &worker, 24);
     monitor.apply_pushed_load(&worker, 2, &window_record(4, 16, 0), at);
     monitor.apply_pushed_load(&worker, 2, &window_record(3, 4, 100), at);
+    check_window(&monitor, &worker, 24);
+    monitor.apply_pushed_load(&worker, 1, &window_record(3, 16, 0), at);
     check_window(&monitor, &worker, 24);
 }
 
@@ -672,6 +698,49 @@ async fn a_grpc_replay_cannot_confirm_an_increase_consumed_by_an_empty_poll() {
     monitor.apply_pushed_load(&worker, 0, &window_record(1, 16, 0), at);
     poll_window(&monitor, &worker, 1, &[]);
     monitor.apply_pushed_load(&worker, 0, &window_record(1, 4, 50), at);
+    check_window(&monitor, &worker, 4);
+}
+
+#[tokio::test]
+async fn a_grpc_replay_after_a_placeholder_keeps_the_last_real_sample() {
+    let (monitor, worker) = window_worker();
+    let at = Instant::now();
+    push_window(&monitor, &worker, at, 0, &[16, 4]);
+    check_window(&monitor, &worker, 20);
+    monitor.apply_pushed_load(&worker, 1, &window_record(0, 0, 100), at);
+    push_window(&monitor, &worker, at, 50, &[4, 16]);
+    check_window(&monitor, &worker, 20);
+}
+
+#[tokio::test]
+async fn a_grpc_replay_on_a_pinned_worker_orders_its_single_rank() {
+    let (registry, monitor) = build_monitor();
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://pinned:9000")
+            .connection_mode(ConnectionMode::Grpc)
+            .dp_config(0, 2)
+            .model(ModelCard::new("window"))
+            .build(),
+    );
+    worker.set_status(WorkerStatus::Ready);
+    registry.register(worker.clone()).unwrap();
+    let at = Instant::now();
+    for (limit, age) in [(4, 0), (16, 50)] {
+        monitor.apply_pushed_load(&worker, 0, &window_record(2, limit, age), at);
+        check_window(&monitor, &worker, 4);
+    }
+}
+
+#[tokio::test]
+async fn a_grpc_replay_cannot_undo_a_push_published_by_a_poll() {
+    let (monitor, worker) = window_worker();
+    let at = Instant::now() + Duration::from_secs(1);
+    monitor.apply_pushed_load(&worker, 0, &window_record(1, 16, 50), at);
+    check_window(&monitor, &worker, 16);
+    monitor.apply_pushed_load(&worker, 0, &window_record(1, 4, 0), at);
+    poll_window(&monitor, &worker, 1, &[(0, 16)]);
+    assert_eq!(worker.max_running_requests(), Some(4));
+    monitor.apply_pushed_load(&worker, 0, &window_record(1, 16, 50), at);
     check_window(&monitor, &worker, 4);
 }
 
