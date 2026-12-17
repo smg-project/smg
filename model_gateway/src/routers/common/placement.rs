@@ -1266,6 +1266,8 @@ fn single_of_by_engine<'k, const COUNTED: bool>(
     )
 }
 
+/// Inlined into both fronts: `single_by_engine`'s out-of-line call to `single_of_by_engine`
+/// cost 40 instructions a decision (Callgrind).
 #[inline(always)]
 #[expect(
     clippy::too_many_arguments,

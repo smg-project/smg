@@ -58,7 +58,7 @@ impl Picker for Passthrough {
         pool: &PoolWord<'_>,
         keep: &mut dyn FnMut(usize) -> bool,
     ) -> Option<usize> {
-        (0..pool.rows).find(|&at| keep(at))
+        pick_in_order_by(pool.rows, keep)
     }
 
     // The scan ends past the pool's last worker: it asked them all.
@@ -110,6 +110,26 @@ impl Picker for Passthrough {
             out.push(target_of(&candidates[i as usize]));
         }
     }
+}
+
+/// The first index in `0..rows` that `keep` accepts, in order.
+#[inline(always)]
+pub(crate) fn pick_in_order_by(rows: usize, mut keep: impl FnMut(usize) -> bool) -> Option<usize> {
+    if rows == 0 {
+        return None;
+    }
+    if keep(0) {
+        return Some(0);
+    }
+    pick_in_order_rest(rows, &mut keep)
+}
+
+/// Cold scan behind [`pick_in_order_by`] when worker `0` is refused, keeping the loop off the
+/// single-worker fast path.
+#[cold]
+#[inline(never)]
+fn pick_in_order_rest(rows: usize, keep: &mut dyn FnMut(usize) -> bool) -> Option<usize> {
+    (1..rows).find(|&at| keep(at))
 }
 
 #[cfg(test)]

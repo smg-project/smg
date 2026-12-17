@@ -625,6 +625,12 @@ pub(super) fn matched_of<'a>(request: &PlaceRequest<'a>) -> RequestFacts<'a> {
     }
 }
 
+/// The terms of plainness that a request's own fields decide, whatever its lists.
+#[inline(always)]
+fn states_nothing_more(request: &PlaceRequest<'_>) -> bool {
+    request.attempt == 0 && request.tried.is_empty() && request.demands.is_none()
+}
+
 /// The made request and an early pick must agree on plainness and size.
 /// `missed` lists unsendable targets from earlier asks in this call. Pass
 /// `places` for restrictions on this ask, except when testing whether a request
@@ -635,21 +641,23 @@ pub(super) fn plain_of(
     missed: &[WorkerId],
     places: Option<&[u32]>,
 ) -> Option<Plain> {
-    let first = request.attempt == 0 && request.tried.is_empty() && missed.is_empty();
-    let first = first && places.is_none();
-    let again = request.asks_decode_again();
-    let asks_more = !request.demands.is_none() || request.encode.is_some() || again;
-    (first && !asks_more).then(|| request.plain_facts())
+    let plain = states_nothing_more(request)
+        && missed.is_empty()
+        && places.is_none()
+        && request.encode.is_none()
+        && !request.asks_decode_again();
+    plain.then(|| request.plain_facts())
 }
 
+/// Plainness for a `Single` request whose encode items `InProcess::placed` already declined,
+/// with no earlier miss or place restriction.
 #[inline]
 pub(super) fn plain_single(request: &PlaceRequest<'_>) -> Option<Plain> {
     debug_assert!(
         matches!(request.lists, WorkerLists::Single(_)) && request.encode.is_none(),
         "plain_single is only called for single requests without encode items"
     );
-    (request.attempt == 0 && request.tried.is_empty() && request.demands.is_none())
-        .then(|| request.plain_facts())
+    states_nothing_more(request).then(|| request.plain_facts())
 }
 
 /// On a one-pick retry the route rule checks up to `MAX_TARGETS` eligible candidates,

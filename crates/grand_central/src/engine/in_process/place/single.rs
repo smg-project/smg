@@ -181,6 +181,8 @@ pub(super) fn place_ahead<'a>(
     Ok(Placement::alone(Arc::clone(worker), label))
 }
 
+/// Cold fallback for [`place_ahead`] when the request is not plain, keeping `Call::default()`
+/// construction off the hot frame.
 #[cold]
 #[inline(never)]
 fn not_plain_ahead<'a>(

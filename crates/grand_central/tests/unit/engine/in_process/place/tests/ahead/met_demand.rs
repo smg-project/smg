@@ -340,6 +340,33 @@ fn a_retry_whose_demand_is_met_is_decided_as_it_was() {
     assert_eq!(word.load(atomic::Ordering::Relaxed), 0, "no pick alone");
 }
 
+/// Without any demand, either a tried ID or a nonzero attempt alone still
+/// bypasses `place_ahead`'s plain single pick and takes a whole decision.
+#[test]
+fn a_tried_worker_or_nonzero_attempt_alone_is_decided_without_demand() {
+    let (engine, budgets) = by_turn(EventSet::NONE, false);
+    assert_eq!(first_under(engine), SingleFirst::Place);
+    let (list, members) = stating(4, |_| HELD);
+    let word = &engine.members_of(members.lent()).rotation.0;
+    word.store(0, atomic::Ordering::Relaxed);
+    let tried = [worker_id(list[0].as_ref())];
+    let named = PlaceRequest {
+        tried: &tried,
+        ..over(&members, false)
+    };
+    let second = PlaceRequest {
+        attempt: 1,
+        ..over(&members, false)
+    };
+    for asked in 0..12 {
+        let placement = engine.place(&named).expect("a placement");
+        assert_ne!(place_in(&list, &placement), 0, "request {asked}");
+        engine.place(&second).expect("a placement");
+    }
+    assert_eq!(budgets.lock().len(), 24, "a decision a request");
+    assert_eq!(word.load(atomic::Ordering::Relaxed), 0, "no pick alone");
+}
+
 #[test]
 fn each_kind_of_met_demand_is_asked_no_decision() {
     let (engine, budgets) = by_turn(EventSet::NONE, false);

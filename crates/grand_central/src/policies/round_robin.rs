@@ -233,12 +233,7 @@ impl Picker for RoundRobin {
         pool: &PoolWord<'_>,
         keep: &mut dyn FnMut(usize) -> bool,
     ) -> Option<usize> {
-        let rows = pool.rows;
-        if rows == 0 {
-            return None;
-        }
-        let turn = pool.word.fetch_add(1, Ordering::Relaxed) as usize % rows;
-        keep(turn).then_some(turn)
+        turn_alone_by(pool, keep)
     }
 
     fn pick_among(&self, set: u64, passed: usize) -> usize {
@@ -314,6 +309,20 @@ impl Picker for RoundRobin {
         let turn = self.advance(Self::set_key(candidates, kept)) as usize;
         push_turn(candidates, kept, turn, out);
     }
+}
+
+/// Advance `pool`'s rotation word once on a nonempty pool and test that single worker.
+#[inline(always)]
+pub(crate) fn turn_alone_by(
+    pool: &PoolWord<'_>,
+    mut keep: impl FnMut(usize) -> bool,
+) -> Option<usize> {
+    let rows = pool.rows;
+    if rows == 0 {
+        return None;
+    }
+    let turn = pool.word.fetch_add(1, Ordering::Relaxed) as usize % rows;
+    keep(turn).then_some(turn)
 }
 
 #[cfg(test)]

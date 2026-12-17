@@ -471,29 +471,31 @@ pub(crate) fn draw_kept(
 /// For an unordered pool, draw uniformly among workers passing `keep`. As for an unseeded
 /// request, [`fresh_seed`] keeps draw state local to the thread and can vary across runs.
 /// After [`DRAW_BOUND`] failed draws, the caller can run a pass and use [`draw_among`].
+#[inline(always)]
+pub(crate) fn draw_alone_by(rows: usize, mut keep: impl FnMut(usize) -> bool) -> Option<usize> {
+    if rows == 0 {
+        return None;
+    }
+    let mut draw = Draw::new(fresh_seed());
+    let first = draw.below(rows);
+    if keep(first) {
+        return Some(first);
+    }
+    drawn_again(draw, rows, &mut keep)
+}
+
+/// Trait-object entry for [`draw_alone_by`].
 #[inline]
 pub(crate) fn draw_alone(
     pool: &PoolWord<'_>,
     keep: &mut dyn FnMut(usize) -> bool,
 ) -> Option<usize> {
-    if pool.rows == 0 {
-        return None;
-    }
-    let mut draw = Draw::new(fresh_seed());
-    let first = draw.below(pool.rows);
-    if keep(first) {
-        return Some(first);
-    }
-    drawn_again(draw, pool.rows, keep)
+    draw_alone_by(pool.rows, keep)
 }
 
-/// Continue [`draw_alone`]'s stream after its first refusal, counting that draw toward the bound.
+/// Continue [`draw_alone_by`]'s stream after its first refusal, counting that draw toward the bound.
 #[inline(never)]
-pub(crate) fn drawn_again(
-    mut draw: Draw,
-    rows: usize,
-    keep: &mut dyn FnMut(usize) -> bool,
-) -> Option<usize> {
+fn drawn_again(mut draw: Draw, rows: usize, keep: &mut dyn FnMut(usize) -> bool) -> Option<usize> {
     (1..DRAW_BOUND)
         .map(|_| draw.below(rows))
         .find(|&at| keep(at))
