@@ -1205,8 +1205,11 @@ mod tests {
             (16, -1.0, 1.0, 7.0),
             // scaled = 0.25 -> ceil(-0.25) = -0.0 -> normalized to +0.0.
             (17, -1.0, 63.0, 0.0),
-            // Wide max_bin > 2^24 exercises the usize fallback branch on an exact tie.
-            ((1 << 25) + 2, -1.0, 1.0, (1u32 << 24) as f32),
+            // Wide max_bin > 2^24 takes the usize fallback with scaled = 2^23 + 0.5,
+            // where both 2^23 and 2^23 + 1 are exact in f32 so upward ties show.
+            ((1 << 24) + 2, -1.0, 1.0, 8_388_608.0),
+            // Non-finite bounds make scaled NaN: fallback gives 0.0, fast path gives NaN.
+            (16, f64::NEG_INFINITY, f64::INFINITY, 0.0),
         ];
         for k in 0..16usize {
             let min_v = -((2 * k + 1) as f64);
@@ -1251,6 +1254,26 @@ mod tests {
                 }
             }
         }
+
+        // End-to-end non-finite bounds match `frame_by_frame_reference` (`0.0`).
+        let inf_proc = InklingAudioProcessor::with_params(InklingAudioEncoderParams {
+            dmel_min_value: f64::NEG_INFINITY,
+            dmel_max_value: f64::INFINITY,
+            ..Default::default()
+        });
+        let inf_clip = DecodedAudio {
+            samples: seeded_signal(0.4),
+            sample_rate: 16_000,
+        };
+        let inf_want = frame_by_frame_reference(&inf_proc, &inf_clip).unwrap();
+        let inf_got = inf_proc
+            .preprocess_decoded_clips(&[&inf_clip])
+            .unwrap()
+            .encoder_input
+            .into_f32()
+            .into_dimensionality::<ndarray::Ix2>()
+            .unwrap();
+        assert_same_bits("nonfinite_bounds_fallback", &inf_got, &inf_want);
     }
 
     /// Pins chunk/tail lengths around `FRAMES_PER_CHUNK`, custom `n_fft`, and
