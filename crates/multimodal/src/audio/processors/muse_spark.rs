@@ -24,10 +24,11 @@ use thiserror::Error;
 
 use crate::{
     audio::{
+        decode::{audio_max_decoded_bytes, ensure_audio_byte_limit},
         reserve_refused,
         transforms::{
-            bandlimited_resample_exact_into, ensure_resampled_within_cap,
-            exact_resample_kernel_bounds, peak_abs_if_finite,
+            bandlimited_resample_exact_into, exact_resample_kernel_bounds, peak_abs_if_finite,
+            resampled_len,
         },
         AudioPreProcessor, DecodedAudio,
     },
@@ -218,6 +219,14 @@ impl MuseSparkAudioProcessor {
         &self,
         clips: &[D],
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
+        self.preprocess_clips_within(clips, audio_max_decoded_bytes())
+    }
+
+    fn preprocess_clips_within<D: Borrow<DecodedAudio>>(
+        &self,
+        clips: &[D],
+        max_decoded_bytes: usize,
+    ) -> Result<PreprocessedEncoderInputs, TransformError> {
         TransformError::if_empty(clips)?;
         let samples_per_token = self.params.samples_per_token;
         // Validate every clip and compute exact padded total before reserving output storage.
@@ -242,10 +251,15 @@ impl MuseSparkAudioProcessor {
             let resampled = if clip.sample_rate == self.params.sample_rate {
                 clip.samples.len()
             } else {
-                let len = ensure_resampled_within_cap(
+                let len = resampled_len(
                     clip.samples.len(),
                     clip.sample_rate,
                     self.params.sample_rate,
+                )?;
+                ensure_audio_byte_limit(
+                    "resampled",
+                    len.saturating_mul(size_of::<f32>()),
+                    max_decoded_bytes,
                 )?;
                 exact_resample_kernel_bounds(clip.sample_rate, self.params.sample_rate)?;
                 len
@@ -543,18 +557,19 @@ mod tests {
             ("impractical_161", &impractical_161),
             ("impractical_23999", &impractical_23999),
         ];
+        const CAP_256_MIB: usize = 256 * 1024 * 1024;
         let single_errs: Vec<String> = cases
             .iter()
             .map(|(_, clip)| {
                 processor
-                    .preprocess_decoded(&[(*clip).clone()])
+                    .preprocess_clips_within(&[(*clip).clone()], CAP_256_MIB)
                     .unwrap_err()
                     .to_string()
             })
             .collect();
         assert!(matches!(
             processor
-                .preprocess_decoded(std::slice::from_ref(&over_cap))
+                .preprocess_clips_within(std::slice::from_ref(&over_cap), CAP_256_MIB)
                 .unwrap_err(),
             TransformError::DecodedTooLarge { .. }
         ));
@@ -576,7 +591,7 @@ mod tests {
                     continue;
                 }
                 let err = processor
-                    .preprocess_decoded(&[(*ca).clone(), (*cb).clone()])
+                    .preprocess_clips_within(&[(*ca).clone(), (*cb).clone()], CAP_256_MIB)
                     .unwrap_err();
                 assert_eq!(
                     err.to_string(),
