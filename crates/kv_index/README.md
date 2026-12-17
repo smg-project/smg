@@ -148,16 +148,16 @@ The servicer relays the engine's publisher into `SubscribeKvEvents` through one 
   the blocking pool in steps of 16k slots, each a short hold of that lock, and a slot changed before
   its step is copied as it stood at the cut. Subscribers from zero that come while a snapshot is
   built or served share it, and get each rank's window since its cut after its chunks; a restart
-  since the cut, a window that no longer reaches back to it, a rank whose unknown count changed
-  since it (the chunks' `unknown_before` would be stale) or a failed build starts a snapshot of
-  their own. A relay serves a few snapshot streams at once, building each chunk on the blocking
-  pool, so a burst of gateways subscribing from zero takes little of the runtime the engine link
-  shares; a stream past the cap waits for a served one's last chunk before it is cut. A stream not
-  read for 30 s mid-snapshot gives its place to the next and ends `RESOURCE_EXHAUSTED` (the gateway
-  subscribes from zero again, with no mark against the worker's liveness). Snapshot bytes can also
-  be paced across the streams (off by default): live batches wait behind a paced snapshot, so a rate
-  too low for the history's horizon ends the stream with `DATA_LOSS` (logged as a warning naming the
-  rate).
+  since the cut, a window that no longer reaches back to it or has a hole after it, a rank whose
+  unknown count changed since it (the chunks' `unknown_before` would be stale) or a failed build
+  starts a snapshot of their own. A relay serves a few snapshot streams at once, building each
+  chunk on the blocking pool, so a burst of gateways subscribing from zero takes little of the
+  runtime the engine link shares; a stream past the cap waits for a served one's last chunk before
+  it is cut. A stream not read for 30 s mid-snapshot gives its place to the next and ends
+  `RESOURCE_EXHAUSTED` (the gateway subscribes from zero again, with no mark against the worker's
+  liveness). Snapshot bytes can also be paced across the streams (off by default): live batches
+  wait behind a paced snapshot, so a rate too low for the history's horizon ends the stream with
+  `DATA_LOSS` (logged as a warning naming the rate).
 - **Slow joiner.** A ZMQ subscriber sees nothing published before it joined, so the relay asks the
   engine's replay for everything from zero at start, after a detected publisher restart, and when
   a subscription from zero finds it holding nothing; what the replay no longer has is marked in the

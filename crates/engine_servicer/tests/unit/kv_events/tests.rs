@@ -3101,6 +3101,34 @@ async fn a_late_subscriber_joins_the_snapshot_and_gets_the_windows_since_its_cut
     );
 }
 
+/// A subscriber from zero does not join a snapshot whose cut a rank's
+/// window has a hole after: the windows since the cut would reach it with a
+/// gap a snapshot of its own does not have. It gets a fresh snapshot, cut
+/// past the hole.
+#[tokio::test]
+async fn a_late_subscriber_does_not_join_a_snapshot_across_a_hole_after_its_cut() {
+    let mut lab = start_rank_lab(2, 50).await;
+    lab.prime_then_preload(ranked_batches(2, 100, 4)).await;
+    // Never read: it holds the build.
+    let _held = lab.subscribe(0).expect("a snapshot");
+    {
+        let mut shared = lock(&lab.relay.shared);
+        let record = &mut shared.ranks[0];
+        record.history.push_lost(101);
+        record.cursor = Some(101);
+    }
+    lab.publish(0, 102, &store_payload(102.0, &[-102], None))
+        .await;
+    wait_relayed(&lab.relay, 2 + 200 + 1).await;
+    let mut late = lab.subscribe(0).expect("a fresh snapshot");
+    assert_eq!(lab.relay.counts().snapshots_built, 2);
+    let first_chunk = read(&mut late).await;
+    assert_eq!(
+        (first_chunk.dp_rank, first_chunk.sequence_number),
+        (Some(0), 102)
+    );
+}
+
 /// A subscriber that goes away before its snapshot is ready leaves no work
 /// behind: the build stops (at its next step, or once its copy completes if
 /// it got that far first), the state keeps nothing for it, and the next
