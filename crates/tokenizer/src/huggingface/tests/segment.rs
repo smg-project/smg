@@ -294,6 +294,51 @@ fn v4_reports_the_generation_header_it_writes_after_a_final_assistant_message() 
     }
 }
 
+/// With no message V4 writes the generation header only when the request
+/// asks for it, but the tools the prompt lists or a non-empty JSON schema
+/// still make one: the empty system message they go on, which the header
+/// follows whatever the request asked, as it follows any system message
+/// that ends the conversation. The report follows the text.
+#[test]
+fn v4_writes_the_header_after_the_system_message_that_tools_or_a_schema_make() {
+    let tools = [
+        json!({"type": "function", "function": {"name": "lookup_weather",
+        "parameters": {"type": "object", "properties": {"query": {"type": "string"}}}}}),
+    ];
+    let schema = HashMap::from([(
+        "response_format".to_string(),
+        json!({"type": "json_schema", "json_schema": {"name": "answer",
+            "schema": {"type": "object", "properties": {"a": {"type": "integer"}}}}}),
+    )]);
+    let render = |tools: Option<&[Value]>, template_kwargs: Option<&HashMap<String, Value>>| {
+        let params = ChatTemplateParams {
+            add_generation_prompt: false,
+            thinking: Some(true),
+            tools,
+            template_kwargs,
+            ..Default::default()
+        };
+        v4_like(&ADDED)
+            .apply_chat_template_with_encoding(&[], params, None)
+            .expect("the renderer renders the conversation")
+    };
+    let rendered = render(None, None);
+    assert_eq!(rendered.text, "<｜begin▁of▁sentence｜>");
+    assert!(!rendered.generation_prompt);
+    for (rendered, written) in [
+        (render(Some(&tools[..]), None), "lookup_weather"),
+        (render(None, Some(&schema)), "## Response Format:"),
+    ] {
+        assert!(
+            rendered.text.contains(written) && rendered.text.ends_with("<｜Assistant｜><think>"),
+            "{}",
+            rendered.text
+        );
+        assert!(rendered.generation_prompt);
+        assert!(!rendered.continued_final_message);
+    }
+}
+
 /// The report follows the text where the encoders differ on a trailing
 /// system message: V4 writes the header after one that ends the
 /// conversation (a lone one included), as the serving engine's copy of
