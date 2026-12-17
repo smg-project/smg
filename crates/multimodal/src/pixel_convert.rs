@@ -638,7 +638,7 @@ impl PatchGrid {
         self.image.0.checked_mul(self.image.1)?.checked_mul(3)
     }
 
-    /// Walks the patches in wire order over `dst`, two bytes per cell, a
+    /// Walks the patches in wire order over `dst`, `N` bytes per cell (`pad` word width), a
     /// row of pixels at a time. `run(cells, pixels)` is called once for
     /// every row of a patch that lies on the image: `cells[channel]` are the
     /// row's cells on the image in the patch's block of that channel, and
