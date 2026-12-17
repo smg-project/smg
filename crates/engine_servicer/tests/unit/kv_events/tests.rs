@@ -3998,31 +3998,31 @@ async fn a_stream_whose_snapshot_build_fails_gives_its_permit_back_as_it_ends() 
     drop(failed);
 }
 
-/// A stream that opened after a rank's restart was counted, but before the
-/// restart's notice reached the live channel, stays open through the
-/// notice: its cut is of the new incarnation. A stream opened before the
-/// restart still ends.
+/// A stream that opens between a rank's restart being counted and the
+/// restart's notice reaching the live channel still ends with DATA_LOSS:
+/// in the publisher task's order nothing of the new incarnation is relayed
+/// yet, so the stream opens live with no clear, and only the notice tells
+/// its gateway that the old publisher's blocks are gone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_stream_opened_after_a_restart_was_counted_outlives_its_notice() {
+async fn a_stream_opened_between_a_restart_and_its_notice_ends_with_data_loss() {
     let relay = relay_with_snapshot(1, 0);
     let mut holder = subscribe_from_zero(&relay);
     let mut queued = subscribe_from_zero(&relay);
     let _ = read_snapshot(&mut holder).await;
-    // The publisher task's order: count the restart, then (after the lock)
-    // send its notice; the queued stream opens in between.
     let generation = lock(&relay.shared).restart_rank(0, Some(0));
-    relay.preload((0..=150).map(|seq| synthetic_batch(seq, 4)));
-    let chunks = read_snapshot(&mut queued).await;
-    assert_eq!(chunks.last().map(|chunk| chunk.sequence_number), Some(150));
+    // The queued stream takes the free permit and opens live, in the new
+    // generation, before the notice.
+    assert!(
+        timeout(Duration::from_millis(100), queued.next())
+            .await
+            .is_err(),
+        "nothing to send yet"
+    );
+    assert_eq!(relay.snapshot_permits.available_permits(), 1);
+    assert_eq!(relay.counts().snapshots_built, 1, "no snapshot of its own");
     let _ = relay.live.send(Live::Restart { generation });
-    let batch = synthetic_batch(151, 4);
-    relay.preload([batch.clone()]);
-    let receivers = relay.live.receiver_count();
-    let _ = relay
-        .live
-        .send(Live::Batch(Arc::new(LiveBatch::new(batch, receivers))));
-    let live = read(&mut queued).await;
-    assert_eq!((live.sequence_number, live.snapshot), (151, None));
+    let status = read_error(&mut queued).await;
+    assert_eq!(status.code(), tonic::Code::DataLoss, "{status:?}");
     let status = read_error(&mut holder).await;
     assert_eq!(status.code(), tonic::Code::DataLoss, "{status:?}");
 }

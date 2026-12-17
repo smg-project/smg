@@ -3100,9 +3100,6 @@ impl Subscriber {
                     self.sent.insert(live.rank, live.sequence);
                     return Some(Ok(self.stamped(batch)));
                 }
-                // A restart this stream opened after (between the count's
-                // bump and this notice) is one its state already has.
-                Ok(Live::Restart { generation }) if generation <= self.generation => {}
                 Ok(Live::Restart { generation }) => {
                     self.done = true;
                     return Some(Err(Status::data_loss(format!(
