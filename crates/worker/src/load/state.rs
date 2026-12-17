@@ -72,10 +72,31 @@ pub(crate) type Evicted = (Arc<dyn Worker>, Option<Arc<WorkerLoadResponse>>);
 /// at the URL behind it, with that worker.
 pub(crate) type Replaced = (Arc<dyn Worker>, Arc<WorkerLoadResponse>);
 
+/// Admission usually reads the published report. A verified poll can
+/// supply different limits when a delayed push replaces its telemetry.
+#[derive(Clone, Default)]
+#[cfg_attr(test, derive(Debug))]
+pub(super) enum WindowUpdate {
+    #[default]
+    Keep,
+    Report,
+    Polled(Box<WorkerLoadResponse>),
+}
+
+impl WindowUpdate {
+    pub(super) fn from_report(update: bool) -> Self {
+        if update {
+            Self::Report
+        } else {
+            Self::Keep
+        }
+    }
+}
+
 #[cfg_attr(test, derive(Clone, Debug))]
 pub(super) enum LoadOutcome {
     Start,
-    Report(Reading),
+    Report(Reading, WindowUpdate),
     Empty,
     Failed,
 }
@@ -83,19 +104,22 @@ pub(super) enum LoadOutcome {
 impl LoadOutcome {
     pub(super) fn report(load: Arc<WorkerLoadResponse>) -> Self {
         let sampled_at = load.sampled_at.unwrap_or_else(Instant::now);
-        Self::Report(Reading::new(load, sampled_at, SampleState::Live))
+        Self::Report(
+            Reading::new(load, sampled_at, SampleState::Live),
+            WindowUpdate::Report,
+        )
     }
 
-    pub(super) fn with_window(mut self, update: bool) -> Self {
-        if let Self::Report(sample) = &mut self {
-            sample.update_window = update;
+    pub(super) fn with_window(mut self, update: WindowUpdate) -> Self {
+        if let Self::Report(_, window) = &mut self {
+            *window = update;
         }
         self
     }
 
     /// A failure can reach the publisher ahead of a buffered report.
     pub(super) fn retired(mut self) -> Self {
-        if let Self::Report(sample) = &mut self {
+        if let Self::Report(sample, _) = &mut self {
             sample.retain(Some(Instant::now()));
         }
         self
@@ -121,7 +145,6 @@ pub(super) struct Reading {
     local_at_sample: Option<usize>,
     state: SampleState,
     busy: bool,
-    update_window: bool,
 }
 
 impl Reading {
@@ -138,7 +161,6 @@ impl Reading {
             local_at_sample: None,
             state,
             busy,
-            update_window: true,
         }
     }
 
@@ -574,7 +596,7 @@ impl<G: Generation> LoadState<G> {
     /// the writer lock.
     fn read_baselines(outcomes: &mut [(Arc<dyn Worker>, LoadOutcome)]) {
         for (worker, outcome) in outcomes {
-            if let LoadOutcome::Report(report) = outcome {
+            if let LoadOutcome::Report(report, _) = outcome {
                 worker.enable_load_timeline();
                 report.local_at_sample =
                     reconcile_local_at_sample(worker, &report.load, report.sampled_at);
@@ -604,9 +626,11 @@ impl<G: Generation> LoadState<G> {
                     let idle = Arc::new(idle_load(worker.as_ref()));
                     Some(Reading::new(idle, now, SampleState::Starting))
                 }
-                LoadOutcome::Report(mut report) => {
-                    if report.update_window {
-                        worker.record_running_window(&report.load);
+                LoadOutcome::Report(mut report, window) => {
+                    match window {
+                        WindowUpdate::Keep => {}
+                        WindowUpdate::Report => worker.record_running_window(&report.load),
+                        WindowUpdate::Polled(load) => worker.record_running_window(&load),
                     }
                     let earlier = snapshot
                         .entries

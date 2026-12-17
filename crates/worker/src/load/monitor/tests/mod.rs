@@ -4971,7 +4971,7 @@ async fn admission_window_a_busy_rank_can_confirm_a_smaller_listing() {
         assert_eq!(open.asked.len(), 1);
         row.width = Some(width);
         row.snapshot.max_running_requests = slots;
-        monitor.apply_pushed_load(&w, 0, &row, asked + Duration::from_millis(10));
+        monitor.apply_pushed_load(&w, 0, &row, asked + Duration::from_millis(30));
         let answer = futures::StreamExt::next(&mut open.answers).await.unwrap();
         assert!(open.publish(&monitor, w.model_id(), workers, vec![answer]));
         assert_eq!(w.max_running_requests(), Some(expected));
@@ -5006,6 +5006,9 @@ async fn admission_window_a_replayed_rank_cannot_raise_its_limit() {
         monitor.apply_pushed_load(&w, 0, &row, t + Duration::from_millis(100));
         monitor.flush_pushed();
         assert_eq!(w.max_running_requests(), Some(4));
+        let snapshot = monitor.load_state.snapshot();
+        let report = snapshot.get(w.url()).unwrap();
+        assert_eq!((report.loads.len(), report.dp_rank_count), (1, 2));
     }
     // A widthless retry must not inherit the replay's wider claim.
     row.age = Duration::ZERO;
@@ -5028,4 +5031,102 @@ async fn admission_window_a_late_poll_cannot_reopen_a_retired_rank() {
     let run = monitor.polls.lock().run;
     assert!(monitor.publish_polled(run, w.model_id(), std::slice::from_ref(&w), vec![answer]));
     assert_eq!(w.max_running_requests(), Some(8));
+}
+
+#[tokio::test]
+async fn admission_window_a_delayed_replacement_keeps_the_first_verified_limits() {
+    for (age, width) in [(50, Some(2)), (0, Some(2)), (50, None)] {
+        let (monitor, w) = admission_worker(admission_poll(2, 2, 4));
+        let group = group_keys_for_worker(&w).pop().unwrap();
+        let asked = Instant::now() - Duration::from_millis(100);
+        let workers = std::slice::from_ref(&w);
+        let mut open = OpenFetches::new(&monitor);
+        open.ask(&monitor, &group, monitor.interval(), asked, workers);
+        let mut row = pushed(1);
+        row.width = width;
+        row.age = Duration::from_millis(age);
+        row.snapshot.max_running_requests = 16;
+        monitor.apply_pushed_load(&w, 0, &row, asked + Duration::from_millis(10));
+        let answer = futures::StreamExt::next(&mut open.answers).await.unwrap();
+        assert!(open.publish(&monitor, w.model_id(), workers, vec![answer]));
+        assert_eq!(w.max_running_requests(), Some(8));
+        let snapshot = monitor.load_state.snapshot();
+        assert_eq!(
+            snapshot.get(w.url()).unwrap().loads[0].max_running_requests,
+            16
+        );
+    }
+}
+
+#[tokio::test]
+async fn admission_window_a_push_in_transit_cannot_supersede_a_poll() {
+    let (monitor, w) = admission_worker(admission_poll(1, 1, 4));
+    let group = group_keys_for_worker(&w).pop().unwrap();
+    let asked = Instant::now() - Duration::from_millis(100);
+    poll_group_once(&monitor, &group, monitor.interval(), asked).await;
+    assert_eq!(w.max_running_requests(), Some(4));
+    let mut row = pushed(1);
+    row.width = Some(1);
+    row.snapshot.max_running_requests = 16;
+    for (ms, expected) in [(10, 4), (30, 16)] {
+        monitor.apply_pushed_load(&w, 0, &row, asked + Duration::from_millis(ms));
+        monitor.flush_pushed();
+        assert_eq!(w.max_running_requests(), Some(expected));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn admission_window_a_buffered_answer_cannot_release_a_newer_floor() {
+    let (monitor, w) = admission_worker(admission_poll(1, 1, 4));
+    let group = group_keys_for_worker(&w).pop().unwrap();
+    let workers = std::slice::from_ref(&w);
+    let mut open = OpenFetches::new(&monitor);
+    let asked = Instant::now() - Duration::from_millis(100);
+    open.ask(&monitor, &group, monitor.interval(), asked, workers);
+    let answer = futures::StreamExt::next(&mut open.answers).await.unwrap();
+    let at = answer.received;
+    let mut row = pushed(1);
+    row.snapshot.max_running_requests = 16;
+    for (ms, width) in [(1, 2), (2, 1)] {
+        row.width = Some(width);
+        monitor.apply_pushed_load(&w, 0, &row, at + Duration::from_millis(ms));
+    }
+    assert!(open.publish(&monitor, w.model_id(), workers, vec![answer]));
+    drop(open);
+    assert_eq!(w.max_running_requests(), None);
+    // The wider replay belongs to routing, not the poll decision.
+    row.width = Some(2);
+    row.age = Duration::from_millis(100);
+    monitor.apply_pushed_load(&w, 0, &row, at + Duration::from_millis(3));
+    monitor.flush_pushed();
+    tokio::time::advance(Duration::from_millis(10)).await;
+    let next = tokio::time::Instant::now().into_std();
+    assert_eq!(
+        monitor.poll_mode_for(&w, next, monitor.interval()),
+        PollMode::Fallback
+    );
+    poll_group_once(&monitor, &group, monitor.interval(), next).await;
+    assert_eq!(w.max_running_requests(), Some(4));
+}
+
+#[tokio::test]
+async fn admission_window_conflicting_claims_cannot_count_an_old_peer() {
+    let (monitor, w) = admission_worker(admission_poll(1, 1, 4));
+    let at = Instant::now() - Duration::from_millis(50);
+    let mut row = pushed(1);
+    row.width = Some(2);
+    row.snapshot.max_running_requests = 4;
+    for rank in [0, 1] {
+        monitor.apply_pushed_load(&w, rank, &row, at - monitor.interval());
+    }
+    monitor.flush_pushed();
+    assert_eq!(w.max_running_requests(), Some(8));
+    row.width = Some(1);
+    row.snapshot.max_running_requests = 16;
+    monitor.apply_pushed_load(&w, 0, &row, at);
+    monitor.flush_pushed();
+    assert_eq!(w.max_running_requests(), Some(8));
+    let group = group_keys_for_worker(&w).pop().unwrap();
+    poll_group_once(&monitor, &group, monitor.interval(), Instant::now()).await;
+    assert_eq!(w.max_running_requests(), Some(4));
 }

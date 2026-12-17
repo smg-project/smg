@@ -124,7 +124,7 @@ use crate::{
     load::{
         counts::{FetchFailure, PollCounts, PollTotals},
         port::{GroupTick, LoadSink, PollMode, PolledMember, PolledRanks, PolledReport},
-        state::{LoadOutcome, LoadReceiver, LoadSnapshot, LoadState, Replaced},
+        state::{LoadOutcome, LoadReceiver, LoadSnapshot, LoadState, Replaced, WindowUpdate},
     },
     metrics::{
         intern_model_label,
@@ -599,29 +599,40 @@ struct RankCoverage {
     // the ordinary merged report and its original sample times.
     window_width: usize,
     window_since: Option<Instant>,
+    widened_at: Option<Instant>,
 }
 
 impl RankCoverage {
-    fn observe_window(&mut self, poll: &PolledWidth, asked: Instant, confirmed: bool) {
-        if self.window_since.is_some_and(|t| asked < t) {
-            return;
-        }
-        if confirmed && poll.verified && poll.complete {
-            self.window_since = Some(asked);
-            self.window_width = poll.polled;
-        } else {
-            self.window_width = self.window_width.max(poll.polled);
+    fn raise_window_width(&mut self, width: usize, at: Instant) {
+        if width > self.window_width {
+            self.window_width = width;
+            self.widened_at = Some(at);
         }
     }
 
-    // A gRPC push dates its pressure with a transport margin. Compare
-    // its send time to the poll request without redating that pressure.
-    fn current_push(&self, sampled: Instant) -> bool {
-        self.window_since.is_none_or(|asked| {
-            sampled
-                .checked_add(PUSHED_ONE_WAY_MARGIN)
-                .is_some_and(|sent| sent >= asked)
-        })
+    fn observe_window(&mut self, poll: &PolledWidth, asked: Instant, confirmed: bool) -> bool {
+        if !self.current_observation(asked) {
+            return false;
+        }
+        // An answer can wait for publication while pushes raise the floor.
+        if confirmed
+            && poll.verified
+            && poll.complete
+            && (poll.polled >= self.window_width || self.widened_at.is_none_or(|at| asked >= at))
+        {
+            self.window_since = Some(asked);
+            self.window_width = poll.polled;
+            self.widened_at = None;
+            true
+        } else {
+            self.raise_window_width(poll.polled, asked);
+            false
+        }
+    }
+
+    // Age is measured at send. Keep the one-way margin in the sample bound.
+    fn current_observation(&self, sampled: Instant) -> bool {
+        self.window_since.is_none_or(|asked| sampled >= asked)
     }
 
     /// Count global rank IDs, including those seen only on a previous poll.
@@ -643,14 +654,14 @@ impl RankCoverage {
         }
         load.loads.len() >= self.window_width
             && (load.dp_rank_count <= 0 || load.dp_rank_count as usize == load.loads.len())
-            && file.is_none_or(PushedFile::current_limits)
+            && file.is_none_or(|file| file.current_limits(load.loads.len()))
             && rank_mask(load).count_ones() as usize == load.loads.len()
             && load.loads.iter().all(|row| {
                 !row.is_placeholder
                     && row
                         .sampled_at
                         .or(load.sampled_at)
-                        .is_some_and(|at| self.current_push(at))
+                        .is_some_and(|at| self.current_observation(at))
             })
     }
 
@@ -732,10 +743,10 @@ fn floor_declared_rank_count(worker: &Arc<dyn Worker>, load: &mut WorkerLoadResp
 }
 
 /// A merged report can provide token counts without a current running window.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct PollCapacity {
     tokens: bool,
-    window: bool,
+    window: WindowUpdate,
 }
 
 /// What merging a poll's answer into a pushed file did to the answer.
@@ -743,6 +754,7 @@ struct PollCapacity {
 struct MergedPoll {
     pushed: usize,
     dropped_from_verdict: bool,
+    polled_window: Option<Box<WorkerLoadResponse>>,
 }
 
 /// What one poll says of a worker's DP rank width.
@@ -806,12 +818,12 @@ impl PushedFile {
         }
     }
 
-    /// The widest positive `dp_rank_count` a rank on file last pushed (`0`
-    /// when none has been advertised or after a confirmed complete poll).
+    /// Route a replay as partial if either its own width or the last
+    /// ordered advertisement says more ranks are missing.
     fn advertised_pushed_dp_ranks(&self) -> usize {
         self.samples
             .iter()
-            .map(|sample| sample.pushed_width)
+            .map(|sample| sample.pushed_width.max(sample.row_width))
             .max()
             .unwrap_or(0)
     }
@@ -848,14 +860,16 @@ impl PushedFile {
 
     // Pressure corrections keep their normal merge semantics. A replay
     // that changes a limit cannot establish a fresh running window.
-    fn current_limits(&self) -> bool {
+    fn current_limits(&self, width: usize) -> bool {
         self.samples
             .iter()
             .zip(&self.report.loads)
             .all(|(sample, row)| {
-                sample.window_sample.is_none_or(|(time, slots)| {
-                    row.sampled_at == Some(time) && row.max_running_requests == slots
-                })
+                (sample.pushed_width == 0 || sample.pushed_width == width)
+                    && (sample.row_width == 0 || sample.row_width == width)
+                    && sample.window_sample.is_none_or(|(time, slots)| {
+                        row.sampled_at == Some(time) && row.max_running_requests == slots
+                    })
             })
     }
 
@@ -883,7 +897,7 @@ impl PushedFile {
         )
         .unwrap_or(i32::MAX);
         let update = self.coverage.allows_window(&self.pusher, &load, Some(self));
-        Some(LoadOutcome::report(Arc::new(load)).with_window(update))
+        Some(LoadOutcome::report(Arc::new(load)).with_window(WindowUpdate::from_report(update)))
     }
 
     fn stamp(&mut self, load: &mut WorkerLoadResponse, timestamp: &mut Option<String>) {
@@ -984,8 +998,10 @@ struct RankSample {
     used: Option<Instant>,
     total: Option<Instant>,
     verdict_excluded: bool,
-    /// Latest positive `dp_rank_count` advertised by this rank's push on an
-    /// unpinned worker (`0` for pinned, legacy, or confirmed poll-laid rows).
+    /// The published row can be a replay. Preserve its width for routing
+    /// without carrying it into the next ordered sample.
+    row_width: usize,
+    /// Last positive width from an ordered push, zero if unknown.
     pushed_width: usize,
     /// Only the first limit at the newest sample time can set capacity.
     window_sample: Option<(Instant, i32)>,
@@ -1015,6 +1031,7 @@ impl RankSample {
             total: Some(at),
             verdict_excluded: false,
             pushed_width,
+            row_width: 0,
             window_sample: None,
         }
     }
@@ -1498,20 +1515,20 @@ impl<G: Generation> WorkerMonitor<G> {
                 if let Some(n) = width {
                     report.loads[at].is_placeholder = n == 0;
                 }
-                // A rejected advertisement must not survive through either
-                // the per-rank width or the worker's admission floor.
+                stated.row_width = width.filter(|&n| n > 0).unwrap_or(0) as usize;
                 let grpc = *file.pusher.connection_mode() == ConnectionMode::Grpc;
                 if !grpc
-                    || (file.coverage.current_push(sampled_at)
+                    || (file.coverage.current_observation(sampled_at)
                         && stated
                             .window_sample
                             .is_none_or(|(time, _)| sampled_at > time))
                 {
                     stated.window_sample =
                         Some((sampled_at, report.loads[at].max_running_requests));
-                    if let Some(n) = width.filter(|&n| n > 0) {
-                        stated.pushed_width = n as usize;
-                        file.coverage.window_width = file.coverage.window_width.max(n as usize);
+                    if stated.row_width > 0 {
+                        stated.pushed_width = stated.row_width;
+                        file.coverage
+                            .raise_window_width(stated.row_width, received_at);
                     }
                 }
             }
@@ -1624,7 +1641,12 @@ impl<G: Generation> WorkerMonitor<G> {
         // Fresh pushes can name an entirely different frontend. Ask for
         // membership until a poll reconciles the historical rank IDs
         // or confirms a smaller width after a transient expansion.
-        let advertised = file.advertised_pushed_dp_ranks();
+        let advertised = file
+            .samples
+            .iter()
+            .map(|sample| sample.pushed_width)
+            .max()
+            .unwrap_or(0);
         if advertised > 0
             && file.report.loads.len() >= advertised
             && (file.coverage.observed.count_ones() as usize > advertised
@@ -1712,8 +1734,8 @@ impl<G: Generation> WorkerMonitor<G> {
                     .map(|(_, c)| *c)
                     .unwrap_or_default(),
             };
-            window = coverage.window_since.is_none_or(|t| asked >= t)
-                && coverage.allows_window(worker, load, file);
+            window =
+                coverage.current_observation(asked) && coverage.allows_window(worker, load, file);
             let mut learned = coverage.floor();
             if let Some(file) = file {
                 learned = learned
@@ -1795,6 +1817,7 @@ impl<G: Generation> WorkerMonitor<G> {
         let listed = load.loads.len();
         let mut pushed = 0;
         let mut matching_width = true;
+        let mut delayed_limits = Vec::new();
         let mut excluded = false;
         file.retain_rows(|row, sample| {
             let rank = &row.dp_rank;
@@ -1836,9 +1859,17 @@ impl<G: Generation> WorkerMonitor<G> {
             }
             // The poll still establishes membership when a newer push
             // replaces a listed row and advertises the same width.
-            matching_width &= sample.pushed_width == width.polled && !row.is_placeholder;
             sample.unpublished = false;
             if let Some(i) = slot {
+                let delayed = row.sampled_at.is_some_and(|at| at < asked);
+                matching_width &= !row.is_placeholder
+                    && (sample.row_width == width.polled || (delayed && sample.row_width == 0));
+                if delayed && width.verified && width.complete {
+                    delayed_limits.push((i, load.loads[i].max_running_requests));
+                } else {
+                    matching_width &= sample.window_sample
+                        == row.sampled_at.map(|at| (at, row.max_running_requests));
+                }
                 load.loads[i].clone_from(row);
             } else {
                 let at = load.loads.iter().position(|r| r.dp_rank > row.dp_rank);
@@ -1873,6 +1904,7 @@ impl<G: Generation> WorkerMonitor<G> {
         }
         let retained = file.report.loads.len();
         let departed = retained < on_file;
+        let mut polled_window = None;
         if file.pusher.dp_rank().is_none() {
             let ranks = if same_members {
                 width.ranks
@@ -1880,8 +1912,18 @@ impl<G: Generation> WorkerMonitor<G> {
                 rank_mask(load)
             };
             let reset_width = !stale_version && (width.complete || departed);
-            file.coverage
+            let confirmed = file
+                .coverage
                 .observe_window(&width, asked, verified && matching_width);
+            // Routing keeps receipt-ordered telemetry. A push sampled before
+            // the request cannot replace the verified poll's admission limit.
+            if confirmed && !delayed_limits.is_empty() {
+                let mut limits = Box::new(load.clone());
+                for (i, slots) in delayed_limits {
+                    limits.loads[i].max_running_requests = slots;
+                }
+                polled_window = Some(limits);
+            }
             file.coverage.observe(&width, ranks, reset_width, remapped);
         }
         let pushed_floor = file.pushed_dp_ranks(retained);
@@ -1906,6 +1948,7 @@ impl<G: Generation> WorkerMonitor<G> {
         MergedPoll {
             pushed,
             dropped_from_verdict: excluded || departed,
+            polled_window,
         }
     }
 
@@ -2199,6 +2242,10 @@ impl<G: Generation> WorkerMonitor<G> {
                         );
                     }
                 }
+                let window = merged
+                    .polled_window
+                    .take()
+                    .map_or_else(|| WindowUpdate::from_report(window), WindowUpdate::Polled);
                 capacity.push(PollCapacity { tokens, window });
             } else {
                 capacity.push(PollCapacity::default());
