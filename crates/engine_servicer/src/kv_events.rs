@@ -2902,6 +2902,22 @@ impl Subscriber {
                         return None;
                     };
                     match relay.open(0, Some(permit)) {
+                        // A restart while it waited never reached it (it had
+                        // no receiver), and only a snapshot starts with a
+                        // clear: anything else would leave its gateway the
+                        // old publisher's blocks.
+                        Ok(opened)
+                            if opened.generation != self.generation
+                                && !matches!(opened.serve, Serve::Snapshot { .. }) =>
+                        {
+                            self.done = true;
+                            return Some(Err(Status::data_loss(format!(
+                                "SubscribeKvEvents: publisher at {} restarted (incarnation {}) \
+                                 while the stream waited for a snapshot permit; resubscribe \
+                                 from zero",
+                                self.endpoint, opened.generation
+                            ))));
+                        }
                         Ok(opened) => self.begin(opened),
                         Err(status) => {
                             self.done = true;

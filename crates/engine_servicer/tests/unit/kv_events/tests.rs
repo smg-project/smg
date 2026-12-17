@@ -4007,21 +4007,20 @@ async fn a_stream_whose_snapshot_build_fails_gives_its_permit_back_as_it_ends() 
 async fn a_stream_opened_between_a_restart_and_its_notice_ends_with_data_loss() {
     let relay = relay_with_snapshot(1, 0);
     let mut holder = subscribe_from_zero(&relay);
-    let mut queued = subscribe_from_zero(&relay);
     let _ = read_snapshot(&mut holder).await;
     let generation = lock(&relay.shared).restart_rank(0, Some(0));
-    // The queued stream takes the free permit and opens live, in the new
-    // generation, before the notice.
+    // A subscriber from zero opens live, in the new generation, before the
+    // notice.
+    let mut fresh = subscribe_from_zero(&relay);
     assert!(
-        timeout(Duration::from_millis(100), queued.next())
+        timeout(Duration::from_millis(100), fresh.next())
             .await
             .is_err(),
         "nothing to send yet"
     );
-    assert_eq!(relay.snapshot_permits.available_permits(), 1);
     assert_eq!(relay.counts().snapshots_built, 1, "no snapshot of its own");
     let _ = relay.live.send(Live::Restart { generation });
-    let status = read_error(&mut queued).await;
+    let status = read_error(&mut fresh).await;
     assert_eq!(status.code(), tonic::Code::DataLoss, "{status:?}");
     let status = read_error(&mut holder).await;
     assert_eq!(status.code(), tonic::Code::DataLoss, "{status:?}");
@@ -4089,25 +4088,39 @@ async fn a_stream_queued_across_a_restart_is_cut_from_the_new_incarnation() {
     );
 }
 
-/// A queued stream opened again at its turn that is served from the
-/// history needs no snapshot: its permit goes back at once.
+/// A stream queued for a permit across a publisher restart, opened again
+/// at its turn from the new incarnation's history (from its first batch)
+/// or live (nothing relayed yet), ends with DATA_LOSS and gives its permit
+/// back: the restart's notice never reached it (a queued stream has no
+/// receiver), and neither answer starts with the clear a snapshot does, so
+/// its gateway would keep the old publisher's blocks.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_queued_stream_served_from_the_history_gives_its_permit_back() {
-    let relay = relay_with_snapshot(1, 0);
-    let holder = subscribe_from_zero(&relay);
-    let mut queued = subscribe_from_zero(&relay);
-    // The new incarnation's window holds it from its first batch.
-    lock(&relay.shared).restart_rank(0, Some(0));
-    relay.preload((0..10).map(|seq| synthetic_batch(seq, 4)));
-    drop(holder);
-    let batch = read(&mut queued).await;
-    assert_eq!(
-        (batch.sequence_number, batch.snapshot),
-        (0, None),
-        "from the history"
-    );
-    assert_eq!(relay.snapshot_permits.available_permits(), 1);
-    assert_eq!(relay.counts().served_from_history, 1);
+async fn a_stream_queued_across_a_restart_and_not_given_a_snapshot_ends_with_data_loss() {
+    for from_history in [true, false] {
+        let relay = relay_with_snapshot(1, 0);
+        let holder = subscribe_from_zero(&relay);
+        let mut queued = subscribe_from_zero(&relay);
+        assert!(
+            timeout(Duration::from_millis(50), queued.next())
+                .await
+                .is_err(),
+            "queued for the one permit"
+        );
+        lock(&relay.shared).restart_rank(0, Some(0));
+        if from_history {
+            relay.preload((0..10).map(|seq| synthetic_batch(seq, 4)));
+        }
+        drop(holder);
+        let status = read_error(&mut queued).await;
+        assert_eq!(
+            status.code(),
+            tonic::Code::DataLoss,
+            "from history: {from_history}: {status:?}"
+        );
+        read_end(&mut queued).await;
+        assert_eq!(relay.snapshot_permits.available_permits(), 1);
+        assert_eq!(relay.counts().served_from_history, u64::from(from_history));
+    }
 }
 
 /// A stream nobody reads for its stall time mid-snapshot loses its permit
