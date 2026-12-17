@@ -2220,3 +2220,29 @@ async fn rank_width_an_explicit_batch_outweighs_a_short_legacy_reply() {
         None
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn rank_width_a_replay_cannot_latch_confirmation_on_a_legacy_stream() {
+    let (registry, monitor) = build_monitor();
+    let w = grpc_worker("grpc://legacy-replay:9000", Some(2));
+    registry.register(Arc::clone(&w)).unwrap();
+    let t = tokio::time::Instant::now().into_std();
+    let at = |ms| t + Duration::from_millis(ms);
+    let mode = |ms| monitor.poll_mode_for(&w, at(ms), Duration::from_secs(1));
+    for rank in [0, 1] {
+        monitor.apply_pushed_load(&w, rank, &pushed(1), at(100));
+    }
+    monitor.flush_pushed();
+    let mut replay = pushed(1);
+    replay.age = Duration::from_millis(500);
+    monitor.apply_pushed_load(&w, 0, &replay, at(500));
+    monitor.flush_pushed();
+    assert_eq!(mode(1000), PollMode::Fallback);
+    // The fetch fails, then both ranks push fresh readings.
+    monitor.reconcile_poll(&mut [(Arc::clone(&w), None)], at(1000), None);
+    for rank in [0, 1] {
+        monitor.apply_pushed_load(&w, rank, &pushed(1), at(1100));
+    }
+    monitor.flush_pushed();
+    assert_eq!(mode(1200), PollMode::Suppressed);
+}

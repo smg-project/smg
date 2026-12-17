@@ -1143,7 +1143,7 @@ impl PushedFile {
     /// A poll can confirm a rank's membership without redating its load.
     /// A retraction or confirmed remap invalidates every earlier reading,
     /// even if a cold placeholder later names the same rank.
-    fn invalidated_ranks(&self, rows: usize) -> u64 {
+    fn invalidated_ranks(&self, rows: usize, include_replays: bool) -> u64 {
         let w = &self.width;
         self.report
             .loads
@@ -1152,7 +1152,8 @@ impl PushedFile {
             .fold(0, |mask, (row, s)| {
                 let bit = rank_bit(row.dp_rank);
                 // A rejection leaves an independently polled limit intact.
-                if (s.rejected
+                if (include_replays
+                    && s.rejected
                     && (s.pushed_sample_at.is_some()
                         || !matches!(s.width, RowWidth::Verified { count, .. } if count == rows)))
                     || s.explicit_width.is_some_and(|(n, sampled)| {
@@ -1199,9 +1200,6 @@ impl PushedFile {
         interval: Duration,
         version: Option<(u64, u64)>,
     ) -> bool {
-        // Keep the request even when this generation cannot use the
-        // prior samples to decide whether it can wait another tick.
-        self.confirmation.required = true;
         let Some((asked, received)) = self.width.floor_at else {
             return false;
         };
@@ -1340,7 +1338,7 @@ impl PushedFile {
             && ((announced > 0 && rows > announced)
                 || self.outside_polled_set()
                 || self.exceeds_conflict_width(rows)
-                || self.invalidated_ranks(rows) != 0
+                || self.invalidated_ranks(rows, true) != 0
                 || self.report.loads.iter().any(|row| row.is_placeholder))
         {
             observed = observed.max(rows.saturating_add(1));
@@ -2542,16 +2540,18 @@ impl<G: Generation> WorkerMonitor<G> {
         let excess_ids = advertised > 0 && rows >= advertised && observed.max(rows) > advertised;
         // Widthless streams can grow too. Do not suppress the only poll
         // that can reconcile ranks outside the last complete listing.
+        // A width dispute survives a failed fetch or a generation
+        // change. A rejected receipt alone lasts only until replaced.
+        if file.report.dp_rank_count_unverified
+            && (excess_ids
+                || file.outside_polled_set()
+                || file.exceeds_conflict_width(observed.max(rows))
+                || file.invalidated_ranks(rows, false) != 0)
+        {
+            file.confirmation.required = true;
+        }
         if mode == PollMode::Fallback
-            || ((file.confirmation.required
-                // A replay may leave a polled limit valid for admission,
-                // but its receipt cannot stand in for a fresh measurement.
-                || file.samples.iter().any(|s| s.rejected)
-                || (file.report.dp_rank_count_unverified
-                    && (excess_ids
-                        || file.outside_polled_set()
-                        || file.exceeds_conflict_width(observed.max(rows))
-                        || file.invalidated_ranks(file.samples.len()) != 0)))
+            || ((file.confirmation.required || file.samples.iter().any(|s| s.rejected))
                 && !file.defer_confirmation(now, interval, classic.version()))
         {
             // Silence or contradictory evidence ends a deferral even
@@ -2664,7 +2664,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 });
             let invalidated = file.is_some_and(|f| {
                 f.exceeds_conflict_width(load.loads.len())
-                    || f.invalidated_ranks(load.loads.len()) & rank_mask(load) != 0
+                    || f.invalidated_ranks(load.loads.len(), true) & rank_mask(load) != 0
             });
             if overfull
                 || invalidated
@@ -2918,7 +2918,7 @@ impl<G: Generation> WorkerMonitor<G> {
             && file.queued
             && (file.report.lists_every_rank() || matches_listing)
             && rank_mask(load) & !rank_mask(&file.report) == 0
-            && file.invalidated_ranks(file.samples.len()) == 0
+            && file.invalidated_ranks(file.samples.len(), true) == 0
             && file.samples.iter().all(|s| {
                 // A peer may have flushed just before the last member
                 // arrived. Its live pushed limit still completes the batch.
