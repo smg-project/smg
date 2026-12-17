@@ -1,10 +1,11 @@
 //! Startup, worker registration and API requests should use this workflow so validation,
 //! deduplication and caching agree.
 
-use std::{sync::Arc, time::Duration};
+use std::{future::Future, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use dashmap::DashMap;
+use futures::stream::{FuturesUnordered, StreamExt};
 use llm_tokenizer::{
     cache::{CacheConfig, CachedTokenizer},
     chat_template::ChatTemplateLoadError,
@@ -315,6 +316,16 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
     }
 }
 
+/// Per-attempt timeout for the tokenizer registration step (5 min for HuggingFace downloads).
+const TOKENIZER_STEP_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Upper bound on the gRPC worker `GetTokenizer` fetch-and-install phase so stalled worker
+/// RPCs or bundle installs cannot exhaust [`TOKENIZER_STEP_TIMEOUT`]. Matches the per-RPC
+/// `GetTokenizer` timeout (120s); hedging keeps slow healthy workers running across replicas.
+const WORKER_FETCH_BUDGET: Duration = Duration::from_secs(120);
+
+const _: () = assert!(WORKER_FETCH_BUDGET.as_secs() < TOKENIZER_STEP_TIMEOUT.as_secs());
+
 /// Try a local path or Hugging Face first, then a gRPC worker bundle on failure.
 /// With remote code enabled, a `ChatTemplateLoadError` skips the fallback even for
 /// an untrusted registration source.
@@ -538,6 +549,38 @@ async fn fetch_tokenizer_from_worker(
     model_id: &str,
     chat_template_path: Option<&str>,
 ) -> Result<Arc<dyn Tokenizer>, String> {
+    fetch_tokenizer_from_worker_with(
+        app_context,
+        model_id,
+        WORKER_FETCH_BUDGET,
+        |worker| async move { fetch_bundle(worker.as_ref()).await },
+        |bundle| async move {
+            install_bundle(
+                app_context,
+                tokenizer_id,
+                model_id,
+                bundle,
+                chat_template_path,
+            )
+            .await
+        },
+    )
+    .await
+}
+
+async fn fetch_tokenizer_from_worker_with<F, Fut, I, InstallFut>(
+    app_context: &AppContext,
+    model_id: &str,
+    total_budget: Duration,
+    mut fetch: F,
+    mut install: I,
+) -> Result<Arc<dyn Tokenizer>, String>
+where
+    F: FnMut(Arc<dyn Worker>) -> Fut,
+    Fut: Future<Output = Result<StreamBundle, String>>,
+    I: FnMut(StreamBundle) -> InstallFut,
+    InstallFut: Future<Output = Result<Arc<dyn Tokenizer>, String>>,
+{
     let workers = tokenizer_workers(&app_context.worker_registry, model_id);
 
     if workers.is_empty() {
@@ -558,42 +601,114 @@ async fn fetch_tokenizer_from_worker(
         }
     };
     let worker_count = workers.len();
+    let deadline = tokio::time::Instant::now() + total_budget;
+    let mut in_flight = FuturesUnordered::new();
+    let mut next_idx = 0usize;
+    let mut latest_launched: Option<usize> = None;
+    let mut next_hedge_at: Option<tokio::time::Instant> = None;
 
-    for worker in workers {
-        let runtime = worker.metadata().spec.runtime_type;
-        info!(
-            "Fetching tokenizer from worker: {} (runtime: {})",
-            worker.redacted_url(),
-            runtime
-        );
-
-        let bundle = match fetch_bundle(worker.as_ref()).await {
-            Ok(bundle) => bundle,
-            Err(failure) => {
+    loop {
+        if next_idx < worker_count && (in_flight.is_empty() || next_hedge_at.is_none()) {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                let failure = format!(
+                    "worker tokenizer fetch for model '{model_id}' exhausted budget ({total_budget:?}) before querying {} remaining worker(s)",
+                    worker_count - next_idx,
+                );
+                warn!("{failure}");
                 keep_first(failure);
-                continue;
+                break;
             }
-        };
 
-        match install_bundle(
-            app_context,
-            tokenizer_id,
-            model_id,
-            bundle,
-            chat_template_path,
-        )
-        .await
-        {
-            Ok(tokenizer) => return Ok(tokenizer),
-            Err(e) => {
-                let failure = format!("worker {} (runtime: {runtime}) {e}", worker.redacted_url());
-                if !load_warned {
-                    load_warned = true;
-                    warn!("Tokenizer fetch for model '{model_id}': {failure}");
+            let idx = next_idx;
+            next_idx += 1;
+            let worker = Arc::clone(&workers[idx]);
+            let runtime = worker.metadata().spec.runtime_type;
+            info!(
+                "Fetching tokenizer from worker: {} (runtime: {})",
+                worker.redacted_url(),
+                runtime
+            );
+            let fut = fetch(Arc::clone(&worker));
+            in_flight.push(async move { (idx, worker, fut.await) });
+            latest_launched = Some(idx);
+
+            if next_idx < worker_count {
+                let remaining = deadline.saturating_duration_since(now);
+                let remaining_workers = u32::try_from(worker_count - idx).unwrap_or(u32::MAX);
+                let turn = remaining / remaining_workers;
+                next_hedge_at = Some(now + turn);
+            } else {
+                next_hedge_at = None;
+            }
+        }
+
+        if in_flight.is_empty() {
+            break;
+        }
+
+        let wait_until = next_hedge_at.map_or(deadline, |hedge| hedge.min(deadline));
+        match tokio::time::timeout_at(wait_until, in_flight.next()).await {
+            Ok(Some((idx, worker, Ok(bundle)))) => {
+                let runtime = worker.metadata().spec.runtime_type;
+                match tokio::time::timeout_at(deadline, install(bundle)).await {
+                    Ok(Ok(tokenizer)) => return Ok(tokenizer),
+                    Ok(Err(e)) => {
+                        let failure =
+                            format!("worker {} (runtime: {runtime}) {e}", worker.redacted_url());
+                        if !load_warned {
+                            load_warned = true;
+                            warn!("Tokenizer fetch for model '{model_id}': {failure}");
+                        }
+                        keep_first(failure);
+                        if latest_launched == Some(idx) && next_idx < worker_count {
+                            next_hedge_at = None;
+                        }
+                    }
+                    Err(_) => {
+                        let failure = format!(
+                            "worker {} (runtime: {runtime}) bundle install exceeded fetch budget ({total_budget:?})",
+                            worker.redacted_url(),
+                        );
+                        warn!("{failure}");
+                        keep_first(failure);
+                        break;
+                    }
                 }
-                keep_first(failure);
             }
-        };
+            Ok(Some((idx, _worker, Err(failure)))) => {
+                keep_first(failure);
+                if latest_launched == Some(idx) && next_idx < worker_count {
+                    next_hedge_at = None;
+                }
+            }
+            Ok(None) => break,
+            Err(_) => {
+                if next_idx < worker_count
+                    && next_hedge_at.is_some()
+                    && tokio::time::Instant::now() < deadline
+                {
+                    if let Some(prev) = latest_launched {
+                        let worker = &workers[prev];
+                        let runtime = worker.metadata().spec.runtime_type;
+                        warn!(
+                            "Worker {} (runtime: {}) get_tokenizer still pending after turn share for model '{model_id}'; hedging next worker",
+                            worker.redacted_url(),
+                            runtime,
+                        );
+                    }
+                    next_hedge_at = None;
+                } else {
+                    let failure = format!(
+                        "worker tokenizer fetch for model '{model_id}' exceeded budget ({total_budget:?}) with {} in-flight worker(s)",
+                        in_flight.len(),
+                    );
+                    warn!("{failure}");
+                    keep_first(failure);
+                    break;
+                }
+            }
+        }
     }
 
     let first_failure = first_failure.unwrap_or_default();
@@ -722,7 +837,7 @@ pub fn create_tokenizer_registration_workflow() -> WorkflowDefinition<TokenizerW
             max_attempts: 3,
             backoff: BackoffStrategy::Fixed(Duration::from_secs(2)),
         })
-        .with_timeout(Duration::from_secs(300)) // 5 min for HuggingFace downloads
+        .with_timeout(TOKENIZER_STEP_TIMEOUT)
         .with_failure_action(FailureAction::FailWorkflow),
     )
 }

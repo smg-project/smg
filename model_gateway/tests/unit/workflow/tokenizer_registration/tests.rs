@@ -2,6 +2,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use openai_protocol::{model_card::ModelCard, worker::WorkerType};
 use smg_worker::test_support::no_health_check;
+use tokio::{sync::oneshot, task::JoinHandle};
 use wfaas::WorkflowInstanceId;
 
 use super::*;
@@ -1017,4 +1018,394 @@ fn a_tiktoken_bundle_beside_a_template_that_does_not_load_registers_without_remo
 
     assert!(released.is_ok(), "{:?}", released.err());
     assert!(load_tokenizer_from_bundle(&bundle, None, true).is_err());
+}
+
+fn tiny_tokenizer_bundle() -> StreamBundle {
+    bundle_of([(
+        "tokenizer.json",
+        serde_json::json!({
+            "version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+            "normalizer": null, "pre_tokenizer": {"type": "Whitespace"},
+            "post_processor": null, "decoder": null,
+            "model": {"type": "WordLevel", "vocab": {"hello": 0, "<unk>": 1}, "unk_token": "<unk>"}
+        })
+        .to_string(),
+    )])
+}
+
+/// Spawns a mock TokenSpeed gRPC server whose `GetTokenizer` either stalls forever (`bundle: None`)
+/// or streams `bundle`, and registers a `Ready` gRPC worker for `model_id` pointing at it.
+async fn spawn_mock_tokenizer_worker(
+    workers: &WorkerRegistry,
+    model_id: &str,
+    bundle: Option<StreamBundle>,
+    calls: Arc<AtomicUsize>,
+) -> (oneshot::Sender<()>, JoinHandle<()>) {
+    use std::pin::Pin;
+
+    use futures::Stream;
+    use openai_protocol::worker::RuntimeType;
+    use smg_grpc_client::{
+        common_proto as common,
+        tokenspeed_proto::{
+            self as ts,
+            token_speed_scheduler_server::{TokenSpeedScheduler, TokenSpeedSchedulerServer},
+        },
+    };
+    use tokio::net::TcpListener;
+    use tokio_stream::wrappers::TcpListenerStream;
+    use tonic::{transport::Server, Request, Response, Status};
+
+    type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
+
+    struct MockTokenizerEngine {
+        calls: Arc<AtomicUsize>,
+        bundle: Option<StreamBundle>,
+    }
+
+    #[tonic::async_trait]
+    impl TokenSpeedScheduler for MockTokenizerEngine {
+        type GenerateStream = BoxStream<ts::GenerateResponse>;
+        type SubscribeKvEventsStream = BoxStream<common::KvEventBatch>;
+        type GetTokenizerStream = BoxStream<common::GetTokenizerChunk>;
+
+        async fn generate(
+            &self,
+            _: Request<ts::GenerateRequest>,
+        ) -> Result<Response<Self::GenerateStream>, Status> {
+            Err(Status::unimplemented("mock engine"))
+        }
+
+        async fn health_check(
+            &self,
+            _: Request<ts::HealthCheckRequest>,
+        ) -> Result<Response<ts::HealthCheckResponse>, Status> {
+            Ok(Response::new(ts::HealthCheckResponse {
+                healthy: true,
+                message: "ok".to_string(),
+            }))
+        }
+
+        async fn abort(
+            &self,
+            _: Request<ts::AbortRequest>,
+        ) -> Result<Response<ts::AbortResponse>, Status> {
+            Err(Status::unimplemented("mock engine"))
+        }
+
+        async fn get_model_info(
+            &self,
+            _: Request<ts::GetModelInfoRequest>,
+        ) -> Result<Response<ts::GetModelInfoResponse>, Status> {
+            Err(Status::unimplemented("mock engine"))
+        }
+
+        async fn get_server_info(
+            &self,
+            _: Request<ts::GetServerInfoRequest>,
+        ) -> Result<Response<ts::GetServerInfoResponse>, Status> {
+            Err(Status::unimplemented("mock engine"))
+        }
+
+        async fn flush_cache(
+            &self,
+            _: Request<common::FlushCacheRequest>,
+        ) -> Result<Response<common::FlushCacheResponse>, Status> {
+            Err(Status::unimplemented("mock engine"))
+        }
+
+        async fn get_loads(
+            &self,
+            _: Request<ts::GetLoadsRequest>,
+        ) -> Result<Response<ts::GetLoadsResponse>, Status> {
+            Err(Status::unimplemented("mock engine"))
+        }
+
+        async fn subscribe_kv_events(
+            &self,
+            _: Request<common::SubscribeKvEventsRequest>,
+        ) -> Result<Response<Self::SubscribeKvEventsStream>, Status> {
+            Err(Status::unimplemented("mock engine"))
+        }
+
+        async fn start_profile(
+            &self,
+            _: Request<common::StartProfileRequest>,
+        ) -> Result<Response<common::ProfileResponse>, Status> {
+            Err(Status::unimplemented("mock engine"))
+        }
+
+        async fn stop_profile(
+            &self,
+            _: Request<common::StopProfileRequest>,
+        ) -> Result<Response<common::ProfileResponse>, Status> {
+            Err(Status::unimplemented("mock engine"))
+        }
+
+        async fn get_tokenizer(
+            &self,
+            _: Request<common::GetTokenizerRequest>,
+        ) -> Result<Response<Self::GetTokenizerStream>, Status> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            match &self.bundle {
+                Some(bundle) => {
+                    let chunk = common::GetTokenizerChunk {
+                        data: bundle.compressed_data.clone(),
+                        sha256: bundle.sha256.clone(),
+                    };
+                    Ok(Response::new(Box::pin(futures::stream::iter([Ok(chunk)]))))
+                }
+                None => std::future::pending().await,
+            }
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = oneshot::channel::<()>();
+    let engine = MockTokenizerEngine { calls, bundle };
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test stops and awaits the mock gRPC server"
+    )]
+    let handle = tokio::spawn(async move {
+        let _ = Server::builder()
+            .add_service(TokenSpeedSchedulerServer::new(engine))
+            .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
+                let _ = rx.await;
+            })
+            .await;
+    });
+
+    let worker = BasicWorkerBuilder::new(format!("grpc://{addr}"))
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::TokenSpeed)
+        .model(ModelCard::new(model_id))
+        .health_config(no_health_check())
+        .status(WorkerStatus::Ready)
+        .build();
+    workers.register(Arc::new(worker)).unwrap();
+    (tx, handle)
+}
+
+/// A stalled first worker must not hide a healthy second worker registered behind it.
+#[tokio::test]
+async fn stalled_worker_fails_over_to_healthy_replica_within_budget() {
+    let model_id = "/engines/nonexistent-failover-model";
+    let workers = WorkerRegistry::new();
+    let stalled_calls = Arc::new(AtomicUsize::new(0));
+    let healthy_calls = Arc::new(AtomicUsize::new(0));
+
+    let (stop1, handle1) =
+        spawn_mock_tokenizer_worker(&workers, model_id, None, Arc::clone(&stalled_calls)).await;
+    let (stop2, handle2) = spawn_mock_tokenizer_worker(
+        &workers,
+        model_id,
+        Some(tiny_tokenizer_bundle()),
+        Arc::clone(&healthy_calls),
+    )
+    .await;
+
+    let ctx = app_context(workers);
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(5),
+        fetch_tokenizer_from_worker_with(
+            &ctx,
+            model_id,
+            Duration::from_millis(400),
+            |worker| async move { fetch_bundle(worker.as_ref()).await },
+            |bundle| install_bundle(&ctx, "t", model_id, bundle, None),
+        ),
+    )
+    .await;
+
+    let _ = stop1.send(());
+    let _ = stop2.send(());
+    let _ = handle1.await;
+    let _ = handle2.await;
+
+    assert_eq!(
+        stalled_calls.load(Ordering::SeqCst),
+        1,
+        "the first (stalled) worker should have been tried"
+    );
+    assert_eq!(
+        healthy_calls.load(Ordering::SeqCst),
+        1,
+        "the healthy second worker must be queried after the first worker's turn expires"
+    );
+    let tokenizer = outcome
+        .expect("failover must finish within the test deadline")
+        .expect("healthy second worker must serve the tokenizer after first worker stalls");
+    assert_eq!(tokenizer.vocab_size(), 2);
+}
+
+/// Under controlled time, three stalled workers share one aggregate `WORKER_FETCH_BUDGET`
+/// (giving each worker an equal turn) rather than taking one full budget per worker.
+#[tokio::test(start_paused = true)]
+async fn worker_fetch_shares_aggregate_budget_across_stalled_workers() {
+    let workers = WorkerRegistry::new();
+    for port in 31001..=31003 {
+        let worker = BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check())
+            .status(WorkerStatus::Ready)
+            .build();
+        workers.register(Arc::new(worker)).unwrap();
+    }
+
+    let ctx = app_context(workers);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let started = tokio::time::Instant::now();
+    let err = fetch_tokenizer_from_worker_with(
+        &ctx,
+        "m",
+        WORKER_FETCH_BUDGET,
+        |_| {
+            let calls = Arc::clone(&calls);
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                std::future::pending().await
+            }
+        },
+        |bundle| install_bundle(&ctx, "t", "m", bundle, None),
+    )
+    .await
+    .err()
+    .expect("three stalled workers must exhaust the shared budget");
+    let elapsed = started.elapsed();
+
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert!(
+        elapsed >= WORKER_FETCH_BUDGET && elapsed < WORKER_FETCH_BUDGET + Duration::from_secs(1),
+        "expected one aggregate budget ({WORKER_FETCH_BUDGET:?}), elapsed {elapsed:?}"
+    );
+    assert!(err.contains("exceeded"), "{err}");
+}
+
+/// A single slow-but-healthy worker whose bundle arrives in 90s (within the 120s RPC timeout)
+/// still succeeds under `WORKER_FETCH_BUDGET`.
+#[tokio::test(start_paused = true)]
+async fn single_slow_healthy_worker_within_rpc_window_succeeds() {
+    let workers = WorkerRegistry::new();
+    let worker = BasicWorkerBuilder::new("grpc://127.0.0.1:31010")
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .model(ModelCard::new("m"))
+        .health_config(no_health_check())
+        .status(WorkerStatus::Ready)
+        .build();
+    workers.register(Arc::new(worker)).unwrap();
+
+    let ctx = app_context(workers);
+    let mut pending_bundle = Some(tiny_tokenizer_bundle());
+    let tokenizer = fetch_tokenizer_from_worker_with(
+        &ctx,
+        "m",
+        WORKER_FETCH_BUDGET,
+        |_| {
+            let bundle = pending_bundle.take().expect("single worker fetched once");
+            async move {
+                tokio::time::sleep(Duration::from_secs(90)).await;
+                Ok(bundle)
+            }
+        },
+        |bundle| install_bundle(&ctx, "t", "m", bundle, None),
+    )
+    .await
+    .expect("a single worker finishing in 90s must succeed within the 120s budget");
+    assert_eq!(tokenizer.vocab_size(), 2);
+}
+
+/// Two replicas whose bundle each takes 90s must succeed within `WORKER_FETCH_BUDGET`:
+/// hedging starts the second replica after the first turn share without cancelling the first.
+#[tokio::test(start_paused = true)]
+async fn two_slow_replicas_succeed_with_hedged_fetch_within_budget() {
+    let workers = WorkerRegistry::new();
+    for port in [31031, 31032] {
+        let worker = BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check())
+            .status(WorkerStatus::Ready)
+            .build();
+        workers.register(Arc::new(worker)).unwrap();
+    }
+
+    let ctx = app_context(workers);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let started = tokio::time::Instant::now();
+    let tokenizer = fetch_tokenizer_from_worker_with(
+        &ctx,
+        "m",
+        WORKER_FETCH_BUDGET,
+        |_| {
+            let calls = Arc::clone(&calls);
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_secs(90)).await;
+                Ok(tiny_tokenizer_bundle())
+            }
+        },
+        |bundle| install_bundle(&ctx, "t", "m", bundle, None),
+    )
+    .await
+    .expect("first hedged replica finishing at 90s must succeed within the 120s budget");
+    let elapsed = started.elapsed();
+
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "second replica should hedge at 60s"
+    );
+    assert!(
+        elapsed >= Duration::from_secs(90) && elapsed < Duration::from_secs(95),
+        "expected completion near 90s, elapsed {elapsed:?}"
+    );
+    assert_eq!(tokenizer.vocab_size(), 2);
+}
+
+/// The shared `WORKER_FETCH_BUDGET` must bound bundle installation as well as fetching
+/// so a stalled installation cannot overrun the step timeout.
+#[tokio::test(start_paused = true)]
+async fn stalled_bundle_install_is_bounded_by_shared_fetch_budget() {
+    let workers = WorkerRegistry::new();
+    let worker = BasicWorkerBuilder::new("grpc://127.0.0.1:31040")
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .model(ModelCard::new("m"))
+        .health_config(no_health_check())
+        .status(WorkerStatus::Ready)
+        .build();
+    workers.register(Arc::new(worker)).unwrap();
+
+    let ctx = app_context(workers);
+    let started = tokio::time::Instant::now();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(200),
+        fetch_tokenizer_from_worker_with(
+            &ctx,
+            "m",
+            WORKER_FETCH_BUDGET,
+            |_| async move { Ok(tiny_tokenizer_bundle()) },
+            |_| async { std::future::pending::<Result<Arc<dyn Tokenizer>, String>>().await },
+        ),
+    )
+    .await
+    .expect("stalled bundle install must time out at WORKER_FETCH_BUDGET (120s), not 200s");
+    let elapsed = started.elapsed();
+
+    let err = outcome.err().expect("stalled install must return an error");
+    assert!(
+        elapsed >= WORKER_FETCH_BUDGET && elapsed < WORKER_FETCH_BUDGET + Duration::from_secs(1),
+        "expected expiry at 120s budget, elapsed {elapsed:?}"
+    );
+    assert!(
+        err.contains("bundle install exceeded fetch budget"),
+        "{err}"
+    );
 }
