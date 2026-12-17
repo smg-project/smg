@@ -1916,6 +1916,11 @@ async fn rank_width_an_out_of_order_batch_cannot_turn_a_replay_into_progress() {
     assert_eq!(mode(4000), PollMode::Suppressed);
     push(4100, 2000);
     assert_eq!(mode(5000), PollMode::Fallback);
+    polled_at(&monitor, &w, at(5200), poll_with_slots(&[(0, 1000)], 1, 4));
+    push(5300, 2000);
+    assert_eq!(mode(6000), PollMode::Fallback);
+    push(6100, 2900);
+    assert_eq!(mode(6200), PollMode::Suppressed);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1947,4 +1952,76 @@ async fn rank_width_legacy_pushes_cannot_confirm_an_older_anchor() {
     }
     monitor.flush_pushed();
     assert_eq!(mode(1400), PollMode::Suppressed);
+}
+
+#[tokio::test(start_paused = true)]
+async fn rank_width_a_group_cannot_defer_after_its_receipts_expire() {
+    let (monitor, w) = rank_monitor("grpc://expired-group:9000");
+    let t = tokio::time::Instant::now().into_std();
+    let at = |ms| t + Duration::from_millis(ms);
+    polled_at(&monitor, &w, t, poll_with_slots(&[(0, 1000)], 1, 16));
+    for rank in [0, 1] {
+        monitor.apply_pushed_load(&w, rank, &rank_push(2, 4), at(40));
+    }
+    monitor.flush_pushed();
+    let mode = || monitor.poll_mode_for(&w, at(1039), Duration::from_secs(1));
+    assert_eq!(mode(), PollMode::Suppressed);
+    tokio::time::advance(Duration::from_millis(1041)).await;
+    assert_eq!(mode(), PollMode::Fallback);
+}
+
+#[tokio::test(start_paused = true)]
+async fn rank_width_a_flushed_peer_can_complete_a_pending_window() {
+    let (monitor, w) = rank_monitor("grpc://early-flush:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    polled_at(&monitor, &w, t, poll_with_slots(&[(0, 1000)], 1, 16));
+    let partial = poll_response(&[(0, 0)], 2, true);
+    let mut initial = pushed(1);
+    initial.snapshot.max_running_requests = 0;
+    monitor.apply_pushed_load(&w, 0, &initial, at(1030));
+    polled_between(&monitor, &w, (at(1000), at(1040)), partial.clone());
+    let mut live = pushed(1);
+    live.snapshot.max_running_requests = 4;
+    monitor.apply_pushed_load(&w, 1, &live, at(1900));
+    monitor.flush_pushed();
+    monitor.apply_pushed_load(&w, 0, &live, at(1995));
+    assert_eq!(
+        monitor.poll_mode_for(&w, at(2000), Duration::from_secs(1)),
+        PollMode::Fallback
+    );
+    polled_between(&monitor, &w, (at(2000), at(2005)), partial);
+    assert_eq!(w.max_running_requests(), Some(8));
+}
+
+#[tokio::test(start_paused = true)]
+async fn rank_width_a_rejected_batch_cannot_shorten_the_next_progress_check() {
+    let (monitor, w) = rank_monitor("grpc://staggered-reject:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    let mode = |ms| monitor.poll_mode_for(&w, at(ms), Duration::from_secs(1));
+    polled_at(
+        &monitor,
+        &w,
+        at(3000),
+        poll_with_slots(&[(0, 1000), (1, 1000)], 2, 8),
+    );
+    let push = |received, sampled| {
+        let mut row = rank_push(1, 4);
+        row.age = Duration::from_millis(received - sampled - 20);
+        monitor.apply_pushed_load(&w, 0, &row, at(received));
+        monitor.flush_pushed();
+    };
+    push(3100, 2000);
+    assert_eq!(mode(3200), PollMode::Suppressed);
+    push(3900, 1999);
+    assert_eq!(mode(4000), PollMode::Fallback);
+    push(4030, 2150);
+    polled_between(
+        &monitor,
+        &w,
+        (at(4000), at(4040)),
+        poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4),
+    );
+    assert_eq!(mode(4200), PollMode::Fallback);
 }

@@ -1519,3 +1519,80 @@ async fn rank_width_pruning_an_old_omission_preserves_fresh_pressure() {
     monitor.apply_pushed_load(&w, 0, &rank_push(1, 4).with_requests(1, 8), at(1010));
     assert!(w.is_overloaded());
 }
+
+#[tokio::test]
+async fn rank_width_a_legacy_reply_must_match_the_live_generation() {
+    let generation = Arc::new(AtomicUsize::new(1));
+    let (monitor, w) = counting_monitor(Arc::default(), generation.clone());
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    let mode = |ms| monitor.poll_mode_for(&w, at(ms), Duration::from_secs(1));
+    monitor.apply_pushed_load(&w, 0, &pushed(1), at(1030));
+    versioned_poll(&monitor, &w, at(1000), poll_response(&[(0, 0)], 2, true));
+    for rank in [0, 1] {
+        monitor.apply_pushed_load(&w, rank, &pushed(1), at(1200));
+    }
+    assert_eq!(mode(1210), PollMode::Fallback);
+    // The old RPC finishes before the first push under the new policy.
+    generation.store(2, Ordering::Relaxed);
+    let full = poll_response(&[(0, 1000), (1, 1000)], 2, true);
+    versioned_poll(&monitor, &w, at(1300), full);
+    for rank in [0, 1] {
+        monitor.apply_pushed_load(&w, rank, &pushed(1), at(1400));
+    }
+    assert_eq!(mode(1410), PollMode::Fallback);
+}
+
+#[tokio::test]
+async fn rank_width_a_stale_listing_can_add_a_rank_to_confirm() {
+    let (monitor, w) = versioned_monitor();
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    versioned_poll(&monitor, &w, t, poll_with_slots(&[(0, 1000)], 1, 16));
+    monitor.apply_pushed_load(&w, 0, &pushed(1), at(1030));
+    let mut engine = [(
+        Arc::clone(&w),
+        Some(poll_response(&[(0, 0), (1, 0)], 2, false)),
+    )];
+    monitor.merge_poll(
+        &mut monitor.pushed_reports.lock(),
+        &mut engine,
+        (at(1000), at(1040)),
+        Some((1, 0)),
+        &FxHashMap::default(),
+    );
+    monitor.apply_pushed_load(&w, 0, &pushed(1), at(1900));
+    monitor.flush_pushed();
+    assert_eq!(
+        monitor.poll_mode_for(&w, at(2000), Duration::from_secs(1)),
+        PollMode::Fallback
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn rank_width_a_new_policy_cannot_reuse_delayed_progress() {
+    let generation = Arc::new(AtomicUsize::new(1));
+    let (monitor, w) = counting_monitor(Arc::default(), generation.clone());
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    for rank in [0, 1] {
+        monitor.apply_pushed_load(&w, rank, &rank_push(2, 4), at(100));
+    }
+    monitor.flush_pushed();
+    versioned_poll(&monitor, &w, at(3000), poll_with_slots(&[(0, 1000)], 1, 4));
+    for (received, sampled) in [(3100, 2000), (3200, 1000), (4100, 2000)] {
+        let mut row = rank_push(1, 4);
+        row.age = Duration::from_millis(received - sampled - 20);
+        monitor.apply_pushed_load(&w, 0, &row, at(received));
+        monitor.flush_pushed();
+        if received == 3100 {
+            generation.store(2, Ordering::Relaxed);
+        } else if received == 3200 {
+            monitor.poll_mode_for(&w, at(4000), Duration::from_secs(1));
+        }
+    }
+    assert_eq!(
+        monitor.poll_mode_for(&w, at(5000), Duration::from_secs(1)),
+        PollMode::Fallback
+    );
+}

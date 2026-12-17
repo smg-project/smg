@@ -586,7 +586,7 @@ struct PushedFile {
     confirmation: Confirmation,
     /// Pruning a rank drops its reading, not its sample clock. Only
     /// ranks with no live slot need an entry here.
-    pruned: FxHashMap<i32, Instant>,
+    pruned: FxHashMap<i32, (Option<Instant>, Option<Instant>)>,
 }
 
 /// Static width for this endpoint. A frontend may serve only part of a vLLM cluster.
@@ -1187,8 +1187,6 @@ impl PushedFile {
         let Some((asked, received)) = self.width.floor_at else {
             return false;
         };
-        // A group can wait on the file lock after its tick was sampled.
-        let now = now.max(tokio::time::Instant::now().into_std());
         let rows = self.samples.len();
         let mut oldest = now;
         let mut latest_receipt = asked;
@@ -1235,6 +1233,9 @@ impl PushedFile {
             // cover several short steps. Bound the credit to four ticks
             // at half speed and discard it immediately on a stall.
             let progress = oldest.saturating_duration_since(previous);
+            // An unusable batch cannot move the comparison forward.
+            // Charge at most one interval when the stream resumes.
+            let elapsed = elapsed.min(interval);
             let available = previous_surplus.saturating_add(progress);
             defer = !progress.is_zero() && available >= elapsed / 2;
             if defer {
@@ -1400,8 +1401,9 @@ impl PushedFile {
                 }
                 kept += 1;
             } else {
-                if let Some(last) = own.last_pushed_at.max(own.delayed.map(|(_, _, at)| at)) {
-                    self.pruned.insert(row.dp_rank, last);
+                if own.last_pushed_at.is_some() || own.timing_floor.is_some() {
+                    self.pruned
+                        .insert(row.dp_rank, (own.last_pushed_at, own.timing_floor));
                 }
                 // The reports lock serializes these writes with pushes and
                 // polls. After pruning, eviction can no longer find this ID.
@@ -1491,6 +1493,9 @@ struct RankSample {
     /// A retired or out-of-order push left the live reading intact.
     /// Keep unpinned capacity partial until a fresh push or poll confirms it.
     rejected: bool,
+    /// Latest timing-only observation, even after a complete poll
+    /// consumes the deferral. Never use it to judge a live reading.
+    timing_floor: Option<Instant>,
     /// A push newer than the last push but older than a poll can
     /// advance the confirmation clock without voting or counting slots.
     delayed: Option<(Instant, usize, Instant)>, // receipt, width, sample time
@@ -1623,6 +1628,7 @@ impl RankSample {
             total: Some(at),
             verdict_excluded: false,
             rejected: false,
+            timing_floor: self.timing_floor,
             delayed: None,
             push_clear_counted: None,
             width,
@@ -2124,10 +2130,13 @@ impl<G: Generation> WorkerMonitor<G> {
             Err(at) => {
                 report.loads.insert(at, fresh);
                 // A returning rank needs a newer sample to defer a poll.
+                let (last_pushed_at, timing_floor) =
+                    file.pruned.remove(&dp_rank).unwrap_or_default();
                 file.samples.insert(
                     at,
                     RankSample {
-                        last_pushed_at: file.pruned.remove(&dp_rank),
+                        last_pushed_at,
+                        timing_floor,
                         ..Default::default()
                     },
                 );
@@ -2167,7 +2176,10 @@ impl<G: Generation> WorkerMonitor<G> {
         let delayed = stated
             .filter(|&n| {
                 n > 0
-                    && sample.last_pushed_at.is_none_or(|last| sampled_at > last)
+                    && sample
+                        .last_pushed_at
+                        .max(sample.timing_floor)
+                        .is_none_or(|last| sampled_at > last)
                     && (retired
                         || (keep_live
                             && sample.pushed_sample_at.is_none()
@@ -2220,7 +2232,11 @@ impl<G: Generation> WorkerMonitor<G> {
         }
         // A late receipt cannot rewind a per-rank clock and make a
         // replay of the same sample look like another advance.
-        file.samples[at].delayed = previous.or(delayed);
+        let sample = &mut file.samples[at];
+        sample.delayed = previous.or(delayed);
+        if delayed.is_some() {
+            sample.timing_floor = Some(sampled_at);
+        }
         report.timestamp.clear();
         file.refresh_verification();
         file.next_completion = NEXT_POLL_COMPLETION.load(Ordering::Relaxed);
@@ -2311,12 +2327,18 @@ impl<G: Generation> WorkerMonitor<G> {
         now: Instant,
         interval: Duration,
     ) -> PollMode {
-        let mode = self.sink.poll_mode(worker, now, interval);
-        if mode == PollMode::Poll || self.classic.is_none() {
+        let Some(classic) = &self.classic else {
+            return self.sink.poll_mode(worker, now, interval);
+        };
+        // A group can wait on this lock after its tick was sampled.
+        // Check the receipts and confirmation against the same clock.
+        let mut reports = self.pushed_reports.lock();
+        let now = now.max(tokio::time::Instant::now().into_std());
+        let mode = classic.poll_mode_of(worker.url(), now, interval);
+        if mode == PollMode::Poll {
             return mode;
         }
         // A replacement can be polled before eviction drops its predecessor's receipts.
-        let mut reports = self.pushed_reports.lock();
         let Some(file) = reports
             .get_mut(worker.url())
             .filter(|file| file.pushed_by(worker))
@@ -2350,9 +2372,6 @@ impl<G: Generation> WorkerMonitor<G> {
             if let Some(progress) = &mut file.confirmation.progress {
                 progress.surplus = Duration::ZERO;
                 progress.deferred = false;
-                // Measure the next advance from the last failed check,
-                // including ticks that received out-of-order samples.
-                progress.checked_at = progress.checked_at.max(now);
             }
             return PollMode::Fallback;
         }
@@ -2524,7 +2543,10 @@ impl<G: Generation> WorkerMonitor<G> {
             classic.merge(url, load, Some(&file.report), asked, &mut local);
         }
         let width = PolledWidth::of(&file.pusher, load);
-        let stale_version = file.samples.iter().any(|sample| sample.version > version);
+        // A policy can advance during the RPC, before the first
+        // heartbeat carrying its new generation reaches this file.
+        let stale_version = self.classic.as_ref().and_then(|sink| sink.version()) > version
+            || file.samples.iter().any(|sample| sample.version > version);
         let older_poll = file.width.is_older_poll(asked);
         let stale = stale_version || older_poll;
         let mut floor_before = file.width.coverage.expected;
@@ -2679,15 +2701,23 @@ impl<G: Generation> WorkerMonitor<G> {
         // a live peer. Without profiling it cannot establish a shrink.
         let unprofiled_omission =
             omitted != 0 && !load.has_absolute_token_data() && !can_remap && !width.retraction;
+        let interval = group_interval(std::slice::from_ref(&file.pusher), self.default_interval);
+        // A partial poll can name the new total before its membership
+        // is verified. Keep the floor checks on the outgoing report.
+        let matches_listing = width.mask != 0 && poll_target == file.samples.len();
         let queued_window = (partial || unprofiled_omission)
             && !stale
             && file.queued
-            && file.report.lists_every_rank()
-            && width.mask & !rank_mask(&file.report) == 0
-            && file
-                .samples
-                .iter()
-                .all(|s| s.unpublished && !s.rejected && s.belongs_to(version))
+            && (file.report.lists_every_rank() || matches_listing)
+            && rank_mask(load) & !rank_mask(&file.report) == 0
+            && file.invalidated_ranks(file.samples.len()) == 0
+            && file.samples.iter().all(|s| {
+                // A peer may have flushed just before the last member
+                // arrived. Its live pushed limit still completes the batch.
+                s.belongs_to(version)
+                    && s.pushed_sample_at
+                        .is_some_and(|at| asked.saturating_duration_since(at) < interval)
+            })
             && file
                 .report
                 .loads
@@ -2870,7 +2900,9 @@ impl<G: Generation> WorkerMonitor<G> {
                     excluded |= !sample.verdict_excluded;
                     sample.verdict_excluded = true;
                 }
-                if !newer && (leaving || !sample.unpublished) {
+                if !newer
+                    && (leaving || (!sample.unpublished && !(queued_window && matches_listing)))
+                {
                     return !leaving;
                 }
             }
@@ -2948,7 +2980,17 @@ impl<G: Generation> WorkerMonitor<G> {
         let ranks = ranks | rank_mask(&file.report);
         if stale {
             if !width.pinned {
+                let previous = file.width.coverage;
                 file.width.coverage.observe(&width, ranks, false, false);
+                // A stale listing can still raise the floor beyond the
+                // live rows. Ask again for any new poll-only members.
+                let coverage = file.width.coverage;
+                if coverage.floor() > file.samples.len()
+                    && (coverage.floor() > previous.floor()
+                        || coverage.observed & !previous.observed & !rank_mask(&file.report) != 0)
+                {
+                    file.confirmation.required = true;
+                }
                 if !older_poll && (width.mask != 0 || width.polled > 1) {
                     file.width.note_floor(asked, received);
                 }
