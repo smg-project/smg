@@ -10,9 +10,10 @@
 //!
 //! The ids are the model's own. The model pops its heap by rank, then position, and merges the pair
 //! unless its entry has expired (the left symbol was merged away or is last, or the pair now at
-//! that position produces another token). Every adjacent pair that is a merge has one live entry (a
-//! position never holds one pair twice: its text only grows), and the token test is a currency
-//! test: a live position's pair only changes to one with a longer concatenation, hence another
+//! that position produces another token). Every adjacent pair that is a merge has one live entry
+//! (pushed when it formed, at the start or by the merge that formed it; a position never holds one
+//! pair twice: its text only grows), and the token test is a currency test: a live position's pair
+//! only changes to one with a longer concatenation, hence another
 //! token. So the model merges the adjacent pair of least rank, the leftmost among repeats (ranks
 //! are one per pair, so equal ranks are one pair at two positions), until no adjacent pair is a
 //! merge: the rule both loops below apply. A model whose symbols are not the byte tokens (a prefix
@@ -20,9 +21,11 @@
 //! model's merge; one without a token for a byte keeps its table, and the pieces that hold the byte
 //! stay the model's.
 //!
-//! A tiktoken vocabulary lists its tokens by rank and no merges: every split of a token into two
-//! tokens is a merge at the token's rank, and the rank is the id. [`MergeTable::from_ranks`] reads
-//! those merges off the ranks; equal ranks are one token formed at two positions.
+//! A tiktoken vocabulary lists its tokens by rank and no merges: its encoder merges, at every step,
+//! the adjacent pair whose concatenation is the token of least rank, so every split of a token into
+//! two tokens is a merge at the token's rank, and the rank is the id. [`MergeTable::from_ranks`]
+//! reads those merges off the ranks; equal ranks are one token, formed at two positions by the same
+//! or by different splits.
 
 use std::{
     borrow::{Borrow, Cow},
@@ -79,7 +82,7 @@ const NO_MERGE: u64 = 1 << (u64::BITS - 1);
 /// Ranks a short merge's key carries with its top bit clear; a model with
 /// more merges declines the table (a vocabulary has some hundred thousand).
 const MAX_RANKS: usize = 1 << (u32::BITS - 1 - SHORT_KEY_BITS);
-// The greatest key a table makes is under `NO_MERGE`: the last rank is `MAX_RANKS - 2` at most
+// The greatest key a table makes is under `NO_MERGE`: the last rank, `MAX_RANKS - 2` at most
 // (`from_model` declines `MAX_RANKS` merges; `from_ranks` asserts its bound), at the last position.
 const _: () = assert!(
     (((MAX_RANKS as u64 - 2) << 32 | u32::MAX as u64) << SHORT_KEY_BITS | SHORT_KEY_MASK as u64)
@@ -156,7 +159,8 @@ impl Merge {
 
 /// One entry of the pair table: the pair's key, `a << 32 | b` or [`EMPTY_KEY`], and its merge;
 /// sixteen bytes, [`BUCKET`] to a [`Bucket`]. Key, rank and product sit together so that a lookup
-/// on a cold piece reads one line, not three a memory latency apart.
+/// on a cold piece reads one line, not three a memory latency apart (measured with three arrays:
+/// the merge was a third of a cold encode, most of it those reads).
 #[derive(Clone, Copy)]
 #[repr(C)]
 struct Entry {
@@ -1114,8 +1118,9 @@ impl MergeTable {
     }
 
     /// [`Self::merge_preformed`] over a segment of `N` symbols, out of line so each segment size
-    /// keeps its own stack frame and body: a segment is read only below its count of symbols.
-    /// `CAN_OVERFLOW` is `false` where the piece's length fits `N`.
+    /// keeps its own stack frame and body. A segment is read only below its count of symbols, so
+    /// `N` bounds what it holds and nothing else; `CAN_OVERFLOW` is `false` where the piece's
+    /// length fits `N`.
     #[inline(never)]
     fn merge_preformed_in<const N: usize, const CAN_OVERFLOW: bool>(
         &self,

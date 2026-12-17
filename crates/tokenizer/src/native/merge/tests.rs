@@ -331,9 +331,9 @@ fn a_tiktoken_vocabulary_merges_as_its_own_encoder_does() {
     }
 }
 
-/// On a derivation vocabulary (every token the byte-pair rule's own merge), the table from ranks,
-/// the table from the equivalent `tokenizers` model and the model agree on every piece: the pairs
-/// implied by the ranks are the model's merges, at the same priorities.
+/// On a derivation vocabulary (every token made by the merge the byte-pair rule itself makes), the
+/// table from ranks, the table from the equivalent `tokenizers` model and the model agree on every
+/// piece: the pairs implied by the ranks are the model's merges, at the same priorities.
 #[test]
 fn the_table_from_ranks_equals_the_table_from_the_equivalent_model() {
     let mut state = 0x9E37_79B9_7F4A_7C15u64;
