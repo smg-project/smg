@@ -26,8 +26,7 @@ use crate::{
     tracking::DecisionGuard,
 };
 
-/// Check only the original position. If it still holds `object`, this test misses an
-/// earlier duplicate of its id, even though the decode decision reads the earlier row.
+/// Whether the original position still holds `object`.
 fn stands_at(list: LentList<'_>, place: u32, object: &Arc<dyn Worker>) -> bool {
     let held = |lent: &Arc<dyn Worker>| Arc::ptr_eq(lent, object);
     list.workers.get(place as usize).is_some_and(held)

@@ -85,7 +85,7 @@ fn kept_word(
     let (pool, cx) = (PoolFacts::default(), Constraints::default());
     let facts = sized("m", tokens);
     let _decided = if again {
-        let held = prefills[0].id;
+        let held = (prefills[0].id, prefills[0].position);
         engine.decide_decode(&facts, &pool, pools, held, None, &cx, scratch)
     } else {
         engine.decide_pair(&facts, &pool, pools, &cx, &cx, scratch)
@@ -131,14 +131,15 @@ fn a_decode_decided_again_runs_the_one_decode_profile_whatever_its_call_states()
         let decided = engine.decide_pair(&facts, &pool, pools(), &cx, &cx, &mut scratch);
         let pick = decided.pick().expect("a pair");
         assert_eq!(pick.trace.profile, prefill, "{first} token ids");
-        let held = pick.targets.first().expect("a target").id;
+        let first_target = pick.targets.first().expect("a target");
+        let held = (first_target.id, first_target.position);
 
         let facts = sized("chat-1", again);
         let called = engine.decide_decode(&facts, &pool, pools(), held, None, &cx, &mut scratch);
         let pick = called.pick().expect("a decode");
         assert_eq!(pick.trace.profile, 2, "{first} then {again} token ids");
         let target = pick.targets.first().expect("a target");
-        assert_eq!(target.id, held, "{first} then {again} token ids");
+        assert_eq!(target.id, held.0, "{first} then {again} token ids");
         assert!(target.pair.is_some(), "{first} then {again} token ids");
     }
 }
@@ -203,7 +204,7 @@ fn a_held_pairs_later_decode_follows_its_pair_whatever_size_its_call_states() {
             let target = pick.targets.first().expect("a target");
             let said = target.pair.expect("a pair's target").decode_placing;
             assert_eq!(said.under_canary(), under, "{first} token ids");
-            let held = (target.id, None, FollowsBy::Pair(under));
+            let held = ((target.id, target.position), None, FollowsBy::Pair(under));
 
             for again in [4096, 9] {
                 let facts = sized("chat-1", again);
@@ -307,7 +308,7 @@ fn a_fact_of_the_request_chooses_a_canarys_decode_profile() {
             let target = pick.targets.first().expect("a target");
             let said = target.pair.expect("a pair's target").decode_placing;
             assert_eq!(said.under_canary(), under, "{bindings}: {first}");
-            let held = (target.id, None, FollowsBy::Pair(under));
+            let held = ((target.id, target.position), None, FollowsBy::Pair(under));
 
             for (again, canarys, plain) in [(4096, long, own), (9, short, 1)] {
                 let facts = sized("chat-1", again);
@@ -344,7 +345,8 @@ fn a_call_that_holds_no_pair_asks_the_canary_of_the_binding_its_request_finds() 
         let facts = sized("chat-1", 4096);
         let decided = engine.decide_pair(&facts, &pool, pools(), &cx, &cx, &mut scratch);
         let pick = decided.pick().expect("a pair");
-        let held = pick.targets.first().expect("a target").id;
+        let target = pick.targets.first().expect("a target");
+        let held = (target.id, target.position);
         let seed = pick.trace.seed;
 
         for (again, profile) in [(4096, 2), (9, 1)] {
@@ -405,7 +407,8 @@ fn a_fact_of_the_request_chooses_a_pairs_decode_profile() {
         let decided = engine.decide_pair(&facts, &pool, pools(), &cx, &cx, &mut scratch);
         let pick = decided.pick().expect("a pair");
         assert_eq!(pick.trace.profile, 1, "{first} token ids");
-        let held = pick.targets.first().expect("a target").id;
+        let target = pick.targets.first().expect("a target");
+        let held = (target.id, target.position);
 
         let facts = sized("chat-1", again);
         let called = engine.decide_decode(&facts, &pool, pools(), held, None, &cx, &mut scratch);
@@ -1172,7 +1175,7 @@ fn a_decode_decided_again_answers_alike_under_each_of_a_models_pair_bindings() {
             seed: 11,
             ..sized("chat-1", tokens)
         };
-        let held = prefills[1].id;
+        let held = (prefills[1].id, prefills[1].position);
         let mut scratch = Scratch::new();
         let called = engine.decide_decode(&facts, &pool, pools, held, None, &cx, &mut scratch);
         assert!(called.pick().is_some(), "{tokens} token ids");
@@ -1265,7 +1268,7 @@ fn a_decode_decided_again_runs_under_the_sessions_rule_of_its_requests_binding()
             decodes: &decodes,
             ..PairPools::default()
         };
-        let held = prefills[0].id;
+        let held = (prefills[0].id, prefills[0].position);
         let again = engine.decide_decode(&facts, &pool, pools, held, None, &cx, &mut scratch);
         let pair = again.pick().and_then(|pick| pick.targets.first()?.pair);
         let pair = pair.expect("a decode");

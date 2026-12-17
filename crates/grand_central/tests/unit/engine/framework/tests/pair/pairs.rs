@@ -506,7 +506,7 @@ fn a_pairs_refusal_names_the_side_it_is_for() {
     assert_eq!(names(&alone), (Some("binding"), None));
 
     // The decode decided again behind a held prefill.
-    let again = |prefills: &[Candidate], decodes: &[Candidate], held: WorkerId| {
+    let again = |prefills: &[Candidate], decodes: &[Candidate], held: (WorkerId, u32)| {
         let pools = PairPools {
             prefills,
             decodes,
@@ -518,10 +518,13 @@ fn a_pairs_refusal_names_the_side_it_is_for() {
     };
     let gone = WorkerId(open.id.0 + 1);
     assert_eq!(
-        again(&[open], &[open], gone),
+        again(&[open], &[open], (gone, 0)),
         (Some("prefill-gone"), prefill)
     );
-    assert_eq!(again(&[open], &[down], open.id), (Some("healthy"), decode));
+    assert_eq!(
+        again(&[open], &[down], (open.id, open.position)),
+        (Some("healthy"), decode)
+    );
 }
 
 /// Where a pair's decision says the list it shed over, its refusal

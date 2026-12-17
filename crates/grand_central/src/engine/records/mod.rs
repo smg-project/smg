@@ -1318,6 +1318,10 @@ impl PoolRecords {
         self.places.of_id(id)
     }
 
+    pub(crate) fn has_places(&self) -> bool {
+        !self.places.is_empty()
+    }
+
     /// The list's ids in rising order, each with the place
     /// [`Self::place_of`] answers. A reader that holds ids in rising
     /// order joins the two in one pass. Empty where two rows of the list

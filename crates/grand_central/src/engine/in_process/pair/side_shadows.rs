@@ -247,8 +247,9 @@ fn later_shadow(
     // The run sets the decode phase when it reads the decode pool.
     let decode_cx = stated.map_or_else(|| Beside::unstated(cx), |decodes| *decodes);
     let first = first_decode(held);
+    let prefill = (held.id, held.position);
     if engine.side_shown(at, PairSide::Decode) {
-        let (cx, prefill, scratch) = (decode_cx, held.id, &mut *scratch);
+        let (cx, scratch) = (decode_cx, &mut *scratch);
         return shown(own, at, PairSide::Decode, facts, pick, &mut move |left| {
             engine.shadow_decode_later_as::<true>(
                 at, left, pool, pools, prefill, first, &cx, scratch, lends,
@@ -257,7 +258,7 @@ fn later_shadow(
     }
     let ran = own.caught(|| {
         let cx = &decode_cx;
-        Ok(engine.shadow_decode_later(at, facts, pool, pools, held.id, first, cx, scratch, lends))
+        Ok(engine.shadow_decode_later(at, facts, pool, pools, prefill, first, cx, scratch, lends))
     });
     match ran {
         Ok(Some(shadow)) => {

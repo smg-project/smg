@@ -1555,7 +1555,7 @@ pub(crate) fn decide_decode(
         DecodePlacing::STAGES
     };
     let decode_placing = decode_placing.decided_under(held_pair.canary);
-    let held = Target {
+    let mut held = Target {
         id: prefill,
         pair: held_pair.decode.map(|(decode_id, decode_dp_rank)| Pair {
             decode_id,
@@ -1583,9 +1583,14 @@ pub(crate) fn decide_decode(
             let list = (reach, records);
             // The held prefill's place in the list its role lends, as that
             // list's records index its id ([`row_word`]).
+            let mut prefill_position = 0;
             let placed = |lent: LentList<'_>| {
                 let prefills = front.members_of(lent).records(spec, front.clock());
-                prefills.place_of(prefill)
+                let place = prefills.place_of(prefill);
+                if let Some(at) = place {
+                    prefill_position = at;
+                }
+                place
             };
             let decided = match taken_of(decode_places, joins, leaving, list, asking, vetoes) {
                 Taken::Held(_) if row_moved(objects, generation, prefill, prefill_row, placed) => {
@@ -1594,6 +1599,7 @@ pub(crate) fn decide_decode(
                     Ok(gone.of_side(PairSide::Prefill))
                 }
                 Taken::Held(decodes) => {
+                    held.position = prefill_position;
                     let pair = PairLists {
                         prefill: objects.lent(generation, Role::Prefill),
                         decode,

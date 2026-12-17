@@ -97,6 +97,7 @@ A cell is one line of one of Grand Central's own bench programs.
 | `pair-two` | A pair whose sides pick of two, under that host, with every place open. |
 | `half-full`, `all-but-one-full` | That pair with half the decodes full, or all but the first. |
 | `gate-flip` | That pair, whose host refuses one place and opens it again at each decision. |
+| `pair-decode-later` | A decode asked after its prefill over a varying prefill pool and 8 decodes. |
 | `all-overloaded` | A decision over a pool whose every worker is overloaded. |
 | `admitted` | A request with room under an admission in `enforce`. |
 | `ticket` | A request that finds its load limit full, takes a ticket and gives it up. |

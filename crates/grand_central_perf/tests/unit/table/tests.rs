@@ -48,6 +48,7 @@ fn the_harness_own_table_names_its_cells_and_what_each_is_read_beside() {
             ("half-full", Some("pair-two")),
             ("all-but-one-full", Some("pair-two")),
             ("gate-flip", Some("pair-two")),
+            ("pair-decode-later", None),
             ("all-overloaded", Some("plain")),
             ("admitted", Some("plain")),
             ("ticket", None),

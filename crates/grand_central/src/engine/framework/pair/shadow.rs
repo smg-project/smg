@@ -507,7 +507,7 @@ impl Engine {
         facts: &RequestFacts<'_>,
         pool: &PoolFacts<'_>,
         pools: PairPools<'_>,
-        prefill: WorkerId,
+        prefill: (WorkerId, u32),
         first_decode: Option<(WorkerId, u16)>,
         decode_cx: &Constraints<'_>,
         scratch: &mut Scratch,
@@ -581,7 +581,7 @@ impl Engine {
         facts: &RequestFacts<'_>,
         pool: &PoolFacts<'_>,
         pools: PairPools<'_>,
-        prefill: WorkerId,
+        prefill: (WorkerId, u32),
         first_decode: Option<(WorkerId, u16)>,
         decode_cx: &Constraints<'_>,
         scratch: &mut Scratch,
@@ -604,7 +604,7 @@ impl Engine {
         let unlent = self.unlent(index, held_to(&lives, side, facts), facts);
         let facts = unlent.as_ref().unwrap_or(facts);
         let (decodes, mut decode_facts) = pools.side(side, facts)?;
-        let prefill = pools.prefills.iter().find(|row| row.id == prefill)?;
+        let prefill = super::prefill_row(pools.prefills, prefill)?;
         // The call's own draw sequence, as its live decode's.
         decode_facts.seed = facts.seed;
         // A shadow that shows its rows to a plugin runs under a scope of

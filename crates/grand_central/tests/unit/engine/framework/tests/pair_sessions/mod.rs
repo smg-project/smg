@@ -568,7 +568,7 @@ fn a_later_decode_follows_its_keys_pin_and_states_it_in_its_pair() {
             &keyed,
             &pool,
             pools,
-            prefills[0].id,
+            (prefills[0].id, prefills[0].position),
             held,
             &cx,
             &mut scratch,
@@ -593,7 +593,7 @@ fn a_later_decode_follows_its_keys_pin_and_states_it_in_its_pair() {
         &plain,
         &pool,
         pools,
-        prefills[0].id,
+        (prefills[0].id, prefills[0].position),
         None,
         &cx,
         &mut scratch,
@@ -669,7 +669,7 @@ fn each_side_of_a_pair_states_who_placed_it_under_the_rules_word() {
                 ..PairPools::default()
             };
             let by = |side: usize| if down == Some(side) { stages } else { ruled };
-            let (held, scratch) = (prefills[1].id, &mut scratch);
+            let (held, scratch) = ((prefills[1].id, prefills[1].position), &mut scratch);
             let (decided, prefill) = if again {
                 // The call decided no prefill: the stages' word.
                 let decided = engine.decide_decode(&keyed, &pool, pools, held, None, &cx, scratch);

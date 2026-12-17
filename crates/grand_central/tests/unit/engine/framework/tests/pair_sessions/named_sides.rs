@@ -77,7 +77,15 @@ fn a_rule_reads_no_pin_on_a_side_of_a_pair_it_does_not_name() {
         assert_eq!(words, placed, "{sides:?}");
         assert_eq!(held(left), pinned(left, 110), "{sides:?}: as it stood");
         assert_eq!(held(1 - left), pinned(1 - left, 120), "{sides:?}");
-        let again = engine.decide_decode(&keyed, &pool, pools, target.id, None, &cx, &mut scratch);
+        let again = engine.decide_decode(
+            &keyed,
+            &pool,
+            pools,
+            (target.id, target.position),
+            None,
+            &cx,
+            &mut scratch,
+        );
         let again = again.pick().and_then(|pick| pick.targets.first().copied());
         let again = again.and_then(|target| target.pair);
         let again = again.map(|pair| pair.decode_position);
@@ -166,7 +174,8 @@ fn a_rule_names_the_side_of_the_pair_it_covers_under_the_plan_of_three_sides() {
             decodes,
             ..PairPools::default()
         };
-        let prefill = prefills[expected[0] as usize].id;
+        let prefill = &prefills[expected[0] as usize];
+        let prefill = (prefill.id, prefill.position);
         let again = engine.decide_decode(&keyed, &pool, pools, prefill, None, &cx, &mut scratch);
         let again = again.pick().and_then(|pick| pick.targets.first().copied());
         let again = again.and_then(|target| target.pair);

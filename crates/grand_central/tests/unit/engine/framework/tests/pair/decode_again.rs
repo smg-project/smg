@@ -21,7 +21,7 @@ fn a_decode_decided_alone_is_picked_among_the_partners_of_its_prefill() {
             table: PairTable::new(&ends, &classes),
             ..PairPools::default()
         },
-        prefills[1].id,
+        (prefills[1].id, prefills[1].position),
         None,
         &Constraints::default(),
         &mut Scratch::new(),
@@ -78,7 +78,7 @@ fn a_decode_that_joined_since_is_picked() {
             decodes: &decodes,
             ..PairPools::default()
         },
-        prefills[0].id,
+        (prefills[0].id, prefills[0].position),
         None,
         &cx,
         &mut scratch,
@@ -114,7 +114,15 @@ fn decided_twice(
         ..PairPools::default()
     };
     let held = held((named.decode_id, named.decode_dp_rank));
-    let again = engine.decide_decode(&facts, &pool, pools, target.id, held, &cx, &mut scratch);
+    let again = engine.decide_decode(
+        &facts,
+        &pool,
+        pools,
+        (target.id, target.position),
+        held,
+        &cx,
+        &mut scratch,
+    );
     let again = again.pick().expect("a decode decided again");
     let again = again.targets.iter().filter_map(|target| target.pair);
     let again = again.map(|pair| pair.decode_position).collect();
@@ -165,7 +173,7 @@ fn a_decode_decided_again_under_round_robin_keeps_its_first_decode() {
             decodes: &decodes,
             ..PairPools::default()
         },
-        prefills[0].id,
+        (prefills[0].id, prefills[0].position),
         Some((decodes[0].id, 0)),
         &Constraints::default(),
         &mut Scratch::new(),
@@ -256,7 +264,7 @@ fn a_prefill_that_left_is_shed_by_name() {
             decodes: &decodes,
             ..PairPools::default()
         },
-        WorkerId(987),
+        (WorkerId(987), 0),
         None,
         &Constraints::default(),
         &mut Scratch::new(),
@@ -302,7 +310,7 @@ fn a_decode_decided_alone_runs_no_prefill_stage() {
             prefill_affinity: &held(&[0, 0]),
             ..PairPools::default()
         },
-        prefills[0].id,
+        (prefills[0].id, prefills[0].position),
         None,
         &Constraints::default(),
         &mut Scratch::new(),
@@ -368,7 +376,7 @@ fn a_decode_call_checks_the_decode_view_and_binding() {
                 facts,
                 &PoolFacts::default(),
                 pools,
-                prefills[0].id,
+                (prefills[0].id, prefills[0].position),
                 None,
                 cx,
                 &mut Scratch::new(),
@@ -407,7 +415,7 @@ fn a_decode_call_checks_the_decode_view_and_binding() {
         &facts,
         &PoolFacts::default(),
         pools,
-        WorkerId(u64::MAX),
+        (WorkerId(u64::MAX), 0),
         None,
         &mask,
         &mut Scratch::new(),
@@ -471,7 +479,11 @@ fn a_decode_handed_its_pairs_first_seed_follows_the_canary_by_it() {
         decodes: &decodes,
         ..PairPools::default()
     };
-    let (pool, cx, held) = (PoolFacts::default(), Constraints::default(), prefills[0].id);
+    let (pool, cx, held) = (
+        PoolFacts::default(),
+        Constraints::default(),
+        (prefills[0].id, prefills[0].position),
+    );
     let mut scratch = Scratch::new();
     let drawn = |seed: u64| Draw::for_stage(seed, "canary").next_u64() % 100 < 50;
     let mut taken = 0;
@@ -623,7 +635,8 @@ impl Canaried {
     }
 
     fn again(&self, first_seed: u64, decode_cx: &Constraints<'_>) -> Decision {
-        let (pool, held) = (PoolFacts::default(), self.prefills[0].id);
+        let held = (self.prefills[0].id, self.prefills[0].position);
+        let pool = PoolFacts::default();
         let (facts, pools, scratch) = (request(0), self.pools(), &mut Scratch::new());
         self.engine.decide_decode_held(
             &facts, &pool, pools, held, None, first_seed, decode_cx, scratch,
@@ -728,4 +741,111 @@ fn a_canary_of_both_sides_opens_its_scope_a_side_the_prefills_first() {
         assert!(decode.pick().is_some(), "{decode:?}");
         assert_eq!(bed.read(), again, "first seed {first_seed}");
     }
+}
+
+/// With a duplicate ID at row 0 and the held prefill at row `k`, read row `k`.
+#[test]
+fn a_decode_decided_again_reads_the_prefill_at_its_position() {
+    let engine = strict_pair_engine();
+    let mut prefills = classed_rows(&[1, 1, 2]);
+    prefills[0].id = prefills[2].id;
+    prefills[0].dp_rank = 1;
+    prefills[2].dp_rank = 7;
+    let decodes = classed_rows(&[1, 2]);
+    let pools = PairPools::of(&prefills, &decodes);
+    let decision = engine.decide_decode(
+        &request(7),
+        &PoolFacts::default(),
+        pools,
+        (prefills[2].id, 2),
+        None,
+        &Constraints::default(),
+        &mut Scratch::new(),
+    );
+    let first = decision
+        .pick()
+        .expect("row 2's partner")
+        .targets
+        .first()
+        .expect("a target");
+    assert_eq!(decodes_of(&decision), [1]);
+    assert_eq!(
+        (first.id, first.position, first.dp_rank),
+        (prefills[2].id, 2, 7)
+    );
+}
+
+/// A stale position from an earlier list generation must never index another worker.
+#[test]
+fn a_decode_decided_again_falls_back_when_the_prefill_position_is_stale() {
+    let engine = strict_pair_engine();
+    let decodes = classed_rows(&[1, 2]);
+    let (pool, cx) = (PoolFacts::default(), Constraints::default());
+    let mut scratch = Scratch::new();
+
+    // A worker joined ahead of the held prefill, shifting it from 1 to 2.
+    let mut shifted = classed_rows(&[1, 1, 2]);
+    shifted[1].id = WorkerId(90);
+    shifted[2].id = WorkerId(42);
+    let decision = engine.decide_decode(
+        &request(7),
+        &pool,
+        PairPools::of(&shifted, &decodes),
+        (WorkerId(42), 1),
+        None,
+        &cx,
+        &mut scratch,
+    );
+    assert_eq!(decodes_of(&decision), [1]);
+    assert_eq!(
+        decision
+            .pick()
+            .expect("shifted")
+            .targets
+            .first()
+            .expect("a target")
+            .position,
+        2
+    );
+
+    // The list shrank so the old position is out of bounds while the worker moved to 0.
+    let mut shrunk = classed_rows(&[2]);
+    shrunk[0].id = WorkerId(42);
+    let decision = engine.decide_decode(
+        &request(7),
+        &pool,
+        PairPools::of(&shrunk, &decodes),
+        (WorkerId(42), 5),
+        None,
+        &cx,
+        &mut scratch,
+    );
+    assert_eq!(decodes_of(&decision), [1]);
+    assert_eq!(
+        decision
+            .pick()
+            .expect("shrunk")
+            .targets
+            .first()
+            .expect("a target")
+            .position,
+        0
+    );
+
+    // The held prefill left and another worker took its old slot.
+    let mut replaced = classed_rows(&[1, 1]);
+    replaced[1].id = WorkerId(99);
+    let decision = engine.decide_decode(
+        &request(7),
+        &pool,
+        PairPools::of(&replaced, &decodes),
+        (WorkerId(42), 1),
+        None,
+        &cx,
+        &mut scratch,
+    );
+    assert_eq!(
+        shed_of(&decision),
+        Some((ShedReason::NoEndpoints, "prefill-gone"))
+    );
 }

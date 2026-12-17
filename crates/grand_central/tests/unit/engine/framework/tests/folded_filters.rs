@@ -1451,7 +1451,15 @@ fn a_folded_pair_decides_as_a_staged_one_on_scratches_that_are_kept() {
                     .and_then(|pair| decodes.get(pair.decode_position as usize))
                     .map(|decode| (decode.id, decode.dp_rank));
                 let again = |engine: &Engine, scratch: &mut Scratch| {
-                    engine.decide_decode(&facts, &shown, pools, lead.id, named, &decode_cx, scratch)
+                    engine.decide_decode(
+                        &facts,
+                        &shown,
+                        pools,
+                        (lead.id, lead.position),
+                        named,
+                        &decode_cx,
+                        scratch,
+                    )
                 };
                 assert_eq!(
                     again(&folded, &mut ours),

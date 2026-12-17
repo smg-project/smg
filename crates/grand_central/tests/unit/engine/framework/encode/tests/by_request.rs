@@ -187,7 +187,10 @@ fn a_fact_of_the_request_chooses_the_decode_profile_of_an_encode_requests_pair()
     };
     let cx = Constraints::default();
     for (tokens, decode, profile) in by_size {
-        let (held, pools) = (carries.prefills[0].id, carries.pools());
+        let (held, pools) = (
+            (carries.prefills[0].id, carries.prefills[0].position),
+            carries.pools(),
+        );
         let mut scratch = Scratch::new();
         let called =
             engine.decide_decode(&sized(tokens), &pool, pools, held, None, &cx, &mut scratch);

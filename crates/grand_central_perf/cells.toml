@@ -115,6 +115,12 @@ args = "--cell pair_power_of_two --workers {workers} --callers 1 --decisions {co
 control = "pair-two"
 
 [[cell]]
+name = "pair-decode-later"
+part = "A decode asked after its prefill over the pool's prefills and 8 decodes, with the held prefill at the midpoint."
+program = "in_process"
+args = "--cell pair_decode_later --workers {workers} --callers 1 --decisions {count} --upkeep-thread 0"
+
+[[cell]]
 name = "all-overloaded"
 part = "A decision over a pool whose every worker is over its overload threshold."
 program = "in_process"

@@ -731,6 +731,12 @@ const CELLS: &[Cell] = &[
         ..Cell::PLAIN
     },
     Cell {
+        name: "pair_decode_later",
+        document: || pair::of("round_robin"),
+        request: pair::later,
+        ..Cell::PLAIN
+    },
+    Cell {
         name: "pair_host_scorer",
         document: || host::scorer(pair::of("power_of_two"), host::SILENT_SCORER),
         request: pair::request,

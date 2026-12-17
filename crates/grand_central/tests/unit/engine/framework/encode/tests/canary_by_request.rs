@@ -155,7 +155,11 @@ fn a_held_encode_requests_later_decode_follows_its_pair_under_each_binding() {
             let (taken, _, decode, _) = shown(&decision, &placed);
             let row = format!("long first {long_first}: {first} token ids");
             assert_eq!((taken, decode), (under, u32::from(under)), "{row}");
-            let held = (bed.prefills[0].id, None, FollowsBy::Pair(under));
+            let held = (
+                (bed.prefills[0].id, bed.prefills[0].position),
+                None,
+                FollowsBy::Pair(under),
+            );
             for again in [4096, 9] {
                 let called =
                     engine.decode_again(&sized(again), &pool, bed.pools(), held, &cx, &mut scratch);
@@ -192,7 +196,8 @@ fn a_call_that_holds_no_pair_asks_the_canary_of_the_epd_binding_its_request_find
         let mut scratch = Scratch::new();
         let (decision, _) = bed.decide_asked_in(&engine, &sized(4096), &pool, &mut scratch);
         let pick = decision.pick().expect("a pair");
-        let held = pick.targets.first().expect("a target").id;
+        let target = pick.targets.first().expect("a target");
+        let held = (target.id, target.position);
         let seed = pick.trace.seed;
         for (again, profile) in [(4096, "next-decode"), (9, "decode")] {
             let at = place_of(&spec, profile);
