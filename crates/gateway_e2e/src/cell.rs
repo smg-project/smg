@@ -23,12 +23,15 @@
 mod axes;
 mod bound;
 mod expectations;
+mod membership;
+mod spec_change;
+mod spec_yaml;
 mod step;
 mod topology;
 mod worker;
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::ErrorKind,
     iter,
@@ -40,23 +43,24 @@ use reqwest::header::HeaderName;
 use serde::Deserialize;
 use serde_json::Value;
 
-pub(crate) use self::worker::is_plain_name;
 pub use self::{
     axes::{AxisValues, Mode, NotUnder},
     bound::{Bound, Statuses},
     expectations::{
         Answers, EndOrder, Entry, Expectation, HeaderRule, LooseHeader, StreamRead, WorkerCounts,
     },
+    spec_change::SpecChange,
     step::{
         AtOnce, Cancel, Condition, Ending, Health, Kill, KillAtLease, LoadRate, LoadRead, LoadStep,
-        Renewal, ReportRead, Reports, SendStep, SpecChange, StateLoad, Step, TogetherSend, Until,
-        UntilCount, Wait,
+        Renewal, ReportRead, Reports, SendStep, StateLoad, Step, TogetherSend, Until, UntilCount,
+        Wait,
     },
     topology::{Controller, Gateway},
     worker::{Joins, Provider, Role, Wire, Worker},
 };
+pub(crate) use self::{spec_yaml::read_spec, worker::is_plain_name};
 use crate::{
-    files,
+    bed, files,
     metrics::{COUNTED_AT_DECISION, EACH_GATEWAY},
     suite,
     written::{key_written, Written},
@@ -172,6 +176,7 @@ fn unsupported_under_controller(script: &[Step]) -> Option<(usize, &'static str)
             Step::Until(until) if matches!(until.condition, Condition::ReportRead(_)) => {
                 "`until.report_read`"
             }
+            Step::Spec(_) => "`spec`",
             _ => return None,
         };
         Some((index, word))
@@ -228,12 +233,47 @@ pub struct Loaded {
     pub cell: Cell,
     /// The policy spec's text, which the gateway runs.
     pub spec_text: Vec<u8>,
+    /// Policy specs named by `spec` steps, by file name.
+    pub specs: BTreeMap<String, Vec<u8>>,
 }
 
 impl Loaded {
     /// The cell's policy spec.
     pub fn spec(&self) -> PathBuf {
         self.dir.join(SPEC_FILE)
+    }
+
+    /// Every file read from the cell's folder: `cell.yaml`, `spec.yaml`, and
+    /// each other file named by a `spec` step.
+    pub fn files(&self) -> Vec<PathBuf> {
+        let mut paths = vec![self.dir.join(CELL_FILE), self.spec()];
+        for name in self.specs.keys() {
+            if name != SPEC_FILE {
+                paths.push(self.dir.join(name));
+            }
+        }
+        paths
+    }
+
+    /// The policy spec in force after the script ends: the last accepted `spec`
+    /// step's bytes, or `spec.yaml` when none ran. `None` when that step's file
+    /// is missing from [`Self::specs`].
+    pub fn final_spec(&self) -> Option<&[u8]> {
+        let last = self.cell.script.iter().rev().find_map(|step| match step {
+            Step::Spec(change) if !change.refused => Some(change.file.as_str()),
+            _ => None,
+        });
+        match last {
+            Some(file) => self.specs.get(file).map(Vec::as_slice),
+            None => Some(&self.spec_text),
+        }
+    }
+
+    /// Checks the cell and that every `spec` step names a loaded file that
+    /// differs from the spec in force.
+    pub fn check(&self) -> Result<()> {
+        self.cell.check()?;
+        spec_change::check_loaded(&self.cell, &self.spec_text, &self.specs)
     }
 }
 
@@ -247,11 +287,13 @@ pub fn load(root: &Path, dir: &Path) -> Result<Loaded> {
     let cell = parse(&text).with_context(|| format!("the cell file {}", file.display()))?;
     let spec_text = files::read_document(&dir.join(SPEC_FILE))
         .with_context(|| format!("the {SPEC_FILE} of the cell {name}"))?;
+    let specs = spec_change::read_specs(dir, &cell, &name, &spec_text)?;
     Ok(Loaded {
         name,
         dir: dir.to_path_buf(),
         cell,
         spec_text,
+        specs,
     })
 }
 
@@ -481,6 +523,24 @@ impl Cell {
             let at = format!("step {} of the script", index + 1);
             return Err(not_supported_yet(&format!("{word} under `controller`"))).context(at);
         }
+        if let Some(word) =
+            self.gateway.args.first().filter(|word| {
+                !word.starts_with('-') || word.as_str() == "-" || word.as_str() == "--"
+            })
+        {
+            bail!(
+                "`gateway.args` starts with `{word}`, not a flag: the gateway would read it as a value of the harness's last flag"
+            );
+        }
+        for (flag, aliases) in bed::gateway_flags() {
+            let words = iter::once(flag).chain(aliases.iter().copied());
+            if let Some(word) = first_named(&self.gateway.args, words) {
+                if word == flag {
+                    bail!("`gateway.args` names `{word}`: the harness sets it");
+                }
+                bail!("`gateway.args` names `{word}`: the harness sets `{flag}`");
+            }
+        }
         for flag in self.harness_flags() {
             let words = iter::once(flag.word()).chain(flag.gateway_aliases().iter().copied());
             if let Some(word) = first_named(&self.gateway.args, words) {
@@ -510,6 +570,7 @@ impl Cell {
         if let Some(word) = worker::unsupported_over_grpc(&self.workers, &self.script) {
             return Err(not_supported_yet(word));
         }
+        let mut membership = membership::Tracker::new(self, &gateways)?;
         let known = |worker: &str| -> Result<()> {
             ensure!(workers.contains(worker), "no worker is named `{worker}`");
             Ok(())
@@ -623,13 +684,34 @@ impl Cell {
                     }
                 },
                 Step::StateLoad(state) => state.check(&known).with_context(at)?,
+                Step::Spec(spec) => {
+                    if gateways.len() > 1 {
+                        return Err(not_supported_yet("`spec` with more than one gateway"))
+                            .with_context(at);
+                    }
+                    spec.check().with_context(at)?;
+                }
                 Step::Wait(_) => {}
+                Step::Join(worker) => membership.join(worker, &known).with_context(at)?,
+                Step::Leave(worker) => membership.leave(worker, &known).with_context(at)?,
+                Step::Restart(process) => {
+                    membership.restart(process, &known).with_context(at)?;
+                    if let Some(held) = held_at {
+                        bail!(
+                            "{}: `restart` reads the worker's count and ends it, and the held \
+                             requests of step {held} may arrive at any time",
+                            at()
+                        );
+                    }
+                }
                 unbuilt => {
                     let word = format!("`{}`", unbuilt.word());
                     return Err(not_supported_yet(&word)).with_context(at);
                 }
             }
+            membership.check_step(step).with_context(at)?;
         }
+        membership.finish()?;
         ensure!(!self.expect.is_empty(), "`expect` expects nothing");
         // The read sends that no entry reads. An open request is read by
         // the script itself: it stands open, or the cell fails.

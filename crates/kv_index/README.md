@@ -165,11 +165,14 @@ The servicer relays the engine's publisher into `SubscribeKvEvents` through one 
   not resumed, since a later page could come from a restarted engine: the rest is filled as the
   gap before the next live batch. A roll is not marked lost at once, since the live socket may
   still hold the batches it skipped; the page that showed the roll is dropped and asked again by
-  that gap's fill, so what the engine evicts in between becomes holes. Until the next live batch, an engine that went idle shows a
-  window that reads as whole from its first batch, and a subscriber from zero gets that prefix from the
-  history without the tail and without a degraded mark. A live batch the replay already brought
-  is a duplicate only if its payload matches the replayed one byte for byte; any other payload
-  under that sequence, the counter back at 0 or 1 included, is a restart.
+  that gap's fill, so what the engine evicts in between becomes holes. Until the next live batch,
+  an engine that went idle shows a window whose missing tail is not marked. When the replay
+  reached back to the publisher's first batch, the window reads as whole from it, and a subscriber
+  from zero gets that prefix from the history, without the tail and without a degraded mark; when
+  it did not, the subscriber gets a snapshot that marks what lies before the replay's start as
+  unknown, but not the tail. A live batch the replay already brought is a duplicate only if its
+  payload matches the replayed one byte for byte; any other payload under that sequence, the
+  counter back at 0 or 1 and the sequence the replay ended on included, is a restart.
 - **Publisher restarts** are read by rules that hold on every wire (the sequence goes backwards on
   the socket, the engine's startup clear arrives under a passed sequence, the counter is back at 0
   or 1 under a larger cursor); each ends live streams with `DATA_LOSS` and starts a new incarnation.
@@ -250,7 +253,7 @@ allocator: whole 8 MiB chunks, kept once taken), `smg_kv_index_slab_bytes`, `smg
 child table or hash array would outgrow an arena chunk, or the arena or the run slab is at its
 end);
 `smg_kv_event_batches_total{disposition}`, `smg_kv_event_gaps_total{outcome}`,
-`smg_kv_event_resyncs_total{reason}`, `smg_kv_event_lag_seconds`, `smg_kv_event_degraded_ranks`,
+`smg_kv_event_resyncs_total{reason}`, `smg_kv_event_lag_seconds` (omitting relay snapshot chunks), `smg_kv_event_degraded_ranks`,
 `smg_kv_event_subscriptions_total`; `smg_worker_stalled{reason}`,
 `smg_worker_stall_transitions_total`, `smg_worker_overload_fallback_total`,
 `smg_policy_inflight_reconciled_total{policy}`, `smg_cache_aware_policy_branch_total{selection,branch}`

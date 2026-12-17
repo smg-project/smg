@@ -1,0 +1,98 @@
+# Cross-size growth bounds for `grand-central-perf`: instructions at 512 workers against
+# 64 workers. Flat cells stay within `flat_under` (`512/64`); full-pass cells stay within
+# `per_candidate_under` (`(instructions at 512 / 512) / (instructions at 64 / 64)`).
+#
+# A cell fails only where no repeat of the head is within its bound. Every cell not
+# listed under `full_pass` is judged as flat; known scaling offenders stand under
+# `[[allow]]` with their tracking issue.
+
+flat_under = 1.02
+per_candidate_under = 1.02
+
+full_pass = [
+  "all-overloaded",
+  "pick-best",
+  "pick-best-sample",
+  "pick-best-with-temperature",
+  "pick-count-first",
+  "filter-healthy",
+  "filter-not-overloaded",
+  "filter-has-capacity",
+  "filter-has-room",
+  "filter-not-tried",
+  "filters-16",
+  "score-least-load",
+  "score-least-requests",
+  "score-fewest-sessions",
+  "score-session-affinity",
+  "score-prefix-affinity",
+  "score-kv-pressure",
+  "score-warmup-slice",
+  "score-bucket",
+  "score-consistent-hash",
+  "score-resident-work",
+  "score-least-cost",
+  "plugins-1",
+  "plugins-4",
+  "plugins-16",
+  "plugins-16-plain-stages",
+  "spec-validate",
+  "spec-apply",
+  "list-new",
+  "served",
+]
+
+[[allow]]
+cell = "canary-half"
+issue = "#11831"
+note = "canary writes every worker record before drawing"
+
+[[allow]]
+cell = "shadow-twin"
+issue = "#11831"
+note = "shadow writes every worker record before drawing"
+
+[[allow]]
+cell = "pair"
+issue = "#11332"
+note = "round-robin pair scans both worker lists"
+
+[[allow]]
+cell = "has-capacity"
+issue = "#11302"
+note = "round-robin pair scans every worker under live gates"
+
+[[allow]]
+cell = "has-capacity-set"
+issue = "#11302"
+note = "round-robin pair scans every worker under live gates"
+
+[[allow]]
+cell = "eviction"
+issue = "#12016"
+note = "n - 1 overloaded workers force full-pool scans during placement"
+
+[[allow]]
+cell = "turn-fifo"
+issue = "#12016"
+note = "n - 1 overloaded workers force full-pool scans during placement"
+
+[[allow]]
+cell = "turn-first-fit"
+issue = "#12016"
+note = "n - 1 overloaded workers force full-pool scans during placement"
+
+[[allow]]
+cell = "turn-best-fit"
+issue = "#12016"
+note = "n - 1 overloaded workers force full-pool scans during placement"
+
+[[allow]]
+cell = "turn-smallest-first"
+issue = "#12016"
+note = "n - 1 overloaded workers force full-pool scans during placement"
+
+[[allow]]
+cell = "turn-tenant-fair"
+issue = "#12016"
+note = "n - 1 overloaded workers force full-pool scans during placement"
