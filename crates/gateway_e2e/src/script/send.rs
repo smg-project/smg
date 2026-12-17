@@ -38,6 +38,15 @@ const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
 /// worker counts a request when the request arrives.
 const COUNT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Mutable script state updated while running a `send` step.
+pub(super) struct State<'a, 'b> {
+    pub(super) open: &'b mut JoinSet<Result<()>>,
+    pub(super) own: &'b mut BTreeMap<&'a str, u64>,
+    pub(super) held: &'b mut Option<(f64, u64)>,
+    pub(super) seen: &'b mut Seen,
+    pub(super) id_headers: &'b [String],
+}
+
 /// Sends a step's requests: read whole into `seen`, or left open in `open`
 /// until the workers have counted them. A held send waits for no count: it
 /// leaves in `held` the count of requests held before it, and how many it sends.
@@ -45,10 +54,7 @@ pub(super) async fn run<'a>(
     send: &'a SendStep,
     bed: &mut Bed,
     client: &Client,
-    open: &mut JoinSet<Result<()>>,
-    own: &mut BTreeMap<&'a str, u64>,
-    held: &mut Option<(f64, u64)>,
-    seen: &mut Seen,
+    state: &mut State<'a, '_>,
 ) -> Result<()> {
     // What the workers this send's requests go to have counted
     // so far: the worker a send names, or all of them together.
@@ -62,13 +68,21 @@ pub(super) async fn run<'a>(
     let sent = u64::from(send.count);
     if send.held {
         let via = send.via.as_ref().and_then(Option::as_deref);
-        let page = page_beside(open, client, bed, via).await?;
-        *held = Some((held_so_far(&page), sent));
+        let page = page_beside(state.open, client, bed, via).await?;
+        *state.held = Some((held_so_far(&page), sent));
     }
-    let requests = requests(send, bed, client, &mut seen.receipts)?;
+    let requests = requests(
+        send,
+        state.id_headers,
+        bed,
+        client,
+        &mut state.seen.receipts,
+    )?;
     if send.open {
         for (number, (_, request)) in requests.into_iter().enumerate() {
-            open.spawn(held_open(send.name.clone(), number, request));
+            state
+                .open
+                .spawn(held_open(send.name.clone(), number, request));
         }
         // The requests are on their way: each is counted when it
         // arrives, and the step ends when all are. So nothing of
@@ -81,7 +95,7 @@ pub(super) async fn run<'a>(
         // step waits for the count of held requests to rise by
         // their number.
         if !send.held {
-            until_counted(bed, client, open, to, before + sent, sent).await?;
+            until_counted(bed, client, state.open, to, before + sent, sent).await?;
         }
     } else {
         let mut answers = if send.at_once.together() {
@@ -92,16 +106,14 @@ pub(super) async fn run<'a>(
         for (number, answer) in answers.iter_mut().enumerate() {
             if send.to.is_none() && answer.came() {
                 if let Some(echoed) = answer.headers.get(REQUEST_ID_HEADER) {
-                    if echoed != &answer.id {
-                        if let Ok(number) = u32::try_from(number) {
-                            seen.receipts.rebind(&send.name, number, echoed);
-                        }
+                    if let Ok(number) = u32::try_from(number) {
+                        state.seen.receipts.rebind(&send.name, number, echoed);
                     }
                 }
             }
             answer.worker = served_by(answer, send, bed);
         }
-        seen.answers.insert(send.name.clone(), answers);
+        state.seen.answers.insert(send.name.clone(), answers);
     }
     if let Some(worker) = to {
         // The script's own share of that worker's count: what
@@ -113,7 +125,7 @@ pub(super) async fn run<'a>(
         // the cell.
         let now = counted(bed, client, to).await?;
         let rise = own_rise(worker, before, now, sent)?;
-        *own.entry(worker).or_default() += rise;
+        *state.own.entry(worker).or_default() += rise;
     }
     Ok(())
 }
@@ -196,6 +208,7 @@ fn own_rise(worker: &str, before: u64, now: u64, sent: u64) -> Result<u64> {
 /// The requests of one send, each paired with its request ID, ready to leave.
 fn requests(
     send: &SendStep,
+    id_headers: &[String],
     bed: &Bed,
     client: &Client,
     receipts: &mut Receipts,
@@ -216,6 +229,13 @@ fn requests(
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case(REQUEST_ID_HEADER))
         .map(|(_, value)| value.as_str());
+    let custom_id = send
+        .to
+        .is_none()
+        .then(|| crate::cell::selected_request_id_header(send, id_headers))
+        .flatten()
+        .filter(|(name, _)| !name.eq_ignore_ascii_case(REQUEST_ID_HEADER))
+        .map(|(_, value)| value);
     let requests = (0..send.count)
         .map(|number| {
             let body = match &send.body {
@@ -232,6 +252,12 @@ fn requests(
                 filled_id.as_deref(),
                 rid,
             );
+            if let Some(template) = custom_id {
+                let selected = fill(template, Some(number), bed);
+                if crate::receipts::is_acceptable_inbound_id(&selected) {
+                    receipts.rebind(&send.name, number, &selected);
+                }
+            }
             let request = if typed {
                 client.post(&url).body(body.to_string())
             } else {

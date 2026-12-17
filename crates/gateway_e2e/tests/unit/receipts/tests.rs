@@ -159,3 +159,65 @@ fn shared_echoed_id_leaves_grpc_receipts_unmatched_and_marks_both_ambiguous() {
     assert!(receipts.ambiguity(&id_a).is_some());
     assert!(receipts.ambiguity(&id_b).is_some());
 }
+
+#[test]
+fn checked_request_does_not_capture_open_requests_grpc_receipt_after_rebind() {
+    let mut receipts = Receipts::default();
+    let _open_id = receipts.issue("open", 0, None, true, None, None);
+    let checked_id = receipts.issue("checked", 0, None, false, Some("alpha"), None);
+    receipts.rebind("checked", 0, "beta");
+    let u1 = "01945a2b-1234-7def-89ab-cdef01234567";
+    let u2 = "01945a2b-1234-7def-89ab-cdef01234568";
+    receipts.ingest([
+        receipt("a", 1, 100, &format!("alpha-{u1}"), None),
+        receipt("b", 1, 200, &format!("beta-{u2}"), None),
+    ]);
+    assert_eq!(receipts.attempts(&checked_id), 1);
+    assert_eq!(receipts.workers_of(&checked_id), ["b"]);
+}
+
+#[test]
+fn shared_grpc_rid_ingests_linearly_with_bounded_ambiguity_notes() {
+    let count = 4096;
+    let mut receipts = Receipts::default();
+    let mut ids = Vec::with_capacity(count);
+    for n in 0..count {
+        ids.push(receipts.issue("burst", n as u32, None, false, None, Some("shared")));
+    }
+    let incoming: Vec<_> = (0..count)
+        .map(|n| receipt("a", n as u64 + 1, (n as u64 + 1) * 10, "shared", None))
+        .collect();
+    receipts.ingest(incoming);
+    assert_eq!(receipts.unmatched.len(), count);
+    let total_note_bytes: usize = receipts.ambiguous.values().map(String::len).sum();
+    assert!(
+        total_note_bytes < 512,
+        "expected bounded ambiguity diagnostics, got {total_note_bytes} bytes across {} entries",
+        receipts.ambiguous.len()
+    );
+    assert!(receipts.ambiguity(&ids[0]).is_some());
+    assert!(receipts.ambiguity(&ids[count - 1]).is_some());
+}
+
+#[test]
+fn of_send_keeps_uniquely_resolved_receipts_separate_when_sent_ids_repeat() {
+    let mut receipts = Receipts::default();
+    receipts.issue("first", 0, None, false, Some("dup"), None);
+    receipts.issue("second", 0, None, false, Some("dup"), None);
+    receipts.rebind("first", 0, "c1");
+    receipts.rebind("second", 0, "c2");
+    let u1 = "01945a2b-1234-7def-89ab-cdef01234567";
+    let u2 = "01945a2b-1234-7def-89ab-cdef01234568";
+    receipts.ingest([
+        receipt("a", 1, 100, &format!("c1-{u1}"), None),
+        receipt("b", 1, 200, &format!("c2-{u2}"), None),
+    ]);
+    let first: Vec<_> = receipts.of_send("first").collect();
+    let second: Vec<_> = receipts.of_send("second").collect();
+    assert_eq!(first.len(), 1);
+    assert_eq!(second.len(), 1);
+    assert_eq!(first[0].1.len(), 1, "first={:?}", first[0].1);
+    assert_eq!(second[0].1.len(), 1, "second={:?}", second[0].1);
+    assert_eq!(first[0].1[0].worker, "a");
+    assert_eq!(second[0].1[0].worker, "b");
+}

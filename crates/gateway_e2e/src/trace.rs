@@ -1,6 +1,6 @@
 //! Decision origin under a controller: controller vs local gateway engine.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use reqwest::{Client, StatusCode, Url};
@@ -20,15 +20,14 @@ pub const PLACED_WITHOUT_CONTROLLER: &str = "smg_policy_placed_without_controlle
 const SELECTION: &str = "smg_worker_selection_total";
 const SHEDS: &str = "smg_policy_sheds_total";
 
-/// Who decided one request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Origin {
-    Controller,
-    Gateway,
+/// Local explain hits split into uniquely owned request IDs and shared lookup keys.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Explained {
+    pub locally: BTreeSet<String>,
+    pub ambiguous: BTreeSet<String>,
 }
 
-/// Decision origin counts and per-request explain lookups for a cell run.
+/// Decision origin counts and local gateway explain hits for a cell run.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Trace {
     pub by_controller: u64,
@@ -36,8 +35,10 @@ pub struct Trace {
     pub without_controller: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub local_sheds: BTreeMap<String, u64>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub explained: BTreeMap<String, Origin>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub explained_locally: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub explained_ambiguous: BTreeSet<String>,
 }
 
 impl Trace {
@@ -93,6 +94,18 @@ impl Trace {
     pub fn shed_locally(&self) -> u64 {
         self.local_sheds.values().sum()
     }
+
+    fn merge(&mut self, other: Self) {
+        self.by_controller += other.by_controller;
+        for (reason, count) in other.without_controller {
+            *self.without_controller.entry(reason).or_default() += count;
+        }
+        for (key, count) in other.local_sheds {
+            *self.local_sheds.entry(key).or_default() += count;
+        }
+        self.explained_locally.extend(other.explained_locally);
+        self.explained_ambiguous.extend(other.explained_ambiguous);
+    }
 }
 
 /// Returns `explain.sample` from a cell's `spec.yaml` when positive.
@@ -137,51 +150,72 @@ pub fn check_controller(trace: &Trace, allow_local: bool) -> Vec<String> {
              ({SHEDS}: {sheds})"
         ));
     }
-    let local: Vec<&str> = trace
-        .explained
-        .iter()
-        .filter_map(|(id, origin)| (*origin == Origin::Gateway).then_some(id.as_str()))
-        .collect();
-    if !local.is_empty() {
+    if let Some(first) = trace.explained_locally.first() {
         findings.push(format!(
             "decision origin: the gateway's explain ring holds {} local decision(s) under a \
-             controller (first: `{}`)",
-            local.len(),
-            local[0]
+             controller (first: `{first}`)",
+            trace.explained_locally.len(),
+        ));
+    }
+    if let Some(first) = trace.explained_ambiguous.first() {
+        findings.push(format!(
+            "decision origin: the gateway's explain ring holds {} local decision(s) under a \
+             controller for shared lookup key(s) (first: `{first}`)",
+            trace.explained_ambiguous.len(),
         ));
     }
     findings
 }
 
-/// Queries `GET /policy/explain/{id}` on the gateway for each request sent to it.
+/// Queries `GET /policy/explain/{id}` on the gateway for each request sent to it,
+/// recording shared lookup keys as ambiguous instead of attributing one decision
+/// to multiple requests.
 pub async fn explain_requests(
     gateway: &str,
     client: &Client,
     receipts: &Receipts,
-) -> Result<BTreeMap<String, Origin>> {
-    let mut explained = BTreeMap::new();
-    for sent in receipts.gateway_sent() {
+) -> Result<Explained> {
+    let mut keys: Vec<(&str, Vec<(usize, &str)>)> = Vec::new();
+    let mut index_of: HashMap<&str, usize> = HashMap::new();
+    for (idx, sent) in receipts.gateway_sent().enumerate() {
         let effective = sent.effective_id();
-        let origin = if effective.is_empty() {
-            None
-        } else {
-            explain_one(gateway, client, effective).await?
-        };
-        let origin = match (origin, sent.rid.as_deref()) {
-            (Some(Origin::Gateway), _) => Some(Origin::Gateway),
-            (_, Some(rid)) if !rid.is_empty() && rid != effective => {
-                explain_one(gateway, client, rid).await?
+        let rid = sent
+            .rid
+            .as_deref()
+            .filter(|rid| !rid.is_empty() && *rid != effective);
+        for key in [(!effective.is_empty()).then_some(effective), rid]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(&slot) = index_of.get(key) {
+                keys[slot].1.push((idx, sent.id.as_str()));
+            } else {
+                index_of.insert(key, keys.len());
+                keys.push((key, vec![(idx, sent.id.as_str())]));
             }
-            _ => origin,
-        };
-        if let Some(origin) = origin {
-            explained.insert(sent.id.clone(), origin);
+        }
+    }
+    let mut explained = Explained::default();
+    let mut explained_indices = BTreeSet::new();
+    for (key, owners) in keys {
+        if let [(idx, _)] = owners.as_slice() {
+            if explained_indices.contains(idx) {
+                continue;
+            }
+        }
+        if explain_one(gateway, client, key).await? {
+            if let [(idx, id)] = owners.as_slice() {
+                explained_indices.insert(*idx);
+                explained.locally.insert((*id).to_string());
+            } else {
+                explained.ambiguous.insert(key.to_string());
+            }
         }
     }
     Ok(explained)
 }
 
-async fn explain_one(gateway: &str, client: &Client, id: &str) -> Result<Option<Origin>> {
+async fn explain_one(gateway: &str, client: &Client, id: &str) -> Result<bool> {
     let url = explain_url(gateway, id)?;
     let response = client
         .get(url.clone())
@@ -195,14 +229,14 @@ async fn explain_one(gateway: &str, client: &Client, id: &str) -> Result<Option<
         .await
         .with_context(|| format!("GET {url}: reading the answer"))?;
     match status {
-        StatusCode::OK => Ok(Some(Origin::Gateway)),
+        StatusCode::OK => Ok(true),
         StatusCode::NOT_FOUND => {
             // Control-plane refusal envelope: `{"error": "...", "code": "..."}`.
             let code = serde_json::from_str::<Value>(&body)
                 .ok()
                 .and_then(|json| json["code"].as_str().map(str::to_string));
             match code.as_deref() {
-                Some("DECISION_NOT_KEPT") => Ok(None),
+                Some("DECISION_NOT_KEPT") => Ok(false),
                 _ => bail!("GET {url}: HTTP 404 {body}"),
             }
         }
@@ -216,17 +250,26 @@ pub async fn check(
     receipts: &Receipts,
     bed: &Bed,
     client: &Client,
-    at_rest: &[Sample],
+    at_rest: &[&[Sample]],
 ) -> (Option<Trace>, Vec<String>) {
     let under_controller = cell.cell.states_controller();
     let sample = spec_explain_sample(&cell.spec_text);
     if !under_controller && sample.is_none() {
         return (None, Vec::new());
     }
-    let mut trace = Trace::from_metrics(at_rest);
+    let mut trace = Trace::default();
+    for page in at_rest {
+        trace.merge(Trace::from_metrics(page));
+    }
     if sample.is_some() {
-        let gateway = match bed.gateway(None) {
-            Ok(gateway) => gateway,
+        let names = bed.gateway_names();
+        let targets: Result<Vec<&str>> = if names.is_empty() {
+            bed.gateway(None).map(|url| vec![url])
+        } else {
+            names.iter().map(|name| bed.gateway(Some(name))).collect()
+        };
+        let gateways = match targets {
+            Ok(gateways) => gateways,
             Err(error) => {
                 return (
                     Some(trace),
@@ -236,15 +279,20 @@ pub async fn check(
                 )
             }
         };
-        match explain_requests(gateway, client, receipts).await {
-            Ok(explained) => trace.explained = explained,
-            Err(error) => {
-                return (
-                    Some(trace),
-                    vec![format!(
-                        "decision origin: could not read explain records: {error:#}"
-                    )],
-                );
+        for gateway in gateways {
+            match explain_requests(gateway, client, receipts).await {
+                Ok(explained) => {
+                    trace.explained_locally.extend(explained.locally);
+                    trace.explained_ambiguous.extend(explained.ambiguous);
+                }
+                Err(error) => {
+                    return (
+                        Some(trace),
+                        vec![format!(
+                            "decision origin: could not read explain records: {error:#}"
+                        )],
+                    );
+                }
             }
         }
     }

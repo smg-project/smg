@@ -764,8 +764,41 @@ impl Cell {
         Ok(())
     }
 
+    /// The HTTP headers the gateway checks for a request ID, in order, matching
+    /// `model_gateway`'s `--request-id-headers` flag and default list.
+    pub(crate) fn request_id_headers(&self) -> Vec<String> {
+        let mut headers = Vec::new();
+        let args = &self.gateway.args;
+        let mut i = 0;
+        while i < args.len() {
+            if args[i] == "--request-id-headers" {
+                i += 1;
+                while i < args.len() && !args[i].starts_with('-') {
+                    headers.push(args[i].to_ascii_lowercase());
+                    i += 1;
+                }
+            } else if let Some(value) = args[i].strip_prefix("--request-id-headers=") {
+                if !value.is_empty() {
+                    headers.push(value.to_ascii_lowercase());
+                }
+                i += 1;
+            } else {
+                i += 1;
+            }
+        }
+        if headers.is_empty() {
+            DEFAULT_REQUEST_ID_HEADERS
+                .iter()
+                .map(|name| (*name).to_string())
+                .collect()
+        } else {
+            headers
+        }
+    }
+
     fn check_attempts_ids(&self, of: &str, at: &impl Fn() -> String) -> Result<()> {
         let has_grpc = self.workers.iter().any(Worker::speaks_grpc);
+        let id_headers = self.request_id_headers();
         let mut ids = Vec::new();
         for step in &self.script {
             let Step::Send(send) = step else {
@@ -779,6 +812,18 @@ impl Cell {
                         count: send.count,
                         kind: "`x-request-id`",
                     });
+                }
+            }
+            if send.to.is_none() {
+                if let Some((name, value)) = selected_request_id_header(send, &id_headers) {
+                    if !name.eq_ignore_ascii_case(crate::receipts::REQUEST_ID_HEADER) {
+                        ids.push(IdTemplate {
+                            send: &send.name,
+                            template: value,
+                            count: send.count,
+                            kind: "configured request-id header",
+                        });
+                    }
                 }
             }
             if has_grpc {
@@ -869,6 +914,38 @@ impl Cell {
         }
         Ok(())
     }
+}
+
+const DEFAULT_REQUEST_ID_HEADERS: [&str; 4] = [
+    crate::receipts::REQUEST_ID_HEADER,
+    "x-correlation-id",
+    "x-trace-id",
+    "request-id",
+];
+
+/// The first header in `id_headers` that `send` carries explicitly, stopping at
+/// `x-request-id` because the harness always supplies `x-request-id`.
+pub(crate) fn selected_request_id_header<'a>(
+    send: &'a SendStep,
+    id_headers: &[String],
+) -> Option<(&'a str, &'a str)> {
+    for configured in id_headers {
+        if configured.eq_ignore_ascii_case(crate::receipts::REQUEST_ID_HEADER) {
+            return send
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(crate::receipts::REQUEST_ID_HEADER))
+                .map(|(name, value)| (name.as_str(), value.as_str()));
+        }
+        if let Some((name, value)) = send
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(configured))
+        {
+            return Some((name.as_str(), value.as_str()));
+        }
+    }
+    None
 }
 
 struct IdTemplate<'a> {

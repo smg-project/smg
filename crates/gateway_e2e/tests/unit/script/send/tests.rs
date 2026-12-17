@@ -41,7 +41,7 @@ fn the_requests_of_a_send_go_to_the_gateway_or_to_a_worker_itself() {
     let send = |text: &str| -> SendStep { serde_yaml::from_str(text).unwrap() };
     let built = |text: &str| -> Vec<reqwest::Request> {
         let mut receipts = Receipts::default();
-        requests(&send(text), &one, &client, &mut receipts)
+        requests(&send(text), &[], &one, &client, &mut receipts)
             .unwrap()
             .into_iter()
             .map(|(_, request)| request.build().unwrap())
@@ -68,6 +68,7 @@ fn the_requests_of_a_send_go_to_the_gateway_or_to_a_worker_itself() {
     assert_eq!(body, br#"{"prompt":"0"}"#);
     assert!(requests(
         &send("{ as: lost, to: gone }"),
+        &[],
         &one,
         &client,
         &mut Receipts::default()
@@ -83,6 +84,7 @@ fn the_requests_of_a_send_go_to_the_gateway_or_to_a_worker_itself() {
     );
     let (_, via_g2) = requests(
         &send("{ as: second, via: g2 }"),
+        &[],
         &two,
         &client,
         &mut Receipts::default(),
@@ -98,6 +100,7 @@ fn the_requests_of_a_send_go_to_the_gateway_or_to_a_worker_itself() {
     );
     assert!(requests(
         &send("{ as: lost, via: gone }"),
+        &[],
         &two,
         &client,
         &mut Receipts::default()
@@ -114,7 +117,7 @@ fn a_send_that_names_its_content_type_sends_that_one_alone() {
     for name in ["content-type", "Content-Type", "CONTENT-TYPE"] {
         let text = format!("{{ as: plain, headers: {{ {name}: text/plain }} }}");
         let send: SendStep = serde_yaml::from_str(&text).unwrap();
-        let built = requests(&send, &bed, &client, &mut Receipts::default()).unwrap();
+        let built = requests(&send, &[], &bed, &client, &mut Receipts::default()).unwrap();
         let (_, request) = built.into_iter().next().unwrap();
         let request = request.build().unwrap();
         let kinds: Vec<_> = request.headers().get_all(CONTENT_TYPE).iter().collect();
@@ -274,7 +277,7 @@ fn every_request_carries_a_unique_request_id_unless_the_send_states_one() {
     let client = http::client().unwrap();
     let mut receipts = Receipts::default();
     let send: SendStep = serde_yaml::from_str("{ as: burst, count: 3 }").unwrap();
-    let built: Vec<_> = requests(&send, &bed, &client, &mut receipts)
+    let built: Vec<_> = requests(&send, &[], &bed, &client, &mut receipts)
         .unwrap()
         .into_iter()
         .map(|(id, request)| (id, request.build().unwrap()))
@@ -297,7 +300,7 @@ fn every_request_carries_a_unique_request_id_unless_the_send_states_one() {
     for name in ["x-request-id", "X-Request-Id", "X-REQUEST-ID"] {
         let text = format!("{{ as: named, headers: {{ {name}: custom-id }} }}");
         let send: SendStep = serde_yaml::from_str(&text).unwrap();
-        let built = requests(&send, &bed, &client, &mut receipts).unwrap();
+        let built = requests(&send, &[], &bed, &client, &mut receipts).unwrap();
         let (id, request) = built.into_iter().next().unwrap();
         let request = request.build().unwrap();
         let values: Vec<_> = request
@@ -323,11 +326,16 @@ async fn failed_prerequisite_read_does_not_register_unsent_requests() {
     let mut own = BTreeMap::new();
     let mut held = None;
     let mut seen = Seen::default();
-    let err = run(
-        &send, &mut bed, &client, &mut open, &mut own, &mut held, &mut seen,
-    )
-    .await
-    .expect_err("prerequisite worker count failed");
+    let mut state = State {
+        open: &mut open,
+        own: &mut own,
+        held: &mut held,
+        seen: &mut seen,
+        id_headers: &[],
+    };
+    let err = run(&send, &mut bed, &client, &mut state)
+        .await
+        .expect_err("prerequisite worker count failed");
     assert!(format!("{err:#}").contains("500"), "{err:#}");
     assert!(
         seen.receipts.sent.is_empty(),
@@ -340,11 +348,16 @@ async fn failed_prerequisite_read_does_not_register_unsent_requests() {
     *metrics_of(&mut bed) = format!("{failing_admin}/metrics");
     let held_send: SendStep =
         serde_yaml::from_str("{ as: queued, count: 2, open: true, held: true }").unwrap();
-    let err = run(
-        &held_send, &mut bed, &client, &mut open, &mut own, &mut held, &mut seen,
-    )
-    .await
-    .expect_err("prerequisite metrics read failed");
+    let mut state = State {
+        open: &mut open,
+        own: &mut own,
+        held: &mut held,
+        seen: &mut seen,
+        id_headers: &[],
+    };
+    let err = run(&held_send, &mut bed, &client, &mut state)
+        .await
+        .expect_err("prerequisite metrics read failed");
     assert!(format!("{err:#}").contains("500"), "{err:#}");
     assert!(
         seen.receipts.sent.is_empty(),
@@ -372,11 +385,14 @@ async fn echoed_shared_request_id_keeps_answer_ids_distinct_and_records_echoed_i
     let mut own = BTreeMap::new();
     let mut held = None;
     let mut seen = Seen::default();
-    run(
-        &send, &mut bed, &client, &mut open, &mut own, &mut held, &mut seen,
-    )
-    .await
-    .unwrap();
+    let mut state = State {
+        open: &mut open,
+        own: &mut own,
+        held: &mut held,
+        seen: &mut seen,
+        id_headers: &[],
+    };
+    run(&send, &mut bed, &client, &mut state).await.unwrap();
     let answers = &seen.answers["burst"];
     assert_eq!(answers.len(), 2);
     assert_ne!(answers[0].id, answers[1].id);
@@ -386,4 +402,50 @@ async fn echoed_shared_request_id_keeps_answer_ids_distinct_and_records_echoed_i
     assert_eq!(seen.receipts.sent[1].echoed_id.as_deref(), Some("shared"));
     assert!(seen.receipts.ambiguity(&answers[0].id).is_some());
     assert!(seen.receipts.ambiguity(&answers[1].id).is_some());
+}
+
+#[test]
+fn open_send_records_selected_custom_request_id_header() {
+    let bed = bed();
+    let client = http::client().unwrap();
+    let mut receipts = Receipts::default();
+    let id_headers = vec!["x-correlation-id".to_string()];
+    let open_send: SendStep =
+        serde_yaml::from_str("{ as: hold, open: true, headers: { x-correlation-id: alpha } }")
+            .unwrap();
+    let checked_send: SendStep = serde_yaml::from_str(
+        "{ as: probe, headers: { x-request-id: alpha, x-correlation-id: beta } }",
+    )
+    .unwrap();
+    requests(&open_send, &id_headers, &bed, &client, &mut receipts).unwrap();
+    requests(&checked_send, &id_headers, &bed, &client, &mut receipts).unwrap();
+
+    assert_eq!(receipts.sent[0].echoed_id.as_deref(), Some("alpha"));
+    assert_eq!(receipts.sent[1].id, "alpha");
+    assert_eq!(receipts.sent[1].echoed_id.as_deref(), Some("beta"));
+
+    let u1 = "01945a2b-1234-7def-89ab-cdef01234567";
+    let u2 = "01945a2b-1234-7def-89ab-cdef01234568";
+    receipts.ingest([
+        crate::receipts::Receipt {
+            worker: "a".to_string(),
+            role: None,
+            seq: 1,
+            arrived_unix_ns: 100,
+            request_id: format!("alpha-{u1}"),
+            x_request_id: None,
+        },
+        crate::receipts::Receipt {
+            worker: "b".to_string(),
+            role: None,
+            seq: 1,
+            arrived_unix_ns: 200,
+            request_id: format!("beta-{u2}"),
+            x_request_id: None,
+        },
+    ]);
+    assert_eq!(receipts.attempts("alpha"), 1);
+    assert_eq!(receipts.workers_of("alpha"), ["b"]);
+    assert_eq!(receipts.of_send("hold").next().unwrap().1.len(), 1);
+    assert_eq!(receipts.of_send("hold").next().unwrap().1[0].worker, "a");
 }

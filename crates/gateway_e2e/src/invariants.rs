@@ -51,13 +51,13 @@ pub async fn check(cell: &Loaded, seen: &Seen, bed: &Bed, client: &Client) -> Ve
     check_with_page(cell, seen, bed, client).await.0
 }
 
-/// Runs the invariants and also returns the settled at-rest metrics page.
+/// Runs the invariants and also returns the settled at-rest metrics pages of every gateway.
 pub(crate) async fn check_with_page(
     cell: &Loaded,
     seen: &Seen,
     bed: &Bed,
     client: &Client,
-) -> (Vec<String>, Option<Vec<Sample>>) {
+) -> (Vec<String>, Option<Vec<(String, Vec<Sample>)>>) {
     let spec = match serde_yaml::from_slice::<Value>(&cell.spec_text) {
         Ok(spec) => spec,
         Err(error) => {
@@ -75,8 +75,7 @@ pub(crate) async fn check_with_page(
         |read: &AtRest| rules_at_rest(read, &holds, &sent),
     )
     .await;
-    let first = last.and_then(|read| read.gateways.into_iter().next().map(|(_, page)| page));
-    (findings, first)
+    (findings, last.map(|read| read.gateways))
 }
 
 /// Applies every at-rest rule across the bed's gateways and controller.

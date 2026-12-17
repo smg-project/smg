@@ -55,18 +55,22 @@ smg_worker_selection_total{policy="controller",connection_mode="grpc"} 10
 #[test]
 fn explain_local_decision_fails_controller_check() {
     let mut trace = Trace::default();
-    trace
-        .explained
-        .insert("e2e-1-burst".to_string(), Origin::Controller);
     assert!(check_controller(&trace, false).is_empty());
 
-    trace
-        .explained
-        .insert("e2e-2-burst".to_string(), Origin::Gateway);
+    trace.explained_locally.insert("e2e-2-burst".to_string());
     let findings = check_controller(&trace, false);
     assert_eq!(findings.len(), 1, "{findings:?}");
     assert!(
         findings[0].contains("1 local decision(s)") && findings[0].contains("`e2e-2-burst`"),
+        "{findings:?}"
+    );
+
+    let mut ambiguous = Trace::default();
+    ambiguous.explained_ambiguous.insert("shared".to_string());
+    let findings = check_controller(&ambiguous, false);
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert!(
+        findings[0].contains("shared lookup key(s)") && findings[0].contains("`shared`"),
         "{findings:?}"
     );
 }
@@ -135,9 +139,10 @@ async fn explain_requests_records_gateway_hits_and_leaves_misses_unclassified() 
     let explained = explain_requests(&gateway, &client, &receipts)
         .await
         .unwrap();
-    assert_eq!(explained.get(&local_id), Some(&Origin::Gateway));
-    assert_eq!(explained.get(&remote_id), None);
-    assert_eq!(explained.len(), 1);
+    assert!(explained.locally.contains(&local_id));
+    assert!(!explained.locally.contains(&remote_id));
+    assert_eq!(explained.locally.len(), 1);
+    assert!(explained.ambiguous.is_empty());
 }
 
 #[tokio::test]
@@ -167,7 +172,8 @@ async fn explain_requests_checks_rid_when_gateway_ring_keys_body_rid() {
     let explained = explain_requests(&gateway, &client, &receipts)
         .await
         .unwrap();
-    assert_eq!(explained.get(&id), Some(&Origin::Gateway));
+    assert!(explained.locally.contains(&id));
+    assert!(explained.ambiguous.is_empty());
 }
 
 #[tokio::test]
@@ -241,7 +247,8 @@ async fn explain_requests_leaves_decision_not_kept_unclassified() {
     let explained = explain_requests(&gateway, &client, &receipts)
         .await
         .unwrap();
-    assert_eq!(explained.get(&missed), None, "{explained:?}");
+    assert!(!explained.locally.contains(&missed), "{explained:?}");
+    assert!(explained.ambiguous.is_empty(), "{explained:?}");
 }
 
 #[tokio::test]
@@ -282,5 +289,41 @@ async fn explain_requests_queries_echoed_id_when_rebound() {
         req_line.starts_with("GET /policy/explain/echoed-id-1 "),
         "{req_line}"
     );
-    assert_eq!(explained.get(&stable_id), Some(&Origin::Gateway));
+    assert!(explained.locally.contains(&stable_id));
+    assert!(explained.ambiguous.is_empty());
+}
+
+#[tokio::test]
+async fn shared_lookup_key_does_not_attribute_one_decision_to_multiple_requests() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let seen_hits = Arc::clone(&hits);
+    let gateway = writing(move |_| {
+        seen_hits.fetch_add(1, Ordering::SeqCst);
+        let body = r#"{"outcome":"pick"}"#;
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+             connection: close\r\n\r\n{body}",
+            body.len()
+        )
+    });
+    let mut receipts = Receipts::default();
+    let routed = receipts.issue("routed", 0, None, false, None, None);
+    let missed = receipts.issue("missed", 0, None, false, None, None);
+    receipts.rebind("routed", 0, "shared");
+    receipts.rebind("missed", 0, "shared");
+    let client = http::client().unwrap();
+    let explained = explain_requests(&gateway, &client, &receipts)
+        .await
+        .unwrap();
+    assert!(
+        !explained.locally.contains(&routed) && !explained.locally.contains(&missed),
+        "shared lookup key must not attribute one gateway decision to both requests: {explained:?}"
+    );
+    assert_eq!(explained.ambiguous, BTreeSet::from(["shared".to_string()]));
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
 }

@@ -163,6 +163,7 @@ pub async fn run_to_end(cell: &Cell, bed: &mut Bed, client: &Client) -> (Seen, R
 }
 
 fn reserve_explicit_ids(cell: &Cell, bed: &Bed, receipts: &mut Receipts) {
+    let id_headers = cell.request_id_headers();
     for step in &cell.script {
         let Step::Send(send) = step else {
             continue;
@@ -172,12 +173,19 @@ fn reserve_explicit_ids(cell: &Cell, bed: &Bed, receipts: &mut Receipts) {
             .iter()
             .filter(|(name, _)| name.eq_ignore_ascii_case(REQUEST_ID_HEADER))
             .map(|(_, value)| value.as_str());
+        let selected_custom = send
+            .to
+            .is_none()
+            .then(|| crate::cell::selected_request_id_header(send, &id_headers))
+            .flatten()
+            .filter(|(name, _)| !name.eq_ignore_ascii_case(REQUEST_ID_HEADER))
+            .map(|(_, value)| value);
         let body_rid = send
             .body
             .as_ref()
             .and_then(|body| body.get("rid"))
             .and_then(Value::as_str);
-        for template in header_ids.chain(body_rid) {
+        for template in header_ids.chain(selected_custom).chain(body_rid) {
             if placeholders(template).contains(&REQUEST_NUMBER) {
                 for number in 0..send.count {
                     receipts.reserve(fill(template, Some(number), bed));
@@ -200,11 +208,19 @@ async fn run_steps<'a>(
     // The count of requests held before a held send, and the requests the
     // send holds: the `until` behind it waits for that count to rise.
     let mut held: Option<(f64, u64)> = None;
+    let id_headers = cell.request_id_headers();
     for (index, step) in cell.script.iter().enumerate() {
         let at = || format!("step {} of the script", index + 1);
         match step {
             Step::Send(send) => {
-                send::run(send, bed, client, open, own, &mut held, seen)
+                let mut state = send::State {
+                    open,
+                    own,
+                    held: &mut held,
+                    seen,
+                    id_headers: &id_headers,
+                };
+                send::run(send, bed, client, &mut state)
                     .await
                     .with_context(at)?;
             }
@@ -240,7 +256,7 @@ async fn finish_seen(
     if gateways.is_empty() {
         bail!("the bed has no gateway");
     }
-    seen.gateways = gateways.clone();
+    seen.gateways.clone_from(&gateways);
     for (index, name) in gateways.iter().enumerate() {
         let page = page_beside(open, client, bed, Some(name)).await?;
         if index == 0 {

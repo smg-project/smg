@@ -2128,3 +2128,23 @@ expect:
     )
     .unwrap();
 }
+
+#[test]
+fn answers_attempts_checks_custom_request_id_headers() {
+    let err = parse(
+        "
+shows: Open and checked sends sharing a custom request-id header are refused.
+gateway:
+  args: [--request-id-headers, x-correlation-id]
+workers: [{ name: a, wire: grpc }]
+script:
+  - send: { as: hold, open: true, headers: { x-correlation-id: alpha } }
+  - send: { as: probe, headers: { x-correlation-id: alpha } }
+expect:
+  - answers: { of: probe, status: 200, attempts: 1 }
+",
+    )
+    .expect_err("shared custom request-id header must be refused");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("alpha"), "{msg}");
+}

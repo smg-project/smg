@@ -8,6 +8,16 @@ use serde::{Deserialize, Serialize};
 pub const REQUEST_ID_HEADER: &str = "x-request-id";
 const MAX_SLUG_BYTES: usize = 32;
 const UUID_LEN: usize = 36;
+const MAX_INBOUND_ID_LEN: usize = 128;
+const MAX_AMBIGUOUS_IDS_SHOWN: usize = 4;
+
+/// Whether `value` meets the gateway middleware's inbound request-ID rule
+/// (1 to 128 visible ASCII bytes, no whitespace).
+pub(crate) fn is_acceptable_inbound_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_INBOUND_ID_LEN
+        && value.bytes().all(|byte| (b'!'..=b'~').contains(&byte))
+}
 
 /// One request sent by a script step, with the ID it carried.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,6 +39,15 @@ impl Sent {
     /// The gateway's effective request ID: echoed if different, else the sent ID.
     pub fn effective_id(&self) -> &str {
         self.echoed_id.as_deref().unwrap_or(&self.id)
+    }
+
+    /// The base key SMG's gRPC routers stamp on wire receipts: non-empty `body.rid`,
+    /// else the effective request ID.
+    pub(crate) fn wire_key(&self) -> &str {
+        self.rid
+            .as_deref()
+            .filter(|rid| !rid.is_empty())
+            .unwrap_or_else(|| self.effective_id())
     }
 }
 
@@ -53,6 +72,8 @@ pub struct Receipts {
     next: u64,
     #[serde(skip)]
     reserved: BTreeSet<String>,
+    #[serde(skip)]
+    by_sent: Vec<Vec<Receipt>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sent: Vec<Sent>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -125,73 +146,156 @@ impl Receipts {
             .iter_mut()
             .find(|entry| entry.send == send && entry.number == number)
         {
-            if entry.id != echoed_id {
+            if entry.id == echoed_id {
+                entry.echoed_id = None;
+            } else {
                 entry.echoed_id = Some(echoed_id.to_string());
                 self.reserve(echoed_id);
             }
         }
     }
 
-    /// Indexes worker receipts against `sent` IDs, ordered by arrival time per ID.
+    /// Indexes worker receipts against `sent` IDs, ordered by arrival time per request.
     pub fn ingest(&mut self, receipts: impl IntoIterator<Item = Receipt>) {
         self.by_id.clear();
+        self.by_sent.clear();
+        self.by_sent.resize_with(self.sent.len(), Vec::new);
         self.unmatched.clear();
         self.ambiguous.clear();
 
-        let mut http_owners: HashMap<&str, Vec<usize>> = HashMap::new();
-        let mut wire_owners: HashMap<&str, Vec<usize>> = HashMap::new();
+        let mut sent_id_owners: HashMap<&str, Ownership> = HashMap::new();
+        let mut effective_id_owners: HashMap<&str, Ownership> = HashMap::new();
+        let mut http_owners: HashMap<&str, Ownership> = HashMap::new();
+        let mut wire_owners: HashMap<&str, Ownership> = HashMap::new();
         for (idx, entry) in self.sent.iter().enumerate() {
-            add_owner(&mut http_owners, entry.id.as_str(), idx);
-            add_owner(&mut wire_owners, entry.id.as_str(), idx);
-            if let Some(echoed) = entry.echoed_id.as_deref() {
-                add_owner(&mut http_owners, echoed, idx);
-                add_owner(&mut wire_owners, echoed, idx);
+            record_owner(&mut sent_id_owners, entry.id.as_str(), idx);
+            record_owner(&mut effective_id_owners, entry.effective_id(), idx);
+            record_owner(&mut http_owners, entry.id.as_str(), idx);
+            if !is_acceptable_inbound_id(&entry.id) {
+                if let Some(echoed) = entry.echoed_id.as_deref() {
+                    record_owner(&mut http_owners, echoed, idx);
+                }
             }
-            if let Some(rid) = entry.rid.as_deref().filter(|rid| !rid.is_empty()) {
-                add_owner(&mut wire_owners, rid, idx);
+            let wire_key = entry.wire_key();
+            if !wire_key.is_empty() {
+                record_owner(&mut wire_owners, wire_key, idx);
             }
         }
 
-        for entry in &self.sent {
-            for key in [Some(entry.id.as_str()), entry.echoed_id.as_deref()]
-                .into_iter()
-                .flatten()
+        for (&key, &ownership) in &sent_id_owners {
+            if let Ownership::Shared {
+                first,
+                shown,
+                total,
+                ..
+            } = ownership
             {
-                if http_owners.get(key).is_some_and(|owners| owners.len() > 1) {
-                    self.ambiguous.entry(entry.id.clone()).or_insert_with(|| {
-                        format!("effective request id `{key}` is shared by multiple requests")
-                    });
-                }
+                self.ambiguous.entry(key.to_string()).or_insert_with(|| {
+                    format_shared_note("request id", key, &self.sent, &first[..shown], total)
+                });
+            }
+        }
+        for (&key, &ownership) in &effective_id_owners {
+            if let Ownership::Shared {
+                first,
+                shown,
+                total,
+                ..
+            } = ownership
+            {
+                self.ambiguous.entry(key.to_string()).or_insert_with(|| {
+                    format_shared_note(
+                        "effective request id",
+                        key,
+                        &self.sent,
+                        &first[..shown],
+                        total,
+                    )
+                });
             }
         }
 
         for receipt in receipts {
-            match resolve(&receipt, &http_owners, &wire_owners) {
+            match resolve(&receipt, &http_owners, &effective_id_owners, &wire_owners) {
                 Resolved::Matched(idx) => {
-                    let id = self.sent[idx].id.clone();
-                    self.by_id.entry(id).or_default().push(receipt);
+                    self.by_sent[idx].push(receipt);
                 }
-                Resolved::Ambiguous(indices, wire) => {
-                    let ids: Vec<&str> = indices
+                Resolved::AmbiguousKey(key, ownership, kind) => {
+                    if let Ownership::Shared {
+                        first,
+                        shown,
+                        total,
+                        ..
+                    } = ownership
+                    {
+                        self.ambiguous.entry(key.to_string()).or_insert_with(|| {
+                            format_shared_note(kind, key, &self.sent, &first[..shown], total)
+                        });
+                    }
+                    self.unmatched.push(receipt);
+                }
+                Resolved::AmbiguousOverlap {
+                    wire,
+                    uniques,
+                    shared,
+                } => {
+                    for (key, ownership) in &shared {
+                        if let Ownership::Shared {
+                            first,
+                            shown,
+                            total,
+                            ..
+                        } = *ownership
+                        {
+                            self.ambiguous.entry((*key).to_string()).or_insert_with(|| {
+                                format_shared_note(
+                                    "gRPC wire id",
+                                    key,
+                                    &self.sent,
+                                    &first[..shown],
+                                    total,
+                                )
+                            });
+                        }
+                    }
+                    if uniques
                         .iter()
-                        .map(|&idx| self.sent[idx].id.as_str())
-                        .collect();
-                    let note = format!(
-                        "receipt `{wire}` matches multiple requests ({})",
-                        ids.join(", ")
-                    );
-                    for &idx in &indices {
-                        self.ambiguous
-                            .entry(self.sent[idx].id.clone())
-                            .or_insert_with(|| note.clone());
+                        .any(|&idx| !self.ambiguous.contains_key(&self.sent[idx].id))
+                    {
+                        let note = format_overlap_note(wire, &self.sent, &uniques, &shared);
+                        for &idx in &uniques {
+                            self.ambiguous
+                                .entry(self.sent[idx].id.clone())
+                                .or_insert_with(|| note.clone());
+                        }
                     }
                     self.unmatched.push(receipt);
                 }
                 Resolved::Unmatched => self.unmatched.push(receipt),
             }
         }
-        for group in self.by_id.values_mut() {
+        for (idx, group) in self.by_sent.iter_mut().enumerate() {
+            if group.is_empty() {
+                continue;
+            }
             group.sort_by_key(|receipt| (receipt.arrived_unix_ns, receipt.seq));
+            let entry = &self.sent[idx];
+            let key = if matches!(
+                sent_id_owners.get(entry.id.as_str()),
+                Some(Ownership::Unique(_))
+            ) {
+                entry.id.clone()
+            } else {
+                let candidate = format!("{}#{}", entry.send, entry.number);
+                if sent_id_owners.contains_key(candidate.as_str())
+                    || self.by_id.contains_key(&candidate)
+                {
+                    format!("{candidate}@{idx}")
+                } else {
+                    candidate
+                }
+            };
+            self.by_id.insert(key, group.clone());
         }
         self.unmatched
             .sort_by_key(|receipt| (receipt.arrived_unix_ns, receipt.seq));
@@ -206,26 +310,31 @@ impl Receipts {
         for (idx, entry) in self.sent.iter().enumerate() {
             if entry.id == id {
                 if own.is_some() {
-                    return Some(format!(
-                        "effective request id `{id}` is shared by multiple requests"
-                    ));
+                    return Some(format!("request id `{id}` is shared by multiple requests"));
                 }
                 own = Some((idx, entry));
             }
         }
         let (my_idx, entry) = own?;
-        for key in [Some(entry.id.as_str()), entry.echoed_id.as_deref()]
+        for key in [Some(entry.effective_id()), entry.rid.as_deref()]
             .into_iter()
             .flatten()
+            .filter(|key| !key.is_empty())
         {
-            let shared = self.sent.iter().enumerate().any(|(idx, other)| {
-                idx != my_idx && (other.id == key || other.echoed_id.as_deref() == Some(key))
-            });
-            if shared {
-                return Some(format!(
-                    "effective request id `{key}` is shared by multiple requests"
-                ));
+            if let Some(reason) = self.ambiguous.get(key) {
+                return Some(reason.clone());
             }
+        }
+        let effective = entry.effective_id();
+        let shared = self
+            .sent
+            .iter()
+            .enumerate()
+            .any(|(idx, other)| idx != my_idx && other.effective_id() == effective);
+        if shared {
+            return Some(format!(
+                "effective request id `{effective}` is shared by multiple requests"
+            ));
         }
         None
     }
@@ -250,10 +359,19 @@ impl Receipts {
 
     /// Every request of `send` paired with its worker receipts.
     pub fn of_send<'a>(&'a self, send: &'a str) -> impl Iterator<Item = (&'a Sent, &'a [Receipt])> {
+        let has_indexed = self.by_sent.len() == self.sent.len();
         self.sent
             .iter()
-            .filter(move |entry| entry.send == send)
-            .map(|entry| (entry, self.of(&entry.id)))
+            .enumerate()
+            .filter(move |(_, entry)| entry.send == send)
+            .map(move |(idx, entry)| {
+                let receipts = if has_indexed {
+                    self.by_sent[idx].as_slice()
+                } else {
+                    self.of(&entry.id)
+                };
+                (entry, receipts)
+            })
     }
 
     /// Every request sent to a gateway (excluding direct `send.to` worker requests).
@@ -281,29 +399,149 @@ fn generated_id(seq: u64, send: &str) -> String {
     }
 }
 
-fn add_owner<'a>(map: &mut HashMap<&'a str, Vec<usize>>, key: &'a str, idx: usize) {
-    let owners = map.entry(key).or_default();
-    if !owners.contains(&idx) {
-        owners.push(idx);
+#[derive(Clone, Copy)]
+enum Ownership {
+    Unique(usize),
+    Shared {
+        first: [usize; MAX_AMBIGUOUS_IDS_SHOWN],
+        shown: usize,
+        total: usize,
+        last: usize,
+    },
+}
+
+fn record_owner<'a>(map: &mut HashMap<&'a str, Ownership>, key: &'a str, idx: usize) {
+    map.entry(key)
+        .and_modify(|entry| match entry {
+            Ownership::Unique(existing) if *existing == idx => {}
+            Ownership::Unique(existing) => {
+                let mut first = [0; MAX_AMBIGUOUS_IDS_SHOWN];
+                first[0] = *existing;
+                first[1] = idx;
+                *entry = Ownership::Shared {
+                    first,
+                    shown: 2,
+                    total: 2,
+                    last: idx,
+                };
+            }
+            Ownership::Shared {
+                first,
+                shown,
+                total,
+                last,
+            } => {
+                if *last != idx {
+                    if *shown < MAX_AMBIGUOUS_IDS_SHOWN {
+                        first[*shown] = idx;
+                        *shown += 1;
+                    }
+                    *total += 1;
+                    *last = idx;
+                }
+            }
+        })
+        .or_insert(Ownership::Unique(idx));
+}
+
+fn format_shared_note(
+    kind: &str,
+    key: &str,
+    sent: &[Sent],
+    first: &[usize],
+    total: usize,
+) -> String {
+    let sample: Vec<&str> = first.iter().map(|&idx| sent[idx].id.as_str()).collect();
+    if total > sample.len() {
+        format!(
+            "{kind} `{key}` is shared by {total} requests ({}, +{} more)",
+            sample.join(", "),
+            total - sample.len()
+        )
+    } else {
+        format!(
+            "{kind} `{key}` is shared by {total} requests ({})",
+            sample.join(", ")
+        )
+    }
+}
+
+fn format_overlap_note(
+    wire: &str,
+    sent: &[Sent],
+    uniques: &[usize],
+    shared: &[(&str, Ownership)],
+) -> String {
+    let mut sample: Vec<usize> = Vec::with_capacity(MAX_AMBIGUOUS_IDS_SHOWN);
+    let mut total = uniques.len();
+    for &idx in uniques {
+        if sample.len() < MAX_AMBIGUOUS_IDS_SHOWN && !sample.contains(&idx) {
+            sample.push(idx);
+        }
+    }
+    for &(_, ownership) in shared {
+        if let Ownership::Shared {
+            first,
+            shown,
+            total: group_total,
+            ..
+        } = ownership
+        {
+            total += group_total;
+            for &idx in &first[..shown] {
+                if sample.len() < MAX_AMBIGUOUS_IDS_SHOWN && !sample.contains(&idx) {
+                    sample.push(idx);
+                }
+            }
+        }
+    }
+    let ids: Vec<&str> = sample.iter().map(|&idx| sent[idx].id.as_str()).collect();
+    if total > ids.len() {
+        format!(
+            "receipt `{wire}` matches {total} requests ({}, +{} more)",
+            ids.join(", "),
+            total - ids.len()
+        )
+    } else {
+        format!(
+            "receipt `{wire}` matches multiple requests ({})",
+            ids.join(", ")
+        )
     }
 }
 
 enum Resolved<'a> {
     Matched(usize),
-    Ambiguous(Vec<usize>, &'a str),
+    AmbiguousKey(&'a str, Ownership, &'static str),
+    AmbiguousOverlap {
+        wire: &'a str,
+        uniques: Vec<usize>,
+        shared: Vec<(&'a str, Ownership)>,
+    },
     Unmatched,
 }
 
 fn resolve<'a>(
     receipt: &'a Receipt,
-    http_owners: &HashMap<&str, Vec<usize>>,
-    wire_owners: &HashMap<&str, Vec<usize>>,
+    http_owners: &HashMap<&'a str, Ownership>,
+    effective_id_owners: &HashMap<&'a str, Ownership>,
+    wire_owners: &HashMap<&'a str, Ownership>,
 ) -> Resolved<'a> {
     if let Some(id) = receipt.x_request_id.as_deref() {
-        if let Some(owners) = http_owners.get(id) {
-            return match owners.as_slice() {
-                [one] => Resolved::Matched(*one),
-                many => Resolved::Ambiguous(many.to_vec(), id),
+        if let Some((&key, &ownership)) = http_owners.get_key_value(id) {
+            return match ownership {
+                Ownership::Unique(one) => Resolved::Matched(one),
+                shared @ Ownership::Shared { .. } => {
+                    Resolved::AmbiguousKey(key, shared, "request id")
+                }
+            };
+        }
+        if let Some((&key, &ownership)) = effective_id_owners.get_key_value(id) {
+            return match ownership {
+                Ownership::Unique(one) => Resolved::Matched(one),
+                shared @ Ownership::Shared { .. } => {
+                    Resolved::AmbiguousKey(key, shared, "effective request id")
+                }
             };
         }
     }
@@ -314,23 +552,46 @@ fn resolve<'a>(
 }
 
 // gRPC routers append `-{uuid}` (and pair/encode/batch suffixes) to inbound IDs.
-fn resolve_wire_id<'a>(wire: &'a str, wire_owners: &HashMap<&str, Vec<usize>>) -> Resolved<'a> {
-    let mut matched = Vec::new();
+fn resolve_wire_id<'a>(wire: &'a str, wire_owners: &HashMap<&'a str, Ownership>) -> Resolved<'a> {
+    let mut uniques = Vec::new();
+    let mut shared = Vec::new();
     for candidate in std::iter::once(wire).chain(derived_bases(wire)) {
-        if let Some(owners) = wire_owners.get(candidate) {
-            for &idx in owners {
-                if !matched.contains(&idx) {
-                    matched.push(idx);
+        if let Some((&key, &ownership)) = wire_owners.get_key_value(candidate) {
+            match ownership {
+                Ownership::Unique(idx) => {
+                    if !uniques.contains(&idx) {
+                        uniques.push(idx);
+                    }
+                }
+                Ownership::Shared { .. } => {
+                    if !shared.iter().any(|(seen, _)| *seen == key) {
+                        shared.push((key, ownership));
+                    }
                 }
             }
         }
     }
-    match matched.as_slice() {
-        [] => Resolved::Unmatched,
-        [one] => Resolved::Matched(*one),
-        _ => {
-            matched.sort_unstable();
-            Resolved::Ambiguous(matched, wire)
+    if shared.is_empty() {
+        match uniques.as_slice() {
+            [] => Resolved::Unmatched,
+            [one] => Resolved::Matched(*one),
+            _ => {
+                uniques.sort_unstable();
+                Resolved::AmbiguousOverlap {
+                    wire,
+                    uniques,
+                    shared,
+                }
+            }
+        }
+    } else if shared.len() == 1 && uniques.is_empty() {
+        Resolved::AmbiguousKey(shared[0].0, shared[0].1, "gRPC wire id")
+    } else {
+        uniques.sort_unstable();
+        Resolved::AmbiguousOverlap {
+            wire,
+            uniques,
+            shared,
         }
     }
 }
