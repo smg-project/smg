@@ -52,8 +52,8 @@ use super::{
             gossip_client::GossipClient, gossip_message, NodeState, NodeStatus, NodeUpdate, Ping,
             StreamMessage,
         },
-        is_confirmed, is_live, member_transition_line, restart_targets, status_of, write_member,
-        ClusterState, Probe, Write,
+        is_confirmed, is_live, member_transition_line, membership_changed, notify_membership,
+        restart_targets, status_of, write_member, ClusterState, Probe, Write,
     },
 };
 use crate::{
@@ -136,6 +136,7 @@ pub struct GossipController {
     /// registry, and chunk assembler shared with the server-side
     /// SyncStream handlers.
     mesh_kv: Option<Arc<MeshKV>>,
+    membership: Option<Arc<watch::Sender<u64>>>,
 }
 
 impl GossipController {
@@ -157,6 +158,7 @@ impl GossipController {
             sync_connections: Arc::new(Mutex::new(HashMap::new())),
             current_stream_batch: Arc::new(RwLock::new(Arc::new(RoundBatch::default()))),
             mesh_kv: None,
+            membership: None,
         }
     }
 
@@ -167,6 +169,17 @@ impl GossipController {
     pub fn with_mesh_kv(mut self, mesh_kv: Arc<MeshKV>) -> Self {
         self.mesh_kv = Some(mesh_kv);
         self
+    }
+
+    pub(crate) fn with_membership_watch(mut self, membership: Arc<watch::Sender<u64>>) -> Self {
+        self.membership = Some(membership);
+        self
+    }
+
+    fn notify_membership_change(&self) {
+        if let Some(tx) = &self.membership {
+            notify_membership(tx);
+        }
     }
 
     /// Get a handle to the shared stream RoundBatch. Used by GossipService
@@ -259,8 +272,10 @@ impl GossipController {
                 unprobed.remove(index);
             }
         }
-        if unprobed.is_empty() || self.has_another_member() {
-            self.peers_sought.store(true, Ordering::Release);
+        if (unprobed.is_empty() || self.has_another_member())
+            && !self.peers_sought.swap(true, Ordering::AcqRel)
+        {
+            self.notify_membership_change();
         }
     }
 
@@ -425,31 +440,57 @@ impl GossipController {
     /// address, logging status changes. Returns `None` for other statuses, this
     /// node, a stale socket or a stale reply under the answering name. Only an
     /// `Alive` reply to a probe that saw the latest departure can restore a member.
+    #[cfg(test)]
     pub(crate) fn record_in_table(
         state: &ClusterState,
         self_name: &str,
         probe: &Probe<'_>,
         node_update: &NodeUpdate,
     ) -> Option<NodeState> {
-        let mut table = state.write();
-        let mut write = |change| write_member(&mut table, self_name, change);
-        let recorded = write(Write::Answer {
-            answer: node_update,
-            probe,
-        });
-        let answered = node_update.name.as_str();
-        if node_update.status() == NodeStatus::Alive
-            && probe
-                .member_target()
-                .is_some_and(|target| target.name != answered)
-            && (recorded.is_some() || answered == self_name)
-        {
-            if let Some((Some(held), entry)) = write(Write::Retire {
+        Self::record_in_table_with(state, self_name, probe, node_update, None)
+    }
+
+    fn record_in_table_with(
+        state: &ClusterState,
+        self_name: &str,
+        probe: &Probe<'_>,
+        node_update: &NodeUpdate,
+        membership: Option<&watch::Sender<u64>>,
+    ) -> Option<NodeState> {
+        let mut changed = false;
+        let recorded = {
+            let mut table = state.write();
+            let mut write = |change| {
+                let written = write_member(&mut table, self_name, change);
+                if membership_changed(written.as_ref()) {
+                    changed = true;
+                }
+                written
+            };
+            let recorded = write(Write::Answer {
+                answer: node_update,
                 probe,
-                answered: Some(answered),
-            }) {
-                let how = format_args!("answered as {answered}; was {:?}", status_of(&held));
-                log::info!("{}", member_transition_line(&entry, how));
+            });
+            let answered = node_update.name.as_str();
+            if node_update.status() == NodeStatus::Alive
+                && probe
+                    .member_target()
+                    .is_some_and(|target| target.name != answered)
+                && (recorded.is_some() || answered == self_name)
+            {
+                if let Some((Some(held), entry)) = write(Write::Retire {
+                    probe,
+                    answered: Some(answered),
+                }) {
+                    let how = format_args!("answered as {answered}; was {:?}", status_of(&held));
+                    log::info!("{}", member_transition_line(&entry, how));
+                }
+            }
+            recorded
+        };
+        if changed {
+            if let Some(tx) = membership {
+                notify_membership(tx);
             }
         }
         let (held, entry) = recorded?;
@@ -475,12 +516,24 @@ impl GossipController {
     /// A reply can prove reachability after a move. A live member must answer
     /// under its own name because another node may now hold the old address.
     /// Starting a stream here would retry the failed direct link.
+    #[cfg(test)]
     pub(crate) fn record_relayed_answer(
         state: &ClusterState,
         self_name: &str,
         probe: &Probe<'_>,
         relay_address: &str,
         node_update: &NodeUpdate,
+    ) -> bool {
+        Self::record_relayed_answer_with(state, self_name, probe, relay_address, node_update, None)
+    }
+
+    fn record_relayed_answer_with(
+        state: &ClusterState,
+        self_name: &str,
+        probe: &Probe<'_>,
+        relay_address: &str,
+        node_update: &NodeUpdate,
+        membership: Option<&watch::Sender<u64>>,
     ) -> bool {
         if let Some(probed) = probe
             .live_target()
@@ -495,7 +548,7 @@ impl GossipController {
             return false;
         }
         log::debug!("Received NodeUpdate through the relay: {:?}", node_update);
-        Self::record_in_table(state, self_name, probe, node_update);
+        Self::record_in_table_with(state, self_name, probe, node_update, membership);
         true
     }
 
@@ -504,7 +557,13 @@ impl GossipController {
     /// started at the freshest address over the link that has just answered.
     async fn record_answer(&self, probe: &Probe<'_>, node_update: NodeUpdate) {
         log::debug!("Received NodeUpdate from peer: {:?}", node_update);
-        let recorded = Self::record_in_table(&self.state, &self.self_name, probe, &node_update);
+        let recorded = Self::record_in_table_with(
+            &self.state,
+            &self.self_name,
+            probe,
+            &node_update,
+            self.membership.as_deref(),
+        );
         let Some(updated_peer) = recorded else {
             return;
         };
@@ -597,12 +656,13 @@ impl GossipController {
                         .ping(node, Some(relay_probe.relay_request()))
                         .await;
                     if let Ok(node_update) = relayed {
-                        if !Self::record_relayed_answer(
+                        if !Self::record_relayed_answer_with(
                             &self.state,
                             &self.self_name,
                             &relay_probe,
                             &node.address,
                             &node_update,
+                            self.membership.as_deref(),
                         ) {
                             continue;
                         }
@@ -615,7 +675,7 @@ impl GossipController {
                         "Failed to connect to peer {peer_name}: direct ping and ping-req both failed"
                     );
                     let Some(probed) = probe.live_target() else {
-                        write_member(
+                        let written = write_member(
                             &mut read_state.write(),
                             &self.self_name,
                             Write::Retire {
@@ -623,11 +683,14 @@ impl GossipController {
                                 answered: None,
                             },
                         );
+                        if membership_changed(written.as_ref()) {
+                            self.notify_membership_change();
+                        }
                         return Err(failed);
                     };
                     // Checked and written under one lock, so no pod end comes between
                     // them; the peers hear the verdict after.
-                    let (verdict, target_nodes) = {
+                    let (verdict, target_nodes, changed) = {
                         let mut table = read_state.write();
                         if probe.failure_voided(&table, &self.self_name) {
                             return Err(failed);
@@ -652,6 +715,7 @@ impl GossipController {
                         };
                         let written =
                             write_member(&mut table, &self.self_name, Write::Peer(verdict.clone()));
+                        let changed = membership_changed(written.as_ref());
                         if let Some((Some(held), entry)) = written {
                             let how = format_args!("a failed probe; was {:?}", status_of(&held));
                             log::info!("{}", member_transition_line(&entry, how));
@@ -665,8 +729,11 @@ impl GossipController {
                             })
                             .cloned()
                             .collect();
-                        (verdict, target_nodes)
+                        (verdict, target_nodes, changed)
                     };
+                    if changed {
+                        self.notify_membership_change();
+                    }
 
                     log::info!(
                         "Broadcasting node status to {} alive nodes, new_state: {:?}",

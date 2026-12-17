@@ -3,13 +3,13 @@
 use std::{cell::Cell, collections::HashSet, num::NonZeroU32, time::Duration};
 
 use smg_mesh::{gossip::NodeStatus, is_discovered, ClusterState};
-use tokio::{task, time};
+use tokio::{sync::watch, task, time};
 use tracing::info;
 
 use crate::mesh::discovery::MeshDiscoveryConfig;
 
-/// The mesh crate's gossip round.
-const MESH_READ_PERIOD: Duration = Duration::from_secs(1);
+/// Slow safety read in case a membership notice is missed.
+const MESH_SAFETY_READ_PERIOD: Duration = Duration::from_secs(30);
 
 /// Who states this gateway's count of gateways to its engine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,17 +112,38 @@ pub(crate) fn count_by_mesh(
     state: ClusterState,
     self_name: String,
     sought: impl Fn() -> bool + Send + 'static,
+    mut changes: watch::Receiver<u64>,
 ) -> task::JoinHandle<()> {
     #[expect(
         clippy::disallowed_methods,
         reason = "the mesh's count runs for the lifetime of the server; shutdown aborts the handle"
     )]
     task::spawn(async move {
-        // The mesh crate offers no notice of a membership change.
-        let mut rounds = time::interval(MESH_READ_PERIOD);
+        let mut safety = time::interval_at(
+            time::Instant::now() + MESH_SAFETY_READ_PERIOD,
+            MESH_SAFETY_READ_PERIOD,
+        );
+        safety.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+        let mut watch_open = true;
+
+        let _ = changes.borrow_and_update();
+        count.mesh_count(&state, &self_name, sought());
+
         loop {
-            rounds.tick().await;
-            count.mesh_count(&state, &self_name, sought());
+            tokio::select! {
+                changed = changes.changed(), if watch_open => {
+                    if changed.is_err() {
+                        watch_open = false;
+                        continue;
+                    }
+                    count.mesh_count(&state, &self_name, sought());
+                    safety.reset();
+                }
+                _ = safety.tick() => {
+                    let _ = changes.borrow_and_update();
+                    count.mesh_count(&state, &self_name, sought());
+                }
+            }
         }
     })
 }

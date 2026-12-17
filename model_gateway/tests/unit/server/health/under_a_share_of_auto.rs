@@ -9,6 +9,7 @@ use smg_grand_central::{
     engine::{DecisionEngine, InProcess},
 };
 use smg_mesh::gossip::{NodeState, NodeStatus};
+use tokio::sync::watch;
 use tracing_test::traced_test;
 
 use super::*;
@@ -17,7 +18,7 @@ use crate::{
     config::types::{DiscoveryConfig, KubernetesDiscoveryConfig},
     mesh::discovery::MeshDiscoveryConfig,
     server::{
-        gateway_count::CountSource, stages_of_the_count, start_discovery, watch_handed,
+        gateway_count::CountSource, stages_of_the_count, start_discovery, watch_handed, MeshFeed,
         ServerConfig,
     },
 };
@@ -226,8 +227,13 @@ async fn a_mesh_only_start_tells_its_engine_1_once_it_has_sought_its_peers() {
     context.policy_registry.set_engine(engine);
     let sought = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&sought);
-    let sought_flag: Box<dyn Fn() -> bool + Send> = Box::new(move || flag.load(Ordering::Relaxed));
-    let named = Some(("g1".to_owned(), sought_flag));
+    let (membership_tx, changes) = watch::channel(0u64);
+    let named = Some(MeshFeed {
+        self_name: "g1".to_owned(),
+        sought: Box::new(move || flag.load(Ordering::Relaxed)),
+        changes,
+        members: None,
+    });
     let restarted = [("g1", "10.1.0.1:7000"), ("g1-before", "10.1.0.1:7000")];
     let mesh = Some(mesh_of(&restarted));
     let mesh_count = CountSource::Mesh;
@@ -242,7 +248,8 @@ async fn a_mesh_only_start_tells_its_engine_1_once_it_has_sought_its_peers() {
         "peers not sought"
     );
     sought.store(true, Ordering::Relaxed);
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    membership_tx.send_modify(|v| *v += 1);
+    tokio::task::yield_now().await;
     assert_eq!(hosts_shown(engine), "smg_policy_hosts 1");
 }
 
@@ -263,8 +270,13 @@ async fn a_start_whose_count_is_not_the_meshs_runs_no_mesh_count() {
         CountSource::Controller,
         CountSource::Alone,
     ] {
-        let sought: Box<dyn Fn() -> bool + Send> = Box::new(|| true);
-        let named = Some(("g0".to_owned(), sought));
+        let (_tx, changes) = watch::channel(0u64);
+        let named = Some(MeshFeed {
+            self_name: "g0".to_owned(),
+            sought: Box::new(|| true),
+            changes,
+            members: None,
+        });
         let mesh = Some(mesh_of(&peers));
         let tasks = start_discovery(None, None, &context, mesh, named, Some(39527), source);
         let tasks = tasks.await;

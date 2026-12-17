@@ -320,9 +320,16 @@ A gateway learns that count from one source, and with none it takes the whole.
 | Source | When | What it counts | A dead gateway leaves the count |
 |---|---|---|---|
 | Kubernetes (`--router-selector`) | With Kubernetes discovery. The mesh's count is then not read. | Router pods that are Ready and not terminating. | When its pod ends or stops being Ready: seconds for an exited container, 30 seconds for a hung one under the chart's readiness probe. |
-| The mesh (`--enable-mesh`) | Where the mesh runs and no router selector does. | This gateway and the other members `Alive` or `Suspected`, one per address. | At its second failed probe, when it turns `Down`: 2 to 4 seconds for an exited process, 20 to 80 seconds for a hung host. |
+| The mesh (`--enable-mesh`) | Where the mesh runs and no router selector does. | This gateway and the other members `Alive` or `Suspected`, one per address. | At its second failed probe, when it turns `Down`: 1 to 3 seconds for an exited process, 20 to 80 seconds for a hung host. |
 
-A gateway probes one member a second, and a hung host takes 10 seconds a dial and up to three relays.
+Under the mesh, the time from a peer's loss to the new share has three parts:
+
+- **Mesh detection:** a gateway probes one member a second and marks a dead peer `Down` at its second failed probe.
+  That takes 1 to 3 seconds for an exited process, or 20 to 80 seconds for a hung host (10 seconds a dial and up to three relays).
+- **The notice:** the mesh wakes the gateway count as soon as membership changes, adding no poll wait.
+  A 30-second safety read stays as a backstop.
+- **Engine upkeep:** the engine applies the new count on its next 1-second upkeep sweep, adding up to 1 second.
+
 Two member names at one address count once: a gateway that restarts on its socket takes a new name.
 A pod watch never writes a ready pod over a gateway's own live entry, and its entry counts once the gateway answers for it.
 The count never falls under 1.

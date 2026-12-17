@@ -1339,3 +1339,128 @@ fn every_write_into_the_membership_table_goes_through_the_rule() {
     }
     assert!(outside.is_empty(), "{outside:?}");
 }
+
+#[tokio::test]
+async fn watch_membership_advances_on_join_and_leave_and_stays_quiet_when_steady() {
+    init();
+    let (addr_a, handler_a) = plain_node("A").await;
+    let mut watch_a = handler_a.watch_membership();
+
+    let (listener_b, addr_b) = bind_node().await;
+    let handler_b = mesh_run!("B", listener_b, addr_b, vec![addr_a]);
+    let mut watch_b = handler_b.watch_membership();
+
+    // Wait until A notices B joining via the membership watch.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if handler_a
+                .state
+                .read()
+                .get("B")
+                .is_some_and(|n| status_of(n) == NodeStatus::Alive)
+            {
+                break;
+            }
+            watch_a.changed().await.expect("watch open");
+        }
+    })
+    .await
+    .expect("A sees B Alive via membership watch");
+
+    // Wait until B also holds A Alive so both tables have converged.
+    wait_for(
+        || {
+            handler_b
+                .state
+                .read()
+                .get("A")
+                .is_some_and(|n| status_of(n) == NodeStatus::Alive)
+        },
+        Duration::from_secs(10),
+        "B sees A Alive",
+    )
+    .await;
+
+    // Drain converged state and confirm steady-state 1 Hz probes do not wake the watch.
+    let _ = watch_a.borrow_and_update();
+    let _ = watch_b.borrow_and_update();
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert!(
+        !watch_a.has_changed().expect("watch open"),
+        "A's membership watch woke while steady"
+    );
+    assert!(
+        !watch_b.has_changed().expect("watch open"),
+        "B's membership watch woke while steady"
+    );
+
+    // Graceful leave wakes both B's and A's membership watches.
+    handler_b
+        .graceful_shutdown()
+        .await
+        .expect("B leaves cleanly");
+    assert!(
+        watch_b.has_changed().expect("watch open"),
+        "B's membership watch woke on its own leave"
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if handler_a
+                .state
+                .read()
+                .get("B")
+                .is_some_and(|n| status_of(n) == NodeStatus::Leaving)
+            {
+                break;
+            }
+            watch_a.changed().await.expect("watch open");
+        }
+    })
+    .await
+    .expect("A sees B Leaving via membership watch");
+
+    handler_a.shutdown();
+}
+
+#[tokio::test]
+async fn watch_membership_advances_when_initial_peer_search_ends_without_a_peer() {
+    init();
+    let dead = {
+        let (listener, addr) = bind_node().await;
+        drop(listener);
+        addr
+    };
+    let (listener, addr) = bind_node().await;
+    let handler = mesh_run!("solo", listener, addr, vec![dead]);
+    assert!(!handler.peers_sought());
+    let mut watch = handler.watch_membership();
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !handler.peers_sought() {
+            watch.changed().await.expect("watch open");
+        }
+    })
+    .await
+    .expect("watch woke once initial peer search finished");
+    assert!(handler.peers_sought());
+
+    handler.shutdown();
+}
+
+#[test]
+fn member_table_from_handler_notifies_membership_watch_only_on_changes() {
+    let addr: SocketAddr = "127.0.0.1:39527".parse().expect("valid addr");
+    let (_server, handler) = MeshServerBuilder::new("g1".into(), addr, addr, Vec::new()).build();
+    let mut watch = handler.watch_membership();
+    let table = handler.member_table();
+
+    assert!(table.pod_ready("r2", "10.0.0.2:7000".into()).is_some());
+    assert!(watch.has_changed().expect("watch open"));
+    let _ = watch.borrow_and_update();
+
+    assert!(table.pod_ready("r2", "10.0.0.2:7000".into()).is_none());
+    assert!(!watch.has_changed().expect("watch open"));
+
+    assert!(table.pod_deleted("r2").is_some());
+    assert!(watch.has_changed().expect("watch open"));
+}

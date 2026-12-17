@@ -51,7 +51,7 @@ use smg_mesh::{
     PreparedMeshServer,
 };
 use smg_worker::metrics::series as worker_series;
-use tokio::{signal, spawn};
+use tokio::{signal, spawn, sync::watch};
 use tracing::{debug, error, info, warn, Level};
 use wfaas::LoggingSubscriber;
 
@@ -2250,6 +2250,13 @@ pub(crate) async fn start_observability_guarded(
     Ok((probe_state, guard))
 }
 
+struct MeshFeed {
+    self_name: String,
+    sought: Box<dyn Fn() -> bool + Send>,
+    changes: watch::Receiver<u64>,
+    members: Option<MemberTable>,
+}
+
 /// Worker discovery and mesh-router discovery, two independent lifetimes:
 /// either may run without the other, each is supervised for an unexpected exit
 /// (see [`supervise_discovery`]) and its abort handle sits in the returned
@@ -2258,7 +2265,7 @@ pub(crate) async fn start_observability_guarded(
 ///
 /// Where the engine runs, the task of `source` alone feeds its count of
 /// gateways ([`GatewayCount`]): the watch of router pods, or the mesh
-/// (`mesh_name` in it). Settings that name no router selector fall back to the
+/// (`mesh_feed` in it). Settings that name no router selector fall back to the
 /// router settings' watch, which writes no member of a caller's mesh
 /// ([`watch_handed`]).
 async fn start_discovery(
@@ -2266,7 +2273,7 @@ async fn start_discovery(
     mesh_discovery_config: Option<MeshDiscoveryConfig>,
     app_context: &Arc<AppContext>,
     mesh_cluster_state: Option<ClusterState>,
-    mesh_name: Option<(String, Box<dyn Fn() -> bool + Send>)>,
+    mesh_feed: Option<MeshFeed>,
     mesh_port: Option<u16>,
     source: CountSource,
 ) -> DiscoveryTasks {
@@ -2290,15 +2297,22 @@ async fn start_discovery(
 
     let engine = app_context.policy_registry.engine();
     let watch = engine.and_then(|_| app_context.router_config.router_watch());
-    let own_name = mesh_name.as_ref().map(|(name, _)| name.clone());
-    let members = mesh_cluster_state.clone().zip(own_name);
-    let members = members.map(|(state, name)| MemberTable::new(state, name));
+    let members = mesh_feed
+        .as_ref()
+        .and_then(|feed| feed.members.clone())
+        .or_else(|| {
+            let own_name = mesh_feed.as_ref().map(|feed| feed.self_name.clone());
+            mesh_cluster_state
+                .clone()
+                .zip(own_name)
+                .map(|(state, name)| MemberTable::new(state, name))
+        });
     let handed = watch_handed(mesh_discovery_config, watch, members);
-    let mesh = mesh_cluster_state.zip(mesh_name);
+    let mesh = mesh_cluster_state.zip(mesh_feed);
     let mesh = mesh.filter(|_| source == CountSource::Mesh);
-    if let Some(((state, (name, sought)), engine)) = mesh.zip(engine) {
+    if let Some(((state, feed), engine)) = mesh.zip(engine) {
         let count = GatewayCount::new("the mesh", move |hosts| engine.set_hosts(hosts));
-        let handle = count_by_mesh(count, state, name, sought);
+        let handle = count_by_mesh(count, state, feed.self_name, feed.sought, feed.changes);
         let name = "The mesh's count of gateways";
         discovery_tasks.0.push(supervise_discovery(name, handle));
     }
@@ -3429,10 +3443,11 @@ async fn startup_with_inner(
             config.mesh_discovery_config,
             &app_state.context,
             mesh_cluster_state,
-            mesh_handler.clone().map(|handler| {
-                let name = handler.self_name.clone();
-                let sought: Box<dyn Fn() -> bool + Send> = Box::new(move || handler.peers_sought());
-                (name, sought)
+            mesh_handler.clone().map(|handler| MeshFeed {
+                self_name: handler.self_name.clone(),
+                changes: handler.watch_membership(),
+                members: Some(handler.member_table()),
+                sought: Box::new(move || handler.peers_sought()),
             }),
             mesh_port,
             count_source,
