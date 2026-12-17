@@ -489,8 +489,9 @@ impl Sequence {
     }
 
     /// Get the current token ids in the buffer (sliding window, not full history).
-    /// Empty, apart from any seed tokens, when the tokenizer provides its own
-    /// incremental decoder (see [`append_token`](Self::append_token)).
+    /// When a direct stream decoder (`sequence_decoder` or byte-fallback direct
+    /// stream) is installed, this retains only any seed tokens across
+    /// `append_token*` and `finish()` (empty when unseeded, cleared by `clear()`).
     #[inline]
     pub fn token_ids(&self) -> &[TokenIdType] {
         &self.token_ids
@@ -499,9 +500,11 @@ impl Sequence {
     /// Decode the current buffer to text.
     ///
     /// WARNING: after `append_token()` calls, this only decodes the sliding
-    /// window (retained tokens), not the full sequence history, and nothing
-    /// at all when the tokenizer provides its own incremental decoder. Use the
-    /// incremental return values from `append_token()` to build the full text.
+    /// window (retained tokens), not the full sequence history. When a direct
+    /// stream decoder (`sequence_decoder` or byte-fallback direct stream) is
+    /// installed, this decodes only any retained seed tokens (empty when
+    /// unseeded) across `append_token*` and `finish()`. Use the incremental
+    /// return values from `append_token()` to build the full text.
     pub fn text(&self) -> Result<String> {
         self.tokenizer
             .decode(&self.token_ids, self.skip_special_tokens)
