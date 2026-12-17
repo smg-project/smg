@@ -46,6 +46,7 @@ pub(super) struct Loads {
     feed: Mutex<(u64, Option<LoadReceiver>)>,
     /// Only [`InProcess::run`] writes this, under every spec.
     newest: ArcSwapOption<LoadSnapshot>,
+    /// Flips once on the first channel handover, even if the initial snapshot is empty.
     has_loads: AtomicBool,
 }
 
@@ -60,7 +61,6 @@ impl fmt::Debug for Loads {
 
 impl Loads {
     /// None until the task first reads a channel.
-    #[cfg(test)]
     #[inline]
     pub(super) fn newest(&self) -> Guard<Option<Arc<LoadSnapshot>>> {
         self.newest.load()
@@ -275,7 +275,7 @@ impl Loaded<'_, '_> {
     pub(super) fn loads_read<'a>(self, maker: &'a impl RequestMaker) -> LoadsRead<'a> {
         match maker.loads() {
             Some(given) => LoadsRead::Given(given),
-            None => LoadsRead::Kept(self.loads.newest_if(self.document.reads_loads)),
+            None => LoadsRead::Kept(self.document.reads_loads.then(|| self.loads.newest())),
         }
     }
 }

@@ -1902,8 +1902,6 @@ struct Buffers {
     /// between those two asks.
     #[cfg(feature = "in-process")]
     left: Option<DrawLeft>,
-    #[cfg(feature = "in-process")]
-    targets: Targets,
 }
 
 /// A draw that made no decision for a host that asks to be asked again
@@ -6756,6 +6754,7 @@ fn pick_drawn_written(
     rows: &mut [Candidate],
     write: &mut dyn FnMut(&Candidate, &mut Candidate),
     buf: &mut Buffers,
+    targets: &mut Targets,
 ) -> Option<Target> {
     let at = usize::from(index);
     let (profile, tests) = (&engine.profiles[at], engine.row_tests[at]);
@@ -6787,12 +6786,13 @@ fn pick_drawn_written(
     }
     facts.seed = draw.state();
     let band = buf.combine(profile, facts, rows);
-    buf.targets.clear();
+    targets.clear();
     profile
         .picker
-        .order_drawn(facts, rows, &buf.kept, &buf.scores, band, &mut buf.targets);
+        .order_drawn(facts, rows, &buf.kept, buf.scores(), band, targets);
+    // Restore the entry seed so a `None` fallback starts from it.
     facts.seed = saved_seed;
-    buf.targets.as_slice().first().copied()
+    targets.as_slice().first().copied()
 }
 
 /// [`pick_drawn_written`] for a plain request that states a rule of its
@@ -13886,6 +13886,7 @@ impl Engine {
         rows: &mut [Candidate],
         write: &mut dyn FnMut(&Candidate, &mut Candidate),
         scratch: &mut Scratch,
+        targets: &mut Targets,
     ) -> Option<Target> {
         pick_drawn_written(
             self,
@@ -13896,6 +13897,7 @@ impl Engine {
             rows,
             write,
             &mut scratch.single,
+            targets,
         )
     }
 

@@ -65,7 +65,7 @@ pub(crate) use self::{
 };
 use self::{kinds::Kinds, places::Places};
 #[cfg(feature = "in-process")]
-use super::decision::PairSide;
+use super::decision::{PairSide, Targets};
 use super::{
     demands::{DemandFacts, Demands, LeastStated, UnmetDemand},
     framework::{Engine, Scratch},
@@ -2625,6 +2625,7 @@ struct Buffers {
     whole: Vec<Candidate>,
     stands: Standing,
     scratch: Scratch,
+    targets: Targets,
 }
 
 thread_local! {
