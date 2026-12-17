@@ -159,9 +159,9 @@ pub enum DropReason {
     MalformedCall,
 }
 
-/// The reasons, each with the sentence a log or a report shows and, where it adds to the name, a
-/// doc: one list defines the enum, [`MalformedReason::ALL`] and [`MalformedReason::sentence`], so a
-/// reason added here is in all three at once.
+/// The reasons, each with the sentence a log or a report shows and, where it adds to the sentence,
+/// a doc: one list defines the enum, [`MalformedReason::ALL`] and [`MalformedReason::sentence`], so
+/// a reason added here is in all three at once.
 macro_rules! malformed_reasons {
     ($($(#[$doc:meta])* $name:ident => $sentence:literal,)*) => {
         /// Why a region could not be parsed. Its text is returned, never lost: with the event, or,

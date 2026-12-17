@@ -13,8 +13,8 @@
 //!   `{}` where nothing is complete or it has no arguments.
 //! - one whole JSON text by syntax no `input` value holds (a number outside the range a reader
 //!   keeps, a surrogate escape without its other half, nesting past the reader's limit): `{}`, and
-//!   no event says so; [`Output::refused`] names the call with the reader's reason. The crate's own
-//!   readers refuse the last two as they arrive and say so, so from them the set is the numbers.
+//!   [`Output::refused`] names the call with the reader's reason. The crate's own readers also say
+//!   so for the last two, in a `Malformed` event, and the call is still named.
 //!
 //! [`Stream`] is the streaming half: one block open at a time. A `tool_use` block's
 //! `input_json_delta`s stop at a `Malformed { InvalidArguments }` event of no bytes, so the joined
@@ -50,7 +50,7 @@ pub struct Output {
     /// The stop reason decided from the `Finish` event; none when the sequence has not finished.
     pub stop_reason: Option<StopReason>,
     /// The calls whose arguments are one whole JSON text that no `input` value holds, in start
-    /// order: their block carries `{}`, and no `Malformed` event says so.
+    /// order: their block carries `{}`, whether or not a `Malformed` event said so.
     pub refused: Vec<RefusedInput>,
 }
 
@@ -364,7 +364,7 @@ fn tool_use_id(id: &str) -> String {
 /// none and the parser said so, the value their complete members make ([`Prefix::closed`]), or `{}`
 /// where nothing is complete (a call closed without arguments, a first value cut short) or no value
 /// holds the closure (the parser's word stands). `Err` is the reader's refusal, in its words, when
-/// they are one whole JSON text that no value holds; nothing else says so.
+/// they are one whole JSON text that no value holds, whether or not the parser said so.
 fn input(arguments: &str) -> Result<Value, String> {
     match serde_json::from_str(arguments) {
         Ok(value) => Ok(value),
