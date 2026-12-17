@@ -1,7 +1,7 @@
 //! End-to-end tests for the CRDT-over-gossip path, without gRPC.
 //!
 //! The sender's op-log snapshot is encoded with
-//! [`build_crdt_batch`](crate::transport::crdt_batch::build_crdt_batch) and fed
+//! [`build_crdt_batches`](crate::transport::crdt_batch::build_crdt_batches) and fed
 //! into the receiver's
 //! [`dispatch_crdt_batch`](crate::transport::crdt_batch::dispatch_crdt_batch),
 //! which decodes, merges and fires subscribers. The ops bypass prost, as in the

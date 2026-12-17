@@ -95,7 +95,7 @@ fn test_detect_partition_with_quorum() {
     detector.update_last_seen("node1");
     detector.update_last_seen("node2");
 
-    // node3 is seen once, then left to time out.
+    // A never-seen node counts as reachable, so node3 is seen once, then left to time out.
     detector.update_last_seen("node3");
     std::thread::sleep(Duration::from_millis(150));
 

@@ -799,8 +799,8 @@ fn test_epoch_max_wins_newer_tombstone_refreshes_tombstone_age() {
 
 #[test]
 fn test_epoch_max_wins_put_returns_none_for_per_point_update() {
-    // A second insert on the same `rl:` key merges into the shard's live-points frontier, so no
-    // value is displaced: the trait contract is `None`.
+    // A second insert on the same `rl:` key merges into the shard's live-points frontier, so
+    // there is no single displaced value: the trait contract is `None`.
     init_test_logging();
     let replica = CrdtOrMap::new();
     replica.register_merge_strategy("rl:".to_string(), MergeStrategy::EpochMaxWins);
@@ -1413,8 +1413,8 @@ impl<S: tracing::Subscriber> Layer<S> for WarnCounter {
     }
 }
 
-/// Both engines compact at one trigger (over twice the live keys, min 64) and warn once per
-/// overflow past the 10,000-op backstop.
+/// Both engines compact at one trigger (over twice the tracked keys, tombstones included, min 64)
+/// and warn once per overflow past the 10,000-op backstop.
 #[test]
 fn both_engines_compact_at_one_trigger_and_warn_once_past_the_backstop() {
     let warnings = Arc::new(AtomicUsize::new(0));
