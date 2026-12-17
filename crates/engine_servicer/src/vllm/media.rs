@@ -1,11 +1,9 @@
-//! Worker-side media processing (`media_refs`): the request names its media
-//! by reference, and this worker fetches and processes it instead of the
-//! Router. The processor is supplied by the lifecycle owner through
-//! [`MediaProcessor`]; the Python binding bridges to the processors the
-//! Python servicer runs (vLLM's in-process renderer, the Redis sidecar), so
-//! the engine's own input processor does the work either way. What it
-//! produces, the engine's `mm_features` as vLLM encoded them, is relayed to
-//! the engine untouched.
+//! Worker-side media processing (`media_refs`): the request names its media by reference,
+//! and this worker fetches and processes it instead of the Router. The lifecycle owner
+//! supplies the processor through [`MediaProcessor`]; the Python binding bridges to the
+//! processors the Python servicer runs (vLLM's in-process renderer, the Redis sidecar), so
+//! the engine's own input processor does the work either way. Its product, the engine's
+//! `mm_features` as vLLM encoded them, is relayed to the engine untouched.
 
 use std::{
     future::Future,
@@ -30,16 +28,14 @@ use crate::metrics::{MediaOutcome, MediaStage};
 /// A `Send` boxed future, the shape a processor's calls take.
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 
-/// The reference modalities a processor of pixels takes, as `media_refs`
-/// names them.
+/// The reference modalities a processor of pixels takes, as `media_refs` names them.
 pub const PIXEL_MODALITIES: &[&str] = &["image", "video"];
-/// Every reference modality the wire names, for a processor that takes what
-/// the model takes.
+/// Every reference modality the wire names, for a processor that takes what the model takes.
 pub const ALL_MODALITIES: &[&str] = &["image", "video", "audio"];
 
-/// One `media_refs` item: the modality name (`image`, `video`, `audio`), the
-/// reference to fetch, and the per-item hints it carries, which reach only a
-/// processor that applies them ([`MediaProcessor::applies_item_hints`]).
+/// One `media_refs` item: the modality name (`image`, `video`, `audio`), the reference to
+/// fetch, and the per-item hints it carries, which reach only a processor that applies
+/// them ([`MediaProcessor::applies_item_hints`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct MediaRefItem {
     pub modality: String,
@@ -47,9 +43,9 @@ pub struct MediaRefItem {
     pub hints: MediaItemHints,
 }
 
-/// What a processor gets: the request's prompt as the Router sent it (one
-/// placeholder anchor per item, not yet expanded), its text when known, and
-/// the references in prompt order.
+/// What a processor gets: the request's prompt as the Router sent it (one placeholder
+/// anchor per item, not yet expanded), its text when known, and the references in prompt
+/// order.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MediaRequest {
     pub request_id: String,
@@ -57,15 +53,15 @@ pub struct MediaRequest {
     pub prompt_text: Option<String>,
     pub items: Vec<MediaRefItem>,
     pub arrival_time: f64,
-    /// Whether to also build the identity a PD prefill side returns on its
-    /// `Complete`, so the decode side is served without pixels or references.
+    /// Whether to also build the identity a PD prefill side returns on its `Complete`, so
+    /// the decode side is served without pixels or references.
     pub want_identity: bool,
 }
 
-/// What a processor produced: the prompt with its placeholders expanded, the
-/// engine-side features in the shape its pipeline makes them (vLLM's own
-/// encoding of `mm_features`, or the Router's batches for smg's pipeline),
-/// and, when asked, the identity a PD prefill side returns.
+/// What a processor produced: the prompt with its placeholders expanded, the engine-side
+/// features in the shape its pipeline makes them (vLLM's own encoding of `mm_features`, or
+/// the Router's batches for smg's pipeline), and, when asked, the identity a PD prefill
+/// side returns.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ProcessedMedia {
     pub prompt_token_ids: Vec<u32>,
@@ -80,28 +76,25 @@ pub enum MediaError {
     /// The caller's: a bad reference, media the model cannot take, a prompt
     /// the placeholders do not fit (`INVALID_ARGUMENT`).
     Invalid(String),
-    /// Not this worker's fault right now: a fetch that timed out, a sidecar
-    /// saturated or unreachable; the Router re-selects a worker
-    /// (`UNAVAILABLE`).
+    /// Not this worker's fault right now: a fetch that timed out, a sidecar saturated or
+    /// unreachable; the Router re-selects a worker (`UNAVAILABLE`).
     Unavailable(String),
-    /// This worker's media budget is spent for now (its CPU or its input
-    /// bytes): a refusal, not a failure (`RESOURCE_EXHAUSTED`).
+    /// This worker's media budget (CPU or input bytes) is spent for now: a refusal, not a
+    /// failure (`RESOURCE_EXHAUSTED`).
     ResourceExhausted(String),
     /// A processor failure (`INTERNAL`).
     Internal(String),
-    /// The media the request names failed, by whose fault: the request's
-    /// own or its host's for now, never this worker's. The status carries
-    /// the report as trailers (see [`WorkerMediaFault`] and the code's,
-    /// `smg_grpc_client::MEDIA_CODE_METADATA_KEY`) under the gRPC code the
-    /// fault would have had without them (`INVALID_ARGUMENT`,
-    /// `UNAVAILABLE`), so a Router that reads the trailers answers the media
-    /// under `code` (a 400 for the request's own fault, a 502 for its host's)
-    /// and records no worker failure, and one that does not reads the gRPC
-    /// code as before.
+    /// The media the request names failed, by whose fault: the request's own or its host's
+    /// for now, never this worker's. The status carries the report as trailers (see
+    /// [`WorkerMediaFault`] and the code's `smg_grpc_client::MEDIA_CODE_METADATA_KEY`) under
+    /// the gRPC code the fault would have had without them (`INVALID_ARGUMENT`,
+    /// `UNAVAILABLE`). A Router that reads the trailers answers under `code` (a 400 for the
+    /// request's own fault, a 502 for its host's) and records no worker failure; one that
+    /// does not reads the gRPC code alone.
     Media {
         fault: WorkerMediaFault,
-        /// The code the public API answers: `invalid_multimodal_request`,
-        /// `media_fetch_failed` or `media_too_large`.
+        /// The code the public API answers: `invalid_multimodal_request`, `media_fetch_failed`
+        /// or `media_too_large`.
         code: &'static str,
         message: String,
     },
@@ -129,9 +122,9 @@ impl MediaError {
     }
 }
 
-/// A worker-side media processor. Everything advertised to the Router
-/// (`GetServerInfo`) comes from here, and so does the per-worker in-flight
-/// cap the servicer enforces around [`process`](Self::process).
+/// A worker-side media processor. Everything advertised to the Router (`GetServerInfo`)
+/// comes from here, and so does the per-worker in-flight cap the servicer enforces around
+/// [`process`](Self::process).
 pub trait MediaProcessor: Send + Sync + 'static {
     /// The backend's advertised name (`mm_processor`), e.g. `inprocess`.
     fn name(&self) -> &str;
@@ -144,35 +137,33 @@ pub trait MediaProcessor: Send + Sync + 'static {
     /// How many requests it processes at once; as many again may wait.
     fn max_inflight(&self) -> usize;
     /// The modalities it takes references of, as `media_refs` names them
-    /// ([`ALL_MODALITIES`] for the engine's own processors, which take
-    /// whatever the model takes, audio included; [`PIXEL_MODALITIES`] for a
-    /// pipeline of pixels); a reference of another modality is refused
-    /// before any work, naming the modes that take it. Every processor
-    /// states its set: a default would let the next bridge refuse audio
+    /// ([`ALL_MODALITIES`] for the engine's own processors, which take whatever the model
+    /// takes, audio included; [`PIXEL_MODALITIES`] for a pipeline of pixels). A reference
+    /// of another modality is refused before any work, naming the modes that take it.
+    /// Every processor states its set: a default would let the next bridge refuse audio
     /// without a word.
     fn modalities(&self) -> &'static [&'static str];
-    /// Whether it applies a reference's per-item hints (`max_long_side_pixel`,
-    /// `fps`) itself, advertised as `mm_item_hints`; a hinted reference to a
-    /// processor that does not is refused before any work, never served
-    /// unsized. Every processor states it, as it states its modalities.
+    /// Whether it applies a reference's per-item hints (`max_long_side_pixel`, `fps`)
+    /// itself, advertised as `mm_item_hints`; a hinted reference to a processor that does
+    /// not is refused before any work, never served unsized. Every processor states it, as
+    /// it states its modalities.
     fn applies_item_hints(&self) -> bool;
-    /// Whether it applies a reference's per-item `detail` hint itself,
-    /// advertised as `mm_item_detail`; a reference carrying `detail` to a
-    /// processor that does not is refused before any work, never served at the
-    /// default. Defaults to `false` so processors opt in explicitly.
+    /// Whether it applies a reference's per-item `detail` hint itself, advertised as
+    /// `mm_item_detail`; a reference carrying `detail` to a processor that does not is
+    /// refused before any work, never served at the default. Defaults to `false` so
+    /// processors opt in explicitly.
     fn applies_item_detail(&self) -> bool {
         false
     }
-    /// Whether it can take requests now (a sidecar's liveness); the backend
-    /// is advertised only while this holds.
+    /// Whether it can take requests now (a sidecar's liveness); the backend is advertised
+    /// only while this holds.
     fn probe(&self) -> BoxFuture<bool>;
     fn process(&self, request: MediaRequest) -> BoxFuture<Result<ProcessedMedia, MediaError>>;
 }
 
-/// The processor behind its in-flight cap, as the Python servicer runs it:
-/// `max_inflight` requests process at once, as many again may wait, and the
-/// ones behind those are shed with a retryable refusal rather than queued
-/// past their callers' patience.
+/// The processor behind its in-flight cap, as the Python servicer runs it: `max_inflight`
+/// requests process at once, as many again may wait, and the ones behind those are shed
+/// with a retryable refusal rather than queued past their callers' patience.
 pub(crate) struct MediaGate {
     pub(super) processor: Arc<dyn MediaProcessor>,
     inflight: Arc<Semaphore>,
@@ -191,11 +182,10 @@ impl MediaGate {
         }
     }
 
-    /// A slot, or the saturation refusal. The waiter count is checked and
-    /// taken in one step, and given back on every exit, a cancelled wait
-    /// included: a caller that gives up while queued must not leave a
-    /// phantom waiter behind, or enough of them would refuse every request
-    /// for the life of the process.
+    /// A slot, or the saturation refusal. The waiter count is checked and taken in one
+    /// step, and given back on every exit, a cancelled wait included: a caller that gives
+    /// up while queued must not leave a phantom waiter behind, or enough of them would
+    /// refuse every request for the life of the process.
     async fn acquire(&self) -> Result<OwnedSemaphorePermit, Status> {
         let admitted = self
             .waiting
@@ -247,12 +237,10 @@ fn outcome_of(error: &MediaError) -> MediaOutcome {
     }
 }
 
-/// Validate and canonicalize one `MediaRef.detail` value.
-///
-/// Accepts `"auto"`, `"default"`, `"low"`, and `"high"` (case-insensitive) on
-/// `"image"` and `"video"` references, normalizing `"default"` to `"auto"` and
-/// lower-casing the result. Rejects unsupported modalities (such as `"audio"`)
-/// and unrecognized or empty detail strings with `INVALID_ARGUMENT`.
+/// Validate and canonicalize one `MediaRef.detail` value. Accepts `"auto"`, `"default"`,
+/// `"low"`, and `"high"` (case-insensitive) on `"image"` and `"video"` references,
+/// normalizing `"default"` to `"auto"` and lower-casing the result. Rejects unsupported
+/// modalities (such as `"audio"`) and unrecognized or empty strings with `INVALID_ARGUMENT`.
 fn normalize_media_ref_detail(index: usize, modality: &str, raw: &str) -> Result<String, Status> {
     if modality != "image" && modality != "video" {
         return Err(Status::invalid_argument(format!(
@@ -272,14 +260,13 @@ fn normalize_media_ref_detail(index: usize, modality: &str, raw: &str) -> Result
     }
 }
 
-/// The request's `media_refs` as processor items, checked as the Python
-/// servicer checks them (`parse_media_refs`): a fetchable modality and a
-/// non-empty reference each, at least one item; and, on this servicer, a
-/// modality the configured processor takes, so a reference it would refuse
-/// after the fetch is refused before it. A reference's per-item hints and
-/// detail go to a processor that applies them, their bounds being that
-/// processor's (smg's pipeline refuses one out of range as the router's own
-/// does); any other processor refuses a hinted or detailed reference here.
+/// The request's `media_refs` as processor items, checked as the Python servicer checks
+/// them (`parse_media_refs`): at least one item, each with a fetchable modality and a
+/// non-empty reference; and, on this servicer, a modality the configured processor takes,
+/// so a reference it would refuse after the fetch is refused before it. A reference's
+/// per-item hints and detail go to a processor that applies them, their bounds being that
+/// processor's (smg's pipeline refuses one out of range as the router's own does); any
+/// other processor refuses a hinted or detailed reference here.
 fn parse_media_refs(
     refs: &vllm::MediaRefs,
     processor: &dyn MediaProcessor,
@@ -347,11 +334,10 @@ fn parse_media_refs(
     Ok(items)
 }
 
-/// Resolve a request's `media_refs` through the configured processor. The
-/// request leaves with its references consumed and its prompt expanded; what
-/// comes back is the engine-side media to attach and, for a PD prefill side,
-/// the identity its `Complete` carries. `None` when the request named no
-/// media.
+/// Resolve a request's `media_refs` through the configured processor. The request leaves
+/// with its references consumed and its prompt expanded; what comes back is the engine-side
+/// media to attach and, for a PD prefill side, the identity its `Complete` carries. `None`
+/// when the request named no media.
 pub(super) async fn process_media_refs(
     state: &State,
     req: &mut vllm::GenerateRequest,
@@ -359,8 +345,8 @@ pub(super) async fn process_media_refs(
     let Some(refs) = req.media_refs.take().filter(|refs| !refs.items.is_empty()) else {
         return Ok(None);
     };
-    // What the request carries, by modality, counted before the references
-    // are checked: a refused request's references count too.
+    // What the request carries, by modality, counted before the references are checked: a
+    // refused request's references count too.
     let metrics = &state.shared.metrics;
     let (mut images, mut videos, mut audios) = (0, 0, 0);
     for item in &refs.items {
@@ -406,14 +392,13 @@ pub(super) async fn process_media_refs(
     let waited = Instant::now();
     let permit = gate.acquire().await.map_err(refused)?;
     metrics.media_stage(MediaStage::Wait, waited.elapsed());
-    // The processor runs in its own task holding the slot: a caller that
-    // gives up mid-fetch does not stop the work behind the bridge, so the
-    // slot comes back when that work ends, not when the caller stops
-    // waiting, and the cap bounds the work actually in flight.
+    // The processor runs in its own task holding the slot: a caller that gives up mid-fetch
+    // does not stop the work behind the bridge, so the slot comes back when that work ends,
+    // and the cap bounds the work actually in flight.
     let processor = Arc::clone(&gate.processor);
-    // The stage's time and the request's outcome are recorded by the task
-    // itself, before it answers: a caller that gave up while the work ran
-    // still counts, or the histogram would miss exactly the slow runs.
+    // The task records the stage's time and the request's outcome itself, before it
+    // answers: a caller that gave up while the work ran still counts, or the histogram would
+    // miss exactly the slow runs.
     let task_metrics = Arc::clone(metrics);
     let (tx, rx) = oneshot::channel();
     #[expect(
@@ -435,9 +420,8 @@ pub(super) async fn process_media_refs(
     let processed = rx
         .await
         .map_err(|_| {
-            // The task ended without answering (it panicked or was cancelled
-            // before it recorded): a request that ended in processing,
-            // counted as one.
+            // The task ended without answering (it panicked or was cancelled before it
+            // recorded): counted as a request that ended in processing.
             metrics.media_outcome(MediaOutcome::Internal);
             Status::internal("media processing ended without a result")
         })?
