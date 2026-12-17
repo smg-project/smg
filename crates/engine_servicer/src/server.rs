@@ -24,20 +24,19 @@ use crate::ServicerError;
 
 /// Time the caller waits for the server thread to bind its listener.
 const BIND_TIMEOUT: Duration = Duration::from_secs(5);
-/// Part of a `stop` timeout kept back for the thread to wind down after the
-/// server future resolves.
+/// Part of a `stop` timeout kept back for the thread to wind down after the server future
+/// resolves.
 pub(crate) const STOP_MARGIN: Duration = Duration::from_secs(1);
 /// Least drain grace a server gets, however short the `stop` timeout.
 const MIN_GRACE: Duration = Duration::from_millis(100);
 
-/// The shutdown signal a server future awaits. It resolves to the drain
-/// grace: how long the server may keep serving open connections before it
-/// closes them. Cloneable so one server can both hand it to the graceful
-/// shutdown and time the forced close off it.
+/// The shutdown signal a server future awaits. It resolves to the drain grace: how long the
+/// server may keep serving open connections before it closes them. Cloneable so one server can
+/// both hand it to the graceful shutdown and time the forced close off it.
 pub(crate) type Shutdown = Shared<Pin<Box<dyn Future<Output = Duration> + Send>>>;
 
-/// The last fatal error a running server recorded, readable after `start`
-/// returned: the only post-start error channel the lifecycle owner has.
+/// The last fatal error a running server recorded, readable after `start` returned: the only
+/// post-start error channel the lifecycle owner has.
 pub(crate) type SharedError = Arc<Mutex<Option<String>>>;
 
 pub(crate) fn record_error(slot: &SharedError, message: String) {
@@ -46,20 +45,14 @@ pub(crate) fn record_error(slot: &SharedError, message: String) {
     }
 }
 
-/// Worker threads for a servicer runtime, overridable with
-/// `SMG_SERVICER_WORKER_THREADS`. The per-token work here is small (decode a
-/// batch, fan it out, encode a frame), and all of it ends on the one HTTP/2
-/// connection the gateway holds, whose stream store is one mutex that every
-/// per-token send takes several times. With several workers each stream's
-/// send takes that lock from whichever core runs the stream's task: at 32 to
-/// 128 concurrent streams a fifth to a quarter of the servicer's CPU went
-/// into the lock bouncing between cores, and every engine output batch woke
-/// tasks across threads. One worker does the same work in about 40 % less
-/// CPU per token at the same inter-token latency, and carries tens of
-/// thousands of tokens per second. A runtime sized to the machine (tokio's
-/// default: one worker per hardware thread, 144 on a large host) was worse
-/// still: at 512 concurrent streams it burned about 18 cores where four
-/// threads burned under one, at the same throughput.
+/// Worker threads for a servicer runtime, overridable with `SMG_SERVICER_WORKER_THREADS`. All
+/// per-token sends end on the gateway's one HTTP/2 connection, whose stream store is one mutex
+/// that each send takes several times, so with several workers that lock bounces between cores:
+/// at 32 to 128 concurrent streams a fifth to a quarter of the servicer's CPU. One worker does
+/// the same work in about 40 % less CPU per token at the same inter-token latency, and carries
+/// tens of thousands of tokens per second. Tokio's default (one worker per hardware thread, 144
+/// on a large host) was worse still: at 512 streams about 18 cores where four threads burned
+/// under one, at the same throughput.
 const DEFAULT_WORKER_THREADS: usize = 1;
 const WORKER_THREADS_ENV: &str = "SMG_SERVICER_WORKER_THREADS";
 
@@ -73,17 +66,16 @@ fn parse_worker_threads(value: Option<&str>) -> usize {
 /// The runtime a [`ServerThread`] drives its server on.
 #[derive(Clone, Copy)]
 enum RuntimeShape {
-    /// The request runtime: [`DEFAULT_WORKER_THREADS`] workers (or the
-    /// override), each on its own thread.
+    /// The request runtime: [`DEFAULT_WORKER_THREADS`] workers (or the override), each on its
+    /// own thread.
     Servicer,
     /// A current-thread runtime on the server's own thread alone.
     CurrentThread,
 }
 
-/// A gRPC server on a dedicated runtime thread: `start` returns once the
-/// listener is bound (so the address is known and probes get a refusal, not a
-/// hang, from then on), the service future runs until `stop` or exit, and
-/// failures land in [`SharedError`].
+/// A gRPC server on a dedicated runtime thread: `start` returns once the listener is bound (so
+/// the address is known and probes get a refusal, not a hang, from then on), the service future
+/// runs until `stop` or exit, and failures land in [`SharedError`].
 pub(crate) struct ServerThread {
     address: SocketAddr,
     shutdown: Mutex<Option<oneshot::Sender<Duration>>>,
@@ -94,9 +86,9 @@ pub(crate) struct ServerThread {
 }
 
 impl ServerThread {
-    /// Bind `bind_address` on a new runtime thread named `name`, then run
-    /// `serve` with the listener and a shutdown signal. `serve` resolves when
-    /// the server exits; an `Err` is recorded as the last error.
+    /// Bind `bind_address` on a new runtime thread named `name`, then run `serve` with the
+    /// listener and a shutdown signal. `serve` resolves when the server exits; an `Err` is
+    /// recorded as the last error.
     pub(crate) fn start<F, Fut>(
         name: &str,
         bind_address: &str,
@@ -109,9 +101,8 @@ impl ServerThread {
         Self::start_inner(name, bind_address, RuntimeShape::Servicer, serve)
     }
 
-    /// [`Self::start`] on a current-thread runtime: everything the server
-    /// does runs on its own OS thread, and nothing of it touches the
-    /// request runtime's workers (the metrics listener).
+    /// [`Self::start`] on a current-thread runtime: everything the server does runs on its own
+    /// OS thread, and nothing of it touches the request runtime's workers (the metrics listener).
     pub(crate) fn start_current_thread<F, Fut>(
         name: &str,
         bind_address: &str,
@@ -137,8 +128,8 @@ impl ServerThread {
         let (started_tx, started_rx) = mpsc::sync_channel(1);
         let (done_tx, done_rx) = mpsc::sync_channel(1);
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<Duration>();
-        // A dropped sender (the owner went away without `stop`) is an
-        // immediate shutdown with no grace.
+        // A dropped sender (the owner went away without `stop`) is an immediate shutdown with no
+        // grace.
         let shutdown: Shutdown = shutdown_rx
             .map(|grace| grace.unwrap_or(Duration::ZERO))
             .boxed()
@@ -241,10 +232,9 @@ impl ServerThread {
         Ok(lock(&self.last_error)?.clone())
     }
 
-    /// Signal shutdown and wait up to `timeout` for the server thread. The
-    /// server gets most of `timeout` as drain grace for open connections and
-    /// then closes them, so a connected client cannot hold the process. On
-    /// timeout the server keeps stopping and a later call waits again.
+    /// Signal shutdown and wait up to `timeout` for the server thread. The server gets most of
+    /// `timeout` as drain grace for open connections and then closes them, so a connected client
+    /// cannot hold the process. On timeout the server keeps stopping and a later call waits again.
     pub(crate) fn stop(&self, timeout: Duration) -> Result<(), ServicerError> {
         if let Some(shutdown) = lock(&self.shutdown)?.take() {
             let grace = timeout.saturating_sub(STOP_MARGIN).max(MIN_GRACE);
@@ -283,9 +273,8 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, 
 
 static TRACING: OnceLock<()> = OnceLock::new();
 
-/// Install the Rust tracing subscriber for a process that only hosts a
-/// servicer (the Python launcher). `level` overrides `RUST_LOG`; a second
-/// call is a no-op.
+/// Install the Rust tracing subscriber for a process that only hosts a servicer (the Python
+/// launcher). `level` overrides `RUST_LOG`; a second call is a no-op.
 pub fn init_tracing(level: Option<&str>) -> Result<(), ServicerError> {
     let filter = match level {
         Some(level) => EnvFilter::try_new(level)

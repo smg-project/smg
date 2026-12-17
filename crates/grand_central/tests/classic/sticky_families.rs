@@ -148,7 +148,7 @@ struct Sheet {
     rows: Vec<Row>,
 }
 
-/// This spec binds pairs first, then other requests. Both use the override.
+/// This spec binds pairs first, then other requests. Both use the override and no load limits.
 fn spec(row: &Row) -> Result<PolicySpec, String> {
     let named = |policy: &str| match policy {
         FEWEST => Ok(PolicySettings::PowerOfTwo {
@@ -171,7 +171,7 @@ fn spec(row: &Row) -> Result<PolicySpec, String> {
             max_idle_secs: 14_400,
             assignment_mode: row.assignment,
         },
-        ..RoutingSettings::default()
+        ..super::sticky_override::replay_settings()
     };
     settings.policy_document().map_err(|err| err.to_string())
 }
