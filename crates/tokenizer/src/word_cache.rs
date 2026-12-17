@@ -2157,7 +2157,8 @@ mod tests {
     }
 
     /// The fields `wordpiece_section` reads are the crate's: a `tokenizers` bump that adds a
-    /// WordPiece field fails here, where every file would otherwise take the slower reader quietly.
+    /// WordPiece field fails here, where every file the crate then writes would otherwise take the
+    /// slower reader quietly.
     #[test]
     fn the_one_pass_reader_knows_every_field_of_a_word_piece_section() {
         let section: Map<String, Value> =
