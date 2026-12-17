@@ -2172,6 +2172,10 @@ fn direct_monitor() -> (Arc<WorkerMonitor>, Arc<dyn Worker>) {
     let w: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("tcp://localhost:31002")
             .connection_mode(ConnectionMode::Zmq)
+            .overload_defaults(OverloadThresholds {
+                waiting_requests: Some(8),
+                token_usage: None,
+            })
             .runtime_type(RuntimeType::TokenSpeed)
             .build(),
     );
@@ -2254,4 +2258,252 @@ async fn rank_width_zmq_cache_does_not_need_token_capacity_to_name_ranks() {
         published_report(&monitor, w.url()).verified_dp_rank_count(),
         Some(2)
     );
+}
+
+#[tokio::test]
+async fn rank_width_a_complete_zmq_cache_can_replace_a_wider_connection() {
+    for pushed_before in [false, true] {
+        let (monitor, w) = direct_monitor();
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        if pushed_before {
+            for rank in [0, 1] {
+                monitor.apply_pushed_load(&w, rank, &rank_push(2, 4), t);
+            }
+            monitor.flush_pushed();
+        }
+        polled_at(&monitor, &w, at(1000), poll_response(&[(0, 0)], 2, true));
+        polled_at(&monitor, &w, at(2000), poll_response(&[(0, 0)], 1, true));
+        let incomplete = published_report(&monitor, w.url());
+        assert_eq!(incomplete.dp_rank_count, 2);
+        assert_eq!(incomplete.verified_dp_rank_count(), None);
+        polled_at(&monitor, &w, at(3000), poll_response(&[(0, 0)], 1, false));
+        assert_eq!(
+            published_report(&monitor, w.url()).verified_dp_rank_count(),
+            Some(1)
+        );
+        monitor.apply_pushed_load(&w, 0, &rank_push(1, 4), at(3100));
+        monitor.flush_pushed();
+        assert_eq!(published_report(&monitor, w.url()).loads.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn rank_width_the_native_stream_cannot_vote_twice_on_a_cached_reading() {
+    let (monitor, w) = direct_monitor();
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    let idle = rank_push(2, 4).with_requests(0, 0);
+    monitor.apply_pushed_load(&w, 0, &idle, t);
+    monitor.flush_pushed();
+    let mut poll = poll_response(&[(0, 0), (1, 0)], 2, false);
+    poll.sampled_at = Some(at(190));
+    poll.loads[0].sampled_at = Some(at(190));
+    poll.loads[1].sampled_at = Some(at(195));
+    poll.loads[1].num_waiting_reqs = 8;
+    polled_between(&monitor, &w, (at(200), at(210)), poll);
+    assert!(w.is_overloaded());
+    let before = monitor.load_snapshot();
+    monitor.apply_load_observation(&w, 0, &idle, at(220), Some(at(190)));
+    monitor.flush_pushed();
+    assert!(w.is_overloaded());
+    assert!(Arc::ptr_eq(&before, &monitor.load_snapshot()));
+    let busy = rank_push(2, 4).with_requests(0, 8);
+    monitor.apply_load_observation(&w, 1, &busy, at(230), Some(at(195)));
+    assert!(w.is_overloaded());
+    monitor.apply_load_observation(&w, 0, &idle, at(240), Some(at(235)));
+    monitor.flush_pushed();
+    assert!(w.is_overloaded());
+    assert_eq!(published_report(&monitor, w.url()).total_waiting_reqs(), 8);
+}
+
+#[tokio::test]
+async fn rank_width_zmq_cache_cancellation_survives_queued_push() {
+    for seeded in [false, true] {
+        for (delivery, measured) in [
+            (155, 99),
+            (155, 100),
+            (155, 101),
+            (170, 99),
+            (170, 100),
+            (170, 101),
+        ] {
+            let (monitor, w) = direct_monitor();
+            let t = Instant::now();
+            let at = |ms| t + Duration::from_millis(ms);
+            let busy = rank_push(1, 4).with_requests(0, 8);
+            if seeded {
+                monitor.apply_pushed_load(&w, 0, &busy, t);
+                monitor.flush_pushed();
+            }
+            let mut poll = poll_response(&[(0, 0)], 1, false);
+            poll.loads[0].sampled_at = Some(at(100));
+            poll.sampled_at = Some(at(100));
+            let deliver =
+                || monitor.apply_load_observation(&w, 0, &busy, at(delivery), Some(at(measured)));
+            if delivery < 160 {
+                deliver();
+            }
+            polled_between(&monitor, &w, (at(150), at(160)), poll);
+            if delivery > 160 {
+                deliver();
+            }
+            monitor.flush_pushed();
+            let newer = measured > 100;
+            assert_eq!(
+                w.is_overloaded(),
+                newer,
+                "seeded={seeded} delivery={delivery} sample={measured}"
+            );
+            assert_eq!(
+                published_report(&monitor, w.url()).total_waiting_reqs(),
+                if newer { 8 } else { 0 }
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn rank_width_zmq_dates_only_surviving_cache_rows() {
+    let (monitor, w) = direct_monitor();
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    for rank in [0, 1] {
+        monitor.apply_pushed_load(&w, rank, &rank_push(2, 4), t);
+    }
+    monitor.flush_pushed();
+    let mut poll = poll_response(&[(0, 0), (1, 0)], 2, false);
+    poll.sampled_at = Some(at(50));
+    poll.loads[0].sampled_at = Some(at(50));
+    poll.loads[1].sampled_at = Some(at(92));
+    monitor.apply_pushed_load(&w, 0, &rank_push(2, 4), at(90));
+    polled_between(&monitor, &w, (at(80), at(95)), poll);
+    assert_eq!(published_report(&monitor, w.url()).sampled_at, Some(at(90)));
+    let mut replay = rank_push(2, 4);
+    replay.age = Duration::from_millis(51);
+    monitor.apply_pushed_load(&w, 1, &replay, at(100));
+    monitor.flush_pushed();
+    assert_eq!(published_report(&monitor, w.url()).sampled_at, Some(at(90)));
+}
+
+#[tokio::test]
+async fn rank_width_a_replayed_receipt_cannot_outlive_a_cache_refresh() {
+    for listed in [true, false] {
+        let (monitor, w) = direct_monitor();
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        let busy = rank_push(1, 4).with_requests(0, 8);
+        let observe = |ms| monitor.apply_load_observation(&w, 0, &busy, at(ms), Some(at(100)));
+        observe(110);
+        let mut first = poll_response(&[(0, 0)], 1, false);
+        first.loads[0].sampled_at = Some(at(100));
+        first.loads[0].num_waiting_reqs = 8;
+        polled_between(&monitor, &w, (at(150), at(160)), first);
+        assert!(w.is_overloaded());
+        observe(170);
+        // The receipt is recent, but only the older cache row was accepted.
+        // Either an idle refresh or a new connection can retire it.
+        let mut idle = poll_response(&[(i32::from(!listed), 0)], 1, false);
+        idle.loads[0].sampled_at = Some(at(166));
+        polled_between(&monitor, &w, (at(165), at(175)), idle);
+        assert!(!w.is_overloaded());
+        assert_eq!(published_report(&monitor, w.url()).total_waiting_reqs(), 0);
+    }
+}
+
+#[tokio::test]
+async fn rank_width_a_native_clear_wins_a_tie_in_both_orders() {
+    for delivered in [155, 170] {
+        let (monitor, w) = direct_monitor();
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        let mut poll = poll_response(&[(0, 0)], 1, false);
+        poll.loads[0].sampled_at = Some(at(100));
+        poll.loads[0].num_waiting_reqs = 8;
+        let idle = rank_push(1, 4).with_requests(0, 0);
+        let clear = || monitor.apply_load_observation(&w, 0, &idle, at(delivered), Some(at(100)));
+        if delivered < 160 {
+            clear();
+        }
+        polled_between(&monitor, &w, (at(150), at(160)), poll);
+        if delivered > 160 {
+            assert!(w.is_overloaded());
+            clear();
+        }
+        monitor.flush_pushed();
+        assert!(!w.is_overloaded());
+        assert_eq!(published_report(&monitor, w.url()).total_waiting_reqs(), 0);
+    }
+}
+
+#[tokio::test]
+async fn rank_width_a_surviving_native_rank_can_advance_before_the_shrink_poll() {
+    for delivered in [115, 105] {
+        let (monitor, w) = direct_monitor();
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        for rank in [0, 1] {
+            monitor.apply_pushed_load(&w, rank, &rank_push(2, 4), t);
+        }
+        monitor.flush_pushed();
+        let mut poll = poll_response(&[(0, 0)], 1, false);
+        poll.loads[0].sampled_at = Some(at(90));
+        poll.sampled_at = Some(at(90));
+        let busy = rank_push(1, 4).with_requests(0, 8);
+        let deliver = || monitor.apply_load_observation(&w, 0, &busy, at(delivered), Some(at(99)));
+        if delivered < 110 {
+            deliver();
+        }
+        polled_between(&monitor, &w, (at(100), at(110)), poll);
+        if delivered > 110 {
+            deliver();
+        }
+        monitor.flush_pushed();
+        assert!(w.is_overloaded(), "delivery at {delivered}");
+        assert_eq!(published_report(&monitor, w.url()).total_waiting_reqs(), 8);
+    }
+}
+
+#[tokio::test]
+async fn rank_width_a_replacement_can_report_the_same_native_sample() {
+    let (monitor, w) = direct_monitor();
+    let t = Instant::now();
+    let busy = rank_push(1, 4).with_requests(0, 8);
+    monitor.apply_load_observation(&w, 0, &busy, t, Some(t));
+    monitor.flush_pushed();
+    let registry = &monitor.worker_registry;
+    let id = registry.get_id_by_url(w.url()).unwrap();
+    let next: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(w.url())
+            .connection_mode(ConnectionMode::Zmq)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .overload_defaults(OverloadThresholds {
+                waiting_requests: Some(8),
+                token_usage: None,
+            })
+            .build(),
+    );
+    next.set_status(WorkerStatus::Ready);
+    assert!(registry.replace(&id, Arc::clone(&next)));
+    monitor.apply_load_observation(&next, 0, &busy, t + Duration::from_millis(10), Some(t));
+    monitor.flush_pushed();
+    assert!(next.is_overloaded());
+    assert!(monitor.load_snapshot().report_for_worker(&next).is_some());
+}
+
+/// A queued clear reaches the wedge detector before the next flush.
+#[tokio::test]
+async fn rank_width_a_peer_replay_uses_the_unpublished_queue_for_liveness() {
+    let (monitor, w) = direct_monitor();
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    let busy = rank_push(2, 4).with_requests(0, 8);
+    let idle = rank_push(2, 4).with_requests(0, 0);
+    monitor.apply_load_observation(&w, 0, &busy, at(10), Some(t));
+    monitor.apply_load_observation(&w, 1, &idle, at(20), Some(t));
+    monitor.flush_pushed();
+    monitor.apply_load_observation(&w, 0, &idle, at(30), Some(at(25)));
+    monitor.apply_load_observation(&w, 1, &idle, at(40), Some(t));
+    assert_eq!(published_report(&monitor, w.url()).total_waiting_reqs(), 8);
+    assert_eq!(w.runtime_state().unwrap().swap_waiting_reqs(0), 0);
 }

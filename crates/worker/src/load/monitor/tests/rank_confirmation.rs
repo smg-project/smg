@@ -2263,6 +2263,10 @@ async fn rank_width_an_empty_follow_up_cannot_reuse_the_same_batch() {
         poll_response(&[(0, 0)], 2, true),
     );
     assert_eq!(mode(1050), PollMode::Fallback);
+    let mut replay = rank_push(2, 4);
+    replay.age = Duration::from_millis(50);
+    monitor.apply_pushed_load(&w, 0, &replay, at(1060));
+    assert_eq!(mode(1070), PollMode::Fallback);
     polled_between(
         &monitor,
         &w,
@@ -2342,4 +2346,176 @@ async fn rank_width_a_flushed_peer_can_expire_during_the_poll() {
         poll_response(&[(0, 0)], 1, true),
     );
     assert_eq!(w.max_running_requests(), before);
+}
+
+#[tokio::test(start_paused = true)]
+async fn rank_width_an_unprofiled_omission_preserves_delayed_progress() {
+    for count in [2, 1] {
+        let (monitor, w) = rank_monitor("grpc://delayed-omission:9000");
+        let t = tokio::time::Instant::now().into_std();
+        let at = |ms| t + Duration::from_millis(ms);
+        for rank in [0, 1, 2] {
+            monitor.apply_pushed_load(&w, rank, &rank_push(3, 4), t);
+        }
+        monitor.flush_pushed();
+        polled_at(
+            &monitor,
+            &w,
+            at(1000),
+            poll_with_slots(&[(0, 1000), (1, 1000)], 2, 8),
+        );
+        let mut late = rank_push(2, 4);
+        late.age = Duration::from_millis(1110);
+        for rank in [0, 1] {
+            monitor.apply_pushed_load(&w, rank, &late, at(2030));
+        }
+        polled_between(
+            &monitor,
+            &w,
+            (at(2000), at(2040)),
+            poll_response(&[(0, 0)], count, true),
+        );
+        assert_eq!(
+            monitor.poll_mode_for(&w, at(2100), Duration::from_secs(1)),
+            PollMode::Suppressed,
+            "count={count}"
+        );
+        assert_eq!(w.max_running_requests(), Some(16));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn rank_width_an_uncovered_replay_floor_needs_a_follow_up() {
+    let (registry, monitor) = build_monitor();
+    let w = grpc_worker("grpc://wider-replay:9000", Some(2));
+    registry.register(Arc::clone(&w)).unwrap();
+    let t = tokio::time::Instant::now().into_std();
+    let at = |ms| t + Duration::from_millis(ms);
+    let mode = |ms| monitor.poll_mode_for(&w, at(ms), Duration::from_secs(1));
+    let mut live = pushed(1);
+    live.snapshot.max_running_requests = 32;
+    for rank in [0, 1] {
+        monitor.apply_pushed_load(&w, rank, &live, at(100));
+    }
+    monitor.flush_pushed();
+    assert_eq!(w.max_running_requests(), Some(64));
+    let mut replay = rank_push(4, 4);
+    replay.age = Duration::from_millis(500);
+    monitor.apply_pushed_load(&w, 0, &replay, at(500));
+    monitor.flush_pushed();
+    assert_eq!(mode(1000), PollMode::Fallback);
+    monitor.reconcile_poll(&mut [(Arc::clone(&w), None)], at(1000), None);
+    live.snapshot.max_running_requests = 4;
+    for rank in [0, 1] {
+        monitor.apply_pushed_load(&w, rank, &live, at(1100));
+    }
+    monitor.flush_pushed();
+    assert_eq!(mode(1200), PollMode::Fallback);
+    polled_at(
+        &monitor,
+        &w,
+        at(1200),
+        poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4),
+    );
+    assert_eq!(w.max_running_requests(), Some(8));
+    assert_eq!(mode(1300), PollMode::Suppressed);
+}
+
+#[tokio::test]
+async fn rank_width_an_expired_departure_does_not_block_a_queued_window() {
+    let (mut monitor, w) = rank_monitor("grpc://expired-departure:9000");
+    Arc::get_mut(&mut monitor).unwrap().default_interval = Duration::from_secs(1);
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    let mut full = poll_with_slots(&[(0, 1000), (1, 1000), (2, 1000)], 3, 8);
+    full.dp_rank_count_unverified = true;
+    polled_at(&monitor, &w, t, full);
+    let mut live = pushed(1);
+    live.snapshot.max_running_requests = 4;
+    for (rank, ms) in [(1, 100), (2, 1025)] {
+        monitor.apply_pushed_load(&w, rank, &live, at(ms));
+        monitor.flush_pushed();
+    }
+    assert_eq!(w.max_running_requests(), Some(24));
+    monitor.apply_pushed_load(&w, 0, &live, at(1995));
+    monitor.apply_pushed_load(&w, 1, &live, at(2005));
+    let mut reply = poll_response(&[(0, 1000), (1, 1000)], 2, true);
+    reply.loads[1].is_placeholder = true;
+    polled_between(&monitor, &w, (at(2000), at(2010)), reply);
+    assert_eq!(w.max_running_requests(), Some(8));
+}
+
+#[tokio::test]
+async fn rank_width_a_cold_listing_cannot_erase_a_previous_exclusion() {
+    let (monitor, w) = rank_monitor("grpc://cold-exclusion:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    polled_at(&monitor, &w, at(1000), poll_with_slots(&[(0, 1000)], 1, 4));
+    let mut live = pushed(1);
+    live.snapshot.max_running_requests = 4;
+    monitor.apply_pushed_load(&w, 0, &live, at(1505));
+    let mut cold = poll_response(&[(0, 1000), (1, 1000), (2, 1000)], 3, true);
+    cold.loads[1].is_placeholder = true;
+    polled_between(&monitor, &w, (at(1500), at(1510)), cold);
+    assert_eq!(w.max_running_requests(), Some(4));
+    for rank in [0, 2] {
+        monitor.apply_pushed_load(&w, rank, &live, at(1995));
+    }
+    live.age = Duration::from_millis(1100);
+    live.snapshot.max_running_requests = 16;
+    monitor.apply_pushed_load(&w, 1, &live, at(1995));
+    let mut reply = poll_response(&[(0, 1000), (1, 1000)], 2, true);
+    reply.loads[1].is_placeholder = true;
+    polled_between(&monitor, &w, (at(2000), at(2010)), reply);
+    assert_eq!(w.max_running_requests(), Some(4));
+}
+
+/// A contradictory poll can cap admission even after both ranks push again.
+#[tokio::test]
+async fn rank_width_conflicting_membership_blocks_a_queued_window() {
+    let (monitor, w) = rank_monitor("grpc://conflicting-members:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    for rank in [0, 1] {
+        monitor.apply_pushed_load(&w, rank, &rank_push(2, 4), at(100));
+    }
+    monitor.flush_pushed();
+    assert_eq!(w.max_running_requests(), Some(8));
+    polled_at(&monitor, &w, at(1000), poll_response(&[(1, 0)], 1, false));
+    for rank in [0, 1] {
+        monitor.apply_pushed_load(&w, rank, &rank_push(2, 16), at(1030));
+    }
+    let mut response = poll_response(&[(0, 0), (1, 0)], 2, true);
+    response.loads[1].is_placeholder = true;
+    polled_between(&monitor, &w, (at(1050), at(1060)), response);
+    assert_eq!(w.max_running_requests(), Some(8));
+}
+
+/// Direct admission updates require a live owner and the full rank set.
+#[tokio::test]
+async fn rank_width_only_an_owned_complete_batch_can_supply_placeholder_limits() {
+    let (monitor, w) = rank_monitor("grpc://queued-owner:9000");
+    let candidate = |worker: &Arc<dyn Worker>, width| {
+        let mut load = poll_with_slots(&[(0, 0), (1, 0)], width, 4);
+        load.loads[1].is_placeholder = true;
+        monitor.floor_rank_count(worker, None, &mut load, 2, true);
+        assert!(!load.lists_every_rank());
+    };
+    let other = grpc_worker(w.url(), None);
+    let previous = other.max_running_requests();
+    candidate(&other, 2);
+    assert_eq!(other.max_running_requests(), previous);
+    let before = w.max_running_requests();
+    candidate(&w, 1);
+    assert_eq!(w.max_running_requests(), before);
+    candidate(&w, 2);
+    assert_eq!(w.max_running_requests(), Some(8));
+    polled_at(
+        &monitor,
+        &w,
+        Instant::now(),
+        poll_with_slots(&[(0, 1000), (1, 1000), (2, 1000)], 3, 8),
+    );
+    candidate(&w, 2);
+    assert_eq!(w.max_running_requests(), Some(24));
 }
