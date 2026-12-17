@@ -394,3 +394,68 @@ fn a_build_that_cannot_be_named_leaves_no_folder() {
     assert_eq!(fs::read_dir(out.join(BUILDS)).unwrap().count(), 0);
     assert!(out.join(CURRENT).join("kept").is_dir());
 }
+
+#[test]
+fn build_and_base_disable_incremental_compilation_even_when_repo_enables_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    repository(&repo);
+    fs::create_dir_all(repo.join(".cargo")).unwrap();
+    fs::write(
+        repo.join(".cargo/config.toml"),
+        "[build]\nincremental = true\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("build.rs"),
+        "fn main() {\n    println!(\"cargo:rerun-if-env-changed=CARGO_INCREMENTAL\");\n    \
+         println!(\"cargo:rustc-env=SEEN_CARGO_INCREMENTAL={}\", \
+         std::env::var(\"CARGO_INCREMENTAL\").unwrap_or_default());\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("benches/engine.rs"),
+        "fn main() {\n    println!(\"incremental={}\", env!(\"SEEN_CARGO_INCREMENTAL\"));\n}\n",
+    )
+    .unwrap();
+    git(
+        &repo,
+        &["add", ".cargo/config.toml", "build.rs", "benches/engine.rs"],
+    )
+    .unwrap();
+    let identity = [
+        "-c",
+        "user.name=a test",
+        "-c",
+        "user.email=test@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+    ];
+    let commit = [
+        "commit",
+        "-q",
+        "--no-verify",
+        "-m",
+        "record CARGO_INCREMENTAL",
+    ];
+    git(&repo, &[&identity[..], &commit[..]].concat()).unwrap();
+
+    let says = |side: &Side| {
+        let said = Command::new(side.program("engine")).output().unwrap();
+        String::from_utf8_lossy(&said.stdout).into_owned()
+    };
+
+    let head = dir.path().join("head");
+    let head_target = dir.path().join("head-target");
+    build_side(&repo, Some(&head_target), &head, &standing(&repo)).unwrap();
+    let side = Side::open("pr", &head).unwrap();
+    assert_eq!(says(&side), "incremental=0\n");
+
+    let base = dir.path().join("base");
+    let base_target = dir.path().join("base-target");
+    build_base(&repo, "HEAD", &base, Some(&base_target)).unwrap();
+    let side = Side::open("base", &base).unwrap();
+    assert_eq!(says(&side), "incremental=0\n");
+}
