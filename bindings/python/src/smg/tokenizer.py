@@ -116,10 +116,13 @@ class RenderedChat(TypedDict):
     after the header (inside the reasoning block the header opens, if it
     opens one). DeepSeek V4 in thinking mode writes no header before a
     continued message's text when an assistant message, or no message,
-    comes before it. ``continued_final_message`` says whether the renderer
-    kept the final message open itself, as ``continue_final_message`` asks.
-    ``warnings`` lists the rewrites SMG made to the request while rendering
-    it (see :class:`RenderWarning`).
+    comes before it. With no message, the tools the prompt lists or a
+    non-empty JSON schema still make one: SMG puts them on an empty system
+    message, and the header follows it whatever the request asked.
+    ``continued_final_message`` says whether the renderer kept the final
+    message open itself, as ``continue_final_message`` asks. ``warnings``
+    lists the rewrites SMG made to the request while rendering it (see
+    :class:`RenderWarning`).
     """
 
     text: str
@@ -563,10 +566,13 @@ class Tokenizer:
         itself is continued as SMG continues it: its text appended after the
         generation header, except for DeepSeek V4 in thinking mode, which
         writes no header before the text when an assistant message, or no
-        message, comes before it. The rewrites SMG makes while rendering are
-        issued as :class:`RenderWarning`. For renderers that encode segment by
-        segment, the ids are not the encode of the returned text;
-        :meth:`render_chat` says which.
+        message, comes before it. With no message, the tools the prompt lists
+        or a non-empty JSON schema still make one: SMG puts them on an empty
+        system message, and the header follows it whatever was asked. The
+        rewrites SMG makes while rendering are issued as
+        :class:`RenderWarning`. For renderers that encode segment by segment,
+        the ids are not the encode of the returned text; :meth:`render_chat`
+        says which.
         """
         for name, reason in _UNSUPPORTED_CHAT_ARGUMENTS.items():
             if name not in template_kwargs:

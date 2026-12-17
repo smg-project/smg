@@ -549,10 +549,13 @@ pub fn chat_reasoning_starts_in_rendered_prefill(
 /// after a final assistant message only when the request asks for it, as
 /// DeepSeek's API does, and in thinking mode none before a continued
 /// message's text when an assistant message, or no message, comes before
-/// it), and its prompt arms as before; a prompt rendered
-/// without the header (`add_generation_prompt: false`, honoured by the
-/// renderer, and no continued message) opens no `<think>`: the completion
-/// starts in content mode after the closed last message.
+/// it; with no message, the tools the prompt lists or a non-empty JSON
+/// schema still make one: the renderer puts them on an empty system
+/// message, and the header follows it whatever the request asked), and its
+/// prompt arms as before; a prompt rendered without the header
+/// (`add_generation_prompt: false`, honoured by the renderer, and no
+/// continued message) opens no `<think>`: the completion starts in content
+/// mode after the closed last message.
 pub fn chat_reasoning_starts_in_rendered_prefill_for(
     request: &ChatCompletionRequest,
     provider: ProviderProfile,
