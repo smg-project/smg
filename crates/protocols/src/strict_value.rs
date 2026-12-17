@@ -23,9 +23,7 @@ pub(crate) fn strict_entries<'de, A: MapAccess<'de>>(
 }
 
 /// The entries of an object, each value read by `read`, which is given the
-/// value's key. A repeated key is refused when it is met, before its value is
-/// read. One map slot per key, taken before the value is read and filled
-/// after.
+/// value's key. A repeated key is refused when it is met, before its value is read.
 pub(crate) fn entries_with<'de, A, F>(
     entries: &mut A,
     mut read: F,
@@ -54,8 +52,7 @@ where
 /// [`strict_entries`] refuses it. A walk over the keys met so far tells a
 /// repeat while they are few; past [`WALKED_KEYS`] a hashed set does, so no
 /// object makes the check quadratic. The entries start with room for eight,
-/// which holds most such objects in one allocation; the set is built only
-/// for an object that needs it.
+/// which holds most such objects in one allocation.
 pub(crate) fn strict_fields<'de, A: MapAccess<'de>>(
     entries: &mut A,
 ) -> Result<Vec<(String, Value)>, A::Error> {
@@ -152,9 +149,8 @@ impl<'de> Visitor<'de> for StrictValue {
 mod tests {
     use super::*;
 
-    /// The strict reader builds every accepted value as the plain value
-    /// reader does: the same scalars, the same key order, nested as deep as
-    /// the input goes.
+    /// The strict reader builds every accepted value as the plain value reader does: the same
+    /// scalars and key order, nested as deep as the input goes.
     #[test]
     fn the_strict_value_reader_builds_an_accepted_value_as_the_plain_reader_does() {
         let text = r#"{"z":1,"a":[true,null,-2,3.5,1e3,"s",{"y":{"x":[[]]},"b":{}}],"m":18446744073709551615}"#;
@@ -166,9 +162,8 @@ mod tests {
         assert_eq!(strict.to_string(), plain.to_string());
     }
 
-    /// The ordered reader keeps arrival order and refuses a repeated key:
-    /// among few keys (told by the walk), among many (by the hashed set)
-    /// and below the object's own keys.
+    /// The ordered reader keeps arrival order and refuses a repeated key: among few keys (the
+    /// walk), among many (the hashed set) and below the object's own keys.
     #[test]
     fn the_ordered_reader_keeps_arrival_order_and_refuses_a_repeated_key() {
         struct Fields;

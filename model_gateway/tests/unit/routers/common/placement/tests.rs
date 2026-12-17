@@ -1452,7 +1452,7 @@ fn a_supplied_documents_strict_pairing_forms_no_pair_of_an_unknown_transport() {
     assert!(!can_pair(smg_grand_central::document::Pairing::Strict));
 }
 
-fn registry_with(workers: &[(&str, ConnectionMode, RuntimeType)]) -> WorkerRegistry {
+pub(super) fn registry_with(workers: &[(&str, ConnectionMode, RuntimeType)]) -> WorkerRegistry {
     let typed: Vec<_> = workers
         .iter()
         .map(|(url, connection, runtime)| (*url, WorkerType::Regular, *connection, *runtime))
@@ -6117,6 +6117,12 @@ fn prefix_policies_of(
 fn hosted_ring_policies(
     settings: &crate::config::RouterConfig,
 ) -> (PolicyRegistry, PolicyRegistry) {
+    // The classic ring reads no load report, and no worker reports one
+    // here: no load limit stands.
+    let settings = &crate::config::RouterConfig {
+        worker_overload_protection: false,
+        ..settings.clone()
+    };
     let engine = PolicyRegistry::for_engine(
         settings.policy.clone(),
         settings.routing_key_override.clone(),
@@ -6922,6 +6928,7 @@ fn overridden_prefix_policies() -> (PolicyRegistry, PolicyRegistry) {
             enabled: true,
             ..Default::default()
         },
+        worker_overload_protection: false,
         ..Default::default()
     };
     let engine = PolicyRegistry::for_engine(
@@ -7249,11 +7256,11 @@ fn a_request_the_engine_places_observes_its_match_ratio() {
         let (went_back, cache_aware) = observed(cache_aware, inputs);
         assert!(went_back, "the prompt's next request goes to its worker");
         for series in [
-            "smg_cache_aware_match_ratio_bucket{le=\"0\"} 1",
-            "smg_cache_aware_match_ratio_bucket{le=\"0.9\"} 1",
-            "smg_cache_aware_match_ratio_bucket{le=\"1\"} 2",
-            "smg_cache_aware_match_ratio_sum 1",
-            "smg_cache_aware_match_ratio_count 2",
+            "smg_cache_aware_match_ratio_bucket{selection=\"engine\",le=\"0\"} 1",
+            "smg_cache_aware_match_ratio_bucket{selection=\"engine\",le=\"0.9\"} 1",
+            "smg_cache_aware_match_ratio_bucket{selection=\"engine\",le=\"1\"} 2",
+            "smg_cache_aware_match_ratio_sum{selection=\"engine\"} 1",
+            "smg_cache_aware_match_ratio_count{selection=\"engine\"} 2",
         ] {
             assert!(
                 cache_aware.iter().any(|line| line == series),
@@ -7335,11 +7342,11 @@ fn a_pair_the_engine_places_observes_its_prefills_match_ratio_once() {
     let (went_back, both) = observed("cache_aware", "cache_aware");
     assert!(went_back, "the prompt's next pair goes to its prefill");
     for series in [
-        "smg_cache_aware_match_ratio_bucket{le=\"0\"} 1",
-        "smg_cache_aware_match_ratio_bucket{le=\"0.9\"} 1",
-        "smg_cache_aware_match_ratio_bucket{le=\"1\"} 2",
-        "smg_cache_aware_match_ratio_sum 1",
-        "smg_cache_aware_match_ratio_count 2",
+        "smg_cache_aware_match_ratio_bucket{selection=\"engine\",le=\"0\"} 1",
+        "smg_cache_aware_match_ratio_bucket{selection=\"engine\",le=\"0.9\"} 1",
+        "smg_cache_aware_match_ratio_bucket{selection=\"engine\",le=\"1\"} 2",
+        "smg_cache_aware_match_ratio_sum{selection=\"engine\"} 1",
+        "smg_cache_aware_match_ratio_count{selection=\"engine\"} 2",
     ] {
         assert!(
             both.iter().any(|line| line == series),

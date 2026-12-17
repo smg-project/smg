@@ -234,6 +234,8 @@ impl EngineProtocol for TokenSpeedProtocol {
             active_kv_usage: None,
             num_resident_tokens: batch.num_resident_tokens,
             num_waiting_uncached_tokens: batch.num_waiting_uncached_tokens,
+            estimated_running_prefill_tokens: batch.estimated_running_prefill_tokens,
+            estimated_prefill_token_rate: batch.estimated_prefill_token_rate,
         });
         let outputs = batch.into_outputs()?;
         // TokenSpeed has no out-of-band finish channel: every finish is carried

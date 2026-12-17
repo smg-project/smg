@@ -7,13 +7,14 @@
 //! keyed single was sent last, the pages that list them, and the keys the
 //! table lets go. A pair's two sides have a module of their own.
 
+mod handed_back;
 mod lost_ends;
 mod pairs;
 
 use super::*;
 // The contract's pin, where the cases above this module name the standard
 // library's.
-use crate::service::proto::{Dispatched, Pick, Pin};
+use crate::service::proto::{completed, Dispatched, Pick, Pin};
 
 /// The first protocol version whose controller reads pages.
 const PAGED: u32 = 3;
@@ -404,7 +405,8 @@ async fn an_end_lost_with_a_queue_or_dropped_by_the_line_is_listed_no_more() {
     for lease in (100..).take(LINE) {
         link.queue_frame(gone(lease));
     }
-    assert_eq!(link.frames_dropped(), 1);
+    // The single's end 7 was handed back to the line ahead of 8: both are dropped.
+    assert_eq!(link.frames_dropped(), 2);
     assert_eq!(said(&link, PAGED), (0, Vec::new()));
     assert!(states_all(&link, PAGED), "the list is whole, and empty");
 }
@@ -418,9 +420,9 @@ fn a_report_that_finds_the_line_over_its_bound_panics() {
     let mut state = link.shared.state();
     let over = (0..)
         .take(LINE + 1)
-        .map(|lease| (Instant::now(), gone(lease)));
+        .map(|lease| (Instant::now(), gone(lease), false));
     state.line.extend(over);
-    state.wait(gone(u64::MAX));
+    state.wait(gone(u64::MAX), false);
 }
 
 /// Whether a frame's reader still takes the mark of the wait under `lease`
@@ -455,6 +457,40 @@ async fn the_end_of_a_lease_ends_the_wait_of_its_request() {
     peer.end_session().await;
     assert!(!taken_behind(&link, 10, &[completed(10)]));
     assert_eq!(said(&link, PAGED).0, 2, "the end in the line stays listed");
+}
+
+/// A cancelled end whose wait sent no byte states no time to a first token,
+/// put out or not yet: its client heard none, though its host read one.
+#[test]
+fn a_cancelled_end_whose_answer_sent_no_byte_states_no_first_token() {
+    let link = Link::idle();
+    held(&link, 4, 8);
+    let waits: Vec<_> = (1..=3)
+        .map(|lease| link.waits_put_out(lease).expect("the lease stands"))
+        .collect();
+    assert!(waits[0].put_out());
+    assert!(waits[1].first_byte());
+    // The third's wait stands at its end: neither put out nor sent.
+    for lease in 1..=4 {
+        link.queue_frame(gateway_frame::Frame::Completed(Completed {
+            lease_id: lease,
+            side: Side::Single.into(),
+            class: completed::Class::Cancelled.into(),
+            ttft_micros: 1500,
+            ..Completed::default()
+        }));
+    }
+    let stated: Vec<_> = link
+        .shared
+        .state()
+        .line
+        .iter()
+        .map(|(_, frame, _)| match frame {
+            gateway_frame::Frame::Completed(ended) => ended.ttft_micros,
+            _ => u32::MAX,
+        })
+        .collect();
+    assert_eq!(stated, [0, 1500, 0, 1500]);
 }
 
 /// The entries of `count` leases laid in the link's table as their askers'

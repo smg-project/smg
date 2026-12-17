@@ -174,8 +174,11 @@ impl PoolMembers {
         let mut find = || {
             let (found, woke) = self.load_limits_found(own, (model, phase), pool, loads, now);
             reopened = woke;
-            // What an encode request reads off its prefills' list.
-            self.keep_encoders_load_limit(&found);
+            // What an encode request reads off its prefills' list. An empty list may return before
+            // the lookup, so its answer is not kept.
+            if !self.workers.is_empty() {
+                self.keep_encoders_load_limit(&found);
+            }
             found
         };
         let (named, word) = self
@@ -211,6 +214,10 @@ impl PoolMembers {
         let Some((admission, every, labels)) = engine.admission_for(model, phase) else {
             return (None, false);
         };
+        // An empty pool has no verdicts. Only a scheduler needs its membership.
+        if self.workers.is_empty() && !admitted.schedules(admission) {
+            return (None, false);
+        }
         let Some(load_limits) = admitted.load_limits(admission, model) else {
             return (None, false);
         };
@@ -764,15 +771,20 @@ fn charge_at(
         Some(asker) => asker.ticket.and_then(|id| {
             let (.., named) = admitted.limited_of(at)?;
             let (tickets, model) = (&own.tickets, facts.model);
-            tickets.own_under(id, asker.gateway, named, model, pools)
+            let (under, filed_under) = tickets.own_under(id, asker.gateway, named, model, pools)?;
+            // No refund under a later term: a copy may have replaced the counters that charged it.
+            Some((under, filed_under == asker.minted_under))
         }),
         // The engine's own call: the turn of the ticket it carried.
         None => {
             let carried = late.and_then(Made::ticket);
-            carried.and_then(|ticket| own.tickets.turned_under(ticket.id, facts.model, pools))
+            let under =
+                carried.and_then(|ticket| own.tickets.turned_under(ticket.id, facts.model, pools));
+            under.map(|under| (under, true))
         }
     };
-    if let Some(under) = issued {
+    if let Some((under, this_term)) = issued {
+        let again = |gives| again(gives && this_term);
         return Ok(turned(under, Rooms::number(own.document), again));
     }
     let now_micros = own.clock.micros(now);
