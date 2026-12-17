@@ -226,22 +226,25 @@ impl Engine {
         self.dispatched_held(decode, target, Side::Decode, 0, present, || 0);
     }
 
-    /// Whether a controller's counts of sends take a single's send where its issue is told
-    /// ([`Self::single_issued`]): under a document that counts sends and whose admission states no
-    /// load limit. Such a limit books the request until its dispatch and ends the send its
-    /// dispatch counted at the request's end, so under one a single is counted at its dispatch.
+    /// Whether a controller's counts of sends take a single lease's send where its issue is told
+    /// ([`Self::single_issued`]): under a document that counts sends (`!sent_credits.is_empty()`)
+    /// and whose admission states no load limit (`!Self::ends_sends`). Any load limit, including a
+    /// report-only one, sets `ends_sends` so a later push to a send-reading limit trusts this
+    /// engine to have ended every send it counted; under one, a single is counted at its dispatch.
+    /// A rate-limit-only admission does not set `ends_sends` and keeps issue-time counting.
     #[cfg(feature = "controller")]
     #[inline]
     pub(crate) fn counts_issued_singles(&self) -> bool {
-        !self.sent_credits.is_empty() && !self.tells_load_limits()
+        !self.sent_credits.is_empty() && !self.ends_sends()
     }
 
-    /// The counts' part of a single's send on a controller's file, taken where its issue is told,
-    /// under a document that counts it there ([`Self::counts_issued_singles`]). Each count of sends
-    /// takes the send on `first`, the pick's first target, dated at the issue, by what `stated`
-    /// says that target holds of the prompt ([`Self::dispatched_held`]). A gateway's dispatch comes
-    /// back a round trip behind its answer, so the requests decided in between read the send in
-    /// the count, as they read a pair's decode ([`Self::decode_issued`]).
+    /// The counts' part of a single lease's send on a controller's file (a single request, or a
+    /// prefill or decode frame that stands alone under a non-pair plan), taken where its issue is
+    /// told under a document that counts it there ([`Self::counts_issued_singles`]). Each count of
+    /// sends takes the send on `first`, the pick's first target, dated at the issue, by what
+    /// `stated` says that target holds of the prompt ([`Self::dispatched_held`]). A gateway's
+    /// dispatch comes back a round trip behind its answer, so the requests decided in between read
+    /// the send in the count, as they read a pair's decode ([`Self::decode_issued`]).
     ///
     /// The send's dispatch to that target then tells the counts nothing
     /// ([`lease_events::single`](crate::engine::lease_events::single)); one to another target is

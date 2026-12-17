@@ -588,8 +588,8 @@ The first token's 99th percentile read 20 to 35 percent above llm-d's at 4 to 16
 | Is sent to another target than its pick's first | is counted there | is counted there too, and its issue counts on until the first target's next report |
 | Is issued and never sent | is not counted | counts until its worker's next report or the count's time limit, as a pair's decode does |
 
-The turn holds under a document whose admission states no load limit.
-Such a limit books the request until its dispatch and ends at the request's end what its dispatch counted, so under one a single stays under (a).
+The turn holds under a document whose admission states no load limit (including a report-only one, which still tracks send ends across policy transitions; a rate-limit-only admission keeps issue-time counting).
+A prefill or decode frame that stands alone under a plan that pairs no side of its phase carries a single's lease and follows the same rule (if a host holds a standalone decode across prefill, it behaves as a pair's decode does).
 A request placed in the gateway's own process stays under (a) as well: its guard tells the dispatch where the guard is made, with no round trip.
 A pair's prefill and an encode side stay under (a).
 

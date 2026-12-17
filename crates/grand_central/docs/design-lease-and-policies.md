@@ -161,7 +161,7 @@ What an event does:
 A count of sends takes a send at its dispatch.
 A pair's decode it takes earlier, where the side's issue is told: with its prefill at the pair's first decision, or at its decode call (Decision 16).
 A host can pick a pair's decode and send it one prefill later, and the pairs decided meanwhile read that decode in the count.
-A controller's single it takes where the single is issued too, under a document whose admission states no load limit (Decision 16).
+A controller's single it takes where the single is issued too, under a document whose admission states no load limit (Decision 16); a prefill or decode frame that stands alone under a non-pair plan carries a single's lease and follows the same rule.
 The gateway tells that dispatch a round trip behind the answer, and the requests decided meanwhile read the single in the count.
 The single's dispatch to its pick's first target then counts nothing: the lease's record says its issue was counted.
 A decode that stood chosen is counted at its dispatch, and so is one sent to another target than its pick's first; so is a single sent to another target.

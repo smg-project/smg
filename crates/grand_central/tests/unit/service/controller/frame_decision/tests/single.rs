@@ -329,7 +329,7 @@ fn a_decision_whose_world_a_generation_replaced_is_decided_and_filed_under_its_w
         store.apply(next).expect("a later generation");
         let decided = decide(&store, world, &objects, &taken, &mut frames, &loads, &own);
         let (decision, booked) = decided.expect("the engine decides");
-        let filed = issue(&store, world, &taken, 1, &decision, booked);
+        let filed = issue(&store, world, &objects, &taken, 1, &decision, booked);
         let lease = filed.expect("the store files it");
         (decision, lease.expect("a pick's lease"))
     });
@@ -565,7 +565,7 @@ fn a_pick_of_no_member_meets_the_stores_word_on_its_term_first() {
             let decided = decide(&store, world, &objects, &taken, &mut frames, &loads, &own);
             let (decision, booked) = decided.expect("the engine decides");
             assert_eq!(first(&decision), Some(worker), "its one worker");
-            issue(&store, world, &taken, term, &decision, booked).err()
+            issue(&store, world, &objects, &taken, term, &decision, booked).err()
         })
     };
     let behind = Some(LeaseRefused::Unminted { lease: 1, store: 2 });
@@ -603,7 +603,7 @@ fn a_pick_under_a_world_that_lists_its_worker_is_filed_behind_the_rows_leave() {
         assert!(world.lists(worker), "the decision's world");
         assert!(!store.lists(worker), "the store lists it");
         assert_eq!(load_of(&objects, worker), 0, "a lease books the count");
-        issue(&store, world, &taken, 1, &decision, booked)
+        issue(&store, world, &objects, &taken, 1, &decision, booked)
     });
     let lease = filed.expect("the store files it").expect("a pick's lease");
     assert_eq!(lease.booked, worker);
@@ -691,7 +691,7 @@ fn a_served_send_to_a_holder_counts_the_prompt_left_to_prefill_under_the_credit(
             let decided = decide(&store, world, &objects, &taken, &mut frames, &loads, &own);
             let (decision, booked) = decided.expect("the engine decides");
             let stated = decision.pick().expect("a pick over a ready list").overlap();
-            let filed = issue(&store, world, &taken, 1, &decision, booked);
+            let filed = issue(&store, world, &objects, &taken, 1, &decision, booked);
             let lease = filed.expect("the store files it");
             (stated, lease.expect("a pick's lease"))
         });
@@ -781,7 +781,7 @@ fn filed_at(store: &MemoryStore, objects: &Objects<Members>, id: u8, now: Instan
     store.deciding(|world| {
         let decided = decide(store, world, objects, &taken, &mut frames, &loads, &own);
         let (decision, booked) = decided.expect("the engine decides");
-        let filed = issue(store, world, &taken, 1, &decision, booked);
+        let filed = issue(store, world, objects, &taken, 1, &decision, booked);
         filed.expect("the store files it").expect("a pick's lease")
     })
 }
@@ -924,6 +924,140 @@ fn a_served_single_that_is_never_sent_counts_until_its_workers_next_report() {
         CreditedDispatches::default(),
         "a report sampled at the issue ends it"
     );
+}
+
+/// A resize keeps the worker's id while replacing its DP rank; an issue counted behind that resize
+/// must not recreate the old rank's credit row.
+#[test]
+fn a_single_issued_behind_a_resize_does_not_recreate_the_old_ranks_credit_row() {
+    use crate::{
+        service::controller::decision_slots::tests::written_ready,
+        store::{MembershipChange, Registrant, WorkerFacts},
+    };
+
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(crediting(false))
+        .expect("above the unbound start");
+    let facts = WorkerFacts {
+        key: "http://dp0:8000".to_owned(),
+        engine: "http://dp0:8000".to_owned(),
+        incarnation: 1,
+        role: Role::Single,
+        wire_modes: WireModes::HTTP,
+        models: vec![BOOKED.to_owned()],
+        dp_size: 2,
+        dp_rank: 1,
+        max_running: Some(4),
+        ..WorkerFacts::default()
+    };
+    let worker = written_ready(&store, &objects, facts.clone());
+    MemoryStore::set_term(&store, 1);
+
+    let now = Instant::now();
+    let request = Checked::new(frame_for(BOOKED, 1, 1)).expect("a frame the record holds");
+    let taken = taken_at(&request, GATEWAY, (now, now), None);
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+    let loads = Arc::new(LoadSnapshot::default());
+    let lease = store.deciding(|world| {
+        let decided = decide(&store, world, &objects, &taken, &mut frames, &loads, &own);
+        let (decision, booked) = decided.expect("the engine decides");
+        let picked = decision
+            .pick()
+            .expect("a pick")
+            .targets
+            .first()
+            .expect("a target");
+        assert_eq!((picked.id, picked.dp_rank), (worker, 1));
+
+        let resized = WorkerFacts {
+            dp_size: 1,
+            dp_rank: 0,
+            ..facts
+        };
+        let change = objects.upsert(&store, resized, Registrant::Control);
+        assert_eq!(change, Some(MembershipChange::Resized { id: worker }));
+        assert!(store.lists(worker), "the id still stands in the store");
+        assert!(!objects.lists_rank(worker, 1), "the old rank left");
+        assert!(objects.lists_rank(worker, 0), "the new rank stands");
+
+        issue(&store, world, &objects, &taken, 1, &decision, booked)
+            .expect("the store files it")
+            .expect("a pick's lease")
+    });
+    assert_eq!(lease.booked, worker);
+    let stale_rank = Candidate {
+        id: worker,
+        dp_rank: 1,
+        ..Candidate::default()
+    };
+    assert_eq!(
+        read_at(&store, &stale_rank, 0).requests,
+        0,
+        "a resize keeps the old rank out of the credit tally"
+    );
+}
+
+/// Under a plan that pairs no side, a prefill or decode frame that stands alone carries a single's
+/// lease, is counted at its issue, and its dispatch to target 0 adds nothing.
+#[test]
+fn a_standalone_prefill_or_decode_frame_is_counted_at_its_issue_and_not_again_at_dispatch() {
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(crediting(false))
+        .expect("above the unbound start");
+    let prefill = ready(
+        &store,
+        &objects,
+        "p0",
+        BOOKED,
+        Role::Prefill,
+        WireModes::HTTP,
+    );
+    let decode = ready(
+        &store,
+        &objects,
+        "d0",
+        BOOKED,
+        Role::Decode,
+        WireModes::HTTP,
+    );
+    MemoryStore::set_term(&store, 1);
+    let hand = open(&store, GATEWAY);
+    let now = Instant::now();
+    let loads = Arc::new(LoadSnapshot::default());
+
+    for (n, (phase, expected)) in (1u8..).zip([
+        (proto::Phase::Prefill, prefill),
+        (proto::Phase::Decode, decode),
+    ]) {
+        let mut frame = frame_for(BOOKED, n, u64::from(n));
+        frame.facts.as_mut().expect("facts").phase = phase.into();
+        let request = Checked::new(frame).expect("a valid frame");
+        let taken = taken_at(&request, GATEWAY, (now, now), None);
+        let (mut frames, own) = (FrameBuffers::default(), Part::default());
+        let lease = store.deciding(|world| {
+            let decided = decide_alone(&store, world, &objects, &taken, &mut frames, &loads, &own);
+            let (decision, booked) = decided.expect("the engine decides");
+            issue(&store, world, &objects, &taken, 1, &decision, booked)
+                .expect("the store files it")
+                .expect("a pick's lease")
+        });
+        assert_eq!(lease.booked, expected, "{phase:?}");
+        let record = store.get(GATEWAY, lease.id).expect("on file");
+        assert!(record.picked.issue_counted(), "{phase:?}: counted at issue");
+        assert_eq!(sent_requests(&store, expected), 1, "{phase:?}: at issue");
+
+        let word = sent(&lease, proto::Side::Single, 0);
+        lifecycle::dispatched(&store, &hand, &word, now).expect("the frame reads");
+        assert_eq!(
+            sent_requests(&store, expected),
+            1,
+            "{phase:?}: dispatch adds nothing"
+        );
+    }
 }
 
 /// The controller disables per-profile holder rows even if the supplied catalog allows them.

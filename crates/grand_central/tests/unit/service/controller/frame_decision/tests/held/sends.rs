@@ -100,6 +100,106 @@ fn a_single_under_a_load_limit_is_counted_at_its_dispatch_and_not_at_its_issue()
     assert_eq!(swept(store), (vec![1.0], 0), "sent at its dispatch");
 }
 
+/// A report-only load limit still sets `ends_sends()`, so counting a single at its issue would
+/// leave an un-ended credit behind a release that a later `sent.requests` limit inherits as live.
+#[test]
+fn a_report_only_load_limit_counts_a_single_at_its_dispatch_and_leaves_no_credit_behind_a_release()
+{
+    let mut first = PolicySpec::preset("least_load").expect("a preset");
+    first.generation = 1;
+    let admission = serde_json::json!({
+        "share": 1.0,
+        "load_limits": { "single": [{ "limit": 10, "metrics": [{ "name": "load.queued" }] }] }
+    });
+    first.admissions.insert(
+        "batch".to_owned(),
+        serde_json::from_value(admission).expect("a well-formed admission"),
+    );
+    first.bindings[0].admission = Some("batch".to_owned());
+    let catalog = Controller::served_catalog(StageRegistry::builtin());
+    let bed = bed_of(staged(&first, &catalog));
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+
+    let lease = filed(&bed, 1, 1)
+        .expect("the store files the lease")
+        .expect("a pick");
+    let record = store.get(GATEWAY, lease.id).expect("the lease is on file");
+    let sent_at_issue = store.deciding(|world| {
+        let count = &world.spec().engine().sent_credits[0];
+        let row = Candidate {
+            id: lease.booked,
+            ..Candidate::default()
+        };
+        count.read(&RequestFacts::default(), &row).requests
+    });
+    lifecycle::released(store, &hand, &a_released(lease.id.0)).expect("the frame reads");
+
+    let mut next = PolicySpec::preset("least_load").expect("a preset");
+    next.generation = 2;
+    let sends =
+        serde_json::json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
+    store
+        .apply(holding_with(next, sends, StageRegistry::builtin()))
+        .expect("generation 2 applies");
+    // One request on generation 2 registers the pool with the new load limit; releasing it unsent
+    // leaves zero live sends unless generation 1's released single leaked an un-ended credit.
+    let probe = filed(&bed, 2, 1)
+        .expect("the store files the lease")
+        .expect("a pick");
+    lifecycle::released(store, &hand, &a_released(probe.id.0)).expect("the frame reads");
+    let after_push = swept(store);
+    assert_eq!(
+        (record.picked.issue_counted(), sent_at_issue, after_push),
+        (false, 0, (vec![0.0], 0)),
+        "a report-only load limit counts at dispatch and leaves no credit behind a release"
+    );
+}
+
+/// A rate-limit-only admission states no load limit (`!ends_sends()`), so singles stay counted at
+/// their issue and a dispatch to target 0 adds nothing.
+#[test]
+fn a_rate_limit_only_admission_still_counts_a_single_at_its_issue() {
+    let mut document = PolicySpec::preset("least_load").expect("a preset");
+    document.generation = 1;
+    let admission = serde_json::json!({
+        "share": 1.0,
+        "rate_limits": [{ "by": "admission", "requests_per_minute": 60, "mode": "enforce" }]
+    });
+    document.admissions.insert(
+        "batch".to_owned(),
+        serde_json::from_value(admission).expect("a well-formed admission"),
+    );
+    document.bindings[0].admission = Some("batch".to_owned());
+    let catalog = Controller::served_catalog(StageRegistry::builtin());
+    let bed = bed_of(staged(&document, &catalog));
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+
+    let lease = filed(&bed, 1, 1)
+        .expect("the store files the lease")
+        .expect("a pick");
+    let record = store.get(GATEWAY, lease.id).expect("the lease is on file");
+    assert!(
+        record.picked.issue_counted(),
+        "rate-limit-only admission still counts singles at issue"
+    );
+    let sent_on = |worker| {
+        store.deciding(|world| {
+            let count = &world.spec().engine().sent_credits[0];
+            let row = Candidate {
+                id: worker,
+                ..Candidate::default()
+            };
+            count.read(&RequestFacts::default(), &row).requests
+        })
+    };
+    assert_eq!(sent_on(lease.booked), 1, "counted at issue");
+    lifecycle::dispatched(store, &hand, &a_dispatched(lease.id.0), Instant::now())
+        .expect("the frame reads");
+    assert_eq!(sent_on(lease.booked), 1, "dispatch adds nothing");
+}
+
 #[test]
 fn a_release_ends_a_send_only_behind_its_dispatch() {
     let bed = two_sends_per_worker();

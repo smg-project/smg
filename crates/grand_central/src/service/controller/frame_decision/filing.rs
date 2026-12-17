@@ -27,6 +27,7 @@ use crate::{
         StoreSnapshot,
     },
     tracking::lease::{Lease, LeaseId, LeaseKind, Side},
+    worker_host::{Members, Objects},
 };
 
 /// The record of the lease a pick asks on `side`: a credit on its first target, dated on the
@@ -97,6 +98,7 @@ fn record_of(
 /// - Under a document whose admission states no load limit, the counts of sends take a pick their
 ///   stages hear in the hold that files it, ahead of every stage ([`Engine::single_issued`]), and
 ///   the record says so ([`PickRecord::issue_counted`]): its dispatch to that target counts nothing.
+///   This covers single requests and standalone prefill or decode frames filed as single leases.
 /// - An admission's booking, and under a limit of tokens the word of the charge (every pick asks
 ///   for one), stand under the lease's number from the filing on ([`refiled`]).
 /// - A pick the decision's world lists is filed with no further test, whatever a leave wrote since;
@@ -111,6 +113,7 @@ fn record_of(
 pub(crate) fn issue(
     store: &MemoryStore,
     world: &StoreSnapshot,
+    objects: &Objects<Members>,
     taken: &DecisionCall<'_, Checked>,
     term: u64,
     decision: &Decision,
@@ -154,13 +157,14 @@ pub(crate) fn issue(
             if counted {
                 // The counts first, ahead of every stage, as for a pair's decode: a stage that
                 // unwinds below leaves the send counted. A rank they do not know is entered only
-                // where the standing world lists the worker: not behind a removal.
+                // where the holder still lists the worker at that rank: not behind a removal or
+                // resize.
                 let target = Target {
                     id: first.id,
                     dp_rank: first.dp_rank,
                     ..Target::default()
                 };
-                let listed = || store.lists(first.id);
+                let listed = || objects.lists_rank(first.id, first.dp_rank);
                 let held = || lease_events::holding(decision, lease);
                 stages.single_issued(lease, &target, listed, held);
             }
@@ -312,6 +316,7 @@ fn no_member(store: &MemoryStore, term: u64) -> LeaseRefused {
 pub(crate) fn issue_pair(
     store: &MemoryStore,
     world: &StoreSnapshot,
+    objects: &Objects<Members>,
     taken: &DecisionCall<'_, Checked>,
     term: u64,
     decision: &Decision,
@@ -379,7 +384,8 @@ pub(crate) fn issue_pair(
     });
     // Each side's issue is told where its word as filed says its stages hear. The counts of sends
     // take a decode side there, ahead of the stages ([`Engine::decode_issued`]), and enter a rank
-    // they do not know only where the standing world lists the worker: not behind a removal.
+    // they do not know only where the holder still lists the worker at that rank: not behind a
+    // removal or resize.
     let (prefill_untold, decode_untold) = (record.untold, side.untold);
     // What is kept for the filing is read as for a single's pick ([`issue`]).
     let booked = pick.targets.booked();
@@ -404,7 +410,9 @@ pub(crate) fn issue_pair(
         }
         if lease.side == Side::Decode {
             if let Some(target) = lease_events::decode_target(decision) {
-                stages.decode_issued(lease, &target, || store.lists(target.id));
+                stages.decode_issued(lease, &target, || {
+                    objects.lists_rank(target.id, target.dp_rank)
+                });
                 if booked {
                     // The counts of sends hold the decode from here, so its part of the booking
                     // ends behind them: a load limit reads it twice for an instant, never in
@@ -476,6 +484,7 @@ fn filed_decode(
 pub(crate) fn issue_decode(
     store: &MemoryStore,
     world: &StoreSnapshot,
+    objects: &Objects<Members>,
     taken: &DecisionCall<'_, Checked>,
     lease: LeaseId,
     decision: &Decision,
@@ -523,7 +532,9 @@ pub(crate) fn issue_decode(
                 ..*lease
             };
             let counts = world.spec().engine();
-            counts.decode_issued(&issued, &target, || store.lists(target.id));
+            counts.decode_issued(&issued, &target, || {
+                objects.lists_rank(target.id, target.dp_rank)
+            });
         }
         let Some(engine) = issuing(world, lease) else {
             return;

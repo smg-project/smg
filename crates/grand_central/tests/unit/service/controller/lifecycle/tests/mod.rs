@@ -1540,6 +1540,11 @@ fn a_single_filed_again_is_counted_at_the_dispatch_that_filed_it_whatever_its_is
         1,
         "counted at the dispatch that filed it"
     );
+    let refiled = store.get(A, LeaseId(1)).expect("refiled on file");
+    assert!(
+        !refiled.picked.issue_counted(),
+        "a record filed again behind its deadline clears issue_counted"
+    );
 }
 
 /// Transfer counts by profile name only after the store accepts the generation.
