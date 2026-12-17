@@ -222,6 +222,20 @@ impl History {
         Ok(self.batches(skip))
     }
 
+    /// The batches after `cursor` when the window has every one of them: no
+    /// hole after `cursor` (holes at or before it do not matter).
+    pub(crate) fn whole_after(&self, cursor: u64) -> Option<Vec<EncodedBatch>> {
+        let batches = self.after(cursor).ok()?;
+        let skip = (cursor + 1 - self.first) as usize;
+        let hole = self.holes > 0
+            && self
+                .entries
+                .iter()
+                .skip(skip)
+                .any(|entry| matches!(entry, Entry::Lost));
+        (!hole).then_some(batches)
+    }
+
     /// Every batch in the window, holes skipped.
     pub(crate) fn all(&self) -> Vec<EncodedBatch> {
         self.batches(0)
