@@ -1782,3 +1782,118 @@ fn an_encode_request_behind_a_pair_at_rest_reads_every_worker_object() {
         assert_eq!(counts_read(), [1, 1, 1], "every object is read");
     }
 }
+
+/// Encode decisions stamp session_hit on prefill, decode, and encode rows and clear kept
+/// prefill/decode buffers so later decisions on the same thread do not inherit stale hits.
+#[test]
+fn encode_session_hit_stamps_all_three_sides_and_clears_kept_rows() {
+    use crate::{
+        document::spec::{Assignment, Recovery, RulePlaced},
+        engine::{records::worker_id, sticky_sessions::SessionRule},
+    };
+
+    let json = serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "view": {
+            "routing_key": { "sources": [{ "header": "x-session-id" }] }
+        },
+        "profiles": {
+            "weighted": {
+                "filter": ["healthy"],
+                "score": [
+                    { "session-affinity": { "weight": 3.0 } },
+                    { "least-requests": { "weight": 1.0 } }
+                ],
+                "pick": "best"
+            }
+        },
+        "bindings": [
+            {
+                "match": { "model": "*" },
+                "plan": "epd",
+                "profile": {
+                    "encode": "weighted",
+                    "prefill": "weighted",
+                    "decode": "weighted"
+                }
+            }
+        ]
+    });
+    let doc: PolicySpec = serde_json::from_value(json).expect("epd affinity spec parses");
+    let spec = AppliedSpec::validate(&doc).expect("epd affinity spec validates");
+    let host = Host::under(spec, 2, 2, 2);
+
+    let rule = SessionRule {
+        assignment: Assignment::Delegate,
+        inflight_cap: 0,
+        ttl_micros: None,
+        sweep_micros: 0,
+        recovery: Recovery::Latest,
+        rule_placed: RulePlaced::Told,
+        sides: Default::default(),
+    };
+    let own = host.engine.loaded();
+    let table = own.document.spec.engine().sessions();
+    for (phase, list, place) in [
+        (Phase::Prefill, 0, 0),
+        (Phase::Decode, 1, 1),
+        (Phase::Encode, 2, 0),
+    ] {
+        let f = RequestFacts {
+            model: "model-a",
+            phase,
+            session_key: Identity::plain("talk-1"),
+            ..RequestFacts::default()
+        };
+        let _ = table.claim(
+            f.session(),
+            [WorkerId(0); 2],
+            worker_id(host.worker(list, place).as_ref()),
+            0,
+            &rule,
+        );
+        host.worker(list, place).increment_load();
+    }
+
+    let said = (&[of(1), of(1)][..], &[1, 1][..]);
+    let keys = [Identity::plain("item-a")];
+    let items = EncodeItems {
+        keys: &keys,
+        ..EncodeItems::default()
+    };
+    let now = Instant::now();
+    let mut placed = EncodePlaced::new();
+    let mut decide = |key: Option<&str>| {
+        placed.clear();
+        let lists = host.lists(said);
+        let mut request = Request {
+            id: b"",
+            facts: RequestFacts {
+                model: "model-a",
+                phase: Phase::Prefill,
+                session_key: key.map_or(Identity::NONE, Identity::plain),
+                seed: 1,
+                ..RequestFacts::default()
+            },
+            constraints: Constraints::default(),
+        };
+        let decision = lists.decide(&host.engine, None, now, &mut request, items, &mut placed);
+        let prefill = decision
+            .pick()
+            .and_then(|pick| pick.targets.first())
+            .map(|target| target.position as usize)
+            .expect("prefill picked");
+        let decode = decode_of(&decision).expect("decode picked");
+        let encoder = placed.encoders()[0].position as usize;
+        (prefill, decode, encoder)
+    };
+
+    // Keyed request favors loaded pinned workers: prefill 0, decode 1, encode 0.
+    assert_eq!(decide(Some("talk-1")), (0, 1, 0));
+    // Unkeyed request on the same thread picks idle workers: prefill 1, decode 0, encode 1.
+    assert_eq!(decide(None), (1, 0, 1));
+    // Repeat keyed then another key on the same thread.
+    assert_eq!(decide(Some("talk-1")), (0, 1, 0));
+    assert_eq!(decide(Some("talk-2")), (1, 0, 1));
+}

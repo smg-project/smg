@@ -178,7 +178,7 @@ fn decide_body<const APART: bool, const FOUND: bool, const HIT: bool>(
                     engine,
                     facts,
                     facts.phase,
-                    cx.stalled,
+                    cx,
                     rows,
                 ))
                 .rows_mut()

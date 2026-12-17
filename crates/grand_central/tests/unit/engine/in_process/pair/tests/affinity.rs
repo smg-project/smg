@@ -1152,3 +1152,96 @@ fn the_decode_asked_again_writes_by_the_word_of_the_pair_that_holds_it() {
     });
     assert_eq!(recorded, [0]);
 }
+
+/// Pair decisions stamp distinct prefill and decode session hits and clear both kept buffers
+/// on return so subsequent decisions on the same thread do not inherit the previous key's hit.
+#[test]
+fn pair_session_hit_stamps_both_sides_and_clears_kept_rows() {
+    let json = serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "view": {
+            "routing_key": { "sources": [{ "header": "x-session-id" }] }
+        },
+        "profiles": {
+            "weighted": {
+                "filter": ["healthy"],
+                "score": [
+                    { "session-affinity": { "weight": 3.0 } },
+                    { "least-requests": { "weight": 1.0 } }
+                ],
+                "pick": "best"
+            }
+        },
+        "bindings": [
+            {
+                "match": { "model": "*" },
+                "plan": "pd-pair",
+                "profile": { "prefill": "weighted", "decode": "weighted" }
+            }
+        ]
+    });
+    let doc: PolicySpec = serde_json::from_value(json).expect("pair affinity spec parses");
+    let spec = AppliedSpec::validate(&doc).expect("pair affinity spec validates");
+    let host = Host::under((spec, Arc::default()), 2, 2);
+    let classes = every(2, 2);
+    let now = Instant::now();
+
+    let rule = SessionRule {
+        assignment: Assignment::Delegate,
+        inflight_cap: 0,
+        ttl_micros: None,
+        sweep_micros: 0,
+        recovery: Recovery::Latest,
+        rule_placed: RulePlaced::Told,
+        sides: Default::default(),
+    };
+    let own = host.engine.loaded();
+    let table = own.document.spec.engine().sessions();
+    let prefill_facts = RequestFacts {
+        phase: Phase::Prefill,
+        session_key: Identity::plain("talk-1"),
+        ..facts()
+    };
+    let decode_facts = RequestFacts {
+        phase: Phase::Decode,
+        ..prefill_facts
+    };
+    let _ = table.claim(
+        prefill_facts.session(),
+        [WorkerId(0); 2],
+        worker_id(host.prefills[0].as_ref()),
+        0,
+        &rule,
+    );
+    let _ = table.claim(
+        decode_facts.session(),
+        [WorkerId(0); 2],
+        worker_id(host.decodes[1].as_ref()),
+        0,
+        &rule,
+    );
+
+    // Load the pinned workers (prefill 0, decode 1) while prefill 1 and decode 0 stay idle.
+    host.prefills[0].increment_load();
+    host.decodes[1].increment_load();
+
+    let decide = |key: Option<&str>| {
+        let Asks(mut request, lists, _) = host.asks(&classes, false);
+        request.facts = RequestFacts {
+            seed: 1,
+            session_key: key.map_or(Identity::NONE, Identity::plain),
+            ..facts()
+        };
+        let decision = lists.decide(&host.engine, None, now, &mut request, None);
+        host.picked(&decision)
+    };
+
+    // Keyed request favors loaded pinned prefill 0 and loaded pinned decode 1.
+    assert_eq!(decide(Some("talk-1")), (0, 1));
+    // Unkeyed request on the same thread must not inherit either kept row's session_hit.
+    assert_eq!(decide(None), (1, 0));
+    // Repeat keyed then another key on the same thread.
+    assert_eq!(decide(Some("talk-1")), (0, 1));
+    assert_eq!(decide(Some("talk-2")), (1, 0));
+}

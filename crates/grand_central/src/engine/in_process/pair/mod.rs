@@ -1027,22 +1027,17 @@ impl<'a> PairLists<'a> {
             };
             let unmet = [prefill_side.unmet, decode_side.unmet];
             if engine.reads_session_hit() && !facts.session_key.is_none() {
-                let prefill_stalled = if prefill_side.stalled.is_empty() {
-                    cx.stalled
-                } else {
-                    prefill_side.stalled
+                let unstated = Beside::unstated(cx);
+                let [prefill_cx, decode_cx] = match stated {
+                    Some([prefill_cx, decode_cx]) => [prefill_cx, decode_cx],
+                    None => [&unstated, &unstated],
                 };
-                let decode_stalled = if decode_side.stalled.is_empty() {
-                    cx.stalled
-                } else {
-                    decode_side.stalled
-                };
-                let prefill_arg = held.is_none().then_some((prefill_records, prefill_stalled));
+                let prefill_arg = held.is_none().then_some((prefill_records, prefill_cx));
                 buffers.session_hits = stamp_pair_hits(
                     engine,
                     facts,
                     prefill_arg,
-                    (decode_records, decode_stalled),
+                    (decode_records, decode_cx),
                     prefills,
                     decodes,
                 );
@@ -1319,27 +1314,31 @@ pub(super) struct Buffers {
     pub(super) session_hits: [Option<NonZeroU32>; 2],
 }
 
+/// Stamps `Candidate::session_hit` on prefill (when deciding both sides) and decode rows,
+/// returning each side's stamped place (+1) for cleanup by [`clearing_session_hits`].
 #[cold]
 #[inline(never)]
 pub(super) fn stamp_pair_hits(
     engine: &Engine,
     facts: &RequestFacts<'_>,
-    prefill_side: Option<(&PoolRecords, &[u32])>,
-    (decode_records, decode_stalled): (&PoolRecords, &[u32]),
+    prefill_side: Option<(&PoolRecords, &Constraints<'_>)>,
+    (decode_records, decode_cx): (&PoolRecords, &Constraints<'_>),
     prefills: &mut [Candidate],
     decodes: &mut [Candidate],
 ) -> [Option<NonZeroU32>; 2] {
     let prefill_hit = prefill_side
-        .and_then(|(pool, stalled)| {
-            pool.stamp_session_hit_fresh(engine, facts, Phase::Prefill, stalled, prefills)
+        .and_then(|(pool, cx)| {
+            pool.stamp_session_hit_fresh(engine, facts, Phase::Prefill, cx, prefills)
         })
         .and_then(|place| NonZeroU32::new(place.saturating_add(1)));
     let decode_hit = decode_records
-        .stamp_session_hit_fresh(engine, facts, Phase::Decode, decode_stalled, decodes)
+        .stamp_session_hit_fresh(engine, facts, Phase::Decode, decode_cx, decodes)
         .and_then(|place| NonZeroU32::new(place.saturating_add(1)));
     [prefill_hit, decode_hit]
 }
 
+/// Runs `run` and clears any stamped `Candidate::session_hit` bits recorded in
+/// `buffers.session_hits` on both normal return and unwind.
 #[cold]
 #[inline(never)]
 pub(super) fn clearing_session_hits(buffers: &mut Buffers, run: impl FnOnce(&mut Buffers)) {

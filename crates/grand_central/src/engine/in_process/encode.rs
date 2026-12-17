@@ -722,18 +722,19 @@ impl EncodeLists<'_> {
             // so the two hold the list by a cell.
             let placed = RefCell::new(&mut *placed);
             if spec.engine().reads_session_hit() && !facts.session_key.is_none() {
+                // Encoder rows come from PoolRecords::write (copied whole each decision), so no clear is needed.
                 let _ = records.stamp_session_hit_fresh(
                     spec.engine(),
                     facts,
                     Phase::Encode,
-                    encode_cx.stalled,
+                    encode_cx,
                     rows,
                 );
                 buffers.session_hits = stamp_pair_hits(
                     spec.engine(),
                     facts,
-                    Some((prefill_records, prefill_cx.stalled)),
-                    (decode_records, decode_cx.stalled),
+                    Some((prefill_records, prefill_cx)),
+                    (decode_records, decode_cx),
                     prefills,
                     decodes,
                 );

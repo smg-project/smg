@@ -11098,13 +11098,15 @@ impl Engine {
         self.front_rows.aged()
     }
 
+    /// Whether any profile, plugin, or non-stock stage table may read
+    /// `Candidate::session_hit`.
     #[cfg(feature = "in-process")]
     #[inline(always)]
     pub(crate) const fn reads_session_hit(&self) -> bool {
         self.front_rows.session_hit()
     }
 
-    /// The two words a front's own decision keeps of a row, as the engine
+    /// The three words a front's own decision keeps of a row, as the engine
     /// holds them ready: one load where its reads are made
     /// (`Live::of_front`), in the place of the load of the needs' word.
     #[cfg(feature = "in-process")]
@@ -11116,7 +11118,9 @@ impl Engine {
     /// Says a front's words on a row again behind each write of the needs.
     #[cfg(feature = "in-process")]
     fn rows_said(&mut self, aged: bool) {
-        let session_hit = aged
+        // Hand-built engines (`None`) and non-stock stage tables (host stages or plugins)
+        // may read `Candidate::session_hit` even when no stock scorer names it.
+        let session_hit = self.stage_table != Some(0)
             || self
                 .profiles
                 .iter()

@@ -18,7 +18,7 @@ use super::{keep_left, vetoes, with_buffers, Buffers, Live, PoolRecords, Session
 use crate::engine::{
     decision::{Decision, Target},
     framework::{AloneProfile, Drawn, Engine, RetryDraw, Scratch},
-    view::{Candidate, Constraints, PoolFacts, RequestFacts, WorkerId},
+    view::{Candidate, Constraints, PoolFacts, RequestFacts},
 };
 
 /// The first target of [`decide`]'s plain draw under `profile`, for a plain
@@ -178,10 +178,10 @@ impl PoolRecords {
         cx: &Constraints<'_>,
         scratch: &mut Scratch,
     ) -> Decision {
-        let hit = self.drawn_session_hit(engine, facts);
+        let hit = self.drawn_session_hit(engine, facts, singly, cx);
         let mut write = |fixed: &Candidate, row: &mut Candidate| {
             singly.write(fixed, row);
-            if hit != WorkerId(0) && row.id == hit {
+            if hit == Some(fixed.position) {
                 row.session_hit = true;
             }
         };
@@ -267,8 +267,7 @@ impl PoolRecords {
             None => self.write_over::<true, false>(workers, live, whole, stands),
         };
         if HIT {
-            let mut stamped =
-                SessionHitGuard::stamp(self, engine, facts, facts.phase, cx.stalled, rows);
+            let mut stamped = SessionHitGuard::stamp(self, engine, facts, facts.phase, cx, rows);
             return self.pass::<ASKED>(engine, facts, &pool_facts, stamped.rows_mut(), cx, scratch);
         }
         self.pass::<ASKED>(engine, facts, &pool_facts, rows, cx, scratch)
@@ -607,8 +606,7 @@ fn decide_body<const ASKED: bool, const RETRY: bool, const AGAIN: bool, const HI
         }
         let (rows, pool_facts) = pool.write_over::<true, false>(workers, live, whole, stands);
         if HIT {
-            let mut stamped =
-                SessionHitGuard::stamp(pool, engine, facts, facts.phase, cx.stalled, rows);
+            let mut stamped = SessionHitGuard::stamp(pool, engine, facts, facts.phase, cx, rows);
             return pool.pass::<ASKED>(engine, facts, &pool_facts, stamped.rows_mut(), cx, scratch);
         }
         pool.pass::<ASKED>(engine, facts, &pool_facts, rows, cx, scratch)
@@ -716,7 +714,7 @@ fn by_canary_body<const VETOED: bool, const HIT: bool>(
                     engine,
                     facts,
                     facts.phase,
-                    cx.stalled,
+                    cx,
                     rows,
                 ))
                 .rows_mut()

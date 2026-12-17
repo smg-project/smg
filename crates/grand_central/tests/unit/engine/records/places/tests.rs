@@ -44,6 +44,11 @@ fn a_place_read_by_id_is_the_place_a_search_of_the_sorted_ids_finds() {
                 .and_then(|at| sorted.get(at))
                 .map(|&(_, place)| place);
             assert_eq!(places.of_id(id), place, "seed {seed}, {id:?}");
+            let first = ids
+                .iter()
+                .position(|&listed| listed == id)
+                .map(|at| at as u32);
+            assert_eq!(places.first_of_id(id), first, "seed {seed}, {id:?}");
         }
         assert_eq!(places.is_empty(), sorted.is_empty(), "seed {seed}");
         #[cfg(feature = "controller")]
