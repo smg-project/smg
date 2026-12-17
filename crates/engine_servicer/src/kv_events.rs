@@ -1101,14 +1101,33 @@ struct RankRecord {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct ReplayedAhead {
     digests: Vec<(u64, PayloadDigest)>,
+    /// The last of those sequences whose live copy was read: the engine's
+    /// progress once, for each copy that moves it on.
+    copied_through: Option<u64>,
 }
 
 impl ReplayedAhead {
-    /// Whether `seq` was replayed with `payload`.
-    fn holds(&self, seq: u64, payload: &[u8]) -> bool {
+    /// Whether `seq` was replayed with `payload`: `None` when it was not
+    /// replayed at all.
+    fn matches(&self, seq: u64, payload: &[u8]) -> Option<bool> {
         self.digests
             .binary_search_by_key(&seq, |(sequence, _)| *sequence)
-            .is_ok_and(|at| self.digests[at].1 == PayloadDigest::of(payload))
+            .ok()
+            .map(|at| self.digests[at].1 == PayloadDigest::of(payload))
+    }
+
+    /// The live copy of the replayed `seq` was read: whether it is the first
+    /// copy past the ones read before (a repeat of a copy is not).
+    fn copy_read(&mut self, seq: u64) -> bool {
+        let replayed = self
+            .digests
+            .binary_search_by_key(&seq, |(sequence, _)| *sequence)
+            .is_ok();
+        if !replayed || self.copied_through.is_some_and(|through| seq <= through) {
+            return false;
+        }
+        self.copied_through = Some(seq);
+        true
     }
 }
 
@@ -1176,6 +1195,10 @@ pub(crate) enum RestartReason {
     /// The counter is back at 0 or 1 after a cursor above them (the mock
     /// engine's publisher restart, a vLLM process restart).
     CounterRestarted,
+    /// The sequence the cursor stands on, which a replay relayed, came live
+    /// with another payload than the replay's: a publisher that restarted
+    /// and counted up to it again.
+    ReplayedPayloadChanged,
 }
 
 impl RestartReason {
@@ -1184,6 +1207,7 @@ impl RestartReason {
             Self::SequenceRegression => "sequence_regression",
             Self::StartupClear => "startup_clear",
             Self::CounterRestarted => "counter_restarted",
+            Self::ReplayedPayloadChanged => "replayed_payload_changed",
         }
     }
 }
@@ -1244,20 +1268,35 @@ impl RankRecord {
     /// the payload that sequence was replayed with, is the live copy of it,
     /// a duplicate, even where the sequence alone reads as a restart (a
     /// regression, a startup clear, the counter back at 0 or 1). Any other
-    /// payload is a publisher that restarted since.
+    /// payload is a publisher that restarted since, the cursor's own sequence
+    /// included, which the sequence alone reads as a duplicate.
     fn admit_live(&self, seq: u64, startup_clear: bool, payload: &[u8]) -> Admission {
         let admission = self.admit(seq, startup_clear);
+        let Some(ahead) = self.replayed_ahead.as_ref() else {
+            return admission;
+        };
         match admission {
-            Admission::Restart { .. }
-                if self
-                    .replayed_ahead
-                    .as_ref()
-                    .is_some_and(|ahead| ahead.holds(seq, payload)) =>
-            {
+            Admission::Restart { .. } if ahead.matches(seq, payload) == Some(true) => {
                 Admission::Duplicate
+            }
+            // A duplicate is the cursor's own sequence.
+            Admission::Duplicate if ahead.matches(seq, payload) == Some(false) => {
+                Admission::Restart {
+                    reason: RestartReason::ReplayedPayloadChanged,
+                    last: seq,
+                }
             }
             _ => admission,
         }
+    }
+
+    /// A live batch under `seq` was a duplicate: whether it is the live copy
+    /// of a batch a replay relayed, read for the first time, which is the
+    /// engine's progress as a live batch is.
+    fn live_copy_read(&mut self, seq: u64) -> bool {
+        self.replayed_ahead
+            .as_mut()
+            .is_some_and(|ahead| ahead.copy_read(seq))
     }
 }
 
@@ -2538,7 +2577,18 @@ async fn run(
         }
         match admission {
             Admission::Accept => relay.relay_live(sequence, decoded),
-            Admission::Duplicate => lock(&shared).counts.live_duplicates += 1,
+            Admission::Duplicate => {
+                // The live copy of a replayed batch was published while the
+                // replay ran: the engine's progress, once per copy.
+                let copy = {
+                    let mut shared = lock(&shared);
+                    shared.counts.live_duplicates += 1;
+                    shared.ranks[index].live_copy_read(sequence)
+                };
+                if copy {
+                    relay.note_progress();
+                }
+            }
             Admission::Gap { .. } => {}
             Admission::Restart { reason, last } => {
                 let (generation, counts) = {
@@ -2619,12 +2669,18 @@ impl Relaying<'_> {
     /// source's engine link is told of first, so the load record the batch
     /// itself carries to a subscriber already counts from it. The replay
     /// paths relay through [`Self::relay`] alone: what the engine's replay
-    /// gives back is history, not progress.
+    /// gives back is history, not progress (its live copy, read later as a
+    /// duplicate, is progress, once: [`RankRecord::live_copy_read`]).
     fn relay_live(&mut self, sequence: u64, decoded: Decoded) {
+        self.note_progress();
+        self.relay_from(sequence, decoded, None);
+    }
+
+    /// Tell the load source's engine link the engine progressed.
+    fn note_progress(&self) {
         if let Some(source) = self.progress.get() {
             source.note_engine_progress();
         }
-        self.relay_from(sequence, decoded, None);
     }
 
     /// [`Self::relay_from`] for a batch the engine's replay gave back as
@@ -2797,16 +2853,19 @@ impl Relaying<'_> {
     /// The trade-off: until that live batch comes, the record ends where
     /// the pages stopped. An engine that goes idle right after a start
     /// replay cut short publishes nothing that would expose the tail, so
-    /// the window reads as whole from its first batch and a subscriber from
-    /// zero is served that prefix from the history, without the tail and
-    /// without a mark that it is missing. The engine's next batch fills the
+    /// nothing marks it missing: a replay that reached back to the
+    /// publisher's first batch leaves a window that reads as whole from it,
+    /// and a subscriber from zero is served that prefix from the history
+    /// without the tail; one that did not leaves holes before its start, and
+    /// the subscriber's snapshot marks those as unknown, but not the tail.
+    /// The engine's next batch fills the
     /// tail as a gap (live subscribers get it in order). A restart in that
     /// time is read as usual.
     async fn prime_from_replay(&mut self) -> bool {
         let Some(endpoint) = self.source.replay_endpoint.clone() else {
             return true;
         };
-        let mut replay = Replay::new(
+        let mut replay = Replay::new_overlapping(
             &endpoint,
             0,
             None,
@@ -2816,7 +2875,9 @@ impl Relaying<'_> {
         let mut first = None;
         let mut unknown_before = 0;
         let (mut expected, mut taken, mut last) = (0u64, 0u64, 0u64);
+        let mut prev_tail: Option<(u64, PayloadDigest)> = None;
         let mut rolled = false;
+        let mut anchor_confirmed = true;
         'pages: loop {
             let page = match replay.next_page().await {
                 Ok(Some(page)) => page,
@@ -2826,6 +2887,53 @@ impl Relaying<'_> {
                     return false;
                 }
             };
+            if let Some((prev_seq, prev_digest)) = prev_tail {
+                if page.is_empty() {
+                    anchor_confirmed = false;
+                    continue;
+                }
+                match page.iter().find(|(seq, _)| *seq == prev_seq) {
+                    Some((_, anchor_payload))
+                        if PayloadDigest::of(anchor_payload) == prev_digest => {}
+                    Some(_) => {
+                        let (generation, counts) = {
+                            let mut shared = lock(self.shared);
+                            let generation =
+                                shared.restart_rank(self.index, Some(self.source.rank));
+                            (generation, shared.counts.clone())
+                        };
+                        warn!(
+                            endpoint = %self.source.endpoint,
+                            rank = self.source.rank,
+                            sequence = prev_seq,
+                            generation,
+                            ?counts,
+                            "KV event publisher restarted between start replay pages; dropping \
+                             stale prefix"
+                        );
+                        let _ = self.live.send(Live::Restart { generation });
+                        self.normalizer = Normalizer::from_env();
+                        return false;
+                    }
+                    None => {
+                        if let Some(&(sequence, _)) = page.iter().find(|(seq, _)| *seq > prev_seq) {
+                            warn!(
+                                endpoint = %self.source.endpoint,
+                                rank = self.source.rank,
+                                expected,
+                                sequence,
+                                "KV event replay buffer rolled between start replay pages; the \
+                                 start replay ends before the roll, and the next live batch fills \
+                                 the rest"
+                            );
+                            rolled = true;
+                        } else {
+                            anchor_confirmed = false;
+                        }
+                        break 'pages;
+                    }
+                }
+            }
             if first.is_none() {
                 let Some(&(head, _)) = page.first() else {
                     continue;
@@ -2877,6 +2985,7 @@ impl Relaying<'_> {
                 self.relay(sequence, &payload);
                 taken += 1;
                 last = sequence;
+                prev_tail = Some((sequence, PayloadDigest::of(&payload)));
                 expected = sequence + 1;
             }
         }
@@ -2895,7 +3004,7 @@ impl Relaying<'_> {
         };
         // A replay ended at a roll may still have closed on the end marker:
         // what it skipped is not taken, so the start is not complete.
-        let complete = replay.complete() && !rolled;
+        let complete = replay.complete() && !rolled && anchor_confirmed;
         let counts = {
             let mut shared = lock(self.shared);
             shared.ranks[self.index].unknown_before = unknown_before;
@@ -3043,6 +3152,7 @@ struct Replay<'a> {
     idle: Duration,
     deadline: Instant,
     next: u64,
+    overlap: bool,
     pages: usize,
     received: usize,
     done: bool,
@@ -3057,6 +3167,30 @@ impl<'a> Replay<'a> {
         timeout: Duration,
         idle: Duration,
     ) -> Self {
+        Self::with_overlap(endpoint, from, until, timeout, idle, false)
+    }
+
+    /// Like [`Self::new`], but asks each subsequent page starting at the
+    /// previous page's last sequence so the caller can verify the overlapping
+    /// anchor digest belongs to the same publisher incarnation.
+    fn new_overlapping(
+        endpoint: &'a str,
+        from: u64,
+        until: Option<u64>,
+        timeout: Duration,
+        idle: Duration,
+    ) -> Self {
+        Self::with_overlap(endpoint, from, until, timeout, idle, true)
+    }
+
+    fn with_overlap(
+        endpoint: &'a str,
+        from: u64,
+        until: Option<u64>,
+        timeout: Duration,
+        idle: Duration,
+        overlap: bool,
+    ) -> Self {
         Self {
             endpoint,
             from,
@@ -3065,6 +3199,7 @@ impl<'a> Replay<'a> {
             idle,
             deadline: Instant::now() + timeout * REPLAY_BUDGET_TIMEOUTS,
             next: from,
+            overlap,
             pages: 0,
             received: 0,
             done: false,
@@ -3087,9 +3222,10 @@ impl<'a> Replay<'a> {
             return Ok(None);
         }
         self.pages += 1;
+        let requested = self.next;
         let (batches, end) = match replay_page(
             self.endpoint,
-            self.next,
+            requested,
             self.until,
             self.deadline,
             self.timeout,
@@ -3109,8 +3245,15 @@ impl<'a> Replay<'a> {
             }
         };
         let brought = batches.len();
+        let advanced = batches.last().is_some_and(|&(last, _)| {
+            if self.overlap && self.pages > 1 {
+                last > requested
+            } else {
+                true
+            }
+        });
         if let Some(&(last, _)) = batches.last() {
-            self.next = last + 1;
+            self.next = if self.overlap { last } else { last + 1 };
         }
         self.received += brought;
         if end == PageEnd::Marker && brought < ENGINE_REPLAY_SEND_MARK {
@@ -3131,6 +3274,8 @@ impl<'a> Replay<'a> {
             self.done = true;
         } else if brought == 0 {
             self.stop("silence");
+        } else if !advanced {
+            self.stop("no progress");
         }
         Ok(Some(batches))
     }

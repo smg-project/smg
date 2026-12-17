@@ -479,36 +479,48 @@ fn v41_alias_and_kwargs_none_arm_like_the_renderer() {
         }))
         .expect("chat request")
     };
-    assert!(chat_reasoning_starts_in_prefill(
+    assert!(chat_reasoning_starts_in_rendered_prefill(
         &request(false, "assistant"),
+        true,
+        false,
         &tok
     ));
-    assert!(!chat_reasoning_starts_in_prefill(
+    assert!(!chat_reasoning_starts_in_rendered_prefill(
         &request(true, "assistant"),
+        true,
+        true,
         &tok
     ));
-    assert!(chat_reasoning_starts_in_prefill(
+    assert!(chat_reasoning_starts_in_rendered_prefill(
         &request(true, "user"),
+        true,
+        false,
         &tok
     ));
-    // Without a generation header nothing opens a `<think>`: a request
-    // with `add_generation_prompt: false` and no continued message is not
-    // armed; a continued message keeps the rule above.
+    // Without a generation header nothing opens a `<think>`: the prompt of
+    // a request with `add_generation_prompt: false` and no continued
+    // message is not armed; a continued message keeps the rule above.
     let closed = |continue_final: bool, last_role: &str| -> ChatCompletionRequest {
         let mut body = serde_json::to_value(request(continue_final, last_role)).expect("value");
         body["add_generation_prompt"] = Value::Bool(false);
         serde_json::from_value(body).expect("chat request")
     };
-    assert!(!chat_reasoning_starts_in_prefill(
+    assert!(!chat_reasoning_starts_in_rendered_prefill(
         &closed(false, "user"),
+        false,
+        false,
         &tok
     ));
-    assert!(!chat_reasoning_starts_in_prefill(
+    assert!(!chat_reasoning_starts_in_rendered_prefill(
         &closed(false, "assistant"),
+        false,
+        false,
         &tok
     ));
-    assert!(!chat_reasoning_starts_in_prefill(
+    assert!(!chat_reasoning_starts_in_rendered_prefill(
         &closed(true, "assistant"),
+        true,
+        true,
         &tok
     ));
     // The gateway decides from the rendered prompt, not the request: a
@@ -871,16 +883,22 @@ fn typed_thinking_toggle_ranks_between_kwargs_and_effort() {
         }))
         .expect("chat request")
     };
-    assert!(chat_reasoning_starts_in_prefill(
+    assert!(chat_reasoning_starts_in_rendered_prefill(
         &request(serde_json::json!({"type": "enabled"})),
+        true,
+        false,
         &k3
     ));
-    assert!(!chat_reasoning_starts_in_prefill(
+    assert!(!chat_reasoning_starts_in_rendered_prefill(
         &request(serde_json::json!({"type": "disabled"})),
+        true,
+        false,
         &k3
     ));
-    assert!(chat_reasoning_starts_in_prefill(
+    assert!(chat_reasoning_starts_in_rendered_prefill(
         &request(serde_json::json!({"effort": "high"})),
+        true,
+        false,
         &v41
     ));
 }
@@ -925,7 +943,12 @@ fn v41_parser_is_armed_the_way_the_prompt_was_rendered() {
         let opens_think = prompt.ends_with("<think>");
         assert!(opens_think || prompt.ends_with("</think>"), "{prompt}");
         assert_eq!(
-            chat_reasoning_starts_in_prefill(&request, &tokenizer),
+            chat_reasoning_starts_in_rendered_prefill(
+                &request,
+                request.adds_generation_prompt() || request.continues_final_assistant(),
+                request.continues_final_assistant(),
+                &tokenizer
+            ),
             opens_think,
             "{fields}: prompt {prompt:?}"
         );
@@ -992,7 +1015,12 @@ fn v41_parser_is_armed_the_way_the_prompt_was_rendered() {
             .text;
         assert!(prompt.ends_with("</think>"), "{kwarg}: {prompt}");
         assert!(
-            !chat_reasoning_starts_in_prefill(&request, &tokenizer),
+            !chat_reasoning_starts_in_rendered_prefill(
+                &request,
+                request.adds_generation_prompt() || request.continues_final_assistant(),
+                request.continues_final_assistant(),
+                &tokenizer
+            ),
             "{kwarg}"
         );
     }
@@ -1073,7 +1101,12 @@ fn a_template_checking_thinking_then_enable_thinking_is_read_as_it_renders() {
         let tail = if thinks { "<A><think>" } else { "<A></think>" };
         assert!(prompt.ends_with(tail), "{kwargs}: {prompt}");
         assert_eq!(
-            chat_reasoning_starts_in_prefill(&request, &tokenizer),
+            chat_reasoning_starts_in_rendered_prefill(
+                &request,
+                request.adds_generation_prompt() || request.continues_final_assistant(),
+                request.continues_final_assistant(),
+                &tokenizer
+            ),
             thinks,
             "{kwargs}: prompt {prompt:?}"
         );
@@ -1129,7 +1162,12 @@ fn an_explicit_enable_thinking_is_read_over_the_request_level_switch() {
         let tail = if thinks { "<A><think>" } else { "<A></think>" };
         assert!(prompt.ends_with(tail), "{fields}: {prompt}");
         assert_eq!(
-            chat_reasoning_starts_in_prefill(&request, &tokenizer),
+            chat_reasoning_starts_in_rendered_prefill(
+                &request,
+                request.adds_generation_prompt() || request.continues_final_assistant(),
+                request.continues_final_assistant(),
+                &tokenizer
+            ),
             thinks,
             "{fields}: prompt {prompt:?}"
         );
@@ -1173,7 +1211,12 @@ fn a_thinking_mode_word_is_read_ahead_of_the_boolean_on_that_template() {
         let tail = if thinks { "<A><think>" } else { "<A></think>" };
         assert!(prompt.ends_with(tail), "{kwargs}: {prompt}");
         assert_eq!(
-            chat_reasoning_starts_in_prefill(&request, &tokenizer),
+            chat_reasoning_starts_in_rendered_prefill(
+                &request,
+                request.adds_generation_prompt() || request.continues_final_assistant(),
+                request.continues_final_assistant(),
+                &tokenizer
+            ),
             thinks,
             "{kwargs}: prompt {prompt:?}"
         );
@@ -1236,7 +1279,12 @@ fn a_tool_use_template_renders_the_switch_the_parser_is_armed_from() {
     assert!(prompt.starts_with("tools:"), "{prompt}");
     assert_eq!(
         prompt.ends_with("<A><think>"),
-        chat_reasoning_starts_in_prefill(&request, &tokenizer),
+        chat_reasoning_starts_in_rendered_prefill(
+            &request,
+            request.adds_generation_prompt() || request.continues_final_assistant(),
+            request.continues_final_assistant(),
+            &tokenizer
+        ),
         "{prompt}"
     );
     assert!(prompt.ends_with("<A></think>"), "{prompt}");
@@ -1292,7 +1340,12 @@ fn k3_parser_is_armed_the_way_the_prompt_was_rendered() {
             "{prompt}"
         );
         assert_eq!(
-            chat_reasoning_starts_in_prefill(&request, &tokenizer),
+            chat_reasoning_starts_in_rendered_prefill(
+                &request,
+                request.adds_generation_prompt() || request.continues_final_assistant(),
+                request.continues_final_assistant(),
+                &tokenizer
+            ),
             opens_think,
             "{fields}: prompt {prompt:?}"
         );
@@ -1494,7 +1547,12 @@ fn thinking_disabled_wins_over_reasoning_effort() {
         let request = request(fields.clone());
         assert_eq!(request.template_thinking(), rendered, "{fields}");
         assert_eq!(
-            chat_reasoning_starts_in_prefill(&request, &tok),
+            chat_reasoning_starts_in_rendered_prefill(
+                &request,
+                request.adds_generation_prompt() || request.continues_final_assistant(),
+                request.continues_final_assistant(),
+                &tok
+            ),
             armed,
             "{fields}"
         );
