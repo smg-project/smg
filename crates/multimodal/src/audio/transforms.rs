@@ -39,13 +39,11 @@ fn mel_to_hz(mel: f64) -> f64 {
     }
 }
 
-/// Per filter of `filters` (`n_mels` rows of `fft_bins` weights), the half-open
-/// bin range `[first, last)` outside which its weight is zero. A filter is a
-/// triangle over the bins, so its weight is one contiguous band and a bin
-/// carries weight in at most two filters; the band is read off the weights
-/// rather than assumed, and an all-zero filter gets an empty one. A product
-/// over the band is the product over the row, bit for bit, when every power
-/// is finite: a zero weight adds nothing to a finite value.
+/// Per filter of `filters` (`n_mels` rows of `fft_bins` weights), the half-open bin range `[first,
+/// last)` outside which its weight is zero. The band is read off the weights rather than assumed (a
+/// filter is a triangle, so one band, and a bin carries weight in at most two filters); an all-zero
+/// filter gets an empty one. A product over the band is the product over the row, bit for bit, when
+/// every power is finite: a zero weight adds nothing to a finite value.
 pub(super) fn mel_bands(filters: &[f32], n_mels: usize, fft_bins: usize) -> Vec<(usize, usize)> {
     (0..n_mels)
         .map(|mel| {
@@ -93,29 +91,24 @@ pub(super) fn mel_basis(sample_rate: usize, n_fft: usize, n_mels: usize) -> Vec<
     weights
 }
 
-/// The two bounds that keep a resampling kernel cheap, shared by the
-/// single-precision and the exact resampler and applied before anything is
-/// built. Before each phase trims its zero taps, a rate sharing little with the
-/// frontend's swells both `kernel_len` and `new_freq * kernel_len`, and a corrupt
-/// header can name any rate: 2 147 491 648 Hz (8 kHz with one bit flipped) to
-/// 16 kHz reduces to 33 554 557 : 250, a table of 8.8 G coefficients that
-/// took minutes to build for the two samples it yields. The rates audio is
-/// stored at reduce to small ratios: to 16 kHz the longest kernel among the
-/// common ones is 176.4 kHz's 575 coefficients and the largest table
-/// 11.025 kHz's 291 200; to 24 kHz, 176.4 kHz's 237 and 11.025 kHz's 51 520.
-/// The odd ones real headers carry still fit: 5 512 Hz (689 : 2 000 to
-/// 16 kHz, 703 coefficients, a 1.4 M table), 47 952 Hz, the 48 kHz NTSC
-/// pull-down (2 997 : 1 000 to 16 kHz, 3 035 coefficients, a 3.0 M table;
-/// 999 : 500 to 24 kHz, 1 025), and the hi-res rates up to DSD512 as the
-/// external decoder renders it (2 822 400 Hz: 882 : 5 to 16 kHz, 3 022
-/// coefficients). A kernel of up to 4 096 coefficients and a
-/// table of up to 2^22 (16 MiB of f32, 32 MiB of i64) admit all of those;
-/// past either bound the rate is refused, deliberately: 44 056 Hz (5 507 :
-/// 2 000 to 16 kHz, 5 541 coefficients, an 11 M table), 23 994 Hz (3 999 :
-/// 4 000 to 24 kHz, a 16 M table) and 23 999 Hz (24 013 coefficients, over
-/// half a billion) would each take seconds per clip. The kernel bound is also
-/// what keeps the exact resampler's accumulator in range: `kernel_len`
-/// products of 2^40 by 2^62 stay under 2^114 in i128.
+/// The two bounds that keep a resampling kernel cheap, shared by the single-precision and the exact
+/// resampler and applied before anything is built. Before each phase trims its zero taps, a rate
+/// sharing little with the frontend's swells both `kernel_len` and `new_freq * kernel_len`, and a
+/// corrupt header can name any rate: 2 147 491 648 Hz (8 kHz with one bit flipped) to 16 kHz
+/// reduces to 33 554 557 : 250, a table of 8.8 G coefficients (minutes to build) for the two
+/// samples it yields.
+///
+/// A kernel of up to 4 096 coefficients and a table of up to 2^22 (16 MiB of f32, 32 MiB of i64)
+/// admit the rates audio is stored at and the odd ones real headers carry: to 16 kHz, 176.4 kHz is
+/// the longest kernel among the common ones (575 coefficients) and 11.025 kHz the largest table
+/// (291 200); 5 512 Hz (703 coefficients, a 1.4 M table), the 48 kHz NTSC pull-down (2 997 : 1 000,
+/// 3 035 coefficients, a 3.0 M table) and DSD512 as the external decoder renders it (2 822 400 Hz,
+/// 3 022 coefficients) fit. Past either bound a rate is refused, deliberately: 44 056 Hz (to
+/// 16 kHz, 5 541 coefficients, an 11 M table), 23 994 Hz (to 24 kHz, a 16 M table) and 23 999 Hz
+/// (24 013 coefficients, over half a billion) would each take seconds per clip.
+///
+/// The kernel bound also keeps the exact resampler's accumulator in range: `kernel_len` products of
+/// 2^40 by 2^62 stay under 2^114 in i128.
 const MAX_RESAMPLE_KERNEL_LEN: usize = 1 << 12;
 const MAX_RESAMPLE_KERNEL_VALUES: usize = 1 << 22;
 
@@ -416,16 +409,14 @@ fn convolve_blocks(
     target_len: usize,
 ) -> Result<(), TransformError> {
     let kernel_len = kernel.kernel_len;
-    // The convolution reads `width` samples before the signal and up to a
-    // kernel beyond its end, where it previously contributed nothing: a tap
-    // whose index fell outside the input was skipped. Materialising those
-    // zeros once turns the inner loop into a flat dot product over two slices,
-    // with no bounds test per tap. The result is unchanged bit for bit --
-    // `0.0f32.mul_add(coefficient, acc)` is `acc` exactly for the finite
-    // coefficients this kernel holds, and the accumulator starts at `+0.0`, so
-    // no signed-zero difference arises either.
-    // The last block starts at most `orig_freq - 1` samples before the input's end, so the
-    // last window ends before `len + kernel_len` of the padded input.
+    // The convolution reads `width` samples before the signal and up to a kernel beyond its end,
+    // where a tap whose index falls outside the input contributes nothing. Materialising those
+    // zeros once makes the inner loop a flat dot product over two slices, with no bounds test per
+    // tap, and equals skipping those taps bit for bit: `0.0f32.mul_add(coefficient, acc)` is `acc`
+    // exactly for the finite coefficients this kernel holds, and the accumulator starts at `+0.0`,
+    // so no signed-zero difference arises. The last block starts at most `orig_freq - 1` samples
+    // before the input's end, so the last window ends before `len + kernel_len` of the padded
+    // input.
     let blocks = samples.len().div_ceil(orig_freq);
     let padded_len = samples.len().checked_add(kernel_len).ok_or_else(|| {
         TransformError::ShapeError("padded resample input size overflow".to_string())
@@ -557,10 +548,9 @@ fn convolve_rows(
     Ok(true)
 }
 
-/// Fractional bits of the sample grid: samples are placed on a grid of
-/// `2^-SAMPLE_GRID_BITS` of the clip's peak magnitude bound, which keeps
-/// every `f32` sample within `2^-16` of the peak exact (all 16- and 24-bit
-/// PCM, and float audio down to -96 dB of its own peak).
+/// Fractional bits of the sample grid: samples sit on a grid of `2^-SAMPLE_GRID_BITS` of the clip's
+/// peak magnitude bound, which keeps every `f32` sample within `2^-16` of the peak exact (all 16-
+/// and 24-bit PCM, and float audio down to -96 dB of its own peak).
 const EXACT_RESAMPLE_SAMPLE_BITS: i32 = 40;
 /// Fractional bits of the filter coefficient grid (`|coefficient| <= 1`).
 const EXACT_RESAMPLE_COEFFICIENT_BITS: i32 = 62;
@@ -721,10 +711,9 @@ mod tests {
         ));
     }
 
-    /// A clip whose resampled length holds more bytes than the decoded cap
-    /// (`SMG_AUDIO_MAX_DECODED_BYTES`, 256 MiB by default) is refused before
-    /// any output is built: 4,200 samples at 1 Hz pass it at 16 kHz.
-    /// Both resamplers hold it; a short clip at that rate still resamples.
+    /// A resample whose output exceeds the decoded cap (`SMG_AUDIO_MAX_DECODED_BYTES`, 256 MiB by
+    /// default) is refused before any output is built, by both resamplers: 4,200 samples at 1 Hz
+    /// pass it at 16 kHz. A short clip at that rate still resamples.
     #[test]
     fn a_resample_past_the_decoded_cap_is_refused_before_its_output() {
         let long = vec![0.0_f32; 4_200];
@@ -834,14 +823,10 @@ mod tests {
         }
     }
 
-    /// A header's rate sizes the single-precision kernel too, and a corrupt
-    /// one can size it as it likes: 2 147 491 648 Hz (8 kHz with one bit
-    /// flipped) to 16 kHz reduces to 33 554 557 : 250, a table of 250 phases
-    /// by 35 M coefficients that took minutes to build before the two samples
-    /// it yields were refused. The bound refuses the rate before anything is
-    /// built; the odd rates refused for 24 kHz are refused here too (44 056 Hz:
-    /// 5 507 : 2 000, 5 541 coefficients; 15 999 Hz: 16 013 coefficients, a
-    /// 256 M table).
+    /// A corrupt header rate sizes the single-precision kernel too: 2 147 491 648 Hz to 16 kHz
+    /// reduces to 33 554 557 : 250 (35 M coefficients a phase). The bound refuses it before
+    /// anything is built, as it does 44 056 Hz (5 507 : 2 000, 5 541 coefficients), which is
+    /// refused for 24 kHz too, and 15 999 Hz (16 013 coefficients, a 256 M table).
     #[test]
     fn a_rate_with_an_impractical_single_precision_kernel_is_refused_before_it_is_built() {
         let started = std::time::Instant::now();
@@ -859,12 +844,11 @@ mod tests {
             elapsed < std::time::Duration::from_secs(5),
             "the refusals took {elapsed:?}"
         );
-        // The rates audio is stored at resample to the 16 kHz frontends as
-        // before; the odd ones real headers carry fit too, 47 952 Hz (the
-        // 48 kHz NTSC pull-down, 2 997 : 1 000) with the longest kernel of
-        // them, 3 035 coefficients, and the hi-res rates up to DSD512 as the
-        // external decoder renders it (705 600, 768 000, 1 411 200 and
-        // 2 822 400 Hz: 977, 630, 1 511 and 3 022 coefficients).
+        // The rates audio is stored at resample to the 16 kHz frontends; so do the odd ones real
+        // headers carry: 47 952 Hz (the 48 kHz NTSC pull-down, 2 997 : 1 000) with the longest
+        // kernel of them, 3 035 coefficients, and the hi-res rates up to DSD512 as the external
+        // decoder renders it (705 600, 768 000, 1 411 200 and 2 822 400 Hz: 977, 630, 1 511 and 3
+        // 022 coefficients).
         for rate in [
             4_000, 5_512, 8_000, 11_025, 12_000, 22_050, 24_000, 32_000, 37_800, 44_100, 47_952,
             48_000, 64_000, 88_200, 96_000, 176_400, 192_000, 384_000, 705_600, 768_000, 1_411_200,
@@ -877,11 +861,10 @@ mod tests {
 
     #[test]
     fn a_rate_with_an_impractical_kernel_is_refused_before_it_is_built() {
-        // 23 999 Hz shares no factor with 24 000 (24 000 phases of 24 013
-        // coefficients, over half a billion in the table); 23 994 Hz reduces
-        // to 3 999 : 4 000 (4 013 coefficients, a 16 M table); 44 056 Hz, the
-        // 44.1 kHz NTSC pull-down, to 5 507 : 3 000 (5 531 coefficients, a
-        // 16.6 M table). All three are refused before anything is built.
+        // 23 999 Hz shares no factor with 24 000 (24 013 coefficients, over half a billion in the
+        // table); 23 994 Hz reduces to 3 999 : 4 000 (4 013 coefficients, a 16 M table); 44 056 Hz,
+        // the 44.1 kHz NTSC pull-down, to 5 507 : 3 000 (5 531 coefficients, a 16.6 M table). All
+        // three are refused before anything is built.
         for rate in [23_999, 23_994, 44_056] {
             let error = bandlimited_resample_exact(&[0.25; 48], rate, 24_000).unwrap_err();
             assert!(
@@ -891,12 +874,10 @@ mod tests {
                 "{rate} Hz: {error}"
             );
         }
-        // The rates audio is stored at stay inside both bounds: the longest
-        // kernel among the common ones is 176.4 kHz's and the largest table
-        // 11.025 kHz's; the odd ones real headers carry, 5 512 Hz (legacy
-        // 5.5 kHz) and 47 952 Hz (the 48 kHz NTSC pull-down, 1 025
-        // coefficients), fit too, as do the hi-res rates up to DSD512 as the
-        // external decoder renders it (505, 420, 1 008 and 2 014 coefficients).
+        // The rates audio is stored at stay inside both bounds (the longest kernel among the common
+        // ones is 176.4 kHz's, the largest table 11.025 kHz's), and so do 5 512 Hz (legacy 5.5
+        // kHz), 47 952 Hz (the 48 kHz NTSC pull-down, 1 025 coefficients) and the hi-res rates up
+        // to DSD512 as the external decoder renders it (505, 420, 1 008 and 2 014 coefficients).
         for rate in [
             4_000, 5_512, 8_000, 11_025, 12_000, 16_000, 22_050, 32_000, 37_800, 44_100, 47_952,
             48_000, 64_000, 88_200, 96_000, 176_400, 192_000, 384_000, 705_600, 768_000, 1_411_200,
@@ -957,11 +938,10 @@ mod tests {
         assert_eq!(frexp_exponent(0.0), 0);
     }
 
-    /// The rows of [`convolve_rows`] against the plain loop over one table:
-    /// the same bits, for the ratios and half widths of 44.1, 48 and 8 kHz to
-    /// 16 kHz and of 16 to 24 kHz, at lengths around one block and one row,
-    /// each with a cut last block. A processor without AVX2 and FMA runs the
-    /// plain loop alone and has nothing to compare.
+    /// The rows of [`convolve_rows`] equal the plain loop bit for bit for the ratios and half
+    /// widths of 44.1, 48 and 8 kHz to 16 kHz and of 16 to 24 kHz, at lengths around one block and
+    /// one row. A processor without AVX2 and FMA runs the plain loop alone and has nothing to
+    /// compare.
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn the_rows_convolve_like_the_plain_loop() {
