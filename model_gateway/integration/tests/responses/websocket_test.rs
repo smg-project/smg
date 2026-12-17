@@ -900,9 +900,15 @@ async fn igw_responses_websocket_prewarm_follows_resolved_model_snapshot() {
     let ext_shared = "igw-ws-prewarm-test/ext-shared";
     let lazy_slot = "igw-ws-prewarm-test/lazy-slot";
     let lazy_dated = "igw-ws-prewarm-test/lazy-slot-2025-01-01";
+    let default_slot = "igw-ws-prewarm-test/default-slot";
+    let default_dated = "igw-ws-prewarm-test/default-slot-2025-01-01";
     let native_ds = "igw-ws-prewarm-test/deepseek-v4-pro";
     let ext_glm = "igw-ws-prewarm-test/glm-5.3";
-    ProviderProfile::register_model_aliases([("igw-ws-prewarm-test/glm-5.3-lazy", lazy_slot)]);
+    ProviderProfile::register_model_aliases([
+        ("igw-ws-prewarm-test/glm-5.3-lazy", lazy_slot),
+        ("igw-ws-prewarm-test/glm-5.3-default", default_dated),
+        (default_dated, "igw-ws-prewarm-test/deepseek-v4-default"),
+    ]);
 
     let mut config = RouterConfig::builder()
         .mode(RoutingMode::Regular {
@@ -1048,6 +1054,34 @@ async fn igw_responses_websocket_prewarm_follows_resolved_model_snapshot() {
         "lazy refresh must leave model_alias_index untouched for the dated alias"
     );
 
+    // 4. External worker registered with Generic `default_slot` only, then
+    //    refreshed to return `[default_slot, default_slot-2025-01-01]`, while
+    //    `default_dated` is aliased to both Z.ai (preserved contract) and
+    //    DeepSeek (deferred validation). Because the routing snapshot for
+    //    `default_dated` is empty, IGW generation falls back to the default
+    //    HTTP router, which rejects `ultra` under `default_dated`'s preserved
+    //    Z.ai contract — so prewarm must reject it too.
+    let default_worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://igw-ext-default-generic:8084")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .runtime_type(RuntimeType::External)
+            .model(ModelCard::new(default_slot))
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+    );
+    context
+        .worker_registry
+        .register(Arc::clone(&default_worker))
+        .unwrap();
+    assert!(context.worker_registry.refresh_models(
+        &default_worker,
+        vec![ModelCard::new(default_slot).with_alias(default_dated)],
+    ));
+
     let router = RouterFactory::create_router(&context).await.unwrap();
     let app = create_test_app_with_context(router.into(), context);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1095,9 +1129,9 @@ async fn igw_responses_websocket_prewarm_follows_resolved_model_snapshot() {
         );
     }
 
-    // External GLM-owned `ext_fast` and lazy-discovered Z.ai `lazy_dated`
-    // both reject `ultra` with 400.
-    for rejected_model in [ext_fast, lazy_dated] {
+    // External GLM-owned `ext_fast`, lazy-discovered Z.ai `lazy_dated`, and
+    // unindexed default-router Z.ai `default_dated` all reject `ultra` with 400.
+    for rejected_model in [ext_fast, lazy_dated, default_dated] {
         socket
             .send(Message::Text(
                 json!({

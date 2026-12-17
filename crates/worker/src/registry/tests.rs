@@ -4121,6 +4121,88 @@ fn a_wildcard_worker_with_pre_populated_override_registers_its_aliases() {
     assert!(registry.resolve_model_alias("fast").is_none());
 }
 
+/// An idempotent `replace` passing the same `Arc` handle must keep the
+/// worker's captured registration aliases intact so a subsequent standalone
+/// refresh and peer removal cannot drop the alias.
+#[test]
+fn idempotent_replace_with_same_arc_preserves_captured_aliases() {
+    let registry = WorkerRegistry::new();
+    let grouped = || ModelCard::new("slot").with_alias("slot-2025-01-01");
+    let worker_a: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://same-arc-a:8080")
+            .model(grouped())
+            .build(),
+    );
+    let worker_b: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://same-arc-b:8080")
+            .model(grouped())
+            .build(),
+    );
+    let id_a = registry.register(Arc::clone(&worker_a)).unwrap();
+    let id_b = registry.register(Arc::clone(&worker_b)).unwrap();
+
+    // Idempotent replace with the exact same `Arc` handle.
+    assert!(registry.replace(&id_a, Arc::clone(&worker_a)));
+    // Narrow A's live cards to the standalone dated ID and remove B.
+    assert!(registry.refresh_models(&worker_a, vec![ModelCard::new("slot-2025-01-01")]));
+    assert!(registry.remove(&id_b).is_some());
+
+    assert_eq!(
+        registry.resolve_model_alias("slot-2025-01-01").as_deref(),
+        Some("slot"),
+        "idempotent replace must not erase captured aliases of the same Arc"
+    );
+    let remaining = registry.get_by_model("slot-2025-01-01");
+    assert_eq!(remaining.len(), 1);
+    assert!(Arc::ptr_eq(&remaining[0], &worker_a));
+}
+
+/// An alias retained solely by a peer's refreshed live cards must be removed
+/// once that peer refreshes the alias away, rather than lingering onto a third
+/// worker that never declared it.
+#[test]
+fn a_live_only_alias_is_removed_when_refresh_drops_it_from_the_last_claimant() {
+    let registry = WorkerRegistry::new();
+    let grouped = || ModelCard::new("slot").with_alias("slot-2025-01-01");
+    let worker_a: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://three-a:8080")
+            .model(grouped())
+            .build(),
+    );
+    let worker_b: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://three-b:8080")
+            .model(ModelCard::new("slot"))
+            .build(),
+    );
+    let worker_c: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://three-c:8080")
+            .model(ModelCard::new("slot"))
+            .build(),
+    );
+    let id_a = registry.register(Arc::clone(&worker_a)).unwrap();
+    let id_b = registry.register(Arc::clone(&worker_b)).unwrap();
+    let _id_c = registry.register(Arc::clone(&worker_c)).unwrap();
+
+    // B acquires the grouped alias on refresh, then A leaves: B's live card
+    // retains the alias.
+    assert!(registry.refresh_models(&worker_b, vec![grouped()]));
+    assert!(registry.remove(&id_a).is_some());
+    assert_eq!(
+        registry.resolve_model_alias("slot-2025-01-01").as_deref(),
+        Some("slot")
+    );
+
+    // B refreshes back to plain `slot` and leaves while C remains: neither B
+    // nor C registered or advertises the alias, so it must be dropped.
+    assert!(registry.refresh_models(&worker_b, vec![ModelCard::new("slot")]));
+    assert!(
+        registry.resolve_model_alias("slot-2025-01-01").is_none(),
+        "dropping the last live-only alias on refresh must reconcile model_alias_index"
+    );
+    assert!(registry.remove(&id_b).is_some());
+    assert!(registry.resolve_model_alias("slot-2025-01-01").is_none());
+}
+
 /// A removal frees its URL ahead of its walk of the index, so a
 /// registration of the same URL can stand in a model's slice already.
 /// The eviction takes the handle it is given, and the newcomer keeps its

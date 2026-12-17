@@ -103,6 +103,28 @@ fn same_workers(left: &[Arc<dyn Worker>], right: &[Arc<dyn Worker>]) -> bool {
     left.len() == right.len() && left.iter().zip(right).all(|(a, b)| Arc::ptr_eq(a, b))
 }
 
+/// How WebSocket prewarm (`generate: false`) validates `reasoning.effort`
+/// against resolved provider profiles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PrewarmEffortRoute {
+    /// Single-router HTTP OpenAI mode or an IGW routing snapshot whose first
+    /// external worker is taken by the external OpenAI router: validate
+    /// against matching external OpenAI candidates (falling back to registry
+    /// alias resolution if none exist).
+    ExternalOpenAi,
+    /// IGW mode with an empty routing snapshot (not indexed under any native
+    /// or external worker, such as a dated alias learned via lazy `/v1/models`
+    /// refresh): enforce BOTH any matching external OpenAI card AND the
+    /// default router's registry-binding guard (mirroring
+    /// `Gateway::select_router_for_model`'s fallback to the default HTTP
+    /// router).
+    IgwUnindexed,
+    /// Native single-router mode, InferencePool-scoped request, or an IGW
+    /// snapshot owned by a native or non-OpenAI external worker: validate
+    /// against the worker registry's alias binding only.
+    RegistryBinding,
+}
+
 impl<'a> WorkerSelector<'a> {
     pub fn new(registry: &'a WorkerRegistry) -> Self {
         Self { registry }
@@ -175,41 +197,52 @@ impl<'a> WorkerSelector<'a> {
         }
     }
 
-    /// Whether IGW mode should validate `model_id` against external OpenAI
-    /// worker cards, matching `Gateway::select_router_for_model`.
-    ///
-    /// Returns `true` when the resolved routing snapshot puts an OpenAI-taken
-    /// external worker first in `RoutingPool::External`, or when the snapshot
-    /// is empty (no native or indexed worker owns `model_id`, such as a dated
-    /// alias discovered via lazy `/v1/models` refresh, which updates live cards
-    /// without re-indexing). Returns `false` when a native worker or non-OpenAI
-    /// external provider owns `model_id`.
-    pub(crate) fn igw_routes_to_external_openai(&self, model_id: &str) -> bool {
+    /// Classify how IGW mode should validate `reasoning.effort` on prewarm for
+    /// an unscoped request targeting `model_id`, mirroring
+    /// `Gateway::select_router_for_model`.
+    pub(crate) fn igw_prewarm_effort_route(&self, model_id: &str) -> PrewarmEffortRoute {
         let snapshot = self.registry.get_routing_snapshot(model_id);
         if let Some(external) = snapshot.pool(RoutingPool::External).first() {
-            return smg_external_router::known::OPENAI.takes(external.provider_for_model(model_id));
+            return if smg_external_router::known::OPENAI
+                .takes(external.provider_for_model(model_id))
+            {
+                PrewarmEffortRoute::ExternalOpenAi
+            } else {
+                PrewarmEffortRoute::RegistryBinding
+            };
         }
-        snapshot.members().is_empty()
+        if snapshot.members().is_empty() {
+            PrewarmEffortRoute::IgwUnindexed
+        } else {
+            PrewarmEffortRoute::RegistryBinding
+        }
     }
 
     /// Enforce resolved-model `reasoning.effort` support for WebSocket prewarm
     /// (`generate: false`) after [`Self::discover_openai_model`] succeeds.
     ///
-    /// When external OpenAI routing is active (`uses_external_openai == true`)
-    /// and external OpenAI workers serve `model_id`, mirrors
-    /// `openai::responses::route::route_responses` by inspecting available
-    /// `RuntimeType::External` candidates (falling back to all matching
-    /// external OpenAI workers). For native routes (or models handled by native
-    /// workers in IGW mode), uses the worker registry's alias resolution,
-    /// matching native gRPC/HTTP Responses routing.
+    /// - `PrewarmEffortRoute::ExternalOpenAi`: mirrors
+    ///   `openai::responses::route::route_responses` by inspecting available
+    ///   `RuntimeType::External` candidates (falling back to all matching
+    ///   external OpenAI workers, or registry alias resolution if empty).
+    /// - `PrewarmEffortRoute::IgwUnindexed`: checks any matching external
+    ///   OpenAI candidates first and, if allowed (or empty), also enforces the
+    ///   default router's registry-binding guard so lazy-discovered aliases
+    ///   cannot bypass either a discovered external card's contract or the
+    ///   default HTTP router's guard.
+    /// - `PrewarmEffortRoute::RegistryBinding`: uses the worker registry's
+    ///   alias resolution, matching native gRPC/HTTP Responses routing.
     pub(crate) fn reject_unsupported_prewarm_effort(
         &self,
         model_id: &str,
         request: &ResponsesRequest,
-        uses_external_openai: bool,
+        route: PrewarmEffortRoute,
     ) -> Option<Response> {
         let effort = request.reasoning.as_ref().and_then(|r| r.effort)?;
-        if uses_external_openai {
+        if matches!(
+            route,
+            PrewarmEffortRoute::ExternalOpenAi | PrewarmEffortRoute::IgwUnindexed
+        ) {
             let req = SelectWorkerRequest {
                 model_id,
                 router: Some(smg_external_router::known::OPENAI),
@@ -227,13 +260,16 @@ impl<'a> WorkerSelector<'a> {
                     ProviderProfile::for_resolved_model(resolved, model_id)
                         .allows_responses_reasoning_effort(effort)
                 });
-                return (!any_allows).then(|| {
-                    error::bad_request_param(
+                if !any_allows {
+                    return Some(error::bad_request_param(
                         "reasoning_effort_not_allowed",
                         "reasoning.effort",
                         "reasoning.effort 'ultra' is not supported for this model",
-                    )
-                });
+                    ));
+                }
+                if route == PrewarmEffortRoute::ExternalOpenAi {
+                    return None;
+                }
             }
         }
         let canonical = self.registry.resolve_model_alias(model_id);

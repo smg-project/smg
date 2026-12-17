@@ -118,7 +118,11 @@ use crate::{
         runtime_metrics,
     },
     routers::{
-        common::{placement, realtime::ws::RealtimeQueryParams, worker_selection::WorkerSelector},
+        common::{
+            placement,
+            realtime::ws::RealtimeQueryParams,
+            worker_selection::{PrewarmEffortRoute, WorkerSelector},
+        },
         error as route_error,
         gateway::Gateway,
         grpc::common::responses::spawn_unstored_sweeper,
@@ -391,14 +395,21 @@ fn v1_responses(
                 if let Err(unavailable) = selector.discover_openai_model(&model, &refresh).await {
                     return unavailable;
                 }
-                let uses_external_openai = if state.context.router_config.enable_igw {
-                    !has_pool_scope && selector.igw_routes_to_external_openai(&model)
+                let effort_route = if state.context.router_config.enable_igw {
+                    if has_pool_scope {
+                        PrewarmEffortRoute::RegistryBinding
+                    } else {
+                        selector.igw_prewarm_effort_route(&model)
+                    }
+                } else if state.context.router_config.connection_mode == ConnectionMode::Http
+                    && matches!(state.context.router_config.mode, RoutingMode::OpenAI { .. })
+                {
+                    PrewarmEffortRoute::ExternalOpenAi
                 } else {
-                    state.context.router_config.connection_mode == ConnectionMode::Http
-                        && matches!(state.context.router_config.mode, RoutingMode::OpenAI { .. })
+                    PrewarmEffortRoute::RegistryBinding
                 };
                 if let Some(response) =
-                    selector.reject_unsupported_prewarm_effort(&model, &body, uses_external_openai)
+                    selector.reject_unsupported_prewarm_effort(&model, &body, effort_route)
                 {
                     return response;
                 }

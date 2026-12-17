@@ -1723,10 +1723,6 @@ impl<G: Generation> WorkerRegistry<G> {
             );
             return false;
         }
-        if !new_aliases.is_empty() {
-            self.registered_aliases
-                .insert(worker_handle_key(&new_worker), new_aliases.clone());
-        }
 
         // Release the verdict while `old_worker` is still the current handle
         // and before the swap: the replacement inherits the shared runtime,
@@ -1823,8 +1819,15 @@ impl<G: Generation> WorkerRegistry<G> {
         }
 
         // Update aliases after canonical indexes so alias removal can inspect
-        // the final worker set for each canonical model.
-        for (alias, canonical_id) in self.aliases_left_by(&old_worker, &emptied) {
+        // the final worker set for each canonical model. Remove `old_worker`'s
+        // captured snapshot before inserting `new_worker`'s so an idempotent
+        // replace passing the same `Arc` does not erase the new snapshot.
+        let displaced_aliases = self.aliases_left_by(&old_worker, &emptied);
+        if !new_aliases.is_empty() {
+            self.registered_aliases
+                .insert(worker_handle_key(&new_worker), new_aliases.clone());
+        }
+        for (alias, canonical_id) in displaced_aliases {
             self.remove_model_alias_if_unused(&alias, &canonical_id);
         }
         for (alias, canonical_id) in new_aliases {
@@ -2242,7 +2245,7 @@ impl<G: Generation> WorkerRegistry<G> {
         if worker.models() == models {
             return false;
         }
-        let empty = {
+        let (empty, dropped_aliases) = {
             let mut edge = self.hold_overload_edge();
             if !self.is_current_handle(worker) {
                 return false;
@@ -2250,11 +2253,18 @@ impl<G: Generation> WorkerRegistry<G> {
             // A fleet build reads the cards twice, for its count and its
             // value, under the publication lock: they change under it too.
             let publication = self.global_routing_update.lock();
+            let previous_aliases = aliases_from_cards(&worker.models());
+            let next_aliases = aliases_from_cards(&models);
             worker.set_models(models);
             drop(publication);
-            worker
+            let dropped: Vec<(String, String)> = previous_aliases
+                .into_iter()
+                .filter(|pair| !next_aliases.contains(pair))
+                .collect();
+            let empty = worker
                 .is_overloaded()
-                .then(|| self.update_overload_counts(&mut edge, worker, true))
+                .then(|| self.update_overload_counts(&mut edge, worker, true));
+            (empty, dropped)
         };
         self.forget_emptied_overload_counts(empty);
         let holding = self.indexed_under(worker);
@@ -2268,6 +2278,12 @@ impl<G: Generation> WorkerRegistry<G> {
         }
         drop(previous);
         self.publish_global(self.global_routing_update.lock());
+        // Reconcile any live-only alias that disappeared from this worker's
+        // refreshed cards (outside all registry locks so lock order is
+        // `model_alias_index` -> `model_index` -> `registered_aliases`).
+        for (alias, canonical_id) in dropped_aliases {
+            self.remove_model_alias_if_unused(&alias, &canonical_id);
+        }
         true
     }
 
