@@ -954,4 +954,414 @@ mod tests {
             clone.frontend.get().expect("shared")
         ));
     }
+
+    #[inline(never)]
+    fn baseline_fma(a: f32, b: f32, c: f32) -> f32 {
+        a.mul_add(b, c)
+    }
+
+    #[cfg_attr(
+        target_arch = "x86_64",
+        multiversion::multiversion(targets("x86_64+avx2+fma"))
+    )]
+    #[inline(never)]
+    fn avx2_fma(a: f32, b: f32, c: f32) -> f32 {
+        a.mul_add(b, c)
+    }
+
+    /// Pins direct `window_chunk` against explicit zero-padded and RMS-scaled
+    /// frames across padding geometries, chunk boundaries, and `-0.0` samples.
+    #[test]
+    fn window_chunk_matches_padded_reference_across_boundaries_and_rms_scale() {
+        for (window_size, n_fft, hop_length) in [
+            (1600usize, 1600usize, 800usize),
+            (1600, 2048, 800),
+            (1600, 4000, 800),
+        ] {
+            let window = hann_window(window_size);
+            let left_pad = n_fft.saturating_sub(hop_length);
+            for &len in &[1usize, 2, 799, 800, 801, 1599, 1600, 1601, 12_800, 12_801] {
+                for &scale_amp in &[0.5_f32, 0.002_f32, 0.0_f32] {
+                    let mut samples: Vec<f32> = (0..len)
+                        .map(|i| {
+                            if scale_amp == 0.0 {
+                                if i % 2 == 0 {
+                                    -0.0
+                                } else {
+                                    0.0
+                                }
+                            } else {
+                                let raw = ((i * 73 + 17 * 977) % 65_536) as i32 - 32_768;
+                                raw as f32 / 32_768.0 * scale_amp
+                            }
+                        })
+                        .collect();
+                    let right_pad = len.div_ceil(hop_length) * hop_length - len;
+                    let padded_len = left_pad + len + right_pad;
+                    let frame_count = (padded_len - n_fft) / hop_length + 1;
+                    let rms_scale = rms_norm_scale(&samples, 0.01).unwrap();
+
+                    let mut padded = vec![0.0_f32; padded_len];
+                    padded[left_pad..left_pad + len].copy_from_slice(&samples);
+                    normalize_audio_rms(&mut padded[left_pad..left_pad + len], 0.01).unwrap();
+
+                    let mut got = vec![Complex32::new(1.0, 1.0); FRAMES_PER_CHUNK * n_fft];
+                    let mut frame = 0;
+                    while frame < frame_count {
+                        let count = FRAMES_PER_CHUNK.min(frame_count - frame);
+                        let slice = &mut got[..count * n_fft];
+                        window_chunk(
+                            &samples, left_pad, rms_scale, hop_length, &window, n_fft, frame, slice,
+                        );
+                        for k in 0..count {
+                            let start = (frame + k) * hop_length;
+                            let row = &slice[k * n_fft..(k + 1) * n_fft];
+                            for i in 0..window_size {
+                                let want = Complex32::new(padded[start + i] * window[i], 0.0);
+                                assert_eq!(
+                                    row[i].re.to_bits(),
+                                    want.re.to_bits(),
+                                    "re mismatch n_fft={n_fft} len={len} amp={scale_amp} f={} i={i}",
+                                    frame + k
+                                );
+                                assert_eq!(row[i].im.to_bits(), want.im.to_bits());
+                            }
+                            for &z in &row[window_size..n_fft] {
+                                assert_eq!(z.re.to_bits(), 0);
+                                assert_eq!(z.im.to_bits(), 0);
+                            }
+                        }
+                        frame += count;
+                    }
+                    samples.clear();
+                }
+            }
+        }
+    }
+
+    /// Pins hardware FMA parity on edge floats, chunk-tail mel products,
+    /// `0 * inf` full-row fallback, and `quantize_dmel` tie rounding.
+    #[test]
+    fn mag_and_dmel_chunk_matches_scalar_reference_on_fma_ceil_and_nonfinite_edges() {
+        let edges: &[f32] = &[
+            0.0,
+            -0.0,
+            f32::from_bits(1),
+            -f32::from_bits(1),
+            f32::MIN_POSITIVE,
+            1e-20,
+            1.000_000_1,
+            -1.000_000_1,
+            1e20,
+            f32::MAX,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            f32::from_bits(0x7fc0_1234),
+            f32::from_bits(0xffc0_5678),
+            f32::from_bits(0x7f80_0001),
+        ];
+        for &re in edges {
+            for &im in edges {
+                let b = baseline_fma(re, re, im * im);
+                let h = avx2_fma(re, re, im * im);
+                if b.is_nan() {
+                    assert!(h.is_nan(), "NaN mismatch on re={re:?} im={im:?}");
+                } else {
+                    assert_eq!(
+                        h.to_bits(),
+                        b.to_bits(),
+                        "fma bits differ on re={re:?} ({:#x}) im={im:?} ({:#x})",
+                        re.to_bits(),
+                        im.to_bits()
+                    );
+                }
+                assert_eq!(
+                    h.max(1e-10).sqrt().to_bits(),
+                    b.max(1e-10).sqrt().to_bits(),
+                    "mag bits differ on re={re:?} im={im:?}"
+                );
+            }
+        }
+        for &a in &[
+            0.0_f32,
+            -0.0,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::from_bits(1),
+        ] {
+            for &b in &[
+                0.0_f32,
+                -0.0,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                f32::from_bits(1),
+            ] {
+                for &c in &[
+                    0.0_f32,
+                    -0.0,
+                    1.0,
+                    f32::INFINITY,
+                    f32::NEG_INFINITY,
+                    f32::NAN,
+                ] {
+                    let base_v = baseline_fma(a, b, c);
+                    let head_v = avx2_fma(a, b, c);
+                    if base_v.is_nan() {
+                        assert!(head_v.is_nan(), "0*inf/NaN mismatch {a:?}*{b:?}+{c:?}");
+                    } else {
+                        assert_eq!(head_v.to_bits(), base_v.to_bits());
+                    }
+                }
+            }
+        }
+
+        // Exercise chunk counts 1, 7, 8, 9, 15, 16 with finite + overflowing frames & tie edges.
+        let params = InklingAudioEncoderParams::default();
+        let frontend = DmelFrontend::build(&params).unwrap();
+        let quant = DmelQuant::from_params(&params);
+        let n_fft = frontend.n_fft;
+        let fft_bins = frontend.fft_bins;
+        let n_mels = params.n_mels;
+        for &count in &[1usize, 7, 8, 9, 15, 16] {
+            let mut frames = vec![Complex32::new(0.0, 0.0); count * n_fft];
+            for k in 0..count {
+                for b in 0..fft_bins {
+                    let v = if k == 0 && b == 0 {
+                        Complex32::new(f32::from_bits(0x3f80_0330), f32::from_bits(0x3e00_05d0))
+                    } else if k == count - 1 && count >= 8 && b == 5 {
+                        Complex32::new(1e30, -1e30)
+                    } else {
+                        let s = ((k * 131 + b * 37) % 1009) as f32 * 0.01 - 5.0;
+                        Complex32::new(s, s * 0.37 - 0.13)
+                    };
+                    frames[k * n_fft + b] = v;
+                }
+            }
+            let mut row_mag = vec![0.0_f32; fft_bins];
+            let mut mag_cols = vec![ChunkFrames([0.0; FRAMES_PER_CHUNK]); fft_bins];
+            let mut got = vec![-1.0_f32; count * n_mels];
+            mag_and_dmel_chunk(
+                &frames,
+                &mut row_mag,
+                &mut mag_cols,
+                &frontend.filters,
+                &frontend.bands,
+                n_fft,
+                quant,
+                &mut got,
+            );
+            // Reference scalar frame-by-frame computation on the same FFT output.
+            let mut want = vec![0.0_f32; count * n_mels];
+            for k in 0..count {
+                let spec = &frames[k * n_fft..k * n_fft + fft_bins];
+                let mags: Vec<f32> = spec
+                    .iter()
+                    .map(|bin| {
+                        baseline_fma(bin.re, bin.re, bin.im * bin.im)
+                            .max(1e-10)
+                            .sqrt()
+                    })
+                    .collect();
+                for (b, &m) in mags.iter().enumerate() {
+                    assert_eq!(
+                        mag_cols[b].0[k].to_bits(),
+                        m.to_bits(),
+                        "mag bits count={count} k={k} b={b}"
+                    );
+                }
+                let finite = mags.iter().all(|m| m.is_finite());
+                for mel in 0..n_mels {
+                    let (first, last) = if finite {
+                        frontend.bands[mel]
+                    } else {
+                        (0, fft_bins)
+                    };
+                    let w = &frontend.filters[mel * fft_bins + first..mel * fft_bins + last];
+                    let mut acc = 0.0_f32;
+                    for (&wt, &m) in w.iter().zip(&mags[first..last]) {
+                        acc += wt * m;
+                    }
+                    let lm = f64::from(acc.max(1e-10).log10())
+                        .clamp(params.dmel_min_value, params.dmel_max_value);
+                    want[k * n_mels + mel] = quantize_dmel(lm, &params) as f32;
+                }
+            }
+            for (idx, (g, w)) in got.iter().zip(&want).enumerate() {
+                assert_eq!(g.to_bits(), w.to_bits(), "count={count} idx={idx}");
+            }
+        }
+
+        // Pin ceil tie rounding and -0.0 normalization across every bin boundary.
+        let span = params.dmel_max_value - params.dmel_min_value;
+        let max_bin = (params.num_dmel_bins - 1) as f64;
+        for bin in 0..params.num_dmel_bins {
+            for offset in [-0.5_f64, -1e-12, 0.0, 1e-12, 0.5, 0.5 - 1e-12, 0.5 + 1e-12] {
+                let target = (bin as f64 + offset).clamp(0.0, max_bin);
+                let log_mel = (params.dmel_min_value + target / max_bin * span)
+                    .clamp(params.dmel_min_value, params.dmel_max_value);
+                let scaled = (log_mel - params.dmel_min_value) / span * max_bin;
+                let fast = ((scaled - 0.5).ceil().clamp(0.0, max_bin) + 0.0) as f32;
+                let ref_v = quantize_dmel(log_mel, &params) as f32;
+                assert_eq!(fast.to_bits(), ref_v.to_bits(), "bin={bin} offset={offset}");
+            }
+        }
+    }
+
+    /// Pins chunk/tail lengths around `FRAMES_PER_CHUNK`, custom `n_fft`, and
+    /// inactive quantization (`num_dmel_bins <= 1` or `span <= 0`) against reference.
+    #[test]
+    fn chunk_boundaries_custom_nfft_and_inactive_quant_match_reference() {
+        let proc_custom = InklingAudioProcessor::with_params(InklingAudioEncoderParams {
+            n_fft: Some(2048),
+            ..Default::default()
+        });
+        for &len in &[1usize, 800, 12_000, 12_800, 12_801, 25_600, 26_400] {
+            let decoded = DecodedAudio {
+                samples: (0..len)
+                    .map(|i| (((i * 97 + 13) % 4096) as f32 / 2048.0 - 1.0) * 0.003)
+                    .collect(),
+                sample_rate: 16_000,
+            };
+            let got = proc_custom.preprocess_decoded(&decoded).unwrap();
+            let want = frame_by_frame_reference(&proc_custom, &decoded).unwrap();
+            assert_same_bits(&format!("custom_nfft_{len}"), &got, &want);
+        }
+
+        for (bins, min_v, max_v) in [(1, -7.0, 2.0), (16, 2.0, 2.0)] {
+            let proc = InklingAudioProcessor::with_params(InklingAudioEncoderParams {
+                num_dmel_bins: bins,
+                dmel_min_value: min_v,
+                dmel_max_value: max_v,
+                ..Default::default()
+            });
+            let decoded = DecodedAudio {
+                samples: seeded_signal(0.4),
+                sample_rate: 16_000,
+            };
+            let got = proc.preprocess_decoded(&decoded).unwrap();
+            let want = frame_by_frame_reference(&proc, &decoded).unwrap();
+            assert_same_bits(&format!("inactive_{bins}_{min_v}_{max_v}"), &got, &want);
+        }
+    }
+
+    /// Pins partial-chunk mel sum order across every remainder `1..=15` using a
+    /// fixture whose forward and reversed sums quantize to different bins.
+    #[test]
+    fn partial_chunk_mel_sum_keeps_scalar_order_across_every_remainder() {
+        let n_fft = 512usize;
+        let fft_bins = n_fft / 2 + 1;
+        let filters = vec![1.0_f32; fft_bins];
+        let bands = [(0usize, fft_bins)];
+        let params = InklingAudioEncoderParams {
+            n_mels: 1,
+            num_dmel_bins: 16,
+            dmel_min_value: 7.224_719,
+            dmel_max_value: 7.224_729,
+            ..Default::default()
+        };
+        let quant = DmelQuant::from_params(&params);
+
+        let mut frame_mags = vec![1.0_f32; fft_bins];
+        frame_mags[0] = 16_777_216.0;
+        let fwd_sum: f32 = frame_mags.iter().copied().fold(0.0_f32, |a, m| a + m);
+        let rev_sum: f32 = frame_mags.iter().rev().copied().fold(0.0_f32, |a, m| a + m);
+        let q = |s: f32| {
+            let lm =
+                f64::from(s.max(1e-10).log10()).clamp(params.dmel_min_value, params.dmel_max_value);
+            quantize_dmel(lm, &params) as f32
+        };
+        let want_bin = q(fwd_sum);
+        assert_ne!(
+            want_bin.to_bits(),
+            q(rev_sum).to_bits(),
+            "fixture must separate forward and reversed mel sums"
+        );
+
+        let mut row_mag = vec![0.0_f32; fft_bins];
+        let mut mag_cols = vec![ChunkFrames([0.0; FRAMES_PER_CHUNK]); fft_bins];
+        for count in 1..=FRAMES_PER_CHUNK {
+            let mut frames = vec![Complex32::new(1.0, 0.0); count * n_fft];
+            for k in 0..count {
+                frames[k * n_fft] = Complex32::new(16_777_216.0, 0.0);
+            }
+            let mut got = vec![-1.0_f32; count];
+            mag_and_dmel_chunk(
+                &frames,
+                &mut row_mag,
+                &mut mag_cols,
+                &filters,
+                &bands,
+                n_fft,
+                quant,
+                &mut got,
+            );
+            for (k, &bin) in got.iter().enumerate() {
+                assert_eq!(
+                    bin.to_bits(),
+                    want_bin.to_bits(),
+                    "reversed mel sum on count={count} frame={k}"
+                );
+            }
+        }
+    }
+
+    /// Pins NaN magnitude clamping in `mag_and_dmel_chunk` (`NaN.max(1e-10)`)
+    /// and public-entry NaN handling against the scalar frame-by-frame path.
+    #[test]
+    fn nan_magnitude_clamps_to_floor_and_matches_scalar_bits() {
+        let processor = InklingAudioProcessor::new();
+        let nan_clip = DecodedAudio {
+            samples: vec![f32::NAN, 0.25, -0.5, 0.125],
+            sample_rate: 16_000,
+        };
+        let got_pub = processor.preprocess_decoded(&nan_clip).unwrap();
+        let want_pub = frame_by_frame_reference(&processor, &nan_clip).unwrap();
+        assert_same_bits("public_nan_clip", &got_pub, &want_pub);
+
+        let n_fft = 16usize;
+        let fft_bins = n_fft / 2 + 1;
+        let mut filters = vec![0.0_f32; fft_bins];
+        filters[0] = 1.0;
+        let bands = [(0usize, 1usize)];
+        let params = InklingAudioEncoderParams {
+            n_mels: 1,
+            ..Default::default()
+        };
+        let quant = DmelQuant::from_params(&params);
+        let floor_mag = (1e-10_f32).sqrt();
+        for &count in &[1usize, 5, 16] {
+            let mut frames = vec![Complex32::new(0.0, 0.0); count * n_fft];
+            for k in 0..count {
+                frames[k * n_fft] = Complex32::new(10.0, 0.0);
+                frames[k * n_fft + 3] = Complex32::new(f32::NAN, 0.0);
+                frames[k * n_fft + 4] = Complex32::new(f32::from_bits(0xffc0_5678), f32::NAN);
+            }
+            let mut row_mag = vec![0.0_f32; fft_bins];
+            let mut mag_cols = vec![ChunkFrames([0.0; FRAMES_PER_CHUNK]); fft_bins];
+            let mut got = vec![-1.0_f32; count];
+            mag_and_dmel_chunk(
+                &frames,
+                &mut row_mag,
+                &mut mag_cols,
+                &filters,
+                &bands,
+                n_fft,
+                quant,
+                &mut got,
+            );
+            let want_lm = f64::from((10.0_f32).max(1e-10).log10())
+                .clamp(params.dmel_min_value, params.dmel_max_value);
+            let want_bin = quantize_dmel(want_lm, &params) as f32;
+            for (k, &bin) in got.iter().enumerate() {
+                assert_eq!(mag_cols[3].0[k].to_bits(), floor_mag.to_bits());
+                assert_eq!(mag_cols[4].0[k].to_bits(), floor_mag.to_bits());
+                assert_eq!(
+                    bin.to_bits(),
+                    want_bin.to_bits(),
+                    "nan magnitude leaked into chunk_finite/mel count={count} k={k}"
+                );
+            }
+        }
+    }
 }
