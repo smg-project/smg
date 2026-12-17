@@ -1,12 +1,11 @@
 //! The gateway over a held worker, read frame by frame: what an SSE stream
 //! carries while its engine is silent.
 //!
-//! The arrival stamps and the read budget are on tokio's clock, as the
-//! keep-alive timer and the held worker's silence are. A test that pauses
-//! the clock from the response headers on ([`stream_paused_from_the_headers`],
-//! [`stream_to_end_paused_through`]) reads the gateway's timers as exact
-//! instants with no wall time spent; on the wall clock tokio's `Instant` is
-//! the system's.
+//! The arrival stamps and the read budget are on tokio's clock, as the keep-alive timer and the
+//! held worker's silence are. A test that pauses the clock from the response headers on
+//! ([`stream_paused_from_the_headers`], [`stream_to_end_paused_through`]) reads the gateway's
+//! timers as exact instants with no wall time spent; on the wall clock tokio's `Instant` is the
+//! system's.
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -38,8 +37,8 @@ use crate::{
 
 pub const MODEL: &str = "sse-keepalive-test-model";
 
-/// The gateway's app over one held worker. `keepalive_secs` of `None` leaves
-/// the configuration at its default.
+/// The gateway's app over one held worker. `keepalive_secs` of `None` leaves the configuration at
+/// its default.
 #[expect(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -94,8 +93,7 @@ pub async fn app(
     (app, server)
 }
 
-/// One chunk of the response body and when it arrived, from the response
-/// headers, on tokio's clock.
+/// One chunk of the response body and when it arrived, from the response headers, on tokio's clock.
 #[derive(Debug)]
 pub struct Arrival {
     pub at: Duration,
@@ -108,17 +106,14 @@ impl Arrival {
     }
 }
 
-/// `send` then `read` with tokio's clock paused from the response headers
-/// on, for
-/// a test that reads the gateway's timers as exact instants. The request,
-/// its dial and its hops to the engine run on the wall clock: a paused
-/// clock's auto-advance polls I/O once and, with nothing ready, moves on to
-/// the next timer, which on a loaded host would be the dial's own timeout.
-/// The silence after the headers has only the gateway's timers, which the
-/// runtime advances to with no wall time spent. Returns the arrivals and
-/// the request's wall duration before the pause: a timer the gateway armed
-/// at the headers is due that much earlier than the arrival clock says, at
-/// most. Needs a current-thread runtime, as `tokio::time::pause` does.
+/// `send` then `read` with tokio's clock paused from the response headers on, for a test that
+/// reads the gateway's timers as exact instants. The request, its dial and its hops to the engine
+/// run on the wall clock: a paused clock's auto-advance polls I/O once and, with nothing ready,
+/// moves on to the next timer, which on a loaded host would be the dial's own timeout. The silence
+/// after the headers has only the gateway's timers, which the runtime advances to with no wall
+/// time spent. Returns the arrivals and the request's wall duration before the pause: a timer the
+/// gateway armed at the headers is due that much earlier than the arrival clock says, at most.
+/// Needs a current-thread runtime, as `tokio::time::pause` does.
 pub async fn stream_paused_from_the_headers(
     app: &Router,
     path: &str,
@@ -132,12 +127,8 @@ pub async fn stream_paused_from_the_headers(
     (read(path, response, budget).await.0, slack)
 }
 
-/// How long before the engine's silence ends the clock resumes, on the
-/// arrival clock. The engine's frames cross a real socket, which a paused
-/// clock's auto-advance walks past: it polls I/O once and, with nothing
-/// ready yet, moves on to the next timer, so a frame written at the end of
-/// the silence would be read at whatever timer comes next. Resumed in time,
-/// the runtime waits for the socket as on the wall clock.
+/// How long before the engine's silence ends the clock resumes, on the arrival clock, so the
+/// runtime waits for the socket as on the wall clock (see [`stream_to_end_paused_through`]).
 pub const RESUME_MARGIN: Duration = Duration::from_millis(100);
 
 /// What [`stream_to_end_paused_through`] read.
@@ -146,22 +137,21 @@ pub struct PausedRead {
     pub arrivals: Vec<Arrival>,
     /// Whether the body closed within the budget.
     pub eof: bool,
-    /// The request's wall duration before the pause: a timer the gateway or
-    /// the engine armed before the headers is due that much earlier than
-    /// the arrival clock says, at most.
+    /// The request's wall duration before the pause: a timer the gateway or the engine armed
+    /// before the headers is due that much earlier than the arrival clock says, at most.
     pub slack: Duration,
-    /// When the clock resumed, on the arrival clock: arrivals before it were
-    /// read on the paused clock, exact to the timer wheel's millisecond, and
-    /// arrivals after it on the wall clock.
+    /// When the clock resumed, on the arrival clock: arrivals before it were read on the paused
+    /// clock, exact to the timer wheel's millisecond, and arrivals after it on the wall clock.
     pub resumed_at: Duration,
 }
 
-/// `send` then `read` with tokio's clock paused from the response headers
-/// through the engine's `silence` (which started at the request, up to the
-/// slack before the arrival clock) and resumed [`RESUME_MARGIN`] before it
-/// ends: the gateway's timers in the silence are read as exact instants
-/// with no wall time spent, the engine's frames on the wall clock. Needs a
-/// current-thread runtime, as `tokio::time::pause` does.
+/// `send` then `read` with tokio's clock paused from the response headers through the engine's
+/// `silence` (which started at the request, up to the slack before the arrival clock) and resumed
+/// [`RESUME_MARGIN`] before it ends: the gateway's timers in the silence are read as exact
+/// instants with no wall time spent, the engine's frames on the wall clock. The frames cross a
+/// real socket, which a paused clock's auto-advance walks past (it polls I/O once, then moves on
+/// to the next timer): a frame written at the silence's end would be read at whatever timer comes
+/// next. Needs a current-thread runtime, as `tokio::time::pause` does.
 #[expect(
     clippy::disallowed_methods,
     reason = "test helper: the resume task is done or aborted before the helper returns"
@@ -212,11 +202,11 @@ async fn send(app: &Router, path: &str, body: serde_json::Value) -> Response {
     app.clone().oneshot(request).await.unwrap()
 }
 
-/// The response's chunks as they arrive, until the body ends or `budget`
-/// has passed since the response headers, and whether the body closed.
+/// The response's chunks as they arrive, until the body ends or `budget` has passed since the
+/// response headers, and whether the body closed.
 async fn read(path: &str, response: Response, budget: Duration) -> (Vec<Arrival>, bool) {
-    // The keep-alive interval counts from the response headers, so the
-    // arrival clock and the budget start here, not before the request.
+    // The keep-alive interval counts from the response headers, so the arrival clock and the
+    // budget start here, not before the request.
     let started = Instant::now();
     let (parts, body) = response.into_parts();
     if parts.status != StatusCode::OK {
