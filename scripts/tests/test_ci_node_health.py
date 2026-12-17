@@ -724,6 +724,7 @@ def test_main_dry_run_reports_monitor_blind_when_prometheus_is_down(mod, monkeyp
             {"actions/runs": {"workflow_runs": []}, **NO_ACTIVE_RUNS, **NO_ISSUES}
         ),
     )
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
     rc = mod.main(["--dry-run", "--repo", "x/y"])
     assert rc == 1
     assert "monitor_blind" in capsys.readouterr().out
@@ -882,6 +883,7 @@ def test_main_leaves_the_failed_runner_issue_open_without_a_ten_pool_snapshot(
 ):
     ops = []
     monkeypatch.setattr(mod, "apply_ops", lambda gh, planned, dry_run: ops.extend(planned))
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
     if pools:
         snapshot = _runner_snapshot(_clean_pools(pools), datetime.now(UTC))
         monkeypatch.setenv("RUNNER_FAILURES_JSON", snapshot)
@@ -889,6 +891,7 @@ def test_main_leaves_the_failed_runner_issue_open_without_a_ten_pool_snapshot(
         monkeypatch.delenv("RUNNER_FAILURES_JSON", raising=False)
     first = datetime.now(UTC) - timedelta(hours=5)
     issue = _issue(mod, 99, "runner_failed", first, first, nodes=["smg-org-review"])
+    blind = _issue(mod, 98, "runner_monitor_blind", first, first, nodes=["runner-status"])
     monkeypatch.setattr(mod, "Prom", lambda *a, **k: FakeProm({}))
     monkeypatch.setattr(
         mod,
@@ -898,12 +901,13 @@ def test_main_leaves_the_failed_runner_issue_open_without_a_ten_pool_snapshot(
                 "actions/runs": {"workflow_runs": []},
                 **NO_ACTIVE_RUNS,
                 **NO_ISSUES,
-                "issues?state=open": [issue],
+                "issues?state=open": [issue, blind],
             }
         ),
     )
     assert mod.main(["--dry-run", "--repo", "x/y"]) == (1 if pools else 0)
-    assert not any(op.number == 99 for op in ops)
+    # A refused snapshot updates the open blind issue; a missing one touches neither issue.
+    assert [(op.kind, op.number) for op in ops] == ([("update", 98)] if pools else [])
 
 
 @pytest.mark.parametrize("github_summary", [False, True])
