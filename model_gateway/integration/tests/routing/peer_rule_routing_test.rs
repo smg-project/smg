@@ -386,6 +386,10 @@ async fn router_over(
         .port(0)
         .max_payload_size(1024 * 1024)
         .disable_retries()
+        // No threshold: a load limit written from one would judge a worker
+        // in place of the overload flag a case sets.
+        .worker_overload_waiting_requests(None)
+        .worker_overload_token_usage(None)
         .build_unchecked();
     config.health_check.disable_health_check = false;
     let app_context = common::create_test_context_with_mock_tokenizer(config, MODEL).await;
@@ -482,60 +486,75 @@ async fn refusal_of(response: Response) -> (u16, Option<String>, String) {
 /// read of the list on, every request is served by the other, and none is
 /// lost to the one refused. With the other over its overload threshold,
 /// the fallback for a pool whose every worker is vetoed steers to it, and
-/// never to the one refused.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_worker_that_no_longer_passes_is_never_chosen() {
+/// never to the one refused. Each of those requests is counted as one
+/// fallback: none of them went by a selection that found the worker free.
+#[test]
+fn a_worker_that_no_longer_passes_is_never_chosen() {
     const REFUSED: u64 = 2;
     const KEPT: u64 = 3;
-    let (refused, kept) = (
-        Engine::start_answering(MODEL, 2).await,
-        Engine::start_answering(MODEL, 3).await,
-    );
-    let (refused_worker, kept_worker) = (refused.worker(), kept.worker());
-    let (router, registry, _probes) =
-        router_over(&[Arc::clone(&refused_worker), Arc::clone(&kept_worker)]).await;
-    promoted(&refused_worker).await;
-    promoted(&kept_worker).await;
-    let mut served = BTreeSet::new();
-    for _ in 0..4 {
-        served.insert(served_by(router.as_ref()).await);
-    }
-    assert_eq!(
-        served,
-        BTreeSet::from([REFUSED, KEPT]),
-        "round robin serves by both while both pass"
-    );
-
-    rules().deny(&refused);
-    assert_eq!(
-        refused_worker.status(),
-        WorkerStatus::NotReady,
-        "the read of the list takes the worker out before it returns"
-    );
-    assert_eq!(refused_worker.peer_refusal(), Some("denied"));
-    assert_eq!(kept_worker.peer_refusal(), None);
-    for _ in 0..20 {
-        assert_eq!(
-            served_by(router.as_ref()).await,
-            KEPT,
-            "the refused worker served a request"
+    const BY_THE_FALLBACK: usize = 10;
+    let rendered = metrics_capture::render_after(|| async {
+        let (refused, kept) = (
+            Engine::start_answering(MODEL, 2).await,
+            Engine::start_answering(MODEL, 3).await,
         );
-    }
-
-    // The fallback routes to a worker over its thresholds when every
-    // routable worker is. The refused worker is not among them.
-    assert!(registry.set_worker_overloaded(&kept_worker, true));
-    for _ in 0..10 {
+        let (refused_worker, kept_worker) = (refused.worker(), kept.worker());
+        let (router, registry, _probes) =
+            router_over(&[Arc::clone(&refused_worker), Arc::clone(&kept_worker)]).await;
+        promoted(&refused_worker).await;
+        promoted(&kept_worker).await;
+        let mut served = BTreeSet::new();
+        for _ in 0..4 {
+            served.insert(served_by(router.as_ref()).await);
+        }
         assert_eq!(
-            served_by(router.as_ref()).await,
-            KEPT,
-            "the fallback chose the refused worker"
+            served,
+            BTreeSet::from([REFUSED, KEPT]),
+            "round robin serves by both while both pass"
         );
-    }
-    assert_eq!(
-        refused_worker.status(),
-        WorkerStatus::NotReady,
-        "a probe promoted a worker whose certificate is refused"
+
+        rules().deny(&refused);
+        assert_eq!(
+            refused_worker.status(),
+            WorkerStatus::NotReady,
+            "the read of the list takes the worker out before it returns"
+        );
+        assert_eq!(refused_worker.peer_refusal(), Some("denied"));
+        assert_eq!(kept_worker.peer_refusal(), None);
+        for _ in 0..20 {
+            assert_eq!(
+                served_by(router.as_ref()).await,
+                KEPT,
+                "the refused worker served a request"
+            );
+        }
+
+        // The fallback routes to a worker over its thresholds when every
+        // routable worker is. The refused worker is not among them.
+        assert!(registry.set_worker_overloaded(&kept_worker, true));
+        for _ in 0..BY_THE_FALLBACK {
+            assert_eq!(
+                served_by(router.as_ref()).await,
+                KEPT,
+                "the fallback chose the refused worker"
+            );
+        }
+        assert_eq!(
+            refused_worker.status(),
+            WorkerStatus::NotReady,
+            "a probe promoted a worker whose certificate is refused"
+        );
+    });
+    let counted: Vec<&str> = rendered
+        .lines()
+        .filter(|line| line.starts_with("smg_worker_overload_fallback_total{"))
+        .collect();
+    assert!(
+        counted.iter().any(|line| {
+            line.contains("stage=\"selection\"") && line.ends_with(&format!(" {BY_THE_FALLBACK}"))
+        }),
+        "the requests sent while the kept worker was over its thresholds did not all go by \
+         the fallback: {counted:?}"
     );
 }
 
