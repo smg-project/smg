@@ -2331,7 +2331,7 @@ async fn rank_width_a_partial_departure_cannot_retire_an_unlisted_busy_rank() {
     let t = Instant::now();
     let at = |ms| t + Duration::from_millis(ms);
     for rank in [0, 2] {
-        monitor.apply_pushed_load(&w, rank, &rank_push(3, 4).with_requests(0, 0), t);
+        monitor.apply_pushed_load(&w, rank, &rank_push(4, 4).with_requests(0, 0), t);
     }
     monitor.flush_pushed();
     monitor.apply_pushed_load(&w, 1, &pushed(0).with_requests(0, 8), at(1010));
@@ -2345,6 +2345,17 @@ async fn rank_width_a_partial_departure_cannot_retire_an_unlisted_busy_rank() {
     assert!(report.verified_dp_rank_count().is_none());
     assert!(!monitor.has_receipt(w.url(), 2));
     assert!(w.is_overloaded());
+    let mut late = pushed(1);
+    late.snapshot.max_running_requests = 16;
+    late.age = Duration::from_millis(200);
+    monitor.apply_pushed_load(&w, 2, &late, at(1110));
+    let report = versioned_poll(
+        &monitor,
+        &w,
+        at(1100),
+        poll_with_slots(&[(0, 0), (1, 0), (2, 0)], 3, 4),
+    );
+    assert_eq!(report.loads[2].max_running_requests, 4);
 }
 
 #[tokio::test]
@@ -2393,4 +2404,36 @@ async fn rank_width_a_versioned_reconnect_rechecks_the_restored_kv_veto() {
     publish_native(&monitor, &w, at(450), 1, Some(reply));
     assert_eq!(published_report(&monitor, w.url()).total_waiting_reqs(), 0);
     assert!(w.is_overloaded());
+}
+
+#[tokio::test]
+async fn rank_width_a_core_only_push_keeps_current_usage_during_a_departure() {
+    for core in [false, true] {
+        let (monitor, w) = rank_monitor("grpc://departing-kv:9000");
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        for rank in [0, 1] {
+            monitor.apply_pushed_load(&w, rank, &pushed(1), at(100));
+        }
+        monitor.flush_pushed();
+        let mut late = rank_push(2, 4).used_tokens(900);
+        late.age = Duration::from_millis(150);
+        monitor.apply_pushed_load(&w, 1, &late, at(210));
+        monitor.apply_pushed_load(
+            &w,
+            2,
+            &rank_push(1, 4).used_tokens(900).total_tokens(1000),
+            at(1010),
+        );
+        if core {
+            monitor.apply_pushed_load(&w, 2, &rank_push(1, 4), at(1022));
+        }
+        let mut reply = poll_with_slots(&[(2, 1000)], 1, 4);
+        reply.loads[0].num_used_tokens = 100;
+        polled_between(&monitor, &w, (at(1000), at(1005)), reply);
+        let report = published_report(&monitor, w.url());
+        assert_eq!(report.loads.len(), 1);
+        assert_eq!(report.loads[0].dp_rank, 2);
+        assert_eq!(report.loads[0].num_used_tokens, 900, "core={core}");
+    }
 }

@@ -613,8 +613,8 @@ struct WidthAnchor {
     /// Retractions and confirmed remaps retire every earlier reading.
     /// A contradictory poll can invalidate verification alone.
     retired_before: Option<Instant>,
-    /// Per-rank cutoffs for new members and for ranks whose wider
-    /// push floor was cleared before membership could be confirmed.
+    /// Per-rank cutoffs for joins and departures while the rest
+    /// of the membership can still change.
     rank_cutoffs: Option<Arc<[Option<Instant>; value_bounds::MAX_RANKS]>>,
 }
 
@@ -737,7 +737,8 @@ impl WidthAnchor {
     // A partial listing can be the only record of the old membership.
     // A resolved departure dates survivors even at constant width.
     fn dates_departure(&self, poll: &PolledWidth, dropped: bool) -> bool {
-        (dropped && (self.conflict.is_some() || self.coverage.expected > poll.polled))
+        ((dropped || poll.complete) && self.coverage.expected > poll.polled)
+            || (dropped && self.conflict.is_some())
             || (self.floor_at.is_some() && self.coverage.observed & !poll.mask != 0)
     }
 
@@ -1488,6 +1489,17 @@ impl CountTime {
     fn measured(self) -> Instant {
         self.poll.unwrap_or(self.published)
     }
+
+    // Push times include a transport margin. A poll has its own receipt.
+    fn current(self, cutoff: Instant, margin: Duration) -> bool {
+        match self.poll {
+            Some(receipt) => receipt > cutoff,
+            None => self
+                .published
+                .checked_add(margin)
+                .is_some_and(|end| end > cutoff),
+        }
+    }
 }
 
 /// A push can omit either fixed token count. Its age then dates back to
@@ -1584,7 +1596,8 @@ impl RankSample {
         &mut self,
         row: &mut SchedulerLoadSnapshot,
         polled: &SchedulerLoadSnapshot,
-        (asked, received): (Instant, Instant),
+        (cutoff, received): (Instant, Instant),
+        margin: Duration,
     ) {
         if row.max_running_requests == 0 && polled.max_running_requests > 0 {
             row.max_running_requests = polled.max_running_requests;
@@ -1596,13 +1609,13 @@ impl RankSample {
         // An age cannot encode a time later than this row. Keep the
         // same absolute time the first publication could represent.
         let measured = (polled.max_total_num_tokens > 0).then_some(CountTime::polled(received, at));
-        if self.used.is_none_or(|t| t.measured() < asked) {
+        if self.used.is_none_or(|t| !t.current(cutoff, margin)) {
             row.num_used_tokens = polled.num_used_tokens;
             self.used = measured;
             row.kept.insert(LoadTelemetry::USED_TOKENS);
             row.kept_used_tokens_age_ms = age_at(&mut self.used, true, at);
         }
-        if self.total.is_none_or(|t| t.measured() < asked) {
+        if self.total.is_none_or(|t| !t.current(cutoff, margin)) {
             row.max_total_num_tokens = polled.max_total_num_tokens;
             self.total = measured;
             row.kept.insert(LoadTelemetry::TOTAL_TOKENS);
@@ -1612,9 +1625,11 @@ impl RankSample {
 
     /// A poll can corroborate a retained push even after an older
     /// receipt. Its own width and time must both match the new set.
-    fn corroborate(&mut self, target: usize, asked: Instant) {
-        if self.rejected
-            && self.width.pushed_floor() <= target
+    fn corroborate(&mut self, target: usize, asked: Instant, confirmed: bool) {
+        // A full poll corroborates the newest explicit width before
+        // deciding which pressure to keep. Older counts carry no veto.
+        let matching = confirmed && self.explicit_width == self.advertised;
+        if (matching || (self.rejected && self.width.pushed_floor() <= target))
             && self
                 .pushed_sample_at
                 .is_some_and(|at| at >= asked && self.advertised == Some((target, at)))
@@ -2737,6 +2752,7 @@ impl<G: Generation> WorkerMonitor<G> {
             }
         };
         let on_file = file.report.loads.len();
+        let published = !file.samples.iter().any(|s| s.unpublished);
         // Inspect push evidence before the poll can replace those rows.
         let can_remap = !stale
             && !width.pinned
@@ -2914,8 +2930,9 @@ impl<G: Generation> WorkerMonitor<G> {
                 && sample.counts_for_verdict(version)
                 && (sample.advertised_width() == poll_target
                     || matches!(sample.width,RowWidth::Verified{count,..} if count==poll_target));
-            if newer && slot.is_some() && dated & rank_bit(*rank) != 0 {
-                sample.corroborate(poll_target, asked);
+            let confirmed = confirming && clear_floor && polled_verified == Some(poll_target);
+            if newer && slot.is_some() && (confirmed || dated & rank_bit(*rank) != 0) {
+                sample.corroborate(poll_target, asked, confirmed);
             }
             // A push received during the RPC can carry a reading older
             // than the request. Respect explicit host ordering otherwise.
@@ -3045,13 +3062,7 @@ impl<G: Generation> WorkerMonitor<G> {
                         // from different records. Check each sample against
                         // the same cutoff before copying it across a swap.
                         let current = |date: Option<CountTime>| {
-                            date.is_some_and(|time| match time.poll {
-                                Some(receipt) => receipt > pressure_cutoff,
-                                None => time
-                                    .published
-                                    .checked_add(margin)
-                                    .is_some_and(|end| end > pressure_cutoff),
-                            })
+                            date.is_some_and(|time| time.current(pressure_cutoff, margin))
                         };
                         let at = polled_row.sampled_at.unwrap_or(received);
                         if current(sample.used) {
@@ -3127,23 +3138,6 @@ impl<G: Generation> WorkerMonitor<G> {
                 }
                 native_covered += 1;
             }
-            // A full listing corroborates a matching live advertisement.
-            // An older count correction cannot keep the former width alive.
-            if confirming
-                && clear_floor
-                && slot.is_some()
-                && polled_verified == Some(poll_target)
-                && sample
-                    .explicit_width
-                    .is_some_and(|(n, at)| n == poll_target && at >= asked)
-                && matches!(sample.width, RowWidth::Verified { count, pushed_floor }
-                    if count == poll_target && pushed_floor > count)
-            {
-                sample.width = RowWidth::Verified {
-                    count: poll_target,
-                    pushed_floor: poll_target,
-                };
-            }
             if clear_floor
                 && slot.is_some()
                 && polled_verified.is_some()
@@ -3172,7 +3166,12 @@ impl<G: Generation> WorkerMonitor<G> {
                 {
                     if dated & rank_bit(*rank) != 0 {
                         let poll_at = load.loads[i].sampled_at.unwrap_or(received);
-                        sample.reconcile_limits(row, &load.loads[i], (asked, poll_at));
+                        sample.reconcile_limits(
+                            row,
+                            &load.loads[i],
+                            (pressure_cutoff, poll_at),
+                            margin,
+                        );
                     } else if row.max_running_requests == 0
                         && load.loads[i].max_running_requests > 0
                     {
@@ -3218,6 +3217,10 @@ impl<G: Generation> WorkerMonitor<G> {
         if confirming && departed && dated != 0 && dated == width.mask {
             // A push-only departure can predate the first poll anchor.
             file.width.retire_before(asked);
+        } else if !stale && departed && !width.pinned {
+            // A partial departure retires just the rows that actually left.
+            file.width
+                .date_ranks(omitted & !rank_mask(&file.report), asked);
         }
         // An undersized poll can attest its own rows without retiring the
         // omitted ones. Include only ranks still on file after remapping.
@@ -3308,7 +3311,11 @@ impl<G: Generation> WorkerMonitor<G> {
         // A discarded push cannot date the surviving pressure rows.
         // Replaying the same gRPC pushes keeps their publication cutoff.
         let retained = pushed + copied_pressure;
-        let replay = !native && retained > 0 && retained == on_file && retained == load.loads.len();
+        let replay = published
+            && !native
+            && retained > 0
+            && retained == on_file
+            && retained == load.loads.len();
         if replay {
             load.sampled_at = report.sampled_at;
         } else if pushed > 0 || copied_pressure > 0 {
@@ -3317,8 +3324,8 @@ impl<G: Generation> WorkerMonitor<G> {
         // A rejected receipt can flush the file again. An omitted,
         // already published push does not date the new poll.
         if !stale && (refreshed || pushed > 0) {
-            // A replay of a mixed file must retain the oldest part of
-            // the publication, even when a push arrived during the RPC.
+            // A replay keeps its published cutoff across later flushes.
+            // Only a fresh copy can date the file from the copied rows.
             file.report.sampled_at = if pushed == 0 && !native && !replay {
                 Some(oldest_copied)
             } else {
