@@ -81,7 +81,9 @@
 //! the engine may still be coming up), and again before relaying a first
 //! live batch (of an incarnation) past sequence 1 (the publishers count from
 //! 0, the mock engine from 1) unless that batch carries the engine's startup
-//! clear, after which nothing earlier matters. The start replay is what
+//! clear, after which nothing earlier matters, and once more after a restart
+//! the replay itself confirmed, which takes the new incarnation whole from
+//! the replay as at the start (below). The start replay is what
 //! covers an engine that published a few batches at registration and nothing
 //! since: without it the relay would never hear of them; and because those
 //! batches may follow the first (empty) answer, a subscription from zero
@@ -105,6 +107,18 @@
 //! the gateway clears and resubscribes from zero, where the new incarnation's
 //! complete history is waiting for it (the other ranks' windows stay). A
 //! repeated sequence without a clear is a duplicate.
+//!
+//! A replay can relay batches ahead of the live socket, whose live copies
+//! then come under sequences the relay already passed: such a batch is a
+//! duplicate when its payload is the replayed one, byte for byte, whatever
+//! the three signs say. A payload that differs under a replayed sequence,
+//! the cursor's own included, is disputed: a frame of an earlier publisher,
+//! queued before the one the replay answered for, reads the same way. The
+//! replay is asked for that sequence again. If it still gives the replayed
+//! payload, the frame is stale and dropped; if it gives another, or nothing
+//! from that sequence on, the rank restarts and the new incarnation is taken
+//! whole from the replay, as at the start, without the disputed frame; if
+//! the replay cannot answer, the frame is read by its sequence alone.
 //!
 //! Every batch a subscriber receives carries the servicer's load record
 //! (`LoadSource`, the figures `GetLoads` answers with, as `KvEventBatch.
@@ -2520,11 +2534,14 @@ async fn run(
     // live batch arriving first settles the start on its own path.
     let mut primed = source.replay_endpoint.is_none();
     let mut next_prime = tokio::time::Instant::now();
+    // Whether the incarnation being primed is known to count from 0: kept
+    // across the retries of a prime after a restart the replay confirmed.
+    let mut prime_zero_based = false;
     loop {
         let received = tokio::select! {
             received = socket.recv() => received,
             () = tokio::time::sleep_until(next_prime), if !primed => {
-                primed = relay.prime_from_replay().await;
+                primed = relay.prime_from_replay(prime_zero_based).await;
                 next_prime = tokio::time::Instant::now() + PRIME_RETRY;
                 continue;
             }
@@ -2584,34 +2601,58 @@ async fn run(
             // The replay may have run past the live sequence.
             admission = lock(&shared).ranks[index].admit_live(sequence, startup_clear, payload);
         }
-        // A live batch under the replay's last sequence with another payload
-        // is a restart only if the publisher's replay no longer holds the
-        // payload it gave: a frame of an earlier publisher, queued on the
-        // socket before the one the replay answered for, is stale, not the
-        // replayed batch's successor.
+        // A restart read under a sequence a replay relayed with another
+        // payload is disputed: a frame of an earlier publisher, queued on the
+        // socket before the one the replay answered for, reads the same way.
+        // The replay is asked for that sequence again before the rank
+        // restarts, and the disputed frame itself is never relayed.
         let mut stale = false;
-        let (replayed, zero_based) = {
-            let shared = lock(&shared);
-            let record = &shared.ranks[index];
-            (
-                record
-                    .replayed_ahead
-                    .as_ref()
-                    .and_then(|ahead| ahead.digest(sequence)),
-                record.started_at == Some(0),
-            )
-        };
-        if let (
-            Admission::Restart {
-                reason: RestartReason::ReplayedPayloadChanged,
-                ..
-            },
-            Some(digest),
-        ) = (admission, replayed)
-        {
-            if relay.replay_still_holds(sequence, digest).await {
-                stale = true;
-                admission = Admission::Duplicate;
+        let mut reprime = None;
+        if let Admission::Restart { reason, .. } = admission {
+            let (disputed, zero_based) = {
+                let shared = lock(&shared);
+                let record = &shared.ranks[index];
+                (
+                    record
+                        .replayed_ahead
+                        .as_ref()
+                        .and_then(|ahead| ahead.digest(sequence)),
+                    record.started_at == Some(0),
+                )
+            };
+            if let Some(digest) = disputed {
+                match relay.probe_replayed(sequence, digest).await {
+                    Probe::Same => {
+                        info!(
+                            endpoint = %source.endpoint,
+                            rank = source.rank,
+                            sequence,
+                            reason = reason.as_str(),
+                            "KV event live batch under a replayed sequence is a stale frame of an \
+                             earlier publisher: the replay still gives the replayed payload; dropped"
+                        );
+                        stale = true;
+                        admission = Admission::Duplicate;
+                    }
+                    Probe::Changed => reprime = Some(zero_based),
+                    Probe::Inconclusive(error) => {
+                        warn!(
+                            endpoint = %source.endpoint,
+                            rank = source.rank,
+                            sequence,
+                            reason = reason.as_str(),
+                            %error,
+                            "KV event replay could not be asked again about a live batch under a \
+                             replayed sequence; it is read by its sequence alone"
+                        );
+                        // By its sequence alone, a repeat of the cursor is a
+                        // duplicate; any other restart rule stands.
+                        if reason == RestartReason::ReplayedPayloadChanged {
+                            stale = true;
+                            admission = Admission::Duplicate;
+                        }
+                    }
+                }
             }
         }
         match admission {
@@ -2648,17 +2689,18 @@ async fn run(
                 );
                 let _ = live.send(Live::Restart { generation });
                 relay.normalizer = Normalizer::from_env();
+                prime_zero_based = reprime.unwrap_or(false);
+                if reprime.is_some() {
+                    // The replay confirmed the change: the new incarnation is
+                    // taken whole from the replay, as at the relay's start,
+                    // and the disputed frame is not relayed (the replay may
+                    // already be a later publisher's than the frame).
+                    primed = relay.prime_from_replay(prime_zero_based).await;
+                    next_prime = tokio::time::Instant::now() + PRIME_RETRY;
+                    continue;
+                }
                 // The SUB re-joins a restarted publisher a moment late too.
-                // A publisher whose record started at its batch 0, read again
-                // under a replayed sequence of its own, had a 0 before even a
-                // first batch at 1 (the mock engine counts from 1, so its
-                // records never start at 0 and its restarts keep the rule
-                // above).
-                let counted_from_zero = zero_based
-                    && reason == RestartReason::ReplayedPayloadChanged
-                    && sequence >= 1
-                    && !startup_clear;
-                if joined_late(sequence, startup_clear) || counted_from_zero {
+                if joined_late(sequence, startup_clear) {
                     relay.recover_start(sequence).await;
                     if lock(&shared).ranks[index].admit_live(sequence, startup_clear, payload)
                         != Admission::Accept
@@ -2687,6 +2729,21 @@ fn clears_rank(batch: &common::KvEventBatch) -> bool {
 /// nothing before it.
 fn joined_late(sequence: u64, startup_clear: bool) -> bool {
     sequence > 1 && !startup_clear
+}
+
+/// What the publisher's replay, asked again, says of a sequence it relayed
+/// with one payload and a live batch carries with another.
+#[derive(Debug, PartialEq, Eq)]
+enum Probe {
+    /// It still gives the replayed payload: the live batch is a stale frame
+    /// of an earlier publisher.
+    Same,
+    /// It gives another payload, or ends with nothing from that sequence on:
+    /// the publisher restarted.
+    Changed,
+    /// It failed, went silent, or rolled past the sequence: no proof either
+    /// way, with why.
+    Inconclusive(String),
 }
 
 /// What a replay request gave back for a range of sequences.
@@ -2725,14 +2782,12 @@ impl Relaying<'_> {
         self.relay_from(sequence, decoded, None);
     }
 
-    /// Whether the publisher's replay still gives `seq` with the payload the
-    /// relay replayed it with (`digest`): a live batch under `seq` with
-    /// another payload is then a stale frame of an earlier publisher, not a
-    /// restart. A replay that cannot be reached, or that gives another
-    /// payload or none, is no such proof.
-    async fn replay_still_holds(&self, seq: u64, digest: PayloadDigest) -> bool {
+    /// Ask the publisher's replay for `seq` again, which a replay relayed
+    /// with the payload of `digest` and a live batch now carries with
+    /// another: [`Probe`].
+    async fn probe_replayed(&self, seq: u64, digest: PayloadDigest) -> Probe {
         let Some(endpoint) = self.source.replay_endpoint.clone() else {
-            return false;
+            return Probe::Inconclusive("no replay socket".to_string());
         };
         let mut replay = Replay::new(
             &endpoint,
@@ -2742,10 +2797,23 @@ impl Relaying<'_> {
             self.config.replay_idle,
         );
         match replay.next_page().await {
-            Ok(Some(page)) => page.first().is_some_and(|(sequence, payload)| {
-                *sequence == seq && PayloadDigest::of(payload) == digest
-            }),
-            Ok(None) | Err(_) => false,
+            Ok(Some(page)) => match page.first() {
+                Some((sequence, payload)) if *sequence == seq => {
+                    if PayloadDigest::of(payload) == digest {
+                        Probe::Same
+                    } else {
+                        Probe::Changed
+                    }
+                }
+                // The end marker and nothing from `seq` on: the publisher
+                // counts below it again.
+                None if replay.complete() => Probe::Changed,
+                _ => Probe::Inconclusive(format!(
+                    "the replay gave no batch {seq} (silent, or its buffer rolled past it)"
+                )),
+            },
+            Ok(None) => Probe::Inconclusive("the replay stopped before a page".to_string()),
+            Err(error) => Probe::Inconclusive(error),
         }
     }
 
@@ -2933,7 +3001,12 @@ impl Relaying<'_> {
     /// the subscriber's snapshot marks those as unknown, but not the tail.
     /// The engine's next batch fills the tail as a gap (live subscribers get
     /// it in order). A restart in that time is read as usual.
-    async fn prime_from_replay(&mut self) -> bool {
+    ///
+    /// `zero_based` says the publisher is known to count from 0 (the record
+    /// it restarted from started there): a first batch at 1 then leaves its
+    /// 0 unknown, where an unknown publisher's may be the start of one that
+    /// counts from 1.
+    async fn prime_from_replay(&mut self, zero_based: bool) -> bool {
         let Some(endpoint) = self.source.replay_endpoint.clone() else {
             return true;
         };
@@ -3012,7 +3085,11 @@ impl Relaying<'_> {
                 };
                 // The publishers count from 0 (vLLM, SGLang) or 1 (the mock
                 // engine).
-                unknown_before = if head <= 1 { 0 } else { head };
+                unknown_before = if head == 0 || (head == 1 && !zero_based) {
+                    0
+                } else {
+                    head
+                };
                 {
                     let mut shared = lock(self.shared);
                     if shared.ranks[self.index].cursor.is_some() {

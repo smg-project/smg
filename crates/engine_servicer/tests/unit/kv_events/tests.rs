@@ -1033,6 +1033,18 @@ impl Lab {
         }
     }
 
+    /// Reply to the request `frames` with a batch whose sequence is not 8
+    /// bytes: a malformed reply.
+    async fn send_malformed_replay(&mut self, frames: &[Vec<u8>]) {
+        let router = self.router.as_mut().expect("a replay socket");
+        let mut reply = ZmqMessage::from(frames[0].clone());
+        reply.push_back(Vec::new().into());
+        reply.push_back(b"kv".to_vec().into());
+        reply.push_back(vec![0u8; 3].into());
+        reply.push_back(Vec::new().into());
+        router.send(reply).await.expect("reply");
+    }
+
     /// Reply to the request `frames` with `replies` and the end marker.
     async fn send_replay(&mut self, frames: &[Vec<u8>], replies: &[(u64, Vec<u8>)]) {
         let router = self.router.as_mut().expect("a replay socket");
@@ -3794,18 +3806,22 @@ async fn a_start_replay_ended_at_a_roll_is_filled_at_the_next_live_batch() {
 
 /// A start replay that ends at the publisher's batch 1, and a live batch 1
 /// with another payload: the sequence alone reads as a repeat of the
-/// cursor's, but the payload is not the one the replay gave, and the
-/// replay, asked again, now gives the live one, so it is a publisher that
-/// restarted and counted up to 1 again (its live 0 missed). The replay
-/// showed a publisher counting from 0, so the new incarnation's 0 is asked
-/// for before its 1 is relayed: relayed when the replay has it, unknown to
-/// a subscriber from zero when it does not.
+/// cursor's, but the payload is not the one the replay gave. The replay,
+/// asked for 1 again, gives the live payload or nothing at all, so it is a
+/// publisher that restarted and counted up to 1 again (its live 0 missed),
+/// and the new incarnation is primed from the replay whole: from its 0 when
+/// the replay still holds it, and with 0 unknown to a subscriber from zero
+/// when it does not, since the replay showed a publisher counting from 0.
 #[tokio::test]
 async fn the_replay_tips_sequence_live_with_another_payload_is_a_restart() {
-    for zero_replayed in [true, false] {
+    let new = |seq: u64| store_payload(100.0 + seq as f64, &[-10 - seq as i64], None);
+    for (probe, zero_replayed) in [
+        (vec![(1, new(1))], true),
+        (vec![(1, new(1))], false),
+        (Vec::new(), true),
+    ] {
         let mut lab = start_lab_unanswered(100, true).await;
         let old = store_payload(1.0, &[-1], None);
-        let new = |seq: u64| store_payload(100.0 + seq as f64, &[-10 - seq as i64], None);
         let request = lab.replay_requested(0).await;
         tokio::time::sleep(Duration::from_millis(200)).await;
         lab.send_replay(&request, &[(0, old.clone()), (1, old.clone())])
@@ -3814,16 +3830,16 @@ async fn the_replay_tips_sequence_live_with_another_payload_is_a_restart() {
         lab.publish(1, &new(1)).await;
         // The relay asks whether the replay still holds the old 1.
         let request = lab.replay_requested(1).await;
-        lab.send_replay(&request, &[(1, new(1))]).await;
-        // The new incarnation's 0, before its 1.
+        lab.send_replay(&request, &probe).await;
+        // The new incarnation, primed from the replay.
         let request = lab.replay_requested(0).await;
-        let zero = if zero_replayed {
+        let primed = if zero_replayed {
             vec![(0, new(0)), (1, new(1))]
         } else {
-            Vec::new()
+            vec![(1, new(1))]
         };
-        lab.send_replay(&request, &zero).await;
-        let relayed = if zero_replayed { 4 } else { 3 };
+        lab.send_replay(&request, &primed).await;
+        let relayed = 2 + primed.len() as u64;
         wait_relayed(&lab.relay, relayed).await;
         let counts = lab.relay.counts();
         assert_eq!(
@@ -3841,6 +3857,7 @@ async fn the_replay_tips_sequence_live_with_another_payload_is_a_restart() {
         if zero_replayed {
             assert_eq!(chunk.sequence_number, 0, "the new incarnation from its 0");
             assert!(chunk.snapshot.is_none(), "{chunk:?}");
+            assert_eq!(stored_hashes(&chunk), vec![(None, vec![-10])], "new 0");
         } else {
             assert_eq!(
                 chunk.snapshot.as_ref().map(|chunk| chunk.unknown_before),
@@ -3889,6 +3906,188 @@ async fn a_stale_frame_under_the_replays_last_sequence_is_not_a_restart() {
         stored_hashes(&first),
         vec![(None, vec![-2])],
         "B, not A's -1"
+    );
+}
+
+/// A stale frame of an earlier publisher that clears, queued under the
+/// replay's last sequence: (1, A with a clear), then (1, B), with the replay
+/// ending on (1, B). A clear under a passed cursor reads as a restart, but
+/// the replay, asked again, still gives B, so the clear is stale and dropped
+/// and the rank does not restart.
+#[tokio::test]
+async fn a_stale_clear_under_the_replays_last_sequence_is_not_a_restart() {
+    let mut lab = start_lab_unanswered(100, true).await;
+    let zero = store_payload(1.0, &[-1], None);
+    let current = store_payload(2.0, &[-2], None);
+    let request = lab.replay_requested(0).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    lab.publish(1, &cleared_payload()).await;
+    lab.publish(1, &current).await;
+    lab.send_replay(&request, &[(0, zero.clone()), (1, current.clone())])
+        .await;
+    // The relay asks whether the replay still holds the replayed 1.
+    let request = lab.replay_requested(1).await;
+    lab.send_replay(&request, &[(1, current.clone())]).await;
+    lab.publish(2, &store_payload(3.0, &[-3], None)).await;
+    wait_relayed(&lab.relay, 3).await;
+    let counts = lab.relay.counts();
+    assert_eq!(
+        (
+            counts.relayed,
+            counts.publisher_restarts,
+            counts.live_duplicates,
+        ),
+        (3, 0, 2),
+        "{counts:?}"
+    );
+    let mut fresh = lab.subscribe(0).expect("history");
+    let mut hashes = Vec::new();
+    for _ in 0..3 {
+        hashes.extend(stored_hashes(&read(&mut fresh).await));
+    }
+    assert_eq!(
+        hashes,
+        vec![(None, vec![-1]), (None, vec![-2]), (None, vec![-3])],
+        "the replayed history, not cleared"
+    );
+}
+
+/// A replay that cannot answer whether it still holds a replayed batch is
+/// no proof either way: the disputed frame is read by its sequence alone.
+/// (0, A) then (0, B) queued under a replayed (0, B), and the probe answered
+/// with a malformed reply, or with a buffer that rolled past 0: A is a
+/// repeat of the cursor, dropped, and the window keeps the replayed B.
+#[tokio::test]
+async fn an_unanswered_probe_reads_the_disputed_frame_by_its_sequence() {
+    for malformed in [true, false] {
+        let (lab, logs) = {
+            let (logs, _thread) = testing::thread_logs(tracing::Level::WARN);
+            let mut lab = start_lab_unanswered(100, true).await;
+            let stale = store_payload(1.0, &[-1], None);
+            let current = store_payload(2.0, &[-2], None);
+            let request = lab.replay_requested(0).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            lab.publish(0, &stale).await;
+            lab.publish(0, &current).await;
+            lab.send_replay(&request, &[(0, current.clone())]).await;
+            let request = lab.replay_requested(0).await;
+            if malformed {
+                lab.send_malformed_replay(&request).await;
+            } else {
+                lab.send_replay(&request, &[(3, stale.clone())]).await;
+            }
+            lab.publish(1, &store_payload(3.0, &[-3], None)).await;
+            wait_relayed(&lab.relay, 2).await;
+            (lab, logs)
+        };
+        let counts = lab.relay.counts();
+        assert_eq!(
+            (
+                counts.relayed,
+                counts.publisher_restarts,
+                counts.live_duplicates,
+            ),
+            (2, 0, 2),
+            "malformed: {malformed}, {counts:?}"
+        );
+        let mut fresh = lab.subscribe(0).expect("history");
+        assert_eq!(
+            stored_hashes(&read(&mut fresh).await),
+            vec![(None, vec![-2])],
+            "B, not A's -1"
+        );
+        let why = if malformed {
+            "malformed replay sequence"
+        } else {
+            "the replay gave no batch 0"
+        };
+        assert_eq!(
+            logs.lines_containing(why).len(),
+            1,
+            "the probe's failure is logged once"
+        );
+    }
+}
+
+/// A prime after a restart the replay confirmed that fails is retried, and
+/// the retry still knows the publisher counts from 0: a new incarnation
+/// whose replay starts at 1 leaves its 0 unknown.
+#[tokio::test]
+async fn a_retried_prime_after_a_confirmed_restart_still_counts_from_zero() {
+    let mut lab = start_lab_unanswered(100, true).await;
+    let old = store_payload(1.0, &[-1], None);
+    let new = store_payload(2.0, &[-2], None);
+    let request = lab.replay_requested(0).await;
+    lab.send_replay(&request, &[(0, old.clone()), (1, old.clone())])
+        .await;
+    wait_relayed(&lab.relay, 2).await;
+    lab.publish(1, &new).await;
+    let request = lab.replay_requested(1).await;
+    lab.send_replay(&request, &[(1, new.clone())]).await;
+    let request = lab.replay_requested(0).await;
+    lab.send_malformed_replay(&request).await;
+    // Asked again a second later.
+    let request = lab.replay_requested(0).await;
+    lab.send_replay(&request, &[(1, new.clone())]).await;
+    wait_relayed(&lab.relay, 3).await;
+    let counts = lab.relay.counts();
+    assert_eq!(
+        (counts.publisher_restarts, counts.unknown_before_start,),
+        (1, 1),
+        "{counts:?}"
+    );
+    let mut fresh = lab.subscribe(0).expect("a snapshot");
+    let chunk = read(&mut fresh).await;
+    assert_eq!(
+        chunk.snapshot.as_ref().map(|chunk| chunk.unknown_before),
+        Some(1),
+        "{chunk:?}"
+    );
+}
+
+/// The publisher restarts again between the probe and the prime that
+/// follows it: the probe confirms (1, B) changed, and the prime brings the
+/// next incarnation's (0, C) and (1, C). The window holds the C's, never B
+/// spliced after a C, and the live copy of (1, C) is a duplicate.
+#[tokio::test]
+async fn a_restart_confirmed_by_the_replay_is_primed_whole_without_the_disputed_frame() {
+    let mut lab = start_lab_unanswered(100, true).await;
+    let a = store_payload(1.0, &[-1], None);
+    let b = store_payload(2.0, &[-2], None);
+    let c = |seq: u64| store_payload(10.0 + seq as f64, &[-10 - seq as i64], None);
+    let request = lab.replay_requested(0).await;
+    lab.send_replay(&request, &[(0, a.clone()), (1, a.clone())])
+        .await;
+    wait_relayed(&lab.relay, 2).await;
+    lab.publish(1, &b).await;
+    let request = lab.replay_requested(1).await;
+    lab.send_replay(&request, &[(1, b.clone())]).await;
+    let request = lab.replay_requested(0).await;
+    lab.send_replay(&request, &[(0, c(0)), (1, c(1))]).await;
+    wait_relayed(&lab.relay, 4).await;
+    lab.publish(1, &c(1)).await;
+    lab.publish(2, &c(2)).await;
+    wait_relayed(&lab.relay, 5).await;
+    let counts = lab.relay.counts();
+    assert_eq!(
+        (
+            counts.relayed,
+            counts.publisher_restarts,
+            counts.live_duplicates,
+            counts.unknown_before_start,
+        ),
+        (5, 1, 1, 0),
+        "{counts:?}"
+    );
+    let mut fresh = lab.subscribe(0).expect("history");
+    let mut hashes = Vec::new();
+    for _ in 0..3 {
+        hashes.extend(stored_hashes(&read(&mut fresh).await));
+    }
+    assert_eq!(
+        hashes,
+        vec![(None, vec![-10]), (None, vec![-11]), (None, vec![-12])],
+        "the C incarnation alone"
     );
 }
 
@@ -4107,8 +4306,13 @@ async fn a_restarted_vllm_batch_at_same_sequence_zero_is_a_restart() {
     wait_relayed(&lab.relay, 1).await;
 
     // Restarted publisher emits a non-clearing batch at sequence 0 with a
-    // different payload.
+    // different payload. The replay, asked for 0 again, gives it, and the
+    // new incarnation is primed from the replay.
     lab.publish(0, &new_zero).await;
+    let request = lab.replay_requested(0).await;
+    lab.send_replay(&request, &[(0, new_zero.clone())]).await;
+    let request = lab.replay_requested(0).await;
+    lab.send_replay(&request, &[(0, new_zero.clone())]).await;
     wait_relayed(&lab.relay, 2).await;
 
     let counts = lab.relay.counts();
@@ -4119,7 +4323,7 @@ async fn a_restarted_vllm_batch_at_same_sequence_zero_is_a_restart() {
             counts.publisher_restarts,
             counts.live_duplicates,
         ),
-        (2, 1, 1, 0),
+        (2, 2, 1, 0),
         "{counts:?}"
     );
     let mut fresh = lab.subscribe(0).expect("resynced history");
