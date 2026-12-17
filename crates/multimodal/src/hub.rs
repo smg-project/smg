@@ -1,9 +1,7 @@
-//! HuggingFace Hub integration for downloading model config files.
+//! HuggingFace Hub integration: downloads a model's `config.json` and processor configs.
 //!
-//! When the model source is a HuggingFace model ID (e.g. `Qwen/Qwen3-VL-8B-Instruct`)
-//! rather than a local directory, this module downloads `config.json` and
-//! `preprocessor_config.json` / video processor config files to the local HF
-//! cache and returns the resolved path.
+//! For a HuggingFace model ID (e.g. `Qwen/Qwen3-VL-8B-Instruct`) rather than a local
+//! directory, the files go to the local HF cache and the resolved path is returned.
 
 #[cfg(unix)]
 use std::os::unix::fs::{symlink, PermissionsExt};
@@ -24,44 +22,27 @@ use hf_hub::{
 
 const HF_TOKEN_ENV: &str = "HF_TOKEN";
 
-/// Bound on one Hub object fetch of this crate (`config.json` or a processor
-/// config on a cache miss: the metadata request and the file's download),
-/// the one bound for every such fetch. The Hub client has no timeout of its
-/// own, so an endpoint that drops packets would hold the fetch until the
-/// connect gives up, and with nothing cached after a failure every request of
-/// an outage would wait that long before its answer. It is of the cold-fetch
-/// class (the order of the gateway's start-up and health bounds) rather than
-/// a few seconds: a failure is not cached, so a bound under a slow Hub's or
-/// mirror's cold fetch would refuse every request of that model for as long
-/// as the Hub stays slow.
-///
-/// An elapsed bound ends the whole fetch: each of its requests is awaited
-/// inline ([`HubRepo::fetch`]), so dropping the fetch drops the request in
-/// flight and closes its connection, and a Hub that answers the metadata
-/// request and then withholds the body holds nothing of this process past
-/// the bound.
+/// Bound on one Hub object fetch of this crate (metadata request and download). The Hub client
+/// has no timeout of its own. Sized like a cold fetch (the order of the gateway's start-up and
+/// health bounds), not a few seconds: a failure is not cached, so a bound under a slow Hub's
+/// cold fetch would refuse every request for that model while the Hub stays slow.
+/// An elapsed bound drops the fetch, and with it the request in flight and its connection.
 const HUB_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Ceiling on one Hub object fetch of this crate (`config.json` or a
-/// processor config), held against the size the metadata request announces
-/// before the file's own request: a file announced above it is a failed
-/// fetch, neither downloaded nor cached. Each such file is JSON, far below it.
+/// Ceiling on the size a Hub file's metadata announces: above it the fetch fails, nothing
+/// downloaded or cached. Each file is JSON, far below it.
 const MAX_HUB_FILE_BYTES: usize = 64 << 20;
 
 /// Resolve a model source to a local directory containing `config.json`.
 ///
-/// If the source is already a local directory with `config.json`, returns it as-is.
-/// A source that is a file (a tokenizer file) resolves to its directory when
-/// `config.json` stands beside it.
-/// Any other source that names a path fails here as a [`LocalSourceWithoutConfig`]:
-/// the Hub is never asked for a path.
-/// Otherwise, treats the source as a HuggingFace model ID and downloads
-/// `config.json` plus the processor configs the checkpoint ships to the local
-/// HF cache. A processor config the Hub answers 404 for is one the checkpoint
-/// does not ship, and the directory is complete without it; a fetch that fails
-/// any other way (no answer, a 5xx, a denied token) fails the resolution, so
-/// the caller never reads an incomplete directory as a checkpoint without the
-/// file.
+/// A local directory with `config.json` is returned as-is. A file (a tokenizer file) resolves to
+/// its directory when `config.json` is beside it. Any other source that names a path fails as a
+/// [`LocalSourceWithoutConfig`]; the Hub is never asked for a path.
+/// Otherwise the source is a HuggingFace model ID: `config.json` and the processor configs the
+/// checkpoint ships are downloaded to the local HF cache. A processor config the Hub answers 404
+/// for is one the checkpoint does not ship, and the directory is complete without it. Any other
+/// failure (no answer, a 5xx, a denied token) fails the resolution, so the caller never reads an
+/// incomplete directory as a checkpoint without the file.
 pub async fn resolve_model_config_dir(source: &str) -> anyhow::Result<PathBuf> {
     resolve_within(source, HUB_FETCH_TIMEOUT).await
 }
@@ -90,10 +71,8 @@ async fn resolve_within(source: &str, bound: Duration) -> anyhow::Result<PathBuf
 
     let config_path = match tokio::time::timeout(bound, hub.fetch("config.json")).await {
         Ok(Ok(path)) => path,
-        // The Hub's 404, or the 401/403 it answers without access for a
-        // repository that does not exist or is gated, is a checkpoint this
-        // caller cannot read: the request's error, not a failure of the Hub,
-        // so it keeps its plain mapping.
+        // The Hub's 404, or the 401/403 it answers without access (repository missing or gated),
+        // is a checkpoint this caller cannot read: the request's error, not a Hub failure.
         Ok(Err(error)) if is_absent(&error) || is_refused(&error) => {
             return Err(unreadable(source, "config.json", error));
         }
@@ -101,17 +80,12 @@ async fn resolve_within(source: &str, bound: Duration) -> anyhow::Result<PathBuf
         Err(_) => return Err(HubFetchError::elapsed(source, "config.json", bound).into()),
     };
 
-    // The processor configs beside config.json: a checkpoint ships the ones of
-    // its modalities, and the Hub's 404 is its answer that this one is not
-    // among them, which the processor takes as absent. A 401/403 is the
-    // caller's missing access (the Hub answers it for every file of a gated
-    // repository, whether or not the file exists, and a cached config.json
-    // proves nothing about access), the request's error as on config.json.
-    // Any other failure, a fetch that outlives its bound included, leaves the
-    // directory incomplete, so it fails the resolution rather than hand the
-    // caller a directory it would read as a checkpoint without the file; the
-    // next resolution fetches the file again, the ones already fetched being
-    // served from the cache.
+    // Processor configs: a checkpoint ships those of its modalities; the Hub's 404 means this one
+    // is not shipped, which the processor takes as absent. A 401/403 is the caller's missing
+    // access (the Hub answers it for every file of a gated repository, and a cached config.json
+    // proves nothing about access): the request's error, as on config.json. Any other failure,
+    // an elapsed bound included, leaves the directory incomplete and fails the resolution; the
+    // next one fetches the file again, the files already fetched coming from the cache.
     for config_file in [
         "preprocessor_config.json",
         "image_preprocessing.json",
@@ -177,20 +151,12 @@ impl HubRepo {
         Ok(Self { api, repo, cache })
     }
 
-    /// The local path of `filename`: the cached file when the cache has it (no
-    /// request), else the file fetched into the cache as the client lays it
-    /// out (the blob under its etag, the snapshot's link to it, the revision's
-    /// ref). The metadata request and the body's GET are both awaited here
-    /// rather than left to the client's own download, which spawns a task per
-    /// chunk and detaches it when the download is dropped: a fetch dropped at
-    /// its bound ends with no task reading a body that never comes. A body
-    /// of another length than the metadata request announced is a failed
-    /// fetch, nothing written: a close-delimited answer cut short reads as a
-    /// complete body, and cached under the file's etag it would be served as
-    /// the file from then on. A file the metadata request announces above
-    /// [`MAX_HUB_FILE_BYTES`] is a failed fetch before the body's GET, and the
-    /// body is read no further than one byte past the announced size: a
-    /// longer body fails there, with no more of it held.
+    /// The local path of `filename`: the cached file (no request), else the file fetched into the
+    /// cache as the client lays it out. Both requests are awaited here, not in the client's
+    /// download, which detaches a task per chunk: a fetch dropped at its bound leaves no task
+    /// behind. A size announced above [`MAX_HUB_FILE_BYTES`] fails before the body GET; the body
+    /// is read at most one byte past the announced size, and a body of another length fails with
+    /// nothing written (a cut close-delimited answer would be cached under the etag).
     async fn fetch(&self, filename: &str) -> Result<PathBuf, ApiError> {
         if let Some(path) = self.cache.get(filename) {
             return Ok(path);
@@ -306,16 +272,13 @@ fn relative_path(target: &Path, from: &Path) -> PathBuf {
     relative
 }
 
-/// A file of a checkpoint the Hub failed to serve: no answer, a 5xx, a 429, a
-/// transport failure, a size announced above `MAX_HUB_FILE_BYTES` or a body of
-/// another length than announced; never its 404, the answer that the
-/// checkpoint does not ship the file, nor a 401/403, a checkpoint this caller
-/// cannot read (see `is_refused`). The message names the model, the file and
-/// the cause (the Hub's answer or the transport failure, the file's URL
-/// included) for the log; a client is told only that the model's
-/// configuration could not be fetched. Nothing of a failed fetch is kept, so
-/// the next resolution asks again: a passing fault may clear by then, while a
-/// file announced above the ceiling is refused the same way.
+/// A file of a checkpoint the Hub failed to serve: no answer, a 5xx, a 429, a transport failure,
+/// a size announced above `MAX_HUB_FILE_BYTES` or a body of another length than announced. Never
+/// its 404 (the checkpoint does not ship the file) nor a 401/403 (see `is_refused`). The message
+/// names the model, the file and the cause (the Hub's answer or the transport failure, URL
+/// included) for the log; a client is told only that the model's configuration could not be
+/// fetched. Nothing is kept, so the next resolution asks again: a passing fault may clear, while
+/// a file announced above the ceiling is refused the same way.
 #[derive(Debug)]
 pub struct HubFetchError {
     /// The checkpoint, as the source named it.
@@ -415,12 +378,10 @@ fn is_absent(error: &ApiError) -> bool {
     )
 }
 
-/// `true` when the Hub refused the request (HTTP 401 or 403): without access
-/// the Hub answers every file of a repository that does not exist or is gated
-/// with a 401 or a 403, whether or not the file exists, so this is a
-/// checkpoint the caller cannot read, not a failure of the Hub, and no retry
-/// mends it. (The client keeps the status but not the header that would tell
-/// a missing repository from a bad token.)
+/// `true` when the Hub refused the request (HTTP 401 or 403). Without access the Hub answers every
+/// file of a repository that does not exist or is gated with one of these, whether or not the file
+/// exists: a checkpoint the caller cannot read, not a Hub failure, and no retry mends it. (The
+/// client keeps the status but not the header that tells a missing repository from a bad token.)
 fn is_refused(error: &ApiError) -> bool {
     matches!(
         error,
@@ -438,12 +399,10 @@ fn unreadable(model: &str, file: &str, error: ApiError) -> anyhow::Error {
     anyhow::Error::new(error).context(format!("Failed to download {file} for model '{model}'"))
 }
 
-/// The error's own message followed by the causes below it that the message
-/// does not already end with: each `ApiError` variant embeds its source's
-/// message in its own (`request error: {0}`), as `io::Error` does for the
-/// error it wraps, so a plain walk of the chain would write those twice while
-/// the deeper causes (the connect error, the OS error) are what the
-/// description is for.
+/// The error's own message followed by the causes below it that the message does not already end
+/// with: each `ApiError` variant embeds its source's message (`request error: {0}`), as
+/// `io::Error` does, so a plain walk of the chain would write those twice; the deeper causes (the
+/// connect error, the OS error) are what the description is for.
 fn describe(error: &ApiError) -> String {
     let mut message = error.to_string();
     let mut cause = std::error::Error::source(error);
@@ -568,11 +527,8 @@ mod tests {
         }
     }
 
-    /// The description writes each message of the chain once: hf-hub's
-    /// variant embeds its source's message, `io::Error` embeds the error it
-    /// wraps, and a connect error embeds the OS error, so the causes already
-    /// at the end of the message are not written again while every deeper
-    /// cause is.
+    /// Each message of the chain is written once: a cause already at the end of the message is not
+    /// repeated, every deeper cause is (hf-hub, `io::Error` and connect errors embed theirs).
     #[test]
     fn the_description_writes_each_cause_once() {
         let status = describe(&hub_answer(503));
@@ -632,9 +588,8 @@ mod tests {
         /// The status line and the announced length, then nothing: the
         /// connection stays open until the client closes it.
         Withheld,
-        /// A close-delimited answer (no length) cut after a quarter of the
-        /// announced bytes, then closed: what the client reads as a complete
-        /// body.
+        /// A close-delimited answer (no length) cut after a quarter of the announced bytes, then
+        /// closed: the client reads it as a complete body.
         Cut,
         /// A close-delimited answer twice the announced bytes long, then
         /// nothing: the connection stays open until the client closes it.
@@ -783,13 +738,8 @@ mod tests {
         }
     }
 
-    /// A Hub that answers the metadata request and then withholds the file's
-    /// body holds the fetch for its bound and nothing past it: the request is
-    /// dropped with the fetch, so the Hub sees the connection close, the
-    /// runtime keeps no task of the fetch, and nothing of the file is cached.
-    /// (The client's own download would leave its chunk task behind, reading
-    /// the body that never comes for as long as the Hub holds the connection,
-    /// one such task per fetch that ran out of its bound.)
+    /// A Hub that answers the metadata request and withholds the body holds the fetch for its bound
+    /// only: the request drops with it, the Hub sees the close, no task remains, nothing is cached.
     #[tokio::test]
     async fn a_fetch_whose_body_the_hub_withholds_ends_at_its_bound_with_nothing_behind() {
         let hub = StubHub::start(Body::Withheld, ANNOUNCED_LEN);
@@ -835,11 +785,8 @@ mod tests {
         );
     }
 
-    /// A Hub whose answer to the file's request ends before the size its
-    /// metadata announced (a close-delimited answer cut short, which the
-    /// client reads as a complete body) is a failed fetch naming the sizes:
-    /// nothing is written, so the next resolution asks again instead of the
-    /// cache serving the cut file as `config.json` from then on.
+    /// A close-delimited answer cut short of the announced size is a failed fetch naming the sizes;
+    /// nothing is written, so the next resolution asks again instead of serving the cut file.
     #[tokio::test]
     async fn a_body_cut_short_of_the_announced_size_is_not_cached() {
         let hub = StubHub::start(Body::Cut, ANNOUNCED_LEN);
@@ -863,11 +810,8 @@ mod tests {
         );
     }
 
-    /// A Hub whose answer to the file's request runs past the size its
-    /// metadata announced, its connection then held open, is a failed fetch
-    /// once the body passes that size: the read goes no further, so the fetch
-    /// ends with the error naming the size rather than at its bound, and
-    /// nothing of the file is in the cache.
+    /// A body that runs past the announced size, its connection held open, fails once it passes
+    /// that size, with an error naming it, not at the bound; nothing is cached.
     #[tokio::test]
     async fn a_body_longer_than_announced_fails_past_the_announced_size() {
         let hub = StubHub::start(Body::Long, ANNOUNCED_LEN);
@@ -891,9 +835,8 @@ mod tests {
         );
     }
 
-    /// A file the metadata request announces above the ceiling is a failed
-    /// fetch before its own request: the Hub never has the file's request,
-    /// and nothing of the file is in the cache.
+    /// A file announced above the ceiling is a failed fetch before its own request: the Hub never
+    /// sees the file's request, and nothing is cached.
     #[tokio::test]
     async fn a_file_announced_above_the_ceiling_is_refused_before_its_request() {
         let announced = MAX_HUB_FILE_BYTES + 1;

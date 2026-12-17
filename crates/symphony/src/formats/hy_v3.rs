@@ -1,24 +1,25 @@
-//! Hy V3: reasoning between `<think>` and `</think>`, the calls of one turn between
-//! `<tool_calls>` and `</tool_calls>`, each call between `<tool_call>` and `</tool_call>` as its
-//! name, `<tool_sep>` and keyed arguments (`<arg_key>`, `<arg_value>`), typed by the request's
-//! tools, with the template's newline after the separator, after each `</arg_key>` and after each
-//! `</arg_value>`, and the block's own before each call and before its close, as K2-Horizon writes
-//! its block (`keyed::Tags::HY_V3`). Everything else is content. The prompt writes the thought's
-//! markers by the request's `reasoning_effort`: `<think></think>` for `no_think`, the template's
-//! default, so the output starts in content, and `<think>` alone for `low` and `high`, so it
-//! starts inside the thought (`enable_thinking` moves nothing). A turn opens with
-//! `<｜hy_Assistant｜>`, so the prompt's replay starts there. Recorded as `hy-memory-30b-a3b`
-//! (tencent/Hy-Memory-30B-A3B, whose config names the HYV3 architecture). Hy4 writes the same
-//! grammar with every marker suffixed and no separator after the name ([`hy4()`](super::hy4())).
+//! Hy V3: reasoning between `<think>` and `</think>`, the calls of one turn between `<tool_calls>`
+//! and `</tool_calls>`, each call between `<tool_call>` and `</tool_call>` as its name,
+//! `<tool_sep>` and keyed arguments (`<arg_key>`, `<arg_value>`), typed by the request's tools.
+//! Everything else is content. The template puts a newline after the separator, after each
+//! `</arg_key>` and after each `</arg_value>`; the block's own newline comes before each call and
+//! before its close, as K2-Horizon writes its block (`keyed::Tags::HY_V3`).
 //!
-//! Notes on this table, and on what it leaves open: `docs/tables.md`.
+//! The prompt writes the thought's markers by the request's `reasoning_effort`: `<think></think>`
+//! for `no_think` (the template's default), so the output starts in content, and `<think>` alone
+//! for `low` and `high`, so it starts inside the thought (`enable_thinking` moves nothing). A turn
+//! opens with `<｜hy_Assistant｜>`, so the prompt's replay starts there.
+//!
+//! Recorded as `hy-memory-30b-a3b` (tencent/Hy-Memory-30B-A3B, whose config names the HYV3
+//! architecture). Hy4 writes the same grammar with every marker suffixed and no separator after the
+//! name ([`hy4()`](super::hy4())). Notes on this table, and on what it leaves open:
+//! `docs/tables.md`.
 
 use crate::{
     format::{CallSyntax, Emits, Format},
     tagged::keyed,
 };
 
-/// The Hy V3 table.
 pub fn hy_v3() -> Format {
     Format::new("hy_v3")
         .terminal("think_open", "<think>")
@@ -56,15 +57,13 @@ mod tests {
         },
     };
 
-    /// The generation prompt's tail under the template's default (`reasoning_effort`
-    /// `no_think`): the turn opened, and its thought closed at once.
+    /// The prompt tail under `reasoning_effort` `no_think` (the default): thought closed at once.
     const PROMPT: &str = "<｜hy_Assistant｜><think></think>";
 
-    /// The tail under `reasoning_effort` `low` or `high`: the turn opened, and its thought open.
+    /// The tail under `reasoning_effort` `low` or `high`: the thought is open.
     const THINKING: &str = "<｜hy_Assistant｜><think>";
 
-    /// An output as the template renders a turn: content, then one call with a string and an
-    /// integer in a block, the separator after the name, each tag on its own line.
+    /// An output as the template renders a turn: content, then one call (a string and an integer).
     const OUTPUT: &str = concat!(
         "Let me check.<tool_calls>\n<tool_call>get_weather<tool_sep>\n",
         "<arg_key>city</arg_key>\n<arg_value>Paris</arg_value>\n",
@@ -84,7 +83,6 @@ mod tests {
     fn a_rendered_turn_gives_its_content_and_its_call_typed_by_the_tools_and_every_byte() {
         let events = run(PROMPT, &[OUTPUT]);
         assert_eq!(bytes(&events), OUTPUT);
-        // The prompt closed the thought, so the output starts in content and has no thought.
         assert!(!events
             .iter()
             .any(|event| matches!(event, Event::ReasoningStart)));
@@ -112,8 +110,6 @@ mod tests {
 
     #[test]
     fn the_prompt_that_opens_the_thought_starts_the_output_inside_it() {
-        // `reasoning_effort` `low` or `high`: the template writes `<think>` alone; the model
-        // writes the thought, closes it, and answers.
         let output = "The user asks about Paris.</think>It is cold there.";
         let events = run(THINKING, &[output]);
         assert_eq!(bytes(&events), output);

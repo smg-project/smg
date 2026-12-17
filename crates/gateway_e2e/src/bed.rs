@@ -13,6 +13,7 @@
 
 mod controller;
 mod gateway;
+mod membership;
 mod ports;
 mod run_folder;
 mod tokenizer;
@@ -20,6 +21,7 @@ mod topology;
 mod worker;
 
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     process::Stdio,
     slice,
@@ -34,7 +36,6 @@ use tokio::{
     time::{sleep, timeout_at},
 };
 
-pub(crate) use self::run_folder::own_run_folder;
 #[cfg(test)]
 pub(crate) use self::run_folder::RUN_MARKER;
 use self::{
@@ -43,6 +44,7 @@ use self::{
     ports::{Ports, HANDED},
     topology::{Topology, WorkerPlace},
 };
+pub(crate) use self::{gateway::owned_flags as gateway_flags, run_folder::own_run_folder};
 pub use self::{gateway::Load, worker::Worker};
 use crate::{
     cell::{self, Loaded, SPEC_FILE},
@@ -135,6 +137,7 @@ pub struct Bed {
     /// the client.
     paths: Programs,
     dir: PathBuf,
+    specs: BTreeMap<String, Vec<u8>>,
     client: Client,
     /// The bed's ports, held here so that they go back when the bed is gone.
     ports: Ports,
@@ -159,13 +162,12 @@ impl Bed {
             dir.display(),
             cell.name
         );
-        cell.cell.check()?;
+        cell.check()?;
         Self::start_checked(cell, programs, dir, client).await
     }
 
-    /// What `start` does once the cell has passed its check. The bed places
-    /// words that the check refuses yet (`joins`): its own tests start them
-    /// from here.
+    /// What `start` does once the cell has passed its check; unit tests call
+    /// it directly to exercise shapes `check` refuses.
     async fn start_checked(
         cell: &Loaded,
         programs: &Programs,
@@ -183,7 +185,10 @@ impl Bed {
         let mut tries = 1;
         loop {
             match Self::start_once(&cell.cell, programs, dir, client, deadline).await {
-                Ok(bed) => return Ok(bed),
+                Ok(mut bed) => {
+                    bed.specs = cell.specs.clone();
+                    return Ok(bed);
+                }
                 Err(error) if try_again(&error, tries, deadline) => tries += 1,
                 Err(error) => return Err(error),
             }
@@ -220,6 +225,7 @@ impl Bed {
             programs: Vec::new(),
             paths: paths.clone(),
             dir: dir.to_path_buf(),
+            specs: BTreeMap::new(),
             client: client.clone(),
             ports,
         }
@@ -257,6 +263,9 @@ impl Bed {
             match self.started_apart(&self.later[at], deadline).await {
                 Ok(mut started) => {
                     self.later.remove(at);
+                    for worker in &mut started.workers {
+                        worker.listed = false;
+                    }
                     self.workers.append(&mut started.workers);
                     self.programs.append(&mut started.programs);
                     return Ok(());
@@ -329,11 +338,10 @@ impl Bed {
         })
         .await;
         waited.unwrap_or_else(|_| {
-            let logs: Vec<String> = self.programs.iter().map(Program::tail).collect();
             bail!(
                 "the bed was not up within {} s: {url} not ready\n{}",
                 START_TIMEOUT.as_secs(),
-                logs.join("\n")
+                self.program_tails()
             )
         })
     }
@@ -390,6 +398,47 @@ impl Bed {
             }
         }
         Ok(())
+    }
+
+    /// Stops and reaps the named program, removing it from the bed's live list
+    /// only once it has ended.
+    pub(super) async fn stop_program(&mut self, name: &str) -> Result<()> {
+        let at = self
+            .programs
+            .iter()
+            .position(|program| program.name == name)
+            .ok_or_else(|| anyhow!("the bed has no running program `{name}`"))?;
+        let child = &mut self.programs[at].child;
+        if child
+            .try_wait()
+            .with_context(|| format!("checking `{name}`"))?
+            .is_none()
+        {
+            child
+                .start_kill()
+                .with_context(|| format!("stopping `{name}`"))?;
+            child
+                .wait()
+                .await
+                .with_context(|| format!("waiting for `{name}` to end"))?;
+        }
+        self.programs.remove(at);
+        Ok(())
+    }
+
+    pub(super) fn program_tails(&self) -> String {
+        let logs: Vec<String> = self.programs.iter().map(Program::tail).collect();
+        logs.join("\n")
+    }
+
+    /// Atomically replaces the run folder's `spec.yaml` with the loaded spec
+    /// named `name`.
+    pub(crate) fn replace_spec(&self, name: &str) -> Result<()> {
+        let bytes = self
+            .specs
+            .get(name)
+            .with_context(|| format!("the cell loaded no spec file `{name}`"))?;
+        files::publish(&self.dir.join(SPEC_FILE), bytes)
     }
 
     /// Ends every program, the last started first, and waits for each to be gone.

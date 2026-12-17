@@ -26,10 +26,7 @@ use smg_grand_central::{
 use smg_grpc_client::common_proto::{
     kv_cache_event::Data, KvBlock, KvBlocksStored, KvCacheEvent, KvEventBatch,
 };
-use smg_worker::{
-    health::overload::OverloadThresholds,
-    identity::basic::{ConnectionMode, Worker, WorkerType},
-};
+use smg_worker::identity::basic::{ConnectionMode, Worker, WorkerType};
 
 use super::super::{build_app_context, Extensions, ServerConfig};
 use crate::{
@@ -170,27 +167,33 @@ async fn the_started_engine_tells_a_stage_a_worker_that_joins_and_one_that_leave
     );
 }
 
-/// No document names an overload threshold: a gateway started under a
-/// supplied document whose overload block is on builds its worker objects
-/// with the two of its own settings. A threshold off its default beside
-/// the document does not end
-/// the start, and the registration settings every worker object is built
-/// from hold the two.
+/// A gateway started under Grand Central builds its worker objects with
+/// no threshold of their own, under a supplied document or under the one
+/// its flags mean: the document's load limits judge overload. A threshold
+/// off its default beside a supplied document ends the start.
 #[tokio::test]
-async fn the_started_gateway_builds_its_workers_with_its_own_overload_thresholds() {
-    let config = RouterConfig {
-        grand_central: true,
-        policy_spec: Some(PolicySpec::preset("round_robin").expect("a stock policy")),
-        worker_overload_waiting_requests: Some(32),
-        worker_overload_token_usage: Some(0.9),
-        ..RouterConfig::default()
-    };
-    let app = build_app_context(&ServerConfig::minimal(config), Extensions::new())
-        .await
-        .expect("the gateway starts");
-    let built = app.registration_settings.overload_defaults;
-    assert_eq!(built.waiting_requests, Some(32));
-    assert_eq!(built.token_usage, Some(0.9));
+async fn the_started_gateway_builds_its_workers_with_no_overload_threshold() {
+    for supplied in [true, false] {
+        let config = RouterConfig {
+            grand_central: true,
+            policy_spec: supplied
+                .then(|| PolicySpec::preset("round_robin").expect("a stock policy")),
+            policy: PolicyConfig::RoundRobin,
+            ..RouterConfig::default()
+        };
+        let app = build_app_context(&ServerConfig::minimal(config), Extensions::new())
+            .await
+            .expect("the gateway starts");
+        assert_eq!(
+            app.registration_settings.overload_defaults, None,
+            "{supplied}"
+        );
+    }
+    let raised = under(bound(&[said(true, false)]), Some(32), Some(0.9));
+    let refused = build_app_context(&raised, Extensions::new()).await.err();
+    assert!(
+        refused.is_some_and(|refusal| refusal.contains("worker_overload_waiting_requests = 32"))
+    );
 }
 
 /// The stock document with one binding for each of `blocks`, under that
@@ -235,69 +238,39 @@ fn said(enabled: bool, shed: bool) -> OverloadSpec {
     overload
 }
 
-/// A gateway started under a supplied document reads the overload veto's
-/// two words from that document, once. Bindings that switch the block off
-/// leave the registration settings every worker object is built from no
-/// default threshold, whatever the two threshold settings say, and the
-/// registry the routes ask sheds by the document's word. Both thresholds at
-/// none agree with such a document.
+/// The thresholds at their defaults, which a supplied document leaves be.
+const DEFAULTS: (Option<usize>, Option<f64>) = (Some(8), Some(0.8));
+
+/// A gateway started under a supplied document reads the shed word from
+/// that document, once, and the registry the routes ask sheds by it. The
+/// block's switch is read by no one: the workers carry no threshold either
+/// way.
 #[tokio::test]
-async fn the_started_gateway_reads_its_documents_overload_switch_and_shed_word() {
-    for (waiting, usage) in [(Some(32), Some(0.9)), (None, None)] {
-        let off_and_shed = bound(&[said(false, true)]);
-        let app = build_app_context(&under(off_and_shed, waiting, usage), Extensions::new())
-            .await
-            .expect("the gateway starts");
-        assert_eq!(
-            app.registration_settings.overload_defaults,
-            OverloadThresholds::default()
-        );
-        assert!(app.worker_registry.overload_shed_enabled());
-    }
-
-    // A block that is on leaves the thresholds standing, one of them at none
-    // too, and a document that says no shed leaves the shed word off.
-    for (waiting, usage) in [(Some(32), Some(0.9)), (Some(32), None)] {
-        let on = bound(&[said(true, false)]);
-        let app = build_app_context(&under(on, waiting, usage), Extensions::new())
-            .await
-            .expect("the gateway starts");
-        assert_eq!(
-            app.registration_settings.overload_defaults,
-            OverloadThresholds {
-                waiting_requests: waiting,
-                token_usage: usage,
-            }
-        );
-        assert!(!app.worker_registry.overload_shed_enabled());
-    }
-
-    // A block that is on and sheds: the thresholds stand and the routes shed.
-    let on_and_shed = bound(&[said(true, true)]);
-    let app = build_app_context(&under(on_and_shed, Some(32), Some(0.9)), Extensions::new())
+async fn the_started_gateway_reads_its_documents_shed_word() {
+    for (enabled, shed) in [(false, true), (true, false), (true, true), (false, false)] {
+        let (waiting, usage) = DEFAULTS;
+        let app = build_app_context(
+            &under(bound(&[said(enabled, shed)]), waiting, usage),
+            Extensions::new(),
+        )
         .await
         .expect("the gateway starts");
-    assert_eq!(
-        app.registration_settings.overload_defaults,
-        OverloadThresholds {
-            waiting_requests: Some(32),
-            token_usage: Some(0.9),
-        }
-    );
-    assert!(app.worker_registry.overload_shed_enabled());
+        assert_eq!(app.registration_settings.overload_defaults, None);
+        assert_eq!(
+            app.worker_registry.overload_shed_enabled(),
+            shed,
+            "{enabled}, {shed}"
+        );
+    }
 }
 
-/// A worker object has one default set of thresholds. A supplied document
-/// whose bindings differ on the overload switch ends the start, in the
-/// refusal's own words, and so does one whose bindings differ on the shed
-/// word. So does a document whose block is on over a gateway whose two
-/// thresholds are both none: the switch would switch nothing on, and the
-/// refusal names the two settings and the two ways out. So does a block
-/// that is on over a profile with no `not-overloaded`, ahead of the
-/// thresholds.
+/// A supplied document whose bindings differ on the shed word ends the
+/// start, in the refusal's own words, and so does a block that is on over
+/// a profile with no `not-overloaded`. Bindings that differ on the switch
+/// alone start: the gateway reads no switch.
 #[tokio::test]
 async fn a_document_whose_overload_words_this_gateway_refuses_ends_the_start() {
-    let stated = (Some(32), Some(0.9));
+    let (waiting, usage) = DEFAULTS;
     let mut unfiltered = bound(&[said(true, false)]);
     for profile in unfiltered.profiles.values_mut() {
         profile
@@ -305,30 +278,21 @@ async fn a_document_whose_overload_words_this_gateway_refuses_ends_the_start() {
             .retain(|stage| stage.name() != "not-overloaded");
     }
     let lacking = "Grand Central: bindings[0].overload asks for the decision's overload veto, which only the `not-overloaded` filter applies, and profiles.round_robin.filter does not list it: add `not-overloaded` there, or set the block's `enabled` and `shed_when_all_vetoed` to false";
-    for (document, (waiting, usage), refusal) in [
-        (
-            bound(&[said(true, false), said(false, false)]),
-            stated,
-            "Grand Central: bindings[1].overload.enabled = false is not the true bindings[0] says, by its block or the block's default: a gateway builds its workers with one default set of overload thresholds, so the bindings of its document say one word",
-        ),
+    for (document, refusal) in [
         (
             bound(&[said(true, false), said(true, true)]),
-            stated,
             "Grand Central: bindings[1].overload.shed_when_all_vetoed = true is not the false bindings[0] says, by its block or the block's default: a gateway's routes read one shed word for the process, so the bindings of its document say one word",
         ),
-        (
-            bound(&[said(true, false)]),
-            (None, None),
-            "Grand Central: worker_overload_waiting_requests and worker_overload_token_usage are both none beside a policy document whose overload block is on: the block has no default threshold to switch on, and a worker's own thresholds veto either way; state a threshold, or switch the block off in the document",
-        ),
-        (unfiltered.clone(), stated, lacking),
-        (unfiltered, (None, None), lacking),
+        (unfiltered, lacking),
     ] {
         let refused = build_app_context(&under(document, waiting, usage), Extensions::new())
             .await
             .err();
         assert_eq!(refused.as_deref(), Some(refusal));
     }
+    let switched = bound(&[said(true, false), said(false, false)]);
+    let started = build_app_context(&under(switched, waiting, usage), Extensions::new()).await;
+    assert!(started.is_ok());
 }
 
 /// The token ids of prompt `number`: as many as [`BLOCKS`] blocks hold.
@@ -528,7 +492,7 @@ async fn a_pick_overloaded_at_dispatch_is_shed_under_a_documents_shed_word() {
             profile.pick = "goes-over".into();
         }
         let host = Extensions::new().policy_stages(stages);
-        let app = build_app_context(&under(document, Some(32), Some(0.9)), host)
+        let app = build_app_context(&under(document, DEFAULTS.0, DEFAULTS.1), host)
             .await
             .expect("the gateway starts");
         assert_eq!(app.worker_registry.overload_shed_enabled(), shed);
