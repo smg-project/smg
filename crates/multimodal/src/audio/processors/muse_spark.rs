@@ -502,4 +502,49 @@ mod tests {
                 .is_err()
         );
     }
+
+    /// Over-cap and non-finite clips in a batch refuse before reserving output storage.
+    #[test]
+    fn over_cap_and_non_finite_batches_refuse_before_reserving() {
+        let processor = MuseSparkAudioProcessor::default();
+        let over_cap = DecodedAudio {
+            samples: vec![0.0_f32; 16_000],
+            sample_rate: 1,
+        };
+        #[cfg(target_os = "linux")]
+        let vm_peak = || -> usize {
+            std::fs::read_to_string("/proc/self/status")
+                .ok()
+                .and_then(|s| {
+                    s.lines().find_map(|l| {
+                        l.strip_prefix("VmPeak:")?
+                            .split_whitespace()
+                            .next()?
+                            .parse()
+                            .ok()
+                    })
+                })
+                .unwrap_or(0)
+        };
+        #[cfg(target_os = "linux")]
+        let before_kb = vm_peak();
+        let err = processor
+            .preprocess_decoded(&[decoded(16, 24_000), over_cap])
+            .unwrap_err();
+        #[cfg(target_os = "linux")]
+        assert!(
+            vm_peak().saturating_sub(before_kb) < 512 * 1024,
+            "reserved output before cap refusal"
+        );
+        assert!(
+            matches!(err, TransformError::DecodedTooLarge { .. }),
+            "{err}"
+        );
+
+        let nan_clip = DecodedAudio {
+            samples: vec![0.0_f32, f32::NAN, 0.25],
+            sample_rate: 16_000,
+        };
+        assert!(processor.preprocess_decoded(&[nan_clip]).is_err());
+    }
 }

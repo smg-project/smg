@@ -1681,4 +1681,148 @@ mod tests {
         assert!(cache.entries().len() < 4 && held <= MAX_CACHED_KERNEL_BYTES);
         assert!(get(1, 8_000, 40).byte_size() > MAX_CACHED_KERNEL_BYTES);
     }
+
+    /// Inlined `i128_to_f64_exact` matches `x as f64` bit-for-bit across all boundary widths,
+    /// ties to even, carry-outs, both signs, and `i128::MIN`/`MAX`.
+    #[test]
+    fn exact_i128_to_f64_matches_cast_at_every_boundary() {
+        let mut cases: Vec<i128> = vec![
+            0,
+            1,
+            -1,
+            2,
+            -2,
+            i128::MIN,
+            i128::MIN + 1,
+            i128::MAX,
+            i128::MAX - 1,
+            (1_i128 << 53) - 1,
+            1_i128 << 53,
+            (1_i128 << 53) + 1,
+            (1_i128 << 64) - 1,
+            1_i128 << 64,
+            (1_i128 << 64) + 1,
+        ];
+        for bits in [
+            53_u32, 54, 63, 64, 65, 105, 106, 107, 115, 116, 117, 126, 127,
+        ] {
+            let shift = bits.saturating_sub(53);
+            let half = if shift > 0 { 1_u128 << (shift - 1) } else { 0 };
+            for mant in [
+                1_u128 << 52,
+                (1_u128 << 52) + 1,
+                (1_u128 << 53) - 2,
+                (1_u128 << 53) - 1,
+            ] {
+                let base = mant << shift;
+                for mag in [
+                    base,
+                    base.saturating_add(half.saturating_sub(1)),
+                    base.saturating_add(half),
+                    base.saturating_add(half).saturating_add(1),
+                ] {
+                    if let Ok(v) = i128::try_from(mag) {
+                        cases.push(v);
+                        cases.push(-v);
+                    }
+                }
+            }
+        }
+        let mut s = 0x2026_1217_CAFE_BABE_u128;
+        for _ in 0..20_000 {
+            s = s.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(1);
+            let shift = (s as u32) % 128;
+            let v = ((s ^ (s >> 31)) >> shift) as i128;
+            cases.push(if (s & 1) == 0 { v } else { v.wrapping_neg() });
+        }
+        for x in cases {
+            assert_eq!(
+                super::i128_to_f64_exact(x).to_bits(),
+                (x as f64).to_bits(),
+                "x={x}"
+            );
+        }
+    }
+
+    /// AVX2 `quantize_exact_strip` matches ties-to-even `round_ties_even` across halves, extremes,
+    /// and subnormals; `peak_abs_if_finite` rejects NaN and infinities before quantizing.
+    #[test]
+    fn exact_quantize_strip_matches_round_ties_even_on_edges() {
+        let mut src = vec![
+            0.0_f32,
+            -0.0,
+            f32::from_bits(1),
+            -f32::from_bits(1),
+            f32::MIN_POSITIVE,
+            1.0,
+            -1.0,
+        ];
+        for k in 0..=32_i32 {
+            let h = (k as f32 + 0.5) * 0.25;
+            src.push(h);
+            src.push(-h);
+        }
+        let scale = 2_f64.powi(2); // maps `h = (k + 0.5) * 0.25` to exact half-integers `k + 0.5`!
+        let mut got = vec![0_i64; src.len()];
+        super::quantize_exact_strip(&src, scale, &mut got);
+        for (&v, &g) in src.iter().zip(&got) {
+            let want = (f64::from(v) * scale).round_ties_even() as i64;
+            assert_eq!(g, want, "v={v}");
+        }
+        let extremes = [f32::MAX, f32::MIN, f32::MIN_POSITIVE, -f32::MIN_POSITIVE];
+        let e = frexp_exponent(super::peak_abs_if_finite(&extremes).unwrap());
+        let sc = 2_f64.powi(super::EXACT_RESAMPLE_SAMPLE_BITS - e);
+        let mut eg = [0_i64; 4];
+        super::quantize_exact_strip(&extremes, sc, &mut eg);
+        for (&v, &g) in extremes.iter().zip(&eg) {
+            assert_eq!(g, (f64::from(v) * sc).round_ties_even() as i64);
+        }
+        assert!(super::peak_abs_if_finite(&[0.5, f32::NAN, 0.2]).is_none());
+        assert!(super::peak_abs_if_finite(&[0.5, f32::INFINITY]).is_none());
+        assert!(super::peak_abs_if_finite(&[0.5, f32::NEG_INFINITY]).is_none());
+    }
+
+    /// Strip boundaries inside the kernel's reach match whole-clip quantization bit-for-bit,
+    /// including short clips under four blocks.
+    #[test]
+    fn exact_strip_boundaries_equal_whole_clip_quantization() {
+        for &(src_rate, dst_rate, n) in &[
+            (48_000, 24_000, 2),
+            (48_000, 24_000, 6),
+            (48_000, 24_000, 600),
+            (44_100, 24_000, 1_500),
+            (16_000, 24_000, 400),
+            (8_000, 24_000, 200),
+        ] {
+            let input: Vec<f32> = (0..n)
+                .map(|i| (((i * 73 + 19) % 1024) as f32 - 512.0) / 512.0)
+                .collect();
+            let mut whole = Vec::new();
+            super::bandlimited_resample_exact_into_with_strip(
+                &input,
+                src_rate,
+                dst_rate,
+                n + 10_000,
+                &mut whole,
+            )
+            .unwrap();
+            for strip_target in [1_usize, 4, 16, 150] {
+                let mut striped = Vec::new();
+                super::bandlimited_resample_exact_into_with_strip(
+                    &input,
+                    src_rate,
+                    dst_rate,
+                    strip_target,
+                    &mut striped,
+                )
+                .unwrap();
+                let a: Vec<u32> = whole.iter().map(|v| v.to_bits()).collect();
+                let b: Vec<u32> = striped.iter().map(|v| v.to_bits()).collect();
+                assert_eq!(
+                    a, b,
+                    "rate={src_rate}->{dst_rate} n={n} strip={strip_target}"
+                );
+            }
+        }
+    }
 }
