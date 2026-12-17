@@ -83,7 +83,7 @@ impl Bed {
         let mut started = Vec::with_capacity(places.len());
         for place in places {
             let command = self.launch(&self.paths.gateway, cell, &dir, place.ports);
-            self.spawn(place.name.clone(), command, &dir)?;
+            self.spawn(place.name.clone(), command, &dir).await?;
             let (port, metrics_port) = place.ports;
             let url = format!("http://{HOST}:{port}");
             self.gateways.push(Gateway {

@@ -51,7 +51,6 @@ def test_running_abort_closes_real_grpc_generate(manager, servicer, stream, send
         servicer._convert_generate_request = lambda request: SimpleNamespace(
             stream=request.stream, sampling_params=SimpleNamespace(n=1)
         )
-        servicer._handle_epd_disaggregation_encode_request = lambda *args: None
         server = grpc.aio.server()
         rpc.add_SglangSchedulerServicer_to_server(servicer, server)
         port = server.add_insecure_port("127.0.0.1:0")
@@ -116,7 +115,6 @@ def test_scheduler_status_and_normal_completion_over_tcp(manager, servicer, stre
         servicer._convert_generate_request = lambda request: SimpleNamespace(
             stream=request.stream, sampling_params=SimpleNamespace(n=1)
         )
-        servicer._handle_epd_disaggregation_encode_request = lambda *args: None
         server = grpc.aio.server()
         rpc.add_SglangSchedulerServicer_to_server(servicer, server)
         port = server.add_insecure_port("127.0.0.1:0")
