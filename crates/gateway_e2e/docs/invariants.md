@@ -13,18 +13,36 @@ They keep no copy of worker state, and none waits for a load report.
 
 ## Nothing held at rest
 
-Once every request has ended, the gateway books no request on a worker and holds no ticket.
+Once every request has ended, the gateway and controller hold no booking, ticket or clearable dispatch credit.
 
 | Gauge | What it counts | Must be shown |
 | --- | --- | --- |
 | `smg_worker_requests_active{worker}` | The requests the gateway placed on a worker that have not ended. | A row for each worker that has counted a request of the gateway, read just before the page. |
-| `smg_policy_admission_held{admission}` | The tickets an admission holds now. | A row for each admission that a binding names and whose scheduler is `enforce`. An admission no binding names is off and shows none. |
+| `smg_policy_admission_held{admission}` | The tickets an admission holds now. | A row for each admission that a binding names and whose scheduler is `enforce`, on the gateway and on the controller where one runs. An admission no binding names is off and shows none. |
+| `smg_admission_inflight`, `smg_admission_queue_depth` | Legacy gateway concurrency permits and waiters. | Every row shown must read 0. |
+| `smg_scheduler_inflight`, `smg_scheduler_queue_depth` | Priority-scheduler slots and waiters. | Every row shown must read 0. |
+| `smg_pd_prefill_admission_inflight`, `smg_pd_prefill_admission_queued` | Disaggregated prefill admission slots and waiters. | Every row shown must read 0. |
+| `smg_policy_admission_load_limit_use_ratio` | Dispatch-credit load limits whose metrics are all `sent.*`. | Every row shown whose matching `smg_policy_admission_load_limit_workers` reads above 0 must read 0, on the gateway and controller. Limits with `sent_report_delay_ms` on a bound profile are skipped unless every metric is `sent.in_flight`. |
 
 A worker counts a request only after the gateway booked it, so its row is on the page read next.
 A send that names a worker raises its count too, by as many of the send's requests as it counted.
 Its row is due once its count passes those, so a request it refused hides no row.
-Every row of both gauges reads 0.
-The unit tests `a_hold_gauge_of_one_at_rest_is_one_finding` and `a_worker_is_booked_once_it_counts_a_request_of_the_gateway` trip it.
+Every row of the gauges above reads 0.
+The unit tests `a_hold_gauge_of_one_at_rest_is_one_finding`, `a_worker_is_booked_once_it_counts_a_request_of_the_gateway`, `gateway_admission_scheduler_and_prefill_bookings_nonzero_at_rest_are_findings`, `pure_sent_credit_nonzero_at_rest_is_a_finding_unless_delayed_or_stale` and `controller_holds_and_credits_nonzero_at_rest_are_findings` trip it.
+
+## Rate limits
+
+Admitted requests never exceed an enforced request-rate limit over any window.
+The harness reads both the counter over the script's monotonic span and every sliding window `[sent_at, ended_at]` over routed non-open answers.
+Because each request was charged between its own `sent_at` and `ended_at`, the observed span `ended_at - sent_at` is at least the true span between charges.
+
+| Limit | Where observed | Window bound (`dt` seconds) |
+| --- | --- | --- |
+| Bound `admissions.<name>.rate_limits[i]` with `mode: enforce` and `requests_per_minute: R` | `smg_policy_admission_rate_limit_requests_total{admission,rate_limit,result="passed"}` on the deciding program (controller at share 1, or gateway at its share) and routed answers when every binding names the admission. | `floor(max(bucket, 1) + rate * dt)` where `rate = R * share / 60` and `bucket = rate * burst_s` (60 s unwritten). Per-tenant limits group routed answers by the resolved tenant key when `no-tenant` and `past-bound` are zero. |
+| Gateway `--max-concurrent-requests C` with `--rate-limit-tokens-per-second R` (both positive) | `smg_http_rate_limit_total{result="allowed"}` and routed answers. | `floor(C + R * dt)`. |
+
+Token-only limits are not checked by a universal window cap: output tokens settle at response end, and HTTP input estimates true up at response end, so concurrent requests can legitimately overshoot and leave debt.
+The unit tests `policy_rate_limit_metric_over_window_and_missing_series_are_findings`, `policy_rate_limit_burst_inside_long_run_trips_sliding_window`, `per_tenant_rate_limit_sliding_window_isolates_tenants_and_respects_uncounted` and `gateway_token_rate_limit_metric_and_sliding_window_catch_excess` trip it.
 
 ## Metrics add up
 

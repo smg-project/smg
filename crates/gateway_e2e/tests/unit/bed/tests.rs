@@ -20,6 +20,7 @@ pub(crate) fn bed_of(workers: &[(&str, &str)]) -> Bed {
             metrics: "http://127.0.0.1:2/metrics".to_string(),
         }],
         controller: None,
+        controller_metrics: None,
         workers: workers
             .iter()
             .map(|(name, url)| Worker {
@@ -46,6 +47,11 @@ pub(crate) fn gateway_of(bed: &mut Bed) -> &mut String {
 /// The address of the default gateway's metrics page, for a test to set.
 pub(crate) fn metrics_of(bed: &mut Bed) -> &mut String {
     &mut bed.gateways[0].metrics
+}
+
+/// The address of the controller's metrics page, for a test to set.
+pub(crate) fn controller_metrics_of(bed: &mut Bed) -> &mut Option<String> {
+    &mut bed.controller_metrics
 }
 
 /// Gives the bed's worker `name` an admin API at `admin`, which calls the

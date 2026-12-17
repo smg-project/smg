@@ -2,7 +2,11 @@
 //! the run saw: every answer, each worker's own count of the requests the
 //! gateway sent it, and the gateway's metrics page once the script has ended.
 
-use std::{collections::BTreeMap, future::Future, time::Duration};
+use std::{
+    collections::BTreeMap,
+    future::Future,
+    time::{Duration, Instant},
+};
 
 use anyhow::{bail, Context, Result};
 use reqwest::Client;
@@ -41,6 +45,12 @@ pub struct Answer {
     pub worker: Option<String>,
     /// From the request's start to the end of the answer's body.
     pub took_ms: u64,
+    /// Monotonic offset from the script's start when the request left.
+    #[serde(skip)]
+    pub sent_at: Duration,
+    /// Monotonic offset from the script's start when the answer ended.
+    #[serde(skip)]
+    pub ended_at: Duration,
 }
 
 impl Answer {
@@ -91,15 +101,25 @@ pub struct Seen {
     /// The gateway's metrics page once the script has ended.
     #[serde(skip)]
     pub metrics: Vec<Sample>,
+    /// Monotonic instant when the script began running.
+    #[serde(skip)]
+    pub started_at: Option<Instant>,
+    /// Elapsed monotonic time from the script's start through the `metrics` scrape.
+    #[serde(skip)]
+    pub duration: Duration,
 }
 
 /// Runs the cell's script against its bed.
 pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
     // The requests that stay open, and how many requests the script sent
     // each worker itself, each of them counted by that worker.
+    let started = Instant::now();
     let mut open = JoinSet::new();
     let mut own: BTreeMap<&str, u64> = BTreeMap::new();
-    let mut seen = Seen::default();
+    let mut seen = Seen {
+        started_at: Some(started),
+        ..Seen::default()
+    };
     // The count of requests held before a held send, and the requests the
     // send holds: the `until` behind it waits for that count to rise.
     let mut held: Option<(f64, u64)> = None;
@@ -107,9 +127,11 @@ pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
         let at = || format!("step {} of the script", index + 1);
         match step {
             Step::Send(send) => {
-                send::run(send, bed, client, &mut open, &mut own, &mut held, &mut seen)
-                    .await
-                    .with_context(at)?;
+                send::run(
+                    send, bed, client, started, &mut open, &mut own, &mut held, &mut seen,
+                )
+                .await
+                .with_context(at)?;
             }
             Step::Wait(wait) => sleep(Duration::from_millis(wait.ms)).await,
             Step::StateLoad(state) => state_load::run(state, bed, client).await.with_context(at)?,
@@ -130,6 +152,7 @@ pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
         seen.own.insert(worker.name.clone(), own);
     }
     seen.metrics = page_beside(&mut open, client, bed).await?;
+    seen.duration = started.elapsed();
     open::end_open(&mut open).await?;
     Ok(seen)
 }

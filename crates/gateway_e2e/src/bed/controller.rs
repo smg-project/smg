@@ -34,9 +34,15 @@ impl Bed {
         let command = controller_command(program, &dir, place);
         self.spawn(place.name.clone(), command, &dir)?;
         self.controller = Some(format!("{HOST}:{}", place.gateway_port));
+        self.controller_metrics = Some(format!("http://{HOST}:{}/metrics", place.admin_port));
         let readiness = format!("http://{HOST}:{}/readiness", place.admin_port);
         self.until_ready(&client, &readiness, deadline, |_| true)
             .await
+    }
+
+    /// The address of the controller's metrics page, where the bed runs one.
+    pub fn controller_metrics_page(&self) -> Option<&str> {
+        self.controller_metrics.as_deref()
     }
 }
 

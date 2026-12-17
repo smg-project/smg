@@ -36,10 +36,15 @@ const COUNT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Sends a step's requests: read whole into `seen`, or left open in `open`
 /// until the workers have counted them. A held send waits for no count: it
 /// leaves in `held` the count of requests held before it, and how many it sends.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the step mutates the script's open set, direct counts, held mark and seen answers"
+)]
 pub(super) async fn run<'a>(
     send: &'a SendStep,
     bed: &mut Bed,
     client: &Client,
+    started: Instant,
     open: &mut JoinSet<Result<()>>,
     own: &mut BTreeMap<&'a str, u64>,
     held: &mut Option<(f64, u64)>,
@@ -79,9 +84,9 @@ pub(super) async fn run<'a>(
         }
     } else {
         let mut answers = if send.at_once.together() {
-            together(requests).await
+            together(requests, started).await
         } else {
-            in_turn(requests).await
+            in_turn(requests, started).await
         };
         for answer in &mut answers {
             answer.worker = served_by(answer, send, bed);
@@ -239,20 +244,20 @@ fn filled(body: &Value, number: u32, bed: &Bed) -> Value {
 
 /// Sends the requests one after another, each when the one before it was
 /// answered.
-async fn in_turn(requests: Vec<RequestBuilder>) -> Vec<Answer> {
+async fn in_turn(requests: Vec<RequestBuilder>, started: Instant) -> Vec<Answer> {
     let mut answers = Vec::with_capacity(requests.len());
     for request in requests {
-        answers.push(answer(request).await);
+        answers.push(answer(request, started).await);
     }
     answers
 }
 
 /// Sends the requests together. The answers stand in the requests' order.
-async fn together(requests: Vec<RequestBuilder>) -> Vec<Answer> {
+async fn together(requests: Vec<RequestBuilder>, started: Instant) -> Vec<Answer> {
     let mut answers = vec![Answer::none("the request was not sent".to_string()); requests.len()];
     let mut sent = JoinSet::new();
     for (index, request) in requests.into_iter().enumerate() {
-        sent.spawn(async move { (index, answer(request).await) });
+        sent.spawn(async move { (index, answer(request, started).await) });
     }
     while let Some(joined) = sent.join_next().await {
         if let Ok((index, answer)) = joined {
@@ -265,7 +270,8 @@ async fn together(requests: Vec<RequestBuilder>) -> Vec<Answer> {
 }
 
 /// Sends one request and reads its answer to the end.
-async fn answer(request: RequestBuilder) -> Answer {
+async fn answer(request: RequestBuilder, started: Instant) -> Answer {
+    let sent_at = started.elapsed();
     let start = Instant::now();
     let read = async {
         let response = request.timeout(ANSWER_TIMEOUT).send().await?;
@@ -291,6 +297,8 @@ async fn answer(request: RequestBuilder) -> Answer {
         Err(error) => Answer::none(format!("{:#}", anyhow::Error::from(error))),
     };
     answer.took_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    answer.sent_at = sent_at;
+    answer.ended_at = started.elapsed();
     answer
 }
 

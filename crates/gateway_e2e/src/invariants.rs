@@ -5,7 +5,7 @@
 
 use std::{collections::BTreeMap, future::Future, time::Duration};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use reqwest::Client;
 use serde_json::Value;
 use tokio::{select, time::sleep};
@@ -15,14 +15,31 @@ use crate::{
     cell::{Cell, Loaded, Step},
     http,
     metrics::{self, Sample},
-    script::Seen,
+    script::{self, Seen},
 };
+
+pub(crate) mod rate_limit;
 
 /// The requests the gateway placed on a worker that have not ended, by
 /// worker.
 const BOOKED: &str = "smg_worker_requests_active";
 /// The tickets an admission holds now.
 const HELD: &str = "smg_policy_admission_held";
+/// Every booking and hold gauge that must read zero once every request ended.
+const ZERO_AT_REST: [&str; 8] = [
+    BOOKED,
+    HELD,
+    "smg_admission_inflight",
+    "smg_admission_queue_depth",
+    "smg_scheduler_inflight",
+    "smg_scheduler_queue_depth",
+    "smg_pd_prefill_admission_inflight",
+    "smg_pd_prefill_admission_queued",
+];
+/// Load-limit use ratio: reads zero at rest for pure `sent.*` dispatch-credit limits.
+const LOAD_LIMIT_USE: &str = "smg_policy_admission_load_limit_use_ratio";
+/// Workers counted by a load limit: zero means stale reports, where use ratio reads 1.
+const LOAD_LIMIT_WORKERS: &str = "smg_policy_admission_load_limit_workers";
 /// The gateway's answers by route and status, each counted once it has gone
 /// out in full, or as 499 once the client cut it.
 const ANSWERED: &str = "smg_http_responses_total";
@@ -38,6 +55,20 @@ const REST_WITHIN: Duration = Duration::from_secs(5);
 /// The pause between two reads of the page.
 const POLL: Duration = Duration::from_millis(50);
 
+struct AtRest {
+    booked: Vec<Series>,
+    gateway: Vec<Sample>,
+    controller: Option<Vec<Sample>>,
+}
+
+/// A pure `sent.*` load limit whose dispatch credit must return to zero at rest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreditLimit {
+    pub admission: String,
+    pub role: String,
+    pub load_limit: String,
+}
+
 /// The findings of the rules on a cell's run whose script has ended, its
 /// open requests with it.
 pub async fn check(cell: &Loaded, seen: &Seen, bed: &Bed, client: &Client) -> Vec<String> {
@@ -45,19 +76,74 @@ pub async fn check(cell: &Loaded, seen: &Seen, bed: &Bed, client: &Client) -> Ve
         Ok(spec) => spec,
         Err(error) => return vec![format!("the rules could not read the cell's spec: {error}")],
     };
-    let holds: Vec<Series> = holding(&spec).collect();
-    let sent = sent_to_gateway(&cell.cell);
-    settle(
-        sleep(REST_WITHIN),
-        || at_rest(seen, bed, client),
-        |(booked, page): &(Vec<Series>, Vec<Sample>)| {
-            let shown = [booked.as_slice(), holds.as_slice()].concat();
-            let mut findings = nothing_held(page, &shown);
-            findings.extend(metrics_add_up(sent, page));
-            findings
+    let mut findings = Vec::new();
+    let controller_at_end = match bed
+        .controller_metrics_page()
+        .filter(|_| rate_limit::needs_controller(&spec))
+    {
+        Some(url) => match http::get_text(client, url).await {
+            Ok(page) => Some(Ok((
+                metrics::parse(&page),
+                seen.started_at
+                    .map_or(seen.duration, |start| start.elapsed()),
+            ))),
+            Err(error) => {
+                findings.push(format!(
+                    "rate limit: could not read the controller's metrics page: {error:#}"
+                ));
+                Some(Err(()))
+            }
         },
-    )
-    .await
+        None => None,
+    };
+    let controller_page = match &controller_at_end {
+        None => rate_limit::ControllerPage::None,
+        Some(Ok((page, window))) => rate_limit::ControllerPage::Read(page, *window),
+        Some(Err(())) => rate_limit::ControllerPage::Failed,
+    };
+    let fill = |text: &str, number: u32| script::fill(text, Some(number), bed);
+    findings.extend(rate_limit::check(
+        &cell.cell,
+        &spec,
+        seen,
+        &seen.metrics,
+        seen.duration,
+        controller_page,
+        &fill,
+    ));
+    let holds: Vec<Series> = holding(&spec).collect();
+    let credits = credit_limits(&spec);
+    let sent = sent_to_gateway(&cell.cell);
+    findings.extend(
+        settle(
+            sleep(REST_WITHIN),
+            || at_rest(seen, bed, client),
+            |read: &AtRest| rules_at_rest(read, &holds, &credits, sent),
+        )
+        .await,
+    );
+    findings
+}
+
+fn rules_at_rest(
+    read: &AtRest,
+    holds: &[Series],
+    credits: &[CreditLimit],
+    sent: u64,
+) -> Vec<String> {
+    let shown = [read.booked.as_slice(), holds].concat();
+    let mut findings = nothing_held(&read.gateway, &shown);
+    findings.extend(credits_at_rest(credits, &read.gateway));
+    if let Some(controller) = &read.controller {
+        for finding in nothing_held(controller, holds) {
+            findings.push(format!("controller: {finding}"));
+        }
+        for finding in credits_at_rest(credits, controller) {
+            findings.push(format!("controller: {finding}"));
+        }
+    }
+    findings.extend(metrics_add_up(sent, &read.gateway));
+    findings
 }
 
 /// The findings of `rules` on the first reading that breaks none, or on the
@@ -73,9 +159,7 @@ async fn settle<T, F: Future<Output = Result<T>>>(
             let findings = match read().await {
                 Ok(page) => rules(&page),
                 Err(error) => {
-                    return vec![format!(
-                        "the rules could not read the gateway at rest: {error:#}"
-                    )]
+                    return vec![format!("the rules could not read at rest: {error:#}")];
                 }
             };
             if findings.is_empty() {
@@ -100,13 +184,18 @@ async fn settle<T, F: Future<Output = Result<T>>>(
     })
 }
 
-/// One reading at rest: the bookings the page must show, then the page. Each
-/// worker's count is read first, so a request it counted was booked at the
-/// gateway before the page is read.
-async fn at_rest(seen: &Seen, bed: &Bed, client: &Client) -> Result<(Vec<Series>, Vec<Sample>)> {
+/// One reading at rest: the bookings the page must show, then the gateway's
+/// page and, where a controller runs, the controller's page. Each worker's
+/// count is read first, so a request it counted was booked at the gateway
+/// before the page is read.
+async fn at_rest(seen: &Seen, bed: &Bed, client: &Client) -> Result<AtRest> {
     let mut booked = Vec::new();
     for worker in &bed.workers {
-        if placed(seen, &worker.name, bed.received(client, worker).await?) {
+        let count = bed
+            .received(client, worker)
+            .await
+            .with_context(|| format!("worker `{}`'s count", worker.name))?;
+        if placed(seen, &worker.name, count) {
             booked.push(Series {
                 gauge: BOOKED,
                 label: "worker",
@@ -114,8 +203,27 @@ async fn at_rest(seen: &Seen, bed: &Bed, client: &Client) -> Result<(Vec<Series>
             });
         }
     }
-    let page = http::get_text(client, bed.metrics_page(None)?).await?;
-    Ok((booked, metrics::parse(&page)))
+    let gateway_url = bed
+        .metrics_page(None)
+        .context("the gateway's metrics page")?;
+    let gateway = metrics::parse(
+        &http::get_text(client, gateway_url)
+            .await
+            .context("the gateway's metrics page")?,
+    );
+    let controller = match bed.controller_metrics_page() {
+        Some(url) => Some(metrics::parse(
+            &http::get_text(client, url)
+                .await
+                .context("the controller's metrics page")?,
+        )),
+        None => None,
+    };
+    Ok(AtRest {
+        booked,
+        gateway,
+        controller,
+    })
 }
 
 /// A row the page must show: the row of `gauge` whose `label` reads `value`.
@@ -153,9 +261,8 @@ fn holding(spec: &Value) -> impl Iterator<Item = Series> + '_ {
         })
 }
 
-/// Rule "nothing held at rest": once every request has ended, the gateway
-/// books no request on a worker and holds no ticket. The page shows each
-/// row of `shown`.
+/// Rule "nothing held at rest": once every request has ended, every booking
+/// and hold gauge reads zero. The page shows each row of `shown`.
 pub fn nothing_held(page: &[Sample], shown: &[Series]) -> Vec<String> {
     let missing = shown
         .iter()
@@ -163,14 +270,14 @@ pub fn nothing_held(page: &[Sample], shown: &[Series]) -> Vec<String> {
     let mut findings: Vec<String> = missing
         .map(|row| {
             format!(
-                "nothing held at rest: the gateway's page shows no `{}` of {} `{}`",
+                "nothing held at rest: the page shows no `{}` of {} `{}`",
                 row.gauge, row.label, row.value
             )
         })
         .collect();
     let gauges = page
         .iter()
-        .filter(|sample| [BOOKED, HELD].contains(&sample.name.as_str()));
+        .filter(|sample| ZERO_AT_REST.contains(&sample.name.as_str()));
     for row in gauges.filter(|row| row.value != 0.0) {
         findings.push(format!(
             "nothing held at rest: `{}` {:?} reads {} once every request ended",
@@ -178,6 +285,101 @@ pub fn nothing_held(page: &[Sample], shown: &[Series]) -> Vec<String> {
         ));
     }
     findings
+}
+
+/// Pure `sent.*` load limits whose dispatch credit clears at rest: either
+/// `sent.in_flight` alone, or `sent.*` with no `sent_report_delay_ms` on any
+/// profile bound to the admission.
+pub fn credit_limits(spec: &Value) -> Vec<CreditLimit> {
+    let mut out = Vec::new();
+    for (name, admission) in bound_admissions(spec) {
+        let delayed = has_report_delay(spec, name);
+        let roles = admission["load_limits"].as_object().into_iter().flatten();
+        for (role, rules) in roles {
+            let rules = rules.as_array().into_iter().flatten();
+            for (index, rule) in rules.enumerate() {
+                let Some(metrics) = rule["metrics"].as_array().filter(|m| !m.is_empty()) else {
+                    continue;
+                };
+                let all_sent = metrics
+                    .iter()
+                    .all(|m| m["name"].as_str().is_some_and(|n| n.starts_with("sent.")));
+                let only_in_flight = metrics
+                    .iter()
+                    .all(|m| m["name"].as_str() == Some("sent.in_flight"));
+                if all_sent && (only_in_flight || !delayed) {
+                    out.push(CreditLimit {
+                        admission: name.to_string(),
+                        role: role.clone(),
+                        load_limit: index.to_string(),
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Rule "nothing held at rest" for dispatch credits: every pure `sent.*` load
+/// limit row whose worker count is positive reads 0 at rest.
+pub fn credits_at_rest(credits: &[CreditLimit], page: &[Sample]) -> Vec<String> {
+    if credits.is_empty() {
+        return Vec::new();
+    }
+    let mut findings = Vec::new();
+    for row in page.iter().filter(|sample| sample.name == LOAD_LIMIT_USE) {
+        let matches = credits.iter().any(|credit| {
+            row.labels.get("admission").map(String::as_str) == Some(credit.admission.as_str())
+                && row.labels.get("role").map(String::as_str) == Some(credit.role.as_str())
+                && row.labels.get("load_limit").map(String::as_str)
+                    == Some(credit.load_limit.as_str())
+        });
+        if !matches {
+            continue;
+        }
+        let workers = page
+            .iter()
+            .find(|sample| sample.name == LOAD_LIMIT_WORKERS && sample.labels == row.labels);
+        match workers {
+            None => findings.push(format!(
+                "nothing held at rest: the page shows no `{LOAD_LIMIT_WORKERS}` for {:?}",
+                row.labels
+            )),
+            // With zero counted workers (stale reports), Grand Central writes use_ratio = 1.
+            Some(workers) if workers.value == 0.0 => {}
+            Some(_) if row.value != 0.0 => findings.push(format!(
+                "nothing held at rest: `{LOAD_LIMIT_USE}` {:?} reads {} once every request ended",
+                row.labels, row.value
+            )),
+            Some(_) => {}
+        }
+    }
+    findings
+}
+
+fn has_report_delay(spec: &Value, admission: &str) -> bool {
+    let bindings = spec["bindings"].as_array().into_iter().flatten();
+    let profiles = &spec["profiles"];
+    bindings
+        .filter(|binding| binding["admission"].as_str() == Some(admission))
+        .flat_map(binding_profiles)
+        .any(|name| !profiles[name]["sent_report_delay_ms"].is_null())
+}
+
+fn binding_profiles(binding: &Value) -> Vec<&str> {
+    let mut names = Vec::new();
+    for slot in [
+        &binding["profile"],
+        &binding["canary"]["profile"],
+        &binding["shadow"]["profile"],
+    ] {
+        if let Some(name) = slot.as_str() {
+            names.push(name);
+        } else if let Some(map) = slot.as_object() {
+            names.extend(map.values().filter_map(Value::as_str));
+        }
+    }
+    names
 }
 
 /// Rule "metrics add up": the gateway's answers, of every route and status
@@ -232,7 +434,7 @@ fn sent_to_gateway(cell: &Cell) -> u64 {
 
 /// The admissions a binding names, by name: the gateway turns on only these,
 /// and writes no series of another.
-fn bound_admissions(spec: &Value) -> BTreeMap<&str, &Value> {
+pub(crate) fn bound_admissions(spec: &Value) -> BTreeMap<&str, &Value> {
     let bindings = spec["bindings"].as_array().into_iter().flatten();
     bindings
         .filter_map(|binding| binding["admission"].as_str())

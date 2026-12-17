@@ -217,3 +217,829 @@ async fn a_page_that_comes_after_the_deadline_is_not_read() {
         "{findings:?}"
     );
 }
+
+#[test]
+fn gateway_admission_scheduler_and_prefill_bookings_nonzero_at_rest_are_findings() {
+    let page = [
+        sample("smg_admission_inflight", &[], 1.0),
+        sample("smg_admission_queue_depth", &[], 2.0),
+        sample("smg_scheduler_inflight", &[("class", "default")], 1.0),
+        sample("smg_scheduler_queue_depth", &[("class", "default")], 1.0),
+        sample("smg_pd_prefill_admission_inflight", &[], 1.0),
+        sample("smg_pd_prefill_admission_queued", &[], 1.0),
+    ];
+    let findings = nothing_held(&page, &[]);
+    assert_eq!(findings.len(), 6, "{findings:?}");
+}
+
+#[test]
+fn pure_sent_credit_nonzero_at_rest_is_a_finding_unless_delayed_or_stale() {
+    let spec = json!({
+        "profiles": {
+            "plain": { "pick": "round-robin" },
+            "delayed": { "pick": "round-robin", "sent_report_delay_ms": 192000 },
+        },
+        "admissions": {
+            "credit": {
+                "load_limits": {
+                    "single": [
+                        { "limit": 4, "metrics": [{ "name": "sent.requests" }] },
+                        { "limit": 4, "metrics": [{ "name": "load.running" }, { "name": "sent.requests" }] },
+                    ]
+                },
+            },
+            "delayed_adm": {
+                "load_limits": {
+                    "single": [
+                        { "limit": 4, "metrics": [{ "name": "sent.requests" }] },
+                        { "limit": 4, "metrics": [{ "name": "sent.in_flight" }] },
+                    ]
+                },
+            },
+        },
+        "bindings": [
+            { "match": { "model": "a" }, "profile": "plain", "admission": "credit" },
+            { "match": { "model": "b" }, "profile": "delayed", "admission": "delayed_adm" },
+        ],
+    });
+    let credits = credit_limits(&spec);
+    assert_eq!(
+        credits,
+        [
+            CreditLimit {
+                admission: "credit".to_string(),
+                role: "single".to_string(),
+                load_limit: "0".to_string(),
+            },
+            CreditLimit {
+                admission: "delayed_adm".to_string(),
+                role: "single".to_string(),
+                load_limit: "1".to_string(),
+            },
+        ]
+    );
+    let labels = [
+        ("admission", "credit"),
+        ("model", "a"),
+        ("role", "single"),
+        ("load_limit", "0"),
+    ];
+    let held_page = [
+        sample(LOAD_LIMIT_USE, &labels, 0.25),
+        sample(LOAD_LIMIT_WORKERS, &labels, 1.0),
+    ];
+    let findings = credits_at_rest(&credits, &held_page);
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert!(findings[0].contains("reads 0.25"), "{findings:?}");
+
+    let zero_page = [
+        sample(LOAD_LIMIT_USE, &labels, 0.0),
+        sample(LOAD_LIMIT_WORKERS, &labels, 1.0),
+    ];
+    assert!(credits_at_rest(&credits, &zero_page).is_empty());
+
+    // Zero counted workers (stale reports) intentionally renders use_ratio = 1.
+    let stale_page = [
+        sample(LOAD_LIMIT_USE, &labels, 1.0),
+        sample(LOAD_LIMIT_WORKERS, &labels, 0.0),
+    ];
+    assert!(credits_at_rest(&credits, &stale_page).is_empty());
+
+    // Missing worker count beside a use_ratio row cannot be verified and fails.
+    let missing_workers = [sample(LOAD_LIMIT_USE, &labels, 0.0)];
+    let findings = credits_at_rest(&credits, &missing_workers);
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert!(
+        findings[0].contains("shows no `smg_policy_admission_load_limit_workers`"),
+        "{findings:?}"
+    );
+}
+
+#[test]
+fn controller_holds_and_credits_nonzero_at_rest_are_findings() {
+    let credit_labels = [
+        ("admission", "gate"),
+        ("model", "m"),
+        ("role", "single"),
+        ("load_limit", "0"),
+    ];
+    let credits = [CreditLimit {
+        admission: "gate".to_string(),
+        role: "single".to_string(),
+        load_limit: "0".to_string(),
+    }];
+    let holds = [series(HELD, "admission", "gate")];
+    let read = AtRest {
+        booked: vec![series(BOOKED, "worker", "http://127.0.0.1:1")],
+        gateway: vec![
+            sample(BOOKED, &[("worker", "http://127.0.0.1:1")], 0.0),
+            sample(HELD, &[("admission", "gate")], 0.0),
+            sample(ANSWERED, &[("path", CHAT), ("status_code", "200")], 1.0),
+        ],
+        controller: Some(vec![
+            sample(HELD, &[("admission", "gate")], 1.0),
+            sample(LOAD_LIMIT_USE, &credit_labels, 0.5),
+            sample(LOAD_LIMIT_WORKERS, &credit_labels, 1.0),
+        ]),
+    };
+    let findings = rules_at_rest(&read, &holds, &credits, 1);
+    assert_eq!(findings.len(), 2, "{findings:?}");
+    assert!(
+        findings[0].starts_with("controller: nothing held at rest: `smg_policy_admission_held`")
+    );
+    assert!(findings[1].starts_with(
+        "controller: nothing held at rest: `smg_policy_admission_load_limit_use_ratio`"
+    ));
+}
+
+fn rate_cell(extra_gateway: &str, script: &str, expect: &str) -> Cell {
+    crate::cell::parse(&format!(
+        "shows: Rate limit rule test.
+{extra_gateway}
+workers: [{{ name: a }}]
+script:
+{script}
+expect:
+{expect}"
+    ))
+    .unwrap()
+}
+
+fn timed_answer(worker: Option<&str>, sent_ms: u64, ended_ms: u64) -> script::Answer {
+    script::Answer {
+        status: if worker.is_some() { 200 } else { 429 },
+        worker: worker.map(str::to_string),
+        sent_at: Duration::from_millis(sent_ms),
+        ended_at: Duration::from_millis(ended_ms),
+        ..script::Answer::default()
+    }
+}
+
+#[test]
+fn policy_rate_limit_metric_over_window_and_missing_series_are_findings() {
+    let spec = json!({
+        "admissions": {
+            "ten": {
+                "share": 0.5,
+                "rate_limits": [
+                    { "shared": true, "requests_per_minute": 10, "mode": "enforce" },
+                    { "shared": true, "requests_per_minute": 1, "mode": "count-only" },
+                ],
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "default", "admission": "ten" }],
+    });
+    let cell = rate_cell(
+        "",
+        "  - send: { as: burst, count: 6 }",
+        "  - answers: { of: burst, status: 200 }",
+    );
+    let seen = Seen::default();
+    let fill = |text: &str, _: u32| text.to_string();
+    let window = Duration::from_millis(500);
+
+    // Gateway takes share 0.5 -> budget 5.
+    let ok_page = [sample(
+        "smg_policy_admission_rate_limit_requests_total",
+        &[
+            ("admission", "ten"),
+            ("rate_limit", "0"),
+            ("result", "passed"),
+        ],
+        5.0,
+    )];
+    assert!(rate_limit::check(
+        &cell,
+        &spec,
+        &seen,
+        &ok_page,
+        window,
+        rate_limit::ControllerPage::None,
+        &fill
+    )
+    .is_empty());
+
+    let over_page = [sample(
+        "smg_policy_admission_rate_limit_requests_total",
+        &[
+            ("admission", "ten"),
+            ("rate_limit", "0"),
+            ("result", "passed"),
+        ],
+        6.0,
+    )];
+    let findings = rate_limit::check(
+        &cell,
+        &spec,
+        &seen,
+        &over_page,
+        window,
+        rate_limit::ControllerPage::None,
+        &fill,
+    );
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert!(findings[0].contains("passed 6"), "{findings:?}");
+
+    // Missing passed series fails.
+    let missing = rate_limit::check(
+        &cell,
+        &spec,
+        &seen,
+        &[],
+        window,
+        rate_limit::ControllerPage::None,
+        &fill,
+    );
+    assert_eq!(missing.len(), 1, "{missing:?}");
+    assert!(missing[0].contains("shows no"), "{missing:?}");
+
+    // Failed controller scrape does not fall back to treating the gateway as primary decider.
+    assert!(rate_limit::check(
+        &cell,
+        &spec,
+        &seen,
+        &[],
+        window,
+        rate_limit::ControllerPage::Failed,
+        &fill
+    )
+    .is_empty());
+
+    // Under a controller, the controller ignores `share` (budget 10).
+    let gw_zero = [sample(
+        "smg_policy_admission_rate_limit_requests_total",
+        &[
+            ("admission", "ten"),
+            ("rate_limit", "0"),
+            ("result", "passed"),
+        ],
+        0.0,
+    )];
+    let ctl_ok = [sample(
+        "smg_policy_admission_rate_limit_requests_total",
+        &[
+            ("admission", "ten"),
+            ("rate_limit", "0"),
+            ("result", "passed"),
+        ],
+        10.0,
+    )];
+    assert!(rate_limit::check(
+        &cell,
+        &spec,
+        &seen,
+        &gw_zero,
+        window,
+        rate_limit::ControllerPage::Read(&ctl_ok, window),
+        &fill
+    )
+    .is_empty());
+    let ctl_over = [sample(
+        "smg_policy_admission_rate_limit_requests_total",
+        &[
+            ("admission", "ten"),
+            ("rate_limit", "0"),
+            ("result", "passed"),
+        ],
+        11.0,
+    )];
+    let findings = rate_limit::check(
+        &cell,
+        &spec,
+        &seen,
+        &gw_zero,
+        window,
+        rate_limit::ControllerPage::Read(&ctl_over, window),
+        &fill,
+    );
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert!(
+        findings[0].starts_with("controller: rate limit:"),
+        "{findings:?}"
+    );
+
+    // Bucket under 1 (`rpm = 6, burst_s = 5 => bucket = 0.5`) allows 1 on a full counter, then 1 per 10 s.
+    assert_eq!(rate_limit::max_admitted(6, 1.0, 5, 5.0), 1);
+    assert_eq!(rate_limit::max_admitted(6, 1.0, 5, 10.0), 2);
+}
+
+#[test]
+fn policy_rate_limit_burst_inside_long_run_trips_sliding_window() {
+    let spec = json!({
+        "admissions": {
+            "burst": {
+                "rate_limits": [
+                    { "shared": true, "requests_per_minute": 60, "burst_s": 2, "mode": "enforce" },
+                ],
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "default", "admission": "burst" }],
+    });
+    let cell = rate_cell(
+        "",
+        "  - send: { as: first, count: 1 }\n  - send: { as: later, count: 3 }",
+        "  - answers: { of: first, status: 200 }\n  - answers: { of: later, status: 200 }",
+    );
+    let page = [sample(
+        "smg_policy_admission_rate_limit_requests_total",
+        &[
+            ("admission", "burst"),
+            ("rate_limit", "0"),
+            ("result", "passed"),
+        ],
+        4.0,
+    )];
+    let fill = |text: &str, _: u32| text.to_string();
+    // Over 5 s the whole-run metric allows 7, so 4 passes it; 3 routed in 50 ms breaks burst_s = 2.
+    let over_burst = Seen {
+        answers: BTreeMap::from([
+            ("first".to_string(), vec![timed_answer(Some("a"), 0, 20)]),
+            (
+                "later".to_string(),
+                vec![
+                    timed_answer(Some("a"), 4000, 4030),
+                    timed_answer(Some("a"), 4005, 4040),
+                    timed_answer(Some("a"), 4010, 4050),
+                ],
+            ),
+        ]),
+        ..Seen::default()
+    };
+    let findings = rate_limit::check(
+        &cell,
+        &spec,
+        &over_burst,
+        &page,
+        Duration::from_secs(5),
+        rate_limit::ControllerPage::None,
+        &fill,
+    );
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert!(
+        findings[0].contains("routed 3 requests") && findings[0].contains("window limit of 2"),
+        "{findings:?}"
+    );
+
+    // Refusing the third keeps every window within 2.
+    let ok_burst = Seen {
+        answers: BTreeMap::from([
+            ("first".to_string(), vec![timed_answer(Some("a"), 0, 20)]),
+            (
+                "later".to_string(),
+                vec![
+                    timed_answer(Some("a"), 4000, 4030),
+                    timed_answer(Some("a"), 4005, 4040),
+                    timed_answer(None, 4010, 4050),
+                ],
+            ),
+        ]),
+        ..Seen::default()
+    };
+    assert!(rate_limit::check(
+        &cell,
+        &spec,
+        &ok_burst,
+        &page,
+        Duration::from_secs(5),
+        rate_limit::ControllerPage::None,
+        &fill
+    )
+    .is_empty());
+}
+
+#[test]
+fn per_tenant_rate_limit_sliding_window_isolates_tenants_and_respects_uncounted() {
+    let spec = json!({
+        "admissions": {
+            "rpm": {
+                "rate_limits": [
+                    { "shared": false, "requests_per_minute": 2, "mode": "enforce" },
+                ],
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "default", "admission": "rpm" }],
+    });
+    let trusted = rate_cell(
+        "gateway: { args: [--trust-tenant-header] }",
+        "  - send: { as: red, count: 3, headers: { x-smg-tenant-id: red } }\n  - send: { as: blue, count: 2, headers: { x-smg-tenant-id: blue } }",
+        "  - answers: { of: red, status: 200 }\n  - answers: { of: blue, status: 200 }",
+    );
+    let untrusted = rate_cell(
+        "",
+        "  - send: { as: red, count: 2, headers: { x-smg-tenant-id: red } }\n  - send: { as: blue, count: 2, headers: { x-smg-tenant-id: blue } }",
+        "  - answers: { of: red, status: 200 }\n  - answers: { of: blue, status: 200 }",
+    );
+    let page = [sample(
+        "smg_policy_admission_rate_limit_requests_total",
+        &[
+            ("admission", "rpm"),
+            ("rate_limit", "0"),
+            ("result", "passed"),
+        ],
+        4.0,
+    )];
+    let fill = |text: &str, _: u32| text.to_string();
+    let window = Duration::from_millis(100);
+
+    // Two per tenant across two tenants passes when tenant headers are trusted.
+    let ok = Seen {
+        answers: BTreeMap::from([
+            (
+                "red".to_string(),
+                vec![
+                    timed_answer(Some("a"), 0, 10),
+                    timed_answer(Some("a"), 10, 20),
+                    timed_answer(None, 20, 30),
+                ],
+            ),
+            (
+                "blue".to_string(),
+                vec![
+                    timed_answer(Some("a"), 30, 40),
+                    timed_answer(Some("a"), 40, 50),
+                ],
+            ),
+        ]),
+        ..Seen::default()
+    };
+    assert!(rate_limit::check(
+        &trusted,
+        &spec,
+        &ok,
+        &page,
+        window,
+        rate_limit::ControllerPage::None,
+        &fill
+    )
+    .is_empty());
+
+    // Without `--trust-tenant-header`, all four share the loopback IP counter and trip the limit.
+    let findings = rate_limit::check(
+        &untrusted,
+        &spec,
+        &ok,
+        &page,
+        window,
+        rate_limit::ControllerPage::None,
+        &fill,
+    );
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert!(findings[0].contains("tenant `ip`"), "{findings:?}");
+
+    // Three routed for `red` trips the per-tenant window.
+    let red_over = Seen {
+        answers: BTreeMap::from([
+            (
+                "red".to_string(),
+                vec![
+                    timed_answer(Some("a"), 0, 10),
+                    timed_answer(Some("a"), 10, 20),
+                    timed_answer(Some("a"), 20, 30),
+                ],
+            ),
+            ("blue".to_string(), vec![timed_answer(Some("a"), 30, 40)]),
+        ]),
+        ..Seen::default()
+    };
+    let findings = rate_limit::check(
+        &trusted,
+        &spec,
+        &red_over,
+        &page,
+        window,
+        rate_limit::ControllerPage::None,
+        &fill,
+    );
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert!(findings[0].contains("tenant `header:red`"), "{findings:?}");
+
+    // Requests passed uncounted (`no-tenant > 0`) skip the per-tenant window check.
+    let uncounted_page = [
+        sample(
+            "smg_policy_admission_rate_limit_requests_total",
+            &[
+                ("admission", "rpm"),
+                ("rate_limit", "0"),
+                ("result", "passed"),
+            ],
+            2.0,
+        ),
+        sample(
+            "smg_policy_admission_rate_limit_requests_total",
+            &[
+                ("admission", "rpm"),
+                ("rate_limit", "0"),
+                ("result", "no-tenant"),
+            ],
+            1.0,
+        ),
+    ];
+    assert!(rate_limit::check(
+        &trusted,
+        &spec,
+        &red_over,
+        &uncounted_page,
+        window,
+        rate_limit::ControllerPage::None,
+        &fill
+    )
+    .is_empty());
+}
+
+#[test]
+fn gateway_token_rate_limit_metric_and_sliding_window_catch_excess() {
+    let spec = json!({ "bindings": [{ "match": { "model": "*" }, "profile": "default" }] });
+    let cell = rate_cell(
+        "gateway: { args: [--max-concurrent-requests, \"3\", --rate-limit-tokens-per-second, \"1\"] }",
+        "  - send: { as: burst, count: 4 }",
+        "  - answers: { of: burst, status: 200 }",
+    );
+    let fill = |text: &str, _: u32| text.to_string();
+    let seen = Seen {
+        received: BTreeMap::from([("a".to_string(), 4)]),
+        answers: BTreeMap::from([(
+            "burst".to_string(),
+            vec![
+                timed_answer(Some("a"), 3000, 3020),
+                timed_answer(Some("a"), 3010, 3030),
+                timed_answer(Some("a"), 3020, 3040),
+                timed_answer(Some("a"), 3030, 3050),
+            ],
+        )]),
+        ..Seen::default()
+    };
+    let ok_metric = [sample(
+        "smg_http_rate_limit_total",
+        &[("result", "allowed")],
+        4.0,
+    )];
+    // Over 4 s the whole-run metric allows 7, but 4 routed in 50 ms breaks capacity 3.
+    let findings = rate_limit::check(
+        &cell,
+        &spec,
+        &seen,
+        &ok_metric,
+        Duration::from_secs(4),
+        rate_limit::ControllerPage::None,
+        &fill,
+    );
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert!(
+        findings[0].contains("gateway routed 4 requests")
+            && findings[0].contains("window limit of 3"),
+        "{findings:?}"
+    );
+
+    // Over 200 ms, allowed = 4 also trips the whole-run metric check.
+    let over_metric = rate_limit::check(
+        &cell,
+        &spec,
+        &Seen::default(),
+        &ok_metric,
+        Duration::from_millis(200),
+        rate_limit::ControllerPage::None,
+        &fill,
+    );
+    assert_eq!(over_metric.len(), 1, "{over_metric:?}");
+    assert!(over_metric[0].contains("allowed 4"), "{over_metric:?}");
+
+    // Missing allowed row when traffic reached a worker fails under legacy admission.
+    let missing = rate_limit::check(
+        &cell,
+        &spec,
+        &Seen {
+            received: BTreeMap::from([("a".to_string(), 1)]),
+            ..Seen::default()
+        },
+        &[],
+        Duration::from_millis(200),
+        rate_limit::ControllerPage::None,
+        &fill,
+    );
+    assert_eq!(missing.len(), 1, "{missing:?}");
+    assert!(
+        missing[0].contains("shows no `smg_http_rate_limit_total`"),
+        "{missing:?}"
+    );
+}
+
+#[tokio::test]
+async fn check_reads_controller_metrics_for_rate_limit_and_at_rest_rules() {
+    use std::path::PathBuf;
+
+    use crate::bed::tests::{
+        bed_of, controller_metrics_of, metrics_of, serving, with_admin, writing,
+    };
+
+    let http_page = |body: &'static str| {
+        writing(move |_| {
+            format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\n\
+                 connection: close\r\n\r\n{body}",
+                body.len()
+            )
+        })
+    };
+    let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    let admin = serving(|_| json!({ "workers": [{ "worker": "http:7001", "requests": 3 }] }));
+    with_admin(&mut bed, "a", &admin, "http:7001");
+    let gw_body = concat!(
+        "smg_worker_requests_active{worker=\"http://127.0.0.1:7001\"} 0\n",
+        "smg_admission_inflight 0\n",
+        "smg_http_responses_total{path=\"/v1/chat/completions\",status_code=\"200\"} 3\n",
+        "smg_policy_admission_rate_limit_requests_total{admission=\"two\",rate_limit=\"0\",result=\"passed\"} 0\n",
+    );
+    let ctl_body = "smg_policy_admission_rate_limit_requests_total{admission=\"two\",rate_limit=\"0\",result=\"passed\"} 3\n";
+    *metrics_of(&mut bed) = format!("{}/metrics", http_page(gw_body));
+    *controller_metrics_of(&mut bed) = Some(format!("{}/metrics", http_page(ctl_body)));
+
+    let cell = Loaded {
+        name: "rate/controller".to_string(),
+        dir: PathBuf::new(),
+        cell: rate_cell(
+            "controller: { replicas: [lead] }",
+            "  - send: { as: burst, count: 3 }",
+            "  - answers: { of: burst, status: 200 }",
+        ),
+        spec_text: br#"
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    pick: round-robin
+admissions:
+  two:
+    rate_limits:
+      - shared: true
+        requests_per_minute: 2
+        mode: enforce
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: two
+"#
+        .to_vec(),
+    };
+    let seen = Seen {
+        metrics: metrics::parse(gw_body),
+        duration: Duration::from_millis(100),
+        started_at: Some(std::time::Instant::now()),
+        ..Seen::default()
+    };
+    let client = http::client().unwrap();
+    let findings = check(&cell, &seen, &bed, &client).await;
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert!(
+        findings[0].starts_with("controller: rate limit:") && findings[0].contains("passed 3"),
+        "{findings:?}"
+    );
+}
+
+#[test]
+fn non_finite_rate_limit_samples_are_findings() {
+    let policy_spec = json!({
+        "admissions": {
+            "ten": {
+                "rate_limits": [
+                    { "shared": true, "requests_per_minute": 10, "mode": "enforce" },
+                    { "shared": false, "requests_per_minute": 10, "mode": "enforce" },
+                ],
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "default", "admission": "ten" }],
+    });
+    let policy_cell = rate_cell(
+        "",
+        "  - send: { as: burst, count: 1 }",
+        "  - answers: { of: burst, status: 200 }",
+    );
+    let gw_spec = json!({ "bindings": [{ "match": { "model": "*" }, "profile": "default" }] });
+    let gw_cell = rate_cell(
+        "gateway: { args: [--max-concurrent-requests, \"3\", --rate-limit-tokens-per-second, \"1\"] }",
+        "  - send: { as: burst, count: 1 }",
+        "  - answers: { of: burst, status: 200 }",
+    );
+    let fill = |text: &str, _: u32| text.to_string();
+    let window = Duration::from_millis(500);
+
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let page = [
+            sample(
+                "smg_policy_admission_rate_limit_requests_total",
+                &[
+                    ("admission", "ten"),
+                    ("rate_limit", "0"),
+                    ("result", "passed"),
+                ],
+                bad,
+            ),
+            sample(
+                "smg_policy_admission_rate_limit_requests_total",
+                &[
+                    ("admission", "ten"),
+                    ("rate_limit", "1"),
+                    ("result", "passed"),
+                ],
+                bad,
+            ),
+        ];
+        let findings = rate_limit::check(
+            &policy_cell,
+            &policy_spec,
+            &Seen::default(),
+            &page,
+            window,
+            rate_limit::ControllerPage::None,
+            &fill,
+        );
+        assert_eq!(findings.len(), 2, "bad={bad}: {findings:?}");
+        assert!(
+            findings
+                .iter()
+                .all(|finding| finding.contains("not finite")),
+            "bad={bad}: {findings:?}"
+        );
+
+        let gw_page = [sample(
+            "smg_http_rate_limit_total",
+            &[("result", "allowed")],
+            bad,
+        )];
+        let findings = rate_limit::check(
+            &gw_cell,
+            &gw_spec,
+            &Seen::default(),
+            &gw_page,
+            window,
+            rate_limit::ControllerPage::None,
+            &fill,
+        );
+        assert_eq!(findings.len(), 1, "bad={bad}: {findings:?}");
+        assert!(
+            findings[0].contains("not finite"),
+            "bad={bad}: {findings:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn at_rest_controller_scrape_error_names_the_controller() {
+    use std::path::PathBuf;
+
+    use crate::bed::tests::{
+        bed_of, controller_metrics_of, metrics_of, serving, with_admin, writing,
+    };
+
+    let http_answer = |status: &'static str, body: &'static str| {
+        writing(move |_| {
+            format!(
+                "HTTP/1.1 {status}\r\ncontent-type: text/plain\r\ncontent-length: {}\r\n\
+                 connection: close\r\n\r\n{body}",
+                body.len()
+            )
+        })
+    };
+    let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    let admin = serving(|_| json!({ "workers": [{ "worker": "http:7001", "requests": 1 }] }));
+    with_admin(&mut bed, "a", &admin, "http:7001");
+    let gw_body = concat!(
+        "smg_worker_requests_active{worker=\"http://127.0.0.1:7001\"} 0\n",
+        "smg_http_responses_total{path=\"/v1/chat/completions\",status_code=\"200\"} 1\n",
+    );
+    *metrics_of(&mut bed) = format!("{}/metrics", http_answer("200 OK", gw_body));
+    *controller_metrics_of(&mut bed) = Some(format!(
+        "{}/metrics",
+        http_answer("500 Internal Server Error", "down")
+    ));
+
+    let cell = Loaded {
+        name: "rest/controller-error".to_string(),
+        dir: PathBuf::new(),
+        cell: rate_cell(
+            "controller: { replicas: [lead] }",
+            "  - send: { as: one, count: 1 }",
+            "  - answers: { of: one, status: 200 }",
+        ),
+        spec_text: br#"
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    profile: default
+"#
+        .to_vec(),
+    };
+    let seen = Seen {
+        metrics: metrics::parse(gw_body),
+        ..Seen::default()
+    };
+    let client = http::client().unwrap();
+    let findings = check(&cell, &seen, &bed, &client).await;
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert!(
+        findings[0].contains("the controller's metrics page")
+            && !findings[0].contains("the gateway"),
+        "{findings:?}"
+    );
+}

@@ -126,6 +126,8 @@ pub struct Bed {
     /// The address the gateways dial the controller at, where the cell
     /// states one.
     controller: Option<String>,
+    /// The address of the controller's metrics page, where one runs.
+    controller_metrics: Option<String>,
     /// The workers that have started, in the order they did.
     pub workers: Vec<Worker>,
     /// The workers that start later, each on the ports kept for it.
@@ -215,6 +217,7 @@ impl Bed {
         Self {
             gateways: Vec::new(),
             controller: None,
+            controller_metrics: None,
             workers: Vec::new(),
             later: Vec::new(),
             programs: Vec::new(),
