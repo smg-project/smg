@@ -506,6 +506,54 @@ async fn a_grpc_replay_cannot_drop_a_missing_rank() {
     }
 }
 
+/// A profiled poll can include a placeholder with a configured capacity.
+fn window_poll(is_placeholder: bool, max_running_requests: i32) -> WorkerLoadResponse {
+    WorkerLoadResponse {
+        dp_rank_count: 1,
+        loads: vec![SchedulerLoadSnapshot {
+            is_placeholder,
+            max_running_requests,
+            max_total_num_tokens: 1000,
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+}
+
+/// A placeholder cannot release an outstanding width. A real complete poll
+/// can, even when the preceding push gave no width.
+#[tokio::test]
+async fn a_grpc_replay_respects_the_width_kept_or_confirmed_by_a_poll() {
+    let window = |placeholder| {
+        let (monitor, worker) = window_worker();
+        let before = Instant::now() - Duration::from_millis(100);
+        let push = |at, age_ms, width, limit| {
+            let record = common::EngineLoad {
+                dp_rank_count: width,
+                max_running_requests: limit,
+                age_ms,
+                ..Default::default()
+            };
+            monitor.apply_pushed_load(&worker, 0, &record, at);
+            monitor.flush_pushed();
+        };
+        if placeholder {
+            push(before, 10, Some(1), 4);
+            push(before, 0, Some(2), 16);
+            polled(&monitor, &worker, window_poll(true, 4));
+            push(before + Duration::from_millis(110), 200, Some(1), 4);
+        } else {
+            push(before, 0, None, 16);
+            polled(&monitor, &worker, window_poll(false, 16));
+            let after = Instant::now();
+            push(before + Duration::from_millis(110), 200, Some(2), 16);
+            push(after + Duration::from_millis(50), 0, None, 4);
+        }
+        worker.max_running_requests()
+    };
+    assert_eq!([window(true), window(false)], [Some(4), Some(4)]);
+}
+
 /// A poll can replace the limit without making earlier pushes new again.
 #[tokio::test]
 async fn a_grpc_replay_cannot_replace_a_polled_limit_on_a_retained_rank() {
@@ -522,16 +570,7 @@ async fn a_grpc_replay_cannot_replace_a_polled_limit_on_a_retained_rank() {
         polled(
             &monitor,
             &worker,
-            WorkerLoadResponse {
-                dp_rank_count: 1,
-                loads: vec![SchedulerLoadSnapshot {
-                    is_placeholder,
-                    max_running_requests,
-                    max_total_num_tokens: 1000,
-                    ..Default::default()
-                }],
-                ..Default::default()
-            },
+            window_poll(is_placeholder, max_running_requests),
         );
         assert_eq!(worker.max_running_requests(), Some(4));
     }

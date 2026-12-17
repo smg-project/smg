@@ -924,11 +924,12 @@ struct RankSample {
     used: Option<Instant>,
     total: Option<Instant>,
     verdict_excluded: bool,
-    /// The time of the newest real gRPC push and the limit in effect since,
-    /// from that push or a real poll that replaced the row.
+    /// The latest sample time and running limit from a real gRPC rank.
+    /// A replacing poll dates its evidence from the request.
     /// A replay can replace the row's other readings and their timestamp.
     pushed_window: Option<(Instant, i32)>,
-    /// Time of the newest positive width. Legacy pushes state only a limit.
+    /// Time of the newest positive width or confirmed listing. Legacy
+    /// pushes state only a limit.
     pushed_width_at: Option<Instant>,
     /// A wider replay keeps its own report partial without changing the
     /// rank set used for reconciliation.
@@ -953,32 +954,39 @@ impl RankSample {
         self.version > version || (pushed_since && self.belongs_to(version))
     }
 
-    /// A poll replacing this row supplies its limit. It cannot make a replay
-    /// older than the last push eligible again.
+    /// A real gRPC row replaces the limit. Only a complete listing can
+    /// retire a pushed width. Date both from the request so a buffered
+    /// answer cannot disqualify a sample taken while the poll was in flight.
     fn polled(
         &self,
         at: Instant,
         version: Option<(u64, u64)>,
-        pushed_width: usize,
+        clear_width: bool,
+        grpc_asked: Option<Instant>,
         row: &SchedulerLoadSnapshot,
     ) -> Self {
-        Self {
+        let mut next = Self {
             version,
             received: None,
             unpublished: false,
             used: Some(at),
             total: Some(at),
             verdict_excluded: false,
-            pushed_window: if row.is_placeholder {
-                self.pushed_window
-            } else {
-                self.pushed_window
-                    .map(|(last, _)| (last, row.max_running_requests))
-            },
+            pushed_window: self.pushed_window,
             pushed_width_at: self.pushed_width_at,
             replay_width: 0,
-            pushed_width,
+            pushed_width: if clear_width { 0 } else { self.pushed_width },
+        };
+        if let Some(asked) = grpc_asked.filter(|_| !row.is_placeholder) {
+            let since = self
+                .pushed_window
+                .map_or(asked, |(last, _)| last.max(asked));
+            next.pushed_window = Some((since, row.max_running_requests));
+            if clear_width {
+                next.pushed_width_at = self.pushed_width_at.max(Some(asked));
+            }
         }
+        next
     }
 
     /// Order each field by the last sample that stated it. A placeholder
@@ -1746,7 +1754,11 @@ impl<G: Generation> WorkerMonitor<G> {
         }
         let width = PolledWidth::of(&file.pusher, load);
         let stale_version = file.samples.iter().any(|sample| sample.version > version);
-        let clear_pushed_width = !stale_version && width.complete;
+        let grpc_asked = (*file.pusher.connection_mode() == ConnectionMode::Grpc).then_some(asked);
+        // Profiled placeholders carry capacity but cannot confirm a smaller rank set.
+        let clear_pushed_width = !stale_version
+            && width.complete
+            && (grpc_asked.is_none() || !load.loads.iter().any(|row| row.is_placeholder));
         let on_file = file.report.loads.len();
         let listed = load.loads.len();
         let mut pushed = 0;
@@ -1770,12 +1782,7 @@ impl<G: Generation> WorkerMonitor<G> {
                     let polled_row = &load.loads[i];
                     row.clone_from(polled_row);
                     let at = *row.sampled_at.get_or_insert(received);
-                    let pushed_width = if clear_pushed_width {
-                        0
-                    } else {
-                        sample.pushed_width
-                    };
-                    *sample = sample.polled(at, version, pushed_width, row);
+                    *sample = sample.polled(at, version, clear_pushed_width, grpc_asked, row);
                     return true;
                 }
                 // An omitted pre-poll row stays out of overload verdicts until
