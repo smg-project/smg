@@ -1427,13 +1427,15 @@ mod tests {
         let empty = DynamicImage::ImageRgb8(RgbImage::new(0, 0));
         let zero_col = DynamicImage::ImageRgb8(RgbImage::new(0, 16));
         let zero_row = DynamicImage::ImageRgb8(RgbImage::new(16, 0));
-        let refusal_cases: [(&str, Vec<&DynamicImage>); 6] = [
+        let refusal_cases: [(&str, Vec<&DynamicImage>); 8] = [
             ("empty batch", vec![]),
             ("single 0x0", vec![&empty]),
             ("zero-column 0x16", vec![&zero_col]),
             ("zero-row 16x0", vec![&zero_row]),
             ("middle 0x0", vec![&good, &empty, &good]),
             ("trailing 0x0", vec![&good, &empty]),
+            ("middle 16x0", vec![&good, &zero_row, &good]),
+            ("trailing 16x0", vec![&good, &zero_row]),
         ];
         for (label, batch) in &refusal_cases {
             let expected = default_proc
@@ -1565,48 +1567,71 @@ mod tests {
             }
         }
 
-        // Multi-image large-conversion peak decline: a batch of 2 large
-        // converting images (or gray behind RGB) declines to two-pass (`None`),
-        // while a single converting image and a passthrough RGB batch stay on
-        // the one-pass road (and a resized RGB batch stays one-pass on x86-64's
-        // banded resize, declining on portable unbanded resize).
+        // Multi-image batch tail decline: any batch with a trailing image that
+        // needs RGB conversion or resizing declines to two-pass (`None`, 0 road
+        // hits) on every target, while single images and batches whose trailing
+        // images are already RGB8 at the target size stay on the one-pass road.
         let big_gray = DynamicImage::ImageLuma8(image::GrayImage::new(2048, 2048));
         let big_rgb = DynamicImage::ImageRgb8(RgbImage::new(2048, 2048));
+        let rgb_4k = DynamicImage::ImageRgb8(RgbImage::new(3840, 2160));
+        let tall_gray = DynamicImage::ImageLuma8(image::GrayImage::new(150, 1000));
         let pass_rgb = DynamicImage::ImageRgb8(RgbImage::new(512, 512));
+        let pass_gray = DynamicImage::ImageLuma8(image::GrayImage::new(512, 512));
+        let pass_1k_sq = DynamicImage::ImageRgb8(RgbImage::new(1024, 1024));
+        let batch_10x1k: Vec<DynamicImage> = (0..10)
+            .map(|_| DynamicImage::ImageRgb8(RgbImage::new(1024, 768)))
+            .collect();
+        let batch_10x1k_refs: Vec<&DynamicImage> = batch_10x1k.iter().collect();
         for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float32] {
             let before = wire_road_counts();
-            assert!(
-                default_proc
-                    .preprocess_wire(&[&big_gray, &big_gray], dtype)
-                    .is_none(),
-                "2x 2048x2048 gray ({dtype}) declines to two-pass"
-            );
-            assert!(
-                default_proc
-                    .preprocess_wire(&[&big_rgb, &big_gray], dtype)
-                    .is_none(),
-                "rgb then gray 2048x2048 ({dtype}) declines to two-pass"
-            );
+            for (label, batch) in [
+                ("2x 3840x2160 rgb", [&rgb_4k, &rgb_4k]),
+                ("2x 150x1000 gray", [&tall_gray, &tall_gray]),
+                ("2x 2048x2048 gray", [&big_gray, &big_gray]),
+                ("rgb then gray 2048x2048", [&big_rgb, &big_gray]),
+                ("2x 2048x2048 rgb", [&big_rgb, &big_rgb]),
+                ("rgb then gray 512x512", [&pass_rgb, &pass_gray]),
+            ] {
+                assert!(
+                    default_proc.preprocess_wire(&batch, dtype).is_none(),
+                    "{label} ({dtype}) declines to two-pass"
+                );
+            }
             assert_eq!(delta(before, wire_road_counts()), (0, 0));
-            assert!(default_proc.preprocess_wire(&[&big_gray], dtype).is_some());
-            assert!(default_proc
-                .preprocess_wire(&[&pass_rgb, &pass_rgb], dtype)
-                .is_some());
-            assert_eq!(
-                default_proc
-                    .preprocess_wire(&[&big_rgb, &big_rgb], dtype)
-                    .is_some(),
-                cfg!(target_arch = "x86_64"),
-                "2x 2048x2048 rgb ({dtype}) matches target banded vs unbanded scratch"
-            );
+
+            for (label, batch) in [
+                ("1x 2048x2048 gray", vec![&big_gray]),
+                ("2x 512x512 rgb", vec![&pass_rgb, &pass_rgb]),
+                ("10x 1024x768 rgb", batch_10x1k_refs.clone()),
+                (
+                    "gray 2048 then passthrough 1024 rgb",
+                    vec![&big_gray, &pass_1k_sq],
+                ),
+            ] {
+                let before = wire_road_counts();
+                assert!(
+                    default_proc
+                        .preprocess_wire(&batch, dtype)
+                        .expect("admitted one-pass")
+                        .is_ok(),
+                    "{label} ({dtype}) stays on one-pass road"
+                );
+                assert_eq!(
+                    delta(before, wire_road_counts()),
+                    (0, 1),
+                    "{label} ({dtype}) road counter"
+                );
+            }
         }
     }
 
     /// Pins the exact `plane <= WIRE_STRIP_PIXELS` (8,192 vs 8,193) append/bounded
     /// boundary on a cold thread for both `bfloat16` and `float32`: `8,192` px
-    /// enters `append_wire_images_striped` with `<= 24,576 B` scratch, while
-    /// `8,193` px bypasses the append road into the bounded writer (`0 B` scratch
-    /// under `PatchFormula`, `24,576 B` under `write_wire_images_striped`).
+    /// enters `append_wire_images_striped` with `<= 24,576 B` retained scratch
+    /// capacity, while `8,193` px bypasses the append road into the bounded writer
+    /// (`0 B` scratch under `PatchFormula`, `24,576 B` under
+    /// `write_wire_images_striped`), and sequential growing requests on one thread
+    /// never double scratch capacity past `24,576 B`.
     #[test]
     fn pixtral_append_road_cuts_off_between_8192_and_8193_pixels() {
         let mut unit_cfg = checkpoint_config();
@@ -1616,6 +1641,7 @@ mod tests {
             width: Some(1),
         });
         let unit_proc = PixtralProcessor::from_preprocessor_config(&unit_cfg);
+        let default_proc = PixtralProcessor::from_preprocessor_config(&checkpoint_config());
         let max_scratch = 3 * WIRE_STRIP_PIXELS;
 
         for (dtype, elem) in [(EncoderDtype::BFloat16, 2usize), (EncoderDtype::Float32, 4)] {
@@ -1631,7 +1657,7 @@ mod tests {
                     3 * pixels * elem,
                     "{pixels}x1 ({dtype}) must not resize away from exact pixel boundary"
                 );
-                let (got, d_direct, d_striped, d_append, scratch_len) =
+                let (got, d_direct, d_striped, d_append, scratch_len, scratch_cap) =
                     std::thread::scope(|scope| {
                         scope
                             .spawn(|| {
@@ -1643,13 +1669,17 @@ mod tests {
                                     .encoder_input
                                     .write_as(dtype);
                                 let after = wire_road_counts();
-                                let scratch_len = WIRE_STRIP_SCRATCH.with(|c| c.borrow().len());
+                                let (scratch_len, scratch_cap) = WIRE_STRIP_SCRATCH.with(|c| {
+                                    let b = c.borrow();
+                                    (b.len(), b.capacity())
+                                });
                                 (
                                     wire,
                                     after.direct - before.direct,
                                     after.striped - before.striped,
                                     after.append_striped - before.append_striped,
                                     scratch_len,
+                                    scratch_cap,
                                 )
                             })
                             .join()
@@ -1673,11 +1703,74 @@ mod tests {
                     scratch_len, want_scratch,
                     "{pixels}x1 ({dtype}) cold-thread scratch len"
                 );
+                assert_eq!(
+                    scratch_cap, want_scratch,
+                    "{pixels}x1 ({dtype}) cold-thread scratch capacity"
+                );
                 assert!(
-                    scratch_len <= max_scratch,
-                    "{pixels}x1 ({dtype}) scratch {scratch_len} > {max_scratch}"
+                    scratch_cap <= max_scratch,
+                    "{pixels}x1 ({dtype}) scratch capacity {scratch_cap} > {max_scratch}"
                 );
             }
         }
+
+        // Sequential growing float32 requests on one thread (including 96x80 ->
+        // 128x64) must reserve exact capacity rather than doubling past 24,576 B.
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    for (w, h) in [
+                        (32u32, 48u32),
+                        (64, 48),
+                        (80, 64),
+                        (96, 80),
+                        (128, 64),
+                    ] {
+                        let img = lcg_rgb_image(w, h, w * 31 + h);
+                        let _ = default_proc
+                            .preprocess_wire(&[&img], EncoderDtype::Float32)
+                            .unwrap()
+                            .unwrap();
+                        let (len, cap) = WIRE_STRIP_SCRATCH.with(|c| {
+                            let b = c.borrow();
+                            (b.len(), b.capacity())
+                        });
+                        assert_eq!(len, 3 * w as usize * h as usize, "{w}x{h} scratch len");
+                        assert!(
+                            cap <= max_scratch,
+                            "{w}x{h} sequential growth retained scratch capacity {cap} > {max_scratch}"
+                        );
+                    }
+                })
+                .join()
+                .expect("sequential growth thread");
+        });
+    }
+
+    /// An unrepresentable wire layout (`1x1` with `patch_size = 1 << 30` on
+    /// `float32`, a 12 EiB wire that does not overflow `usize` but exceeds
+    /// `isize::MAX`) is refused with `ReserveRefused` before resizing `images[0]`,
+    /// rather than aborting inside an infallible resize allocation.
+    #[test]
+    fn pixtral_wire_refuses_unrepresentable_layout_before_resize() {
+        let cfg = PreProcessorConfig {
+            patch_size: Some(PatchSize {
+                height: Some(1 << 30),
+                width: Some(1 << 30),
+            }),
+            ..Default::default()
+        };
+        let proc = PixtralProcessor::from_preprocessor_config(&cfg);
+        let img = DynamicImage::ImageRgb8(RgbImage::new(1, 1));
+        let before = wire_road_counts();
+        let err = proc
+            .preprocess_wire(&[&img], EncoderDtype::Float32)
+            .expect("returns Some")
+            .expect_err("unrepresentable 12 EiB layout is refused");
+        assert!(
+            matches!(err, TransformError::ReserveRefused(_)),
+            "expected ReserveRefused, got {err:?}"
+        );
+        assert_eq!(wire_road_counts(), before, "refusal enters no wire road");
     }
 }

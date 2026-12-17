@@ -3314,10 +3314,12 @@ fn a_refused_pixtral_batch_leaks_and_recycles_no_wire() {
     let good = DynamicImage::ImageRgb8(RgbImage::new(16, 16));
     let big = DynamicImage::ImageRgb8(RgbImage::new(512, 512));
     let empty = DynamicImage::ImageRgb8(RgbImage::new(0, 0));
+    let zero_row = DynamicImage::ImageRgb8(RgbImage::new(16, 0));
 
     for (label, proc, batch) in [
         ("middle 0x0", &processor, vec![&good, &empty, &good]),
         ("trailing 0x0", &processor, vec![&good, &empty]),
+        ("trailing 16x0", &processor, vec![&good, &zero_row]),
         ("pooled-scale trailing 0x0", &big_proc, vec![&big, &empty]),
     ] {
         let expected = proc.preprocess(&batch).expect_err("preprocess refuses");
@@ -3466,6 +3468,7 @@ fn pixtral_batch_of_large_converting_images_stays_within_two_pass_peak() {
     );
     let processor = PixtralProcessor::new();
     let gray = DynamicImage::ImageLuma8(image::GrayImage::new(2048, 2048));
+    let gray150 = DynamicImage::ImageLuma8(image::GrayImage::new(150, 1000));
     let rgb = DynamicImage::ImageRgb8(RgbImage::new(2048, 2048));
     let rgb4k = DynamicImage::ImageRgb8(RgbImage::new(3840, 2160));
     let measure_peak = |f: &(dyn Fn() -> Vec<u8> + Sync)| -> usize {
@@ -3487,6 +3490,7 @@ fn pixtral_batch_of_large_converting_images_stays_within_two_pass_peak() {
     };
     for (label, batch) in [
         ("2x 2048x2048 gray", [&gray, &gray]),
+        ("2x 150x1000 gray", [&gray150, &gray150]),
         ("rgb then gray 2048x2048", [&rgb, &gray]),
         ("2x 3840x2160 rgb", [&rgb4k, &rgb4k]),
     ] {
