@@ -290,7 +290,8 @@ impl Order {
     pub(super) fn keep_waiting(&mut self, tickets: &FxHashMap<u64, Ticket>) -> usize {
         let before = self.arrivals.len();
         let mut by_size = self.by_size.as_deref_mut();
-        let mut rings = self.tenants.as_deref_mut();
+        let has_rings = self.tenants.is_some();
+        let mut gone = Vec::new();
         self.arrivals.retain(|key| {
             let ticket = tickets.get(&key.1);
             let waits = ticket.is_some_and(|ticket| ticket.stands == Stands::Waiting);
@@ -299,13 +300,18 @@ impl Order {
                 if let Some(by_size) = by_size.as_deref_mut() {
                     by_size.taken_out(key.0, key.1, ticket);
                 }
-                if let Some(rings) = rings.as_deref_mut() {
-                    rings.leave(key.0 .0, key.1);
+                if has_rings {
+                    gone.push((key.0 .0, key.1));
                 }
             }
             waits
         });
         self.by_size.take_if(|by_size| by_size.is_empty());
+        if !gone.is_empty() {
+            if let Some(rings) = self.tenants.as_deref_mut() {
+                rings.leave_all(&gone);
+            }
+        }
         self.tenants.take_if(|rings| rings.is_empty());
         before - self.arrivals.len()
     }

@@ -1330,9 +1330,8 @@ Its ticket is tried by arrival, and takes the turn that a pass would give it.
 - Only a turn by the ring sends its tenant to the ring's back.
   A tenant whose line emptied leaves the ring, and joins its back with its next ticket.
 
-- A turn by arrival tells the ring nothing, and pays nothing for it.
-  Its ticket stays in its line until a pass drops it at the line's front.
-  Once the rings hold twice the tickets that wait, a filing walks them and drops every ticket that waits no more.
+- A turn by arrival removes its ticket from its tenant's line right away, like any other leave.
+  A tenant holds a place in a ring only while it has a waiting ticket in that band.
 
 - A pass goes down the ring once, and gives each tenant whose earliest ticket fits its turn.
   A tenant that took its turn stands at the ring's back, and the pass comes to it again.
@@ -1344,7 +1343,7 @@ Its ticket is tried by arrival, and takes the turn that a pass would give it.
 - The queue keeps the ring and each waiting tenant's line, beside its order of arrival.
   A ticket's record keeps no tenant: a ticket of any other order grows by nothing.
 
-- Its cost is one lookup of the tenant's line at a filing, and at a leave by the ticket's number.
+- Its cost is one lookup of the tenant's line at a filing, and at every leave (by key or by arrival) in an order that keeps rings.
   A filing also reads its queue's arrivals once, to see whether a ticket stands behind the new one.
 
 - A pass first looks up whether the queue's earliest ticket stands in a line.

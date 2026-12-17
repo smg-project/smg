@@ -1129,7 +1129,7 @@ impl File {
     ///   gave out the order's every turn, this returns at once ([`Self::turns_ahead`]). The
     ///   caller reads `ages` from its room's concrete type: read here it is a dynamic call per
     ///   turn.
-    /// - An order that also keeps tickets by size goes through [`Self::turns_by_size`].
+    /// - An order that also keeps rings or tickets by size goes through [`Self::turns_aside`].
     /// - `lent` is the number of the spec that lends `room`. Nothing happens unless it is the
     ///   spec in force ([`Self::under`]): a booking on an older spec's room would book load
     ///   limits that are gone.
@@ -1179,7 +1179,7 @@ impl File {
         }
         if order.keeps_aside() {
             let waiting = (&mut *order, &mut *waiting);
-            return Self::turns_by_size(tickets, told, waiting, room, (unstaffed, unlisted), now);
+            return Self::turns_aside(tickets, told, waiting, room, (unstaffed, unlisted), now);
         }
         while let Some(&(_, id)) = order.first() {
             let mut turned = false;
@@ -1204,19 +1204,19 @@ impl File {
         room.waits(!order.is_empty());
     }
 
-    /// The loop of [`Self::wake`] for an order that also keeps tickets by size: each ticket
-    /// leaves both orders ([`Order::leave_first`]). `waiting` is the order and its admission's
-    /// waiting count.
+    /// The loop of [`Self::wake`] for an order that also keeps rings or tickets by size: each
+    /// ticket leaves the arrivals and any side structure ([`Order::leave_first`]). `waiting` is
+    /// the order and its admission's waiting count.
     ///
-    /// Under `smallest-first` these are only turns with nothing booked: every booked turn was
-    /// given by [`Self::turns_ahead`]. Under a spec in force without `smallest-first` they book
-    /// by arrival: a ticket a later spec's request filed by size can wait here until that spec
-    /// is applied ([`Tickets::applied`]).
+    /// Under `tenant-fair` or `smallest-first` these are only turns with nothing booked: every
+    /// booked turn was given by [`Self::turns_ahead`]. Under a spec in force without them they
+    /// book by arrival: a ticket a later spec's request filed into rings or by size can wait here
+    /// until that spec is applied ([`Tickets::applied`]).
     ///
     /// Separate so that [`Self::wake`]'s own loop stays as it is for every other order.
     #[cold]
     #[inline(never)]
-    fn turns_by_size(
+    fn turns_aside(
         tickets: &mut FxHashMap<u64, Ticket>,
         told: &mut FxHashMap<GatewayId, Arc<Turned>>,
         (order, waiting): (&mut Order, &mut u32),
@@ -1599,8 +1599,7 @@ impl File {
     /// ([`Self::chosen`]) once, before any turn by arrival. Then its head tickets go by arrival
     /// while each fits; where one does not, no lower band goes. A band of any other order goes
     /// as in [`Self::fits_ahead`]: head tickets while each fits, then its pass. An order of one
-    /// ticket runs no pass, and its ticket goes by arrival; `tenant-fair` keeps its pass, since
-    /// its rings hear of a turn from the pass alone.
+    /// ticket runs no pass, and its ticket goes by arrival.
     ///
     /// The caller ([`Self::wake`]) gives no turn by arrival after this: it would retry a booking
     /// that failed here and, if a request ended in between, go into a lower band ahead of that
@@ -1629,8 +1628,7 @@ impl File {
             if every && passed != Some(band) && !put_back(id) {
                 passed = Some(band);
                 // One ticket: nothing to choose among, so it goes by arrival below.
-                // `tenant-fair` keeps its pass: its rings hear of a turn from the pass alone.
-                if order.len() > 1 || by == QueueOrder::TenantFair {
+                if order.len() > 1 {
                     Self::chosen(tickets, turned, (&mut *order, &mut *waiting), room, now);
                     // The pass may have given the first ticket its turn.
                     continue;
@@ -1882,7 +1880,7 @@ impl File {
     /// Before it, requests of the new spec filed by size with raised issues, and requests of the
     /// old one filed behind them on their own clocks; no by-size pass ran on that band, since
     /// orders are woken only on the rooms in force, where the band went by arrival
-    /// ([`Self::turns_by_size`]). Tickets filed in that window are filed again here, like any
+    /// ([`Self::turns_aside`]). Tickets filed in that window are filed again here, like any
     /// other.
     ///
     /// Out of line: without by-size tickets or `smallest-first`, it only reads each order's

@@ -113,8 +113,8 @@ fn filed_in_no_line(tickets: &Tickets, now: Instant, band: i32, seed: u64) -> u6
     held(tickets.admit(&asked(band, seed), plain.pool(), &plain, now))
 }
 
-/// How many tickets the rings of the cases' order hold, those that wait no
-/// more among them: `None` where the order keeps no rings.
+/// How many waiting tickets the rings of the cases' order hold: `None`
+/// where the order keeps no rings.
 fn lined(tickets: &Tickets) -> Option<usize> {
     let file = tickets.file.lock();
     let held = file.held.get(ADMISSION);
@@ -178,11 +178,10 @@ fn tenants_take_turns_one_ticket_a_turn() {
     assert_eq!(turns, [a1, b1, a2, a3]);
 }
 
-/// An order of one ticket keeps its pass under `tenant-fair`: the rings
-/// hear a turn from the pass alone. So the lone ticket's turn takes the
-/// pass's look, and takes the ticket out of its tenant's line.
+/// An order of one ticket runs no pass under `tenant-fair`: its ticket goes
+/// by arrival and leaves its tenant's line at once, with no look taken.
 #[test]
-fn a_lone_ticket_takes_its_turn_from_the_pass() {
+fn a_lone_ticket_takes_its_turn_by_arrival_and_leaves_its_line() {
     let (tickets, spec, now) = (Tickets::default(), fair(), Instant::now());
     let [lone] = filed(&tickets, &spec, now, [of_tenant(1, A)]);
     assert_eq!(lined(&tickets), Some(1), "it stands in its tenant's line");
@@ -190,7 +189,7 @@ fn a_lone_ticket_takes_its_turn_from_the_pass() {
     spec.pool().free.set(1);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
     assert_eq!(stands(&tickets, lone), Some(Wait::Now));
-    assert_eq!(spec.pool().looks.get(), 1, "the pass's look");
+    assert_eq!(spec.pool().looks.get(), 0, "no pass for a lone ticket");
     assert_eq!(lined(&tickets).unwrap_or(0), 0, "it left its line");
 }
 
@@ -723,7 +722,7 @@ fn a_filing_gives_the_new_ticket_its_turn_where_its_tenant_is_reached() {
 /// nothing booked, by arrival, and removes it from its tenant's line at
 /// once. Its tenant keeps its place with its next ticket.
 #[test]
-fn a_ticket_that_went_in_the_orders_own_turns_leaves_its_line_at_a_pass() {
+fn a_ticket_that_went_in_the_orders_own_turns_leaves_its_line_at_once() {
     let (tickets, spec, now) = (Tickets::default(), fair(), Instant::now());
     let arrivals = [of_tenant(1, A), of_tenant(2, A), of_tenant(3, B)];
     let [first, second, other] = filed(&tickets, &spec, now, arrivals);
@@ -748,7 +747,7 @@ fn a_ticket_that_went_in_the_orders_own_turns_leaves_its_line_at_a_pass() {
 /// A pool with no worker drains every waiting ticket by arrival and takes
 /// each out of its tenant's line at once.
 #[test]
-fn a_ticket_that_joins_a_line_alone_has_the_rings_drop_what_went() {
+fn an_unstaffed_pool_drains_every_ticket_out_of_its_line() {
     let (tickets, spec, now) = (Tickets::default(), fair(), Instant::now());
     let [first, second] = filed(&tickets, &spec, now, [of_tenant(1, A), of_tenant(2, B)]);
     spec.pool().unstaffed.set(true);
@@ -764,7 +763,7 @@ fn a_ticket_that_joins_a_line_alone_has_the_rings_drop_what_went() {
 /// The rings hold only waiting tickets: every turn by arrival removes its
 /// ticket from its tenant's line immediately.
 #[test]
-fn the_rings_hold_fewer_than_twice_the_tickets_that_wait() {
+fn the_rings_hold_only_the_tickets_that_wait() {
     let (tickets, spec, now) = (Tickets::default(), fair(), Instant::now());
     let asked = [1, 2, 3, 4].map(|seed| of_tenant(seed, A));
     let [first, second, third, fourth] = filed(&tickets, &spec, now, asked);
@@ -1190,34 +1189,86 @@ fn a_tenant_served_by_arrival_beside_smallest_first_gives_up_its_ring_place() {
     assert_eq!(next_turn(&tickets, &spec, &[a2], now), Some(a2));
 }
 
-/// A push that stops holding a band drops its lines before moving waiting tickets into it.
+/// Lowering a queue's priority releases tickets above the new top while
+/// surviving tickets move down and keep their tenant's ring place ahead of
+/// later tenants, even when those later tenants arrived before the survivor.
 #[test]
-fn a_push_that_releases_a_band_drops_its_lines_before_moving_tickets_into_it() {
+fn a_push_that_lowers_a_queue_releases_higher_tickets_and_keeps_surviving_ring_places() {
     const UPPER: i32 = BAND + 50;
-    let entries = [
-        ((UPPER, UPPER), QueueOrder::TenantFair),
-        ((BAND, BAND), QueueOrder::TenantFair),
-    ];
-    let (tickets, spec, now) = (Tickets::default(), ordered(&entries), Instant::now());
-    let upper = Asked {
+    let spec = ordered(&[((BAND, UPPER), QueueOrder::TenantFair)]);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let high = Asked {
         band: UPPER,
         ..of_tenant(1, A)
     };
-    let [a_up, b_low, a_low] = filed(
+    let [a_high, b_low, a_low] = filed(
         &tickets,
         &spec,
         now,
-        [upper, of_tenant(2, B), of_tenant(3, A)],
+        [high, of_tenant(2, B), of_tenant(3, A)],
     );
-    let mut joined = ordered(&[((BAND, UPPER), QueueOrder::TenantFair)]).later();
-    joined.0.values_mut().for_each(|pool| pool.top = UPPER - 1);
-    tickets.pushing().applied(&joined, now);
-    assert_eq!(stands(&tickets, a_up), Some(Wait::Now), "released by push");
+    let mut lowered = ordered(&[((BAND, BAND), QueueOrder::TenantFair)]).later();
+    lowered.0.values_mut().for_each(|pool| pool.top = BAND);
+    tickets.pushing().applied(&lowered, now);
     assert_eq!(
-        next_turn(&tickets, &joined, &[b_low, a_low], now),
-        Some(b_low)
+        stands(&tickets, a_high),
+        Some(Wait::Now),
+        "released by push"
     );
-    assert_eq!(next_turn(&tickets, &joined, &[a_low], now), Some(a_low));
+    assert_eq!(
+        lined(&tickets),
+        Some(2),
+        "only the two survivors stay lined"
+    );
+    assert_eq!(
+        next_turn(&tickets, &lowered, &[b_low, a_low], now),
+        Some(a_low),
+        "A keeps its ring place ahead of B despite arriving later"
+    );
+    assert_eq!(next_turn(&tickets, &lowered, &[b_low], now), Some(b_low));
+}
+
+/// Releasing every other ticket of a single-tenant line during a push drops
+/// the released tickets in a batch and keeps the surviving tickets in arrival
+/// order at the tenant's ring place.
+#[test]
+fn a_partial_queue_release_of_alternating_priorities_keeps_surviving_order() {
+    const UPPER: i32 = BAND + 50;
+    const PAIRS: usize = 30;
+    let spec = ordered(&[((BAND, UPPER), QueueOrder::TenantFair)]);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let mut released = Vec::with_capacity(PAIRS);
+    let mut kept = Vec::with_capacity(PAIRS);
+    for i in 0..PAIRS {
+        let seed = (i as u64) * 2 + 1;
+        let high = Asked {
+            band: UPPER,
+            ..of_tenant(seed, A)
+        };
+        released.push(file_one(&tickets, &spec, now, high));
+        kept.push(file_one(&tickets, &spec, now, of_tenant(seed + 1, A)));
+    }
+    let b_low = file_one(&tickets, &spec, now, of_tenant((PAIRS as u64) * 2 + 1, B));
+    let mut lowered = ordered(&[((BAND, BAND), QueueOrder::TenantFair)]).later();
+    lowered.0.values_mut().for_each(|pool| pool.top = BAND);
+    tickets.pushing().applied(&lowered, now);
+    for id in released {
+        assert_eq!(stands(&tickets, id), Some(Wait::Now), "released by push");
+    }
+    assert_eq!(lined(&tickets), Some(PAIRS + 1));
+    assert_eq!(ring(&tickets), Some(vec![kept[0], b_low]));
+    let mut waiting = kept.clone();
+    waiting.push(b_low);
+    let mut turns = Vec::with_capacity(PAIRS + 1);
+    while let Some(id) = next_turn(&tickets, &lowered, &waiting, now) {
+        waiting.retain(|waits| *waits != id);
+        turns.push(id);
+    }
+    let mut expected = Vec::with_capacity(PAIRS + 1);
+    expected.push(kept[0]);
+    expected.push(b_low);
+    expected.extend_from_slice(&kept[1..]);
+    assert_eq!(turns, expected);
 }
 
 /// A turn by arrival under a walking order (`fits_ahead`) also removes the ticket from the rings.

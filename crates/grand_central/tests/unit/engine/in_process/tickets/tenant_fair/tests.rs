@@ -214,6 +214,25 @@ fn the_rings_hold_a_ticket_once() {
     assert_eq!(reached(&rings, BAND), [3]);
 }
 
+/// A batched leave drops interleaved tickets across bands and tenants, keeps
+/// surviving tickets in order, preserves surviving ring places, and drops
+/// emptied lines.
+#[test]
+fn rings_leave_all_drops_interleaved_tickets_and_keeps_surviving_places() {
+    let mut rings = rings_of(&[(1, A), (2, B), (3, A), (4, A), (5, A), (6, C)]);
+    rings.file(LOWER, 7, B);
+    rings.file(LOWER, 8, B);
+    // Unsorted order, unknown ticket, front + middle of A, all of B in BAND, front of B in LOWER.
+    rings.leave_all(&[(BAND, 4), (BAND, 1), (BAND, 2), (BAND, 99), (LOWER, 7)]);
+    assert_eq!(rings.len(), 4);
+    assert_eq!(ring(&rings, BAND), [(A, 3), (C, 6)], "B left, A kept place");
+    assert_eq!(held_by(&rings, BAND, A), 2);
+    assert_eq!(held_by(&rings, BAND, B), 0);
+    assert_eq!(ring(&rings, LOWER), [(B, 8)]);
+    turn(&mut rings, BAND, 3, A);
+    assert_eq!(ring(&rings, BAND), [(C, 6), (A, 5)]);
+}
+
 /// A tenant of two rings that a push joins takes the lower of its two
 /// places, whichever order the push lists its tickets in.
 #[test]

@@ -106,9 +106,14 @@ impl Line {
 
     /// Takes the tickets of `ids`, sorted, out: whether a ticket is left.
     fn leave_all(&mut self, ids: &[u64]) -> bool {
-        let gone = |id: &u64| ids.binary_search(id).is_ok();
-        self.rest.retain(|id| !gone(id));
-        !gone(&self.first) || self.leave(self.first)
+        let mut at = 0;
+        self.rest.retain(|&id| {
+            while ids.get(at).is_some_and(|&gone| gone < id) {
+                at += 1;
+            }
+            ids.get(at) != Some(&id)
+        });
+        ids.binary_search(&self.first).is_err() || self.leave(self.first)
     }
 }
 
@@ -181,6 +186,24 @@ impl Rings {
     pub(super) fn leave(&mut self, band: i32, id: u64) {
         if let Some(tenant) = self.tenants.remove(&id) {
             self.take_out(band, tenant, |line| line.leave(id));
+        }
+    }
+
+    /// Takes every `(band, id)` in `gone` out of its tenant's line, batching
+    /// removals per `(band, tenant)` so each affected line is rebuilt once
+    /// ([`Line::leave_all`]).
+    pub(super) fn leave_all(&mut self, gone: &[(i32, u64)]) {
+        let mut leaving: FxHashMap<(i32, u64), Vec<u64>> = FxHashMap::default();
+        for &(band, id) in gone {
+            if let Some(tenant) = self.tenants.remove(&id) {
+                leaving.entry((band, tenant)).or_default().push(id);
+            }
+        }
+        for ((band, tenant), mut ids) in leaving {
+            if !ids.is_sorted() {
+                ids.sort_unstable();
+            }
+            self.take_out(band, tenant, |line| line.leave_all(&ids));
         }
     }
 
