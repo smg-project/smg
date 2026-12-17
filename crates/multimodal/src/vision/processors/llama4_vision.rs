@@ -6,7 +6,7 @@
 //! | Tile size | 336x336 |
 //! | `max_patches` | 16 |
 //! | Normalization | mean and std of 0.5 |
-//! | Interpolation | Bilinear |
+//! | Interpolation | Bilinear, whatever the config's `resample` |
 //!
 //! # Processing Pipeline
 //!
@@ -473,6 +473,7 @@ impl Llama4VisionProcessor {
     ) -> usize {
         let (h_tiles, w_tiles) = aspect_ratio;
         let num_tiles = h_tiles * w_tiles;
+        // Plus the global view behind more than one tile.
         let total_tiles = if num_tiles > 1 {
             num_tiles + 1
         } else {
@@ -1409,9 +1410,9 @@ mod tests {
         assert_eq!((unset.mean, unset.std), (LLAMA4_MEAN, LLAMA4_STD));
     }
 
-    /// Canvas keys are read as the model's processor reads them (values from a run of it):
-    /// `max_patches` bounds the canvas ahead of `max_image_tiles`; `resize_to_max_canvas` fills
-    /// the largest canvas an upscale reaches.
+    /// Canvas keys are read as the model's processor reads them (canvases and tile counts from a
+    /// run of it): `max_patches` bounds the canvas ahead of `max_image_tiles`;
+    /// `resize_to_max_canvas` fills the largest canvas an upscale reaches.
     #[test]
     fn a_set_config_reads_its_canvas_keys() {
         use serde_json::json;
@@ -1455,9 +1456,9 @@ mod tests {
         assert_eq!(resized(json!({"resize_to_max_canvas": true})), (1344, 1344));
     }
 
-    /// `resize_to_max_canvas` is read by Python truth, as the model's processor tests it (values
-    /// from a run of it): a string (`"false"` too), a non-zero number and a non-empty list fill
-    /// the canvas; null, zero and an empty string, list or map do not.
+    /// `resize_to_max_canvas` is read by Python truth, as the model's processor tests it (canvases
+    /// from a run of it over each value): a string (`"false"` too), a non-zero number and a
+    /// non-empty list fill the canvas; null, zero and an empty string, list or map do not.
     #[test]
     fn resize_to_max_canvas_is_read_by_its_truth() {
         use serde_json::json;
