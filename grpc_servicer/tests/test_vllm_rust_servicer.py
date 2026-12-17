@@ -2194,24 +2194,34 @@ KV_EVENTS_ENDPOINT = "tcp://*:5557"
 
 
 def _kv_events(config):
-    """``(enable_kv_cache_events, publisher, endpoint)`` as vLLM ends up seeing
-    them, from either form ``default_kv_events_config`` returns: the JSON dict
-    the launcher's parser takes when ``vllm.config`` is not importable (the
-    unit-test job without an engine), or vLLM's own ``KVEventsConfig`` when it
-    is (the engine-gated job, where the engine args hold the typed form)."""
+    """``(enable_kv_cache_events, publisher, endpoint, replay_endpoint)`` as
+    vLLM ends up seeing them, from either form ``default_kv_events_config``
+    returns: the JSON dict the launcher's parser takes when ``vllm.config`` is
+    not importable (the unit-test job without an engine), or vLLM's own
+    ``KVEventsConfig`` when it is (the engine-gated job, where the engine args
+    hold the typed form)."""
     if isinstance(config, dict):
         config = SimpleNamespace(**config)
-    return config.enable_kv_cache_events, config.publisher, config.endpoint
+    return (
+        config.enable_kv_cache_events,
+        config.publisher,
+        config.endpoint,
+        getattr(config, "replay_endpoint", None),
+    )
 
 
 def _publisher_port(config) -> int:
     """The port of the publisher the Rust path turned on: a free one of this
-    host, never vLLM's fixed default."""
-    enabled, publisher, endpoint = _kv_events(config)
+    host, never vLLM's fixed default, paired with a distinct free replay port."""
+    enabled, publisher, endpoint, replay_endpoint = _kv_events(config)
     assert (enabled, publisher) == (True, "zmq")
     assert endpoint.startswith("tcp://*:") and endpoint != KV_EVENTS_ENDPOINT
+    assert replay_endpoint is not None and replay_endpoint.startswith("tcp://*:")
+    assert replay_endpoint != endpoint
     port = int(endpoint.rpartition(":")[2])
+    replay_port = int(replay_endpoint.rpartition(":")[2])
     assert rust_lifecycle._bindable(port)
+    assert rust_lifecycle._bindable(replay_port)
     return port
 
 
@@ -2273,7 +2283,10 @@ def test_kv_event_publishing_is_on_by_default_under_the_rust_servicer(monkeypatc
     assert isinstance(applied, KVEventsConfig)
     _publisher_port(applied)
     assert applied == KVEventsConfig(
-        enable_kv_cache_events=True, publisher="zmq", endpoint=applied.endpoint
+        enable_kv_cache_events=True,
+        publisher="zmq",
+        endpoint=applied.endpoint,
+        replay_endpoint=applied.replay_endpoint,
     )
     assert args.kv_events_config is applied
 

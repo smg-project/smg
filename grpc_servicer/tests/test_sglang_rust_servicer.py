@@ -555,33 +555,43 @@ def test_kv_event_publishing_is_on_by_default_under_the_rust_servicer():
     the ZMQ publisher on itself unless told otherwise, at a free port of this
     host (one per scheduler) rather than SGLang's fixed default."""
 
-    def published_at(args) -> int:
-        """The publisher's port, from the JSON the server args carry: on, at
-        a free port of this host, never the fixed default; SGLang's own
-        defaults for the rest."""
+    def published_at(args) -> tuple[int, int]:
+        """The publisher and replay ports from the JSON the server args carry:
+        both on, at distinct free ports of this host, never the fixed default;
+        SGLang's own defaults for the rest."""
         config = json.loads(args.kv_events_config)
-        assert config == {"publisher": "zmq", "endpoint": config["endpoint"]}
+        assert config == {
+            "publisher": "zmq",
+            "endpoint": config["endpoint"],
+            "replay_endpoint": config["replay_endpoint"],
+        }
         endpoint = config["endpoint"]
+        replay = config["replay_endpoint"]
         assert endpoint.startswith("tcp://*:") and endpoint != "tcp://*:5557"
+        assert replay.startswith("tcp://*:") and replay != endpoint
         port = int(endpoint.rpartition(":")[2])
+        replay_port = int(replay.rpartition(":")[2])
         assert rust_lifecycle._bindable(port)
-        return port
+        assert rust_lifecycle._bindable(replay_port)
+        return port, replay_port
 
-    # Nothing given: the ZMQ publisher at a free port, and the relay is told
-    # the same endpoint.
+    # Nothing given: the ZMQ publisher and replay ROUTER at free ports, and
+    # the relay is told both endpoints.
     args = _server_args()
     assert rust.default_kv_events_config(args, environ={}) == args.kv_events_config
-    port = published_at(args)
-    assert rust.kv_events_publisher(args) == (f"tcp://*:{port}", "", "")
+    port, replay_port = published_at(args)
+    assert rust.kv_events_publisher(args) == (f"tcp://*:{port}", f"tcp://*:{replay_port}", "")
     for args in (_server_args(kv_events_config=None), _server_args(kv_events_config="")):
         assert rust.default_kv_events_config(args, environ={}) == args.kv_events_config
         published_at(args)
-    # Four schedulers (two data-parallel, two attention-DP each) publish on
-    # four consecutive ports: all free.
+    # Four schedulers (two data-parallel, two attention-DP each) publish and
+    # replay on four consecutive non-overlapping ports each: all free.
     args = _server_args(dp_size=2, attn_dp_size=2, enable_dp_attention=False)
     rust.default_kv_events_config(args, environ={})
-    base = published_at(args)
+    base, replay_base = published_at(args)
     assert all(rust_lifecycle._bindable(base + rank) for rank in range(4))
+    assert all(rust_lifecycle._bindable(replay_base + rank) for rank in range(4))
+    assert set(range(base, base + 4)).isdisjoint(range(replay_base, replay_base + 4))
     # The opt-out.
     for value in ("0", "false", "No", " off "):
         args = _server_args(kv_events_config=None)
@@ -667,12 +677,18 @@ def test_the_kv_events_default_declares_on_sealed_sglang_server_args(monkeypatch
     assert applied is not None
     assert "kv_events_config cannot be set" not in caplog.text
     config = json.loads(applied)
-    assert config == {"publisher": "zmq", "endpoint": config["endpoint"]}
+    assert config == {
+        "publisher": "zmq",
+        "endpoint": config["endpoint"],
+        "replay_endpoint": config["replay_endpoint"],
+    }
+    assert config["replay_endpoint"] != config["endpoint"]
     assert args.kv_events_config is None
     assert _ResolvedView(args).kv_events_config == applied
-    assert rust.kv_events_publisher(args) == (config["endpoint"], "", "")
+    assert rust.kv_events_publisher(args) == (config["endpoint"], config["replay_endpoint"], "")
     facts = rust.server_facts(args)
     assert facts["kv_events_endpoint"] == config["endpoint"]
+    assert facts["kv_events_replay_endpoint"] == config["replay_endpoint"]
     assert json.loads(facts["server_args_json"])["kv_events_config"] == applied
     assert rust.default_kv_events_config(args, environ={}) is None
     assert len(args._resolved_overrides) == 1
@@ -1129,11 +1145,19 @@ def test_serve_rust_wires_the_server_the_scheduler_and_the_supervisor(monkeypatc
     assert created["engine_count"] == 1 and created["tokenizer_dir"] == "/tok"
     assert created["model_path"] == "org/model" and created["sglang_version"] == "x"
     assert launched == {"args": args, "port": 24321}
-    # No --kv-events-config was given: the headless scheduler publishes, at a
-    # free port of this host.
+    # No --kv-events-config was given: the headless scheduler publishes and
+    # serves replay at distinct free ports of this host.
     published = json.loads(args.kv_events_config)
-    assert published == {"publisher": "zmq", "endpoint": published["endpoint"]}
+    assert published == {
+        "publisher": "zmq",
+        "endpoint": published["endpoint"],
+        "replay_endpoint": published["replay_endpoint"],
+    }
     assert published["endpoint"].startswith("tcp://*:") and published["endpoint"] != "tcp://*:5557"
+    assert (
+        published["replay_endpoint"].startswith("tcp://*:")
+        and published["replay_endpoint"] != published["endpoint"]
+    )
 
 
 def _run_serve_rust(monkeypatch, tmp_path, *, real_facts: bool = False, args=None) -> dict:

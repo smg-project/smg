@@ -791,8 +791,16 @@ def test_the_python_servicer_turns_the_kv_event_publisher_on_by_default_too(
     launched_with, applied = serve(lambda args: None)
     assert launched_with == applied
     config = json.loads(applied)
-    assert config == {"publisher": "zmq", "endpoint": config["endpoint"]}
+    assert config == {
+        "publisher": "zmq",
+        "endpoint": config["endpoint"],
+        "replay_endpoint": config["replay_endpoint"],
+    }
     assert config["endpoint"].startswith("tcp://*:") and config["endpoint"] != "tcp://*:5557"
+    assert (
+        config["replay_endpoint"].startswith("tcp://*:")
+        and config["replay_endpoint"] != config["endpoint"]
+    )
     assert (
         "KV event publishing enabled: no --kv-events-config was given, so SGLang's ZMQ "
         "publisher is on at a port found free on this host and SubscribeKvEvents relays "

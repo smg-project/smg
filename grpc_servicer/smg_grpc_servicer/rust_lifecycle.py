@@ -750,7 +750,7 @@ def kv_events_left_off(reason: str) -> str:
 
 def apply_kv_events_default(
     target: Any,
-    default: Callable[[str], Any],
+    default: Callable[..., Any],
     *,
     env_name: str,
     environ: Mapping[str, str] | None = None,
@@ -758,6 +758,7 @@ def apply_kv_events_default(
     unless: Callable[[], str | None] | None = None,
     exclude: Iterable[int | None] = (),
     assign: Callable[[Any, Any], bool] | None = None,
+    replay: bool = False,
 ) -> Any | None:
     """Turn the engine's KV event publisher on when the launcher was given no
     ``--kv-events-config``; returns the configuration applied, or ``None``.
@@ -801,11 +802,15 @@ def apply_kv_events_default(
         logger.info("%s", kv_events_left_off(reason))
         return None
     grpc_port = getattr(target, "port", None)
-    config = default(
-        free_kv_events_endpoint(
-            ranks, exclude=(grpc_port if isinstance(grpc_port, int) else None, *exclude)
+    base_exclude = (grpc_port if isinstance(grpc_port, int) else None, *exclude)
+    endpoint = free_kv_events_endpoint(ranks, exclude=base_exclude)
+    if replay:
+        replay_endpoint = free_kv_events_endpoint(
+            ranks, exclude=(*base_exclude, *kv_events_ports(endpoint, ranks))
         )
-    )
+        config = default(endpoint, replay_endpoint)
+    else:
+        config = default(endpoint)
     if assign is None:
         try:
             target.kv_events_config = config
@@ -1854,6 +1859,7 @@ class RustLauncher:
             exclude=(
                 *listener_ports,
                 *kv_events_ports(facts.get("kv_events_endpoint") or "", engine_count),
+                *kv_events_ports(facts.get("kv_events_replay_endpoint") or "", engine_count),
             )
         )
         return (

@@ -1147,6 +1147,68 @@ def test_the_kv_events_default_draws_clear_of_the_targets_grpc_port(monkeypatch)
     assert target.kv_events_config == "tcp://*:20000"
 
 
+def test_apply_kv_events_default_with_replay_draws_non_overlapping_blocks(monkeypatch):
+    """When ``replay=True``, the second port draw excludes the publisher's full
+    rank block as well as the base exclusions, and hands both endpoints to the
+    builder."""
+    calls: list[tuple[int, set[int | None]]] = []
+    drawn = iter(["tcp://*:20000", "tcp://*:20100"])
+
+    def fake_draw(ranks=1, exclude=()):
+        calls.append((ranks, set(exclude)))
+        return next(drawn)
+
+    monkeypatch.setattr(rust_lifecycle, "free_kv_events_endpoint", fake_draw)
+    target = types.SimpleNamespace(kv_events_config=None, port=30000)
+    applied = rust_lifecycle.apply_kv_events_default(
+        target,
+        lambda ep, rep: {"endpoint": ep, "replay_endpoint": rep},
+        env_name="X",
+        environ={},
+        ranks=4,
+        exclude=(29100,),
+        replay=True,
+    )
+    assert applied == {"endpoint": "tcp://*:20000", "replay_endpoint": "tcp://*:20100"}
+    assert target.kv_events_config == applied
+    assert len(calls) == 2
+    assert calls[0][0] == 4 and {30000, 29100} <= calls[0][1]
+    assert calls[1][0] == 4 and {30000, 29100, 20000, 20001, 20002, 20003} <= calls[1][1]
+
+
+def test_engine_endpoints_excludes_kv_events_replay_ports(monkeypatch):
+    """The handshake port draw keeps clear of both the publisher and replay
+    rank blocks."""
+    excluded: list[set[int]] = []
+
+    def fake_free_port(exclude=()):
+        excluded.append({p for p in exclude if p is not None})
+        return 41234
+
+    monkeypatch.setattr(rust_lifecycle, "free_port", fake_free_port)
+
+    class _DummyLauncher(rust_lifecycle.RustLauncher):
+        engine = "dummy"
+        ipc_prefix = "dummy"
+
+    knobs = rust_lifecycle.LauncherKnobs(
+        handshake_port=None,
+        drain_secs=1.0,
+        startup_timeout_secs=30.0,
+        startup_ceiling_secs=60.0,
+        silence_timeout_secs=30.0,
+        prefill_tokens_per_sec=0,
+        socket_dir="/tmp",
+    )
+    facts = {
+        "data_parallel_size": 2,
+        "kv_events_endpoint": "tcp://*:20000",
+        "kv_events_replay_endpoint": "tcp://*:20100",
+    }
+    _DummyLauncher().engine_endpoints(None, knobs, facts, listener_ports=(30000,))
+    assert {30000, 20000, 20001, 20100, 20101} <= excluded[0]
+
+
 @pytest.mark.parametrize(
     ("endpoint", "ranks", "ports"),
     [
