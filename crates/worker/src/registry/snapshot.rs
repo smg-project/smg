@@ -47,10 +47,20 @@ impl HolderKey {
 /// Identities and card generations of the self-hosted workers that supplied an
 /// equivalent copy of a published card, tied to the [`ServedCards`] it was read
 /// from so those workers' handles stay live while this token is held.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 pub struct CardHolder<'a> {
+    card_index: usize,
     keys: &'a [HolderKey],
+    by_worker: &'a FxHashMap<(usize, usize), u64>,
 }
+
+impl PartialEq for CardHolder<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.keys == other.keys
+    }
+}
+
+impl Eq for CardHolder<'_> {}
 
 fn clone_without_aliases(card: &ModelCard) -> ModelCard {
     let ModelCard {
@@ -448,8 +458,25 @@ impl RoutingSnapshot {
 
     /// Whether any self-hosted worker that supplied an equivalent copy of
     /// `holder` is still a member of this generation at the same card
-    /// generation.
+    /// generation. Probes the smaller of `holder` and the live self-hosted set.
     pub fn holds_self_hosted(&self, holder: CardHolder<'_>) -> bool {
+        if holder.keys.is_empty() || self.self_hosted_at.is_empty() {
+            return false;
+        }
+        if self.self_hosted_at.len() < holder.keys.len() {
+            return self.self_hosted_at.iter().any(|(&worker_id, &at)| {
+                holder
+                    .by_worker
+                    .get(&(holder.card_index, worker_id))
+                    .is_some_and(|&generation| {
+                        generation & 1 == 0
+                            && self
+                                .members
+                                .get(at)
+                                .is_some_and(|worker| worker.models_generation() == generation)
+                    })
+            });
+        }
         holder.keys.iter().any(|key| {
             key.generation & 1 == 0
                 && self
@@ -682,6 +709,9 @@ pub struct ServedCards {
     holders: Box<[HolderKey]>,
     /// Exclusive end offset in `holders` for each card in `cards`.
     holder_ends: Box<[usize]>,
+    /// Equivalent holder generations keyed by `(card_index, worker_key)` for
+    /// cards with multiple holders, enabling O(min(|holders|, |live|)) probes.
+    holder_generations: FxHashMap<(usize, usize), u64>,
     /// Each id's position in `cards`.
     by_id: FxHashMap<String, usize>,
     /// Each alias as a card of its own, with the id of the card that
@@ -744,6 +774,7 @@ impl ServedCards {
         let mut cards = Vec::new();
         let mut holders = Vec::new();
         let mut holder_ends = Vec::new();
+        let mut holder_generations = FxHashMap::default();
         let mut entries = raw_cards.into_iter().peekable();
         while let Some((winner, first_holder, first_indexed)) = entries.next() {
             let mut indexed_holders = Vec::new();
@@ -769,9 +800,17 @@ impl ServedCards {
                     record(key, indexed);
                 }
             }
+            let card_index = cards.len();
+            let start = holders.len();
             holders.extend(indexed_holders);
             holders.extend(other_holders);
-            holder_ends.push(holders.len());
+            let end = holders.len();
+            if end - start > 1 {
+                for key in &holders[start..end] {
+                    holder_generations.insert((card_index, key.worker), key.generation);
+                }
+            }
+            holder_ends.push(end);
             cards.push(winner);
         }
         // An alias's card is the one its id answers with.
@@ -802,6 +841,7 @@ impl ServedCards {
             cards: cards.into_boxed_slice(),
             holders: holders.into_boxed_slice(),
             holder_ends: holder_ends.into_boxed_slice(),
+            holder_generations,
             by_id,
             aliases: aliases.into_boxed_slice(),
             external: external.into_boxed_slice(),
@@ -832,7 +872,9 @@ impl ServedCards {
         Some((
             self.cards.get(at)?,
             CardHolder {
+                card_index: at,
                 keys: self.holders.get(start..end)?,
+                by_worker: &self.holder_generations,
             },
         ))
     }
@@ -1367,5 +1409,40 @@ mod tests {
             .model_generation("m")
             .expect("model")
             .holds_self_hosted(holder));
+    }
+
+    #[test]
+    fn holds_self_hosted_probes_smaller_live_set_during_batch_removal() {
+        let registry = WorkerRegistry::<RoutingSnapshot>::new();
+        let urls: Vec<String> = (0..16).map(|i| format!("http://r-{i}:8000")).collect();
+        for url in &urls {
+            registry
+                .register(Arc::new(
+                    BasicWorkerBuilder::new(url)
+                        .model(ModelCard::new("m").with_context_length(4_096))
+                        .build(),
+                ))
+                .expect("register");
+        }
+        let fleet = registry.global_generation();
+        let (_, holder) = fleet.served_cards().card_with_holder("m").expect("card");
+        assert_eq!(holder.keys.len(), 16);
+
+        let fleet_urls: Vec<String> = fleet.members().iter().map(|w| w.url().to_owned()).collect();
+        let survivor_url = fleet_urls.last().expect("survivor").clone();
+        let survivor = registry.get_by_url(&survivor_url).expect("survivor worker");
+
+        registry.batch_membership(15, || {
+            for url in &fleet_urls[..15] {
+                assert!(registry.remove_by_url(url).is_some());
+            }
+            let live = registry.model_generation("m").expect("survivor generation");
+            assert_eq!(live.members().len(), 1);
+            assert!(live.holds_self_hosted(holder));
+
+            // Once the sole survivor's cards change in place, the older holder must fail.
+            survivor.set_models(vec![ModelCard::new("m").with_context_length(8_192)]);
+            assert!(!live.holds_self_hosted(holder));
+        });
     }
 }

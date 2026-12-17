@@ -375,19 +375,22 @@ fn answer<'a>(registry: &WorkerRegistry, served: &'a ServedCards, name: &str) ->
     loop {
         match current {
             Some(model) => {
+                // Reacquire the current fleet after resolving the alias so an alternate holder in
+                // an older captured fleet cannot validate a card the current fleet has superseded.
+                let latest = registry.global_generation();
+                let current_served = latest.routing().served_cards();
                 let generation = registry.model_generation(&model);
                 let live = generation.as_ref().map(|generation| generation.routing());
-                // The model's published card while an equivalent self-hosted holder still stands
-                // in the live index at the same card generation; else the live index's.
-                let card = match (live, &reloaded) {
-                    (Some(live), None) => served
+                // The model's published card in the current fleet while an equivalent self-hosted
+                // holder still stands in the live index at the same card generation; else the live
+                // index's.
+                let card = match live {
+                    Some(live) if std::ptr::eq(current_served, served) => served
                         .card_with_holder(&model)
                         .filter(|&(_, holder)| live.holds_self_hosted(holder))
                         .map(|(published, _)| Cow::Borrowed(published))
                         .or_else(|| live.self_hosted_card(&model).map(Cow::Owned)),
-                    (Some(live), Some(fleet)) => fleet
-                        .routing()
-                        .served_cards()
+                    Some(live) => current_served
                         .card_with_holder(&model)
                         .filter(|&(_, holder)| live.holds_self_hosted(holder))
                         .map(|(published, _)| {
@@ -397,7 +400,7 @@ fn answer<'a>(registry: &WorkerRegistry, served: &'a ServedCards, name: &str) ->
                             ))
                         })
                         .or_else(|| live.self_hosted_card(&model).map(Cow::Owned)),
-                    (None, _) => None,
+                    None => None,
                 };
                 // Revalidate the alias binding by identity after selecting the card on every path
                 // (fast path, live fallback, and retries) so a concurrent replacement that
@@ -429,6 +432,12 @@ fn answer<'a>(registry: &WorkerRegistry, served: &'a ServedCards, name: &str) ->
                         .and_then(|live| live.routing().self_hosted_card(name))
                         .map(Cow::Owned)
                 });
+                if card.is_none() {
+                    if let Some(model) = registry.resolve_model_alias(name) {
+                        current = Some(model);
+                        continue;
+                    }
+                }
                 return Answer::Model(card);
             }
         }

@@ -2021,6 +2021,7 @@ type GenHook = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
 struct HookedWorker {
     inner: BasicWorker,
     on_generation: GenHook,
+    on_any_model: GenHook,
 }
 
 impl std::fmt::Debug for HookedWorker {
@@ -2045,7 +2046,7 @@ mod hooked_worker_impl {
         },
     };
 
-    use super::{Arc, HookedWorker};
+    use super::{Arc, HookedWorker, ModelCard};
 
     #[async_trait]
     impl Worker for HookedWorker {
@@ -2119,10 +2120,21 @@ mod hooked_worker_impl {
             self.inner.http_client_handle_if_initialized()
         }
         fn models_generation(&self) -> u64 {
-            if let Some(hook) = self.on_generation.lock().expect("hook lock").take() {
+            let hook = self.on_generation.lock().expect("hook lock").take();
+            if let Some(hook) = hook {
                 hook();
             }
             self.inner.models_generation()
+        }
+        fn any_model(&self, pick: &mut dyn FnMut(&ModelCard) -> bool) -> bool {
+            let hook = self.on_any_model.lock().expect("hook lock").take();
+            if let Some(hook) = hook {
+                hook();
+            }
+            self.inner.any_model(pick)
+        }
+        fn set_models(&self, models: Vec<ModelCard>) {
+            self.inner.set_models(models);
         }
         async fn check_health_async(&self) -> WorkerResult<()> {
             self.inner.check_health_async().await
@@ -2145,6 +2157,7 @@ async fn an_alias_fast_path_and_retry_revalidate_after_card_selection() {
                 .health_config(no_health_check())
                 .build(),
             on_generation,
+            on_any_model: Arc::new(Mutex::new(None)),
         })
     };
 
@@ -2318,5 +2331,192 @@ async fn an_alias_matches_its_model_when_a_refreshed_worker_shares_a_replicas_ca
         let alias = json_of(retrieve_model_with(&registry, &headers, "x", rid()).await).await;
         assert_eq!(model["max_input_tokens"], 4_096);
         assert_eq!(alias, model, "{refreshed_card:?}");
+    }
+}
+
+/// A surviving replica of a superseded fleet-first card must not validate that stale card for a
+/// newly bound alias when the current fleet already serves a replacement card.
+#[tokio::test]
+async fn a_surviving_replica_cannot_validate_a_superseded_card_for_a_newly_bound_alias() {
+    let registry = WorkerRegistry::new();
+    for url in [
+        "http://w-0.invalid:8000",
+        "http://w-1.invalid:8000",
+        "http://w-2.invalid:8000",
+    ] {
+        register_worker(&registry, url, vec![ModelCard::new("q")]);
+    }
+    let fleet_urls: Vec<String> = registry
+        .global_generation()
+        .routing()
+        .members()
+        .iter()
+        .map(|w| w.url().to_owned())
+        .collect();
+    let (url_replaced, url_index_first, url_surviving) =
+        (&fleet_urls[0], &fleet_urls[1], &fleet_urls[2]);
+
+    let replace = |url: &str, cards: Vec<ModelCard>| {
+        registry.register_or_replace(Arc::new(
+            BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Regular)
+                .models(cards)
+                .health_config(no_health_check())
+                .build(),
+        ));
+    };
+    replace(
+        url_index_first,
+        vec![ModelCard::new("b").with_context_length(4_096)],
+    );
+    replace(
+        url_surviving,
+        vec![ModelCard::new("b").with_context_length(32_768)],
+    );
+    replace(
+        url_replaced,
+        vec![
+            ModelCard::new("x").with_context_length(4_096),
+            ModelCard::new("b")
+                .with_alias("x")
+                .with_context_length(32_768),
+        ],
+    );
+
+    let captured = registry.global_generation();
+    assert_eq!(
+        captured
+            .routing()
+            .served_cards()
+            .card("b")
+            .and_then(|c| c.context_length),
+        Some(32_768)
+    );
+
+    replace(
+        url_replaced,
+        vec![ModelCard::new("b")
+            .with_alias("x")
+            .with_context_length(4_096)],
+    );
+
+    let mut messages = HeaderMap::new();
+    messages.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+    let retrieved = json_of(retrieve_model_with(&registry, &messages, "x", rid()).await).await;
+    assert_eq!(retrieved["id"], "b");
+    assert_eq!(retrieved["max_input_tokens"], 4_096);
+
+    let listed = listed_cards(&registry, captured.routing());
+    let listed_x = listed
+        .iter()
+        .find(|card| card.id == "x")
+        .expect("x must stay listed");
+    assert_eq!(
+        listed_x.context_length,
+        Some(4_096),
+        "listing must match retrieval instead of validating the stale 32,768 card via surviving replica"
+    );
+}
+
+/// When alias revalidation lands in the window where `resolve_model_alias` transiently returns
+/// `None` and the alias hands off to another owner before returning a canonical miss, both
+/// retrieval and listing must retry with the new target instead of returning 404 or omitting it.
+#[tokio::test]
+async fn a_contested_alias_handoff_recovers_before_returning_a_canonical_miss() {
+    let hooked = |url: &str,
+                  cards: Vec<ModelCard>,
+                  on_generation: GenHook,
+                  on_any_model: GenHook|
+     -> Arc<dyn Worker> {
+        Arc::new(HookedWorker {
+            inner: BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Regular)
+                .models(cards)
+                .health_config(no_health_check())
+                .build(),
+            on_generation,
+            on_any_model,
+        })
+    };
+
+    let mut messages = HeaderMap::new();
+    messages.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+
+    for via_listing in [false, true] {
+        let registry = Arc::new(WorkerRegistry::new());
+        let hook1: GenHook = Arc::new(Mutex::new(None));
+        let hook2: GenHook = Arc::new(Mutex::new(None));
+        registry.register_or_replace(hooked(
+            "http://m.invalid:8000",
+            vec![ModelCard::new("m")
+                .with_alias("x")
+                .with_context_length(4_096)],
+            Arc::clone(&hook1),
+            Arc::new(Mutex::new(None)),
+        ));
+        *hook1.lock().expect("lock") = Some(Box::new({
+            let registry = Arc::clone(&registry);
+            let hook2 = Arc::clone(&hook2);
+            move || {
+                assert!(registry.remove_by_url("http://m.invalid:8000").is_some());
+                let mid = hooked(
+                    "http://mid.invalid:8000",
+                    vec![ModelCard::new("x").with_context_length(4_096)],
+                    Arc::new(Mutex::new(None)),
+                    Arc::clone(&hook2),
+                );
+                registry.register(Arc::clone(&mid)).expect("register mid");
+                *hook2.lock().expect("lock") = Some(Box::new({
+                    let registry = Arc::clone(&registry);
+                    move || {
+                        assert!(registry.remove_by_url("http://mid.invalid:8000").is_some());
+                        // Simulate `model_generation("x")` reaching `n`'s cards where no card has
+                        // literal id `"x"`, while `resolve_model_alias("x")` now points to `"n"`.
+                        mid.set_models(vec![ModelCard::new("n")
+                            .with_alias("x")
+                            .with_context_length(8_192)]);
+                        // Register `n` off the batch thread so `add_model_alias` publishes `x -> n`
+                        // immediately rather than holding it until `batch_membership` exits.
+                        std::thread::scope(|scope| {
+                            scope.spawn(|| {
+                                register_worker(
+                                    &registry,
+                                    "http://n.invalid:8000",
+                                    vec![ModelCard::new("n")
+                                        .with_alias("x")
+                                        .with_context_length(8_192)],
+                                );
+                            });
+                        });
+                        assert_eq!(registry.resolve_model_alias("x").as_deref(), Some("n"));
+                    }
+                }));
+            }
+        }));
+
+        if via_listing {
+            let listed = registry.batch_membership(2, || {
+                listed_cards(&registry, registry.global_generation().routing())
+            });
+            let listed_x = listed
+                .iter()
+                .find(|card| card.id == "x")
+                .expect("listing must retry alias handoff instead of dropping x");
+            assert_eq!(listed_x.context_length, Some(8_192));
+        } else {
+            let response = registry.batch_membership(2, || {
+                retrieve_model_with(&registry, &messages, "x", rid())
+                    .now_or_never()
+                    .expect("retrieve without waiting")
+            });
+            assert_eq!(
+                response.status(),
+                axum::http::StatusCode::OK,
+                "retrieval must retry alias handoff instead of returning 404"
+            );
+            let found = json_of(response).await;
+            assert_eq!(found["id"], "n");
+            assert_eq!(found["max_input_tokens"], 8_192);
+        }
     }
 }

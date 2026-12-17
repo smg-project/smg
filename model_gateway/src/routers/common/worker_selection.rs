@@ -33,7 +33,7 @@ use crate::routers::{
     common::{
         header_utils::{apply_provider_headers, ApiProvider},
         overload,
-        snapshot::WorkerRegistry,
+        snapshot::{ModelWorkerSnapshot, WorkerRegistry},
     },
     error,
 };
@@ -166,6 +166,26 @@ impl<'a> WorkerSelector<'a> {
         })
     }
 
+    /// Evaluate [`Self::confirms_in_fleet`] against the current fleet snapshot, rechecking if a
+    /// newer fleet generation is published while the check runs.
+    fn confirms_latest(
+        &self,
+        select: &SelectWorkerRequest<'_>,
+        confirmed: Option<(&InventoryRead, &ModelsRead)>,
+    ) -> (bool, Arc<ModelWorkerSnapshot>) {
+        let mut fleet = self.registry.global_generation();
+        loop {
+            if self.confirms_in_fleet(fleet.routing(), select, confirmed) {
+                return (true, fleet);
+            }
+            let latest = self.registry.global_generation();
+            if Arc::ptr_eq(&latest, &fleet) {
+                return (false, fleet);
+            }
+            fleet = latest;
+        }
+    }
+
     /// Check the inventory before prewarm. An OpenAI-compatible worker can
     /// route requests before its model cards are known to the gateway.
     pub(crate) async fn discover_openai_model(
@@ -179,8 +199,8 @@ impl<'a> WorkerSelector<'a> {
             router: Some(router),
             ..Default::default()
         };
-        let fleet = self.registry.global_generation();
-        if self.confirms_in_fleet(fleet.routing(), &select, None) {
+        let (confirmed, fleet) = self.confirms_latest(&select, None);
+        if confirmed {
             return Ok(());
         }
         let mut workers = Self::external_model_workers_of(fleet.routing(), Some(&router));
@@ -207,16 +227,15 @@ impl<'a> WorkerSelector<'a> {
                         )
                     })
                     .await;
-                let fleet = self.registry.global_generation();
-                let routing = fleet.routing();
-                workers = Self::external_model_workers_of(routing, Some(&router));
-                workers.sort_unstable_by_key(worker_key);
                 // Evaluate both wildcard confirmation and carded provider eligibility against
-                // this same fleet snapshot so a concurrent refresh writing live cards before
-                // publishing the new fleet cannot slip between the two checks.
-                if self.confirms_in_fleet(routing, &select, Some((&refresh, read))) {
+                // the same fleet snapshot, rechecking if a newer fleet publishes before accepting
+                // a miss.
+                let (confirmed, fleet) = self.confirms_latest(&select, Some((&refresh, read)));
+                if confirmed {
                     return Ok(());
                 }
+                workers = Self::external_model_workers_of(fleet.routing(), Some(&router));
+                workers.sort_unstable_by_key(worker_key);
                 if same_workers(&refresh.workers, &workers) {
                     return if read.complete {
                         Err(error::model_not_found(model_id))
@@ -232,15 +251,7 @@ impl<'a> WorkerSelector<'a> {
         match result {
             Ok(result) => result,
             // Workers can publish their cards before all reads finish.
-            Err(_)
-                if self.confirms_in_fleet(
-                    self.registry.global_generation().routing(),
-                    &select,
-                    None,
-                ) =>
-            {
-                Ok(())
-            }
+            Err(_) if self.confirms_latest(&select, None).0 => Ok(()),
             Err(_) => Err(unavailable()),
         }
     }
@@ -1054,14 +1065,18 @@ mod tests {
 
         let selector = WorkerSelector::new(&registry);
         let inventory = OpenAiInventoryRefresh::default();
-        let (found, ()) = tokio::join!(
-            selector.discover_openai_model("claude-a", &inventory),
-            async {
-                second_asked.wait().await;
-                assert!(registry.remove_by_url(worker.url()).is_some());
-                second_asked.wait().await;
-            }
-        );
+        let (found, ()) = tokio::time::timeout(Duration::from_secs(6), async {
+            tokio::join!(
+                selector.discover_openai_model("claude-a", &inventory),
+                async {
+                    second_asked.wait().await;
+                    assert!(registry.remove_by_url(worker.url()).is_some());
+                    second_asked.wait().await;
+                }
+            )
+        })
+        .await
+        .expect("discovery must reach page two within timeout");
         assert_eq!(
             found.map_err(|response| response.status()),
             Err(StatusCode::NOT_FOUND)
@@ -1084,18 +1099,239 @@ mod tests {
 
         let selector = WorkerSelector::new(&registry);
         let inventory = OpenAiInventoryRefresh::default();
-        let (found, ()) = tokio::join!(
-            selector.discover_openai_model("claude-a", &inventory),
-            async {
-                second_asked.wait().await;
-                // Simulate the window between `worker.set_models` and `publish_global`.
-                worker.set_models(vec![ModelCard::new("claude-a")]);
-                second_asked.wait().await;
-            }
-        );
+        let (found, ()) = tokio::time::timeout(Duration::from_secs(6), async {
+            tokio::join!(
+                selector.discover_openai_model("claude-a", &inventory),
+                async {
+                    second_asked.wait().await;
+                    // Simulate the window between `worker.set_models` and `publish_global`.
+                    worker.set_models(vec![ModelCard::new("claude-a")]);
+                    second_asked.wait().await;
+                }
+            )
+        })
+        .await
+        .expect("discovery must reach page two within timeout");
         assert!(
             found.is_ok(),
             "wildcard confirmation and carded eligibility must use one fleet snapshot: {:?}",
+            found.err().map(|r| r.status())
+        );
+    }
+
+    /// When a wildcard reporter is demoted and removed while a peer refreshes to serve the model
+    /// between capturing the fleet snapshot and checking confirmation, prewarm must recheck the
+    /// latest fleet rather than returning 503.
+    #[tokio::test]
+    async fn prewarm_rechecks_latest_fleet_when_wildcard_demotes_and_peer_refreshes() {
+        use std::{
+            any::Any,
+            sync::{
+                atomic::{AtomicBool, Ordering},
+                Mutex as StdMutex,
+            },
+        };
+
+        use async_trait::async_trait;
+        use axum::{
+            http::{StatusCode, Uri},
+            response::IntoResponse,
+            routing::get,
+            Json, Router,
+        };
+        use smg_worker::{
+            connection::engine::EngineConnection,
+            health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
+            identity::{
+                basic::{BasicWorker, ConnectionMode, WorkerMetadata},
+                error::WorkerResult,
+            },
+        };
+
+        type ProviderHook = Arc<StdMutex<Option<Box<dyn FnOnce() + Send>>>>;
+
+        struct HookedProviderWorker {
+            inner: BasicWorker,
+            on_provider: ProviderHook,
+        }
+
+        impl std::fmt::Debug for HookedProviderWorker {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct("HookedProviderWorker")
+                    .field("inner", &self.inner)
+                    .finish()
+            }
+        }
+
+        #[async_trait]
+        impl Worker for HookedProviderWorker {
+            fn metadata(&self) -> &WorkerMetadata {
+                self.inner.metadata()
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn url(&self) -> &str {
+                self.inner.url()
+            }
+            fn api_key(&self) -> Option<&String> {
+                self.inner.api_key()
+            }
+            fn worker_type(&self) -> &WorkerType {
+                self.inner.worker_type()
+            }
+            fn connection_mode(&self) -> &ConnectionMode {
+                self.inner.connection_mode()
+            }
+            fn status(&self) -> WorkerStatus {
+                self.inner.status()
+            }
+            fn set_status(&self, status: WorkerStatus) {
+                self.inner.set_status(status);
+            }
+            fn load(&self) -> usize {
+                self.inner.load()
+            }
+            fn increment_load(&self) {
+                self.inner.increment_load();
+            }
+            fn decrement_load(&self) {
+                self.inner.decrement_load();
+            }
+            fn routing_key_load(&self) -> usize {
+                self.inner.routing_key_load()
+            }
+            fn routing_key_inflight(&self, key: &str) -> usize {
+                self.inner.routing_key_inflight(key)
+            }
+            fn increment_routing_key_load(&self, key: &str) {
+                self.inner.increment_routing_key_load(key);
+            }
+            fn decrement_routing_key_load(&self, key: &str) {
+                self.inner.decrement_routing_key_load(key);
+            }
+            fn processed_requests(&self) -> usize {
+                self.inner.processed_requests()
+            }
+            fn increment_processed(&self) {
+                self.inner.increment_processed();
+            }
+            fn circuit_breaker_state(&self) -> CircuitState {
+                self.inner.circuit_breaker_state()
+            }
+            fn circuit_breaker_can_execute(&self) -> bool {
+                self.inner.circuit_breaker_can_execute()
+            }
+            fn record_circuit_breaker_outcome(&self, success: bool) {
+                self.inner.record_circuit_breaker_outcome(success);
+            }
+            fn resilience(&self) -> &ResolvedResilience {
+                self.inner.resilience()
+            }
+            fn http_client(&self) -> Arc<reqwest::Client> {
+                self.inner.http_client()
+            }
+            fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+                self.inner.http_client_handle_if_initialized()
+            }
+            fn default_provider(&self) -> Option<&ProviderType> {
+                let hook = self.on_provider.lock().expect("hook lock").take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+                self.inner.default_provider()
+            }
+            async fn check_health_async(&self) -> WorkerResult<()> {
+                self.inner.check_health_async().await
+            }
+            async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+                self.inner.engine_connection().await
+            }
+        }
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let on_provider: ProviderHook = Arc::new(StdMutex::new(None));
+        let hook_fired = Arc::new(AtomicBool::new(false));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let url_a = format!("http://{addr}/a");
+        let url_b = format!("http://{addr}/b");
+
+        let worker_a: Arc<dyn Worker> = Arc::new(HookedProviderWorker {
+            inner: BasicWorkerBuilder::new(&url_a)
+                .runtime_type(RuntimeType::External)
+                .health_config(no_health_check())
+                .build(),
+            on_provider: Arc::clone(&on_provider),
+        });
+        let worker_b = provider_worker(&url_b, "openai", "gpt-b");
+        registry.register_or_replace(Arc::clone(&worker_a));
+        registry.register_or_replace(Arc::clone(&worker_b));
+
+        let app = Router::new()
+            .route(
+                "/a/v1/models",
+                get({
+                    let registry = Arc::clone(&registry);
+                    let on_provider = Arc::clone(&on_provider);
+                    let hook_fired = Arc::clone(&hook_fired);
+                    let worker_b = Arc::clone(&worker_b);
+                    let url_a = url_a.clone();
+                    move |uri: Uri| {
+                        let registry = Arc::clone(&registry);
+                        let on_provider = Arc::clone(&on_provider);
+                        let hook_fired = Arc::clone(&hook_fired);
+                        let worker_b = Arc::clone(&worker_b);
+                        let url_a = url_a.clone();
+                        async move {
+                            let second = uri
+                                .query()
+                                .is_some_and(|q| q.split('&').any(|p| p == "after_id=claude-a"));
+                            if second {
+                                // Arm the hook right before page 2 fails so it runs inside
+                                // `confirms_in_fleet` on the post-refresh fleet snapshot.
+                                *on_provider.lock().expect("lock") = Some(Box::new(move || {
+                                    assert!(registry.refresh_models(
+                                        &worker_b,
+                                        vec![ModelCard::new("claude-a")]
+                                    ));
+                                    assert!(registry.remove_by_url(&url_a).is_some());
+                                    hook_fired.store(true, Ordering::SeqCst);
+                                }));
+                                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                            }
+                            Json(serde_json::json!({
+                                "data": [{"id": "claude-a"}],
+                                "has_more": true,
+                                "first_id": "claude-a",
+                                "last_id": "claude-a",
+                            }))
+                            .into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/b/v1/models",
+                get(|| async { Json(serde_json::json!({"data": []})) }),
+            );
+        #[expect(clippy::disallowed_methods, reason = "test server")]
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.expect("serve") });
+
+        let selector = WorkerSelector::new(&registry);
+        let inventory = OpenAiInventoryRefresh::default();
+        let found = selector.discover_openai_model("claude-a", &inventory).await;
+        server.abort();
+
+        assert!(
+            hook_fired.load(Ordering::SeqCst),
+            "hook must fire during post-refresh confirms_in_fleet"
+        );
+        assert!(
+            found.is_ok(),
+            "prewarm must recheck latest fleet after demotion + peer refresh: {:?}",
             found.err().map(|r| r.status())
         );
     }
