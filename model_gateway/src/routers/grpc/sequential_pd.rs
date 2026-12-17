@@ -1218,6 +1218,16 @@ pub(crate) async fn sequential_prefill_side(
                     &e,
                 );
                 account_pd_side_failure(metrics_labels::WORKER_PREFILL, &e);
+                // The worker refused the request's constraint: the request's
+                // 400, not the worker's failure, so a warning, as at the call.
+                if let Some(response) = e.constraint_refusal_response() {
+                    warn!(
+                        function = "execute_sequential_pd",
+                        error = %e,
+                        "Prefill stream: the worker refused the request's constraint"
+                    );
+                    return Err(response);
+                }
                 error!(function = "execute_sequential_pd", error = %e, "Prefill stream error");
                 let mut response =
                     PdSide::Prefill.answer(SidePhase::Stream, e.http_status(), e.message());
