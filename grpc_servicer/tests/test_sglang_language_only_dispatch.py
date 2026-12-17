@@ -635,7 +635,11 @@ def test_serve_grpc_refuses_a_frontend_receiver_before_launching_schedulers(
     server_mod, monkeypatch, sglang
 ):
     monkeypatch.setenv("SMG_SGLANG_SERVICER_IMPL", "python")
-    monkeypatch.setattr(server_mod, "default_kv_events_config", lambda _args, exclude=(): None)
+    monkeypatch.setattr(
+        server_mod,
+        "default_kv_events_config",
+        lambda _args, exclude=(), *, skip_multinode=False: None,
+    )
     monkeypatch.setattr(server_mod, "prepare_model_metadata", lambda _args: None)
     launched = []
     monkeypatch.setattr(server_mod, "publish", lambda *_a, **_kw: launched.append("publish"))
