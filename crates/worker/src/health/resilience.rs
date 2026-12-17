@@ -338,15 +338,15 @@ mod tests {
         let base_retry = RetryConfig::default();
         let base_cb = CircuitBreakerConfig::default();
         let overrides = ResilienceUpdate {
-            cb_failure_threshold: Some(10),
-            cb_timeout_secs: Some(60),
+            cb_failure_threshold: Some(15),
+            cb_timeout_secs: Some(90),
             ..Default::default()
         };
 
         let (_, cb_config) = resolve_resilience(&base_retry, &base_cb, true, true, &overrides);
 
-        assert_eq!(cb_config.failure_threshold, 10);
-        assert_eq!(cb_config.timeout_duration, Duration::from_secs(60));
+        assert_eq!(cb_config.failure_threshold, 15);
+        assert_eq!(cb_config.timeout_duration, Duration::from_secs(90));
         // Non-overridden
         assert_eq!(cb_config.success_threshold, base_cb.success_threshold);
     }
