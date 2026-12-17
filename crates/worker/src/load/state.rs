@@ -108,6 +108,81 @@ enum SampleState {
     AdmissionOnly,
 }
 
+const _: () = assert!(MAX_RANKS <= u64::BITS as usize);
+
+/// Distinct `dp_rank` values carried by a report, computed once at ingestion:
+/// a `u64` mask for `0..MAX_RANKS`, one inline slot for a pinned rank past
+/// `MAX_RANKS`, and a sorted overflow slice for synthetic unbounded inputs.
+#[cfg_attr(test, derive(Debug))]
+#[derive(Clone, Default)]
+struct RankSet {
+    below: u64,
+    extra_one: Option<i32>,
+    extra_more: Option<Arc<[i32]>>,
+}
+
+impl RankSet {
+    fn insert(&mut self, rank: i32, overflow: &mut Vec<i32>) {
+        if let Some(bit) = u32::try_from(rank)
+            .ok()
+            .filter(|&r| (r as usize) < MAX_RANKS)
+        {
+            self.below |= 1_u64 << bit;
+            return;
+        }
+        match self.extra_one {
+            None => self.extra_one = Some(rank),
+            Some(first) if first == rank => {}
+            Some(_) => overflow.push(rank),
+        }
+    }
+
+    fn finish(&mut self, mut overflow: Vec<i32>) {
+        if !overflow.is_empty() {
+            overflow.sort_unstable();
+            overflow.dedup();
+            self.extra_more = Some(Arc::from(overflow));
+        }
+    }
+
+    fn contains_extra(&self, rank: i32) -> bool {
+        self.extra_one == Some(rank)
+            || self
+                .extra_more
+                .as_deref()
+                .is_some_and(|more| more.binary_search(&rank).is_ok())
+    }
+
+    fn dropped_from(&self, curr: &Self) -> Vec<i32> {
+        let mut diff = self.below & !curr.below;
+        let mut dropped = Vec::new();
+        while diff != 0 {
+            let bit = diff.trailing_zeros();
+            dropped.push(bit as i32);
+            diff &= diff - 1;
+        }
+        let mut added_extra = false;
+        if let Some(rank) = self.extra_one {
+            if !curr.contains_extra(rank) {
+                dropped.push(rank);
+                added_extra = true;
+            }
+        }
+        if let Some(more) = self.extra_more.as_deref() {
+            for &rank in more {
+                if !curr.contains_extra(rank) {
+                    dropped.push(rank);
+                    added_extra = true;
+                }
+            }
+        }
+        if added_extra {
+            dropped.sort_unstable();
+        }
+        dropped
+    }
+}
+
 #[cfg_attr(test, derive(Debug))]
 #[derive(Clone)]
 pub(super) struct Reading {
@@ -118,6 +193,9 @@ pub(super) struct Reading {
     local_at_sample: Option<usize>,
     state: SampleState,
     busy: bool,
+    /// Distinct `dp_rank` values present in `load`, built once outside the
+    /// watch writer lock so dropped-rank diffs are O(1) under the lock.
+    ranks: RankSet,
     /// True while this sample's `smg_engine_*` series have not yet been cleared.
     series_live: bool,
 }
@@ -125,17 +203,23 @@ pub(super) struct Reading {
 impl Reading {
     fn new(load: Arc<WorkerLoadResponse>, sampled_at: Instant, state: SampleState) -> Self {
         // A gateway rollup can hold a whole fleet. Classify it once before publication.
-        let busy = state == SampleState::Live
-            && load
-                .loads
-                .iter()
-                .any(|row| row.num_running_reqs > 0 || row.num_waiting_reqs > 0);
+        let mut busy = false;
+        let mut ranks = RankSet::default();
+        if state == SampleState::Live {
+            let mut overflow = Vec::new();
+            for row in &load.loads {
+                busy |= row.num_running_reqs > 0 || row.num_waiting_reqs > 0;
+                ranks.insert(row.dp_rank, &mut overflow);
+            }
+            ranks.finish(overflow);
+        }
         Self {
             load,
             sampled_at,
             local_at_sample: None,
             state,
             busy,
+            ranks,
             series_live: state != SampleState::Starting,
         }
     }
@@ -218,18 +302,6 @@ impl LoadEntry {
         let (owner, load) = self.engine_row()?;
         Some(Replaced::Row(owner, load))
     }
-}
-
-fn dropped_ranks(prev: &WorkerLoadResponse, curr: &WorkerLoadResponse) -> Vec<i32> {
-    let mut dropped = Vec::new();
-    for load in &prev.loads {
-        if !curr.loads.iter().any(|cur| cur.dp_rank == load.dp_rank) {
-            dropped.push(load.dp_rank);
-        }
-    }
-    dropped.sort_unstable();
-    dropped.dedup();
-    dropped
 }
 
 // A late rank can move the sample time back. Keep publication order across monitor changes.
@@ -688,7 +760,7 @@ impl<G: Generation> LoadState<G> {
                     old.sample.as_ref().filter(|s| s.series_live),
                     slot.sample.as_ref().filter(|s| s.series_live),
                 ) {
-                    let dropped = dropped_ranks(&prev.load, &curr.load);
+                    let dropped = prev.ranks.dropped_from(&curr.ranks);
                     if !dropped.is_empty() {
                         replaced.push(Replaced::DroppedRanks(worker, dropped));
                     }
@@ -719,24 +791,6 @@ impl<G: Generation> LoadState<G> {
         let (source, load) = self.tx.borrow().entries.get(worker.url())?.engine_row()?;
         (!Arc::ptr_eq(&source, worker) && self.is_current_incarnation(&source))
             .then_some((source, load))
-    }
-
-    /// The row at `url` when it belongs to the registry's current `Ready`
-    /// worker and its engine series are still live.
-    pub(crate) fn live_workers_row(
-        &self,
-        url: &str,
-    ) -> Option<(Arc<dyn Worker>, Arc<WorkerLoadResponse>)> {
-        let snapshot = self.tx.borrow();
-        let entry = snapshot.entries.get(url)?;
-        let load = entry
-            .sample
-            .as_ref()
-            .filter(|s| s.series_live)
-            .map(|s| &s.load)?;
-        let source = entry.source.upgrade()?;
-        self.is_current_incarnation(&source)
-            .then(|| (source, Arc::clone(load)))
     }
 
     /// Queue a worker's eviction and wake the flusher. The snapshot changes
@@ -2119,6 +2173,87 @@ mod tests {
             shrunk.as_slice(),
             [Replaced::DroppedRanks(owner, ranks)]
                 if Arc::ptr_eq(owner, &worker) && ranks == &[0]
+        ));
+    }
+
+    #[test]
+    fn dropped_ranks_uses_precomputed_rank_sets_for_duplicate_rollups_and_far_ranks() {
+        let (registry, state) = setup();
+        let worker = ready_worker("http://w1:8080", "m");
+        registry.register(Arc::clone(&worker)).expect("registered");
+
+        // Detaching `load` after ingestion proves `dropped_from` reads only the
+        // precomputed `RankSet` without rescanning `load.loads` under the lock.
+        let now = Instant::now();
+        let rollup_of = |ranks: &[i32]| {
+            let mut loads = Vec::with_capacity(ranks.len());
+            for (idx, &dp_rank) in ranks.iter().enumerate() {
+                loads.push(SchedulerLoadSnapshot {
+                    dp_rank,
+                    num_running_reqs: 1,
+                    worker: Some(format!("http://downstream-{idx}:8000")),
+                    ..Default::default()
+                });
+            }
+            WorkerLoadResponse {
+                loads,
+                ..Default::default()
+            }
+        };
+        let mut prev_reading = Reading::new(
+            Arc::new(rollup_of(&[0, 1, 1, 63, 100, 100, 200, 150])),
+            now,
+            SampleState::Live,
+        );
+        let mut curr_reading =
+            Reading::new(Arc::new(rollup_of(&[0, 0, 150])), now, SampleState::Live);
+        prev_reading.load = Arc::default();
+        curr_reading.load = Arc::default();
+        assert_eq!(
+            prev_reading.ranks.dropped_from(&curr_reading.ranks),
+            vec![1, 63, 100, 200]
+        );
+
+        // Large duplicate rollup: losing N rank-1 rows while retaining N rank-0
+        // rows plus a pinned rank past MAX_RANKS stays linear and emits `[1, 100]`.
+        let prev_large = WorkerLoadResponse {
+            loads: (0..2048)
+                .map(|idx| SchedulerLoadSnapshot {
+                    dp_rank: if idx == 0 { 100 } else { 1 },
+                    num_running_reqs: 1,
+                    worker: Some(format!("http://downstream-a-{idx}:8000")),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let curr_large = WorkerLoadResponse {
+            loads: (0..2048)
+                .map(|idx| SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    num_running_reqs: 1,
+                    worker: Some(format!("http://downstream-b-{idx}:8000")),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        assert!(!prev_large.ranks_are_dp_ranks());
+        assert!(!curr_large.ranks_are_dp_ranks());
+        assert!(state
+            .publish(vec![(
+                Arc::clone(&worker),
+                LoadOutcome::report(Arc::new(prev_large)),
+            )])
+            .is_empty());
+        let shrunk = state.publish(vec![(
+            Arc::clone(&worker),
+            LoadOutcome::report(Arc::new(curr_large)),
+        )]);
+        assert!(matches!(
+            shrunk.as_slice(),
+            [Replaced::DroppedRanks(owner, ranks)]
+                if Arc::ptr_eq(owner, &worker) && ranks == &[1, 100]
         ));
     }
 }

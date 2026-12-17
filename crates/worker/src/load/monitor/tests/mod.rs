@@ -5103,27 +5103,32 @@ async fn a_shrinking_rollup_on_a_pinned_worker_clears_dropped_ranks() {
                     dp_rank: 0,
                     num_running_reqs: 3,
                     token_usage: 0.5,
+                    worker: Some("http://downstream-a:8000".to_string()),
                     ..Default::default()
                 },
                 SchedulerLoadSnapshot {
                     dp_rank: 1,
                     num_running_reqs: 2,
                     token_usage: 0.4,
+                    worker: Some("http://downstream-b:8000".to_string()),
                     ..Default::default()
                 },
             ],
             ..Default::default()
         };
+        assert!(!wide.ranks_are_dp_ranks());
         polled(&monitor, &pinned, wide);
         let narrow_idle = WorkerLoadResponse {
             loads: vec![SchedulerLoadSnapshot {
                 dp_rank: 1,
                 num_running_reqs: 0,
                 token_usage: 0.1,
+                worker: Some("http://downstream-b:8000".to_string()),
                 ..Default::default()
             }],
             ..Default::default()
         };
+        assert!(!narrow_idle.ranks_are_dp_ranks());
         polled(&monitor, &pinned, narrow_idle);
     });
     assert!(
@@ -5195,4 +5200,98 @@ async fn a_predecessors_delayed_eviction_does_not_erase_its_successors_live_gaug
     });
     assert!(running_series_of(&evicted, 0).ends_with(" -1"), "{evicted}");
     assert!(running_series_of(&evicted, 1).ends_with(" -1"), "{evicted}");
+}
+
+/// A partial poll keeps an already-published pushed rank on file (so its
+/// gauge stays live while the worker is live), and a subsequent failed poll
+/// clears both the polled rank and every retained pushed rank.
+#[tokio::test]
+async fn a_failed_poll_after_partial_fallback_clears_retained_pushed_ranks() {
+    let run_partial = |fail: bool| {
+        render_with_recorder(|| {
+            let (registry, monitor) = build_monitor();
+            let worker = ready_worker("http://w:1", "m");
+            registry.register(Arc::clone(&worker)).unwrap();
+
+            let now = Instant::now();
+            monitor.apply_pushed_load(&worker, 0, &pushed(3), now);
+            monitor.apply_pushed_load(&worker, 1, &pushed(4), now);
+            monitor.flush_pushed();
+
+            let mut partial = answer_of(0, 0);
+            partial.dp_rank_count = 2;
+            polled(&monitor, &worker, partial);
+
+            if fail {
+                failed_poll(&monitor, &worker);
+            }
+        })
+    };
+
+    let after_partial = run_partial(false);
+    assert!(
+        running_series_of(&after_partial, 0).ends_with(" 0"),
+        "{after_partial}"
+    );
+    assert!(
+        running_series_of(&after_partial, 1).ends_with(" 4"),
+        "worker's own file must shield retained pushed rank 1 while live:\n{after_partial}"
+    );
+
+    let after_fail = run_partial(true);
+    assert!(
+        running_series_of(&after_fail, 0).ends_with(" -1"),
+        "{after_fail}"
+    );
+    assert!(
+        running_series_of(&after_fail, 1).ends_with(" -1"),
+        "failed poll must clear retained pushed rank 1 too:\n{after_fail}"
+    );
+}
+
+/// A successor that pushes while `Ready` and then flaps `NotReady` before its
+/// join and both flushes keeps its push queued so returning to `Ready` ahead
+/// of its leave event still publishes or retires the row and clears its gauges.
+#[tokio::test]
+async fn a_flapping_successor_push_stays_queued_so_subsequent_failure_clears_its_gauges() {
+    for join_first in [true, false] {
+        let rendered = render_with_recorder(|| {
+            let (registry, monitor) = build_monitor();
+            let old = ready_worker("http://w:1", "m");
+            let id = registry.register(Arc::clone(&old)).unwrap();
+            monitor.apply_pushed_load(&old, 0, &pushed(4), Instant::now());
+            monitor.flush_pushed();
+
+            let next = ready_worker("http://w:1", "m");
+            assert!(registry.replace(&id, Arc::clone(&next)));
+            monitor.evict_worker_loads(&old);
+
+            let idle = PushedRecord::default().with_requests(0, 0).token_usage(0.4);
+            monitor.apply_pushed_load(&next, 0, &idle, Instant::now());
+
+            registry.transition_status(&id, WorkerStatus::NotReady);
+            monitor.ask_joined(&next);
+            monitor.flush_pushed();
+            monitor.flush_pending_evictions();
+            assert_eq!(
+                monitor.pending_pushed_len(),
+                1,
+                "join_first={join_first}: current non-Ready pusher must stay queued"
+            );
+
+            registry.transition_status(&id, WorkerStatus::Ready);
+            if join_first {
+                monitor.ask_joined(&next);
+            }
+            failed_poll(&monitor, &next);
+        });
+        assert!(
+            running_series_of(&rendered, 0).ends_with(" -1"),
+            "join_first={join_first}: returning successor's gauges must clear on failure:\n{rendered}"
+        );
+        assert!(
+            series_with(&rendered, "smg_engine_token_usage", "model=\"m\"").ends_with(" -1"),
+            "join_first={join_first}: returning successor's token_usage must clear on failure:\n{rendered}"
+        );
+    }
 }

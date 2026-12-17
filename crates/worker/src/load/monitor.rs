@@ -994,18 +994,19 @@ fn ranks_past(report: &WorkerLoadResponse, width: usize) -> impl Iterator<Item =
 }
 
 /// Ranks whose `smg_engine_*` series end with `worker`'s feed: for a
-/// rank-pinned worker, its own rank and each rank `ended` holds; otherwise,
-/// its own width and each rank `ended` holds past it.
+/// rank-pinned worker, its own rank and each rank in `ended` or `extra`;
+/// otherwise, its own width and each rank in `ended` or `extra` past it.
 #[cold]
-fn sentinel_ranks(worker: &Arc<dyn Worker>, ended: Option<&WorkerLoadResponse>) -> Vec<i32> {
+fn sentinel_ranks(
+    worker: &Arc<dyn Worker>,
+    ended: Option<&WorkerLoadResponse>,
+    extra: Option<&WorkerLoadResponse>,
+) -> Vec<i32> {
+    let extras = ended.into_iter().chain(extra);
     let mut ranks: Vec<i32> = if let Some(pinned) = worker.dp_rank() {
         i32::try_from(pinned)
             .into_iter()
-            .chain(
-                ended
-                    .into_iter()
-                    .flat_map(|report| report.loads.iter().map(|load| load.dp_rank)),
-            )
+            .chain(extras.flat_map(|report| report.loads.iter().map(|load| load.dp_rank)))
             .collect()
     } else {
         let mut width = worker.dp_size().unwrap_or(1).max(1);
@@ -1016,11 +1017,7 @@ fn sentinel_ranks(worker: &Arc<dyn Worker>, ended: Option<&WorkerLoadResponse>) 
         }
         (0..width)
             .filter_map(|rank| i32::try_from(rank).ok())
-            .chain(
-                ended
-                    .into_iter()
-                    .flat_map(|report| ranks_past(report, width)),
-            )
+            .chain(extras.flat_map(|report| ranks_past(report, width)))
             .collect()
     };
     // An ended row can name a far rank more than once: one pass a rank.
@@ -1061,7 +1058,7 @@ fn write_sentinel(
     ended: Option<&WorkerLoadResponse>,
     live: impl Fn(Option<&str>, i32, &LoadTest<'_>) -> bool,
 ) {
-    let ranks = sentinel_ranks(worker, ended);
+    let ranks = sentinel_ranks(worker, ended, None);
     write_sentinel_ranks(worker, &ranks, live);
 }
 
@@ -2218,8 +2215,8 @@ impl<G: Generation> WorkerMonitor<G> {
         self.clear_replaced(&mut reports, replaced);
     }
 
-    /// Keep a held report queued until its worker is Ready. A poll may
-    /// have emptied the file, or a successor may have taken its URL.
+    /// Keep a current non-Ready pusher queued until publication or eviction.
+    /// A poll may have emptied the file, or a successor may have taken its URL.
     pub(crate) fn flush_pushed(&self) {
         let mut reports = self.pushed_reports.lock();
         let mut pending = self.pending_pushed.lock();
@@ -2235,8 +2232,12 @@ impl<G: Generation> WorkerMonitor<G> {
             else {
                 return false;
             };
-            if file.series_held && !self.load_state.is_current_incarnation(worker) {
-                return true;
+            if !self.load_state.is_current_incarnation(worker) {
+                if self.worker_registry.is_current_handle(worker) {
+                    return true;
+                }
+                file.queued = false;
+                return false;
             }
             if let Some(report) = file.take_queued(&mut timestamp) {
                 fresh.push((Arc::clone(worker), report));
@@ -2747,28 +2748,33 @@ impl<G: Generation> WorkerMonitor<G> {
         ended: Option<&WorkerLoadResponse>,
     ) {
         let row = self.load_state.another_live_workers_row(worker);
-        let other = reports.get(worker.url()).filter(|other| {
+        let entry = reports.get(worker.url());
+        let other = entry.filter(|other| {
             !other.pushed_by(worker)
                 && !other.series_held
                 && self.worker_registry.is_current_handle(&other.pusher)
         });
-        let ranks = sentinel_ranks(worker, ended);
+        let own = entry
+            .filter(|file| file.pushed_by(worker))
+            .map(|file| &file.report);
+        let ranks = sentinel_ranks(worker, ended, own);
         Self::sentinel_ranks_with_writers(worker, &ranks, row, other);
     }
 
     /// Clear only the ranks that disappeared when `worker`'s own live report
-    /// shrank, without creating series for unseen peer ranks.
+    /// shrank, without creating series for unseen peer ranks. Counts `worker`'s
+    /// own pushed file as a live writer so a partial poll that keeps an
+    /// already-published pushed rank on file does not flap its gauges to `-1`.
     fn clear_dropped_ranks(
         &self,
         reports: &FxHashMap<String, PushedFile>,
         worker: &Arc<dyn Worker>,
         ranks: &[i32],
     ) {
-        let row = self.load_state.live_workers_row(worker.url());
         let file = reports.get(worker.url()).filter(|file| {
             !file.series_held && self.worker_registry.is_current_handle(&file.pusher)
         });
-        Self::sentinel_ranks_with_writers(worker, ranks, row, file);
+        Self::sentinel_ranks_with_writers(worker, ranks, None, file);
     }
 
     fn sentinel_ranks_with_writers(
