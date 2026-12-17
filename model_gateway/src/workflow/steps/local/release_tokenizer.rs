@@ -13,8 +13,8 @@ use crate::{
 };
 
 /// Registration autoloads tokenizers only for the gRPC pipeline, under each advertised
-/// canonical model ID. After registry removal, check every advertised model ID even for HTTP
-/// workers: either kind of worker can be the last to serve a model.
+/// canonical model ID. After registry removal, check every registered, advertised, and primary
+/// model ID even for HTTP workers: either kind of worker can be the last to serve a model.
 /// Release unserved models' worker-loaded tokenizers and multimodal configs so they don't
 /// accumulate. Startup and operator entries stay. A later registration can reload a tokenizer.
 pub struct ReleaseTokenizerStep;

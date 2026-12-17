@@ -1,7 +1,7 @@
 //! Startup, worker registration and API requests should use this workflow so validation,
 //! deduplication and caching agree.
 
-use std::{sync::Arc, time::Duration};
+use std::{future::Future, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use dashmap::DashMap;
@@ -316,15 +316,18 @@ const TOKENIZER_STEP_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Upper bound on the worker-first `GetTokenizer` phase for inferred model IDs so stalled
 /// worker RPCs cannot exhaust [`TOKENIZER_STEP_TIMEOUT`] before checkpoint fallback runs.
-const INFERRED_WORKER_FETCH_BUDGET: Duration = Duration::from_secs(60);
+/// Matches the per-RPC `GetTokenizer` timeout (120s) so a single slow-but-healthy worker keeps
+/// its full window while still reserving 180s for checkpoint fallback.
+const INFERRED_WORKER_FETCH_BUDGET: Duration = Duration::from_secs(120);
 
 const _: () = assert!(INFERRED_WORKER_FETCH_BUDGET.as_secs() < TOKENIZER_STEP_TIMEOUT.as_secs());
 
 /// For explicit sources, try a local path or Hugging Face first, then a gRPC worker bundle on
 /// failure (with remote code enabled, a `ChatTemplateLoadError` skips the fallback).
-/// For sources inferred from a worker's model ID, ask the gRPC worker first within
-/// `inferred_worker_fetch_budget` and fall back to a local path or Hub checkpoint without the
-/// built-in OpenAI name heuristic.
+/// For sources inferred from a worker's model ID, ask the gRPC workers first within
+/// `inferred_worker_fetch_budget` (dividing remaining time across remaining workers so one
+/// stalled replica cannot hide healthy ones) and fall back to a local path or Hub checkpoint
+/// without the built-in OpenAI name heuristic.
 async fn load_tokenizer(
     app_context: &AppContext,
     config: &TokenizerConfigRequest,
@@ -342,18 +345,15 @@ async fn load_tokenizer(
             == Some(source)
     });
     let base_tokenizer = if config.inferred_from_model_id {
-        let worker_result = tokio::time::timeout(
-            inferred_worker_fetch_budget,
-            fetch_tokenizer_from_worker(app_context, &config.id, &config.name, chat_template),
+        match fetch_tokenizer_from_worker(
+            app_context,
+            &config.id,
+            &config.name,
+            chat_template,
+            Some(inferred_worker_fetch_budget),
         )
         .await
-        .unwrap_or_else(|_| {
-            Err(format!(
-                "worker tokenizer fetch for model '{}' exceeded budget ({inferred_worker_fetch_budget:?})",
-                config.name
-            ))
-        });
-        match worker_result {
+        {
             Ok(tok) => tok,
             Err(worker_err) => {
                 debug!(
@@ -381,13 +381,19 @@ async fn load_tokenizer(
                     source, local_err
                 );
 
-                fetch_tokenizer_from_worker(app_context, &config.id, &config.name, chat_template)
-                    .await
-                    .map_err(|worker_err| {
-                        format!(
-                            "Failed to load tokenizer locally ({local_err}) and remotely from worker ({worker_err})"
-                        )
-                    })?
+                fetch_tokenizer_from_worker(
+                    app_context,
+                    &config.id,
+                    &config.name,
+                    chat_template,
+                    None,
+                )
+                .await
+                .map_err(|worker_err| {
+                    format!(
+                        "Failed to load tokenizer locally ({local_err}) and remotely from worker ({worker_err})"
+                    )
+                })?
             }
         }
     };
@@ -593,7 +599,31 @@ async fn fetch_tokenizer_from_worker(
     tokenizer_id: &str,
     model_id: &str,
     chat_template_path: Option<&str>,
+    budget: Option<Duration>,
 ) -> Result<Arc<dyn Tokenizer>, String> {
+    fetch_tokenizer_from_worker_with(
+        app_context,
+        tokenizer_id,
+        model_id,
+        chat_template_path,
+        budget,
+        |worker| async move { fetch_bundle(worker.as_ref()).await },
+    )
+    .await
+}
+
+async fn fetch_tokenizer_from_worker_with<F, Fut>(
+    app_context: &AppContext,
+    tokenizer_id: &str,
+    model_id: &str,
+    chat_template_path: Option<&str>,
+    budget: Option<Duration>,
+    mut fetch: F,
+) -> Result<Arc<dyn Tokenizer>, String>
+where
+    F: FnMut(Arc<dyn Worker>) -> Fut,
+    Fut: Future<Output = Result<StreamBundle, String>>,
+{
     let workers = tokenizer_workers(&app_context.worker_registry, model_id);
 
     if workers.is_empty() {
@@ -614,16 +644,54 @@ async fn fetch_tokenizer_from_worker(
         }
     };
     let worker_count = workers.len();
+    let budget_deadline = budget.map(|total| (total, tokio::time::Instant::now() + total));
 
-    for worker in workers {
+    for (idx, worker) in workers.into_iter().enumerate() {
         let runtime = worker.metadata().spec.runtime_type;
+        let turn = match budget_deadline {
+            Some((total_budget, deadline)) => {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let remaining_workers = u32::try_from(worker_count - idx).unwrap_or(u32::MAX);
+                let turn = remaining / remaining_workers;
+                if turn.is_zero() {
+                    let failure = format!(
+                        "worker tokenizer fetch for model '{model_id}' exhausted budget ({total_budget:?}) before querying {} remaining worker(s)",
+                        worker_count - idx,
+                    );
+                    warn!("{failure}");
+                    keep_first(failure);
+                    break;
+                }
+                Some(turn)
+            }
+            None => None,
+        };
+
         info!(
             "Fetching tokenizer from worker: {} (runtime: {})",
             worker.redacted_url(),
             runtime
         );
 
-        let bundle = match fetch_bundle(worker.as_ref()).await {
+        let bundle_result = match turn {
+            Some(turn) => match tokio::time::timeout(turn, fetch(Arc::clone(&worker))).await {
+                Ok(res) => res,
+                Err(_) => {
+                    warn!(
+                        "Worker {} (runtime: {}) get_tokenizer exceeded turn budget ({turn:?}) for model '{model_id}'",
+                        worker.redacted_url(),
+                        runtime,
+                    );
+                    Err(format!(
+                        "worker {} (runtime: {runtime}) get_tokenizer exceeded turn budget ({turn:?})",
+                        worker.redacted_url(),
+                    ))
+                }
+            },
+            None => fetch(Arc::clone(&worker)).await,
+        };
+
+        let bundle = match bundle_result {
             Ok(bundle) => bundle,
             Err(failure) => {
                 keep_first(failure);
