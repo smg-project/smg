@@ -215,6 +215,28 @@ pub trait IncrementalDecoder: Send + Sync {
 
     /// Forget all state, as for a new stream.
     fn reset(&mut self);
+
+    /// Position a fresh (or just reset) decoder after `ids` of prompt context
+    /// without emitting their text. The default steps each id and drops the
+    /// output; a decoder whose seeded state differs from stepping (for example,
+    /// standalone `Metaspace` or `WordPiece` when the seed ends in U+FFFD)
+    /// overrides it and may rebuild its state from `ids` alone. The crate's
+    /// decoders suppress any seed-held text if `finish_into` is called before
+    /// any token is stepped; a decoder using the default may release what the
+    /// seed left at `finish_into`, so a caller that may finish without stepping
+    /// calls `reset()`. If seeding returns an error, the decoder is left reset
+    /// (as [`Self::reset`] leaves it) so no prompt text remains pending.
+    fn seed(&mut self, ids: &[TokenIdType]) -> Result<()> {
+        let mut discard = String::new();
+        for &id in ids {
+            discard.clear();
+            if let Err(err) = self.step_into(id, &mut discard) {
+                self.reset();
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// What one incremental decode step, or finishing a sequence, produced.
@@ -879,13 +901,28 @@ pub trait Decoder: Send + Sync {
 
     /// A dedicated per-stream decoder, when the backend has a cheaper
     /// algorithm than [`decode_step`](Self::decode_step) (byte-level BPE
-    /// vocabularies do). `None`, the default, means callers use `decode_step`.
+    /// vocabularies do). Each token must decode the same wherever it stands in
+    /// the stream; a decoder that renders the first token differently belongs
+    /// in [`sequence_decoder`](Self::sequence_decoder). `None`, the default,
+    /// means callers use `decode_step`.
     fn incremental_decoder(
         &self,
         skip_special_tokens: bool,
     ) -> Option<Box<dyn IncrementalDecoder>> {
         let _ = skip_special_tokens;
         None
+    }
+
+    /// A per-stream decoder for a stream that starts at the sequence's first
+    /// token, such as [`crate::Sequence`]. Unlike
+    /// [`incremental_decoder`](Self::incremental_decoder), it may depend on a
+    /// token's position (standalone `Metaspace` or `WordPiece` renders the
+    /// first kept token differently), so callers that replay context windows
+    /// must use [`incremental_decoder`](Self::incremental_decoder). Defaults to
+    /// [`incremental_decoder`](Self::incremental_decoder).
+    #[inline]
+    fn sequence_decoder(&self, skip_special_tokens: bool) -> Option<Box<dyn IncrementalDecoder>> {
+        self.incremental_decoder(skip_special_tokens)
     }
 }
 

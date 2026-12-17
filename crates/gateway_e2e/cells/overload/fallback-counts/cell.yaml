@@ -8,17 +8,19 @@ script:
   # One worker over: the other is left, so no request falls back.
   - state_load: { worker: a, load: { num_waiting_reqs: 8 } }
   - until:
-      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 1 }
+      report_read: { worker: a, waiting: 8 }
   - send: { as: one-over, count: 4 }
   # Both over: each request falls back to the profile's own turn.
   - state_load: { worker: b, load: { num_waiting_reqs: 8 } }
   - until:
-      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 2 }
+      report_read: { worker: b, waiting: 8 }
   - send: { as: both-over, count: 6 }
   - state_load: { worker: a, load: { num_waiting_reqs: 0 } }
   - state_load: { worker: b, load: { num_waiting_reqs: 0 } }
   - until:
-      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 0 }
+      report_read: { worker: a, waiting: 0 }
+  - until:
+      report_read: { worker: b, waiting: 0 }
   - send: { as: none-over, count: 4 }
 
 expect:

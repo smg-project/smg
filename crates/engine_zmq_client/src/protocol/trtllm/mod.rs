@@ -1,26 +1,22 @@
 //! TensorRT-LLM wire protocol.
 //!
-//! The engine joins SMG's transport through the shim that ships beside its
-//! LLM API (`tensorrt_llm.grpc.smg.shim`; the same package installed as an
-//! overlay works alike): the shim dials the handshake, declares the field
-//! order of the structs it decodes (`positional_layouts`), decodes
-//! `[type_byte, payload, images...]` requests (`ADD = 0x00`, `ABORT = 0x01`,
-//! the abort payload a plain msgpack `list[str]` of request ids;
-//! `CONTROL = 0x02` is reserved: the engine's gRPC contract has no call that
-//! would send one) and answers with the slim records the SGLang plugin
-//! declares ([`crate::protocol::sglang::output::BatchTokenIDSlimOutput`] and
-//! [`crate::protocol::sglang::output::ControlReplySlim`]): one wire, one
-//! output decoder, two engines.
+//! The engine joins SMG's transport through the shim shipped beside its LLM API
+//! (`tensorrt_llm.grpc.smg.shim`; the same package installed as an overlay works alike). The shim:
+//! - dials the handshake and declares the field order of the structs it decodes
+//!   (`positional_layouts`);
+//! - decodes `[type_byte, payload, images...]` requests: `ADD = 0x00` and `ABORT = 0x01` (the
+//!   abort payload a plain msgpack `list[str]` of request ids). `CONTROL = 0x02` is reserved: the
+//!   engine's gRPC contract has no call that would send one;
+//! - answers with the slim records the SGLang plugin declares
+//!   ([`crate::protocol::sglang::output::BatchTokenIDSlimOutput`] and
+//!   [`crate::protocol::sglang::output::ControlReplySlim`]): one wire, one output decoder.
 //!
-//! The request is this dialect's own, [`request::TrtllmGenerateReqInput`]: a
-//! tagged positional array (`msgspec.Struct(tag=True, array_like=True)` on
-//! the shim's side) whose sampling block carries the LLM API's own keyword
-//! names, so the shim builds its `SamplingParams(**fields)` without a rename
-//! table. Field order is the wire contract (append only); the shim declares
-//! both layouts at the handshake and [`TrtllmProtocol::check_layouts`]
-//! compares the prefixes the encoder fills against them once per connection.
-//! Images ride as auxiliary frames behind the payload, one raw image each,
-//! counted by the array's `image_frames`.
+//! The request is this dialect's own, [`request::TrtllmGenerateReqInput`]: a tagged positional
+//! array whose sampling block carries the LLM API's keyword names, so the shim builds its
+//! `SamplingParams(**fields)` without a rename table. Field order is the wire contract (append
+//! only); [`TrtllmProtocol::check_layouts`] compares the prefixes the encoder fills against the
+//! layouts the shim declares, once per connection. Images ride as auxiliary frames behind the
+//! payload, one raw image each, counted by the array's `image_frames`.
 
 pub mod request;
 
@@ -41,8 +37,8 @@ use crate::{
     },
 };
 
-/// The TensorRT-LLM engine protocol: drives [`TrtllmGenerateReqInput`]s over
-/// the shared ZMQ transport and decodes the shim's slim outputs back.
+/// The TensorRT-LLM engine protocol: drives [`TrtllmGenerateReqInput`]s over the shared ZMQ
+/// transport and decodes the shim's slim outputs back.
 pub struct TrtllmProtocol;
 
 impl EngineProtocol for TrtllmProtocol {
@@ -58,6 +54,10 @@ impl EngineProtocol for TrtllmProtocol {
         TrtllmRequestType::Abort.to_frame()
     }
 
+    fn retry_id_mut(request: &mut Self::Request) -> Option<&mut String> {
+        Some(&mut request.rid)
+    }
+
     fn request_id(request: &Self::Request) -> &str {
         &request.rid
     }
@@ -67,9 +67,8 @@ impl EngineProtocol for TrtllmProtocol {
     }
 
     fn reported_every_step(request: &Self::Request) -> bool {
-        // The shim forwards every result the LLM API yields: a streaming
-        // request's on every step that decodes it, the other's once, at its
-        // end.
+        // The shim forwards every result the LLM API yields: a streaming request's on every step
+        // that decodes it, the other's once, at its end.
         request.streaming
     }
 
@@ -79,10 +78,16 @@ impl EngineProtocol for TrtllmProtocol {
         None
     }
 
+    fn retains_kv_on_finish(request: &Self::Request) -> bool {
+        request
+            .disaggregated
+            .as_ref()
+            .is_some_and(|params| params.request_type == "context_only")
+    }
+
     fn validate(request: &Self::Request) -> Result<()> {
-        // The array announces how many image frames follow it; the frames
-        // are the request's `images`. A count the frames do not match would
-        // make the shim read another request's frames as this one's.
+        // `image_frames` announces how many frames follow the array; a count the frames do not
+        // match would make the shim read another request's frames as this one's.
         if request.image_frames as usize != request.images.len() {
             return Err(Error::Encode {
                 target_type: GENERATE_REQ_TAG,
@@ -113,9 +118,8 @@ impl EngineProtocol for TrtllmProtocol {
     }
 
     fn encode_add(request: &Self::Request, _layout: &()) -> Result<(Vec<u8>, Vec<Bytes>)> {
-        // The payload is the positional array, in a buffer sized from the
-        // prompt before the write; each image is one auxiliary frame behind
-        // it, in the order the array counts them.
+        // The payload is the positional array, in a buffer sized from the prompt; each image is one
+        // auxiliary frame behind it, in the order the array counts them.
         let capacity = add_request_capacity(request.input_ids.len());
         Ok((
             encode_msgpack_with_capacity(request, capacity)?,
@@ -148,7 +152,7 @@ mod tests {
         protocol::{
             sglang::output::{BatchTokenIDSlimOutput, ControlReplySlim, MatchedStop},
             trtllm::request::TrtllmSamplingParams,
-            EngineLoad,
+            EngineLoad, EngineOutput,
         },
     };
 
@@ -181,9 +185,8 @@ mod tests {
         assert!(TrtllmProtocol::data_parallel_rank(&request(true, vec![])).is_none());
     }
 
-    /// The payload is the array; the images are the frames behind it, as
-    /// many as the array announces. A count the frames do not match is
-    /// refused before anything is sent.
+    /// The payload is the array; the images are the frames behind it. A count the frames do not
+    /// match is refused before anything is sent.
     #[test]
     fn images_ride_as_aux_frames_behind_the_payload() {
         let images = vec![Bytes::from_static(b"img-a"), Bytes::from_static(b"img-b")];
@@ -221,9 +224,8 @@ mod tests {
             .is_none());
     }
 
-    /// The shim answers with the slim records: the shared decoder maps the
-    /// token batch to outputs, finished ids and the load tail, and a control
-    /// reply to the batch's utility reply.
+    /// The shared decoder maps the token batch to outputs, finished ids and the load tail, and a
+    /// control reply to the batch's utility reply.
     #[test]
     fn decode_batch_reads_the_slim_records() {
         let batch = BatchTokenIDSlimOutput {
@@ -276,9 +278,8 @@ mod tests {
         assert_eq!(decoded.utility.expect("a utility reply").call_id, 4);
     }
 
-    /// The handshake check: a shim that declares nothing passes; one that
-    /// declares the layouts this side fills passes; a field that moved
-    /// inside a prefix is named.
+    /// A shim that declares nothing passes; one that declares the layouts this side fills passes;
+    /// a field that moved inside a prefix is named.
     #[test]
     fn check_layouts_accepts_the_declared_layouts_and_names_a_moved_field() {
         let names = |fields: &[&str]| fields.iter().map(|f| f.to_string()).collect::<Vec<_>>();
@@ -322,5 +323,50 @@ mod tests {
             error.contains("`TrtllmGenerateReqInput` has 9 fields on the engine's side"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn context_only_disaggregated_requests_retain_kv_on_finish() {
+        use crate::protocol::trtllm::request::TrtllmDisaggregated;
+
+        let mut request = TrtllmGenerateReqInput::default();
+        assert!(!TrtllmProtocol::retains_kv_on_finish(&request));
+
+        request.disaggregated = Some(TrtllmDisaggregated {
+            request_type: "generation_only".to_string(),
+            ..TrtllmDisaggregated::default()
+        });
+        assert!(!TrtllmProtocol::retains_kv_on_finish(&request));
+
+        request.disaggregated = Some(TrtllmDisaggregated {
+            request_type: "context_only".to_string(),
+            ..TrtllmDisaggregated::default()
+        });
+        assert!(TrtllmProtocol::retains_kv_on_finish(&request));
+
+        // Rejected/aborted `context_only` outputs finish abnormally: not normal KV-pinning ones.
+        let batch = BatchTokenIDSlimOutput {
+            rids: vec!["ok".into(), "rejected".into(), "err-status".into()],
+            output_ids: vec![vec![1], vec![], vec![]],
+            finished_reasons: vec!["stop".into(), "abort".into(), "stop".into()],
+            finished_messages: vec![None, Some("rejected".into()), None],
+            finished_matched: vec![None, None, None],
+            prompt_tokens: vec![4, 4, 4],
+            completion_tokens: vec![1, 0, 0],
+            cached_tokens: vec![0, 0, 0],
+            output_token_logprobs_val: vec![vec![], vec![], vec![]],
+            output_token_logprobs_idx: vec![vec![], vec![], vec![]],
+            engine_index: 0,
+            kv_used_tokens: 100,
+            kv_total_tokens: 200,
+            finished_status: vec![None, None, Some(400)],
+            ..Default::default()
+        };
+        let decoded =
+            TrtllmProtocol::decode_batch(&[Bytes::from(encode_msgpack(&batch).unwrap())], &())
+                .unwrap();
+        assert!(decoded.outputs[0].finished() && decoded.outputs[0].completed_normally());
+        assert!(decoded.outputs[1].finished() && !decoded.outputs[1].completed_normally());
+        assert!(decoded.outputs[2].finished() && !decoded.outputs[2].completed_normally());
     }
 }

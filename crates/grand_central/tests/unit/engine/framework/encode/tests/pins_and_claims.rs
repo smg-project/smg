@@ -197,6 +197,8 @@ fn manual_pairs() -> Engine {
             max_idle_secs: 14_400,
             assignment_mode: spec::Assignment::MinLoad,
         },
+        // This case also runs in builds without admission support.
+        worker_overload_protection: false,
         ..RoutingSettings::default()
     };
     let spec = settings.policy_document();

@@ -4,6 +4,7 @@ use serde_json::json;
 
 use super::*;
 use crate::bed::{
+    controller::Controller,
     tests::{bed_of, writing},
     topology::WorkerPlace,
 };
@@ -135,7 +136,11 @@ expect: [{{ answers: {{ of: read, status: 200 }} }}]
 #[test]
 fn a_gateway_under_the_controller_dials_it_and_is_given_no_worker() {
     let mut bed = bed_of(&[("only", "http://127.0.0.1:7001")]);
-    bed.controller = Some("127.0.0.1:7200".to_string());
+    bed.controller = Some(Controller {
+        name: "lead".to_string(),
+        address: "127.0.0.1:7200".to_string(),
+        metrics: "http://127.0.0.1:7203/metrics".to_string(),
+    });
     let text = "
 shows: A cell.
 workers: [{ name: only }]
@@ -175,6 +180,18 @@ fn a_gateway_is_reached_by_its_name_and_the_first_one_where_none_is_named() {
     assert_eq!(
         bed.metrics_page(Some("g2")).unwrap(),
         "http://127.0.0.1:7003/metrics"
+    );
+    assert_eq!(bed.gateway_names(), ["g1", "g2"]);
+    assert_eq!(bed.controller_name(), None);
+    bed.controller = Some(Controller {
+        name: "lead".to_string(),
+        address: "127.0.0.1:7200".to_string(),
+        metrics: "http://127.0.0.1:7203/metrics".to_string(),
+    });
+    assert_eq!(bed.controller_name(), Some("lead"));
+    assert_eq!(
+        bed.metrics_page(Some("lead")).unwrap(),
+        "http://127.0.0.1:7203/metrics"
     );
     // A name that no gateway carries, and a bed with no gateway.
     let gone = bed.metrics_page(Some("g3")).unwrap_err().to_string();
@@ -223,10 +240,146 @@ async fn a_gateway_of_grpc_workers_is_not_up_before_it_answers_ready() {
     let client = http::client().unwrap();
     let deadline = Instant::now() + Duration::from_millis(300);
     let waited = bed
-        .until_serves(&client, &gateway, &urls, true, deadline)
+        .until_serves(&client, &gateway, &urls, true, None, deadline)
         .await;
     let refused = format!("{:#}", waited.unwrap_err());
     assert!(refused.contains("/readiness not ready"), "{refused}");
+}
+
+/// With debug logging on, a gateway is not up until its log records the hash
+/// ring fill for every model's full worker count.
+#[tokio::test]
+async fn a_gateway_with_debug_logging_waits_for_its_hash_rings_to_fill() {
+    let urls = [
+        "http://127.0.0.1:7001".to_string(),
+        "http://127.0.0.1:7002".to_string(),
+    ];
+    let list = json!({ "workers": [
+        { "url": urls[0], "is_healthy": true, "model_id": "mock-model", "models": [{ "id": "mock-model" }] },
+        { "url": urls[1], "is_healthy": true, "model_id": "mock-model", "models": [{ "id": "mock-model" }] },
+    ] })
+    .to_string();
+    let gateway = writing(move |_| {
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{list}",
+            list.len()
+        )
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("gateway.log");
+    std::fs::write(
+        &log,
+        "2026-12-16 00:00:00 DEBUG smg::policies::kept_rings: Filled the hash ring model_id=\"mock-model\" workers=1 elapsed=1ms\n\
+         2026-12-16 00:00:00 DEBUG smg::policies::kept_rings: Filled the hash ring model_id=\"mock-model\" workers=20 elapsed=1ms\n",
+    )
+    .unwrap();
+    let mut bed = bed_of(&[]);
+    let client = http::client().unwrap();
+    let deadline = Instant::now() + Duration::from_millis(200);
+    let waited = bed
+        .until_serves(&client, &gateway, &urls, false, Some(&log), deadline)
+        .await;
+    let refused = format!("{:#}", waited.unwrap_err());
+    assert!(
+        refused.contains("Filled the hash ring model_id=\"mock-model\" workers=2 "),
+        "{refused}"
+    );
+    // Logging only `unknown` does not satisfy the named model's ring.
+    std::fs::write(
+        &log,
+        "2026-12-16 00:00:00 DEBUG smg::policies::kept_rings: Filled the hash ring model_id=\"unknown\" workers=2 elapsed=1ms\n",
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_millis(120);
+    let waited = bed
+        .until_serves(&client, &gateway, &urls, false, Some(&log), deadline)
+        .await;
+    let refused = format!("{:#}", waited.unwrap_err());
+    assert!(
+        refused.contains("Filled the hash ring model_id=\"mock-model\" workers=2 "),
+        "{refused}"
+    );
+    // Both rings filled satisfies the wait.
+    std::fs::write(
+        &log,
+        "2026-12-16 00:00:00 DEBUG smg::policies::kept_rings: Filled the hash ring model_id=\"mock-model\" workers=2 elapsed=1ms\n\
+         2026-12-16 00:00:00 DEBUG smg::policies::kept_rings: Filled the hash ring model_id=\"unknown\" workers=2 elapsed=1ms\n",
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_millis(200);
+    bed.until_serves(&client, &gateway, &urls, false, Some(&log), deadline)
+        .await
+        .unwrap();
+}
+
+#[test]
+fn debug_ring_logs_reads_log_level_and_skips_json() {
+    let args = |words: &[&str]| -> Vec<String> { words.iter().map(|s| (*s).to_string()).collect() };
+    assert!(debug_ring_logs(&args(&["--log-level", "debug"])));
+    assert!(debug_ring_logs(&args(&["--log-level=debug"])));
+    assert!(!debug_ring_logs(&args(&[])));
+    assert!(!debug_ring_logs(&args(&["--log-level", "info"])));
+    assert!(!debug_ring_logs(&args(&[
+        "--log-level",
+        "debug",
+        "--log-json"
+    ])));
+    assert!(!debug_ring_logs(&args(&[
+        "--log-json",
+        "--log-level=debug"
+    ])));
+}
+
+#[test]
+fn ring_targets_counts_each_model_and_the_modelless_ring() {
+    let list = json!({ "workers": [
+        { "url": "http://127.0.0.1:7001", "models": [{ "id": "m1" }, { "id": "m1" }] },
+        { "url": "http://127.0.0.1:7002", "model_id": "m1" },
+        { "url": "http://127.0.0.1:7003", "models": [] },
+        { "url": "http://127.0.0.1:7999", "model_id": "other" },
+    ] })
+    .to_string();
+    let urls = [
+        "http://127.0.0.1:7001".to_string(),
+        "http://127.0.0.1:7002".to_string(),
+        "http://127.0.0.1:7003".to_string(),
+    ];
+    assert_eq!(
+        ring_targets(&list, &urls),
+        vec![("m1".to_string(), 3), ("unknown".to_string(), 3)]
+    );
+}
+
+#[test]
+fn a_gateway_with_debug_logging_drops_ambient_log_env_overrides() {
+    let bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    let make = |args: &str| {
+        let cell = cell::parse(&format!(
+            "
+shows: A cell.
+gateway: {{ args: [{args}] }}
+workers: [{{ name: a }}]
+script: [{{ send: {{ as: read }} }}]
+expect: [{{ answers: {{ of: read, status: 200 }} }}]
+"
+        ))
+        .unwrap();
+        let command = bed.launch(Path::new("gateway"), &cell, Path::new("run"), (7000, 7100));
+        command
+            .as_std()
+            .get_envs()
+            .filter(|(_, value)| value.is_none())
+            .map(|(key, _)| key.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+    };
+    let removed = make("--log-level, debug");
+    for name in LOG_OVERRIDES {
+        assert!(
+            removed.iter().any(|key| key == name),
+            "{name} in {removed:?}"
+        );
+    }
+    assert!(make("").is_empty());
 }
 
 /// A gRPC worker's model info may name no tokenizer, so the gateway of a
@@ -250,4 +403,46 @@ expect: [{ answers: { of: read, status: 200 } }]
         .position(|word| *word == "--worker-urls")
         .unwrap();
     assert_eq!(words[urls - 2..urls], ["--tokenizer-path", TOKENIZER]);
+}
+
+/// Every `--flag` `Bed::launch` sets, standalone or under a controller, is
+/// refused when a cell repeats it in `gateway.args`.
+#[test]
+fn every_flag_the_bed_sets_for_the_gateway_is_refused_in_a_cell() {
+    let base = "
+shows: A cell.
+workers: [{ name: a }]
+script: [{ send: { as: read } }]
+expect: [{ answers: { of: read, status: 200 } }]
+";
+    for (controller, header) in [
+        (None, ""),
+        (
+            Some(Controller {
+                name: "lead".to_string(),
+                address: "127.0.0.1:7200".to_string(),
+                metrics: "http://127.0.0.1:7203/metrics".to_string(),
+            }),
+            "controller: { replicas: [lead] }\n",
+        ),
+    ] {
+        let yaml = format!("{header}{base}");
+        let cell = cell::parse(&yaml).unwrap();
+        let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+        bed.controller = controller;
+        let command = bed.launch(Path::new("gateway"), &cell, Path::new("run"), (7000, 7100));
+        let flags: Vec<String> = command
+            .as_std()
+            .get_args()
+            .filter_map(|word| word.to_str())
+            .filter(|word| word.starts_with("--"))
+            .map(str::to_string)
+            .collect();
+        assert!(!flags.is_empty());
+        for flag in flags {
+            let text = format!("gateway: {{ args: [{flag}] }}\n{yaml}");
+            let refused = format!("{:#}", cell::parse(&text).expect_err(&flag));
+            assert!(refused.contains(&flag), "{flag}: {refused}");
+        }
+    }
 }

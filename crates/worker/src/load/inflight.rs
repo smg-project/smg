@@ -74,8 +74,8 @@ impl WorkerRoutingKeyLoad {
     pub fn decrement(&self, routing_key: &str) {
         // One pass over the key's shard, with nothing built for the lookup:
         // the count moves in place and the key leaves the map with its last
-        // request. What the count was is kept for the warnings, which are
-        // written once the shard is released.
+        // request. The count before is kept for the warnings, written once the
+        // shard is released.
         let mut before = None;
         let removed = self.active_routing_keys.get().and_then(|keys| {
             keys.remove_if_mut(routing_key, |_, count| {
@@ -150,13 +150,12 @@ pub trait GuardKept: Any + Send + Sync {
         any.type_id() == type_id && visit(any)
     }
 
-    /// Called immediately before [`WorkerLoadGuard`] decrements the worker's
-    /// in-flight load on drop.
+    /// Runs at the guard's drop, before the load decrement (see the trait).
     fn before_release(&mut self) {}
 
-    /// Runs release bookkeeping around [`WorkerLoadGuard`]'s worker load
-    /// decrement (`decrement`), which must be invoked once. Defaults to
-    /// calling [`Self::before_release`] followed by `decrement()`.
+    /// Runs release bookkeeping around the worker load decrement (`decrement`),
+    /// which must be invoked once. Defaults to [`Self::before_release`], then
+    /// `decrement()`.
     #[doc(hidden)]
     fn release_with(&mut self, decrement: &mut dyn FnMut()) {
         self.before_release();
@@ -176,8 +175,8 @@ pub trait GuardKept: Any + Send + Sync {
         None
     }
 
-    /// Fast-path replacement when this node (or the head of a chain) is
-    /// already a [`PlainKept`], replacing it in place with zero allocation.
+    /// Fast path when this node (or the head of a chain) is already a
+    /// [`PlainKept`]: replaces it in place, allocating nothing.
     #[doc(hidden)]
     fn replace_head_plain(&mut self, _next: &mut Option<Box<dyn Any + Send + Sync>>) -> bool {
         false
@@ -192,8 +191,8 @@ pub trait GuardKept: Any + Send + Sync {
     }
 }
 
-/// Zero-sized placeholder used only transiently while collapsing a
-/// [`ChainedKept`] node (never heap-allocated, never left in a live chain).
+/// Zero-sized placeholder used only while collapsing a [`ChainedKept`] node:
+/// never heap-allocated, never left in a live chain.
 struct EmptyKept;
 
 impl GuardKept for EmptyKept {
@@ -290,24 +289,20 @@ impl GuardKept for ChainedKept {
     }
 }
 
-/// RAII guard for worker load management
-///
-/// Automatically decrements worker load when dropped. A streaming handler
-/// returns at once and keeps producing from a task, so it hands the guard
-/// to the response body's own stream (the routers' guarded stream), which drops it
-/// when the body is dropped: at the stream's end or the client's disconnect.
+/// RAII guard for worker load management: decrements the load when dropped. A
+/// streaming handler returns at once and keeps producing from a task, so it hands
+/// the guard to the response body's own stream (the routers' guarded stream), which
+/// drops it with the body: at the stream's end or the client's disconnect.
 ///
 /// A guard can keep one value of its maker's to the request's end
 /// ([`WorkerLoadGuard::keeping`], [`WorkerLoadGuard::keeping_with_release`]).
 /// The guard never reads it: it hands it back to its maker's question
-/// ([`WorkerLoadGuard::kept`]) and lets it go where the guard is dropped,
-/// behind the worker's load.
+/// ([`WorkerLoadGuard::kept`]) and lets it go as the guard drops, behind the worker's load.
 pub struct WorkerLoadGuard {
     worker: Arc<dyn Worker>,
     routing_key: Option<String>,
     /// What the guard's maker left with it ([`Self::keeping`]). The last
-    /// field: it is dropped behind the load's release and the worker's
-    /// handle.
+    /// field: dropped behind the load's release and the worker's handle.
     kept: Option<Box<dyn GuardKept>>,
 }
 
@@ -396,12 +391,11 @@ impl WorkerLoadGuard {
     }
 
     /// This guard, keeping `kept` until the guard is dropped: a value whose
-    /// own drop tells the guard's maker that the request ended. The guard
-    /// never reads it. It is let go behind the worker's load, which the
-    /// guard's drop lowers first. Replacing a previous plain payload drops
-    /// that previous payload immediately while preserving any release hook
-    /// attached via [`Self::keeping_with_release`]. A guard made of this one
-    /// ([`Self::replicate`], [`Self::onto`]) keeps nothing.
+    /// own drop tells the guard's maker that the request ended. Replacing a
+    /// previous plain payload drops that previous payload immediately while
+    /// preserving any release hook attached via [`Self::keeping_with_release`].
+    /// A guard made of this one ([`Self::replicate`], [`Self::onto`]) keeps
+    /// nothing.
     #[must_use]
     pub fn keeping(mut self, kept: Box<dyn Any + Send + Sync>) -> Self {
         if let Some(existing) = self.kept.as_mut() {
@@ -423,8 +417,8 @@ impl WorkerLoadGuard {
 
     /// Like [`Self::keeping`], storing `kept` directly behind a single
     /// [`GuardKept`] trait-object slot (zero extra wrapper allocation) and
-    /// invoking [`GuardKept::before_release`] immediately before the guard
-    /// lowers the worker's in-flight load. If the guard already keeps a value,
+    /// invoking [`GuardKept::before_release`] before the guard lowers the
+    /// worker's in-flight load. If the guard already keeps a value,
     /// both are preserved and searchable via [`Self::kept_ref`].
     #[must_use]
     pub fn keeping_with_release(mut self, kept: Box<dyn GuardKept>) -> Self {
@@ -437,12 +431,11 @@ impl WorkerLoadGuard {
 
     /// What the guard keeps for its maker ([`Self::keeping`],
     /// [`Self::keeping_with_release`]), for that maker to find again while the
-    /// guard stands: returns the plain payload from [`Self::keeping`] if
-    /// present (so attaching internal release hooks does not shadow a host's
-    /// payload), or otherwise the most recently attached
-    /// [`Self::keeping_with_release`] payload. Use [`Self::kept_ref`] to look
-    /// up any specific payload type across chained hooks. `None` for a guard
-    /// that keeps nothing.
+    /// guard stands: the plain payload from [`Self::keeping`] if present (so
+    /// internal release hooks do not shadow a host's payload), otherwise the most
+    /// recently attached [`Self::keeping_with_release`] payload.
+    /// [`Self::kept_ref`] finds a payload by its type across chained hooks. `None`
+    /// for a guard that keeps nothing.
     #[inline]
     #[must_use]
     pub fn kept(&self) -> Option<&(dyn Any + Send + Sync)> {

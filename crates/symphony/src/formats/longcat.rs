@@ -12,13 +12,12 @@
 //! there. The template writes a call right after the content's last byte. Recorded as
 //! `longcat-2.5` (meituan-longcat/LongCat-2.5).
 //!
-//! The table carries the one part of its chat template's layout the tags write: after the
-//! thought's close the template writes a newline before the content or the first call, so a
-//! forced call written where the model's own close left the engine begins on its own line, as
-//! GLM 4.6's does ([`Format::grammar_for`]); the default prompt closed the thought itself and
-//! wrote that newline (`</longcat_think>\n`), so there the tag owes none of it and begins with the
-//! call's marker on every start ([`Format::thought_closed`]), where GLM 4.6's bare close leaves
-//! the newline to the tag.
+//! The table carries the one part of the template's layout that the tags write: the newline after
+//! the thought's close, before the content or the first call. A forced call written where the
+//! model's own close left the engine begins on its own line, as GLM 4.6's does
+//! ([`Format::grammar_for`]). The default prompt closes the thought itself and writes that newline
+//! (`</longcat_think>\n`), so there the tag owes none and begins with the call's marker on every
+//! start ([`Format::thought_closed`]); GLM 4.6's bare close leaves the newline to the tag.
 //!
 //! Notes on this table, and on what it leaves open: `docs/tables.md`.
 
@@ -27,7 +26,6 @@ use crate::{
     tagged::keyed,
 };
 
-/// The LongCat table.
 pub fn longcat() -> Format {
     Format::new("longcat")
         .terminal("think_open", "<longcat_think>")
@@ -69,9 +67,8 @@ mod tests {
     /// thought open.
     const THINKING: &str = "<longcat_assistant><longcat_think>";
 
-    /// An output as the template renders a turn: content, then one call with a string and an
-    /// integer right after it, each tag on its own line, and the newline after the close that
-    /// ends the turn.
+    /// An output as the template renders a turn: content, one call right after it (a string and
+    /// an integer argument), each tag on its own line, and the newline after the call's close.
     const OUTPUT: &str = concat!(
         "Let me check.<longcat_tool_call>get_weather\n",
         "<longcat_arg_key>city</longcat_arg_key>\n",
@@ -213,10 +210,8 @@ mod tests {
 
     #[test]
     fn a_prompt_with_thinking_off_has_written_the_templates_newline_itself() {
-        // `/think_off`, the default: the prompt closes an empty thought and writes the newline
-        // after it, so the table reads the thought as closed and a forced call written from there
-        // is the calls at once on every start, the newline not written a second time; the prompt
-        // that opens the thought (`/think_on`) has written nothing after a close.
+        // `/think_off`, the default: the prompt wrote the newline after the closed thought, so a
+        // forced call starts with the call's marker alone; `/think_on` wrote nothing after a close.
         a_forced_tag_after_a_prompt_that_wrote_the_templates_text(
             &longcat(),
             &weather_tools(),
@@ -228,11 +223,9 @@ mod tests {
 
     #[test]
     fn a_forced_call_after_the_thoughts_close_begins_with_the_templates_newline() {
-        // The template writes one newline after the thought's close before the content or the
-        // first call (`</longcat_think>\n<longcat_tool_call>` in the recorded history turns), and
-        // the table carries that part of its layout: where the grammar starts after the model's
-        // own close, the calls' tag begins with it; with the thought closed, at the first token or
-        // where the engine does not say, the calls at once.
+        // After the model's own close the calls' tag begins with the template's newline
+        // (`</longcat_think>\n<longcat_tool_call>` in the recorded history turns); with the thought
+        // closed, at the first token or where the engine does not say, the calls at once.
         a_forced_tag_begins_with_the_templates_text(
             &longcat(),
             &weather_tools(),
