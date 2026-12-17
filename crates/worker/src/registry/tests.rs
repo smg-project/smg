@@ -5102,3 +5102,114 @@ fn mesh_imported_worker_uses_shared_default_circuit_breaker() {
         assert_eq!(basic.circuit_breaker_config(), expected, "{url}");
     }
 }
+
+fn count_worker_id_eqs<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    let before = WORKER_ID_EQ_CALLS.with(std::cell::Cell::get);
+    let out = f();
+    let after = WORKER_ID_EQ_CALLS.with(std::cell::Cell::get);
+    (out, after - before)
+}
+
+#[test]
+fn removing_or_retyping_a_worker_does_not_scan_type_or_connection_indexes() {
+    let mut leave_512 = 0;
+    let mut retype_512 = 0;
+
+    for fleet_size in [8usize, 64, 512] {
+        let registry = WorkerRegistry::new();
+        let mut ids = Vec::with_capacity(fleet_size);
+        for index in 0..fleet_size {
+            let worker: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(format!("http://127.0.0.1:{}", 10_000 + index))
+                    .worker_type(WorkerType::Regular)
+                    .model(ModelCard::new(format!("model-{index}")))
+                    .build(),
+            );
+            ids.push(registry.register(worker).expect("worker registers"));
+        }
+
+        let extra: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(format!("http://127.0.0.1:{}", 20_000 + fleet_size))
+                .worker_type(WorkerType::Regular)
+                .model(ModelCard::new("model-extra"))
+                .build(),
+        );
+        let (extra_id, join_eqs) =
+            registry.batch_membership(2, || count_worker_id_eqs(|| registry.register(extra)));
+        let _extra_id = extra_id.expect("extra worker registers");
+
+        let retyped: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://127.0.0.1:10000")
+                .worker_type(WorkerType::Prefill)
+                .model(ModelCard::new("model-0"))
+                .build(),
+        );
+        let (replaced, retype_eqs) = registry.batch_membership(2, || {
+            count_worker_id_eqs(|| registry.replace(&ids[0], retyped))
+        });
+        assert!(replaced);
+
+        let (removed, leave_eqs) =
+            registry.batch_membership(2, || count_worker_id_eqs(|| registry.remove(&ids[1])));
+        assert!(removed.is_some());
+
+        assert!(
+            join_eqs <= 8,
+            "joining a {fleet_size}-worker fleet compared {join_eqs} worker ids"
+        );
+        if fleet_size == 512 {
+            leave_512 = leave_eqs;
+            retype_512 = retype_eqs;
+        }
+    }
+
+    assert!(
+        leave_512 <= 32,
+        "leaving a 512-worker fleet compared {leave_512} worker ids (linear scan)"
+    );
+    assert!(
+        retype_512 <= 32,
+        "retyping a worker in a 512-worker fleet compared {retype_512} worker ids (linear scan)"
+    );
+}
+
+#[test]
+fn worker_id_index_swap_remove_updates_moved_entry_and_handles_retype() {
+    let registry = WorkerRegistry::new();
+    let mut ids = Vec::new();
+    for index in 0..3 {
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(format!("http://127.0.0.1:{}", 11_000 + index))
+                .worker_type(WorkerType::Regular)
+                .model(ModelCard::new("m"))
+                .build(),
+        );
+        ids.push(registry.register(worker).expect("worker registers"));
+    }
+
+    // Removing slot 0 swap-removes slot 2 into slot 0; removing slot 2 next
+    // must still find it via its updated position.
+    assert!(registry.remove(&ids[0]).is_some());
+    assert_eq!(registry.get_by_type(WorkerType::Regular).len(), 2);
+    assert!(registry.remove(&ids[2]).is_some());
+    assert_eq!(registry.get_by_type(WorkerType::Regular).len(), 1);
+    assert_eq!(registry.get_by_connection(ConnectionMode::Http).len(), 1);
+    assert_eq!(registry.get_worker_distribution(), (1, 0));
+
+    // Retyping the remaining worker moves it between type indexes.
+    let retyped: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://127.0.0.1:11001")
+            .worker_type(WorkerType::Prefill)
+            .model(ModelCard::new("m"))
+            .build(),
+    );
+    assert!(registry.replace(&ids[1], retyped));
+    assert_eq!(registry.get_by_type(WorkerType::Regular).len(), 0);
+    assert_eq!(registry.get_by_type(WorkerType::Prefill).len(), 1);
+    assert_eq!(registry.get_worker_distribution(), (0, 1));
+
+    assert!(registry.remove(&ids[1]).is_some());
+    assert_eq!(registry.get_by_type(WorkerType::Prefill).len(), 0);
+    assert_eq!(registry.get_by_connection(ConnectionMode::Http).len(), 0);
+    assert_eq!(registry.get_worker_distribution(), (0, 0));
+}
