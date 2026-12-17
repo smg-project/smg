@@ -379,6 +379,90 @@ fn the_loads_slice_tells_each_workers_report_aged_at_the_take() {
     assert!(answer.workers.is_empty() && answer.health.is_empty() && !answer.truncated);
 }
 
+#[tokio::test]
+async fn the_loads_slice_states_events_for_a_pushed_load_report() {
+    use smg_worker::{
+        common_proto::EngineLoad, load::monitor::WorkerMonitor, test_support::LoadReaders,
+        worker::LoadReportSource,
+    };
+
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder();
+    let (reporting, worker) = ready(&objects, &store, &url(1), "model-a");
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(objects.registry()),
+        Arc::new(LoadReaders::Aware),
+        1,
+        false,
+        false,
+    ));
+    let record = EngineLoad {
+        running_requests: 2,
+        waiting_requests: 3,
+        ..EngineLoad::default()
+    };
+    let pushed = Instant::now();
+    monitor.apply_pushed_load(&worker, 0, &record, pushed);
+    monitor.flush_pushed_for_test();
+    let loads = monitor.load_snapshot();
+    monitor.stop().await;
+
+    let generations = Generations::new(Arc::clone(&store), Arc::new(StageRegistry::builtin()));
+    let asked = SnapshotQuery {
+        workers: false,
+        loads: true,
+        ..ROWS
+    };
+    let answer = taken(
+        &asked,
+        3,
+        "controller-0",
+        || Rows::Shared(Arc::new(objects.checkpoint(&store))),
+        &held(&objects, &store, &loads),
+        &generations,
+        pushed + Duration::from_millis(25),
+    )
+    .expect("the loads");
+    let [sample] = answer.loads.as_slice() else {
+        panic!("one sample: {:?}", answer.loads);
+    };
+    let load = sample.load.as_ref().expect("the report's row");
+    assert_eq!(sample.worker_id, reporting.0);
+    assert_eq!((load.running, load.queued), (2, 3));
+    assert_eq!(load.source, proto::SignalSource::Events as i32);
+
+    // Scraped and polled reports keep their own sources regardless of the version string.
+    let (scraped_id, _) = ready(&objects, &store, &url(2), "model-a");
+    let (addr1, mut polled_pushed_ver) = report(&url(1), &[(1, 1, 8)], pushed);
+    polled_pushed_ver.version = "pushed".to_owned();
+    let (addr2, mut scraped_rep) = report(&url(2), &[(0, 2, 8)], pushed);
+    scraped_rep.source = LoadReportSource::Scrape;
+    let mixed =
+        LoadSnapshot::from_loads_for_test(vec![(addr1, polled_pushed_ver), (addr2, scraped_rep)]);
+    let mixed_answer = taken(
+        &asked,
+        3,
+        "controller-0",
+        || Rows::Shared(Arc::new(objects.checkpoint(&store))),
+        &held(&objects, &store, &mixed),
+        &generations,
+        pushed + Duration::from_millis(25),
+    )
+    .expect("the loads");
+    let sources: Vec<(u64, i32)> = mixed_answer
+        .loads
+        .iter()
+        .map(|s| (s.worker_id, s.load.as_ref().expect("row").source))
+        .collect();
+    assert_eq!(
+        sources,
+        vec![
+            (reporting.0, proto::SignalSource::Poll as i32),
+            (scraped_id.0, proto::SignalSource::Scrape as i32),
+        ]
+    );
+}
+
 #[test]
 fn the_health_and_the_loads_name_the_workers_the_rows_name() {
     let store = Arc::new(MemoryStore::new());

@@ -1,8 +1,16 @@
-use super::{Named, Owed, Placement, SendOwed};
+use super::{Encoders, Named, Owed, Placement, SendOwed};
+
+/// Recycling rooms keeps both `Encoders` and `Placement` at their existing sizes.
+#[test]
+fn recycling_rooms_keeps_placement_and_encoders_at_their_sizes() {
+    assert_eq!(size_of::<Encoders>(), size_of::<usize>());
+    assert_eq!(size_of::<Placement<'static>>(), 104);
+}
 
 /// The room behind a placement's one pointer holds an encode request's
 /// encoders and the send a placement owes under no lease, in 88 bytes at
-/// the most: a placement that owes its send allocates that one room.
+/// the most: a placement that owes its send reuses that room from its
+/// thread's slot when one is free, and allocates no other.
 /// Under the feature `follower` the room holds a pointer to the tell of a
 /// placement its controller did not place, which keeps a room of its own.
 #[test]
