@@ -41,7 +41,7 @@ const HARNESS_ROUTES: [&str; 2] = ["/workers", "/readiness"];
 /// is answered and let go of only then.
 const REST_WITHIN: Duration = Duration::from_secs(5);
 /// How long one at-rest poll of the bed may take before it is treated as a
-/// stalled observation rather than letting `REST_WITHIN` expire on an old read.
+/// stalled observation rather than waiting out the rest of `REST_WITHIN`.
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
 /// The pause between two reads of the page.
 const POLL: Duration = Duration::from_millis(50);
@@ -121,9 +121,9 @@ fn rules_at_rest(read: &AtRest, holds: &[Series], sent: &BTreeMap<String, u64>) 
 }
 
 /// The findings of `rules` on the first reading that breaks none, or on the
-/// last one read before `deadline`. A failed or stalled read (including one
-/// already in flight when `deadline` fires) or a deadline reached before any
-/// reading completed returns `Err`.
+/// last one read before `deadline` when `deadline` fires between polls. A
+/// failed or stalled read, or a deadline that interrupts a pending read (or
+/// fires before any reading completed), returns `Err`.
 async fn settle<T, F: Future<Output = Result<T>>>(
     deadline: impl Future<Output = ()>,
     read: impl FnMut() -> F,
@@ -139,28 +139,23 @@ async fn settle_with<T, F: Future<Output = Result<T>>>(
     rules: impl Fn(&T) -> Vec<String>,
 ) -> Result<Vec<String>> {
     tokio::pin!(deadline);
-    let mut last = None;
+    let mut observed = false;
     loop {
         let timed = timeout(read_timeout, read());
         tokio::pin!(timed);
         let page = select! {
             biased;
             () = &mut deadline => {
-                let Some(findings) = last else {
-                    return Err(anyhow!(
+                return if observed {
+                    Err(anyhow!(
+                        "the rules could not read the bed at rest: an at-rest read did not \
+                         finish before {REST_WITHIN:?}"
+                    ))
+                } else {
+                    Err(anyhow!(
                         "the rules finished no reading at rest within {REST_WITHIN:?}: a worker's \
                          count or the metrics page did not answer"
-                    ));
-                };
-                return match (&mut timed).await {
-                    Ok(Ok(_)) => Ok(findings),
-                    Ok(Err(error)) => Err(anyhow!(
-                        "the rules could not read the bed at rest: {error:#}"
-                    )),
-                    Err(_) => Err(anyhow!(
-                        "the rules could not read the bed at rest: at-rest read did not answer \
-                         within {read_timeout:?}"
-                    )),
+                    ))
                 };
             }
             page = &mut timed => match page {
@@ -175,6 +170,7 @@ async fn settle_with<T, F: Future<Output = Result<T>>>(
                 }
             }
         };
+        observed = true;
         let findings = rules(&page);
         if findings.is_empty() {
             return Ok(findings);
@@ -182,7 +178,7 @@ async fn settle_with<T, F: Future<Output = Result<T>>>(
         select! {
             biased;
             () = &mut deadline => return Ok(findings),
-            () = sleep(POLL) => last = Some(findings),
+            () = sleep(POLL) => {}
         }
     }
 }

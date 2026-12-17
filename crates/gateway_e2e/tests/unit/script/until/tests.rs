@@ -471,3 +471,136 @@ async fn a_delayed_first_report_or_metric_response_past_within_ms_is_a_harness_e
         "delayed first metric response must be Harness, got: {err:?}"
     );
 }
+
+#[tokio::test]
+async fn a_healthy_read_crossing_within_ms_after_a_mismatch_stays_a_behavior_failure() {
+    let client = http::client().unwrap();
+
+    // 1. `until_metric`: first read ends at ~8 ms, sleep(50 ms) leaves ~4 ms, second 8 ms read crosses 62 ms.
+    let mut metric_bed = bed();
+    *metrics_of(&mut metric_bed) = format!(
+        "{}/metrics",
+        writing(page_after(
+            Duration::from_millis(8),
+            "smg_held{admission=\"gate\"} 0\n",
+        ))
+    );
+    let want_metric: Metric =
+        serde_yaml::from_str("{ name: smg_held, labels: { admission: gate }, is: 8 }").unwrap();
+    let err = until_metric(
+        &want_metric,
+        62,
+        None,
+        &mut metric_bed,
+        &client,
+        &mut JoinSet::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, Failure::Behavior(_)),
+        "healthy metric read crossing deadline after mismatch must stay Behavior, got: {err:?}"
+    );
+    assert!(
+        format!("{err:#}").contains("reads 0, where the cell expects 8"),
+        "{err:#}"
+    );
+
+    // 2. `until_reads`: same boundary crossing after a timely mismatching load read.
+    let gateway = writing(|_| {
+        std::thread::sleep(Duration::from_millis(8));
+        let body = json!({ "workers": [{
+            "url": "http://127.0.0.1:7002",
+            "engine_load": { "loads": [{ "num_running_reqs": 1, "num_waiting_reqs": 0 }] },
+        }] })
+        .to_string();
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+             connection: close\r\n\r\n{body}",
+            body.len()
+        )
+    });
+    let mut load_bed = bed();
+    *gateway_of(&mut load_bed) = gateway;
+    let want_load: LoadRead = serde_yaml::from_str("{ worker: busy, waiting: 5 }").unwrap();
+    let err = until_reads(&want_load, 62, &mut load_bed, &client, &mut JoinSet::new())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Failure::Behavior(_)),
+        "healthy load read crossing deadline after mismatch must stay Behavior, got: {err:?}"
+    );
+    assert!(
+        format!("{err:#}").contains("1 running and 0 waiting"),
+        "{err:#}"
+    );
+}
+
+#[tokio::test]
+async fn a_match_completed_after_deadline_while_draining_open_joins_is_a_harness_error() {
+    let client = http::client().unwrap();
+
+    // 1. `until_metric`: draining ready open joins exhausts the coop budget and lets another task
+    // run past `within_ms` before the read starts; the late match must not pass the step.
+    let mut open = JoinSet::new();
+    let mut handles = Vec::new();
+    for _ in 0..200 {
+        handles.push(open.spawn(async { Ok(()) }));
+    }
+    while handles.iter().any(|handle| !handle.is_finished()) {
+        tokio::task::yield_now().await;
+    }
+    let mut metric_bed = bed();
+    *metrics_of(&mut metric_bed) = format!(
+        "{}/metrics",
+        writing(page_after(
+            Duration::ZERO,
+            "smg_held{admission=\"gate\"} 8\n",
+        ))
+    );
+    let want_metric: Metric =
+        serde_yaml::from_str("{ name: smg_held, labels: { admission: gate }, is: 8 }").unwrap();
+    let mut blocker = JoinSet::new();
+    blocker.spawn(async {
+        std::thread::sleep(Duration::from_millis(80));
+    });
+    let err = until_metric(&want_metric, 40, None, &mut metric_bed, &client, &mut open)
+        .await
+        .expect_err("metric read completing past deadline must not pass the step");
+    blocker.join_next().await;
+    assert!(
+        matches!(err, Failure::Harness(_)),
+        "late metric match after draining open joins must be Harness, got: {err:?}"
+    );
+
+    // 2. `until_reads`: same late match after draining ready open joins.
+    let mut open = JoinSet::new();
+    let mut handles = Vec::new();
+    for _ in 0..200 {
+        handles.push(open.spawn(async { Ok(()) }));
+    }
+    while handles.iter().any(|handle| !handle.is_finished()) {
+        tokio::task::yield_now().await;
+    }
+    let gateway = serving(|_| {
+        json!({ "workers": [{
+            "url": "http://127.0.0.1:7002",
+            "engine_load": { "loads": [{ "num_running_reqs": 1, "num_waiting_reqs": 5 }] },
+        }] })
+    });
+    let mut load_bed = bed();
+    *gateway_of(&mut load_bed) = gateway;
+    let want_load: LoadRead = serde_yaml::from_str("{ worker: busy, waiting: 5 }").unwrap();
+    let mut blocker = JoinSet::new();
+    blocker.spawn(async {
+        std::thread::sleep(Duration::from_millis(80));
+    });
+    let err = until_reads(&want_load, 40, &mut load_bed, &client, &mut open)
+        .await
+        .expect_err("load read completing past deadline must not pass the step");
+    blocker.join_next().await;
+    assert!(
+        matches!(err, Failure::Harness(_)),
+        "late load match after draining open joins must be Harness, got: {err:?}"
+    );
+}

@@ -192,7 +192,8 @@ async fn a_page_that_comes_after_the_deadline_is_not_read() {
     let breaking = vec![sample(HELD, &[("admission", "gate")], 1.0)];
     let deadline = Notify::new();
     let mut reads = 0;
-    // The second read passes the deadline, then answers a clean page.
+    // The second read passes the deadline before answering a clean page; the
+    // deadline interrupts it as a harness error instead of accepting the late page.
     let read = || {
         reads += 1;
         let late = reads > 1;
@@ -207,8 +208,14 @@ async fn a_page_that_comes_after_the_deadline_is_not_read() {
         }
     };
     let rules = |page: &Vec<Sample>| nothing_held(page, &[]);
-    let findings = settle(deadline.notified(), read, rules).await.unwrap();
-    assert_eq!(findings, nothing_held(&breaking, &[]));
+    let error = format!(
+        "{:#}",
+        settle(deadline.notified(), read, rules).await.unwrap_err()
+    );
+    assert!(
+        error.contains("an at-rest read did not finish before"),
+        "{error}"
+    );
     let never = || pending::<Result<Vec<Sample>>>();
     let error = format!("{:#}", settle(ready(()), never, rules).await.unwrap_err());
     assert!(
@@ -231,7 +238,7 @@ async fn a_stalled_final_read_interrupted_by_deadline_is_an_error_not_old_findin
     let breaking = vec![sample(HELD, &[("admission", "gate")], 1.0)];
     let rules = |page: &Vec<Sample>| nothing_held(page, &[]);
 
-    // 1. A stalled read interrupted by the deadline hits `read_timeout` and returns Err.
+    // 1. A stalled read interrupted by the deadline returns Err immediately.
     let deadline = Notify::new();
     let mut reads = 0;
     let stalled_read = || {
@@ -260,41 +267,32 @@ async fn a_stalled_final_read_interrupted_by_deadline_is_an_error_not_old_findin
         .expect_err("stalled read interrupted by deadline must return Err, not old findings")
     );
     assert!(
-        error.contains("at-rest read did not answer within"),
+        error.contains("an at-rest read did not finish before"),
         "{error}"
     );
 
-    // 2. A failing read interrupted by the deadline returns Err rather than old findings.
-    let deadline = Notify::new();
+    // 2. A read that stalls before the deadline still hits `read_timeout`.
     let mut reads = 0;
-    let failing_read = || {
+    let timed_out_read = || {
         reads += 1;
         let second = reads > 1;
         let page = breaking.clone();
-        let deadline = &deadline;
         async move {
             if second {
-                deadline.notify_one();
-                yield_now().await;
-                return Err(anyhow!("connection refused"));
+                return pending::<Result<Vec<Sample>>>().await;
             }
             Ok(page)
         }
     };
     let error = format!(
         "{:#}",
-        settle_with(
-            deadline.notified(),
-            Duration::from_millis(80),
-            failing_read,
-            rules,
-        )
-        .await
-        .expect_err("failing read interrupted by deadline must return Err")
+        settle_with(pending(), Duration::from_millis(80), timed_out_read, rules,)
+            .await
+            .expect_err("stalled read must hit read_timeout and return Err")
     );
-    assert_eq!(
-        error,
-        "the rules could not read the bed at rest: connection refused"
+    assert!(
+        error.contains("at-rest read did not answer within"),
+        "{error}"
     );
 
     // 3. A deadline reached between polls (during `POLL`) returns the last findings as Ok.
@@ -320,6 +318,46 @@ async fn a_stalled_final_read_interrupted_by_deadline_is_an_error_not_old_findin
     .unwrap();
     assert_eq!(findings, nothing_held(&breaking, &[]));
     assert_eq!(reads, 1);
+}
+
+#[tokio::test]
+async fn a_pending_read_interrupted_by_deadline_stops_at_deadline_without_waiting_for_read_timeout()
+{
+    let breaking = vec![sample(HELD, &[("admission", "gate")], 1.0)];
+    let rules = |page: &Vec<Sample>| nothing_held(page, &[]);
+    let mut reads = 0;
+    let stalled_second = || {
+        reads += 1;
+        let second = reads > 1;
+        let page = breaking.clone();
+        async move {
+            if second {
+                return pending::<Result<Vec<Sample>>>().await;
+            }
+            Ok(page)
+        }
+    };
+    let start = std::time::Instant::now();
+    let error = format!(
+        "{:#}",
+        settle_with(
+            sleep(Duration::from_millis(80)),
+            Duration::from_secs(2),
+            stalled_second,
+            rules,
+        )
+        .await
+        .expect_err("stalled read interrupted by deadline must return Err")
+    );
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "deadline interrupted a pending read but settle waited {elapsed:?} past deadline: {error}"
+    );
+    assert!(
+        error.contains("the rules could not read the bed at rest"),
+        "{error}"
+    );
 }
 
 #[test]

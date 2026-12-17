@@ -313,3 +313,86 @@ async fn a_stalled_worker_count_read_after_an_initial_poll_is_a_harness_error() 
         "stalled worker count read after initial poll must be Harness, got: {err:?}"
     );
 }
+
+#[tokio::test]
+async fn until_counted_handles_boundary_reads_and_late_matches_after_open_joins() {
+    let client = http::client().unwrap();
+
+    // 1. A healthy worker-count read crossing the deadline after a timely mismatch stays Behavior.
+    let slow_zero = writing(|_| {
+        std::thread::sleep(Duration::from_millis(8));
+        let body = json!({ "workers": [{ "worker": "http:7002", "requests": 0 }] }).to_string();
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+             connection: close\r\n\r\n{body}",
+            body.len()
+        )
+    });
+    let mut bed_miss = bed();
+    with_admin(&mut bed_miss, "busy", &slow_zero, "http:7002");
+    with_admin(
+        &mut bed_miss,
+        "idle",
+        &serving(|_| json!({ "workers": [{ "worker": "http:7001", "requests": 0 }] })),
+        "http:7001",
+    );
+    let err = until_counted_within(
+        &mut bed_miss,
+        &client,
+        &mut JoinSet::new(),
+        None,
+        1,
+        1,
+        Duration::from_millis(62),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, Failure::Behavior(_)),
+        "healthy count read crossing deadline after mismatch must stay Behavior, got: {err:?}"
+    );
+
+    // 2. A matching worker count completed after the deadline while draining ready open joins
+    // must return Harness rather than passing the step.
+    let mut open = JoinSet::new();
+    let mut handles = Vec::new();
+    for _ in 0..200 {
+        handles.push(open.spawn(async { Ok(()) }));
+    }
+    while handles.iter().any(|handle| !handle.is_finished()) {
+        tokio::task::yield_now().await;
+    }
+    let mut bed_hit = bed();
+    with_admin(
+        &mut bed_hit,
+        "busy",
+        &serving(|_| json!({ "workers": [{ "worker": "http:7002", "requests": 1 }] })),
+        "http:7002",
+    );
+    with_admin(
+        &mut bed_hit,
+        "idle",
+        &serving(|_| json!({ "workers": [{ "worker": "http:7001", "requests": 0 }] })),
+        "http:7001",
+    );
+    let mut blocker = JoinSet::new();
+    blocker.spawn(async {
+        std::thread::sleep(Duration::from_millis(80));
+    });
+    let err = until_counted_within(
+        &mut bed_hit,
+        &client,
+        &mut open,
+        None,
+        1,
+        1,
+        Duration::from_millis(40),
+    )
+    .await
+    .expect_err("count read completing past deadline must not pass the step");
+    blocker.join_next().await;
+    assert!(
+        matches!(err, Failure::Harness(_)),
+        "late count match after draining open joins must be Harness, got: {err:?}"
+    );
+}

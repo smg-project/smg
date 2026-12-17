@@ -160,16 +160,24 @@ async fn until_counted(
     at_least: u64,
     sent: u64,
 ) -> Result<(), Failure> {
-    let deadline = Instant::now() + COUNT_TIMEOUT;
+    until_counted_within(bed, client, open, to, at_least, sent, COUNT_TIMEOUT).await
+}
+
+async fn until_counted_within(
+    bed: &mut Bed,
+    client: &Client,
+    open: &mut JoinSet<Result<(), Failure>>,
+    to: Option<&str>,
+    at_least: u64,
+    sent: u64,
+    within: Duration,
+) -> Result<(), Failure> {
+    let deadline = tokio::time::Instant::now() + within;
+    let mut observed = false;
     loop {
         // A failure read with the count fails the step, though the count was reached.
-        let count = observe(
-            open,
-            "reading worker counts",
-            deadline,
-            counted(bed, client, to),
-        )
-        .await?;
+        let count = observe(open, "reading worker counts", counted(bed, client, to)).await?;
+        let in_time = tokio::time::Instant::now() < deadline;
         let mut failed = Ok(());
         while let Some(ended) = open.try_join_next() {
             let ended = ended
@@ -179,22 +187,36 @@ async fn until_counted(
         }
         failed?;
         if count >= at_least {
-            return Ok(());
+            if in_time {
+                return Ok(());
+            }
+            return Err(Failure::Harness(anyhow!(
+                "worker counts reached {count} only on a read that ended after {within:?}"
+            )));
         }
         bed.all_alive().map_err(Failure::Harness)?;
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        if !in_time {
+            if observed {
+                break;
+            }
+            return Err(Failure::Harness(anyhow!(
+                "no worker count read finished within {within:?}"
+            )));
+        }
+        observed = true;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             break;
         }
         beside_open(open, sleep(POLL.min(remaining))).await?;
-        if Instant::now() >= deadline {
+        if tokio::time::Instant::now() >= deadline {
             break;
         }
     }
     let error = anyhow!(
         "within {} s {} did not count the {sent} open requests of the step: a worker counts \
          generation requests alone, and one that the gateway holds back reaches none",
-        COUNT_TIMEOUT.as_secs(),
+        within.as_secs(),
         to.map_or_else(|| "the workers".to_string(), |name| format!("`{name}`"))
     );
     if to.is_none() {
