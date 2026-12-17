@@ -27,9 +27,14 @@ mod routing_key_override;
 mod short_rings;
 
 /// The settings of a gateway that sets none, as its configuration
-/// defaults them. The document they mean is the `random` preset.
+/// defaults them, with no overload threshold: the document they mean is the
+/// `random` preset, with no load limit. The overload cases state theirs.
 fn defaults() -> RoutingSettings {
-    RoutingSettings::default()
+    RoutingSettings {
+        worker_overload_waiting_requests: None,
+        worker_overload_token_usage: None,
+        ..RoutingSettings::default()
+    }
 }
 
 /// The stock catalog's word, as a case hands it to the settings' writer:
@@ -69,8 +74,25 @@ fn cache_aware(
 
 /// The check a gateway passes a document through before it runs it, with
 /// the header a gateway keeps to itself denied to the view.
+/// The document as a host checks it. A build without the engine in process
+/// refuses every admission as not in it, and the load limits the overload
+/// settings write are an admission's: there the document is refused for that
+/// alone, and is checked again with no admission.
 fn validated(document: &PolicySpec) -> Result<AppliedSpec, SpecError> {
-    AppliedSpec::validate_with(document, &["x-smg-tenant-id"])
+    let checked = AppliedSpec::validate_with(document, &["x-smg-tenant-id"]);
+    if cfg!(feature = "in-process") || document.admissions.is_empty() {
+        return checked;
+    }
+    assert!(
+        matches!(&checked, Err(SpecError::NotInBuild { path, .. }) if path.contains("admission")),
+        "an admission is not in this build: {checked:?}"
+    );
+    let mut plain = document.clone();
+    plain.admissions.clear();
+    for binding in &mut plain.bindings {
+        binding.admission = None;
+    }
+    AppliedSpec::validate_with(&plain, &["x-smg-tenant-id"])
 }
 
 fn config(policy: PolicySettings) -> RoutingSettings {
@@ -120,7 +142,17 @@ fn at_flag_defaults(name: &str) -> PolicySettings {
 }
 
 fn preset(name: &str) -> PolicySpec {
-    PolicySpec::preset(name).expect("a preset of this build")
+    without_thresholds(PolicySpec::preset(name).expect("a preset of this build"))
+}
+
+fn without_thresholds(mut document: PolicySpec) -> PolicySpec {
+    for binding in &mut document.bindings {
+        binding.overload = Some(OverloadSpec {
+            enabled: false,
+            ..OverloadSpec::default()
+        });
+    }
+    document
 }
 
 /// A document with places of its JSON form written over.
@@ -149,10 +181,10 @@ fn an_encode_side_with_no_policy_is_placed_by_consistent_hashing() {
     };
     assert_eq!(
         encode_pair.policy_document(),
-        Ok(
+        Ok(without_thresholds(
             PolicySpec::epd_presets("consistent_hashing", "round_robin", "random")
                 .expect("the encode pair's presets")
-        ),
+        )),
     );
 }
 
@@ -541,7 +573,7 @@ fn with_single(mut pairs: PolicySpec, single: PolicySpec) -> PolicySpec {
     pairs.profiles.extend(single.profiles);
     pairs.sessions.extend(single.sessions);
     pairs.bindings.extend(single.bindings);
-    pairs
+    without_thresholds(pairs)
 }
 
 /// A gateway of one router and the encode mode plan no third side of
@@ -818,8 +850,10 @@ fn the_manual_policy_on_both_sides_of_a_pair_runs_under_three_sides() {
         mode: encode_mode(None, manual()),
         ..config(PolicySettings::RoundRobin)
     };
-    let mut own = PolicySpec::epd_presets("consistent_hashing", "manual", "manual")
-        .expect("the mode's presets");
+    let mut own = without_thresholds(
+        PolicySpec::epd_presets("consistent_hashing", "manual", "manual")
+            .expect("the mode's presets"),
+    );
     own.bindings[0].sessions = Some("manual".into());
     own.set_rule(0, rule.clone());
     assert_eq!(one_router.policy_document().as_ref(), Ok(&own));
@@ -1054,10 +1088,15 @@ fn the_encode_mode_of_many_routers_binds_a_single_request_behind_its_sides() {
         json!([
             {
                 "match": { "model": "*" },
+                "overload": { "enabled": false, "shed_when_all_vetoed": false },
                 "plan": "epd",
                 "profile": { "decode": "decode", "encode": "encode", "prefill": "prefill" },
             },
-            { "match": { "model": "*" }, "profile": "round_robin" },
+            {
+                "match": { "model": "*" },
+                "overload": { "enabled": false, "shed_when_all_vetoed": false },
+                "profile": "round_robin",
+            },
         ]),
     );
     let applied = validated(&document).expect("the controller takes the document");
