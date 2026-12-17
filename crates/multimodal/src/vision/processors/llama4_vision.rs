@@ -1733,75 +1733,138 @@ mod tests {
         assert_eq_two_pass(&[&good, &empty_w], "empty_last");
     }
 
-    /// Pins `tile_blocks` margin clearing on dirty `0xA5` pooled buffers across
-    /// every partial shape (width, height, both, by 1 px, by all-but-1, and beyond).
+    /// Pins `clear_tile_margin` directly on sentinel-filled buffers and `tile_blocks`
+    /// across small intra-canvas reuse and isolated dirty pooled 336-px canvases.
     #[test]
     fn every_partial_tile_clears_only_its_margin_on_dirty_buffers() {
-        let check_canvas =
-            |tile: usize, (rows, cols): (usize, usize), width: usize, height: usize| {
-                // Seed the thread's pool with a dirty 0xA5 tile buffer.
+        // Direct unit check on sentinel-filled buffers: deterministic in debug and release
+        // for every `(inside, filled)` in `0..=tile` (including empty tiles and 1-px edges).
+        let check_margin = |tile: usize, inside: usize, filled: usize| {
+            let block = tile * tile;
+            let mut buf = vec![0xA5u8; 3 * block];
+            for ch in 0..3 {
+                for y in 0..filled {
+                    for x in 0..inside {
+                        buf[ch * block + y * tile + x] =
+                            ((ch * 31 + y * 7 + x * 3) % 250 + 1) as u8;
+                    }
+                }
+            }
+            clear_tile_margin(&mut buf, tile, inside, filled);
+            for ch in 0..3 {
+                for y in 0..tile {
+                    for x in 0..tile {
+                        let want = if inside > 0 && filled > 0 && x < inside && y < filled {
+                            ((ch * 31 + y * 7 + x * 3) % 250 + 1) as u8
+                        } else {
+                            0
+                        };
+                        assert_eq!(
+                            buf[ch * block + y * tile + x],
+                            want,
+                            "clear_tile_margin tile={tile} inside={inside} filled={filled} ({x},{y}) ch={ch}"
+                        );
+                    }
+                }
+            }
+        };
+        for tile in [1usize, 3, 16] {
+            for inside in 0..=tile {
+                for filled in 0..=tile {
+                    check_margin(tile, inside, filled);
+                }
+            }
+        }
+        for (inside, filled) in [
+            (0, 0),
+            (0, 336),
+            (336, 0),
+            (1, 336),
+            (335, 336),
+            (336, 1),
+            (336, 335),
+            (1, 1),
+            (335, 335),
+            (336, 336),
+        ] {
+            check_margin(336, inside, filled);
+        }
+
+        let check_canvas = |tile: usize,
+                            (rows, cols): (usize, usize),
+                            width: usize,
+                            height: usize,
+                            seed_pool: bool| {
+            if seed_pool {
+                // Seed the isolated test pool with a dirty 0xA5 336-px tile buffer (>=256 KiB).
                 let mut dirty = buffer_pool::take(3 * tile * tile);
                 dirty.fill(0xA5);
                 buffer_pool::recycle(dirty);
-
-                let rgb: Vec<u8> = (0..width * height * 3)
-                    .map(|i| ((i * 37 + 13) % 251 + 1) as u8)
-                    .collect();
-                let mut got = Vec::with_capacity(rows * cols * 3 * tile * tile);
-                tile_blocks(&rgb, (width, height), (rows, cols), tile, |_, bytes| {
-                    got.extend_from_slice(bytes);
-                });
-                let block = tile * tile;
-                assert_eq!(got.len(), rows * cols * 3 * block);
-                for ty in 0..rows {
-                    for tx in 0..cols {
-                        let base = (ty * cols + tx) * 3 * block;
-                        for y in 0..tile {
-                            let py = ty * tile + y;
-                            for x in 0..tile {
-                                let px = tx * tile + x;
-                                let want = if px < width && py < height {
-                                    let at = (py * width + px) * 3;
-                                    [rgb[at], rgb[at + 1], rgb[at + 2]]
-                                } else {
-                                    [0, 0, 0]
-                                };
-                                for (ch, w) in want.into_iter().enumerate() {
-                                    let actual = got[base + ch * block + y * tile + x];
-                                    assert_eq!(
+            }
+            let rgb: Vec<u8> = (0..width * height * 3)
+                .map(|i| ((i * 37 + 13) % 251 + 1) as u8)
+                .collect();
+            let mut got = Vec::with_capacity(rows * cols * 3 * tile * tile);
+            tile_blocks(&rgb, (width, height), (rows, cols), tile, |_, bytes| {
+                got.extend_from_slice(bytes);
+            });
+            let block = tile * tile;
+            assert_eq!(got.len(), rows * cols * 3 * block);
+            for ty in 0..rows {
+                for tx in 0..cols {
+                    let base = (ty * cols + tx) * 3 * block;
+                    for y in 0..tile {
+                        let py = ty * tile + y;
+                        for x in 0..tile {
+                            let px = tx * tile + x;
+                            let want = if px < width && py < height {
+                                let at = (py * width + px) * 3;
+                                [rgb[at], rgb[at + 1], rgb[at + 2]]
+                            } else {
+                                [0, 0, 0]
+                            };
+                            for (ch, w) in want.into_iter().enumerate() {
+                                let actual = got[base + ch * block + y * tile + x];
+                                assert_eq!(
                                     actual, w,
                                     "tile={tile} {width}x{height} ({tx},{ty}) ({x},{y}) ch={ch}"
                                 );
-                                }
                             }
                         }
                     }
                 }
-            };
+            }
+        };
 
+        // Small tiles (<256 KiB pool floor) are unpooled; dirt comes from earlier tiles
+        // in the same 3x3 canvas reusing the tile buffer.
         for tile in [3usize, 16] {
             let side = 3 * tile;
             for width in 0..=side {
                 for height in 0..=side {
-                    check_canvas(tile, (3, 3), width, height);
+                    check_canvas(tile, (3, 3), width, height, false);
                 }
             }
         }
-        // 336-px tile: short by 1 or 335 px, width/height/both, whole, beyond.
-        for (grid, w, h) in [
-            ((1, 1), 336, 336),
-            ((1, 1), 335, 336),
-            ((1, 1), 1, 336),
-            ((1, 1), 336, 335),
-            ((1, 1), 336, 1),
-            ((1, 1), 335, 335),
-            ((1, 1), 1, 1),
-            ((2, 2), 672, 504),
-            ((2, 2), 500, 672),
-            ((2, 2), 335, 335),
-            ((2, 2), 0, 0),
-        ] {
-            check_canvas(336, grid, w, h);
-        }
+        // 336-px tiles (338,688 B >= 256 KiB) run under an isolated test pool so
+        // parallel tests cannot steal the seeded 0xA5 buffer.
+        static TEST_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
+        buffer_pool::with_pool(&TEST_POOL, || {
+            for (grid, w, h) in [
+                ((1, 1), 336, 336),
+                ((1, 1), 335, 336),
+                ((1, 1), 1, 336),
+                ((1, 1), 336, 335),
+                ((1, 1), 336, 1),
+                ((1, 1), 335, 335),
+                ((1, 1), 1, 1),
+                ((2, 2), 672, 504),
+                ((2, 2), 500, 672),
+                ((2, 2), 335, 335),
+                ((2, 2), 0, 0),
+            ] {
+                check_canvas(336, grid, w, h, true);
+            }
+        });
     }
 }
