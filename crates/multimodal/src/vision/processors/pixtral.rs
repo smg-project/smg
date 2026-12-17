@@ -320,6 +320,15 @@ impl PixtralProcessor {
         {
             return None;
         }
+        // On a multi-image batch, `write_same_size_wire` holds the whole batch
+        // wire live while converting/resizing `images[1..]`, whereas the
+        // two-pass road holds only the smaller byte planes (`B * 3 * H * W`)
+        // during conversion and allocates the wire behind it. Decline to the
+        // two-pass road whenever any trailing image's RGB conversion + resize
+        // scratch exceeds `B * 3 * H * W` so one-pass peak never exceeds `main`.
+        if batch_tail_exceeds_planes(images, max_height, max_width) {
+            return None;
+        }
         Some(self.write_same_size_wire(images, (max_height, max_width), dtype))
     }
 
@@ -555,6 +564,33 @@ impl PixtralProcessor {
                 .into_raw(),
         ))
     }
+}
+
+/// Returns `true` when `images.len() >= 2` and some trailing image (`images[1..]`)
+/// has a source RGB conversion + resize peak larger than the batch's planar byte
+/// budget (`images.len() * 3 * height * width`). Declining such batches to the
+/// two-pass road keeps one-pass peak memory at or below `main` (`wire_cap +
+/// tail_peak <= wire_cap + planes_cap <= main_peak`).
+fn batch_tail_exceeds_planes(images: &[&DynamicImage], height: usize, width: usize) -> bool {
+    if images.len() < 2 {
+        return false;
+    }
+    let plane_bytes = height.saturating_mul(width).saturating_mul(3);
+    let batch_planes = images.len().saturating_mul(plane_bytes);
+    images[1..].iter().any(|image| {
+        let (w, h) = (image.width() as usize, image.height() as usize);
+        let conv = if matches!(image, DynamicImage::ImageRgb8(_)) {
+            0
+        } else {
+            w.saturating_mul(h).saturating_mul(3)
+        };
+        let resize = if (w, h) == (width, height) {
+            0
+        } else {
+            plane_bytes.saturating_add(w.saturating_mul(3).saturating_mul(64))
+        };
+        conv.saturating_add(resize) > batch_planes
+    })
 }
 
 /// Interleaved RGB bytes as their R, G and B planes back to back in `planes`.
