@@ -29,12 +29,11 @@ impl PeriodicTask {
             let interval = Duration::from_secs(interval_secs);
 
             loop {
-                // One timed wait per interval: the thread parks until the deadline. A
-                // shutdown stores the flag and unparks it (an unpark before the park
-                // leaves the token, so the park returns at once); a spurious wake-up
-                // parks again for what is left of the interval. An interval the clock
-                // cannot reach (the configuration does not bound it) has no deadline:
-                // the thread parks until shutdown and the task never runs, as before.
+                // One timed wait per interval. Shutdown stores the flag and unparks (an unpark
+                // before the park leaves a token, so the park returns at once); a spurious
+                // wake-up parks again for the rest of the interval. An interval the clock
+                // cannot reach (the configuration does not bound it) has no deadline: the
+                // thread parks until shutdown and the task never runs.
                 let deadline = Instant::now().checked_add(interval);
                 loop {
                     if shutdown_clone.load(Ordering::Acquire) {
@@ -72,11 +71,10 @@ impl Drop for PeriodicTask {
         if let Some(handle) = self.handle.take() {
             // The thread may be parked until its deadline: the unpark ends the wait now.
             handle.thread().unpark();
-            // A task closure that (transitively) owns its own PeriodicTask —
-            // e.g. by holding the last Arc to the struct storing it — would
-            // run this drop on the task's own thread; joining would deadlock
-            // (or error) on self-join. Detach instead: the shutdown flag is
-            // already set, so the thread exits right after this drop returns.
+            // A task closure that (transitively) owns its own PeriodicTask, e.g. via the last
+            // Arc to the struct storing it, runs this drop on the task's own thread, where a
+            // self-join would deadlock or error. Detach: the flag is set, so the thread exits
+            // once this drop returns.
             if handle.thread().id() == thread::current().id() {
                 debug!(
                     "{} dropped from its own thread; detaching instead of self-joining",
@@ -107,11 +105,8 @@ mod tests {
             counter_clone.fetch_add(1, Ordering::SeqCst);
         });
 
-        // Wait for at least one execution
         thread::sleep(Duration::from_millis(1200));
         assert!(counter.load(Ordering::SeqCst) >= 1);
-
-        // Task will be stopped on drop
     }
 
     /// Drops `task` on a helper thread and waits for the drop under a bound
@@ -137,9 +132,8 @@ mod tests {
         assert_the_drop_returns(task);
     }
 
-    /// An interval the clock cannot reach never fires and never panics: the task
-    /// thread parks until shutdown, and the drop wakes it. The thread has no
-    /// deadline, so the drop returning is the proof.
+    /// An interval the clock cannot reach never fires and never panics: the thread has no
+    /// deadline and parks until the drop wakes it, so the drop returning is the proof.
     #[test]
     fn test_periodic_task_with_an_unreachable_interval_parks_until_shutdown() {
         let counter = Arc::new(AtomicUsize::new(0));
@@ -155,10 +149,8 @@ mod tests {
         assert_eq!(counter.load(Ordering::SeqCst), 0);
     }
 
-    /// The wait form's cost is its wake-ups: a parked thread wakes once per
-    /// interval (plus the one at shutdown), where the 100 ms slice form woke ten
-    /// times a second. Every wake-up of a sleeping thread is one voluntary
-    /// context switch in the task thread's own scheduler counters.
+    /// A parked thread wakes once per interval (plus once at shutdown). Each wake-up is one
+    /// voluntary context switch in the task thread's own scheduler counters.
     #[cfg(target_os = "linux")]
     #[test]
     fn test_periodic_task_wakes_once_per_interval() {
@@ -176,7 +168,6 @@ mod tests {
             }
         });
 
-        // The first run records the task thread's directory.
         let start = Instant::now();
         let dir = loop {
             if let Some(d) = task_dir.lock().unwrap().clone() {
@@ -202,7 +193,7 @@ mod tests {
         thread::sleep(Duration::from_millis(2500));
         let wake_ups = switches() - before;
 
-        // Two or three interval wake-ups in 2.5 s; the slice form made about 25.
+        // Two or three interval wake-ups in 2.5 s.
         assert!(
             wake_ups <= 6,
             "the task thread woke {wake_ups} times in 2.5 s"
