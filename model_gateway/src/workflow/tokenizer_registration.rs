@@ -1,7 +1,7 @@
 //! Startup, worker registration and API requests should use this workflow so validation,
 //! deduplication and caching agree.
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use dashmap::DashMap;
@@ -513,8 +513,9 @@ fn try_load_multimodal_config(tokenizer_dir: &std::path::Path) -> Option<Multimo
     ))
 }
 
-/// Lists the model's ready gRPC workers, then its pending ones. A newly
-/// registered worker can serve its tokenizer before health checks promote it.
+/// Lists the model's ready gRPC workers, then its pending ones, deduplicated by engine `base_url`
+/// (all DP ranks of one engine dial the same address with a rankless `GetTokenizer` request).
+/// A newly registered worker can serve its tokenizer before health checks promote it.
 fn tokenizer_workers(registry: &WorkerRegistry, model_id: &str) -> Vec<Arc<dyn Worker>> {
     let mut ready = Vec::new();
     let mut pending = Vec::new();
@@ -529,6 +530,8 @@ fn tokenizer_workers(registry: &WorkerRegistry, model_id: &str) -> Vec<Arc<dyn W
         }
     }
     ready.extend(pending);
+    let mut seen_base_urls = HashSet::new();
+    ready.retain(|worker| seen_base_urls.insert(worker.base_url().to_owned()));
     ready
 }
 
