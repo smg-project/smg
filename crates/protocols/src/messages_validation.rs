@@ -6,7 +6,8 @@
 //! - unknown top-level fields and `rid` (forwarded to the engine);
 //! - a `system` role inside `messages` (kept in place for the clients that send one);
 //! - the vendor's model-specific couplings of thinking with `temperature` or a forced
-//!   `tool_choice` (a served model may take both), and the per-model output-token cap.
+//!   `tool_choice` (a served model may take both);
+//! - the per-model output-token cap.
 //!
 //! The rules that read the request's betas beside its body (`thinking.budget_tokens` under
 //! `max_tokens` unless the interleaved-thinking beta is named; `thread` only with the
@@ -102,8 +103,8 @@ fn validate_thread_beta(
     }
 }
 
-/// `temperature` takes 0 to 1; `top_p` 0 (exclusive) to 1; `top_k` 1 to `i32::MAX`: the bounds the
-/// Chat and Responses requests apply ([`crate::sampling_params::validate_top_p_value`],
+/// `temperature` takes the public API's range, 0 to 1; `top_p` 0 (exclusive) to 1 and `top_k` 1 to
+/// `i32::MAX`, the Chat and Responses bounds ([`crate::sampling_params::validate_top_p_value`],
 /// [`crate::sampling_params::validate_top_k_value`]); the module header gives the reason. The
 /// `top_p` lower bound is judged on the `f32` the engines' wires carry (a positive value below the
 /// smallest `f32` would arrive as zero), the `top_k` ceiling on `i32` (a larger value would wrap
