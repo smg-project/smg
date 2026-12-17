@@ -1549,7 +1549,7 @@ async fn rank_width_a_cold_joiner_cannot_supply_token_usage() {
 
 #[tokio::test]
 async fn rank_width_a_swap_keeps_missing_and_corrected_usage_distinct() {
-    for measured in [true, false] {
+    for (measured, replay) in [(true, true), (false, true), (true, false)] {
         let (monitor, w) = rank_monitor("grpc://swap-correction:9000");
         let t = Instant::now();
         let at = |ms| t + Duration::from_millis(ms);
@@ -1576,15 +1576,17 @@ async fn rank_width_a_swap_keeps_missing_and_corrected_usage_distinct() {
         assert!(row.kept.contains(LoadTelemetry::USED_TOKENS));
         assert_eq!(row.kept_used_tokens_age_ms, measured.then_some(6));
         let mut late = rank_push(2, 16).used_tokens(900);
-        // This sample predates the swap reply even with the transport margin.
-        late.age = Duration::from_millis(34);
-        monitor.apply_pushed_load(&w, 0, &late, at(1074));
-        monitor.flush_pushed();
-        let report = published_report(&monitor, w.url());
-        assert_eq!(
-            report.loads[0].kept_used_tokens_age_ms,
-            measured.then_some(6)
-        );
+        if replay {
+            // This sample predates the swap reply even with the transport margin.
+            late.age = Duration::from_millis(34);
+            monitor.apply_pushed_load(&w, 0, &late, at(1074));
+            monitor.flush_pushed();
+            let report = published_report(&monitor, w.url());
+            assert_eq!(
+                report.loads[0].kept_used_tokens_age_ms,
+                measured.then_some(6)
+            );
+        }
         late.age = Duration::from_millis(9);
         monitor.apply_pushed_load(&w, 0, &late, at(1075));
         monitor.flush_pushed();
@@ -1595,6 +1597,13 @@ async fn rank_width_a_swap_keeps_missing_and_corrected_usage_distinct() {
         assert_eq!(row.kept_used_tokens_age_ms, Some(2));
         assert_eq!(row.sampled_at, Some(at(1048)));
         assert_ne!(row.max_running_requests, 16);
+        let mut reply = poll_response(&[(0, 0), (2, 0)], 2, false);
+        reply.loads[0].num_waiting_reqs = 8;
+        polled_between(&monitor, &w, (at(1070), at(1100)), reply);
+        assert_eq!(
+            published_report(&monitor, w.url()).loads[0].num_waiting_reqs,
+            8
+        );
     }
 }
 
@@ -2270,4 +2279,43 @@ async fn rank_width_a_failed_initial_poll_cannot_supply_an_idle_peer() {
         }),
     );
     assert!(w.is_overloaded());
+}
+
+#[tokio::test]
+async fn rank_width_an_unverified_pinned_poll_and_its_stream_copy_vote_once() {
+    let clears = Arc::new(AtomicUsize::new(0));
+    let (monitor, _) = counting_monitor_for(
+        clears.clone(),
+        Arc::new(AtomicUsize::new(1)),
+        ConnectionMode::Zmq,
+    );
+    let w: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("tcp://localhost:31006")
+            .connection_mode(ConnectionMode::Zmq)
+            .dp_config(1, 2)
+            .overload_defaults(OverloadThresholds {
+                waiting_requests: Some(8),
+                token_usage: None,
+            })
+            .build(),
+    );
+    w.set_status(WorkerStatus::Ready);
+    monitor.worker_registry.register(w.clone()).unwrap();
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    let mut poll = poll_response(&[(1, 0)], 1, true);
+    poll.loads[0].sampled_at = Some(t);
+    publish_native(&monitor, &w, at(10), 1, Some(poll));
+    assert_eq!(clears.load(Ordering::Relaxed), 1);
+    monitor.apply_load_observation(
+        &w,
+        1,
+        &rank_push(2, 4).with_requests(0, 0),
+        at(40),
+        Some(LoadObservation {
+            sampled_at: t,
+            revision: 0,
+        }),
+    );
+    assert_eq!(clears.load(Ordering::Relaxed), 1);
 }
