@@ -1,16 +1,6 @@
-//! Rate-limit engine.
-//!
-//! Holds typed `RateLimitState` per key, matching the EpochMaxWins CRDT
-//! directly: each key is either `Live(shard)` carrying a live-points frontier
-//! plus an optional tombstone boundary, or `Tombstone(version)` past which
-//! dominated inserts are suppressed.
-//!
-//! State owned by this engine:
-//! - `entries: DashMap<String, ShardEntry>` — typed per-key state. Same-key
-//!   writes serialise via DashMap's `entry` API (per-shard lock).
-//! - `log: OpLogKeeper` — the gossip-visible operation log with its counter
-//! - shared `LamportClock` (per node, cloned from `CrdtOrMap`)
-//! - `generation: AtomicU64` — mutation counter for change-detection callers
+//! EpochMaxWins keeps a frontier of live points with an optional tombstone boundary,
+//! or just a tombstone. Points at or below the boundary are suppressed.
+//! DashMap's shard lock serializes writes to the same entry.
 
 use std::{
     sync::{
@@ -35,18 +25,13 @@ use crate::crdt_kv::{
 
 struct ShardEntry {
     state: RateLimitState,
-    /// Local-clock moment the entry's current tombstone version was first
-    /// observed. `None` for live entries. Used by `gc_tombstones`; on a
-    /// tombstone -> tombstone transition this is refreshed when the version
-    /// advances and preserved when an older dominated remove arrives.
+    /// Local time when this tombstone version was first seen, or `None` while live.
     tombstoned_at: Option<Instant>,
 }
 
 pub(crate) struct RateLimitEngine {
     entries: Arc<DashMap<String, ShardEntry>>,
     log: OpLogKeeper,
-    // Shared per-node Lamport clock — same Arc held by the router and every
-    // other engine. See the equivalent note in `engine::lww`.
     clock: Arc<LamportClock>,
     replica_id: ReplicaId,
     generation: AtomicU64,
@@ -63,20 +48,14 @@ impl RateLimitEngine {
         }
     }
 
-    /// A local write's op: appended, and past the keeper's trigger the log
-    /// is compacted per EpochMaxWins rules (`epoch_max_wins_fold`) with the
-    /// memory backstop.
     fn append_op(&self, op: Operation) {
         self.log
             .append(op, || self.entries.len(), Self::epoch_max_wins_fold);
     }
 
-    /// EpochMaxWins per-key fold: defer to `epoch_max_wins::compact_operations`,
-    /// which folds every op for the key through `RateLimitState::merge`,
-    /// respecting tombstone boundaries and embedding the merged
-    /// `tombstone_version` into the compacted snapshot. Compaction never
-    /// drops keys outright - the truncate-oldest safety valve lives only on
-    /// the `append_op` local-write path.
+    /// Operations sharing an ID belong to one key. The associative, idempotent
+    /// `RateLimitState::merge` folds duplicates and preserves the merged tombstone
+    /// boundary in the snapshot without a separate ID index.
     fn epoch_max_wins_fold(ops: &[Operation]) -> Option<Operation> {
         ratelimit::compact_operations(ops.iter())
     }
@@ -87,16 +66,8 @@ impl RateLimitEngine {
             .and_then(|entry| entry.state.encode_live())
     }
 
-    /// Merge an insert (value + version) into the entry for `key`. The
-    /// outcome captures whether state changed plus the prior-live and
-    /// new-live classifications, sampled under the per-key entry lock so
-    /// callers can honour the `NamespaceCrdtEngine::put_local` contract
-    /// without a racy second lookup.
-    ///
-    /// Payload decoding (`state_from_insert_value`) happens inside the entry
-    /// guard so a malformed put serialises with concurrent valid writes to
-    /// the same key. A malformed payload is reported as a no-change outcome,
-    /// indistinguishable from a dominated (rejected) insert.
+    /// Decode under the entry lock so malformed puts serialize with valid writes
+    /// to the same key. Malformed and dominated inserts both report no change.
     fn merge_insert(&self, key: &str, value: &[u8], version: RateLimitVersion) -> MergeOutcome {
         match self.entries.entry(key.to_string()) {
             MapEntry::Occupied(mut occupied) => {
@@ -110,10 +81,8 @@ impl RateLimitEngine {
                         new_is_live: now_live,
                     };
                 };
-                // `RateLimitState::merge` returns `None` only when both operands
-                // carry no live points and no tombstone. Both `entry.state` and
-                // `incoming` always carry content, so this can only happen on a
-                // contract violation - treat as no-op rather than panicking.
+                // Only two empty states (no live points or tombstone) can yield `None`.
+                // Both inputs must have content, so treat a violation as a no-op.
                 let Some(merged) = entry.state.clone().merge(incoming) else {
                     return MergeOutcome {
                         changed: false,
@@ -155,18 +124,13 @@ impl RateLimitEngine {
         }
     }
 
-    /// Merge a remove (tombstone version) into the entry for `key`. The outcome
-    /// is sampled under the per-key entry lock; `prior_live` is the displaced
-    /// live shard iff the delete transitioned the entry from `Live` to
-    /// `Tombstone`.
     fn merge_remove(&self, key: &str, version: RateLimitVersion) -> MergeOutcome {
         let incoming = RateLimitState::Tombstone(version);
         match self.entries.entry(key.to_string()) {
             MapEntry::Occupied(mut occupied) => {
                 let entry = occupied.get_mut();
                 let prior_live = entry.state.encode_live();
-                // See `merge_insert`: `None` requires both operands to be empty,
-                // which is impossible here.
+                // The incoming tombstone rules out two empty states (see `merge_insert`).
                 let Some(merged) = entry.state.clone().merge(incoming) else {
                     return MergeOutcome {
                         changed: false,
@@ -200,26 +164,17 @@ impl RateLimitEngine {
     }
 }
 
-/// Result of merging an op into one entry, observed under the entry lock.
+/// Capture the outcome under the entry lock so local writes can return the
+/// prior value without racing another write in a second lookup.
 struct MergeOutcome {
-    /// `true` iff the post-merge state differs from the prior state.
     changed: bool,
-    /// Encoded bytes of the prior live shard, if the prior state was `Live`.
-    /// `None` if the prior state was `Tombstone` or the entry was vacant.
+    /// Prior live bytes, or `None` if the entry was vacant or tombstoned before the merge.
     prior_live: Option<Vec<u8>>,
-    /// `true` iff the post-merge state is `Live(_)`.
     new_is_live: bool,
 }
 
-/// Apply a merged state to `entry`, adjusting `tombstoned_at` per the
-/// transition:
-/// - live -> tombstone: start the GC clock now.
-/// - tombstone -> live: clear the GC clock.
-/// - tombstone -> tombstone, version advances: restart the GC clock so the
-///   newer winning remove gets its full grace period.
-/// - tombstone -> tombstone, same version: preserve the existing clock.
-///   An older dominated remove that arrives late must not extend grace on a
-///   tombstone that would otherwise be due for collection.
+/// Give each new winning tombstone its full GC grace period. A late dominated
+/// or repeated remove must not extend grace for the same winning version.
 fn update_entry(entry: &mut ShardEntry, merged: RateLimitState) {
     let was_tombstone_version = tombstone_version_of(&entry.state);
     let now_tombstone_version = tombstone_version_of(&merged);
@@ -230,8 +185,6 @@ fn update_entry(entry: &mut ShardEntry, merged: RateLimitState) {
         (Some(was), Some(now)) if was != now => {
             entry.tombstoned_at = Some(Instant::now());
         }
-        // (None, None): still live. (Some(v), Some(v)): idempotent or
-        // dominated remove. Either way leave the clock alone.
         _ => {}
     }
 }
@@ -261,15 +214,11 @@ impl NamespaceCrdtEngine for RateLimitEngine {
         }
 
         match (outcome.changed, outcome.new_is_live) {
-            // Rejected (dominated / idempotent / malformed payload): return
-            // current live bytes (sampled under the entry lock above), which
-            // is `prior_live` since state did not change.
+            // Dominated, idempotent or malformed puts leave the prior value current.
             (false, _) => outcome.prior_live,
-            // Accepted, incoming carried a tombstone bound that killed the
-            // prior live shard. The displaced previous is well-defined.
+            // An incoming tombstone boundary can displace an entire live shard.
             (true, false) => outcome.prior_live,
-            // Accepted, key remains live. Per-point frontier update or
-            // vacant -> live insert: no well-defined previous value.
+            // A frontier update or first insert has no single displaced value.
             (true, true) => None,
         }
     }
@@ -287,11 +236,8 @@ impl NamespaceCrdtEngine for RateLimitEngine {
             self.append_op(op);
             self.generation.fetch_add(1, Ordering::Release);
         }
-        // The trait returns prior live bytes only when the delete actually
-        // removed an existing live value. For EpochMaxWins that means the
-        // entry transitioned from `Live` to `Tombstone`; a delete that
-        // leaves live points behind (lower-version tombstone) or arrives at
-        // an already-tombstoned key returns `None`.
+        // Only Live -> Tombstone displaces a shard. A lower-version remove can
+        // leave live points behind, and an existing tombstone has no live bytes.
         if outcome.changed && !outcome.new_is_live {
             outcome.prior_live
         } else {
@@ -341,32 +287,15 @@ impl NamespaceCrdtEngine for RateLimitEngine {
             return Vec::new();
         }
 
-        // EpochMaxWins always replays incoming ops to state because a
-        // compacted snapshot can carry an embedded tombstone_version at the
-        // same op-id as a previously-seen raw payload. `merge_insert` /
-        // `merge_remove` return `changed=false` for byte-identical re-applies
-        // so generation only bumps when state truly changes.
+        // Replay every operation. A compacted snapshot can carry a `tombstone_version`
+        // absent from a raw payload with the same ID. Only a change to the merged
+        // state advances the state generation during replay.
         ops.sort_by_key(|op| (op.timestamp(), op.replica_id()));
 
-        // Merge incoming ops into the log by appending them all and letting
-        // compaction fold per key. `compact_by_key` groups by key and folds
-        // each group via `compact_operations`; because ops sharing an op-id
-        // share a key (op-id is unique per logical op), a compacted snapshot
-        // and a previously-seen raw payload at the same op-id land in the same
-        // group and fold together - preserving the embedded `tombstone_version`
-        // (the bug class addressed in #1469) with no separate op-id index.
-        // `RateLimitState::merge` is associative, so folding the whole group at
-        // once matches the prior incremental per-op-id fold; identical ops fold
-        // idempotently, so no duplicate survives. The merge path does not
-        // truncate, so remotely-learned keys are never dropped.
         self.log.merge_batch(&ops, Self::epoch_max_wins_fold);
 
-        // Snapshot the observable (encoded-live) value of every key this batch
-        // touches before applying, so we emit a `CrdtChange` only when `get`
-        // actually changes. Tombstone-version bumps and frontier reshuffles
-        // that leave `encode_live` unchanged (e.g. Tombstone -> newer
-        // Tombstone, both encoding to `None`) bump generation/state but fire no
-        // subscriber event.
+        // A newer tombstone or a frontier change can advance generation without
+        // a subscriber event if the encoded live value stays the same.
         let before = values_before(&ops, |key| self.current_encoded(key));
 
         for op in ops {
@@ -395,9 +324,6 @@ impl NamespaceCrdtEngine for RateLimitEngine {
             }
         }
 
-        // One CrdtChange per key whose observable value changed, carrying
-        // the canonical post-merge value (the encoded live shard, matching
-        // `get`).
         changes(before, |key| self.current_encoded(key))
     }
 
@@ -416,7 +342,6 @@ impl NamespaceCrdtEngine for RateLimitEngine {
             .collect();
 
         let mut removed = 0;
-        // Collected keys' winning tombstone versions, for the log purge below.
         let mut purged: std::collections::HashMap<String, RateLimitVersion> =
             std::collections::HashMap::new();
         for key in candidates {
@@ -434,10 +359,6 @@ impl NamespaceCrdtEngine for RateLimitEngine {
             }
         }
         if !purged.is_empty() {
-            // Purge the collected keys' dominated ops so log size keeps
-            // tracking the entry count (the compaction trigger) and dead
-            // tombstones stop gossiping. Newer concurrent ops for a reused
-            // key survive the version filter.
             self.log.retain(|op| {
                 purged.get(op.key()).is_none_or(|tombstone| {
                     RateLimitVersion::new(op.timestamp(), op.replica_id()) > *tombstone
