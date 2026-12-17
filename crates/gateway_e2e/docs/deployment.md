@@ -20,4 +20,4 @@ A `send` names its gateway with `via` (unwritten, the first), and a `metric` nam
 ## What is not supported yet
 
 A second replica, `controller.copies` and `controller.dial` are refused by name.
-A held `send` and `until.report_read` are refused under `controller`: the controller, not the gateway, holds requests and reads the load.
+A held `send`, `until.report_read` and `spec` are refused under `controller`: the controller, not the gateway, holds requests, reads the load and watches the spec file.

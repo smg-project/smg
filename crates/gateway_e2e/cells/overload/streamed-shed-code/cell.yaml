@@ -8,7 +8,9 @@ script:
   - state_load: { worker: a, load: { num_waiting_reqs: 8 } }
   - state_load: { worker: b, load: { num_waiting_reqs: 8 } }
   - until:
-      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 2 }
+      report_read: { worker: a, waiting: 8 }
+  - until:
+      report_read: { worker: b, waiting: 8 }
   - send:
       as: chat-streamed
       count: 3
@@ -21,7 +23,7 @@ script:
   # `b` under again: the same streamed request is placed on it.
   - state_load: { worker: b, load: { num_waiting_reqs: 0 } }
   - until:
-      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 1 }
+      report_read: { worker: b, waiting: 0 }
   - send:
       as: served
       count: 2

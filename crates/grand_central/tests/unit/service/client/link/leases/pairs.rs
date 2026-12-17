@@ -238,6 +238,30 @@ async fn a_pairs_wait_ends_with_its_last_side() {
     assert!(!taken_behind(&link, 12, &one), "its end waits in the line");
 }
 
+/// A decode's first byte behind its prefill's end in the line goes, so the
+/// decode's cancelled end keeps its time to a first token.
+#[test]
+fn a_decodes_byte_behind_its_prefills_end_in_the_line_keeps_its_first_token() {
+    let link = Link::idle();
+    held_pairs(&link, 1);
+    let wait = link.waits_put_out(1).expect("the pair stands");
+    link.queue_frame(ended_of(1, Side::Prefill));
+    assert!(wait.first_byte(), "the ended wait lets the byte go");
+    link.queue_frame(gateway_frame::Frame::Completed(Completed {
+        lease_id: 1,
+        side: Side::Decode.into(),
+        class: completed::Class::Cancelled.into(),
+        ttft_micros: 1500,
+        ..Completed::default()
+    }));
+    let state = link.shared.state();
+    let decode_end = state.line.back().map(|(_, frame, _)| frame);
+    let Some(gateway_frame::Frame::Completed(ended)) = decode_end else {
+        panic!("the decode's end waits in the line");
+    };
+    assert_eq!(ended.ttft_micros, 1500);
+}
+
 /// At the limit a paged hello lists every side. One extra pair leaves the list empty.
 #[test]
 fn a_hello_counts_a_pairs_lease_a_side_at_a_time_against_its_bound() {

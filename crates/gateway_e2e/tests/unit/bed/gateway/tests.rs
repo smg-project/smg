@@ -404,3 +404,45 @@ expect: [{ answers: { of: read, status: 200 } }]
         .unwrap();
     assert_eq!(words[urls - 2..urls], ["--tokenizer-path", TOKENIZER]);
 }
+
+/// Every `--flag` `Bed::launch` sets, standalone or under a controller, is
+/// refused when a cell repeats it in `gateway.args`.
+#[test]
+fn every_flag_the_bed_sets_for_the_gateway_is_refused_in_a_cell() {
+    let base = "
+shows: A cell.
+workers: [{ name: a }]
+script: [{ send: { as: read } }]
+expect: [{ answers: { of: read, status: 200 } }]
+";
+    for (controller, header) in [
+        (None, ""),
+        (
+            Some(Controller {
+                name: "lead".to_string(),
+                address: "127.0.0.1:7200".to_string(),
+                metrics: "http://127.0.0.1:7203/metrics".to_string(),
+            }),
+            "controller: { replicas: [lead] }\n",
+        ),
+    ] {
+        let yaml = format!("{header}{base}");
+        let cell = cell::parse(&yaml).unwrap();
+        let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+        bed.controller = controller;
+        let command = bed.launch(Path::new("gateway"), &cell, Path::new("run"), (7000, 7100));
+        let flags: Vec<String> = command
+            .as_std()
+            .get_args()
+            .filter_map(|word| word.to_str())
+            .filter(|word| word.starts_with("--"))
+            .map(str::to_string)
+            .collect();
+        assert!(!flags.is_empty());
+        for flag in flags {
+            let text = format!("gateway: {{ args: [{flag}] }}\n{yaml}");
+            let refused = format!("{:#}", cell::parse(&text).expect_err(&flag));
+            assert!(refused.contains(&flag), "{flag}: {refused}");
+        }
+    }
+}

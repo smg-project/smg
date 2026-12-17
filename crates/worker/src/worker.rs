@@ -1955,6 +1955,12 @@ pub struct SchedulerLoadSnapshot {
     #[serde(skip)]
     #[schemars(skip)]
     pub sampled_at: Option<std::time::Instant>,
+    /// A newer poll of the worker left this rank out, and the rank has not
+    /// pushed since: its counts stay on file, and no overload verdict
+    /// reads them. The load monitor sets it. Not serialized.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub verdict_excluded: bool,
 }
 
 impl SchedulerLoadSnapshot {
@@ -2210,6 +2216,24 @@ impl EngineAggregateMetricsSnapshot {
     }
 }
 
+/// Where a [`WorkerLoadResponse`] came from, recorded where the report is written.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LoadReportSource {
+    /// Synthetic starting record; no engine stated this load.
+    None,
+    /// Push-path publication (`version = "pushed"`): load records pushed on the
+    /// worker's event stream, whose rows may include quiet ranks refreshed by
+    /// a fallback poll.
+    Events,
+    /// Prometheus `/metrics` scrape of an engine without a native load route.
+    Scrape,
+    /// Polled load response (HTTP native route, gRPC or ZMQ `GetLoads`, a
+    /// host's `LoadSource`, or a fleet rollup). Default so an unstamped
+    /// report reads as a poll rather than a synthetic starting record.
+    #[default]
+    Poll,
+}
+
 /// Full load response for a single worker across all DP ranks.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
@@ -2234,6 +2258,11 @@ pub struct WorkerLoadResponse {
     #[serde(skip)]
     #[schemars(skip)]
     pub dp_rank_count_unverified: bool,
+    /// Where this report came from, recorded where the report is written.
+    /// Not serialized: provenance is process-local.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub source: LoadReportSource,
 }
 
 impl WorkerLoadResponse {
@@ -2367,6 +2396,14 @@ impl WorkerLoadResponse {
             .iter()
             .map(|l| l.num_waiting_uncached_tokens as i64)
             .sum()
+    }
+
+    /// The ranks whose counts are current. A rank a newer poll left out and
+    /// that has not pushed since is on file but in no load reading: the
+    /// busy test, the report served onward and the load limits skip it. The
+    /// `total_*` sums here still add every row.
+    pub fn current_ranks(&self) -> impl Iterator<Item = &SchedulerLoadSnapshot> {
+        self.loads.iter().filter(|rank| !rank.verdict_excluded)
     }
 
     /// Whether the report lists at least one entry and as many as the ranks it

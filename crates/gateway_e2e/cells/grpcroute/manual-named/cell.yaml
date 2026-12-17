@@ -16,18 +16,23 @@ script:
       report_read: { worker: a, waiting: 8 }
   - until:
       report_read: { worker: c, waiting: 8 }
+  # Decisions read a report a moment after the worker list shows it.
+  - wait: { ms: 200 }
   - send: { as: primer, headers: { x-smg-routing-key: to-b } }
-  # `b` now states five waiting, under the threshold of eight, and the two
+  # `b` now states six waiting, under the load limit of eight, and the two
   # others none.
   - state_load: { worker: a, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }
-  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 5, num_waiting_uncached_tokens: 80000 } }
+  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 6, num_waiting_uncached_tokens: 80000 } }
   - state_load: { worker: c, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }
   - until:
       report_read: { worker: a, running: 0, waiting: 0 }
   - until:
-      report_read: { worker: b, running: 1, waiting: 5 }
+      report_read: { worker: b, running: 1, waiting: 6 }
   - until:
       report_read: { worker: c, running: 0, waiting: 0 }
+  # The engine reads the reports after the gateway shows them: 6 of 24.
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: worker_load }, is: 0.25 }
   - send: { as: pinned, count: 10, at_once: true, headers: { x-smg-routing-key: to-b } }
   # A new key: the first of the ten claims its pin, and the nine follow it.
   - send: { as: fresh, count: 10, at_once: true, headers: { x-smg-routing-key: fresh } }

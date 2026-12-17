@@ -89,6 +89,14 @@ impl Engine {
         }
     }
 
+    /// Whether binding `at` and its shadow refuse where every worker is vetoed.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn overload_refusals(&self, at: usize) -> [bool; 2] {
+        let live = self.bindings.get(at).map(|binding| binding.vetoed);
+        let shadow = self.shadow_rules.get(at).map(|(_, rule)| *rule);
+        [live, shadow].map(|rule| rule == Some(AllVetoed::Shed))
+    }
+
     #[cfg(test)]
     pub(crate) fn shed_when_all_vetoed(&mut self, at: usize) {
         self.set_overload_refusal(at, true, true);

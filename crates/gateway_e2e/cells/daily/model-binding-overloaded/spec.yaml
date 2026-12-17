@@ -1,7 +1,13 @@
 # Each model has a binding and a worker of its own. A request is shed where
-# the filter vetoes every worker of its model. The gateway reads one shed
-# word for the process, so both bindings state it.
+# the filter vetoes every worker of its model, at the load limit of 8
+# waiting requests. The gateway reads one shed word for the process, so
+# both bindings state it.
 apiVersion: smg.policy/v1
+admissions:
+  worker_load:
+    load_limits:
+      single:
+        - { limit: 8, metrics: [{ name: load.queued }] }
 profiles:
   default:
     filter: [healthy, not-overloaded]
@@ -9,7 +15,9 @@ profiles:
 bindings:
   - match: { model: mock-model }
     profile: default
+    admission: worker_load
     overload: { shed_when_all_vetoed: true }
   - match: { model: code-model }
     profile: default
+    admission: worker_load
     overload: { shed_when_all_vetoed: true }

@@ -900,7 +900,7 @@ fn count_key_source(read: KeyRead) {
 /// road is built as it stands with no controller in the code.
 ///
 /// Laid by force into the engine's arm over a snapshot, its one caller
-/// ([`single_of_by_engine`]), as is its closure, from a block so that it
+/// ([`single_over_by_engine`]), as is its closure, from a block so that it
 /// bears the attribute: no call between the route's statement and the engine.
 #[inline(always)]
 #[expect(
@@ -1227,7 +1227,7 @@ fn single_by_engine<const COUNTED: bool>(
     stated: impl FnOnce() -> Stated,
 ) -> Result<Placed, SingleMiss> {
     let snapshot = registry.get_routing_snapshot(model_id);
-    single_of_by_engine::<COUNTED>(
+    single_over_by_engine::<COUNTED>(
         engine, policies, model_id, &snapshot, pool, wire, inputs, stated, Unasked,
     )
 }
@@ -1251,6 +1251,29 @@ fn single_by_engine<const COUNTED: bool>(
     reason = "the placement's own arguments, the engine it asks and what the request states for it"
 )]
 fn single_of_by_engine<'k, const COUNTED: bool>(
+    engine: &'static InProcess,
+    policies: &PolicyRegistry,
+    model_id: &str,
+    snapshot: &ModelWorkerSnapshot,
+    pool: RoutingPool,
+    wire: Option<WireConstraint>,
+    inputs: PlacementInputs<'_>,
+    stated: impl FnOnce() -> Stated,
+    answer: impl Into<Option<AskedSingle<'k>>>,
+) -> Result<Placed, SingleMiss> {
+    single_over_by_engine::<COUNTED>(
+        engine, policies, model_id, snapshot, pool, wire, inputs, stated, answer,
+    )
+}
+
+/// Inlined into both fronts: `single_by_engine`'s out-of-line call to `single_of_by_engine`
+/// cost 40 instructions a decision (Callgrind).
+#[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the placement's own arguments, the engine it asks and what the request states for it"
+)]
+fn single_over_by_engine<'k, const COUNTED: bool>(
     engine: &'static InProcess,
     policies: &PolicyRegistry,
     model_id: &str,
@@ -3782,12 +3805,13 @@ fn with_pair_request<'e, R>(
             ring = ModelRing::of(engine, policies, model_id, encode.generation, &sides);
             // Every place of the encoder list is open and none is masked:
             // the engine's own maker says so.
-            let lists = EncodeLists::of(
+            let mut lists = EncodeLists::of(
                 lists,
                 encode.generation.lent(RoutingPool::GrpcEncode),
                 &encode.columns.facts,
                 &encode.columns.prefill_classes,
             );
+            lists.prepared_input = encode.columns.prepared_input;
             let lists = WorkerLists::Encode(lists);
             let mut request = place_request(model_id, lists, &inputs, &tried, wire, stated);
             request.encode = Some(encode.items);

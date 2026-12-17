@@ -1,47 +1,28 @@
-//! What a servicer can tell about its engine's load from the requests it
-//! forwards: queued token-work, prefill/generation throughput and the prefix-cache
-//! hit rate, per data-parallel rank. The gateway's expected-wait score reads
-//! them from `GetLoads`; an engine whose stats do not carry them (vLLM
-//! reports running, waiting and KV usage) would otherwise be scored on
+//! What a servicer can tell about its engine's load from the requests it forwards, per
+//! data-parallel rank: queued token-work, prefill/generation throughput and the prefix-cache hit
+//! rate. The gateway's expected-wait score reads them from `GetLoads`; an engine whose stats do
+//! not carry them (vLLM reports running, waiting and KV usage) would otherwise be scored on
 //! defaults and routed unlike its peers.
 //!
-//! The servicer sees every request it submits and the rank it goes to, the
-//! engine's first output for it (with the prompt and cached token counts) and
-//! every token streamed, so, for each rank:
+//! The servicer sees every request it submits and its rank, the engine's first output for it
+//! (with the prompt and cached token counts) and every token streamed. For each rank:
 //!
-//! - queued token-work is the uncached prompt tokens of the requests the
-//!   rank has not started: of the submitted requests without a first
-//!   output, the youngest `num_waiting_reqs` (the engine admits FCFS, so the
-//!   older ones are the ones in prefill), each prompt discounted by the
-//!   rank's recent hit rate since its own cached count is not known until it
-//!   starts;
-//! - prefill capacity uses actual computed tokens over the union of their
-//!   engine scheduled-to-first-output intervals (not summed request latencies).
-//!   It excludes initial queueing and idle gaps, but is still an observed
-//!   service-rate estimate, not GPU kernel time. Samples whose intervals
-//!   overlap merge as they arrive (tokens summed, interval unioned, the count
-//!   kept) into an entry that takes samples for one second after its first
-//!   and is retained for 60 seconds after its newest; any other sample opens
-//!   the next entry with its own interval, the union at read time counts a
-//!   second once however many entries span it, a sample's seconds leave with
-//!   its tokens and never before them, and the reading is the rank's rate
-//!   over the last window of first outputs however long it has been busy;
-//!   the ring of 64 entries outlasts the window; at least two samples are
-//!   required. Missing engine timing, preemptions, zero-work hits and
-//!   intervals shorter than 1 ms do not calibrate capacity. vLLM must enable
-//!   `log_stats` to emit the scheduling events. A wire that carries no engine
-//!   timing measures on the servicer's clock instead ([`PrefillProbe`]: every
-//!   engine request's submit to its first output, once); the seconds a queued
-//!   request waits, whatever holds the queue, are counted once by the union;
-//! - generation throughput is the tokens the rank streamed over the last
-//!   [`THROUGHPUT_WINDOW`];
-//! - the hit rate is cached over prompt tokens across the rank's last
-//!   [`HIT_RATE_SAMPLES`] first outputs.
+//! - queued token-work is the uncached prompt tokens of the youngest `num_waiting_reqs` of the
+//!   submitted requests without a first output (the engine admits FCFS, so the older ones are in
+//!   prefill), each prompt discounted by the rank's recent hit rate, since its own cached count
+//!   is not known until it starts;
+//! - prefill capacity is actual computed tokens over the union of their engine
+//!   scheduled-to-first-output intervals, not summed request latencies (see [`PrefillEntry`]);
+//!   an observed service-rate estimate, not GPU kernel time, needing at least two samples.
+//!   Missing engine timing, preemptions, zero-work hits and intervals under 1 ms do not
+//!   calibrate it. vLLM must enable `log_stats` to emit the scheduling events. A wire with no
+//!   engine timing measures on the servicer's clock ([`PrefillProbe`]);
+//! - generation throughput is the tokens streamed over the last [`THROUGHPUT_WINDOW`];
+//! - the hit rate is cached over prompt tokens across the last [`HIT_RATE_SAMPLES`] first outputs.
 //!
-//! A rank keeps its own figures: a report that put one rank's figures on
-//! another, or the whole servicer's on its first rank, would read a serving
-//! rank as idle or misses as hits. These are the field semantics the SGLang
-//! servicer reports from its scheduler and the mock engine from its queue.
+//! A rank keeps its own figures: a report that put one rank's figures on another, or the whole
+//! servicer's on its first rank, would read a serving rank as idle or misses as hits. The SGLang
+//! servicer reports these field semantics from its scheduler, the mock engine from its queue.
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -57,15 +38,14 @@ use crate::servicer::WireState;
 pub(crate) const THROUGHPUT_WINDOW: Duration = Duration::from_secs(2);
 /// How many first outputs the hit rate averages over.
 pub(crate) const HIT_RATE_SAMPLES: usize = 64;
-/// Bound the input-capacity estimator's ring of busy-period slices
-/// independently of cache-hit history.
+/// Bounds the ring of busy-period slices, independently of the hit-rate history.
 const PREFILL_ENTRIES: usize = 64;
 /// How long an entry takes samples after its first; sealed after that.
 const PREFILL_ENTRY_SPAN: Duration = Duration::from_secs(1);
 /// How long an entry outlives its newest sample.
 const PREFILL_SAMPLE_TTL: Duration = Duration::from_secs(60);
-// The ring outlasts the window, so the window alone decides what the reading
-// remembers of a rank that never idles.
+// The ring outlasts the window, so the window alone decides what the reading remembers of a
+// rank that never idles.
 const _: () =
     assert!(PREFILL_ENTRIES as u64 * PREFILL_ENTRY_SPAN.as_secs() >= PREFILL_SAMPLE_TTL.as_secs());
 
@@ -105,24 +85,23 @@ struct Rank {
     prefills: VecDeque<PrefillEntry>,
 }
 
-/// Computed prefill work on a rank over one slice of a busy period: the
-/// samples whose intervals overlapped, merged as they arrived for
-/// [`PREFILL_ENTRY_SPAN`] after the first and sealed after that, so the
-/// estimate remembers the window, not the busy period.
+/// Computed prefill work on a rank over one slice of a busy period: samples whose intervals
+/// overlap merge as they arrive (tokens summed, interval unioned, count kept) for
+/// [`PREFILL_ENTRY_SPAN`] after the first, then the entry is sealed and any other sample opens the
+/// next one, so the estimate remembers the window, not the busy period. The estimate is the rank's
+/// rate over the last window of first outputs, however long it has been busy; the union at read
+/// time counts a second once however many entries span it, and the ring outlasts the window.
 struct PrefillEntry {
-    /// When the first sample arrived: the entry takes samples until
-    /// [`PREFILL_ENTRY_SPAN`] after it.
+    /// When the first sample arrived: the entry takes samples until [`PREFILL_ENTRY_SPAN`] after.
     opened: Instant,
-    /// When the newest sample arrived; the entry expires
-    /// [`PREFILL_SAMPLE_TTL`] after it, and a sealed entry's stamp never
-    /// moves.
+    /// When the newest sample arrived; the entry expires [`PREFILL_SAMPLE_TTL`] after it. A
+    /// sealed entry's stamp never moves.
     observed: Instant,
     samples: u32,
     tokens: u64,
-    /// The union of the samples' intervals, on the samples' clock: one
-    /// interval, since every merged sample overlapped it. Entries may
-    /// overlap one another; the estimator unions them, and these seconds
-    /// stay with these tokens until the entry expires.
+    /// The union of the samples' intervals, on their clock: one interval, since every merged
+    /// sample overlapped it. Entries may overlap, and these seconds stay with these tokens until
+    /// the entry expires.
     start: f64,
     end: f64,
 }
@@ -199,17 +178,15 @@ struct Inner {
 /// lock-scoped, and every write bumps the load signal after it.
 pub(crate) struct LoadTracker {
     inner: Mutex<Inner>,
-    /// Where the servicer-clock prefill samples count their seconds from
-    /// ([`Self::prefill_observed`]): one axis per tracker, so a rank's
-    /// intervals union on it.
+    /// Origin of servicer-clock prefill seconds ([`Self::prefill_observed`]): one axis per
+    /// tracker, so a rank's intervals union on it.
     epoch: Instant,
-    /// Bumped after every write here: the records-only stream reads the
-    /// figures when they may have moved, not on a timer.
+    /// Bumped after every write here: the records-only stream reads when figures may have moved.
     signal: LoadSignal,
 }
 
-/// Test-only: a tracker whose signal no stream reads. The servicer builds its
-/// tracker on the engine link's signal ([`LoadTracker::new`]).
+/// Test-only: a tracker whose signal no stream reads; the servicer uses [`LoadTracker::new`]
+/// with the engine link's signal.
 #[cfg(test)]
 impl Default for LoadTracker {
     fn default() -> Self {
@@ -231,8 +208,8 @@ impl LoadTracker {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// A request with `prompt_tokens` was handed to `rank`: queued work
-    /// there until its first output.
+    /// A request with `prompt_tokens` was handed to `rank`: queued work there until its first
+    /// output.
     pub(crate) fn submitted(&self, rank: i32, request_id: &Arc<str>, prompt_tokens: u32) {
         self.lock().pending.push_back(Pending {
             request_id: Arc::clone(request_id),
@@ -282,11 +259,10 @@ impl LoadTracker {
         self.prefill_computed_at(rank, tokens, start, end, Instant::now());
     }
 
-    /// A prefill observed on the servicer's clock, on a wire that carries no
-    /// engine timing: `tokens` computed between the submit (`started`, the
-    /// engine had accepted the request) and its first output (`ended`); see
-    /// [`PrefillProbe`] for what the interval holds. The sample goes through
-    /// the same validity rule and estimator as an engine-timed one.
+    /// A prefill observed on the servicer's clock, on a wire with no engine timing: `tokens`
+    /// computed between the submit (`started`, after the engine accepted the request) and its
+    /// first output (`ended`); see [`PrefillProbe`] for what the interval holds. It goes
+    /// through the same validity rule and estimator as an engine-timed sample.
     pub(crate) fn prefill_observed(
         &self,
         rank: i32,
@@ -298,15 +274,11 @@ impl LoadTracker {
         self.prefill_computed_at(rank, tokens, seconds(started), seconds(ended), ended);
     }
 
-    /// Validate and retain a sample. It merges into the rank's newest entry
-    /// while that entry takes samples and their intervals overlap (tokens
-    /// over union is unchanged by the merge, since the union of two
-    /// overlapping intervals is one interval); any other sample opens the
-    /// next entry with its own interval, whether it reaches past the newest
-    /// entry, lies wholly before it (an engine stream polled late) or spans
-    /// idle seconds between entries that none of them owns. A start clipped
-    /// to the newest entry's end would drop those seconds and keep the
-    /// tokens, and read high.
+    /// Validate and retain a sample. It merges into the rank's newest entry while that entry
+    /// takes samples and their intervals overlap; any other sample opens the next entry with its
+    /// own interval, whether it reaches past the newest entry, lies wholly before it (an engine
+    /// stream polled late) or spans idle seconds no entry owns. A start clipped to the newest
+    /// entry's end would drop those seconds and keep the tokens, and read high.
     fn prefill_computed_at(&self, rank: i32, tokens: u32, start: f64, end: f64, now: Instant) {
         if tokens == 0
             || !start.is_finite()
@@ -349,8 +321,7 @@ impl LoadTracker {
         }
     }
 
-    /// `rank` streamed `tokens` to the client at `at` (the instant the
-    /// caller already read for its own bookkeeping).
+    /// `rank` streamed `tokens` to the client at `at` (an instant the caller already read).
     pub(crate) fn generated_at(&self, rank: i32, tokens: u32, at: Instant) {
         if tokens == 0 {
             return;
@@ -364,10 +335,9 @@ impl LoadTracker {
         self.signal.bump();
     }
 
-    /// A request's stream ended: out of the queue if the engine never started
-    /// it. Bumps whether or not it was queued: a stream ends with its engine
-    /// request, and an engine that failed every request at once (a lost
-    /// link) moved its own figures without a batch.
+    /// A request's stream ended: out of the queue if the engine never started it. Bumps whether
+    /// or not it was queued: an engine that failed every request at once (a lost link) moved its
+    /// own figures without a batch.
     pub(crate) fn finished(&self, request_id: &str) {
         drop_pending(&mut self.lock(), request_id);
         self.signal.bump();
@@ -444,37 +414,23 @@ impl LoadTracker {
     }
 }
 
-/// The data-parallel rank a choice's engine request went to, as the tracker
-/// and `GetLoads` name it (an engine whose identity names no index counts as
-/// the first).
+/// The data-parallel rank a choice's engine request went to, as the tracker and `GetLoads` name
+/// it (an engine whose identity names no index counts as the first).
 pub(crate) fn rank_of(engine_index: Option<u32>) -> i32 {
     engine_index
         .and_then(|index| i32::try_from(index).ok())
         .unwrap_or(0)
 }
 
-/// One engine request's servicer-clock prefill sample on a wire without
-/// engine timing: armed at the submit, taken once at the request's first
-/// output with its prompt figures. The interval holds more than the prefill:
-/// the two wire hops and the wait for the scheduler's current step
-/// (near-constant); behind other requests, the queue, whose seconds the
-/// union of a rank's samples counts once whatever holds it: the prefills of
-/// the requests ahead (a burst then reads the capacity of the whole batch),
-/// but also a decode peer's bootstrap or KV backpressure on a prefill-role
-/// worker, or a full running window on a co-located worker, where the
-/// figure follows that bottleneck; and on the workers the gateway reads this
-/// field for, the prefill role of a disaggregated pair, the bootstrap wait
-/// for the decode peer and the KV transfer, which grow with the prompt (an
-/// encoder's embeddings awaited on a language-side worker likewise). The
-/// reading is therefore low, never high: every second in the union is one
-/// the rank spent on the counted work or on what held it, and nothing is
-/// taken out of it (a sample's seconds stay with its tokens until its entry
-/// expires), so tokens over seconds is at or below the rate in a steady
-/// regime (by a fixed share on a co-located worker, a proportional one on a
-/// prefill-role worker, the bottleneck's share under one, the queue's wait
-/// under a deep one), and a shift in the mix leaves the reading within the
-/// window, since an entry takes samples for a second and is forgotten a
-/// window after its newest.
+/// One engine request's servicer-clock prefill sample on a wire without engine timing: armed at
+/// the submit, taken once at its first output with its prompt figures. The interval holds more
+/// than the prefill: the wire hops, the wait for the scheduler's current step, and the queue (the
+/// prefills ahead; a decode peer's bootstrap or KV backpressure on a prefill-role worker or a
+/// full running window on a co-located one, where the figure follows that bottleneck). A
+/// prefill-role worker, the one the gateway reads this field for, also adds the bootstrap wait
+/// and KV transfer, which grow with the prompt (likewise an encoder's embeddings awaited on a
+/// language-side worker). The reading is therefore low, never high: nothing is taken out of the
+/// union, so tokens over seconds is at or below the rate in a steady regime.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct PrefillProbe {
     started: Option<Instant>,
@@ -488,9 +444,9 @@ impl PrefillProbe {
         }
     }
 
-    /// The request's first output with its prompt figures, read at `now`:
-    /// the computed tokens (the prompt less what was cached) over the
-    /// interval since the submit, once; nothing when unarmed or taken.
+    /// The request's first output with its prompt figures, read at `now`: the computed tokens
+    /// (the prompt less what was cached) over the interval since the submit, once; nothing when
+    /// unarmed or taken.
     pub(crate) fn first_output(
         &mut self,
         loads: &LoadTracker,
@@ -510,12 +466,11 @@ impl PrefillProbe {
     }
 }
 
-/// What a wire knows when it hands a request to the engine, for
-/// [`LoadTracker::submit`].
+/// What a wire knows when it hands a request to the engine, for [`LoadTracker::submit`].
 pub(crate) struct Submission<'a> {
     pub(crate) request_id: &'a Arc<str>,
-    /// The rank the request's first choice went to: the choice that reports
-    /// the prompt, so the queued work and the hit rate land there.
+    /// The rank the request's first choice went to: the choice that reports the prompt, so the
+    /// queued work and the hit rate land there.
     pub(crate) rank: i32,
     pub(crate) prompt_tokens: u32,
     /// The servicer's instant after the engine accepted the request.
@@ -523,10 +478,9 @@ pub(crate) struct Submission<'a> {
 }
 
 impl LoadTracker {
-    /// A request handed to the engine: queued as by [`Self::submitted`], and
-    /// the servicer-clock probe each of its choices holds, armed at the
-    /// submit (every choice's engine request prefills its own prompt and is
-    /// its own sample, as on an engine-timed wire).
+    /// A request handed to the engine: queued as by [`Self::submitted`], with the
+    /// servicer-clock probe each of its choices holds, armed at the submit (each choice's engine
+    /// request prefills its own prompt and is its own sample).
     pub(crate) fn submit(&self, submission: Submission<'_>) -> PrefillProbe {
         self.submitted(
             submission.rank,
@@ -537,10 +491,9 @@ impl LoadTracker {
     }
 }
 
-/// One choice's share of the tracker's bookkeeping, held by the wire's
-/// choice stream: the rank its own engine request went to (an unpinned
-/// fan-out is placed per choice, so each credits its tokens where they were
-/// made), the servicer-clock probe of its own prefill (unarmed on a wire
+/// One choice's share of the tracker's bookkeeping, held by the wire's choice stream: the rank
+/// its own engine request went to (an unpinned fan-out is placed per choice, so each credits its
+/// tokens where they were made), the servicer-clock probe of its own prefill (unarmed on a wire
 /// with engine timing) and whether the request's prompt was counted.
 #[derive(Debug)]
 pub(crate) struct ChoiceLoad {
@@ -566,10 +519,9 @@ impl ChoiceLoad {
         }
     }
 
-    /// The share of a request the tracker never sees: the servicer's own
-    /// health probe of the scheduler, whose one token on an idle rank is no
-    /// measure of the rank's prefill capacity, its prompt no hit-rate sample
-    /// and its token no generation of the rank's.
+    /// The share of a request the tracker never sees: the servicer's own health probe of the
+    /// scheduler, whose one token on an idle rank is no measure of the rank's prefill capacity,
+    /// its prompt no hit-rate sample and its token no generation of the rank's.
     pub(crate) fn uncounted() -> Self {
         Self {
             rank: 0,
@@ -585,10 +537,9 @@ impl ChoiceLoad {
         self.rank
     }
 
-    /// The choice's output with the request's prompt figures, read at
-    /// `now`: once per request (from its first choice), the tracker learns
-    /// that the engine started it and how much of the prompt was cached;
-    /// once per choice, the probe reads the prefill it timed.
+    /// The choice's output with the request's prompt figures, read at `now`: once per request
+    /// (from its first choice), the tracker learns that the engine started it and how much of
+    /// the prompt was cached; once per choice, the probe reads the prefill it timed.
     pub(crate) fn count_prompt(
         &mut self,
         loads: &LoadTracker,
@@ -616,8 +567,8 @@ impl ChoiceLoad {
     }
 }
 
-/// Takes a request out of the tracker's queue when its stream ends, in case
-/// the engine never started it; the request's stream holds one.
+/// Takes a request out of the tracker's queue when its stream ends, in case the engine never
+/// started it; the request's stream holds one.
 pub(crate) struct PendingGuard<S: WireState> {
     state: Arc<S>,
     request_id: Arc<str>,

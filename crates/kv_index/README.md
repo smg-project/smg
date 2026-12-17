@@ -253,7 +253,7 @@ allocator: whole 8 MiB chunks, kept once taken), `smg_kv_index_slab_bytes`, `smg
 child table or hash array would outgrow an arena chunk, or the arena or the run slab is at its
 end);
 `smg_kv_event_batches_total{disposition}`, `smg_kv_event_gaps_total{outcome}`,
-`smg_kv_event_resyncs_total{reason}`, `smg_kv_event_lag_seconds`, `smg_kv_event_degraded_ranks`,
+`smg_kv_event_resyncs_total{reason}`, `smg_kv_event_lag_seconds` (omitting relay snapshot chunks), `smg_kv_event_degraded_ranks`,
 `smg_kv_event_subscriptions_total`; `smg_worker_stalled{reason}`,
 `smg_worker_stall_transitions_total`, `smg_worker_overload_fallback_total`,
 `smg_policy_inflight_reconciled_total{policy}`, `smg_cache_aware_policy_branch_total{selection,branch}`

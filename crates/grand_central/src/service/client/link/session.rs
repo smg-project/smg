@@ -56,9 +56,10 @@ use crate::{
             fit, hello, numbered, reads_demands, reads_names, Answer, Error, Stub, VetoRefused,
         },
         proto::{
-            busy, controller_frame, decide_answer, decision, gateway_frame, gateway_veto, released,
-            ControllerFrame, DecideAnswer, DecideRequest, Decision, GatewayFrame, GatewayVeto,
-            HelloPage, Released, Side, SpecAck, SpecPush, VetoAssertion, Welcome,
+            busy, completed, controller_frame, decide_answer, decision, gateway_frame,
+            gateway_veto, released, ControllerFrame, DecideAnswer, DecideRequest, Decision,
+            GatewayFrame, GatewayVeto, HelloPage, Released, Side, SpecAck, SpecPush, VetoAssertion,
+            Welcome,
         },
         protocol::{
             frame_ranges::{MAX_FRAME, VETOES_MAX},
@@ -843,11 +844,20 @@ impl Shared {
     /// the key's pin from here on ([`Pins::sent`]). An end takes its side
     /// out of the table where a session's queue takes the report: one that
     /// waits in the line stays listed, so the next session's controller
-    /// holds the side when its end comes. `single` says the caller knows
-    /// `frame` ends a single's lease, which the table may not hold (a late
-    /// answer's).
-    pub(super) fn report(&self, frame: gateway_frame::Frame, single: bool) {
+    /// holds the side when its end comes. A cancelled end whose wait sent
+    /// no byte states no time to a first token: its client heard none,
+    /// whatever token its host read, and no byte goes behind that end.
+    /// `single` says the caller knows `frame` ends a single's lease, which
+    /// the table may not hold (a late answer's).
+    pub(super) fn report(&self, mut frame: gateway_frame::Frame, single: bool) {
         let mut state = self.state.lock();
+        if let gateway_frame::Frame::Completed(ended) = &mut frame {
+            let cancelled = ended.class() == completed::Class::Cancelled;
+            let wait = state.wait_of(ended.lease_id);
+            if cancelled && wait.is_some_and(|wait| !wait.first_byte_went()) {
+                ended.ttft_micros = 0;
+            }
+        }
         if let gateway_frame::Frame::Dispatched(sent) = &frame {
             let named = match sent.side() {
                 Side::Decode => {

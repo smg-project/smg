@@ -189,12 +189,11 @@ pub fn fallback_if_all_vetoed(
     Some(Arc::clone(worker))
 }
 
-/// Dispatch-time re-check under `--worker-overload-shed` (`shedding`): one atomic
-/// read on the already-chosen worker, covering the selection→dispatch window.
-/// Deliberately sheds rather than re-selecting — the flag moves at the poll
-/// interval, so the window is rare — and reports only what it knows: this
-/// worker went over, not the fleet. Without shedding the dispatch stands: the
-/// worker was the right choice when it was made.
+/// With shedding on, check the chosen worker's flag once for a change since
+/// selection. Only that worker is known to be overloaded, so refuse its
+/// dispatch without claiming the whole pool is full. Otherwise the pick stands.
+/// Under Grand Central local registration drops worker thresholds. Dispatch
+/// never evaluates the role's load limits a second time.
 pub fn shed_if_worker_overloaded(
     worker: &dyn Worker,
     model_id: &str,

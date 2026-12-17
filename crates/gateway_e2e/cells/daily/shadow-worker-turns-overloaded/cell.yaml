@@ -14,10 +14,13 @@ script:
         name: smg_policy_shadow_decisions_total
         labels: { binding: "0", side: single, kind: agreed }
         is: 8
-  # Eight waiting requests put b at the default overload threshold.
+  # Eight waiting requests put b at the spec's load limit.
   - state_load: { worker: b, load: { num_waiting_reqs: 8 } }
   - until:
-      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 1 }
+      report_read: { worker: b, waiting: 8 }
+  # The engine reads the report after the gateway shows it: 8 of 16.
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: worker_load, load_limit: "0" }, is: 0.5 }
   - send: { as: over, count: 8 }
 
 expect:

@@ -83,10 +83,15 @@ fn a_pair_mode_binds_a_single_request_behind_its_pairs_under_the_main_policy() {
         json!([
             {
                 "match": { "model": "*" },
+                "overload": { "enabled": false, "shed_when_all_vetoed": false },
                 "plan": "pd-pair",
                 "profile": { "decode": "decode", "prefill": "prefill" },
             },
-            { "match": { "model": "*" }, "profile": "least_load" },
+            {
+                "match": { "model": "*" },
+                "overload": { "enabled": false, "shed_when_all_vetoed": false },
+                "profile": "least_load",
+            },
         ]),
     );
     // A gateway of many routers plans its encode side ahead of the

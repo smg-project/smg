@@ -1,0 +1,17 @@
+apiVersion: smg.policy/v1
+profiles:
+  short:
+    filter: [healthy]
+    score:
+      - prefix-affinity: { source: index }
+    pick: best
+  long:
+    filter: [healthy]
+    score:
+      - prefix-affinity: { source: predictor }
+    pick: best
+bindings:
+  - match: { model: "*", prompt_tokens: { max: 128 } }
+    profile: short
+  - match: { model: "*" }
+    profile: long

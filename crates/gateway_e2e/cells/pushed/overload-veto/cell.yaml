@@ -7,19 +7,18 @@ workers:
     wire: grpc
 
 script:
-  # Eight waiting requests reach the default --worker-overload-waiting-requests.
+  # Eight waiting requests reach the spec's load limit.
   - state_load: { worker: a, load: { num_waiting_reqs: 8 } }
   - until:
       report_read: { worker: a, waiting: 8 }
-  - until:
-      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 1 }
   - send: { as: vetoed, count: 6 }
 
 expect:
   # Round robin alone would give each worker three.
   - answers: { of: vetoed, status: 200, worker: { b: 6 } }
   - received: { a: 0, b: 6 }
+  # Eight of the two workers' summed ceiling of sixteen.
   - metric:
-      name: smg_workers_overloaded
-      labels: { model: mock-model }
-      is: 1
+      name: smg_policy_admission_load_limit_use_ratio
+      labels: { admission: worker_load }
+      is: 0.5

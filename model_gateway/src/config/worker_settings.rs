@@ -20,24 +20,27 @@ use super::types::RouterConfig;
 impl RouterConfig {
     /// Gateway-level thresholds: the `--worker-overload-*` values, which
     /// default to [`DEFAULT_WAITING_REQUESTS`] and
-    /// [`DEFAULT_TOKEN_USAGE_CEILING`]. The overload switch in force
-    /// (`RouterConfig::overload_words_in_force`) switches both off whatever
-    /// the thresholds say: `--disable-worker-overload-protection`
-    /// (`worker_overload_protection: false`), or, where Grand
-    /// Central runs a supplied document, that document's
-    /// `overload.enabled: false`. Per-worker `overload` blocks still apply
-    /// on top.
+    /// [`DEFAULT_TOKEN_USAGE_CEILING`], and none with
+    /// `--disable-worker-overload-protection`. Per-worker `overload` blocks
+    /// apply on top.
+    ///
+    /// `None` where Grand Central places the requests: the policy's load
+    /// limits judge overload there, so a worker carries no threshold and
+    /// its own `overload` block is not read.
     ///
     /// [`DEFAULT_WAITING_REQUESTS`]: smg_worker::health::overload::DEFAULT_WAITING_REQUESTS
     /// [`DEFAULT_TOKEN_USAGE_CEILING`]: smg_worker::health::overload::DEFAULT_TOKEN_USAGE_CEILING
-    pub fn worker_overload_thresholds(&self) -> OverloadThresholds {
-        if !self.overload_words_in_force().protection {
-            return OverloadThresholds::default();
+    pub fn worker_overload_thresholds(&self) -> Option<OverloadThresholds> {
+        if self.engine_decides() {
+            return None;
         }
-        OverloadThresholds {
+        if !self.worker_overload_protection {
+            return Some(OverloadThresholds::default());
+        }
+        Some(OverloadThresholds {
             waiting_requests: self.worker_overload_waiting_requests,
             token_usage: self.worker_overload_token_usage,
-        }
+        })
     }
 
     /// Every liveness budget this configuration carries: the stall, wedge and

@@ -18,20 +18,16 @@ use crate::error;
 
 type UpstreamWs = tokio_tungstenite::WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-/// Lightweight deserializer that extracts only the `"type"` field from a
-/// realtime event JSON payload. Avoids the cost of fully deserializing
-/// `ClientEvent`/`ServerEvent` (which box large variants like `SessionConfig`
-/// at 624 B) on every frame — critical for high-frequency audio streams.
-///
-/// Uses `Cow<str>` so serde can borrow zero-copy for plain strings while
-/// still handling JSON escape sequences (e.g. `\u002E`) that require allocation.
+/// Reads only the `"type"` field of a realtime event, avoiding a full `ClientEvent` or
+/// `ServerEvent` deserialize on every frame. `Cow` borrows plain strings and allocates only for
+/// JSON escapes (e.g. `\u002E`).
 #[derive(Deserialize)]
 struct EventTypeOnly<'a> {
     #[serde(rename = "type", borrow)]
     event_type: Cow<'a, str>,
 }
 
-/// Run a bidirectional WebSocket proxy between a client and upstream.
+/// Runs a bidirectional WebSocket proxy between a client and upstream.
 ///
 /// Returns when either side closes or an error occurs.
 pub async fn run_ws_proxy(
@@ -64,21 +60,16 @@ pub async fn run_ws_proxy_on_send(
     cancel_token: CancellationToken,
     on_send: impl FnOnce(),
 ) -> anyhow::Result<()> {
-    // Connect to upstream WebSocket with auth.
-    // Let tungstenite auto-add WebSocket handshake headers (Connection, Upgrade,
-    // Sec-WebSocket-Version, Sec-WebSocket-Key); we only add app-specific headers.
-    //
-    // Do not send `OpenAI-Beta: realtime=v1` — OpenAI's GA Realtime API rejects
-    // it with `beta_api_shape_disabled` ("The Realtime Beta API is no longer
-    // supported. Please use /v1/realtime for the GA API.").
+    // tungstenite adds the WebSocket handshake headers; only app headers are added here.
+    // Do not send `OpenAI-Beta: realtime=v1`: the GA Realtime API rejects it with
+    // `beta_api_shape_disabled`.
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     let mut request = upstream_url.into_client_request()?;
     request
         .headers_mut()
         .insert("Authorization", auth_header.parse()?);
 
-    // Build an explicit rustls TLS connector so we don't depend on the
-    // process-level CryptoProvider being installed.
+    // Explicit rustls connector: does not depend on a process-level CryptoProvider.
     let connector = get_tls_connector();
 
     on_send();
@@ -122,7 +113,6 @@ pub async fn run_ws_proxy_on_send(
         session_id_u2c,
     ));
 
-    // Wait for either task to finish (or cancellation)
     tokio::select! {
         result = client_to_upstream => {
             cancel_token.cancel();
@@ -229,7 +219,6 @@ async fn forward_upstream_to_client(
                                 let _ = client_sink.close().await;
                                 return;
                             }
-                            // Raw frames — ignore
                             TungsteniteMessage::Frame(_) => continue,
                         };
                         if let Err(e) = client_sink.send(axum_msg).await {
@@ -253,14 +242,10 @@ async fn forward_upstream_to_client(
     }
 }
 
-/// The client's copy of an upstream text frame. The event's type is read
-/// alone, as it was to pick the log level; an `error` event, and a
-/// transcription failure, which carries the same `error` object, are the
-/// frames whose `error.message` may name the provider's organization and
-/// project (the operator's, not the caller's), so those frames alone are
-/// parsed and lose them through the replacement the REST relays apply
-/// ([`error::sanitize_error_body`]). Every other frame is the upstream's
-/// text as it came, never re-serialized.
+/// The client's copy of an upstream text frame. Only the event type is read. An `error` event
+/// and a transcription failure (same `error` object) go through [`error::sanitize_error_body`],
+/// as the REST relays do, because `error.message` may name the operator's provider organization
+/// and project. Every other frame is passed on as received, not re-serialized.
 fn relayed_text<'a>(session_id: &str, text: &'a str) -> Cow<'a, str> {
     let Ok(ev) = serde_json::from_str::<EventTypeOnly>(text) else {
         return Cow::Borrowed(text);
@@ -295,11 +280,10 @@ fn relayed_text<'a>(session_id: &str, text: &'a str) -> Cow<'a, str> {
     Cow::Borrowed(text)
 }
 
-/// Return a cached rustls-backed TLS connector for upstream WebSocket connections.
+/// Returns the cached rustls TLS connector for upstream connections.
 ///
-/// The `ClientConfig` is built once and reused across all connections. Uses
-/// the `ring` crypto provider explicitly so we don't depend on the
-/// process-level `CryptoProvider::install_default()` having been called.
+/// The `ClientConfig` is built once. It names the `ring` provider explicitly, so it does not
+/// depend on `CryptoProvider::install_default()` having run.
 fn get_tls_connector() -> tokio_tungstenite::Connector {
     static TLS_CONFIG: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
 

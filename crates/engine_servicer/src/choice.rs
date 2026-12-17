@@ -1,13 +1,12 @@
-//! The choice streams every wire's `Generate` builds its request stream
-//! from, written once over the adapter's per-wire engine streams: the choice
-//! that passes the engine's items through as the wire's proto responses
-//! ([`Plain`]: the wires whose engine matches string stops itself), and the
-//! choice that matches string stops on the decoded output in front of an
-//! engine that cannot ([`StopMatched`]: the token-only wires). A wire supplies
-//! its proto conversion, what it stamps on the way out and what it checks on
-//! the engine's own terminal ([`Shape`]); the metrics and load-tracker feed,
-//! the abort, the held terminal and the poll loop are decided here, one way
-//! for every wire.
+//! The choice streams of `Generate`, written once over the adapter's per-wire engine streams:
+//! - [`Plain`] passes the engine's items through as the wire's responses, for wires whose
+//!   engine matches string stops itself;
+//! - [`StopMatched`] matches string stops on the decoded output, for the token-only wires
+//!   whose engine cannot.
+//!
+//! A wire supplies its conversion, what it stamps and its check of the engine's `Complete`
+//! through [`Shape`]. Metrics, load-tracker feed, abort ([`Choice`]), held terminal
+//! ([`HeldTerminal`]) and the poll loop are decided here, the same for every wire.
 
 use std::{
     ops::ControlFlow,
@@ -35,25 +34,20 @@ use crate::{
     stream::{poll_engine_item, Choice},
 };
 
-/// One choice's engine stream as the choices read it: the adapter's per-wire
-/// stream types, which yield the intermediate proto responses, park the
-/// engine's terminal `Complete` for the poll that follows its finish tick and
-/// end from the frontend's side through [`FrontendFinish`].
+/// A choice's engine stream: it yields proto responses and parks the engine's terminal
+/// `Complete` for the poll after its finish tick. The frontend ends it through [`FrontendFinish`].
 pub(crate) trait EngineChoice:
     FrontendFinish + Stream<Item = Result<vllm::GenerateResponse, Status>> + Unpin + Send
 {
-    /// The prefill the engine timed itself, taken once: the computed tokens
-    /// with the engine's start and end seconds. `None` on a wire without
-    /// engine timing, whose choices sample their prefill on the servicer's
-    /// clock through the probe they were armed with.
+    /// Take one sample of computed tokens and engine start and end times in seconds.
+    /// Without engine timing this returns `None`, and the choice times its prefill on the
+    /// servicer's clock with the `PrefillProbe` it was armed with.
     fn take_prefill_sample(&mut self) -> Option<(u32, f64, f64)> {
         None
     }
 }
 
-/// An engine stream of a token-only wire: the servicer matches the string
-/// stops, and ends the engine request with the matched stop on its
-/// `Complete` ([`FrontendFinish::complete_with_matched_stop`]).
+/// Token-only streams let the frontend supply the matched string on `Complete`.
 pub(crate) trait MatchesStops: EngineChoice {}
 
 impl EngineChoice for VllmGenerateStream {
@@ -72,20 +66,14 @@ impl MatchesStops for VllmGenerateStream {}
 
 impl MatchesStops for TokenSpeedGenerateStream {}
 
-/// What a wire makes of a choice's items: its proto response for one engine
-/// item under the request's id, with whatever it stamps on the way out, and
-/// its check of the engine's own terminal `Complete`.
+/// Wire-specific response conversion and terminal checks.
 pub(crate) trait Shape: Send + Unpin {
-    /// The adapter's engine stream of the wire.
     type Engine: EngineChoice;
-    /// The wire's servicer state; its load tracker takes every choice's feed.
     type State: WireState;
-    /// The wire's proto response.
     type Response: Send + 'static;
 
-    /// `response` as the wire's response under `request_id`. `engine` is the
-    /// choice's engine stream while it is open (a wire that reads per-stream
-    /// rows off it converts with them) and `None` once it ended.
+    /// Convert under `request_id`. Wires that need per-stream rows can read them from
+    /// `engine` while the stream is open. Once it ends, `engine` is `None`.
     fn convert(
         &self,
         request_id: &str,
@@ -93,9 +81,8 @@ pub(crate) trait Shape: Send + Unpin {
         response: vllm::GenerateResponse,
     ) -> Self::Response;
 
-    /// The wire's check of the engine's own terminal `Complete` before it
-    /// goes out; an error ends the choice with it instead. Nothing to check,
-    /// by default.
+    /// Check the engine's own `Complete` before delivery. An error replaces it and ends
+    /// the choice. The default accepts it.
     fn completed(
         &self,
         _state: &Self::State,
@@ -105,28 +92,18 @@ pub(crate) trait Shape: Send + Unpin {
     }
 }
 
-/// One choice of a generate request on a wire whose engine matches the
-/// string stops itself: the engine's items pass through as the wire's
-/// responses, the terminal `Complete` as it came.
+/// The engine's own `Complete` passes through if [`Shape::completed`] accepts it.
 pub(crate) struct Plain<S: Shape> {
-    /// `None` once this choice ended (terminal response yielded or error).
-    /// Dropping it before the engine's own terminal output aborts the
-    /// engine-side request.
+    /// `None` after a terminal response or error. Dropping the stream before the engine's
+    /// terminal output aborts the engine request.
     inner: Option<S::Engine>,
-    /// Whether the client asked for incremental chunks. A non-streaming
-    /// request receives only the terminal `Complete`.
+    /// Non-streaming requests receive only the terminal `Complete`.
     streaming: bool,
-    /// This choice's observation of the request's metrics.
     metrics: ChoiceMetrics,
-    /// The servicer state, for the load tracker and the wire's checks.
     state: Arc<S::State>,
-    /// The request's id: the load tracker's key, and what the wire stamps on
-    /// every response (the choices of an `n > 1` fan-out ride under the
-    /// parent's id, told apart by their index).
+    /// Load tracker key and parent request ID. For `n > 1`, choices share it and differ by index.
     request_id: Arc<str>,
-    /// This choice's share of the load tracker's bookkeeping.
     load: ChoiceLoad,
-    /// The wire's conversion, with what it stamps and checks.
     shape: S,
 }
 
@@ -151,10 +128,9 @@ impl<S: Shape> Plain<S> {
         }
     }
 
-    /// The engine's `item` accounted: its tokens and the request's prompt
-    /// figures fed to the metrics and the load tracker (with the engine-timed
-    /// prefill, on a wire that has one), and the wire's check of the engine's
-    /// own `Complete`.
+    /// Feeds `item` to the metrics and the load tracker (with the engine-timed prefill, if the
+    /// wire has one) and checks a `Complete` with [`Shape::completed`]; an error fails the choice.
+    /// Runs for chunks too when the client asked for the terminal `Complete` alone.
     #[inline]
     fn account(&mut self, item: &vllm::GenerateResponse) -> Result<(), Status> {
         let loads = &self.state.shared().loads;
@@ -168,7 +144,6 @@ impl<S: Shape> Plain<S> {
         match item.response.as_ref() {
             Some(vllm::generate_response::Response::Chunk(chunk)) => {
                 let tokens = u32::try_from(chunk.token_ids.len()).unwrap_or(u32::MAX);
-                // The metrics' clock read serves the load tracker too.
                 let at = self
                     .metrics
                     .chunk(tokens, chunk.prompt_tokens, chunk.cached_tokens)
@@ -202,8 +177,6 @@ impl<S: Shape> Plain<S> {
         Ok(())
     }
 
-    /// Whether `item` is dropped: a chunk of a request that asked for the
-    /// terminal `Complete` alone.
     #[inline(always)]
     fn skipped(&self, item: &vllm::GenerateResponse) -> bool {
         !self.streaming
@@ -213,12 +186,9 @@ impl<S: Shape> Plain<S> {
             )
     }
 
-    /// `item` as the wire's response. The engine's own terminal `Complete`
-    /// passes through as it came; the engine stream ends after it, and the
-    /// choice is no longer open once the `Complete` is out (a shutdown
-    /// landing before the next poll must not cut it; the engine stream has
-    /// already seen the finish, so dropping it sends no abort). The
-    /// conversion reads the engine stream, so it goes first.
+    /// Convert before dropping the stream so the wire can read it. Close on `Complete`
+    /// so shutdown before the next poll cannot cut the choice. The engine has already
+    /// finished, so dropping the stream sends no abort.
     #[inline(always)]
     fn yielded(&mut self, item: vllm::GenerateResponse) -> S::Response {
         let ended = matches!(
@@ -234,9 +204,8 @@ impl<S: Shape> Plain<S> {
         response
     }
 
-    /// The engine's parked `Complete` or a synthesized `abort` one, converted
-    /// while the engine stream is still there to read, the choice ended with
-    /// it; `None` once it has already ended.
+    /// End the choice with the engine's parked `Complete` or a synthesized `abort` one, converted
+    /// while the stream is still readable. `None` once the choice has ended.
     fn terminal(&mut self) -> Option<S::Response> {
         let complete = self.inner.as_mut()?.complete_aborted();
         if let Some(reason) = complete_finish_reason(&complete) {
@@ -249,15 +218,13 @@ impl<S: Shape> Plain<S> {
         Some(response)
     }
 
-    /// A frontend-synthesized terminal: the engine stream dropped (which
-    /// aborts the engine side), the choice ended with `complete`.
+    /// End the choice with the frontend-synthesized `complete`; dropping the stream aborts
+    /// the engine request.
     fn ended_with(&mut self, complete: vllm::GenerateResponse) -> S::Response {
         self.inner = None;
         self.shape.convert(&self.request_id, None, complete)
     }
 
-    /// The choice failed with `status`: the engine stream dropped so the
-    /// choice stays ended, the error recorded on its metrics.
     fn failed(&mut self, status: Status) -> Status {
         self.inner = None;
         self.metrics.failed(status.code());
@@ -269,13 +236,10 @@ impl<S: Shape> Plain<S>
 where
     S::Engine: MatchesStops,
 {
-    /// The engine's `Complete` for a stop string the matcher found in the
-    /// last chunk, with the ids and logprobs so far; `None` once the choice
-    /// has ended, or when the engine parked its own `Complete` on the same
-    /// tick (a stop string that is also a single token reaches the engine as
-    /// a stop id, so the engine may finish on the very tick the string
-    /// matched; its parked `Complete` already holds the accumulated ids and
-    /// logprobs, and goes through instead of a synthesized empty one).
+    /// The `Complete` for a stop string matched in the last chunk, with the IDs and logprobs so
+    /// far. `None` if the choice ended or the engine parked its own `Complete` on the same tick:
+    /// a single-token stop string reaches the engine as a stop ID, so it may finish on the tick
+    /// the string matched. The parked one already holds the accumulated data and goes instead.
     fn complete_with_matched_stop(&mut self, matched: String) -> Option<vllm::GenerateResponse> {
         let inner = self.inner.as_mut()?;
         if inner.has_parked_complete() {
@@ -288,9 +252,6 @@ where
 }
 
 impl<S: Shape> Choice for Plain<S> {
-    /// End this choice on an abort: the engine's parked `Complete` or a
-    /// synthesized `abort` one; `None` once it has already ended. Dropping the
-    /// engine stream aborts the engine side.
     fn abort(&mut self) -> Option<S::Response> {
         self.terminal()
     }
@@ -299,9 +260,6 @@ impl<S: Shape> Choice for Plain<S> {
 impl<S: Shape> HeldTerminal for Plain<S> {
     type Response = S::Response;
 
-    /// The terminal this choice already holds, when the engine finished it on
-    /// the tick before the poll that would have yielded it (the parked
-    /// `Complete`). `None` for a choice still open, which is left as it is.
     fn finished(&mut self) -> Option<S::Response> {
         if !self.inner.as_ref()?.has_parked_complete() {
             return None;
@@ -309,8 +267,6 @@ impl<S: Shape> HeldTerminal for Plain<S> {
         self.terminal()
     }
 
-    /// Whether this choice is still open: neither ended nor holding its
-    /// terminal.
     fn is_open(&self) -> bool {
         self.inner.is_some()
     }
@@ -337,13 +293,12 @@ impl<S: Shape> Stream for Plain<S> {
     }
 }
 
-/// One choice of a generate request on a token-only wire: a [`Plain`] choice
-/// with the string stop matcher the engine cannot run itself in front, which
-/// ends the choice with a frontend-synthesized `Complete` on a match.
+/// Wraps [`Plain`] to synthesize a `Complete` on a string match unless the engine already
+/// parked its own.
 pub(crate) struct StopMatched<S: Shape> {
     choice: Plain<S>,
-    /// Decodes the output incrementally and matches the request's string
-    /// stops, honouring `min_tokens`.
+    /// Decodes the output incrementally and matches the request's string stops, honouring
+    /// `min_tokens`.
     stops: StopMatcher,
     /// A frontend-synthesized terminal `Complete` to yield next.
     pending: Option<vllm::GenerateResponse>,
@@ -365,9 +320,6 @@ where
         }
     }
 
-    /// The `Complete` this choice was about to yield, if the matcher ended
-    /// it: the engine stream dropped (which aborts the engine side) and the
-    /// choice ended with it.
     fn take_pending(&mut self) -> Option<S::Response> {
         let complete = self.pending.take()?;
         Some(self.choice.ended_with(complete))
@@ -378,9 +330,6 @@ impl<S: Shape> Choice for StopMatched<S>
 where
     S::Engine: MatchesStops,
 {
-    /// End this choice on an abort: the `Complete` it was about to yield, the
-    /// engine's parked one, or a synthesized `abort` one; `None` once it has
-    /// already ended. Dropping the engine stream aborts the engine side.
     fn abort(&mut self) -> Option<S::Response> {
         if let Some(response) = self.take_pending() {
             return Some(response);
@@ -395,10 +344,6 @@ where
 {
     type Response = S::Response;
 
-    /// The terminal this choice already holds, when the engine (or a stop
-    /// string) finished it before the poll that would have yielded it: the
-    /// `Complete` it was about to yield, or the engine's parked one. `None`
-    /// for a choice still open, which is left as it is.
     fn finished(&mut self) -> Option<S::Response> {
         if let Some(response) = self.take_pending() {
             return Some(response);
@@ -406,8 +351,6 @@ where
         self.choice.finished()
     }
 
-    /// Whether this choice is still open: neither ended nor holding its
-    /// terminal.
     fn is_open(&self) -> bool {
         self.pending.is_none() && self.choice.is_open()
     }
@@ -423,9 +366,6 @@ where
         let this = self.get_mut();
         loop {
             if let Some(response) = this.take_pending() {
-                // The frontend ended this choice: the engine stream is
-                // dropped so the engine-side request is aborted, then the
-                // Complete is delivered.
                 return Poll::Ready(Some(Ok(response)));
             }
             let choice = &mut this.choice;
@@ -448,9 +388,8 @@ where
             if choice.skipped(&item) {
                 continue;
             }
-            // The triggering delta goes out first, as the engine's own
-            // frontend delivers the step that matched; the pending `Complete`
-            // follows on the next poll.
+            // As in the engine frontend, stream the matching chunk first. Yield any pending
+            // `Complete` on the next poll.
             return Poll::Ready(Some(Ok(choice.yielded(item))));
         }
     }

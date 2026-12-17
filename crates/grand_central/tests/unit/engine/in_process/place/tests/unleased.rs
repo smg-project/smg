@@ -608,6 +608,7 @@ fn a_placement_that_owes_its_send_under_no_lease_states_no_key() {
     // decision is leased.
     let mut settings = RoutingSettings {
         policy: PolicySettings::of_label("power_of_two").expect("a policy"),
+        worker_overload_protection: false, // no load reports here
         ..RoutingSettings::default()
     };
     settings.routing_key_override.enabled = true;

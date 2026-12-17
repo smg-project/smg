@@ -19,7 +19,14 @@ sessions:
     inflight_cap: 65535
     issue_session_id: false
     recovery: original
+admissions:
+  worker_load_single:
+    load_limits:
+      single:
+        - { limit: 8.0, metrics: [{ name: load.queued }], reopen_at_percent: 100.0 }
+        - { limit: 800.0, metrics: [{ name: load.active_kv_permille }], reopen_at_percent: 100.0 }
 bindings:
   - match: { model: "*" }
     profile: manual
     sessions: manual
+    admission: worker_load_single

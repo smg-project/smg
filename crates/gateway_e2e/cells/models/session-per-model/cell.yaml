@@ -36,8 +36,8 @@ script:
       headers: { x-session-id: talk-1 }
       body: { model: chat-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
 
-  # Each first worker now queues 40,000 tokens, under the overload
-  # thresholds, and each second worker is idle: the profile alone would
+  # Each first worker now queues 40,000 tokens, under the load
+  # limit, and each second worker is idle: the profile alone would
   # place on the second, so only a pin keeps the key on the first.
   - state_load:
       worker: plain-1

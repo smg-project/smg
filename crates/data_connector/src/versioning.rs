@@ -1,25 +1,21 @@
-//! Schema versioning and migration infrastructure.
+//! Schema versioning and migration infrastructure: a tracked, per-backend migration system.
 //!
-//! Replaces ad-hoc `ALTER TABLE` / column-existence checks with a tracked,
-//! per-backend migration system.  Each backend defines its own migration list
-//! (DDL syntax differs across databases) and migrations reference
-//! [`SchemaConfig`] so they work correctly even with custom table/column names.
+//! Each backend defines its own migration list (DDL syntax differs across databases), and
+//! migrations take a [`SchemaConfig`] so they work with custom table and column names.
 //!
-//! SMG migrations are intentionally forward-only. The runner records applied
-//! versions and can auto-apply pending `up` steps, but it does not model or
-//! execute down-migrations.
+//! Migrations are forward-only: the runner records applied versions and can auto-apply pending
+//! `up` steps, but it does not model or execute down-migrations.
 //!
 //! # Version tracking
 //!
-//! A `_schema_versions` table records which migrations have been applied.
-//! On startup the runner reads the current version and applies any pending
-//! migrations in order.
+//! A `_schema_versions` table records which migrations have been applied. On startup the runner
+//! reads the current version and applies any pending migrations in order.
 //!
 //! # Safety
 //!
-//! `auto_migrate` defaults to `false`. When pending migrations are detected
-//! and auto-migration is off, startup **fails** with the exact SQL statements
-//! needed so the operator can review and apply them manually.
+//! `auto_migrate` defaults to `false`. When pending migrations are detected and auto-migration is
+//! off, startup **fails** with the exact SQL statements needed so the operator can review and
+//! apply them manually.
 //!
 //! # Configuration
 //!
@@ -34,38 +30,26 @@ use tokio_postgres::GenericClient;
 
 use crate::{common::describe_error, schema::SchemaConfig};
 
-// ── Types ──────────────────────────────────────────────────────────────────
-
-/// A single forward-only schema migration.
-///
-/// Migrations are functions (not static SQL strings) so they can reference
-/// [`SchemaConfig`] for table/column names. `up` returns a `Vec<String>`
-/// because some migrations require multiple DDL statements (e.g. ALTER TABLE
-/// followed by CREATE INDEX).
+/// A single forward-only schema migration. `up` is a function, not a SQL string, so it can use
+/// [`SchemaConfig`] for table and column names; it returns a `Vec<String>` for migrations that
+/// need several DDL statements (e.g. ALTER TABLE followed by CREATE INDEX).
 pub struct Migration {
     /// Monotonically increasing version number (1, 2, 3, …).
     pub version: u32,
     /// Human-readable description for the version log.
     pub description: &'static str,
-    /// Generate the forward-migration DDL statements.
     pub up: fn(&SchemaConfig) -> Vec<String>,
 }
 
-// ── Versions table DDL ─────────────────────────────────────────────────────
-
-/// Name of the schema-versions tracking table.
 pub const VERSIONS_TABLE: &str = "_schema_versions";
 
-/// The advisory lock key under which a gateway creates and migrates the
-/// Postgres history schema (`"smg_migr"`). The whole bootstrap of a
-/// gateway runs in one transaction that holds it, so gateways starting
-/// together on one database take turns; the key is the one earlier builds
-/// hold at session level while they migrate, and the two kinds exclude each
-/// other.
+/// Advisory lock key (`"smg_migr"`) under which a gateway creates and migrates the Postgres
+/// history schema, in one transaction, so gateways starting together take turns. Earlier builds
+/// hold the same key at session level while they migrate; the two kinds exclude each other.
 pub(crate) const POSTGRES_SCHEMA_LOCK_ID: i64 = 0x736D_675F_6D69_6772;
 
-/// Oracle-qualified name for the versions table (always quoted since `_` prefix
-/// is invalid for unquoted Oracle identifiers).
+/// Oracle-qualified name for the versions table, always quoted (see
+/// [`oracle_versions_table_exists_sql`]).
 fn oracle_versions_table(schema: &SchemaConfig) -> String {
     match &schema.owner {
         Some(owner) => format!("{owner}.\"{VERSIONS_TABLE}\""),
@@ -73,7 +57,6 @@ fn oracle_versions_table(schema: &SchemaConfig) -> String {
     }
 }
 
-/// Oracle DDL for creating the versions tracking table.
 pub fn oracle_create_versions_table(schema: &SchemaConfig) -> String {
     let table = oracle_versions_table(schema);
     format!(
@@ -84,7 +67,6 @@ pub fn oracle_create_versions_table(schema: &SchemaConfig) -> String {
     )
 }
 
-/// Postgres DDL for creating the versions tracking table.
 pub fn postgres_create_versions_table() -> String {
     format!(
         "CREATE TABLE IF NOT EXISTS {VERSIONS_TABLE} (\
@@ -93,8 +75,6 @@ pub fn postgres_create_versions_table() -> String {
          applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW())"
     )
 }
-
-// ── Pending-migration error ───────────────────────────────────────────────
 
 /// Build an actionable error message listing pending migrations and their SQL.
 fn pending_migrations_error(
@@ -127,8 +107,8 @@ fn pending_migrations_error(
                 msg.push_str(&format!("    {stmt}\n"));
             }
         }
-        // Include the version-tracking INSERT so operators record the
-        // migration after applying the DDL manually.
+        // The version-tracking INSERT is included so operators record the migration after
+        // applying the DDL by hand.
         msg.push_str(&format!(
             "    {versions_insert} ({}, '{}');\n",
             m.version, m.description,
@@ -146,14 +126,11 @@ fn pending_migrations_error(
     msg
 }
 
-// ── Pending migrations ─────────────────────────────────────────────────────
-
-/// The migrations a store at `current` still needs, the prelude the Oracle
-/// and Postgres runners share: the schema config's `version` is a floor under
-/// the recorded version and the migrations above the higher of the two are
-/// pending. `None` when there are none; the actionable
-/// [`pending_migrations_error`] when there are some and automatic migration
-/// is off. `backend` names the store in the log and the error.
+/// The migrations a store at `current` still needs, shared by the Oracle and Postgres runners:
+/// the schema config's `version` is a floor under the recorded version, and the migrations above
+/// the higher of the two are pending. `None` when there are none; [`pending_migrations_error`]
+/// when there are some and automatic migration is off. `backend` names the store in the log and
+/// the error.
 fn pending_migrations<'a>(
     backend: &str,
     current: u32,
@@ -174,7 +151,6 @@ fn pending_migrations<'a>(
         return Ok(None);
     }
 
-    // When auto_migrate is off, fail with actionable info
     if !auto_migrate {
         return Err(pending_migrations_error(
             backend,
@@ -193,14 +169,11 @@ fn pending_migrations<'a>(
     Ok(Some(pending))
 }
 
-// ── A schema ahead of this build ───────────────────────────────────────────
-
-/// Refuses a store whose schema version is ahead of the migrations this
-/// build knows: an older gateway behind a store that a newer build migrated
-/// forward (a rollback of the gateway image is the usual case) would start,
-/// then fail its first read of a changed column. The schema config's
-/// `version` at or above the store's version is the operator's word that this
-/// build may run against it; it is logged once.
+/// Refuses a store whose schema version is ahead of the migrations this build knows: an older
+/// gateway behind a store that a newer build migrated forward (a rollback of the gateway image
+/// is the usual case) would start, then fail its first read of a changed column. A schema config
+/// `version` at or above the store's is the operator's word that this build may run against it;
+/// it is logged once.
 pub(crate) fn schema_ahead_check(
     backend: &str,
     current: u32,
@@ -243,8 +216,6 @@ pub(crate) fn schema_ahead_override(
     ))
 }
 
-// ── Oracle helpers ─────────────────────────────────────────────────────────
-
 /// What an Oracle store's start-up does to its database, as the steps
 /// [`bootstrap_oracle_schema`] orders. The store runs them on its connection;
 /// the unit tests run them on a fake that records their order.
@@ -264,20 +235,16 @@ pub(crate) trait OracleSchemaSteps {
     ) -> Result<Vec<u32>, String>;
 }
 
-/// Brings an Oracle database to the schema this build expects, in the order
-/// that leaves a database this build does not understand untouched: the
-/// recorded version against this build's migrations first, so a database a
-/// newer build migrated forward is refused before any history table is
-/// created or indexed (a table a newer migration renamed or dropped would
-/// otherwise be re-created in its legacy shape, and an index on a column it
-/// dropped would fail with the server's error instead of the refusal, see
-/// [`schema_ahead_check`]); a database without a versions table is at version
-/// 0, which no build is behind. Then the history tables, then the migrations,
-/// then the tables once more when migrations were applied, so that the
-/// indexes on the columns they added are created in this start rather than
-/// the next. Oracle DDL commits as it runs, so there is no transaction to roll
-/// the steps back into: the order is what keeps the refused database as it
-/// was.
+/// Brings an Oracle database to the schema this build expects, in an order that leaves a database
+/// this build does not understand untouched. The recorded version is checked against this
+/// build's migrations first (a database without a versions table is at version 0, which no build
+/// is behind), so a database a newer build migrated forward is refused before any history table
+/// is created or indexed: a table a newer migration renamed or dropped would otherwise be
+/// re-created in its legacy shape, and an index on a dropped column would fail with the server's
+/// error instead of the refusal ([`schema_ahead_check`]). Then the history tables, the
+/// migrations, and the tables once more when migrations were applied, so indexes on the columns
+/// they added are created in this start. Oracle DDL commits as it runs, so there is no
+/// transaction to roll back into: the order is what keeps the refused database as it was.
 pub(crate) fn bootstrap_oracle_schema(
     steps: &impl OracleSchemaSteps,
     migrations: &[Migration],
@@ -289,19 +256,14 @@ pub(crate) fn bootstrap_oracle_schema(
     steps.create_tables()?;
     let applied = steps.migrate(migrations, config_version)?;
     if !applied.is_empty() {
-        // The initializers once more: the indexes on the columns the
-        // migrations added (e.g. the safety identifier's, v1) are created in
-        // this start rather than the next.
+        // Once more: indexes on the columns the migrations added.
         steps.create_tables()?;
     }
     Ok(())
 }
 
-/// Run pending Oracle migrations on a synchronous `oracle::Connection`: the
-/// `migrate` step of [`bootstrap_oracle_schema`], which checked the recorded
-/// version against this build's migrations before the tables were created.
-///
-/// Returns the list of newly applied version numbers.
+/// Runs pending Oracle migrations on a synchronous `oracle::Connection`: the `migrate` step of
+/// [`bootstrap_oracle_schema`]. Returns the newly applied version numbers.
 pub fn run_oracle_migrations(
     conn: &oracle::Connection,
     schema: &SchemaConfig,
@@ -309,16 +271,14 @@ pub fn run_oracle_migrations(
     config_version: Option<u32>,
     auto_migrate: bool,
 ) -> Result<Vec<u32>, String> {
-    // Ensure the versions table exists (needed to check current version)
     ensure_oracle_versions_table(conn, schema)?;
 
     let current = oracle_current_version(conn, schema)?;
-    // A newer build may have migrated the database between the start-up's
-    // early check (`bootstrap_oracle_schema`, before the tables were created)
-    // and this read -- a rolling update starts old and new builds together,
-    // and Oracle has no schema lock to serialize them -- so the version is
-    // judged again here, before this build serves on it. The override's
-    // warning was logged by the early check; this one only refuses.
+    // A newer build may have migrated the database since the early check
+    // (`bootstrap_oracle_schema`, before the tables were created): a rolling update starts old
+    // and new builds together, and Oracle has no schema lock to serialize them. The version is
+    // judged again here; the override's warning was logged by the early check, so this one only
+    // refuses.
     schema_ahead_override("oracle", current, migrations, config_version)?;
     let Some(pending) = pending_migrations(
         "oracle",
@@ -336,12 +296,10 @@ pub fn run_oracle_migrations(
 
     let mut applied = Vec::new();
     for migration in pending {
-        // NOTE: Oracle DDL implicitly commits. If the DDL below succeeds but
-        // the subsequent INSERT into _schema_versions fails (for a reason
-        // other than ORA-00001), the schema change is committed without a
-        // version record.  Next startup will re-attempt the migration, so
-        // all Oracle migrations MUST be idempotent (e.g. use PL/SQL
-        // EXCEPTION handlers to tolerate "column already exists").
+        // NOTE: Oracle DDL implicitly commits. If the DDL below succeeds but the INSERT into
+        // _schema_versions then fails (other than ORA-00001), the change is committed without a
+        // version record. The next startup re-attempts the migration, so all Oracle migrations
+        // MUST be idempotent (e.g. PL/SQL EXCEPTION handlers tolerating "column already exists").
         let stmts = (migration.up)(schema);
         for stmt in &stmts {
             if stmt.is_empty() {
@@ -354,10 +312,8 @@ pub fn run_oracle_migrations(
                 )
             })?;
         }
-        // Record the applied migration.
-        // ORA-00001 (unique constraint) means another instance already
-        // applied this migration concurrently — safe to skip since the
-        // DDL statements above are idempotent.
+        // ORA-00001 (unique constraint) means another instance already applied this migration
+        // concurrently: safe to skip, since the DDL statements above are idempotent.
         match conn.execute(
             &format!("INSERT INTO {versions_table} (version, description) VALUES (:1, :2)"),
             &[&migration.version, &migration.description],
@@ -397,13 +353,12 @@ pub fn run_oracle_migrations(
     Ok(applied)
 }
 
-/// The query that counts the `_schema_versions` table in Oracle's catalog:
-/// `all_tables` under the configured owner (the catalog holds owners in
-/// upper case), `user_tables` for the current user's schema otherwise.
+/// The query that counts the `_schema_versions` table in Oracle's catalog: `all_tables` under the
+/// configured owner (the catalog holds owners in upper case), `user_tables` for the current
+/// user's schema otherwise.
 ///
-/// The table is always created with a quoted identifier since `_` is not
-/// valid as the first character of an unquoted Oracle identifier. This
-/// preserves the lowercase name in the catalog, which is the name looked up.
+/// The table is always created with a quoted identifier, since `_` cannot start an unquoted Oracle
+/// identifier, so the catalog keeps the lowercase name that is looked up.
 pub(crate) fn oracle_versions_table_exists_sql(schema: &SchemaConfig) -> String {
     match &schema.owner {
         Some(owner) => format!(
@@ -473,8 +428,6 @@ fn oracle_current_version(conn: &oracle::Connection, schema: &SchemaConfig) -> R
     Ok(row.unwrap_or(0) as u32)
 }
 
-// ── Postgres helpers ───────────────────────────────────────────────────────
-
 /// Run pending Postgres migrations inside `tx`, the caller's bootstrap
 /// transaction (which holds [`POSTGRES_SCHEMA_LOCK_ID`] and created the
 /// versions table). Every pending migration and its version record go in
@@ -519,7 +472,6 @@ pub async fn run_postgres_migrations(
             })?;
         }
 
-        // Record the applied migration
         tx.execute(
             &format!("INSERT INTO {VERSIONS_TABLE} (version, description) VALUES ($1, $2)"),
             &[&(migration.version as i32), &migration.description],
@@ -623,8 +575,6 @@ pub(crate) async fn postgres_current_version(client: &impl GenericClient) -> Res
     let version: i32 = row.get(0);
     Ok(version as u32)
 }
-
-// ── Tests ──────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 #[path = "../tests/unit/versioning/tests.rs"]

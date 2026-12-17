@@ -9,13 +9,12 @@ workers:
     wire: grpc
 
 script:
-  # Eight waiting requests put `a` at the default overload threshold.
+  # Eight waiting requests reach the spec's load limit.
   - state_load: { worker: a, load: { num_waiting_reqs: 8 } }
-  # The pushed report: the fallback poll alone would set the gauge too.
   - until:
       report_read: { worker: a, waiting: 8 }
-  - until:
-      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 1 }
+  # Decisions read a report a moment after the worker list shows it.
+  - wait: { ms: 200 }
   - send: { as: draws, count: 30 }
 
 expect:

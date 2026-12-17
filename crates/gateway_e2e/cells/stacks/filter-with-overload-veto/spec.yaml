@@ -1,6 +1,11 @@
-# The overload veto and a room of one running request, before a scorer
-# that prefers the emptier KV cache.
+# The overload veto at 8 waiting requests and a room of one running
+# request, before a scorer that prefers the emptier KV cache.
 apiVersion: smg.policy/v1
+admissions:
+  worker_load:
+    load_limits:
+      single:
+        - { limit: 8, metrics: [{ name: load.queued }] }
 profiles:
   default:
     filter:
@@ -10,3 +15,7 @@ profiles:
           capacity_per_worker: 1
     score: [{ least-cost: { terms: { load.kv_usage_permille: 1 }, unreported: missing-as-zero } }]
     pick: best
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: worker_load

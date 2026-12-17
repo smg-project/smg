@@ -1452,7 +1452,7 @@ fn a_supplied_documents_strict_pairing_forms_no_pair_of_an_unknown_transport() {
     assert!(!can_pair(smg_grand_central::document::Pairing::Strict));
 }
 
-fn registry_with(workers: &[(&str, ConnectionMode, RuntimeType)]) -> WorkerRegistry {
+pub(super) fn registry_with(workers: &[(&str, ConnectionMode, RuntimeType)]) -> WorkerRegistry {
     let typed: Vec<_> = workers
         .iter()
         .map(|(url, connection, runtime)| (*url, WorkerType::Regular, *connection, *runtime))
@@ -6117,6 +6117,12 @@ fn prefix_policies_of(
 fn hosted_ring_policies(
     settings: &crate::config::RouterConfig,
 ) -> (PolicyRegistry, PolicyRegistry) {
+    // The classic ring reads no load report, and no worker reports one
+    // here: no load limit stands.
+    let settings = &crate::config::RouterConfig {
+        worker_overload_protection: false,
+        ..settings.clone()
+    };
     let engine = PolicyRegistry::for_engine(
         settings.policy.clone(),
         settings.routing_key_override.clone(),
@@ -6922,6 +6928,7 @@ fn overridden_prefix_policies() -> (PolicyRegistry, PolicyRegistry) {
             enabled: true,
             ..Default::default()
         },
+        worker_overload_protection: false,
         ..Default::default()
     };
     let engine = PolicyRegistry::for_engine(
@@ -9474,4 +9481,82 @@ fn a_wire_pinned_retry_reads_the_snapshots_list() {
         ["grpc://a:1", "grpc://c:1"],
         "the pool's part on the wire"
     );
+}
+
+/// `with_pair_request` forwards `EncodeColumns::prepared_input` into `EncodeLists::prepared_input`.
+#[test]
+fn with_pair_request_forwards_the_snapshots_prepared_input_bit() {
+    use smg_grand_central::{
+        engine::WorkerLists,
+        store::{EncodeHandoff, EncodeOffer},
+    };
+
+    for prepared in [false, true] {
+        let registry = WorkerRegistry::new();
+        let encoder = BasicWorkerBuilder::new("grpc://e:1")
+            .worker_type(WorkerType::Encode)
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(no_health_check())
+            .model(ModelCard::new(MODEL))
+            .build();
+        registry.register(Arc::new(encoder)).unwrap();
+        registry
+            .register(Arc::new(pd_worker(
+                "grpc://p:1",
+                WorkerType::Prefill,
+                Some("NixlConnector"),
+            )))
+            .unwrap();
+        registry
+            .register(Arc::new(pd_worker(
+                "grpc://d:1",
+                WorkerType::Decode,
+                Some("NixlConnector"),
+            )))
+            .unwrap();
+        let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        let mut document =
+            PolicySpec::epd_presets("round_robin", "round_robin", "round_robin").unwrap();
+        document.generation = 1;
+        engine_on(&policies, AppliedSpec::validate(&document).unwrap());
+        let engine = policies.engine().expect("the engine is on");
+        let snap = registry.get_routing_snapshot(MODEL);
+        let pairs = pairs_of(&registry, &policies);
+        let columns = snap.encode_columns(false, false, |_| {
+            let mut of = EncodeOffer::default();
+            of.handoff = if prepared {
+                EncodeHandoff::PreparedInput
+            } else {
+                EncodeHandoff::Rendezvous
+            };
+            of
+        });
+        let encode = EncodeAsk {
+            generation: &snap,
+            columns,
+            items: EncodeItems::default(),
+            media: MediaCounts::default(),
+            references: References::None,
+            kept: None,
+        };
+        let seen = with_pair_request(
+            engine,
+            &registry,
+            &policies,
+            MODEL,
+            &pairs,
+            None,
+            None,
+            None,
+            PlacementInputs::default(),
+            Stated::nothing(),
+            Some(encode),
+            |request| match request.lists {
+                WorkerLists::Encode(lists) => lists.prepared_input,
+                _ => panic!("expected encode lists"),
+            },
+            no_id,
+        );
+        assert_eq!(seen, prepared, "prepared={prepared}");
+    }
 }

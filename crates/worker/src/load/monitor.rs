@@ -134,8 +134,8 @@ use crate::{
     runtime::WorkerRuntime,
     value_bounds,
     worker::{
-        LoadRecord, LoadTelemetry, RuntimeType, SchedulerLoadSnapshot, WorkerGroupKey,
-        WorkerLoadResponse, WorkerStatus,
+        LoadRecord, LoadReportSource, LoadTelemetry, RuntimeType, SchedulerLoadSnapshot,
+        WorkerGroupKey, WorkerLoadResponse, WorkerStatus,
     },
 };
 
@@ -736,6 +736,7 @@ impl PushedFile {
         Self {
             report: WorkerLoadResponse {
                 dp_rank_count_unverified: true,
+                source: LoadReportSource::Events,
                 ..WorkerLoadResponse::default()
             },
             coverage,
@@ -802,6 +803,9 @@ impl PushedFile {
             self.series_held = false;
         }
         let mut load = self.report.clone();
+        for (row, sample) in load.loads.iter_mut().zip(&self.samples) {
+            row.verdict_excluded = sample.verdict_excluded;
+        }
         self.stamp(&mut load, timestamp);
         load.dp_rank_count = i32::try_from(
             load.loads
@@ -822,6 +826,7 @@ impl PushedFile {
         "pushed".clone_into(&mut load.version);
         load.sampled_at = self.report.sampled_at;
         load.aggregate = None;
+        load.source = LoadReportSource::Events;
     }
 
     // When a rank leaves, remove its sample at the same index.
@@ -1725,6 +1730,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 }
             }
             sample.unpublished = false;
+            row.verdict_excluded = sample.verdict_excluded;
             if let Some(i) = slot {
                 load.loads[i].clone_from(row);
             } else {
@@ -1914,7 +1920,7 @@ impl<G: Generation> WorkerMonitor<G> {
                     outcomes.push((worker, outcome));
                     continue;
                 };
-                if load.loads.is_empty() {
+                if load.current_ranks().next().is_none() {
                     outcomes.push((worker, LoadOutcome::Empty));
                     continue;
                 }
@@ -2996,6 +3002,7 @@ impl<G: Generation> WorkerMonitor<G> {
             sampled_at: loads[0].sampled_at.or(answer.sampled_at),
             loads,
             aggregate: None,
+            source: answer.source,
         })
     }
 
@@ -3126,6 +3133,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 // Native HTTP `/v1/loads` and `/loads` JSON responses do not carry
                 // a `dp_rank_count_verified` field, so keep them unverified.
                 response.dp_rank_count_unverified = true;
+                response.source = LoadReportSource::Poll;
                 NativeLoads::Available(response)
             }
             // Not a load response.
@@ -3293,10 +3301,11 @@ impl<G: Generation> WorkerMonitor<G> {
         // poll that times out is a slow worker, not a dead one: the keepalive
         // on the connection is what reports those.
         match tokio::time::timeout(LOAD_POLL_DEADLINE, backend_client.get_loads()).await {
-            Ok(Ok(load)) => {
+            Ok(Ok(mut load)) => {
                 for member in members {
                     liveness::on_contact(member);
                 }
+                load.source = LoadReportSource::Poll;
                 Ok(load)
             }
             Ok(Err(e)) => {
@@ -3332,7 +3341,10 @@ impl<G: Generation> WorkerMonitor<G> {
         source: &dyn LoadSource,
     ) -> Result<WorkerLoadResponse, FetchFailure> {
         match tokio::time::timeout(LOAD_POLL_DEADLINE, source.get_loads()).await {
-            Ok(Ok(load)) => Ok(load),
+            Ok(Ok(mut load)) => {
+                load.source = LoadReportSource::Poll;
+                Ok(load)
+            }
             Ok(Err(e)) => {
                 debug!(
                     "the host's load source failed for {}: {e}",
@@ -3735,10 +3747,13 @@ async fn run_event_loop<G: Generation>(
                 // worker that is the registry's `Ready` worker again keeps
                 // its loads: its feed has carried on since.
                 if new_status == WorkerStatus::Ready {
-                    // A returning worker waits for the next tick. Wake the
-                    // flusher for any held push the join did not take.
+                    // A returning worker waits for the next tick, starting
+                    // idle if it holds no record. Wake the flusher for any
+                    // held push the join did not take.
                     if old_status == WorkerStatus::Pending {
                         monitor.ask_joined(&worker);
+                    } else if monitor.loads_wanted(std::slice::from_ref(&worker)) {
+                        monitor.publish_ready([Arc::clone(&worker)], false);
                     }
                     monitor.pushed_notify.notify_one();
                 } else if !monitor.load_state.is_current_incarnation(&worker) {
@@ -9502,19 +9517,28 @@ mod native_loads_tests {
             shape(&mon.pushed_reports.lock()[w.url()].report),
             (1, 2, false)
         );
+        let republished = push_snap(&mon, &w, &[1], &idle, t0 + Duration::from_secs(2));
+        assert_eq!(shape(&republished), (2, 2, true));
+        let excluded: Vec<_> = republished
+            .loads
+            .iter()
+            .map(|row| (row.dp_rank, row.verdict_excluded))
+            .collect();
         assert_eq!(
-            shape(&push_snap(
-                &mon,
-                &w,
-                &[1],
-                &idle,
-                t0 + Duration::from_secs(2)
-            )),
-            (2, 2, true)
+            excluded,
+            [(0, true), (1, false)],
+            "idle sibling republishes the omitted rank out of verdicts"
         );
         assert!(
             !w.is_overloaded(),
             "idle sibling must not resurrect stale pre-poll veto"
+        );
+        let _ = mon
+            .load_state
+            .publish(vec![(Arc::clone(&w), LoadOutcome::Failed)]);
+        assert!(
+            mon.load_snapshot().report_or_kept(w.url()).is_none(),
+            "failed poll must not keep an excluded busy rank for scoring"
         );
         mon.apply_pushed_load(&w, 0, &hot, t0 + Duration::from_secs(3));
         assert!(w.is_overloaded(), "fresh rank 0 restores veto");

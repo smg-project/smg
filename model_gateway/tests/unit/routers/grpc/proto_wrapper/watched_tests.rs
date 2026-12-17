@@ -4,7 +4,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
         Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use smg_grpc_client::vllm_proto as vllm;
@@ -282,6 +282,7 @@ fn a_readers_stop_tells_the_end_under_each_layer_of_its_stream() {
             ProtoStream::Ahead(Box::new(AheadStream {
                 inner: layered(end),
                 first: None,
+                read_at: Instant::now(),
             }))
         }),
         ("under the tracked layer", &tracked),
@@ -346,7 +347,7 @@ async fn the_layer_goes_under_a_decode_sides_stamp_too() {
     let (heard, guard, end) = heard_request();
     let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("grpc://d:30000").build());
     let mut stream = ProtoStream::Fanout(FanoutStream::new(Vec::new()))
-        .tracked_decode_side(worker)
+        .tracked_decode_side(worker, None)
         .decode_side(prefill);
     stream.report_through(end);
     let ProtoStream::DecodeSide(side) = &stream else {
@@ -382,7 +383,7 @@ async fn the_layer_meets_a_first_item_the_tracked_layer_read_ahead_of_it() {
         let (heard, guard, end) = heard_request();
         let (stream, _server) = scripted_stream(Vec::new(), status).await;
         let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("grpc://d:30000").build());
-        let mut stream = stream.tracked_decode_side(worker);
+        let mut stream = stream.tracked_decode_side(worker, None);
         assert_eq!(stream.first_response().await, first, "{status}");
 
         stream.report_through(end);

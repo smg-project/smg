@@ -10,7 +10,7 @@ script:
   - until:
       report_read: { worker: b, running: 1, waiting: 8 }
   - send: { as: first-chat, headers: { x-session-id: talk-1 } }
-  # Both under the thresholds: round-robin alone would take both.
+  # Both under the load limit: round-robin alone would take both.
   - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }
   - until:
       report_read: { worker: b, running: 0, waiting: 0 }

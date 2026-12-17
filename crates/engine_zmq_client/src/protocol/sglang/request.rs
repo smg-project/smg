@@ -1,8 +1,7 @@
-//! SGLang's tokenized generate request — the scheduler's own
-//! `TokenizedGenerateReqInput` from `io_struct.py`, a tagged
-//! `msgspec.Struct(array_like=True)`: on the wire a positional msgpack array
-//! with the class-name tag string as element 0. **Field order is the wire
-//! contract** — do not reorder.
+//! SGLang's tokenized generate request — the scheduler's own `TokenizedGenerateReqInput` from
+//! `io_struct.py`, a tagged `msgspec.Struct(array_like=True)`: on the wire a positional msgpack
+//! array with the class-name tag string as element 0. **Field order is the wire contract** — do not
+//! reorder.
 
 use std::collections::BTreeMap;
 
@@ -30,14 +29,9 @@ pub const TOKENIZED_EMBEDDING_REQ_INPUT_TAG: &str = "TokenizedEmbeddingReqInput"
 /// The msgspec tag for [`EncoderDispatchErrorReq`] (element 0 on the wire).
 pub const ENCODER_DISPATCH_ERROR_REQ_TAG: &str = "EncoderDispatchErrorReq";
 
-/// The scheduler's field order of [`TokenizedGenerateReqInput`] this encoder
-/// relies on, through `cache_salt` (the tag, element 0, is not a field):
-/// the slots the extended forms fill, which the handshake check compares
-/// with the order the engine declares. The form through `require_reasoning`
-/// (34 elements) serves every request but two kinds. One whose media the
-/// encoders serve reaches `encoder_urls` (42 elements). One with a cache
-/// partition reaches `cache_salt` (46 elements). The slots between stay at
-/// the scheduler's defaults.
+/// The scheduler's field order of [`TokenizedGenerateReqInput`] this encoder relies on, through
+/// `cache_salt` (the tag, element 0, is not a field): the slots the extended forms fill, which the
+/// handshake check compares with the order the engine declares. The forms are listed on the type.
 pub const GENERATE_WIRE_FIELDS: [&str; 45] = [
     "rid",
     "http_worker_ipc",
@@ -163,12 +157,10 @@ impl GenerateLayout {
         }
     }
 
-    /// The layout of the scheduler behind a ready response: the one whose
-    /// slots open the order its plugin declares, else the one its reported
-    /// release has. A source build reports `0.0.0.dev0` or `unknown`, so the
-    /// declared order decides. One that declares an order fitting neither
-    /// layout is sent the current layout, and the handshake check names the
-    /// field that differs.
+    /// The layout of the scheduler behind a ready response: the one whose slots open the order its
+    /// plugin declares, else the one its reported release has. A source build reports `0.0.0.dev0`
+    /// or `unknown`, so the declared order decides. One that declares an order fitting neither
+    /// layout is sent the current layout, and the handshake check names the field that differs.
     pub fn of(ready: &EngineCoreReadyResponse) -> crate::error::Result<Self> {
         if let Some(layout) = Self::declared(&ready.positional_layouts) {
             return Ok(layout);
@@ -275,24 +267,22 @@ impl SglangRequestType {
     }
 }
 
-/// The request SMG sends an SGLang scheduler.
+/// The request SMG sends an SGLang scheduler: the Python class's prefix through `cache_salt`.
 ///
-/// Models the Python class's prefix through `cache_salt`: the base
-/// `rid` / `http_worker_ipc`, the required `input_text`, `input_ids`,
-/// `input_embeds`, `mm_inputs` (the scheduler's own processor output, see
-/// [`SglangWireMmInputs`]), `token_type_ids`, `sampling_params`,
-/// `return_logprob`, `logprob_start_len`, `top_logprobs_num`,
-/// `token_ids_logprob`, `stream`, then the 19 defaulted fields up to
-/// `require_reasoning`, of which this side fills `return_hidden_states`, the
-/// LoRA id, the logit processor, the prefill/decode bootstrap triple, the
-/// routed data-parallel rank and the prefill rank a request names (the
-/// session and routing-key slots stay at the scheduler's defaults), so that
-/// flag lands in its slot, then the encode dispatch's slots and the cache
-/// partition's. The encoder emits one of four forms: 14 elements (tag + 13
-/// fields) through `stream`, 34 when a later field is set, 42 with an encode
-/// dispatch, 46 with a cache partition (45 on SGLang 0.5.19 and 0.5.20);
-/// every field after the form keeps its `msgspec` default. Token ids go as a
-/// plain integer array; the plugin widens the scheduler's `array('q')` decode hook to accept it.
+/// - The base `rid` / `http_worker_ipc`, then the required `input_text`, `input_ids`,
+///   `input_embeds`, `mm_inputs` (the scheduler's own processor output, see
+///   [`SglangWireMmInputs`]), `token_type_ids`, `sampling_params`, `return_logprob`,
+///   `logprob_start_len`, `top_logprobs_num`, `token_ids_logprob`, `stream`.
+/// - Then the 19 defaulted fields up to `require_reasoning`, of which this side fills
+///   `return_hidden_states`, the LoRA id, the logit processor, the prefill/decode bootstrap triple,
+///   the routed data-parallel rank and the prefill rank a request names (the session and
+///   routing-key slots stay at the scheduler's defaults); then the encode dispatch's slots and the
+///   cache partition's.
+///
+/// The encoder emits one of four forms: 14 elements (tag + 13 fields) through `stream`, 34 when a
+/// later field is set, 42 with an encode dispatch, 46 with a cache partition (45 on SGLang 0.5.19
+/// and 0.5.20); every field after the form keeps its `msgspec` default. Token ids go as a plain
+/// integer array; the plugin widens the scheduler's `array('q')` decode hook to accept it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TokenizedGenerateReqInput {
     /// Request id (the routing/registry key).
@@ -301,9 +291,9 @@ pub struct TokenizedGenerateReqInput {
     pub input_text: Option<String>,
     /// Pre-tokenized prompt token ids (SMG tokenizes upstream).
     pub input_ids: Vec<u32>,
-    /// The request's multimodal payload, the scheduler's processor output:
-    /// the preprocessed tensors and their placeholder offsets, as the Python
-    /// servicer hands them over. `None` for a text request.
+    /// The request's multimodal payload, the scheduler's processor output (the preprocessed tensors
+    /// and their placeholder offsets, as the Python servicer hands them over). `None` for a text
+    /// request.
     pub mm_inputs: Option<SglangWireMmInputs>,
     /// Sampling parameters (nested untagged positional array).
     pub sampling_params: SamplingParams,
@@ -317,90 +307,76 @@ pub struct TokenizedGenerateReqInput {
     pub token_ids_logprob: Option<Vec<u32>>,
     /// Whether to stream outputs incrementally.
     pub stream: bool,
-    /// Whether the scheduler captures the final hidden layer's vector of every
-    /// token for this request (SGLang's `return_hidden_states=True`; the
-    /// engine's `"last"` mode has no slot on the gRPC contract). The slim
-    /// output carries the rows back.
+    /// Whether the scheduler captures the final hidden layer's vector of every token for this
+    /// request (SGLang's `return_hidden_states=True`; the engine's `"last"` mode has no slot on the
+    /// gRPC contract).
     pub return_hidden_states: bool,
     /// LoRA adapter id, forwarded as the Python servicer forwards it (the
     /// scheduler resolves it against the adapters it loaded).
     pub lora_id: Option<String>,
     /// Serialized custom logit processor (`--enable-custom-logit-processor`).
     pub custom_logit_processor: Option<String>,
-    /// A disaggregated request's rendezvous, in the scheduler's own slots:
-    /// the prefill side's bootstrap server (`host`, `port`) and the room both
-    /// sides meet in. A prefill scheduler registers the request's KV there
-    /// under the room, a decode scheduler asks there for it. `None` leaves
-    /// the scheduler's defaults (a request outside prefill/decode
-    /// disaggregation, or a side the frontend hands no server for).
+    /// A disaggregated request's rendezvous, in the scheduler's own slots: the prefill side's
+    /// bootstrap server (`host`, `port`) and the room both sides meet in. `None` leaves the
+    /// scheduler's defaults (a request outside prefill/decode disaggregation, or a side the
+    /// frontend hands no server for).
     pub bootstrap_host: Option<String>,
     pub bootstrap_port: Option<i32>,
     pub bootstrap_room: Option<i64>,
-    /// The data-parallel rank the request is routed to, in the scheduler's
-    /// own `routed_dp_rank` slot: what SGLang's frontend sets from the API's
-    /// pin and its data-parallel controller dispatches on. On this wire the
-    /// connector is that dispatcher: the request goes out on the socket of
-    /// the engine whose index is this rank (each scheduler rank dials in with
-    /// its rank as its identity), and the slot carries the same value so the
-    /// scheduler's record of the request matches its frontend's. `None`
-    /// leaves the placement to the least-loaded selection.
+    /// The data-parallel rank the request is routed to, in the scheduler's own `routed_dp_rank`
+    /// slot. On this wire the connector is the dispatcher: the request goes out on the socket of
+    /// the engine whose index is this rank (each scheduler rank dials in with its rank as its
+    /// identity), and the slot carries the same value so the scheduler's record of the request
+    /// matches its frontend's. `None` leaves the placement to the least-loaded selection.
     pub routed_dp_rank: Option<u32>,
-    /// The prefill rank a disaggregated request names, in the scheduler's
-    /// own `disagg_prefill_dp_rank` slot: a prefill scheduler's KV sender
-    /// given one neither tests the placement (its attention-DP rank against
-    /// the room's residue) nor registers a rank for the room.
+    /// The prefill rank a disaggregated request names, in the scheduler's own
+    /// `disagg_prefill_dp_rank` slot: a prefill scheduler's KV sender given one neither tests the
+    /// placement (its attention-DP rank against the room's residue) nor registers a rank for the
+    /// room.
     pub disagg_prefill_dp_rank: Option<u32>,
     /// Hybrid-reasoning request: the scheduler tracks the reasoning phase and
     /// accounts its tokens separately.
     pub require_reasoning: bool,
-    /// A request whose media the encoders of an encode/prefill-disaggregated
-    /// deployment serve, in the scheduler's own slots as the engine's
-    /// frontend sets them when it dispatches the media: the scheduler is to
-    /// wait for the embeddings (`need_wait_for_mm_inputs`), how many items
-    /// each encoder was given per modality (`num_items_assigned`: the
-    /// modality's enum value to the count per encoder, in the encoder list's
-    /// order) and the encoder list that assignment indexes (`encoder_urls`,
-    /// the frontend's snapshot at dispatch time). `None` on every other
-    /// request: the scheduler's defaults.
+    /// A request whose media the encoders of an encode/prefill-disaggregated deployment serve, in
+    /// the scheduler's own slots as the engine's frontend sets them when it dispatches the media:
+    /// the scheduler is to wait for the embeddings (`need_wait_for_mm_inputs`), how many items each
+    /// encoder was given per modality (`num_items_assigned`: the modality's enum value to the count
+    /// per encoder, in the encoder list's order) and the encoder list that assignment indexes
+    /// (`encoder_urls`, the frontend's snapshot at dispatch time). `None` on every other request:
+    /// the scheduler's defaults.
     pub need_wait_for_mm_inputs: Option<bool>,
     pub num_items_assigned: Option<BTreeMap<u32, Vec<u32>>>,
     pub encoder_urls: Option<Vec<String>>,
-    /// The request's cache partition, in the scheduler's own two slots. The
-    /// scheduler's radix key reads an empty `extra_key` and an absent one as
-    /// two partitions, so unset is `None`. A value can be a secret: do not
-    /// log it.
+    /// The request's cache partition, in the scheduler's own two slots. The scheduler's radix key
+    /// reads an empty `extra_key` and an absent one as two partitions, so unset is `None`. A value
+    /// can be a secret: do not log it.
     pub extra_key: Option<String>,
     pub cache_salt: Option<String>,
-    /// The caller's W3C trace context (`traceparent`, `tracestate`) for the
-    /// engine's tracer. Not a slot of the scheduler's struct (its own
-    /// `time_stats` slot is a pickled object no frontend outside Python can
-    /// fill): it rides in the request's metadata frame after the positional
-    /// array, see [`RequestMeta`]. Never serialized into the array.
+    /// The caller's W3C trace context (`traceparent`, `tracestate`) for the engine's tracer. Not a
+    /// slot of the scheduler's struct (its own `time_stats` slot is a pickled object no frontend
+    /// outside Python can fill): it rides in the request's metadata frame, see [`RequestMeta`],
+    /// never in the array.
     pub trace_headers: Option<BTreeMap<String, String>>,
 }
 
-/// What rides beside an ADD's positional request, as one more msgpack frame
-/// (a map, every key optional): the request's metadata the scheduler's own
-/// struct has no slot for. The plugin in the scheduler reads it at the END
-/// of the message, so it is the last frame whenever anything follows the
-/// payload: alone when there is something to carry and no tensor frame,
-/// written empty when tensor frames come first (the plugin counts those
-/// from the message length, this frame excluded); absent only from a
-/// message of the payload alone. A scheduler without the plugin's reader
-/// ignores it.
+/// What rides beside an ADD's positional request, as one more msgpack frame (a map, every key
+/// optional): the request's metadata the scheduler's own struct has no slot for. The plugin in the
+/// scheduler reads it at the END of the message, so it is the last frame whenever anything follows
+/// the payload: alone when there is something to carry and no tensor frame, written empty when
+/// tensor frames come first (the plugin counts those from the message length, this frame excluded);
+/// absent only from a message of the payload alone. A scheduler without the plugin's reader ignores
+/// it.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct RequestMeta {
-    /// The caller's W3C trace context (`traceparent`, `tracestate`): the
-    /// plugin starts the request's trace from it, as SGLang's own frontend
-    /// starts it from an HTTP request's headers.
+    /// The caller's W3C trace context (`traceparent`, `tracestate`): the plugin starts the
+    /// request's trace from it, as SGLang's own frontend starts it from an HTTP request's headers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trace_headers: Option<BTreeMap<String, String>>,
 }
 
 impl RequestMeta {
-    /// The metadata frame for `request`, or `None` when there is nothing to
-    /// carry (the encoder still writes it empty behind tensor frames: see
-    /// the type's doc).
+    /// The metadata frame for `request`, or `None` when there is nothing to carry (the encoder
+    /// still writes it empty behind tensor frames: see the type's doc).
     pub fn for_request(request: &TokenizedGenerateReqInput) -> Option<Self> {
         request.trace_headers.as_ref().map(|headers| Self {
             trace_headers: Some(headers.clone()),
@@ -483,9 +459,8 @@ impl Default for TokenizedGenerateReqInput {
     }
 }
 
-/// The tag plus the fields through `require_reasoning`: the extended form
-/// every request stops at but one with an encode dispatch or a cache
-/// partition.
+/// The tag plus the fields through `require_reasoning`: the extended form every request stops at
+/// but one with an encode dispatch or a cache partition.
 const THROUGH_REQUIRE_REASONING: usize = 34;
 
 /// The tag plus the fields through `encoder_urls`: the form of a request with
@@ -509,10 +484,9 @@ impl TokenizedGenerateReqInput {
         const NIL: Option<()> = None;
         // The shortest of the four forms: through `stream` unless a later field
         // (`return_hidden_states`, `lora_id`, `custom_logit_processor`, the bootstrap triple,
-        // `routed_dp_rank`, `disagg_prefill_dp_rank`, `require_reasoning`) has to
-        // reach its slot past the defaulted ones; through `encoder_urls` when
-        // the encode dispatch set its slots; through `cache_salt` when the
-        // request has a cache partition.
+        // `routed_dp_rank`, `disagg_prefill_dp_rank`, `require_reasoning`) has to reach its slot
+        // past the defaulted ones; through `encoder_urls` when the encode dispatch set its slots;
+        // through `cache_salt` when the request has a cache partition.
         let len = if self.needs_cache_partition_slots() {
             layout.fields().len() + 1
         } else if self.needs_encode_slots() {
@@ -538,16 +512,13 @@ impl TokenizedGenerateReqInput {
         tuple.serialize_element(&self.token_ids_logprob)?;
         tuple.serialize_element(&self.stream)?;
         if self.needs_extended_form() {
-            // The fields between `stream` and `require_reasoning`, at the
-            // scheduler's own defaults except the eight this wire carries:
-            // return_sampling_mask, return_flat_raw_top_logprobs,
-            // return_hidden_states, return_routed_experts,
-            // routed_experts_start_len, return_indexer_topk, session_id,
-            // session_params, lora_id, custom_logit_processor,
-            // positional_embed_overrides, then the bootstrap triple
-            // (bootstrap_host, bootstrap_port, bootstrap_room), then
-            // bootstrap_pair_key, decode_tp_size, routed_dp_rank,
-            // disagg_prefill_dp_rank, routing_key.
+            // The fields between `stream` and `require_reasoning`, at the scheduler's own defaults
+            // except the eight this wire carries: return_sampling_mask,
+            // return_flat_raw_top_logprobs, return_hidden_states, return_routed_experts,
+            // routed_experts_start_len, return_indexer_topk, session_id, session_params, lora_id,
+            // custom_logit_processor, positional_embed_overrides, then the bootstrap triple
+            // (bootstrap_host, bootstrap_port, bootstrap_room), then bootstrap_pair_key,
+            // decode_tp_size, routed_dp_rank, disagg_prefill_dp_rank, routing_key.
             tuple.serialize_element(&false)?; // return_sampling_mask
             tuple.serialize_element(&false)?; // return_flat_raw_top_logprobs
             tuple.serialize_element(&self.return_hidden_states)?;
@@ -569,9 +540,8 @@ impl TokenizedGenerateReqInput {
             tuple.serialize_element(&NIL)?; // routing_key
             tuple.serialize_element(&self.require_reasoning)?;
             if self.needs_encode_slots() || self.needs_cache_partition_slots() {
-                // priority at the scheduler's default, then extra_key, then
-                // no_logs, return_bytes, return_entropy at the scheduler's
-                // defaults, then the dispatch's three.
+                // priority at the scheduler's default, then extra_key, then no_logs, return_bytes,
+                // return_entropy at the scheduler's defaults, then the dispatch's three.
                 tuple.serialize_element(&NIL)?;
                 tuple.serialize_element(&self.extra_key)?;
                 for _ in 0..3 {
@@ -582,9 +552,8 @@ impl TokenizedGenerateReqInput {
                 tuple.serialize_element(&self.encoder_urls)?;
             }
             if self.needs_cache_partition_slots() {
-                // The slots after encoder_urls (multi_item_delimiter_indices,
-                // the layout's token_indices_to_pool, time_stats) at the
-                // scheduler's defaults, then cache_salt.
+                // The slots after encoder_urls (multi_item_delimiter_indices, the layout's
+                // token_indices_to_pool, time_stats) at the scheduler's defaults, then cache_salt.
                 for _ in THROUGH_ENCODER_URLS..len - 1 {
                     tuple.serialize_element(&NIL)?;
                 }
@@ -595,10 +564,9 @@ impl TokenizedGenerateReqInput {
     }
 }
 
-/// The defaulted tail of a positional array past its required prefix: reads
-/// the next slot when the array still has one and remembers when it ran
-/// out, so a shorter array (a frontend that stopped at an earlier field)
-/// leaves every later field unset instead of failing the decode.
+/// The defaulted tail of a positional array past its required prefix: reads the next slot when the
+/// array still has one and remembers when it ran out, so a shorter array (a frontend that stopped
+/// at an earlier field) leaves every later field unset instead of failing the decode.
 struct Tail<'a, A> {
     seq: &'a mut A,
     ended: bool,
@@ -643,9 +611,9 @@ impl<'de> Deserialize<'de> for TokenizedGenerateReqInput {
             }
 
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                // The array of SGLang 0.5.19 or 0.5.20 through `cache_salt`
-                // (the release's whole request, and SMG's cache partition
-                // for it); every shorter form is the same on all releases.
+                // The array of SGLang 0.5.19 or 0.5.20 through `cache_salt` (the release's whole
+                // request, and SMG's cache partition for it); every shorter form is the same on all
+                // releases.
                 let before_0_5_21 =
                     seq.size_hint() == Some(GENERATE_WIRE_FIELDS_BEFORE_0_5_21.len() + 1);
                 expect_tag(&mut seq, TOKENIZED_GENERATE_REQ_INPUT_TAG)?;
@@ -662,13 +630,12 @@ impl<'de> Deserialize<'de> for TokenizedGenerateReqInput {
                 let top_logprobs_num = next_field(&mut seq, "top_logprobs_num")?;
                 let token_ids_logprob = next_field(&mut seq, "token_ids_logprob")?;
                 let stream = next_field(&mut seq, "stream")?;
-                // The slots after `stream`: two defaulted flags, then
-                // `return_hidden_states`, five more defaulted slots, then
-                // `lora_id` and `custom_logit_processor`,
-                // `positional_embed_overrides`, the bootstrap triple, 2
-                // defaulted ones, `routed_dp_rank`, `disagg_prefill_dp_rank`, 1
-                // more defaulted one, then `require_reasoning`. A shorter array
-                // (a frontend that stopped at `stream`) leaves them all unset.
+                // The slots after `stream`: two defaulted flags, then `return_hidden_states`, five
+                // more defaulted slots, then `lora_id` and `custom_logit_processor`,
+                // `positional_embed_overrides`, the bootstrap triple, 2 defaulted ones,
+                // `routed_dp_rank`, `disagg_prefill_dp_rank`, 1 more defaulted one, then
+                // `require_reasoning`. A shorter array (a frontend that stopped at `stream`) leaves
+                // them all unset.
                 let mut tail = Tail {
                     seq: &mut seq,
                     ended: false,
@@ -736,10 +703,9 @@ impl<'de> Deserialize<'de> for TokenizedGenerateReqInput {
     }
 }
 
-/// The `return_hidden_states` slot as the scheduler declares it
-/// (`ReturnHiddenStatesMode = bool | "last"`): `true` is the capture of every
-/// token's vector, the one this wire asks for; the engine's own frontend's
-/// `"last"` (never sent by SMG) and a nil read as not asked.
+/// The `return_hidden_states` slot as the scheduler declares it (`ReturnHiddenStatesMode = bool |
+/// "last"`): `true` is the capture of every token's vector, the one this wire asks for; the
+/// engine's own frontend's `"last"` (never sent by SMG) and a nil read as not asked.
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum HiddenStatesSlot {
@@ -753,9 +719,8 @@ impl HiddenStatesSlot {
     }
 }
 
-/// Skip up to `count` defaulted slots; how many the array still had tells a
-/// shorter array (an older frontend's prefix) from one that reaches the
-/// slot after them.
+/// Skip up to `count` defaulted slots; how many the array still had tells a shorter array (an older
+/// frontend's prefix) from one that reaches the slot after them.
 fn skip_slots<'de, A: SeqAccess<'de>>(seq: &mut A, count: usize) -> Result<usize, A::Error> {
     let mut skipped = 0;
     while skipped < count && seq.next_element::<IgnoredAny>()?.is_some() {
@@ -764,10 +729,9 @@ fn skip_slots<'de, A: SeqAccess<'de>>(seq: &mut A, count: usize) -> Result<usize
     Ok(skipped)
 }
 
-/// The scheduler's `TokenizedEmbeddingReqInput`, as the SMG plugin decodes
-/// it on the same `ADD` frame (the tag tells the two requests apart). The
-/// encoder emits the prefix through `dimensions` (13 elements); the fields
-/// after it differ between SGLang releases and keep their defaults.
+/// The scheduler's `TokenizedEmbeddingReqInput`, as the SMG plugin decodes it on the same `ADD`
+/// frame (the tag tells the two requests apart). The encoder emits the prefix through `dimensions`
+/// (13 elements); the fields after it differ between SGLang releases and keep their defaults.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TokenizedEmbeddingReqInput {
     pub rid: String,
@@ -875,15 +839,13 @@ fn read_embedding_after_tag<'de, A: SeqAccess<'de>>(
     })
 }
 
-/// The scheduler's own notice that a request's encode dispatch failed
-/// (`EncoderDispatchErrorReq`, a tagged positional struct like the requests:
-/// `[tag, rid, http_worker_ipc, error_msg, error_code]`). The engine's
-/// frontend sends it after the request it names, on the same input socket,
-/// when its dispatch to the encoders failed; the scheduler's receiver then
-/// aborts that request with the message and the HTTP code instead of
-/// waiting out the embeddings that will never come. It is a notice, not a
-/// request: nothing answers it, so it rides [`crate::Client::notify`], never
-/// a submit.
+/// The scheduler's own notice that a request's encode dispatch failed (`EncoderDispatchErrorReq`, a
+/// tagged positional struct like the requests: `[tag, rid, http_worker_ipc, error_msg,
+/// error_code]`). The engine's frontend sends it after the request it names, on the same input
+/// socket, when its dispatch to the encoders failed; the scheduler's receiver then aborts that
+/// request with the message and the HTTP code instead of waiting out the embeddings that will never
+/// come. It is a notice, not a request: nothing answers it, so it rides [`crate::Client::notify`],
+/// never a submit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EncoderDispatchErrorReq {
     /// The request whose dispatch failed.
@@ -1023,9 +985,9 @@ impl TensorFields for SglangRequest {
     }
 }
 
-/// The field order of the scheduler's request structs in the releases the
-/// wire was recorded against (`__struct_fields__`, base classes first), for
-/// the tests of this module and of the handshake check.
+/// The field order of the scheduler's request structs in the releases the wire was recorded against
+/// (`__struct_fields__`, base classes first), for the tests of this module and of the handshake
+/// check.
 #[cfg(test)]
 pub(crate) mod recorded {
     /// SGLang 0.5.19 and 0.5.20 declare the same generate request.
@@ -1256,12 +1218,11 @@ mod tests {
         },
     };
 
-    /// `msgspec.msgpack.encode` of the positional request the SMG plugin's
-    /// tests build: rid `r1`, ids `[1, 2, 3]`, `SamplingParams(max_new_tokens=8,
-    /// temperature=0.0, top_k=-1, n=1)` (the engine's `__post_init__` already
-    /// collapsed greedy to temperature 1.0 / top_k 1), `stream=True`,
-    /// `require_reasoning=True`, the 19 defaulted fields between them at
-    /// their defaults.
+    /// `msgspec.msgpack.encode` of the positional request the SMG plugin's tests build: rid `r1`,
+    /// ids `[1, 2, 3]`, `SamplingParams(max_new_tokens=8, temperature=0.0, top_k=-1, n=1)` (the
+    /// engine's `__post_init__` already collapsed greedy to temperature 1.0 / top_k 1),
+    /// `stream=True`, `require_reasoning=True`, the 19 defaulted fields between them at their
+    /// defaults.
     const PYTHON_REQUEST: &str = "dc0022b9546f6b656e697a656447656e6572617465526571496e707574a27231c0c093010203c0c0c0dc002008c0c0c0cb3ff0000000000000cb3ff000000000000001cb0000000000000000cb0000000000000000cb0000000000000000cb3ff00000000000000001c0c0c0c0c0c2c3c3c2c0c0c0c0c0c00000c2c2c2ff00c0c3c2c2c2c200c2c0c0c0c0c0c0c0c0c0c0c0c0c0c3";
 
     #[test]
@@ -1499,10 +1460,9 @@ mod tests {
         assert_eq!(back, request);
     }
 
-    /// `return_hidden_states` rides its own slot of the extended form (the
-    /// array's element 16), is reason enough for that form on its own, and
-    /// round-trips. The pinned Python request carries `False` there; the
-    /// engine frontend's `"last"` in the slot decodes as not asked.
+    /// `return_hidden_states` rides its own slot of the extended form (element 16), is reason
+    /// enough for that form on its own, and round-trips; the pinned Python request carries `False`
+    /// there and the engine frontend's `"last"` decodes as not asked.
     #[test]
     fn hidden_states_take_the_extended_form_at_their_slot() {
         let request = TokenizedGenerateReqInput {
@@ -1550,10 +1510,9 @@ mod tests {
         assert!(!decoded.return_hidden_states && decoded.require_reasoning);
     }
 
-    /// A prefill/decode request carries its rendezvous in the scheduler's own
-    /// slots: the bootstrap triple takes the extended form, lands at the
-    /// struct's indices, and round-trips; room 0 is a room (the fake-transfer
-    /// probe's), and a partial triple leaves the other slots nil.
+    /// A prefill/decode request carries its rendezvous in the scheduler's own slots: the bootstrap
+    /// triple takes the extended form, lands at the struct's indices, and round-trips; room 0 is a
+    /// room (the fake-transfer probe's), and a partial triple leaves the other slots nil.
     #[test]
     fn a_disaggregated_request_fills_the_bootstrap_slots() {
         let request = TokenizedGenerateReqInput {
@@ -1606,10 +1565,9 @@ mod tests {
         );
     }
 
-    /// A request whose media the encoders serve reaches `encoder_urls`: the
-    /// defaulted slots 33-37 at the scheduler's defaults, then the dispatch's
-    /// three in 38-40 as the engine's frontend sets them; a request without
-    /// a dispatch keeps the shorter forms.
+    /// A request whose media the encoders serve reaches `encoder_urls`: the defaulted slots 33-37
+    /// at the scheduler's defaults, then the dispatch's three in 38-40 as the engine's frontend
+    /// sets them; a request without a dispatch keeps the shorter forms.
     #[test]
     fn an_encode_dispatched_request_fills_the_three_slots() {
         let request = TokenizedGenerateReqInput {
@@ -1683,7 +1641,7 @@ mod tests {
             ]
         );
 
-        // No dispatch: the form stops where it did before.
+        // No dispatch: the shorter forms are kept.
         let plain = TokenizedGenerateReqInput {
             rid: "pd".into(),
             bootstrap_room: Some(0),
@@ -1703,9 +1661,8 @@ mod tests {
         );
     }
 
-    /// A cache partition takes the form through `cache_salt`, whichever of its
-    /// two values is set: each value in its own slot, the slots between at the
-    /// scheduler's defaults.
+    /// A cache partition takes the form through `cache_salt`, whichever of its two values is set:
+    /// each value in its own slot, the slots between at the scheduler's defaults.
     #[test]
     fn a_cache_partition_fills_its_two_slots() {
         let plain = TokenizedGenerateReqInput {
@@ -1780,10 +1737,10 @@ mod tests {
         }
     }
 
-    /// The `ADD` payload the plugin's own test decodes through the scheduler's
-    /// real classes (`grpc_servicer/tests/test_sglang_zmq_msgpack.py`,
-    /// `test_the_rust_servicers_cache_partition_decodes_into_the_schedulers_two_fields`).
-    /// The two pins are one constant: a change here is a change there.
+    /// The `ADD` payload the plugin's own test decodes through the scheduler's real classes
+    /// (`grpc_servicer/tests/test_sglang_zmq_msgpack.py`,
+    /// `test_the_rust_servicers_cache_partition_decodes_into_the_schedulers_two_fields`). The two
+    /// pins are one constant: a change here is a change there.
     #[test]
     fn the_cache_partition_payload_the_plugins_test_decodes_is_pinned() {
         const PLUGIN_TEST_PAYLOAD: &str = "dc002eb9546f6b656e697a656447656e6572617465526571496e707574a673616c746564c0c093010203c0c0c0dc001acc80c0c0c0cb3ff0000000000000cb3ff0000000000000ffcb0000000000000000cb0000000000000000cb0000000000000000cb3ff00000000000000001c0c0c0c0c0c2c3c3c2c0c0c0c0c2ff00c0c2c2c2c2c200c2c0c0c0c0c0c0c0c0c0c0c0c0c0c2c0a56b65792d61c2c2c2c0c0c0c0c0c0a673616c742d61";
@@ -1797,9 +1754,9 @@ mod tests {
         assert_eq!(encode_msgpack(&request).unwrap(), hex(PLUGIN_TEST_PAYLOAD));
     }
 
-    /// The same request as SGLang 0.5.19 and 0.5.20 lay it out (no
-    /// `token_indices_to_pool`), pinned with the plugin's test of those
-    /// releases; read back, `cache_salt` comes from the release's slot.
+    /// The same request as SGLang 0.5.19 and 0.5.20 lay it out (no `token_indices_to_pool`), pinned
+    /// with the plugin's test of those releases; read back, `cache_salt` comes from the release's
+    /// slot.
     #[test]
     fn the_cache_partition_before_0_5_21_is_pinned_and_reads_back() {
         const PLUGIN_TEST_PAYLOAD: &str = "dc002db9546f6b656e697a656447656e6572617465526571496e707574a673616c746564c0c093010203c0c0c0dc001acc80c0c0c0cb3ff0000000000000cb3ff0000000000000ffcb0000000000000000cb0000000000000000cb0000000000000000cb3ff00000000000000001c0c0c0c0c0c2c3c3c2c0c0c0c0c2ff00c0c2c2c2c2c200c2c0c0c0c0c0c0c0c0c0c0c0c0c0c2c0a56b65792d61c2c2c2c0c0c0c0c0a673616c742d61";
@@ -1820,10 +1777,9 @@ mod tests {
         assert_eq!(back, request);
     }
 
-    /// The failure notice is the scheduler's own `EncoderDispatchErrorReq`,
-    /// byte for byte what `msgspec` writes for it (the pinned bytes come from
-    /// the engine's struct definition: tag, rid, `http_worker_ipc` nil, the
-    /// message, the code).
+    /// The failure notice is the scheduler's own `EncoderDispatchErrorReq`, byte for byte what
+    /// `msgspec` writes for it (the pinned bytes come from the engine's struct definition: tag,
+    /// rid, `http_worker_ipc` nil, the message, the code).
     #[test]
     fn the_dispatch_error_notice_is_the_schedulers_own_struct() {
         const PYTHON_PINNED: &str = "95b7456e636f64657244697370617463684572726f72526571a56570642d31c0d925456e636f6465206661696c656420666f722072657175657374206570642d313a20626f6f6dcd01f6";
@@ -1842,11 +1798,10 @@ mod tests {
         );
     }
 
-    /// A request routed to a data-parallel rank carries the rank in the
-    /// scheduler's own `routed_dp_rank` slot: the extended form, the struct's
-    /// index, a round trip, and the protocol's rank hook reads it (an
-    /// embedding request has no pin on this wire). Unrouted, the slot is nil
-    /// and the hook leaves the placement to the connector.
+    /// A request routed to a data-parallel rank carries the rank in the scheduler's own
+    /// `routed_dp_rank` slot: the extended form, the struct's index, a round trip, and the
+    /// protocol's rank hook reads it (an embedding request has no pin on this wire). Unrouted, the
+    /// slot is nil and the hook leaves the placement to the connector.
     #[test]
     fn a_routed_request_fills_the_routed_dp_rank_slot() {
         use crate::protocol::{sglang::SglangProtocol, EngineProtocol};
@@ -2026,13 +1981,11 @@ mod tests {
         assert_eq!(back, media);
     }
 
-    /// The `ADD` payload the plugin's own test decodes through the scheduler's
-    /// real classes (`grpc_servicer/tests/test_sglang_zmq_msgpack.py`,
-    /// `RUST_MM_REQUEST`): rid `mm`, ids `[1, 7, 7, 7, 2]`, the default
-    /// sampling params, one image item whose feature is
-    /// `torch.arange(8, dtype=torch.float32).reshape(2, 4) * 0.5` with
-    /// `image_grid_thw = [[1, 2, 2]]` (int64), offsets `[(1, 3)]` and
-    /// `im_token_id = 7`. The two pins are one constant: a change here is a
+    /// The `ADD` payload the plugin's own test decodes through the scheduler's real classes
+    /// (`grpc_servicer/tests/test_sglang_zmq_msgpack.py`, `RUST_MM_REQUEST`): rid `mm`, ids `[1, 7,
+    /// 7, 7, 2]`, the default sampling params, one image item whose feature is `torch.arange(8,
+    /// dtype=torch.float32).reshape(2, 4) * 0.5` with `image_grid_thw = [[1, 2, 2]]` (int64),
+    /// offsets `[(1, 3)]` and `im_token_id = 7`. The two pins are one constant: a change here is a
     /// change there.
     #[test]
     fn the_payload_the_plugins_test_decodes_is_pinned() {
@@ -2080,14 +2033,12 @@ mod tests {
         assert_eq!(decoded, request);
     }
 
-    /// The `ADD` message the plugin's own test decodes with the pixel tensor
-    /// as an auxiliary frame (`grpc_servicer/tests/test_sglang_zmq_msgpack.py`,
-    /// `RUST_MM_FRAMED_REQUEST`): the request above with the feature
-    /// `torch.arange(8192, dtype=torch.float32) * 0.5` (32 KiB, the frame
-    /// bar) on a scheduler whose plugin resolves frames. The payload carries
-    /// the frame's index in the feature's slot, the grid inline; the frames
-    /// behind it are the pixels, then the empty metadata map. The two pins
-    /// are one constant: a change here is a change there.
+    /// The `ADD` message the plugin's own test decodes with the pixel tensor as an auxiliary frame
+    /// (`grpc_servicer/tests/test_sglang_zmq_msgpack.py`, `RUST_MM_FRAMED_REQUEST`): the request
+    /// above with the feature `torch.arange(8192, dtype=torch.float32) * 0.5` (32 KiB, the frame
+    /// bar) on a scheduler whose plugin resolves frames. The payload carries the frame's index in
+    /// the feature's slot, the grid inline; the frames behind it are the pixels, then the empty
+    /// metadata map. The two pins are one constant: a change here is a change there.
     #[test]
     fn the_framed_payload_the_plugins_test_decodes_is_pinned() {
         use crate::{
