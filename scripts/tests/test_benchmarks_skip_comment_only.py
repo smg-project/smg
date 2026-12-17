@@ -90,4 +90,6 @@ def test_the_verdicts_fetch_carries_the_jobs_token() -> None:
     """An anonymous fetch is refused on the cluster pool, and then a benchmark runs."""
     checkout = jobs_of(WORKFLOWS / "_comment-only.yml")["classify"]["steps"][0]
     assert checkout["uses"].startswith("actions/checkout@")
-    assert checkout.get("with", {}).get("persist-credentials", True) is not False
+    # Actions reads the input as text, so `false`, `'false'` and `"False"` all switch it off.
+    persisted = checkout.get("with", {}).get("persist-credentials", True)
+    assert str(persisted).strip().lower() == "true"
