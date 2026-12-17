@@ -1,0 +1,23 @@
+shows: Under a remote controller, the controller's /metrics exports its smg_kv_* index and event series for its gRPC worker.
+
+controller: { replicas: [lead] }
+
+workers:
+  - name: a
+    wire: grpc
+    args: [--engine, realistic]
+
+script:
+  - send:
+      as: prime
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: "w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w105 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w105 w106 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w105 w106 w107 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w105 w106 w107 w108" }] }
+  - until:
+      metric: { of: lead, name: smg_kv_index_blocks, labels: { worker: "${a}" }, min: 10 }
+
+expect:
+  - answers: { of: prime, status: 200, worker: { a: 1 } }
+  - metric: { of: lead, name: smg_kv_index_blocks, labels: { worker: "${a}" }, min: 10 }
+  - metric: { of: lead, name: smg_kv_index_entries, labels: { model: mock-model }, min: 10 }
+  - metric: { of: lead, name: smg_kv_event_batches_total, labels: { worker: "${a}", disposition: applied }, min: 1 }
+  - metric: { of: lead, name: smg_kv_event_degraded_ranks, labels: { worker: "${a}" }, is: 0 }
+  - metric: { of: lead, name: smg_kv_events_unavailable, labels: { worker: "${a}" }, is: 0 }

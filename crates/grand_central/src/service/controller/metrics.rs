@@ -29,13 +29,14 @@ use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle, Prometheu
 use parking_lot::Mutex;
 use smg_worker::{
     identity::basic::Worker,
+    kv_events::{KvBatchDisposition, KvGapOutcome, KV_RESYNC_REASONS, KV_STREAM_ERRORS},
     load::{
         counts::{FailureTotals, PollTotals},
         state::LoadReceiver,
     },
     metrics::{intern_model_label, writers::registered_engine_role},
     metrics_labels::{CB_FAILURE, CB_SUCCESS},
-    registry::WorkerRegistry,
+    registry::{WorkerId as ObjectId, WorkerRegistry},
     worker::WorkerType,
 };
 use tokio::task::{self, JoinHandle};
@@ -53,7 +54,7 @@ use crate::{
         POLICY_FAULTS_HELP, POLICY_FAULT_KINDS,
     },
     store::{MemoryStore, StoreStats},
-    worker_host::Members,
+    worker_host::{Members, Objects},
 };
 
 /// `1` for the controller's state (`starting`, `leader`, `syncing`,
@@ -229,6 +230,24 @@ pub(crate) const ENGINE_RUNNING_REQUESTS: &str = "smg_engine_running_requests";
 pub(crate) const ENGINE_WAITING_REQUESTS: &str = "smg_engine_waiting_requests";
 /// Overloaded workers per model label, including zero, even without a load report.
 pub(crate) const WORKERS_OVERLOADED: &str = "smg_workers_overloaded";
+/// Blocks the controller's KV index holds for each indexed worker.
+pub(crate) const KV_INDEX_BLOCKS: &str = "smg_kv_index_blocks";
+/// Distinct blocks the controller's KV index holds per model.
+pub(crate) const KV_INDEX_ENTRIES: &str = "smg_kv_index_entries";
+/// KV event batches processed for each worker, by disposition.
+pub(crate) const KV_EVENT_BATCHES_TOTAL: &str = "smg_kv_event_batches_total";
+/// KV event rank resyncs for each worker, by reason.
+pub(crate) const KV_EVENT_RESYNCS_TOTAL: &str = "smg_kv_event_resyncs_total";
+/// KV event sequence gaps for each worker, by outcome.
+pub(crate) const KV_EVENT_GAPS_TOTAL: &str = "smg_kv_event_gaps_total";
+/// KV event batches skipped and not replayed, per worker.
+pub(crate) const KV_EVENT_MISSED_BATCHES_TOTAL: &str = "smg_kv_event_missed_batches_total";
+/// KV event stream failures after connect, by worker and gRPC status code.
+pub(crate) const KV_EVENT_STREAM_ERRORS_TOTAL: &str = "smg_kv_event_stream_errors_total";
+/// Degraded KV event ranks per indexed worker.
+pub(crate) const KV_EVENT_DEGRADED_RANKS: &str = "smg_kv_event_degraded_ranks";
+/// 1 while a worker's backend answers UNIMPLEMENTED to SubscribeKvEvents.
+pub(crate) const KV_EVENTS_UNAVAILABLE: &str = "smg_kv_events_unavailable";
 
 const SCRAPES_WAITING: usize = 32;
 
@@ -273,6 +292,7 @@ pub(crate) struct Metrics {
     /// The spec's series and the generations it reads, once bound.
     spec: OnceLock<SpecSeries>,
     held_loads: OnceLock<HeldLoads>,
+    held_kv: OnceLock<HeldKv>,
 }
 
 struct HeldLoads {
@@ -327,14 +347,7 @@ impl HeldLoads {
                 *running += f64::from(row.num_running_reqs);
                 *waiting += f64::from(row.num_waiting_reqs);
             }
-            // Redaction can give distinct registrations the same address.
-            let url = worker.redacted_url();
-            let address: Arc<str> = if url == worker.url() {
-                url.into()
-            } else {
-                format!("{url} [{}]", id.as_str()).into()
-            };
-            let address = literal_label("worker", address);
+            let address = worker_label(&id, worker.as_ref());
             let role =
                 Label::from_static_parts("role", registered_engine_role(*worker.worker_type()));
             for (rank, (running, waiting)) in ranks {
@@ -356,6 +369,183 @@ impl HeldLoads {
             );
         }
     }
+}
+
+struct HeldKv {
+    objects: Arc<Objects<Members>>,
+}
+
+impl HeldKv {
+    fn render(&self, page: &mut String) {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let gauges = [
+            (
+                KV_INDEX_BLOCKS,
+                "Blocks the index holds for a worker, as the index counts them; set when a KV event batch is applied, when the worker's state is reset and when the worker is removed",
+            ),
+            (
+                KV_INDEX_ENTRIES,
+                "Distinct entries in the KV index, by model: distinct blocks on a chain",
+            ),
+            (
+                KV_EVENT_DEGRADED_RANKS,
+                "KV event ranks whose index may be stale after an unreplayed gap, by worker",
+            ),
+            (
+                KV_EVENTS_UNAVAILABLE,
+                "1 while a worker's backend serves no KV events (SubscribeKvEvents answered UNIMPLEMENTED: the engine's publisher is off), 0 once the worker leaves, by worker. Cache-aware routing is blind to such a worker's cache",
+            ),
+        ];
+        for (name, description) in gauges {
+            recorder.describe_gauge(KeyName::from_const_str(name), None, description.into());
+        }
+        let counters = [
+            (
+                KV_EVENT_BATCHES_TOTAL,
+                "KV event batches by worker and disposition (applied, stale, snapshot, load_only, other_rank, not_indexed: a batch of events on a stream opened for load records alone, or one whose rank fits no rank)",
+            ),
+            (
+                KV_EVENT_RESYNCS_TOTAL,
+                "KV event rank resyncs by worker and reason (out_of_range, data_loss, publisher_restart, gap_cleared, snapshot)",
+            ),
+            (
+                KV_EVENT_GAPS_TOTAL,
+                "KV event sequence gaps by worker and outcome (replay_requested, unrecovered_kept, unrecovered_cleared)",
+            ),
+            (
+                KV_EVENT_MISSED_BATCHES_TOTAL,
+                "KV event batches the publisher skipped and could not replay, by worker",
+            ),
+            (
+                KV_EVENT_STREAM_ERRORS_TOTAL,
+                "KV event streams that failed after connecting, by worker and error (the gRPC status code: out_of_range, unavailable, data_loss, ...)",
+            ),
+        ];
+        for (name, description) in counters {
+            recorder.describe_counter(KeyName::from_const_str(name), None, description.into());
+        }
+        let metadata = Metadata::new(module_path!(), Level::INFO, Some(module_path!()));
+        let set_gauge = |name: &'static str, labels: Vec<Label>, value: f64| {
+            recorder
+                .register_gauge(&Key::from_parts(name, labels), &metadata)
+                .set(value);
+        };
+        let set_counter = |name: &'static str, labels: Vec<Label>, value: u64| {
+            recorder
+                .register_counter(&Key::from_parts(name, labels), &metadata)
+                .absolute(value);
+        };
+        let lanes = self.objects.kv_tables().map(|tables| {
+            let mut entries = BTreeMap::<Label, usize>::new();
+            for (model, count) in tables.index_entries() {
+                let label = literal_label("model", intern_model_label(&model));
+                *entries.entry(label).or_default() += count;
+            }
+            for (model, count) in entries {
+                set_gauge(KV_INDEX_ENTRIES, vec![model], count as f64);
+            }
+            tables.lane_metrics()
+        });
+        for (id, worker) in self.objects.registry().get_all_with_ids() {
+            let lane = lanes.as_ref().and_then(|lanes| {
+                let standing = self.objects.standing_of(&id, &worker)?;
+                lanes.get(&standing.row).copied()
+            });
+            let totals = worker.runtime_state().and_then(|rt| rt.kv_event_totals());
+            if lane.is_none() && totals.is_none() {
+                continue;
+            }
+            let address = worker_label(&id, worker.as_ref());
+            if let Some((blocks, degraded)) = lane {
+                set_gauge(KV_INDEX_BLOCKS, vec![address.clone()], blocks as f64);
+                set_gauge(
+                    KV_EVENT_DEGRADED_RANKS,
+                    vec![address.clone()],
+                    f64::from(u8::from(degraded)),
+                );
+            }
+            let Some(totals) = totals else {
+                continue;
+            };
+            let seeded = totals.events_subscribed;
+            if seeded || totals.unavailable {
+                set_gauge(
+                    KV_EVENTS_UNAVAILABLE,
+                    vec![address.clone()],
+                    f64::from(u8::from(totals.unavailable)),
+                );
+            }
+            for (disposition, count) in KvBatchDisposition::ALL.into_iter().zip(totals.batches) {
+                if count > 0 {
+                    set_counter(
+                        KV_EVENT_BATCHES_TOTAL,
+                        vec![
+                            address.clone(),
+                            Label::from_static_parts("disposition", disposition.as_str()),
+                        ],
+                        count,
+                    );
+                }
+            }
+            for (index, (reason, count)) in KV_RESYNC_REASONS
+                .into_iter()
+                .zip(totals.resyncs)
+                .enumerate()
+            {
+                // Seed the first five core resync reasons at zero for active event streams.
+                if count > 0 || (seeded && index < 5) {
+                    set_counter(
+                        KV_EVENT_RESYNCS_TOTAL,
+                        vec![
+                            address.clone(),
+                            Label::from_static_parts("reason", reason.as_str()),
+                        ],
+                        count,
+                    );
+                }
+            }
+            for (outcome, count) in KvGapOutcome::ALL.into_iter().zip(totals.gaps) {
+                if count > 0 || seeded {
+                    set_counter(
+                        KV_EVENT_GAPS_TOTAL,
+                        vec![
+                            address.clone(),
+                            Label::from_static_parts("outcome", outcome.as_str()),
+                        ],
+                        count,
+                    );
+                }
+            }
+            if totals.missed_batches > 0 || seeded {
+                set_counter(
+                    KV_EVENT_MISSED_BATCHES_TOTAL,
+                    vec![address.clone()],
+                    totals.missed_batches,
+                );
+            }
+            for (error, count) in KV_STREAM_ERRORS.into_iter().zip(totals.stream_errors) {
+                if count > 0 {
+                    set_counter(
+                        KV_EVENT_STREAM_ERRORS_TOTAL,
+                        vec![address.clone(), Label::from_static_parts("error", error)],
+                        count,
+                    );
+                }
+            }
+        }
+        page.push_str(&recorder.handle().render());
+    }
+}
+
+fn worker_label(id: &ObjectId, worker: &dyn Worker) -> Label {
+    // Redaction can give distinct registrations the same address.
+    let url = worker.redacted_url();
+    let address: Arc<str> = if url == worker.url() {
+        url.into()
+    } else {
+        format!("{url} [{}]", id.as_str()).into()
+    };
+    literal_label("worker", address)
 }
 
 fn model_labels(worker: &dyn Worker) -> BTreeSet<Label> {
@@ -741,6 +931,7 @@ impl Metrics {
             recorder,
             spec: OnceLock::new(),
             held_loads: OnceLock::new(),
+            held_kv: OnceLock::new(),
         };
         metrics.set_state(State::Starting);
         metrics
@@ -797,6 +988,10 @@ impl Metrics {
 
     pub(super) fn worker_loads(&self, registry: Arc<WorkerRegistry<Members>>, loads: LoadReceiver) {
         let _ = self.held_loads.set(HeldLoads { registry, loads });
+    }
+
+    pub(super) fn worker_kv(&self, objects: Arc<Objects<Members>>) {
+        let _ = self.held_kv.set(HeldKv { objects });
     }
 
     /// Sets [`REPLICATION_OFF`]: `off` where this replica is under a shared
@@ -863,6 +1058,9 @@ impl Metrics {
         let mut page = self.handle.render();
         write_decide_seconds(decides, &mut page);
         if let Some(held) = self.held_loads.get() {
+            held.render(&mut page);
+        }
+        if let Some(held) = self.held_kv.get() {
             held.render(&mut page);
         }
         page

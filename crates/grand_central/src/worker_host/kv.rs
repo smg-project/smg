@@ -20,8 +20,8 @@
 //! they differ; a registration raises it only while the adapter keeps no word for the model.
 //!
 //! Series: the apply routine's under the worker's URL, plus the adapter's pace, index-blocks gauge
-//! (moved only at a batch), stale, gap and reset counts. None for a batch the adapter passes over
-//! by itself, nor a cursor's own state: restarts or gaps it read, missed batches, degraded ranks.
+//! (moved only at a batch), stale, gap, missed-batch and reset counts. None for a batch the adapter
+//! passes over by itself.
 //!
 //! # Invariants
 //!
@@ -52,10 +52,11 @@ use smg_worker::{
     kv_events::{
         apply::{apply_counted, BlockIndex, HeldBlocks, WorkerIndexState},
         port::{BatchFacts, BatchOutcome, KvCursor, KvEventSink, ResyncReason},
-        KvEventFeed, KvEventHost,
+        KvBatchDisposition, KvEventFeed, KvEventHost, KvGapOutcome,
     },
     metrics::writers::Metrics,
     registry::Generation,
+    runtime::WorkerRuntime,
 };
 
 use super::{
@@ -324,6 +325,8 @@ struct Feed {
     model: Arc<str>,
     /// The URL the feed's worker is named by in the cache-event series.
     url: Box<str>,
+    /// Worker runtime receiving per-worker KV event counters for host-local metrics recorders.
+    runtime: Option<Arc<WorkerRuntime>>,
     /// The row's open feeds, this record's own among them. Read and
     /// written only under the lock of the adapter's records.
     open: AtomicU32,
@@ -544,10 +547,21 @@ impl KvAdapter {
     ///   behind it stays the stream's until another take, a later opening or its last removal.
     /// - A refused second call leaves the first call's rows released and its claim standing, with
     ///   no feed counted, until the row's next opening, another stream's take or last removal.
+    #[cfg(test)]
     fn begin(
         &self,
         row: WorkerId,
         (model, url): (&str, &str),
+        stands: impl Fn() -> bool,
+    ) -> Result<(), SkipReason> {
+        self.begin_with_runtime(row, (model, url), None, stands)
+    }
+
+    fn begin_with_runtime(
+        &self,
+        row: WorkerId,
+        (model, url): (&str, &str),
+        runtime: Option<Arc<WorkerRuntime>>,
         stands: impl Fn() -> bool,
     ) -> Result<(), SkipReason> {
         // Two calls at most: the second lists no row.
@@ -586,7 +600,7 @@ impl KvAdapter {
                 }
                 // Counted in the hold that begins the row, which lists no row to leave. The row's
                 // entry is the stream's own here, claimed here or found standing.
-                self.opened(row, model, url);
+                self.opened_with_runtime(row, model, url, runtime.clone());
                 (Vec::new(), Some(Ok(())))
             });
             match begun {
@@ -614,7 +628,18 @@ impl KvAdapter {
     /// begins the row ([`Self::begin`]); its removal takes the count back ([`Feed`]). An opening
     /// whose task ends with no removal (a collector that tells none, a host kept across two
     /// collectors) leaves its row counted, and the row's later removals take nothing.
+    #[cfg(test)]
     fn opened(&self, row: WorkerId, model: &str, url: &str) {
+        self.opened_with_runtime(row, model, url, None);
+    }
+
+    fn opened_with_runtime(
+        &self,
+        row: WorkerId,
+        model: &str,
+        url: &str,
+        runtime: Option<Arc<WorkerRuntime>>,
+    ) {
         let mut feeds = self.feeds.lock();
         let open = feeds
             .get(&row)
@@ -622,6 +647,7 @@ impl KvAdapter {
         let feed = Feed {
             model: Arc::from(model),
             url: Box::from(url),
+            runtime,
             open: AtomicU32::new(open + 1),
         };
         feeds.insert(row, Arc::new(feed));
@@ -711,7 +737,7 @@ impl KvAdapter {
         }
         // The cursor reads the header alone. The body runs where it admits
         // the batch: inside the lane's turn, with the table's lock let go.
-        let outcome = self.tables.admit_through(row, rank, facts, &mut |lane| {
+        let (outcome, note) = self.tables.admit_noted(row, rank, facts, &mut |lane| {
             let Applied {
                 state,
                 emptied,
@@ -758,6 +784,23 @@ impl KvAdapter {
                 if !kept {
                     self.keep(id, applied);
                 }
+                if let Some(reason) = note.resync {
+                    Metrics::record_kv_event_resync(url, reason.as_str());
+                    if let Some(runtime) = &feed.runtime {
+                        runtime.record_kv_event_resync(reason);
+                    }
+                }
+                if let Some((missed, cleared)) = note.unrecovered {
+                    let gap = if cleared {
+                        KvGapOutcome::UnrecoveredCleared
+                    } else {
+                        KvGapOutcome::UnrecoveredKept
+                    };
+                    Metrics::record_kv_event_gap(url, gap.as_str(), missed);
+                    if let Some(runtime) = &feed.runtime {
+                        runtime.record_kv_event_gap(gap, missed);
+                    }
+                }
                 // A batch whose feed left since it began names no model.
                 if let Some(width) = record.filter(|_| stores) {
                     self.learn(id, feed, width);
@@ -774,6 +817,9 @@ impl KvAdapter {
                 // skips every batch and counts none.
                 if self.tables.cursor(row, rank).is_some() {
                     Metrics::record_kv_event_batch(url, "stale");
+                    if let Some(runtime) = &feed.runtime {
+                        runtime.record_kv_event_batch(KvBatchDisposition::Stale);
+                    }
                 }
             }
             BatchOutcome::Gap { .. } => {
@@ -982,7 +1028,7 @@ where
         // nothing, nor does a row the holder stands above rank 0. Both are asked as the row begins.
         let ticket = ticket.and_then(|row| {
             self.sink
-                .begin(row, (model, worker.url()), || {
+                .begin_with_runtime(row, (model, worker.url()), worker.runtime_state(), || {
                     self.row_of(worker) == Some(row)
                 })
                 .map(|()| row)

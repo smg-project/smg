@@ -339,6 +339,9 @@ impl<H: KvEventHost> KvEventCollector<H> {
         };
         // The worker's integrity series exist before its stream does.
         Metrics::init_kv_event_series(&url);
+        if let Some(state) = worker.runtime_state() {
+            state.init_kv_event_stats(kind == SubscriptionKind::Events);
+        }
 
         let started_for = Arc::downgrade(worker);
         let worker = Arc::clone(worker);

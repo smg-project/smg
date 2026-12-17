@@ -29,9 +29,10 @@ use smg_grand_central::{
             RequestFacts, SnapshotRequest,
         },
     },
-    store::{MemoryStore, Overload, Registrant, WorkerFacts},
+    store::{MemoryStore, Overload, Registrant, Signals, WorkerFacts},
     worker_host::{Members, Objects},
 };
+use smg_grpc_client::{vllm_proto, VllmEngineClient};
 use smg_worker::health::overload::OverloadThresholds;
 use tokio::{
     net::TcpListener,
@@ -43,7 +44,7 @@ use tonic::{codegen::tokio_stream::wrappers::ReceiverStream, Code, Streaming};
 
 use crate::{
     config,
-    engines::polled_engine,
+    engines::{mock_engine, polled_engine},
     net::{http_get, loopback},
     ready, stating,
 };
@@ -863,6 +864,135 @@ bindings:
     let probe = async {
         let bounded = timeout(PATIENCE * 3, asked).await;
         bounded.expect("the frames are answered inside the patience");
+        stop.send(()).expect("the serve is listening for the stop");
+    };
+    let (served, ()) = tokio::join!(serve, probe);
+    served.expect("a clean stop");
+}
+
+/// The controller's `/metrics` page exports its `smg_kv_*` index and event series for its workers.
+#[tokio::test]
+async fn the_serve_renders_kv_index_and_event_series() {
+    const PATIENCE: Duration = Duration::from_secs(30);
+
+    let (streaming_addr, _streaming) = mock_engine(1).await.expect("a streaming mock engine");
+    let (polled_addr, _polled) = polled_engine(1).await.expect("a polled mock engine");
+    let streaming = format!("http://{streaming_addr}");
+    let polled = format!("http://{polled_addr}");
+
+    let mut configuration = config();
+    configuration.load_poll_interval = Duration::from_secs(1);
+    let controller = Controller::bind(configuration)
+        .await
+        .expect("the controller binds");
+    let admin = controller.addresses().admin;
+    let (store, loads, holder) = (controller.store(), controller.loads(), controller.workers());
+
+    let register_events = |key: &str| {
+        ready(
+            &holder,
+            &store,
+            WorkerFacts {
+                key: key.to_owned(),
+                engine: key.to_owned(),
+                incarnation: 1,
+                role: Role::Single,
+                wire_modes: WireModes::GRPC,
+                engine_kind: RuntimeType::Vllm.as_str().to_owned(),
+                models: vec!["m".to_owned()],
+                dp_size: 1,
+                signals: Signals {
+                    events: true,
+                    ..Signals::default()
+                },
+                ..WorkerFacts::default()
+            },
+        )
+        .expect("events row")
+    };
+    let streaming_id = register_events(&streaming);
+    register_events(&polled);
+
+    let mut readiness = controller.readiness();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serve = controller.serve(async {
+        let _ = stopped.await;
+    });
+    let probe = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        // Drive one request through the streaming engine so it stores KV blocks.
+        let client = VllmEngineClient::connect(&streaming)
+            .await
+            .expect("connect to mock engine");
+        let mut stream = client
+            .generate(vllm_proto::GenerateRequest {
+                request_id: "kv-metrics-req".to_owned(),
+                input: Some(vllm_proto::generate_request::Input::Tokenized(
+                    vllm_proto::TokenizedInput {
+                        original_text: String::new(),
+                        input_ids: (1..=64).collect(),
+                    },
+                )),
+                sampling_params: Some(vllm_proto::SamplingParams {
+                    max_tokens: Some(4),
+                    ..Default::default()
+                }),
+                stream: true,
+                ..Default::default()
+            })
+            .await
+            .expect("generate starts");
+        while let Some(frame) = tokio_stream::StreamExt::next(&mut stream).await {
+            frame.expect("stream frame");
+        }
+
+        let started = Instant::now();
+        let page = loop {
+            let reported = {
+                let reports = loads.borrow();
+                reports.report(&streaming).is_some() && reports.report(&polled).is_some()
+            };
+            let indexed = holder
+                .kv_tables()
+                .is_some_and(|tables| tables.indexed_blocks(streaming_id, 0) > 0);
+            let (status, page) = http_get(admin, "/metrics").await.expect("the metrics page");
+            assert_eq!(status, 200);
+            if reported && indexed {
+                break page;
+            }
+            assert!(
+                started.elapsed() < PATIENCE,
+                "timed out waiting for KV blocks: {page}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+
+        let expected_prefixes = [
+            format!("smg_kv_index_blocks{{worker=\"{streaming}\"}} "),
+            "smg_kv_index_entries{model=\"m\"} ".to_owned(),
+            format!(
+                "smg_kv_event_batches_total{{worker=\"{streaming}\",disposition=\"applied\"}} "
+            ),
+            format!(
+                "smg_kv_event_resyncs_total{{worker=\"{streaming}\",reason=\"out_of_range\"}} "
+            ),
+            format!(
+                "smg_kv_event_gaps_total{{worker=\"{streaming}\",outcome=\"replay_requested\"}} "
+            ),
+            format!("smg_kv_event_degraded_ranks{{worker=\"{streaming}\"}} 0"),
+            format!("smg_kv_events_unavailable{{worker=\"{streaming}\"}} 0"),
+        ];
+        for prefix in &expected_prefixes {
+            assert!(
+                page.lines().any(|line| line.starts_with(prefix)),
+                "missing expected series prefix `{prefix}` on controller /metrics:\n{page}"
+            );
+        }
+        // `polled_engine` refuses `SubscribeKvEvents` with UNIMPLEMENTED asynchronously.
+        let unavail = format!("smg_kv_events_unavailable{{worker=\"{polled}\"}} 1\n");
+        page_showing(admin, &unavail, PATIENCE)
+            .await
+            .expect("unavailable KV events gauge for polled engine");
         stop.send(()).expect("the serve is listening for the stop");
     };
     let (served, ()) = tokio::join!(serve, probe);

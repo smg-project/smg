@@ -11,7 +11,7 @@ use std::{
     fmt,
     sync::{
         atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering},
-        Arc, Weak,
+        Arc, OnceLock, Weak,
     },
     time::{Duration, Instant},
 };
@@ -54,7 +54,14 @@ type LoadObserverEntry = (u64, Arc<dyn WorkerLoadObserver>);
 // The trait is named only by the doc links of this module.
 #[cfg(doc)]
 use crate::identity::basic::Worker;
-use crate::{identity::basic::WorkerRoutingKeyLoad, worker::WorkerStatus};
+use crate::{
+    identity::basic::WorkerRoutingKeyLoad,
+    kv_events::{
+        port::ResyncReason,
+        stats::{KvBatchDisposition, KvEventStats, KvEventTotals, KvGapOutcome},
+    },
+    worker::WorkerStatus,
+};
 
 /// Why the liveness tracker vetoes a worker (see the `liveness` module).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -365,6 +372,7 @@ pub struct WorkerRuntime {
     load_observers: ArcSwapOption<Box<[LoadObserverEntry]>>,
     /// Serializes observer registration and unregistration and mints entry ids.
     load_observers_write: Mutex<u64>,
+    kv_events: OnceLock<Box<KvEventStats>>,
 }
 
 /// Prefill rate assumed for a worker that has not shown one yet: slow enough
@@ -841,6 +849,7 @@ impl WorkerRuntime {
             has_load_observers: AtomicBool::new(false),
             load_observers: ArcSwapOption::empty(),
             load_observers_write: Mutex::new(0),
+            kv_events: OnceLock::new(),
         }
     }
 
@@ -1013,6 +1022,38 @@ impl WorkerRuntime {
 
     pub fn pushes_load_records(&self) -> bool {
         self.pushed_loads.load(Ordering::Relaxed)
+    }
+
+    fn kv_stats(&self) -> &KvEventStats {
+        self.kv_events.get_or_init(Box::default)
+    }
+
+    pub fn init_kv_event_stats(&self, events: bool) {
+        self.kv_stats().init(events);
+    }
+
+    pub fn set_kv_events_unavailable(&self, unavailable: bool) {
+        self.kv_stats().set_unavailable(unavailable);
+    }
+
+    pub fn record_kv_event_batch(&self, disposition: KvBatchDisposition) {
+        self.kv_stats().record_batch(disposition);
+    }
+
+    pub fn record_kv_event_resync(&self, reason: ResyncReason) {
+        self.kv_stats().record_resync(reason);
+    }
+
+    pub fn record_kv_event_gap(&self, outcome: KvGapOutcome, missed: u64) {
+        self.kv_stats().record_gap(outcome, missed);
+    }
+
+    pub fn record_kv_event_stream_error(&self, code: tonic::Code) {
+        self.kv_stats().record_stream_error(code);
+    }
+
+    pub fn kv_event_totals(&self) -> Option<KvEventTotals> {
+        self.kv_events.get().map(|stats| stats.totals())
     }
 
     pub fn note_engine_stall(&self, stalled: bool) {

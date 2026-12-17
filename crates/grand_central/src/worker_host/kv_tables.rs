@@ -27,7 +27,7 @@
 use std::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
 };
@@ -92,7 +92,7 @@ fn emptying() -> u64 {
 }
 
 /// A row's lane, lent to the body of one admitted batch
-/// ([`KvTables::admit_through`], which states the body's rules): the chain's
+/// (`KvTables::admit_noted`, which states the body's rules): the chain's
 /// calls under the row's id, the row's group view and its reverse map.
 ///
 /// The map is the lane's between batches, since the tables empty a rank by it:
@@ -190,19 +190,25 @@ impl Drop for Lent<'_> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct AdmitNote {
+    pub(super) resync: Option<ResyncReason>,
+    pub(super) unrecovered: Option<(u64, bool)>,
+}
+
 /// Run one batch's header through `cursor`. `Ok` where the batch is
-/// admitted, with the reason when the cursor emptied the rank ahead of it.
+/// admitted, with any cursor resync or unrecovered gap note.
 /// `Err` with the batch's outcome where it is not.
 fn admitted<B: Blocks>(
     cursor: &mut RankCursor,
     blocks: &mut B,
     facts: BatchFacts,
-) -> Result<Option<ResyncReason>, BatchOutcome> {
+) -> Result<AdmitNote, BatchOutcome> {
     if let Some(chunk) = facts.snapshot {
         // A chunk only adds: the snapshot's start was said to the row, by
         // a resync, before its first block.
         cursor.resync_to(facts.sequence, chunk.unknown_before);
-        return Ok(None);
+        return Ok(AdmitNote::default());
     }
     match cursor.admit(facts.sequence, facts.clears) {
         BatchAdmission::Stale => Err(BatchOutcome::Skipped),
@@ -212,19 +218,28 @@ fn admitted<B: Blocks>(
         }),
         BatchAdmission::Restart => {
             blocks.cleared();
-            Ok(Some(ResyncReason::PublisherRestart))
+            Ok(AdmitNote {
+                resync: Some(ResyncReason::PublisherRestart),
+                unrecovered: None,
+            })
         }
-        BatchAdmission::Unrecovered { cleared: true, .. } => {
-            blocks.cleared();
-            Ok(Some(ResyncReason::GapCleared))
+        BatchAdmission::Unrecovered { missed, cleared } => {
+            if cleared {
+                blocks.cleared();
+            }
+            Ok(AdmitNote {
+                resync: cleared.then_some(ResyncReason::GapCleared),
+                unrecovered: Some((missed, cleared)),
+            })
         }
-        BatchAdmission::Apply | BatchAdmission::Unrecovered { cleared: false, .. } => Ok(None),
+        BatchAdmission::Apply => Ok(AdmitNote::default()),
     }
 }
 
 /// One row's writer.
 struct Lane {
     cursor: RankCursor,
+    degraded: Arc<AtomicBool>,
     /// A batch reached the cursor since creation or [`Lane::start_over`].
     /// Resync keeps the flag. [`KvTables::cursor`] needs it. Index ids don't.
     heard: bool,
@@ -239,6 +254,7 @@ impl Lane {
     /// where a lent body unwound.
     fn start_over(&mut self) {
         self.cursor.reset();
+        self.degraded.store(false, Ordering::Relaxed);
         self.heard = false;
         if let Some(held) = &mut self.held {
             held.cleared();
@@ -256,6 +272,8 @@ struct Entry {
     index: Arc<Index>,
     #[cfg(feature = "controller")]
     worker: u32,
+    #[cfg(feature = "controller")]
+    degraded: Arc<AtomicBool>,
     lane: Arc<Mutex<Lane>>,
 }
 
@@ -430,8 +448,12 @@ impl KvTables {
         let index = Arc::clone(&held.index);
         #[cfg(feature = "controller")]
         let lent = Arc::clone(&index);
+        let degraded = Arc::new(AtomicBool::new(false));
+        #[cfg(feature = "controller")]
+        let entry_degraded = Arc::clone(&degraded);
         let lane = Lane {
             cursor: RankCursor::default(),
+            degraded,
             heard: false,
             held: Some(Held {
                 index,
@@ -449,6 +471,8 @@ impl KvTables {
                 index: lent,
                 #[cfg(feature = "controller")]
                 worker,
+                #[cfg(feature = "controller")]
+                degraded: entry_degraded,
                 lane: Arc::new(Mutex::new(lane)),
             },
         );
@@ -515,32 +539,44 @@ impl KvTables {
     /// batch that carries the engine's own clear says so in
     /// [`BatchFacts::clears`]. The body runs under the lane's lock and
     /// calls nothing of the tables for its own row.
-    pub(super) fn admit_through(
+    #[cfg(test)]
+    pub(crate) fn admit_through(
         &self,
         id: WorkerId,
         rank: u16,
         facts: BatchFacts,
         body: &mut dyn FnMut(&mut LaneWriter<'_>),
     ) -> BatchOutcome {
+        self.admit_noted(id, rank, facts, body).0
+    }
+
+    pub(super) fn admit_noted(
+        &self,
+        id: WorkerId,
+        rank: u16,
+        facts: BatchFacts,
+        body: &mut dyn FnMut(&mut LaneWriter<'_>),
+    ) -> (BatchOutcome, AdmitNote) {
         let Some(lane) = self.lane(id, Some(rank)) else {
-            return BatchOutcome::Skipped;
+            return (BatchOutcome::Skipped, AdmitNote::default());
         };
         let mut lane = lane.lock();
         let Lane {
             cursor,
+            degraded,
             heard,
             held,
-            ..
         } = &mut *lane;
         let Some(held) = held else {
-            return BatchOutcome::Skipped;
+            return (BatchOutcome::Skipped, AdmitNote::default());
         };
         *heard = true;
-        let emptied = match admitted(cursor, held, facts) {
-            Ok(emptied) => emptied,
-            Err(outcome) => return outcome,
+        let note = match admitted(cursor, held, facts) {
+            Ok(note) => note,
+            Err(outcome) => return (outcome, AdmitNote::default()),
         };
-        if let Some(reason) = emptied {
+        degraded.store(cursor.view().degraded, Ordering::Relaxed);
+        if let Some(reason) = note.resync {
             self.note(reason);
         }
         Lent {
@@ -548,7 +584,7 @@ impl KvTables {
             whole: false,
         }
         .lend(body);
-        BatchOutcome::Applied
+        (BatchOutcome::Applied, note)
     }
 
     /// A new stream connection was made for the worker: the first batch on
@@ -569,6 +605,7 @@ impl KvTables {
         if let Some(lane) = self.lane(id, rank) {
             let mut lane = lane.lock();
             lane.cursor.reset();
+            lane.degraded.store(false, Ordering::Relaxed);
             if reason != ResyncReason::SnapshotAbandoned {
                 if let Some(held) = &mut lane.held {
                     held.cleared();
@@ -653,6 +690,38 @@ impl KvTables {
         lane.held
             .as_ref()
             .map_or(0, |held| held.index.chain.worker_block_count(held.worker))
+    }
+
+    /// Distinct blocks per indexed model, read without holding the table lock across counts.
+    #[cfg(feature = "controller")]
+    pub(crate) fn index_entries(&self) -> Vec<(Box<str>, usize)> {
+        let indexes: Vec<(Box<str>, Arc<Index>)> = {
+            let table = self.table.lock();
+            table
+                .indexes
+                .iter()
+                .map(|(model, entry)| (model.clone(), Arc::clone(&entry.index)))
+                .collect()
+        };
+        indexes
+            .into_iter()
+            .map(|(model, index)| (model, index.chain.entry_count()))
+            .collect()
+    }
+
+    /// Per-lane `(blocks, degraded)` read from atomics under one table lock and no lane locks.
+    #[cfg(feature = "controller")]
+    pub(crate) fn lane_metrics(&self) -> FxHashMap<WorkerId, (usize, bool)> {
+        let table = self.table.lock();
+        table
+            .lanes
+            .iter()
+            .map(|(&id, entry)| {
+                let blocks = entry.index.chain.worker_block_count(entry.worker);
+                let degraded = entry.degraded.load(Ordering::Relaxed);
+                (id, (blocks, degraded))
+            })
+            .collect()
     }
 
     /// The indexes of the models `named` summed for an operator's
