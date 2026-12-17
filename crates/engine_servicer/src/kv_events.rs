@@ -1110,10 +1110,16 @@ impl ReplayedAhead {
     /// Whether `seq` was replayed with `payload`: `None` when it was not
     /// replayed at all.
     fn matches(&self, seq: u64, payload: &[u8]) -> Option<bool> {
+        self.digest(seq)
+            .map(|digest| digest == PayloadDigest::of(payload))
+    }
+
+    /// The digest `seq` was replayed with, if it was.
+    fn digest(&self, seq: u64) -> Option<PayloadDigest> {
         self.digests
             .binary_search_by_key(&seq, |(sequence, _)| *sequence)
             .ok()
-            .map(|at| self.digests[at].1 == PayloadDigest::of(payload))
+            .map(|at| self.digests[at].1)
     }
 
     /// The live copy of the replayed `seq` was read: whether it is the first
@@ -1196,8 +1202,9 @@ pub(crate) enum RestartReason {
     /// engine's publisher restart, a vLLM process restart).
     CounterRestarted,
     /// The sequence the cursor stands on, which a replay relayed, came live
-    /// with another payload than the replay's: a publisher that restarted
-    /// and counted up to it again.
+    /// with another payload than the replay's, and the replay, asked again,
+    /// no longer gives the payload it gave: a publisher that restarted and
+    /// counted up to it again.
     ReplayedPayloadChanged,
 }
 
@@ -1269,7 +1276,9 @@ impl RankRecord {
     /// a duplicate, even where the sequence alone reads as a restart (a
     /// regression, a startup clear, the counter back at 0 or 1). Any other
     /// payload is a publisher that restarted since, the cursor's own sequence
-    /// included, which the sequence alone reads as a duplicate.
+    /// included, which the sequence alone reads as a duplicate (the publisher
+    /// task then asks the replay again before it restarts the rank: a replay
+    /// that still gives the replayed payload shows a stale frame).
     fn admit_live(&self, seq: u64, startup_clear: bool, payload: &[u8]) -> Admission {
         let admission = self.admit(seq, startup_clear);
         let Some(ahead) = self.replayed_ahead.as_ref() else {
@@ -2575,15 +2584,46 @@ async fn run(
             // The replay may have run past the live sequence.
             admission = lock(&shared).ranks[index].admit_live(sequence, startup_clear, payload);
         }
+        // A live batch under the replay's last sequence with another payload
+        // is a restart only if the publisher's replay no longer holds the
+        // payload it gave: a frame of an earlier publisher, queued on the
+        // socket before the one the replay answered for, is stale, not the
+        // replayed batch's successor.
+        let mut stale = false;
+        let (replayed, zero_based) = {
+            let shared = lock(&shared);
+            let record = &shared.ranks[index];
+            (
+                record
+                    .replayed_ahead
+                    .as_ref()
+                    .and_then(|ahead| ahead.digest(sequence)),
+                record.started_at == Some(0),
+            )
+        };
+        if let (
+            Admission::Restart {
+                reason: RestartReason::ReplayedPayloadChanged,
+                ..
+            },
+            Some(digest),
+        ) = (admission, replayed)
+        {
+            if relay.replay_still_holds(sequence, digest).await {
+                stale = true;
+                admission = Admission::Duplicate;
+            }
+        }
         match admission {
             Admission::Accept => relay.relay_live(sequence, decoded),
             Admission::Duplicate => {
                 // The live copy of a replayed batch was published while the
-                // replay ran: the engine's progress, once per copy.
+                // replay ran: the engine's progress, once per copy. A stale
+                // frame is not.
                 let copy = {
                     let mut shared = lock(&shared);
                     shared.counts.live_duplicates += 1;
-                    shared.ranks[index].live_copy_read(sequence)
+                    !stale && shared.ranks[index].live_copy_read(sequence)
                 };
                 if copy {
                     relay.note_progress();
@@ -2609,7 +2649,16 @@ async fn run(
                 let _ = live.send(Live::Restart { generation });
                 relay.normalizer = Normalizer::from_env();
                 // The SUB re-joins a restarted publisher a moment late too.
-                if joined_late(sequence, startup_clear) {
+                // A publisher whose record started at its batch 0, read again
+                // under a replayed sequence of its own, had a 0 before even a
+                // first batch at 1 (the mock engine counts from 1, so its
+                // records never start at 0 and its restarts keep the rule
+                // above).
+                let counted_from_zero = zero_based
+                    && reason == RestartReason::ReplayedPayloadChanged
+                    && sequence >= 1
+                    && !startup_clear;
+                if joined_late(sequence, startup_clear) || counted_from_zero {
                     relay.recover_start(sequence).await;
                     if lock(&shared).ranks[index].admit_live(sequence, startup_clear, payload)
                         != Admission::Accept
@@ -2674,6 +2723,30 @@ impl Relaying<'_> {
     fn relay_live(&mut self, sequence: u64, decoded: Decoded) {
         self.note_progress();
         self.relay_from(sequence, decoded, None);
+    }
+
+    /// Whether the publisher's replay still gives `seq` with the payload the
+    /// relay replayed it with (`digest`): a live batch under `seq` with
+    /// another payload is then a stale frame of an earlier publisher, not a
+    /// restart. A replay that cannot be reached, or that gives another
+    /// payload or none, is no such proof.
+    async fn replay_still_holds(&self, seq: u64, digest: PayloadDigest) -> bool {
+        let Some(endpoint) = self.source.replay_endpoint.clone() else {
+            return false;
+        };
+        let mut replay = Replay::new(
+            &endpoint,
+            seq,
+            Some(seq),
+            self.config.replay_timeout,
+            self.config.replay_idle,
+        );
+        match replay.next_page().await {
+            Ok(Some(page)) => page.first().is_some_and(|(sequence, payload)| {
+                *sequence == seq && PayloadDigest::of(payload) == digest
+            }),
+            Ok(None) | Err(_) => false,
+        }
     }
 
     /// Tell the load source's engine link the engine progressed.
