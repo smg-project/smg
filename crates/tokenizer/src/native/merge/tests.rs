@@ -35,8 +35,8 @@ fn mapped(table: &[char; 256], piece: &[u8]) -> String {
     piece.iter().map(|&b| table[usize::from(b)]).collect()
 }
 
-/// A model over the alphabet plus `merges` in that order (each a pair of
-/// alphabet strings; their concatenation joins the vocabulary when new).
+/// A model over the alphabet plus `merges` in order, each a pair of alphabet strings; a
+/// concatenation not yet in the vocabulary joins it.
 fn model_with(merges: &[(&str, &str)], ignore_merges: bool) -> BPE {
     let (mut vocab, _) = alphabet_vocab();
     let mut list = Merges::new();
@@ -55,8 +55,7 @@ fn model_with(merges: &[(&str, &str)], ignore_merges: bool) -> BPE {
         .expect("a byte-level BPE")
 }
 
-/// [`model_with`] whose vocabulary also holds `tokens` that no merge
-/// produces (an entry no merge sequence reaches, as some vocabularies have).
+/// [`model_with`] whose vocabulary also holds `tokens` that no merge produces.
 fn model_with_tokens(merges: &[(&str, &str)], tokens: &[&str]) -> BPE {
     let (mut vocab, _) = alphabet_vocab();
     for token in tokens {
@@ -100,10 +99,9 @@ fn table_ids(table: &MergeTable, piece: &[u8]) -> Vec<u32> {
     ids
 }
 
-/// The ids the table gives a piece the way the encoder asks for them: a
-/// piece with a non-ASCII byte from its pre-formed characters first
-/// (`MergeTable::merge_preformed`), from its bytes when that declines; and
-/// whether the pre-formed path answered.
+/// The ids the table gives a piece as the encoder asks: a piece with a non-ASCII byte takes its
+/// pre-formed characters first (`MergeTable::merge_preformed`), its bytes when that declines.
+/// Also whether the pre-formed path answered.
 fn table_ids_preformed(table: &MergeTable, piece: &[u8]) -> (Vec<u32>, bool) {
     let mut ids = Vec::new();
     let answered = !piece.is_ascii() && table.merge_preformed(piece, &mut ids);
@@ -126,10 +124,9 @@ fn unmapped(table: &[char; 256], entry: &str) -> Vec<u8> {
         .collect()
 }
 
-/// A tiktoken vocabulary: the 256 bytes, then `merges` in order, each
-/// concatenation a new token at the next rank (one that exists already
-/// keeps its rank). With `bytes_last` the byte tokens take the ranks after
-/// the merges instead, as a file whose byte tokens are not its first lines.
+/// A tiktoken vocabulary: the 256 bytes, then each of `merges` in order as a new token at the next
+/// rank (an existing token keeps its rank). With `bytes_last` the byte tokens take the ranks after
+/// the merges, as in a file whose byte tokens are not its first lines.
 fn ranks_of(merges: &[(&str, &str)], bytes_last: bool) -> FxHashMap<Vec<u8>, u32> {
     let (_, alphabet) = alphabet_vocab();
     let mut ranks = FxHashMap::default();
@@ -194,9 +191,8 @@ fn merges() -> Vec<(&'static str, &'static str)> {
     ]
 }
 
-/// Pieces that exercise the loops: runs of one byte around the stack bound,
-/// repeats of one pair, the longest chains, mixed scripts and emoji, pieces
-/// with no merge at all, the empty piece's neighbours.
+/// Pieces for the loops: runs of one byte around the stack bound, repeats of one pair, the
+/// longest chains, mixed scripts and emoji, pieces with no merge, the empty piece's neighbours.
 fn pieces() -> Vec<Vec<u8>> {
     let mut pieces: Vec<Vec<u8>> = [
         "a",
@@ -304,11 +300,9 @@ fn split_pairs(ranks: &FxHashMap<Vec<u8>, u32>) -> usize {
         .sum()
 }
 
-/// A tiktoken vocabulary's table merges every piece as the file's own
-/// encoder does: the merges of `merges()` as ranks (bytes first and bytes
-/// last), the pieces of `pieces()`, and pieces that are tokens themselves
-/// (the encoder looks those up whole; the table merges them, and a complete
-/// table reaches them).
+/// A tiktoken vocabulary's table merges every piece as the file's own encoder does: ranks with
+/// bytes first and last, `pieces()`, and tokens (the encoder looks those up whole; the table
+/// merges them, and a complete table reaches them).
 #[test]
 fn a_tiktoken_vocabulary_merges_as_its_own_encoder_does() {
     for bytes_last in [false, true] {
@@ -337,11 +331,9 @@ fn a_tiktoken_vocabulary_merges_as_its_own_encoder_does() {
     }
 }
 
-/// On a vocabulary whose merges are a derivation (every token made by the
-/// merge the byte-pair rule itself would make), the table read from the
-/// ranks, the table read from the equivalent `tokenizers` model and the
-/// model agree on every piece: the pairs implied by the ranks are the
-/// model's merges, at the same priorities.
+/// On a derivation vocabulary (every token the byte-pair rule's own merge), the table from ranks,
+/// the table from the equivalent `tokenizers` model and the model agree on every piece: the pairs
+/// implied by the ranks are the model's merges, at the same priorities.
 #[test]
 fn the_table_from_ranks_equals_the_table_from_the_equivalent_model() {
     let mut state = 0x9E37_79B9_7F4A_7C15u64;
@@ -352,8 +344,8 @@ fn the_table_from_ranks_equals_the_table_from_the_equivalent_model() {
         state
     };
     let (_, alphabet) = alphabet_vocab();
-    // A corpus over a small pool, merged by the byte-pair rule itself: the
-    // most frequent adjacent pair becomes the next token, 300 times.
+    // A corpus over a small pool, merged by the byte-pair rule: the most frequent adjacent pair
+    // becomes the next token, 300 times.
     let pool: &[u8] = b"abcdef \n1\xc3\xa9";
     let corpus: Vec<u8> = (0..4000)
         .map(|_| pool[next() as usize % pool.len()])
@@ -361,8 +353,7 @@ fn the_table_from_ranks_equals_the_table_from_the_equivalent_model() {
     let mut symbols: Vec<Vec<u8>> = corpus.iter().map(|&b| vec![b]).collect();
     let mut ranks: FxHashMap<Vec<u8>, u32> = (0..=255u8).map(|b| (vec![b], u32::from(b))).collect();
     let mut list: Vec<(String, String)> = Vec::new();
-    // A pair whose concatenation is a token already is passed over (its
-    // token has its one derivation), so that the model's merge list is
+    // A pair whose concatenation is already a token is passed over, so the model's merge list is
     // exactly the derivation of every token.
     let mut passed_over: HashSet<(Vec<u8>, Vec<u8>)> = HashSet::new();
     while list.len() < 300 {
@@ -648,10 +639,9 @@ fn random_pieces_merge_to_the_models_ids_on_a_random_vocabulary() {
 
 #[test]
 fn a_token_produced_by_two_pairs_merges_as_the_model_does() {
-    // Every split of "abc" is a merge (the shape of a vocabulary converted
-    // from ranks, where a token has one merge per split): the model's
-    // expired-entry test reads the produced token, and the rule here reads
-    // the pair; the ids agree on every piece around such a token.
+    // Every split of "abc" is a merge (as in a vocabulary converted from ranks): the model's
+    // expired-entry test reads the produced token, the rule here reads the pair; the ids agree on
+    // every piece around such a token.
     let (_, alphabet) = alphabet_vocab();
     for ignore_merges in [false, true] {
         let bpe = model_with(
@@ -779,9 +769,9 @@ fn assert_proven_merge_whole(bpe: &BPE, table: &MergeTable, proven: &WholeTokens
     }
 }
 
-/// Every token `tokens_merged_whole` proves, and only those, merges whole
-/// from its bytes where the plain merge says so on the sets the ranks'
-/// proof is tested on: the same comparisons, over a model's merges.
+/// Every token `tokens_merged_whole` proves, and only those, merges whole from its bytes by the
+/// plain merge, on the sets the ranks' proof is tested on: the same comparisons, over a model's
+/// merges.
 #[test]
 fn a_token_is_proven_whole_unless_a_pair_across_its_halves_merges_first() {
     for (merges, whole) in [
@@ -809,9 +799,9 @@ fn a_token_is_proven_whole_unless_a_pair_across_its_halves_merges_first() {
     }
 }
 
-/// A product the walk did not prove is no proven half: `xxx` (x a byte of a
-/// multi-byte character) is not the merge of its bytes (`xx` + `x` forms
-/// before `x` + `xx`), so `xxxx` + `xxx` proves nothing of `x` seven times.
+/// An unproven product is no proven half: `xxx` (x a byte of a multi-byte character) does not
+/// merge whole from its bytes (`xx` + `x` forms before `x` + `xx`), so `xxxx` + `xxx` proves
+/// nothing of `x` seven times.
 #[test]
 fn an_unproven_product_is_never_a_proven_half() {
     let x = bytes_char()[0xE2].to_string();
@@ -842,9 +832,8 @@ fn an_unproven_product_is_never_a_proven_half() {
     assert_proven_merge_whole(&bpe, &table, &proven);
 }
 
-/// On a random vocabulary, deep and with pairs that recur, every token the
-/// walk proves merges whole from its bytes, and an id outside the asked
-/// range is never proven.
+/// On a deep random vocabulary with recurring pairs, every token the walk proves merges whole from
+/// its bytes, and an id outside the asked range is never proven.
 #[test]
 fn the_tokens_proven_whole_merge_whole_on_a_random_vocabulary() {
     let mut state = 0x9E37_79B9_7F4A_7C15u64;
@@ -868,10 +857,9 @@ fn the_tokens_proven_whole_merge_whole_on_a_random_vocabulary() {
         let i = next() as usize % (tokens.len() - 1);
         let (a, b) = (tokens[i].clone(), tokens[i + 1].clone());
         let merged = format!("{a}{b}");
-        // Some pairs are listed again later, and some products are formed
-        // by a second pair, as converted vocabularies have them; none of the
-        // first 64, which a pair listed again would move after its second
-        // listing, out of the order the walk's sample reads.
+        // Some pairs are listed again later and some products are formed by a second pair, as
+        // in converted vocabularies; none among the first 64, which a pair listed again would
+        // move after its second listing, out of the order the walk's sample reads.
         if list.iter().take(64).any(|(x, y)| (x, y) == (&a, &b)) {
             tokens[i] = merged;
             tokens.remove(i + 1);
@@ -960,11 +948,9 @@ fn model_of(list: &[(String, String)]) -> BPE {
     model_with(&merges, false)
 }
 
-/// A list of merges not in learned order is not walked: reversed or
-/// shuffled its first merges join tokens no earlier merge formed, and the
-/// load reads its sample and walks none of it; a list of fewer merges than
-/// the sample is not read at all. In learned order the same merges are
-/// walked.
+/// Merges not in learned order (reversed or shuffled) are not walked: their first merges join
+/// tokens no earlier merge formed, and the load reads its sample and walks none of it. Fewer
+/// merges than the sample are not read at all. In learned order the same merges are walked.
 #[test]
 fn merges_out_of_learned_order_are_not_walked() {
     let learned = learned_merges(b"abcdefgh \xc4\xa0", 600, 0x2545_F491_4F6C_DD1D);
@@ -1050,12 +1036,10 @@ fn model_with_halves(list: &[(String, String)]) -> BPE {
         .expect("a byte-level BPE")
 }
 
-/// The walk judges each window of 4,096 ranks on its own and goes on while
-/// a window proves a quarter of its merges or more: 1,024 merges of bytes in
-/// the first window carry the walk into the second, where it proves the few
-/// merges of bytes listed there, and that window stops it, so merges of
-/// bytes in the third are not proven; 1,023 stop it after the first, so
-/// neither later window's merges of bytes are proven. A stop keeps what the
+/// The walk judges each window of 4,096 ranks on its own and goes on while a window proves a
+/// quarter of its merges or more. 1,024 merges of bytes in window 1 carry it into window 2, where
+/// it proves the few merges of bytes listed there and stops, so merges of bytes in window 3 are
+/// not proven; 1,023 stop it after window 1, so neither later window's are. A stop keeps what the
 /// walk proved before it.
 #[test]
 fn the_walk_stops_after_the_first_window_that_proves_under_a_quarter() {
@@ -1120,10 +1104,9 @@ fn the_walk_stops_after_the_first_window_that_proves_under_a_quarter() {
     assert_proven_merge_whole(&bpe, &table, &proven);
 }
 
-/// The gate asks for the walk where 24 or more of the first 32 merges build
-/// on bytes and on each other, and only then: a merge joining products of
-/// merges listed after the 32 builds on neither, whatever their ids (here
-/// all inside the grid's window, which holds the byte ids).
+/// The gate asks for the walk where 24 or more of the first 32 merges build on bytes and on each
+/// other, and only then: a merge joining products of merges listed after the 32 builds on
+/// neither, whatever their ids (here all inside the grid's window, which holds the byte ids).
 #[test]
 fn the_walk_is_asked_from_24_of_the_first_32_merges_built() {
     for (built, asked) in [(23, false), (24, true), (25, true)] {
@@ -1163,9 +1146,8 @@ fn the_walk_is_asked_from_32_merges() {
     }
 }
 
-/// A pair listed twice counts at its later rank, where the table keeps it:
-/// it proves nothing at the earlier listing, and its product is proven at
-/// the later one where the proof holds there.
+/// A pair listed twice counts at its later rank, where the table keeps it: it proves nothing at
+/// the earlier listing, and its product is proven at the later one where the proof holds there.
 #[test]
 fn a_pair_listed_again_counts_at_its_later_rank() {
     let pairs = byte_pairs(40);
@@ -1214,9 +1196,8 @@ fn a_pair_listed_again_counts_at_its_later_rank() {
     assert_proven_merge_whole(&bpe, &table, &proven);
 }
 
-/// A reversed list of a vocabulary whose ids all sit in the grid's window
-/// is not walked: a half the gate counts as formed is a byte's token or an
-/// earlier merge's product, not any id of the window.
+/// A reversed list whose ids all sit in the grid's window is not walked: a half the gate counts
+/// as formed is a byte's token or an earlier merge's product, not any id of the window.
 #[test]
 fn a_reversed_list_inside_the_window_is_not_walked() {
     let mut list = learned_merges(b"abcdef", 200, 0x51F1_5EED_0000_0001);
@@ -1230,12 +1211,10 @@ fn a_reversed_list_inside_the_window_is_not_walked() {
     assert!(proven.is_none());
 }
 
-/// The seed takes a proven entry's ids from the proof, not from a merge of
-/// its bytes: given a proof that claims every entry, an entry its merges
-/// split (`abcd`, which merges to `a` `bc` `d`: `b c` ranks first) is
-/// seeded with its own id where assertions are off, and trips the seed's
-/// check of the proof where they are on. A seed that ignored the proof would
-/// seed the merge's ids and pass the check.
+/// The seed takes a proven entry's ids from the proof, not from a merge of its bytes: given a
+/// proof claiming every entry, `abcd` (merges to `a` `bc` `d`: `b c` ranks first) is seeded with
+/// its own id where assertions are off, and trips the seed's check of the proof where they are
+/// on. A seed that ignored the proof would seed the merge's ids and pass the check.
 #[test]
 fn the_seed_takes_a_proven_entrys_ids_from_the_proof() {
     let (_, alphabet) = alphabet_vocab();
@@ -1286,11 +1265,10 @@ fn the_seed_takes_a_proven_entrys_ids_from_the_proof() {
     }
 }
 
-/// The sentencepiece seed takes a proven entry's ids from the proof too:
-/// over a byte-fallback model whose `abcd` merges to `a` `bc` `d`, a proof
-/// that claims every entry seeds `abcd` (keyed by its own text) with its own
-/// id where assertions are off and trips the check where they are on. A
-/// seed that merged the entry's characters regardless would pass neither.
+/// The sentencepiece seed takes a proven entry's ids from the proof too: over a byte-fallback
+/// model whose `abcd` merges to `a` `bc` `d`, a proof claiming every entry seeds `abcd` (keyed
+/// by its own text) with its own id where assertions are off and trips the check where they are
+/// on. A seed that merged the entry's characters regardless would pass neither.
 #[test]
 fn the_sentencepiece_seed_takes_a_proven_entrys_ids_from_the_proof() {
     let mut vocab = Vocab::default();
@@ -1447,9 +1425,8 @@ fn models_the_table_cannot_stand_in_for_decline() {
     );
 }
 
-/// A vocabulary whose byte tokens are sentencepiece's `<0xHH>`: the table
-/// loads with that spelling, and merges a piece's symbols of any kind, a
-/// character's token or a byte's, as the model merges that word.
+/// A vocabulary whose byte tokens are sentencepiece's `<0xHH>`: the table loads with that
+/// spelling and merges a piece's symbols, a character's token or a byte's, as the model does.
 #[test]
 fn a_byte_fallback_vocabulary_merges_its_symbols_as_the_model_does() {
     let mut vocab = Vocab::default();
@@ -1584,11 +1561,10 @@ fn the_merges_read_are_the_models_merges_with_a_gap_in_the_ids_too() {
     }
 }
 
-/// The hot grid, indexed by id, answers as the model does on a vocabulary
-/// that gives two byte characters one id: the model merges the pair by id
-/// for either byte, and so does the table's first round from the grid. (The
-/// merge's product is in the vocabulary under both spellings, on one id too:
-/// the model names a merge by either byte when it serializes its merges.)
+/// The hot grid, indexed by id, answers as the model does on a vocabulary that gives two byte
+/// characters one id: the model merges the pair by id for either byte, and so does the table's
+/// first round from the grid. (The product is in the vocabulary under both spellings, on one
+/// id too: the model names a merge by either byte when it serializes its merges.)
 #[test]
 fn two_byte_characters_on_one_id_merge_as_the_model_does() {
     let (mut vocab, table) = alphabet_vocab();
@@ -1612,11 +1588,10 @@ fn two_byte_characters_on_one_id_merge_as_the_model_does() {
     assert_eq!(table_ids(&merges, b"bc"), [ac]);
 }
 
-/// The table is the hot grid (`HOT_SIDE` x `HOT_SIDE` words) and its
-/// entries: exactly the buckets its merges need at a load of one half, one
-/// cache line of four sixteen-byte entries per two merges (two buckets at the
-/// least), the pair filter, and the pre-formed character analysis counted
-/// apart.
+/// The table's bytes are the hot grid (`HOT_SIDE` x `HOT_SIDE` words) and its entries: exactly
+/// the buckets its merges need at a load of one half (one cache line of four sixteen-byte
+/// entries per two merges, two buckets at the least), the pair filter, and the separately
+/// counted pre-formed character analysis.
 #[test]
 fn the_tables_bytes_are_the_grid_the_filter_and_its_buckets_at_half_load_or_less() {
     let bpe = model_with(&merges(), false);
@@ -1641,10 +1616,9 @@ fn the_tables_bytes_are_the_grid_the_filter_and_its_buckets_at_half_load_or_less
     );
 }
 
-/// Every merge of the model is answered: a pair inside the hot grid's window
-/// by the grid, one outside it by the pair filter (a false negative would
-/// lose a merge) and its bucket; and pairs that are no merge mostly fail the
-/// filter (a filter that admitted them all would save no bucket line).
+/// Every merge is answered: inside the hot grid's window by the grid, outside it by the pair
+/// filter (a false negative would lose a merge) and its bucket; a pair that is no merge mostly
+/// fails the filter (one that admitted all would save no bucket line).
 #[test]
 fn every_merge_passes_the_pair_filter_and_a_pair_that_is_none_mostly_does_not() {
     // Filler tokens push the merge products past the hot grid's window, so
@@ -1693,10 +1667,9 @@ fn every_merge_passes_the_pair_filter_and_a_pair_that_is_none_mostly_does_not() 
     );
 }
 
-/// A lookup walks a full bucket into the next one and stops at the first
-/// empty entry it meets: pairs that hash to one bucket, one more than its
-/// entries, are all found, and a pair that hashes there too and passes the
-/// filter but was never inserted is none.
+/// A lookup walks a full bucket into the next and stops at the first empty entry it meets: pairs
+/// hashing to one bucket, one more than its entries, are all found; a never-inserted pair that
+/// hashes there and passes the filter is none.
 #[test]
 fn a_lookup_walks_a_full_bucket_into_the_next_and_stops_at_the_first_empty_entry() {
     let bpe = model_with(&merges(), false);
@@ -1725,9 +1698,9 @@ fn a_lookup_walks_a_full_bucket_into_the_next_and_stops_at_the_first_empty_entry
             "pair {rank}"
         );
     }
-    // An absent pair that hashes to the full bucket and passes the filter
-    // (its bits set as a merge's would be) is none: the walk crosses the
-    // full bucket and ends at the next bucket's first empty entry.
+    // An absent pair that hashes to the full bucket and passes the filter (its bits set as a
+    // merge's would be) is none: the walk crosses the full bucket and ends at the next bucket's
+    // first empty entry.
     let &(a, b) = rest.first().expect("a pair left over");
     let (word, bits) = table.pair_filter_slot(MergeTable::pair_key(a, b));
     table.pair_filter[word] |= bits;
@@ -1735,10 +1708,9 @@ fn a_lookup_walks_a_full_bucket_into_the_next_and_stops_at_the_first_empty_entry
     assert_eq!(table.merge_of(a, b), Merge::NONE);
 }
 
-/// The walk goes on at the first bucket after the last: pairs that hash to
-/// the last bucket, one more than its entries, are all found (the walk
-/// wraps for the last of them at the latest), and a pair that hashes there
-/// too and passes the filter but was never inserted is none.
+/// The walk goes on at the first bucket after the last: pairs hashing to the last bucket, one
+/// more than its entries, are all found (the walk wraps for the last of them at the latest); a
+/// never-inserted pair that hashes there and passes the filter is none.
 #[test]
 fn a_lookup_walking_past_the_last_bucket_goes_on_at_the_first() {
     let bpe = model_with(&merges(), false);
@@ -1767,11 +1739,10 @@ fn a_lookup_walking_past_the_last_bucket_goes_on_at_the_first() {
     assert_eq!(table.merge_of(a, b), Merge::NONE);
 }
 
-/// A byte-fallback vocabulary may number its tokens anywhere in the id
-/// space, and its table has no hot grid: no pair is answered from the grid
-/// whatever the ids, so operands at 2^31 load and merge through the
-/// buckets (a window base chosen as a sentinel would have indexed the
-/// absent grid at load).
+/// A byte-fallback vocabulary may number its tokens anywhere in the id space, and its table has
+/// no hot grid: no pair is answered from the grid whatever the ids, so operands at 2^31 load and
+/// merge through the buckets (a window base chosen as a sentinel would have indexed the absent
+/// grid at load).
 #[test]
 fn a_table_without_the_hot_grid_answers_no_pair_from_it_whatever_the_ids() {
     let mut vocab = Vocab::default();
@@ -1797,11 +1768,9 @@ fn a_table_without_the_hot_grid_answers_no_pair_from_it_whatever_the_ids() {
     assert_eq!(table.merge_of(a, a), Merge::NONE);
 }
 
-/// At a vocabulary's size and the tightest rounding of the filter (131,072
-/// merges: exactly eight bits per merge), every inserted pair passes and
-/// about one pair in twenty that is no merge does: a filter whose density
-/// or hash degraded (bits per merge down, bit positions collapsed) would
-/// admit far more.
+/// At a vocabulary's size and the tightest rounding of the filter (131,072 merges: exactly eight
+/// bits per merge), every inserted pair passes and about one pair in twenty that is no merge
+/// does: a filter whose density or hash degraded would admit far more.
 #[test]
 fn the_pair_filter_admits_about_one_absent_pair_in_twenty_at_a_vocabularys_size() {
     const MERGES: usize = 131_072;
@@ -1849,10 +1818,9 @@ fn the_pair_filter_admits_about_one_absent_pair_in_twenty_at_a_vocabularys_size(
         100.0 * rate
     );
 }
-/// A vocabulary of random merges over a corpus of whole characters of
-/// several multi-byte scripts and ASCII, so that character tokens, tokens of
-/// several characters and fragment tokens (a token ending inside a character,
-/// one starting with continuation bytes) all arise; `seed` varies the draw.
+/// A vocabulary of random merges over a corpus of whole characters of several multi-byte scripts
+/// and ASCII, so that character tokens, tokens of several characters and fragment tokens (ending
+/// inside a character, or starting with continuation bytes) all arise; `seed` varies the draw.
 fn random_character_model(seed: u64, merges: usize) -> (BPE, [char; 256], Vec<u8>) {
     let mut state = seed;
     let mut next = move || {
@@ -2015,15 +1983,13 @@ fn a_character_pre_forms_only_under_the_three_conditions() {
         "the pre-formed path answers a piece of pre-formed characters"
     );
     assert_eq!(ids, model_ids(&bpe, &alphabet, "中中".as_bytes()));
-    // (2) fails: a merge taking the character ranks before the merge that
-    // completes it ((中, 中) at rank 1, (E4B8, AD) at rank 2).
+    // (2) fails: a merge taking the character as an operand ranks before the merge that
+    // completes it ((中, 中) at rank 1, (E4B8, AD) at rank 2): not pre-formed, and the bytes
+    // merge as the model's do.
     let bpe = model_with(
         &[(&e4, &b8), (&zhong, &zhong), (&e4b8, &ad)].map(|(a, b)| (a.as_str(), b.as_str())),
         false,
     );
-    // A merge that takes the character as an operand ranks before the merge
-    // that completes it: the character is not pre-formed (the bytes merge
-    // as the model's do) and the ids agree.
     let table = table_of(&bpe);
     assert_eq!(table.preformed_characters(), 0);
     assert!(!table_ids_preformed(&table, "中中".as_bytes()).1);
@@ -2065,10 +2031,8 @@ fn a_character_pre_forms_only_under_the_three_conditions() {
     }
 }
 
-/// A rank vocabulary pre-forms a character under the same three conditions
-/// as a model's, to the file's own encoder's ids; the model table of the
-/// same vocabulary pre-forms the same character and answers the same
-/// pieces, token for token.
+/// A rank vocabulary pre-forms a character under the same three conditions as a model's, to the
+/// file's own encoder's ids; the model table of the same vocabulary answers the same pieces.
 #[test]
 fn a_rank_vocabulary_pre_forms_its_characters() {
     let (_, alphabet) = alphabet_vocab();
@@ -2119,16 +2083,11 @@ fn a_rank_vocabulary_pre_forms_its_characters() {
     }
 }
 
-/// A piece of every length from 0 to 600 bytes merges to the model's ids,
-/// whichever segment it takes: 32 symbols up to 32 bytes, 128 beyond (that
-/// no piece outgrows the short segment is checked where a segment is read,
-/// under debug assertions). Every pattern starts with `中`, three bytes and
-/// one symbol, the one character that pre-forms, so the pre-formed path
-/// takes the piece; ASCII and `é` (two bytes, two symbols: it does not
-/// pre-form) fill it. At the border, `中` with `é` pushes 30, 31 and 38
-/// symbols in 32, 33 and 40 bytes, and ten `文` and two ASCII bytes, or
-/// eleven `文` (it does not pre-form: three byte symbols each), push 32
-/// and 33.
+/// A piece of every length from 0 to 600 bytes merges to the model's ids, whichever segment it
+/// takes: 32 symbols up to 32 bytes, 128 beyond (that no piece outgrows the short segment is
+/// checked where a segment is read, under debug assertions). Every pattern starts with `中`
+/// (three bytes, one symbol, the one character that pre-forms), so the pre-formed path takes the
+/// piece; ASCII and `é` (two bytes, two symbols, no pre-form) fill it.
 #[test]
 fn a_pre_formed_piece_of_every_length_merges_to_the_models_ids() {
     let (_, alphabet) = alphabet_vocab();
@@ -2183,9 +2142,9 @@ fn a_pre_formed_piece_of_every_length_merges_to_the_models_ids() {
         assert_eq!(ids, model_ids(&bpe, &alphabet, piece.as_bytes()), "{piece}");
         assert!(answered, "{piece}");
     }
-    // 32 and 33 byte symbols with nothing that pre-forms: the first fills
-    // the short segment to its last slot, the second takes 33 slots of the
-    // long one, and the path declines before it merges either.
+    // 32 and 33 byte symbols with nothing that pre-forms (`文` does not: three byte symbols
+    // each): the first fills the short segment to its last slot, the second takes 33 slots of
+    // the long one, and the path declines before it merges either.
     for piece in ["文".repeat(10) + "ab", "文".repeat(11)] {
         let (ids, answered) = table_ids_preformed(&table, piece.as_bytes());
         assert_eq!(ids, model_ids(&bpe, &alphabet, piece.as_bytes()), "{piece}");
@@ -2277,11 +2236,10 @@ fn section_of(
     serde_json::from_value(section).expect("the loading model reads its section")
 }
 
-/// The one-pass read of a model section holds the merges as the ids the
-/// built model resolves them to and the vocabulary's largest id, and the
-/// table built from it is the table built from the model; a merge whose
-/// product the vocabulary spells otherwise (a subword prefix) leaves the
-/// pairs unread, and the table declines from the model as without a read.
+/// The one-pass read of a model section holds the merges as the ids the built model resolves
+/// them to and the vocabulary's largest id, and the table built from it is the table built from
+/// the model; a merge whose product the vocabulary spells otherwise (a subword prefix) leaves
+/// the pairs unread, and the table declines from the model as without a read.
 #[test]
 fn the_read_of_a_section_builds_the_table_the_model_builds() {
     use crate::word_cache::ModelView;
@@ -2334,10 +2292,9 @@ fn the_read_of_a_section_builds_the_table_the_model_builds() {
     );
 }
 
-/// A short merge's key is a pair's merge over seven position bits in one
-/// word whose top bit says no merge, so it carries the ranks under
-/// `MAX_RANKS`. `from_model` declines a model from that many merges on, one
-/// merge before the keys run out, and its own merge stays in place.
+/// A short merge's key packs a pair's merge over seven position bits in one word whose top bit
+/// says no merge, so it carries the ranks under `MAX_RANKS`. `from_model` declines from that many
+/// merges on, one merge before the keys run out, and its own merge stays in place.
 #[test]
 fn a_model_with_more_merges_than_the_keys_carry_is_declined() {
     use crate::word_cache::ReadBpe;
@@ -2524,13 +2481,9 @@ fn the_listing_holds_every_token_under_its_id() {
     );
 }
 
-/// A head or tail fragment blocks pre-formation only when every byte of the
-/// fragment matches, whether the piece takes the short or the long segment.
-/// The fragment merges rank ahead of the character's own merges, so a
-/// matching fragment that fails to block changes the merged ids against the
-/// model, while a near-miss blocked by mistake merges to the same ids and
-/// only `answered` catches it; every near-miss shares the boundary byte of a
-/// fragment so it passes the rule's bit filter and reaches the byte compare.
+/// A head or tail fragment blocks pre-formation only when every byte of the fragment matches,
+/// whether the piece takes the short or the long segment. A near-miss blocked by mistake merges
+/// to the same ids as the model, so only `answered` catches it.
 #[test]
 fn fragment_rules_match_every_byte_on_short_and_long_pieces() {
     let (_, alphabet) = alphabet_vocab();
@@ -2607,14 +2560,11 @@ fn fragment_rules_match_every_byte_on_short_and_long_pieces() {
     }
 }
 
-/// Every arm of the short merge (`1`, `2`, `3`, `4..=8`, `9..=16`, `17..=25`,
-/// `26..=32`, `33..=64`, `65..=128`) and the heap fallback (`129..=140`) merges
-/// to the model's ids through both `merge` (from bytes) and `merge_symbols`
-/// (from arbitrary symbol slices): unranked pairs, rank ties broken
-/// left-to-right, left-to-right and right-to-left cascades, zero-merge pieces,
-/// and merges whose `{left, at, dead}` cross eight-key chunk boundaries
-/// (including `dead` at the last index of a 17-, 25-, 26-, 32-, 64-, 65- and
-/// 128-symbol piece).
+/// Every arm of the short merge (`1`, `2`, `3`, `4..=8`, `9..=16`, `17..=25`, `26..=32`,
+/// `33..=64`, `65..=128`) and the heap fallback (`129..=140`) merges to the model's ids through
+/// both `merge` (from bytes) and `merge_symbols` (from arbitrary symbol slices), including merges
+/// whose `{left, at, dead}` cross eight-key chunk boundaries (`dead` at the last index of a 17-,
+/// 25-, 26-, 32-, 64-, 65- and 128-symbol piece).
 #[test]
 fn every_short_merge_arm_and_chunk_boundary_merges_to_the_models_ids() {
     let (_, alphabet) = alphabet_vocab();

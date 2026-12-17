@@ -1,17 +1,13 @@
-//! A worker's end of the encode handoff: what its runtime, its labels and
-//! its prepared-input capability state of how an encoder's output reaches
-//! a prefill worker.
+//! A worker's end of the encode handoff: what its runtime, labels and prepared-input capability
+//! state of how an encoder's output reaches a prefill worker.
 //!
-//! The form of the handoff is the runtime's ([`encode_handoff`]). Under a
-//! push a worker states a role on an EC connector, by three of its labels
-//! ([`ec_role`]). Under a prepared input an encoder and a prefill worker
-//! each state a contract, the words the two must hold alike
-//! ([`prepared_contract`]).
+//! - The form of the handoff is the runtime's ([`encode_handoff`]).
+//! - Under a push, a worker states a role on an EC connector by three labels ([`ec_role`]).
+//! - Under a prepared input, an encoder and a prefill worker each state a contract, the words
+//!   the two must hold alike ([`prepared_contract`]).
 //!
-//! Each rule reads parts of a worker and no worker object. So a host reads
-//! a worker by them wherever it holds the worker's runtime, its labels and
-//! its type: of a worker object, and of a registration it has built no
-//! object for yet.
+//! Each rule reads a worker's runtime, labels and type, not a worker object, so a host can
+//! apply it to a registration that has no worker object yet.
 
 use std::{collections::HashMap, fmt::Write as _};
 
@@ -38,9 +34,8 @@ pub enum EncodeHandoff {
     /// The encoder processes the media itself and transfers its output
     /// natively, and the prefill worker exports the prepared layout.
     PreparedInput,
-    /// The host mints one bootstrap room for each encode item and carries
-    /// it in the prefill request. The prefill side pulls the embedding at
-    /// the room.
+    /// The host mints one bootstrap room per encode item and carries it in the prefill
+    /// request; the prefill side pulls the embedding at the room.
     Rendezvous,
     /// The encoder answers first, with the transfer handles of its output,
     /// and pushes that output to the prefill worker over an EC connector.
@@ -66,20 +61,14 @@ pub const fn encode_handoff(runtime: RuntimeType) -> Option<EncodeHandoff> {
 }
 
 impl RuntimeType {
-    /// Whether a decode worker of this runtime is held to its
-    /// `supports_vision` label by a request that forwards an image to its
-    /// decode. One runtime's decode is: the one whose encoders push their
-    /// output ([`EncodeHandoff::Push`]). A decode of every other runtime
-    /// takes such a request, whatever its label says.
+    /// Whether a decode worker of this runtime is held to its `supports_vision` label by a
+    /// request that forwards an image to its decode. Only the runtime whose encoders push their
+    /// output ([`EncodeHandoff::Push`]) is held; a decode of any other runtime takes such a
+    /// request, whatever its label says.
     ///
-    /// The answer is read from [`encode_handoff`], so the rule is stated
-    /// once. That match names every runtime: a new runtime does not build
-    /// until its row is decided there, and this rule follows the row. What
-    /// a host says of a decode that states no runtime is the host's own
-    /// word: this rule holds such a decode to no label.
-    ///
-    /// A method of the runtime: a host asks it of the runtime it holds, and
-    /// names no path of this module.
+    /// Read from this runtime's row of [`encode_handoff`], so this rule follows that row. A
+    /// decode that states no runtime is held to no label by this rule; what a host says of it is
+    /// the host's own word.
     pub const fn decode_held_to_vision(self) -> bool {
         matches!(encode_handoff(self), Some(EncodeHandoff::Push))
     }
@@ -97,22 +86,18 @@ pub fn ec_role(labels: &HashMap<String, String>, role: &str) -> bool {
         && says(EC_CONNECTOR_LABEL).is_some_and(|value| !value.is_empty())
 }
 
-/// The contract a worker of type `kind` states under a prepared input, of
-/// the capability `stated` that it carries: the four words the pair rule
-/// holds equal between an encoder and a prefill worker, as one text.
-/// `None` for a capability that rule takes on neither side, and for a
-/// worker that is neither an encoder nor a prefill worker: such a worker
-/// hands to nobody and takes from nobody.
+/// The contract a worker of type `kind` states under a prepared input, of the capability
+/// `stated` that it carries: the four words the pair rule holds equal between an encoder and a
+/// prefill worker, as one text. `None` for a capability that rule takes on neither side, and
+/// for a worker that is neither an encoder nor a prefill worker.
 ///
-/// Which capability the rule takes is the rule's own answer
-/// ([`PreparedInputCapability::serves`]), asked of the worker against the
-/// other side stating the worker's own words. So an encoder and a prefill
-/// worker of one runtime state one contract exactly where that rule finds
-/// the encoder to serve the prefill worker.
+/// Which capability the rule takes is [`PreparedInputCapability::serves`]'s answer, asked of
+/// the worker against the other side stating the worker's own words. So an encoder and a
+/// prefill worker of one runtime state one contract exactly where that rule finds the encoder
+/// to serve the prefill worker.
 ///
-/// The text holds each word behind its length, so no word runs into the
-/// next: two workers state one text only where their four words are the
-/// same, word for word.
+/// Each word is written behind its length, so two workers state one text only where their four
+/// words are the same, word for word.
 pub fn prepared_contract(stated: &PreparedInputCapability, kind: WorkerType) -> Option<String> {
     let mut other = stated.clone();
     let taken = match kind {
@@ -147,8 +132,7 @@ mod tests {
     use super::*;
     use crate::pd::prepared_input::{LAYOUT, VERSION};
 
-    /// Each runtime's row of the table: three state a form, and the five
-    /// others state none.
+    /// Each runtime's row: three state a form, the other five none.
     #[test]
     fn a_runtime_states_its_form_of_the_encode_handoff() {
         use RuntimeType::{External, Generic, Mlx, Sglang, TokenSpeed, Trtllm, Unspecified, Vllm};
@@ -167,12 +151,8 @@ mod tests {
         }
     }
 
-    /// One runtime's decode is held to its vision label, and the seven
-    /// others hold theirs to none. The one is the runtime whose encoders
-    /// push their output: a host's pages name it so. The method reads its
-    /// answer from that runtime's form of the encode handoff, so each
-    /// runtime's answer is pinned here by name: a row of that table that
-    /// turned would turn this rule with it, and this case says so.
+    /// Only the runtime whose encoders push is held to its vision label. Each answer is pinned
+    /// by name, so a row of `encode_handoff` that moves into or out of `Push` fails here.
     #[test]
     fn one_runtimes_decode_is_held_to_its_vision_label() {
         use RuntimeType::{External, Generic, Mlx, Sglang, TokenSpeed, Trtllm, Unspecified, Vllm};
@@ -191,11 +171,8 @@ mod tests {
         }
     }
 
-    /// The role rule, a row a worker: what its three labels say, then
-    /// whether it states the producer's role and the consumer's. The
-    /// transfer label is read as written, a role label names its own role
-    /// or both, and an empty connector names none. The rows spell the
-    /// labels and the roles as words, which holds the constants to them.
+    /// The transfer label is read as written, a role label names its role or both, and an empty
+    /// connector names none. Rows spell labels and roles as words, which pins the constants.
     #[test]
     fn a_worker_states_a_role_by_its_three_labels() {
         let rows = [
@@ -246,12 +223,9 @@ mod tests {
         }
     }
 
-    /// An encoder and a prefill worker whose capabilities the pair rule
-    /// takes state one text, of the four words each behind its length. A
-    /// worker of another type states none, and neither does one whose
-    /// capability names another side than its own or that the rule takes
-    /// on no side. A word that moves moves the text, and so does a letter
-    /// that moves from one word to the next.
+    /// Workers the pair rule takes state one text; other types, a capability naming another
+    /// side, and one the rule takes on no side state none. A changed word, or a letter moved
+    /// between words, changes the text.
     #[test]
     fn an_encoder_and_a_prefill_state_one_contract_where_the_rule_takes_them() {
         let text = "10:revision-a;11:processor-a;7:float16;12:embeddings-a;";
