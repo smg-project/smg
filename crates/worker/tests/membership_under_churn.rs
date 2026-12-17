@@ -192,8 +192,6 @@ struct Shared {
     drained_round: AtomicUsize,
     /// The round the writers write in; 0 is the setup.
     round: AtomicUsize,
-    /// The last round a write of each URL started in.
-    touched: Vec<AtomicUsize>,
     view: RwLock<Arc<View>>,
     next_life: AtomicU64,
     /// Writers on a URL.
@@ -225,10 +223,9 @@ impl Shared {
             quiet_round: AtomicUsize::new(0),
             drained_round: AtomicUsize::new(0),
             round: AtomicUsize::new(0),
-            touched: (0..=EMPTIED_URL).map(|_| AtomicUsize::new(0)).collect(),
             view: RwLock::new(Arc::new(View::default())),
             next_life: AtomicU64::new(0),
-            on_url: (0..URLS).map(|_| AtomicUsize::new(0)).collect(),
+            on_url: (0..=EMPTIED_URL).map(|_| AtomicUsize::new(0)).collect(),
             occurred: (0..=last_round).map(|_| Default::default()).collect(),
             slowest_call_us: AtomicU64::new(0),
             failed: Default::default(),
@@ -280,6 +277,19 @@ impl Shared {
         if took > CALL_BOUND {
             self.broke(6, format!("a call took {took:?}"));
         }
+        answer
+    }
+
+    /// Every registry write a writer makes, and nothing else, runs through
+    /// here: it is timed, counts as a write of `round`, and as a meeting
+    /// where another write is on its URL.
+    fn write_at<T>(&self, url: usize, round: usize, call: impl FnOnce() -> T) -> T {
+        if self.on_url[url].fetch_add(1, Ordering::SeqCst) > 0 {
+            self.count(Occurrence::Meeting, round);
+        }
+        let answer = self.timed(call);
+        self.on_url[url].fetch_sub(1, Ordering::SeqCst);
+        self.count(Occurrence::Write, round);
         answer
     }
 
@@ -348,6 +358,19 @@ fn removed(shared: &Shared, round: usize, gone: Option<Arc<dyn Worker>>) -> bool
     true
 }
 
+/// A write a writer makes at a URL.
+#[derive(Clone, Copy, Debug)]
+enum Form {
+    Register,
+    /// One of the four upserts, by index.
+    Upsert(usize),
+    Replace,
+    Remove,
+    /// A removal of the worker found at the URL, where it still stands.
+    RemoveIf,
+    RemoveByUrl,
+}
+
 fn write(shared: &Shared, me: usize, rng: &mut Rng) {
     let rare = rng.below(RARE_ONE_IN) == 0;
     let url = if rare || rng.below(4) < 3 {
@@ -356,26 +379,31 @@ fn write(shared: &Shared, me: usize, rng: &mut Rng) {
         rng.below(URLS)
     };
     let model = if rare { RARE } else { rng.below(MODELS) };
+    let form = match rng.below(32) {
+        0..=3 => Form::Register,
+        4..=15 => Form::Upsert(rng.below(4)),
+        16..=27 => Form::Replace,
+        28 => Form::Remove,
+        29 | 30 => Form::RemoveIf,
+        _ => Form::RemoveByUrl,
+    };
+    write_as(shared, me, url, model, form);
+}
+
+fn write_as(shared: &Shared, me: usize, url: usize, model: usize, form: Form) {
     let round = shared.round.load(Ordering::SeqCst);
-    // Before any write: a reader that finds the URL untouched after its
-    // read knows the URL's worker stood through it.
-    shared.touched[url].store(round, Ordering::SeqCst);
-    let standing = shared.registry.get_by_url(&shared.urls[url]);
-    if shared.on_url[url].fetch_add(1, Ordering::SeqCst) > 0 {
-        shared.count(Occurrence::Meeting, round);
-    }
     let registry = &shared.registry;
     let address = shared.urls[url].as_str();
-    match rng.below(32) {
-        0..=3 => {
+    let id_at_url = || shared.timed(|| registry.get_id_by_url(address));
+    match form {
+        Form::Register => {
             let worker = shared.worker(url, model);
-            shared.timed(|| registry.register(worker));
+            shared.write_at(url, round, || registry.register(worker));
         }
-        4..=15 => {
+        Form::Upsert(upsert) => {
             let worker = shared.worker(url, model);
             let life = life_of(&worker);
-            let form = rng.below(4);
-            shared.timed(|| match form {
+            shared.write_at(url, round, || match upsert {
                 0 => registry.register_or_replace(worker),
                 1 => registry.register_or_replace_clearing_drain(worker),
                 2 => registry.register_or_replace_starting_anew(worker, false),
@@ -386,36 +414,32 @@ fn write(shared: &Shared, me: usize, rng: &mut Rng) {
                 shared.upserted[me].lock().push(life);
             }
         }
-        16..=27 => {
-            if let Some(id) = registry.get_id_by_url(address) {
+        Form::Replace => {
+            if let Some(id) = id_at_url() {
                 let worker = shared.worker(url, model);
-                shared.timed(|| registry.replace(&id, worker));
+                shared.write_at(url, round, || registry.replace(&id, worker));
             }
         }
-        28 => {
-            if let Some(id) = registry.get_id_by_url(address) {
-                removed(shared, round, shared.timed(|| registry.remove(&id)));
+        Form::Remove => {
+            if let Some(id) = id_at_url() {
+                let gone = shared.write_at(url, round, || registry.remove(&id));
+                removed(shared, round, gone);
             }
         }
-        29 | 30 => {
-            if let (Some(victim), Some(id)) = (&standing, registry.get_id_by_url(address)) {
-                removed(
-                    shared,
-                    round,
-                    shared.timed(|| registry.remove_if(&id, |w| Arc::ptr_eq(w, victim))),
-                );
+        Form::RemoveIf => {
+            let standing = shared.timed(|| registry.get_by_url(address));
+            if let (Some(victim), Some(id)) = (standing, id_at_url()) {
+                let gone = shared.write_at(url, round, || {
+                    registry.remove_if(&id, |w| Arc::ptr_eq(w, &victim))
+                });
+                removed(shared, round, gone);
             }
         }
-        _ => {
-            removed(
-                shared,
-                round,
-                shared.timed(|| registry.remove_by_url(address)),
-            );
+        Form::RemoveByUrl => {
+            let gone = shared.write_at(url, round, || registry.remove_by_url(address));
+            removed(shared, round, gone);
         }
     }
-    shared.on_url[url].fetch_sub(1, Ordering::SeqCst);
-    shared.count(Occurrence::Write, round);
 }
 
 /// Moves the worker of the pair from the URL of the pair at `at` to the
@@ -428,24 +452,17 @@ fn move_pair(shared: &Shared, at: &mut Option<usize>) {
     let to = at.map_or(0, |at| 1 - at);
     let worker = shared.worker(PAIR[to], PAIR_MODEL);
     let round = shared.round.load(Ordering::SeqCst);
-    for end in PAIR {
-        shared.touched[end].store(round, Ordering::SeqCst);
-    }
     let registry = &shared.registry;
     let left = at.map(|from| {
         let address = shared.urls[PAIR[from]].as_str();
-        let left = removed(
-            shared,
-            round,
-            shared.timed(|| registry.remove_by_url(address)),
-        );
+        let gone = shared.write_at(PAIR[from], round, || registry.remove_by_url(address));
+        let left = removed(shared, round, gone);
         if !left {
             shared.broke(1, format!("the worker of the pair did not leave {address}"));
         }
-        shared.count(Occurrence::Write, round);
         left
     });
-    let entered = shared.timed(|| registry.register(worker));
+    let entered = shared.write_at(PAIR[to], round, || registry.register(worker));
     if left == Some(true) && entered.is_some() {
         shared.count(Occurrence::Move, round);
     }
@@ -458,7 +475,6 @@ fn move_pair(shared: &Shared, at: &mut Option<usize>) {
             ),
         );
     }
-    shared.count(Occurrence::Write, round);
     *at = Some(to);
 }
 
@@ -468,15 +484,11 @@ fn move_pair(shared: &Shared, at: &mut Option<usize>) {
 fn empty_model(shared: &Shared) {
     let worker = shared.worker(EMPTIED_URL, EMPTIED);
     let round = shared.round.load(Ordering::SeqCst);
-    shared.touched[EMPTIED_URL].store(round, Ordering::SeqCst);
     let registry = &shared.registry;
     let address = shared.urls[EMPTIED_URL].as_str();
-    let laid = shared.timed(|| registry.register(worker));
-    let gone = removed(
-        shared,
-        round,
-        shared.timed(|| registry.remove_by_url(address)),
-    );
+    let laid = shared.write_at(EMPTIED_URL, round, || registry.register(worker));
+    let gone = shared.write_at(EMPTIED_URL, round, || registry.remove_by_url(address));
+    let gone = removed(shared, round, gone);
     if laid.is_some() && gone {
         shared.count(Occurrence::Emptied, round);
     } else {
@@ -485,8 +497,6 @@ fn empty_model(shared: &Shared) {
             format!("{address} did not take and give back a worker of model-{EMPTIED:02}"),
         );
     }
-    shared.count(Occurrence::Write, round);
-    shared.count(Occurrence::Write, round);
 }
 
 fn writer(shared: &Shared, me: usize, seed: u64) {
@@ -576,14 +586,18 @@ fn check_members(
             ),
         );
     }
-    // Read after the generation: a URL that no write touched since the
-    // view's check kept its worker through the read.
+    // Read after the generation, and no life is laid twice: a worker of the
+    // view that its URL still holds stood through the read.
     let stood = match model {
         Some(model) => view.by_model.get(model).map_or(&[][..], Vec::as_slice),
         None => view.all.as_slice(),
     };
     for &(life, url) in stood {
-        if shared.touched[url].load(Ordering::SeqCst) < view.round && !lives.contains(&life) {
+        if lives.contains(&life) {
+            continue;
+        }
+        let holds = shared.timed(|| shared.registry.get_by_url(&shared.urls[url]));
+        if holds.as_ref().and_then(life_of) == Some(life) {
             shared.broke(
                 1,
                 format!(
@@ -1002,7 +1016,6 @@ fn churn(seed: u64, run_for: Duration, run: usize, runs: usize) -> Run {
     let last_round = run_for.as_nanos().div_ceil(ROUND.as_nanos()) as usize + 1;
     let shared = Arc::new(Shared::new(last_round));
 
-    let events = shared.registry.subscribe_events();
     for url in 0..WORKERS {
         let worker = shared.worker(url, url % MODELS);
         assert!(
@@ -1011,6 +1024,13 @@ fn churn(seed: u64, run_for: Duration, run: usize, runs: usize) -> Run {
         );
     }
     let start = shared.registry.get_all_with_ids();
+    // Subscribed once the setup stands, which the subscriber starts from: the
+    // setup's events need not fit the event channel.
+    let events = shared.registry.subscribe_events();
+    shared.events.lock().live = start
+        .iter()
+        .map(|(id, worker)| (id.clone(), life_of(worker)))
+        .collect();
     let mut live_at_last_check = start.len();
     *shared.view.write() = Arc::new(view_of(&shared, &start, 1));
     drop(start);
@@ -1020,12 +1040,6 @@ fn churn(seed: u64, run_for: Duration, run: usize, runs: usize) -> Run {
         let shared = Arc::clone(&shared);
         handles.push(thread::spawn(move || subscriber(&shared, events)));
     }
-    // The registrations' events fill the subscriber's buffer: the writers
-    // start once it read them all, so that the first round does not start
-    // behind.
-    shared.wait_for("the subscriber did not read the registrations", || {
-        shared.counts_of(0).of(Occurrence::Event) >= WORKERS as u64
-    });
     let mut failed_before = shared.failures();
     shared.round.store(1, Ordering::SeqCst);
     let mut seeds = Rng(seed);
@@ -1071,11 +1085,14 @@ fn churn(seed: u64, run_for: Duration, run: usize, runs: usize) -> Run {
             *shared.view.write() = Arc::new(checked.view);
         }
         let claims = shared.counts_of(rounds).claims(checkpoint);
-        for (check, failed) in shared.failed.iter().enumerate() {
+        // One reading serves this round and is the next round's baseline:
+        // a reader's break between two readings would count to neither.
+        let failed = shared.failures();
+        for (check, (now, before)) in failed.iter().zip(failed_before).enumerate() {
             if claims[check] {
                 counted[check] += 1;
             }
-            if failed.load(Ordering::SeqCst) != failed_before[check] {
+            if *now != before {
                 first_broken[check].get_or_insert(rounds);
             } else if claims[check] {
                 held[check] += 1;
@@ -1084,9 +1101,9 @@ fn churn(seed: u64, run_for: Duration, run: usize, runs: usize) -> Run {
         if !settled {
             break;
         }
-        // Taken with the writers parked, so that a break of the next round
-        // is never in its baseline.
-        failed_before = shared.failures();
+        // Taken with the writers parked, so that a write's break of the next
+        // round is never in its baseline.
+        failed_before = failed;
         shared.round.store(rounds + 1, Ordering::SeqCst);
         shared.hold.store(false, Ordering::SeqCst);
     }
@@ -1341,4 +1358,61 @@ fn a_changed_read_counts_to_the_round_of_its_view() {
     assert_eq!(shared.counts_of(1).of(Occurrence::ChangedRead), 1);
     assert_eq!(shared.counts_of(2).of(Occurrence::ChangedRead), 0);
     assert!(!shared.counts_of(2).claims(Checkpoint::Complete)[1]);
+}
+
+/// A write counts, and meets one on its URL, only where it calls the registry.
+#[test]
+fn a_write_counts_and_meets_only_where_it_calls_a_registry_write() {
+    // (the write, whether its URL holds a worker, whether it calls a write)
+    let rows = [
+        (Form::Register, false, true),
+        (Form::Register, true, true),
+        (Form::Upsert(0), false, true),
+        (Form::Upsert(3), true, true),
+        (Form::Replace, false, false),
+        (Form::Replace, true, true),
+        (Form::Remove, false, false),
+        (Form::Remove, true, true),
+        (Form::RemoveIf, false, false),
+        (Form::RemoveIf, true, true),
+        (Form::RemoveByUrl, false, true),
+        (Form::RemoveByUrl, true, true),
+    ];
+    for (form, taken, calls) in rows {
+        let shared = Shared::new(1);
+        shared.round.store(1, Ordering::SeqCst);
+        if taken {
+            assert!(shared.registry.register(shared.worker(3, 3)).is_some());
+        }
+        // Another write is on the URL.
+        shared.on_url[3].store(1, Ordering::SeqCst);
+        write_as(&shared, 0, 3, 3, form);
+        let round = shared.counts_of(1);
+        assert_eq!(
+            (round.of(Occurrence::Write), round.of(Occurrence::Meeting)),
+            (u64::from(calls), u64::from(calls)),
+            "{form:?} at a URL taken: {taken}"
+        );
+    }
+}
+
+/// A worker its URL still holds after a read stood through the read.
+#[test]
+fn a_read_missing_a_worker_breaks_promise_1_only_where_its_url_still_holds_it() {
+    // (the write of the round at the worker's URL; whether a read that
+    // misses the worker breaks promise 1)
+    let rows = [
+        (Form::Register, true),
+        (Form::Replace, false),
+        (Form::RemoveByUrl, false),
+    ];
+    for (form, breaks) in rows {
+        let shared = Shared::new(1);
+        assert!(shared.registry.register(shared.worker(3, 3)).is_some());
+        let view = view_of(&shared, &shared.registry.get_all_with_ids(), 1);
+        shared.round.store(1, Ordering::SeqCst);
+        write_as(&shared, 0, 3, 3, form);
+        check_members(&shared, &view, &[], Some(3));
+        assert_eq!(shared.failures()[1] > 0, breaks, "{form:?}");
+    }
 }
