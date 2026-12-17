@@ -175,9 +175,9 @@ pub(crate) struct Unleased {
 enum Owes {
     /// The send: it is counted where it is said.
     Send,
-    /// The end alone: the send was said. [`SendOwed::let_go`] tells it to the counts only where the
-    /// counting document states a load limit; until then an event stays owed
-    /// ([`Placement::owes_events`]).
+    /// The end alone: the send was said. An event stays owed until the side ends
+    /// ([`Placement::owes_events`]); [`SendOwed::let_go`] then tells the end to the counts only
+    /// where the counting document states a load limit.
     End,
     /// Nothing: the side ended.
     Nothing,
@@ -288,8 +288,8 @@ impl SendOwed {
     /// The request ended behind its send, by its end's word or with its placement ([`release`]):
     /// tells the counts the send's end, once ([`Self::end_said`]), so an admission's load limit
     /// reads the send from its dispatch to its request's end. Tells none for a send a document with
-    /// no load limit counted, and none for a send never said ([`Self::ends`]). The test is inline
-    /// and the word out of line, so a request pays no extra call.
+    /// no load limit counted, and none for a send never said ([`Self::ends`]). Test inline, word
+    /// out of line: as a call of its own the test cost a request 42 instructions (Callgrind).
     #[inline]
     fn let_go(&mut self) {
         if self.ends != 0 {
@@ -1350,8 +1350,9 @@ impl Placement<'_> {
     ///
     /// **A tell.** A placement that tells its controller each side's end (`Asked::place`) tells
     /// nothing of the decode this call took: the tell read the first decode's row, and this call
-    /// reads no other. The second half of the decode call reads it (`Placement::decode_placed`,
-    /// feature `follower`).
+    /// reads no other. The decode call's second half reads the row of the decode it took
+    /// (`Placement::decode_placed`, feature `follower`), so a host under a controller asks its
+    /// decode by the two halves.
     ///
     /// # Errors
     ///
@@ -1423,8 +1424,8 @@ impl Placement<'_> {
             let refused = DecisionRefused::Decode(DecodeRefused::NotChosen);
             return Err(Unplaced::Refused(refused));
         };
-        // The decode session before the call: a call that reads another key than the pair's first
-        // decision read leaves another.
+        // The decode session before the call: where the call leaves another, it read another key
+        // than the pair's first decision read.
         let first = held.decode_session();
         // The call is held to the prefill this placement names: the object
         // its first decision placed.
