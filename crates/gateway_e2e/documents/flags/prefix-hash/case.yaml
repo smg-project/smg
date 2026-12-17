@@ -9,3 +9,16 @@ flags:
   - --prefix-hash-balance-abs-threshold
   - "5"
 expected: spec.yaml
+decisions:
+  workers:
+    - name: a
+      load: { num_running_reqs: 0, num_waiting_reqs: 0, token_usage: 0.1 }
+    - name: b
+      load: { num_running_reqs: 0, num_waiting_reqs: 0, token_usage: 0.1 }
+  requests:
+    - prompt: "alpha prefix topic repeated for hashing over blocks"
+    - prompt: "beta prefix topic repeated for hashing over blocks"
+    - prompt: "gamma prefix topic repeated for hashing over blocks"
+    - prompt: "delta prefix topic repeated for hashing over blocks"
+    - prompt: "alpha prefix topic repeated for hashing over blocks"
+    - prompt: "beta prefix topic repeated for hashing over blocks"

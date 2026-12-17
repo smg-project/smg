@@ -1,24 +1,18 @@
-//! The size of an inline `data:` URL's payload, read before anything decodes
-//! it: the router's plan check, the worker's item cap and the serving
-//! engine's own check bound inline media by this one rule.
-//! The module also holds the payload readers (`data_url_payload`,
-//! `base64_payload`): the header rule and the empty-payload rule the
-//! router-side fetch and the reference placement's door share.
+//! Size of an inline `data:` URL's payload, read before anything decodes it: the router's plan
+//! check, the worker's item cap and the serving engine's own check bound inline media by this one
+//! rule. Also the payload readers (`data_url_payload`, `base64_payload`), whose header and
+//! empty-payload rules the router-side fetch and the reference placement's door share.
 
 use crate::error::MediaConnectorError;
 
-/// Approximate decoded byte size of a `data:` URL's payload; `None` for any
-/// other URL.
+/// Approximate decoded byte size of a `data:` URL's payload; `None` for any other URL.
 ///
-/// The rule is the servicer's: the scheme is matched without regard to case,
-/// a URL with no comma has an empty payload, and a base64 payload is sized as
-/// `len * 3 / 4` with its padding counted (at most two bytes over the decoded
-/// size). The payload's length is its UTF-8 byte length, the unit of the cap
-/// (the servicer counts code points, which is the same figure for the base64
-/// and percent-encoded payloads media arrives in and a smaller one for a
-/// plain payload with non-ASCII text). An over-estimate at the cap is the
-/// safe side; an estimate that differs between the places that enforce the
-/// cap is not.
+/// Follows the servicer's rule: the scheme matches without regard to case, a URL with no comma has
+/// an empty payload, and a base64 payload is `len * 3 / 4` with padding counted (at most two bytes
+/// over the decoded size). Length is UTF-8 bytes, the unit of the cap; the servicer counts code
+/// points, which gives the same figure for the base64 and percent-encoded payloads media arrives
+/// in and a smaller one for plain non-ASCII text. An over-estimate at the cap is the safe side; an
+/// estimate that differs between the places that enforce the cap is not.
 pub fn data_url_payload_bytes(url: &str) -> Option<usize> {
     let rest = url
         .get(..5)
@@ -36,19 +30,16 @@ pub fn data_url_payload_bytes(url: &str) -> Option<usize> {
     })
 }
 
-/// The base64 payload of `data_url`, as every reader of the crate takes it:
-/// the header must end in `;base64` (the only encoding the fetch decodes) and
-/// the payload must carry something to decode ([`base64_payload`]). One rule
-/// for the router-side fetch and the reference placement's door, so a data
-/// URL no engine serves is refused in the same words wherever the request's
-/// media is processed.
+/// The base64 payload of `data_url`: the header must end in `;base64` (the only encoding the fetch
+/// decodes) and the payload must carry something to decode ([`base64_payload`]). One rule for the
+/// router-side fetch and the reference placement's door, so a data URL no engine serves is refused
+/// in the same words wherever the request's media is processed.
 ///
-/// A header may carry parameters before the marker
-/// (`data:image/png;charset=x;base64,`, a form RFC 2397 writes): the rule
-/// reads the header's tail alone, so the fetch decodes such a payload and the
-/// door forwards such a URL as written. Past the door the answer is the
-/// worker's: an engine whose own fetcher reads the encoding after the
-/// header's first `;` refuses the form, one that reads the last takes it.
+/// A header may carry parameters before the marker (`data:image/png;charset=x;base64,`, per RFC
+/// 2397): the rule reads the header's tail alone, so the fetch decodes such a payload and the door
+/// forwards such a URL as written. Past the door the answer is the worker's: an engine whose own
+/// fetcher reads the encoding after the header's first `;` refuses the form, one that reads the
+/// last takes it.
 pub fn data_url_payload(data_url: &str) -> Result<&str, MediaConnectorError> {
     let (metadata, data) = data_url
         .split_once(',')
@@ -61,9 +52,8 @@ pub fn data_url_payload(data_url: &str) -> Result<&str, MediaConnectorError> {
     base64_payload(data)
 }
 
-/// A base64 payload with something to decode: the text without its
-/// surrounding whitespace, or the data URL refusal for an empty one (an empty
-/// payload decodes to no bytes, which no decoder takes).
+/// A base64 payload with something to decode: the text without surrounding whitespace, or the data
+/// URL refusal for an empty one (an empty payload decodes to no bytes, which no decoder takes).
 pub fn base64_payload(data: &str) -> Result<&str, MediaConnectorError> {
     let data = data.trim();
     if data.is_empty() {
@@ -76,9 +66,8 @@ pub fn base64_payload(data: &str) -> Result<&str, MediaConnectorError> {
 mod tests {
     use super::{base64_payload, data_url_payload, data_url_payload_bytes};
 
-    /// The payload rules every reader shares: the header must end in
-    /// `;base64`, whatever parameters come before it, the payload must carry
-    /// something; the text comes back without its surrounding whitespace.
+    /// The payload rules every reader shares: the header ends in `;base64` whatever precedes it,
+    /// the payload is non-empty, and the text comes back trimmed.
     #[test]
     fn the_payload_rules_are_the_readers() {
         assert_eq!(

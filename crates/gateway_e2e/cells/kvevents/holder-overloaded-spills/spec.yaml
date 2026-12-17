@@ -1,8 +1,13 @@
-# Prefix affinity ahead of least load, among the workers under the host's
-# overload thresholds.
+# Prefix affinity ahead of least load, among the workers under the load
+# limit of 8 waiting requests.
 # A request carrying `x-pin: a` is held to `a` by the context length that
 # worker alone serves, under a profile that reads no prefix.
 apiVersion: smg.policy/v1
+admissions:
+  worker_load:
+    load_limits:
+      single:
+        - { limit: 8, metrics: [{ name: load.queued }] }
 view:
   headers: [x-pin]
   labels: [max_context_length=65536]
@@ -22,3 +27,4 @@ bindings:
     profile: pinned
   - match: { model: "*" }
     profile: cache
+    admission: worker_load

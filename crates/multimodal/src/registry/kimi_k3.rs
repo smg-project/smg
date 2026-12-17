@@ -12,27 +12,23 @@ use crate::{
     vision::{processors::KimiK3Processor, PreProcessorConfig, VisionPreProcessor},
 };
 
-/// Structural tokens wrapping one Kimi-K3 image, from the checkpoint's
-/// `kimi_k3_vision_processing.py::make_image_prompt`:
+/// Wrapper tokens of one image, from `kimi_k3_vision_processing.py::make_image_prompt`:
 /// `<|media_begin|>image {width}x{height}<|media_content|><|media_pad|><|media_end|>`.
 const MEDIA_BEGIN: &str = "<|media_begin|>";
 const MEDIA_CONTENT: &str = "<|media_content|>";
 const MEDIA_END: &str = "<|media_end|>";
 
-/// Kimi-K3.
+/// Kimi-K3: K2.5's MoonViT transport layout and `<|media_pad|>` fill token, but not its prompt
+/// shape. K3 wraps each image in a block carrying the pre-resize dimensions; K2.5's chat
+/// template emits a dimensionless wrapper.
 ///
-/// Shares K2.5's MoonViT transport layout and `<|media_pad|>` fill token, but
-/// not its prompt shape: K3 wraps each image in a block carrying the pre-resize
-/// dimensions, while K2.5's chat template emits its own dimensionless wrapper.
-///
-/// That block cannot be built while rendering — the chat template runs before
-/// any media is fetched, so the dimensions do not exist yet. It is built here
-/// instead, from the sizes the preprocessor reports, as the reference implementation does in
-/// `kimi_k3.py::_get_prompt_updates`.
+/// The block cannot be built while rendering, because the chat template runs before any media
+/// is fetched. It is built here from the sizes the preprocessor reports, as the reference does
+/// in `kimi_k3.py::_get_prompt_updates`.
 pub(super) struct KimiK3VisionSpec;
 
 impl KimiK3VisionSpec {
-    /// The repeated pad token (`<|media_pad|>`) — `media_placeholder_token_id` in config.
+    /// The repeated pad token (`<|media_pad|>`), `media_placeholder_token_id` in the config.
     fn pad_token_id(metadata: &ModelMetadata) -> RegistryResult<TokenId> {
         metadata.config_token_id("media_placeholder_token_id")
     }
@@ -51,11 +47,10 @@ impl ModelProcessorSpec for KimiK3VisionSpec {
                 .is_some_and(|mt| mt == "kimi_k3" || mt == "kimi_k31")
     }
 
-    /// The reference renders content parts positionally, so a string
-    /// template of the family gets the media parts where the request put
-    /// them. The family's own renderer takes the parts and places them
-    /// itself, whatever this says, and its profile wins over any template,
-    /// so this is read only for a model of the family served without it.
+    /// The reference renders content parts positionally, so a string template of the family
+    /// gets the media parts where the request put them. The family's own renderer places the
+    /// parts itself, whatever this says, and its profile wins over any template, so this is
+    /// read only for a model of the family served without it.
     fn media_part_order(&self) -> MediaPartOrder {
         MediaPartOrder::Authored
     }
@@ -68,12 +63,11 @@ impl ModelProcessorSpec for KimiK3VisionSpec {
         Self::pad_token_id(metadata)
     }
 
-    /// The family has no per-request image count of its own: neither the
-    /// checkpoint nor its reference serving stack bounds one, the context
-    /// length does. Images stay declared (an undeclared modality is refused
-    /// as unsupported) without a bound of the spec's, so the effective limit
-    /// is the engine's advertised one, else the deployment's
-    /// `--mm-per-request-image-limit` / `SMG_IMAGE_MAX_COUNT`.
+    /// No per-request image count: neither the checkpoint nor its reference serving stack
+    /// bounds one, the context length does. Images stay declared (an undeclared modality is
+    /// refused as unsupported) with no bound of the spec's, so the limit is the engine's
+    /// advertised one, else the deployment's `--mm-per-request-image-limit` /
+    /// `SMG_IMAGE_MAX_COUNT`.
     fn modality_limits(
         &self,
         _metadata: &ModelMetadata,
@@ -106,18 +100,17 @@ impl ModelProcessorSpec for KimiK3VisionSpec {
         let media_content = metadata.token_id(MEDIA_CONTENT)?;
         let media_end = metadata.token_id(MEDIA_END)?;
 
-        // `item_sizes` is the decoded `(width, height)` before any resize — the
-        // pair the reference prints. The caller already checks both vectors
-        // against the media count, so a short zip cannot reach here.
+        // `item_sizes` is the decoded `(width, height)` before any resize, the pair the
+        // reference prints. The caller checks both vectors against the media count, so a
+        // short zip cannot reach here.
         preprocessed
             .feature_token_counts
             .iter()
             .zip(&preprocessed.item_sizes)
             .map(|(&num_tokens, &(width, height))| {
-                // The dimension text sits between two special tokens, which
-                // are hard segment boundaries for the encoder, so encoding it
-                // alone yields the same ids as the reference's one-shot
-                // encoding of the whole block.
+                // The dims sit between two special tokens, which are hard segment boundaries
+                // for the encoder, so encoding them alone gives the same ids as the
+                // reference's one-shot encoding of the block.
                 let dims = metadata.encode_plain("kimi_k3", &format!("image {width}x{height}"))?;
                 let mut tokens = Vec::with_capacity(dims.len() + num_tokens + 3);
                 tokens.push(media_begin);
@@ -137,9 +130,9 @@ impl ModelProcessorSpec for KimiK3VisionSpec {
     }
 
     fn field_layouts(&self) -> HashMap<String, FieldLayout> {
-        // MoonViT patchification, same transport layout as K2.5:
-        // encoder_input is [total_patches, patch_features], split by patches_per_image.
-        // grid_thws is [num_images, 3] with (temporal, height, width) grid dimensions.
+        // MoonViT patchification, same layout as K2.5: `encoder_input` is
+        // [total_patches, patch_features], split by patches_per_image; `grid_thws` is
+        // [num_images, 3] as (temporal, height, width).
         grid_thws_patch_fields()
     }
 
@@ -296,11 +289,8 @@ mod tests {
         );
     }
 
-    /// The family bounds its images by context, not by count: the spec
-    /// declares the modality without a limit of its own (the ten copied from
-    /// the K2.5 spec refused an eleventh image as "the model spec"), so a
-    /// deployment knob is the only router-side bound and the other
-    /// modalities stay unsupported.
+    /// Images are bounded by context, not by count: the spec declares them with no limit, so
+    /// a deployment knob is the only router-side bound. Other modalities stay unsupported.
     #[test]
     fn kimi_k3_declares_images_without_a_count_of_its_own() {
         use std::collections::HashMap;
@@ -324,8 +314,7 @@ mod tests {
             spec.validate_media_request(&metadata, &[(Modality::Image, count)])
                 .unwrap_or_else(|error| panic!("{count} images: {error}"));
         }
-        // A deployment's own cap (the flag, else the environment override)
-        // still binds.
+        // A deployment's own cap (the flag, else the environment override) still binds.
         let capped = HashMap::from([(Modality::Image, 10)]);
         assert_eq!(
             spec.validate_media_request_with_limits(&metadata, &[(Modality::Image, 11)], &capped),
@@ -346,10 +335,9 @@ mod tests {
     }
 
     #[test]
-    /// The engine's `kimi_k3` prompt updates target `<|kimi_image_placeholder|>`
-    /// (id 163838), not the gateway's `<|media_pad|>` anchor (id 163605), so
-    /// a forwarded reference fails the engine's prompt replacement: media
-    /// stay router-side.
+    /// The engine's `kimi_k3` prompt updates target `<|kimi_image_placeholder|>` (id 163838),
+    /// not the gateway's `<|media_pad|>` anchor (id 163605), so a forwarded reference fails
+    /// the engine's prompt replacement: media stay router-side.
     fn media_are_processed_router_side() {
         use crate::registry::ModelProcessorSpec;
 

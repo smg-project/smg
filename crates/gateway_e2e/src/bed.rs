@@ -13,6 +13,7 @@
 
 mod controller;
 mod gateway;
+mod membership;
 mod ports;
 mod run_folder;
 mod tokenizer;
@@ -35,16 +36,20 @@ use tokio::{
     time::{sleep, timeout_at},
 };
 
-pub(crate) use self::run_folder::own_run_folder;
 #[cfg(test)]
 pub(crate) use self::run_folder::RUN_MARKER;
 use self::{
     controller::Controller,
     gateway::Gateway,
-    ports::{Ports, HANDED},
     topology::{Topology, WorkerPlace},
 };
 pub use self::{gateway::Load, worker::Worker};
+pub(crate) use self::{
+    gateway::{owned_flags as gateway_flags, LOAD_READ_MS},
+    ports::{Ports, HANDED},
+    run_folder::own_run_folder,
+    worker::{lists as worker_lists, name_of_url, post_load},
+};
 use crate::{
     cell::{self, Loaded, SPEC_FILE},
     files::{self, make_way},
@@ -52,7 +57,7 @@ use crate::{
 };
 
 /// Every program listens on loopback alone.
-const HOST: &str = "127.0.0.1";
+pub(crate) const HOST: &str = "127.0.0.1";
 /// How long a bed may take to come up.
 const START_TIMEOUT: Duration = Duration::from_secs(60);
 /// The pause between two looks at a program that is coming up.
@@ -69,7 +74,7 @@ const START_TRIES: u32 = 3;
 const PORT_TAKEN: &str = "Address already in use";
 /// The async runtime threads of each program: a cell's traffic is small,
 /// and a runtime thread for every core of a large machine is not.
-const RUNTIME_THREADS: &str = "4";
+pub(crate) const RUNTIME_THREADS: &str = "4";
 /// What no program of a bed is handed of the harness's environment: the
 /// proxy settings, and the settings by which a gateway asks its callers for
 /// a key or a token. A gateway that took one of those there would shut its
@@ -115,8 +120,8 @@ pub fn program(path: &Path) -> Result<PathBuf> {
 }
 
 /// One program of the bed.
-struct Program {
-    name: String,
+pub(crate) struct Program {
+    pub(crate) name: String,
     log: PathBuf,
     child: Child,
 }
@@ -165,9 +170,8 @@ impl Bed {
         Self::start_checked(cell, programs, dir, client).await
     }
 
-    /// What `start` does once the cell has passed its check. The bed places
-    /// words that the check refuses yet (`joins`): its own tests start them
-    /// from here.
+    /// What `start` does once the cell has passed its check; unit tests call
+    /// it directly to exercise shapes `check` refuses.
     async fn start_checked(
         cell: &Loaded,
         programs: &Programs,
@@ -263,6 +267,9 @@ impl Bed {
             match self.started_apart(&self.later[at], deadline).await {
                 Ok(mut started) => {
                     self.later.remove(at);
+                    for worker in &mut started.workers {
+                        worker.listed = false;
+                    }
                     self.workers.append(&mut started.workers);
                     self.programs.append(&mut started.programs);
                     return Ok(());
@@ -291,24 +298,11 @@ impl Bed {
 
     /// Starts one program with its output in `<name>.log` of the run folder.
     async fn spawn(&mut self, name: String, mut command: Command, dir: &Path) -> Result<()> {
-        let log = dir.join(format!("{name}.log"));
-        make_way(&log)?;
-        let out =
-            files::create_own_file(&log).with_context(|| format!("creating {}", log.display()))?;
-        let err = out.try_clone()?;
         for name in NOT_HANDED {
             command.env_remove(name);
         }
-        command
-            .env("TOKIO_WORKER_THREADS", RUNTIME_THREADS)
-            .stdin(Stdio::null())
-            .stdout(out)
-            .stderr(err)
-            .kill_on_drop(true);
-        let child = spawn_past_busy_file(&mut command)
-            .await
-            .with_context(|| format!("starting {name}: {:?}", command.as_std().get_program()))?;
-        self.programs.push(Program { name, log, child });
+        self.programs
+            .push(Program::spawn(name, command, dir).await?);
         Ok(())
     }
 
@@ -335,11 +329,10 @@ impl Bed {
         })
         .await;
         waited.unwrap_or_else(|_| {
-            let logs: Vec<String> = self.programs.iter().map(Program::tail).collect();
             bail!(
                 "the bed was not up within {} s: {url} not ready\n{}",
                 START_TIMEOUT.as_secs(),
-                logs.join("\n")
+                self.program_tails()
             )
         })
     }
@@ -357,35 +350,9 @@ impl Bed {
             .map(|_| ())
     }
 
-    /// Fails where a program has ended or found a port taken. An end counts as
-    /// a taken port only where the ended program's own log names one, read once
-    /// after the end: any other end is the failure, whatever the other logs say.
-    /// Else it names the first ended, then the first live, program whose log does.
+    /// Fails where a program has ended or found a port taken.
     fn standing(&mut self) -> Result<()> {
-        let mut ended_on_a_taken_port = None;
-        for (at, program) in self.programs.iter_mut().enumerate() {
-            if let Some(status) = program.child.try_wait()? {
-                ensure!(
-                    program.port_taken(),
-                    "{} ended: {status}\n{}",
-                    program.name,
-                    program.tail()
-                );
-                ended_on_a_taken_port.get_or_insert(at);
-            }
-        }
-        let taken = match ended_on_a_taken_port {
-            Some(at) => self.programs.get(at),
-            None => self.programs.iter().find(|program| program.port_taken()),
-        };
-        match taken {
-            Some(program) => bail!(
-                "{} found a port taken ({PORT_TAKEN})\n{}",
-                program.name,
-                program.tail()
-            ),
-            None => Ok(()),
-        }
+        standing(&mut self.programs)
     }
 
     /// Fails where a program of the bed has ended, with the end of its log.
@@ -396,6 +363,37 @@ impl Bed {
             }
         }
         Ok(())
+    }
+
+    /// Stops and reaps the named program, removing it from the bed's live list
+    /// only once it has ended.
+    pub(super) async fn stop_program(&mut self, name: &str) -> Result<()> {
+        let at = self
+            .programs
+            .iter()
+            .position(|program| program.name == name)
+            .ok_or_else(|| anyhow!("the bed has no running program `{name}`"))?;
+        let child = &mut self.programs[at].child;
+        if child
+            .try_wait()
+            .with_context(|| format!("checking `{name}`"))?
+            .is_none()
+        {
+            child
+                .start_kill()
+                .with_context(|| format!("stopping `{name}`"))?;
+            child
+                .wait()
+                .await
+                .with_context(|| format!("waiting for `{name}` to end"))?;
+        }
+        self.programs.remove(at);
+        Ok(())
+    }
+
+    pub(super) fn program_tails(&self) -> String {
+        let logs: Vec<String> = self.programs.iter().map(Program::tail).collect();
+        logs.join("\n")
     }
 
     /// Atomically replaces the run folder's `spec.yaml` with the loaded spec
@@ -410,24 +408,85 @@ impl Bed {
 
     /// Ends every program, the last started first, and waits for each to be gone.
     pub async fn stop(mut self) {
-        for program in self.programs.iter_mut().rev() {
-            // A program that has ended already is no failure of the stop.
-            let _ = program.child.start_kill();
+        stop_all(&mut self.programs).await;
+    }
+}
+
+/// Fails where a program has ended or found a port taken. An end counts as
+/// a taken port only where the ended program's own log names one, read once
+/// after the end: any other end is the failure, whatever the other logs say.
+/// Else it names the first ended, then the first live, program whose log does.
+pub(crate) fn standing(programs: &mut [Program]) -> Result<()> {
+    let mut ended_on_a_taken_port = None;
+    for (at, program) in programs.iter_mut().enumerate() {
+        if let Some(status) = program.child.try_wait()? {
+            ensure!(
+                program.port_taken(),
+                "{} ended: {status}\n{}",
+                program.name,
+                program.tail()
+            );
+            ended_on_a_taken_port.get_or_insert(at);
         }
-        for program in &mut self.programs {
-            let _ = program.child.wait().await;
-        }
+    }
+    let taken = match ended_on_a_taken_port {
+        Some(at) => programs.get(at),
+        None => programs.iter().find(|program| program.port_taken()),
+    };
+    match taken {
+        Some(program) => bail!(
+            "{} found a port taken ({PORT_TAKEN})\n{}",
+            program.name,
+            program.tail()
+        ),
+        None => Ok(()),
+    }
+}
+
+/// Ends every program, the last started first, and waits for each to be gone.
+pub(crate) async fn stop_all(programs: &mut [Program]) {
+    for program in programs.iter_mut().rev() {
+        // A program that has ended already is no failure of the stop.
+        let _ = program.child.start_kill();
+    }
+    for program in programs {
+        let _ = program.child.wait().await;
     }
 }
 
 impl Program {
+    /// Starts one program with its output in `<name>.log` of `dir`.
+    pub(crate) async fn spawn(name: String, mut command: Command, dir: &Path) -> Result<Self> {
+        let log = dir.join(format!("{name}.log"));
+        make_way(&log)?;
+        let out =
+            files::create_own_file(&log).with_context(|| format!("creating {}", log.display()))?;
+        let err = out.try_clone()?;
+        command
+            .env("TOKIO_WORKER_THREADS", RUNTIME_THREADS)
+            .stdin(Stdio::null())
+            .stdout(out)
+            .stderr(err)
+            .kill_on_drop(true);
+        let child = spawn_past_busy_file(&mut command)
+            .await
+            .with_context(|| format!("starting {name}: {:?}", command.as_std().get_program()))?;
+        Ok(Self { name, log, child })
+    }
+
+    /// Ends the program and waits for it to be gone.
+    pub(crate) async fn stop(mut self) {
+        let _ = self.child.start_kill();
+        let _ = self.child.wait().await;
+    }
+
     /// Whether the program's log says that a port it was given was taken.
     fn port_taken(&self) -> bool {
         files::log_holds(&self.log, PORT_TAKEN)
     }
 
     /// The end of the program's log, for a failure's text.
-    fn tail(&self) -> String {
+    pub(crate) fn tail(&self) -> String {
         const LINES: usize = 20;
         const WIDTH: usize = 300;
         let text = files::log_end(&self.log);
@@ -447,13 +506,13 @@ impl Program {
 
 /// Whether a start that failed with `error` on its try `tries` is tried
 /// again by `deadline`: where a program found its port taken.
-fn try_again(error: &anyhow::Error, tries: u32, deadline: Instant) -> bool {
+pub(crate) fn try_again(error: &anyhow::Error, tries: u32, deadline: Instant) -> bool {
     tries < START_TRIES && Instant::now() < deadline && format!("{error:#}").contains(PORT_TAKEN)
 }
 
 /// The rows of a `{"workers": [...]}` answer, which the gateway's worker
 /// list and the mock worker's admin API both give.
-fn rows(answer: &Value) -> impl Iterator<Item = &Value> {
+pub(crate) fn rows(answer: &Value) -> impl Iterator<Item = &Value> {
     answer["workers"].as_array().into_iter().flatten()
 }
 

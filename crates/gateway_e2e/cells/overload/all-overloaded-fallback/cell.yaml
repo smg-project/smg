@@ -7,9 +7,9 @@ workers:
   - name: b
 
 script:
-  # Eight waiting requests reach the gateway's default threshold of
-  # --worker-overload-waiting-requests: `b` states it is overloaded, so the
-  # not-overloaded veto leaves `a` alone to take the open request.
+  # Eight waiting requests reach the spec's load limit: `b` states it is
+  # overloaded, so the not-overloaded veto leaves `a` alone to take the
+  # open request.
   - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
   - until:
       gateway_reads: { worker: b, running: 1, waiting: 8 }
@@ -20,8 +20,6 @@ script:
   - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
   - until:
       gateway_reads: { worker: a, running: 1, waiting: 8 }
-  - until:
-      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 2 }
   - send: { as: over, count: 4 }
 
 expect:
