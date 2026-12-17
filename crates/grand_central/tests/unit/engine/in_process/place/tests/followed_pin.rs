@@ -499,12 +499,26 @@ fn a_followed_pin_reports_its_send_once_through_every_end() {
         let third = claimed.id();
         assert_eq!(pins(), Some([second, third]));
 
+        let forget_home = || {
+            engine
+                .standing_spec()
+                .engine()
+                .sessions()
+                .forget_workers(&[home]);
+            assert_eq!(
+                pins(),
+                Some([third, WorkerId(0)]),
+                "{label}: home forgotten"
+            );
+        };
+
         match kind {
             EndKind::DroppedUnsent => drop(followed),
             EndKind::SentThenEnded => {
                 followed.sent(Side::Single);
                 assert!(followed.owes_events());
                 assert_eq!(pins(), Some([third, home]), "{label}: sent restores pin");
+                forget_home();
                 followed.sent(Side::Single);
                 followed.ended(Side::Single, fine());
                 assert!(!followed.owes_events());
@@ -513,6 +527,10 @@ fn a_followed_pin_reports_its_send_once_through_every_end() {
             EndKind::EndedUnsent => {
                 followed.ended(Side::Single, fine());
                 assert!(!followed.owes_events());
+                assert_eq!(pins(), Some([third, home]), "{label}: end restores pin");
+                forget_home();
+                followed.sent(Side::Single);
+                followed.ended(Side::Single, fine());
                 drop(followed);
             }
             EndKind::SideDroppedUnsent => {
@@ -524,13 +542,19 @@ fn a_followed_pin_reports_its_send_once_through_every_end() {
                 let (mut side, decode) = followed.kept().sides();
                 assert!(decode.is_none());
                 side.sent();
+                assert_eq!(
+                    pins(),
+                    Some([third, home]),
+                    "{label}: side sent restores pin"
+                );
+                forget_home();
                 side.sent();
                 drop(side);
             }
         }
 
         let expected = if expects_send {
-            Some([third, home])
+            Some([third, WorkerId(0)])
         } else {
             Some([second, third])
         };

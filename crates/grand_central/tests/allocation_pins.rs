@@ -1335,11 +1335,10 @@ mod in_process {
     }
 
     /// Unleased owed sends (`SendOwed` and `PinOwed`) allocate nothing in steady state across
-    /// single-threaded reuse, concurrent in-flight bursts, and cross-thread drop handoffs.
+    /// profiles, after a thread-local slot overflow burst, and after a cross-thread drop refills
+    /// the receiving thread's slot.
     #[test]
     fn an_unleased_owed_send_allocates_nothing_across_profiles_and_threads() {
-        use std::sync::mpsc::sync_channel;
-
         use smg_grand_central::document::MANUAL_SESSION_HEADER;
 
         let ok = || Outcome::reported(200, TransportClass::Ok);
@@ -1362,28 +1361,25 @@ mod in_process {
                     "{preset}: steady-state owed send"
                 );
             }
-            // Four concurrent placements on one thread overflow the thread slot into the shared pool.
-            let burst = || {
-                let mut held = [(); 4].map(|()| {
-                    let placement = engine.place(&request).expect("a worker of the list");
-                    assert!(placement.owes_events(), "{preset}: owed send");
-                    placement
-                });
-                for placement in &mut held {
-                    placement.sent(Side::Single);
-                    placement.ended(Side::Single, ok());
-                }
-            };
-            for _ in 0..4 {
-                burst();
+            // A burst of concurrent placements overflows the thread-local slot; dropping it leaves
+            // one room in the slot so subsequent steady-state decisions allocate nothing again.
+            let mut held = [(); 4].map(|()| {
+                let placement = engine.place(&request).expect("a worker of the list");
+                assert!(placement.owes_events(), "{preset}: owed send");
+                placement
+            });
+            for placement in &mut held {
+                placement.sent(Side::Single);
+                placement.ended(Side::Single, ok());
             }
+            drop(held);
             for _ in 0..64 {
                 let freed = frees();
-                let ((), allocations) = allocations_during(burst);
+                let (_, allocations) = allocations_during(|| served(engine, &request, &list));
                 assert_eq!(
                     (allocations, frees() - freed),
                     (0, 0),
-                    "{preset}: concurrent owed sends"
+                    "{preset}: steady-state after burst"
                 );
             }
         }
@@ -1423,7 +1419,8 @@ mod in_process {
             );
         }
 
-        // Cross-thread handoff: caller places on this thread, receiver sends and drops on another.
+        // Cross-thread drop refills the receiving thread's slot so its own next owed send
+        // allocates nothing, without any process-wide pool.
         let document = PolicySpec::preset("power_of_two").expect("a preset of this build");
         let engine = engine_under(document, "power_of_two", None);
         let list = ready_list(1);
@@ -1433,31 +1430,36 @@ mod in_process {
         for _ in 0..=SENDS_KEPT {
             served(engine, &request, &list);
         }
-        let (tx, rx) = sync_channel::<smg_grand_central::tracking::Placement<'static>>(4);
-        let (done_tx, done_rx) = sync_channel::<()>(4);
-        let receiver = std::thread::spawn(move || {
-            for mut placement in rx {
-                placement.sent(Side::Single);
-                placement.ended(Side::Single, ok());
-                drop(placement);
-                let _ = done_tx.send(());
-            }
-        });
-        // Warm up the receiver's thread slot so subsequent drops feed the shared pool.
-        for _ in 0..8 {
-            let placement = engine.place(&request).expect("a worker").kept();
-            tx.send(placement).expect("receiver open");
-            done_rx.recv().expect("receiver dropped");
-        }
-        for _ in 0..256 {
-            let (placement, allocations) =
-                allocations_during(|| engine.place(&request).expect("a worker").kept());
-            assert_eq!(allocations, 0, "cross-thread handoff: caller allocated");
-            tx.send(placement).expect("receiver open");
-            done_rx.recv().expect("receiver dropped");
-        }
-        drop(tx);
-        receiver.join().expect("receiver joined");
+        let handed = engine.place(&request).expect("a worker").kept();
+        let list_for_thread = Arc::clone(&list);
+        std::thread::spawn(move || {
+            let cell = ListCell::default();
+            let lent = LentList::of(&list_for_thread, &cell);
+            let request = PlaceRequest::of(MODEL, WorkerLists::Single(lent));
+            // Warm thread-local decision scratch, then drain this thread's slot.
+            let _ = served(engine, &request, &list_for_thread);
+            let mut drain = engine.place(&request).expect("a worker");
+
+            // Dropping the cross-thread placement refills the empty slot.
+            let mut handed = handed;
+            handed.sent(Side::Single);
+            handed.ended(Side::Single, ok());
+            drop(handed);
+
+            let freed = frees();
+            let (_, allocations) =
+                allocations_during(|| served(engine, &request, &list_for_thread));
+            assert_eq!(
+                (allocations, frees() - freed),
+                (0, 0),
+                "receiver thread steady-state after cross-thread drop"
+            );
+
+            drain.sent(Side::Single);
+            drain.ended(Side::Single, ok());
+        })
+        .join()
+        .expect("receiver joined");
     }
 
     /// The first-attempt path under `power_of_two` frees the owed send at completion.

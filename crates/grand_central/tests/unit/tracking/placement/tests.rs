@@ -9,7 +9,8 @@ fn recycling_rooms_keeps_placement_and_encoders_at_their_sizes() {
 
 /// The room behind a placement's one pointer holds an encode request's
 /// encoders and the send a placement owes under no lease, in 88 bytes at
-/// the most: a placement that owes its send allocates that one room.
+/// the most: a placement that owes its send reuses that room from its
+/// thread's slot when one is free, and allocates no other.
 /// Under the feature `follower` the room holds a pointer to the tell of a
 /// placement its controller did not place, which keeps a room of its own.
 #[test]

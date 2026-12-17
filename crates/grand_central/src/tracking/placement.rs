@@ -61,17 +61,10 @@
 //! taken later. With no lease it takes a worker's id from the worker when
 //! asked: a request that is never asked again pays nothing for it.
 
-use std::{
-    cell::Cell,
-    fmt,
-    num::NonZeroU16,
-    sync::{Arc, OnceLock},
-    time::Instant,
-};
+use std::{cell::Cell, fmt, num::NonZeroU16, sync::Arc, time::Instant};
 #[cfg(feature = "follower")]
 use std::{future::Future, time::Duration};
 
-use crossbeam_queue::ArrayQueue;
 use smg_worker::identity::basic::{Worker, WorkerLoadGuard};
 #[cfg(feature = "follower")]
 use smg_worker::registry::Generation;
@@ -141,7 +134,7 @@ pub struct Encoders(Option<Box<Named>>);
 /// What a placement keeps behind its one pointer, in one room: what an
 /// encode request's placement names of its encoders, and the send a
 /// placement owes under no lease ([`Owed`]). A placement that owes
-/// its send reuses this room from the room pool when one is free, and
+/// its send reuses this room from its thread's slot when one is free, and
 /// allocates no other. What a placement its controller did not place owes
 /// ([`HostPlaced`], under the feature `follower`) rides the pointer too, in
 /// a room of its own.
@@ -154,21 +147,14 @@ struct Named {
     host_placed: Option<Box<HostPlaced>>,
 }
 
-/// Bound on idle recycled rooms kept across threads for bursts and handoffs.
-const SHARED_ROOMS: usize = 512;
-
 thread_local! {
     static ROOM: Cell<Option<Box<Named>>> = const { Cell::new(None) };
 }
 
-static SHARED_ROOM_POOL: OnceLock<ArrayQueue<Box<Named>>> = OnceLock::new();
-
 #[inline]
 fn take_room() -> Box<Named> {
     if let Ok(Some(named)) = ROOM.try_with(Cell::take) {
-        debug_assert!(named.workers.is_empty() && !named.one && named.send.is_none());
-        #[cfg(feature = "follower")]
-        debug_assert!(named.host_placed.is_none());
+        debug_assert!(named.vacant());
         return named;
     }
     take_room_slow()
@@ -177,30 +163,46 @@ fn take_room() -> Box<Named> {
 #[cold]
 #[inline(never)]
 fn take_room_slow() -> Box<Named> {
-    if let Some(named) = SHARED_ROOM_POOL.get().and_then(ArrayQueue::pop) {
-        debug_assert!(named.workers.is_empty() && !named.one && named.send.is_none());
-        #[cfg(feature = "follower")]
-        debug_assert!(named.host_placed.is_none());
-        return named;
-    }
     Encoders::room(Box::default(), false, None)
-}
-
-#[cold]
-#[inline(never)]
-fn push_shared_room(named: Box<Named>) {
-    let pool = SHARED_ROOM_POOL.get_or_init(|| ArrayQueue::new(SHARED_ROOMS));
-    let _ = pool.push(named);
 }
 
 impl Named {
     #[inline]
-    fn recyclable(&self) -> bool {
+    fn prepare_for_reuse(&mut self) -> bool {
+        let Self {
+            workers,
+            one,
+            send,
+            #[cfg(feature = "follower")]
+            host_placed,
+        } = self;
         #[cfg(feature = "follower")]
-        if self.host_placed.is_some() {
+        if host_placed.is_some() {
             return false;
         }
-        self.workers.is_empty()
+        if !workers.is_empty() {
+            return false;
+        }
+        *one = false;
+        *send = None;
+        true
+    }
+
+    #[cfg(debug_assertions)]
+    #[inline]
+    fn vacant(&self) -> bool {
+        let Self {
+            workers,
+            one,
+            send,
+            #[cfg(feature = "follower")]
+            host_placed,
+        } = self;
+        #[cfg(feature = "follower")]
+        if host_placed.is_some() {
+            return false;
+        }
+        workers.is_empty() && !*one && send.is_none()
     }
 }
 
@@ -704,18 +706,15 @@ impl Drop for Encoders {
 /// that the end of a placement that names none holds one test and no call.
 /// A send owed to the counts ends here where no word ended it: a placement
 /// let go behind its send is its request's end ([`SendOwed::let_go`]).
+/// An empty room with no encoders (or follower state) is cleared and returned
+/// to the calling thread's slot, dropping any room already held there.
 #[inline(never)]
 fn release(mut named: Box<Named>) {
     if let Some(Owed::Counts(send)) = named.send.as_mut() {
         send.let_go();
     }
-    if named.recyclable() {
-        named.one = false;
-        named.send = None;
-        match ROOM.try_with(|slot| slot.replace(Some(named))) {
-            Ok(None) | Err(_) => {}
-            Ok(Some(prev)) => push_shared_room(prev),
-        }
+    if named.prepare_for_reuse() {
+        let _ = ROOM.try_with(|slot| slot.replace(Some(named)));
     }
 }
 
