@@ -988,7 +988,8 @@ async fn the_kv_event_channel_advertises_its_own_window_and_dials_lazily() {
         "for_kv_events must not dial before a subscription call"
     );
 
-    // First call on the KV channel dials a second connection advertising KV_EVENT_STREAM_WINDOW.
+    // First call on the KV channel dials a second connection advertising KV_EVENT_STREAM_WINDOW
+    // and the stream-0 connection WINDOW_UPDATE for KV_EVENT_CONNECTION_WINDOW.
     let (second, _) = tokio::join!(
         async {
             let (sock, _) = listener.accept().await.expect("accept kv");
@@ -996,9 +997,12 @@ async fn the_kv_event_channel_advertises_its_own_window_and_dials_lazily() {
         },
         kv.shared.dial()
     );
-    let (kv_window, _kv_sock) = second;
+    let (kv_window, mut kv_sock) = second;
     assert_eq!(kv_window, Some(KV_EVENT_STREAM_WINDOW));
-    const { assert!(KV_EVENT_CONNECTION_WINDOW >= CONNECTION_WINDOW) };
+    let (kind, _flags, id, payload) = read_frame(&mut kv_sock).await.expect("a frame");
+    assert_eq!((kind, id), (0x8, 0), "the connection's WINDOW_UPDATE");
+    let increment = u32::from_be_bytes(payload[..4].try_into().unwrap()) & 0x7fff_ffff;
+    assert_eq!(increment, KV_EVENT_CONNECTION_WINDOW - 65_535);
 }
 
 #[tokio::test]

@@ -1,5 +1,7 @@
-//! The engine clients' HTTP/2 channel: one connection per engine, every call
-//! run over h2 from the task that makes it.
+//! The engine clients' HTTP/2 channel: one primary inference connection per
+//! engine (plus a lazy sibling connection for `SubscribeKvEvents` via
+//! `Channel::for_kv_events`), every call run over h2 from the task that makes
+//! it.
 //!
 //! Each gRPC client of this crate (`vllm_engine`, `sglang_scheduler`,
 //! `tokenspeed_scheduler`, `trtllm_service`, `mlx_engine`, and the EPD
@@ -314,6 +316,23 @@ pub fn normalize_grpc_endpoint(endpoint: &str) -> String {
 
 // --- the channel's own machinery --------------------------------------------
 
+/// Distinguishes the primary inference connection from the isolated KV-event
+/// sibling connection without comparing window constants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChannelRole {
+    Inference,
+    KvEvents,
+}
+
+impl ChannelRole {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Inference => "inference",
+            Self::KvEvents => "kv-events",
+        }
+    }
+}
+
 pub(crate) struct Shared {
     /// The `http://` origin: the scheme and authority of every call's URI.
     origin: Uri,
@@ -324,6 +343,9 @@ pub(crate) struct Shared {
     /// worker's key is the channel's.
     authorization: Option<HeaderValue>,
     connect_timeout: Duration,
+    /// Whether this shared connection serves inference RPCs or isolated
+    /// `SubscribeKvEvents` streams.
+    role: ChannelRole,
     /// HTTP/2 initial stream receive window advertised on this channel's
     /// connections.
     stream_window: u32,
@@ -390,9 +412,7 @@ impl Channel {
     /// resets and head-of-line blocking. Calling this on a channel already
     /// configured for KV events returns a clone of itself.
     pub(crate) fn for_kv_events(&self) -> Self {
-        if self.shared.stream_window == connection::KV_EVENT_STREAM_WINDOW
-            && self.shared.connection_window == connection::KV_EVENT_CONNECTION_WINDOW
-        {
+        if self.shared.role == ChannelRole::KvEvents {
             return self.clone();
         }
         let kv = self.shared.kv_shared.get_or_init(|| {
@@ -400,6 +420,7 @@ impl Channel {
                 origin: self.shared.origin.clone(),
                 authorization: self.shared.authorization.clone(),
                 connect_timeout: self.shared.connect_timeout,
+                role: ChannelRole::KvEvents,
                 stream_window: connection::KV_EVENT_STREAM_WINDOW,
                 connection_window: connection::KV_EVENT_CONNECTION_WINDOW,
                 live: Mutex::new(None),
@@ -412,6 +433,16 @@ impl Channel {
             shared: Arc::clone(kv),
             policy: self.policy.clone(),
         }
+    }
+
+    /// Ensure this channel has a live HTTP/2 connection under its own
+    /// `connect_timeout` before a caller starts a tighter RPC header deadline.
+    pub(crate) async fn ensure_connected(&self) -> Result<(), tonic::Status> {
+        self.shared
+            .ready()
+            .await
+            .map(|_| ())
+            .map_err(|e| tonic::Status::unavailable(e.to_string()))
     }
 }
 
@@ -497,6 +528,7 @@ impl Shared {
             origin: origin_of(endpoint)?,
             authorization: key.map(bearer).transpose()?,
             connect_timeout,
+            role: ChannelRole::Inference,
             stream_window: connection::STREAM_WINDOW,
             connection_window: connection::CONNECTION_WINDOW,
             live: Mutex::new(None),
@@ -578,6 +610,7 @@ impl Shared {
             .replace(connection.clone());
         if previous.is_some() {
             info!(
+                role = self.role.label(),
                 "re-dialled {} after its connection ended",
                 peer_of(&self.origin)
             );

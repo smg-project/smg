@@ -517,6 +517,37 @@ impl Rounds {
             }
         };
 
+        if backend_client.isolates_kv_events() {
+            // Establish the sibling KV-event connection under its own connect
+            // timeout before entering `subscribe_with_deadline`, so slow DNS or
+            // TCP setup is not cancelled by the 500 ms contact grace while
+            // inference traffic is streaming on the primary connection.
+            let prepared = tokio::select! {
+                res = backend_client.prepare_kv_events_channel() => res,
+                _ = &mut *shutdown_rx => return Round::Shutdown,
+            };
+            if let Err(e) = prepared {
+                if Self::maybe_report_kv_transport_failure(
+                    sub.worker,
+                    backend_client.as_ref(),
+                    &e,
+                    "kv connect",
+                    shutdown_rx,
+                )
+                .await
+                {
+                    return Round::Shutdown;
+                }
+                warn!(
+                    worker_url = %Endpoint::redacted_str(worker_url),
+                    error = %e,
+                    delay_ms = backoff.delay_ms(),
+                    "Failed to connect dedicated KV event channel, retrying"
+                );
+                return Round::Backoff;
+            }
+        }
+
         let start_seq = sub.role.resume_sequence();
         // Enable the load transition timeline before opening a load-carrying
         // stream so even the first pushed record (backdated by the one-way
@@ -602,8 +633,16 @@ impl Rounds {
                     backoff.reset();
                     return Round::Again;
                 }
-                if liveness::is_connection_code(e.code()) {
-                    liveness::on_contact_failed(sub.worker, "kv subscribe");
+                if Self::maybe_report_kv_transport_failure(
+                    sub.worker,
+                    backend_client.as_ref(),
+                    &e,
+                    "kv subscribe",
+                    shutdown_rx,
+                )
+                .await
+                {
+                    return Round::Shutdown;
                 }
                 warn!(
                     worker_url = %Endpoint::redacted_str(worker_url),
@@ -663,8 +702,16 @@ impl Rounds {
                     backoff.reset();
                     return Round::Again;
                 }
-                if liveness::is_connection_code(e.code()) {
-                    liveness::on_contact_failed(sub.worker, "kv stream");
+                if Self::maybe_report_kv_transport_failure(
+                    sub.worker,
+                    backend_client.as_ref(),
+                    &e,
+                    "kv stream",
+                    shutdown_rx,
+                )
+                .await
+                {
+                    return Round::Shutdown;
                 }
                 warn!(
                     worker_url = %Endpoint::redacted_str(worker_url),
@@ -706,6 +753,42 @@ impl Rounds {
                 Round::Backoff
             }
         }
+    }
+
+    /// Report a KV-subscription transport error to worker-wide liveness.
+    ///
+    /// When the connection runs KV events on an isolated sibling socket
+    /// (`isolates_kv_events()`), confirm reachability on the primary inference
+    /// connection before applying a worker-wide veto so a secondary-socket
+    /// failure cannot remove a healthy inference worker from routing.
+    /// Returns `true` if `shutdown_rx` fired while probing the primary channel.
+    async fn maybe_report_kv_transport_failure(
+        worker: &Arc<dyn Worker>,
+        backend_client: &dyn EngineConnection,
+        error: &tonic::Status,
+        what: &'static str,
+        shutdown_rx: &mut oneshot::Receiver<()>,
+    ) -> bool {
+        if !liveness::is_connection_code(error.code()) {
+            return false;
+        }
+        if !backend_client.isolates_kv_events() {
+            liveness::on_contact_failed(worker, what);
+            return false;
+        }
+        let probe = tokio::select! {
+            res = tokio::time::timeout(SUBSCRIBE_DEADLINE, backend_client.health_answer()) => res,
+            _ = &mut *shutdown_rx => return true,
+        };
+        let primary_failed = match probe {
+            Ok(Ok(_)) => false,
+            Ok(Err(status)) => liveness::is_connection_code(status.code()),
+            Err(_) => true,
+        };
+        if primary_failed {
+            liveness::on_contact_failed(worker, what);
+        }
+        false
     }
 
     /// The load record on a batch is a poll of this worker, received now:
@@ -2457,5 +2540,250 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn slow_isolated_kv_dial_survives_continuous_contact_wake() {
+        use std::{
+            collections::HashMap,
+            sync::atomic::{AtomicUsize, Ordering},
+        };
+
+        use crate::{
+            connection::engine::{AdminAnswer, HealthAnswer},
+            worker::{ProfileOptions, WorkerLoadResponse},
+        };
+
+        struct SlowIsolatedEngine {
+            prepare_calls: Arc<AtomicUsize>,
+            subscribe_calls: Arc<AtomicUsize>,
+            delay: Duration,
+        }
+
+        #[tonic::async_trait]
+        impl EngineConnection for SlowIsolatedEngine {
+            fn carries_admin_calls(&self) -> bool {
+                false
+            }
+            fn is_alive(&self) -> bool {
+                true
+            }
+            fn isolates_kv_events(&self) -> bool {
+                true
+            }
+            async fn prepare_kv_events_channel(&self) -> Result<(), Status> {
+                self.prepare_calls.fetch_add(1, Ordering::Relaxed);
+                tokio::time::sleep(self.delay).await;
+                Ok(())
+            }
+            async fn health_answer(&self) -> Result<HealthAnswer, Status> {
+                Ok(HealthAnswer {
+                    healthy: true,
+                    message: String::new(),
+                })
+            }
+            async fn get_loads(&self) -> Result<WorkerLoadResponse, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn flush_cache(&self, _: f32) -> Result<AdminAnswer, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn start_profile(&self, _: &ProfileOptions) -> Result<AdminAnswer, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn stop_profile(&self) -> Result<AdminAnswer, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn model_labels(&self) -> Result<HashMap<String, String>, Status> {
+                Ok(HashMap::new())
+            }
+            async fn server_labels(&self) -> Result<HashMap<String, String>, Status> {
+                Ok(HashMap::new())
+            }
+            async fn subscribe_kv_events(
+                &self,
+                _: u64,
+            ) -> Result<tonic::Streaming<KvEventBatch>, Status> {
+                self.subscribe_calls.fetch_add(1, Ordering::Relaxed);
+                Err(Status::unimplemented("reached subscribe"))
+            }
+            async fn subscribe_load_records(&self) -> Result<LoadRecordStream, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+        }
+
+        let prepare_calls = Arc::new(AtomicUsize::new(0));
+        let subscribe_calls = Arc::new(AtomicUsize::new(0));
+        let engine = SlowIsolatedEngine {
+            prepare_calls: Arc::clone(&prepare_calls),
+            subscribe_calls: Arc::clone(&subscribe_calls),
+            delay: SUBSCRIBE_RETRY_GRACE + Duration::from_millis(150),
+        };
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(URL)
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .engine_connection(engine)
+                .build(),
+        );
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let wake_bg = Arc::clone(&wake);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test notifier task aborted below"
+        )]
+        let pinger = tokio::spawn(async move {
+            loop {
+                wake_bg.notify_one();
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        });
+        let sink = Arc::new(Said::default());
+        let sub = WorkerSubscription {
+            worker: &worker,
+            worker_url: URL,
+            model_id: "m",
+            role: Role::Index {
+                sink: sink.as_ref(),
+                id: 1,
+            },
+            load_sink: None,
+            wake: Some(&wake),
+        };
+        let mut backoff = Backoff::new();
+        let (_tx, mut rx) = oneshot::channel::<()>();
+        let round = Rounds::subscription_round(&sub, &mut backoff, &mut rx).await;
+        pinger.abort();
+        assert!(
+            matches!(round, Round::Unsupported),
+            "slow sibling dial must finish and reach subscribe instead of being cancelled by contact wake"
+        );
+        assert_eq!(prepare_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(subscribe_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn isolated_kv_transport_failure_checks_primary_before_vetoing_worker() {
+        use std::{
+            collections::HashMap,
+            sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+
+        use crate::{
+            connection::engine::{AdminAnswer, HealthAnswer},
+            worker::{ProfileOptions, WorkerLoadResponse},
+        };
+
+        struct IsolatedFailEngine {
+            primary_healthy: Arc<AtomicBool>,
+            health_calls: Arc<AtomicUsize>,
+        }
+
+        #[tonic::async_trait]
+        impl EngineConnection for IsolatedFailEngine {
+            fn carries_admin_calls(&self) -> bool {
+                false
+            }
+            fn is_alive(&self) -> bool {
+                true
+            }
+            fn isolates_kv_events(&self) -> bool {
+                true
+            }
+            async fn prepare_kv_events_channel(&self) -> Result<(), Status> {
+                Err(Status::unavailable("secondary socket refused"))
+            }
+            async fn health_answer(&self) -> Result<HealthAnswer, Status> {
+                self.health_calls.fetch_add(1, Ordering::Relaxed);
+                if self.primary_healthy.load(Ordering::Relaxed) {
+                    Ok(HealthAnswer {
+                        healthy: true,
+                        message: String::new(),
+                    })
+                } else {
+                    Err(Status::unavailable("primary socket dead"))
+                }
+            }
+            async fn get_loads(&self) -> Result<WorkerLoadResponse, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn flush_cache(&self, _: f32) -> Result<AdminAnswer, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn start_profile(&self, _: &ProfileOptions) -> Result<AdminAnswer, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn stop_profile(&self) -> Result<AdminAnswer, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+            async fn model_labels(&self) -> Result<HashMap<String, String>, Status> {
+                Ok(HashMap::new())
+            }
+            async fn server_labels(&self) -> Result<HashMap<String, String>, Status> {
+                Ok(HashMap::new())
+            }
+            async fn subscribe_kv_events(
+                &self,
+                _: u64,
+            ) -> Result<tonic::Streaming<KvEventBatch>, Status> {
+                Err(Status::unavailable("secondary socket refused"))
+            }
+            async fn subscribe_load_records(&self) -> Result<LoadRecordStream, Status> {
+                Err(Status::unimplemented("unused"))
+            }
+        }
+
+        let primary_healthy = Arc::new(AtomicBool::new(true));
+        let health_calls = Arc::new(AtomicUsize::new(0));
+        let engine = IsolatedFailEngine {
+            primary_healthy: Arc::clone(&primary_healthy),
+            health_calls: Arc::clone(&health_calls),
+        };
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(URL)
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .engine_connection(engine)
+                .build(),
+        );
+        let sink = Arc::new(Said::default());
+        let sub = WorkerSubscription {
+            worker: &worker,
+            worker_url: URL,
+            model_id: "m",
+            role: Role::Index {
+                sink: sink.as_ref(),
+                id: 1,
+            },
+            load_sink: None,
+            wake: None,
+        };
+        let mut backoff = Backoff::new();
+        let (_tx, mut rx) = oneshot::channel::<()>();
+
+        // Primary healthy -> secondary KV connect refusal must NOT mark transport failure pending.
+        let round = Rounds::subscription_round(&sub, &mut backoff, &mut rx).await;
+        assert!(matches!(round, Round::Backoff));
+        assert_eq!(health_calls.load(Ordering::Relaxed), 1);
+        assert!(
+            !worker
+                .runtime_state()
+                .expect("runtime state")
+                .transport_failure_pending(),
+            "isolated KV dial refusal must not taint worker liveness when primary channel answers"
+        );
+
+        // Primary also unreachable -> failure IS reported to worker-wide liveness.
+        primary_healthy.store(false, Ordering::Relaxed);
+        let round = Rounds::subscription_round(&sub, &mut backoff, &mut rx).await;
+        assert!(matches!(round, Round::Backoff));
+        assert_eq!(health_calls.load(Ordering::Relaxed), 2);
+        assert!(
+            worker
+                .runtime_state()
+                .expect("runtime state")
+                .transport_failure_pending(),
+            "KV failure must report transport failure once primary reachability check also fails"
+        );
     }
 }

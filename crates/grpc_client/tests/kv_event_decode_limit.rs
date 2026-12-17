@@ -64,6 +64,8 @@ fn snapshot_chunk() -> common::KvEventBatch {
 struct SnapshotEngine {
     chunk: Arc<common::KvEventBatch>,
     seen: Arc<Mutex<Vec<common::SubscribeKvEventsRequest>>>,
+    health_peers: Arc<Mutex<Vec<Option<std::net::SocketAddr>>>>,
+    subscribe_peers: Arc<Mutex<Vec<Option<std::net::SocketAddr>>>>,
 }
 
 #[tonic::async_trait]
@@ -116,9 +118,16 @@ impl proto::vllm_engine_server::VllmEngine for SnapshotEngine {
 
     async fn health_check(
         &self,
-        _request: Request<proto::HealthCheckRequest>,
+        request: Request<proto::HealthCheckRequest>,
     ) -> Result<Response<proto::HealthCheckResponse>, Status> {
-        Err(Status::unimplemented("unused in this test"))
+        self.health_peers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(request.remote_addr());
+        Ok(Response::new(proto::HealthCheckResponse {
+            healthy: true,
+            message: "ok".to_owned(),
+        }))
     }
 
     async fn get_model_info(
@@ -153,6 +162,10 @@ impl proto::vllm_engine_server::VllmEngine for SnapshotEngine {
         &self,
         request: Request<common::SubscribeKvEventsRequest>,
     ) -> Result<Response<Self::SubscribeKvEventsStream>, Status> {
+        self.subscribe_peers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(request.remote_addr());
         self.seen
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -178,6 +191,8 @@ async fn a_snapshot_chunk_over_the_default_decode_limit_is_decoded() {
     let engine = SnapshotEngine {
         chunk: Arc::new(chunk),
         seen: Arc::default(),
+        health_peers: Arc::default(),
+        subscribe_peers: Arc::default(),
     };
     #[expect(
         clippy::disallowed_methods,
@@ -220,8 +235,12 @@ async fn the_subscribe_methods_differ_in_the_records_they_ask_for() {
     let engine = SnapshotEngine {
         chunk: Arc::new(common::KvEventBatch::default()),
         seen: Arc::default(),
+        health_peers: Arc::default(),
+        subscribe_peers: Arc::default(),
     };
     let seen = Arc::clone(&engine.seen);
+    let health_peers = Arc::clone(&engine.health_peers);
+    let subscribe_peers = Arc::clone(&engine.subscribe_peers);
     #[expect(
         clippy::disallowed_methods,
         reason = "mock server for one test; lives until the test process exits"
@@ -233,12 +252,15 @@ async fn the_subscribe_methods_differ_in_the_records_they_ask_for() {
     );
 
     let client = VllmEngineClient::connect(&endpoint).await.unwrap();
+    client.health_check().await.unwrap();
+    client.connect_kv_events().await.unwrap();
     client.subscribe_kv_events(3).await.unwrap();
     client
         .subscribe_kv_events_with_load_records(5)
         .await
         .unwrap();
     client.subscribe_load_records().await.unwrap();
+    client.health_check().await.unwrap();
     let requests = seen.lock().unwrap().clone();
     assert_eq!(
         requests,
@@ -259,5 +281,24 @@ async fn the_subscribe_methods_differ_in_the_records_they_ask_for() {
                 loads_only: true,
             },
         ]
+    );
+    // Unary inference/health RPCs stay on connection 1 while KV and load
+    // subscriptions share the dedicated sibling connection 2.
+    let health = health_peers.lock().unwrap().clone();
+    let subs = subscribe_peers.lock().unwrap().clone();
+    assert_eq!(health.len(), 2);
+    assert_eq!(subs.len(), 3);
+    assert_eq!(health[0], health[1], "unary RPCs reuse primary connection");
+    assert_eq!(
+        subs[0], subs[1],
+        "KV subscriptions reuse sibling connection"
+    );
+    assert_eq!(
+        subs[1], subs[2],
+        "load subscription shares KV sibling connection"
+    );
+    assert_ne!(
+        health[0], subs[0],
+        "subscriptions must use a distinct TCP connection from unary RPCs"
     );
 }

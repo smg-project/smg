@@ -203,6 +203,18 @@ pub trait EngineConnection: Any + Send + Sync {
             .filter(|id| !id.is_empty()))
     }
 
+    /// Whether KV-event and load-record subscriptions run on a dedicated
+    /// transport connection isolated from the primary inference connection.
+    fn isolates_kv_events(&self) -> bool {
+        false
+    }
+
+    /// Pre-establish the dedicated KV-event transport connection under its own
+    /// connect timeout before entering a tighter subscription RPC deadline.
+    async fn prepare_kv_events_channel(&self) -> Result<(), tonic::Status> {
+        Ok(())
+    }
+
     /// Subscribe to the engine's KV cache events from `start_seq` on.
     async fn subscribe_kv_events(
         &self,

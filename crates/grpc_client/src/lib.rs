@@ -269,6 +269,12 @@ macro_rules! impl_subscribe_kv_events {
             .await
         }
 
+        /// Pre-establish the isolated HTTP/2 connection used for KV-event and
+        /// load-record subscriptions under the channel's own connect timeout.
+        pub async fn connect_kv_events(&self) -> Result<(), tonic::Status> {
+            self.channel.for_kv_events().ensure_connected().await
+        }
+
         async fn subscribe(
             &self,
             request: $crate::common_proto::SubscribeKvEventsRequest,

@@ -220,6 +220,14 @@ impl EngineConnection for SglangSchedulerClient {
         Ok(ServerInfo::Sglang(Box::new(self.get_server_info().await?)).to_labels())
     }
 
+    fn isolates_kv_events(&self) -> bool {
+        true
+    }
+
+    async fn prepare_kv_events_channel(&self) -> Result<(), Status> {
+        self.connect_kv_events().await
+    }
+
     async fn subscribe_kv_events(&self, start_seq: u64) -> Result<Streaming<KvEventBatch>, Status> {
         self.subscribe_kv_events_with_load_records(start_seq).await
     }
@@ -275,6 +283,14 @@ impl EngineConnection for VllmEngineClient {
         Ok(ServerInfo::Vllm(Box::new(self.get_server_info().await?)).to_labels())
     }
 
+    fn isolates_kv_events(&self) -> bool {
+        true
+    }
+
+    async fn prepare_kv_events_channel(&self) -> Result<(), Status> {
+        self.connect_kv_events().await
+    }
+
     async fn subscribe_kv_events(&self, start_seq: u64) -> Result<Streaming<KvEventBatch>, Status> {
         self.subscribe_kv_events_with_load_records(start_seq).await
     }
@@ -326,6 +342,14 @@ impl EngineConnection for TrtllmServiceClient {
 
     async fn server_labels(&self) -> Result<HashMap<String, String>, Status> {
         Ok(ServerInfo::Trtllm(self.get_server_info().await?).to_labels())
+    }
+
+    fn isolates_kv_events(&self) -> bool {
+        true
+    }
+
+    async fn prepare_kv_events_channel(&self) -> Result<(), Status> {
+        self.connect_kv_events().await
     }
 
     async fn subscribe_kv_events(&self, start_seq: u64) -> Result<Streaming<KvEventBatch>, Status> {
@@ -435,6 +459,14 @@ impl EngineConnection for TokenSpeedSchedulerClient {
 
     async fn server_labels(&self) -> Result<HashMap<String, String>, Status> {
         Ok(ServerInfo::TokenSpeed(Box::new(self.get_server_info().await?)).to_labels())
+    }
+
+    fn isolates_kv_events(&self) -> bool {
+        true
+    }
+
+    async fn prepare_kv_events_channel(&self) -> Result<(), Status> {
+        self.connect_kv_events().await
     }
 
     async fn subscribe_kv_events(&self, start_seq: u64) -> Result<Streaming<KvEventBatch>, Status> {
