@@ -1038,14 +1038,11 @@ fn write_f32(array: &ArrayViewD<'_, f32>, row: usize, dtype: EncoderDtype, out: 
     }
 }
 
-/// Floats written as `dtype`: their own bytes for `Float32`, rounded to
-/// nearest even for the half widths, the rounded and clamped value for
-/// `Uint8`. The dtype is matched once outside the loop, so the conversion
-/// inlines into it, except for a `BFloat16` run of
-/// [`BF16_WORDS_OUT_OF_LINE`] values or more, which goes to the out-of-line
-/// [`write_bf16_words`]. A processor that writes its floats straight into a
-/// wire calls this too, so a value's word is the one the two-pass write
-/// gives it.
+/// Floats written as `dtype`: raw bytes for `Float32`, nearest-even for half widths, rounded
+/// and clamped for `Uint8`. The dtype matches once outside the loop so the conversion inlines,
+/// except for `BFloat16` runs of [`BF16_WORDS_OUT_OF_LINE`] or more ([`write_bf16_words`]) and
+/// every `Float16` run, which goes to the cold [`write_f16_floats`]. Direct-to-wire processors
+/// call this too so every value matches the two-pass wire encoding.
 pub(crate) fn write_floats(dst: &mut [u8], src: &[f32], dtype: EncoderDtype) {
     debug_assert_eq!(dst.len(), src.len() * dtype.element_size());
     match dtype {
