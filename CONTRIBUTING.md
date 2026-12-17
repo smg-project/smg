@@ -241,7 +241,9 @@ They stay off in a fork until you set `SMG_RUN_BENCHMARKS` to `true`. Only
 
 They skip a pull request that edits nothing but comments in Rust sources
 (`.github/workflows/_comment-only.yml`), since it builds the program its base
-built. The label `ci:full` runs them all the same.
+built. The label `ci:full` runs them all the same, from the next push or reopen:
+the verdict reads the labels its event carried, so a re-run after adding the
+label skips again.
 
 The model benchmarks never start by themselves: no push, pull request, label or
 schedule runs them. In `PR Test (SMG)` (`.github/workflows/pr-test-rust.yml`)

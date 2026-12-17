@@ -145,6 +145,9 @@ jobs:
   measure:
     name: Grand Central perf
     needs: build
+    # The default, success(), reads every job above this one, the verdict's too, and that one
+    # is skipped on a dispatch. What this job needs is the two builds.
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 70
     permissions:

@@ -7,7 +7,6 @@ missing, for whatever reason, is measured.
 
 from __future__ import annotations
 
-import re
 from pathlib import Path
 
 import pytest
@@ -16,7 +15,6 @@ import yaml
 WORKFLOWS = Path(__file__).resolve().parents[2] / ".github" / "workflows"
 BENCHMARKS = sorted(WORKFLOWS.glob("benchmark-*.yml"))
 VERDICT = "./.github/workflows/_comment-only.yml"
-STATUS_FUNCTION = re.compile(r"\b(always|cancelled|failure|success)\(\)")
 
 
 def jobs_of(workflow: Path) -> dict[str, dict]:
@@ -55,10 +53,12 @@ def test_every_job_of_a_benchmark_waits_for_the_verdict(workflow: Path) -> None:
         assert starts(condition, verdict=""), "no verdict (it failed or did not run) measures"
         assert not starts(condition, verdict="false", cancelled=True)
         assert not starts(condition, verdict="false", fork=True)
-    # A job behind a gated one skips with it, as long as no status function keeps it going.
+    # A job behind a gated one reads that job's result. The default, success(), reads every job
+    # above it, so a verdict that failed or did not run would skip it after its builds ran.
     for name in jobs.keys() - gated:
-        assert jobs[name]["needs"] in gated, name
-        assert not STATUS_FUNCTION.search(str(jobs[name].get("if", ""))), name
+        before = jobs[name]["needs"]
+        assert before in gated, name
+        assert jobs[name]["if"] == f"${{{{ !cancelled() && needs.{before}.result == 'success' }}}}"
 
 
 def test_the_verdict_is_given_on_pull_requests_alone() -> None:
