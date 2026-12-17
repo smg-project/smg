@@ -156,7 +156,7 @@ thread_local! {
     static SHORT_CALLS: Cell<usize> = const { Cell::new(0) };
     /// Calls of [`RgbSplitter::split_rows`] on this thread.
     static WHOLE_CALLS: Cell<usize> = const { Cell::new(0) };
-    /// Eight-pixel steps of the vector path on this thread, from either split.
+    /// Eight-pixel steps of the vector path on this thread, from whichever split took them.
     static EIGHT_STEPS: Cell<usize> = const { Cell::new(0) };
     /// Entries of the x86-64 split of one run on this thread, one per [`RgbSplitter::split`] the
     /// vector path takes: a split of rows that fell back to a call a row shows here.

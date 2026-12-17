@@ -494,7 +494,8 @@ mod tests {
     };
 
     /// Every byte equals the `i64` per-sample computation on the detected rows and the scalar
-    /// loops, across up- and downscales, extreme aspects, identity axes, vector tails, full image.
+    /// loops, across up- and downscales, extreme aspect ratios, identity axes, a full-size image
+    /// and vector tails (rows not a multiple of 16 or 32 bytes, pixel counts not a multiple of 4).
     #[test]
     fn every_byte_equals_the_per_sample_reference() {
         let cases = [
