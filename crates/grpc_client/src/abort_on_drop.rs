@@ -272,7 +272,7 @@ impl<T: Send + 'static, C: AbortOnDropClient> futures::Stream for AbortOnDropStr
         if this.inner.is_none() {
             return Poll::Ready(None);
         }
-        // Poll the timer first so it wakes us even when the worker sends nothing.
+        // The timer goes first so the deadline beats a ready message, and wakes us if none comes.
         let completed = this.aborted.load(Ordering::Acquire);
         if let Some((deadline, sleep)) = this.deadline.as_mut().filter(|_| !completed) {
             if sleep.as_mut().poll(cx).is_ready() {
