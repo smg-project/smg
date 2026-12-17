@@ -359,7 +359,7 @@ async fn read_manifest(config: &FileProviderConfig) -> Result<DesiredState, Mani
 }
 
 /// How often an unwatched manifest's directory is tried again. A try on a still-missing
-/// directory is one `stat`; a deploy tool recreates it within about this long.
+/// directory is one `stat`; one a deploy tool recreates is watched again within about this long.
 const REWATCH: Duration = Duration::from_secs(1);
 
 /// Read the manifest now, whenever it changes, and on every tick, reconciling

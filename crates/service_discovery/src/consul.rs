@@ -155,7 +155,8 @@ impl ConsulProviderConfig {
     /// for TLS, an `http` address is spoken to over HTTPS too, as Consul's clients never fall
     /// back to plaintext. The token is read from the file `CONSUL_HTTP_TOKEN_FILE` names, else
     /// `CONSUL_HTTP_TOKEN`, never a flag. Over HTTPS, `CONSUL_CACERT` adds a CA bundle and
-    /// `CONSUL_CLIENT_CERT` with `CONSUL_CLIENT_KEY` a client certificate. `UNSUPPORTED_ENV` and
+    /// `CONSUL_CLIENT_CERT` with `CONSUL_CLIENT_KEY` a client certificate. `CONSUL_HTTP_AUTH`,
+    /// `CONSUL_CAPATH`, `CONSUL_TLS_SERVER_NAME`, `CONSUL_NAMESPACE`, `CONSUL_PARTITION` and
     /// `CONSUL_HTTP_SSL_VERIFY=false` refuse to start rather than be ignored.
     pub fn new(
         config: &ConsulDiscoveryConfig,

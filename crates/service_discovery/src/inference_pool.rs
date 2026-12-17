@@ -7,9 +7,10 @@
 //! - a Pod counts only in its pool's namespace, while Ready, Running and not being deleted, with
 //!   an address that parses;
 //! - it publishes one endpoint per target port, over gRPC when the protocol is
-//!   `kubernetes.io/h2c` and over HTTP otherwise, with an IPv6 address in brackets. An HTTP/2
-//!   (h2c) OpenAI-API server belongs in an `http` pool: the worker's own HTTP probe negotiates
-//!   HTTP/2 when the gateway runs with upstream HTTP/2;
+//!   `kubernetes.io/h2c` and over HTTP otherwise, with an IPv6 address in brackets. The h2c
+//!   reading is on purpose: the pool's `appProtocol` tells HTTP model servers from gRPC ones, so
+//!   an HTTP/2 (h2c) OpenAI-API server belongs in an `http` pool, where the worker's own HTTP
+//!   probe negotiates HTTP/2 when the gateway runs with upstream HTTP/2;
 //! - each endpoint carries its pool's key, which the worker keeps under the
 //!   `smg.ai/inference-pool` label, beside the Pod's name and UID.
 //!

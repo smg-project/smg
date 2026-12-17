@@ -218,8 +218,8 @@ pub fn build_watcher_config(kind: &str, label_selector: &str) -> Config {
     }
 }
 
-/// How long a read on a watch's client may stay silent before it ends in an error. Since the
-/// client library's 4.0 a client has no such bound by default, and a list call has no other.
+/// How long a read on a watch's client may stay silent before it ends in an error: the client
+/// library's default bound until its 4.0 left a client with none, and a list call has no other.
 const WATCH_READ_TIMEOUT: Duration = Duration::from_secs(295);
 
 /// The client a watch runs on, from the `inferred` configuration. A read silent for 295

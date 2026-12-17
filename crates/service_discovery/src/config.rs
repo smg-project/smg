@@ -198,7 +198,7 @@ impl Default for KubernetesDiscoveryConfig {
 
 /// Default periodic-pass interval in seconds, the same for every provider: Slurm polls on it;
 /// the others apply changes as they happen and retry on it. [`KubernetesDiscoveryConfig`] keeps
-/// its own default, 120.
+/// its own default, 120, for programmatic and serialized configuration.
 pub const DEFAULT_DISCOVERY_CHECK_INTERVAL_SECS: u64 = 30;
 
 fn default_discovery_check_interval_secs() -> u64 {

@@ -4,7 +4,7 @@
 //! - The directory is watched, not the file: a rename over the file replaces its inode, and a
 //!   watch on the old inode never reports it.
 //! - Kubernetes updates a mounted ConfigMap or Secret by swapping a `..data` symlink beside the
-//!   files, so that swap wakes the watch too.
+//!   files, never touching their names, so that swap wakes the watch too.
 //! - A burst of events settles into one wake.
 
 use std::{
@@ -119,7 +119,7 @@ fn concerns(event: &Event, names: &[OsString]) -> bool {
     }
     event.paths.iter().any(|path| {
         path.file_name().is_some_and(|file| {
-            // The `..data` symlink swap of a mounted ConfigMap or Secret.
+            // A ConfigMap or Secret mount swaps a `..data` symlink and never touches the names.
             names.iter().any(|name| name.as_os_str() == file)
                 || file.as_encoded_bytes().starts_with(b"..data")
         })
