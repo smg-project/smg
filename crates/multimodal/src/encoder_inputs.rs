@@ -1170,6 +1170,9 @@ fn write_f16_words_f16c(dst: &mut [u8], src: &[f32]) -> usize {
     let mask_abs_256 = _mm256_set1_epi16(0x7fff);
     let inf_bits_256 = _mm256_set1_epi16(0x7c00);
     let mask_payload_256 = _mm256_set1_epi16(0x01ff);
+    let usable = src.len().min(dst.len() / 2);
+    let src = &src[..usable];
+    let dst = &mut dst[..usable * 2];
     let (chunks16, rest16) = src.as_chunks::<16>();
     let (out16, out_rest16) = dst.as_chunks_mut::<32>();
     for (chunk, slot) in chunks16.iter().zip(out16.iter_mut()) {
@@ -2075,6 +2078,74 @@ mod tests {
                     "F16C dispatch cutoff at len={len}"
                 );
             }
+        }
+    }
+
+    /// Padded and short destinations write every counted value and leave bytes past them untouched.
+    #[test]
+    fn write_f16_words_handles_padded_and_short_destinations() {
+        let src: Vec<f32> = (0..33usize)
+            .map(|i| (i as f32) * 0.625 - 7.5 + (i as f32) * 0.00390625)
+            .collect();
+        let want: Vec<u8> = src
+            .iter()
+            .flat_map(|&v| f32_to_f16_bits(v).to_le_bytes())
+            .collect();
+        let has_f16c = {
+            #[cfg(all(
+                target_arch = "x86_64",
+                not(all(target_feature = "avx2", target_feature = "f16c"))
+            ))]
+            {
+                std::arch::is_x86_feature_detected!("avx2")
+                    && std::arch::is_x86_feature_detected!("f16c")
+            }
+            #[cfg(not(all(
+                target_arch = "x86_64",
+                not(all(target_feature = "avx2", target_feature = "f16c"))
+            )))]
+            {
+                false
+            }
+        };
+        // Padded `dst`: 24 values into 64 bytes (and other padded lengths) must write the 8-wide
+        // tail as well as 16-wide chunks and leave every padding byte untouched.
+        for (src_len, dst_len) in [
+            (8usize, 32usize),
+            (16, 48),
+            (24, 50),
+            (24, 64),
+            (25, 64),
+            (33, 96),
+        ] {
+            let mut dst = vec![0xA5_u8; dst_len];
+            let done = write_f16_words(&mut dst, &src[..src_len]);
+            let want_done = if has_f16c { (src_len / 8) * 8 } else { 0 };
+            assert_eq!(done, want_done, "padded src={src_len} dst={dst_len}");
+            assert_eq!(&dst[..done * 2], &want[..done * 2]);
+            assert!(dst[done * 2..].iter().all(|&b| b == 0xA5));
+
+            let mut full = vec![0xA5_u8; dst_len];
+            write_f16_floats(&mut full, &src[..src_len]);
+            assert_eq!(&full[..src_len * 2], &want[..src_len * 2]);
+            assert!(full[src_len * 2..].iter().all(|&b| b == 0xA5));
+        }
+        // Short `dst`: never over-report written count or panic; bytes past `done * 2` stay 0xA5.
+        for dst_len in [0usize, 1, 14, 15, 16, 17, 20, 31, 32, 33, 47] {
+            let src_len = 24usize;
+            let usable = src_len.min(dst_len / 2);
+            let mut dst = vec![0xA5_u8; dst_len];
+            let done = write_f16_words(&mut dst, &src[..src_len]);
+            let want_done = if has_f16c { (usable / 8) * 8 } else { 0 };
+            assert_eq!(done, want_done, "short src={src_len} dst={dst_len}");
+            assert!(done * 2 <= dst_len);
+            assert_eq!(&dst[..done * 2], &want[..done * 2]);
+            assert!(dst[done * 2..].iter().all(|&b| b == 0xA5));
+
+            let mut full = vec![0xA5_u8; dst_len];
+            write_f16_floats(&mut full, &src[..src_len]);
+            assert_eq!(&full[..usable * 2], &want[..usable * 2]);
+            assert!(full[usable * 2..].iter().all(|&b| b == 0xA5));
         }
     }
 
