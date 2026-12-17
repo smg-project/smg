@@ -73,7 +73,7 @@ async fn a_standby_that_is_restored_tells_its_watch_to_start_again() {
 
     leader.register(1, 1, "model-a");
     let cut = leader.objects.checkpoint(&leader.store);
-    let restored = standby.follower.restore(cut, None);
+    let restored = standby.follower.restore(cut, None, Default::default());
     assert!(matches!(restored, Ok(true)), "{restored:?}");
     let word = next(&mut stream).await;
     assert!(

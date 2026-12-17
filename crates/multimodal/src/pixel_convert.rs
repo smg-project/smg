@@ -121,6 +121,33 @@ fn write_bf16_table_channel(dst: &mut [u16; 256], src: &[f32; 256]) {
     }
 }
 
+#[cfg(test)]
+pub(crate) mod twin14_probe {
+    #[cfg(target_arch = "x86_64")]
+    use std::cell::Cell;
+
+    #[cfg(target_arch = "x86_64")]
+    thread_local! {
+        static CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(super) fn record() {
+        CALLS.with(|c| c.set(c.get() + 1));
+    }
+
+    pub(crate) fn count() -> usize {
+        #[cfg(target_arch = "x86_64")]
+        {
+            CALLS.with(Cell::get)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            0
+        }
+    }
+}
+
 /// The converter of one normalization to one wire dtype, decided once per
 /// image for the one-pass writers (the patch layout and the normalization
 /// together): the vector formula where it reproduces the tables, the tables
@@ -237,6 +264,88 @@ impl WireWriter {
                 }
             }
         }
+    }
+
+    /// Maximum per-image wire byte size for the fused patch-14 temporal-2
+    /// `bfloat16` twin writer (`16 MiB`).
+    ///
+    /// Core-pinned 9-pair wall-time sweeps on a 32 MiB/CCX L3 host
+    /// (`glm53_flash` and `qwen_vl`, 1..=48 MiB wires plus 4K) show the twin
+    /// writer winning by 6.8..12.7% through 32 MiB (still winning by >1%
+    /// beyond the copy control at 32 MiB: -9.49% / -10.47%) and losing its
+    /// win by 48 MiB (-1.23%, control +1.17%) and at 4K (+0.74..+4.8%) once
+    /// dual unaligned 392 B-strided write streams spill L3. Halving the
+    /// largest winning size (32 MiB) places the bound well inside the winning
+    /// side at 16 MiB so small and 1K images take the fused road while large
+    /// images stay on the streaming copy path.
+    pub(crate) const BF16_AFFINE_TWIN_MAX_WIRE_BYTES: usize = 16 << 20;
+
+    /// Whether [`Self::write_run_twin`] takes the fused two-copy `bfloat16`
+    /// affine vector writer instead of writing once and copying.
+    #[inline]
+    #[cfg_attr(
+        not(target_arch = "x86_64"),
+        expect(
+            clippy::unused_self,
+            reason = "fused bfloat16 twin writer is x86-64 only"
+        )
+    )]
+    pub(crate) fn has_bf16_affine_twin(&self) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        {
+            matches!(
+                self,
+                Self::Half {
+                    formula: Some(formula),
+                    ..
+                } if formula.uses_affine()
+            )
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            false
+        }
+    }
+
+    /// Whether one image's wire (`patch`, `temporal`, `wire_bytes`) takes the
+    /// fused patch-14 temporal-2 `bfloat16` twin road.
+    #[inline]
+    pub(crate) fn uses_bf16_affine_twin(
+        &self,
+        patch: usize,
+        temporal: usize,
+        wire_bytes: usize,
+    ) -> bool {
+        patch == 14
+            && temporal == 2
+            && wire_bytes <= Self::BF16_AFFINE_TWIN_MAX_WIRE_BYTES
+            && self.has_bf16_affine_twin()
+    }
+
+    /// Writes one channel's run into two identical temporal destinations
+    /// (`dst0` and `dst1`, each `src.len() * element_size()` bytes).
+    #[inline(always)]
+    pub(crate) fn write_run_twin(
+        &self,
+        dst0: &mut [u8],
+        dst1: &mut [u8],
+        src: &[u8],
+        channel: usize,
+    ) {
+        debug_assert_eq!(dst0.len(), src.len() * self.element_size());
+        debug_assert_eq!(dst1.len(), src.len() * self.element_size());
+        #[cfg(target_arch = "x86_64")]
+        if let Self::Half {
+            formula: Some(formula),
+            ..
+        } = self
+        {
+            if formula.write_twin(dst0, dst1, src, channel) {
+                return;
+            }
+        }
+        self.write_run(dst0, src, channel);
+        dst1.copy_from_slice(dst0);
     }
 
     /// [`Self::write_run`] for one channel of interleaved RGB pixels: the
@@ -1028,8 +1137,31 @@ mod formula {
             }
         }
 
+        /// Writes `channel`'s `bfloat16` words for `src` into two identical
+        /// temporal copies (`dst0`, `dst1`) when using the affine path; returns
+        /// `false` on the three-op fallback.
+        #[cfg(target_arch = "x86_64")]
+        #[inline]
+        pub(crate) fn write_twin(
+            &self,
+            dst0: &mut [u8],
+            dst1: &mut [u8],
+            src: &[u8],
+            channel: usize,
+        ) -> bool {
+            match &self.kind {
+                Bf16Kind::Affine(s, i) => {
+                    #[cfg(test)]
+                    super::twin14_probe::record();
+                    vector::write_bf16_affine_twin(dst0, dst1, src, s[channel], i[channel]);
+                    true
+                }
+                Bf16Kind::ThreeOp(..) => false,
+            }
+        }
+
         /// Whether this formula selected the affine FMA / blend path.
-        #[cfg(all(test, target_arch = "x86_64"))]
+        #[cfg(target_arch = "x86_64")]
         pub(crate) fn uses_affine(&self) -> bool {
             matches!(self.kind, Bf16Kind::Affine(..))
         }
@@ -1306,6 +1438,23 @@ mod avx2 {
         );
     }
 
+    /// [`write_bf16_affine`] writing two identical temporal copies (`dst0`,
+    /// `dst1`) directly so patch-14 temporal-2 planes skip a trailing `memcpy`.
+    #[multiversion(targets("x86_64+avx2+fma", "x86_64+avx2"))]
+    pub(super) fn write_bf16_affine_twin(
+        dst0: &mut [u8],
+        dst1: &mut [u8],
+        src: &[u8],
+        slope: f32,
+        intercept: f32,
+    ) {
+        affine_dispatch!(
+            write_bf16_affine_twin_fma(dst0, dst1, src, slope, intercept),
+            write_bf16_affine_twin_avx2(dst0, dst1, src, slope, intercept),
+            write_bf16_affine_twin_scalar(dst0, dst1, src, slope, intercept)
+        );
+    }
+
     /// The `bfloat16` words of the patches of `layout` over `rgb` into `dst`
     /// through `byte * slope[ch] + intercept[ch]`.
     #[multiversion(targets("x86_64+avx2+fma", "x86_64+avx2"))]
@@ -1425,6 +1574,49 @@ mod avx2 {
         };
     }
 
+    /// Two-times unrolled 32-byte affine `bfloat16` run loop writing two
+    /// identical temporal copies (`dst0`, `dst1`) in one pass, parameterized
+    /// over `$mul_add`.
+    macro_rules! write_bf16_affine_twin_body {
+        ($dst0:expr, $dst1:expr, $src:expr, $slope:expr, $intercept:expr, $mul_add:ident) => {{
+            let n = $src.len().min($dst0.len() / 2).min($dst1.len() / 2);
+            let (src, dst0, dst1) = (&$src[..n], &mut $dst0[..n * 2], &mut $dst1[..n * 2]);
+            let (sl, ic) = (_mm256_set1_ps($slope), _mm256_set1_ps($intercept));
+            let (bias, lo) = (_mm256_set1_epi32(0x8000), _mm256_set1_epi32(0xffff));
+            let (chunks32, rest32) = src.as_chunks::<32>();
+            let (out0_64, out0_rest64) = dst0.as_chunks_mut::<64>();
+            let (out1_64, out1_rest64) = dst1.as_chunks_mut::<64>();
+            for (chunk, (o0, o1)) in chunks32
+                .iter()
+                .zip(out0_64.iter_mut().zip(out1_64.iter_mut()))
+            {
+                let [c0, c1]: [[u8; 16]; 2] = bytemuck::must_cast(*chunk);
+                let w: [u8; 64] = bytemuck::must_cast([
+                    bf16_words_eo!(c0, sl, ic, bias, lo, $mul_add),
+                    bf16_words_eo!(c1, sl, ic, bias, lo, $mul_add),
+                ]);
+                *o0 = w;
+                *o1 = w;
+            }
+            let (chunks16, rest) = rest32.as_chunks::<16>();
+            let (out0_32, out0_rest) = out0_rest64.as_chunks_mut::<32>();
+            let (out1_32, out1_rest) = out1_rest64.as_chunks_mut::<32>();
+            for (chunk, (o0, o1)) in chunks16
+                .iter()
+                .zip(out0_32.iter_mut().zip(out1_32.iter_mut()))
+            {
+                let w = bf16_words_eo!(*chunk, sl, ic, bias, lo, $mul_add);
+                *o0 = w;
+                *o1 = w;
+            }
+            if !rest.is_empty() {
+                let w = bf16_words_eo!(load_head::<16>(rest), sl, ic, bias, lo, $mul_add);
+                store_head(out0_rest, &w);
+                store_head(out1_rest, &w);
+            }
+        }};
+    }
+
     #[target_feature(enable = "avx2,fma")]
     fn write_bf16_affine_fma(dst: &mut [u8], src: &[u8], slope: f32, intercept: f32) {
         write_bf16_affine_body!(dst, src, slope, intercept, fma_op);
@@ -1433,6 +1625,64 @@ mod avx2 {
     #[target_feature(enable = "avx2")]
     fn write_bf16_affine_avx2(dst: &mut [u8], src: &[u8], slope: f32, intercept: f32) {
         write_bf16_affine_body!(dst, src, slope, intercept, mul_add_op);
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    fn write_bf16_affine_twin_fma(
+        dst0: &mut [u8],
+        dst1: &mut [u8],
+        src: &[u8],
+        slope: f32,
+        intercept: f32,
+    ) {
+        write_bf16_affine_twin_body!(dst0, dst1, src, slope, intercept, fma_op);
+    }
+
+    #[target_feature(enable = "avx2")]
+    fn write_bf16_affine_twin_avx2(
+        dst0: &mut [u8],
+        dst1: &mut [u8],
+        src: &[u8],
+        slope: f32,
+        intercept: f32,
+    ) {
+        write_bf16_affine_twin_body!(dst0, dst1, src, slope, intercept, mul_add_op);
+    }
+
+    /// Entry to the AVX2-without-FMA twin affine run path for tests.
+    #[cfg(test)]
+    #[multiversion(targets("x86_64+avx2"))]
+    pub(super) fn write_bf16_affine_twin_nofma_for_test(
+        dst0: &mut [u8],
+        dst1: &mut [u8],
+        src: &[u8],
+        slope: f32,
+        intercept: f32,
+    ) {
+        kernel_or_plain!(
+            write_bf16_affine_twin_avx2(dst0, dst1, src, slope, intercept),
+            write_bf16_affine_twin_scalar(dst0, dst1, src, slope, intercept)
+        );
+    }
+
+    pub(super) fn write_bf16_affine_twin_scalar(
+        dst0: &mut [u8],
+        dst1: &mut [u8],
+        src: &[u8],
+        slope: f32,
+        intercept: f32,
+    ) {
+        for ((o0, o1), &value) in dst0
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(dst1.as_chunks_mut::<2>().0.iter_mut())
+            .zip(src)
+        {
+            let word = bf16_affine_scalar(value, slope, intercept);
+            *o0 = word;
+            *o1 = word;
+        }
     }
 
     /// Entry to the AVX2-without-FMA affine run path for tests. In a build
@@ -3915,5 +4165,227 @@ mod tests {
         let uneven_writer = StepsWriter::new(&uneven, EncoderDtype::BFloat16).unwrap();
         assert!(uneven_writer.patch_writer().is_none());
         assert!(StepsWriter::new(&half_steps(), EncoderDtype::Uint8).is_none());
+    }
+
+    /// Twin `bfloat16` affine writer writes both temporal copies bit-for-bit
+    /// equal to `write_run` across every length `0..=67`, patch-14 (`196`),
+    /// patch-16 (`256`), `392`, `512`, and `8192`, at unaligned output offsets
+    /// with `0xA5` guard canaries on both destinations, across dispatched FMA,
+    /// AVX2-without-FMA, scalar, `Float16`, `Float32`, table-only, and
+    /// `ThreeOp` fallback roads.
+    #[test]
+    fn bf16_affine_twin_writes_both_copies_across_lengths_offsets_and_roads() {
+        let norm = PixelNorm {
+            channel_block: 196,
+            ..three_channel_norm()
+        };
+        let bf16 = WireWriter::new(&norm, EncoderDtype::BFloat16).unwrap();
+        let f16 = WireWriter::new(&norm, EncoderDtype::Float16).unwrap();
+        let f32w = WireWriter::new(&norm, EncoderDtype::Float32).unwrap();
+        let table_only = WireWriter::of_table(&norm.table_f32(), EncoderDtype::BFloat16).unwrap();
+        assert!(!f16.has_bf16_affine_twin());
+        assert!(!f32w.has_bf16_affine_twin());
+        assert!(!table_only.has_bf16_affine_twin());
+
+        let lengths: Vec<usize> = (0..=67).chain([196, 256, 392, 512, 8192]).collect();
+        for len in &lengths {
+            let src: Vec<u8> = (0..*len).map(|i| ((i * 73 + 19) % 256) as u8).collect();
+            for (tag, writer) in [
+                ("bf16", &bf16),
+                ("f16", &f16),
+                ("f32", &f32w),
+                ("table", &table_only),
+            ] {
+                let bytes = len * writer.element_size();
+                for ch in 0..3 {
+                    let mut expected = vec![0x5Au8; bytes];
+                    writer.write_run(&mut expected, &src, ch);
+                    for off in 0..4 {
+                        let mut g0 = vec![0xA5u8; off + bytes + 16];
+                        let mut g1 = vec![0xA5u8; off + bytes + 16];
+                        writer.write_run_twin(
+                            &mut g0[off..off + bytes],
+                            &mut g1[off..off + bytes],
+                            &src,
+                            ch,
+                        );
+                        assert!(g0[..off].iter().all(|&b| b == 0xA5), "{tag} g0 pre");
+                        assert!(
+                            g0[off + bytes..].iter().all(|&b| b == 0xA5),
+                            "{tag} g0 post"
+                        );
+                        assert!(g1[..off].iter().all(|&b| b == 0xA5), "{tag} g1 pre");
+                        assert!(
+                            g1[off + bytes..].iter().all(|&b| b == 0xA5),
+                            "{tag} g1 post"
+                        );
+                        assert_eq!(
+                            &g0[off..off + bytes],
+                            expected.as_slice(),
+                            "{tag} dst0 len={len} ch={ch}"
+                        );
+                        assert_eq!(
+                            &g1[off..off + bytes],
+                            expected.as_slice(),
+                            "{tag} dst1 len={len} ch={ch}"
+                        );
+                    }
+                }
+            }
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        if vector::detected() {
+            assert!(bf16.has_bf16_affine_twin());
+            let tables = norm.table_f32().map(|ch| ch.map(f32_to_bf16_bits));
+            let recip = norm.divisor.map(|d| 1.0 / d);
+            let slope = recip.map(|r| norm.scale * r);
+            let intercept: [f32; 3] = std::array::from_fn(|c| -norm.offset[c] * recip[c]);
+            for len in [0, 1, 4, 15, 16, 17, 31, 32, 33, 47, 48, 63, 64, 196, 256] {
+                let src: Vec<u8> = (0..len).map(|i| ((i * 53 + 7) % 256) as u8).collect();
+                for ch in 0..3 {
+                    let expected: Vec<u8> = src
+                        .iter()
+                        .flat_map(|&v| tables[ch][usize::from(v)].to_le_bytes())
+                        .collect();
+                    let (mut n0, mut n1) = (vec![0xA5u8; len * 2], vec![0xA5u8; len * 2]);
+                    vector::write_bf16_affine_twin_nofma_for_test(
+                        &mut n0,
+                        &mut n1,
+                        &src,
+                        slope[ch],
+                        intercept[ch],
+                    );
+                    assert_eq!(n0, expected, "nofma dst0 len={len} ch={ch}");
+                    assert_eq!(n1, expected, "nofma dst1 len={len} ch={ch}");
+                    let (mut s0, mut s1) = (vec![0xA5u8; len * 2], vec![0xA5u8; len * 2]);
+                    vector::write_bf16_affine_twin_scalar(
+                        &mut s0,
+                        &mut s1,
+                        &src,
+                        slope[ch],
+                        intercept[ch],
+                    );
+                    assert_eq!(s0, expected, "scalar dst0 len={len} ch={ch}");
+                    assert_eq!(s1, expected, "scalar dst1 len={len} ch={ch}");
+                }
+            }
+
+            // Rounding-sensitive fixture where input byte 3 separates fused FMA
+            // (`0x3f80`) from separate multiply-and-add (`0x3f81`) across all
+            // 256 byte values on both twin destinations.
+            let split_slope = f32::from_bits(0x3f80_0001);
+            let split_intercept = f32::from_bits(0x3f80_8000) - (3.0_f32 * split_slope);
+            let all_bytes: [u8; 256] = std::array::from_fn(|i| i as u8);
+            let mut want_sep = vec![0xA5u8; 512];
+            vector::write_bf16_affine_scalar(
+                &mut want_sep,
+                &all_bytes,
+                split_slope,
+                split_intercept,
+            );
+            assert_eq!(&want_sep[6..8], &0x3f81_u16.to_le_bytes());
+            let want_fma: Vec<u8> = all_bytes
+                .iter()
+                .flat_map(|&b| {
+                    let bits = f32::from(b).mul_add(split_slope, split_intercept).to_bits();
+                    ((bits.wrapping_add(0x8000) >> 16) as u16).to_le_bytes()
+                })
+                .collect();
+            assert_eq!(&want_fma[6..8], &0x3f80_u16.to_le_bytes());
+
+            let (mut n0, mut n1) = (vec![0xA5u8; 512], vec![0xA5u8; 512]);
+            vector::write_bf16_affine_twin_nofma_for_test(
+                &mut n0,
+                &mut n1,
+                &all_bytes,
+                split_slope,
+                split_intercept,
+            );
+            assert_eq!(n0, want_sep, "nofma twin dst0 must use separate mul+add");
+            assert_eq!(n1, want_sep, "nofma twin dst1 must use separate mul+add");
+
+            let (mut s0, mut s1) = (vec![0xA5u8; 512], vec![0xA5u8; 512]);
+            vector::write_bf16_affine_twin_scalar(
+                &mut s0,
+                &mut s1,
+                &all_bytes,
+                split_slope,
+                split_intercept,
+            );
+            assert_eq!(
+                s0, want_sep,
+                "scalar twin dst0 must match bf16_affine_scalar"
+            );
+            assert_eq!(
+                s1, want_sep,
+                "scalar twin dst1 must match bf16_affine_scalar"
+            );
+
+            let (mut d0, mut d1) = (vec![0xA5u8; 512], vec![0xA5u8; 512]);
+            vector::write_bf16_affine_twin(
+                &mut d0,
+                &mut d1,
+                &all_bytes,
+                split_slope,
+                split_intercept,
+            );
+            let uses_fma =
+                std::arch::is_x86_feature_detected!("fma") && !cfg!(target_feature = "avx2");
+            let want_disp = if uses_fma { &want_fma } else { &want_sep };
+            assert_eq!(
+                &d0, want_disp,
+                "dispatched twin dst0 rounding mismatch (uses_fma={uses_fma})"
+            );
+            assert_eq!(
+                &d1, want_disp,
+                "dispatched twin dst1 rounding mismatch (uses_fma={uses_fma})"
+            );
+
+            // ThreeOp norm differs from affine at byte 128 (`0x3a70` vs `0x3a71`):
+            // test all 256 bytes so byte 128 is checked on both destinations and
+            // verify the affine twin probe is not incremented.
+            let three_op_norm = PixelNorm {
+                scale: 1.0,
+                offset: [127.9; 3],
+                divisor: [109.0; 3],
+                channel_block: 196,
+            };
+            let three_op_writer = WireWriter::new(&three_op_norm, EncoderDtype::BFloat16).unwrap();
+            assert!(!three_op_writer.has_bf16_affine_twin());
+            let mut expected = vec![0xA5u8; 512];
+            three_op_writer.write_run(&mut expected, &all_bytes, 1);
+            assert_eq!(
+                &expected[128 * 2..128 * 2 + 2],
+                &0x3a70_u16.to_le_bytes(),
+                "ThreeOp byte 128 must be 0x3a70 (affine gives 0x3a71)"
+            );
+            let before = twin14_probe::count();
+            let (mut d0, mut d1) = (vec![0xA5u8; 512], vec![0xA5u8; 512]);
+            three_op_writer.write_run_twin(&mut d0, &mut d1, &all_bytes, 1);
+            assert_eq!(
+                twin14_probe::count() - before,
+                0,
+                "ThreeOp norm must not take affine twin kernel"
+            );
+            assert_eq!(d0, expected, "ThreeOp twin dst0 across all 256 bytes");
+            assert_eq!(d1, expected, "ThreeOp twin dst1 across all 256 bytes");
+
+            // Scalar twin also matches scalar single-run across all 256 bytes on
+            // the ThreeOp norm's affine coefficients.
+            let recip_t = 1.0_f32 / 109.0;
+            let mut want_t = vec![0xA5u8; 512];
+            vector::write_bf16_affine_scalar(&mut want_t, &all_bytes, recip_t, -127.9 * recip_t);
+            let (mut t0, mut t1) = (vec![0xA5u8; 512], vec![0xA5u8; 512]);
+            vector::write_bf16_affine_twin_scalar(
+                &mut t0,
+                &mut t1,
+                &all_bytes,
+                recip_t,
+                -127.9 * recip_t,
+            );
+            assert_eq!(t0, want_t);
+            assert_eq!(t1, want_t);
+        }
     }
 }
