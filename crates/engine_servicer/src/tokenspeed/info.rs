@@ -196,7 +196,7 @@ pub(super) fn server_info(state: &State) -> ts::GetServerInfoResponse {
 /// The servicer estimates queued work only when the engine omits it, and
 /// supplies the throughput and hit rate from its own bookkeeping.
 pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<ts::GetLoadsResponse, Status> {
-    let client = state.shared.engine()?;
+    let client = state.shared.loads_engine()?;
     if state.encode_role.is_some() {
         // An encode worker has no scheduler: its engine runs the vision
         // tower alone, with no running batch, no waiting queue and no KV

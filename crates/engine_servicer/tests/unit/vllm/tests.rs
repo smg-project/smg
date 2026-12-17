@@ -7293,9 +7293,7 @@ async fn tcp_servicer_refuses_ephemeral_port_zero_fallback_when_handshake_omits_
     })
     .expect("tcp servicer starts");
 
-    // Before handshake completes, a TCP servicer's KV relay is Pending:
-    // full SubscribeKvEvents returns retryable UNAVAILABLE (never permanent
-    // UNIMPLEMENTED), while loads_only still streams immediately.
+    // Before handshake, both SubscribeKvEvents modes return retryable UNAVAILABLE.
     assert!(
         !server.kv_relay_subscribed(),
         "pending TCP KV relay must not report subscribed before handshake"
@@ -7306,13 +7304,14 @@ async fn tcp_servicer_refuses_ephemeral_port_zero_fallback_when_handshake_omits_
         .await
         .expect_err("early SubscribeKvEvents before TCP handshake must be UNAVAILABLE");
     assert_eq!(early.code(), Code::Unavailable);
-    let _loads_only = client
+    let early_loads = client
         .subscribe_kv_events(common::SubscribeKvEventsRequest {
             loads_only: true,
             ..Default::default()
         })
         .await
-        .expect("loads_only succeeds even while KV relay is Pending");
+        .expect_err("early loads_only before TCP handshake must be UNAVAILABLE");
+    assert_eq!(early_loads.code(), Code::Unavailable);
 
     let _engine = connect_to_frontend(
         &tcp_addr,

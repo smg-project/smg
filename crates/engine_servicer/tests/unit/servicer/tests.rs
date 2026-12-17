@@ -140,6 +140,22 @@ fn the_engine_error_reads_the_link() {
     shared.engine.fail("refused".to_string());
     let status = shared.engine().err().expect("still no client");
     assert_eq!(status.message(), "engine connection failed: refused");
+    assert_eq!(
+        shared
+            .serving_engine()
+            .err()
+            .expect("no serving client")
+            .message(),
+        "engine connection failed: refused"
+    );
+    assert_eq!(
+        shared
+            .loads_engine()
+            .err()
+            .expect("no loads client")
+            .message(),
+        "engine connection failed: refused"
+    );
     assert_eq!(shared.health_message("healthy"), "Engine connection failed");
     assert_eq!(shared.snapshot().state, Some(ServicerState::EngineDown));
 }
