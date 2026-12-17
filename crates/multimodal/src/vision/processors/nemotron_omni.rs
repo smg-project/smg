@@ -2004,10 +2004,10 @@ impl NemotronOmniProcessor {
     }
 
     /// Packed single-pass wire path in `bfloat16` or `float32` (no token budget, no float tensor).
-    /// Kept-grid images write straight from bytes via `write_kept_bf16_patches` (when an exact
-    /// `WireWriter` exists) or `write_kept_f32_patches`; x86-64 AVX2 resized images use
+    /// Kept-grid images write straight from bytes via `write_kept_bf16_patches` (when `kept_bf16`
+    /// holds a writer) or `write_kept_f32_patches`; x86-64 AVX2 resized images use
     /// `write_resized_bf16_patches` or `write_resized_f32_patches`; other resized images
-    /// (non-x86-64 or no AVX2) and non-formula kept `bfloat16` fall back through `write_floats`.
+    /// (non-x86-64 or no AVX2) and kept `bfloat16` with no `kept_bf16` go through `write_floats`.
     fn preprocess_into_wire(
         &self,
         images: &[&DynamicImage],
