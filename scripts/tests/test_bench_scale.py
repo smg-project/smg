@@ -1022,3 +1022,149 @@ def test_explicit_size_and_regex_filtering_preserves_missing_size_gate(mod, tmp_
         )
     )
     assert mod.main(["--from-json", str(bad_multi)]) == 2
+
+
+def test_two_sided_single_size_change_does_not_classify_as_multi_size(mod, tmp_path, capsys):
+    replay = tmp_path / "single_size_changed.json"
+    replay.write_text(
+        json.dumps(
+            {
+                "sizes": [8, 64, 512],
+                "counts": {
+                    "base": {
+                        "engine/decide/least_load/64": [_batches(8000), _batches(8000)],
+                        "engine/decide/least_load/512": [_batches(64000), _batches(64000)],
+                        "engine/decide/bucket_prefill_two_rows/256": [
+                            _batches(4000),
+                            _batches(4000),
+                        ],
+                    },
+                    "pr": {
+                        "engine/decide/least_load/64": [_batches(8000), _batches(8000)],
+                        "engine/decide/least_load/512": [_batches(64000), _batches(64000)],
+                        "engine/decide/bucket_prefill_two_rows/512": [
+                            _batches(8000),
+                            _batches(8000),
+                        ],
+                    },
+                },
+            }
+        )
+    )
+    assert mod.main(["--from-json", str(replay), "--sizes", "64,512", "--max-ratio", "1.0"]) == 0
+    out = capsys.readouterr().out
+    assert (
+        "FAIL metric=instructions_a_candidate id=engine/decide/bucket_prefill_two_rows" not in out
+    )
+
+    base_bench = _fake_bench(
+        tmp_path / "base_decision",
+        [
+            "engine/decide/least_load/64",
+            "engine/decide/least_load/512",
+            "engine/decide/bucket_prefill_two_rows/256",
+        ],
+    )
+    pr_bench = _fake_bench(
+        tmp_path / "pr_decision",
+        [
+            "engine/decide/least_load/64",
+            "engine/decide/least_load/512",
+            "engine/decide/bucket_prefill_two_rows/512",
+        ],
+    )
+    costs = {
+        "engine/decide/least_load/64": 8000,
+        "engine/decide/least_load/512": 64000,
+        "engine/decide/bucket_prefill_two_rows/512": 8000,
+    }
+
+    def fake_counter(binary, work, cwd, gates, extra_args, bench_id, cpu, bound):
+        return {"batches": _batches(costs[bench_id])}
+
+    recorded = tmp_path / "live_two_sided.json"
+    args = mod.parse_args(
+        [
+            "--base-bin",
+            f"decision={base_bench}",
+            "--pr-bin",
+            f"decision={pr_bench}",
+            "--sizes",
+            "64,512",
+            "--repeats",
+            "2",
+            "--out-json",
+            str(recorded),
+            "--max-ratio",
+            "1.0",
+        ]
+    )
+    assert mod.run(args, counter=fake_counter) == 0
+    live_out = capsys.readouterr().out
+    assert (
+        "FAIL metric=instructions_a_candidate id=engine/decide/bucket_prefill_two_rows"
+        not in live_out
+    )
+    saved = json.loads(recorded.read_text())
+    assert saved.get("multi_size_families") == ["engine/decide/least_load"]
+    assert mod.main(["--from-json", str(recorded), "--max-ratio", "1.0"]) == 0
+    assert capsys.readouterr().out == live_out
+
+    # A family multi-size on base alone still trips missing_size when narrowed on PR.
+    base_multi = tmp_path / "base_multi.json"
+    base_multi.write_text(
+        json.dumps(
+            {
+                "sizes": [8, 64, 512],
+                "counts": {
+                    "base": {
+                        "engine/decide/least_load/64": [_batches(8000), _batches(8000)],
+                        "engine/decide/least_load/512": [_batches(64000), _batches(64000)],
+                        "engine/decide/all_vetoed/8": [_batches(1200), _batches(1200)],
+                        "engine/decide/all_vetoed/64": [_batches(9000), _batches(9000)],
+                    },
+                    "pr": {
+                        "engine/decide/least_load/64": [_batches(8000), _batches(8000)],
+                        "engine/decide/least_load/512": [_batches(64000), _batches(64000)],
+                        "engine/decide/all_vetoed/64": [_batches(9000), _batches(9000)],
+                    },
+                },
+            }
+        )
+    )
+    assert (
+        mod.main(["--from-json", str(base_multi), "--sizes", "64,512", "--max-ratio", "1.0"]) == 1
+    )
+    assert (
+        "FAIL metric=instructions_a_candidate id=engine/decide/all_vetoed "
+        "reason=missing_size missing=512 max_ratio=1.0000"
+    ) in capsys.readouterr().out
+
+
+def test_non_decimal_unicode_digit_suffix_does_not_fail_split_or_replay(mod, tmp_path, capsys):
+    assert mod.split_bench_id("bench/²") is None
+    with pytest.raises(ValueError, match="positive integer"):
+        mod.parse_sizes("²")
+
+    recorded = tmp_path / "unicode_suffix.json"
+    recorded.write_text(
+        json.dumps(
+            {
+                "sizes": [8, 64, 512],
+                "counts": {
+                    "pr": {
+                        "bench/²": [_batches(1000), _batches(1000)],
+                        "engine/decide/a/8": [_batches(2000), _batches(2000)],
+                    }
+                },
+            }
+        )
+    )
+    assert mod.main(["--from-json", str(recorded), "--sizes", ""]) == 0
+    assert (
+        "RESULT metric=instructions_per_decision id=bench/² value=1000.0" in capsys.readouterr().out
+    )
+    assert mod.main(["--from-json", str(recorded), "--filter", r"^engine/"]) == 0
+    out = capsys.readouterr().out
+    assert "id=engine/decide/a" in out
+    assert "bench/²" not in out

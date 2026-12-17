@@ -93,7 +93,7 @@ class CompareRow:
 def split_bench_id(bench_id: str) -> tuple[str, int] | None:
     """Split `<family>/<size>` when the trailing segment is a positive integer."""
     family, sep, tail = bench_id.rpartition("/")
-    if not sep or not family or not tail.isdigit():
+    if not sep or not family or not tail.isdecimal():
         return None
     size = int(tail)
     return (family, size) if size > 0 else None
@@ -503,7 +503,7 @@ def parse_sizes(text: str) -> tuple[int, ...]:
     sizes: list[int] = []
     for part in text.split(","):
         part = part.strip()
-        if not part.isdigit() or int(part) <= 0:
+        if not part.isdecimal() or int(part) <= 0:
             raise ValueError(f"size must be a positive integer, got {part!r}")
         sizes.append(int(part))
     return tuple(sizes)
@@ -699,8 +699,8 @@ def run(args: argparse.Namespace, counter=count_once) -> int:
             raise ValueError("--max-change requires a base side in --from-json")
         if args.max_ratio is not None and ratio_pair(sizes) is None:
             raise ValueError("--max-ratio requires at least two pool sizes")
-        multi_size_families = saved_multi_size | _multi_size_families(
-            bench_id for side_counts in raw.values() for bench_id in side_counts
+        multi_size_families = saved_multi_size.union(
+            *(_multi_size_families(side_counts) for side_counts in raw.values())
         )
         if explicit_sizes:
             wanted = set(explicit_sizes)
@@ -740,14 +740,14 @@ def run(args: argparse.Namespace, counter=count_once) -> int:
         try:
             targets, binaries_by_side = resolve_binaries(args, cwd, work_root)
             plan: list[tuple[str, str, tuple[str, ...]]] = []
-            unfiltered_ids: list[str] = []
+            unfiltered_ids_by_side: dict[str, list[str]] = {side: [] for side in binaries_by_side}
             for target in targets:
                 target_listed = {
                     side: filter_decide_ids(target, list_bench_ids(bins[target], cwd), ())
                     for side, bins in binaries_by_side.items()
                 }
-                for side_ids in target_listed.values():
-                    unfiltered_ids.extend(side_ids)
+                for side, side_ids in target_listed.items():
+                    unfiltered_ids_by_side[side].extend(side_ids)
                 listed = {
                     side: filter_decide_ids(target, side_ids, sizes, args.filter)
                     for side, side_ids in target_listed.items()
@@ -765,7 +765,9 @@ def run(args: argparse.Namespace, counter=count_once) -> int:
             if not plan:
                 raise RuntimeError("no matching bench ids found")
             _check_unique_plan_ids(plan)
-            multi_size_families = _multi_size_families(unfiltered_ids)
+            multi_size_families = set().union(
+                *(_multi_size_families(side_ids) for side_ids in unfiltered_ids_by_side.values())
+            )
             if args.list:
                 for target, bench_id, _ in plan:
                     print(f"{target} {bench_id}", flush=True)
