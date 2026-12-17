@@ -1,0 +1,20 @@
+# Under a controller, a pushed spec with explain.sample nonzero enables the
+# gateway's request-id restate layer before forwarding headers to the controller.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-smg-request-id]
+  labels: [max_model_len=65536, max_model_len=32768]
+explain:
+  sample: 1
+profiles:
+  matched:
+    pick: round-robin
+  fallback:
+    pick: round-robin
+bindings:
+  - match: { model: "*", header: { name: x-smg-request-id, values: [req-explain-ctl] } }
+    labels: [max_model_len=65536]
+    profile: matched
+  - match: { model: "*" }
+    labels: [max_model_len=32768]
+    profile: fallback
