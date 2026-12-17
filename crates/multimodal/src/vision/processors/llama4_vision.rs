@@ -1749,4 +1749,75 @@ mod tests {
         assert_eq_two_pass(&[&good, &empty_w], "empty_last");
     }
 
+    /// Pins `tile_blocks` margin clearing on dirty `0xA5` pooled buffers across
+    /// every partial shape (width, height, both, by 1 px, by all-but-1, and beyond).
+    #[test]
+    fn every_partial_tile_clears_only_its_margin_on_dirty_buffers() {
+        let check_canvas =
+            |tile: usize, (rows, cols): (usize, usize), width: usize, height: usize| {
+                // Seed the thread's pool with a dirty 0xA5 tile buffer.
+                let mut dirty = buffer_pool::take(3 * tile * tile);
+                dirty.fill(0xA5);
+                buffer_pool::recycle(dirty);
+
+                let rgb: Vec<u8> = (0..width * height * 3)
+                    .map(|i| ((i * 37 + 13) % 251 + 1) as u8)
+                    .collect();
+                let mut got = Vec::with_capacity(rows * cols * 3 * tile * tile);
+                tile_blocks(&rgb, (width, height), (rows, cols), tile, |_, bytes| {
+                    got.extend_from_slice(bytes);
+                });
+                let block = tile * tile;
+                assert_eq!(got.len(), rows * cols * 3 * block);
+                for ty in 0..rows {
+                    for tx in 0..cols {
+                        let base = (ty * cols + tx) * 3 * block;
+                        for y in 0..tile {
+                            let py = ty * tile + y;
+                            for x in 0..tile {
+                                let px = tx * tile + x;
+                                let want = if px < width && py < height {
+                                    let at = (py * width + px) * 3;
+                                    [rgb[at], rgb[at + 1], rgb[at + 2]]
+                                } else {
+                                    [0, 0, 0]
+                                };
+                                for (ch, w) in want.into_iter().enumerate() {
+                                    let actual = got[base + ch * block + y * tile + x];
+                                    assert_eq!(
+                                    actual, w,
+                                    "tile={tile} {width}x{height} ({tx},{ty}) ({x},{y}) ch={ch}"
+                                );
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+
+        for tile in [3usize, 16] {
+            let side = 3 * tile;
+            for width in 0..=side {
+                for height in 0..=side {
+                    check_canvas(tile, (3, 3), width, height);
+                }
+            }
+        }
+        // 336-px tile: short by 1 or 335 px, width/height/both, whole, beyond.
+        for (grid, w, h) in [
+            ((1, 1), 336, 336),
+            ((1, 1), 335, 336),
+            ((1, 1), 1, 336),
+            ((1, 1), 336, 335),
+            ((1, 1), 336, 1),
+            ((1, 1), 335, 335),
+            ((1, 1), 1, 1),
+            ((2, 2), 672, 504),
+            ((2, 2), 500, 672),
+            ((2, 2), 335, 335),
+            ((2, 2), 0, 0),
+        ] {
+            check_canvas(336, grid, w, h);
+        }
+    }
 }
