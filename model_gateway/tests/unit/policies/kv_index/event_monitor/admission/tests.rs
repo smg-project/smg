@@ -207,6 +207,55 @@ fn a_relay_snapshot_sets_the_worker_gauge_and_counts_its_blocks() {
     });
 }
 
+#[test]
+fn a_relay_snapshot_does_not_observe_event_lag() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    const STAMPED_AT: f64 = 1_700_000_000.0;
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let series = |name: &str, labels: &[&str]| -> Option<f64> {
+        handle
+            .render()
+            .lines()
+            .find(|line| line.starts_with(name) && labels.iter().all(|label| line.contains(label)))
+            .and_then(|line| line.rsplit(' ').next())
+            .and_then(|value| value.parse().ok())
+    };
+    let worker = "worker=\"grpc://w1:9000\"";
+    metrics::with_local_recorder(&recorder, || {
+        let mut sim = Sim::new();
+        let mut chunks = snapshot_chunks(
+            5,
+            None,
+            &[
+                vec![stored(None, &[1, 2, 3])],
+                vec![stored(Some(3), &[4, 5])],
+            ],
+            5,
+        );
+        for chunk in &mut chunks {
+            chunk.timestamp = STAMPED_AT;
+            assert_eq!(sim.feed(chunk), BatchOutcome::Applied);
+        }
+        assert_eq!(
+            series("smg_kv_event_lag_seconds_count{", &[worker]),
+            None,
+            "snapshot chunks must not observe smg_kv_event_lag_seconds"
+        );
+
+        let mut live = batch(6, None, vec![stored(Some(5), &[6, 7])]);
+        live.timestamp = STAMPED_AT;
+        assert_eq!(sim.feed(&live), BatchOutcome::Applied);
+        assert_eq!(
+            series("smg_kv_event_lag_seconds_count{", &[worker]),
+            Some(1.0),
+            "only live batches should observe smg_kv_event_lag_seconds"
+        );
+    });
+}
+
 /// The reference sees only what the subscriber should apply.
 struct Sim {
     indexer: KvIndex,
