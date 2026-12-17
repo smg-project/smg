@@ -137,3 +137,85 @@ fn an_encode_request_and_a_pair_at_rest_keep_one_copy_of_the_pairs_rows() {
         assert_eq!(fresh - kept, 6, "turn {}: the pair's rows stand", turn + 1);
     }
 }
+
+/// A multi-item decision at rest reads `prepared_input` rather than scanning `facts`.
+#[test]
+fn a_multi_item_encode_decision_at_rest_reads_the_prepared_bit_not_facts() {
+    use std::cell::Cell;
+
+    use crate::engine::records::RECORDS_WRITTEN;
+
+    let keys = [Identity::plain("item-a"), Identity::plain("item-b")];
+    let prepared = EncoderFacts {
+        class: 2,
+        handoff: EncodeHandoff::PreparedInput,
+        references: false,
+    };
+    for encoders in [2, 64] {
+        let host = rested("round_robin", [3, 3, encoders]);
+        let prefills = [1; 3];
+        let plain = vec![of(1); encoders];
+        let mut with_tail_prepared = plain.clone();
+        with_tail_prepared[encoders - 1] = prepared;
+
+        let decide = |facts: &[EncoderFacts], prepared_input: bool| {
+            let mut lists = host.lists((facts, &prefills));
+            lists.prepared_input = prepared_input;
+            let mut request = Request {
+                id: b"encode",
+                facts: RequestFacts {
+                    model: "model-a",
+                    phase: Phase::Prefill,
+                    media: MediaCounts {
+                        images: 2,
+                        ..MediaCounts::NONE
+                    },
+                    seed: 1,
+                    ..RequestFacts::default()
+                },
+                constraints: Constraints::default(),
+            };
+            let items = EncodeItems {
+                keys: &keys,
+                ..EncodeItems::default()
+            };
+            let mut placed = EncodePlaced::new();
+            let first = lists.decide(
+                &host.engine,
+                None,
+                Instant::now(),
+                &mut request,
+                items,
+                &mut placed,
+            );
+            assert!(first.pick().is_some(), "encoders={encoders}: {first:?}");
+            RECORDS_WRITTEN.with(|written| written.set(0));
+            let second = lists.decide(
+                &host.engine,
+                None,
+                Instant::now(),
+                &mut request,
+                items,
+                &mut placed,
+            );
+            assert!(second.pick().is_some(), "encoders={encoders}: {second:?}");
+            RECORDS_WRITTEN.with(Cell::get)
+        };
+
+        assert_eq!(
+            decide(&plain, false),
+            encoders as u32,
+            "encoders={encoders}, plain with prepared_input=false"
+        );
+        assert_eq!(
+            decide(&with_tail_prepared, false),
+            encoders as u32,
+            "encoders={encoders}, prepared tail with prepared_input=false"
+        );
+        assert_eq!(
+            decide(&plain, true),
+            6 + encoders as u32,
+            "encoders={encoders}, plain with prepared_input=true"
+        );
+    }
+}
