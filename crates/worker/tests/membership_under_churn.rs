@@ -284,38 +284,51 @@ impl Shared {
     }
 
     /// Runs `call`, a write meant to change `model`'s entry, that answers the
-    /// model whose entry it changed. The reads it was in flight across count
-    /// as overlapping a write only where it changed `model`.
+    /// model whose entry it changed.
     fn changing(
         &self,
         model: Option<usize>,
         call: impl FnOnce() -> Option<usize>,
     ) -> Option<usize> {
-        let Some(model) = model else {
-            return call();
-        };
+        let write = self.write_starts(model);
+        let changed = call();
+        self.write_ends(write, changed);
+        changed
+    }
+
+    /// Starts a write meant to change `model`'s entry: its model and ticket.
+    fn write_starts(&self, model: Option<usize>) -> Option<(usize, u64)> {
+        let model = model?;
         let ticket = self.next_ticket.fetch_add(1, Ordering::Relaxed);
         self.flights[model].lock().insert(ticket, 0);
-        let changed = call();
+        Some((model, ticket))
+    }
+
+    /// Ends `write`, that changed `changed`'s entry. The reads it spanned
+    /// overlap a write only where it changed the model it was meant to.
+    fn write_ends(&self, write: Option<(usize, u64)>, changed: Option<usize>) {
+        let Some((model, ticket)) = write else {
+            return;
+        };
         let reads = self.flights[model].lock().remove(&ticket).unwrap_or(0);
         if changed == Some(model) {
             self.overlapped_reads.fetch_add(reads, Ordering::Relaxed);
         }
-        changed
     }
 
-    /// Runs `reads`, reads of `model`'s entry. A write of the model in flight
-    /// before them and after them was in flight across them.
-    fn reading<T>(&self, model: usize, reads: impl FnOnce() -> T) -> T {
-        let in_flight: Vec<u64> = self.flights[model].lock().keys().copied().collect();
-        let answer = reads();
+    /// Starts a read of `model`'s entry: the writes of the model in flight.
+    fn read_starts(&self, model: usize) -> Vec<u64> {
+        self.flights[model].lock().keys().copied().collect()
+    }
+
+    /// Ends a read begun with `in_flight`: a write still in flight spanned it.
+    fn read_ends(&self, model: usize, in_flight: &[u64]) {
         let mut flights = self.flights[model].lock();
-        for ticket in &in_flight {
+        for ticket in in_flight {
             if let Some(across) = flights.get_mut(ticket) {
                 *across += 1;
             }
         }
-        answer
     }
 
     /// Waits until `done`, within `WAIT_BOUND`; past it, promise 6 breaks.
@@ -617,12 +630,10 @@ fn reader(shared: &Shared, seed: u64) {
             rng.below(MODELS)
         };
         let name = shared.models[model].as_str();
-        let (generation, by_model) = shared.reading(model, || {
-            (
-                shared.timed(|| registry.generation(name)),
-                shared.timed(|| registry.get_by_model(name)),
-            )
-        });
+        let in_flight = shared.read_starts(model);
+        let generation = shared.timed(|| registry.generation(name));
+        let by_model = shared.timed(|| registry.get_by_model(name));
+        shared.read_ends(model, &in_flight);
         check_members(shared, &view, generation.members(), Some(model));
         check_members(shared, &view, &by_model, Some(model));
         if let Some(member) = by_model.first() {
@@ -1268,50 +1279,75 @@ fn membership_promises_hold_under_churn() {
     }
 }
 
-/// Where a read runs against a write, in the overlap table below.
+/// A step of the overlap tables: write `n`, or the read, starts or ends.
 #[derive(Clone, Copy, Debug)]
-enum Order {
-    ReadInsideWrite,
-    WriteInsideRead,
-    ReadThenWrite,
+enum Step {
+    WriteStarts(usize),
+    WriteEnds(usize),
+    ReadStarts,
+    ReadEnds,
 }
 
-/// A read overlaps a write only where the write was in flight across the
-/// read and changed the model read.
+/// The overlaps the read of model 3 counts over `steps`.
+fn overlaps_counted(steps: &[Step], meant: Option<usize>, changed: Option<usize>) -> u64 {
+    let shared = Shared::new();
+    let mut writes = [None; 2];
+    let mut in_flight = Vec::new();
+    for &step in steps {
+        match step {
+            Step::WriteStarts(n) => writes[n] = shared.write_starts(meant),
+            Step::WriteEnds(n) => shared.write_ends(writes[n].take(), changed),
+            Step::ReadStarts => in_flight = shared.read_starts(3),
+            Step::ReadEnds => shared.read_ends(3, &in_flight),
+        }
+    }
+    shared.overlapped_reads.load(Ordering::SeqCst)
+}
+
+/// A read overlaps a write in flight at both its ends that changed its model.
 #[test]
 fn a_read_overlaps_only_a_write_across_it_that_changed_its_model() {
-    use Order::{ReadInsideWrite, ReadThenWrite, WriteInsideRead};
-    // (where the read of model 3 runs, the model the write is meant to
-    // change, the model it changed, the overlaps the read counts)
-    let cases = [
-        (ReadInsideWrite, Some(3), Some(3), 1),
-        (ReadInsideWrite, Some(3), None, 0),
-        (ReadInsideWrite, Some(3), Some(4), 0),
-        (ReadInsideWrite, Some(4), Some(4), 0),
-        (ReadInsideWrite, None, Some(3), 0),
-        (WriteInsideRead, Some(3), Some(3), 0),
-        (ReadThenWrite, Some(3), Some(3), 0),
+    use Step::{ReadEnds, ReadStarts, WriteEnds, WriteStarts};
+    const ACROSS: &[Step] = &[WriteStarts(0), ReadStarts, ReadEnds, WriteEnds(0)];
+    // One write ends during the read and the next starts during it.
+    const HANDED_ON: &[Step] = &[
+        WriteStarts(0),
+        ReadStarts,
+        WriteEnds(0),
+        WriteStarts(1),
+        ReadEnds,
+        WriteEnds(1),
     ];
-    for (order, meant, changed, overlaps) in cases {
-        let shared = Shared::new();
-        let write = |during: &dyn Fn()| {
-            shared.changing(meant, || {
-                during();
-                changed
-            });
-        };
-        match order {
-            ReadInsideWrite => write(&|| shared.reading(3, || ())),
-            WriteInsideRead => shared.reading(3, || write(&|| ())),
-            ReadThenWrite => {
-                shared.reading(3, || ());
-                write(&|| ());
-            }
-        }
+    // (the model the write is meant to change, the model it changed, overlaps)
+    let by_model = [
+        (Some(3), Some(3), 1),
+        (Some(3), None, 0),
+        (Some(3), Some(4), 0),
+        (Some(4), Some(4), 0),
+        (None, Some(3), 0),
+    ];
+    for (meant, changed, overlaps) in by_model {
         assert_eq!(
-            shared.overlapped_reads.load(Ordering::SeqCst),
+            overlaps_counted(ACROSS, meant, changed),
             overlaps,
-            "{order:?}, a write meant for model {meant:?} that changed model {changed:?}"
+            "a write meant for model {meant:?} that changed model {changed:?}"
+        );
+    }
+    // Every order of the steps of one read and one write, and `HANDED_ON`.
+    let by_order: [(&[Step], u64); 7] = [
+        (ACROSS, 1),
+        (&[ReadStarts, WriteStarts(0), WriteEnds(0), ReadEnds], 0),
+        (&[WriteStarts(0), ReadStarts, WriteEnds(0), ReadEnds], 0),
+        (&[ReadStarts, WriteStarts(0), ReadEnds, WriteEnds(0)], 0),
+        (&[ReadStarts, ReadEnds, WriteStarts(0), WriteEnds(0)], 0),
+        (&[WriteStarts(0), WriteEnds(0), ReadStarts, ReadEnds], 0),
+        (HANDED_ON, 0),
+    ];
+    for (steps, overlaps) in by_order {
+        assert_eq!(
+            overlaps_counted(steps, Some(3), Some(3)),
+            overlaps,
+            "{steps:?}"
         );
     }
 }
