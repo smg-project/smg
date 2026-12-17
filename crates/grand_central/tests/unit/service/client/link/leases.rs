@@ -8,6 +8,7 @@
 //! table lets go. A pair's two sides have a module of their own.
 
 mod handed_back;
+mod lost_ends;
 mod pairs;
 
 use super::*;

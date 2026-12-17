@@ -82,11 +82,11 @@ async fn until_reads(
     }
 }
 
-/// Waits until a series of the gateway's metrics page holds the value the
-/// step names. Behind a held send it first waits for [`EVER_HELD`] to rise
-/// by the send's requests from what it read before them (`rise`), and reads
-/// the series on later pages alone. An open request that has failed fails
-/// the step at once.
+/// Waits until a series of the named metrics page (or of every gateway's page
+/// under `of: each`) holds the value the step names. Behind a held send it
+/// first waits for [`EVER_HELD`] to rise by the send's requests from what it
+/// read before them (`rise`), and reads the series on later pages alone. An
+/// open request that has failed fails the step at once.
 async fn until_metric(
     want: &Metric,
     within_ms: u64,
@@ -95,30 +95,68 @@ async fn until_metric(
     client: &Client,
     open: &mut JoinSet<Result<()>>,
 ) -> Result<()> {
+    let of = match &want.of {
+        None => None,
+        Some(None) => bail!("{}", metrics::null_of()),
+        Some(Some(of)) => Some(of.as_str()),
+    };
+    let each = of == Some(metrics::EACH_GATEWAY);
+    if each && rise.is_some() {
+        bail!(
+            "a held send waits for one gateway's page, not `{}`",
+            metrics::EACH_GATEWAY
+        );
+    }
     let within = Duration::from_millis(within_ms);
     let deadline = Instant::now() + within;
     let mut last = None;
     let reads = async {
         loop {
-            let page = page_beside(open, client, bed).await?;
-            // A page renders the held gauge before the counts, so the page
-            // that first counts the requests held may show them in no queue
-            // yet: the condition is read on later pages alone.
-            if let Some((before, held)) = rise {
-                let now = held_so_far(&page);
-                if now >= before + held as f64 {
-                    rise = None;
-                    last = None;
-                    continue;
+            if each {
+                let gateways = bed.gateway_names();
+                if gateways.is_empty() {
+                    bail!("the bed has no gateway");
                 }
-                last = Some(format!(
-                    "{EVER_HELD}{{result=\"held\"}} read {before} before the {held} held \
-                     requests of the step before, and {now} now"
-                ));
-            } else {
-                last = metrics::series(want, &page, &|text| fill(text, None, bed));
+                let mut mismatch = None;
+                for name in &gateways {
+                    let page = page_beside(open, client, bed, Some(name)).await?;
+                    if let Some(finding) =
+                        metrics::series(want, &page, &|text| fill(text, None, bed))
+                    {
+                        mismatch = Some(format!("`{name}`: {finding}"));
+                        break;
+                    }
+                }
+                last = mismatch;
                 if last.is_none() && Instant::now() < deadline {
                     return Ok::<(), anyhow::Error>(());
+                }
+            } else {
+                let page = page_beside(open, client, bed, of).await?;
+                // A page renders the held gauge before the counts, so the page
+                // that first counts the requests held may show them in no queue
+                // yet: the condition is read on later pages alone.
+                if let Some((before, held)) = rise {
+                    let now = held_so_far(&page);
+                    if now >= before + held as f64 {
+                        rise = None;
+                        last = None;
+                        continue;
+                    }
+                    last = Some(format!(
+                        "{EVER_HELD}{{result=\"held\"}} read {before} before the {held} held \
+                         requests of the step before, and {now} now"
+                    ));
+                } else {
+                    last = metrics::series(want, &page, &|text| fill(text, None, bed)).map(
+                        |finding| match of {
+                            Some(name) => format!("`{name}`: {finding}"),
+                            None => finding,
+                        },
+                    );
+                    if last.is_none() && Instant::now() < deadline {
+                        return Ok::<(), anyhow::Error>(());
+                    }
                 }
             }
             bed.all_alive()?;
