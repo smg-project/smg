@@ -23,6 +23,7 @@ use crate::{
         },
         builder::BasicWorkerBuilder,
         endpoint::Endpoint,
+        metadata::{parse_bootstrap_port_label, DISAGGREGATION_BOOTSTRAP_PORT_LABEL},
     },
     jobs::WorkerRegistrationMode,
     labels::{has_control_character, SUPPORTS_VISION_LABEL},
@@ -67,6 +68,11 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
         if create_only && registry.get_by_url(&config.url).is_some() {
             return Err(already_exists(&config.url));
         }
+
+        // Validate operator-supplied bootstrap port label before merging so a
+        // malformed override fails loudly instead of discarding a valid
+        // discovered port.
+        validate_bootstrap_port_label(&config.labels, &config.url, "create_worker")?;
 
         // Labels from the spec take precedence over discovered labels.
         let mut labels = merge_labels(&context.data.discovered_labels, &config.labels);
@@ -208,14 +214,6 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
             }
             _ => None,
         };
-        if spec.bootstrap_port.is_none()
-            && matches!(config.worker_type, WorkerType::Prefill | WorkerType::Encode)
-        {
-            spec.bootstrap_port = labels
-                .get("disaggregation_bootstrap_port")
-                .and_then(|raw| raw.trim().parse::<u16>().ok())
-                .filter(|&port| port != 0);
-        }
         spec.kv_connector = None;
         spec.kv_role = None;
         spec.kv_engine_id = None;
@@ -386,6 +384,39 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
     fn is_retryable(&self, _error: &WorkflowError) -> bool {
         false
     }
+}
+
+/// An operator-supplied `disaggregation_bootstrap_port` label must parse as a
+/// non-zero `u16`: a typo would otherwise override a valid engine-reported port
+/// and silently fall back to the default port.
+pub fn validate_bootstrap_port_label(
+    labels: &HashMap<String, String>,
+    url: &str,
+    step: &str,
+) -> WorkflowResult<()> {
+    let key = DISAGGREGATION_BOOTSTRAP_PORT_LABEL;
+    let Some(value) = labels.get(key) else {
+        return Ok(());
+    };
+    if has_control_character(value) {
+        return Err(WorkflowError::StepFailed {
+            step_id: StepId::new(step),
+            message: format!(
+                "Worker {}: {key} must not contain control characters",
+                Endpoint::redacted_str(url)
+            ),
+        });
+    }
+    if parse_bootstrap_port_label(value).is_none() {
+        return Err(WorkflowError::StepFailed {
+            step_id: StepId::new(step),
+            message: format!(
+                "Worker {}: {key} must be a valid port in 1..=65535 (got {value:?})",
+                Endpoint::redacted_str(url)
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// A `constrained_decoding` label, configured, discovered or sent in a label

@@ -299,7 +299,7 @@ fn reading(worker: &dyn Worker, standing: Option<&WorkerFacts>) -> (WorkerFacts,
         kv_block_size: spec
             .kv_block_size
             .map(|size| u32::try_from(size).unwrap_or(u32::MAX)),
-        bootstrap_port: spec.bootstrap_port,
+        bootstrap_port: worker.bootstrap_port(),
         priority: standing.priority,
         reachable_from: standing.reachable_from,
         signals: standing.signals,

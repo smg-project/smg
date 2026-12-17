@@ -1510,5 +1510,34 @@ async fn prefill_and_encode_adopt_discovered_bootstrap_port_unless_configured() 
             expected,
             "worker_type={worker_type:?} configured={configured:?} discovered={discovered:?}"
         );
+        assert_eq!(
+            workers[0].metadata().spec.bootstrap_port,
+            configured,
+            "discovered port must not overwrite configured spec.bootstrap_port"
+        );
+    }
+}
+
+#[tokio::test]
+async fn malformed_configured_bootstrap_port_label_is_rejected_before_merge() {
+    for bad in ["0", "70000", "abc", "8999\n"] {
+        let host = ordinary_host();
+        let mut spec = WorkerSpec::new("http://worker-p:8000");
+        spec.worker_type = WorkerType::Prefill;
+        spec.labels = labels_of(&[("disaggregation_bootstrap_port", bad)]);
+        let mut data = local_data(spec, ConnectionMode::Http, Arc::clone(&host));
+        data.discovered_labels = labels_of(&[
+            ("served_model_name", "m"),
+            ("disaggregation_bootstrap_port", "8999"),
+        ]);
+        let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+        let err = CreateLocalWorkerStep
+            .execute(&mut ctx)
+            .await
+            .expect_err("malformed operator bootstrap_port label must fail");
+        assert!(
+            err.to_string().contains("disaggregation_bootstrap_port"),
+            "unexpected error for {bad:?}: {err}"
+        );
     }
 }
