@@ -16,6 +16,7 @@ use crate::common::grpc_harness::{
     build_grpc_router, grpc_router_config, grpc_workers, serve_mock_worker_with,
 };
 
+mod chat_reasoning_predicates_test;
 mod classify_grpc_test;
 mod constraint_failure_test;
 mod decisions_grpc_test;
