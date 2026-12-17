@@ -438,6 +438,7 @@ fn test_reasoning_effort_outer_tiers_flow_through() {
         ReasoningEffort::None,
         ReasoningEffort::Xhigh,
         ReasoningEffort::Max,
+        ReasoningEffort::Ultra,
     ] {
         let req = ResponsesRequest {
             input: ResponseInput::Text("hi".to_string()),
@@ -1791,6 +1792,7 @@ async fn a_gpt_oss_responses_request_hands_its_template_the_effort_in_three_tier
         (ReasoningEffort::High, "high"),
         (ReasoningEffort::Xhigh, "high"),
         (ReasoningEffort::Max, "high"),
+        (ReasoningEffort::Ultra, "high"),
     ] {
         let request: ResponsesRequest = serde_json::from_value(serde_json::json!({
             "model": "m", "input": "weather?", "reasoning": {"effort": effort.as_str()}

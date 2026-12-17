@@ -28,7 +28,7 @@ use super::{
 use crate::{
     builders::ResponsesResponseBuilder,
     common::{deserialize_null_as_empty_map, invalid},
-    profile::is_openai_vendor_model,
+    profile::{is_openai_vendor_model, ProviderProfile},
     validated::Normalizable,
 };
 
@@ -1771,8 +1771,10 @@ fn default_reasoning_effort() -> Option<ReasoningEffort> {
     Some(ReasoningEffort::Medium)
 }
 
-/// OpenAI `reasoning.effort` tiers, lowest to highest. `none` turns reasoning
-/// off; it is distinct from an absent field, which defaults to `medium`.
+/// `reasoning.effort` tiers, lowest to highest (`none` through `max`, plus
+/// `ultra` for providers such as DeepSeek that alias it to `max`). `none` turns
+/// reasoning off; it is distinct from an absent field, which defaults to
+/// `medium`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ReasoningEffort {
@@ -1783,6 +1785,7 @@ pub enum ReasoningEffort {
     High,
     Xhigh,
     Max,
+    Ultra,
 }
 
 impl ReasoningEffort {
@@ -1796,10 +1799,11 @@ impl ReasoningEffort {
             Self::High => "high",
             Self::Xhigh => "xhigh",
             Self::Max => "max",
+            Self::Ultra => "ultra",
         }
     }
 
-    /// Parse a wire value; `None` for anything outside the OpenAI tiers.
+    /// Parse a wire value; `None` for anything outside the known tiers.
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "none" => Some(Self::None),
@@ -1809,6 +1813,7 @@ impl ReasoningEffort {
             "high" => Some(Self::High),
             "xhigh" => Some(Self::Xhigh),
             "max" => Some(Self::Max),
+            "ultra" => Some(Self::Ultra),
             _ => None,
         }
     }
@@ -5046,6 +5051,20 @@ fn validate_responses_cross_parameters(request: &ResponsesRequest) -> Result<(),
         validate_openai_structured_output_rules(request)?;
     }
 
+    // `ultra` is a provider extension (DeepSeek aliases it to `max`), not an
+    // OpenAI or Z.ai Responses tier.
+    if request.reasoning.as_ref().and_then(|r| r.effort) == Some(ReasoningEffort::Ultra)
+        && matches!(
+            ProviderProfile::for_model(&request.model),
+            ProviderProfile::OpenAi | ProviderProfile::Zai
+        )
+    {
+        return Err(invalid(
+            "reasoning_effort_not_allowed",
+            "reasoning.effort 'ultra' is not supported for this model",
+        ));
+    }
+
     // 5. `background: true` with `store: false` is a valid pair, as in the
     //    public API: the gateway keeps such a response for its polling
     //    window, then retains nothing of it.
@@ -7048,7 +7067,7 @@ mod tests {
         }
     }
 
-    const REASONING_EFFORT_TIERS: [ReasoningEffort; 7] = [
+    const REASONING_EFFORT_TIERS: [ReasoningEffort; 8] = [
         ReasoningEffort::None,
         ReasoningEffort::Minimal,
         ReasoningEffort::Low,
@@ -7056,6 +7075,7 @@ mod tests {
         ReasoningEffort::High,
         ReasoningEffort::Xhigh,
         ReasoningEffort::Max,
+        ReasoningEffort::Ultra,
     ];
 
     /// `as_str`/`parse` must agree with the serde tag: the Chat pipeline
@@ -7074,17 +7094,45 @@ mod tests {
         assert_eq!(ReasoningEffort::parse("bogus"), None);
     }
 
-    /// Every OpenAI tier deserializes inside `reasoning`; an absent effort
-    /// still defaults to medium.
+    /// Every reasoning effort tier deserializes inside `reasoning`; an absent
+    /// effort still defaults to medium.
     #[test]
     fn reasoning_param_accepts_every_openai_tier() {
-        for tier in ["none", "minimal", "low", "medium", "high", "xhigh", "max"] {
+        for tier in [
+            "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+        ] {
             let param: ResponseReasoningParam =
                 serde_json::from_value(serde_json::json!({ "effort": tier })).unwrap();
             assert_eq!(param.effort.map(ReasoningEffort::as_str), Some(tier));
         }
         let param: ResponseReasoningParam = serde_json::from_value(serde_json::json!({})).unwrap();
         assert_eq!(param.effort, Some(ReasoningEffort::Medium));
+    }
+
+    #[test]
+    fn ultra_reasoning_effort_is_allowed_for_deepseek_and_rejected_for_openai_and_zai() {
+        for model in [
+            "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+            "deepseek-ai/DeepSeek-V4",
+            "self-hosted/model",
+        ] {
+            let req: ResponsesRequest = serde_json::from_value(serde_json::json!({
+                "model": model,
+                "input": "hello",
+                "reasoning": { "effort": "ultra" }
+            }))
+            .unwrap();
+            assert!(req.validate().is_ok(), "{model} should allow ultra");
+        }
+        for model in ["gpt-4o", "o3-mini", "zai-org/GLM-5.3", "zai-org/GLM-5.2"] {
+            let req: ResponsesRequest = serde_json::from_value(serde_json::json!({
+                "model": model,
+                "input": "hello",
+                "reasoning": { "effort": "ultra" }
+            }))
+            .unwrap();
+            assert!(req.validate().is_err(), "{model} should reject ultra");
+        }
     }
 
     /// The routing text of a Responses request: a text input as is; the
