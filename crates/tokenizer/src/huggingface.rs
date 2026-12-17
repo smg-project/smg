@@ -4804,18 +4804,17 @@ fn continues_final_assistant_message(
 
 /// Whether the V4.1 encoder leaves the final message open: an assistant
 /// message that `continue_final_message` asks it to continue (the shim then
-/// sets `wo_eos` on it), or one that carries `wo_eos` itself. Either way the
-/// encoder writes no end token and no generation header after the message.
-/// The encoder reads the message with the marks stripped from its keys and
-/// values (the last of two keys that strip alike wins); the two fields read
-/// here are read the same way, and the message's content is not scanned.
+/// sets `wo_eos` on it), or one that carries `wo_eos` itself, with no end
+/// token and no generation header after it. A message that names a task is
+/// never left open: the encoder writes the task's token after it, the action
+/// task's behind an assistant header, whatever `wo_eos` says. The encoder
+/// reads the message with the marks stripped from its keys and values (the
+/// last of two keys that strip alike wins); the fields read here are read
+/// the same way, and the message's content is not scanned.
 fn v41_leaves_final_message_open(
     messages: &[serde_json::Value],
     params: &ChatTemplateParams,
 ) -> bool {
-    if continues_final_assistant_message(messages, params) {
-        return true;
-    }
     let Some(serde_json::Value::Object(last)) = messages.last() else {
         return false;
     };
@@ -4825,10 +4824,14 @@ fn v41_leaves_final_message_open(
             .find(|(key, _)| marks::strip(key) == name)
             .map(|(_, value)| value)
     };
-    field("role")
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(|role| marks::strip(role) == "assistant")
-        && field("wo_eos").and_then(serde_json::Value::as_bool) == Some(true)
+    if field("task").is_some_and(|task| !task.is_null()) {
+        return false;
+    }
+    continues_final_assistant_message(messages, params)
+        || (field("role")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|role| marks::strip(role) == "assistant")
+            && field("wo_eos").and_then(serde_json::Value::as_bool) == Some(true))
 }
 
 /// DeepSeek V4.1 chat-template shim. Order: resolve `reasoning_effort` ->

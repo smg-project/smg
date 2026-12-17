@@ -469,6 +469,65 @@ fn v41_reports_a_final_message_its_own_wo_eos_leaves_open_as_continued() {
     }
 }
 
+/// A final message that names a task ends on the task's token, the action
+/// task's behind an assistant header, even when it carries `wo_eos` or the
+/// request asks to continue it: the render reports that header and no
+/// continuation, the task read as the encoder reads it, marks stripped. A
+/// message that only carries `wo_eos` stays open, with no header reported.
+#[test]
+fn v41_reports_a_final_task_messages_header_even_when_it_carries_wo_eos() {
+    let tok = v41_like(&ADDED);
+    let user = json!({"role": "user", "content": "q"});
+    let action = "A<｜Assistant｜><think><｜action｜>";
+    for (last, continue_final_message, ending, generation_prompt, continued) in [
+        (
+            json!({"role": "assistant", "content": "A", "wo_eos": true, "task": "action"}),
+            false,
+            action,
+            true,
+            false,
+        ),
+        (
+            json!({"role": "assistant", "content": "A", "wo_eos": true, "ta\u{FDD0}sk": "action"}),
+            false,
+            action,
+            true,
+            false,
+        ),
+        (
+            json!({"role": "assistant", "content": "A", "task": "action"}),
+            true,
+            action,
+            true,
+            false,
+        ),
+        (
+            json!({"role": "assistant", "content": "A", "wo_eos": true}),
+            false,
+            "<｜Assistant｜><think></think>A",
+            false,
+            true,
+        ),
+    ] {
+        let messages = [user.clone(), last];
+        let params = ChatTemplateParams {
+            continue_final_message,
+            thinking: Some(true),
+            ..Default::default()
+        };
+        let rendered = tok
+            .apply_chat_template_with_encoding(&messages, params, None)
+            .expect("the renderer renders the conversation");
+        let case = format!(
+            "{}, continue_final_message {continue_final_message}: {}",
+            messages[1], rendered.text
+        );
+        assert!(rendered.text.ends_with(ending), "{case}");
+        assert_eq!(rendered.generation_prompt, generation_prompt, "{case}");
+        assert_eq!(rendered.continued_final_message, continued, "{case}");
+    }
+}
+
 fn render(tok: &HuggingFaceTokenizer, messages: &[Value]) -> ChatTemplateOutput {
     tok.apply_chat_template_with_encoding(messages, chat_params(), None)
         .expect("the renderer renders the conversation")

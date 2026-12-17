@@ -800,12 +800,12 @@ impl Default for EncodeParams {
 ///
 /// The signature mirrors the Python `encode_messages` function; `context` is
 /// omitted because SMG always renders from scratch. The assistant headers
-/// are DeepSeek's API's, not the Python function's (see the module header):
-/// every assistant message opens with one, and the prompt ends with the
-/// generation header unless its final assistant message is continued
-/// (`wo_eos`) or a task's token ends it, also after a final assistant
-/// message, a lone system message or no message, where the Python function
-/// writes none.
+/// are DeepSeek's API's, not the Python function's (see the module header).
+/// Every assistant message opens with one, except a task output, which opens
+/// with its task's token. The prompt ends with the generation header unless
+/// its final assistant message is continued (`wo_eos`) or a task's token
+/// ends it, also after a final assistant message, a lone system message or
+/// no message, where the Python function writes none.
 #[expect(
     clippy::trivially_copy_pass_by_ref,
     reason = "public API mirrors the documented Rust signature with a borrow"
