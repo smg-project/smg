@@ -38,6 +38,7 @@ pub(crate) use self::run_folder::own_run_folder;
 #[cfg(test)]
 pub(crate) use self::run_folder::RUN_MARKER;
 use self::{
+    controller::Controller,
     gateway::Gateway,
     ports::{Ports, HANDED},
     topology::{Topology, WorkerPlace},
@@ -123,9 +124,8 @@ struct Program {
 pub struct Bed {
     /// The gateways, the default one first.
     gateways: Vec<Gateway>,
-    /// The address the gateways dial the controller at, where the cell
-    /// states one.
-    controller: Option<String>,
+    /// The leading controller replica, where the cell states one.
+    controller: Option<Controller>,
     /// The workers that have started, in the order they did.
     pub workers: Vec<Worker>,
     /// The workers that start later, each on the ports kept for it.
@@ -239,9 +239,8 @@ impl Bed {
         if let Some(place) = &topology.controller {
             self.start_controller(place, deadline).await?;
         }
-        for place in &topology.gateways {
-            self.start_gateway(place, cell, deadline).await?;
-        }
+        self.start_gateways(&topology.gateways, cell, deadline)
+            .await?;
         Ok(())
     }
 
@@ -306,21 +305,21 @@ impl Bed {
         Ok(())
     }
 
-    /// Waits until `url` answers and `ready` takes the answer. It fails
-    /// when a program has ended, or at `deadline`, the bed's time to come
-    /// up, whatever a probe still on its way would answer.
-    async fn until_ready(
+    /// Waits until `url` answers and `ready` takes the answer, returning that
+    /// answer. It fails when a program has ended, or at `deadline`, the bed's
+    /// time to come up, whatever a probe still on its way would answer.
+    async fn until_ready_answer(
         &mut self,
         client: &Client,
         url: &str,
         deadline: Instant,
         ready: impl Fn(&str) -> bool,
-    ) -> Result<()> {
+    ) -> Result<String> {
         let waited = timeout_at(deadline.into(), async {
             loop {
                 if let Ok(answer) = http::get_text(client, url).await {
                     if ready(&answer) {
-                        return Ok(());
+                        return Ok(answer);
                     }
                 }
                 self.standing()?;
@@ -336,6 +335,19 @@ impl Bed {
                 logs.join("\n")
             )
         })
+    }
+
+    /// Waits until `url` answers and `ready` takes the answer.
+    async fn until_ready(
+        &mut self,
+        client: &Client,
+        url: &str,
+        deadline: Instant,
+        ready: impl Fn(&str) -> bool,
+    ) -> Result<()> {
+        self.until_ready_answer(client, url, deadline, ready)
+            .await
+            .map(|_| ())
     }
 
     /// Fails where a program has ended or found a port taken. An end counts as
