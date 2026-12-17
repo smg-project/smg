@@ -928,14 +928,14 @@ impl KvAdapter {
                     } else {
                         ("stored", "applied")
                     };
-                    // A live batch's duration is the stream's pace. A snapshot
-                    // chunk publishes none.
+                    // A live batch's duration and lag are the stream's pace. A snapshot
+                    // chunk publishes neither.
                     Metrics::record_kv_event_batch_complete(
                         url,
                         op,
                         measured.stored_blocks,
                         measured.removed_blocks,
-                        measured.lag,
+                        measured.lag.filter(|_| !snapshot),
                         disposition,
                         (!snapshot).then_some(measured.took.as_secs_f64()),
                         Some(total_blocks),

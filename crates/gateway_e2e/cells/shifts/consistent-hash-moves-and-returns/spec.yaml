@@ -5,6 +5,11 @@ apiVersion: smg.policy/v1
 view:
   routing_key:
     sources: [{ header: x-session-id }]
+admissions:
+  worker_load:
+    load_limits:
+      single:
+        - { limit: 8, metrics: [{ name: load.queued }] }
 profiles:
   ring:
     filter: [healthy, not-overloaded]
@@ -14,3 +19,4 @@ profiles:
 bindings:
   - match: { model: "*" }
     profile: ring
+    admission: worker_load
