@@ -476,20 +476,30 @@ async fn a_delayed_first_report_or_metric_response_past_within_ms_is_a_harness_e
 async fn a_healthy_read_crossing_within_ms_after_a_mismatch_stays_a_behavior_failure() {
     let client = http::client().unwrap();
 
-    // 1. `until_metric`: first read ends at ~8 ms, sleep(50 ms) leaves ~4 ms, second 8 ms read crosses 62 ms.
+    // 1. `until_metric`: first read answers immediately, second read crosses the 120 ms deadline.
+    let metric_reads = Arc::new(AtomicUsize::new(0));
+    let seen_metric = Arc::clone(&metric_reads);
     let mut metric_bed = bed();
     *metrics_of(&mut metric_bed) = format!(
         "{}/metrics",
-        writing(page_after(
-            Duration::from_millis(8),
-            "smg_held{admission=\"gate\"} 0\n",
-        ))
+        writing(move |read| {
+            seen_metric.fetch_add(1, Ordering::SeqCst);
+            if read > 0 {
+                std::thread::sleep(Duration::from_millis(120));
+            }
+            let body = "smg_held{admission=\"gate\"} 0\n";
+            format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\n\
+                 connection: close\r\n\r\n{body}",
+                body.len()
+            )
+        })
     );
     let want_metric: Metric =
         serde_yaml::from_str("{ name: smg_held, labels: { admission: gate }, is: 8 }").unwrap();
     let err = until_metric(
         &want_metric,
-        62,
+        120,
         None,
         &mut metric_bed,
         &client,
@@ -497,6 +507,10 @@ async fn a_healthy_read_crossing_within_ms_after_a_mismatch_stays_a_behavior_fai
     )
     .await
     .unwrap_err();
+    assert!(
+        metric_reads.load(Ordering::SeqCst) >= 2,
+        "expected a second metric read crossing the deadline"
+    );
     assert!(
         matches!(err, Failure::Behavior(_)),
         "healthy metric read crossing deadline after mismatch must stay Behavior, got: {err:?}"
@@ -506,9 +520,14 @@ async fn a_healthy_read_crossing_within_ms_after_a_mismatch_stays_a_behavior_fai
         "{err:#}"
     );
 
-    // 2. `until_reads`: same boundary crossing after a timely mismatching load read.
-    let gateway = writing(|_| {
-        std::thread::sleep(Duration::from_millis(8));
+    // 2. `until_reads`: first read answers immediately, second read crosses the 120 ms deadline.
+    let load_reads = Arc::new(AtomicUsize::new(0));
+    let seen_load = Arc::clone(&load_reads);
+    let gateway = writing(move |read| {
+        seen_load.fetch_add(1, Ordering::SeqCst);
+        if read > 0 {
+            std::thread::sleep(Duration::from_millis(120));
+        }
         let body = json!({ "workers": [{
             "url": "http://127.0.0.1:7002",
             "engine_load": { "loads": [{ "num_running_reqs": 1, "num_waiting_reqs": 0 }] },
@@ -523,9 +542,13 @@ async fn a_healthy_read_crossing_within_ms_after_a_mismatch_stays_a_behavior_fai
     let mut load_bed = bed();
     *gateway_of(&mut load_bed) = gateway;
     let want_load: LoadRead = serde_yaml::from_str("{ worker: busy, waiting: 5 }").unwrap();
-    let err = until_reads(&want_load, 62, &mut load_bed, &client, &mut JoinSet::new())
+    let err = until_reads(&want_load, 120, &mut load_bed, &client, &mut JoinSet::new())
         .await
         .unwrap_err();
+    assert!(
+        load_reads.load(Ordering::SeqCst) >= 2,
+        "expected a second load read crossing the deadline"
+    );
     assert!(
         matches!(err, Failure::Behavior(_)),
         "healthy load read crossing deadline after mismatch must stay Behavior, got: {err:?}"
@@ -602,5 +625,122 @@ async fn a_match_completed_after_deadline_while_draining_open_joins_is_a_harness
     assert!(
         matches!(err, Failure::Harness(_)),
         "late load match after draining open joins must be Harness, got: {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_of_each_sweep_does_not_start_a_second_gateway_scrape_after_the_deadline() {
+    let client = http::client().unwrap();
+    let mut bed = bed();
+    // Gateway 1 mismatches immediately on sweep 1 (setting `observed`), then matches after the
+    // 100 ms deadline on sweep 2.
+    let g1 = writing(|read| {
+        let body = if read == 0 {
+            "smg_hosts 0\n"
+        } else {
+            std::thread::sleep(Duration::from_millis(120));
+            "smg_hosts 2\n"
+        };
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\n\
+             connection: close\r\n\r\n{body}",
+            body.len()
+        )
+    });
+    *metrics_of(&mut bed) = format!("{g1}/metrics");
+    let g2_reads = Arc::new(AtomicUsize::new(0));
+    let seen_g2 = Arc::clone(&g2_reads);
+    let g2 = writing(move |_| {
+        seen_g2.fetch_add(1, Ordering::SeqCst);
+        let body = "smg_hosts 0\n";
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\n\
+             connection: close\r\n\r\n{body}",
+            body.len()
+        )
+    });
+    add_gateway(
+        &mut bed,
+        "g2",
+        "http://127.0.0.1:3",
+        &format!("{g2}/metrics"),
+    );
+
+    let want: Metric = serde_yaml::from_str("{ name: smg_hosts, of: each, is: 2 }").unwrap();
+    let err = until_metric(&want, 100, None, &mut bed, &client, &mut JoinSet::new())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Failure::Harness(_)),
+        "of: each sweep crossing deadline on g1 must be Harness without scraping g2, got: {err:?}"
+    );
+    assert_eq!(
+        g2_reads.load(Ordering::SeqCst),
+        0,
+        "g2 must not be scraped after the step deadline"
+    );
+}
+
+#[tokio::test]
+async fn an_open_request_failing_after_within_ms_during_a_stalled_first_scrape_is_a_harness_error()
+{
+    let client = http::client().unwrap();
+
+    // 1. `until_metric`: stalled first scrape with within_ms: 100, open request 429 at 200 ms.
+    let mut metric_bed = bed();
+    *metrics_of(&mut metric_bed) = format!(
+        "{}/metrics",
+        writing(page_after(
+            Duration::from_millis(500),
+            "smg_held{admission=\"gate\"} 8\n",
+        ))
+    );
+    let mut open = JoinSet::new();
+    open.spawn(async {
+        sleep(Duration::from_millis(200)).await;
+        Err(Failure::Behavior(anyhow!(
+            "`queued`: open request 1 ended with status 429"
+        )))
+    });
+    let want_metric: Metric =
+        serde_yaml::from_str("{ name: smg_held, labels: { admission: gate }, is: 8 }").unwrap();
+    let err = until_metric(&want_metric, 100, None, &mut metric_bed, &client, &mut open)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Failure::Harness(_)),
+        "open request failing after within_ms during stalled first metric scrape must be Harness, got: {err:?}"
+    );
+
+    // 2. `until_reads`: stalled first load read with within_ms: 100, open request 429 at 200 ms.
+    let gateway = writing(|_| {
+        std::thread::sleep(Duration::from_millis(500));
+        let body = json!({ "workers": [{
+            "url": "http://127.0.0.1:7002",
+            "engine_load": { "loads": [{ "num_running_reqs": 1, "num_waiting_reqs": 5 }] },
+        }] })
+        .to_string();
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+             connection: close\r\n\r\n{body}",
+            body.len()
+        )
+    });
+    let mut load_bed = bed();
+    *gateway_of(&mut load_bed) = gateway;
+    let mut open = JoinSet::new();
+    open.spawn(async {
+        sleep(Duration::from_millis(200)).await;
+        Err(Failure::Behavior(anyhow!(
+            "`queued`: open request 1 ended with status 429"
+        )))
+    });
+    let want_load: LoadRead = serde_yaml::from_str("{ worker: busy, waiting: 5 }").unwrap();
+    let err = until_reads(&want_load, 100, &mut load_bed, &client, &mut open)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Failure::Harness(_)),
+        "open request failing after within_ms during stalled first load read must be Harness, got: {err:?}"
     );
 }

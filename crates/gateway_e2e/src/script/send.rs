@@ -176,7 +176,13 @@ async fn until_counted_within(
     let mut observed = false;
     loop {
         // A failure read with the count fails the step, though the count was reached.
-        let count = observe(open, "reading worker counts", counted(bed, client, to)).await?;
+        let count = observe(
+            open,
+            (!observed).then_some(deadline),
+            "reading worker counts",
+            counted(bed, client, to),
+        )
+        .await?;
         let in_time = tokio::time::Instant::now() < deadline;
         let mut failed = Ok(());
         while let Some(ended) = open.try_join_next() {
@@ -184,6 +190,11 @@ async fn until_counted_within(
                 .map_err(|error| Failure::Harness(error.into()))
                 .and_then(|ended| ended);
             merge_failure(&mut failed, ended);
+        }
+        if !in_time && !observed && matches!(failed, Err(Failure::Behavior(_))) {
+            return Err(Failure::Harness(anyhow!(
+                "no worker count read finished within {within:?}"
+            )));
         }
         failed?;
         if count >= at_least {

@@ -4,7 +4,12 @@
 //! rule and its numbers. An unreadable rule returns an error so callers can
 //! keep harness failures apart from behavioral findings.
 
-use std::{collections::BTreeMap, future::Future, time::Duration};
+use std::{
+    collections::BTreeMap,
+    future::Future,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
 use anyhow::{anyhow, Result};
 use reqwest::Client;
@@ -42,6 +47,10 @@ const REST_WITHIN: Duration = Duration::from_secs(5);
 /// How long one at-rest poll of the bed may take before it is treated as a
 /// stalled observation rather than waiting out the rest of `REST_WITHIN`.
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
+/// Short grace given to an in-flight read when `REST_WITHIN` runs out after an
+/// earlier reading broke a rule, so a normal-speed read returns its findings
+/// instead of a harness error while a stalled read still stops promptly.
+const IN_FLIGHT_GRACE: Duration = Duration::from_millis(250);
 /// The pause between two reads of the page.
 const POLL: Duration = Duration::from_millis(50);
 
@@ -123,41 +132,66 @@ fn rules_at_rest(read: &AtRest, holds: &[Series], sent: &BTreeMap<String, u64>) 
 }
 
 /// The findings of `rules` on the first reading that breaks none, or on the
-/// last one read before `deadline` when `deadline` fires between polls. A
-/// failed or stalled read, or a deadline that interrupts a pending read (or
-/// fires before any reading completed), returns `Err`.
+/// last breaking reading when `deadline` fires between polls or during an
+/// in-flight read that still breaks a rule within [`IN_FLIGHT_GRACE`]. A
+/// failed or stalled read, a late clean read after `deadline`, or a deadline
+/// reached before any reading completed returns `Err`.
 async fn settle<T, F: Future<Output = Result<T>>>(
     deadline: impl Future<Output = ()>,
     read: impl FnMut() -> F,
     rules: impl Fn(&T) -> Vec<String>,
 ) -> Result<Vec<String>> {
-    settle_with(deadline, READ_TIMEOUT, read, rules).await
+    settle_with(deadline, READ_TIMEOUT, IN_FLIGHT_GRACE, read, rules).await
 }
 
 async fn settle_with<T, F: Future<Output = Result<T>>>(
     deadline: impl Future<Output = ()>,
     read_timeout: Duration,
+    in_flight_grace: Duration,
     mut read: impl FnMut() -> F,
     rules: impl Fn(&T) -> Vec<String>,
 ) -> Result<Vec<String>> {
     tokio::pin!(deadline);
-    let mut observed = false;
+    let mut last: Option<Vec<String>> = None;
     loop {
-        let timed = timeout(read_timeout, read());
+        let started = AtomicBool::new(false);
+        let timed = timeout(read_timeout, async {
+            started.store(true, Ordering::Relaxed);
+            read().await
+        });
         tokio::pin!(timed);
         let page = select! {
             biased;
             () = &mut deadline => {
-                return if observed {
-                    Err(anyhow!(
-                        "the rules could not read the bed at rest: an at-rest read did not \
-                         finish before {REST_WITHIN:?}"
-                    ))
-                } else {
-                    Err(anyhow!(
+                let Some(previous) = last else {
+                    return Err(anyhow!(
                         "the rules finished no reading at rest within {REST_WITHIN:?}: a worker's \
                          count or the metrics page did not answer"
-                    ))
+                    ));
+                };
+                if !started.load(Ordering::Relaxed) {
+                    return Ok(previous);
+                }
+                return match timeout(in_flight_grace, &mut timed).await {
+                    Ok(Ok(Ok(page))) => {
+                        let findings = rules(&page);
+                        if findings.is_empty() {
+                            Err(anyhow!(
+                                "the rules could not confirm the bed came to rest within \
+                                 {REST_WITHIN:?}: a read still in flight answered clean after \
+                                 the deadline"
+                            ))
+                        } else {
+                            Ok(findings)
+                        }
+                    }
+                    Ok(Ok(Err(error))) => Err(anyhow!(
+                        "the rules could not read the bed at rest: {error:#}"
+                    )),
+                    Ok(Err(_)) | Err(_) => Err(anyhow!(
+                        "the rules could not read the bed at rest: an at-rest read did not \
+                         finish within {in_flight_grace:?} after {REST_WITHIN:?}"
+                    )),
                 };
             }
             page = &mut timed => match page {
@@ -172,14 +206,14 @@ async fn settle_with<T, F: Future<Output = Result<T>>>(
                 }
             }
         };
-        observed = true;
         let findings = rules(&page);
         if findings.is_empty() {
             return Ok(findings);
         }
+        last = Some(findings);
         select! {
             biased;
-            () = &mut deadline => return Ok(findings),
+            () = &mut deadline => return Ok(last.unwrap_or_default()),
             () = sleep(POLL) => {}
         }
     }

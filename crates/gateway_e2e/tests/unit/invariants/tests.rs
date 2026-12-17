@@ -217,7 +217,7 @@ async fn a_page_that_comes_after_the_deadline_is_not_read() {
         settle(deadline.notified(), read, rules).await.unwrap_err()
     );
     assert!(
-        error.contains("an at-rest read did not finish before"),
+        error.contains("answered clean after the deadline"),
         "{error}"
     );
     let never = || pending::<Result<Vec<Sample>>>();
@@ -242,7 +242,7 @@ async fn a_stalled_final_read_interrupted_by_deadline_is_an_error_not_old_findin
     let breaking = vec![sample(HELD, &[("admission", "gate")], 1.0)];
     let rules = |page: &Vec<Sample>| nothing_held(page, &[]);
 
-    // 1. A stalled read interrupted by the deadline returns Err immediately.
+    // 1. A stalled read interrupted by the deadline returns Err after in-flight grace.
     let deadline = Notify::new();
     let mut reads = 0;
     let stalled_read = || {
@@ -263,7 +263,8 @@ async fn a_stalled_final_read_interrupted_by_deadline_is_an_error_not_old_findin
         "{:#}",
         settle_with(
             deadline.notified(),
-            Duration::from_millis(80),
+            Duration::from_secs(2),
+            Duration::from_millis(60),
             stalled_read,
             rules,
         )
@@ -271,7 +272,7 @@ async fn a_stalled_final_read_interrupted_by_deadline_is_an_error_not_old_findin
         .expect_err("stalled read interrupted by deadline must return Err, not old findings")
     );
     assert!(
-        error.contains("an at-rest read did not finish before"),
+        error.contains("an at-rest read did not finish within"),
         "{error}"
     );
 
@@ -290,9 +291,15 @@ async fn a_stalled_final_read_interrupted_by_deadline_is_an_error_not_old_findin
     };
     let error = format!(
         "{:#}",
-        settle_with(pending(), Duration::from_millis(80), timed_out_read, rules,)
-            .await
-            .expect_err("stalled read must hit read_timeout and return Err")
+        settle_with(
+            pending(),
+            Duration::from_millis(80),
+            Duration::from_millis(60),
+            timed_out_read,
+            rules,
+        )
+        .await
+        .expect_err("stalled read must hit read_timeout and return Err")
     );
     assert!(
         error.contains("at-rest read did not answer within"),
@@ -300,21 +307,21 @@ async fn a_stalled_final_read_interrupted_by_deadline_is_an_error_not_old_findin
     );
 
     // 3. A deadline reached between polls (during `POLL`) returns the last findings as Ok.
+    let deadline = Notify::new();
     let mut reads = 0;
     let between_polls = || {
         reads += 1;
-        let second = reads > 1;
         let page = breaking.clone();
+        let deadline = &deadline;
         async move {
-            if second {
-                return pending::<Result<Vec<Sample>>>().await;
-            }
+            deadline.notify_one();
             Ok(page)
         }
     };
     let findings = settle_with(
-        sleep(Duration::from_millis(20)),
+        deadline.notified(),
         Duration::from_millis(80),
+        Duration::from_millis(60),
         between_polls,
         rules,
     )
@@ -329,13 +336,17 @@ async fn a_pending_read_interrupted_by_deadline_stops_at_deadline_without_waitin
 {
     let breaking = vec![sample(HELD, &[("admission", "gate")], 1.0)];
     let rules = |page: &Vec<Sample>| nothing_held(page, &[]);
+    let deadline = Notify::new();
     let mut reads = 0;
     let stalled_second = || {
         reads += 1;
         let second = reads > 1;
         let page = breaking.clone();
+        let deadline = &deadline;
         async move {
             if second {
+                deadline.notify_one();
+                yield_now().await;
                 return pending::<Result<Vec<Sample>>>().await;
             }
             Ok(page)
@@ -345,8 +356,9 @@ async fn a_pending_read_interrupted_by_deadline_stops_at_deadline_without_waitin
     let error = format!(
         "{:#}",
         settle_with(
-            sleep(Duration::from_millis(80)),
+            deadline.notified(),
             Duration::from_secs(2),
+            Duration::from_millis(80),
             stalled_second,
             rules,
         )
@@ -354,8 +366,9 @@ async fn a_pending_read_interrupted_by_deadline_stops_at_deadline_without_waitin
         .expect_err("stalled read interrupted by deadline must return Err")
     );
     let elapsed = start.elapsed();
+    assert_eq!(reads, 2);
     assert!(
-        elapsed < Duration::from_millis(500),
+        elapsed < Duration::from_secs(1),
         "deadline interrupted a pending read but settle waited {elapsed:?} past deadline: {error}"
     );
     assert!(
@@ -478,4 +491,30 @@ expect: [{ answers: { of: one, status: 200 } }]
         error,
         "the rules could not read the cell's spec: its final spec file was not loaded"
     );
+}
+
+#[tokio::test]
+async fn a_normal_in_flight_read_breaking_a_rule_at_the_deadline_returns_its_findings() {
+    let breaking = vec![sample(HELD, &[("admission", "gate")], 1.0)];
+    let deadline = Notify::new();
+    let mut reads = 0;
+    let read = || {
+        reads += 1;
+        let second = reads > 1;
+        let page = breaking.clone();
+        let deadline = &deadline;
+        async move {
+            if second {
+                deadline.notify_one();
+                yield_now().await;
+            }
+            Ok(page)
+        }
+    };
+    let rules = |page: &Vec<Sample>| nothing_held(page, &[]);
+    let findings = settle(deadline.notified(), read, rules)
+        .await
+        .expect("normal-speed in-flight read still breaking a rule must return its findings");
+    assert_eq!(findings, nothing_held(&breaking, &[]));
+    assert_eq!(reads, 2);
 }

@@ -58,11 +58,14 @@ async fn until_reads(
     let within = Duration::from_millis(within_ms);
     let deadline = Instant::now() + within;
     let mut observed = false;
-    // The step's time bounds every read and every pause: a report read
-    // after it does not end the wait.
+    // Until one timely read completes, the step's time bounds the observation
+    // too. Once a mismatch is observed in time, later reads run up to
+    // `OBSERVATION_TIMEOUT` and are judged by when they end, so a report read
+    // after the step's time does not pass the wait.
     let last = loop {
         let read = observe(
             open,
+            (!observed).then_some(deadline),
             "reading the gateway's worker list",
             bed.load_read(client, &worker),
         )
@@ -109,6 +112,7 @@ async fn until_reads(
 
 async fn read_page(
     open: &mut JoinSet<Result<(), Failure>>,
+    step_deadline: Option<Instant>,
     client: &Client,
     bed: &Bed,
     of: Option<&str>,
@@ -116,6 +120,7 @@ async fn read_page(
     let url = bed.metrics_page(of).map_err(Failure::Harness)?;
     let page = observe(
         open,
+        step_deadline,
         "reading the metrics page",
         http::get_text(client, url),
     )
@@ -160,7 +165,19 @@ async fn until_metric(
             }
             let mut mismatch = None;
             for name in &gateways {
-                let page = read_page(open, client, bed, Some(name)).await?;
+                if Instant::now() >= deadline {
+                    return Err(Failure::Harness(anyhow!(
+                        "the sweep across gateways did not finish within {within_ms} ms"
+                    )));
+                }
+                let page = read_page(
+                    open,
+                    (!observed).then_some(deadline),
+                    client,
+                    bed,
+                    Some(name),
+                )
+                .await?;
                 if let Some(finding) = metrics::series(want, &page, &|text| fill(text, None, bed)) {
                     mismatch = Some(format!("`{name}`: {finding}"));
                     break;
@@ -168,7 +185,7 @@ async fn until_metric(
             }
             mismatch
         } else {
-            let page = read_page(open, client, bed, of).await?;
+            let page = read_page(open, (!observed).then_some(deadline), client, bed, of).await?;
             // A page renders the held gauge before the counts, so the page
             // that first counts the requests held may show them in no queue
             // yet: the condition is read on later pages alone.

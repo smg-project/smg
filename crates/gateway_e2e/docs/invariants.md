@@ -3,7 +3,7 @@
 A cell checks what it expects. The rules below hold for every cell, whatever it expects.
 The harness reads them once the script has ended and its open requests with it.
 The script ends a request still open by cutting it, and the gateway ends it a moment later.
-So the harness reads the page until no rule on it breaks, for 5 s at most, the reads included.
+So the harness reads the page until no rule on it breaks, for 5 s at most, plus up to 250 ms for a read already in flight.
 What still breaks a rule then is the finding.
 Each finding names its rule and its numbers: "nothing held at rest" gives one for each row that breaks it.
 A rule that cannot be read, such as a metric missing from the page, is a finding too.

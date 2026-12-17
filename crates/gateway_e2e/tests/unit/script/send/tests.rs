@@ -1,3 +1,8 @@
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
+
 use tokio::time::timeout;
 
 use super::*;
@@ -319,8 +324,13 @@ async fn until_counted_handles_boundary_reads_and_late_matches_after_open_joins(
     let client = http::client().unwrap();
 
     // 1. A healthy worker-count read crossing the deadline after a timely mismatch stays Behavior.
-    let slow_zero = writing(|_| {
-        std::thread::sleep(Duration::from_millis(8));
+    let count_reads = Arc::new(AtomicUsize::new(0));
+    let seen_reads = Arc::clone(&count_reads);
+    let slow_zero = writing(move |read| {
+        seen_reads.fetch_add(1, Ordering::SeqCst);
+        if read > 0 {
+            std::thread::sleep(Duration::from_millis(120));
+        }
         let body = json!({ "workers": [{ "worker": "http:7002", "requests": 0 }] }).to_string();
         format!(
             "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
@@ -343,10 +353,14 @@ async fn until_counted_handles_boundary_reads_and_late_matches_after_open_joins(
         None,
         1,
         1,
-        Duration::from_millis(62),
+        Duration::from_millis(120),
     )
     .await
     .unwrap_err();
+    assert!(
+        count_reads.load(Ordering::SeqCst) >= 2,
+        "expected a second worker-count read crossing the deadline"
+    );
     assert!(
         matches!(err, Failure::Behavior(_)),
         "healthy count read crossing deadline after mismatch must stay Behavior, got: {err:?}"

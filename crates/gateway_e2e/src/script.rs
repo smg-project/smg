@@ -330,16 +330,45 @@ async fn beside_open<T>(
 }
 
 /// Runs one observation read beside open requests, bounded by an absolute
-/// [`OBSERVATION_TIMEOUT`] cutoff from when the observation starts. Transport
-/// errors and stalled observations are classified as harness failures.
+/// [`OBSERVATION_TIMEOUT`] cutoff from when the observation starts (and by
+/// `step_deadline` when no timely observation exists yet). Transport errors and
+/// stalled or deadline-expired observations are classified as harness failures.
 async fn observe<T>(
     open: &mut JoinSet<Result<(), Failure>>,
+    step_deadline: Option<Instant>,
     what: &str,
     work: impl Future<Output = Result<T>>,
 ) -> Result<T, Failure> {
-    let cutoff = Instant::now() + OBSERVATION_TIMEOUT;
-    match beside_open(open, timeout_at(cutoff, work)).await? {
-        Ok(result) => result.map_err(Failure::Harness),
+    let now = Instant::now();
+    let per_read = now + OBSERVATION_TIMEOUT;
+    let (cutoff, bounded_by_step) = match step_deadline {
+        Some(deadline) => {
+            if now >= deadline {
+                return Err(Failure::Harness(anyhow!(
+                    "{what} had no time left before the step deadline"
+                )));
+            }
+            if deadline < per_read {
+                (deadline, true)
+            } else {
+                (per_read, false)
+            }
+        }
+        None => (per_read, false),
+    };
+    match timeout_at(cutoff, beside_open(open, work)).await {
+        Ok(Ok(result)) => result.map_err(Failure::Harness),
+        Ok(Err(Failure::Behavior(_)))
+            if step_deadline.is_some_and(|deadline| Instant::now() >= deadline) =>
+        {
+            Err(Failure::Harness(anyhow!(
+                "{what} did not answer before the step deadline"
+            )))
+        }
+        Ok(Err(failure)) => Err(failure),
+        Err(_) if bounded_by_step => Err(Failure::Harness(anyhow!(
+            "{what} did not answer before the step deadline"
+        ))),
         Err(_) => Err(Failure::Harness(anyhow!(
             "{what} did not answer within {OBSERVATION_TIMEOUT:?}"
         ))),

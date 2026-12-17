@@ -65,6 +65,7 @@ async fn wait_for_change(
         let url = bed.metrics_page(None).map_err(Failure::Harness)?;
         let page = observe(
             open,
+            (!observed).then_some(deadline),
             "reading the metrics page",
             http::get_text(client, url),
         )
