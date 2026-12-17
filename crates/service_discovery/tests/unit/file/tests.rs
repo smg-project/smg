@@ -708,3 +708,58 @@ fn warnings_in_a_manifest_are_read_past() {
     .unwrap();
     assert_eq!(workers.len(), 1);
 }
+
+#[test]
+fn export_manifest_preserves_operator_bootstrap_port_label_without_pinning_discovered() {
+    use smg_worker::{
+        identity::basic::{worker_to_info, Worker},
+        test_support::BasicWorkerBuilder,
+    };
+
+    let mut discovered_only_map = HashMap::new();
+    discovered_only_map.insert(
+        "disaggregation_bootstrap_port".to_string(),
+        "8999".to_string(),
+    );
+    let discovered_only: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://10.0.0.40:8000")
+            .worker_type(WorkerType::Prefill)
+            .label("disaggregation_bootstrap_port", "8999")
+            .discovered_labels(discovered_only_map.clone())
+            .build(),
+    );
+    let operator_override: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://10.0.0.41:8000")
+            .worker_type(WorkerType::Prefill)
+            .label("disaggregation_bootstrap_port", "9100")
+            .discovered_labels(discovered_only_map)
+            .build(),
+    );
+    let static_label: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://10.0.0.42:8000")
+            .worker_type(WorkerType::Prefill)
+            .label("disaggregation_bootstrap_port", "9200")
+            .build(),
+    );
+
+    let fleet = [
+        worker_to_info(&discovered_only),
+        worker_to_info(&operator_override),
+        worker_to_info(&static_label),
+    ];
+    let exported = export_manifest(&fleet);
+    let text = serde_json::to_string(&exported).unwrap();
+    let parsed = parse(&text, Roles::PrefillDecode).unwrap();
+    let ports: Vec<_> = parsed
+        .iter()
+        .map(|w| (w.endpoint.render(), w.bootstrap_port))
+        .collect();
+    assert_eq!(
+        ports,
+        [
+            ("http://10.0.0.40:8000".to_string(), None),
+            ("http://10.0.0.41:8000".to_string(), Some(9100)),
+            ("http://10.0.0.42:8000".to_string(), Some(9200)),
+        ]
+    );
+}

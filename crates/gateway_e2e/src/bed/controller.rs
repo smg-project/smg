@@ -14,6 +14,16 @@ use crate::{cell::SPEC_FILE, files};
 /// controller's file discovery reads.
 const WORKERS_FILE: &str = "workers.json";
 
+/// The leading controller replica of a bed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Controller {
+    pub(super) name: String,
+    /// The address the gateways dial the controller at.
+    pub(super) address: String,
+    /// The address of the controller's metrics page.
+    pub(super) metrics: String,
+}
+
 impl Bed {
     /// Starts the controller replica at `place` with the cell's spec and a
     /// manifest of the workers that have started, and waits by `deadline`
@@ -32,8 +42,12 @@ impl Bed {
         let program =
             (self.paths.controller.as_deref()).context("no controller program is named")?;
         let command = controller_command(program, &dir, place);
-        self.spawn(place.name.clone(), command, &dir)?;
-        self.controller = Some(format!("{HOST}:{}", place.gateway_port));
+        self.spawn(place.name.clone(), command, &dir).await?;
+        self.controller = Some(Controller {
+            name: place.name.clone(),
+            address: format!("{HOST}:{}", place.gateway_port),
+            metrics: format!("http://{HOST}:{}/metrics", place.admin_port),
+        });
         let readiness = format!("http://{HOST}:{}/readiness", place.admin_port);
         self.until_ready(&client, &readiness, deadline, |_| true)
             .await

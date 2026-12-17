@@ -71,7 +71,7 @@ pub(crate) fn join_segments(segments: &[PromptSegment]) -> String {
 /// the Jinja templates put on an optional field (`if response_format:`):
 /// `null`, `false`, zero and an empty string, array or object are all
 /// nothing.
-fn truthy(value: &Value) -> bool {
+pub(crate) fn truthy(value: &Value) -> bool {
     match value {
         Value::Null => false,
         Value::Bool(value) => *value,

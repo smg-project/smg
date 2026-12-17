@@ -110,8 +110,8 @@ use pattern::Pattern;
 use sentencepiece::{CharSymbols, Marker, WORD_MARKER};
 pub(crate) use short_pieces::ShortVocab;
 use short_pieces::{
-    Entry, ShortPieceKey, ShortPieceTable, Vacancy, INLINE_IDS, MIN_SLOTS, SHORT_PIECE_MAX_BYTES,
-    THREAD_BACKING_SLOTS,
+    Entry, ShortPieceKey, ShortPieceTable, Vacancy, WindowKey, INLINE_IDS, MIN_SLOTS,
+    SHORT_PIECE_MAX_BYTES, THREAD_BACKING_SLOTS,
 };
 use wide_pieces::{WideKey, WidePieceTable};
 
@@ -820,15 +820,26 @@ struct PieceCache {
 
 /// In test builds, which walk asks by the folded key read and compare: the
 /// walk running on this thread (tagged by [`Walks::enter`]) and, by walk,
-/// the units it took, the keys read by `ShortPieceKey::at_folded` or
-/// `ShortPieceKey::in_window`, and the compares `Entry::holds` made (in
-/// `ShortPieceTable::probe_folded`).
+/// the units it took, the keys read by `ShortPieceKey::at_folded`,
+/// `ShortPieceKey::in_window`, or `ShortPieceKey::in_window_split`, the
+/// per-arm classifications (`Hit`, `Long`, `Edge`) of
+/// `ShortPieceKey::in_window_split`, the four `chain::Scanner` loop entries
+/// (`pieces_by_blocks` and `pieces_as`, per `WORDS`), and the compares
+/// `Entry::holds` made (in `ShortPieceTable::probe_folded`).
 #[cfg(test)]
 #[derive(Clone, Copy, Debug)]
 struct Walks {
     walk: usize,
     units: [usize; Walks::COUNT],
     folded_reads: [usize; Walks::COUNT],
+    split_reads: [usize; Walks::COUNT],
+    split_hits: [usize; Walks::COUNT],
+    split_longs: [usize; Walks::COUNT],
+    split_edges: [usize; Walks::COUNT],
+    chain_block_words: usize,
+    chain_block_non_words: usize,
+    chain_as_words: usize,
+    chain_as_non_words: usize,
     folded_compares: [usize; Walks::COUNT],
 }
 
@@ -854,6 +865,14 @@ impl Walks {
         walk: Self::NONE,
         units: [0; Self::COUNT],
         folded_reads: [0; Self::COUNT],
+        split_reads: [0; Self::COUNT],
+        split_hits: [0; Self::COUNT],
+        split_longs: [0; Self::COUNT],
+        split_edges: [0; Self::COUNT],
+        chain_block_words: 0,
+        chain_block_non_words: 0,
+        chain_as_words: 0,
+        chain_as_non_words: 0,
         folded_compares: [0; Self::COUNT],
     };
 
@@ -887,10 +906,47 @@ impl Walks {
         WalkTag(before)
     }
 
-    /// Counts a key read by `ShortPieceKey::at_folded` or
-    /// `ShortPieceKey::in_window` for the walk running.
+    /// Counts a key read by `ShortPieceKey::at_folded`,
+    /// `ShortPieceKey::in_window`, or `ShortPieceKey::in_window_split` for the
+    /// walk running.
     fn count_folded_read() {
         Self::update(|walks| walks.folded_reads[walks.walk] += 1);
+    }
+
+    /// Counts a key classification by `ShortPieceKey::in_window_split` and
+    /// which [`WindowKey`] arm it returned for the walk running.
+    fn count_split_arm(arm: WindowKey) {
+        Self::update(|walks| {
+            walks.split_reads[walks.walk] += 1;
+            match arm {
+                WindowKey::Hit(_) => walks.split_hits[walks.walk] += 1,
+                WindowKey::Long => walks.split_longs[walks.walk] += 1,
+                WindowKey::Edge => walks.split_edges[walks.walk] += 1,
+            }
+        });
+    }
+
+    /// Counts a `chain::Scanner::pieces_by_blocks::<WORDS>` entry on this
+    /// thread.
+    fn count_chain_by_blocks(words: bool) {
+        Self::update(|walks| {
+            if words {
+                walks.chain_block_words += 1;
+            } else {
+                walks.chain_block_non_words += 1;
+            }
+        });
+    }
+
+    /// Counts a `chain::Scanner::pieces_as::<WORDS>` entry on this thread.
+    fn count_chain_as(words: bool) {
+        Self::update(|walks| {
+            if words {
+                walks.chain_as_words += 1;
+            } else {
+                walks.chain_as_non_words += 1;
+            }
+        });
     }
 
     /// Counts a compare by `Entry::holds` for the walk running.
@@ -4522,8 +4578,10 @@ impl NativeEncoder {
                 // ends (the template's match, the block pass's cut): out of
                 // line it costs 16.5 to 18.2 of a token's 155 to 177
                 // instructions. Only its hit is compiled in; a miss is a call
-                // (`tokenize_piece_in_place`): with the whole probe there the
-                // walk kept less of its state in registers around a hit. The
+                // (`tokenize_piece_in_place` on the block-words walk,
+                // `tokenize_piece_in_place_split` on the other chain walks):
+                // with the whole probe there the walk kept less of its state in
+                // registers around a hit. The
                 // closure is `move` for `model`, an `Option<&ModelWrapper>`:
                 // without `move` it would hold a pointer to that option,
                 // while `self`, `text` and the reborrowed buffers are held
@@ -4534,23 +4592,42 @@ impl NativeEncoder {
                 let _walk = Walks::enter(Walks::CHAIN);
                 let (mapped, ids, cache) = (&mut *mapped, &mut *ids, &mut *cache);
                 let fallback = &mut fallback;
-                chain.pieces(
-                    text,
-                    words,
-                    #[inline(always)]
-                    move |start, end| {
-                        if let Err(declined) = self.tokenize_piece_in_place(
-                            model,
-                            text,
-                            start..end,
-                            mapped,
-                            ids,
-                            cache,
-                        ) {
-                            *fallback = Some(declined);
-                        }
-                    },
-                );
+                if words && chain.by_blocks(text, true) {
+                    chain.pieces_block_words(
+                        text,
+                        #[inline(always)]
+                        move |start, end| {
+                            if let Err(declined) = self.tokenize_piece_in_place(
+                                model,
+                                text,
+                                start..end,
+                                mapped,
+                                ids,
+                                cache,
+                            ) {
+                                *fallback = Some(declined);
+                            }
+                        },
+                    );
+                } else {
+                    chain.pieces_other(
+                        text,
+                        words,
+                        #[inline(always)]
+                        move |start, end| {
+                            if let Err(declined) = self.tokenize_piece_in_place_split(
+                                model,
+                                text,
+                                start..end,
+                                mapped,
+                                ids,
+                                cache,
+                            ) {
+                                *fallback = Some(declined);
+                            }
+                        },
+                    );
+                }
             }
             (None, [stage], None)
                 if matches!(stage.pieces.walk(), Walk::Apart { matches: true, .. }) =>
@@ -5229,11 +5306,12 @@ impl NativeEncoder {
     /// of a mask. [`Self::encode_single_stage`] and the uncased block walk
     /// ([`Self::tokenize_piece_at_by`]) call it, and the uncased walk that
     /// asks ahead reads its keys by [`ShortPieceKey::at_folded`]. The chain's
-    /// inline loop reads by [`ShortPieceKey::in_window`] and probes by
-    /// [`ShortPieceTable::lookup_inline`], both folded; a long sentencepiece
-    /// unit's loop reads by [`ShortPieceKey::in_window`] and probes by
-    /// [`ShortPieceTable::lookup`] (the masked compare); the cased block walk
-    /// keeps [`ShortPieceKey::at`] and the masked compare. It and
+    /// block-words loop reads by [`ShortPieceKey::in_window`] and its template
+    /// and non-word loops read by [`ShortPieceKey::in_window_split`], both
+    /// probing by [`ShortPieceTable::lookup_inline`] (folded); a long
+    /// sentencepiece unit's loop reads by [`ShortPieceKey::in_window`] and
+    /// probes by [`ShortPieceTable::lookup`] (the masked compare); the cased
+    /// block walk keeps [`ShortPieceKey::at`] and the masked compare. It and
     /// [`Self::tokenize_piece_at`] are two bodies, not one generic over the
     /// forms: written as one, the uncased block walk ran more instructions
     /// a token on short warm texts (counted).
@@ -5294,7 +5372,42 @@ impl NativeEncoder {
         }
     }
 
-    /// The rest of [`Self::tokenize_piece_in_place`], for a short piece its
+    /// [`Self::tokenize_piece_in_place`] via [`ShortPieceKey::in_window_split`]
+    /// for the chain's template and non-word loops: keeps the slow-path call
+    /// out of the window check's fall-through so non-ASCII template prose and
+    /// short units avoid spilling loop registers, while the block-words loop
+    /// keeps [`Self::tokenize_piece_in_place`].
+    #[inline(always)]
+    fn tokenize_piece_in_place_split(
+        &self,
+        model: Option<&ModelWrapper>,
+        text: &str,
+        piece: Range<usize>,
+        mapped: &mut String,
+        ids: &mut Vec<u32>,
+        cache: &mut PieceCache,
+    ) -> Result<(), Fallback> {
+        let bytes = text.as_bytes();
+        match ShortPieceKey::in_window_split(bytes, piece.start, piece.end) {
+            WindowKey::Hit(key) => match cache.packed.lookup_inline(key, ids) {
+                Ok(()) => Ok(()),
+                Err(Some(vacancy)) if self.seeded(vacancy, ids, cache) => Ok(()),
+                Err(missed) => {
+                    let unseeded = missed.is_some();
+                    self.tokenize_missed_piece(model, text, piece, unseeded, mapped, ids, cache)
+                }
+            },
+            WindowKey::Long => {
+                self.tokenize_piece_slow(model, &bytes[piece], None, mapped, ids, cache)
+            }
+            WindowKey::Edge => {
+                self.tokenize_missed_piece(model, text, piece, false, mapped, ids, cache)
+            }
+        }
+    }
+
+    /// The rest of [`Self::tokenize_piece_in_place`] and
+    /// [`Self::tokenize_piece_in_place_split`], for a short piece its
     /// loop did not answer. `unseeded` is a miss the seed's call did not
     /// answer either: it goes to the slow path from its vacancy, found by a
     /// second probe, since a loop that kept the vacancy across the seed's

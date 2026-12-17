@@ -5,6 +5,11 @@
 apiVersion: smg.policy/v1
 view:
   headers: [x-session-id, x-ring]
+admissions:
+  worker_load:
+    load_limits:
+      single:
+        - { limit: 8, metrics: [{ name: load.queued }] }
 profiles:
   ring:
     filter: [healthy, not-overloaded]
@@ -22,7 +27,9 @@ sessions:
 bindings:
   - match: { model: "*", header: { name: x-ring, values: [steered] } }
     profile: steered
+    admission: worker_load
     sessions: sticky
   - match: { model: "*" }
     profile: ring
+    admission: worker_load
     sessions: sticky

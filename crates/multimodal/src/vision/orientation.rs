@@ -1,24 +1,21 @@
-//! Applying an image's orientation tag (the EXIF orientation the decoders
-//! report) to decoded RGB8 pixels: the eight transforms with the geometry of
-//! `DynamicImage::apply_orientation`, as tile transposes and row reversals on
-//! the vector unit (AArch64 and x86-64) and plain loops elsewhere. Pure
-//! permutations of the pixels, so every path writes the same bytes; images of
-//! other types take the `image` crate's own transform.
+//! Applying an image's orientation tag (the EXIF orientation the decoders report) to decoded
+//! RGB8 pixels: the eight transforms with the geometry of `DynamicImage::apply_orientation`,
+//! as tile transposes and row reversals on the vector unit (AArch64 and x86-64) and plain
+//! loops elsewhere. Pure permutations of the pixels, so every path writes the same bytes;
+//! images of other types take the `image` crate's own transform.
 //!
-//! The turned pixels go into a buffer of the pool the decoders take theirs
-//! from (`buffer_pool`): a permutation writes every byte of its output, so the
-//! buffer need not arrive zeroed, and a zeroed allocation of a photo's size
-//! is fresh pages on every request. The source's buffer returns to the pool
-//! here, because the frame only ever holds the turned image.
+//! The turned pixels go into a buffer of the pool the decoders take theirs from
+//! (`buffer_pool`): a permutation writes every byte of its output, so the buffer need not
+//! arrive zeroed, and a zeroed allocation of a photo's size is fresh pages on every request.
+//! The source's buffer returns to the pool here, because the frame only ever holds the turned
+//! image.
 //!
-//! The AArch64 path is the module's only use of `core::arch` vector loads and
-//! stores, hence the local override of the workspace-wide
-//! `unsafe_code = "deny"`; every pointer it forms comes from an exact-size
-//! slice (a 48-byte run), so a wrong length or offset is a bounds check,
-//! never an out-of-bounds vector access. The x86-64 path carries no `unsafe`:
-//! `multiversion` selects its AVX2 clones at the first call, and every vector
-//! word enters and leaves them through a `bytemuck` cast of an exact-size
-//! byte array.
+//! The AArch64 path is the module's only use of `core::arch` vector loads and stores, hence
+//! the local override of the workspace-wide `unsafe_code = "deny"`; every pointer it forms
+//! comes from an exact-size slice (a 48-byte run), so a wrong length or offset is a bounds
+//! check, never an out-of-bounds vector access. The x86-64 path carries no `unsafe`:
+//! `multiversion` selects its AVX2 clones at the first call, and every vector word enters and
+//! leaves them through a `bytemuck` cast of an exact-size byte array.
 #![cfg_attr(target_arch = "aarch64", allow(unsafe_code))]
 
 use image::{metadata::Orientation, DynamicImage, RgbImage};
@@ -38,10 +35,9 @@ pub(crate) fn oriented(image: DynamicImage, orientation: Orientation) -> Dynamic
             DynamicImage::ImageRgb8(turned)
         }
         mut other => {
-            // A quarter turn builds a new image where `apply_orientation`
-            // would free the one it replaces: it is taken here, so that the
-            // decoder's buffer goes back to the pool. The rest of the
-            // orientation moves the pixels where they are.
+            // A quarter turn builds a new image where `apply_orientation` would free the one it
+            // replaces: it is taken here, so the decoder's buffer goes back to the pool. The
+            // other orientations move the pixels where they are.
             let (quarter, rest) = match orientation {
                 Orientation::Rotate90 => (Some(other.rotate90()), Orientation::NoTransforms),
                 Orientation::Rotate270 => (Some(other.rotate270()), Orientation::NoTransforms),
@@ -321,11 +317,10 @@ mod neon {
 
     use super::Transpose;
 
-    /// The pixels of `row` in reverse order into `out_row` (cut to `row`'s
-    /// length): sixteen pixels per de-interleaving load, each plane reversed,
-    /// stored into the mirrored 48-byte chunk of the destination; the
-    /// remainder (the source's tail, the destination's head) pixel by pixel.
-    /// Every pointer comes from a 48-byte chunk of a slice, so a short
+    /// The pixels of `row` in reverse order into `out_row` (cut to `row`'s length): sixteen
+    /// pixels per de-interleaving load, each plane reversed, stored into the mirrored 48-byte
+    /// chunk of the destination; the remainder (the source's tail, the destination's head)
+    /// pixel by pixel. Every pointer comes from a 48-byte chunk of a slice, so a short
     /// `out_row` is a bounds-check panic, not an out-of-bounds store.
     #[target_feature(enable = "neon")]
     pub(super) fn reverse_pixels(row: &[u8], out_row: &mut [u8]) {
@@ -437,17 +432,15 @@ mod neon {
     }
 }
 
-/// The x86-64 path: a row's pixels reversed with three byte shuffles per
-/// word, and a 16 x 16 pixel tile transposed as 4 x 4 blocks of 32-bit
-/// lanes, each pixel widened to four bytes on the way in and narrowed on the
-/// way out. `multiversion` compiles each entry with AVX2 and
-/// without and selects the clone at the first call; the clone without AVX2
-/// is the plain loop, reached only through a call built without the
-/// detection, which none is. No `unsafe`: the words move through `bytemuck`
-/// casts of exact-size arrays.
+/// The x86-64 path: a row's pixels reversed with three byte shuffles per word, and a 16 x 16
+/// pixel tile transposed as 4 x 4 blocks of 32-bit lanes, each pixel widened to four bytes on
+/// the way in and narrowed on the way out. `multiversion` compiles each entry with AVX2 and
+/// without and selects the clone at the first call; the clone without AVX2 is the plain loop,
+/// reached only through a call built without the detection, which none is. No `unsafe`: the
+/// words move through `bytemuck` casts of exact-size arrays.
 ///
-/// A build with AVX2 on for all of its code runs the plain loop and calls no
-/// kernel: `kernel_or_plain!` says why.
+/// A build with AVX2 on for all of its code runs the plain loop and calls no kernel:
+/// `kernel_or_plain!` says why.
 #[cfg(target_arch = "x86_64")]
 #[cfg_attr(
     target_feature = "avx2",
@@ -661,12 +654,11 @@ mod avx2 {
         ]
     }
 
-    /// The source rows are loaded in the order the destination columns take
-    /// and widened to four-byte pixels into one stack scratch; each group of
-    /// four destination rows is then transposed from the scratch as four
-    /// 4 x 4 blocks of 32-bit lanes and narrowed back to packed bytes
-    /// straight from the registers into its destination rows. Every run is a
-    /// 48-byte slice (a wrong origin is a bounds check).
+    /// The source rows are loaded in the order the destination columns take and widened to
+    /// four-byte pixels into one stack scratch; each group of four destination rows is then
+    /// transposed from the scratch as four 4 x 4 blocks of 32-bit lanes and narrowed straight
+    /// from the registers into its destination rows. Every run is a 48-byte slice (a wrong
+    /// origin is a bounds check).
     #[target_feature(enable = "avx2")]
     fn transpose_tile_avx2(
         src: &[u8],
@@ -784,9 +776,8 @@ mod tests {
         }
     }
 
-    /// Rows of every length from 0 to 40 pixels (whole vectors and every
-    /// remainder) reversed by the dispatching path and by the plain loop:
-    /// the same bytes.
+    /// Rows of 0 to 40 pixels (whole vectors and every remainder) reverse to the same bytes by
+    /// the dispatching path and by the plain loop.
     #[test]
     fn every_row_length_reverses_like_the_plain_loop() {
         for n in 0..=40 {
@@ -808,10 +799,8 @@ mod tests {
         assert!(actual.as_bytes() == expected.as_bytes());
     }
 
-    /// A quarter turn of a layout other than RGB builds a new image: the
-    /// pixels are `apply_orientation`'s and the source's buffer is idle in
-    /// the pool again. A turn that moves the pixels in place keeps its
-    /// buffer.
+    /// A quarter turn of a non-RGB layout builds a new image with `apply_orientation`'s pixels
+    /// and the source's buffer idle in the pool; a turn in place keeps its buffer.
     #[test]
     fn a_quarter_turn_of_another_layout_returns_the_decoders_buffer() {
         static POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
@@ -834,12 +823,10 @@ mod tests {
         });
     }
 
-    /// A frame the size of a decoded photo, above the pool's floor, where a
-    /// taken buffer arrives holding the debug sentinel, and one pixel past a
-    /// whole tile on each axis, so the tiles, the border blocks and the row
-    /// tails all write into it: every turn still writes the pixels
-    /// `apply_orientation` produces, its output is a pool buffer and the
-    /// source's buffer is idle in the pool again.
+    /// A photo-sized frame (above the pool's floor, where a taken buffer holds the debug
+    /// sentinel), one pixel past a whole tile on each axis so tiles, border blocks and row
+    /// tails all write into it: every turn writes `apply_orientation`'s pixels, its output is
+    /// a pool buffer and the source's buffer is idle in the pool again.
     #[test]
     fn a_photo_sized_frame_turns_inside_the_pool() {
         static POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
