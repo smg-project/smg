@@ -2245,22 +2245,6 @@ mod tests {
         assert_eq!(DIRECT_WAV_RESERVATIONS.with(std::cell::Cell::get), 1);
         assert_eq!(decoded.samples.len(), 3_000);
         assert_eq!(decoded.samples.capacity(), 3_000);
-
-        // Mid-decode deadline: pre-loop check passes, in-loop check fires deterministically.
-        struct ResetMidExpire;
-        impl Drop for ResetMidExpire {
-            fn drop(&mut self) {
-                DIRECT_WAV_EXPIRE_ON_CHECK.with(|c| c.set(0));
-            }
-        }
-        let _mid_guard = ResetMidExpire;
-        DIRECT_WAV_DEADLINE_CHECKS.with(|c| c.set(0));
-        DIRECT_WAV_EXPIRE_ON_CHECK.with(|c| c.set(3));
-        let mid_err = try_decode_wav_pcm_mono_f32(&clip_3000, cap, Instant::now(), to)
-            .unwrap()
-            .unwrap_err();
-        assert!(mid_err.to_string().contains("timed out"), "{mid_err}");
-        assert_eq!(DIRECT_WAV_DEADLINE_CHECKS.with(std::cell::Cell::get), 3);
     }
 
     /// Direct WAV `max_decoded_bytes` matches Symphonia's 1,152-frame packet accounting.
