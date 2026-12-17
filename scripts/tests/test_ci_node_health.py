@@ -876,6 +876,36 @@ def test_refused_snapshot_alerts_and_leaves_the_failed_runner_issue_alone(mod, s
     assert not any(op.number == 99 for op in ops)
 
 
+@pytest.mark.parametrize("pools", [LEGACY_POOLS, None], ids=["old trigger", "no snapshot"])
+def test_main_leaves_the_failed_runner_issue_open_without_a_ten_pool_snapshot(
+    mod, monkeypatch, pools
+):
+    ops = []
+    monkeypatch.setattr(mod, "apply_ops", lambda gh, planned, dry_run: ops.extend(planned))
+    if pools:
+        snapshot = _runner_snapshot(_clean_pools(pools), datetime.now(UTC))
+        monkeypatch.setenv("RUNNER_FAILURES_JSON", snapshot)
+    else:
+        monkeypatch.delenv("RUNNER_FAILURES_JSON", raising=False)
+    first = datetime.now(UTC) - timedelta(hours=5)
+    issue = _issue(mod, 99, "runner_failed", first, first, nodes=["smg-org-review"])
+    monkeypatch.setattr(mod, "Prom", lambda *a, **k: FakeProm({}))
+    monkeypatch.setattr(
+        mod,
+        "GitHub",
+        lambda *a, **k: FakeGitHub(
+            {
+                "actions/runs": {"workflow_runs": []},
+                **NO_ACTIVE_RUNS,
+                **NO_ISSUES,
+                "issues?state=open": [issue],
+            }
+        ),
+    )
+    assert mod.main(["--dry-run", "--repo", "x/y"]) == (1 if pools else 0)
+    assert not any(op.number == 99 for op in ops)
+
+
 @pytest.mark.parametrize("github_summary", [False, True])
 def test_main_includes_failed_runner_snapshot_in_issue_operations(
     mod, monkeypatch, capsys, tmp_path, github_summary
