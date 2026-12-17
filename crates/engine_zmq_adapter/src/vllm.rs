@@ -27,6 +27,7 @@ use engine_zmq_client::{
     },
 };
 use futures::Stream;
+use regex::Regex;
 use smg_grpc_client::vllm_proto as vllm;
 
 use crate::{
@@ -190,6 +191,55 @@ impl finish::Parts for VllmGenerateStream {
     }
 }
 
+/// How vLLM's scheduler words a grammar it failed to compile (`RequestError` "validation_error").
+const COMPILE_FAILURE_PREFIX: &str = "Invalid structured outputs: ";
+
+/// A failed compile's `validation_error` is a refused constraint; any other is `InvalidArgument`.
+/// The prefix with nothing after it is a failed compile too, its trailing space trimmed or not
+/// (defensive: vLLM's wire keeps the space; only its HTTP frontend's `sanitize_message` trims it).
+/// vLLM words every exception of the compile so, a worker-local one too: that is refused as the
+/// request's, not replayed elsewhere, as the prefix cannot tell the two apart.
+fn validation_error_status(message: &str) -> tonic::Status {
+    let refused = message.starts_with(COMPILE_FAILURE_PREFIX)
+        || message.trim_end() == COMPILE_FAILURE_PREFIX.trim_end();
+    let message = sanitize_message(message);
+    if refused {
+        let head = COMPILE_FAILURE_PREFIX.trim_end();
+        let reason = message.strip_prefix(head).unwrap_or(&message).trim_start();
+        // In words saying the grammar failed to compile, not only that the outputs were invalid.
+        let words = format!("{head} the grammar failed to compile: {reason}");
+        smg_grpc_client::constraint_refused_status(words.trim_end())
+    } else {
+        tonic::Status::invalid_argument(message)
+    }
+}
+
+/// vLLM's `sanitize_message`: memory addresses, tracebacks and file paths stripped.
+#[expect(
+    clippy::expect_used,
+    reason = "static patterns; an invalid one is a developer bug"
+)]
+fn sanitize_message(message: &str) -> String {
+    static PATTERNS: OnceLock<[(Regex, &str); 4]> = OnceLock::new();
+    let patterns = PATTERNS.get_or_init(|| {
+        [
+            (r" at 0x[0-9a-fA-F]+>", ">"),
+            (r#"\n?\s*File "[^"]+", line \d+, in \S+(\n\s+.*)?"#, ""),
+            (
+                r"/(?:home|usr|opt|var|tmp|root|lib|mnt|srv)(?:/[\w.\-]+)+",
+                "<path>",
+            ),
+            (r"(?:/[\w\-]+)+/[\w\-]+\.\w+", "<path>"),
+        ]
+        .map(|(pattern, replacement)| (Regex::new(pattern).expect("a valid pattern"), replacement))
+    });
+    let mut message = message.to_string();
+    for (pattern, replacement) in patterns {
+        message = pattern.replace_all(&message, *replacement).into_owned();
+    }
+    message.trim().to_string()
+}
+
 impl MappedGenerateStream for VllmGenerateStream {
     type Output = EngineCoreOutput;
     type Inner = EngineCoreStream;
@@ -329,15 +379,17 @@ impl MappedGenerateStream for VllmGenerateStream {
         // validation refusing the request (a grammar that does not compile, a
         // backend that is not the one it runs, or another check of that
         // validation), which every worker would refuse alike, so it ends as
-        // the caller's error with the engine's words. Any other cause keeps
-        // the engine's own report.
+        // the caller's error with the engine's words, cleaned as vLLM cleans
+        // them; a failed compile is a refused constraint (see
+        // `validation_error_status`). Any other cause keeps the engine's own
+        // report.
         if matches!(output.finish_reason, Some(EngineCoreFinishReason::Error)) {
             if let Some(cause) = output
                 .error
                 .as_deref()
                 .filter(|cause| cause.code() == VALIDATION_ERROR_CODE)
             {
-                return Err(tonic::Status::invalid_argument(cause.message()));
+                return Err(validation_error_status(cause.message()));
             }
             return Err(tonic::Status::internal(
                 "engine finished the request with an error (see engine logs)",
