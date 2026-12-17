@@ -468,6 +468,7 @@ def test_a_main_file_under_the_unit_folder_is_a_test_program_of_its_own(tmp_path
 
 
 UNBUILT = "no target of the package loads it, so cargo builds it into nothing"
+DISABLED = "a never-true cfg switches off"
 
 
 def test_a_file_under_tests_that_no_target_loads_is_a_fault(tmp_path):
@@ -515,8 +516,23 @@ def test_a_path_attribute_on_a_nested_inline_module_counts_from_its_parents_fold
     assert faults(tmp_path, files) == [f"tests/plugin/shared/said.rs: {UNBUILT}"]
 
 
-# Each way a root reaches a file, or does not: the files, and those that no target loads.
+# Each way a root reaches a file, or does not: the files, and the expected faults
+# (a bare path expects UNBUILT).
 LOADS = [
+    pytest.param(
+        {
+            "tests/plain/main.rs": '#[cfg(feature = "extra")]\nmod on;\n#[cfg(unix)]\n'
+            "mod outer {\n    mod inner;\n}\n#[cfg(debug_assertions)]\n"
+            'std::include!("cases.rs");\nmod gated;\n',
+            "tests/plain/on.rs": "",
+            "tests/plain/outer/inner.rs": "",
+            "tests/plain/cases.rs": "",
+            "tests/plain/gated.rs": '#![cfg(feature = "extra")]\nmod deep;\n',
+            "tests/plain/gated/deep.rs": "",
+        },
+        [],
+        id="a line loads its file under a cfg that can hold",
+    ),
     pytest.param(
         {
             "tests/plain/main.rs": "#[cfg(any())]\nmod off;\n#[cfg(false)]\nmod outer {\n"
@@ -527,8 +543,13 @@ LOADS = [
             "tests/plain/gated.rs": "#![cfg(any())]\nmod deep;\n",
             "tests/plain/gated/deep.rs": "",
         },
-        [],
-        id="a line loads its file whatever cfg it stands under",
+        [
+            f"tests/plain/gated.rs:1: {DISABLED} this test file: its cases run nowhere",
+            f"tests/plain/main.rs:1: {DISABLED} tests/plain/off.rs: its cases run nowhere",
+            f"tests/plain/main.rs:3: {DISABLED} tests/plain/outer/inner.rs: its cases run nowhere",
+            f"tests/plain/main.rs:7: {DISABLED} tests/plain/cases.rs: its cases run nowhere",
+        ],
+        id="a never-true cfg on a load line or at a test file's head is a fault",
     ),
     pytest.param(
         {
@@ -762,9 +783,138 @@ def test_a_module_takes_a_path_from_a_path_attribute_alone(attribute, paths, alw
     assert layout.paths_of([attribute]) == (paths, always)
 
 
-@pytest.mark.parametrize(("files", "unbuilt"), LOADS)
-def test_a_file_is_loaded_where_the_compiler_reads_it_from_a_root(tmp_path, files, unbuilt):
-    assert faults(tmp_path, files) == [f"{path}: {UNBUILT}" for path in unbuilt]
+@pytest.mark.parametrize(("files", "expected"), LOADS)
+def test_a_file_is_loaded_where_the_compiler_reads_it_from_a_root(tmp_path, files, expected):
+    want = [item if ": " in item else f"{item}: {UNBUILT}" for item in expected]
+    assert faults(tmp_path, files) == want
+
+
+NEVER_TRUE_GATES = [
+    pytest.param("#[cfg(any())]", id="any-empty"),
+    pytest.param("#[cfg(false)]", id="false"),
+    pytest.param("#[r#cfg(any())]", id="raw-cfg"),
+    pytest.param("#[cfg(all(test, any()))]", id="all-with-any-empty"),
+    pytest.param("#[cfg(all(unix, false))]", id="all-with-false"),
+    pytest.param("#[cfg(not(all()))]", id="not-all-empty"),
+    pytest.param("#[cfg(not(true))]", id="not-true"),
+    pytest.param("#[cfg(any(false, any()))]", id="any-of-never-true"),
+    pytest.param("#[cfg_attr(all(), cfg(false))]", id="cfg-attr-always-false"),
+]
+
+
+@pytest.mark.parametrize("gate", NEVER_TRUE_GATES)
+def test_a_never_true_cfg_on_mod_or_include_is_a_fault(tmp_path, gate):
+    mod_files = {
+        "tests/suite/main.rs": f"#[allow(dead_code)]\n{gate}\nmod off;\n",
+        "tests/suite/off.rs": "",
+    }
+    assert faults(tmp_path / "mod", mod_files) == [
+        f"tests/suite/main.rs:2: {DISABLED} tests/suite/off.rs: its cases run nowhere"
+    ]
+    inc_files = {
+        "tests/suite/main.rs": f'{gate}\n::core::include!("cases.rs");\n',
+        "tests/suite/cases.rs": "",
+    }
+    assert faults(tmp_path / "include", inc_files) == [
+        f"tests/suite/main.rs:1: {DISABLED} tests/suite/cases.rs: its cases run nowhere"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("head", "line"),
+    [
+        pytest.param("#![cfg(any())]\n", 1, id="inner-any-empty"),
+        pytest.param("#![cfg(false)]\n", 1, id="inner-false"),
+        pytest.param(
+            "//! doc\n#![allow(dead_code)]\n#![r#cfg(false)]\n", 3, id="after-doc-and-attr"
+        ),
+        pytest.param("#!/usr/bin/env rust\n#![cfg(any())]\n", 2, id="after-shebang"),
+    ],
+)
+def test_a_test_file_opening_with_a_never_true_inner_cfg_is_a_fault(tmp_path, head, line):
+    files = {"tests/solo.rs": f"{head}#[test]\nfn holds() {{}}\n"}
+    assert faults(tmp_path, files) == [
+        f"tests/solo.rs:{line}: {DISABLED} this test file: its cases run nowhere"
+    ]
+
+
+def test_a_never_true_inner_cfg_in_an_inline_module_or_cfg_attr_path_is_caught(tmp_path):
+    inline_files = {
+        "tests/suite/main.rs": "mod outer {\n    #![cfg(false)]\n    mod inner;\n}\n",
+        "tests/suite/outer/inner.rs": "",
+    }
+    assert faults(tmp_path / "inline", inline_files) == [
+        f"tests/suite/main.rs:2: {DISABLED} tests/suite/outer/inner.rs: its cases run nowhere"
+    ]
+    cfg_attr_files = {
+        "tests/suite/main.rs": '#[cfg_attr(any(), path = "off.rs")]\nmod real;\n',
+        "tests/suite/real.rs": "",
+        "tests/suite/off.rs": "",
+    }
+    assert faults(tmp_path / "cfg_attr", cfg_attr_files) == [f"tests/suite/off.rs: {UNBUILT}"]
+
+
+def test_a_never_true_cfg_on_a_unit_test_pointer_or_file_is_a_fault(tmp_path):
+    all_false = dict(VIEW)
+    all_false["src/view.rs"] = (
+        '#[cfg(all(test, any()))]\n#[path = "../tests/unit/view/tests.rs"]\nmod tests;\n'
+    )
+    assert faults(tmp_path / "pointer-all", all_false) == [
+        f"src/view.rs:1: {DISABLED} tests/unit/view/tests.rs: its cases run nowhere"
+    ]
+    stacked = dict(VIEW)
+    stacked["src/view.rs"] = (
+        '#[cfg(test)]\n#[cfg(false)]\n#[path = "../tests/unit/view/tests.rs"]\nmod tests;\n'
+    )
+    assert faults(tmp_path / "pointer-stacked", stacked) == [
+        f"src/view.rs:2: {DISABLED} tests/unit/view/tests.rs: its cases run nowhere"
+    ]
+    inner = dict(VIEW)
+    inner["tests/unit/view/tests.rs"] = "#![cfg(false)]\n#[test]\nfn width_is_four() {}\n"
+    assert faults(tmp_path / "unit-inner", inner) == [
+        f"tests/unit/view/tests.rs:1: {DISABLED} this test file: its cases run nowhere"
+    ]
+    child = dict(VIEW)
+    child["tests/unit/view/tests.rs"] = "#[cfg(any())]\nmod sub;\n"
+    child["tests/unit/view/sub.rs"] = "#[test]\nfn sub() {}\n"
+    assert faults(tmp_path / "unit-child", child) == [
+        f"tests/unit/view/tests.rs:1: {DISABLED} tests/unit/view/sub.rs: its cases run nowhere"
+    ]
+    dead_parent = dict(VIEW)
+    dead_parent["src/lib.rs"] = "#[cfg(any())]\nmod view;\n"
+    found = faults(tmp_path / "dead-parent", dead_parent)
+    assert found[0].startswith(f"src/view.rs:5: {COMPILES_NOTHING}"), found
+    assert found[1] == f"tests/unit/view/tests.rs: {UNNAMED}", found
+
+
+@pytest.mark.parametrize(
+    "gate",
+    [
+        "#[cfg(all())]",
+        "#[cfg(true)]",
+        "#[cfg(not(false))]",
+        "#[cfg(not(any()))]",
+        "#[cfg(any(false, test))]",
+        '#[cfg(feature = "false")]',
+        "#[cfg_attr(unix, cfg(any()))]",
+    ],
+)
+def test_a_cfg_that_can_hold_still_loads_its_test_file(tmp_path, gate):
+    files = {
+        "tests/suite/main.rs": f"{gate}\nmod kept;\n",
+        "tests/suite/kept.rs": "",
+    }
+    assert faults(tmp_path, files) == []
+
+
+def test_a_never_true_cfg_on_non_test_code_or_missing_file_is_not_a_fault(tmp_path):
+    files = {
+        "src/lib.rs": "#[cfg(any())]\nmod dead_product;\n",
+        "src/dead_product.rs": "pub fn unused() {}\n",
+        "tests/suite/main.rs": "#[cfg(any())]\nmod empty {\n    fn helper() {}\n}\n"
+        "#[cfg(false)]\nmod missing;\n",
+    }
+    assert faults(tmp_path, files) == []
 
 
 # A manifest under `tests`, and whether it makes its folder a package of its own.
