@@ -115,7 +115,8 @@ fn a_rule_that_asks_every_worker_keeps_no_word() {
     let engine = hosted(preset("passthrough"));
     assert_eq!(first_under(engine), SingleFirst::Place);
     let (_list, members) = none_ready(4);
-    let records = engine.members_of(members.lent()).records.get();
+    let own = engine.members_of(members.lent());
+    let records = own.records.get();
     let records = records.expect("a published list's records");
     for _ in 0..3 {
         assert!(!passed_over(engine, &members), "no pass");

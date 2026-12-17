@@ -159,7 +159,7 @@ impl InProcess {
         // asked first is its own word, and the road reads it there. A
         // request whose binding was found by its estimated uncached tokens
         // is placed by the count that lookup took.
-        let own = self.under(decides).for_request(request);
+        let own = self.under_in(decides, &document.1).for_request(request);
         let placed = match held {
             None => placed_under(own, request),
             Some(held) => placed_by_count(own, request, held),
@@ -244,7 +244,7 @@ impl InProcess {
     #[inline]
     pub(super) fn in_force_first<'a>(
         &self,
-        document: &InForce,
+        document: &super::super::document::AtEntry,
         lists: impl IntoIterator<Item = LentList<'a>>,
     ) -> Result<(), DecisionRefused> {
         let in_force = self.under(document);

@@ -2,13 +2,16 @@
 
 #[cfg(feature = "controller")]
 use std::sync::atomic::Ordering;
-use std::{ops::Deref, sync::Arc};
+use std::{
+    ops::Deref,
+    sync::{Arc, Weak},
+};
 
 use smg_worker::identity::basic::Worker;
 
 use super::{
     document::InForce,
-    lists::{LentList, ListCell},
+    lists::{LentList, ListCell, Members, Pins},
     request::PlaceRequest,
     InProcess, PoolMembers,
 };
@@ -29,6 +32,7 @@ pub(crate) struct Loaded<'e, 'd> {
     /// A request guard can keep this reference past the decision.
     pub(crate) object: &'e InProcess,
     pub(in crate::engine) document: &'d InForce,
+    pub(super) pins: &'d Pins,
     /// The room the request's ticket was granted, where it was.
     pub(super) reserved: Option<u64>,
 }
@@ -127,7 +131,7 @@ impl<'d> Loaded<'_, 'd> {
     }
 }
 
-impl Loaded<'_, '_> {
+impl<'d> Loaded<'_, 'd> {
     /// The list's cell retains one value per document number, even across engines.
     /// The first takes one read and comparison. Later entries need a walk from the head.
     /// On a miss for the same document, one caller fills while the others wait.
@@ -141,7 +145,10 @@ impl Loaded<'_, '_> {
     /// succeed. Hits skip the facts check. The decision entry catches the panic as a fault.
     /// Upkeep catches and counts it ([`InProcess::upkeep_faults`]).
     #[inline]
-    pub(crate) fn members_of<'a>(self, lent: LentList<'a>) -> &'a PoolMembers {
+    pub(crate) fn members_of<'a>(self, lent: LentList<'a>) -> &'a PoolMembers
+    where
+        'd: 'a,
+    {
         let number = self.document.applied;
         let members = match lent.cell.first_under(number) {
             Some(members) => members,
@@ -171,14 +178,26 @@ impl Loaded<'_, '_> {
         cell: &'a ListCell,
         facts: Option<&'a [FixedFacts]>,
         number: u64,
-    ) -> &'a PoolMembers {
+    ) -> &'a PoolMembers
+    where
+        'd: 'a,
+    {
         let lent = LentList {
             workers,
             cell,
             facts,
         };
         let spec = &self.document.spec;
-        cell.found_or_made(number, workers, || self.object.made_of(spec, lent))
+        let doc = self.document;
+        match cell.found_or_made(
+            number,
+            || Arc::downgrade(doc.alive_token()),
+            workers,
+            || self.object.made_of(spec, lent),
+        ) {
+            Members::First(members) => members,
+            Members::Later(entry) => self.pins.pin(entry),
+        }
     }
 }
 
@@ -208,13 +227,19 @@ impl InProcess {
         &self,
         spec: &AppliedSpec,
         lent: LentList<'a>,
-    ) -> Option<&'a PoolMembers> {
+    ) -> Option<Members<'a>> {
         let number = spec.held_under();
         if number == 0 {
             return None;
         }
+        let alive = || {
+            self.document
+                .load()
+                .alive_for(number)
+                .map_or_else(Weak::new, Arc::downgrade)
+        };
         let make = || self.made_of(spec, lent);
-        Some(lent.cell.found_or_made(number, lent.workers, make))
+        Some(lent.cell.found_or_made(number, alive, lent.workers, make))
     }
 }
 
@@ -234,8 +259,18 @@ impl InProcess {
     /// decision can change the document. Inside a decision use [`Loaded::members_of`]
     /// under the decision's document, including the controller's world document.
     #[inline]
-    pub(crate) fn members_of<'a>(&self, lent: LentList<'a>) -> &'a PoolMembers {
+    pub(crate) fn members_of<'a>(&self, lent: LentList<'a>) -> Members<'a> {
         let document = self.in_force();
-        self.under(&document).members_of(lent)
+        let members = lent.cell.found_or_made(
+            document.applied,
+            || Arc::downgrade(document.alive_token()),
+            lent.workers,
+            || self.made_of(&document.spec, lent),
+        );
+        debug_assert!(
+            Arc::ptr_eq(members.workers(), lent.workers),
+            "a cell is lent with the list it stands beside"
+        );
+        members
     }
 }

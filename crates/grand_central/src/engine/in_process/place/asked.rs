@@ -642,7 +642,8 @@ fn side_named(
         Some(Ok((Some((Some(held), _)), _))) => held,
         Some(Err(_)) => return false,
     };
-    target::a_side_reads(engine.under(deciding), request, taken)
+    let pins = super::super::lists::Pins::default();
+    target::a_side_reads(engine.under_in(deciding, &pins), request, taken)
 }
 
 /// For a binding found by request facts, test decode under the same profile rules as

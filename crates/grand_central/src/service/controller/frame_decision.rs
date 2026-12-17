@@ -52,6 +52,7 @@ use crate::{
         framework::{EncodeItems, EncodePlaced, NumberHolds},
         in_process::{
             self,
+            lists::Pins,
             named_worker::{self, Reached, ReachedPair},
             Asker, Loaded, PoolMembers, WorkerLists,
         },
@@ -101,12 +102,13 @@ impl FrameBuffers {
     fn deciding<'w>(
         &mut self,
         world: &'w StoreSnapshot,
+        pins: &'w Pins,
         objects: &Objects<Members>,
         frame: &Checked,
         phase: Phase,
         left: Duration,
     ) -> Option<(Loaded<'w, 'w>, &'w AppliedSpec)> {
-        let front = world.front();
+        let front = world.front_in(pins);
         if !frame.names_profile() {
             return Some((front, world.spec()));
         }
@@ -338,7 +340,8 @@ fn decide_at(
         place,
         ..
     } = *taken;
-    let under = buffers.deciding(world, objects, frame, phase, left);
+    let pins = Pins::default();
+    let under = buffers.deciding(world, &pins, objects, frame, phase, left);
     let Some((front, spec)) = under else {
         let none = Booked {
             session: Session::NONE,
@@ -949,7 +952,8 @@ fn decide_sides(
         ..
     } = *taken;
     // A pair's binding is found at its prefill, an encode request's too.
-    let under = buffers.deciding(world, objects, frame, Phase::Prefill, left);
+    let pins = Pins::default();
+    let under = buffers.deciding(world, &pins, objects, frame, Phase::Prefill, left);
     let Some((front, spec)) = under else {
         let none = PairBooked {
             said: [None; 2],
@@ -1481,7 +1485,8 @@ pub(crate) fn names_decode(
     if frame.named_worker().is_none() {
         return false;
     }
-    let under = buffers.deciding(world, objects, frame, Phase::Prefill, taken.left);
+    let pins = Pins::default();
+    let under = buffers.deciding(world, &pins, objects, frame, Phase::Prefill, taken.left);
     let Some((_, spec)) = under else {
         return false;
     };
@@ -1529,7 +1534,8 @@ pub(crate) fn decide_decode(
     // The call states its request's name again: its lease keeps none. The binding is found at the
     // pair's prefill, as at its first frame; a name it cannot take declines the call, and the
     // decode its first decision chose stands.
-    let under = buffers.deciding(world, objects, frame, Phase::Prefill, left);
+    let pins = Pins::default();
+    let under = buffers.deciding(world, &pins, objects, frame, Phase::Prefill, left);
     let Some((front, spec)) = under else {
         return Ok((declined(frame, world), (Session::NONE, 0, [None; 2])));
     };

@@ -15,7 +15,7 @@ use std::{ops::Deref, time::Instant};
 use smg_worker::load::state::LoadSnapshot;
 
 #[cfg(feature = "in-process")]
-use crate::engine::in_process::{InProcess, Loaded, SpecHandle};
+use crate::engine::in_process::{lists::Pins, InProcess, Loaded, SpecHandle};
 #[cfg(not(feature = "in-process"))]
 use crate::stages::Lifecycle;
 use crate::{document::spec::AppliedSpec, store::StaleGeneration, tracking::lease::Membership};
@@ -118,10 +118,10 @@ impl Applied {
     #[cfg(feature = "in-process")]
     #[cfg_attr(
         not(any(feature = "controller", test)),
-        expect(dead_code, reason = "a controller's deciding thread asks it")
+        expect(dead_code, reason = "a store's world asks it for a deciding thread")
     )]
-    pub(crate) fn front(&self) -> Loaded<'_, '_> {
-        self.spec.under(&self.engine)
+    pub(crate) fn front<'a>(&'a self, pins: &'a Pins) -> Loaded<'a, 'a> {
+        self.spec.under_in(&self.engine, pins)
     }
 
     #[cfg_attr(

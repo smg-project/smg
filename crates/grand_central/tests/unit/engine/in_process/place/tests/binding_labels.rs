@@ -483,7 +483,7 @@ fn a_labelled_bindings_request_is_given_back_as_it_was_made() {
         let decision = labels_road::decide(
             own,
             &mut request,
-            members,
+            &members,
             &maker,
             None,
             None,
@@ -499,7 +499,7 @@ fn a_labelled_bindings_request_is_given_back_as_it_was_made() {
         let decision = labels_road::decide(
             own,
             &mut request,
-            members,
+            &members,
             &maker,
             None,
             None,

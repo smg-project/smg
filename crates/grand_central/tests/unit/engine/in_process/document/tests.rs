@@ -56,9 +56,20 @@ impl InProcess {
     /// function of a decision by itself. The document it shows is never
     /// freed.
     pub(crate) fn loaded(&self) -> Loaded<'_, 'static> {
-        self.under(Box::leak(Box::new(self.document.load_full())))
+        let doc = Box::leak(Box::new(self.document.load_full()));
+        let pins = Box::leak(Box::new(super::Pins::default()));
+        self.under_in(doc, pins)
     }
+}
 
+impl SpecHandle {
+    pub(crate) fn under<'a>(&'a self, engine: &'a InProcess) -> Loaded<'a, 'a> {
+        let pins = Box::leak(Box::new(super::Pins::default()));
+        self.under_in(engine, pins)
+    }
+}
+
+impl InProcess {
     /// The document in force, for a case that reads it past one statement.
     /// It is never freed.
     pub(crate) fn standing_spec(&self) -> &'static AppliedSpec {

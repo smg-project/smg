@@ -156,7 +156,7 @@ impl<'a> EncodeLists<'a> {
     /// The engine's own value of each of the pair's two lists, asked of
     /// the list's cell: the prefills', the decodes'. Each lives as long as
     /// the lists do, so an admission's step may keep what it reads of them.
-    fn asked(&self, engine: Loaded<'_, '_>) -> (&'a PoolMembers, &'a PoolMembers) {
+    fn asked(&self, engine: Loaded<'_, 'a>) -> (&'a PoolMembers, &'a PoolMembers) {
         let pair = &self.pair;
         (
             engine.members_of(pair.prefill),

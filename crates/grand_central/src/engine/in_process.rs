@@ -1505,7 +1505,8 @@ impl InProcess {
         list: LentList<'_>,
         admits: impl Fn(RoutingState) -> bool + Copy,
     ) -> Option<usize> {
-        let own = self.under(&document.0);
+        let pins = lists::Pins::default();
+        let own = self.under_in(&document.0, &pins);
         own.pick_over(profile, own.members_of(list), admits)
     }
 }
@@ -1747,7 +1748,9 @@ impl InProcess {
         workers: &[Arc<dyn Worker>],
         admits: impl Fn(RoutingState) -> bool + Copy,
     ) -> Option<usize> {
-        among(self.under(&document.0).picker_of(profile)?, workers, admits)
+        let pins = lists::Pins::default();
+        let own = self.under_in(&document.0, &pins);
+        among(own.picker_of(profile)?, workers, admits)
     }
 }
 
@@ -1879,13 +1882,13 @@ impl Loaded<'_, '_> {
     }
 }
 
-impl Loaded<'_, '_> {
+impl<'d> Loaded<'_, 'd> {
     /// Make the request once and decide it whole at `now` without testing `plain`. Include any
     /// alternates drawn to spare the remote host another call. Standalone requests use one list,
     /// pairs use two at prefill with a wire check. Missing lists give no workers except for the
     /// side errors below. See [`WorkerLists`] for encode.
     ///
-    /// The host must use the spec its state came from ([`SpecHandle::under`]) to decide, file the
+    /// The host must use the spec its state came from ([`SpecHandle::under_in`]) to decide, file the
     /// pick's lease and notify stages ([`Lifecycle::on_decision_issued`]). This entry takes no
     /// lease ID and sends no issue event.
     /// Count the returned shadow after successful filing or on a shed ([`Self::count_shadow`]). A
@@ -2063,7 +2066,10 @@ impl Loaded<'_, '_> {
         asker: Option<&Asker>,
         loads: Option<&Arc<LoadSnapshot>>,
         now: Instant,
-    ) -> Result<Option<hold::Unfiled<'m>>, super::decision::Decision> {
+    ) -> Result<Option<hold::Unfiled<'m>>, super::decision::Decision>
+    where
+        'd: 'm,
+    {
         let keeps = pairs && self.document.settles;
         let word = match asker.filter(|_| keeps) {
             Some(asker) => Some(admitted::pair_unleased_keeping(
@@ -2789,7 +2795,8 @@ impl InProcess {
     ) -> Result<DecideOutcome, DecisionRefused> {
         #[cfg(test)]
         let maker = &Handed(maker);
-        let own = self.under(document);
+        let pins = lists::Pins::default();
+        let own = self.under_in(document, &pins);
         self.caught(|| {
             let mut request = own.made(maker, false, false);
             Ok(match maker.workers() {
@@ -2843,7 +2850,7 @@ impl DecisionEngine for InProcess {
             Said::Completed(_) => EventKind::Completed,
             Said::Released(..) => EventKind::Released,
         };
-        let document = self.in_force();
+        let document = self.kept_in_force();
         if held.lease.generation != document.tells_own() {
             self.told_older(&document, held, said);
         } else if match held.lease.side {

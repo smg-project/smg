@@ -29,7 +29,7 @@ use std::{mem, sync::Arc, time::Instant};
 use rustc_hash::FxHashMap;
 
 #[cfg(feature = "in-process")]
-use crate::engine::in_process::Loaded;
+use crate::engine::in_process::{lists::Pins, Loaded};
 use crate::{
     document::spec::AppliedSpec,
     engine::view::WorkerId,
@@ -556,6 +556,8 @@ pub struct StoreSnapshot {
     /// The generation this publication was made under (its document as the
     /// store's engine holds it, and its number), read with the vetoes in one load.
     spec: Arc<Applied>,
+    #[cfg(feature = "in-process")]
+    pins: Pins,
     /// The served decider reads this with the world, before following
     /// the pointer to the generation.
     #[cfg(feature = "controller")]
@@ -601,7 +603,12 @@ impl StoreSnapshot {
         expect(dead_code, reason = "a controller's deciding thread asks it")
     )]
     pub(crate) fn front(&self) -> Loaded<'_, '_> {
-        self.spec.front()
+        self.spec.front(&self.pins)
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn front_in<'a>(&'a self, pins: &'a Pins) -> Loaded<'a, 'a> {
+        self.spec.front(pins)
     }
 
     #[cfg(feature = "controller")]
@@ -717,6 +724,8 @@ impl Writer {
             members: Arc::clone(&self.members),
             vetoes: Arc::clone(&self.runs),
             spec: Arc::clone(&self.spec),
+            #[cfg(feature = "in-process")]
+            pins: Pins::default(),
             #[cfg(feature = "controller")]
             samples_decisions: self.spec.engine().explain_sample() != 0,
         })
