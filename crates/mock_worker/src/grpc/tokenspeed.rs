@@ -355,6 +355,8 @@ impl TokenSpeedScheduler for MockScheduler {
                 token_usage: s.token_usage,
                 gen_throughput: s.gen_throughput,
                 prefill_throughput: s.prefill_throughput,
+                estimated_running_prefill_tokens: None,
+                estimated_prefill_token_rate: None,
                 cache_hit_rate: s.cache_hit_rate,
                 utilization: s.token_usage,
                 memory: None,
