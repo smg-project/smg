@@ -1536,6 +1536,18 @@ fn a_miss_its_kinds_do_not_settle_declares_nothing_below_it() {
     assert_eq!(kept_full, Verdict::Endless);
 }
 
+/// Only an `unevaluated*` keyword where a schema stands reads annotations,
+/// in an embedded resource as in the root.
+#[test]
+fn annotations_are_read_only_from_a_schema_position() {
+    let in_literal = json!({"$defs": {"Unused": {"$id": "urn:unused",
+                                                 "const": {"unevaluatedItems": false}}}});
+    assert!(!Resources::new(&in_literal).annotations_read);
+    let in_schema = json!({"$defs": {"Used": {"$id": "urn:used",
+                                              "items": {"unevaluatedItems": false}}}});
+    assert!(Resources::new(&in_schema).annotations_read);
+}
+
 /// A rule the walk does not read may narrow a value the object must hold.
 #[test]
 fn an_unread_rule_on_a_held_value_declares_nothing_optional() {
@@ -1584,6 +1596,25 @@ fn an_unread_rule_on_a_held_value_declares_nothing_optional() {
         (
             json!({"allOf": [{"patternProperties": {"^z+$": true},
                               "additionalProperties": {"maxItems": 0}}]}),
+            false,
+        ),
+        (
+            json!({"propertyNames": {"type": "string"},
+                   "patternProperties": {"^x+$": {"minItems": 1}}}),
+            true,
+        ),
+        (
+            json!({"allOf": [{"patternProperties": {"^x$": true, "^x+$": {"minItems": 1}},
+                              "additionalProperties": {"maxItems": 0}}]}),
+            true,
+        ),
+        (
+            json!({"required": ["x", "z"], "additionalProperties": {"maxItems": 0},
+                   "patternProperties": {"^x+$": {"minItems": 1}}}),
+            true,
+        ),
+        (
+            json!({"required": ["x", "z"], "patternProperties": {"^x+$": {"minItems": 1}}}),
             false,
         ),
     ] {
@@ -2098,6 +2129,11 @@ fn exits_positions_and_optional_names_are_judged_by_what_a_value_can_hold() {
         ),
         (
             json!({"type": "array", "minItems": 1,
+                   "prefixItems": [{"not": {"not": {"$ref": "#"}}}]}),
+            true,
+        ),
+        (
+            json!({"type": "array", "minItems": 1, "unevaluatedItems": false,
                    "prefixItems": [{"not": {"not": {"$ref": "#"}}}]}),
             true,
         ),

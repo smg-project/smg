@@ -554,13 +554,31 @@ fn reference_or_annotation(key: &str) -> bool {
     reference(key) || annotation(key)
 }
 
+fn negated_twice(negation: &Value) -> Option<&Value> {
+    negation
+        .as_object()
+        .filter(|map| map.len() == 1)?
+        .get("not")
+}
+
+/// The schema a part's `not` of a `not` holds, and whether it applies no
+/// subschema, where the walk reads it: such a plain schema, or the part's
+/// only assertion, which reference sharing would otherwise unwrap.
+fn held_through_negations(part: &Keywords) -> Option<(&Value, bool)> {
+    let negation = part.get("not")?;
+    if let Some(plain) = twice_negated(negation) {
+        return Some((plain, true));
+    }
+    let sole = part.keys().all(|key| key == "not" || annotation(key));
+    negated_twice(negation)
+        .filter(|_| sole)
+        .map(|held| (held, false))
+}
+
 /// The schema a `not` of nothing but another `not` holds, when that schema
 /// applies no subschema: a negation drops only the annotations subschemas make.
 fn twice_negated(negation: &Value) -> Option<&Value> {
-    let inner = negation
-        .as_object()
-        .filter(|map| map.len() == 1)?
-        .get("not")?;
+    let inner = negated_twice(negation)?;
     let plain = |key: &String| {
         (key != "$id" && annotation(key))
             || matches!(key.as_str(), "type" | "const" | "enum" | "required")
@@ -572,6 +590,29 @@ fn twice_negated(negation: &Value) -> Option<&Value> {
 
 fn reads_annotations(schema: &Keywords) -> bool {
     schema.contains_key("unevaluatedProperties") || schema.contains_key("unevaluatedItems")
+}
+
+/// Whether a schema, read in its own dialect, holds an `unevaluated*`
+/// keyword where a schema stands, never in literal data.
+fn schema_reads_annotations(resource: &Value, inherited: Dialect) -> bool {
+    let mut pending = vec![(resource, inherited)];
+    while let Some((value, outer)) = pending.pop() {
+        let Value::Object(schema) = value else {
+            continue;
+        };
+        let dialect = if schema.contains_key("$schema") {
+            Dialect::declared(value)
+        } else {
+            outer
+        };
+        if !dialect.ignores_ref_siblings() && reads_annotations(schema) {
+            return true;
+        }
+        let mut subschemas = Vec::new();
+        dialect.push_subschemas(schema, true, &mut subschemas);
+        pending.extend(subschemas.into_iter().map(|subschema| (subschema, dialect)));
+    }
+    false
 }
 
 /// The one member of a join, or the schema a `not` of a `not` negates,
@@ -699,9 +740,9 @@ impl<'a> Resources<'a> {
                 continue;
             };
             if !std::ptr::eq(value, root) && dialect.resource_id(schema).is_some() {
+                resources.annotations_read |= schema_reads_annotations(value, dialect);
                 for nested in values_in(value) {
-                    if let Value::Object(nested_schema) = nested {
-                        resources.annotations_read |= reads_annotations(nested_schema);
+                    if nested.is_object() {
                         resources.embedded.insert(from_ref(nested));
                     }
                 }
@@ -787,6 +828,8 @@ struct SchemaNode {
     in_place: Option<usize>,
     /// A miss its kinds or `settled_miss` do not settle may rule out every optional child.
     unsettled_miss: bool,
+    /// Needed children whose value a rule the walk does not read may narrow.
+    unsettled_needs: HashSet<usize>,
     name_counts: Vec<NameCount>,
 }
 
@@ -902,14 +945,23 @@ fn names_part_keyword(word: &str, dialect: Dialect) -> bool {
         || dialect.dependency_keywords().contains(&word)
 }
 
-/// A `propertyNames` the walk does not read may forbid any name.
+/// A `propertyNames` the walk does not read may forbid any name, save one
+/// that asserts no more than that a name is a string.
 fn limits_names(part: &Keywords, dialect: Dialect) -> bool {
     let rule = part
         .get("propertyNames")
         .filter(|_| dialect.defines("propertyNames"));
+    let names_a_string = |kinds: &Value| match kinds {
+        Value::String(kind) => kind == "string",
+        Value::Array(kinds) => kinds.iter().any(|kind| kind == "string"),
+        _ => false,
+    };
     rule.is_some_and(|rule| match rule {
         Value::Bool(accepted) => !accepted,
-        Value::Object(map) => !map.is_empty(),
+        Value::Object(map) => !map
+            .iter()
+            .filter(|(key, _)| !annotation(key))
+            .all(|(key, kinds)| key == "type" && names_a_string(kinds)),
         _ => false,
     })
 }
@@ -970,6 +1022,15 @@ struct ArrayEntry<'a> {
 enum Property {
     Named(usize),
     Other(String),
+}
+
+/// What a rule the walk cannot read may change about a required name.
+enum UnreadRule {
+    Harmless,
+    /// The name's value: nothing below it is declared optional.
+    MayNarrowValue,
+    /// Whether the name, and so the object, may occur at all.
+    MayForbidName,
 }
 
 /// Names that bring one another through the rules, each set with the names
@@ -1047,6 +1108,17 @@ fn literal_pattern(pattern: &str) -> Option<(&str, bool, bool)> {
         '^', '$', '.', '*', '+', '?', '(', ')', '[', ']', '{', '}', '|', '\\',
     ]))
     .then_some((text, pattern.starts_with('^'), pattern.ends_with('$')))
+}
+
+/// Whether a pattern matches a name, where the walk can read the pattern.
+fn literal_match(pattern: &str, name: &str) -> Option<bool> {
+    let (text, anchored_start, anchored_end) = literal_pattern(pattern)?;
+    Some(match (anchored_start, anchored_end) {
+        (true, true) => name == text,
+        (true, false) => name.starts_with(text),
+        (false, true) => name.ends_with(text),
+        (false, false) => name.contains(text),
+    })
 }
 
 /// A single alternative constrains the same value just like an allOf branch.
@@ -1228,7 +1300,14 @@ impl<'a> SchemaGraph<'a> {
                 self.spend(list.len())?;
                 pending.extend(list);
             }
-            pending.extend(part.get("not").and_then(twice_negated));
+            // Its annotations dropped, a held schema whose `unevaluated*`
+            // readers may miss them declares nothing optional.
+            if let Some((held, plain)) = held_through_negations(part) {
+                if !plain && self.resources.annotations_read {
+                    self.nodes[index].unsettled_miss = true;
+                }
+                pending.push(held);
+            }
         }
         // No value holds a schema its own `not` names, and no branch equal to one is chosen.
         let mut negated = HashSet::new();
@@ -1251,8 +1330,8 @@ impl<'a> SchemaGraph<'a> {
         // save one that negates a schema the value then holds.
         let negated = parts
             .iter()
-            .filter_map(|&part| part.get("not"))
-            .filter(|&negation| twice_negated(negation).is_none());
+            .filter(|&&part| held_through_negations(part).is_none())
+            .filter_map(|&part| part.get("not"));
         for schema in next.excluded.iter().copied().chain(negated) {
             let kinds = self.named_bounds(schema)?.kinds;
             if kinds.possible & named & !kinds.guaranteed == 0 {
@@ -2412,14 +2491,20 @@ impl<'a> SchemaGraph<'a> {
             {
                 continue;
             }
-            if !self.apply_rules(&name, &mut schemas, rules)?
-                && self.unread_rule_may_narrow(id, rules)?
-            {
-                self.nodes[owner].unsettled_miss = true;
+            let mut unsettled_value = false;
+            if !self.apply_rules(&name, &mut schemas, rules)? {
+                match self.unread_rule(id, rules)? {
+                    UnreadRule::MayForbidName => self.nodes[owner].unsettled_miss = true,
+                    UnreadRule::MayNarrowValue => unsettled_value = true,
+                    UnreadRule::Harmless => {}
+                }
             }
             if !schemas.is_empty() || !excluded.is_empty() {
                 let child = self.id(&schemas, ANY, &excluded)?;
                 self.nodes[owner].needs.push(child);
+                if unsettled_value {
+                    self.nodes[owner].unsettled_needs.insert(child);
+                }
             }
         }
         let mut extra = object.minimum.saturating_sub(required.len() as u64);
@@ -2861,32 +2946,48 @@ impl<'a> SchemaGraph<'a> {
         Ok(largest)
     }
 
-    /// Whether a rule the walk cannot read may forbid a required name or rule
-    /// out a child of its value: a `propertyNames` that lists no such name, or
-    /// a pattern whose schema, or the fallback of a name it misses, narrows.
-    fn unread_rule_may_narrow(&mut self, id: usize, rules: &[&'a Keywords]) -> WalkResult<bool> {
+    /// Whether a rule the walk cannot read may forbid a required name: a
+    /// `propertyNames` that lists no such name, or a pattern or fallback that
+    /// may apply and accepts nothing; or else rule out a child of its value,
+    /// where such a schema narrows.
+    fn unread_rule(&mut self, id: usize, rules: &[&'a Keywords]) -> WalkResult<UnreadRule> {
         let name = self.property_names[id];
+        let mut found = UnreadRule::Harmless;
         for &rule in rules {
             if limits_names(rule, self.dialect)
                 && !self
                     .listed_names(rule)?
                     .is_some_and(|names| names.contains(name))
             {
-                return Ok(true);
+                return Ok(UnreadRule::MayForbidName);
             }
-            let declared = rule.get("properties").and_then(|named| named.get(name));
-            let fallback_narrows = declared.is_none()
-                && additional(rule)
-                    .is_some_and(|schema| !only_raises_a_length(schema, self.dialect));
+            let mut covered = rule
+                .get("properties")
+                .and_then(|named| named.get(name))
+                .is_some();
+            let mut unread = Vec::new();
             for (pattern, schema) in patterns(rule).into_iter().flatten() {
                 self.spend(1 + (pattern.len() + name.len()) / BYTES_PER_STEP)?;
-                let narrows = fallback_narrows || !only_raises_a_length(schema, self.dialect);
-                if literal_pattern(pattern).is_none() && narrows {
-                    return Ok(true);
+                match literal_match(pattern, name) {
+                    Some(matched) => covered |= matched,
+                    None => unread.push(schema),
+                }
+            }
+            if unread.is_empty() {
+                continue;
+            }
+            // A name a declaration or a literal pattern covers never takes the fallback.
+            let fallback = additional(rule).filter(|_| !covered);
+            for schema in unread.into_iter().chain(fallback) {
+                if self.named_bounds(schema)?.kinds.possible == 0 {
+                    return Ok(UnreadRule::MayForbidName);
+                }
+                if !only_raises_a_length(schema, self.dialect) {
+                    found = UnreadRule::MayNarrowValue;
                 }
             }
         }
-        Ok(false)
+        Ok(found)
     }
 
     /// Only declarations and patterns in this part exempt a name from its fallback.
@@ -2908,12 +3009,9 @@ impl<'a> SchemaGraph<'a> {
             let mut covered = matches!(name, Property::Named(_)) && declared.is_some();
             for (pattern, schema) in patterns(rule).into_iter().flatten() {
                 self.spend(1 + (pattern.len() + candidate.len()) / BYTES_PER_STEP)?;
-                match literal_pattern(pattern) {
-                    Some((text, true, true)) if candidate != text => continue,
-                    Some((text, true, false)) if !candidate.starts_with(text) => continue,
-                    Some((text, false, true)) if !candidate.ends_with(text) => continue,
-                    Some((text, false, false)) if !candidate.contains(text) => continue,
-                    Some(_) => schemas.push(schema),
+                match literal_match(pattern, candidate) {
+                    Some(false) => continue,
+                    Some(true) => schemas.push(schema),
                     None => certain = false,
                 }
                 covered = true;
@@ -3649,7 +3747,8 @@ impl<'a> SchemaGraph<'a> {
             let node = &self.nodes[index];
             let declares = declares && !node.unsettled_miss;
             let kept = |id: &usize| declares && held.as_ref().is_none_or(|held| held.contains(id));
-            declared.extend(node.needs.iter().map(|id| (*id, kept(id))));
+            let settled = |id: &usize| kept(id) && !node.unsettled_needs.contains(id);
+            declared.extend(node.needs.iter().map(|id| (*id, settled(id))));
             let optional = node.declarable(&gates).filter(|id| kept(id));
             declared.extend(optional.map(|id| (id, true)));
             // A choice is indispensable when the others cannot meet the minimum
