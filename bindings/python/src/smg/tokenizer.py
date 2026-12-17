@@ -109,13 +109,17 @@ class RenderedChat(TypedDict):
     text (never re-encode it). ``generation_prompt`` says whether the
     renderer wrote its generation header after the conversation: as
     ``add_generation_prompt`` asks; whatever it asks, for a renderer with an
-    encoder of its own, as the engines' encoders do; and before the final
-    message's text, for a renderer that cannot continue a message itself and
-    appends the text to continue after the header (inside the reasoning block
-    the header opens, if it opens one). ``continued_final_message`` says
-    whether the renderer kept the final message open itself, as
-    ``continue_final_message`` asks. ``warnings`` lists the rewrites SMG made
-    to the request while rendering it (see :class:`RenderWarning`).
+    encoder of its own, as the engines' encoders do, except DeepSeek V4's,
+    which writes it after a final assistant message, as DeepSeek's API does,
+    only when asked; and before the final message's text, for a renderer
+    that cannot continue a message itself and appends the text to continue
+    after the header (inside the reasoning block the header opens, if it
+    opens one). DeepSeek V4 in thinking mode writes no header before a
+    continued message's text when an assistant message, or no message,
+    comes before it. ``continued_final_message`` says whether the renderer
+    kept the final message open itself, as ``continue_final_message`` asks.
+    ``warnings`` lists the rewrites SMG made to the request while rendering
+    it (see :class:`RenderWarning`).
     """
 
     text: str
@@ -557,8 +561,10 @@ class Tokenizer:
         ``ValueError``; :meth:`render_chat` returns such a rendering as SMG
         makes it. A final assistant message that the renderer cannot continue
         itself is continued as SMG continues it: its text appended after the
-        generation header. The rewrites SMG makes while rendering are issued
-        as :class:`RenderWarning`. For renderers that encode segment by
+        generation header, except for DeepSeek V4 in thinking mode, which
+        writes no header before the text when an assistant message, or no
+        message, comes before it. The rewrites SMG makes while rendering are
+        issued as :class:`RenderWarning`. For renderers that encode segment by
         segment, the ids are not the encode of the returned text;
         :meth:`render_chat` says which.
         """

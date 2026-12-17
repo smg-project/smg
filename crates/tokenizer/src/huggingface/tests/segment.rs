@@ -156,11 +156,11 @@ fn chat_params() -> ChatTemplateParams<'static> {
     }
 }
 
-/// The native renderers write the generation header whatever the request
-/// asked, as the engines' own encoders do, and report it: a prompt
-/// rendered under `add_generation_prompt: false` still ends in the header
-/// and the open think block, so the gateway keeps its reasoning parser
-/// armed for it.
+/// After a final user turn the native renderers write the generation
+/// header whatever the request asked, as the engines' own encoders do, and
+/// report it: a prompt rendered under `add_generation_prompt: false` still
+/// ends in the header and the open think block, so the gateway keeps its
+/// reasoning parser armed for it.
 #[test]
 fn the_native_renderers_report_the_header_they_write_whatever_the_request_asked() {
     let messages = [json!({"role": "user", "content": "hi"})];
@@ -226,9 +226,10 @@ fn v41_continues_the_final_message_only_when_asked() {
 
 /// The native path reports a continuation only where the renderer
 /// continued, and the header only where it wrote one: V4 closes a
-/// trailing assistant message with EOS whatever the request asked (no
-/// continuation, no header), and V4.1 continues a trailing assistant
-/// message only, so a trailing user message takes the header.
+/// trailing assistant message with EOS and, under `add_generation_prompt:
+/// false`, writes no header after it (no continuation, no header), and
+/// V4.1 continues a trailing assistant message only, so a trailing user
+/// message takes the header.
 #[test]
 fn the_native_renderers_report_a_continuation_only_where_they_continue() {
     let params = || ChatTemplateParams {
@@ -262,6 +263,35 @@ fn the_native_renderers_report_a_continuation_only_where_they_continue() {
     );
     assert!(!rendered.continued_final_message);
     assert!(rendered.generation_prompt);
+}
+
+/// V4 writes the generation header after a final assistant message, as
+/// DeepSeek's API does, and the report follows the text: the header and
+/// the open thinking it ends with are reported, so the gateway starts its
+/// reasoning parser inside them. Under `add_generation_prompt: false` the
+/// message stays closed, with no header and none reported.
+#[test]
+fn v4_reports_the_generation_header_it_writes_after_a_final_assistant_message() {
+    let messages = [
+        json!({"role": "user", "content": "q"}),
+        json!({"role": "assistant", "content": "Sure."}),
+    ];
+    for (add_generation_prompt, ending) in [
+        (true, "Sure.<｜end▁of▁sentence｜><｜Assistant｜><think>"),
+        (false, "Sure.<｜end▁of▁sentence｜>"),
+    ] {
+        let params = ChatTemplateParams {
+            add_generation_prompt,
+            thinking: Some(true),
+            ..Default::default()
+        };
+        let rendered = v4_like(&ADDED)
+            .apply_chat_template_with_encoding(&messages, params, None)
+            .expect("the renderer renders the conversation");
+        assert!(rendered.text.ends_with(ending), "{}", rendered.text);
+        assert_eq!(rendered.generation_prompt, add_generation_prompt);
+        assert!(!rendered.continued_final_message);
+    }
 }
 
 /// The report follows the text where the encoders differ on a trailing
