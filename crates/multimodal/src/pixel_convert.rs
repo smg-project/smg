@@ -657,11 +657,11 @@ impl PatchGrid {
     /// a count of either that overflows `usize` included.
     #[cfg(target_arch = "x86_64")]
     #[inline]
-    fn rows(
+    fn rows<const N: usize>(
         &self,
         dst: &mut [u8],
         rgb: &[u8],
-        pad: [[u8; 2]; 3],
+        pad: [[u8; N]; 3],
         mut run: impl FnMut([&mut [u8]; 3], &[u8]),
     ) {
         let (image_w, image_h) = self.image;
@@ -675,7 +675,7 @@ impl PatchGrid {
         // pixel's offset is taken only on the image, below `rgb`'s.
         assert!(
             Some(rgb.len()) == self.image_bytes()
-                && Some(dst.len()) == self.cells().and_then(|cells| cells.checked_mul(2)),
+                && Some(dst.len()) == self.cells().and_then(|cells| cells.checked_mul(N)),
             "a patch grid over slices of other lengths than its layout's"
         );
         // No cells: a side of the grid or of a patch is zero.
@@ -684,7 +684,7 @@ impl PatchGrid {
         }
         // An image of no rows takes no pixel, whatever its width.
         let stride = image_w.saturating_mul(3).max(1);
-        let row_bytes = patch * 2;
+        let row_bytes = patch * N;
         let block_bytes = patch * row_bytes;
         let mut patches = dst.chunks_exact_mut(3 * block_bytes);
         for top in (0..grid_h).map(|row| row * patch) {
@@ -715,7 +715,7 @@ impl PatchGrid {
                     .zip(green.chunks_exact_mut(row_bytes))
                     .zip(blue.chunks_exact_mut(row_bytes));
                 for (((red, green), blue), line) in rows.zip(pixels.chunks(stride)) {
-                    run(padded([red, green, blue], inside * 2, pad), line);
+                    run(padded([red, green, blue], inside * N, pad), line);
                 }
             }
         }
@@ -728,10 +728,14 @@ impl PatchGrid {
 /// right edge.
 #[cfg(target_arch = "x86_64")]
 #[inline]
-fn padded(mut blocks: [&mut [u8]; 3], len: usize, pad: [[u8; 2]; 3]) -> [&mut [u8]; 3] {
+fn padded<const N: usize>(
+    mut blocks: [&mut [u8]; 3],
+    len: usize,
+    pad: [[u8; N]; 3],
+) -> [&mut [u8]; 3] {
     for (block, pad) in blocks.iter_mut().zip(&pad) {
         let (kept, beyond) = std::mem::take(block).split_at_mut(len);
-        beyond.as_chunks_mut::<2>().0.fill(*pad);
+        beyond.as_chunks_mut::<N>().0.fill(*pad);
         *block = kept;
     }
     blocks
@@ -2541,77 +2545,6 @@ mod avx2 {
         });
     }
 
-    /// Walks `layout`'s `float32` patch rows, filling uncovered margins with
-    /// each channel's widened `pad` word and passing covered rows to `run`.
-    #[inline]
-    fn walk_f32_patch_rows(
-        layout: &PatchGrid,
-        dst: &mut [u8],
-        rgb: &[u8],
-        pad: [[u8; 2]; 3],
-        mut run: impl FnMut([&mut [u8]; 3], &[u8]),
-    ) {
-        let (image_w, image_h) = layout.image;
-        let (grid_w, grid_h) = layout.grid;
-        let patch = layout.patch;
-        assert!(
-            Some(rgb.len()) == layout.image_bytes()
-                && Some(dst.len()) == layout.cells().and_then(|cells| cells.checked_mul(4)),
-            "a float32 patch grid over slices of other lengths than its layout's"
-        );
-        if dst.is_empty() {
-            return;
-        }
-        let pad_f32 = pad.map(|w| [0, 0, w[0], w[1]]);
-        let stride = image_w.saturating_mul(3).max(1);
-        let row_bytes = patch * 4;
-        let block_bytes = patch * row_bytes;
-        let mut patches = dst.chunks_exact_mut(3 * block_bytes);
-        for top in (0..grid_h).map(|row| row * patch) {
-            for left in (0..grid_w).map(|column| column * patch) {
-                let Some(cells) = patches.next() else {
-                    return;
-                };
-                let inside = image_w.saturating_sub(left).min(patch);
-                let rows_inside = if inside > 0 {
-                    image_h.saturating_sub(top).min(patch)
-                } else {
-                    0
-                };
-                let pixels = if rows_inside > 0 {
-                    &rgb[(top * image_w + left) * 3..]
-                } else {
-                    &[]
-                };
-                let (red, rest) = cells.split_at_mut(block_bytes);
-                let (green, blue) = rest.split_at_mut(block_bytes);
-                let mut planes = [red, green, blue];
-                for (plane, pword) in planes.iter_mut().zip(&pad_f32) {
-                    let (kept, beyond) =
-                        std::mem::take(plane).split_at_mut(rows_inside * row_bytes);
-                    beyond.as_chunks_mut::<4>().0.fill(*pword);
-                    *plane = kept;
-                }
-                let [red, green, blue] = planes;
-                let rows = red
-                    .chunks_exact_mut(row_bytes)
-                    .zip(green.chunks_exact_mut(row_bytes))
-                    .zip(blue.chunks_exact_mut(row_bytes));
-                for (((red, green), blue), line) in rows.zip(pixels.chunks(stride)) {
-                    let mut row_planes = [red, green, blue];
-                    if inside < patch {
-                        for (plane, pword) in row_planes.iter_mut().zip(&pad_f32) {
-                            let (kept, beyond) = std::mem::take(plane).split_at_mut(inside * 4);
-                            beyond.as_chunks_mut::<4>().0.fill(*pword);
-                            *plane = kept;
-                        }
-                    }
-                    run(row_planes, line);
-                }
-            }
-        }
-    }
-
     /// Writes `layout`'s patches over interleaved `rgb` into `dst` as stepped
     /// `float32` words.
     #[multiversion(targets("x86_64+avx2"))]
@@ -2705,7 +2638,8 @@ mod avx2 {
         let mean_v = mean.map(|v| _mm256_set1_ps(v));
         let bias = _mm256_set1_epi32(0x8000);
         let word = _mm256_set1_epi32(-0x1_0000);
-        walk_f32_patch_rows(layout, dst, rgb, pad, |[red, green, blue], pixels| {
+        let pad_f32 = pad.map(|w| [0, 0, w[0], w[1]]);
+        layout.rows(dst, rgb, pad_f32, |[red, green, blue], pixels| {
             let (red_steps, red_tail) = red.as_chunks_mut::<64>();
             let (green_steps, green_tail) = green.as_chunks_mut::<64>();
             let (blue_steps, blue_tail) = blue.as_chunks_mut::<64>();
@@ -2745,7 +2679,8 @@ mod avx2 {
         factor: [f32; 3],
         mean: [f32; 3],
     ) {
-        walk_f32_patch_rows(layout, dst, rgb, pad, |cells, pixels| {
+        let pad_f32 = pad.map(|w| [0, 0, w[0], w[1]]);
+        layout.rows(dst, rgb, pad_f32, |cells, pixels| {
             let pixels = pixels.as_chunks::<3>().0;
             for (ch, cells) in cells.into_iter().enumerate() {
                 let (f, m) = (factor[ch], mean[ch]);
