@@ -108,11 +108,37 @@ The spec replaces the routing flags, so the gateway refuses each of them by name
 That covers:
 
 - a policy name (`--policy`, `--prefill-policy`, `--decode-policy`, `--encode-policy`) and a policy's own settings;
-- the overload switch (`--worker-overload-protection`, `--disable-worker-overload-protection`) and the shed flag (`--worker-overload-shed`);
+- the overload flags (`--worker-overload-protection`, `--disable-worker-overload-protection`, `--worker-overload-waiting-requests`, `--worker-overload-token-usage`) and the shed flag (`--worker-overload-shed`);
 - the warm-up settings (`--worker-warmup-secs`, `--worker-warmup-share`, `--worker-warmup-blocks`, `--worker-warmup-thin-ratio`, `--worker-warmup-divert-every`) and the pairing setting (`--pd-pairing-mode`);
 - `--routing-key-override`, `--grouped-dp-sticky` and `--dp-minimum-tokens-scheduler`.
 
-The two overload thresholds are not replaced: `--worker-overload-waiting-requests` and `--worker-overload-token-usage` stay on the line.
+A supplied spec states its own load limits.
+Otherwise each threshold becomes a load limit for every role in the plan, under an admission named `worker_load_<plan>`.
+`--print-policy-spec` shows these limits.
+
+A ready worker can serve as soon as it joins, including an HTTP worker without a load endpoint.
+The limits use the worker's latest load record at any age.
+The worker regains capacity as soon as its load drops below the limits (`reopen_at_percent: 100`).
+
+On local registration or update, the gateway drops worker threshold overrides and logs the worker's address.
+Set the limits in the policy instead.
+
+With protection off or both thresholds unset, the generated spec omits the limits and writes `overload.enabled: false` on each binding.
+This keeps a standalone controller's default thresholds off.
+The gateway ignores that switch in supplied overload blocks, even where it defaults to true.
+One startup warning names all such switches.
+
+The gateway warns if a profile steers with `not-overloaded` or refuses overloaded pools and its role has no load limit.
+The warning names the role and binding, or the profile for an implicit binding.
+A bare `has-capacity` inherits its binding's refusal, including on a shadow's unchanged sides.
+Turning protection off without requesting refusal suppresses the missing-limit warning.
+
+A supplied `view.max_report_age_ms` still limits how long a load record counts.
+An expired record can leave the pool without capacity and cause HTTP 503 when shedding is on.
+
+Under Grand Central, `/readiness` ignores overload and `smg_workers_overloaded` reads 0.
+Watch `smg_policy_admission_load_limit_use_ratio` and `smg_policy_admission_load_limit_workers`.
+
 The command line refuses a replaced flag once you type it, even at its default value.
 For example, `--policy round_robin` with `--policy-spec` stops the start with exit 2:
 
@@ -257,8 +283,8 @@ An edit keeps what the gateway holds of its work:
 
 An edit empties the kept decisions, as a restart does.
 
-Two words of a spec take a restart, because the gateway reads them at its start alone: `plans.pd-pair.pairing`, and a binding's `overload.enabled`.
-An edit that turns either one is refused, and the warning names them.
+One word of a spec takes a restart, because the gateway reads it at its start alone: `plans.pd-pair.pairing`.
+An edit that turns it is refused, and the warning names it.
 
 An edit cannot turn on `explain.sample` or `issue_session_id` while the spec in force has neither.
 A gateway that runs alone writes a request's own id only where it started under one of the two.
@@ -321,7 +347,7 @@ It refuses to start on any of these, and names the field:
 
 | What the spec holds | Why the start refuses |
 |---|---|
-| Bindings that differ on `overload.enabled` or `overload.shed_when_all_vetoed` | One gateway builds its workers with one set of overload thresholds, and its routes read one value of `overload.shed_when_all_vetoed`. |
+| Bindings that differ on `overload.shed_when_all_vetoed` | Its routes read one value of `overload.shed_when_all_vetoed`. |
 | A `match.tenant` that is not of the form `auth:`, `header:`, `ip:` or `anonymous` | No request can have another form. |
 | A `header:` tenant while the trusted tenant header is off (`--trust-tenant-header`) | No request has that form then. |
 | An [admission](glossary.md#holding-requests) in `enforce` together with the gateway's priority scheduler | Only one of the two may hold requests. |

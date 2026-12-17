@@ -25,6 +25,7 @@ pub(super) const NO_KEY: [KeyRead; 2] = [KeyRead::NONE; 2];
 pub(super) fn overriding(policy: PolicySettings, assignment: Assignment) -> InProcess {
     let mut settings = RoutingSettings {
         policy,
+        worker_overload_protection: false, // no load reports here
         ..RoutingSettings::default()
     };
     settings.routing_key_override.enabled = true;
