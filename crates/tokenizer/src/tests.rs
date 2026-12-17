@@ -2177,11 +2177,17 @@ fn assert_run_render_budget(
         huggingface::rendered_ids, token_text::tests::ForwardingTokenizer, SequenceDecoderOutput,
         StopSequenceConfig, StopSequenceDecoder,
     };
+    // The road `Sequence` really takes: a piece table alone is not enough, the
+    // vocabulary must also pass `supports_direct_stream` (no non-special empty
+    // piece and no special byte token), as `byte_fallback_stream` asks.
     let has_direct_stream = tokenizer.sequence_decoder(skip).is_some()
         || tokenizer
             .as_any()
             .downcast_ref::<crate::huggingface::HuggingFaceTokenizer>()
-            .is_some_and(|hf| hf.byte_fallback_pieces().is_some());
+            .is_some_and(|hf| {
+                hf.byte_fallback_pieces()
+                    .is_some_and(|pieces| pieces.supports_direct_stream())
+            });
     if expect_direct {
         assert!(
             has_direct_stream,
@@ -2798,6 +2804,8 @@ fn replacement_token_run_costs_each_token_no_render() {
             259,
             true,
         ),
+        // A special byte token keeps the vocabulary off the direct stream
+        // (`supports_direct_stream`): this fixture pins the window road.
         (
             "byte fallback, a byte token special",
             Arc::new(crate::HuggingFaceTokenizer::from_tokenizer(
@@ -2805,7 +2813,7 @@ fn replacement_token_run_costs_each_token_no_render() {
             )) as Arc<dyn crate::TokenizerTrait>,
             1,
             259,
-            true,
+            false,
         ),
     ];
     for (name, tokenizer, text, replacement, expect_direct) in vocabularies {
