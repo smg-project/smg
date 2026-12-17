@@ -33,9 +33,16 @@ pub(crate) fn bed_of(workers: &[(&str, &str)]) -> Bed {
         programs: Vec::new(),
         paths: stand_ins(),
         dir: PathBuf::new(),
+        specs: BTreeMap::new(),
         client: http::client().unwrap(),
         ports: HANDED.pick(0).unwrap(),
     }
+}
+
+/// Loads `bytes` under `name` for `bed` in `dir`, for testing `spec` steps.
+pub(crate) fn with_spec(bed: &mut Bed, dir: PathBuf, name: &str, bytes: &[u8]) {
+    bed.dir = dir;
+    bed.specs.insert(name.to_string(), bytes.to_vec());
 }
 
 /// The address of the bed's default gateway, for a test to set.
@@ -46,6 +53,24 @@ pub(crate) fn gateway_of(bed: &mut Bed) -> &mut String {
 /// The address of the default gateway's metrics page, for a test to set.
 pub(crate) fn metrics_of(bed: &mut Bed) -> &mut String {
     &mut bed.gateways[0].metrics
+}
+
+/// Adds a named gateway to `bed`, for a unit test.
+pub(crate) fn add_gateway(bed: &mut Bed, name: &str, url: &str, metrics: &str) {
+    bed.gateways.push(Gateway {
+        name: name.to_string(),
+        url: url.to_string(),
+        metrics: metrics.to_string(),
+    });
+}
+
+/// Sets the controller of `bed`, for a unit test.
+pub(crate) fn with_controller(bed: &mut Bed, name: &str, address: &str, metrics: &str) {
+    bed.controller = Some(Controller {
+        name: name.to_string(),
+        address: address.to_string(),
+        metrics: metrics.to_string(),
+    });
 }
 
 /// Gives the bed's worker `name` an admin API at `admin`, which calls the
@@ -121,6 +146,7 @@ async fn a_program_that_ended_is_named_with_the_end_of_its_log() {
     // A program that ends at once, and thirty lines in its log.
     let mut bed = bed_of(&[]);
     bed.spawn("gateway".to_string(), Command::new("true"), dir.path())
+        .await
         .unwrap();
     let lines: Vec<String> = (1..=30).map(|n| format!("line {n}")).collect();
     fs::write(dir.path().join("gateway.log"), lines.join("\n")).unwrap();
@@ -138,6 +164,7 @@ async fn a_program_that_ended_is_named_with_the_end_of_its_log() {
     let mut sleeper = Command::new("sleep");
     sleeper.arg("30");
     bed.spawn("worker-a".to_string(), sleeper, dir.path())
+        .await
         .unwrap();
     bed.all_alive().unwrap();
     assert!(dir.path().join("worker-a.log").is_file());
@@ -157,6 +184,7 @@ async fn a_run_writes_through_no_link_that_its_run_folder_holds() {
     symlink(&kept, &log).unwrap();
     let mut bed = bed_of(&[]);
     bed.spawn("gateway".to_string(), Command::new("true"), &dir)
+        .await
         .unwrap();
     bed.programs[0].child.wait().await.unwrap();
     // The log is a file of the run's own, and the linked file is whole.
@@ -572,6 +600,7 @@ async fn a_program_that_lives_on_without_its_port_ends_the_wait_at_once() {
     let mut sleeper = Command::new("sleep");
     sleeper.arg("30");
     bed.spawn("worker-a".to_string(), sleeper, dir.path())
+        .await
         .unwrap();
     fs::write(
         dir.path().join("worker-a.log"),
@@ -624,6 +653,7 @@ async fn a_program_is_handed_no_proxy_and_no_gateway_key_of_the_environment() {
     printer.env_clear().env("KEPT", "c");
     printer.envs(names.map(|name| (name, "a")));
     bed.spawn("gateway".to_string(), printer, dir.path())
+        .await
         .unwrap();
     bed.programs[0].child.wait().await.unwrap();
     let handed = fs::read_to_string(dir.path().join("gateway.log")).unwrap();
@@ -961,7 +991,9 @@ async fn a_bed_is_started_again_only_where_each_end_is_of_a_taken_port() {
             if !ends {
                 command.arg("30");
             }
-            bed.spawn((*name).to_string(), command, dir.path()).unwrap();
+            bed.spawn((*name).to_string(), command, dir.path())
+                .await
+                .unwrap();
             let mut log = format!("{name} log\n");
             if matches!(
                 stand_in,
@@ -1131,6 +1163,7 @@ fn stating(words: &str) -> Loaded {
         dir: PathBuf::from("cells/only"),
         cell: serde_yaml::from_str(&text).unwrap(),
         spec_text: b"apiVersion: smg.policy/v1\n".to_vec(),
+        specs: BTreeMap::new(),
     }
 }
 
@@ -1532,4 +1565,76 @@ async fn a_worker_is_up_once_its_admin_api_lists_its_listener() {
         assert_eq!(asked.load(Ordering::SeqCst), asks, "{first:?}");
         bed.stop().await;
     }
+}
+
+#[tokio::test]
+async fn a_missing_replacement_spec_leaves_run_folders_untouched_and_starts_no_program() {
+    let root = tempfile::tempdir().unwrap();
+    let cells = root.path().join("cells");
+    let first = cell_in(&cells.join("first"), "first spec\n");
+    let changed_dir = cells.join("changed");
+    fs::create_dir_all(&changed_dir).unwrap();
+    let cell_file = "
+shows: A cell with a spec step.
+workers: [{ name: only }]
+script:
+  - send: { as: one }
+  - spec: { file: spec-2.yaml }
+expect: [{ answers: { of: one, status: 200 } }]
+";
+    fs::write(changed_dir.join(cell::CELL_FILE), cell_file).unwrap();
+    fs::write(changed_dir.join(SPEC_FILE), "first spec\n").unwrap();
+    fs::write(changed_dir.join("spec-2.yaml"), "second spec\n").unwrap();
+    let mut changed = cell::load(&cells, &changed_dir).unwrap();
+    let cell::Step::Spec(spec) = &mut changed.cell.script[1] else {
+        panic!("the second step is a spec change");
+    };
+    spec.file = "missing.yaml".to_string();
+
+    let fresh_bed = root.path().join("bed-run");
+    let client = http::client().unwrap();
+    let Err(refused) = Bed::start(&changed, &stand_ins(), &fresh_bed, &client).await else {
+        panic!("the start was not refused");
+    };
+    assert!(
+        format!("{refused:#}").contains("missing.yaml"),
+        "{refused:#}"
+    );
+    assert!(!fresh_bed.exists());
+
+    let loaded = vec![first, changed];
+    let out = root.path().join("run");
+    let mut previous = Vec::new();
+    for cell in &loaded {
+        let dir = out.join(&cell.name);
+        own_run_folder(&dir).unwrap();
+        for file in ["seen.json", SPEC_FILE, "gateway.log", "worker-only.log"] {
+            let path = dir.join(file);
+            let text = format!("old {file} of {}", cell.name);
+            fs::write(&path, &text).unwrap();
+            previous.push((path, text));
+        }
+    }
+    let settings = suite::Settings {
+        programs: stand_ins(),
+        out: out.clone(),
+        jobs: 1,
+    };
+    let refused = suite::run(loaded.clone(), &[], settings.clone()).await;
+    for (path, text) in &previous {
+        assert_eq!(
+            fs::read_to_string(path).ok().as_ref(),
+            Some(text),
+            "{}",
+            path.display()
+        );
+    }
+    let err = format!("{:#}", refused.unwrap_err());
+    assert!(err.contains("missing.yaml"), "{err}");
+
+    let ran = suite::run(loaded, &["first".to_string()], settings)
+        .await
+        .unwrap();
+    assert_eq!(ran.len(), 1);
+    assert_eq!(ran[0].name, "first");
 }

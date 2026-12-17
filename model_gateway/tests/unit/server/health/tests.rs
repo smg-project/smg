@@ -677,6 +677,8 @@ fn recompute_resolves_tokenizers_through_registry() {
 /// The model the prepared-input cases serve.
 const PREPARED_MODEL: &str = "served-qwen";
 
+const PREPARED_ENCODER: &str = "grpc://127.0.0.1:9501";
+
 /// The decode worker of [`prepared_pool`].
 const PREPARED_DECODE: &str = "grpc://127.0.0.1:9503";
 
@@ -703,11 +705,15 @@ fn prepared_config() -> RouterConfig {
 /// backend as `decode_kv` says it. The three fit one pipeline where it is
 /// the others' `mooncake`.
 fn prepared_pool(decode_kv: &str) -> WorkerRegistry {
+    prepared_pool_with_processor(decode_kv, "smg")
+}
+
+fn prepared_pool_with_processor(decode_kv: &str, processor: &str) -> WorkerRegistry {
     use openai_protocol::worker::RuntimeType;
 
     let registry = WorkerRegistry::new();
     for (url, role, kv) in [
-        ("grpc://127.0.0.1:9501", WorkerType::Encode, "mooncake"),
+        (PREPARED_ENCODER, WorkerType::Encode, "mooncake"),
         ("grpc://127.0.0.1:9502", WorkerType::Prefill, "mooncake"),
         (PREPARED_DECODE, WorkerType::Decode, decode_kv),
     ] {
@@ -725,6 +731,14 @@ fn prepared_pool(decode_kv: &str) -> WorkerRegistry {
                         disable_health_check: true,
                         ..Default::default()
                     })
+                    .label(
+                        "mm_processor",
+                        if role == WorkerType::Encode {
+                            processor
+                        } else {
+                            ""
+                        },
+                    )
                     .label("sglang_prepared", serde_json::to_string(&cap).unwrap())
                     .build(),
             ))
@@ -746,6 +760,416 @@ async fn prepared_epd_readiness_requires_compatible_pipeline() {
         snapshot.models[0].reason,
         Some("no_compatible_epd_pipeline")
     );
+}
+
+/// Encoder health changes the service level, while PD capacity, tokenizer
+/// registration and drain still gate traffic.
+#[tokio::test]
+async fn prepared_epd_reports_text_only_during_an_encoder_outage() {
+    let registry = prepared_pool("mooncake");
+    let encoder = registry.get_by_url(PREPARED_ENCODER).unwrap();
+    let state = probe_state();
+    let mut config = prepared_config();
+    for status in [
+        WorkerStatus::Ready,
+        WorkerStatus::NotReady,
+        WorkerStatus::Ready,
+    ] {
+        encoder.set_status(status);
+        recompute(&state, &registry, &config);
+        let response = state.readiness_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_of(response).await;
+        let full = status == WorkerStatus::Ready;
+        assert_eq!(body["roles"]["encode"]["ready"], full);
+        assert_eq!(body["models"][0]["ready"], full);
+        if full {
+            assert!(body.get("degraded").is_none());
+            assert!(body.get("degraded_mode").is_none());
+        } else {
+            assert_eq!(body["degraded"], true);
+            assert_eq!(body["degraded_mode"], "text_only");
+            assert_eq!(body["models"][0]["reason"], "no_healthy_encode_worker");
+        }
+    }
+
+    registry.remove_by_url(PREPARED_ENCODER).unwrap();
+    recompute(&state, &registry, &config);
+    let response = state.readiness_response();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json_of(response).await["degraded_mode"], "text_only");
+
+    config.disable_tokenizer_autoload = false;
+    state.recompute(&registry, &TokenizerRegistry::new(), &config);
+    let response = state.readiness_response();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(json_of(response).await.get("degraded").is_none());
+
+    recompute(&state, &registry, &config);
+    state.inflight_tracker.begin_drain();
+    assert_eq!(
+        state.readiness_response().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+}
+
+/// A failed load poll can mark an encoder unreachable before its status
+/// changes. Overload takes it out of service only when shedding is enabled.
+#[tokio::test]
+async fn text_only_follows_encoder_admission_before_health_changes() {
+    use smg_worker::runtime::StallReason;
+
+    let registry = prepared_pool("mooncake");
+    let encoder = registry.get_by_url(PREPARED_ENCODER).unwrap();
+    let state = probe_state();
+    let check = |text_only| {
+        assert!(encoder.is_healthy());
+        recompute(&state, &registry, &prepared_config());
+        assert_eq!(state.readiness_response().status(), StatusCode::OK);
+        assert_eq!(state.readiness().text_only, text_only);
+    };
+    encoder.set_stall(Some(StallReason::Unreachable));
+    check(true);
+    encoder.set_stall(None);
+    check(false);
+    encoder.set_overloaded(true);
+    registry.set_overload_shed(true);
+    check(true);
+    registry.set_overload_shed(false);
+    check(false);
+}
+
+/// A ready encoder must actually be able to process the model's media.
+#[tokio::test]
+async fn a_ready_encoder_without_media_processing_does_not_restore_image_service() {
+    let state = probe_state();
+    let registry = prepared_pool_with_processor("mooncake", "");
+    recompute(&state, &registry, &prepared_config());
+    assert!(state.readiness().text_only);
+    assert!(!state.readiness().models[0].ready);
+}
+
+/// A different revision cannot prevent the matching decode's overload
+/// fallback. Once it is the only pair left, it still serves text.
+#[tokio::test]
+async fn image_and_text_admit_different_revisions() {
+    use openai_protocol::worker::RuntimeType;
+    use smg_worker::runtime::StallReason;
+
+    use crate::{config::types::PolicyConfig, routers::grpc::common::stages::WorkerSelectionStage};
+
+    let registry = prepared_pool("mooncake");
+    for (port, role) in [
+        (9511, WorkerType::Encode),
+        (9512, WorkerType::Prefill),
+        (9513, WorkerType::Decode),
+    ] {
+        let mut cap = test_capability(role, 1);
+        cap.model_revision = "other".into();
+        let worker = BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
+            .model(ModelCard::new(PREPARED_MODEL))
+            .worker_type(role)
+            .runtime_type(RuntimeType::Sglang)
+            .connection_mode(ConnectionMode::Grpc)
+            .status(WorkerStatus::Ready)
+            .label("mm_processor", "smg")
+            .label(prepared_input::PAIRING_KEY_LABEL, "other")
+            .label("sglang_prepared", serde_json::to_string(&cap).unwrap())
+            .build();
+        registry.register(Arc::new(worker)).unwrap();
+    }
+    let other = registry.get_by_url("grpc://127.0.0.1:9512").unwrap();
+    let spare = registry.get_by_url("grpc://127.0.0.1:9511").unwrap();
+    spare.set_overloaded(true);
+    other.set_overloaded(true);
+    let state = probe_state();
+    let decode = registry.get_by_url(PREPARED_DECODE).unwrap();
+    decode.set_overloaded(true);
+    // Classic keeps the open encoder when it feeds a liftable pair.
+    let mut config = prepared_config();
+    config.grand_central = false;
+    config.policy = PolicyConfig::RoundRobin;
+    recompute(&state, &registry, &config);
+    assert!(state.readiness().workers_ready && !state.readiness().text_only);
+    config.grand_central = true;
+    recompute(&state, &registry, &config);
+    assert!(state.readiness().workers_ready && !state.readiness().text_only);
+
+    // A liveness update between the two passes must not empty their intersection.
+    let workers = registry.get_routing_snapshot(PREPARED_MODEL);
+    let pairs = workers.pd_pairs(PdWire::Grpc, PdPairingMode::Lenient);
+    let select = WorkerSelectionStage::reference_candidates(&workers, &pairs, false);
+    let first = select(true);
+    let encoder = registry.get_by_url(PREPARED_ENCODER).unwrap();
+    encoder.set_stall(Some(StallReason::Unreachable));
+    let retry = select(false);
+    for url in ["grpc://127.0.0.1:9502", PREPARED_DECODE] {
+        assert!(first.contains(url) && retry.contains(url));
+    }
+    encoder.set_stall(None);
+
+    // A late encoder loss must not borrow the media-only overload lift.
+    other.set_status(WorkerStatus::NotReady);
+    let workers = registry.get_routing_snapshot(PREPARED_MODEL);
+    assert_eq!(
+        epd_capacity(
+            &workers,
+            &prepared_config(),
+            PdPairingMode::Lenient,
+            false,
+            false
+        ),
+        EpdCapacity::Unavailable
+    );
+    other.set_overloaded(false);
+    other.set_status(WorkerStatus::Ready);
+    decode.set_status(WorkerStatus::NotReady);
+    // The retry cannot lift the spare encoder while the first is open.
+    recompute(&state, &registry, &config);
+    let response = state.readiness_response();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json_of(response).await["degraded_mode"], "text_only");
+
+    spare.set_status(WorkerStatus::NotReady);
+    recompute(&state, &registry, &prepared_config());
+    assert!(state.readiness().workers_ready && state.readiness().text_only);
+}
+
+/// A malformed prepared contract has no encode class. A push producer
+/// does, even without a prefill, and can feed its own runtime's decode.
+#[tokio::test]
+async fn overload_uses_eligible_encoder_classes_and_handoffs() {
+    use openai_protocol::worker::RuntimeType;
+
+    let registry = prepared_pool("mooncake");
+    let mut config = prepared_config();
+    config.grand_central = true;
+    let state = probe_state();
+    let add = |port, role, runtime| {
+        BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
+            .model(ModelCard::new(PREPARED_MODEL))
+            .worker_type(role)
+            .runtime_type(runtime)
+            .connection_mode(ConnectionMode::Grpc)
+            .status(WorkerStatus::Ready)
+            .label("mm_processor", "smg")
+    };
+    let encoder = registry.get_by_url(PREPARED_ENCODER).unwrap();
+    encoder.set_overloaded(true);
+    let mut invalid = test_capability(WorkerType::Encode, 1);
+    invalid.version = 2;
+    registry
+        .register(Arc::new(
+            add(9600, WorkerType::Encode, RuntimeType::Sglang)
+                .label("sglang_prepared", serde_json::to_string(&invalid).unwrap())
+                .build(),
+        ))
+        .unwrap();
+    recompute(&state, &registry, &config);
+    assert!(state.readiness().workers_ready && !state.readiness().text_only);
+
+    registry
+        .register(Arc::new(
+            add(9601, WorkerType::Encode, RuntimeType::Vllm)
+                .label("supports_ec_transfer", "true")
+                .label("ec_role", "ec_producer")
+                .label("ec_connector", "test")
+                .build(),
+        ))
+        .unwrap();
+    recompute(&state, &registry, &config);
+    assert!(state.readiness().text_only);
+
+    config.grand_central = false;
+    // Classic can expand to the overloaded encoder when the open
+    // producer feeds no pair.
+    recompute(&state, &registry, &config);
+    assert!(state.readiness().workers_ready && !state.readiness().text_only);
+    encoder.set_overloaded(false);
+    registry
+        .get_by_url(PREPARED_DECODE)
+        .unwrap()
+        .set_overloaded(true);
+    registry
+        .register(Arc::new(
+            add(9602, WorkerType::Decode, RuntimeType::Vllm).build(),
+        ))
+        .unwrap();
+    recompute(&state, &registry, &config);
+    assert!(!state.readiness().workers_ready);
+    registry.remove_by_url("grpc://127.0.0.1:9602").unwrap();
+    registry
+        .register(Arc::new(
+            add(9603, WorkerType::Decode, RuntimeType::Vllm)
+                .label("supports_vision", "false")
+                .build(),
+        ))
+        .unwrap();
+    recompute(&state, &registry, &config);
+    assert!(state.readiness().workers_ready && !state.readiness().text_only);
+
+    // A complete push pair would prevent retry if its language-only
+    // decode passed Grand Central's vision filter.
+    config.grand_central = true;
+    registry
+        .register(Arc::new(
+            add(9606, WorkerType::Prefill, RuntimeType::Vllm)
+                .label("supports_ec_transfer", "true")
+                .label("ec_role", "ec_consumer")
+                .label("ec_connector", "test")
+                .build(),
+        ))
+        .unwrap();
+    recompute(&state, &registry, &config);
+    assert!(state.readiness().workers_ready && !state.readiness().text_only);
+    registry.remove_by_url("grpc://127.0.0.1:9606").unwrap();
+    registry.remove_by_url("grpc://127.0.0.1:9601").unwrap();
+
+    // Grand Central admits a decode served by any registered encoder.
+    // The open but incompatible decode then prevents overload relief.
+    registry.remove_by_url("grpc://127.0.0.1:9603").unwrap();
+    encoder.set_overloaded(true);
+    for (port, role, status) in [
+        (9604, WorkerType::Encode, WorkerStatus::NotReady),
+        (9605, WorkerType::Decode, WorkerStatus::Ready),
+    ] {
+        let mut cap = test_capability(role, 1);
+        cap.model_revision = "other".into();
+        registry
+            .register(Arc::new(
+                add(port, role, RuntimeType::Sglang)
+                    .status(status)
+                    .label("sglang_prepared", serde_json::to_string(&cap).unwrap())
+                    .build(),
+            ))
+            .unwrap();
+    }
+    recompute(&state, &registry, &config);
+    assert!(!state.readiness().workers_ready);
+}
+
+/// A missing encoder cannot make an incompatible or unavailable pair usable.
+#[tokio::test]
+async fn text_only_requires_an_admitted_pair_for_one_model() {
+    let state = probe_state();
+    let registry = prepared_pool("nixl");
+    registry.remove_by_url(PREPARED_ENCODER).unwrap();
+    recompute(&state, &registry, &prepared_config());
+    assert!(!state.readiness().workers_ready);
+    assert!(!state.readiness().models[0].ready);
+
+    let registry = pool_the_words_tell_apart();
+    registry.remove_by_url(PREPARED_ENCODER).unwrap();
+    for pairing in [PdPairingMode::Lenient, PdPairingMode::Strict] {
+        let config = RouterConfig {
+            pd_pairing_mode: pairing,
+            ..prepared_config()
+        };
+        for shed in [false, true] {
+            registry.set_overload_shed(shed);
+            recompute(&state, &registry, &config);
+            assert_eq!(
+                state.readiness().workers_ready,
+                holds_a_pipeline(pairing, shed)
+            );
+        }
+    }
+    registry.remove_by_url(PREPARED_DECODE).unwrap();
+    recompute(&state, &registry, &prepared_config());
+    assert!(!state.readiness().workers_ready);
+}
+
+/// A supplied binding can exclude the only pair. Keep its encoder gate.
+#[tokio::test]
+async fn a_supplied_epd_binding_does_not_enable_text_fallback() {
+    let mut spec = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin").unwrap();
+    spec.view.labels = vec!["tier=gold".into()];
+    spec.bindings[0].labels.clone_from(&spec.view.labels);
+    let config = running(spec, PdPairingMode::Lenient, false);
+    config
+        .hosted_policy(
+            config.policy_spec.as_ref().unwrap(),
+            &config.stage_table(None),
+        )
+        .unwrap();
+    let registry = prepared_pool("mooncake");
+    registry.remove_by_url(PREPARED_ENCODER).unwrap();
+    let state = probe_state();
+    recompute(&state, &registry, &config);
+    assert!(!state.readiness().workers_ready);
+}
+
+/// A free decode prevents the overloaded decode from being lifted, even
+/// when only the overloaded one shares the prefill's pairing key.
+#[tokio::test]
+async fn text_fallback_respects_the_whole_decode_pool_and_runtime() {
+    use openai_protocol::worker::RuntimeType;
+
+    use crate::config::types::PolicyConfig;
+
+    for runtime in [RuntimeType::Sglang, RuntimeType::Vllm, RuntimeType::Trtllm] {
+        let registry = WorkerRegistry::new();
+        let state = probe_state();
+        let add = |port, role, key: &str, runtime, mori: bool| {
+            let builder = BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
+                .model(ModelCard::new(PREPARED_MODEL))
+                .worker_type(role)
+                .runtime_type(runtime)
+                .connection_mode(ConnectionMode::Grpc)
+                .status(WorkerStatus::Ready)
+                .label(prepared_input::PAIRING_KEY_LABEL, key);
+            let builder = if mori {
+                builder.kv_connector("MoRIIOConnector")
+            } else {
+                builder
+            };
+            let w = Arc::new(builder.build());
+            registry.register(w.clone()).unwrap();
+            w
+        };
+        let register = |port, role, key: &str| add(port, role, key, runtime, false);
+        let prefill = register(9502, WorkerType::Prefill, "a");
+        let decode = register(9503, WorkerType::Decode, "a");
+        let mut config = prepared_config();
+        config.policy = PolicyConfig::RoundRobin;
+        let ready = |config: &RouterConfig| {
+            recompute(&state, &registry, config);
+            state.readiness().workers_ready
+        };
+        decode.set_overloaded(true);
+        if runtime == RuntimeType::Trtllm {
+            assert!(!ready(&config));
+            continue;
+        }
+        assert!(ready(&config));
+        if runtime == RuntimeType::Vllm {
+            registry.remove_by_url(PREPARED_DECODE).unwrap();
+            add(9503, WorkerType::Decode, "a", runtime, true);
+            assert!(!ready(&config));
+            continue;
+        }
+        let free = register(9504, WorkerType::Decode, "b");
+        assert!(!ready(&config));
+
+        // Every prefill vetoed: placement can relax both sides.
+        prefill.set_overloaded(true);
+        assert!(ready(&config));
+
+        // A free prefill with no healthy partner keeps the veto on the
+        // other prefill unless the policy weighs load against affinity.
+        decode.set_overloaded(false);
+        free.set_status(WorkerStatus::NotReady);
+        register(9505, WorkerType::Prefill, "b");
+        assert!(!ready(&config));
+        config.policy = PolicyConfig::cache_aware(0.5, 32, 1.1, 60, 1000);
+        assert!(ready(&config));
+
+        config.policy = PolicyConfig::RoundRobin;
+        decode.set_overloaded(true);
+        add(9506, WorkerType::Prefill, "c", RuntimeType::Trtllm, false);
+        add(9507, WorkerType::Decode, "c", RuntimeType::Trtllm, false).set_overloaded(true);
+        assert!(!ready(&config));
+    }
 }
 
 /// A pool the two words tell apart ([`prepared_pool`], one fitting

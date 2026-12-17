@@ -3151,6 +3151,105 @@ mod tests {
         assert_eq!(finish, " ");
     }
 
+    /// Direct `ByteLevelIncremental::seed` on a tiktoken vocabulary suppresses
+    /// seed-held bytes on an immediate `finish_into`, leaves the decoder clean
+    /// afterward, clears the guard on a slow `step` or `step_into` so a
+    /// subsequent withheld tail still flushes, and keeps `main`'s pre-existing
+    /// continuation behavior
+    /// (`seed([5]) + step(3) -> " é"`, matching both `Sequence` and the window
+    /// step — kept as `main`'s behavior, not endorsed).
+    #[test]
+    fn seeded_tiktoken_incremental_suppresses_immediate_finish_and_keeps_mains_continuation() {
+        let dir = write_tiktoken_dir(
+            PARTIAL_BYTE_TIKTOKEN_MODEL,
+            r#"{"added_tokens_decoder": {"6": {"content": "[EOS]", "special": true}}}"#,
+            None,
+        );
+        let tokenizer: Arc<dyn Tokenizer> =
+            Arc::new(TiktokenTokenizer::from_dir(dir.path()).unwrap());
+
+        for skip in [false, true] {
+            // Immediate finish after seed releases nothing and leaves decoder clean.
+            let mut dec = tokenizer.sequence_decoder(skip).expect("incremental");
+            dec.seed(&[5]).expect("seed");
+            let mut out = String::new();
+            assert!(!dec.finish_into(&mut out).expect("immediate finish"));
+            assert_eq!(out, "");
+
+            let mut fresh = tokenizer.sequence_decoder(skip).expect("fresh");
+            for &id in &[0u32, 2, 3] {
+                assert_eq!(dec.step(id).expect("after"), fresh.step(id).expect("fresh"));
+            }
+            let (mut after_tail, mut fresh_tail) = (String::new(), String::new());
+            assert_eq!(
+                dec.finish_into(&mut after_tail).expect("after tail"),
+                fresh.finish_into(&mut fresh_tail).expect("fresh tail")
+            );
+            assert_eq!(after_tail, fresh_tail);
+
+            // Continuing stream keeps `main`'s bytes (" é") on direct decoder,
+            // `Sequence::with_tokens_and_options`, and generic `decode_step`.
+            let mut dec = tokenizer.sequence_decoder(skip).expect("incremental");
+            dec.seed(&[5]).expect("seed");
+            assert_eq!(dec.step(3).expect("step 3"), " \u{00E9}");
+
+            let mut seq = Sequence::with_tokens_and_options(Arc::clone(&tokenizer), vec![5], skip);
+            let mut seq_out = String::new();
+            assert!(seq.append_token_into(3, &mut seq_out).expect("seq step"));
+            assert_eq!(seq_out, " \u{00E9}");
+
+            let mut win_ids = vec![5u32];
+            let mut win_prefix = String::new();
+            let mut win_idx = win_ids.len();
+            let win_out = tokenizer
+                .decode_step(3, &mut win_ids, &mut win_prefix, &mut win_idx, skip)
+                .expect("window step");
+            assert_eq!(win_out.as_deref(), Some(" \u{00E9}"));
+
+            // Slow step after seed clears the immediate-finish guard so a tail
+            // held after a generated token still flushes at `finish_into`.
+            let mut dec = tokenizer.sequence_decoder(skip).expect("incremental");
+            dec.seed(&[5]).expect("seed");
+            assert_eq!(dec.step(2).expect("step 2"), "");
+            let mut tail = String::new();
+            assert!(dec.finish_into(&mut tail).expect("tail after step"));
+            assert_eq!(tail, " \u{FFFD}");
+
+            // `step_into` clears the guard as `step` does.
+            let mut dec = tokenizer.sequence_decoder(skip).expect("incremental");
+            dec.seed(&[5]).expect("seed");
+            let mut tail = String::new();
+            assert!(!dec.step_into(2, &mut tail).expect("step_into 2"));
+            assert!(dec.finish_into(&mut tail).expect("tail after step_into"));
+            assert_eq!(tail, " \u{FFFD}");
+
+            // A seed-held lead byte the next token completes streams at once,
+            // and bytes withheld after it still flush at `finish_into`.
+            let mut dec = tokenizer.sequence_decoder(skip).expect("incremental");
+            dec.seed(&[2]).expect("seed");
+            let mut out = String::new();
+            assert!(dec.step_into(3, &mut out).expect("step_into 3"));
+            assert_eq!(out, "\u{00E9}");
+            assert!(!dec.step_into(4, &mut out).expect("step_into 4"));
+            assert!(dec.finish_into(&mut out).expect("finish after step_into"));
+            assert_eq!(out, "\u{00E9}\u{FFFD}");
+
+            // A failed `seed` (`[5, u32::MAX]`) resets pending bytes so
+            // `finish_into` emits nothing and an immediate step without
+            // `finish_into` first also matches a fresh stream.
+            let mut dec = tokenizer.sequence_decoder(skip).expect("incremental");
+            assert!(dec.seed(&[5, u32::MAX]).is_err());
+            let mut out = String::new();
+            assert!(!dec.finish_into(&mut out).expect("finish after failed seed"));
+            assert_eq!(out, "");
+            assert!(dec.seed(&[5, u32::MAX]).is_err());
+            let mut fresh = tokenizer.sequence_decoder(skip).expect("fresh");
+            for &id in &[0u32, 2, 3] {
+                assert_eq!(dec.step(id).expect("after"), fresh.step(id).expect("fresh"));
+            }
+        }
+    }
+
     /// The same end through the generic decoder (no per-id table because an
     /// added token sits far beyond the ranks).
     #[test]

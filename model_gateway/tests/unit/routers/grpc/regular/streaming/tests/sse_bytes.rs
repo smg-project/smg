@@ -201,6 +201,7 @@ async fn stream_bytes(scenario: &Scenario) -> Vec<u8> {
         model: request.model.clone(),
         created: 1_700_000_000,
         weight_version: scenario.weight_version.map(str::to_string),
+        selection: None,
     };
     let stop = scenario
         .stop
@@ -349,6 +350,7 @@ async fn completion_stream_bytes(scenario: &CompletionScenario) -> Vec<u8> {
         model: request.model.clone(),
         created: 1_700_000_000,
         weight_version: scenario.weight_version.map(str::to_string),
+        selection: None,
     };
     let stop = scenario
         .stop
@@ -437,6 +439,7 @@ async fn ready_engine_messages_share_a_frame_after_the_first_token() {
         model: request.model.clone(),
         created: 1_700_000_000,
         weight_version: None,
+        selection: None,
     };
     let processor = processor();
     let reading = async {
@@ -513,6 +516,7 @@ async fn ready_engine_chunks_share_a_frame_after_the_first_token_on_the_completi
         model: "fixture-model".to_string(),
         created: 1,
         weight_version: None,
+        selection: None,
     };
     let processor = processor();
     let reading = async {
@@ -629,6 +633,7 @@ async fn a_burst_past_the_flush_bound_leaves_in_bounded_frames_on_the_chat_strea
         model: request.model.clone(),
         created: 1_700_000_000,
         weight_version: None,
+        selection: None,
     };
     let processor = processor();
     let reading = async {

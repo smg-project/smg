@@ -80,7 +80,6 @@ fn deepseek_effort_aliases_preserve_thinking_and_normalize_levels() {
 #[test]
 fn deepseek_rejects_unsupported_thinking_and_effort() {
     for extra in [
-        json!({"thinking": {"type": "adaptive"}}),
         json!({"reasoning_effort": "turbo"}),
         json!({"thinking": {"effort": "turbo"}, "reasoning_effort": "high"}),
     ] {
@@ -166,6 +165,38 @@ fn deepseek_projects_one_thinking_decision_for_validation_and_rendering() {
                 serde_json::to_value(&req).unwrap(),
                 once,
                 "normalization must be idempotent"
+            );
+        }
+    }
+}
+
+/// `thinking.type: adaptive` reads as `enabled`, as DeepSeek's API reads it
+/// (measured 2026-12-16 on deepseek-v4-pro and deepseek-flash: each effort
+/// renders the prompt of `enabled` with that effort, and `none` keeps
+/// thinking on): it validates and normalizes to the request `enabled`
+/// gives, winning over the effort's `none` as `enabled` does.
+#[test]
+fn deepseek_reads_adaptive_thinking_as_enabled_as_its_api_does() {
+    for model in ["deepseek-v4-pro", "deepseek-ai/DeepSeek-V4.1-Flash"] {
+        for effort in [None, Some("none"), Some("low"), Some("high"), Some("max")] {
+            let mut extra = json!({"model": model});
+            if let Some(effort) = effort {
+                extra["reasoning_effort"] = json!(effort);
+            }
+            let normalized = |thinking: &str| {
+                let mut extra = extra.clone();
+                extra["thinking"] = json!({"type": thinking});
+                let req = request(extra);
+                assert!(req.validate().is_ok(), "{thinking} {effort:?}");
+                serde_json::to_value(&req).unwrap()
+            };
+            let adaptive = normalized("adaptive");
+            assert_eq!(adaptive, normalized("enabled"), "{model} {effort:?}");
+            assert_eq!(adaptive["thinking"], json!({"type": "enabled"}));
+            assert_eq!(
+                adaptive["chat_template_kwargs"]["thinking"],
+                json!(true),
+                "{model} {effort:?}"
             );
         }
     }

@@ -20,6 +20,7 @@ mod topology;
 mod worker;
 
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     process::Stdio,
     slice,
@@ -38,6 +39,7 @@ pub(crate) use self::run_folder::own_run_folder;
 #[cfg(test)]
 pub(crate) use self::run_folder::RUN_MARKER;
 use self::{
+    controller::Controller,
     gateway::Gateway,
     ports::{Ports, HANDED},
     topology::{Topology, WorkerPlace},
@@ -123,9 +125,8 @@ struct Program {
 pub struct Bed {
     /// The gateways, the default one first.
     gateways: Vec<Gateway>,
-    /// The address the gateways dial the controller at, where the cell
-    /// states one.
-    controller: Option<String>,
+    /// The leading controller replica, where the cell states one.
+    controller: Option<Controller>,
     /// The workers that have started, in the order they did.
     pub workers: Vec<Worker>,
     /// The workers that start later, each on the ports kept for it.
@@ -135,6 +136,7 @@ pub struct Bed {
     /// the client.
     paths: Programs,
     dir: PathBuf,
+    specs: BTreeMap<String, Vec<u8>>,
     client: Client,
     /// The bed's ports, held here so that they go back when the bed is gone.
     ports: Ports,
@@ -159,7 +161,7 @@ impl Bed {
             dir.display(),
             cell.name
         );
-        cell.cell.check()?;
+        cell.check()?;
         Self::start_checked(cell, programs, dir, client).await
     }
 
@@ -183,7 +185,10 @@ impl Bed {
         let mut tries = 1;
         loop {
             match Self::start_once(&cell.cell, programs, dir, client, deadline).await {
-                Ok(bed) => return Ok(bed),
+                Ok(mut bed) => {
+                    bed.specs = cell.specs.clone();
+                    return Ok(bed);
+                }
                 Err(error) if try_again(&error, tries, deadline) => tries += 1,
                 Err(error) => return Err(error),
             }
@@ -220,6 +225,7 @@ impl Bed {
             programs: Vec::new(),
             paths: paths.clone(),
             dir: dir.to_path_buf(),
+            specs: BTreeMap::new(),
             client: client.clone(),
             ports,
         }
@@ -239,9 +245,8 @@ impl Bed {
         if let Some(place) = &topology.controller {
             self.start_controller(place, deadline).await?;
         }
-        for place in &topology.gateways {
-            self.start_gateway(place, cell, deadline).await?;
-        }
+        self.start_gateways(&topology.gateways, cell, deadline)
+            .await?;
         Ok(())
     }
 
@@ -285,7 +290,7 @@ impl Bed {
     }
 
     /// Starts one program with its output in `<name>.log` of the run folder.
-    fn spawn(&mut self, name: String, mut command: Command, dir: &Path) -> Result<()> {
+    async fn spawn(&mut self, name: String, mut command: Command, dir: &Path) -> Result<()> {
         let log = dir.join(format!("{name}.log"));
         make_way(&log)?;
         let out =
@@ -301,26 +306,27 @@ impl Bed {
             .stderr(err)
             .kill_on_drop(true);
         let child = spawn_past_busy_file(&mut command)
+            .await
             .with_context(|| format!("starting {name}: {:?}", command.as_std().get_program()))?;
         self.programs.push(Program { name, log, child });
         Ok(())
     }
 
-    /// Waits until `url` answers and `ready` takes the answer. It fails
-    /// when a program has ended, or at `deadline`, the bed's time to come
-    /// up, whatever a probe still on its way would answer.
-    async fn until_ready(
+    /// Waits until `url` answers and `ready` takes the answer, returning that
+    /// answer. It fails when a program has ended, or at `deadline`, the bed's
+    /// time to come up, whatever a probe still on its way would answer.
+    async fn until_ready_answer(
         &mut self,
         client: &Client,
         url: &str,
         deadline: Instant,
         ready: impl Fn(&str) -> bool,
-    ) -> Result<()> {
+    ) -> Result<String> {
         let waited = timeout_at(deadline.into(), async {
             loop {
                 if let Ok(answer) = http::get_text(client, url).await {
                     if ready(&answer) {
-                        return Ok(());
+                        return Ok(answer);
                     }
                 }
                 self.standing()?;
@@ -336,6 +342,19 @@ impl Bed {
                 logs.join("\n")
             )
         })
+    }
+
+    /// Waits until `url` answers and `ready` takes the answer.
+    async fn until_ready(
+        &mut self,
+        client: &Client,
+        url: &str,
+        deadline: Instant,
+        ready: impl Fn(&str) -> bool,
+    ) -> Result<()> {
+        self.until_ready_answer(client, url, deadline, ready)
+            .await
+            .map(|_| ())
     }
 
     /// Fails where a program has ended or found a port taken. An end counts as
@@ -377,6 +396,16 @@ impl Bed {
             }
         }
         Ok(())
+    }
+
+    /// Atomically replaces the run folder's `spec.yaml` with the loaded spec
+    /// named `name`.
+    pub(crate) fn replace_spec(&self, name: &str) -> Result<()> {
+        let bytes = self
+            .specs
+            .get(name)
+            .with_context(|| format!("the cell loaded no spec file `{name}`"))?;
+        files::publish(&self.dir.join(SPEC_FILE), bytes)
     }
 
     /// Ends every program, the last started first, and waits for each to be gone.
@@ -432,7 +461,7 @@ fn rows(answer: &Value) -> impl Iterator<Item = &Value> {
 /// be held open for writing by a child that another thread forked and that
 /// has not yet become its own program: the start then fails with "text file
 /// busy" until that child has gone on, which takes no more than a moment.
-fn spawn_past_busy_file(command: &mut Command) -> std::io::Result<Child> {
+pub(crate) async fn spawn_past_busy_file(command: &mut Command) -> std::io::Result<Child> {
     let mut tries = 0;
     loop {
         match command.spawn() {
@@ -440,7 +469,7 @@ fn spawn_past_busy_file(command: &mut Command) -> std::io::Result<Child> {
                 if error.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < BUSY_TRIES =>
             {
                 tries += 1;
-                std::thread::sleep(BUSY_PAUSE);
+                sleep(BUSY_PAUSE).await;
             }
             started => return started,
         }

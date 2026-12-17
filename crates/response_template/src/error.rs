@@ -1,13 +1,9 @@
-//! Errors. Loading fails where transformers raises (`Invalid`) or on a
-//! construct this crate does not reproduce (`Unsupported`); parsing fails with
-//! the class of the exception transformers raises, or on a template this
-//! crate does not run.
+//! Loading distinguishes invalid templates from unsupported features. Parsing tracks
+//! transformers' Python exception classes.
 
 use std::fmt;
 
-/// Why [`load_response_template`](crate::load_response_template) or
-/// [`read_response_template`](crate::read_response_template) refused a
-/// template, or why this crate does not run one
+/// Why loading or reading failed, or why a read template cannot run
 /// ([`ResponseTemplate::unsupported`](crate::ResponseTemplate::unsupported)).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
@@ -15,10 +11,8 @@ pub enum LoadError {
     /// transformers rejects this template too.
     #[error("{scope}: {message}")]
     Invalid { scope: String, message: String },
-    /// This crate would not parse this template exactly as transformers does
-    /// (which may accept it, or reject it for another reason), so it refuses
-    /// it: the reader does not read a pattern of it, or the parser does not
-    /// run what it uses.
+    /// The reader cannot read a pattern or the parser cannot match transformers' behavior.
+    /// transformers may accept the template or reject it for another reason.
     #[error("{scope}: unsupported {feature}")]
     Unsupported { scope: String, feature: Unsupported },
 }
@@ -29,9 +23,8 @@ pub enum LoadError {
 pub enum Unsupported {
     /// A regex construct outside the ported subset (listed in the README).
     Regex(String),
-    /// A start anchor or tag pattern that can match the empty string, or a
-    /// field whose open and close can both match it (transformers can loop
-    /// forever there).
+    /// transformers can loop if a start anchor or tag pattern matches the empty string,
+    /// or if both delimiters of one field can match it.
     EmptyMatch,
     /// `content_args` that transformers only reads while parsing and that
     /// fail there or depend on Python typing.
@@ -77,8 +70,7 @@ impl fmt::Display for PyErrorKind {
     }
 }
 
-/// Why [`ResponseParser`](crate::ResponseParser) or
-/// [`parse_response`](crate::parse_response) failed.
+/// Errors from `ResponseParser` and [`parse_response`](crate::parse_response).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ParseError {
@@ -89,17 +81,13 @@ pub enum ParseError {
         kind: PyErrorKind,
         message: String,
     },
-    /// transformers: "Required response_template fields missing from parsed output".
     #[error("required response_template fields missing from parsed output: {0:?}")]
     MissingRequired(Vec<String>),
-    /// transformers returns a value JSON cannot hold (NaN, an infinity, an
-    /// integer outside i64 and u64, a string with a lone surrogate). Raised by
-    /// the call whose events or message would carry it, and by every later
-    /// `finalize` while the message holds it.
+    /// NaN, infinity, integers outside both i64 and u64 or lone surrogates fail the call whose
+    /// events or message would carry them and each `finalize` while the message holds them.
     #[error("value not representable in JSON: {0}")]
     Unrepresentable(&'static str),
-    /// This crate does not run the template (see
-    /// [`ResponseTemplate::unsupported`](crate::ResponseTemplate::unsupported)).
+    /// See [`ResponseTemplate::unsupported`](crate::ResponseTemplate::unsupported).
     #[error("{scope}: unsupported {feature}")]
     Unsupported { scope: String, feature: Unsupported },
 }
@@ -124,6 +112,5 @@ impl PyError {
 
 pub(crate) type PyResult<T> = Result<T, PyError>;
 
-/// A value Python holds and JSON cannot, found while computing a value: the
-/// value carries a placeholder of the same Python type and this says why.
+/// Why JSON cannot hold a value replaced by a placeholder of the same Python type.
 pub(crate) type Taint = Option<&'static str>;

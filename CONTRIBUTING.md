@@ -216,10 +216,10 @@ run *inside* the image, so it is not enough for it to be CUDA-capable:
 
 | requirement | needed by |
 | --- | --- |
-| `bash`, `pip`, `pytest` | all four GPU jobs |
-| `python3` | `go-bindings-benchmark` |
-| a usable `docker` client with daemon access | `benchmarks`, `go-bindings-benchmark` |
-| CUDA runtime matching the engine under test | all four |
+| `bash`, `pip`, `pytest` | both GPU jobs |
+| `python3` | the e2e job (`e2e-gpu-job.yml`) |
+| a usable `docker` client with daemon access | `benchmarks` |
+| CUDA runtime matching the engine under test | both |
 
 A slim CUDA base image will fail during setup rather than at test time. Pin the
 image **by digest** (`repo/image@sha256:...`) rather than by tag: the value is

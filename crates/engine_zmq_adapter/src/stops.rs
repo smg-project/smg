@@ -1,11 +1,5 @@
-//! String-stop resolution for engines that receive token ids only.
-//!
-//! EngineCore (and TokenSpeed over ZMQ) never sees a stop *string*: the
-//! frontend that owns the tokenizer must match strings on the decoded output.
-//! These helpers are that frontend's request-side half: drop the strings from
-//! the engine request, forward the ones that are a single token as
-//! `stop_token_ids` (so the engine still stops early on them), and hand the
-//! strings back as the caller's obligation to match and trim.
+//! EngineCore and TokenSpeed over ZMQ receive stop IDs only. The frontend must match
+//! stop strings on decoded output with `StopSequenceDecoder`. The Router trims hidden matches.
 
 use std::{collections::HashSet, hash::Hash, sync::Arc};
 
@@ -13,23 +7,15 @@ use llm_tokenizer::traits::Tokenizer;
 use smg_grpc_client::{tokenspeed_proto, vllm_proto as vllm};
 use tracing::{debug, warn};
 
-/// Convert single-token stop strings into `stop_token_ids` entries so the engine
-/// can halt generation early for the common case (e.g. `["."]`, `["\n"]`).
-///
-/// The proto `stop_token_ids` field is a flat list of single token ids, so a
-/// multi-token stop string cannot be represented there — pushing its sub-tokens
-/// would stop far too eagerly (on any one of them). Multi-token, empty, and
-/// unknown stops are therefore left to the caller's `StopSequenceDecoder`,
-/// which detokenizes worker output and trims the stop text. Existing
-/// `stop_token_ids` are preserved and deduped.
+/// Append new single-token stop IDs once in first-seen order so the engine can stop early.
+/// Existing entries, including duplicates, stay intact. The flat list matches any one ID,
+/// so adding pieces of a multi-token stop could end generation too soon.
+/// Empty or unencodable strings add no IDs. Without a tokenizer no IDs are added.
 pub fn encode_single_token_stops(
     stops: &[String],
     stop_token_ids: &mut Vec<u32>,
     tokenizer: Option<&Arc<dyn Tokenizer>>,
 ) {
-    // Without a tokenizer we cannot encode (not expected on paths that resolve
-    // one to tokenize the prompt). Safe: the caller keeps the strings for the
-    // router-side decoder, which remains the source of truth.
     let Some(tokenizer) = tokenizer else {
         if !stops.is_empty() {
             warn!(
@@ -44,14 +30,12 @@ pub fn encode_single_token_stops(
         .iter()
         .filter(|stop| !stop.is_empty())
         .filter_map(|stop| {
-            // add_special_tokens=false: we want the literal token(s) for the stop
-            // string, not a BOS/EOS-wrapped encoding.
+            // Encode the literal stop without BOS/EOS wrapping.
             match tokenizer.encode(stop, false) {
                 Ok(encoding) => match encoding.token_ids() {
                     [id] => Some(*id),
                     ids => {
-                        // A stop is request text: neither event of this match
-                        // writes it, only its token count or the error.
+                        // Stops are request text. Log only the token count or the encoding error.
                         debug!(
                             token_count = ids.len(),
                             "string stop is not single-token; handled by router-side stop decoder"
@@ -71,16 +55,10 @@ pub fn encode_single_token_stops(
     append_new_ids(stop_token_ids, single_token_ids);
 }
 
-/// Up to this many held ids, a new id is looked up by a scan of the list,
-/// which hashes and allocates nothing; past it, the held ids are taken into a
-/// set once.
+/// A bounded scan avoids hashing and allocation for small lists. Building a set once
+/// for larger lists keeps total work linear in both lists.
 const SCAN_UP_TO: usize = 16;
 
-/// Append each of `new_ids` that `ids` does not hold yet, once and in the
-/// order first seen; the entries of `ids` stay as they are, a duplicate among
-/// them included. While the list holds at most [`SCAN_UP_TO`] ids a new id is
-/// found by a scan; past it the held ids are taken into a set once, so the
-/// work is linear in the two lists together.
 fn append_new_ids<T: Copy + Eq + Hash>(ids: &mut Vec<T>, new_ids: impl IntoIterator<Item = T>) {
     let mut held: Option<HashSet<T>> = None;
     for id in new_ids {
@@ -97,8 +75,7 @@ fn append_new_ids<T: Copy + Eq + Hash>(ids: &mut Vec<T>, new_ids: impl IntoItera
     }
 }
 
-/// [`take_vllm_string_stops`] for a TokenSpeed request: the same split, on
-/// the TokenSpeed proto's sampling params.
+/// The TokenSpeed equivalent of [`take_vllm_string_stops`].
 pub fn take_tokenspeed_string_stops(
     params: &mut tokenspeed_proto::SamplingParams,
     tokenizer: Option<&Arc<dyn Tokenizer>>,
@@ -108,9 +85,8 @@ pub fn take_tokenspeed_string_stops(
     stops
 }
 
-/// Take the string stops off a vLLM request's sampling params: single-token
-/// stops join `stop_token_ids`, and every taken string is returned for the
-/// caller to match on the decoded output. Empty when the request has none.
+/// Remove and return all stop strings for the caller to match, or an empty list if absent.
+/// [`encode_single_token_stops`] adds eligible IDs to the request.
 pub fn take_vllm_string_stops(
     params: &mut vllm::SamplingParams,
     tokenizer: Option<&Arc<dyn Tokenizer>>,
@@ -141,7 +117,6 @@ mod tests {
         static COMPARISONS: Cell<u64> = const { Cell::new(0) };
     }
 
-    /// An id that counts every comparison and every hash taken of it.
     #[derive(Clone, Copy, Debug)]
     struct Counted(u32);
 
@@ -167,14 +142,10 @@ mod tests {
 
     #[test]
     fn a_new_id_joins_once_in_order_and_the_work_is_linear_in_both_lists() {
-        // The held entries stay as they are, a duplicate among them included;
-        // a new id joins once, in the order first seen.
         let mut ids = vec![Counted(5), Counted(5), Counted(9)];
         append_new_ids(&mut ids, [7, 5, 7, 3].map(Counted));
         assert_eq!(values(&ids), [5, 5, 9, 7, 3]);
 
-        // `n` held copies of one id and `n` repeats of an id they do not
-        // hold, at three sizes: every comparison and hash is counted.
         for n in [1_000_usize, 2_000, 4_000] {
             let mut ids = vec![Counted(0); n];
             COMPARISONS.with(|count| count.set(0));
@@ -189,8 +160,6 @@ mod tests {
         }
     }
 
-    /// The fields of every event of this module, one ` name=value` list an
-    /// event.
     struct Capture(Arc<Mutex<Vec<String>>>);
 
     impl Subscriber for Capture {
@@ -217,7 +186,6 @@ mod tests {
         fn exit(&self, _: &span::Id) {}
     }
 
-    /// One event's fields, each written ` name=value`.
     struct Fields(String);
 
     impl Visit for Fields {
@@ -226,9 +194,7 @@ mod tests {
         }
     }
 
-    /// A word-level vocabulary of `hello` and `world` that lacks its own
-    /// unknown token: `hello world` encodes to two ids, and a word outside
-    /// the vocabulary fails to encode.
+    /// The vocabulary omits `<unk>` so an unknown word fails to encode.
     const TWO_WORDS: &str = r#"{"version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
         "normalizer": null, "pre_tokenizer": {"type": "Whitespace"}, "post_processor": null,
         "decoder": null, "model": {"type": "WordLevel", "vocab": {"hello": 0, "world": 1},
@@ -241,8 +207,6 @@ mod tests {
         std::fs::write(&path, TWO_WORDS).unwrap();
         let tokenizer: Arc<dyn Tokenizer> =
             Arc::new(HuggingFaceTokenizer::from_file(path.to_str().unwrap()).unwrap());
-        // A stop of two tokens and a stop the vocabulary cannot encode: one
-        // reaches the debug event of the function, the other its warn event.
         let stops = ["hello world".to_owned(), "stranger".to_owned()];
         let events = Arc::new(Mutex::new(Vec::new()));
         let mut ids = Vec::new();
