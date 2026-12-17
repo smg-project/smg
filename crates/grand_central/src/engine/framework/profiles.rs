@@ -16,8 +16,9 @@ impl Engine {
         self.profiles.iter().map(|profile| profile.name.as_str())
     }
 
-    /// The binding's own, decode and EPD encode positions qualify, and under a single binding
-    /// any position a request may name. Returns `None` for any other or an out-of-range index.
+    /// The binding's own, decode and EPD encode positions qualify. Under a single binding any
+    /// position does: a canary, or a request under `override: allowed`, may pick another profile.
+    /// Returns `None` for any other position or an out-of-range index.
     pub(crate) fn profile_under(&self, binding: &Binding, at: u16) -> Option<&Profile> {
         let bound = at == binding.profile
             || binding.decode_profile == Some(at)
