@@ -278,6 +278,8 @@ impl Bed {
 /// Emits every gateway flag the bed sets itself, in command order: the flag,
 /// any other CLI word the gateway reads as the same setting, and its values.
 /// Both `Bed::launch` and `owned_flags` read from here so they cannot drift.
+/// The cell's `harness` flags come with no other words: `owned_flags` leaves
+/// them out, and `Cell::check` refuses them, and theirs, from `HarnessFlag`.
 fn each_bed_flag<'a>(
     spec: &'a Path,
     ports: (u16, u16),

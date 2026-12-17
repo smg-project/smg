@@ -1852,3 +1852,27 @@ fn a_cells_gateway_args_that_repeat_a_harness_flag_are_refused() {
     );
     parse(&prefixed).unwrap();
 }
+
+/// A cell's `gateway.args` cannot start with a bare word: on a standalone
+/// gateway `--worker-urls` is last before it and clap would take that word as
+/// another worker URL.
+#[test]
+fn a_cells_gateway_args_must_start_with_a_flag() {
+    for (args, first) in [
+        ("\"http://127.0.0.1:9\"", "http://127.0.0.1:9"),
+        (
+            "\"http://127.0.0.1:9\", --log-level, debug",
+            "http://127.0.0.1:9",
+        ),
+        ("\"-\"", "-"),
+        ("\"--\"", "--"),
+        ("\"\"", ""),
+    ] {
+        let text = edited("args: [--log-level, debug]", &format!("args: [{args}]"));
+        let refused = refusal(&text);
+        let expected = format!(
+            "`gateway.args` starts with `{first}`, not a flag: the gateway would read it as a value of the harness's last flag"
+        );
+        assert!(refused.contains(&expected), "{args}: {refused}");
+    }
+}
