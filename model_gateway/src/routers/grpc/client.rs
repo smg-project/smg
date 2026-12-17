@@ -272,6 +272,27 @@ impl GrpcClient {
         }
     }
 
+    /// Whether KV-event and load-record subscriptions run on a dedicated
+    /// sibling HTTP/2 channel isolated from the primary inference connection.
+    pub fn isolates_kv_events(&self) -> bool {
+        match self {
+            Self::Sglang(_) | Self::Vllm(_) | Self::Trtllm(_) | Self::TokenSpeed(_) => true,
+            Self::Mlx(_) => false,
+        }
+    }
+
+    /// Pre-connect the dedicated KV-event sibling HTTP/2 channel under its own
+    /// connect timeout. No-op on backends without an isolated KV-event channel.
+    pub async fn connect_kv_events(&self) -> Result<(), tonic::Status> {
+        match self {
+            Self::Sglang(client) => client.connect_kv_events().await,
+            Self::Vllm(client) => client.connect_kv_events().await,
+            Self::Trtllm(client) => client.connect_kv_events().await,
+            Self::TokenSpeed(client) => client.connect_kv_events().await,
+            Self::Mlx(_) => Ok(()),
+        }
+    }
+
     /// Subscribe to KV cache events, asking the servicer for its load records
     /// before the publisher's first batch: the gateway's stream reader skips a
     /// `load_only` batch before any sequence check (the KV-event monitor's

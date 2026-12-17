@@ -181,12 +181,29 @@ fn error_class(code: tonic::Code) -> &'static str {
 enum Round {
     /// Start the next round at once.
     Again,
-    /// Sleep the reconnect backoff first, then grow it.
+    /// Sleep the reconnect backoff first (woken early by primary contact), then grow it.
     Backoff,
+    /// Sleep the full reconnect backoff ignoring primary contact wakes, then grow it.
+    /// Used when an isolated KV-event sibling failure leaves the primary inference
+    /// connection working, so streaming tokens on the primary cannot pin sibling
+    /// retries at the 100 ms floor.
+    BackoffQuiet,
     /// The worker is leaving: end the task.
     Shutdown,
     /// The backend serves no KV events: end the task and say so.
     Unsupported,
+}
+
+/// Result of checking whether a KV-subscription transport error should affect
+/// worker-wide liveness.
+enum KvTransportOutcome {
+    /// Worker is shutting down while confirming primary reachability.
+    Shutdown,
+    /// Primary inference channel is known healthy (fresh contact or passing probe):
+    /// failure is isolated to the sibling KV-event socket.
+    SiblingOnly,
+    /// Worker-wide liveness was notified or primary reachability was inconclusive.
+    Other,
 }
 
 /// How a subscribe call under its deadline came out.
@@ -470,6 +487,12 @@ impl Rounds {
                     }
                     backoff.grow();
                 }
+                Round::BackoffQuiet => {
+                    if sleep_or_shutdown(backoff.delay(), None, shutdown_rx).await {
+                        return false;
+                    }
+                    backoff.grow();
+                }
                 Round::Shutdown => return false,
                 Round::Unsupported => return true,
             }
@@ -527,7 +550,7 @@ impl Rounds {
                 _ = &mut *shutdown_rx => return Round::Shutdown,
             };
             if let Err(e) = prepared {
-                if Self::maybe_report_kv_transport_failure(
+                let next = match Self::maybe_report_kv_transport_failure(
                     sub.worker,
                     backend_client.as_ref(),
                     &e,
@@ -536,15 +559,17 @@ impl Rounds {
                 )
                 .await
                 {
-                    return Round::Shutdown;
-                }
+                    KvTransportOutcome::Shutdown => return Round::Shutdown,
+                    KvTransportOutcome::SiblingOnly => Round::BackoffQuiet,
+                    KvTransportOutcome::Other => Round::Backoff,
+                };
                 warn!(
                     worker_url = %Endpoint::redacted_str(worker_url),
                     error = %e,
                     delay_ms = backoff.delay_ms(),
                     "Failed to connect dedicated KV event channel, retrying"
                 );
-                return Round::Backoff;
+                return next;
             }
         }
 
@@ -633,7 +658,7 @@ impl Rounds {
                     backoff.reset();
                     return Round::Again;
                 }
-                if Self::maybe_report_kv_transport_failure(
+                let next = match Self::maybe_report_kv_transport_failure(
                     sub.worker,
                     backend_client.as_ref(),
                     &e,
@@ -642,15 +667,17 @@ impl Rounds {
                 )
                 .await
                 {
-                    return Round::Shutdown;
-                }
+                    KvTransportOutcome::Shutdown => return Round::Shutdown,
+                    KvTransportOutcome::SiblingOnly => Round::BackoffQuiet,
+                    KvTransportOutcome::Other => Round::Backoff,
+                };
                 warn!(
                     worker_url = %Endpoint::redacted_str(worker_url),
                     error = %e,
                     delay_ms = backoff.delay_ms(),
                     "Failed to subscribe to KV events, retrying"
                 );
-                return Round::Backoff;
+                return next;
             }
         };
 
@@ -702,7 +729,7 @@ impl Rounds {
                     backoff.reset();
                     return Round::Again;
                 }
-                if Self::maybe_report_kv_transport_failure(
+                let next = match Self::maybe_report_kv_transport_failure(
                     sub.worker,
                     backend_client.as_ref(),
                     &e,
@@ -711,8 +738,10 @@ impl Rounds {
                 )
                 .await
                 {
-                    return Round::Shutdown;
-                }
+                    KvTransportOutcome::Shutdown => return Round::Shutdown,
+                    KvTransportOutcome::SiblingOnly => Round::BackoffQuiet,
+                    KvTransportOutcome::Other => Round::Backoff,
+                };
                 warn!(
                     worker_url = %Endpoint::redacted_str(worker_url),
                     error = %e,
@@ -720,7 +749,7 @@ impl Rounds {
                     delay_ms = backoff.delay_ms(),
                     "KV event stream error, reconnecting"
                 );
-                Round::Backoff
+                next
             }
             StreamResult::GapDetected { expected, received } => {
                 warn!(
@@ -758,37 +787,57 @@ impl Rounds {
     /// Report a KV-subscription transport error to worker-wide liveness.
     ///
     /// When the connection runs KV events on an isolated sibling socket
-    /// (`isolates_kv_events()`), confirm reachability on the primary inference
-    /// connection before applying a worker-wide veto so a secondary-socket
-    /// failure cannot remove a healthy inference worker from routing.
-    /// Returns `true` if `shutdown_rx` fired while probing the primary channel.
+    /// (`isolates_kv_events()`):
+    /// - If primary contact is already fresh (within the liveness stall window and
+    ///   no prior transport failure is pending), skip probing the primary channel
+    ///   so a sibling-only outage on a busy worker does not trigger extra health
+    ///   RPCs (which on SGLang run a one-token generation).
+    /// - Otherwise, probe the primary connection with `health_answer()`. Only a
+    ///   confirmed primary connection error calls `on_contact_failed`; a healthy
+    ///   response calls `on_probe_passed` to clear any prior pending failure, and
+    ///   a probe timeout is treated as inconclusive so slow prefills are not
+    ///   mistaken for a dead socket.
     async fn maybe_report_kv_transport_failure(
         worker: &Arc<dyn Worker>,
         backend_client: &dyn EngineConnection,
         error: &tonic::Status,
         what: &'static str,
         shutdown_rx: &mut oneshot::Receiver<()>,
-    ) -> bool {
+    ) -> KvTransportOutcome {
         if !liveness::is_connection_code(error.code()) {
-            return false;
+            return KvTransportOutcome::Other;
         }
         if !backend_client.isolates_kv_events() {
             liveness::on_contact_failed(worker, what);
-            return false;
+            return KvTransportOutcome::Other;
+        }
+        if liveness::is_contact_fresh(worker) {
+            return KvTransportOutcome::SiblingOnly;
         }
         let probe = tokio::select! {
             res = tokio::time::timeout(SUBSCRIBE_DEADLINE, backend_client.health_answer()) => res,
-            _ = &mut *shutdown_rx => return true,
+            _ = &mut *shutdown_rx => return KvTransportOutcome::Shutdown,
         };
-        let primary_failed = match probe {
-            Ok(Ok(_)) => false,
-            Ok(Err(status)) => liveness::is_connection_code(status.code()),
-            Err(_) => true,
-        };
-        if primary_failed {
-            liveness::on_contact_failed(worker, what);
+        match probe {
+            Ok(Ok(answer)) if answer.healthy => {
+                liveness::on_probe_passed(worker);
+                KvTransportOutcome::SiblingOnly
+            }
+            Ok(Ok(_)) => KvTransportOutcome::Other,
+            Ok(Err(status)) if liveness::is_connection_code(status.code()) => {
+                liveness::on_contact_failed(worker, what);
+                KvTransportOutcome::Other
+            }
+            Ok(Err(_)) => KvTransportOutcome::SiblingOnly,
+            Err(_) => {
+                tracing::debug!(
+                    worker_url = %Endpoint::redacted_str(worker.url()),
+                    what,
+                    "Primary health probe timed out after isolated KV transport failure; treating as inconclusive"
+                );
+                KvTransportOutcome::Other
+            }
         }
-        false
     }
 
     /// The load record on a batch is a poll of this worker, received now:
@@ -2666,7 +2715,7 @@ mod tests {
     async fn isolated_kv_transport_failure_checks_primary_before_vetoing_worker() {
         use std::{
             collections::HashMap,
-            sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+            sync::atomic::{AtomicU8, AtomicUsize, Ordering},
         };
 
         use crate::{
@@ -2674,8 +2723,15 @@ mod tests {
             worker::{ProfileOptions, WorkerLoadResponse},
         };
 
+        #[derive(Clone, Copy)]
+        enum PrimaryMode {
+            Healthy,
+            Dead,
+            SlowTimeout,
+        }
+
         struct IsolatedFailEngine {
-            primary_healthy: Arc<AtomicBool>,
+            mode: Arc<AtomicU8>,
             health_calls: Arc<AtomicUsize>,
         }
 
@@ -2695,13 +2751,19 @@ mod tests {
             }
             async fn health_answer(&self) -> Result<HealthAnswer, Status> {
                 self.health_calls.fetch_add(1, Ordering::Relaxed);
-                if self.primary_healthy.load(Ordering::Relaxed) {
-                    Ok(HealthAnswer {
+                match self.mode.load(Ordering::Relaxed) {
+                    0 => Ok(HealthAnswer {
                         healthy: true,
                         message: String::new(),
-                    })
-                } else {
-                    Err(Status::unavailable("primary socket dead"))
+                    }),
+                    1 => Err(Status::unavailable("primary socket dead")),
+                    _ => {
+                        tokio::time::sleep(SUBSCRIBE_DEADLINE + Duration::from_millis(200)).await;
+                        Ok(HealthAnswer {
+                            healthy: true,
+                            message: String::new(),
+                        })
+                    }
                 }
             }
             async fn get_loads(&self) -> Result<WorkerLoadResponse, Status> {
@@ -2733,10 +2795,10 @@ mod tests {
             }
         }
 
-        let primary_healthy = Arc::new(AtomicBool::new(true));
+        let mode = Arc::new(AtomicU8::new(PrimaryMode::Healthy as u8));
         let health_calls = Arc::new(AtomicUsize::new(0));
         let engine = IsolatedFailEngine {
-            primary_healthy: Arc::clone(&primary_healthy),
+            mode: Arc::clone(&mode),
             health_calls: Arc::clone(&health_calls),
         };
         let worker: Arc<dyn Worker> = Arc::new(
@@ -2747,6 +2809,7 @@ mod tests {
                 .build(),
         );
         let sink = Arc::new(Said::default());
+        let wake = worker.runtime_state().map(|s| s.contact_wake());
         let sub = WorkerSubscription {
             worker: &worker,
             worker_url: URL,
@@ -2756,12 +2819,31 @@ mod tests {
                 id: 1,
             },
             load_sink: None,
-            wake: None,
+            wake: wake.as_ref(),
         };
         let mut backoff = Backoff::new();
         let (_tx, mut rx) = oneshot::channel::<()>();
 
-        // Primary healthy -> secondary KV connect refusal must NOT mark transport failure pending.
+        // 1. Busy worker with fresh primary contact: skips primary health_answer RPC
+        //    and returns BackoffQuiet so streaming tokens cannot pin retries at 100 ms.
+        let round = Rounds::subscription_round(&sub, &mut backoff, &mut rx).await;
+        assert!(matches!(round, Round::BackoffQuiet));
+        assert_eq!(
+            health_calls.load(Ordering::Relaxed),
+            0,
+            "fresh primary contact must skip health_answer probe on isolated KV failure"
+        );
+        assert!(!worker
+            .runtime_state()
+            .expect("runtime state")
+            .transport_failure_pending());
+
+        // Age contact past the 2 s default stall threshold so the idle probe path runs.
+        tokio::time::sleep(Duration::from_millis(2100)).await;
+
+        // 2. Idle worker with slow primary probe (> SUBSCRIBE_DEADLINE): inconclusive,
+        //    must NOT veto or taint transport_failure_pending.
+        mode.store(PrimaryMode::SlowTimeout as u8, Ordering::Relaxed);
         let round = Rounds::subscription_round(&sub, &mut backoff, &mut rx).await;
         assert!(matches!(round, Round::Backoff));
         assert_eq!(health_calls.load(Ordering::Relaxed), 1);
@@ -2770,20 +2852,52 @@ mod tests {
                 .runtime_state()
                 .expect("runtime state")
                 .transport_failure_pending(),
-            "isolated KV dial refusal must not taint worker liveness when primary channel answers"
+            "primary probe timeout must be treated as inconclusive, not a dead socket"
         );
 
-        // Primary also unreachable -> failure IS reported to worker-wide liveness.
-        primary_healthy.store(false, Ordering::Relaxed);
+        // 3. Idle worker with healthy primary -> probes once, stays clean, BackoffQuiet.
+        mode.store(PrimaryMode::Healthy as u8, Ordering::Relaxed);
+        let round = Rounds::subscription_round(&sub, &mut backoff, &mut rx).await;
+        assert!(matches!(round, Round::BackoffQuiet));
+        assert_eq!(health_calls.load(Ordering::Relaxed), 2);
+        assert!(!worker
+            .runtime_state()
+            .expect("runtime state")
+            .transport_failure_pending());
+
+        // Age contact past stall threshold again, then fail both sockets.
+        tokio::time::sleep(Duration::from_millis(2100)).await;
+
+        // 4. Primary also unreachable -> failure IS reported and vetoes worker.
+        mode.store(PrimaryMode::Dead as u8, Ordering::Relaxed);
         let round = Rounds::subscription_round(&sub, &mut backoff, &mut rx).await;
         assert!(matches!(round, Round::Backoff));
-        assert_eq!(health_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(health_calls.load(Ordering::Relaxed), 3);
         assert!(
             worker
                 .runtime_state()
                 .expect("runtime state")
                 .transport_failure_pending(),
             "KV failure must report transport failure once primary reachability check also fails"
+        );
+
+        // 5. Primary recovers while sibling stays down -> passing primary probe must
+        //    clear the prior transport_failure_pending and Unreachable veto via on_probe_passed.
+        mode.store(PrimaryMode::Healthy as u8, Ordering::Relaxed);
+        let round = Rounds::subscription_round(&sub, &mut backoff, &mut rx).await;
+        assert!(matches!(round, Round::BackoffQuiet));
+        assert_eq!(health_calls.load(Ordering::Relaxed), 4);
+        assert!(
+            !worker
+                .runtime_state()
+                .expect("runtime state")
+                .transport_failure_pending(),
+            "healthy primary probe must clear an earlier pending transport failure"
+        );
+        assert_eq!(
+            worker.stall_reason(),
+            None,
+            "healthy primary probe must clear the Unreachable veto"
         );
     }
 }

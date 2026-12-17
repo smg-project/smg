@@ -775,6 +775,17 @@ pub fn on_contact(worker: &Arc<dyn Worker>) {
     }
 }
 
+/// Whether the worker has heard from the peer more recently than the
+/// liveness stall threshold without a pending transport failure, so an
+/// isolated auxiliary-channel failure does not need a primary health probe.
+pub(crate) fn is_contact_fresh(worker: &Arc<dyn Worker>) -> bool {
+    let (stall, _, _) = thresholds();
+    let Some(state) = worker.runtime_state() else {
+        return false;
+    };
+    !state.transport_failure_pending() && !stalled(state.contact_age(), stall)
+}
+
 /// A health probe passed: contact, and the end of an unreachable veto, but
 /// no promotion. The health state machine promotes on its success threshold
 /// (a pending worker's reads an interval apart, a demoted worker's a probe

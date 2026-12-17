@@ -530,6 +530,20 @@ impl EngineConnection for BackendClient {
         }
     }
 
+    fn isolates_kv_events(&self) -> bool {
+        match self {
+            Self::Grpc(client) => client.isolates_kv_events(),
+            Self::Zmq(_) => false,
+        }
+    }
+
+    async fn prepare_kv_events_channel(&self) -> Result<(), tonic::Status> {
+        match self {
+            Self::Grpc(client) => client.connect_kv_events().await,
+            Self::Zmq(_) => Ok(()),
+        }
+    }
+
     /// Load records over gRPC or from the native output cache.
     async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
         self.subscribe_load_records_for(None).await
@@ -891,6 +905,14 @@ impl EngineConnection for Fronted {
         start_seq: u64,
     ) -> Result<tonic::Streaming<common_proto::KvEventBatch>, tonic::Status> {
         self.front.subscribe_kv_events(start_seq).await
+    }
+
+    fn isolates_kv_events(&self) -> bool {
+        self.front.isolates_kv_events()
+    }
+
+    async fn prepare_kv_events_channel(&self) -> Result<(), tonic::Status> {
+        self.front.prepare_kv_events_channel().await
     }
 
     async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
@@ -2039,6 +2061,16 @@ mod tests {
             NoEngine.subscribe_kv_events(start_seq).await
         }
 
+        fn isolates_kv_events(&self) -> bool {
+            self.tell("isolates_kv_events");
+            true
+        }
+
+        async fn prepare_kv_events_channel(&self) -> Result<(), tonic::Status> {
+            self.tell("prepare_kv_events_channel");
+            Ok(())
+        }
+
         async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
             self.tell("subscribe_load_records");
             NoEngine.subscribe_load_records().await
@@ -2077,6 +2109,8 @@ mod tests {
         fronted.server_labels().await.ok();
         fronted.kv_engine_id().await.ok();
         fronted.subscribe_kv_events(0).await.ok();
+        assert!(fronted.isolates_kv_events());
+        fronted.prepare_kv_events_channel().await.ok();
         fronted.subscribe_load_records().await.ok();
         fronted.subscribe_load_records_for(Some(1)).await.ok();
         assert_eq!(
@@ -2094,10 +2128,35 @@ mod tests {
                 "server_labels",
                 "kv_engine_id",
                 "subscribe_kv_events",
+                "isolates_kv_events",
+                "prepare_kv_events_channel",
                 "subscribe_load_records",
                 "subscribe_load_records_for",
             ]
         );
+    }
+
+    /// Stock gateway `BackendClient` wrapping a gRPC engine client reports
+    /// isolated KV events and pre-connects the sibling channel rather than
+    /// inheriting `EngineConnection`'s default `false`.
+    #[tokio::test]
+    async fn backend_client_forwards_kv_channel_isolation_and_preconnect() {
+        let (url, engine) = mock_engine("m").await;
+        let url = url.replacen("http://", "grpc://", 1);
+        for runtime in [RuntimeType::Vllm, RuntimeType::TokenSpeed] {
+            let conn = BackendConnector::shared()
+                .connect_grpc(&url, runtime)
+                .await
+                .expect("connect stock gRPC backend client");
+            assert!(
+                conn.isolates_kv_events(),
+                "BackendClient over {runtime:?} must report isolates_kv_events() == true"
+            );
+            conn.prepare_kv_events_channel()
+                .await
+                .expect("pre-connect isolated KV sibling channel");
+        }
+        engine.abort();
     }
 
     /// A worker without an engine connection answers `None` on both readers.
