@@ -5,7 +5,18 @@ profiles:
     filter: [healthy, not-overloaded, not-tried]
     score: []
     pick: round-robin
+admissions:
+  worker_load_single:
+    load_limits:
+      single:
+        - limit: 8.0
+          metrics: [{ name: load.queued }]
+          reopen_at_percent: 100.0
+        - limit: 800.0
+          metrics: [{ name: load.active_kv_permille }]
+          reopen_at_percent: 100.0
 bindings:
   - match: { model: "*" }
     profile: round_robin
     overload: { enabled: true, shed_when_all_vetoed: true }
+    admission: worker_load_single
