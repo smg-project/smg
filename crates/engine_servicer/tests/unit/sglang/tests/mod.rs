@@ -6266,6 +6266,13 @@ async fn tcp_servicer_subscribe_kv_events_surfaces_connection_failure_when_hands
         .await
         .expect_err("SubscribeKvEvents after failed handshake must fail with UNAVAILABLE");
     assert_eq!(err.code(), Code::Unavailable);
+    assert_eq!(
+        err.metadata()
+            .get(smg_grpc_client::ENGINE_UNAVAILABLE_METADATA_KEY)
+            .and_then(|v| v.to_str().ok()),
+        Some("1"),
+        "the engine-link tag must survive the wire on SubscribeKvEvents"
+    );
     assert!(
         err.message().contains("engine connection failed:"),
         "expected connection failure reason, got: {}",
@@ -6275,6 +6282,20 @@ async fn tcp_servicer_subscribe_kv_events_surfaces_connection_failure_when_hands
         err.message().contains("timed out"),
         "expected timeout detail, got: {}",
         err.message()
+    );
+
+    let loads_err = client
+        .get_loads(sg::GetLoadsRequest::default())
+        .await
+        .expect_err("GetLoads after failed handshake must fail with UNAVAILABLE");
+    assert_eq!(loads_err.code(), Code::Unavailable);
+    assert_eq!(
+        loads_err
+            .metadata()
+            .get(smg_grpc_client::ENGINE_UNAVAILABLE_METADATA_KEY)
+            .and_then(|v| v.to_str().ok()),
+        Some("1"),
+        "the engine-link tag must survive the wire on GetLoads"
     );
 
     server.stop(Duration::from_secs(5)).expect("clean stop");

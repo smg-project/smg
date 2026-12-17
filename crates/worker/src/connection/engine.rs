@@ -154,9 +154,9 @@ pub enum PrimaryErrorOrigin {
 }
 
 /// gRPC trailer metadata key stamped by `engine_servicer` on `UNAVAILABLE`
-/// errors returned while its engine link is connecting or down, allowing
-/// [`PrimaryStatusKind::from_status`] to report disconnected engines to
-/// liveness while keeping unmarked load-only `UNAVAILABLE` statuses (such as
+/// errors returned while its engine link is connecting or failed to connect,
+/// allowing [`PrimaryStatusKind::from_status`] to report disconnected engines
+/// to liveness while keeping unmarked load-only `UNAVAILABLE` statuses (such as
 /// missing load-page geometry) inconclusive.
 pub const ENGINE_UNAVAILABLE_METADATA_KEY: &str = "smg-engine-unavailable";
 
