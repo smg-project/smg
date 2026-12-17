@@ -1,8 +1,9 @@
 //! A recorded DeepSeek V4.1 prompt with its tool lines as DeepSeek's API
-//! writes them: the one place where the V4 family's renderers depart from
-//! the checkpoint's recordings. One copy, shared by the render integration
-//! test (`common`) and the crate's own replays (`encoders`, through
-//! `#[path]`), so a change to the tool line lands once.
+//! writes them: the one place where the V4.1 renderer's text departs from
+//! the checkpoint's recordings (a recorded integer budget it refuses
+//! instead). One copy, shared by the render integration test (`common`)
+//! and the crate's own replays (`encoders`, through `#[path]`), so a change
+//! to the tool line lands once.
 
 use std::{collections::HashMap, fmt::Write as _};
 
