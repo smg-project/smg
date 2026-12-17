@@ -682,7 +682,8 @@ fn run_phi_vision_golden_test<P: VisionPreProcessor>(
         );
     }
 
-    // Bicubic for the global image and bilinear for the HD resize, to match HuggingFace.
+    // Bicubic for the global image and bilinear for the HD resize, as HuggingFace does; floating
+    // point and interpolation can still differ slightly.
     assert!(
         pixel_diff < tolerance,
         "Max pixel difference {pixel_diff} exceeds tolerance {tolerance} for {image_name}"
@@ -988,7 +989,7 @@ fn run_pixtral_golden_test(image_name: &str) {
     let rust_shape = result.encoder_input.shape();
     println!("pixtral - {image_name} image - Shape: golden={golden_shape:?}, rust={rust_shape:?}");
 
-    // Pixtral pads to the batch's max size, so a single image matches the golden shape exactly.
+    // Pixtral pads to the batch's max size, so one image should match the golden shape exactly.
     assert_eq!(rust_shape[0], 1, "Expected batch dim to be 1");
     assert_eq!(rust_shape[1], golden_shape[1], "Channel mismatch");
     assert!(

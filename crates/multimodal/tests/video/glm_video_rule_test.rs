@@ -206,8 +206,8 @@ fn a_short_clip_takes_the_engines_own_frames() {
     );
 }
 
-/// The engine's two measured clips (50 frames at 10 fps; 36 at 12 fps) keep its own frame count:
-/// 1,546 and 3,627 prompt tokens, where the generic 32-frame rule gave 4,901 and 19,253.
+/// The engine's two measured clips (50 frames at 10 fps; 36 at 12 fps) keep its frame count: 1,495
+/// and 3,588 image tokens (engine prompts 1,546 and 3,627; the generic rule's 4,901 and 19,253).
 #[test]
 fn clips_longer_than_the_generic_loader_budget_keep_the_engines_count() {
     let picks = picks_for(50, 10.0);
@@ -237,8 +237,8 @@ fn clips_longer_than_the_generic_loader_budget_keep_the_engines_count() {
 
 /// The samplers compute a non-dyadic rate (0.3) in double precision: the generic rule picks
 /// `[0, 11]` of 20 frames at 3 fps as the reference's `sample_frames` does, not binary32's
-/// `[0, 10]`. The config's rate never reaches the family's walk, whose loader uses its own:
-/// `[0, 19]`.
+/// `[0, 10]`; at that rate the family's rule picks `[0, 19]`. The config's rate never reaches
+/// the family's loader, which samples at its own 2 fps.
 #[test]
 fn the_samplers_compute_a_non_dyadic_rate_in_double_precision() {
     let tokenizer = MarkerTokenizer;

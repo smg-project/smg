@@ -5,8 +5,8 @@
 //! (observed diffs: 2e-5 to 5e-5). It catches drift from the reference, not a bit-level change.
 //!
 //! This file pins an FNV-1a fingerprint of the raw `f32` bits of `encoder_input` for a fixed,
-//! adversarial corpus, generated from the unmodified frontend. A last-bit change fails here and
-//! passes there.
+//! adversarial corpus; the fingerprints were taken from the unmodified frontend, so no later
+//! change was fitted to them. A last-bit change fails here and passes there.
 //!
 //! **The float digest is compared on `x86_64` only:** `rustfft` makes no promise that the last
 //! mantissa bit is the same on every architecture. `shape` and `feature_token_counts` run

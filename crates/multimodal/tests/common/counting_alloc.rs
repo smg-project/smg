@@ -51,7 +51,7 @@ thread_local! {
 
     /// The buffers of [`LARGE`] bytes or more the calling thread holds now, and the most at once
     /// since a window set the second to the first. Counted on the thread that takes a buffer
-    /// and on the one that lets it go.
+    /// and on the one that lets it go, so a window reads only a path on its own thread.
     pub static HELD: Cell<[usize; 2]> = const { Cell::new([0; 2]) };
 
     /// The bytes of the buffers [`HELD`] counts: held now, and the most at once since a window
