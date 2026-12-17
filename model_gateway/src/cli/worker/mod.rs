@@ -90,7 +90,7 @@ pub(super) struct RegisterArgs {
     /// Subscribe to KV-cache events on this gRPC worker
     #[arg(long, value_enum)]
     pub(super) kv_events: Option<Toggle>,
-    /// Registration mode (upsert and replace take labels and health checks whole from this call, and signals when --kv-events or --wire http is set)
+    /// Registration mode (upsert and replace take labels and health checks whole from this call, and signals when --kv-events is set)
     #[arg(long, value_enum, default_value = "add")]
     pub(super) mode: RegisterMode,
 }

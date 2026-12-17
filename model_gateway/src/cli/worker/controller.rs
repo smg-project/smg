@@ -92,9 +92,6 @@ fn register_request(args: RegisterArgs) -> RegisterWorkerRequest {
         let mut signals = Signals::default();
         signals.events = events == Toggle::On;
         spec.signals = Some(signals);
-    } else if args.wire == Some(Wire::Http) {
-        // Explicit --wire http clears any inherited gRPC kv_events bit on upsert/replace.
-        spec.signals = Some(Signals::default());
     }
     let mut request = RegisterWorkerRequest::default();
     request.spec = Some(spec);

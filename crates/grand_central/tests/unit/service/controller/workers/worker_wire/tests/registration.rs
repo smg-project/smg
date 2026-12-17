@@ -1137,3 +1137,41 @@ fn a_url_past_its_rules_is_refused_before_its_row_is_looked_up() {
     assert!(registration(&named(text(URL_BYTES)), lookup).is_ok());
     assert_eq!(looked.get(), 1);
 }
+
+#[test]
+fn a_wire_change_off_grpc_clears_inherited_events_and_keeps_other_signals() {
+    let grpc_standing = full().facts;
+    assert_eq!(grpc_standing.wire_modes, WireModes::GRPC);
+    assert!(grpc_standing.signals.events);
+    assert!(grpc_standing.signals.loads);
+    assert_eq!(grpc_standing.signals.scrape_interval_ms, 2_500);
+
+    // Leaving gRPC without a signals block clears inherited events while keeping load and scrape settings.
+    let to_http = proto::WorkerSpec {
+        wire: proto::WireMode::Http as i32,
+        ..spec()
+    };
+    let switched = facts(&to_http, Some(&grpc_standing)).expect("gRPC to HTTP");
+    assert_eq!(switched.wire_modes, WireModes::HTTP);
+    assert_eq!(
+        switched.signals,
+        Signals {
+            events: false,
+            loads: true,
+            scrape_interval_ms: 2_500,
+        }
+    );
+
+    // A same-wire HTTP update without a signals block preserves load and scrape settings.
+    let http_update = proto::WorkerSpec {
+        wire: proto::WireMode::Http as i32,
+        runtime: "generic".to_owned(),
+        ..spec()
+    };
+    let kept_http = facts(&http_update, Some(&switched)).expect("same-wire HTTP");
+    assert_eq!(kept_http.signals, switched.signals);
+
+    // A same-wire gRPC update without a signals block keeps events alongside load and scrape settings.
+    let kept_grpc = facts(&spec(), Some(&grpc_standing)).expect("same-wire gRPC");
+    assert_eq!(kept_grpc.signals, grpc_standing.signals);
+}

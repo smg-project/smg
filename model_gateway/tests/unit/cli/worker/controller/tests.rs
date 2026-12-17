@@ -137,7 +137,7 @@ fn write_row_prints_health_checks_off_only_when_disabled() {
 }
 
 #[test]
-fn register_request_clears_signals_on_explicit_http_wire() {
+fn register_request_omits_signals_unless_kv_events_is_set() {
     let args = |wire, kv_events| RegisterArgs {
         url: "http://127.0.0.1:30001".to_owned(),
         wire,
@@ -153,7 +153,12 @@ fn register_request_clears_signals_on_explicit_http_wire() {
     let http_default = register_request(args(Some(Wire::Http), None))
         .spec
         .expect("spec");
-    assert_eq!(http_default.signals, Some(Signals::default()));
+    assert_eq!(http_default.signals, None);
+
+    let http_events_off = register_request(args(Some(Wire::Http), Some(Toggle::Off)))
+        .spec
+        .expect("spec");
+    assert_eq!(http_events_off.signals, Some(Signals::default()));
 
     let grpc_default = register_request(args(Some(Wire::Grpc), None))
         .spec

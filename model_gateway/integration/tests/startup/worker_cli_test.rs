@@ -1166,3 +1166,145 @@ async fn http_url_grpc_worker_switch_to_http_clears_kv_events() -> Result<()> {
     })
     .await
 }
+
+#[tokio::test]
+async fn http_worker_runtime_upsert_preserves_load_and_scrape_signals() -> Result<()> {
+    use smg_grand_central::service::{
+        proto::{
+            grand_central_client::GrandCentralClient, register_worker_request::Mode,
+            snapshot_request::Slice, HealthPolicy, RegisterWorkerRequest, Role, Signals,
+            SnapshotRequest, WireMode, WorkerSpec,
+        },
+        protocol::PRINCIPAL_ENTRY,
+    };
+    use tonic::{metadata::AsciiMetadataValue, Request};
+
+    fn with_principal<T>(message: T) -> Request<T> {
+        let mut req = Request::new(message);
+        req.metadata_mut()
+            .insert(PRINCIPAL_ENTRY, AsciiMetadataValue::from_static("operator"));
+        req
+    }
+
+    leader(async |control, _| {
+        let mut rpc = GrandCentralClient::connect(format!("http://{control}")).await?;
+
+        let register_with_signals = |url: &str, wire: WireMode, events: bool| {
+            let mut policy = HealthPolicy::default();
+            policy.disabled = true;
+            let mut signals = Signals::default();
+            signals.events = events;
+            signals.loads = true;
+            signals.scrape = true;
+            signals.scrape_interval_ms = 2_500;
+            signals.scrape_family = "sglang".to_owned();
+            let mut spec = WorkerSpec::default();
+            spec.url = url.to_owned();
+            spec.wire = wire as i32;
+            spec.role = Role::Single as i32;
+            spec.runtime = "sglang".to_owned();
+            spec.models = vec!["m1".to_owned()];
+            spec.health_policy = Some(policy);
+            spec.signals = Some(signals);
+            let mut req = RegisterWorkerRequest::default();
+            req.spec = Some(spec);
+            req.mode = Mode::Add as i32;
+            req.wait_ready = true;
+            req
+        };
+
+        let http_url = "http://127.0.0.1:30007";
+        rpc.register_worker(with_principal(register_with_signals(
+            http_url,
+            WireMode::Http,
+            false,
+        )))
+        .await?;
+
+        let (_, updated) = worker(
+            control,
+            &[
+                "register",
+                "--mode",
+                "upsert",
+                "--url",
+                http_url,
+                "--wire",
+                "http",
+                "--runtime",
+                "generic",
+                "--health-checks",
+                "off",
+            ],
+            0,
+        )
+        .await?;
+        assert!(updated.starts_with("relabelled "), "{updated}");
+        assert_eq!(field(&updated, "wire")?, "http");
+        assert_eq!(field(&updated, "runtime")?, "generic");
+
+        let mut snap_req = SnapshotRequest::default();
+        snap_req.slices = vec![Slice::Workers as i32];
+        let snap = rpc
+            .get_snapshot(with_principal(snap_req.clone()))
+            .await?
+            .into_inner();
+        let row = snap
+            .workers
+            .iter()
+            .find(|row| row.url == http_url)
+            .context("http worker missing from snapshot")?;
+        let signals = row.signals.as_ref().context("missing signals block")?;
+        assert!(!signals.events, "{signals:?}");
+        assert!(signals.loads, "{signals:?}");
+        assert!(signals.scrape, "{signals:?}");
+        assert_eq!(signals.scrape_interval_ms, 2_500, "{signals:?}");
+
+        let grpc_url = "http://127.0.0.1:30008";
+        rpc.register_worker(with_principal(register_with_signals(
+            grpc_url,
+            WireMode::Grpc,
+            true,
+        )))
+        .await?;
+
+        let (_, switched) = worker(
+            control,
+            &[
+                "register",
+                "--mode",
+                "upsert",
+                "--url",
+                grpc_url,
+                "--wire",
+                "http",
+                "--runtime",
+                "generic",
+                "--health-checks",
+                "off",
+            ],
+            0,
+        )
+        .await?;
+        assert!(switched.starts_with("replaced "), "{switched}");
+        assert_eq!(field(&switched, "wire")?, "http");
+        assert!(!switched.contains("kv_events=on"), "{switched}");
+
+        let snap = rpc
+            .get_snapshot(with_principal(snap_req))
+            .await?
+            .into_inner();
+        let row = snap
+            .workers
+            .iter()
+            .find(|row| row.url == grpc_url)
+            .context("switched worker missing from snapshot")?;
+        let signals = row.signals.as_ref().context("missing signals block")?;
+        assert!(!signals.events, "{signals:?}");
+        assert!(signals.loads, "{signals:?}");
+        assert!(signals.scrape, "{signals:?}");
+        assert_eq!(signals.scrape_interval_ms, 2_500, "{signals:?}");
+        Ok(())
+    })
+    .await
+}
