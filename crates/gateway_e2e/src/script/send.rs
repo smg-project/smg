@@ -199,10 +199,7 @@ fn requests(send: &SendStep, bed: &Bed, client: &Client) -> Result<Vec<RequestBu
         .any(|name| name.eq_ignore_ascii_case(CONTENT_TYPE.as_str()));
     let requests = (0..send.count)
         .map(|number| {
-            let body = match &send.body {
-                Some(body) => filled(body, number, bed),
-                None => chat(send.prompt_tokens),
-            };
+            let body = request_body(send, number, &|text, n| fill(text, Some(n), bed));
             let request = if typed {
                 client.post(&url).body(body.to_string())
             } else {
@@ -214,6 +211,18 @@ fn requests(send: &SendStep, bed: &Bed, client: &Client) -> Result<Vec<RequestBu
         })
         .collect();
     Ok(requests)
+}
+
+/// The JSON body of request `number` of `send`, ready to serialize.
+pub(crate) fn request_body(
+    send: &SendStep,
+    number: u32,
+    fill: &dyn Fn(&str, u32) -> String,
+) -> Value {
+    match &send.body {
+        Some(body) => filled_with(body, number, fill),
+        None => chat(send.prompt_tokens),
+    }
 }
 
 /// The chat the harness writes for a send that states no body: a prompt of
@@ -231,13 +240,21 @@ fn chat(prompt_tokens: Option<u32>) -> Value {
 }
 
 /// A body with the placeholders of its texts filled.
+#[cfg(test)]
 fn filled(body: &Value, number: u32, bed: &Bed) -> Value {
+    filled_with(body, number, &|text, n| fill(text, Some(n), bed))
+}
+
+fn filled_with(body: &Value, number: u32, fill: &dyn Fn(&str, u32) -> String) -> Value {
     match body {
-        Value::String(text) => Value::String(fill(text, Some(number), bed)),
-        Value::Array(items) => items.iter().map(|item| filled(item, number, bed)).collect(),
+        Value::String(text) => Value::String(fill(text, number)),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| filled_with(item, number, fill))
+            .collect(),
         Value::Object(fields) => fields
             .iter()
-            .map(|(key, item)| (key.clone(), filled(item, number, bed)))
+            .map(|(key, item)| (key.clone(), filled_with(item, number, fill)))
             .collect(),
         Value::Null | Value::Bool(_) | Value::Number(_) => body.clone(),
     }

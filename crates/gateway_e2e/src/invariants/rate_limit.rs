@@ -13,7 +13,7 @@ use super::{bound_admissions, counted, CHAT};
 use crate::{
     cell::{Cell, SendStep, Step},
     metrics::{self, Sample},
-    script::Seen,
+    script::{send::request_body, Seen},
 };
 
 const RATE_LIMIT_REQUESTS: &str = "smg_policy_admission_rate_limit_requests_total";
@@ -21,6 +21,7 @@ const HTTP_RATE_LIMIT: &str = "smg_http_rate_limit_total";
 const HOSTS: &str = "smg_policy_hosts";
 const DEFAULT_TENANT_HEADER: &str = "x-smg-tenant-id";
 const OWN_REQUEST_ID_HEADER: &str = "x-smg-request-id";
+/// Matches the default `request_id_headers` in `model_gateway/src/server.rs`.
 const DEFAULT_REQUEST_ID_HEADERS: [&str; 4] = [
     "x-request-id",
     "x-correlation-id",
@@ -599,13 +600,8 @@ fn script_traffic(
         if !counted(send.path.as_deref().unwrap_or(CHAT)) {
             continue;
         }
-        let iterations = if tenant_varies_per_request(send, tenant_cfg) {
-            send.count
-        } else {
-            1
-        };
-        for number in 0..iterations {
-            let tenant = request_tenant(send, step_index, number, tenant_cfg, fill);
+        for number in 0..send.count {
+            let tenant = request_tenant(send, step_index, number, via, tenant_cfg, fill);
             traffic.combined_tenants.insert(tenant.clone());
             if let Some(via) = via {
                 traffic
@@ -643,7 +639,7 @@ fn routed_intervals(
                 continue;
             }
             let span = (answer.sent_at, answer.ended_at);
-            let tenant = request_tenant(send, step_index, number as u32, tenant_cfg, fill);
+            let tenant = request_tenant(send, step_index, number as u32, via, tenant_cfg, fill);
             combined.all.push(span);
             combined
                 .by_tenant
@@ -660,64 +656,94 @@ fn routed_intervals(
     (combined, by_gateway)
 }
 
+enum EffectiveHeader {
+    Value(String),
+    /// Ephemeral `127.0.0.1:<port>` added by HTTP/1 `Host` for gateway `via`.
+    DefaultHost(String),
+}
+
 fn request_tenant(
     send: &SendStep,
     step_index: usize,
     number: u32,
+    via: Option<&str>,
     cfg: &TenantConfig<'_>,
     fill: &dyn Fn(&str, u32) -> String,
 ) -> String {
     let Some(header) = cfg.header else {
         return "ip".to_string();
     };
-    let first_id = cfg
-        .request_id_headers
-        .iter()
-        .find_map(|name| header_raw(send, name).map(|raw| (name.as_str(), raw)));
+    let first_id = cfg.request_id_headers.iter().find_map(|name| {
+        effective_header(send, name, via, number, fill).map(|value| (name.as_str(), value))
+    });
     if header.eq_ignore_ascii_case(OWN_REQUEST_ID_HEADER) && cfg.restates_request_id {
-        if let Some((_, raw)) = first_id {
-            let filled = fill(raw, number);
-            if is_acceptable_inbound_id(&filled) {
-                return format!("header:{filled}");
+        return inbound_id_tenant(first_id.map(|(_, value)| value), step_index, number);
+    }
+    if let Some((_, value)) = first_id.filter(|(name, _)| name.eq_ignore_ascii_case(header)) {
+        return inbound_id_tenant(Some(value), step_index, number);
+    }
+    match effective_header(send, header, via, number, fill) {
+        Some(EffectiveHeader::DefaultHost(gw)) => format!("default-host:{gw}"),
+        Some(EffectiveHeader::Value(value)) => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                "ip".to_string()
+            } else {
+                format!("header:{trimmed}")
             }
         }
-        return format!("generated:{step_index}:{number}");
+        None => "ip".to_string(),
     }
-    if let Some((_, raw)) = first_id.filter(|(name, _)| name.eq_ignore_ascii_case(header)) {
-        let filled = fill(raw, number);
-        if is_acceptable_inbound_id(&filled) {
-            return format!("header:{filled}");
+}
+
+fn inbound_id_tenant(value: Option<EffectiveHeader>, step_index: usize, number: u32) -> String {
+    match value {
+        Some(EffectiveHeader::DefaultHost(gw)) => format!("default-host:{gw}"),
+        Some(EffectiveHeader::Value(value)) if is_acceptable_inbound_id(&value) => {
+            format!("header:{value}")
         }
-        return format!("generated:{step_index}:{number}");
+        _ => format!("generated:{step_index}:{number}"),
+    }
+}
+
+/// Resolves the HTTP/1 header value the gateway observes, including defaults
+/// added by `script::send`, `reqwest` and `hyper`, with HTTP/1 OWS stripped.
+fn effective_header(
+    send: &SendStep,
+    header: &str,
+    via: Option<&str>,
+    number: u32,
+    fill: &dyn Fn(&str, u32) -> String,
+) -> Option<EffectiveHeader> {
+    if header.eq_ignore_ascii_case("content-length")
+        && header_raw(send, "transfer-encoding").is_some()
+    {
+        return None;
     }
     if let Some(raw) = header_raw(send, header) {
         let filled = fill(raw, number);
-        let trimmed = filled.trim();
-        if !trimmed.is_empty() {
-            return format!("header:{trimmed}");
-        }
+        return Some(EffectiveHeader::Value(trim_http_ows(&filled).to_string()));
     }
-    "ip".to_string()
+    if header.eq_ignore_ascii_case("content-type") {
+        return Some(EffectiveHeader::Value("application/json".to_string()));
+    }
+    if header.eq_ignore_ascii_case("accept") {
+        return Some(EffectiveHeader::Value("*/*".to_string()));
+    }
+    if header.eq_ignore_ascii_case("content-length") {
+        let len = request_body(send, number, fill).to_string().len();
+        return Some(EffectiveHeader::Value(len.to_string()));
+    }
+    if header.eq_ignore_ascii_case("host") {
+        return Some(EffectiveHeader::DefaultHost(
+            via.unwrap_or_default().to_string(),
+        ));
+    }
+    None
 }
 
-fn tenant_varies_per_request(send: &SendStep, cfg: &TenantConfig<'_>) -> bool {
-    let Some(header) = cfg.header else {
-        return false;
-    };
-    let first_id = cfg
-        .request_id_headers
-        .iter()
-        .find_map(|name| header_raw(send, name).map(|raw| (name.as_str(), raw)));
-    if header.eq_ignore_ascii_case(OWN_REQUEST_ID_HEADER) && cfg.restates_request_id {
-        return match first_id {
-            Some((_, raw)) => raw.contains("${") || !is_acceptable_inbound_id(raw),
-            None => true,
-        };
-    }
-    if let Some((_, raw)) = first_id.filter(|(name, _)| name.eq_ignore_ascii_case(header)) {
-        return raw.contains("${") || !is_acceptable_inbound_id(raw);
-    }
-    header_raw(send, header).is_some_and(|raw| raw.contains("${"))
+fn trim_http_ows(value: &str) -> &str {
+    value.trim_matches([' ', '\t'])
 }
 
 fn header_raw<'a>(send: &'a SendStep, header: &str) -> Option<&'a str> {
@@ -739,6 +765,7 @@ fn spec_restates_request_id(spec: &Value) -> bool {
         .any(|name| spec["sessions"][name]["issue_session_id"].as_bool() == Some(true))
 }
 
+/// Matches `is_acceptable_inbound_id` in `model_gateway/src/middleware/request_id.rs`.
 fn is_acceptable_inbound_id(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= MAX_INBOUND_REQUEST_ID_LEN

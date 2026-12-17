@@ -451,7 +451,7 @@ fn controller_holds_and_credits_nonzero_at_rest_are_findings() {
 }
 
 fn rate_cell(extra_gateway: &str, script: &str, expect: &str) -> Cell {
-    crate::cell::parse(&format!(
+    cell::parse(&format!(
         "shows: Rate limit rule test.
 {extra_gateway}
 workers: [{{ name: a }}]
@@ -2018,6 +2018,243 @@ fn gateway_supplied_request_id_tenant_header_does_not_false_positive() {
         &issued_spec,
         &Seen::default(),
         &[("gateway", &page(2.0))],
+        window,
+        None,
+        &fill,
+    )
+    .is_empty());
+}
+
+#[test]
+fn harness_default_request_id_headers_share_one_tenant_bucket() {
+    let spec = json!({
+        "explain": { "sample": 1 },
+        "admissions": {
+            "one": {
+                "rate_limits": [
+                    { "shared": false, "requests_per_minute": 1, "mode": "enforce" },
+                ],
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "default", "admission": "one" }],
+    });
+    let fill = |text: &str, number: u32| text.replace("${n}", &number.to_string());
+    let window = Duration::from_secs(1);
+    let page = [
+        sample("smg_policy_hosts", &[], 0.0),
+        sample(
+            "smg_policy_admission_rate_limit_requests_total",
+            &[
+                ("admission", "one"),
+                ("rate_limit", "0"),
+                ("result", "passed"),
+            ],
+            2.0,
+        ),
+        sample(
+            "smg_policy_admission_rate_limit_requests_total",
+            &[
+                ("admission", "one"),
+                ("rate_limit", "0"),
+                ("result", "no-tenant"),
+            ],
+            0.0,
+        ),
+        sample(
+            "smg_policy_admission_rate_limit_requests_total",
+            &[
+                ("admission", "one"),
+                ("rate_limit", "0"),
+                ("result", "past-bound"),
+            ],
+            0.0,
+        ),
+    ];
+    let seen = Seen {
+        answers: BTreeMap::from([(
+            "a".to_string(),
+            vec![
+                timed_answer(Some("a"), 10, 20),
+                timed_answer(Some("a"), 30, 40),
+            ],
+        )]),
+        duration: window,
+        ..Seen::default()
+    };
+
+    for default_header in ["content-type", "accept", "content-length", "host"] {
+        let cell = rate_cell(
+            &format!(
+                "gateway: {{ args: [--trust-tenant-header, --tenant-header-name, x-smg-request-id, \
+                 --request-id-headers, {default_header}] }}"
+            ),
+            "  - send: { as: a, count: 2 }",
+            "  - answers: { of: a, status: 200 }",
+        );
+        let findings = rate_limit::check(
+            &cell,
+            &spec,
+            &seen,
+            &[("gateway", &page)],
+            window,
+            None,
+            &fill,
+        );
+        assert_eq!(
+            findings.len(),
+            2,
+            "default header `{default_header}` should flag counter and window: {findings:?}"
+        );
+        assert!(
+            findings[0].contains("across at most 1 tenant(s)"),
+            "{findings:?}"
+        );
+        assert!(findings[1].contains("routed 2 requests"), "{findings:?}");
+    }
+
+    // A scripted `content-type: application/json` and an omitted one share the same tenant.
+    let explicit_and_default = rate_cell(
+        "gateway: { args: [--trust-tenant-header, --tenant-header-name, content-type] }",
+        "  - send: { as: a, open: true, count: 1 }\n  - send: { as: b, open: true, count: 1, headers: { content-type: application/json } }",
+        "  - received: { a: 0 }",
+    );
+    let findings = rate_limit::check(
+        &explicit_and_default,
+        &spec,
+        &Seen::default(),
+        &[("gateway", &page)],
+        window,
+        None,
+        &fill,
+    );
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert!(
+        findings[0].contains("across at most 1 tenant(s)"),
+        "{findings:?}"
+    );
+
+    // Distinct body lengths under `--request-id-headers content-length` stay distinct tenants.
+    let varying_len = rate_cell(
+        "gateway: { args: [--trust-tenant-header, --tenant-header-name, x-smg-request-id, --request-id-headers, content-length] }",
+        "  - send: { as: a, open: true, count: 1, body: { model: mock-model, tag: x } }\n  - send: { as: b, open: true, count: 1, body: { model: mock-model, tag: longer } }",
+        "  - received: { a: 0 }",
+    );
+    assert!(rate_limit::check(
+        &varying_len,
+        &spec,
+        &Seen::default(),
+        &[("gateway", &page)],
+        window,
+        None,
+        &fill,
+    )
+    .is_empty());
+}
+
+#[test]
+fn http1_padded_request_id_header_normalizes_before_validation() {
+    let spec = json!({
+        "explain": { "sample": 1 },
+        "admissions": {
+            "one": {
+                "rate_limits": [
+                    { "shared": false, "requests_per_minute": 1, "mode": "enforce" },
+                ],
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "default", "admission": "one" }],
+    });
+    let fill = |text: &str, number: u32| text.replace("${n}", &number.to_string());
+    let window = Duration::from_secs(1);
+    let page = [
+        sample("smg_policy_hosts", &[], 0.0),
+        sample(
+            "smg_policy_admission_rate_limit_requests_total",
+            &[
+                ("admission", "one"),
+                ("rate_limit", "0"),
+                ("result", "passed"),
+            ],
+            2.0,
+        ),
+        sample(
+            "smg_policy_admission_rate_limit_requests_total",
+            &[
+                ("admission", "one"),
+                ("rate_limit", "0"),
+                ("result", "no-tenant"),
+            ],
+            0.0,
+        ),
+        sample(
+            "smg_policy_admission_rate_limit_requests_total",
+            &[
+                ("admission", "one"),
+                ("rate_limit", "0"),
+                ("result", "past-bound"),
+            ],
+            0.0,
+        ),
+    ];
+    let seen = Seen {
+        answers: BTreeMap::from([(
+            "a".to_string(),
+            vec![
+                timed_answer(Some("a"), 10, 20),
+                timed_answer(Some("a"), 30, 40),
+            ],
+        )]),
+        duration: window,
+        ..Seen::default()
+    };
+
+    for (tenant_header, raw_id) in [
+        ("x-request-id", "\" shared\""),
+        ("x-request-id", "\"\\tshared\\t\""),
+        ("x-smg-request-id", "\" shared \""),
+    ] {
+        let cell = rate_cell(
+            &format!(
+                "gateway: {{ args: [--trust-tenant-header, --tenant-header-name, {tenant_header}] }}"
+            ),
+            &format!("  - send: {{ as: a, count: 2, headers: {{ x-request-id: {raw_id} }} }}"),
+            "  - answers: { of: a, status: 200 }",
+        );
+        let findings = rate_limit::check(
+            &cell,
+            &spec,
+            &seen,
+            &[("gateway", &page)],
+            window,
+            None,
+            &fill,
+        );
+        assert_eq!(
+            findings.len(),
+            2,
+            "padded ID {raw_id} on {tenant_header} should flag counter and window: {findings:?}"
+        );
+        assert!(
+            findings[0].contains("across at most 1 tenant(s)"),
+            "{findings:?}"
+        );
+        assert!(
+            findings[1].contains("for tenant `header:shared`"),
+            "{findings:?}"
+        );
+    }
+
+    // Internal spaces or tabs are still rejected by RequestIdLayer and replaced per request.
+    let internal_ws = rate_cell(
+        "gateway: { args: [--trust-tenant-header, --tenant-header-name, x-request-id] }",
+        "  - send: { as: a, open: true, count: 2, headers: { x-request-id: \"a b\" } }",
+        "  - received: { a: 0 }",
+    );
+    assert!(rate_limit::check(
+        &internal_ws,
+        &spec,
+        &Seen::default(),
+        &[("gateway", &page)],
         window,
         None,
         &fill,

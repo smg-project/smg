@@ -22,7 +22,7 @@ use crate::{
 };
 
 mod open;
-mod send;
+pub(crate) mod send;
 mod spec_change;
 mod state_load;
 mod until;
