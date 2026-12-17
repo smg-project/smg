@@ -64,8 +64,9 @@ pub const fn connect_timeout_secs_below(
     }
 }
 
-/// Longest idle timeout a pool is given: thirty years. The pool's idle sweeper adds the timeout
-/// to the clock, and a sum the clock cannot hold panics the sweeper's task.
+/// Longest idle timeout a pool is given: thirty years, which no process outlives. The pool's idle
+/// sweeper adds the timeout to the clock, and a sum the clock cannot hold panics the sweeper's
+/// task.
 const MAX_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 365 * 24 * 60 * 60);
 
 /// The idle timeout a pool is built with for `secs`: zero keeps idle connections indefinitely,
@@ -636,7 +637,8 @@ impl WorkerHttpClientCache {
     /// - a pinned address with port `0`, or `addrs` with mixed ports. `resolve_to_addrs` uses the
     ///   request URL's explicit non-default port when present and otherwise keeps the non-zero
     ///   port of the pinned address, so every pinned address must share one non-zero port and
-    ///   callers pass `addrs[0].port()` to [`BackendTlsPolicyConfig::sni_origin`].
+    ///   callers must pass `addrs[0].port()` to [`BackendTlsPolicyConfig::sni_origin`];
+    /// - a backend TLS config or a client that fails to build.
     pub fn get_or_build_with_tls_for_addrs(
         &self,
         pool_config: &HttpPoolConfig,
@@ -953,12 +955,13 @@ enum LazyHttpClientInner {
 ///
 /// Registration hands in a cache-backed slot, so rotating `--client-cert-path`,
 /// `--client-key-path` or `--ca-cert-paths` refreshes live workers on their next use while old
-/// pools drain. A worker built without one whose connection mode never speaks HTTP (ZMQ) builds
-/// its fallback client only when a caller asks. The fallback is built as the cache's clients are
-/// on a host with no TLS of its own ([`build_client`]): with no root certificate it has no root
-/// store and reaches plaintext workers alone. A slot builds once. Where no client builds at all
-/// the slot keeps the cause: its worker's health probe, load monitor reads and admin posts answer
-/// it as their failure, [`Self::client`] panics with it, and no ask builds again.
+/// pools drain. A worker built without one builds its fallback client only when a caller asks: one
+/// whose connection mode never speaks HTTP (ZMQ) would otherwise pay for a connector and idle pool
+/// it can never use. The fallback is built as the cache's clients are on a host with no TLS of its
+/// own ([`build_client`]): with no root certificate it has no root store and reaches plaintext
+/// workers alone. A slot builds once. Where no client builds at all the slot keeps the cause: its
+/// worker's health probe, load monitor reads and admin posts answer it as their failure,
+/// [`Self::client`] panics with it, and no ask builds again.
 pub struct LazyHttpClient {
     inner: LazyHttpClientInner,
     /// Live freshness guard for `https://` `InferencePool` workers built from
@@ -1531,7 +1534,8 @@ mod tests {
     }
 
     /// With no cipher suite (both tries fail), a slot answers the cause to the crate's own ask and
-    /// the public accessor panics with it, whichever asks first; one error a process.
+    /// the public accessor panics with it, whichever asks first; one error a process, whatever its
+    /// certificates.
     #[test]
     fn slots_that_cannot_build_write_one_error_a_process() {
         no_root_store::run(
@@ -1564,8 +1568,9 @@ mod tests {
             .clone()
     }
 
-    /// A slot that cannot build builds once and keeps the cause: the crate's own ask answers it,
-    /// the accessor panics with it, and the slot stays empty, so a replacement adopts nothing.
+    /// A slot that cannot build builds once and keeps the cause: the crate's own ask answers it and
+    /// the accessor panics with it, whichever asks first, and the slot stays empty, so a
+    /// replacement adopts nothing.
     #[test]
     fn a_slot_that_cannot_build_keeps_the_cause_of_its_one_build() {
         use std::sync::atomic::AtomicUsize;
@@ -1603,7 +1608,8 @@ mod tests {
     }
 
     /// The crate's own ask leaves its client in the slot as the public accessor does: both asks
-    /// read it, a replacement adopts it, and a slot handed a client answers it to the own ask.
+    /// read it, a replacement adopts it, and a slot handed a client answers it to the crate's own
+    /// ask.
     #[test]
     fn a_slot_built_by_the_crates_own_ask_hands_its_client_on() {
         let slot = LazyHttpClient::deferred();
@@ -1700,7 +1706,8 @@ mod tests {
     }
 
     /// A key header a request carries through a worker client never reaches the address a
-    /// redirect names: a 308 keeps the method, body and every header but authorization ones.
+    /// redirect names: a 308 keeps the method, body and every header but authorization ones on a
+    /// hop to another address.
     #[tokio::test]
     async fn a_key_header_does_not_reach_the_address_a_redirect_names() {
         let (target, _, keyed) = spawn_redirect_target().await;
@@ -1845,7 +1852,8 @@ mod tests {
     }
 
     /// The connect timeout stays below the request timeout where whole seconds allow: a 2 s request
-    /// timeout clamps the default 10 s to 1 s, 30 s leaves it, and 1 s keeps the 1 s floor.
+    /// timeout clamps the default 10 s to 1 s and an explicit 3 s the same way, a worker's own 30 s
+    /// leaves it, and 1 s keeps the 1 s floor.
     #[test]
     fn connect_timeout_stays_below_the_request_timeout() {
         assert_eq!(connect_timeout_secs_below(10, 1800), 10);

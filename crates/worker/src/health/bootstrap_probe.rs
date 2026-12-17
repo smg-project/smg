@@ -81,11 +81,12 @@ fn is_store_prefill_worker(worker: &dyn Worker) -> bool {
 ///
 /// A registered port is the one, except on a prefill worker on a KV store (see
 /// [`is_store_prefill_worker`]). Without one, the request path applies [`DEFAULT_BOOTSTRAP_PORT`]
-/// to an encode worker and to a prefill worker whose partners rendezvous on a bootstrap server: a
-/// runtime whose rendezvous travels in the request (bootstrap metadata and KV bootstrap room), or
-/// vLLM on the Mooncake connector (its decode-side `remote_bootstrap_addr` is minted with the
-/// port). vLLM prefill on another connector (NIXL, MoRI-IO, a store, none) has its own side
-/// channel or meets its partners in the store; it, a decode worker and a regular worker get none.
+/// to an encode worker and to a prefill worker whose partners rendezvous on a bootstrap server: of
+/// a runtime whose rendezvous travels in the request (bootstrap metadata and KV bootstrap room), or
+/// of the runtime that names a KV connector, on the Mooncake connector (its decode-side
+/// `remote_bootstrap_addr` is minted with the port). That runtime's prefill worker on another
+/// connector (NIXL, MoRI-IO, a store, none) has its own side channel or meets its partners in the
+/// store; it, a decode worker and a regular worker get none.
 fn effective_bootstrap_port(worker: &dyn Worker) -> Option<(u16, BootstrapPortSource)> {
     if is_store_prefill_worker(worker) {
         return None;
@@ -132,10 +133,11 @@ fn partners_bootstrap_address(worker: &dyn Worker) -> Option<(String, u16, Boots
 }
 
 /// Whether the port of `effective_bootstrap_port` is one the request path hands the decode
-/// partner of `worker`. A vLLM prefill side's is, on the Mooncake connector alone: a port
-/// registered on a side with its own side channel (NIXL, MoRI-IO) or a store plays no part in the
-/// handoff, so it is the registration probe's concern alone and never turns a request's failure
-/// into a rendezvous failure. Every other side's port is handed whenever one is.
+/// partner of `worker`. Where the runtime names a KV connector, a prefill side's is, on the
+/// Mooncake connector alone: a port registered on a side with its own side channel (NIXL, MoRI-IO)
+/// or a store plays no part in the handoff, so it is the registration probe's concern alone and
+/// never turns a request's failure into a rendezvous failure. Every other side's port is handed
+/// whenever one is.
 fn handed_on_the_request_path(worker: &dyn Worker) -> bool {
     let spec = &worker.metadata().spec;
     !(matches!(worker.worker_type(), WorkerType::Prefill)
@@ -300,7 +302,8 @@ mod tests {
     }
 
     /// Registered without a port, probed on the default: an encode worker, a prefill worker of a
-    /// runtime whose rendezvous travels in the request, a vLLM prefill worker on Mooncake.
+    /// runtime whose rendezvous travels in the request, a prefill worker that names the Mooncake
+    /// connector.
     #[test]
     fn a_worker_without_a_bootstrap_port_is_probed_on_the_default_its_partners_are_handed() {
         for (worker_type, runtime, connector) in [
@@ -325,8 +328,8 @@ mod tests {
         }
     }
 
-    /// Not probed: a decode or regular worker, and a prefill worker whose connector carries its
-    /// own side channel.
+    /// Registered without a port, not probed: a decode or regular worker, and a prefill worker
+    /// whose connector carries its own side channel.
     #[test]
     fn a_worker_no_partner_is_handed_a_bootstrap_port_for_is_not_probed() {
         for (worker_type, runtime, connector) in [
@@ -466,8 +469,9 @@ mod tests {
         builder.build()
     }
 
-    /// A vLLM prefill side on a connector with its own side channel, or none, is not probed for a
-    /// request, whatever its port; a Mooncake side and a request-rendezvous runtime are.
+    /// A prefill side of the runtime that names a KV connector, on a connector with its own side
+    /// channel or on none, is not probed for a request, whatever its port, though the registration
+    /// probe keeps it; a Mooncake side and a request-rendezvous runtime are probed.
     #[tokio::test]
     async fn a_port_the_request_path_does_not_hand_is_not_probed_for_a_request() {
         let refused = RefusedAddress::reserve();
