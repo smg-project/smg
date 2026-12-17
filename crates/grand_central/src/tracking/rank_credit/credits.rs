@@ -5,12 +5,12 @@
 use std::sync::atomic::AtomicU64;
 #[cfg(any(feature = "in-process", feature = "controller", test))]
 use std::sync::atomic::Ordering;
+use std::{collections::VecDeque, sync::Arc};
 #[cfg(any(feature = "controller", test))]
 use std::{
-    collections::HashMap,
+    collections::{hash_map::Entry, HashMap},
     sync::atomic::{AtomicBool, AtomicUsize},
 };
-use std::{collections::VecDeque, sync::Arc};
 
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
@@ -139,11 +139,13 @@ impl ProvisionalPrefills {
     ) {
         let raw_dur = raw_dur.min(MAX_PREFILL_WINDOW_MICROS);
         let mut map = self.shards[Self::shard(rank)].lock();
-        let was_new = !map.contains_key(&rank);
-        let entries = map.entry(rank).or_default();
-        if was_new {
-            self.keys.fetch_add(1, Ordering::Relaxed);
-        }
+        let entries = match map.entry(rank) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                self.keys.fetch_add(1, Ordering::Relaxed);
+                entry.insert(Vec::new())
+            }
+        };
         let before = entries.len();
         entries.retain(|&(id, start, dur)| {
             id != lease_id && Self::effective_until(start, dur, ttl_micros) > at_micros

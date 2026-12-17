@@ -2004,7 +2004,7 @@ fn frontier_preserves_nine_descending_prompts_across_report_release_and_reload()
         ..SentSettings::default()
     };
     let src = Arc::new(DispatchCredit::new(settings));
-    let _src_ll = LeastLoad::of_profile(0.0, 1024, 2000.0, Arc::clone(&src));
+    let src_ll = LeastLoad::of_profile(0.0, 1024, 2000.0, Arc::clone(&src));
     let mut pool = [candidate(0, 3), candidate(1, 3)];
     for row in &mut pool {
         row.role = Role::Single;
@@ -2012,7 +2012,7 @@ fn frontier_preserves_nine_descending_prompts_across_report_release_and_reload()
     }
     // Dispatch 9 prompts on worker 0 every 10 ms, decreasing from 49,152 to
     // 16,384 tokens in 4,096-token steps (all 9 pairs are Pareto non-dominated).
-    // Under 200 ms TTL, send #8 (index 7: start=+70ms, 20,480 tokens -> raw_dur=210ms)
+    // Under 200 ms TTL, send #8 (index 7: start=+70ms, 20,480 tokens -> raw_dur=200ms)
     // caps to +70+200 = +270ms, while send #9 (index 8: start=+80ms, 16,384 tokens ->
     // raw_dur=180ms) ends at +80+180 = +260ms.
     for i in 0..9u64 {
@@ -2030,7 +2030,7 @@ fn frontier_preserves_nine_descending_prompts_across_report_release_and_reload()
         row.load_sampled_at_micros = 1_090_000;
     }
     let mut scores = [0.0f32; 2];
-    _src_ll.score(
+    src_ll.score(
         &RequestFacts {
             now_micros: 1_095_000,
             ..RequestFacts::default()
@@ -2107,5 +2107,137 @@ fn repeated_copy_fullest_does_not_revive_retired_provisional_reservation() {
     assert!(
         scores[0] > scores[1],
         "rank B's still-active reservation must remain penalized: {scores:?}"
+    );
+}
+
+#[test]
+fn reload_preserves_mildly_skewed_controller_prefill_deadline_anchor() {
+    // 17 ms TTL, 1,024-token dispatch received at +5 ms (prefill anchor) but
+    // stamped at +15 ms (dispatched_at): TTL caps the window to +5 + 17 = +22 ms.
+    // Reloading (e.g. changing only `report_delay_ms`) must keep the +22 ms
+    // deadline rather than shifting the anchor to +15 ms (+32 ms).
+    let src_settings = SentSettings {
+        ttl_ms: Some(17),
+        report_delay_ms: Some(0),
+        ..SentSettings::default()
+    };
+    let dst_settings = SentSettings {
+        ttl_ms: Some(17),
+        report_delay_ms: Some(4),
+        ..SentSettings::default()
+    };
+    let src = Arc::new(DispatchCredit::new(src_settings));
+    let _src_ll = LeastLoad::of_profile(0.0, 1024, 2000.0, Arc::clone(&src));
+    let mut pool = [candidate(0, 3), candidate(1, 3)];
+    for row in &mut pool {
+        row.role = Role::Single;
+        row.load = Some(report(3, 0));
+        // Sampled at +19.5 ms: after subtracting dst's 4 ms `report_delay_ms`
+        // (+15.5 ms > +15 ms), the dispatch's regular token credit is released
+        // and only its active prefill window separates worker 0 from worker 1.
+        row.load_sampled_at_micros = 1_019_500;
+    }
+    let lease = Lease {
+        issued_micros: 1_000_000,
+        tokens: 1_024,
+        ..Lease::default()
+    };
+    // `since_decision_micros = 15_000` stamps `at_micros = +15 ms`, while
+    // `prefill_ceiling = 1_005_000` clamps `prefill_at` to receipt at `+5 ms`.
+    src.dispatched_whole(
+        &lease,
+        &target_of(&pool[0]),
+        Side::Single,
+        15_000,
+        || true,
+        1,
+        1_005_000,
+    );
+
+    let dst = Arc::new(DispatchCredit::new(dst_settings));
+    let dst_ll = LeastLoad::of_profile(0.0, 1024, 2000.0, Arc::clone(&dst));
+    dst.copy_fullest(&[src]);
+    let mut scores = [0.0f32; 2];
+
+    // At +20 ms (before +22 ms), worker 0 is still inside its prefill window.
+    dst_ll.score(
+        &RequestFacts {
+            now_micros: 1_020_000,
+            ..RequestFacts::default()
+        },
+        &pool,
+        &kept(2),
+        &mut scores,
+    );
+    assert!(
+        scores[1] > scores[0],
+        "worker 0 must still be penalized at +20ms before +22ms deadline: {scores:?}"
+    );
+
+    // At +25 ms (past +22 ms, before erroneous +32 ms), worker 0's prefill
+    // window must have expired cleanly.
+    dst_ll.score(
+        &RequestFacts {
+            now_micros: 1_025_000,
+            ..RequestFacts::default()
+        },
+        &pool,
+        &kept(2),
+        &mut scores,
+    );
+    assert!(
+        (scores[0] - scores[1]).abs() < 1e-6,
+        "reload must not extend mildly skewed deadline past +22ms to +32ms: {scores:?}"
+    );
+}
+
+#[test]
+fn release_of_8192_descending_prompts_runs_linearly_and_preserves_frontier() {
+    let settings = SentSettings {
+        ttl_ms: Some(2_000),
+        ..SentSettings::default()
+    };
+    let src = Arc::new(DispatchCredit::new(settings));
+    let src_ll = LeastLoad::of_profile(0.0, 1024, 2000.0, Arc::clone(&src));
+    let mut pool = [candidate(0, 3), candidate(1, 3)];
+    for row in &mut pool {
+        row.role = Role::Single;
+        row.load = Some(report(3, 0));
+    }
+    // 8,192 uncached sends spaced 100 µs apart, starting at 262,144 tokens and
+    // decreasing by 24 tokens per send so every window survives a +820 ms report.
+    for i in 0..8_192u64 {
+        let tokens = (262_144 - i * 24) as u32;
+        let lease = Lease {
+            issued_micros: 1_000_000 + i * 100,
+            tokens,
+            ..Lease::default()
+        };
+        src.dispatched(&lease, &target_of(&pool[0]), Side::Single, 0, || true);
+    }
+    for row in &mut pool {
+        row.load_sampled_at_micros = 1_820_000;
+    }
+    use std::time::{Duration, Instant};
+
+    let started = Instant::now();
+    let mut scores = [0.0f32; 2];
+    src_ll.score(
+        &RequestFacts {
+            now_micros: 1_825_000,
+            ..RequestFacts::default()
+        },
+        &pool,
+        &kept(2),
+        &mut scores,
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "releasing 8,192 surviving descending windows must stay linear (took {elapsed:?})"
+    );
+    assert!(
+        scores[1] > scores[0],
+        "surviving frontier must keep worker 0 penalized after report release: {scores:?}"
     );
 }

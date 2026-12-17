@@ -33,8 +33,9 @@ pub(crate) use self::{
 /// each of them.
 ///
 /// # Invariants
-/// - Locks go a lane's, then the folds'. A record holds one lane alone, and no lock of the row
-///   is taken behind its folds' lock.
+/// - Locks go a lane's, then the folds', then `last_lane.retained_prefills`. A normal dispatch
+///   record holds one lane alone; a skewed prefill record may take `last_lane.retained_prefills`
+///   behind its lane lock, and no lane or folds lock is ever taken behind `retained_prefills`.
 /// - A settle, a release, a read one by one and a copy's read hold the eight lanes in lane
 ///   order, and fold what waits past the bound first ([`RankCredit::settle_held`]).
 /// - A release and a read one by one take the folds' lock only where [`RankCredit::folds_idle`]
@@ -64,6 +65,10 @@ pub(crate) struct RankCredit {
     /// The dispatches the folds hold, for a reader without the folds' lock. Stored under every
     /// lane's lock, so a reader under one finds it as the last settle or release left it.
     folded: AtomicU32,
+    /// Fast-path presence flag for [`LastLane::retained_prefills`], packed into the 2-byte
+    /// padding beside `unsized_held` and `folded` so [`RankCredit`] stays 640 bytes and
+    /// [`LastLane`] fits an inline single-entry frontier inside its spare 24 bytes.
+    has_retained: AtomicBool,
     /// The row's oldest dispatches past its bound.
     folds: Mutex<Folds>,
     lanes: [DispatchLane; DISPATCH_LANES - 1],
@@ -237,18 +242,16 @@ struct DispatchLane {
 const _: () = assert!(size_of::<DispatchLane>() == 64);
 
 /// Final dispatch lane (index `DISPATCH_LANES - 1`), also on its own 64-byte
-/// cache line. Its spare 24 bytes hold a lazily allocated unbounded
-/// [`PrefillFrontier`] behind its own lock (and a fast-path presence flag) so
-/// cold release/fold/skewed-clock/reload paths preserve every active
-/// non-dominated `(start, raw_dur)` pair without taking [`RankCredit::folds`],
-/// without growing [`Folds`] past 72 bytes or [`RankCredit`] past 640 bytes,
-/// and without allocating on rows that never retain a prefill window.
+/// cache line. Its spare 24 bytes hold [`RetainedPrefills`] behind its own
+/// lock — inline for 0 or 1 active window (zero heap allocation on steady-state
+/// and unsized workloads), spilling to a sorted Pareto `Vec` only when 2+
+/// non-dominated windows overlap simultaneously — without taking
+/// [`RankCredit::folds`] or growing [`Folds`] (72 B) or [`RankCredit`] (640 B).
 #[derive(Debug, Default)]
 #[repr(align(64))]
 struct LastLane {
     dispatches: Mutex<Dispatches>,
-    retained_prefills: Mutex<Option<Box<PrefillFrontier>>>,
-    has_retained: AtomicBool,
+    retained_prefills: Mutex<RetainedPrefills>,
 }
 
 const _: () = assert!(size_of::<LastLane>() == 64);
@@ -364,6 +367,321 @@ impl Fold {
     }
 }
 
+/// Inline capacity for stack-allocated [`PrefillFrontier`] temporaries before
+/// spilling to a heap `Vec`.
+const INLINE_FRONTIER_CAP: usize = 4;
+
+#[inline(always)]
+fn prefill_end(entry: (u64, u32)) -> u64 {
+    entry.0.saturating_add(u64::from(entry.1))
+}
+
+/// Push `(start, raw_dur)` onto a sorted Pareto frontier (`strictly ascending
+/// start`, `strictly decreasing end`) when `start` is at or after the last
+/// entry's start: amortized O(1).
+#[inline(always)]
+fn push_monotonic_vec(entries: &mut Vec<(u64, u32)>, start: u64, raw_dur: u32) {
+    let end = prefill_end((start, raw_dur));
+    while entries.last().is_some_and(|&e| prefill_end(e) <= end) {
+        entries.pop();
+    }
+    if entries.last().is_some_and(|&(s, _)| s == start) {
+        return;
+    }
+    entries.push((start, raw_dur));
+}
+
+/// Insert `(start, raw_dur)` into a sorted Pareto `Vec`, keeping strictly
+/// ascending `start` and strictly decreasing `end`.
+fn record_sorted_vec(entries: &mut Vec<(u64, u32)>, start: u64, raw_dur: u32) {
+    if start == 0 || raw_dur == 0 {
+        return;
+    }
+    if entries.last().is_none_or(|&(s, _)| start >= s) {
+        push_monotonic_vec(entries, start, raw_dur);
+        return;
+    }
+    let end = prefill_end((start, raw_dur));
+    let pos = entries.partition_point(|&(s, _)| s < start);
+    if pos < entries.len() && prefill_end(entries[pos]) >= end {
+        return;
+    }
+    let mut lo = pos;
+    while lo > 0 && prefill_end(entries[lo - 1]) <= end {
+        lo -= 1;
+    }
+    if lo < pos {
+        entries[lo] = (start, raw_dur);
+        entries.drain(lo + 1..pos);
+    } else {
+        entries.insert(pos, (start, raw_dur));
+    }
+}
+
+/// Linear two-pointer merge of two sorted Pareto frontier slices into a fresh
+/// [`PrefillFrontier`], staying inline (zero heap allocations) whenever the
+/// merged frontier holds at most [`INLINE_FRONTIER_CAP`] entries.
+fn merge_sorted_frontiers(a: &[(u64, u32)], b: &[(u64, u32)]) -> PrefillFrontier {
+    let mut out = PrefillFrontier::default();
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        let next = if a[i].0 <= b[j].0 {
+            let e = a[i];
+            i += 1;
+            e
+        } else {
+            let e = b[j];
+            j += 1;
+            e
+        };
+        out.push_monotonic(next.0, next.1);
+    }
+    while i < a.len() {
+        out.push_monotonic(a[i].0, a[i].1);
+        i += 1;
+    }
+    while j < b.len() {
+        out.push_monotonic(b[j].0, b[j].1);
+        j += 1;
+    }
+    out
+}
+
+/// Sorted Pareto frontier of non-dominated `(start_micros, raw_dur_micros)`
+/// prefill windows (`strictly ascending start`, `strictly decreasing
+/// start + raw_dur`). Keeps up to [`INLINE_FRONTIER_CAP`] entries inline so
+/// steady-state folds, releases, and merges allocate nothing, spilling to a
+/// `Vec` only when more non-dominated windows coexist.
+#[derive(Clone, Debug)]
+struct PrefillFrontier {
+    inline: [(u64, u32); INLINE_FRONTIER_CAP],
+    len: u8,
+    spill: Option<Vec<(u64, u32)>>,
+}
+
+impl Default for PrefillFrontier {
+    fn default() -> Self {
+        Self {
+            inline: [(0, 0); INLINE_FRONTIER_CAP],
+            len: 0,
+            spill: None,
+        }
+    }
+}
+
+impl PrefillFrontier {
+    fn is_empty(&self) -> bool {
+        self.slice().is_empty()
+    }
+
+    fn slice(&self) -> &[(u64, u32)] {
+        match &self.spill {
+            Some(vec) => vec.as_slice(),
+            None => &self.inline[..usize::from(self.len)],
+        }
+    }
+
+    fn from_slice(entries: &[(u64, u32)]) -> Self {
+        let mut out = Self::default();
+        if entries.len() <= INLINE_FRONTIER_CAP {
+            out.inline[..entries.len()].copy_from_slice(entries);
+            out.len = entries.len() as u8;
+        } else {
+            out.spill = Some(entries.to_vec());
+        }
+        out
+    }
+
+    fn into_vec(self) -> Vec<(u64, u32)> {
+        match self.spill {
+            Some(vec) => vec,
+            None => self.inline[..usize::from(self.len)].to_vec(),
+        }
+    }
+
+    /// Monotonic append when `start` is guaranteed `>=` the last entry's start.
+    #[inline]
+    fn push_monotonic(&mut self, start: u64, raw_dur: u32) {
+        if start == 0 || raw_dur == 0 {
+            return;
+        }
+        if let Some(vec) = self.spill.as_mut() {
+            push_monotonic_vec(vec, start, raw_dur);
+            return;
+        }
+        let end = prefill_end((start, raw_dur));
+        let mut len = usize::from(self.len);
+        while len > 0 && prefill_end(self.inline[len - 1]) <= end {
+            len -= 1;
+        }
+        if len > 0 && self.inline[len - 1].0 == start {
+            self.len = len as u8;
+            return;
+        }
+        if len < INLINE_FRONTIER_CAP {
+            self.inline[len] = (start, raw_dur);
+            self.len = (len + 1) as u8;
+        } else {
+            let mut vec = Vec::with_capacity(INLINE_FRONTIER_CAP * 2);
+            vec.extend_from_slice(&self.inline[..len]);
+            vec.push((start, raw_dur));
+            self.len = 0;
+            self.spill = Some(vec);
+        }
+    }
+
+    fn record(&mut self, start: u64, raw_dur: u32) {
+        if start == 0 || raw_dur == 0 {
+            return;
+        }
+        if let Some(vec) = self.spill.as_mut() {
+            record_sorted_vec(vec, start, raw_dur);
+            return;
+        }
+        let len = usize::from(self.len);
+        if len == 0 || start >= self.inline[len - 1].0 {
+            self.push_monotonic(start, raw_dur);
+            return;
+        }
+        let end = prefill_end((start, raw_dur));
+        let pos = self.inline[..len].partition_point(|&(s, _)| s < start);
+        if pos < len && prefill_end(self.inline[pos]) >= end {
+            return;
+        }
+        let mut lo = pos;
+        while lo > 0 && prefill_end(self.inline[lo - 1]) <= end {
+            lo -= 1;
+        }
+        let new_len = len - (pos - lo) + 1;
+        if new_len <= INLINE_FRONTIER_CAP {
+            self.inline.copy_within(pos..len, lo + 1);
+            self.inline[lo] = (start, raw_dur);
+            self.len = new_len as u8;
+        } else {
+            let mut vec = Vec::with_capacity(new_len.max(INLINE_FRONTIER_CAP * 2));
+            vec.extend_from_slice(&self.inline[..lo]);
+            vec.push((start, raw_dur));
+            vec.extend_from_slice(&self.inline[pos..len]);
+            self.len = 0;
+            self.spill = Some(vec);
+        }
+    }
+
+    fn merge_sorted(&mut self, other: &[(u64, u32)]) {
+        if other.is_empty() {
+            return;
+        }
+        if self.is_empty() {
+            *self = Self::from_slice(other);
+            return;
+        }
+        *self = merge_sorted_frontiers(self.slice(), other);
+    }
+}
+
+/// Retained prefill storage living inside [`LastLane`]'s spare 24 bytes.
+/// Keeps 0 or 1 active window inline with zero heap allocation (covering
+/// steady-state unsized sends and uniform prompt workloads) and spills to a
+/// reusable sorted Pareto `Vec` only when 2+ non-dominated windows overlap.
+#[derive(Clone, Debug, Default)]
+enum RetainedPrefills {
+    #[default]
+    Empty,
+    One(u64, u32),
+    #[expect(
+        clippy::box_collection,
+        reason = "keeps RetainedPrefills at 16 bytes so LastLane fits in one 64-byte cache line"
+    )]
+    Many(Box<Vec<(u64, u32)>>),
+}
+
+const _: () = assert!(size_of::<RetainedPrefills>() == 16);
+
+impl RetainedPrefills {
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Empty => true,
+            Self::One(..) => false,
+            Self::Many(vec) => vec.is_empty(),
+        }
+    }
+
+    fn to_frontier(&self) -> PrefillFrontier {
+        match self {
+            Self::Empty => PrefillFrontier::default(),
+            Self::One(s, d) => PrefillFrontier::from_slice(&[(*s, *d)]),
+            Self::Many(vec) => PrefillFrontier::from_slice(vec),
+        }
+    }
+
+    fn prune_expired(&mut self, through_micros: u64) {
+        match self {
+            Self::Empty => {}
+            Self::One(s, d) => {
+                if prefill_end((*s, *d)) <= through_micros {
+                    *self = Self::Empty;
+                }
+            }
+            Self::Many(vec) => {
+                // `end` is strictly decreasing, so expired entries form a
+                // contiguous suffix. Keep the Vec's capacity for burst reuse.
+                let keep = vec.partition_point(|&e| prefill_end(e) > through_micros);
+                vec.truncate(keep);
+            }
+        }
+    }
+
+    fn record_one(&mut self, start: u64, raw_dur: u32) {
+        if start == 0 || raw_dur == 0 {
+            return;
+        }
+        match self {
+            Self::Empty => *self = Self::One(start, raw_dur),
+            Self::One(s, d) => {
+                let merged = merge_sorted_frontiers(&[(*s, *d)], &[(start, raw_dur)]);
+                let slice = merged.slice();
+                if slice.len() == 1 {
+                    *self = Self::One(slice[0].0, slice[0].1);
+                } else {
+                    *self = Self::Many(Box::new(merged.into_vec()));
+                }
+            }
+            Self::Many(vec) => record_sorted_vec(vec, start, raw_dur),
+        }
+    }
+
+    fn merge_sorted(&mut self, extra: &[(u64, u32)]) {
+        if extra.is_empty() {
+            return;
+        }
+        if extra.len() == 1 {
+            self.record_one(extra[0].0, extra[0].1);
+            return;
+        }
+        match self {
+            Self::Empty => *self = Self::Many(Box::new(extra.to_vec())),
+            Self::One(s, d) => {
+                let merged = merge_sorted_frontiers(&[(*s, *d)], extra);
+                let slice = merged.slice();
+                if slice.len() == 1 {
+                    *self = Self::One(slice[0].0, slice[0].1);
+                } else {
+                    *self = Self::Many(Box::new(merged.into_vec()));
+                }
+            }
+            Self::Many(vec) => {
+                if vec.is_empty() {
+                    vec.extend_from_slice(extra);
+                    return;
+                }
+                let merged = merge_sorted_frontiers(vec, extra);
+                vec.clear();
+                vec.extend_from_slice(merged.slice());
+            }
+        }
+    }
+}
+
 /// A row's two folds: past [`RANK_CREDIT_KEPT`] entries its oldest dispatches go into the first,
 /// or into the second once the first is sealed. A release lets go a fold whose instant it
 /// reaches and seals a first fold it falls short of, so that instant stays and a later report
@@ -376,51 +694,6 @@ impl Fold {
 ///   without moving its instant: one per entry past the bound, as far as the folds have room.
 /// - So the second fold holds no dispatch dated before the first one's newest, and is never
 ///   dated ahead of it.
-/// Unbounded Pareto frontier of non-dominated `(start_micros, raw_dur_micros)`
-/// prefill windows whose dispatches already left the lanes (via load-report
-/// release or folding), arrived with a clamped start instant, or were booked
-/// directly in tests. Stored behind a lazily allocated `Option<Box<_>>` in
-/// [`LastLane`] off the hot dispatch path so [`Folds`] stays 72 bytes,
-/// [`RankCredit`] stays 640 bytes, non-prefill rows allocate nothing, and
-/// reload copies evaluate every active non-dominated `(start, raw_dur)` pair
-/// under the destination `sent_ttl_ms` without eviction.
-#[derive(Clone, Debug, Default)]
-struct PrefillFrontier {
-    entries: Vec<(u64, u32)>,
-}
-
-impl PrefillFrontier {
-    fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    fn slice(&self) -> &[(u64, u32)] {
-        &self.entries
-    }
-
-    fn record(&mut self, start: u64, raw_dur: u32) {
-        if start == 0 || raw_dur == 0 {
-            return;
-        }
-        let end = start.saturating_add(u64::from(raw_dur));
-        if self
-            .entries
-            .iter()
-            .any(|&(s, d)| s >= start && s.saturating_add(u64::from(d)) >= end)
-        {
-            return;
-        }
-        self.entries
-            .retain(|&(s, d)| !(s <= start && s.saturating_add(u64::from(d)) <= end));
-        self.entries.push((start, raw_dur));
-    }
-
-    fn prune_expired(&mut self, through_micros: u64) {
-        self.entries
-            .retain(|&(s, d)| s.saturating_add(u64::from(d)) > through_micros);
-    }
-}
-
 #[derive(Clone, Copy, Debug, Default)]
 struct Folds {
     first: Fold,
@@ -552,6 +825,7 @@ impl Default for RankCredit {
             prefill_done: AtomicU64::new(0),
             provisional_prefill: AtomicU64::new(0),
             folded: AtomicU32::new(0),
+            has_retained: AtomicBool::new(false),
             folds: Mutex::default(),
             lanes: Default::default(),
             last_lane: LastLane::default(),
@@ -685,16 +959,17 @@ impl RankCredit {
         let (lane_raw_dur, skewed_prefill) = match prefill {
             Some((prefill_at, raw_dur, _)) if prefill_at != 0 && raw_dur != 0 => {
                 let clamped = raw_dur.min(MAX_PREFILL_WINDOW_MICROS) as u32;
-                let end = prefill_at.saturating_add(u64::from(clamped));
-                if prefill_at <= at_micros && end > at_micros {
-                    // Normal dispatch or mild receipt-ceiling clamp: keep the
-                    // remaining window inline in the lane entry so the hot
-                    // dispatch path takes only its own lane lock.
-                    (end.saturating_sub(at_micros) as u32, None)
+                if prefill_at == at_micros {
+                    // Normal unskewed dispatch: keep `(at_micros, clamped)`
+                    // inline in the lane entry so the hot path takes only its
+                    // own lane lock.
+                    (clamped, None)
                 } else {
-                    // Pathological clock skew (window already ended before
-                    // `at_micros`, e.g. u32::MAX wire skew, or future start):
-                    // retain the exact pair on the cold frontier.
+                    // Any timestamp difference (`prefill_at != at_micros`,
+                    // including mild controller receipt clamps): retain the
+                    // exact `(prefill_at, clamped)` pair on the frontier so a
+                    // spec reload changing `sent_report_delay_ms` never shifts
+                    // the TTL anchor from `prefill_at` to `at_micros`.
                     (0, Some((prefill_at, clamped)))
                 }
             }
@@ -1106,45 +1381,32 @@ impl RankCredit {
     /// Clone the cold retained prefill frontier from `last_lane`. Lock order:
     /// always acquired after lane locks and `self.folds` (never before).
     fn read_retained_prefills(&self) -> PrefillFrontier {
-        if !self.last_lane.has_retained.load(Ordering::Acquire) {
+        if !self.has_retained.load(Ordering::Acquire) {
             return PrefillFrontier::default();
         }
-        self.last_lane
-            .retained_prefills
-            .lock()
-            .as_deref()
-            .cloned()
-            .unwrap_or_default()
+        self.last_lane.retained_prefills.lock().to_frontier()
     }
 
     /// Prune expired retained windows (when `prune_through` is `Some`) and
-    /// merge `extra` into `last_lane.retained_prefills`, releasing the boxed
-    /// frontier when empty.
+    /// merge `extra` into `last_lane.retained_prefills`.
     #[cold]
     #[inline(never)]
     fn merge_retained_prefills(&self, extra: &PrefillFrontier, prune_through: Option<u64>) {
         if extra.is_empty()
-            && (prune_through.is_none() || !self.last_lane.has_retained.load(Ordering::Acquire))
+            && (prune_through.is_none() || !self.has_retained.load(Ordering::Acquire))
         {
             return;
         }
         let mut guard = self.last_lane.retained_prefills.lock();
         if let Some(through) = prune_through {
-            if let Some(frontier) = guard.as_mut() {
-                frontier.prune_expired(through);
-            }
+            guard.prune_expired(through);
         }
         if !extra.is_empty() {
-            let frontier = guard.get_or_insert_with(Box::default);
-            for &(start, raw_dur) in extra.slice() {
-                frontier.record(start, raw_dur);
-            }
+            guard.merge_sorted(extra.slice());
         }
-        if guard.as_ref().is_some_and(|frontier| frontier.is_empty()) {
-            *guard = None;
-            self.last_lane.has_retained.store(false, Ordering::Release);
-        } else if guard.is_some() {
-            self.last_lane.has_retained.store(true, Ordering::Release);
+        let non_empty = !guard.is_empty();
+        if self.has_retained.load(Ordering::Relaxed) != non_empty {
+            self.has_retained.store(non_empty, Ordering::Release);
         }
     }
 
@@ -1153,9 +1415,10 @@ impl RankCredit {
     #[inline(never)]
     fn retain_prefill(&self, start: u64, raw_dur: u32) {
         let mut guard = self.last_lane.retained_prefills.lock();
-        let frontier = guard.get_or_insert_with(Box::default);
-        frontier.record(start, raw_dur);
-        self.last_lane.has_retained.store(true, Ordering::Release);
+        guard.record_one(start, raw_dur);
+        if !self.has_retained.load(Ordering::Relaxed) {
+            self.has_retained.store(true, Ordering::Release);
+        }
     }
 
     /// Restore committed prefill state during a spec-reload copy from `held`,
@@ -1167,13 +1430,14 @@ impl RankCredit {
     /// reloads.
     fn restore_prefill_from(&self, held: &HeldSends, dst_ttl_micros: u64, merge_retained: bool) {
         let mut max_until = 0u64;
-        let mut extra = PrefillFrontier::default();
-        let mut apply = |start: u64, raw_dur: u32| {
+        let mut extra = if merge_retained {
+            held.3.clone()
+        } else {
+            PrefillFrontier::default()
+        };
+        let mut advance = |start: u64, raw_dur: u32| {
             if start == 0 || raw_dur == 0 {
                 return;
-            }
-            if merge_retained {
-                extra.record(start, raw_dur);
             }
             let effective_dur = u64::from(raw_dur).min(dst_ttl_micros);
             if effective_dur != 0 {
@@ -1181,13 +1445,20 @@ impl RankCredit {
             }
         };
         for &(start, raw_dur) in held.3.slice() {
-            apply(start, raw_dur);
+            advance(start, raw_dur);
         }
         for lane in &held.1 {
+            let mut lane_extra = PrefillFrontier::default();
             for dispatch in lane {
                 if dispatch.prefill_raw_dur != 0 {
-                    apply(dispatch.at_micros, dispatch.prefill_raw_dur);
+                    advance(dispatch.at_micros, dispatch.prefill_raw_dur);
+                    if merge_retained {
+                        lane_extra.record(dispatch.at_micros, dispatch.prefill_raw_dur);
+                    }
                 }
+            }
+            if merge_retained && !lane_extra.is_empty() {
+                extra.merge_sorted(lane_extra.slice());
             }
         }
         if merge_retained && !extra.is_empty() {
@@ -1638,20 +1909,21 @@ impl RankCredit {
             self.release_marked(held_lanes, sampled_at_micros, &mut retained);
         } else {
             for dispatches in held_lanes.iter_mut() {
+                let mut lane_retained = PrefillFrontier::default();
                 while let Some(entry) = dispatches.let_go(sampled_at_micros) {
                     if entry.prefill_raw_dur != 0
-                        && entry
-                            .at_micros
-                            .saturating_add(u64::from(entry.prefill_raw_dur))
-                            > sampled_at_micros
+                        && prefill_end((entry.at_micros, entry.prefill_raw_dur)) > sampled_at_micros
                     {
-                        retained.record(entry.at_micros, entry.prefill_raw_dur);
+                        lane_retained.record(entry.at_micros, entry.prefill_raw_dur);
                     }
                     self.take_out(Self::unpriced_stated(entry.size));
                 }
+                if !lane_retained.is_empty() {
+                    retained.merge_sorted(lane_retained.slice());
+                }
             }
         }
-        if !retained.is_empty() || self.last_lane.has_retained.load(Ordering::Acquire) {
+        if !retained.is_empty() || self.has_retained.load(Ordering::Acquire) {
             self.merge_retained_prefills(&retained, Some(sampled_at_micros));
         }
         let fronts = held_lanes.iter().filter_map(|lane| lane.oldest());
@@ -1723,17 +1995,18 @@ impl RankCredit {
         retained: &mut PrefillFrontier,
     ) {
         for dispatches in held_lanes.iter_mut() {
+            let mut lane_retained = PrefillFrontier::default();
             while let Some(entry) = dispatches.let_go(sampled_at_micros) {
                 if entry.prefill_raw_dur != 0
-                    && entry
-                        .at_micros
-                        .saturating_add(u64::from(entry.prefill_raw_dur))
-                        > sampled_at_micros
+                    && prefill_end((entry.at_micros, entry.prefill_raw_dur)) > sampled_at_micros
                 {
-                    retained.record(entry.at_micros, entry.prefill_raw_dur);
+                    lane_retained.record(entry.at_micros, entry.prefill_raw_dur);
                 }
                 let gone = self.unprice(entry.size);
                 self.take_out(gone);
+            }
+            if !lane_retained.is_empty() {
+                retained.merge_sorted(lane_retained.slice());
             }
         }
     }
