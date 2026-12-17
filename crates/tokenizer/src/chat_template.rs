@@ -4142,11 +4142,11 @@ thread_local! {
 }
 
 fn estimate_json_text_bytes(value: &JsonValue, remaining: &mut usize) {
+    #[cfg(test)]
+    ESTIMATED_NODES.with(|n| n.set(n.get() + 1));
     if *remaining == 0 {
         return;
     }
-    #[cfg(test)]
-    ESTIMATED_NODES.with(|n| n.set(n.get() + 1));
     match value {
         JsonValue::String(s) => *remaining = remaining.saturating_sub(s.len()),
         JsonValue::Array(items) => {
