@@ -805,7 +805,16 @@ impl WorkerService {
         // found here has no job behind it: a reservation left over (a
         // data-parallel registration leaves its base URL's once its ranks are
         // registered under their own URLs), adopted as it always was.
-        let worker_id = self.worker_registry.reserve_id_for_url(&worker_url);
+        let worker_id = self
+            .worker_registry
+            .reserve_id_for_post(&worker_url)
+            .map_err(|worker_id| {
+                queue.release_claim(&job);
+                WorkerServiceError::Conflict {
+                    url: WorkerSpec::new(worker_url.clone()).redacted_url(),
+                    worker_id,
+                }
+            })?;
 
         queue.submit_claimed(job).await.map_err(|e| {
             // No 202 goes out, so nothing may keep this URL reserved (#1533).

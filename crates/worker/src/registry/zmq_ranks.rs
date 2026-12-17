@@ -73,9 +73,7 @@ impl<G: Generation> WorkerRegistry<G> {
                 return false;
             }
             for rank in &ranks {
-                if let Some(rank_id) =
-                    self.register_inner(Arc::clone(rank), WorkerOrigin::Local, false)
-                {
+                if let Some(rank_id) = self.register_inner(Arc::clone(rank), None, None, false) {
                     published.push((rank_id, Arc::clone(rank)));
                 } else {
                     for (rank_id, rank) in published.drain(..) {
@@ -122,10 +120,15 @@ impl<G: Generation> WorkerRegistry<G> {
             matches!(&basic.zmq_rank_discovery, ZmqRankDiscovery::Expanded { id: parent, .. } if parent == id)
         });
         if !has_ranks {
+            let mut claims = self.url_claims.write();
+            if claims.pending.contains(base) {
+                return;
+            }
             let released = self.url_to_id.remove_if(base, |_, bound| {
                 bound == id && !self.workers.contains_key(bound)
             });
             if released.is_some() {
+                claims.completed_aliases.remove(base);
                 self.worker_mutation_locks
                     .remove_if(id, |_, lock| Arc::strong_count(lock) == 1);
             }
@@ -197,7 +200,17 @@ mod tests {
             .expand_connected_zmq_ranks(&id, source.revision() + 1, &source)
             .unwrap()
             .is_empty());
-        let other = Arc::new(BasicWorkerBuilder::new(rank_url(source.url(), 1)).build());
+        let address = rank_url(source.url(), 1);
+        let reservation = registry.reserve_id_for_url(&address);
+        assert!(registry
+            .expand_connected_zmq_ranks(&id, source.revision(), &source)
+            .is_err());
+        assert_eq!(
+            registry.get_id_by_url_or_reservation(&address),
+            Some(reservation)
+        );
+        assert!(registry.has_pending_reservation(&address));
+        let other = Arc::new(BasicWorkerBuilder::new(address).build());
         let occupied = registry.register(other).unwrap();
         assert!(registry
             .expand_connected_zmq_ranks(&id, source.revision(), &source)
