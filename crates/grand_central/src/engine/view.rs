@@ -194,7 +194,9 @@ pub enum SignalSource {
     Scrape,
     /// A gateway relaying a host-local worker's reports.
     Relay,
-    /// The poll a servicer falls back to when its stream stops.
+    /// A polled load answer: an engine's native load route, gRPC or ZMQ
+    /// `GetLoads`, or a host's `LoadSource` (and for a streaming worker, the
+    /// fallback poll when its stream goes quiet).
     Poll,
 }
 

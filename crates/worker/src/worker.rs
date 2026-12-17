@@ -2207,11 +2207,15 @@ impl EngineAggregateMetricsSnapshot {
 pub enum LoadReportSource {
     /// Synthetic starting record; no engine stated this load.
     None,
-    /// Load records pushed on the worker's event stream.
+    /// Push-path publication (`version = "pushed"`): load records pushed on the
+    /// worker's event stream, whose rows may include quiet ranks refreshed by
+    /// a fallback poll.
     Events,
     /// Prometheus `/metrics` scrape of an engine without a native load route.
     Scrape,
-    /// Polled load response (HTTP native route, gRPC `GetLoads`, or ZMQ).
+    /// Polled load response (HTTP native route, gRPC or ZMQ `GetLoads`, a
+    /// host's `LoadSource`, or a fleet rollup). Default so an unstamped
+    /// report reads as a poll rather than a synthetic starting record.
     #[default]
     Poll,
 }
