@@ -132,8 +132,10 @@ fn budgeted_up_to_then_rate_admits_both_lists_before_sampling() {
     assert_eq!(sampled_frame_indices(90, 30.0, cfg), expected);
 }
 
-/// Rates binary32 cannot hold (0.3, 0.7, 0.9, 3.3 a second) are computed as doubles, as the
-/// reference does: in binary32, 20 frames at 3 fps sampled at 0.3 pick `[0, 10]`, not `[0, 11]`.
+/// Rates binary32 cannot hold (0.3, 0.7, 0.9, 3.3 a second, from a request or a checkpoint's
+/// config) are computed as doubles, as the reference does. Every case picks differently once the
+/// rate is narrowed to binary32 and widened back (20 frames at 3 fps sampled at 0.3: `[0, 10]`,
+/// not `[0, 11]`).
 #[test]
 fn a_rate_binary32_cannot_hold_picks_the_references_frames() {
     let loader_then_rate = |max_frames| FrameSampling::UpToThenRate {

@@ -50,8 +50,8 @@ impl Glm53FlashSpec {
         metadata.config_token_id("image_token_id")
     }
 
-    /// The timestamp the engine's own server writes before each temporal group of a sampled
-    /// clip: the whole second of the group's first frame, the groups being consecutive pairs of
+    /// The timestamp the engine's own server writes before each temporal group of a clip its
+    /// loader sampled: the whole second of the group's first frame, the groups being consecutive pairs of
     /// the distinct sampled frames with an odd last frame repeated. `None` when the decoder
     /// reported no usable sampling.
     fn group_seconds(sampling: &VideoSamplingInfo) -> Option<Vec<f64>> {
@@ -543,8 +543,11 @@ mod tests {
     }
 
     /// A normalization with no usable mean or std is refused at load, for image and video, where
-    /// normalization is on (top level or nested under `media_proc_cfg`); where it is off, a mean
-    /// or std of any length loads.
+    /// normalization is on: other than three channels, or a table value that is not finite (zero
+    /// or tiny std, mean or std past `f32`). Where it is off, a mean or std of any length loads. A
+    /// value nested under `media_proc_cfg` is read only where the top level has none: a usable
+    /// top-level value beside a malformed nested one loads, and so does a `null` laid over a
+    /// nested value that reads.
     #[test]
     fn a_config_with_no_usable_normalization_is_refused_at_load() {
         let config = json!({"model_type":"glm53_flash", "image_token_id":IMAGE_ID});
