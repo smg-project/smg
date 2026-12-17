@@ -3767,7 +3767,7 @@ pub(crate) mod tests {
         };
 
         // 1. `[0xC3]`, `[0xA9, 0xC3]` x 15, `[0xA9]` (32 bytes): Token 1 (`[0xC3]`)
-        //    is classified `INCOMPLETE` and skips `from_utf8` (saving 1 byte),
+        //    sits below `incomplete_end` and skips `from_utf8` (saving 1 byte),
         //    so total work is 79 bytes rather than re-validating completed chars.
         let mut chain_16: Vec<&[u8]> = Vec::with_capacity(17);
         chain_16.push(&[0xC3]);
@@ -3942,7 +3942,7 @@ pub(crate) mod tests {
     /// shift-to-overflow in `finish`, and rejected post-seed steps match the
     /// full validation path.
     #[test]
-    fn incomplete_flag_matches_from_utf8_and_skips_first_token_validation() {
+    fn incomplete_partition_matches_from_utf8_and_skips_first_token_validation() {
         let mut p31 = vec![b'a'; REREAD_PREFIX - 1];
         p31.push(0xC3);
         let mut p32 = vec![b'a'; REREAD_PREFIX];
@@ -4048,7 +4048,7 @@ pub(crate) mod tests {
         );
         assert_eq!(shift_table.token_bytes(2), Some((&[0xFFu8][..], true)));
 
-        // Second INCOMPLETE token (`[0xC3]`, `[0xC3]`, `b"a"`) runs from_utf8 and emits U+FFFD,
+        // Second incomplete token (`[0xC3]`, `[0xC3]`, `b"a"`) runs from_utf8 and emits U+FFFD,
         // and `finish_into` right after literal-U+FFFD + lead emits `"\u{FFFD}"`.
         let lead_c3 = 0xC3u32;
         let cont_a9 = 0xA9u32;
@@ -4076,7 +4076,7 @@ pub(crate) mod tests {
         assert!(dec.finish_into(&mut out).expect("finish fffd+lead"));
         assert_eq!(out, "\u{FFFD}");
 
-        // `skip_special_tokens` true vs false with a special token between INCOMPLETE and cont.
+        // `skip_special_tokens` true vs false with a special token between an incomplete token and cont.
         for skip in [true, false] {
             let mut d = ByteLevelIncremental::new(Arc::clone(&table), skip, UnknownId::Drop);
             let mut s = String::new();
