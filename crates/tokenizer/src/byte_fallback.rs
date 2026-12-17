@@ -2040,6 +2040,16 @@ pub(crate) mod tests {
         };
 
         let direct = build_adv(true);
+        assert!(
+            !direct
+                .as_any()
+                .downcast_ref::<HuggingFaceTokenizer>()
+                .expect("hf")
+                .byte_fallback_pieces()
+                .expect("pieces")
+                .supports_direct_stream(),
+            "build_adv trips both eligibility guards and stays on the window road"
+        );
         let window = ForwardingTokenizer::window_only(Arc::clone(&direct));
         // "x"(3), "\u{2581}"(7), non-special ""(11), four <0xFF>(21), <0xE6>(18), finish -> 5 U+FFFD.
         let empty_after_space = [3u32, 7, 11, 21, 21, 21, 21, 18];
@@ -2081,13 +2091,12 @@ pub(crate) mod tests {
         assert!(peak > 0 && peak <= 16, "live window peak={peak}");
         assert_eq!(dec_out, format!("x {}", "\u{FFFD}".repeat(21)));
 
-        // Named adversarial cases: lone space after <0xFF> (unseeded and seeded), skipped special
-        // byte behind lone space, <0x20> under Strip, double strip chars, empty special, dup ids.
-        let named_cases: Vec<(Vec<u32>, Vec<u32>)> = vec![
+        // Guarded cases that need non-special `""` (id 11) or special `<0x42>` (id 23):
+        // these run on the window road by `supports_direct_stream()`'s guard.
+        let guarded_cases: Vec<(Vec<u32>, Vec<u32>)> = vec![
             (vec![], vec![21, 7, 11, 21, 21, 21, 21, 18]),
             (vec![21, 7], vec![11, 21, 21, 21, 21, 18]),
             (vec![], vec![3, 7, 23, 22, 21, 21, 18]),
-            (vec![], vec![3, 16, 21, 21, 21, 21, 18]),
             (vec![], vec![8, 9, 10, 12, 6, 7, 11, 16, 17]),
             (vec![], vec![18, 19, 20, 22, 21, 11, 15, 999]),
         ];
@@ -2095,7 +2104,7 @@ pub(crate) mod tests {
             let d_tok = build_adv(strip);
             let w_tok = ForwardingTokenizer::window_only(Arc::clone(&d_tok));
             for skip in [false, true] {
-                for (seed, tail) in &named_cases {
+                for (seed, tail) in &guarded_cases {
                     let mut sd = if seed.is_empty() {
                         Seq::new_with_options(Arc::clone(&d_tok), skip)
                     } else {
@@ -2110,7 +2119,129 @@ pub(crate) mod tests {
                         assert_eq!(
                             sd.append_token(id).unwrap(),
                             sw.append_token(id).unwrap(),
-                            "strip={strip} skip={skip} seed={seed:?} tail={tail:?} id={id}"
+                            "guarded strip={strip} skip={skip} seed={seed:?} tail={tail:?} id={id}"
+                        );
+                        assert_eq!(sd.prefix_mismatches(), sw.prefix_mismatches());
+                    }
+                    assert_eq!(sd.finish().unwrap(), sw.finish().unwrap());
+                    assert_eq!(sd.prefix_mismatches(), sw.prefix_mismatches());
+                }
+            }
+        }
+
+        // Second vocabulary without non-special `""` and without special `<0xHH>` so
+        // `supports_direct_stream()` holds and every direct-eligible odd-piece case
+        // actually runs through `ByteFallbackStream` (Unigram's list vocab holds real
+        // duplicate piece text at ids 3/11 and 7/12).
+        let build_direct_odd = |strip: bool| -> HuggingFaceTokenizer {
+            use tokenizers::models::unigram::Unigram;
+
+            let pieces = [
+                "<unk>",             // 0
+                "<s>",               // 1 (special)
+                "</s>",              // 2 (special)
+                "x",                 // 3
+                "\u{2581}hello",     // 4
+                "\u{2581}world",     // 5
+                " ",                 // 6 lone ASCII space
+                "\u{2581}",          // 7 lone marker space
+                "  ",                // 8 doubled space
+                "\u{2581}\u{2581}",  // 9 doubled marker
+                "\u{2581} ",         // 10 marker + space
+                "x",                 // 11 duplicate of id 3
+                "\u{2581}",          // 12 duplicate of id 7
+                "\u{2581}x\u{FFFD}", // 13
+                "\u{FFFD}",          // 14
+                "<bad\u{FFFD}>",     // 15 (special)
+                "<0x20>",            // 16
+                "<0x41>",            // 17
+                "<0xE6>",            // 18
+                "<0x97>",            // 19
+                "<0xA5>",            // 20
+                "<0xFF>",            // 21
+                "<0xff>",            // 22
+            ];
+            let model = Unigram::from(
+                pieces
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| ((*p).to_string(), -(i as f64) - 1.0))
+                    .collect(),
+                Some(0),
+                false,
+            )
+            .expect("unigram model");
+            let mut hf = HfTokenizer::new(model);
+            let mut chain: Vec<DecoderWrapper> = vec![
+                Replace::new("\u{2581}", " ").expect("replace").into(),
+                ByteFallback::new().into(),
+                Fuse::new().into(),
+            ];
+            if strip {
+                chain.push(Strip::new(' ', 1, 0).into());
+            }
+            hf.with_decoder(Some(Sequence::new(chain)));
+            hf.add_special_tokens([
+                AddedToken::from("<s>", true),
+                AddedToken::from("</s>", true),
+                AddedToken::from("<bad\u{FFFD}>", true),
+            ])
+            .expect("specials");
+            HuggingFaceTokenizer::from_tokenizer(hf)
+        };
+
+        // Direct-eligible cases: `<0x20>` under Strip, doubled strip pieces (`[L]`
+        // anchor with `" "` prefix), duplicate ids (3/11, 7/12), lone space before
+        // bytes (`[L, L]` anchor, unseeded & seeded), lowercase `<0xff>`, U+FFFD,
+        // skipped special between lone space and bytes, and unknown id 999.
+        let direct_cases: Vec<(Vec<u32>, Vec<u32>)> = vec![
+            (vec![], vec![3, 16, 21, 21, 21, 21, 18]),
+            (vec![], vec![3, 16, 7, 3]),
+            (vec![3], vec![16, 6, 3]),
+            (vec![], vec![8, 9, 10, 6, 7, 16, 17]),
+            (vec![], vec![3, 8, 18, 19, 20]),
+            (vec![], vec![3, 9, 21, 21, 21, 21, 18]),
+            (vec![], vec![3, 10, 18, 19, 20, 21]),
+            (vec![3, 9], vec![18, 19, 20]),
+            (vec![], vec![3, 11, 7, 12, 18, 19, 20, 11]),
+            (vec![], vec![11, 12, 21, 21, 21, 21, 18]),
+            (vec![], vec![3, 7, 18, 19, 20]),
+            (vec![], vec![3, 6, 21, 21, 21, 21, 18]),
+            (vec![], vec![3, 7, 18, 19, 20, 21]),
+            (vec![], vec![21, 7, 21, 21, 21, 21, 18]),
+            (vec![3, 7], vec![18, 19, 20]),
+            (vec![3, 7], vec![21, 21, 21, 21, 18]),
+            (vec![], vec![18, 19, 20, 22, 21, 15, 999]),
+            (vec![], vec![3, 7, 1, 21, 21, 21, 21, 18]),
+        ];
+        for strip in [false, true] {
+            let hf_tok = build_direct_odd(strip);
+            let table = hf_tok.byte_fallback_pieces().expect("piece table");
+            assert!(
+                table.supports_direct_stream(),
+                "direct odd fixture (strip={strip}) must reach ByteFallbackStream"
+            );
+            let d_tok: Arc<dyn TokenizerTrait> = Arc::new(hf_tok);
+            assert_eq!(d_tok.id_to_token(3), d_tok.id_to_token(11));
+            assert_eq!(d_tok.id_to_token(7), d_tok.id_to_token(12));
+            let w_tok = ForwardingTokenizer::window_only(Arc::clone(&d_tok));
+            for skip in [false, true] {
+                for (seed, tail) in &direct_cases {
+                    let mut sd = if seed.is_empty() {
+                        Seq::new_with_options(Arc::clone(&d_tok), skip)
+                    } else {
+                        Seq::with_tokens_and_options(Arc::clone(&d_tok), seed.clone(), skip)
+                    };
+                    let mut sw = if seed.is_empty() {
+                        Seq::new_with_options(Arc::clone(&w_tok), skip)
+                    } else {
+                        Seq::with_tokens_and_options(Arc::clone(&w_tok), seed.clone(), skip)
+                    };
+                    for &id in tail {
+                        assert_eq!(
+                            sd.append_token(id).unwrap(),
+                            sw.append_token(id).unwrap(),
+                            "direct strip={strip} skip={skip} seed={seed:?} tail={tail:?} id={id}"
                         );
                         assert_eq!(sd.prefix_mismatches(), sw.prefix_mismatches());
                     }
