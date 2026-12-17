@@ -33,8 +33,8 @@ const CHUNKS: &[&str] = &[
 /// thought on the analysis channel, the answer on the final one.
 const CHANNEL_MODEL: &str = "gpt-oss-logprobs-model";
 
-/// Its output, one chunk per token, the markers included; the worker sends
-/// one more token that decodes to nothing, like an EOS token.
+/// Its output, one chunk per token, the markers included, plus the extra empty token as in
+/// `CHUNKS`.
 const CHANNEL_CHUNKS: &[&str] = &[
     "<|channel|>",
     "analysis",
@@ -192,9 +192,8 @@ async fn chat_logprobs(served: &Served, stream: bool) -> Vec<(String, f64)> {
         .collect()
 }
 
-/// The `(token, logprob)` pairs the worker generates for `chunks`: token
-/// `100 + i` (chunk `i`) reports logprob `-(i + 1)`; the last token decodes
-/// to nothing, like an EOS token.
+/// The `(token, logprob)` pairs the worker generates for `chunks`: token `100 + i` (chunk `i`)
+/// reports logprob `-(i + 1)`; the last token decodes to nothing, like an EOS token.
 fn every_token(chunks: &[&str]) -> Vec<(String, f64)> {
     chunks
         .iter()
@@ -204,11 +203,8 @@ fn every_token(chunks: &[&str]) -> Vec<(String, f64)> {
         .collect()
 }
 
-/// A unary response's logprobs have one entry per generated token, as the
-/// engine's own server returns them: the reasoning and its delimiters, the
-/// content and the EOS token, in order; the stream carries the same entries
-/// (the opener's, the closer's and the EOS token's on empty deltas, since
-/// their chunks made no text delta).
+/// A unary response has one logprob entry per generated token, reasoning and delimiters included;
+/// the stream carries the same, the opener's, closer's and EOS entries on empty deltas.
 #[tokio::test]
 async fn unary_and_streamed_logprobs_cover_every_generated_token() {
     let every_token = every_token(CHUNKS);
@@ -216,9 +212,8 @@ async fn unary_and_streamed_logprobs_cover_every_generated_token() {
     assert_eq!(chat_logprobs(&THINK_TAGS, true).await, every_token);
 }
 
-/// The same for a model of the channel format, read by its name: the logprob
-/// of every generated token reaches the client once, the channel markers and
-/// the thought included, unary and streamed (the markers' on empty deltas).
+/// The same for the channel-format model: every generated token's logprob, markers and thought
+/// included, reaches the client once, unary and streamed (the markers' on empty deltas).
 #[tokio::test]
 async fn a_channel_format_models_logprobs_cover_every_generated_token() {
     let every_token = every_token(CHANNEL_CHUNKS);
@@ -226,9 +221,8 @@ async fn a_channel_format_models_logprobs_cover_every_generated_token() {
     assert_eq!(chat_logprobs(&CHANNELS, true).await, every_token);
 }
 
-/// A Responses request that names `message.output_text.logprobs` gets the
-/// scores of the answer's own tokens, each with the alternatives it asked
-/// for; the reasoning and the EOS token stay out of the list.
+/// A Responses request naming `message.output_text.logprobs` gets the scores of the answer's own
+/// tokens, each with the alternatives asked for; the reasoning and the EOS token stay out.
 #[tokio::test]
 async fn a_responses_request_gets_the_scores_of_its_answer() {
     let (router, server) = served_router(&THINK_TAGS).await;
