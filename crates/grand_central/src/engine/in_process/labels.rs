@@ -8,7 +8,7 @@ use crate::{
         RoutingSettings,
     },
     engine::view::Phase,
-    names::intern,
+    names::intern_profile,
 };
 
 /// Labels in profile order. For a name of the form `preset:model` (split at the first
@@ -17,7 +17,7 @@ use crate::{
 /// including in supplied specs. This avoids interning a name per model.
 ///
 /// The label applies to every request the profile places, even for other models.
-/// Intern all other profile names once per distinct name for the life of the process.
+/// Custom profile names are interned in a bounded table and collapse to `other` past the cap.
 pub(super) fn of(spec: &AppliedSpec) -> Box<[&'static str]> {
     let engine = spec.engine();
     let labels = engine.profile_names().enumerate().map(|(at, name)| {
@@ -27,7 +27,7 @@ pub(super) fn of(spec: &AppliedSpec) -> Box<[&'static str]> {
             let (placed, _) = engine.profile_for(model, Phase::Single)?;
             (usize::from(placed) == at).then_some(preset)
         });
-        policy.unwrap_or_else(|| intern(name))
+        policy.unwrap_or_else(|| intern_profile(name))
     });
     labels.collect()
 }

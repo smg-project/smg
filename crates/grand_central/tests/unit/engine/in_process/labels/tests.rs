@@ -48,7 +48,7 @@ fn a_profiles_label_is_read_by_its_position_in_the_document() {
     let (engine, another) = (engine_of(&document), engine_of(&document));
     let labels = (engine.loaded().label_at(0), engine.loaded().label_at(1));
     assert_eq!(labels, ("a_spare", "round_robin"));
-    let same = ptr::eq(another.loaded().label_at(1), engine.loaded().label_at(1));
+    let same = ptr::eq(another.loaded().label_at(0), engine.loaded().label_at(0));
     assert!(same, "one string a name");
     let none = (
         engine.loaded().label_at(2),
@@ -72,7 +72,10 @@ fn a_labelled_models_profile_bears_its_policy() {
         assert_eq!((one, other), (preset, preset));
         assert_eq!(label("round_robin"), "round_robin", "{preset}");
         assert!(ptr::eq(one, other), "{preset}: one label a policy");
-        assert!(!ptr::eq(one, intern(preset)), "{preset}: no kept name");
+        assert!(
+            !ptr::eq(one, crate::names::intern(preset)),
+            "{preset}: no kept name"
+        );
     }
 }
 
@@ -125,4 +128,51 @@ fn a_name_that_ends_at_its_colon_bears_its_name() {
     let placing = placing.map(|(_, profile)| profile.name.as_str());
     assert_eq!(placing, Some("least_load:"));
     assert_eq!(label_of(&spec, "least_load:"), "least_load:");
+}
+
+/// Reloading specs with ever-new custom profile names keeps the profile intern table bounded,
+/// reuses entries when admitted names return, and leaves presets uncounted.
+#[test]
+fn reloading_distinct_profile_names_keeps_interned_names_bounded() {
+    use crate::names::{test_profile_table, PROFILE_OTHER};
+
+    let spec_named = |name: &str, generation: u64| {
+        let mut doc = PolicySpec::preset("round_robin").expect("preset");
+        let profile = doc.profiles.remove("round_robin").expect("profile");
+        doc.profiles.insert(name.to_owned(), profile);
+        doc.bindings[0].profile = Some(name.into());
+        doc.generation = generation;
+        AppliedSpec::validate(&doc).expect("valid spec")
+    };
+    let cap = 16;
+    let ((), interned) = test_profile_table::with_cap(cap, || {
+        let engine = InProcess::new(spec_named("reload_profile_1", 1));
+        let first = engine.loaded().label_at(0);
+        assert_eq!(first, "reload_profile_1");
+        for generation in 2..=65 {
+            let name = format!("reload_profile_{generation}");
+            engine.apply(spec_named(&name, generation)).expect("apply");
+            let expected = if generation <= cap as u64 {
+                name.as_str()
+            } else {
+                PROFILE_OTHER
+            };
+            assert_eq!(engine.loaded().label_at(0), expected);
+        }
+        // Returning admitted name reuses its interned allocation even at capacity.
+        engine
+            .apply(spec_named("reload_profile_1", 66))
+            .expect("return admitted name");
+        let returned = engine.loaded().label_at(0);
+        assert!(ptr::eq(first, returned), "returning name reuses its entry");
+        // Built-in presets stay distinct even when the custom table is full.
+        engine
+            .apply(spec_named("cache_aware", 67))
+            .expect("restore preset");
+        assert_eq!(engine.loaded().label_at(0), "cache_aware");
+    });
+    assert_eq!(
+        interned, cap,
+        "reloading 65 distinct profile names must stay bounded at cap={cap}"
+    );
 }
