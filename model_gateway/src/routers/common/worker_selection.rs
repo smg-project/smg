@@ -10,8 +10,7 @@ use std::{
 use axum::{http::HeaderValue, response::Response};
 use futures_util::future::join_all;
 use openai_protocol::{
-    models::ListModelsResponse, profile::ProviderProfile, responses::ResponsesRequest,
-    worker::ProviderType,
+    profile::ProviderProfile, responses::ResponsesRequest, worker::ProviderType,
 };
 use parking_lot::Mutex;
 use smg_external_router::ExternalRouterSpec;
@@ -30,11 +29,11 @@ use crate::{
             header_utils::{apply_provider_headers, extract_auth_header},
             overload,
             responses_compat::reject_unsupported_responses_effort,
-            snapshot::{WorkerRegistry, WorkerRegistryExt},
+            snapshot::{RoutingPool, WorkerRegistry, WorkerRegistryExt},
         },
         error,
     },
-    workflow::steps::{external::ModelInfo, group_models_into_cards},
+    workflow::steps::group_models_into_cards,
 };
 
 /// Canonical model ID of `worker`'s card matching `model_id` (preferring an
@@ -173,6 +172,18 @@ impl<'a> WorkerSelector<'a> {
             Err(_) if has_model(&workers_now()) => Ok(()),
             Err(_) => Err(unavailable()),
         }
+    }
+
+    /// Whether IGW mode dispatches unscoped requests for `model_id` to the
+    /// external OpenAI router, matching `Gateway::select_router_for_model`.
+    pub(crate) fn igw_routes_to_external_openai(&self, model_id: &str) -> bool {
+        self.registry
+            .get_routing_snapshot(model_id)
+            .pool(RoutingPool::External)
+            .first()
+            .is_some_and(|external| {
+                smg_external_router::known::OPENAI.takes(external.provider_for_model(model_id))
+            })
     }
 
     /// Enforce resolved-model `reasoning.effort` support for WebSocket prewarm
@@ -435,8 +446,10 @@ fn filter_by_router(
 /// Refresh a single worker's model list by calling its `/v1/models` endpoint.
 ///
 /// Auth headers are adapted per-vendor via [`apply_provider_headers`] (e.g.
-/// Anthropic uses `x-api-key`, OpenAI uses `Authorization: Bearer`). The
-/// response is parsed via [`ListModelsResponse::parse_upstream`].
+/// Anthropic uses `x-api-key`, OpenAI uses `Authorization: Bearer`). Model IDs
+/// are grouped by date suffix via [`group_models_into_cards`], matching initial
+/// external discovery so dated aliases stay attached to their canonical card
+/// and provider contract.
 async fn refresh_worker_models(
     registry: &WorkerRegistry,
     worker: &Arc<dyn Worker>,
@@ -467,26 +480,16 @@ async fn refresh_worker_models(
                         .get("data")
                         .and_then(serde_json::Value::as_array)
                         .ok_or(())?;
-                    let provider = ProviderType::from_url(&url);
-                    let parsed_cards = ListModelsResponse::parse_upstream(&json, provider.clone());
+                    let ids: Vec<String> = data
+                        .iter()
+                        .filter_map(|entry| entry.get("id").and_then(serde_json::Value::as_str))
+                        .map(ToOwned::to_owned)
+                        .collect();
 
-                    let complete = data.len() == parsed_cards.len();
-                    if !parsed_cards.is_empty() {
-                        // Preserve the same date-suffix alias grouping as initial
-                        // external model discovery so refreshing an unchanged
-                        // inventory never splits dated aliases into standalone
-                        // generic cards.
-                        let mut model_cards = group_models_into_cards(
-                            parsed_cards
-                                .into_iter()
-                                .map(|card| ModelInfo {
-                                    id: card.id,
-                                    object: String::new(),
-                                    created: None,
-                                    owned_by: None,
-                                })
-                                .collect(),
-                        );
+                    let complete = data.len() == ids.len();
+                    if !ids.is_empty() {
+                        let provider = ProviderType::from_url(&url);
+                        let mut model_cards = group_models_into_cards(ids);
                         if let Some(ref url_provider) = provider {
                             for card in &mut model_cards {
                                 if card.provider.is_none() {

@@ -3987,6 +3987,73 @@ fn two_refreshed_workers_of_an_aliased_model(registry: &WorkerRegistry) -> (Work
     )
 }
 
+/// Removing a worker whose refresh kept a grouped dated alias must not drop
+/// the alias while a peer registered with the same alias still serves the
+/// canonical model, even if the peer's own refresh saw only the dated ID and
+/// turned it into a standalone card.
+#[test]
+fn an_alias_stays_after_asymmetric_refresh_and_peer_removal() {
+    let registry = WorkerRegistry::new();
+    let grouped_card = || ModelCard::new("slot").with_alias("slot-2025-01-01");
+    let worker_a: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://a:8080")
+            .model(grouped_card())
+            .build(),
+    );
+    let worker_b: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://b:8080")
+            .model(grouped_card())
+            .build(),
+    );
+    let id_a = registry.register(Arc::clone(&worker_a)).unwrap();
+    let id_b = registry.register(Arc::clone(&worker_b)).unwrap();
+
+    // Refresh A with both IDs (retaining the grouped alias) and B with only
+    // the dated ID (producing a standalone card with no alias).
+    assert!(!registry.refresh_models(&worker_a, vec![grouped_card()]));
+    assert!(registry.refresh_models(&worker_b, vec![ModelCard::new("slot-2025-01-01")]));
+
+    // Removing A must preserve `slot-2025-01-01 -> slot` because B still
+    // registered that alias under `slot` and `refresh_models` never re-indexes.
+    assert!(registry.remove(&id_a).is_some());
+    assert_eq!(
+        registry.resolve_model_alias("slot-2025-01-01").as_deref(),
+        Some("slot")
+    );
+    let remaining = registry.get_by_model("slot-2025-01-01");
+    assert_eq!(remaining.len(), 1);
+    assert!(Arc::ptr_eq(&remaining[0], &worker_b));
+
+    // Once B also leaves, the alias is cleaned up.
+    assert!(registry.remove(&id_b).is_some());
+    assert!(registry.resolve_model_alias("slot-2025-01-01").is_none());
+    assert!(registry.get_by_model("slot-2025-01-01").is_empty());
+}
+
+/// Conversely, if the only worker that registered an alias leaves after a
+/// refresh dropped the alias from its live cards, the alias does not linger on
+/// a peer that never registered it.
+#[test]
+fn a_refreshed_workers_sole_alias_is_removed_when_remaining_peer_never_declared_it() {
+    let registry = WorkerRegistry::new();
+    let aliased: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://aliased:8080")
+            .model(ModelCard::new("slot").with_alias("slot-2025-01-01"))
+            .build(),
+    );
+    let plain: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://plain:8080")
+            .model(ModelCard::new("slot"))
+            .build(),
+    );
+    let id_aliased = registry.register(Arc::clone(&aliased)).unwrap();
+    let _id_plain = registry.register(Arc::clone(&plain)).unwrap();
+
+    assert!(registry.refresh_models(&aliased, vec![ModelCard::new("slot")]));
+    assert!(registry.remove(&id_aliased).is_some());
+    assert!(registry.resolve_model_alias("slot-2025-01-01").is_none());
+}
+
 /// A removal frees its URL ahead of its walk of the index, so a
 /// registration of the same URL can stand in a model's slice already.
 /// The eviction takes the handle it is given, and the newcomer keeps its

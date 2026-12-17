@@ -98,6 +98,7 @@ use crate::{
         dp_minimum_tokens_scheduler_scope_warning, redacted,
         runtime_worker_threads_oversubscription, unused_credentials_warnings,
         validate_mesh_listener_port, validation::ConfigValidator, ConfigError, RouterConfig,
+        RoutingMode,
     },
     endpoints::{
         conversations, messages::MessagesHeaders, models, parse, responses as response_handlers,
@@ -122,6 +123,7 @@ use crate::{
         gateway::Gateway,
         grpc::common::responses::spawn_unstored_sweeper,
         http::router::StreamBodyState,
+        inference_pool::scope_of_meta,
         RouterTrait,
     },
     secrets::{reload_logged, start_auto_reload, BadFile, KeySets, SecretFiles, SecretReloader},
@@ -383,16 +385,18 @@ fn v1_responses(
         // discovery's future lie in that box, and a plain request pays for
         // neither: its routing's future goes under the guard as it is.
         if let Some(refresh) = turn.and_then(|turn| turn.prewarm) {
+            let has_pool_scope = scope_of_meta(Some(&tenant_meta)).is_some();
             let prewarm = Box::pin(async move {
                 let selector = WorkerSelector::new(&state.context.worker_registry);
                 if let Err(unavailable) = selector.discover_openai_model(&model, &refresh).await {
                     return unavailable;
                 }
-                let uses_external_openai = state.context.router_config.enable_igw
-                    || matches!(
-                        state.context.router_config.mode,
-                        crate::config::RoutingMode::OpenAI { .. }
-                    );
+                let uses_external_openai = if state.context.router_config.enable_igw {
+                    !has_pool_scope && selector.igw_routes_to_external_openai(&model)
+                } else {
+                    state.context.router_config.connection_mode == ConnectionMode::Http
+                        && matches!(state.context.router_config.mode, RoutingMode::OpenAI { .. })
+                };
                 if let Some(response) =
                     selector.reject_unsupported_prewarm_effort(&model, &body, uses_external_openai)
                 {
@@ -7071,7 +7075,7 @@ mod tests {
         assert_eq!(start_line_engine(&classic), None);
         let a_providers = RouterConfig {
             grand_central: true,
-            mode: crate::config::RoutingMode::OpenAI {
+            mode: RoutingMode::OpenAI {
                 worker_urls: Vec::new(),
             },
             ..RouterConfig::default()

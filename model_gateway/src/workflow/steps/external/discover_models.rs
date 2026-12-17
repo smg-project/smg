@@ -59,17 +59,17 @@ pub struct ModelInfo {
     pub owned_by: Option<String>,
 }
 
-/// Group models by base name (stripping date suffixes) and create ModelCards with aliases.
+/// Group model IDs by base name (stripping date suffixes) and create ModelCards with aliases.
 ///
 /// # Example
 /// Input:  `["gpt-4o", "gpt-4o-2024-05-13", "gpt-4o-2024-08-06", "gpt-4o-2024-11-20"]`
 /// Output: `ModelCard { id: "gpt-4o", aliases: ["gpt-4o-2024-05-13", "gpt-4o-2024-08-06", "gpt-4o-2024-11-20"] }`
-pub fn group_models_into_cards(models: Vec<ModelInfo>) -> Vec<ModelCard> {
+pub fn group_models_into_cards(ids: impl IntoIterator<Item = String>) -> Vec<ModelCard> {
     // Group model IDs by base name (with date stripped)
     let mut groups: HashMap<String, Vec<String>> = HashMap::new();
-    for model in &models {
-        let base = DATE_SUFFIX_PATTERN.replace(&model.id, "").to_string();
-        groups.entry(base).or_default().push(model.id.clone());
+    for id in ids {
+        let base = DATE_SUFFIX_PATTERN.replace(&id, "").to_string();
+        groups.entry(base).or_default().push(id);
     }
 
     // Create ModelCard for each group in deterministic ID order so repeated
@@ -266,7 +266,7 @@ async fn fetch_models(
         Endpoint::redacted_str(url)
     );
 
-    let model_cards = group_models_into_cards(models_response.data);
+    let model_cards = group_models_into_cards(models_response.data.into_iter().map(|m| m.id));
     // The ids are the provider's own report, which no door checked.
     if let Some(refusal) = control_character_refusal(model_cards.iter().flat_map(logged_strings)) {
         return Err(refusal);

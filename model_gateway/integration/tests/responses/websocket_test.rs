@@ -509,7 +509,7 @@ async fn external_openai_responses_validates_effort_against_selected_worker_card
         Json, Router,
     };
     use openai_protocol::{profile::ProviderProfile, worker::WorkerStatus};
-    use smg::workflow::steps::{external::ModelInfo, group_models_into_cards};
+    use smg::workflow::steps::group_models_into_cards;
     use smg_test_harness::test_app::create_test_app_context_with_config;
     use smg_worker::identity::basic::Worker;
 
@@ -596,20 +596,7 @@ async fn external_openai_responses_validates_effort_against_selected_worker_card
 
     // Seed `slot_worker` with the grouped discovery cards (`slot` + dated alias
     // `slot-2025-01-01`), matching `DiscoverModelsStep`.
-    let slot_cards = group_models_into_cards(vec![
-        ModelInfo {
-            id: slot.to_owned(),
-            object: "model".to_owned(),
-            created: None,
-            owned_by: None,
-        },
-        ModelInfo {
-            id: dated_slot.to_owned(),
-            object: "model".to_owned(),
-            created: None,
-            owned_by: None,
-        },
-    ]);
+    let slot_cards = group_models_into_cards([slot.to_owned(), dated_slot.to_owned()]);
     let slot_worker: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new(slot_url)
             .worker_type(WorkerType::Regular)
@@ -864,6 +851,177 @@ async fn native_responses_websocket_prewarm_uses_registry_alias_resolution() {
                 "type": "response.create",
                 "generate": false,
                 "model": shared_fast,
+                "input": "fixture",
+                "reasoning": { "effort": "ultra" }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let refusal = timeout(Duration::from_secs(3), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .into_text()
+        .unwrap();
+    let refusal: Value = serde_json::from_str(&refusal).unwrap();
+    assert_eq!(refusal["status"], 400, "{refusal}");
+    assert_eq!(refusal["error"]["code"], "reasoning_effort_not_allowed");
+    assert_eq!(refusal["error"]["param"], "reasoning.effort");
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synthetic CPU fixture: failed startup or protocol assertions must fail the test"
+)]
+#[tokio::test]
+async fn igw_responses_websocket_prewarm_follows_resolved_model_snapshot() {
+    use smg_test_harness::test_app::create_test_app_context_with_config;
+
+    let native_fast = "igw-ws-prewarm-test/native-fast";
+    let ext_fast = "igw-ws-prewarm-test/ext-fast";
+    let native_ds = "igw-ws-prewarm-test/deepseek-v4-pro";
+    let ext_glm = "igw-ws-prewarm-test/glm-5.3";
+
+    let mut config = RouterConfig::builder()
+        .mode(RoutingMode::Regular {
+            worker_urls: vec![],
+        })
+        .grpc_connection()
+        .random_policy()
+        .build_unchecked();
+    config.enable_igw = true;
+    config.api_key = Some("fixture-key".into());
+    config.enable_responses_websocket = true;
+    config.health_check.disable_health_check = true;
+    let context = create_test_app_context_with_config(&config).await;
+
+    // 1. Native DeepSeek owns `native_fast` (registered first), while an
+    //    external GLM worker also advertises `native_fast`. IGW generation
+    //    resolves `native_fast` to the native DeepSeek snapshot and accepts
+    //    `ultra`, so WebSocket prewarm must accept it too.
+    context
+        .worker_registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new("grpc://igw-native-ds:50051")
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Sglang)
+                .model(ModelCard::new(native_ds).with_alias(native_fast))
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build(),
+        ))
+        .unwrap();
+    context
+        .worker_registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new("http://igw-ext-glm-shadow:8080")
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Http)
+                .runtime_type(RuntimeType::External)
+                .model(ModelCard::new(ext_glm).with_alias(native_fast))
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build(),
+        ))
+        .unwrap();
+
+    // 2. External GLM owns `ext_fast` (registered first), while a native
+    //    DeepSeek worker also advertises `ext_fast`. IGW generation dispatches
+    //    `ext_fast` to the external OpenAI router (GLM), so prewarm must
+    //    reject `ultra` with 400.
+    context
+        .worker_registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new("http://igw-ext-glm-owner:8081")
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Http)
+                .runtime_type(RuntimeType::External)
+                .model(ModelCard::new("igw-ws-prewarm-test/glm-5.3-owner").with_alias(ext_fast))
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build(),
+        ))
+        .unwrap();
+    context
+        .worker_registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new("grpc://igw-native-ds-shadow:50052")
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Sglang)
+                .model(
+                    ModelCard::new("igw-ws-prewarm-test/deepseek-v4-pro-shadow")
+                        .with_alias(ext_fast),
+                )
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build(),
+        ))
+        .unwrap();
+
+    let router = RouterFactory::create_router(&context).await.unwrap();
+    let app = create_test_app_with_context(router.into(), context);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/v1/responses", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let _servers = Servers(vec![server.abort_handle()]);
+
+    let mut request = url.into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("authorization", "Bearer fixture-key".parse().unwrap());
+    let (mut socket, _) = connect_async(request).await.unwrap();
+
+    // Native-owned `native_fast` + `ultra` must complete prewarm.
+    socket
+        .send(Message::Text(
+            json!({
+                "type": "response.create",
+                "generate": false,
+                "model": native_fast,
+                "input": "fixture",
+                "reasoning": { "effort": "ultra" }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let completed = timeout(Duration::from_secs(3), async {
+        loop {
+            let event = socket.next().await.unwrap().unwrap().into_text().unwrap();
+            let value: Value = serde_json::from_str(&event).unwrap();
+            if value["type"] != "response.created" {
+                break value;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        completed["type"], "response.completed",
+        "IGW native-owned DeepSeek alias must accept ultra on prewarm: {completed}"
+    );
+
+    // External-owned `ext_fast` + `ultra` must be rejected with 400.
+    socket
+        .send(Message::Text(
+            json!({
+                "type": "response.create",
+                "generate": false,
+                "model": ext_fast,
                 "input": "fixture",
                 "reasoning": { "effort": "ultra" }
             })

@@ -2329,26 +2329,26 @@ impl<G: Generation> WorkerRegistry<G> {
     }
 
     /// The aliases a removal or a replacement asks after: the ones the
-    /// cards of `worker` declare, and every alias of a model the write
-    /// `emptied`.
+    /// registration-time cards of `worker` declare, and every alias of a model
+    /// the write `emptied`.
     ///
-    /// The second part is read from the alias index, since a refresh can
-    /// drop the card that declared an alias. It reads the emptied models
-    /// alone. A refresh writes cards with no alias, so where peers still
-    /// serve a model, their cards of the minute cannot tell an alias they
-    /// registered from a stale one, and the alias stays.
+    /// Reading `metadata().spec.models` rather than `worker.models()` keeps
+    /// alias cleanup symmetric with registration even after
+    /// [`Self::refresh_models`] replaces a worker's live cards (refresh never
+    /// modifies `model_index` or `model_alias_index`). The emptied-model scan
+    /// covers any alias whose declaring card was supplied only outside `spec`.
     fn aliases_left_by(
         &self,
         worker: &Arc<dyn Worker>,
         emptied: &[String],
     ) -> Vec<(String, String)> {
         let mut aliases = self.aliases_of(emptied);
-        for model in worker.models() {
+        for model in worker.metadata().spec.models.all() {
             aliases.extend(
                 model
                     .aliases
-                    .into_iter()
-                    .map(|alias| (alias, model.id.clone())),
+                    .iter()
+                    .map(|alias| (alias.clone(), model.id.clone())),
             );
         }
         aliases
@@ -3133,8 +3133,12 @@ impl<G: Generation> WorkerRegistry<G> {
         })
     }
 
+    /// Whether `worker`'s registration-time cards declare `alias` under
+    /// `canonical_id`. Consults `metadata().spec.models` rather than transient
+    /// `models_override` cards written by [`Self::refresh_models`], which
+    /// never rebuilds `model_index` or `model_alias_index`.
     fn worker_declares_alias(worker: &Arc<dyn Worker>, canonical_id: &str, alias: &str) -> bool {
-        worker.models().into_iter().any(|model| {
+        worker.metadata().spec.models.all().iter().any(|model| {
             model.id == canonical_id && model.aliases.iter().any(|candidate| candidate == alias)
         })
     }
