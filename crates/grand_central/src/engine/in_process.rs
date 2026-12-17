@@ -940,15 +940,33 @@ impl InProcess {
     /// current send counts take the dispatch regardless of the deciding spec, without checking
     /// stage subscriptions. Have `send` keep `ends_unleased` from that same read for
     /// [`Self::sent_ended`]. Zero means no end.
-    pub(crate) fn sent(&self, send: impl FnOnce(u32) -> RankSend) {
+    pub(crate) fn sent(&self, send: impl FnOnce(u32) -> RankSend) -> bool {
         let document = self.in_force();
         let sent = send(document.ends_unleased);
-        self.word_caught(|| {
-            lease_events::sent_of_host(document.spec.engine(), sent);
-            if self.reads_in_flight.load(Ordering::Acquire) {
-                self.wake_owed(&document);
-            }
-        });
+        let mut reads_in_flight = false;
+        if self
+            .word_caught(|| {
+                lease_events::sent_of_host(document.spec.engine(), sent);
+                reads_in_flight = self.reads_in_flight.load(Ordering::Acquire);
+                if reads_in_flight {
+                    self.wake_owed(&document);
+                }
+            })
+            .is_none()
+        {
+            return self.reads_in_flight.load(Ordering::Acquire);
+        }
+        reads_in_flight
+    }
+
+    #[inline]
+    pub(crate) fn clock_micros(&self, now: Instant) -> u64 {
+        self.clock.micros(now)
+    }
+
+    #[inline]
+    pub(crate) fn reads_in_flight(&self) -> bool {
+        self.reads_in_flight.load(Ordering::Acquire)
     }
 
     /// On explicit end or placement drop, pass the saved nonzero `ends` from [`Self::sent`].

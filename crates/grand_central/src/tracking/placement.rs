@@ -182,17 +182,17 @@ enum Owes {
 /// worker holds. It rides the pointer of the placement's encoders
 /// ([`Encoders`]): a placement that owes no send keeps none of it and
 /// tests that pointer alone.
-struct SendOwed {
-    door: &'static InProcess,
+pub(super) struct SendOwed {
+    pub(super) door: &'static InProcess,
     /// The worker of the target taken, by the id its decision knew it by,
     /// and the rank taken of it.
-    worker: WorkerId,
-    dp_rank: u16,
+    pub(super) worker: WorkerId,
+    pub(super) dp_rank: u16,
     /// What the call that placed the request stated of the send
     /// ([`Unleased`]): its size, and the decision's instant on its
     /// engine's clock.
-    size: SendSize,
-    issued_micros: u64,
+    pub(super) size: SendSize,
+    pub(super) issued_micros: u64,
     /// The decision's instant on its host's clock. The send is dated the
     /// whole microseconds from here behind the issue's instant, as a
     /// lease's dispatch is
@@ -206,7 +206,7 @@ struct SendOwed {
     /// send's remainder counts the send less it. Four bytes inside the 56.
     /// The send keeps its own: a host may write its placement's statement
     /// ([`Placement::overlap`]).
-    share: Share,
+    pub(super) share: Share,
     /// What the send's word took of the document whose counts took the
     /// send (`InForce::ends_unleased`), by which the send's end is told to
     /// those counts ([`InProcess::sent_ended`]). Zero ahead of the send,
@@ -239,7 +239,7 @@ impl SendOwed {
         self.owes = Owes::End;
         let since = micros(now.saturating_duration_since(self.decided));
         let door = self.door;
-        door.sent(|ends| {
+        let _ = door.sent(|ends| {
             self.ends = ends;
             RankSend {
                 rank: (self.worker, self.dp_rank),
@@ -445,6 +445,39 @@ impl Encoders {
             send.share = share;
         }
         self
+    }
+
+    #[inline]
+    pub(super) fn from_send(send: SendOwed) -> Self {
+        Self(Some(Self::room(
+            Box::default(),
+            false,
+            Some(Owed::Counts(send)),
+        )))
+    }
+
+    #[inline]
+    pub(super) fn take_unsent_send(&mut self) -> Option<SendOwed> {
+        let named = self.0.as_deref()?;
+        #[cfg(feature = "follower")]
+        if named.host_placed.is_some() {
+            return None;
+        }
+        if !named.workers.is_empty()
+            || !matches!(
+                named.send,
+                Some(Owed::Counts(ref s)) if s.owes == Owes::Send && !s.door.reads_in_flight()
+            )
+        {
+            return None;
+        }
+        let mut named = self.0.take()?;
+        let send = match named.send.take() {
+            Some(Owed::Counts(send)) => send,
+            _ => return None,
+        };
+        release(named);
+        Some(send)
     }
 
     /// No encoder, and one send owed to the session table under no lease,

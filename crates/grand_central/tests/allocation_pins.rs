@@ -1351,6 +1351,55 @@ mod in_process {
             let counted = (allocations, frees() - freed);
             assert_eq!(counted, (OWED_SEND, OWED_SEND), "its owed send, once");
         }
+        let classic_serve = || {
+            let placed = smg_grand_central::tracking::Placed::from(Arc::clone(&list[0]));
+            drop(placed.guard(None));
+        };
+        let placed_serve = || {
+            let placement = engine.place(&request).expect("a worker of the list");
+            let placed = smg_grand_central::tracking::Placed::from(placement);
+            drop(placed.guard(None));
+        };
+        classic_serve();
+        placed_serve();
+        let classic_allocs = allocations_during(classic_serve).1;
+        for _ in 0..256 {
+            let freed = frees();
+            let ((), allocations) = allocations_during(placed_serve);
+            assert_eq!(
+                (allocations, frees() - freed),
+                (classic_allocs + OWED_SEND, classic_allocs + OWED_SEND),
+                "Placed::from adds no side or Kept box over OWED_SEND"
+            );
+        }
+        let pair_serve = || {
+            let p0 = smg_grand_central::tracking::Placed::from(
+                engine.place(&request).expect("a worker of the list"),
+            );
+            let p1 = smg_grand_central::tracking::Placed::from(
+                engine.place(&request).expect("a worker of the list"),
+            );
+            let g0 = p0.guard(None);
+            let g1 = p1.guard(None);
+            drop((g0, g1, p0, p1));
+        };
+        let freed = frees();
+        let ((), allocations) = allocations_during(pair_serve);
+        assert_eq!(
+            (allocations, frees() - freed),
+            (
+                2 * (classic_allocs + OWED_SEND) + 1,
+                2 * (classic_allocs + OWED_SEND) + 1
+            ),
+            "second concurrent Placed::from allocates and frees its overflow slot without leaking"
+        );
+        let freed = frees();
+        let ((), allocations) = allocations_during(placed_serve);
+        assert_eq!(
+            (allocations, frees() - freed),
+            (classic_allocs + OWED_SEND, classic_allocs + OWED_SEND),
+            "thread-local slot stays warm after concurrent burst"
+        );
     }
 
     /// At each hash boundary, `record_in` copies a new holder's address. A repeat visit

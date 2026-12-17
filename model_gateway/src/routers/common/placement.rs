@@ -1145,18 +1145,8 @@ fn placed_of<const COUNTED: bool>(
             Err(unplaced) => Err(SingleMiss::of(&unplaced)),
         };
     }
-    // What the route keeps of an owed placement is read where the answer
-    // stands, and the side's box is allocated ahead of the placement's move:
-    // moved first, the placement stood across the allocation, and a release
-    // build copied it once more. The side is then written into the box:
-    // boxed behind its making, it was copied once more on the stack.
-    let (worker, key) = (Arc::clone(&placement.worker), placement.routing_key);
-    let boxed = Box::new_uninit();
     match answer {
-        Ok(placement) => {
-            let side = Box::write(boxed, placement.kept().sides().0);
-            Ok(Placed::by_engine(worker, Some(side), key).counting(owed))
-        }
+        Ok(placement) => Ok(Placed::from(placement)),
         // Answered above too.
         Err(unplaced) => Err(SingleMiss::of(&unplaced)),
     }
