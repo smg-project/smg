@@ -1,34 +1,17 @@
-//! `InferencePool` key-scoping helpers for mesh adapters.
-//!
-//! Two Gateway API `InferencePool`s can serve the same `model_id` (for
-//! example a stable and a canary rollout). Prefixing the `td:` tenant-delta
-//! stream key with the canonical `{namespace}/{name}` pool key isolates each
-//! pool's KV radix-tree sync and eviction without altering unscoped streams.
-//!
-//! Nothing calls these helpers yet. The wiring change must apply the scoped
-//! key everywhere a tree `model_id` is used (the `td:` stream key and the
-//! repair protocol's `(model_id, tree_kind)` sessions, requests and pages),
-//! otherwise repair traffic can mix pools.
+//! Pools can share a `model_id`. To isolate tree sync and eviction, use the same scoped key
+//! in `td:` streams and in repair sessions, requests and pages for each `tree_kind`.
 
 use std::{borrow::Cow, fmt};
 
 use smg_worker::inference_pool::InferencePoolKey;
 
-/// ASCII Unit Separator (`0x1F`) placed between a canonical
-/// [`InferencePoolKey`] (`{namespace}/{name}`) and `model_id`.
-///
-/// Valid Kubernetes RFC 1123 namespaces and subdomains can never contain
-/// control characters, and model IDs with control characters are refused at
-/// every registration path, so scoped and unscoped keys cannot collide.
+/// RFC 1123 pool names and namespaces exclude ASCII Unit Separator. Registration rejects
+/// control characters in model IDs, so scoped and unscoped keys for registered IDs cannot collide.
 pub const POOL_MODEL_SEPARATOR: char = '\x1f';
 
-/// Borrowing view of a `td:` stream model key, optionally scoped to an
-/// `InferencePool`.
-///
-/// Formatting the view writes `{model_id}` when unscoped and
-/// `{namespace}/{name}\x1f{model_id}` when scoped, directly into the caller's
-/// formatter or buffer. Hot paths can key or hash by the view's parts, or
-/// `write!` it into a reused buffer, without allocating a `String` per call.
+/// A borrowed `td:` key. `Display` writes `{namespace}/{name}\x1f{model_id}` for a pool
+/// or just `model_id` without one. Hash the view or format into a reused buffer to avoid
+/// allocating a string per insert.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ScopedTreeModelKey<'a> {
     pool: Option<&'a InferencePoolKey>,
@@ -36,12 +19,10 @@ pub struct ScopedTreeModelKey<'a> {
 }
 
 impl<'a> ScopedTreeModelKey<'a> {
-    /// View `model_id` scoped to `pool`, or unscoped when `pool` is `None`.
     pub fn new(pool: Option<&'a InferencePoolKey>, model_id: &'a str) -> Self {
         Self { pool, model_id }
     }
 
-    /// The pool this key is scoped to, if any.
     pub fn pool(&self) -> Option<&'a InferencePoolKey> {
         self.pool
     }
@@ -51,8 +32,7 @@ impl<'a> ScopedTreeModelKey<'a> {
         self.model_id
     }
 
-    /// The wire key: borrowed `model_id` when unscoped, and an owned
-    /// `{namespace}/{name}\x1f{model_id}` when scoped.
+    /// Borrows the unscoped ID or allocates the scoped wire key.
     pub fn to_cow(self) -> Cow<'a, str> {
         match self.pool {
             None => Cow::Borrowed(self.model_id),
@@ -70,14 +50,8 @@ impl fmt::Display for ScopedTreeModelKey<'_> {
     }
 }
 
-/// Build the `td:` stream model key for `model_id`, optionally scoped to an
-/// `InferencePool`.
-///
-/// Returns `Cow::Borrowed(model_id)` unchanged when `pool` is `None` so
-/// unscoped `td:{model_id}` streams allocate nothing and keep their existing
-/// wire format. When `pool` is `Some`, returns
-/// `"{namespace}/{name}\x1f{model_id}"`; per-insert callers should prefer
-/// [`ScopedTreeModelKey`] to avoid that allocation.
+/// Returns the wire key, borrowing `model_id` unchanged for `None`. For per-insert use,
+/// prefer [`ScopedTreeModelKey`] to avoid allocating a scoped key.
 pub fn scoped_tree_model_key<'a>(
     pool: Option<&InferencePoolKey>,
     model_id: &'a str,
@@ -88,7 +62,6 @@ pub fn scoped_tree_model_key<'a>(
     }
 }
 
-/// Result of splitting a `td:` stream model key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParsedTreeModelKey<'a> {
     /// No [`POOL_MODEL_SEPARATOR`]: the whole key is an unscoped `model_id`.
@@ -98,20 +71,13 @@ pub enum ParsedTreeModelKey<'a> {
         pool: InferencePoolKey,
         model_id: &'a str,
     },
-    /// The key carries [`POOL_MODEL_SEPARATOR`] but its pool prefix is not a
-    /// valid [`InferencePoolKey`] or its model suffix is empty. Subscribers
-    /// should warn and skip it rather than treat it as a model ID.
+    /// With a separator, an invalid pool prefix or empty model suffix makes the key malformed.
+    /// Subscribers should warn and skip it.
     Malformed(&'a str),
 }
 
-/// Split a `td:` stream model key produced by [`scoped_tree_model_key`] back
-/// into its optional [`InferencePoolKey`] and `model_id`.
-///
-/// A key without [`POOL_MODEL_SEPARATOR`] is [`ParsedTreeModelKey::Unscoped`].
-/// A key with the separator is [`ParsedTreeModelKey::Scoped`] only when the
-/// prefix is a valid `{namespace}/{name}` and the suffix is non-empty;
-/// anything else is [`ParsedTreeModelKey::Malformed`], so a bad prefix is
-/// never mistaken for an unscoped `model_id`.
+/// Parses the wire format of [`scoped_tree_model_key`]. See [`ParsedTreeModelKey`]
+/// for the distinction between unscoped and malformed keys.
 pub fn parse_scoped_tree_model_key(key: &str) -> ParsedTreeModelKey<'_> {
     let Some((pool_part, model_id)) = key.split_once(POOL_MODEL_SEPARATOR) else {
         return ParsedTreeModelKey::Unscoped(key);

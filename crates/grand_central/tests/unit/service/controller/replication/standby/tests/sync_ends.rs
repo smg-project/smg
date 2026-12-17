@@ -621,8 +621,8 @@ async fn a_standby_inside_a_restore_waits_two_renew_periods_more_for_a_silent_le
         );
         let took = b.tick(late).expect("the take");
         assert_eq!(
-            (took, b.took_unsynced()),
-            (TickOutcome::Acquired { term: 2 }, true)
+            (took, b.took_unsynced(), b.took_over()),
+            (TickOutcome::Acquired { term: 2 }, true, Some(false))
         );
     };
     let (ended, ()) = tokio::join!(standby.stream(&named, &applied), script);
@@ -637,4 +637,54 @@ fn a_reset_stream_keeps_the_frame_and_an_unread_message_does_not() {
     assert!(unread_message(&Status::internal("decode error")));
     assert!(unread_message(&Status::out_of_range("message too large")));
     assert!(!unread_message(&Status::unavailable("gone")));
+}
+
+/// Copies are judged once they land ([`Follower::at_head`]), never as their batch arrives.
+#[test]
+fn a_batch_of_copies_keeps_the_frame_and_a_batch_of_another_take_ends_it() {
+    let (ours, other) = (take("leader", 11), take("other", 11));
+    let copy = |source_seq| proto::ReplicationEvent {
+        event: Some(Sent::RateLimits(proto::RateLimitCopy {
+            source_seq,
+            last_page: true,
+            ..proto::RateLimitCopy::default()
+        })),
+    };
+    for (events, head, stated, kept) in [
+        (vec![], 12, &ours, true),
+        (vec![copy(10)], 10, &ours, true),
+        (vec![copy(10), copy(11)], 11, &ours, true),
+        (vec![copy(10), copy(11)], 12, &ours, true),
+        (vec![copy(10)], 10, &other, false),
+    ] {
+        for started in [false, true] {
+            let (writer, lag) = Lag::new(BEAT);
+            writer.follow();
+            lag.tell(Some((&ours, 1)));
+            writer.follow_take(&ours, 1);
+            writer.applied(lag.origin);
+            let mut turns = lag.turns();
+            let _ = turns.borrow_and_update();
+            let mut sync = StreamSync {
+                writer: &writer,
+                dialed: (ours.clone(), 1),
+                since: writer.withdrawals(),
+                started,
+            };
+            let mut batch = proto::ReplicationBatch {
+                first_seq: 10,
+                term: 1,
+                events: events.clone(),
+                head_seq: head,
+                acquired_by: stated.holder.clone(),
+                acquired_at_micros: stated.stamp,
+                acquired_term: 1,
+                ..proto::ReplicationBatch::default()
+            };
+            let accepted = sync.accept(&mut batch, started).is_ok();
+            assert_eq!(accepted, kept || !started, "{batch:?}");
+            assert_eq!(lag.unsynced_at(lag.origin), !kept, "{batch:?}");
+            assert_eq!(turns.has_changed().ok(), Some(!kept), "{batch:?}");
+        }
+    }
 }

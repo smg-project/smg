@@ -7,6 +7,7 @@ use super::{charged::Again, *};
 
 mod amounts;
 mod at_default;
+mod bounded;
 mod burst;
 mod enforced;
 mod estimated;
@@ -14,6 +15,8 @@ mod follows;
 mod kinds;
 mod over_share;
 mod settled;
+#[cfg(feature = "controller")]
+mod spending;
 mod trued;
 
 /// A second on the engine's clock.

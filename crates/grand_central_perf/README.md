@@ -31,12 +31,28 @@ A build holds its folder alone until the side names it: named by its own path be
 A later build removes the builds that no run holds, and no other folder: a build's folder holds the harness's `held.lock`.
 Every file the harness keeps beside programs has a dot in its name, or is `commit`: a table gives no program such a name.
 
-A run writes `cells.json`, `results.json`, `summary.md`, `numbers.md`, `gate.md`, `bars.md` and `failures.md` under `target/grand-central-perf/<stamp>/`.
+A run writes `cells.json`, `results.json`, `results.txt`, `summary.md`, `numbers.md`, `scaling.md`, `gate.md`, `bars.md` and `failures.md` under `target/grand-central-perf/<stamp>/`.
 It holds the folder by `run.lock` while it runs: a second run that names the folder stops.
 `summary.md` is the table a reviewer reads first: the gated metrics of each cell at each pool size, the rows over a gate first.
 `numbers.md` holds the tables for a pull request's `## Numbers` section.
 `failures.md` names each id over a gate that fails the run, with its base, its head and its gate.
-`grand-central-perf report --out <folder>` prints the pages of a finished run again, and ends with the run's code.
+
+`scaling.md` gives each cell's instructions a candidate at 512 workers over the same at 64, the largest first.
+A ratio over 1 is work that grows faster than the pool, such as a sort or a second pass.
+A ratio is the middle of the head's repeats, and its spread is the largest repeat's less the smallest.
+A repeat whose count is zero or less at either size gives no ratio, and one repeat gives no spread.
+Where base and head name one folder, the spread takes the base's repeats too: the method's own noise.
+A cell the head did not count at both sizes has no ratio, and the page says why.
+
+`results.txt` holds one line a figure, which a search can find.
+Each of the head's ids gives `RESULT metric=gc_perf.<cell>.<workers>.<metric> value=<middle> unit=<unit> spread=<largest less smallest repeat>`.
+A figure rounds as its table rounds, and a figure of one repeat has no `spread`.
+Each cell with a ratio gives `RESULT metric=gc_perf.<cell>.instructions_a_candidate_512_over_64`.
+The last line is the largest ratio, `gc_perf.instructions_a_candidate_512_over_64_largest`, with `cell=<cell>`.
+The run prints these lines before its pages, so the print ends on what fails the run. The ratio is reported, and fails no run.
+
+
+`grand-central-perf report --out <folder>` prints the pages of a finished run again, writes its `results.txt` anew where the folder allows it, and ends with the run's code.
 Give it the `--gates`, `--bars` and `--fail-on` the run was given.
 
 Useful switches of `run`:
@@ -86,6 +102,7 @@ A cell is one line of one of Grand Central's own bench programs.
 | `eviction` | An arrival that puts a placed request out, takes a ticket and is placed in its turn. |
 | `sessions`, `sessions-first` | A session that comes back, and a session's first request. |
 | `sessions-no-key` | That document with a request that carries no session header. |
+| `consistent-hashing`, `consistent-hashing-no-key` | A keyed decision on the `consistent_hashing` preset's ring, and an unkeyed one through `place`. |
 
 The rest of the table measures individual stages, composed profiles and the work around a decision.
 Only `--cell composed` accepts `--profile`, `--keep-all`, `--constant` and `--plain-stages`.
@@ -216,7 +233,7 @@ Its figure has an id of its own, so no table reads it beside `perf stat`'s.
 
 [`benchmark-grand-central-perf.yml`](../../.github/workflows/benchmark-grand-central-perf.yml) runs every pull-request cell at every size on a pull request that touches Grand Central's code or its benches.
 It builds both sides on a hosted runner and counts instructions under valgrind.
-It posts `failures.md` and `summary.md` as a comment that each run updates, and writes every page to the job's summary.
+It posts `failures.md` and `summary.md` as a comment that each run updates, and writes `failures.md`, `summary.md`, `numbers.md` and `gate.md` to the job's summary.
 It fails where allocation calls per decision are over their gate on any cell at the head's table's pool sizes, or are a dropped cell's, and where the run fails.
 Instructions, memory and time are reported, and fail nothing.
 Valgrind's count of one build moved by up to 22 % between runs on some cells, so the job reports its gate and does not enforce it.

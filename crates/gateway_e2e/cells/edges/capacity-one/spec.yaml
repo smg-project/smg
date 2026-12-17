@@ -1,0 +1,11 @@
+# A worker has room while it runs at most (1 - 0) * 1 = 1 request: the
+# bound is compared at or under, so one running is still room.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter:
+      - has-room:
+          used: { load.running: 1 }
+          capacity_per_worker: 1
+          headroom: 0
+    pick: round-robin

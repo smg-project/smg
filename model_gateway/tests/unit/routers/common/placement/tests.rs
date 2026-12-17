@@ -7249,11 +7249,11 @@ fn a_request_the_engine_places_observes_its_match_ratio() {
         let (went_back, cache_aware) = observed(cache_aware, inputs);
         assert!(went_back, "the prompt's next request goes to its worker");
         for series in [
-            "smg_cache_aware_match_ratio_bucket{le=\"0\"} 1",
-            "smg_cache_aware_match_ratio_bucket{le=\"0.9\"} 1",
-            "smg_cache_aware_match_ratio_bucket{le=\"1\"} 2",
-            "smg_cache_aware_match_ratio_sum 1",
-            "smg_cache_aware_match_ratio_count 2",
+            "smg_cache_aware_match_ratio_bucket{selection=\"engine\",le=\"0\"} 1",
+            "smg_cache_aware_match_ratio_bucket{selection=\"engine\",le=\"0.9\"} 1",
+            "smg_cache_aware_match_ratio_bucket{selection=\"engine\",le=\"1\"} 2",
+            "smg_cache_aware_match_ratio_sum{selection=\"engine\"} 1",
+            "smg_cache_aware_match_ratio_count{selection=\"engine\"} 2",
         ] {
             assert!(
                 cache_aware.iter().any(|line| line == series),
@@ -7335,11 +7335,11 @@ fn a_pair_the_engine_places_observes_its_prefills_match_ratio_once() {
     let (went_back, both) = observed("cache_aware", "cache_aware");
     assert!(went_back, "the prompt's next pair goes to its prefill");
     for series in [
-        "smg_cache_aware_match_ratio_bucket{le=\"0\"} 1",
-        "smg_cache_aware_match_ratio_bucket{le=\"0.9\"} 1",
-        "smg_cache_aware_match_ratio_bucket{le=\"1\"} 2",
-        "smg_cache_aware_match_ratio_sum 1",
-        "smg_cache_aware_match_ratio_count 2",
+        "smg_cache_aware_match_ratio_bucket{selection=\"engine\",le=\"0\"} 1",
+        "smg_cache_aware_match_ratio_bucket{selection=\"engine\",le=\"0.9\"} 1",
+        "smg_cache_aware_match_ratio_bucket{selection=\"engine\",le=\"1\"} 2",
+        "smg_cache_aware_match_ratio_sum{selection=\"engine\"} 1",
+        "smg_cache_aware_match_ratio_count{selection=\"engine\"} 2",
     ] {
         assert!(
             both.iter().any(|line| line == series),
@@ -9447,4 +9447,31 @@ fn a_gateway_says_a_pairs_issued_session_id_on_the_decodes_answer() {
         assert_eq!(back.decode.issued_session(), None, "turn {turn}");
         assert_eq!(sent(back), owners, "turn {turn}");
     }
+}
+
+#[test]
+fn a_wire_pinned_retry_reads_the_snapshots_list() {
+    let registry = registry_with(&[
+        ("grpc://a:1", ConnectionMode::Grpc, RuntimeType::Sglang),
+        ("grpc://b:1", ConnectionMode::Grpc, RuntimeType::Vllm),
+        ("grpc://c:1", ConnectionMode::Grpc, RuntimeType::Sglang),
+    ]);
+    let wire = Some(WireConstraint {
+        runtime: RuntimeType::Sglang,
+        connection: ConnectionMode::Grpc,
+        requires_media_refs: false,
+        pipeline: PipelinePin::Any,
+        hints: false,
+        detail: false,
+    });
+    let read = || candidates(&registry, MODEL, RoutingPool::GrpcPipelineRegular, wire);
+    let (first, second) = (read(), read());
+    let first = first.shared().expect("the snapshot's own list");
+    assert!(Arc::ptr_eq(first, second.shared().expect("the same list")));
+    let urls: Vec<_> = first.iter().map(|worker| worker.url()).collect();
+    assert_eq!(
+        urls,
+        ["grpc://a:1", "grpc://c:1"],
+        "the pool's part on the wire"
+    );
 }

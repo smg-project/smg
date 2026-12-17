@@ -86,7 +86,7 @@ A run that is refused so ends with exit code 2, and so does a run with a name th
 
 ## A failed cell
 
-A cell that fails prints one line for each expectation that did not hold.
+A cell that fails prints one line for each expectation that did not hold, and one for each finding of the rules every cell keeps ([`docs/invariants.md`](docs/invariants.md)).
 This is a copy of the first cell that expects the wrong worker:
 
 ```text
@@ -150,6 +150,6 @@ Its first request still goes in that band: the idle record can reach the engine 
 ## What is not here yet
 
 - A worker speaks HTTP. The gRPC wires follow.
-- A controller runs one replica, and every send goes to the first gateway.
+- A controller runs one replica; a standby follows.
 - A cell uses one plan: a request that one worker answers alone. Pairs follow.
 - No check yet holds the cells against the spec's schema, word by word.

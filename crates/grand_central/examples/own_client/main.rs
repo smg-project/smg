@@ -1,27 +1,17 @@
-//! A controller that dials its workers with a client of the program's own.
+//! Use [`Controller::bind_dialing`] to supply a client for workers with a custom protocol.
+//! It replaces the stock gRPC engine clients for health, load, labels and cache events.
+//! The controller otherwise works as usual.
 //!
-//! The stock controller dials a worker with the engine clients, by each
-//! runtime's own gRPC protocol. A program built on this crate may hand its
-//! controller another client, for workers that speak another protocol
-//! ([`Controller::bind_dialing`]). The controller then makes each of its
-//! reads of a worker through that client: its health, its load, its
-//! labels and its cache events. It keeps everything else as the stock one
-//! does.
-//!
-//! - `client.rs` is such a client, of a made-up protocol: one word asked
-//!   and one line answered, over TCP. It is the part a program writes.
-//! - `worker.rs` is a worker that speaks the protocol and serves nothing.
-//! - This file runs the two once. It binds a controller with the client,
-//!   states the worker's row as a registration call does, and serves until
-//!   the controller has probed the worker and read its load.
+//! `client.rs` shows the connector a host supplies. It sends one word over TCP and reads
+//! one line back. The mock in `worker.rs` serves no inference requests.
+//! The example waits for the controller to read the worker's load after a health probe.
 //!
 //! ```text
 //! cargo run -p smg-grand-central --features controller --example own_client
 //! ```
 //!
-//! A program that takes the stock command line hands the same connector to
-//! `service::controller::run_dialing`. The discovery that its flags select
-//! then registers each worker it finds through the client too.
+//! For the stock command line, pass the same connector to `service::controller::run_dialing`.
+//! Discovery selected by the flags then registers workers through that connector.
 //!
 //! [`Controller::bind_dialing`]: smg_grand_central::service::controller::Controller::bind_dialing
 
@@ -56,8 +46,7 @@ use worker::Told;
 /// How long the run waits for the controller to read the worker's load.
 const PATIENCE: Duration = Duration::from_secs(30);
 
-/// A controller on loopback ports of the system's choice. It polls a
-/// worker's load every second, so the run ends soon.
+/// A one-second load poll interval keeps the example short.
 fn config() -> Config {
     let loopback = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
     let listener = |name: &str, scope| Listener::of(name.to_owned(), loopback, vec![scope], None);
@@ -73,18 +62,15 @@ fn config() -> Config {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
-    // A worker of the made-up protocol: three requests running, five
-    // waiting.
+    // The worker reports three running requests and five waiting.
     let told = Told::of("made-up-model", 3, 5);
     let (address, _worker) = worker::serve(Arc::clone(&told)).await?;
 
-    // The controller, bound with the program's own connector.
     let catalog = StageRegistry::builtin();
     let controller = Controller::bind_dialing(config(), catalog, Arc::new(Lines)).await?;
     let (store, workers, loads) = (controller.store(), controller.workers(), controller.loads());
 
-    // The worker's row, as a registration call states one. No verdict
-    // stands behind the write, so the controller probes the worker first.
+    // Registration supplies no health verdict here, so the controller probes the worker first.
     let key = format!("grpc://{address}");
     let stated = WorkerFacts {
         key: key.clone(),
@@ -103,7 +89,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let written = workers.upsert(&store, stated, Registrant::Control);
     written.ok_or("the store took no row")?;
 
-    // Served until the controller has read the worker's load.
     let (stop, stopped) = oneshot::channel::<()>();
     let serve = controller.serve(async {
         let _ = stopped.await;

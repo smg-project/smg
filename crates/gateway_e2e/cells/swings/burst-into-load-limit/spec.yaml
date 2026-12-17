@@ -1,0 +1,26 @@
+# One worker may carry two requests: its running requests, and the sends
+# no report shows yet. The scheduler holds what finds no room, in one
+# queue that takes every band.
+apiVersion: smg.policy/v1
+# The spec refuses a load limit with no age limit on the report it reads.
+view:
+  max_report_age_ms: 5000
+profiles:
+  default:
+    pick: round-robin
+admissions:
+  gate:
+    load_limits:
+      single:
+        - limit: 2
+          metrics: [{ name: load.running }, { name: sent.requests }]
+    scheduler:
+      mode: enforce
+      retry_after_s: { min: 1, max: 5 }
+      queues:
+        - size: 10
+          timeout_ms: 60000
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: gate

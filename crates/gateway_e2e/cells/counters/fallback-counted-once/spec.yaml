@@ -1,0 +1,17 @@
+# Two profiles take the workers in turn. Only `guarded` filters out the
+# workers over the host's overload thresholds; shedding stays off, so a
+# request that finds every worker over them falls back to the turn.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-pin]
+profiles:
+  guarded:
+    filter: [healthy, not-overloaded]
+    pick: round-robin
+  plain:
+    pick: round-robin
+bindings:
+  - match: { model: "*", header: { name: x-pin, values: [guarded] } }
+    profile: guarded
+  - match: { model: "*" }
+    profile: plain
