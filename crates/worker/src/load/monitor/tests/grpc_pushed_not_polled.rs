@@ -1,14 +1,105 @@
 //! A gRPC worker's load comes from its stream alone: no tick and no join
 //! asks it. An HTTP worker is asked at every tick.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use super::*;
 use crate::{
-    connection::engine::{EngineConnection, EngineConnector, ZmqLink},
+    common_proto::{EngineLoad, KvEventBatch},
+    connection::engine::{
+        AdminAnswer, EngineConnection, EngineConnector, HealthAnswer, LoadRecordStream, ZmqLink,
+    },
     load::counts::PollTotals,
     test_support::RefusedAddress,
+    worker::ProfileOptions,
 };
+
+/// A ZMQ engine connection answering `get_loads` from a queue.
+#[derive(Debug)]
+struct QueuedLoads(Mutex<VecDeque<WorkerLoadResponse>>);
+
+impl QueuedLoads {
+    fn of(answers: impl IntoIterator<Item = WorkerLoadResponse>) -> Self {
+        Self(Mutex::new(answers.into_iter().collect()))
+    }
+}
+
+fn unscripted<T>() -> Result<T, tonic::Status> {
+    Err(tonic::Status::unimplemented("unscripted"))
+}
+
+#[async_trait::async_trait]
+impl EngineConnection for QueuedLoads {
+    fn carries_admin_calls(&self) -> bool {
+        false
+    }
+
+    fn is_alive(&self) -> bool {
+        true
+    }
+
+    async fn health_answer(&self) -> Result<HealthAnswer, tonic::Status> {
+        unscripted()
+    }
+
+    async fn get_loads(&self) -> Result<WorkerLoadResponse, tonic::Status> {
+        self.0
+            .lock()
+            .pop_front()
+            .ok_or_else(|| tonic::Status::unavailable("no queued load answer"))
+    }
+
+    async fn flush_cache(&self, _timeout_s: f32) -> Result<AdminAnswer, tonic::Status> {
+        unscripted()
+    }
+
+    async fn start_profile(&self, _options: &ProfileOptions) -> Result<AdminAnswer, tonic::Status> {
+        unscripted()
+    }
+
+    async fn stop_profile(&self) -> Result<AdminAnswer, tonic::Status> {
+        unscripted()
+    }
+
+    async fn model_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+        unscripted()
+    }
+
+    async fn server_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+        unscripted()
+    }
+
+    async fn subscribe_kv_events(
+        &self,
+        _start_seq: u64,
+    ) -> Result<tonic::Streaming<KvEventBatch>, tonic::Status> {
+        unscripted()
+    }
+
+    async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
+        unscripted()
+    }
+}
+
+fn zmq_worker(url: &str, connection: impl EngineConnection + 'static) -> Arc<dyn Worker> {
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Zmq)
+            .model(ModelCard::new("m"))
+            .engine_connection(connection)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+    );
+    worker.set_status(WorkerStatus::Ready);
+    worker
+}
 
 /// A host's connector that counts each try to reach a gRPC engine.
 #[derive(Debug, Default)]
@@ -143,29 +234,19 @@ async fn a_tick_polls_an_http_worker_every_time() {
 #[tokio::test]
 async fn a_zmq_replacement_ahead_of_eviction_is_polled() {
     let (registry, monitor) = build_monitor();
-    let zmq = |url| -> Arc<dyn Worker> {
-        Arc::new(
-            BasicWorkerBuilder::new(url)
-                .worker_type(WorkerType::Regular)
-                .connection_mode(ConnectionMode::Zmq)
-                .model(ModelCard::new("m"))
-                .engine_connection(ScriptedAnswers::answering_loads(answer_of(0, 3)))
-                .health_config(HealthCheckConfig {
-                    disable_health_check: true,
-                    ..Default::default()
-                })
-                .build(),
-        )
-    };
-    let first = zmq("tcp://engine-a.invalid:5555");
-    first.set_status(WorkerStatus::Ready);
+    let first = zmq_worker(
+        "tcp://engine-a.invalid:5555",
+        ScriptedAnswers::answering_loads(answer_of(0, 3)),
+    );
     let id = registry.register(Arc::clone(&first)).unwrap();
     let (interval, t0) = (Duration::from_secs(10), Instant::now());
     monitor.apply_pushed_load(&first, 0, &pushed(7), t0);
     monitor.flush_pushed();
 
-    let next = zmq("tcp://engine-a.invalid:5555");
-    next.set_status(WorkerStatus::Ready);
+    let next = zmq_worker(
+        "tcp://engine-a.invalid:5555",
+        ScriptedAnswers::answering_loads(answer_of(0, 3)),
+    );
     assert!(registry.replace(&id, Arc::clone(&next)));
     poll_group_once(
         &monitor,
@@ -185,4 +266,218 @@ async fn a_zmq_replacement_ahead_of_eviction_is_polled() {
     let snapshot = monitor.load_state.snapshot();
     let report = snapshot.get(next.url()).expect("polled");
     assert_eq!(report.loads[0].num_running_reqs, 3);
+}
+
+#[tokio::test]
+async fn a_zmq_worker_suppresses_fresh_pushes_then_falls_back_when_quiet() {
+    let (registry, monitor) = build_monitor();
+    let worker = zmq_worker(
+        "tcp://engine-b.invalid:5555",
+        ScriptedAnswers::answering_loads(answer_of(0, 3)),
+    );
+    registry.register(Arc::clone(&worker)).unwrap();
+    let (interval, t0) = (Duration::from_secs(10), Instant::now());
+    monitor.apply_pushed_load(&worker, 0, &pushed(7), t0);
+    monitor.flush_pushed();
+
+    poll_group_once(
+        &monitor,
+        &group(ConnectionMode::Zmq),
+        interval,
+        t0 + interval / 2,
+    )
+    .await;
+    assert_eq!(
+        monitor.poll_totals(),
+        PollTotals {
+            suppressed: 1,
+            ..PollTotals::default()
+        }
+    );
+    let kept = monitor
+        .load_state
+        .snapshot()
+        .get(worker.url())
+        .expect("kept across suppressed tick")
+        .clone();
+    assert_eq!(kept.version, "pushed");
+    assert_eq!(kept.loads[0].num_running_reqs, 7);
+
+    poll_group_once(
+        &monitor,
+        &group(ConnectionMode::Zmq),
+        interval,
+        t0 + interval,
+    )
+    .await;
+    assert_eq!(
+        monitor.poll_totals(),
+        PollTotals {
+            suppressed: 1,
+            fallbacks: 1,
+            rows: 1,
+            ..PollTotals::default()
+        }
+    );
+    let polled = monitor
+        .load_state
+        .snapshot()
+        .get(worker.url())
+        .expect("polled on fallback")
+        .clone();
+    assert_eq!(polled.loads[0].num_running_reqs, 3);
+}
+
+#[tokio::test]
+async fn a_zmq_worker_falls_back_to_reconcile_historical_polled_coverage() {
+    let profiled = |ranks: &[i32]| WorkerLoadResponse {
+        loads: ranks
+            .iter()
+            .map(|&dp_rank| SchedulerLoadSnapshot {
+                dp_rank,
+                max_total_num_tokens: 1000,
+                max_running_requests: 8,
+                ..Default::default()
+            })
+            .collect(),
+        dp_rank_count: i32::try_from(ranks.len()).unwrap(),
+        ..Default::default()
+    };
+    let (registry, monitor) = build_monitor();
+    let worker = zmq_worker(
+        "tcp://engine-c.invalid:5555",
+        QueuedLoads::of([profiled(&[0, 1]), profiled(&[0])]),
+    );
+    registry.register(Arc::clone(&worker)).unwrap();
+    let (interval, t0) = (Duration::from_secs(10), Instant::now());
+
+    poll_group_once(&monitor, &group(ConnectionMode::Zmq), interval, t0).await;
+    assert_eq!(worker.max_running_requests(), Some(16));
+
+    let width_one = |running_requests| EngineLoad {
+        running_requests,
+        dp_rank_count: Some(1),
+        ..Default::default()
+    };
+    monitor.apply_pushed_load(&worker, 0, &width_one(2), t0 + Duration::from_secs(1));
+    monitor.flush_pushed();
+
+    poll_group_once(
+        &monitor,
+        &group(ConnectionMode::Zmq),
+        interval,
+        t0 + interval / 2,
+    )
+    .await;
+    assert_eq!(
+        monitor.poll_totals(),
+        PollTotals {
+            polls: 1,
+            fallbacks: 1,
+            rows: 3,
+            ..PollTotals::default()
+        }
+    );
+    assert_eq!(worker.max_running_requests(), Some(8));
+    let reconciled = monitor
+        .load_state
+        .snapshot()
+        .get(worker.url())
+        .expect("reconciled")
+        .clone();
+    assert_eq!((reconciled.loads.len(), reconciled.dp_rank_count), (1, 1));
+    assert!(reconciled.lists_every_rank());
+
+    monitor.apply_pushed_load(
+        &worker,
+        0,
+        &width_one(4),
+        t0 + interval / 2 + Duration::from_secs(1),
+    );
+    monitor.flush_pushed();
+    poll_group_once(
+        &monitor,
+        &group(ConnectionMode::Zmq),
+        interval,
+        t0 + interval,
+    )
+    .await;
+    assert_eq!(
+        monitor.poll_totals(),
+        PollTotals {
+            polls: 1,
+            fallbacks: 1,
+            suppressed: 1,
+            rows: 3,
+            ..PollTotals::default()
+        }
+    );
+    let after = monitor
+        .load_state
+        .snapshot()
+        .get(worker.url())
+        .expect("suppressed after reconcile")
+        .clone();
+    assert_eq!(after.loads[0].num_running_reqs, 4);
+    assert!(after.lists_every_rank());
+}
+
+#[tokio::test]
+async fn a_zmq_partial_fallback_poll_preserves_current_stream_rank_membership() {
+    let partial_rank_1 = WorkerLoadResponse {
+        loads: vec![SchedulerLoadSnapshot {
+            dp_rank: 1,
+            max_total_num_tokens: 1000,
+            num_resident_tokens: Some(40),
+            ..Default::default()
+        }],
+        dp_rank_count: 2,
+        ..Default::default()
+    };
+    let (registry, monitor) = build_monitor();
+    let worker = zmq_worker(
+        "tcp://engine-d.invalid:5555",
+        ScriptedAnswers::answering_loads(partial_rank_1),
+    );
+    registry.register(Arc::clone(&worker)).unwrap();
+    let (interval, t0) = (Duration::from_secs(10), Instant::now());
+    let width_two = |resident| EngineLoad {
+        dp_rank_count: Some(2),
+        num_resident_tokens: Some(resident),
+        ..Default::default()
+    };
+
+    monitor.apply_pushed_load(&worker, 0, &width_two(10), t0);
+    monitor.flush_pushed();
+    monitor.note_stream_opened(&worker);
+    monitor.apply_pushed_load(&worker, 1, &width_two(20), t0 + interval / 2);
+    monitor.flush_pushed();
+
+    // Rank 0 is stale at `t0 + interval`, so the tick runs a partial fallback poll for rank 1.
+    poll_group_once(
+        &monitor,
+        &group(ConnectionMode::Zmq),
+        interval,
+        t0 + interval,
+    )
+    .await;
+    assert_eq!(monitor.poll_totals().fallbacks, 1);
+
+    monitor.apply_pushed_load(
+        &worker,
+        0,
+        &width_two(30),
+        t0 + interval + Duration::from_secs(1),
+    );
+    monitor.flush_pushed();
+
+    let report = monitor
+        .load_state
+        .snapshot()
+        .get(worker.url())
+        .expect("published complete set")
+        .clone();
+    assert_eq!((report.loads.len(), report.dp_rank_count), (2, 2));
+    assert!(report.lists_every_rank());
+    assert_eq!(report.total_resident_tokens(), Some(70));
 }

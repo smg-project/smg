@@ -997,7 +997,7 @@ struct RankSample {
     /// unpinned worker (`0` for pinned, legacy, or confirmed poll-laid rows).
     pushed_width: usize,
     /// The file's `set` at this rank's last push that was no placeholder
-    /// (`0` on a row a poll laid).
+    /// (`0` for pinned, placeholder, or confirmed poll-laid rows).
     set: u64,
 }
 
@@ -1016,7 +1016,7 @@ impl RankSample {
         self.version > version || (pushed_since && self.belongs_to(version))
     }
 
-    fn polled(at: Instant, version: Option<(u64, u64)>, pushed_width: usize) -> Self {
+    fn polled(at: Instant, version: Option<(u64, u64)>, pushed_width: usize, set: u64) -> Self {
         Self {
             version,
             received: None,
@@ -1025,7 +1025,7 @@ impl RankSample {
             total: Some(at),
             verdict_excluded: false,
             pushed_width,
-            set: 0,
+            set,
         }
     }
 
@@ -1634,14 +1634,21 @@ impl<G: Generation> WorkerMonitor<G> {
         }
         // A replacement can be polled before eviction drops its predecessor's receipts.
         let reports = self.pushed_reports.lock();
-        if reports
+        let Some(file) = reports
             .get(worker.url())
-            .is_some_and(|file| file.pushed_by(worker))
+            .filter(|file| file.pushed_by(worker))
+        else {
+            return PollMode::Poll;
+        };
+        // Fresh pushes can name a smaller or remapped rank set than an earlier
+        // poll saw. Keep polling until a poll reconciles the historical coverage.
+        let advertised = file.advertised_pushed_dp_ranks();
+        let floor = advertised.max(pushed_expected_dp_ranks(&file.pusher));
+        if advertised > 0 && file.report.loads.len() >= advertised && file.coverage.floor() > floor
         {
-            mode
-        } else {
-            PollMode::Poll
+            return PollMode::Fallback;
         }
+        mode
     }
 
     #[cfg(test)]
@@ -1806,12 +1813,12 @@ impl<G: Generation> WorkerMonitor<G> {
                     let polled_row = &load.loads[i];
                     row.clone_from(polled_row);
                     let at = *row.sampled_at.get_or_insert(received);
-                    let pushed_width = if clear_pushed_width {
-                        0
+                    let (pushed_width, set) = if clear_pushed_width {
+                        (0, 0)
                     } else {
-                        sample.pushed_width
+                        (sample.pushed_width, sample.set)
                     };
-                    *sample = RankSample::polled(at, version, pushed_width);
+                    *sample = RankSample::polled(at, version, pushed_width, set);
                     return true;
                 }
                 // An omitted pre-poll row stays out of overload verdicts until
@@ -4291,11 +4298,14 @@ async fn poll_group<G: Generation>(
 
     // A gRPC worker is served by its stream alone: its report, verdicts and
     // gauges are current from `apply_pushed_load`, and nothing here touches
-    // its entry. The others are polled. A worker whose engine has not
-    // answered an earlier tick has no decision at this one, nor has a
-    // worker that took its URL since. The answer that comes is published
-    // for a worker that holds its URL still, and the engine is asked again
-    // behind it.
+    // its entry. So is a worker whose stream pushed a record on every pushing
+    // rank within the interval (`skipped_fresh_push`) with no historical
+    // coverage left to confirm. The others are polled: no record ever (`poll`),
+    // or records gone quiet or historical coverage to confirm (`fallback`). A
+    // worker whose engine has not answered an earlier tick has no decision at
+    // this one, nor has a worker that took its URL since. The answer that comes
+    // is published for a worker that holds its URL still, and the engine is
+    // asked again behind it.
     if asks {
         // A beat's tick asks the group. A join's asks the engines of the
         // workers that joined and are members of the tick, alone, and is no
