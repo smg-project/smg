@@ -1,43 +1,34 @@
 //! The pre-tokenizer patterns of byte-level BPE tokenizers, matched natively.
 //!
-//! The patterns in use (GPT-2, Qwen, GLM, DeepSeek, MiniMax and their kin)
-//! draw on a small regex subset: alternation, concatenation, character
-//! classes built from Unicode categories, `\s`, ranges, literals and `\uHHHH`
-//! code points, a group of single-character alternatives (read as the class
-//! of their union), greedy `?` `*` `+` `{m,n}` and the possessive `?+` `*+`
-//! `++` on a class, a case-insensitive group of literal alternatives (or a
-//! class of letters) for the English clitics, the lookahead `(?!\S)`, the
-//! end anchor `$` (the engine's end of line: the end of the text, or
-//! before a newline), the anchors `\A`, `\z` and `\G` (the start and the
-//! end of the text, and where the search began), the digit class `\d` (or
-//! `\p{Nd}`) and the digit-grouping lookahead after a digit,
-//! `(?=(?:\d{3})*\b)`, `(?=(?>\d{510})*(?:\P{Nd}|$))` or `(?=\d{3}+\z)`,
-//! over the numbers `\p{N}` as well when a character outside them or the
-//! end of the text closes it, `(?=(?:\p{N}{3})*(?!\p{N}))`, read as the
-//! count of the run ahead and what ends it. This module
-//! parses that
-//! subset and matches it the way the engine behind `tokenizers`' `Split`
-//! does: leftmost-first alternation, greedy quantifiers that back off one
-//! repetition at a time. The engine also yields empty matches, and `Split`
-//! cuts the text at them; this matcher does not reproduce that, so a pattern
-//! that can match the empty string is declined like everything else outside
-//! the subset, and the caller keeps the `tokenizers` pipeline for it.
+//! The patterns in use (GPT-2, Qwen, GLM, DeepSeek, MiniMax and their kin) draw on a small regex
+//! subset:
+//! - alternation, concatenation, literals, ranges, `\uHHHH` code points, `\s` and character
+//!   classes built from Unicode categories;
+//! - a group of single-character alternatives (read as the class of their union);
+//! - greedy `?` `*` `+` `{m,n}` and the possessive `?+` `*+` `++` on a class;
+//! - a case-insensitive group of literal alternatives (or a class of letters), for the English
+//!   clitics;
+//! - the lookahead `(?!\S)` and the anchors `$`, `\A`, `\z` and `\G`;
+//! - `\d` (or `\p{Nd}`) and the digit-grouping lookahead after a digit, `(?=(?:\d{3})*\b)`,
+//!   `(?=(?>\d{510})*(?:\P{Nd}|$))` or `(?=\d{3}+\z)`, over the numbers `\p{N}` as well when a
+//!   character outside them or the end of the text closes it, `(?=(?:\p{N}{3})*(?!\p{N}))`, read
+//!   as the count of the run ahead and what ends it.
 //!
-//! The pre-tokenizer of the GPT-4 family (Qwen 2 and 3, Llama 3, GLM 4.6
-//! and their kin ship one template, the digit rule's bound apart) is matched
-//! by a [`Scanner`] instead of the program, and the cased-letter template
-//! (gpt-oss, Llama 4, MiniMax, Kimi and their kin) by [`cased::Scanner`]: each
-//! alternative is decided at a position by a few class tests and class runs,
-//! which is what the backtracking engine arrives at for that shape, so the
-//! pieces are the same and no character is interpreted op by op. A scanner
-//! reads a character's classes as role bits ([`scan::Roles`]). The classes
-//! are the parser's, so the matchers cannot read a category differently.
-//! The byte-level split is matched the same way, by [`byte_split::Scanner`]
-//! in the walk over a pipeline's stages.
+//! This module parses that subset and matches it the way the engine behind `tokenizers`' `Split`
+//! does: leftmost-first alternation, greedy quantifiers that back off one repetition at a time.
+//! The engine also yields empty matches and `Split` cuts the text at them; this matcher does not,
+//! so a pattern that can match the empty string is declined like everything else outside the
+//! subset, and the caller keeps the `tokenizers` pipeline for it.
 //!
-//! Character categories come from [`super::unicode`], generated from that
-//! same engine, so `\p{L}` or `\s` cannot mean one thing here and another
-//! there.
+//! The GPT-4 family's pre-tokenizer (Qwen 2 and 3, Llama 3, GLM 4.6 and their kin ship one
+//! template, the digit rule's bound apart) is matched by a [`Scanner`] instead of the program,
+//! the cased-letter template (gpt-oss, Llama 4, MiniMax, Kimi and their kin) by
+//! [`cased::Scanner`], the byte-level split by [`byte_split::Scanner`] in the walk over a
+//! pipeline's stages. Each alternative is decided at a position by a few class tests and class
+//! runs, which is what the backtracking engine arrives at for that shape, so the pieces are the
+//! same. A scanner reads a character's classes as role bits ([`scan::Roles`]); the classes are
+//! the parser's, and [`super::unicode`] is generated from the same engine, so no matcher can
+//! read a category differently.
 
 use std::cell::Cell;
 
@@ -107,17 +98,14 @@ impl AsciiSet {
     }
 }
 
-/// Words of a [`PlaneSet`]: one bit per code point of the Basic
-/// Multilingual Plane.
+/// Words of a [`PlaneSet`]: one bit per code point of the Basic Multilingual Plane.
 const PLANE_WORDS: usize = 0x1_0000 / 64;
 
-/// A set of characters of the Basic Multilingual Plane as a bitmap, 8 KiB.
-/// A class test on a character beyond ASCII was a binary search over the
-/// range table of each of the class's categories, once per character per
-/// class test (measured: half of a warm encode of prose with a sixth of its
-/// bytes outside ASCII); a bit test is one load. The planes above keep the
-/// tables: rare in prompts, and a bit per code point of them would be 136
-/// KiB per class.
+/// A set of characters of the Basic Multilingual Plane as a bitmap, 8 KiB. A class test on a
+/// character beyond ASCII was a binary search over the range table of each of the class's
+/// categories, once per character per class test (measured: half of a warm encode of prose with a
+/// sixth of its bytes outside ASCII); a bit test is one load. The planes above keep the tables:
+/// rare in prompts, and a bit per code point of them would be 136 KiB per class.
 #[derive(Clone)]
 struct PlaneSet(Box<[u64; PLANE_WORDS]>);
 
@@ -189,9 +177,8 @@ const CAT_TITLECASE: u16 = 1 << 7;
 const CAT_MODIFIER_LETTER: u16 = 1 << 8;
 const CAT_OTHER_LETTER: u16 = 1 << 9;
 const CAT_SPACE: u16 = 1 << 10;
-/// The `Han` script: the one script property the patterns use (a template
-/// cuts ideograph runs out before its letter classes and takes them out of
-/// those classes).
+/// The `Han` script, the one script property the patterns use: a template cuts ideograph runs
+/// out before its letter classes and takes them out of those classes.
 const CAT_HAN: u16 = 1 << 11;
 /// `\d`: the engine's decimal digits.
 const CAT_DIGIT: u16 = 1 << 12;
@@ -199,9 +186,8 @@ const CAT_DIGIT: u16 = 1 << 12;
 /// reads on either side of a position.
 const CAT_WORD: u16 = 1 << 13;
 
-/// Pairs of ASCII letters that are the full case folding of one character
-/// (ß ẞ: ss; ﬀ: ff; ﬁ: fi; ﬂ: fl; ﬃ ﬄ: ffi, ffl; ﬅ ﬆ: st), which the engine
-/// matches under `(?i:)` and this matcher does not.
+/// ASCII letter pairs that are the full case folding of one character (ß ẞ: ss; ﬀ: ff; ﬁ: fi;
+/// ﬂ: fl; ﬃ ﬄ: ffi, ffl; ﬅ ﬆ: st): the engine matches them under `(?i:)`, this matcher does not.
 const MULTI_CHARACTER_FOLDS: [[char; 2]; 5] =
     [['s', 's'], ['s', 't'], ['f', 'f'], ['f', 'i'], ['f', 'l']];
 
@@ -296,10 +282,8 @@ impl Class {
     }
 
     fn finish(mut self) -> Self {
-        // `in_ranges` binary-searches on the ends in start order: a range
-        // inside another breaks that, so the ranges are sorted here, once
-        // for every way a class is built, and the overlapping ones become
-        // one.
+        // `in_ranges` binary-searches on the ends in start order, which a range inside another
+        // breaks: sort and merge overlapping ranges here, once for every way a class is built.
         self.ranges.sort_unstable();
         self.ranges.dedup_by(|next, kept| {
             if next.0 <= kept.1 {
@@ -426,10 +410,8 @@ impl Class {
         self.first().non_ascii
     }
 
-    /// Whether every character the class can hold is whitespace: no
-    /// negation or exclusion, no category but `\s`, every range within the
-    /// characters [`char::is_whitespace`] accepts. The classes of a
-    /// whitespace run are that; a class that may hold anything else is not.
+    /// Whether every character the class can hold is whitespace: no negation or exclusion, no
+    /// category but `\s`, every range within the characters [`char::is_whitespace`] accepts.
     pub(super) fn whitespace_only(&self) -> bool {
         !self.negated
             && self.without == 0
@@ -473,10 +455,9 @@ impl Class {
 pub(super) enum Node {
     /// One character of the class.
     Class(usize),
-    /// Greedy repetition of one class character, `min..=max` times. A
-    /// `possessive` run (`?+`, `*+`, `++`) never gives a character back once
-    /// taken: when what follows fails, the match backs off to a choice made
-    /// before the run, if there is one.
+    /// Greedy repetition of one class character, `min..=max` times; a `possessive` run (`?+`,
+    /// `*+`, `++`) never gives a character back: on failure the match backs off to a choice made
+    /// before it, if there is one.
     ClassRepeat {
         class: usize,
         min: u32,
@@ -528,13 +509,11 @@ pub(super) enum Node {
         min: u32,
         end: GroupsEnd,
     },
-    /// `([class])\1*` or `([class])\1+`, the capture read back at once: one
-    /// character of the class, then that same character while it repeats,
-    /// `at_least` characters in all. Taken only as the last atom of a
-    /// top-level alternative, where the engine's greedy backreference has
-    /// nothing after it to give characters back to, and once per pattern:
-    /// `\1` names the pattern's first group wherever it stands, so a second
-    /// group declines.
+    /// `([class])\1*` or `([class])\1+`: one character of the class, then that same character
+    /// while it repeats, `at_least` characters in all. Taken only as the last atom of a top-level
+    /// alternative, where the engine's greedy backreference has nothing after it to give
+    /// characters back to, and once per pattern: `\1` names the pattern's first group wherever it
+    /// stands, so a second group declines.
     RunOfOne {
         class: usize,
         at_least: u32,
@@ -612,9 +591,9 @@ pub(super) enum GroupsEnd {
     /// a word character, so the boundary never falls inside the run, where
     /// a run of the numbers (a superscript, a fraction) would hold one.
     Word(usize),
-    /// `(?:\P{Nd}|$)` or `(?!\p{N})`, over the run's own class: a character
-    /// outside the class or the end of the text, which is what follows the
-    /// whole run by construction, so the run alone decides.
+    /// `(?:\P{Nd}|$)` or `(?!\p{N})`, over the run's own class: what follows the whole run by
+    /// construction (a character outside the class or the end of the text), so the run alone
+    /// decides.
     Run,
     /// `\z`: the end of the text, which the run must reach.
     Text,
@@ -677,16 +656,13 @@ pub(crate) struct Pattern {
     /// How the pattern is matched: by the scanner of its template's shape,
     /// else by the program.
     matcher: Matcher,
-    /// The scanner of the byte-level split, when the pattern is that split
-    /// ([`byte_split`]). The walk over a pipeline's stages matches by it
-    /// ([`Self::split_matches`]); the iterator and [`Self::for_each_match`]
-    /// keep the program for this pattern and hold no test for the scanner,
-    /// so a pipeline whose only stage is the split, which takes the
-    /// single-stage loop, still runs the program. It is no variant of
-    /// [`Matcher`] and no arm of the iterator: a fourth variant cost the
-    /// template scanners' loops 1 to 2 % more instructions on a text beyond
-    /// ASCII, and one more test a piece in the iterator cost a pattern the
-    /// program runs 0.6 % (both counted).
+    /// The scanner of the byte-level split, when the pattern is that split ([`byte_split`]). The
+    /// walk over a pipeline's stages matches by it ([`Self::split_matches`]); the iterator and
+    /// [`Self::for_each_match`] keep the program for this pattern and hold no test for the
+    /// scanner, so a pipeline whose only stage is the split (the single-stage loop) still runs
+    /// the program. It is no variant of [`Matcher`] and no arm of the iterator: a fourth variant
+    /// cost the template scanners' loops 1 to 2 % more instructions on a text beyond ASCII, and
+    /// one more test a piece in the iterator cost a pattern the program runs 0.6 % (both counted).
     byte_split: Option<Box<byte_split::Scanner>>,
     /// What the pattern is as a stage of a three-stage chain, when it is
     /// one (see [`chain`]).
@@ -701,13 +677,11 @@ pub(crate) struct Pattern {
     /// Whether the pattern holds a `+` after a bare interval inside the
     /// digit-grouping lookahead (see [`Self::repeats_bare_interval`]).
     bare_interval_repeat: bool,
-    /// The classes of every alternative that can read a space anywhere but
-    /// at its first position, the join of a letter run aside
-    /// ([`Self::reads_space_after`]).
+    /// The classes of every alternative that can read a space anywhere but at its first position,
+    /// the join of a letter run aside ([`Self::reads_space_after`]).
     before_space: Vec<usize>,
-    /// The class every match of the program begins with, when its first op
-    /// takes one character of a class or a run of at least one: the search
-    /// passes over every character outside it (see `Matches::next`).
+    /// The class every match of the program begins with, when its first op takes one character of
+    /// a class or a run of at least one: the search skips characters outside it (`Matches::next`).
     opens_with: Option<usize>,
 }
 
@@ -715,10 +689,8 @@ pub(crate) struct Pattern {
 /// shapes in use, the program for every other pattern.
 #[derive(Debug, Clone)]
 enum Matcher {
-    /// The compiled program, interpreted (see [`Pattern::match_at`]). The
-    /// byte-level split is of this variant too: its scanner stands in for
-    /// the program in the walk over a pipeline's stages
-    /// (`Pattern::split_matches`).
+    /// The compiled program, interpreted (see [`Pattern::match_at`]). The byte-level split is of
+    /// this variant too; its scanner is `Pattern::byte_split`.
     Program,
     /// The GPT-4 family's template.
     Template(Scanner),
@@ -744,8 +716,7 @@ impl<const CASED: bool> ByBlocks<'_, CASED> {
     /// [`block`]'s pass.
     #[inline(always)]
     pub(crate) fn for_each_match<F: FnMut(usize, usize)>(self, text: &str, words: bool, mut f: F) {
-        // No other matcher gets here: the type is made of its template
-        // alone.
+        // The type is made of its template alone, so no other matcher gets here.
         if CASED {
             let Matcher::Cased(scanner) = &self.0.matcher else {
                 return;
@@ -897,16 +868,13 @@ struct Parser<'a> {
     chars: std::iter::Peekable<std::str::Chars<'a>>,
     classes: Vec<Class>,
     case_insensitive: bool,
-    /// The run class of each category the digit-grouping lookaheads read
-    /// (the decimal digits, the numbers), and the word class of the first
-    /// one ending in the word boundary, reused by every later one: the ops
-    /// then read the same classes under the same indices and share the
-    /// match loop's one run memo ([`RunMemo`] is keyed by the index).
+    /// The run class of each category the digit-grouping lookaheads read (the decimal digits, the
+    /// numbers), and the word class of the first one ending in `\b`, reused by every later one:
+    /// the ops then share the match loop's one run memo ([`RunMemo`] is keyed by the index).
     groups_ahead: Vec<(u16, usize)>,
     word: Option<usize>,
-    /// Whether the pattern's capturing group has been read: `\1` names the
-    /// first group wherever it stands, so a second group declines
-    /// ([`Parser::parse_repeated_character`]).
+    /// Whether the pattern's capturing group has been read: `\1` names the first group wherever
+    /// it stands, so a second group declines ([`Parser::parse_repeated_character`]).
     captured: bool,
     /// Whether a digit-grouping lookahead's group was a bare interval under
     /// `+` (see [`Pattern::repeats_bare_interval`]).
@@ -919,8 +887,8 @@ impl Pattern {
     /// failed (see `Matches::next`); a run elsewhere is rescanned from every
     /// start inside it, which costs half the square of the run's length. A
     /// unit run is unbounded by construction and no start skip covers it, so
-    /// one that falls short of its minimum is rescanned the same way from
-    /// every start, as its first op too. The template scanners hold no such
+    /// one that falls short of its minimum is rescanned the same way, as
+    /// its first op too. The template scanners hold no such
     /// run. The byte-level split answers by its program, though its scanner
     /// holds none either: no vocabulary runs that split over the image.
     pub(super) fn rescans_a_run(&self) -> bool {
@@ -1163,8 +1131,7 @@ impl Pattern {
 
     /// The matches in `text` by the byte-level split's scanner, leftmost
     /// first, when the pattern is that split: what [`Self::find_iter`]
-    /// yields by the program. The walk over a pipeline's stages takes them
-    /// from here; the iterator itself keeps the program.
+    /// yields by the program. The iterator itself keeps the program.
     #[inline(always)]
     pub(super) fn split_matches<'p, 't>(
         &'p self,
@@ -1182,22 +1149,18 @@ impl Pattern {
         matches!(self.matcher, Matcher::Template(_))
     }
 
-    /// Calls `f` with each match of `text`, leftmost first, each continuing
-    /// after the last (what [`Self::find_iter`] yields), up to where it
-    /// stops, and gives that place: the text's end, or with `ASCII` a
-    /// piece's end before it, where the lean scan leaves the rest to the
-    /// reader by blocks ([`Self::by_blocks`]). The matcher is
-    /// dispatched once per text: a scanner runs its own loop with `f`
-    /// compiled into it, where the iterator costs a call, a frame and an
-    /// `Option` written to the stack per piece (measured: a tenth of the
-    /// instructions of a warm long encode); the program keeps the iterator.
-    /// `words` says the scanners' run loops take their word scans: the loop
-    /// is compiled both ways, and the encoder chooses once per call on the
-    /// input's length (its `WORD_SCAN_MIN_BYTES`). `ASCII` says `text` is all
-    /// ASCII: the template scanner's runs then take the lean scan
-    /// (`Roles::run_end_ascii`) whatever `words` says. It is a constant and
-    /// no argument, so that the lean loop is compiled only into the caller's
-    /// copy for such a text and the other copy keeps the loops it had.
+    /// Calls `f` with each match of `text`, leftmost first, each continuing after the last (what
+    /// [`Self::find_iter`] yields), up to where it stops, and gives that place: the text's end, or
+    /// with `ASCII` a piece's end before it, where the lean scan leaves the rest to the reader by
+    /// blocks ([`Self::by_blocks`]). The matcher is dispatched once per text: a scanner runs its
+    /// own loop with `f` compiled into it, where the iterator costs a call, a frame and an `Option`
+    /// written to the stack per piece (measured: a tenth of the instructions of a warm long
+    /// encode); the program keeps the iterator.
+    /// `words` says the scanners' run loops take their word scans; the loop is compiled both ways
+    /// and the encoder chooses once per call on the input's length (`WORD_SCAN_MIN_BYTES`).
+    /// `ASCII` says `text` is all ASCII: the template scanner's runs then take the lean scan
+    /// (`Roles::run_end_ascii`) whatever `words` says. It is a constant, not an argument, so the
+    /// lean loop is compiled only into the caller's copy for such a text.
     #[must_use = "the lean scan may stop before the text's end"]
     #[inline(always)]
     pub(crate) fn for_each_match<const ASCII: bool, F: FnMut(usize, usize)>(
@@ -1450,21 +1413,16 @@ impl Pattern {
                     min,
                     end,
                 } => {
-                    // The engine takes the whole run of the class for the
-                    // repeated group and backs off one group at a time, and
-                    // what ends the group run says where that can stop. A
-                    // word boundary never falls between two characters of
-                    // the class (each is a word character), so it holds
-                    // either after the whole run, when the run holds a
-                    // multiple of `size` characters and ends the text or
-                    // meets a character outside the word class, or at the
-                    // position itself, between the character before it and
-                    // the one at it, when the run may hold no group. A
-                    // character outside the class or the end of the text
-                    // follows nothing but the whole run, so the run alone
-                    // decides; the end of the text must be where the run
-                    // ends. The run is measured once per run, not once per
-                    // position (see [`RunMemo`]).
+                    // The engine takes the whole run of the class for the repeated group and backs
+                    // off one group at a time; what ends the group run says where that can stop.
+                    // A word boundary never falls between two characters of the class (each is a
+                    // word character), so it holds either after the whole run, when the run holds
+                    // a multiple of `size` characters and ends the text or meets a character
+                    // outside the word class, or at `pos` itself, between the character before it
+                    // and the one at it, when the run may hold no group. A character outside the
+                    // class or the end of the text follows nothing but the whole run, so the run
+                    // alone decides; the end of the text must be where the run ends.
+                    // The run is measured once per run, not per position (see [`RunMemo`]).
                     let (run_end, run) = self.class_run(text, pos, class, memo);
                     let groups = run >= min * size && run.is_multiple_of(size);
                     let holds = match end {
@@ -1628,9 +1586,8 @@ impl Pattern {
             if !failed {
                 continue;
             }
-            // Back to the latest choice: a run gives back one character and
-            // goes on after itself; an exhausted run or a split is dropped,
-            // the split's other way taken.
+            // Back to the latest choice: a run gives back one character, a split takes its
+            // other way.
             loop {
                 if depth == 0 {
                     return None;
@@ -1723,9 +1680,8 @@ impl Role {
 ///
 /// with whatever classes stand in those places and whatever bound the digit
 /// rule has (Qwen 2 and 3 take one digit, Llama 3 and GLM 4.6 up to three,
-/// Qwen 3.5 counts marks among the letters). For this shape, leftmost-first
-/// alternation over greedy runs comes down to a decision per alternative
-/// that one scan settles:
+/// Qwen 3.5 counts marks among the letters). Leftmost-first alternation over
+/// greedy runs comes down to a decision per alternative that one scan settles:
 ///
 /// 1. a clitic: the first alternative whose characters follow in order;
 /// 2. a letter run, with the lead-in when a letter follows it;
@@ -1753,9 +1709,8 @@ struct Scanner {
     clitic_beyond_ascii: bool,
     /// The most digits the digit alternative takes at once.
     digit_cap: u32,
-    /// Whether the encoder may read a text by blocks: [`block`]'s pass cuts
-    /// ASCII text as this scanner does ([`Self::reads_ascii_as_blocks`]) and
-    /// the alternatives leave no gap in any text ([`Self::tiles`]).
+    /// Whether the encoder may read a text by blocks: [`Self::reads_ascii_as_blocks`]
+    /// and [`Self::tiles`] both hold.
     blocks: bool,
 }
 
@@ -1855,21 +1810,19 @@ impl Scanner {
     /// Whether the alternatives leave no gap in any text: every character
     /// holds a role that starts a piece of one character at least. The
     /// encoder's block routine tokenizes the matches alone and keeps no
-    /// cursor to find a gap by, so only such a scanner reads by blocks.
+    /// cursor to find a gap by.
     fn tiles(&self) -> bool {
         self.roles.every_char_holds(
             Role::Word.bit() | Role::Digit.bit() | Role::Punct.bit() | Role::Space.bit(),
         )
     }
 
-    /// Whether [`block`]'s pass cuts ASCII text as this scanner does. The
-    /// pass computes the starts from the plain ASCII sets, so every role
-    /// must hold exactly its set of them; a clitic must begin with the
-    /// apostrophe alone and go on in letters (the pass asks
-    /// [`clitic_match`] at an apostrophe before a letter only, and takes
-    /// the character behind a clitic to follow a letter); and the digit
-    /// rule's bound must fit a block's shifts. A template with another
-    /// class in any role is matched by [`Self::match_at`] alone.
+    /// Whether [`block`]'s pass cuts ASCII text as this scanner does:
+    /// - every role holds exactly its plain ASCII set (the pass computes the starts from them);
+    /// - a clitic begins with the apostrophe alone and goes on in letters (the pass asks
+    ///   [`clitic_match`] at an apostrophe before a letter only, and takes the character
+    ///   behind a clitic to follow a letter);
+    /// - the digit rule's bound fits a block's shifts.
     fn reads_ascii_as_blocks(&self, classes: &[Class]) -> bool {
         let ascii = |test: &dyn Fn(u8) -> bool| {
             (0..128u8)
@@ -1908,8 +1861,7 @@ impl Scanner {
     }
 
     /// [`Self::for_each_match`] through [`block`]'s pass, for a text
-    /// [`Pattern::by_blocks`] gives a reader of: [`each_match_by_blocks`]
-    /// with this template's pass ([`block::pieces`]) and its `match_at`.
+    /// [`Pattern::by_blocks`] gives a reader of.
     #[inline(always)]
     fn for_each_match_by_blocks<const WORDS: bool, F: FnMut(usize, usize)>(
         &self,
@@ -1937,8 +1889,8 @@ impl Scanner {
 
     /// The end of the piece that starts at `pos`, if one does: the first of
     /// the seven alternatives that matches there, as the engine picks it.
-    /// Compiled into its callers' loops: out of line it was a call per
-    /// piece, and every value the loop keeps across a call is a spill.
+    /// Inlined into its callers' loops: out of line it is a call per piece,
+    /// and every value the loop keeps across a call is a spill.
     #[inline(always)]
     fn match_at<const WORDS: bool, const ASCII: bool>(
         &self,
@@ -1961,7 +1913,7 @@ impl Scanner {
     ) -> Option<usize> {
         let (c, len) = self.roles.at_by::<ASCII>(text, pos)?;
         let after = pos + len;
-        // 1. A clitic: the first alternative whose characters follow in order.
+        // 1. A clitic.
         let first = text.as_bytes()[pos];
         let may_start_clitic = if first < 0x80 {
             self.clitic_start[usize::from(first)]
@@ -1973,7 +1925,7 @@ impl Scanner {
                 return Some(end);
             }
         }
-        // 2. A letter run, with the lead-in when a letter follows it.
+        // 2. A letter run.
         if c & Role::WordPrefix.bit() != 0 {
             if let Some((d, n)) = self.roles.at_by::<ASCII>(text, after) {
                 if d & Role::Word.bit() != 0 {
@@ -1998,7 +1950,7 @@ impl Scanner {
                     ),
             );
         }
-        // 3. Up to the bound of digits.
+        // 3. Digits.
         if c & Role::Digit.bit() != 0 {
             let mut end = after;
             let mut count = 1;
@@ -2013,8 +1965,7 @@ impl Scanner {
             }
             return Some(end);
         }
-        // 4. A punctuation run, with the space when punctuation follows it,
-        //    and the line breaks after the run.
+        // 4. A punctuation run.
         if c & Role::PunctPrefix.bit() != 0 {
             if let Some((d, n)) = self.roles.at_by::<ASCII>(text, after) {
                 if d & Role::Punct.bit() != 0 {
@@ -2039,9 +1990,8 @@ impl Scanner {
             mark(end);
             return Some(end);
         }
-        // 5. Whitespace ending in line breaks: the greedy whitespace run
-        //    gives back to the last position where a line break stands,
-        //    inside the run or right after it.
+        // 5. Whitespace ending in line breaks: the greedy run gives back to the last
+        //    line break, inside the run or right after it.
         let mut end = pos;
         let mut last_break = None;
         loop {
@@ -2108,9 +2058,8 @@ impl Scanner {
         text: &str,
         f: &mut F,
     ) {
-        // The closure stays inside the encoder's loop (the compiler's budget
-        // would leave it out of line with the word scans compiled into
-        // `match_at`, and the call per piece would be back).
+        // Keeps the closure inside the encoder's loop: with the word scans compiled into
+        // `match_at`, the compiler's budget would leave it out of line, a call per piece.
         each_match(
             text,
             #[inline(always)]
@@ -2229,9 +2178,7 @@ pub(super) fn previous_boundary(text: &str, pos: usize) -> usize {
 }
 
 /// Appends the ops of `node` to `program`; the first-character sets the
-/// splits index go to `firsts`. Alternatives are laid out in order, each
-/// ending in a jump past the alternation, so that the program tries them the
-/// way the tree matcher did.
+/// splits index go to `firsts`.
 fn compile(node: &Node, program: &mut Vec<Op>, firsts: &mut Vec<First>) {
     match node {
         Node::Class(class) => program.push(Op::Char(*class)),
@@ -2336,12 +2283,11 @@ fn compile(node: &Node, program: &mut Vec<Op>, firsts: &mut Vec<First>) {
 /// Lays out an alternation: each alternative behind a `Split` that names
 /// the next one, and a jump past the alternation at its end. The leading
 /// alternatives that begin with the same characters ([`leading_run`]) are
-/// laid out as one alternative, an alternation of their own: every attempt
-/// arrives at the first `Split`, and a character outside their set passes
-/// them all in one step instead of one step each (the GPT-2 pattern begins
-/// with seven clitics, each behind the apostrophe). They are tried in the
-/// same order and before the alternatives after them, so the matches are
-/// the same.
+/// laid out as one alternative, an alternation of their own: a character
+/// outside their set passes them all in one step instead of one step each
+/// (the GPT-2 pattern begins with seven clitics, each behind the apostrophe).
+/// They are tried in the same order and before the alternatives after them,
+/// so the matches are the same.
 fn compile_alternatives(
     alternatives: &[Node],
     sets: &[First],
@@ -2359,8 +2305,7 @@ fn compile_alternatives(
 /// The layout of [`compile_alternatives`] up to its jumps: `jumps` takes
 /// the place of the jump behind every alternative but the last, for the
 /// caller to point past the alternation. The leading run adds its own to
-/// the same list, so a match of one of its alternatives leaves by one
-/// jump, as it would in a flat layout.
+/// the same list, so a match of one of its alternatives leaves by one jump.
 fn lay_out_alternatives(
     alternatives: &[Node],
     sets: &[First],
@@ -2470,9 +2415,8 @@ pub(crate) struct Matches<'p, 't> {
     pattern: &'p Pattern,
     text: &'t str,
     pos: usize,
-    /// Where the search for the next match began: the end of the previous
-    /// match, which `\G` holds at (the positions passed over since do not
-    /// move it, as the engine's search start does not move).
+    /// Where the search for the next match began (the previous match's end): `\G` holds
+    /// there, and the positions passed over since do not move it.
     from: usize,
     /// The matcher's stack, held here so that one text's matches share it.
     choices: [Choice; MAX_CHOICES],
@@ -2495,10 +2439,9 @@ impl Iterator for Matches<'_, '_> {
                 }
                 Matcher::Program => {
                     if let Some(class) = self.pattern.opens_with {
-                        // Every match begins with a character of this class,
-                        // so the characters outside it are passed over here,
-                        // one class test each: a start at one would run the
-                        // program only to fail at its first op.
+                        // Every match begins with a character of this class: the others are passed
+                        // over with one class test each, as a start at one would run the program
+                        // only to fail at its first op.
                         let class = &self.pattern.classes[class];
                         loop {
                             let Some((c, len)) = next_char(self.text, start) else {
@@ -2527,24 +2470,18 @@ impl Iterator for Matches<'_, '_> {
                     return Some((start, end));
                 }
                 _ => {
-                    // No match starts here: move on by one character, or
-                    // past the run the attempt opened with. When the program
-                    // begins with an unbounded run and this character opens
-                    // it, every later start inside the run fails the same
-                    // way: the run ends at the same place, so what follows it
-                    // meets the same text, and the positions the run gives
-                    // back are a subset of the ones just tried. Without the
-                    // skip a run before a character that never comes costs
-                    // half the square of its length in character tests (a
-                    // text whose image is one run of letters, as a space maps
-                    // to one, took minutes at 128 KiB); with it each
-                    // character is read a bounded number of times. A run
-                    // anywhere else in the program is still rescanned from
-                    // every start inside it, so a stage over the image whose
-                    // program holds one is declined at load (see
-                    // `rescans_a_run`). (A pattern that can match empty is
-                    // declined at parse time, so an empty match does not
-                    // occur; it would count as no match.)
+                    // No match starts here: move on by one character, or past the run the
+                    // attempt opened with. When the program begins with an unbounded run and
+                    // this character opens it, every later start inside the run fails the same
+                    // way (the run ends at the same place, and the positions it gives back are a
+                    // subset of those just tried). Without the skip, a run before a character
+                    // that never comes costs half the square of its length in character tests (a
+                    // text whose image is one run of letters, as a space maps to one, took minutes
+                    // at 128 KiB); with it each character is read a bounded number of times. A
+                    // run anywhere else in the program is still rescanned from every start inside
+                    // it, so a stage over the image whose program holds one is declined at load
+                    // (see `rescans_a_run`). A pattern that can match empty is declined at parse
+                    // time, so an empty match does not occur; it would count as no match.
                     let (c, len) = next_char(self.text, start)?;
                     self.pos = start + len;
                     if let (
@@ -2573,11 +2510,10 @@ impl Iterator for Matches<'_, '_> {
     }
 }
 
-/// Whether `node` can match the empty string. The engine yields empty
-/// matches (all but one right after the previous match), and `Split` cuts the
-/// text at them: `\p{N}*` over "ab1" gives the pieces "a", "b", "1". This
-/// matcher does not reproduce that, so a pattern whose root can match empty is
-/// declined at parse time and no stage ever sees an empty match.
+/// Whether `node` can match the empty string. The engine yields empty matches (all but one
+/// right after the previous match) and `Split` cuts the text at them: `\p{N}*` over "ab1"
+/// gives the pieces "a", "b", "1". This matcher does not reproduce that, so a pattern whose
+/// root can match empty is declined at parse time.
 fn can_match_empty(node: &Node) -> bool {
     match node {
         Node::Class(_) => false,
@@ -2599,13 +2535,11 @@ fn can_match_empty(node: &Node) -> bool {
     }
 }
 
-/// The classes of every alternative of `node` that can read a space anywhere
-/// but at the first position of its match, the join of a letter run aside
-/// (sorted, each once): a space inside a match of such an alternative
-/// follows a character of one of them, so the thread pool's cut check, which
-/// starts its window where the whole text's match loop begins a piece,
-/// starts at no space after such a character
-/// ([`Pattern::reads_space_after`]).
+/// The classes of every alternative of `node` that can read a space anywhere but at the first
+/// position of its match, the join of a letter run aside (sorted, each once). A space inside
+/// such a match follows a character of one of them, so the thread pool's cut check (its window
+/// starts where the whole text's match loop begins a piece) starts at no space after such a
+/// character ([`Pattern::reads_space_after`]).
 fn classes_before_space(node: &Node, classes: &[Class]) -> Vec<usize> {
     let alternatives = match node {
         Node::Alt { alternatives, .. } => alternatives.as_slice(),
@@ -2622,12 +2556,11 @@ fn classes_before_space(node: &Node, classes: &[Class]) -> Vec<usize> {
     out
 }
 
-/// Whether a match of `node` can read a space anywhere but at its first
-/// position, the join of a letter run aside (its letter and mark classes
-/// hold no space); `at_start` says the node stands where the match begins,
-/// so a space it reads first is the match's first character; it holds on
-/// across nodes that consume nothing only (a node that may match empty but
-/// may also consume moves the start).
+/// Whether a match of `node` can read a space anywhere but at its first position, the join of
+/// a letter run aside (its letter and mark classes hold no space). `at_start` says the node
+/// stands where the match begins, so a space it reads first is the match's first character; it
+/// holds on across nodes that consume nothing only (a node that may match empty but may also
+/// consume moves the start).
 fn reads_space_beyond_start(node: &Node, classes: &[Class], at_start: bool) -> bool {
     let space = |class: &usize| classes[*class].contains(' ');
     match node {
@@ -2724,12 +2657,11 @@ fn joined_tail_loose(node: &Node) -> bool {
     }
 }
 
-/// Whether a [`Node::GroupsAhead`] ending in the word boundary under `node`
-/// can be evaluated at the start of a match (`leading` says nothing that
-/// must consume stands before `node` in its alternative): the boundary would
-/// read the character before the match, which a unit of the thread pool
-/// does not hold where the whole text does, so such a pattern declines. The
-/// other ends read nothing before the position.
+/// Whether a [`Node::GroupsAhead`] ending in the word boundary under `node` can be evaluated at
+/// the start of a match (`leading`: nothing that must consume stands before `node` in its
+/// alternative). The boundary would read the character before the match, which a unit of the
+/// thread pool does not hold where the whole text does, so such a pattern declines. The other
+/// ends read nothing before the position.
 fn groups_ahead_leads(node: &Node, leading: bool) -> bool {
     match node {
         Node::GroupsAhead {
@@ -2868,15 +2800,12 @@ enum Follow<'a> {
     Other,
 }
 
-/// Whether a [`Node::UnitRun`] sits where the engine's greedy repeat could
-/// give a unit back to what follows, which the run never does: anything
-/// but the end of its alternative or the negative lookahead over the run's
-/// own unit (`(?!X?Y)`, `(?!XY)` or `(?!Y)` with the run's classes), which
-/// holds after a maximal run by construction; or whether a
-/// [`Node::NotAheadSeq`] sits anywhere but as such a run's lookahead (after
-/// a class run it would read past the end of a unit of the thread pool,
-/// where the whole text reads on, and cut the two apart). Such a pattern
-/// declines.
+/// Whether a [`Node::UnitRun`] sits where the engine's greedy repeat could give a unit back to
+/// what follows, which the run never does: anything but the end of its alternative or the
+/// negative lookahead over the run's own unit (`(?!X?Y)`, `(?!XY)` or `(?!Y)` with the run's
+/// classes), which holds after a maximal run; or whether a [`Node::NotAheadSeq`] sits anywhere
+/// but as such a run's lookahead (after a class run it would read past the end of a unit of the
+/// thread pool, where the whole text reads on, and cut the two apart). Such a pattern declines.
 fn unit_run_misplaced(node: &Node, classes: &[Class], follow: Follow<'_>) -> bool {
     match node {
         Node::NotAheadSeq { .. } => true,
@@ -2998,11 +2927,10 @@ fn first_sets(node: &mut Node, classes: &[Class]) -> First {
     }
 }
 
-/// Calls `f` with each match of `text` in order, each continuing after the
-/// last, `match_at(pos)` giving the end of the match that starts at `pos`:
-/// a position no alternative matches at is passed over by one character,
-/// as [`Matches::next`] does. The one loop behind the scanners'
-/// `for_each_match`, compiled into each with its own `match_at`.
+/// Calls `f` with each match of `text` in order, each continuing after the last; `match_at(pos)`
+/// gives the end of the match starting at `pos`. A position no alternative matches at is passed
+/// over by one character, as [`Matches::next`] does. Inlined into each scanner's
+/// `for_each_match` with its own `match_at`.
 #[inline(always)]
 pub(super) fn each_match<M, F>(text: &str, mut match_at: M, f: &mut F)
 where
@@ -3026,16 +2954,14 @@ where
     }
 }
 
-/// [`each_match`] through [`block`]'s pass: the one walk behind the
-/// templates' `for_each_match_by_blocks`, compiled into each with its own
-/// `pass` and `match_at`. `pass(pos, f)` cuts the ASCII stretch that begins
-/// at `pos`, a piece's start, and gives the start of the piece it left
-/// open. What lies between two stretches and behind the last one is matched
-/// here piece by piece, from that piece: text beyond ASCII, a blank run the
-/// pass declines, the text's last block. Where the pass cut nothing the
-/// walk goes twice as far before the pass is tried again, up to
-/// [`block::MAX_WALK`], so a text with no ASCII stretch pays one test of
-/// two blocks per walk.
+/// [`each_match`] through [`block`]'s pass, inlined into each template's
+/// `for_each_match_by_blocks` with its own `pass` and `match_at`. `pass(pos, f)` cuts the ASCII
+/// stretch that begins at `pos`, a piece's start, and gives the start of the piece it left
+/// open. What lies between two stretches and behind the last one is matched here piece by
+/// piece, from that piece: text beyond ASCII, a blank run the pass declines, the text's last
+/// block. Where the pass cut nothing the walk goes twice as far before the pass is tried again,
+/// up to [`block::MAX_WALK`], so a text with no ASCII stretch pays one test of two blocks per
+/// walk.
 #[inline(always)]
 pub(super) fn each_match_by_blocks<P, M, F>(text: &str, mut pass: P, mut match_at: M, f: &mut F)
 where
@@ -3119,11 +3045,10 @@ impl Parser<'_> {
                 break;
             }
             nodes.push(self.parse_quantified()?);
-            // Under `(?i:)` the engine also matches a run of letters against
-            // the one character whose full case folding is that run (ß and ẞ
-            // for "ss", ﬁ for "fi", ﬆ for "st", ...), which a matcher that
-            // folds letter by letter cannot do: such runs are declined, a
-            // letter class standing for each letter it holds.
+            // Under `(?i:)` the engine also matches a run of letters against the one character
+            // whose full case folding is that run (ß and ẞ for "ss", ﬁ for "fi", ﬆ for "st",
+            // ...), which letter-by-letter folding cannot do: such runs are declined, a letter
+            // class standing for each letter it holds.
             let letters = match nodes.last() {
                 Some(Node::Class(class)) if self.case_insensitive => self.ascii_letters(*class),
                 _ => Vec::new(),
@@ -3180,11 +3105,10 @@ impl Parser<'_> {
     }
 
     fn quantified(&mut self, atom: Node, min: u32, max: u32, interval: bool) -> Option<Node> {
-        // The lazy forms (`??`, `*?`, `+?`) are not supported. The possessive
-        // ones (`?+`, `*+`, `++`) are, on a class: the run is taken whole and
-        // never gives a character back, as the engine takes it. After an
-        // interval the engine reads a `+` as a second quantifier (a repeat of
-        // the interval), not as the possessive mark: declined.
+        // The lazy forms (`??`, `*?`, `+?`) are not supported. The possessive ones (`?+`, `*+`,
+        // `++`) are, on a class: the run is taken whole and never gives a character back, as the
+        // engine takes it. After an interval the engine reads a `+` as a second quantifier (a
+        // repeat of the interval), not as the possessive mark: declined.
         let possessive = match self.chars.peek() {
             Some('?') => return None,
             Some('+') if interval => return None,
@@ -3264,13 +3188,10 @@ impl Parser<'_> {
 
     fn parse_atom(&mut self) -> Option<Node> {
         let c = self.chars.next()?;
-        // Under `(?i:...)` only ASCII letters and plain ASCII literals are
-        // folded the way the engine folds them, letter by letter, and a class
-        // whose members are ASCII letters the same way (`folded_letters`); an
-        // escape, a non-ASCII literal or any other class there would match
-        // differently, so it is declined (so are lookaheads and the letter
-        // runs the engine folds as one character; see `parse_group` and
-        // `parse_concat`).
+        // Under `(?i:...)` only ASCII letters, plain ASCII literals and classes of ASCII letters
+        // (`folded_letters`) fold the way the engine folds them; an escape, a non-ASCII literal or
+        // any other class would match differently and is declined (lookaheads and letter runs the
+        // engine folds as one character: see `parse_group`, `parse_concat`).
         if self.case_insensitive && (c == '\\' || !c.is_ascii()) {
             return None;
         }
@@ -3286,9 +3207,9 @@ impl Parser<'_> {
                 Some(Node::Class(self.add_class(class)))
             }
             '\\' => {
-                // The anchors to the text's bounds and to the search start,
-                // as the engine reads them over the text a stage runs over;
-                // not inside a case-insensitive group, whose body is letters.
+                // Anchors to the text's bounds and the search start, as the engine reads them over
+                // the text a stage runs over; declined in a case-insensitive group, whose body is
+                // letters.
                 if let Some(anchor) = match self.chars.peek() {
                     Some('A') => Some(Node::Start),
                     Some('z') => Some(Node::TextEnd),
@@ -3380,22 +3301,15 @@ impl Parser<'_> {
         }
     }
 
-    /// The digit-grouping lookahead, `(?=(?:\d{n})*\b)` and its kin: a
-    /// `Split` that cuts a digit run into groups of `n` from its end puts
-    /// it after `\d{1,n}`, so the first group takes the remainder. The group
-    /// is `\d`, `\p{Nd}` or `\p{N}` (the decimal digits, or the numbers)
-    /// under `{n}`, in a plain or an atomic group (over a body of fixed
-    /// width nothing can back off, so the two are one) under `*` or `+`, or
-    /// bare under `+` (a `+` after an interval is a repeat of the interval
-    /// to the engine behind `tokenizers`' `Split`; the engine behind tiktoken
-    /// reads a possessive mark there, so that constructor declines the bare
-    /// form, [`Pattern::repeats_bare_interval`]); what follows it is `\z`,
-    /// or `(?:\P{X}|$)` or
-    /// `(?!\p{X})` (the escape of the group's own class `X`, `\d` for the
-    /// decimal digits too), or, over the decimal digits, `\b`. Read as one
-    /// op over the run ahead
-    /// ([`Node::GroupsAhead`]); any other positive lookahead is outside the
-    /// subset.
+    /// The digit-grouping lookahead `(?=(?:\d{n})*\b)` and its kin, read as one op over the run
+    /// ahead ([`Node::GroupsAhead`]); any other positive lookahead is outside the subset.
+    /// - A `Split` that cuts a digit run into groups of `n` from its end puts it after
+    ///   `\d{1,n}`, so the first group takes the remainder.
+    /// - Group: `\d`, `\p{Nd}` (decimal digits) or `\p{N}` (numbers) under `{n}`, in a plain or
+    ///   atomic group (over a body of fixed width nothing can back off) under `*` or `+`, or
+    ///   bare under `+` ([`Pattern::repeats_bare_interval`]).
+    /// - What follows: `\z`; `(?:\P{X}|$)` or `(?!\p{X})` over the group's own class `X` (`\d`
+    ///   for the decimal digits); or, over the decimal digits only, `\b`.
     fn parse_groups_ahead(&mut self) -> Option<Node> {
         if self.case_insensitive {
             return None;
@@ -3421,11 +3335,10 @@ impl Parser<'_> {
         let min = match self.chars.next()? {
             '*' if grouped => 0,
             '+' => {
-                // After a bare interval, a repeat of the interval to the
-                // engine behind `tokenizers`' `Split`, read so here, and a
-                // possessive mark to the engine behind tiktoken (one
-                // interval, nothing given back), whose constructor declines
-                // it ([`Pattern::repeats_bare_interval`]).
+                // After a bare interval the engine behind `tokenizers`' `Split` reads `+` as a
+                // repeat of the interval (as here); the engine behind tiktoken reads a possessive
+                // mark (one interval, nothing given back), so its constructor declines it
+                // ([`Pattern::repeats_bare_interval`]).
                 if !grouped {
                     self.bare_interval_repeat = true;
                 }
@@ -3443,9 +3356,7 @@ impl Parser<'_> {
                 _ => return None,
             },
             '(' => {
-                // `(?:\P{X}|$)` or `(?!\p{X})` (`(?!\d)` over the decimal
-                // digits) over the group's own class `X`: a character
-                // outside it, or the end of the text.
+                // A character outside the group's own class `X`, or the end of the text.
                 if self.chars.next()? != '?' {
                     return None;
                 }
@@ -3529,13 +3440,10 @@ impl Parser<'_> {
         class
     }
 
-    /// A capturing group read back at once, `([class])\1*` or `([class])\1+`
-    /// (a run of one repeated character, as a parse family's punctuation
-    /// stage writes it): the group holds one class, the backreference follows
-    /// it with its quantifier, and nothing else may follow in the alternative
-    /// (`Pattern::parse` checks the placement). Every other capture or
-    /// backreference, a second capturing group (`\1` names the pattern's
-    /// first group wherever it stands) and the shape under `(?i:)` decline.
+    /// A capturing group read back at once, `([class])\1*` or `([class])\1+` (a run of one
+    /// repeated character, as a parse family's punctuation stage writes it). Nothing else may
+    /// follow in the alternative (`Pattern::parse` checks the placement). Declined: any other
+    /// capture or backreference, a second capturing group, and the shape under `(?i:)`.
     fn parse_repeated_character(&mut self, first: char) -> Option<Node> {
         if self.case_insensitive {
             return None;
@@ -3592,17 +3500,14 @@ impl Parser<'_> {
         }
     }
 
-    /// The classes of a joined letter run `YZ*(?:XYZ*)*`, when `nodes` are
-    /// exactly that (a class, a run of a second, the tail over the same two
-    /// classes and a join) and the join is one code point in neither class,
-    /// which keeps the engine's greedy path through the run the longest run
-    /// ([`Node::JoinedRun`]); the classes may share characters but neither
-    /// holds the space: the thread pool cuts at spaces and checks a cut with
-    /// the stages run from a space before it, and with the space in neither
-    /// class a space is inside a run only as its join, after a letter or a
-    /// mark and before a letter, which the check's window start avoids
-    /// ([`Pattern::spans_space_between`]); a space in a class could be a
-    /// run's mark or letter anywhere, and no start would be safe.
+    /// The classes of a joined letter run `YZ*(?:XYZ*)*`, when `nodes` are exactly that and the
+    /// join is one code point in neither class, which keeps the engine's greedy path through the
+    /// run the longest run ([`Node::JoinedRun`]). The classes may share characters but neither
+    /// holds the space: the thread pool cuts at spaces and checks a cut with the stages run from
+    /// a space before it, so a space in a class could be a run's mark or letter anywhere and no
+    /// check window start would be safe; with the space in neither, it is inside a run only as
+    /// its join, after a letter or a mark and before a letter, which the window start avoids
+    /// ([`Pattern::spans_space_between`]).
     fn joined_run_of(&self, nodes: &[Node]) -> Option<(usize, usize, usize)> {
         let [Node::Class(letter), Node::ClassRepeat {
             class: mark,
@@ -3633,12 +3538,10 @@ impl Parser<'_> {
     }
 
     /// A group whose alternatives are each one character of a class
-    /// (`(?:\p{L}|\p{M}|\u200C|\u200D)`) is the class of their union: the
-    /// engine matches one character of whichever alternative, as it matches
-    /// one character of the class, so the group then repeats as a class does
-    /// and a letter run the hub files write this way stays native. Any other
-    /// group stays as parsed, as does one under `(?i:)`, a negated alternative
-    /// or an intersection (their union is not the union of the ranges).
+    /// (`(?:\p{L}|\p{M}|\u200C|\u200D)`) is the class of their union, as the engine matches one
+    /// character of whichever alternative; it then repeats as a class does, so a letter run the
+    /// hub files write this way stays native. Any other group stays as parsed, as does one under
+    /// `(?i:)`, a negated alternative or an intersection (their union is not the union of ranges).
     fn single_characters(&mut self, inner: Node) -> Node {
         let Node::Alt { alternatives, .. } = &inner else {
             return inner;
@@ -3816,7 +3719,6 @@ impl Parser<'_> {
                 literal => literal,
             };
             first = false;
-            // A range `a-b`, unless the dash ends the class.
             if self.chars.peek() == Some(&'-') {
                 self.chars.next();
                 match self.chars.peek() {
@@ -3900,9 +3802,8 @@ mod tests {
     /// without the ideographs, the rest as cl100k's.
     const KIMI: &str = r"[\p{Han}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]*[\p{Ll}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]+[\p{Ll}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
-    /// The clitic group as a letter class with the apostrophe outside it,
-    /// and possessive runs; the same with greedy runs, a digit cap and a
-    /// one-space last alternative.
+    /// The clitic group as a letter class with the apostrophe outside it, and possessive runs; the
+    /// same with greedy runs, a digit cap and a one-space last alternative.
     const POSSESSIVE_CLITIC_CLASS: &str = r"'(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{N}]?+\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]++[\r\n]*|\s*[\r\n]|\s+(?!\S)|\s+";
     const CLITIC_CLASS: &str = r"'(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]|\s+(?!\S)|\s";
     /// A letter run whose class is written as an alternation of single
@@ -3921,9 +3822,8 @@ mod tests {
     /// by single spaces, as one piece (`(?:\p{L}\p{M}*(?: \p{L}\p{M}*)*)+`).
     const JOINED_LETTER_RUNS: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?(?:\p{L}\p{M}*(?: \p{L}\p{M}*)*)+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]?|\s*[\r\n]|\s+(?!\S)|\s+";
 
-    /// Joined runs over classes that share characters, for the sweeps:
-    /// letters with upper-case letters as the marks, numbers with Han
-    /// characters as the marks (the Han numerals are in both).
+    /// Joined runs over classes that share characters (the Han numerals are in both), for the
+    /// sweeps: letters with upper-case letters as marks, numbers with Han characters as marks.
     const OVERLAPPING_JOINED_RUNS: &str =
         r"(?:\p{L}\p{Lu}*(?: \p{L}\p{Lu}*)*)+|(?:\p{N}\p{Han}*(?:-\p{N}\p{Han}*)*)+|\s+";
 
@@ -3966,34 +3866,26 @@ mod tests {
     const END_LETTERS: &str = r"[a-z]+$|[a-z]+";
     /// The anchor after a group whose alternatives nest a prefix.
     const END_GROUP: &str = r" ?(?:ab|b)$| ?[a-z]+";
-    /// The digit-grouping split of the 255k command-a family, before its
-    /// cased template: a digit run ends in groups of three, the first group
-    /// taking the remainder, and a run that meets a word character stays
-    /// whole.
+    /// The 255k command-a family's digit split, before its cased template: groups of three from the
+    /// run's end, the first taking the remainder; a run meeting a word character stays whole.
     const DIGIT_GROUPS: &str = r"\d{1,3}(?=(?:\d{3})*\b)";
-    /// The three digit stages of a 200k byte-level family, after a `Digits`
-    /// split and before its letter template: a digit run cut into pieces of
-    /// at most 510 from its end, the first taking the remainder (the second
-    /// alternative, a piece of 510 at the search start, is the engine's
-    /// guard); a piece's first one or two digits cut off when groups of three
-    /// fill the rest to its end; then groups of three from the piece's start,
-    /// each at the search start. `\A`, `\z` and `\G` read the bounds of the
-    /// piece the stage runs over and where the search in it began.
+    /// The three digit stages of a 200k byte-level family, after a `Digits` split and before its
+    /// letter template: a digit run cut into pieces of at most 510 from its end, the first taking
+    /// the remainder (the second alternative, 510 at the search start, is the engine's guard); a
+    /// piece's first one or two digits cut off when groups of three fill the rest to its end; then
+    /// groups of three from its start, each at the search start. `\A`, `\z` and `\G` read the
+    /// piece's bounds and where the search in it began.
     const WIDE_DIGIT_GROUPS: &str = r"\p{Nd}{1,510}(?=(?>\p{Nd}{510})*(?:\P{Nd}|$))|\G\p{Nd}{510}";
     const DIGIT_GROUP_HEAD: &str = r"\A\p{Nd}{1,2}(?=\p{Nd}{3}+\z)";
     const DIGIT_GROUPS_FROM_THE_START: &str = r"\A\p{Nd}{3}|\G\p{Nd}{3}";
 
-    /// The cased template whose number rule cuts a run of the numbers (the
-    /// decimal digits and the other numerals) into groups of three from
-    /// its end, the lookahead closed by a negative lookahead over the
-    /// numbers, and a run of one or two beside it; its digit alternative is
-    /// no plain class, so the program matches it, not the cased scanner.
+    /// The cased template whose number rule cuts a run of numbers into groups of three from its
+    /// end, then one or two; its digit alternative is no plain class, so the program matches it,
+    /// not the cased scanner.
     const NUMBER_GROUPS: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
-    /// Characters that exercise every class the patterns use: ASCII of all
-    /// kinds, spaces and line breaks of several scripts, letters with and
-    /// without case, combining marks, digits beyond ASCII, CJK, kana, emoji,
-    /// and the clitic letters in their folded forms.
+    /// Characters covering the patterns' classes: ASCII, spaces and line breaks of several
+    /// scripts, cased/uncased letters, marks, non-ASCII digits, CJK, kana, emoji, folded clitics.
     const POOL: &[char] = &[
         'a',
         'b',
@@ -4149,11 +4041,8 @@ mod tests {
     #[test]
     fn alternatives_know_the_characters_a_match_of_theirs_can_begin_with() {
         let parsed = Pattern::parse(QWEN2).expect("parses");
-        // The program begins with the root alternation's first split; the
-        // alternatives in the pattern's order: the clitics, a letter run with
-        // an optional lead-in, a digit, punctuation with an optional space,
-        // whitespace ending in a line break, whitespace before a non-space,
-        // whitespace.
+        // The program begins with the root alternation's first split; the alternatives are in the
+        // pattern's order: clitics, letter run, digit, punctuation, then three whitespace rules.
         let firsts = split_chain(&parsed, 0);
         assert_eq!(firsts.len(), 7);
         let starts = |c: char| -> Vec<usize> {
@@ -4170,14 +4059,12 @@ mod tests {
         assert_eq!(starts(','), vec![1, 3]);
         assert_eq!(starts(' '), vec![1, 3, 4, 5, 6]);
         assert_eq!(starts('\n'), vec![4, 5, 6]);
-        // Beyond ASCII the sets are exact only in the negative: a letter run
-        // may start with a non-ASCII letter, a digit alternative built from a
-        // category may hold one, and no set excludes what it cannot see.
+        // Beyond ASCII the sets are exact only in the negative: a letter run may start with a
+        // non-ASCII letter, and no set excludes what it cannot see.
         assert!(starts('\u{E9}').contains(&1));
         assert!(!starts('\u{E9}').contains(&0));
-        // The clitic group is an alternation of its own, laid out right after
-        // the root's first split; each alternative begins with the apostrophe
-        // and with nothing else.
+        // The clitic group is an alternation of its own, laid out right after the root's first
+        // split; each alternative begins with the apostrophe and nothing else.
         let clitics = split_chain(&parsed, 1);
         assert_eq!(clitics.len(), 7);
         assert!(clitics
@@ -4186,20 +4073,13 @@ mod tests {
         assert!(matches!(parsed.program.last(), Some(Op::Match)));
     }
 
-    /// The leading alternatives that begin with the same characters stand
-    /// behind one choice: the seven clitics of the GPT-2 pattern, each
-    /// behind the apostrophe, are one alternative of the root's six, and a
-    /// character that is no apostrophe passes them in one step. They are
-    /// tried in the pattern's order all the same, and the matches are the
-    /// engine's. An alternation that is one such run from end to end, one
-    /// whose first two alternatives begin differently, and a run after the
-    /// first alternative are laid out as they are written.
+    /// Leading alternatives with the same first characters stand behind one choice, tried in the
+    /// pattern's order, with the engine's matches; the shapes noted inside stay as written.
     #[test]
     fn leading_alternatives_with_one_first_set_stand_behind_one_choice() {
         let chain =
             |pattern: &str, pc: usize| split_chain(&Pattern::parse(pattern).expect("parses"), pc);
-        // The root: the clitics as one, the letter and digit runs and the
-        // punctuation with their optional space, the two whitespace runs.
+        // The root: the clitics as one alternative among six.
         let root = chain(GPT2, 0);
         assert_eq!(root.len(), 6);
         assert!(root[0].may_start('\'') && !root[0].may_start('s') && !root[0].may_start(' '));
@@ -4266,9 +4146,8 @@ mod tests {
         }
     }
 
-    /// The `\z` that ends a digit-grouping lookahead counts as an anchor, as
-    /// the bare `\A`, `\z` and `\G` do; a lookahead ending in the word
-    /// boundary does not.
+    /// The `\z` that ends a digit-grouping lookahead counts as an anchor, as the bare `\A`, `\z`
+    /// and `\G` do; a lookahead ending in the word boundary does not.
     #[test]
     fn the_lookahead_text_end_is_an_anchor() {
         for (pattern, anchored) in [
@@ -4286,12 +4165,7 @@ mod tests {
     }
 
     /// The classes some alternative reads a space after inside one match
-    /// ([`Pattern::reads_space_after`]): under the family's pattern the
-    /// whitespace of its runs and nothing else; the digits under `\p{N}+ ?`,
-    /// the punctuation under `[^\s\p{L}\p{N}]+ ?`, a literal prefix and the
-    /// run's own classes under a pattern that reads them before a space;
-    /// nothing under a pattern whose spaces are all at an alternative's
-    /// start or the join.
+    /// ([`Pattern::reads_space_after`]); none if all spaces start an alternative or are the join.
     #[test]
     fn the_classes_read_before_a_space_inside_a_match() {
         const JOINED: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?(?:\p{L}\p{M}*(?: \p{L}\p{M}*)*)+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]?|\s*[\r\n]|\s+(?!\S)|\s+";
@@ -4335,12 +4209,9 @@ mod tests {
         }
     }
 
-    /// Whether a pattern can read a space after a non-whitespace character
-    /// inside one match ([`Pattern::reads_space_inside`]): the family's
-    /// joined run, a digit run before an optional space and a letter run
-    /// before one say so; the common byte-level shape (its spaces at an
-    /// alternative's start or in whitespace runs), whitespace runs before
-    /// line breaks and a pattern whose space starts its alternative do not.
+    /// Whether a pattern can read a space after a non-whitespace character inside one match
+    /// ([`Pattern::reads_space_inside`]); not if all its spaces start alternatives or fill
+    /// whitespace runs.
     #[test]
     fn a_space_inside_a_match_is_read_at_parse() {
         const JOINED: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?(?:\p{L}\p{M}*(?: \p{L}\p{M}*)*)+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]?|\s*[\r\n]|\s+(?!\S)|\s+";
@@ -4538,9 +4409,8 @@ mod tests {
         }
     }
 
-    /// A `+` after a bare interval inside the lookahead is recorded (the
-    /// tiktoken constructor declines it: a possessive mark to its engine); a
-    /// grouped repeat is not.
+    /// A `+` after a bare interval inside the lookahead is recorded (the tiktoken constructor
+    /// declines it: a possessive mark to its engine); a grouped repeat is not.
     #[test]
     fn a_bare_interval_repeat_inside_the_lookahead_is_recorded() {
         for (pattern, bare) in [
@@ -4570,9 +4440,8 @@ mod tests {
             .collect()
     }
 
-    /// `\d` is the engine's decimal digit class: the digits of every
-    /// script and none of the other numbers (a superscript, a fraction, a
-    /// circled digit, a Roman numeral).
+    /// `\d` is the engine's decimal digit class: the digits of every script and none of the other
+    /// numbers (a superscript, a fraction, a circled digit, a Roman numeral).
     #[test]
     fn the_digit_class_is_the_engines() {
         let text = POOL.iter().collect::<String>() + "0123456789\u{663}\u{664}\u{6F4}\u{7C0}\u{969}\u{E52}\u{1D7D8}\u{2460}\u{216B}\u{B2}\u{BD}\u{2469}";
@@ -4585,14 +4454,9 @@ mod tests {
         }
     }
 
-    /// The digit-grouping lookahead counts the digit run ahead as the
-    /// engine does: a run of a multiple of the group's size that ends the
-    /// text or meets a character outside the word class holds the
-    /// boundary, so the groups are cut from the end of the run, the first
-    /// taking the remainder; a run that meets a word character (a letter,
-    /// a mark, an underscore, a joiner, a Roman numeral) matches nowhere;
-    /// after a character outside the word class the boundary holds at the
-    /// position itself.
+    /// The digit-grouping lookahead counts the digit run as the engine does: a run ending the text
+    /// or before a non-word character is cut in groups from its end; one meeting a word character
+    /// matches nowhere; after a non-word character the boundary holds at the position itself.
     #[test]
     fn the_digit_grouping_lookahead_counts_the_run_as_the_engine_does() {
         let runs = [
@@ -4685,9 +4549,8 @@ mod tests {
         }
     }
 
-    /// A capturing group read back at once is a run of one repeated
-    /// character, cut as the engine's greedy backreference cuts it; the run
-    /// may end a top-level alternative anywhere in the alternation.
+    /// A capturing group read back at once is a run of one repeated character, cut as the engine's
+    /// greedy backreference cuts it; the run may end a top-level alternative at any position.
     #[test]
     fn a_repeated_character_run_is_cut_as_the_engine_cuts_it() {
         fn runs(pattern: &str, text: &str) -> Vec<(usize, usize)> {
@@ -4732,15 +4595,8 @@ mod tests {
             .any(|op| matches!(op, Op::RunOfOne { at_least: 1, .. })));
     }
 
-    /// The anchored digit stages agree with the engine on a digit run of
-    /// every length up to two wide groups and more, in the contexts the
-    /// stages meet it in: `\A` holds at the text's start, `\z` at its end,
-    /// `\G` where the search began (the end of the previous match, the
-    /// start before any: a run after letters is never matched from the
-    /// start, and a run after a gap is not matched again), and the
-    /// lookahead's groups end where the run ends or at the text's end, as
-    /// each pattern says, over the digits of several scripts and none of
-    /// the other numbers.
+    /// The anchored digit stages agree with the engine on runs of every length up to two wide
+    /// groups and more, in contexts for `\A` (start), `\z` (end) and `\G` (where the search began).
     #[test]
     fn anchored_digit_stages_agree_with_the_engine() {
         let digits = "0123456789".repeat(111);
@@ -4791,13 +4647,8 @@ mod tests {
         }
     }
 
-    /// A joined letter run cut as the engine cuts it: words joined by single
-    /// spaces as one piece, two spaces or a mark after the space ending it,
-    /// marks after letters inside it, digits and punctuation outside it, the
-    /// run under the file's whole pattern and alone, and with a hyphen and
-    /// numbers for the join and the marks, and over classes that share
-    /// characters (one inside the other either way round, meeting in part,
-    /// the same class twice, a range class and a negated one).
+    /// A joined letter run is cut as the engine cuts it: words joined by single spaces as one
+    /// piece, alone or in the file's pattern, with other joins and marks, over overlapping classes.
     #[test]
     fn a_joined_letter_run_is_cut_as_the_engine_cuts_it() {
         for pattern in [
@@ -4850,10 +4701,8 @@ mod tests {
         }
     }
 
-    /// A run of line-break units and the two-character lookahead after it
-    /// cut as the engine cuts them: runs of `\n` and `\r\n` whole, a lone
-    /// `\r` left out, the lookahead reading `\n` and `\r\n` and nothing
-    /// else, at the end too.
+    /// A line-break run and the two-character lookahead cut as the engine does: runs of `\n` and
+    /// `\r\n` whole, a lone `\r` left out, the lookahead reading only those, also at the end.
     #[test]
     fn line_break_runs_and_the_sequence_lookahead_cut_as_the_engine_does() {
         fn cuts_of(pattern: &str, text: &str) -> Vec<(usize, usize)> {
@@ -4914,9 +4763,8 @@ mod tests {
 
     #[test]
     fn a_single_character_alternation_is_its_class() {
-        // The alternation form and the class form parse to the same cuts,
-        // and both agree with the engine, over every swept code point and
-        // over texts of letters, marks, joiners, digits and spaces.
+        // The alternation form and the class form parse to the same cuts, and both agree with the
+        // engine, over every swept code point and random texts.
         let pairs = [
             (
                 r"(?:\p{L}|\p{M}|\u200C|\u200D)+",
@@ -4986,21 +4834,19 @@ mod tests {
         }
     }
 
-    /// The code points the two cross-engine sweeps below check: every one of
-    /// the four planes that hold assigned scripts (0 to 3) and plane 14's
-    /// first block (tags and variation selectors), then a stride over the
-    /// unassigned and private planes. A script a Unicode version adds,
-    /// however small, lies inside the part swept whole.
+    /// The code points the two cross-engine sweeps below check: the four planes that hold assigned
+    /// scripts (0 to 3) and plane 14's first block (tags and variation selectors) whole, then a
+    /// stride over the unassigned and private planes. A script a Unicode version adds, however
+    /// small, lies inside the part swept whole.
     fn code_points_swept() -> impl Iterator<Item = u32> + Clone {
         (0u32..0x4_0000)
             .chain(0xE_0000..0xE_1000)
             .chain((0x4_0000..=0x10_FFFF).step_by(97))
     }
 
-    /// The `Han` property and a class with it taken out agree with the
-    /// engine character by character over [`code_points_swept`], for the
-    /// property alone, negated, taken out of the Kimi template's two letter
-    /// classes, and taken out under an outer negation.
+    /// The `Han` property and classes with it taken out agree with the engine over
+    /// [`code_points_swept`]: alone, negated, taken out of the Kimi letter classes, and under an
+    /// outer negation.
     #[test]
     fn han_and_the_classes_it_is_taken_out_of_agree_with_the_engine() {
         let patterns = [
@@ -5029,12 +4875,9 @@ mod tests {
         }
     }
 
-    /// The classes of the tiktoken templates the direct path reads, checked
-    /// over [`code_points_swept`] against the file's own encoder (a `CoreBPE`
-    /// whose pattern is the class alone encodes a code point it matches and
-    /// drops one it does not): the two engines' Unicode tables agree today,
-    /// and a version apart between them, a new script included, would show
-    /// here.
+    /// The tiktoken template classes the direct path reads agree with the file's own encoder over
+    /// [`code_points_swept`] (a `CoreBPE` whose pattern is the class alone encodes the code points
+    /// it matches and drops the rest); a Unicode version gap between the engines would show here.
     #[test]
     fn the_tiktoken_template_classes_agree_with_the_files_own_encoder() {
         let ranks: FxHashMap<Vec<u8>, u32> = (0..=255u8).map(|b| (vec![b], u32::from(b))).collect();
@@ -5125,12 +4968,7 @@ mod tests {
         assert!(matches!(split.matcher, Matcher::Program) && split.byte_split.is_some());
     }
 
-    /// The byte-level split takes its scanner, and a pattern one step away
-    /// from it keeps the program: the clitics as a group, no clitic, a
-    /// clitic that begins with another character, the last two alternatives
-    /// the other way round, a bounded digit run, a digit or a letter run
-    /// without its lead-in, a lead-in run, a possessive run, a run after
-    /// the punctuation, and one alternative fewer.
+    /// The byte-level split takes its scanner; each `near_miss` pattern keeps the program.
     #[test]
     fn the_byte_level_split_takes_its_scanner_and_no_near_miss_does() {
         let parsed = Pattern::parse(GPT2).expect("parses");
@@ -5161,14 +4999,8 @@ mod tests {
         }
     }
 
-    /// The run sites name the word scans their roles carry on the real
-    /// templates: the template's letter run is the letters, the cased
-    /// template's upper and lower runs are the upper-case and the lower-case
-    /// letters, and the white-space runs of both are the white space; the
-    /// digit, punctuation and line-break roles and the opening run of the
-    /// Kimi template run byte by byte, and that template keeps the scans of
-    /// its letter and white-space runs. A class change that dropped a scan
-    /// would keep the ids and lose the gain; it fails here instead.
+    /// Roles carry their word scans on real templates (none for digit, punct, break, run roles).
+    /// A class change that dropped a scan would keep the ids and lose the gain; this fails instead.
     #[test]
     fn the_run_sites_name_the_scans_their_roles_carry() {
         for pattern in [CL100K, QWEN2, QWEN35, TWO_DIGITS, ANY_DIGITS] {
@@ -5240,11 +5072,8 @@ mod tests {
         }
     }
 
-    /// The cased-letter template with the clitic group, without it, with
-    /// one digit at a time and behind the Kimi template's run of
-    /// ideographs, and no other shape: the group in one letter alternative
-    /// only, the letter alternatives the other way round, a required
-    /// lead-in, a non-optional group.
+    /// The cased-letter template takes its scanner with or without the clitic group, with one digit
+    /// at a time, and behind the Kimi ideograph run; the shape variants below do not.
     #[test]
     fn the_cased_template_takes_its_scanner_and_no_other_shape_does() {
         for (pattern, digit_cap, clitics) in [
@@ -5282,17 +5111,8 @@ mod tests {
         }
     }
 
-    /// The run a cased template may open with. A template whose first
-    /// alternative is a run of a class no letter body begins with takes the
-    /// scanner: the Kimi template, and the template behind a run of symbols
-    /// (lead-ins and punctuation as well) or of numbers (digits as well).
-    /// Its role table holds the run's role and no lead-in for a character
-    /// of it; the tables of a template without the run hold no character of
-    /// the role. A run that shares a character with the letter classes a
-    /// body begins with (ideographs left in them, capitals, small letters),
-    /// a run that is not the first alternative, a second run, and a first
-    /// alternative that is possessive, bounded or one character keep the
-    /// program.
+    /// A first run of a class no letter body begins with (Kimi, `\p{S}+`, `\p{N}+`) takes the
+    /// scanner; overlapping, later, second, possessive, bounded or one-char runs keep the program.
     #[test]
     fn the_cased_template_takes_an_opening_run_no_letter_body_begins_with() {
         let run = cased::Role::Run.bit();
@@ -5345,15 +5165,8 @@ mod tests {
         }
     }
 
-    /// The block pass cuts the text of the cased-letter templates as their
-    /// scanner cuts it piece by piece: the shaped text and the runs of the
-    /// test below, with capitals behind small letters, clitics in every
-    /// case behind a letter and behind one another, and the slash behind
-    /// punctuation and line breaks (the Kimi template leaves it out of that
-    /// run). From any piece's start the pass cuts the scanner's pieces. A
-    /// template gives the reader of its own kind alone, for a text of the
-    /// bound with an ASCII stretch, and a cased template the pass does not
-    /// cut as the scanner does gives none.
+    /// The block pass cuts cased-template text as the scanner does, piece by piece, from any
+    /// piece's start. A cased template the pass would not cut as the scanner does gets no reader.
     #[test]
     fn the_block_pass_cuts_cased_text_as_the_scanner_does() {
         const PARTS: &[&str] = &[
@@ -5550,9 +5363,8 @@ mod tests {
             .is_none());
         let cyrillic = "слово ".repeat(block::MIN_BYTES);
         assert!(cased.by_cased_blocks(&cyrillic).is_none());
-        // A cased template the pass does not cut as the scanner does keeps
-        // the scanner: a digit rule whose bound is no shift of a block, and
-        // two letter alternatives with two clitic groups.
+        // A cased template the pass cannot cut as the scanner does keeps the scanner: a digit bound
+        // that is no shift of a block, and letter alternatives with differing clitic groups.
         for other in [
             CASED.replace(r"\p{N}{1,3}", r"\p{N}{1,64}"),
             CASED.replacen("(?i:'s|'t|'re|'ve|'m|'ll|'d)?", "(?i:'s|'t)?", 1),
@@ -5574,9 +5386,8 @@ mod tests {
         );
     }
 
-    /// An all-ASCII text that opens as short pieces: the lean scan leaves it
-    /// at a piece's end, and the reader by blocks cuts the rest as the
-    /// scanner cuts it.
+    /// An all-ASCII text of short pieces: the lean scan stops at a piece's end, and the block
+    /// reader cuts the rest as the scanner does.
     #[test]
     fn the_lean_scan_leaves_short_pieces_to_the_block_pass() {
         let parsed = Pattern::parse(CL100K).expect("parses");
@@ -5592,15 +5403,8 @@ mod tests {
         assert_eq!(cut, by_scanner);
     }
 
-    /// The block pass cuts text as the scanner cuts it piece by piece (the
-    /// iterator never takes the pass), under every bound of the digit rule:
-    /// text shaped like JSON, code and prose; runs of one character, some
-    /// longer than a block, which carry every rule over a block's edge; and
-    /// both with characters beyond ASCII among them, which end one stretch
-    /// and begin the next. From any piece's start the pass cuts the
-    /// scanner's pieces, and on the shaped ASCII text every piece that ends
-    /// before the last whole block. A template with another class in a role
-    /// stays off the pass.
+    /// The block pass cuts text as the scanner does, under every digit-rule bound and from any
+    /// piece's start. The iterator never takes the pass.
     #[test]
     fn the_block_pass_cuts_text_as_the_scanner_does() {
         const PARTS: &[&str] = &[
@@ -5698,9 +5502,8 @@ mod tests {
                 let len = block::MIN_BYTES + (pseudo_random(&mut state) % 1500) as usize;
                 while text.len() < len {
                     let pick = pseudo_random(&mut state);
-                    // Nothing beyond ASCII in the first two blocks: the
-                    // encoder gets a reader only for a text one of whose
-                    // sampled places begins an ASCII stretch.
+                    // No non-ASCII in the first two blocks: the encoder gets a reader only if a
+                    // sampled place begins an ASCII stretch.
                     if !ascii && pick.is_multiple_of(400) && text.len() >= 2 * block::BLOCK {
                         text.push_str(BEYOND[(pick >> 8) as usize % BEYOND.len()]);
                     } else if shaped {
@@ -5761,18 +5564,16 @@ mod tests {
             begun_inside > 500,
             "the pass begins inside a text: {begun_inside}"
         );
-        // The encoder gets a reader from the template alone, and for a text
-        // of the bound: not for a template with another class in a role,
-        // not for one whose letters end with ASCII (a letter beyond it is a
-        // gap between two matches), not for a pattern the program matches.
+        // A reader comes only from a template and for a text of the bound: not with another class
+        // in a role, not when its letters end with ASCII (a letter beyond it is a gap between two
+        // matches), not for a pattern the program matches.
         let text = "word ".repeat(block::MIN_BYTES);
         let template = Pattern::parse(CL100K).expect("parses");
         assert!(template.by_blocks(&text).is_some());
         assert!(template.by_blocks(&text[..block::MIN_BYTES - 1]).is_none());
-        // And for a text one of whose sampled places begins an ASCII
-        // stretch. A text with none keeps the scanner's loop; one that opens
-        // beyond ASCII and has its stretch at the second place is cut the
-        // same from its first byte.
+        // A reader needs a sampled place that begins an ASCII stretch, else the scanner's loop
+        // runs; a text opening beyond ASCII with its stretch at the second place is cut the same
+        // from byte 0.
         let cyrillic = "слово ".repeat(block::MIN_BYTES);
         assert!(template.by_blocks(&cyrillic).is_none());
         let late = format!("{}{text}", "я".repeat(block::SAMPLE / 2));
@@ -5782,24 +5583,19 @@ mod tests {
         let mut cut = Vec::new();
         reader.for_each_match(&late, false, |s, e| cut.push((s, e)));
         assert_eq!(cut, template.find_iter(&late).collect::<Vec<_>>());
-        // A text of more than `block::PLACES` steps is asked at that many
-        // places, further apart: here every second place of the short
-        // step. A stretch one of the others alone would begin is passed
-        // over, and the text keeps the scanner's loop. The stretch is the
-        // two blocks a place is asked for and no more, so it ends before
-        // the next place whatever the step.
+        // A text of more than `block::PLACES` steps is asked at that many places, further apart
+        // (here every second place of the short step), so a stretch only an unasked place would
+        // begin is passed over. The stretch is two blocks: it ends before the next place whatever
+        // the step.
         let step = 2 * block::SAMPLE;
         let stretch = &text[..2 * block::BLOCK];
         let rest = "я".repeat((block::PLACES * step - stretch.len()) / 'я'.len_utf8());
         let stretch_at = |at: usize| format!("{}{stretch}{}", &rest[..at], &rest[at..]);
         assert!(template.by_blocks(&stretch_at(step)).is_some());
         assert!(template.by_blocks(&stretch_at(block::SAMPLE)).is_none());
-        // A blank run behind a line break that runs through the whole next
-        // block, which no generated text is likely to hold. Where the run
-        // ends beyond ASCII the pass declines the block: that character may
-        // be whitespace too, and then the run goes on to a later break and
-        // the blank behind the first break starts no piece. The scanner
-        // says, and the text is cut the same.
+        // A blank run after a line break that fills the next block (rare in generated text). If it
+        // ends beyond ASCII the pass declines the block: that character may be whitespace, the run
+        // then goes on to a later break, and the blank behind the first break starts no piece.
         let lead = "ab ".repeat(40);
         let tail = " cd".repeat(200);
         for beyond in ["\u{A0}", "\u{2028}", "é"] {
@@ -5815,9 +5611,8 @@ mod tests {
                 "{beyond:?}"
             );
         }
-        // Where the run goes to the end of the text no break follows it:
-        // the blank behind the break starts the last piece, and the pass
-        // cuts every piece before it.
+        // The run goes to the end of the text, so no break follows it: the blank behind the break
+        // starts the last piece, and the pass cuts every piece before it.
         let to_the_end = format!("{}\n{}", "ab ".repeat(168), " ".repeat(140));
         let by_scanner: Vec<(usize, usize)> = template.find_iter(&to_the_end).collect();
         let Matcher::Template(scanner) = &template.matcher else {
@@ -5850,11 +5645,8 @@ mod tests {
 
     #[test]
     fn the_scanner_agrees_with_the_program_and_the_engine_on_shaped_text() {
-        // Text shaped like JSON, code and prose: runs of spaces and line
-        // breaks before letters, digits, quotes and brackets, where the
-        // whitespace alternatives give characters back, clitics in every
-        // case, lead-ins of every kind, and the characters beyond ASCII
-        // that the classes hold or exclude.
+        // Text shaped like JSON, code and prose: whitespace runs before letters, digits, quotes and
+        // brackets, where the whitespace alternatives give characters back.
         const PARTS: &[&str] = &[
             " ", "  ", "   ", "\n", "\n\n", "\r\n", "\t", "\u{A0}", "\u{2028}", "\u{3000}", "\"",
             "'", "'s", "'S", "'ll", "'LL", "'ve", "'re", "'d", "'m", "'t", "'x", "'ſ", ":", ",",
@@ -5896,22 +5688,8 @@ mod tests {
         }
     }
 
-    /// A template that opens with a run is cut by the scanner as by its
-    /// program and by the engine: the Kimi template, and the cased template
-    /// behind a run of symbols and behind a run of numbers. The text is
-    /// built of every class the Kimi template tells apart: ideographs of
-    /// the plane, of its extension and compatibility blocks and above it;
-    /// the Han characters that are no letters (iteration marks, numerals,
-    /// radicals), which are a run of their own where a piece starts and a
-    /// letter, a digit or punctuation inside one that began before them;
-    /// kana, Hangul and CJK punctuation, which are not Han; letter runs of
-    /// every case structure, in several scripts, with marks, some longer
-    /// than a word of the word scans; digits of several kinds; white space
-    /// and line ends; punctuation; the clitics in both cases and near
-    /// misses of them; and those classes side by side. Each text is read
-    /// through the iterator and through the loop with and without the word
-    /// scans, and one text in sixteen again cut at every character, from
-    /// the start and to the end.
+    /// A template with an opening run (Kimi; cased behind `\p{S}+` or `\p{N}+`) is cut by the
+    /// scanner as by its program and the engine, on text built from every class Kimi tells apart.
     #[test]
     fn a_template_that_opens_with_a_run_cuts_as_the_program_and_the_engine_do() {
         const PARTS: &[&str] = &[
@@ -5983,14 +5761,8 @@ mod tests {
         }
     }
 
-    /// The byte-level split's scanner cuts as its program and as the engine
-    /// do, the scanner through its own iterator: text built of
-    /// ASCII letters, digits and punctuation, of every kind of white space
-    /// in runs (last in the text and before a non-space among them), of
-    /// clitics in both cases, of letters and digits beyond ASCII and above
-    /// the plane, of marks and other characters no class but the
-    /// punctuation's holds; fixed texts where one rule gives way to the
-    /// next; and the empty text.
+    /// The byte-level split's scanner, through its own iterator, cuts as its program and the engine
+    /// do, on random parts and on fixed texts where one rule gives way to the next.
     #[test]
     fn the_byte_level_scanner_agrees_with_the_program_and_the_engine() {
         const PARTS: &[&str] = &[
@@ -6036,10 +5808,8 @@ mod tests {
         }
     }
 
-    /// The same scanner under other classes, where a character holds
-    /// several roles: a lead-in that is also of its run, runs that share
-    /// characters, a lookahead class that holds characters of its own run,
-    /// and characters no class holds. The engine's order decides each time.
+    /// Scanner under classes where a character holds several roles (lead-in also of its run, shared
+    /// run characters, lookahead class holding its own run's); the engine's order decides.
     #[test]
     fn the_byte_level_scanner_agrees_with_the_engine_where_classes_overlap() {
         const OVERLAPPING: &str = "ab|ac|[ab]?[bc]+|[cd]?[de]+|[ef]?[fg]+|[gh]+(?![hi])|[hi]+";
@@ -6113,10 +5883,8 @@ mod tests {
 
     #[test]
     fn patterns_that_can_match_empty_are_declined() {
-        // The engine yields empty matches and `Split` cuts the text at them:
-        // `\p{N}*` over "ab1" matches at 0, at 1 and at 2..3, so the pieces
-        // are "a", "b" and "1". A matcher that skipped the empty matches
-        // would give "ab" and "1", and the ids could differ.
+        // The engine yields empty matches and `Split` cuts at them: `\p{N}*` over "ab1" gives "a",
+        // "b", "1". A matcher skipping them would give "ab", "1", and the ids could differ.
         assert_eq!(
             oracle_matches(r"\p{N}*", "ab1"),
             vec![(0, 0), (1, 1), (2, 3)]
@@ -6155,11 +5923,10 @@ mod tests {
 
     #[test]
     fn the_choice_stack_holds_a_pattern_at_its_limit_and_declines_one_past_it() {
-        // Every optional class leaves one choice on the stack while the rest
-        // of the pattern runs: a pattern of MAX_CHOICES of them fills the
-        // stack exactly at the match, one more is declined at parse time.
-        // (A text of a's with no b would back off through every one of the
-        // 2^MAX_CHOICES ways, in this matcher and in the engine alike.)
+        // Every optional class leaves one choice on the stack while the rest of the pattern runs:
+        // MAX_CHOICES of them fill it exactly at the match, one more is declined at parse time. (A
+        // text of a's with no b would back off through all 2^MAX_CHOICES ways, here and in the
+        // engine.)
         let at_limit = "a?".repeat(MAX_CHOICES) + "b";
         let parsed = Pattern::parse(&at_limit).expect("parses at the limit");
         for text in [
@@ -6205,8 +5972,7 @@ mod tests {
 
     #[test]
     fn possessive_runs_never_give_back() {
-        // `a++a` cannot match "aaa": the run takes every a and gives none
-        // back, so the alternative fails where the greedy `a+a` matches.
+        // The run takes every a, giving none back, so `a++a` fails where the greedy `a+a` matches.
         assert_eq!(oracle_matches(r"a++a", "aaa"), Vec::<(usize, usize)>::new());
         assert_eq!(oracle_matches(r"a+a", "aaa"), vec![(0, 3)]);
         for (pattern, text) in [
@@ -6232,8 +5998,7 @@ mod tests {
                 "pattern {pattern:?} text {text:?}"
             );
         }
-        // A possessive run holds no choice: the stack a pattern needs is
-        // counted without it.
+        // A possessive run holds no choice, so the stack a pattern needs is counted without it.
         let mut parser = Parser {
             chars: "a++b+".chars().peekable(),
             classes: Vec::new(),
@@ -6245,9 +6010,8 @@ mod tests {
         };
         let root = parser.parse_alternation().expect("parses");
         assert_eq!(choices(&root), 1);
-        // The engine's possessive mark on a group, and a `+` after an
-        // interval (a second quantifier to the engine), stay outside the
-        // subset.
+        // The engine's possessive mark on a group, and a `+` after an interval (a second quantifier
+        // to the engine), stay outside the subset.
         for pattern in [
             r"(?:ab)++",
             r"(?:ab|c)?+",
@@ -6288,9 +6052,8 @@ mod tests {
                 );
             }
         }
-        // A class with anything but ASCII letters stays declined, and so does
-        // a letter class beside a literal letter the engine folds with one of
-        // its letters as one character.
+        // A class with anything but ASCII letters stays declined, and so does a letter class beside
+        // a literal letter the engine folds with one of its letters as one character.
         for pattern in [
             r"(?i:[a-z])",
             r"(?i:[s\p{L}])",
@@ -6308,10 +6071,8 @@ mod tests {
 
     #[test]
     fn case_insensitive_groups_decline_classes_and_non_ascii_literals() {
-        // Under `(?i:)` the engine folds classes, properties and non-ASCII
-        // literals as well; this matcher folds ASCII letters only, so a
-        // group with anything else is declined rather than matched
-        // differently.
+        // Under `(?i:)` the engine also folds classes, properties and non-ASCII literals; this
+        // matcher folds ASCII letters only, so a group with anything else is declined.
         assert_eq!(
             oracle_matches(r"(?i:[a-z]+)", "ABC \u{17F} \u{212A}"),
             vec![(0, 3), (4, 6), (7, 10)]
@@ -6379,13 +6140,8 @@ mod tests {
         }
     }
 
-    /// A long digit run costs one scan whatever follows it (the memo of the
-    /// run's end moves with the match loop through back-offs and starts), and
-    /// cuts as the engine cuts it: a run that meets a letter (the boundary
-    /// fails after the run, every start backs off three times), a run that
-    /// ends the text, one that meets a space, runs of a multiple of three,
-    /// and digits of another script (two bytes each, the memo counts
-    /// characters).
+    /// A long digit run costs one scan whatever follows it (the memo of its end moves with the
+    /// match loop) and cuts as the engine does; the memo counts characters, not bytes.
     #[test]
     fn a_long_digit_run_is_measured_once_whatever_follows() {
         let run = "1".repeat(4096);
@@ -6419,12 +6175,10 @@ mod tests {
 
     #[test]
     fn group_repeats_and_long_runs_on_a_small_stack() {
-        // A group under `+`, `*` or `{n,}` is declined (its choices would
-        // grow with the run), but for the unit run at the end of its
-        // alternative, taken whole by one op; the optional form and
-        // class runs each leave one choice on a stack sized at parse time, so
-        // a match uses no stack frame per repetition or per character and
-        // long inputs match on a 256 KiB stack.
+        // A group under `+`, `*` or `{n,}` is declined (its choices would grow with the run),
+        // except a unit run at the end of its alternative, taken whole by one op. The optional form
+        // and class runs leave one choice each on a stack sized at parse time, so long inputs match
+        // on a 256 KiB stack with no frame per repetition or character.
         let worker = std::thread::Builder::new()
             .stack_size(256 * 1024)
             .spawn(|| {
@@ -6450,10 +6204,8 @@ mod tests {
             .expect("the matcher must not overflow a small stack");
     }
 
-    /// The plane bitmap of a class answers as its range and category tables
-    /// do: every category table over the whole plane, a negated class with
-    /// ranges and categories over the whole plane, and every class of every
-    /// pattern over a stride of the plane, the pool and the planes above.
+    /// A class's plane bitmap answers as its range and category tables do: over the whole plane for
+    /// category tables and a negated class, over a stride and above it for pattern classes.
     #[test]
     fn the_plane_bitmap_agrees_with_the_tables() {
         let plane = || (0u32..0x1_0000).filter_map(char::from_u32);
@@ -6514,12 +6266,8 @@ mod tests {
         }
     }
 
-    /// The search passes over the characters no match begins with. A program
-    /// whose first op takes a character of one class, or a run of at least
-    /// one, names that class at load, and its matches are the engine's where
-    /// the class is rare or absent, at both ends of the text and beside
-    /// characters of two to four bytes. A first op that may take nothing
-    /// names no class, since a match can begin with what follows it.
+    /// A first op taking one class (or a run of at least one) names it at load, so the search skips
+    /// other characters; one that may take nothing names none (a match can begin later).
     #[test]
     fn the_search_passes_over_characters_outside_the_opening_class() {
         const ALPHABET: [char; 16] = [
