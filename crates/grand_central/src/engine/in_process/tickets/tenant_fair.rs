@@ -14,16 +14,11 @@
 //! no tenant: the rings keep the tenant of each ticket they hold, so a
 //! ticket of any other order grows by nothing.
 //!
-//! The rings are no truth of who waits: the order of arrival and the
-//! records are. A ticket leaves its line where it leaves the order by its
-//! key: at a turn of the ring, a starved turn, and where it leaves the
-//! file. One that takes its turn as the order's first ticket, by its
-//! arrival, tells the rings nothing, so that no turn of another order
-//! pays for them. A turn by arrival behind a pass goes so, and every
-//! turn of a pool with no worker. The ticket's line keeps it until
-//! a pass meets it at the line's front and drops it. The rings hold fewer
-//! than twice the tickets that wait: past that, a filing has them drop
-//! every ticket that waits no more ([`Order::join_line`]).
+//! The rings stand in step with the arrivals: every way a ticket leaves
+//! the order removes it from its tenant's line too, including turns by
+//! arrival ([`Order::leave`], [`Order::leave_first`], [`Order::keep_waiting`]).
+//! So a tenant holds a place in a ring only while it has a waiting ticket
+//! in that band.
 
 use std::{
     cmp::Reverse,
@@ -134,13 +129,10 @@ pub(super) struct Rings {
     tenants: FxHashMap<u64, u64>,
     /// How many times a tenant joined a ring's back.
     joined: u64,
-    /// Whether a push moved a ticket since the order last asked.
-    met: bool,
 }
 
 impl Rings {
-    /// How many tickets the rings hold: an order holds them under twice
-    /// its waiting tickets ([`Order::join_line`]).
+    /// How many waiting tickets the rings hold.
     pub(super) fn len(&self) -> usize {
         self.tenants.len()
     }
@@ -149,22 +141,6 @@ impl Rings {
     /// pushed document ([`Order::keep_waiting`]).
     pub(super) fn is_empty(&self) -> bool {
         self.tenants.is_empty()
-    }
-
-    /// Only the tickets that `waits` names stay, each by its band and its
-    /// number: every other one leaves its line ([`Self::leave`]). The
-    /// rings hear nothing of a turn by arrival, so an order has them drop
-    /// what waits no more. No tenant moves by it. The count of joins goes
-    /// on, so a place is still over 0.
-    pub(super) fn keep(&mut self, waits: impl Fn(i32, u64) -> bool) {
-        let mut gone = Vec::new();
-        for (&(band, _), line) in &self.lines {
-            let held = std::iter::once(line.first).chain(line.rest.iter().copied());
-            gone.extend(held.filter(|&id| !waits(band, id)).map(|id| (band, id)));
-        }
-        for (band, id) in gone {
-            self.leave(band, id);
-        }
     }
 
     /// Files ticket `id` of `tenant` in its tenant's line of `band`. A
@@ -232,7 +208,6 @@ impl Rings {
     /// push touches is rebuilt once, in ticket order, whatever the order of
     /// `moves`.
     pub(super) fn moved(&mut self, mut moves: Vec<Move>) {
-        self.met = true;
         moves.sort_unstable_by_key(|&(_, id, _)| id);
         let mut leaving: FxHashMap<(i32, u64), Vec<u64>> = FxHashMap::default();
         let mut joining: FxHashMap<(i32, u64), (u64, Vec<u64>)> = FxHashMap::default();
@@ -281,12 +256,6 @@ impl Rings {
                 stood
             }
         }
-    }
-
-    /// Whether a push moved a ticket since the last call: the order then
-    /// holds each line to its tickets' waits ([`Order::keep_waiting`]).
-    pub(super) fn met(&mut self) -> bool {
-        std::mem::take(&mut self.met)
     }
 
     /// Sends the line at `place` of the ring of `band` to the ring's back:
@@ -387,13 +356,9 @@ impl Chooses for TenantFair {
     /// each turn that its tickets fit, as a band's first tickets do under
     /// `fifo`.
     ///
-    /// A line's earliest ticket may wait no more: its turn came by
-    /// arrival, as the order's first ticket, which tells the rings
-    /// nothing ([`Order::leave_first`]). The record says so, or no
-    /// record stands.
-    /// Such a ticket is no candidate. The pass has the order drop it
-    /// ([`Look::Gone`]), counts it among the 32, and reads the ring again
-    /// at its line, whose next ticket then stands at the front.
+    /// If a line's earliest ticket has no waiting record, the pass has the
+    /// order drop it ([`Look::Gone`]), counts it among the 32, and reads the
+    /// ring again at its line.
     #[inline(always)]
     fn next<'t>(
         &mut self,

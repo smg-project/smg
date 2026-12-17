@@ -1177,7 +1177,7 @@ impl File {
                 return;
             }
         }
-        if order.keeps_by_size() {
+        if order.keeps_aside() {
             let waiting = (&mut *order, &mut *waiting);
             return Self::turns_by_size(tickets, told, waiting, room, (unstaffed, unlisted), now);
         }
@@ -1194,7 +1194,7 @@ impl File {
                 Self::tell(told, ticket, id);
                 turned = true;
             }
-            // No ticket waits by size here: tested before the loop.
+            // No rings or by-size order here: tested before the loop.
             order.leave_first_unsized(filed.as_deref());
             *waiting = waiting.saturating_sub(1);
             if unlisted && turned {
@@ -3617,19 +3617,19 @@ impl Tickets {
                 File::tell(&mut file.turned, ticket, id);
             }
         }
+        let tickets = &file.tickets;
+        for held in file.held.values_mut() {
+            for order in held.orders.values_mut() {
+                let left = u32::try_from(order.keep_waiting(tickets)).unwrap_or(u32::MAX);
+                held.waiting = held.waiting.saturating_sub(left);
+            }
+        }
         for ((admission, model), moves) in moves {
             let held = file.held.get_mut(&admission);
             let order = held.and_then(|held| held.orders.get_mut(&model));
             debug_assert!(order.is_some(), "a waiting ticket's order stands");
             if let Some(order) = order {
                 order.refiled(moves, &file.tickets);
-            }
-        }
-        let tickets = &file.tickets;
-        for held in file.held.values_mut() {
-            for order in held.orders.values_mut() {
-                let left = u32::try_from(order.keep_waiting(tickets)).unwrap_or(u32::MAX);
-                held.waiting = held.waiting.saturating_sub(left);
             }
         }
         file.charged_here.applied(rooms, now);

@@ -76,30 +76,18 @@ impl Starved {
 /// waits no more ([`Self::keep_waiting`]); a push moves those that wait
 /// to their new queues ([`Self::refiled`]). There is no other way in or
 /// out. Each one is handed the request or the ticket's record. All but
-/// [`Self::leave_first`] come through [`Self::joined`] or [`Self::left`]:
-/// an order that keeps data of its own beside the arrivals turns it in
-/// those two. Data that must stand in step with the arrivals turns in
-/// [`Self::leave_first`] too: the rings below need not.
+/// [`Self::leave_first_unsized`] come through [`Self::joined`] or
+/// [`Self::left`].
 ///
 /// The order keeps the rings of `tenant-fair` beside the arrivals, from
 /// the first ticket that joins a line until a pushed document finds no
 /// waiting ticket in them. A ticket filed under an entry that says
 /// `tenant-fair` joins its tenant's line under its filing's own hold of
 /// the lock, out of line ([`Self::join_line`]): the filing of a ticket of
-/// any other order runs no row of the rings. A ticket that leaves by its
-/// key pays one test for them: whether its order keeps rings. Behind that
-/// test it leaves out of line, and its tenant's line with it
-/// ([`Self::leave_in_line`]).
-///
-/// The order's first ticket leaves with no word to the rings
-/// ([`Self::leave_first`]): a turn of any other order pays nothing for
-/// them. So a line may keep, at its front, a ticket whose turn came by
-/// arrival, as the order's first ticket. The rings are no truth of who waits:
-/// the arrivals and the records are. A pass that meets such a ticket at
-/// the front of its line drops it there ([`Self::gone`]). And the rings
-/// hold fewer than twice the tickets that wait: a ticket that would join
-/// a line past that has them drop every ticket that waits no more first,
-/// and a pushed document has them drop those too ([`Self::keep_lined`]).
+/// any other order runs no row of the rings. The rings stand in step with
+/// the arrivals: every way a ticket leaves the arrivals removes it from
+/// its line too ([`Self::leave_in_line`], [`Self::leave_first_aside`],
+/// [`Self::keep_waiting`]).
 ///
 /// The record is laid on 48 bytes, at an alignment of 16. The rings'
 /// pointer grew it from 24 bytes to 32, and an entry of an admission's
@@ -115,13 +103,12 @@ impl Starved {
 /// lock ([`Self::sized`]): a filing under a document whose entries all say
 /// `fifo` reads nothing for it. One ticket of such a band is not filed by
 /// size: one that stands ahead of a ticket that waited longer
-/// ([`Self::first_by_size`]). Unlike the rings, the second order stands in
-/// step with the arrivals: a ticket that leaves the one leaves the other.
-/// So a ticket of any other order pays one test where it leaves: whether
-/// the order keeps tickets by size ([`Self::keeps_by_size`]). Behind that
-/// test a ticket leaves out of line ([`Self::leave_in_line`],
-/// [`Self::leave_first_sized`]). The turn's own loop makes that test once
-/// a turn, ahead of its first ticket ([`Self::leave_first_unsized`]).
+/// ([`Self::first_by_size`]). Both side structures stand in step with the
+/// arrivals: a ticket of any other order pays one test of both pointers
+/// where it leaves ([`Self::keeps_aside`]). Behind that test a ticket
+/// leaves out of line ([`Self::leave_in_line`], [`Self::leave_first_aside`]).
+/// The turn's own loop makes that test once a turn, ahead of its first
+/// ticket ([`Self::leave_first_unsized`]).
 #[derive(Debug, Default)]
 #[repr(align(16))]
 pub(super) struct Order {
@@ -192,44 +179,19 @@ impl Order {
     /// arrivals' insert: with a second call of it here the compiler laid
     /// neither in line, and every ticket's filing paid 27 instructions or
     /// more for that, counted with Callgrind.
-    ///
-    /// The rings hear nothing of a turn by arrival
-    /// ([`Self::leave_first`]), so they may hold tickets that wait no
-    /// more. The ticket that joins waits, and stands in no line yet: of
-    /// the others that wait, each stands in one line at the most. So
-    /// rings that hold twice the waiting tickets less one hold as many
-    /// that wait no more as tickets wait, or more, and drop them first
-    /// ([`Self::keep_lined`]). The rings then hold fewer than twice the
-    /// tickets that wait, behind every filing.
     pub(super) fn join_line(&mut self, key: &Key, tenant: u64) {
         debug_assert!(self.arrivals.contains(key), "a ticket that waits no more");
         // Filed ahead of a ticket of its band: it joins no line.
         if (self.arrivals.range(key..).nth(1)).is_some_and(|behind| behind.0 == key.0) {
             return;
         }
-        let most = (2 * self.arrivals.len()).saturating_sub(1);
-        let rings = self.tenants.as_deref();
-        if rings.is_some_and(|rings| rings.len() >= most) {
-            self.keep_lined();
-        }
         let rings = self.tenants.get_or_insert_default();
         rings.file(key.0 .0, key.1, tenant);
-    }
-
-    /// The rings drop every ticket that waits no more: one that the
-    /// arrivals hold no more.
-    fn keep_lined(&mut self) {
-        let arrivals = &self.arrivals;
-        if let Some(rings) = self.tenants.as_deref_mut() {
-            rings.keep(|band, id| arrivals.contains(&(Reverse(band), id)));
-        }
+        debug_assert!(rings.len() <= self.arrivals.len());
     }
 
     /// The ticket of `key` leaves its tenant's line, where it stands in
-    /// one: it waits no more. A ticket that leaves the order by its key
-    /// comes here ([`Self::leave_in_line`]). So does one that a pass met
-    /// at the front of its line: its turn came as the order's first
-    /// ticket ([`Self::leave_first`]), which tells the rings nothing.
+    /// one: it waits no more.
     pub(super) fn gone(&mut self, key: &Key) {
         if let Some(rings) = self.tenants.as_deref_mut() {
             rings.leave(key.0 .0, key.1);
@@ -241,7 +203,7 @@ impl Order {
     /// line ([`Self::leave_in_line`]): one test of the two pointers.
     #[inline(always)]
     pub(super) fn leave(&mut self, key: &Key, ticket: &Ticket) {
-        if self.tenants.is_some() | self.by_size.is_some() {
+        if self.keeps_aside() {
             return self.leave_in_line(key, ticket);
         }
         self.arrivals.remove(key);
@@ -263,20 +225,20 @@ impl Order {
     }
 
     /// The order's first ticket leaves it: `ticket` is its record, where
-    /// the file holds one. Where a ticket waits by size the first ticket
-    /// leaves out of line ([`Self::leave_first_sized`]): one test for
-    /// that.
+    /// the file holds one. Where the order keeps rings or tickets by size
+    /// the first ticket leaves out of line ([`Self::leave_first_aside`]):
+    /// one test of both pointers.
     #[inline(always)]
     pub(super) fn leave_first(&mut self, ticket: Option<&Ticket>) {
-        if self.by_size.is_some() {
-            return self.leave_first_sized(ticket);
+        if self.keeps_aside() {
+            return self.leave_first_aside(ticket);
         }
         self.leave_first_unsized(ticket);
     }
 
-    /// [`Self::leave_first`] in an order that keeps no ticket by size,
-    /// with no test of that: the turn's own loop asks it, behind the one
-    /// test that the turn makes ahead of its loop
+    /// [`Self::leave_first`] in an order that keeps neither rings nor
+    /// tickets by size, with no test of either: the turn's own loop asks
+    /// it, behind the one test that the turn makes ahead of its loop
     /// ([`super::File::wake`]).
     ///
     /// The key that leaves is read off the removal. A use of it in every
@@ -284,15 +246,12 @@ impl Order {
     /// turn paid five instructions, counted with Callgrind. So the record
     /// is checked here, in a debug build alone, as [`Self::left`] checks
     /// it.
-    ///
-    /// The rings hear nothing of it. One test for them here, in the tail
-    /// of a turn's loop, cost each turn of every order eight
-    /// instructions, counted with Callgrind. A ticket that stood in a
-    /// line stays there until a pass drops it ([`Self::gone`]), or the
-    /// rings drop what waits no more ([`Self::keep_lined`]).
     #[inline(always)]
     pub(super) fn leave_first_unsized(&mut self, ticket: Option<&Ticket>) {
-        debug_assert!(self.by_size.is_none(), "the order keeps tickets by size");
+        debug_assert!(
+            !self.keeps_aside(),
+            "the order keeps rings or tickets by size"
+        );
         let first = self.arrivals.pop_first();
         debug_assert!(
             first.is_none_or(|key| Self::own(&key, ticket)),
@@ -300,9 +259,9 @@ impl Order {
         );
     }
 
-    /// [`Self::leave_first`] in an order that keeps tickets by size: the
-    /// first ticket leaves the second order too, by the size that its
-    /// record states ([`BySize::taken_out`]).
+    /// [`Self::leave_first`] in an order that keeps rings or tickets by
+    /// size: the first ticket leaves the order by size
+    /// ([`BySize::taken_out`]) and its tenant's line ([`Self::gone`]) too.
     ///
     /// The key is read where it stands, ahead of the removal. A read of
     /// the key that the removal returns, even behind a test, made every
@@ -310,7 +269,7 @@ impl Order {
     /// a removal under every order, counted with Callgrind.
     #[cold]
     #[inline(never)]
-    fn leave_first_sized(&mut self, ticket: Option<&Ticket>) {
+    fn leave_first_aside(&mut self, ticket: Option<&Ticket>) {
         let Some(&key) = self.arrivals.first() else {
             return;
         };
@@ -319,19 +278,19 @@ impl Order {
         }
         self.arrivals.pop_first();
         Self::left(&key, ticket);
+        self.gone(&key);
     }
 
     /// Only the tickets that wait still stay, by their records in
     /// `tickets`: the pass of a pushed document, and of the file's close.
     /// Each ticket that goes leaves with its record, where the file holds
-    /// one, as by [`Self::leave`]. Answers how many went. The rings keep
-    /// the tickets that wait still ([`Self::keep_lined`]), and rings that
-    /// then hold none go: the order keeps rings again from its next
-    /// ticket that joins a line. So does an order by size that holds
-    /// none. Behind a move, each line is held to its tickets' waits.
+    /// one, as by [`Self::leave`]. Answers how many went. Rings or an
+    /// order by size that hold no ticket then go: the order keeps them
+    /// again from its next ticket that joins.
     pub(super) fn keep_waiting(&mut self, tickets: &FxHashMap<u64, Ticket>) -> usize {
         let before = self.arrivals.len();
         let mut by_size = self.by_size.as_deref_mut();
+        let mut rings = self.tenants.as_deref_mut();
         self.arrivals.retain(|key| {
             let ticket = tickets.get(&key.1);
             let waits = ticket.is_some_and(|ticket| ticket.stands == Stands::Waiting);
@@ -340,14 +299,13 @@ impl Order {
                 if let Some(by_size) = by_size.as_deref_mut() {
                     by_size.taken_out(key.0, key.1, ticket);
                 }
+                if let Some(rings) = rings.as_deref_mut() {
+                    rings.leave(key.0 .0, key.1);
+                }
             }
             waits
         });
         self.by_size.take_if(|by_size| by_size.is_empty());
-        self.keep_lined();
-        if self.tenants.as_deref_mut().is_some_and(Rings::met) {
-            self.lined_by_wait(tickets);
-        }
         self.tenants.take_if(|rings| rings.is_empty());
         before - self.arrivals.len()
     }
@@ -378,11 +336,9 @@ impl Order {
     /// each in `tickets` names its new band already. A ticket keeps its
     /// number, so it stands there by its arrival, and leaves the order by
     /// size until the push files by size again ([`Self::sized_again`]).
-    /// The rings drop the tickets that wait no more, so a moved ticket
-    /// reads its tenant's place among those that wait, and then move every
-    /// line at once ([`Rings::moved`]).
+    /// The rings move every line at once ([`Rings::moved`]) and drop any
+    /// ticket that now stands ahead of a longer wait ([`Self::lined_by_wait`]).
     pub(super) fn refiled(&mut self, moves: Vec<Move>, tickets: &FxHashMap<u64, Ticket>) {
-        self.keep_lined();
         for &(from, id, to) in &moves {
             let key = (Reverse(from), id);
             let stood = self.arrivals.remove(&key);
@@ -394,8 +350,11 @@ impl Order {
             }
             self.arrivals.insert((Reverse(to), id));
         }
+        self.by_size.take_if(|by_size| by_size.is_empty());
         if let Some(rings) = self.tenants.as_deref_mut() {
             rings.moved(moves);
+            self.lined_by_wait(tickets);
+            self.tenants.take_if(|rings| rings.is_empty());
         }
     }
 
@@ -439,8 +398,14 @@ impl Order {
         self.by_size.take_if(|sized| sized.is_empty());
     }
 
-    /// Whether the order keeps tickets by size: the one test that a
-    /// ticket of any other order pays where it leaves.
+    /// Whether the order keeps rings or tickets by size beside the
+    /// arrivals: one test of both pointers.
+    #[inline(always)]
+    pub(super) fn keeps_aside(&self) -> bool {
+        self.tenants.is_some() | self.by_size.is_some()
+    }
+
+    /// Whether the order keeps tickets by size.
     #[inline(always)]
     pub(super) fn keeps_by_size(&self) -> bool {
         self.by_size.is_some()
