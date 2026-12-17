@@ -4207,4 +4207,92 @@ pub(crate) mod tests {
         assert_eq!(at_bound, (1, vec![0x80], 1, "\u{FFFD}a".to_string()));
         assert_eq!(at_bound, seeded(3), "the first piece at incomplete_end");
     }
+
+    /// The split `step_withheld` roads preserve both validation invariants:
+    /// a first incomplete `BYTES` token validates 0 bytes, invalid continuation
+    /// runs (1, 2, 8, 40, 400 of lead, continuation, and alternating bytes)
+    /// validate each byte once plus one lossy completion pass, and
+    /// `step_first_other` handles `SPECIAL_BYTES` and `OVERFLOW_*` entries
+    /// both as first tokens and after withheld bytes.
+    #[test]
+    fn step_withheld_first_other_and_continuation_validate_exact_bytes() {
+        let mut b = ByteLevelTableBuilder::with_limits(9, 1024, 4);
+        b.push(&[0xC3], false); // 0: incomplete BYTES (< incomplete_end)
+        b.push(&[0xFF], false); // 1: invalid lead BYTES
+        b.push(&[0x80], false); // 2: stray continuation BYTES
+        b.push(b"a", false); // 3: plain TEXT
+        b.push(&[0xFF], true); // 4: SPECIAL_BYTES (step_first_other)
+        b.push(b"hello!", false); // 5: OVERFLOW_TEXT (len 6 > max_len 4)
+        b.push(b"<spec>", true); // 6: OVERFLOW_SPECIAL_TEXT
+        b.push(&[0xFF, 0xFE, 0xFD, 0xFC, 0xFB], false); // 7: OVERFLOW_BYTES
+        b.push(&[0x80, 0x81, 0x82, 0x83, 0x84], true); // 8: OVERFLOW_SPECIAL_BYTES
+        let table = b.finish();
+        assert_eq!(table.entries[4].flag(), SPECIAL_BYTES);
+        assert_eq!(table.entries[5].flag(), OVERFLOW_TEXT);
+        assert_eq!(table.entries[6].flag(), OVERFLOW_SPECIAL_TEXT);
+        assert_eq!(table.entries[7].flag(), OVERFLOW_BYTES);
+        assert_eq!(table.entries[8].flag(), OVERFLOW_SPECIAL_BYTES);
+
+        // 1. First incomplete token still validates 0 bytes.
+        let mut dec = ByteLevelIncremental::new(Arc::clone(&table), false, UnknownId::Drop);
+        let mut out = String::new();
+        let before = validated_bytes();
+        assert!(!dec.step_into(0, &mut out).expect("incomplete"));
+        assert_eq!(validated_bytes() - before, 0);
+        dec.reset();
+
+        // 2. Invalid continuation runs (lead, cont, alt) of lengths 1, 2, 8, 40, 400:
+        //    each 1-byte invalid token validates 1 byte, completing "a" validates 1 byte
+        //    plus one `from_utf8_lossy` pass over `n + 1` bytes -> `2 * (n + 1)`.
+        for kind in 0..3 {
+            for &n in &[1usize, 2, 8, 40, 400] {
+                dec.reset();
+                out.clear();
+                let before = validated_bytes();
+                for i in 0..n {
+                    let id = match kind {
+                        0 => 1,
+                        1 => 2,
+                        _ => {
+                            if i % 2 == 0 {
+                                1
+                            } else {
+                                2
+                            }
+                        }
+                    };
+                    assert!(!dec.step_into(id, &mut out).expect("inv step"));
+                }
+                assert!(dec.step_into(3, &mut out).expect("settle"));
+                let work = validated_bytes() - before;
+                assert_eq!(work, 2 * (n + 1) as u64, "kind={kind} n={n}");
+                assert_eq!(out, format!("{}a", "\u{FFFD}".repeat(n)));
+                assert!(dec.pending().is_empty());
+            }
+        }
+
+        // 3. `step_first_other` paths (fast_limit != 0) and continuation paths (fast_limit == 0).
+        for &(id, expected) in &[
+            (5u32, "hello!"),
+            (6, "<spec>"),
+            (4, "\u{FFFD}a"),
+            (7, "\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}a"),
+            (8, "\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}a"),
+        ] {
+            dec.reset();
+            out.clear();
+            let emitted = dec.step_into(id, &mut out).expect("first_other");
+            if !emitted {
+                assert!(dec.step_into(3, &mut out).expect("settle first_other"));
+            }
+            assert_eq!(out, expected, "first_other id={id}");
+        }
+        // Overflow text and special bytes arriving while bytes are withheld.
+        dec.reset();
+        out.clear();
+        assert!(!dec.step_into(1, &mut out).expect("inv"));
+        assert!(!dec.step_into(4, &mut out).expect("spec_bytes cont"));
+        assert!(dec.step_into(5, &mut out).expect("ov_text cont"));
+        assert_eq!(out, "\u{FFFD}\u{FFFD}hello!");
+    }
 }
