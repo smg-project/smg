@@ -1,4 +1,11 @@
-use super::{Named, Owed, Placement, SendOwed};
+use super::{Encoders, Named, Owed, Placement, SendOwed};
+
+/// Recycling rooms keeps both `Encoders` and `Placement` at their existing sizes.
+#[test]
+fn recycling_rooms_keeps_placement_and_encoders_at_their_sizes() {
+    assert_eq!(size_of::<Encoders>(), size_of::<usize>());
+    assert_eq!(size_of::<Placement<'static>>(), 104);
+}
 
 /// The room behind a placement's one pointer holds an encode request's
 /// encoders and the send a placement owes under no lease, in 88 bytes at

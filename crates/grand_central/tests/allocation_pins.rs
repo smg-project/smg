@@ -1194,8 +1194,9 @@ mod in_process {
     /// the limit to the chosen worker before measuring so its send buffer has finished growing.
     const SENDS_KEPT: usize = 8_192;
 
-    /// One allocation for the send held by `tracking::Encoders` without a lease, as for a guard.
-    const OWED_SEND: usize = 1;
+    /// Unleased owed sends recycle their room behind `tracking::Encoders`, so steady-state
+    /// decisions allocate nothing.
+    const OWED_SEND: usize = 0;
 
     /// These presets count dispatches but require no other lease events. The placement
     /// owes its send ([`OWED_SEND`]) without holding a lease.
@@ -1230,6 +1231,132 @@ mod in_process {
         let bound = "a table's read fell into more than 64 of 256 runs";
         assert!(counted.len() >= 192, "{bound}");
         counted
+    }
+
+    /// Unleased owed sends (`SendOwed` and `PinOwed`) allocate nothing in steady state across
+    /// single-threaded reuse, concurrent in-flight bursts, and cross-thread drop handoffs.
+    #[test]
+    fn an_unleased_owed_send_allocates_nothing_across_profiles_and_threads() {
+        use std::sync::mpsc::sync_channel;
+
+        use smg_grand_central::document::MANUAL_SESSION_HEADER;
+
+        let ok = || Outcome::reported(200, TransportClass::Ok);
+        for preset in ["power_of_two", "least_load"] {
+            let document = PolicySpec::preset(preset).expect("a preset of this build");
+            let engine = engine_under(document, preset, None);
+            let list = ready_list(1);
+            let cell = ListCell::default();
+            let lent = LentList::of(&list, &cell);
+            let request = PlaceRequest::of(MODEL, WorkerLists::Single(lent));
+            for _ in 0..=SENDS_KEPT {
+                served(engine, &request, &list);
+            }
+            for _ in 0..256 {
+                let freed = frees();
+                let (_, allocations) = allocations_during(|| served(engine, &request, &list));
+                assert_eq!(
+                    (allocations, frees() - freed),
+                    (0, 0),
+                    "{preset}: steady-state owed send"
+                );
+            }
+            // Four concurrent placements on one thread overflow the thread slot into the shared pool.
+            let burst = || {
+                let mut held = [(); 4].map(|()| {
+                    let placement = engine.place(&request).expect("a worker of the list");
+                    assert!(placement.owes_events(), "{preset}: owed send");
+                    placement
+                });
+                for placement in &mut held {
+                    placement.sent(Side::Single);
+                    placement.ended(Side::Single, ok());
+                }
+            };
+            for _ in 0..4 {
+                burst();
+            }
+            for _ in 0..64 {
+                let freed = frees();
+                let ((), allocations) = allocations_during(burst);
+                assert_eq!(
+                    (allocations, frees() - freed),
+                    (0, 0),
+                    "{preset}: concurrent owed sends"
+                );
+            }
+        }
+
+        // Settled session pin followed under no lease (`Owed::Table`).
+        let manual = PolicySpec::preset("manual").expect("a preset of this build");
+        let manual = engine_under(manual, "manual", None);
+        let list = ready_list(8);
+        let cell = ListCell::default();
+        let lent = LentList::of(&list, &cell);
+        let headers = [(MANUAL_SESSION_HEADER, "pin-1")];
+        let mut keyed = PlaceRequest::of(MODEL, WorkerLists::Single(lent));
+        keyed.headers = &headers;
+        // First request claims and settles the pin.
+        let mut first = manual.place(&keyed).expect("a worker of the list");
+        first.sent(Side::Single);
+        first.ended(Side::Single, ok());
+        drop(first);
+        for _ in 0..16 {
+            let mut next = manual.place(&keyed).expect("a worker of the list");
+            assert!(next.owes_events(), "settled pin owes its send");
+            next.sent(Side::Single);
+            next.ended(Side::Single, ok());
+        }
+        for _ in 0..256 {
+            let freed = frees();
+            let ((), allocations) = allocations_during(|| {
+                let mut next = manual.place(&keyed).expect("a worker of the list");
+                assert!(next.owes_events(), "settled pin owes its send");
+                next.sent(Side::Single);
+                next.ended(Side::Single, ok());
+            });
+            assert_eq!(
+                (allocations, frees() - freed),
+                (0, 0),
+                "manual settled pin: steady-state owed send"
+            );
+        }
+
+        // Cross-thread handoff: caller places on this thread, receiver sends and drops on another.
+        let document = PolicySpec::preset("power_of_two").expect("a preset of this build");
+        let engine = engine_under(document, "power_of_two", None);
+        let list = ready_list(1);
+        let cell = ListCell::default();
+        let lent = LentList::of(&list, &cell);
+        let request = PlaceRequest::of(MODEL, WorkerLists::Single(lent));
+        for _ in 0..=SENDS_KEPT {
+            served(engine, &request, &list);
+        }
+        let (tx, rx) = sync_channel::<smg_grand_central::tracking::Placement<'static>>(4);
+        let (done_tx, done_rx) = sync_channel::<()>(4);
+        let receiver = std::thread::spawn(move || {
+            for mut placement in rx {
+                placement.sent(Side::Single);
+                placement.ended(Side::Single, ok());
+                drop(placement);
+                let _ = done_tx.send(());
+            }
+        });
+        // Warm up the receiver's thread slot so subsequent drops feed the shared pool.
+        for _ in 0..8 {
+            let placement = engine.place(&request).expect("a worker").kept();
+            tx.send(placement).expect("receiver open");
+            done_rx.recv().expect("receiver dropped");
+        }
+        for _ in 0..256 {
+            let (placement, allocations) =
+                allocations_during(|| engine.place(&request).expect("a worker").kept());
+            assert_eq!(allocations, 0, "cross-thread handoff: caller allocated");
+            tx.send(placement).expect("receiver open");
+            done_rx.recv().expect("receiver dropped");
+        }
+        drop(tx);
+        receiver.join().expect("receiver joined");
     }
 
     /// The first-attempt path under `power_of_two` frees the owed send at completion.
