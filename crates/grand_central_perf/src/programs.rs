@@ -322,13 +322,16 @@ fn staged(out: &Path) -> Result<(PathBuf, Held)> {
 fn programs_into(tree: &Path, target: Option<&Path>, table: &Table, stage: &Path) -> Result<()> {
     for (name, program) in &table.programs {
         // An explicit manifest stops Cargo searching parent folders if the tree has none.
+        // Disable incremental compilation so `[build] incremental = true` or a caller's env
+        // cannot override `[profile.bench]` and skew instruction counts.
         let mut cargo = Command::new("cargo");
         cargo
             .args(["bench", "--locked", "-p", &program.package])
             .args(["--bench", &program.bench, "--no-run"])
             .arg("--manifest-path")
             .arg(tree.join("Cargo.toml"))
-            .arg("--message-format=json-render-diagnostics");
+            .arg("--message-format=json-render-diagnostics")
+            .env("CARGO_INCREMENTAL", "0");
         if !program.features.is_empty() {
             cargo.args(["--features", &program.features.join(",")]);
         }

@@ -1804,7 +1804,7 @@ fn output_config_effort_is_rendered_as_the_reasoning_effort() {
 #[test]
 fn output_config_effort_arms_the_reasoning_parser_as_rendered() {
     use crate::routers::grpc::utils::{
-        chat_reasoning_starts_in_prefill, messages_reasoning_starts_in_prefill,
+        chat_reasoning_starts_in_rendered_prefill, messages_reasoning_starts_in_prefill,
     };
     let mut tokenizer =
         llm_tokenizer::TiktokenTokenizer::new(llm_tokenizer::TiktokenModel::Cl100kBase).unwrap();
@@ -1849,7 +1849,7 @@ fn output_config_effort_arms_the_reasoning_parser_as_rendered() {
         }))
         .unwrap();
         assert_eq!(
-            chat_reasoning_starts_in_prefill(&chat, &tokenizer),
+            chat_reasoning_starts_in_rendered_prefill(&chat, true, false, &tokenizer),
             armed,
             "chat {effort}"
         );
