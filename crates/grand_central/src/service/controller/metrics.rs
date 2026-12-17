@@ -291,8 +291,10 @@ struct RankAggregate {
     running: f64,
     waiting: f64,
     token_usage: f64,
+    weighted_usage: f64,
     cache_hit_rate: f64,
     kv_capacity_tokens: i64,
+    sized_rows: u32,
     rows: u32,
 }
 
@@ -358,6 +360,8 @@ impl HeldLoads {
                 agg.cache_hit_rate += row.cache_hit_rate;
                 if row.max_total_num_tokens > 0 {
                     agg.kv_capacity_tokens += i64::from(row.max_total_num_tokens);
+                    agg.weighted_usage += row.token_usage * f64::from(row.max_total_num_tokens);
+                    agg.sized_rows += 1;
                 }
                 agg.rows += 1;
             }
@@ -373,9 +377,18 @@ impl HeldLoads {
                 Label::from_static_parts("role", registered_engine_role(*worker.worker_type()));
             for (rank, agg) in ranks {
                 let rank = Label::new("dp_rank", Arc::<str>::from(rank.to_string()));
-                let rows = f64::from(agg.rows);
-                let token_usage = agg.token_usage / rows;
-                let cache_hit_rate = agg.cache_hit_rate / rows;
+                let all_sized = agg.sized_rows == agg.rows;
+                let (token_usage, cache_hit_rate) = if agg.rows == 1 {
+                    (agg.token_usage, agg.cache_hit_rate)
+                } else {
+                    let rows = f64::from(agg.rows);
+                    let usage = if all_sized {
+                        agg.weighted_usage / agg.kv_capacity_tokens as f64
+                    } else {
+                        agg.token_usage / rows
+                    };
+                    (usage, agg.cache_hit_rate / rows)
+                };
                 for model in &models {
                     let labels = vec![address.clone(), model.clone(), rank.clone(), role.clone()];
                     sample(
@@ -394,7 +407,7 @@ impl HeldLoads {
                         Key::from_parts(ENGINE_CACHE_HIT_RATE, labels.clone()),
                         cache_hit_rate,
                     );
-                    if agg.kv_capacity_tokens > 0 {
+                    if all_sized {
                         sample(
                             Key::from_parts(ENGINE_KV_CAPACITY_TOKENS, labels),
                             agg.kv_capacity_tokens as f64,

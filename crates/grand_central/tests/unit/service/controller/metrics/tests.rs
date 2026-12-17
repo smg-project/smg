@@ -1624,7 +1624,7 @@ mod worker_loads {
         ];
         let mut expected = Vec::new();
         for model in ["m", "n"] {
-            expected.extend(rank_series(gateway, model, 0, 12, 41, 0.5, 0.75));
+            expected.extend(rank_series(gateway, model, 0, 12, 41, 0.625, 0.75));
             expected.push(format!(
                 r#"smg_engine_kv_capacity_tokens{{worker="{gateway}",model="{model}",dp_rank="0",role="null"}} 4000"#
             ));
@@ -1670,6 +1670,52 @@ mod worker_loads {
                 r#"smg_workers_overloaded{model="m"} 0"#,
                 r#"smg_workers_overloaded{model="n"} 0"#,
             ]
+        );
+    }
+
+    #[test]
+    fn a_gateways_rank_without_full_capacity_averages_usage_and_omits_capacity() {
+        let registry = Arc::new(WorkerRegistry::<Members>::new());
+        let gateway = "http://gateway:1";
+        registry
+            .register(worker(gateway, WorkerType::Regular, &["m"]))
+            .expect("gateway registration");
+        let response = WorkerLoadResponse {
+            dp_rank_count: 2,
+            loads: vec![
+                SchedulerLoadSnapshot {
+                    worker: Some("http://a:1".to_owned()),
+                    dp_rank: 0,
+                    num_running_reqs: 3,
+                    num_waiting_reqs: 1,
+                    token_usage: 0.25,
+                    cache_hit_rate: 0.5,
+                    max_total_num_tokens: 1000,
+                    ..Default::default()
+                },
+                SchedulerLoadSnapshot {
+                    worker: Some("http://b:1".to_owned()),
+                    dp_rank: 0,
+                    num_running_reqs: 9,
+                    num_waiting_reqs: 40,
+                    token_usage: 0.75,
+                    cache_hit_rate: 1.0,
+                    max_total_num_tokens: 0,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let loads = snapshot(&registry, vec![(gateway.to_owned(), response)]);
+        let metrics = metrics_for(&registry, loads);
+        let mut expected = Vec::from(rank_series(gateway, "m", 0, 12, 41, 0.5, 0.75));
+        expected.push(r#"smg_workers_overloaded{model="m"} 0"#.to_owned());
+        expected.sort_unstable();
+        let rendered = scrape(&metrics);
+        assert_eq!(samples(&rendered), expected);
+        assert!(
+            !rendered.contains(ENGINE_KV_CAPACITY_TOKENS),
+            "partial capacity must not be exported:\n{rendered}"
         );
     }
 
