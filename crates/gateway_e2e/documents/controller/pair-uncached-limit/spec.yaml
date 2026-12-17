@@ -1,0 +1,24 @@
+apiVersion: smg.policy/v1
+tenants:
+  "*": { max_priority: 200 }
+profiles:
+  p: { filter: [healthy], pick: round-robin }
+  d: { filter: [healthy], pick: round-robin }
+admissions:
+  pair:
+    load_limits:
+      prefill:
+        - limit: 1000
+          metrics:
+            - name: sent.uncached_tokens
+    scheduler:
+      mode: enforce
+      retry_after_s: { min: 1, max: 5 }
+      queues:
+        - size: 8
+          timeout_ms: 5000
+bindings:
+  - match: { model: "*" }
+    plan: pd-pair
+    profile: { prefill: p, decode: d }
+    admission: pair
