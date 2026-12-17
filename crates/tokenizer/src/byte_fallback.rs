@@ -178,6 +178,10 @@ pub(crate) struct PieceTable {
     /// an empty vs non-empty window prefix changes whether
     /// `step_decode_lenient_into` advances past the empty piece.
     has_empty_piece: bool,
+    /// Whether any non-special id classified as non-byte here is classified as
+    /// a byte by `HuggingFaceTokenizer`'s forward `<0xHH>` lookup (e.g., a
+    /// WordLevel vocabulary mapping both `"x"` and `"<0x41>"` to one id).
+    has_byte_alias: bool,
 }
 
 const WORD_MARKER: char = '\u{2581}';
@@ -318,6 +322,17 @@ impl PieceTable {
             !entries.iter().any(|entry| entry.is_overflow()),
             "overflow table emptiness must match presence of *_OVERFLOW entries"
         );
+        let mut has_byte_alias = false;
+        for &h in b"0123456789abcdefABCDEF+" {
+            for &l in b"0123456789abcdefABCDEF+" {
+                let b = [b'<', b'0', b'x', h, l, b'>'];
+                let s = std::str::from_utf8(&b).unwrap_or("");
+                if let Some(id) = byte_token(s).and_then(|_| tokenizer.token_to_id(s)) {
+                    let e = entries.get(id as usize);
+                    has_byte_alias |= e.is_some_and(|e| e.flag() != BYTE && !e.is_special());
+                }
+            }
+        }
         Some(Arc::new(Self {
             entries,
             text,
@@ -325,6 +340,7 @@ impl PieceTable {
             strips_leading_space,
             has_special_byte,
             has_empty_piece,
+            has_byte_alias,
         }))
     }
 
@@ -503,7 +519,7 @@ impl PieceTable {
     /// `main` by construction); none of the 16 real model vocabularies has one.
     #[inline]
     pub(crate) const fn supports_direct_stream(&self) -> bool {
-        !self.has_empty_piece && !self.has_special_byte
+        !self.has_empty_piece && !self.has_special_byte && !self.has_byte_alias
     }
 
     /// Last non-skipped token in `ids` when it is a packed plain piece within
@@ -743,25 +759,20 @@ impl ByteFallbackStream {
         }
 
         let w = self.window.get_or_insert_with(Box::default);
-        let step = self.tokenizer.decode_step_into(
-            token_id,
-            &mut w.token_ids,
-            &mut w.cached_prefix,
-            &mut w.prefix_index,
-            skip,
-            self.eager_stop_matching,
-            out,
-        )?;
+        let (ids, pfx, idx) = (&mut w.token_ids, &mut w.cached_prefix, &mut w.prefix_index);
+        let eager = self.eager_stop_matching;
+        let step = self
+            .tokenizer
+            .decode_step_into(token_id, ids, pfx, idx, skip, eager, out)?;
         self.mismatches += u32::from(step.prefix_mismatch);
         if w.prefix_index == w.token_ids.len()
             && !w.cached_prefix.is_empty()
             && !w.cached_prefix.ends_with('\u{FFFD}')
         {
             let limit = active_plain_limit(skip);
-            if let Some(&id) = w
-                .token_ids
-                .last()
-                .filter(|&&id| self.table.entry(id).flag().wrapping_sub(TEXT_PLAIN) < limit)
+            let last = w.token_ids.last().copied();
+            if let Some(id) =
+                last.filter(|&i| self.table.entry(i).flag().wrapping_sub(TEXT_PLAIN) < limit)
             {
                 (self.last_id, self.state, self.fast_limit) = (id, STREAM_FAST, limit);
                 w.clear();
@@ -1369,6 +1380,7 @@ pub(crate) mod tests {
             strips_leading_space: false,
             has_special_byte: false,
             has_empty_piece: false,
+            has_byte_alias: false,
         };
         for (id, &flag) in all_flags.iter().enumerate() {
             let expected_special = matches!(flag, SPECIAL_PLAIN | SPECIAL_ODD | SPECIAL_OVERFLOW);
@@ -2370,6 +2382,7 @@ pub(crate) mod tests {
         let table = tok.byte_fallback_pieces().expect("piece table");
         assert!(!table.has_empty_piece);
         assert!(table.has_special_byte);
+        assert!(!table.has_byte_alias);
         assert!(!table.supports_direct_stream());
 
         let direct: Arc<dyn TokenizerTrait> = Arc::new(tok);

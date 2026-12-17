@@ -76,18 +76,12 @@ fn byte_fallback_stream(
     if !table.supports_direct_stream() {
         return None;
     }
-    let tail = if seed.is_empty() {
-        None
-    } else {
-        Some(table.seeded_plain_tail(seed, skip)?)
+    let tail = match seed {
+        [] => None,
+        _ => Some(table.seeded_plain_tail(seed, skip)?),
     };
-    Some(Box::new(ByteFallbackStream::new(
-        Arc::clone(table),
-        Arc::clone(tokenizer),
-        skip,
-        eager,
-        tail,
-    )))
+    let s = ByteFallbackStream::new(table.clone(), tokenizer.clone(), skip, eager, tail);
+    Some(Box::new(s))
 }
 
 /// Maintains state for an ongoing sequence of tokens and their decoded text.
