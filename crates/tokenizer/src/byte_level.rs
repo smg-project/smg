@@ -1227,6 +1227,41 @@ impl ByteLevelIncremental {
         out.push_str(&self.table.text[span]);
     }
 
+    /// Handles a first withheld token (`fast_limit != 0`) that is not a packed
+    /// non-special `BYTES` entry (`SPECIAL_BYTES` or `OVERFLOW_*`; `TEXT` and
+    /// `SPECIAL_TEXT` already took the fast or skip road in the caller when
+    /// `fast_limit != 0`).
+    #[cold]
+    #[inline(never)]
+    fn step_first_other(&mut self, entry: Entry, out: &mut String) -> bool {
+        let flag = entry.flag();
+        let bytes = if flag == SPECIAL_BYTES {
+            &self.table.bytes[entry.span()]
+        } else if flag.wrapping_sub(TEXT) < 2 {
+            &self.table.text.as_bytes()[entry.span()]
+        } else {
+            if entry.is_text() {
+                self.push_overflow_text(entry, out);
+                return true;
+            }
+            self.table.overflow_bytes(entry)
+        };
+        let emitted = withhold_into(
+            &mut self.pending,
+            &mut self.reported,
+            self.fed,
+            || false,
+            bytes,
+            out,
+        );
+        if emitted {
+            self.fast_limit = active_limit(self.skip_special_tokens);
+        } else if !self.pending.bytes.is_empty() {
+            self.fast_limit = 0;
+        }
+        emitted
+    }
+
     /// Handles byte pieces, tokens arriving while bytes are withheld, and every
     /// `OVERFLOW_*` entry, withheld or not (none passes the `fast_limit`
     /// compare). Absent ids and skipped special tokens are filtered in the
@@ -1238,41 +1273,50 @@ impl ByteLevelIncremental {
             !entry.is_absent() && !(entry.is_special() && self.skip_special_tokens),
             "step_withheld expects an active token entry"
         );
-        let bytes = if entry.flag() == BYTES {
-            let span = entry.span();
-            let bytes = &self.table.bytes[span.clone()];
-            if self.fast_limit != 0 && span.start < self.table.incomplete_end {
-                self.pending.bytes.extend_from_slice(bytes);
-                self.fast_limit = 0;
-                return false;
+        let flag = entry.flag();
+        if self.fast_limit != 0 {
+            if flag == BYTES {
+                let span = entry.span();
+                let bytes = &self.table.bytes[span.clone()];
+                if span.start < self.table.incomplete_end {
+                    self.pending.bytes.extend_from_slice(bytes);
+                    self.fast_limit = 0;
+                    return false;
+                }
+                let emitted = withhold_into(
+                    &mut self.pending,
+                    &mut self.reported,
+                    self.fed,
+                    || false,
+                    bytes,
+                    out,
+                );
+                if !emitted && !self.pending.bytes.is_empty() {
+                    self.fast_limit = 0;
+                }
+                return emitted;
             }
-            bytes
-        } else if entry.flag().wrapping_sub(BYTES) < 4 {
-            let store = if entry.flag().wrapping_sub(TEXT) < 2 {
-                self.table.text.as_bytes()
-            } else {
-                self.table.bytes.as_slice()
-            };
-            &store[entry.span()]
+            return self.step_first_other(entry, out);
+        }
+        let bytes = if flag == BYTES {
+            &self.table.bytes[entry.span()]
+        } else if flag.wrapping_sub(TEXT) < 2 {
+            &self.table.text.as_bytes()[entry.span()]
+        } else if flag == SPECIAL_BYTES {
+            &self.table.bytes[entry.span()]
         } else {
-            if self.pending.bytes.is_empty() && entry.is_text() {
-                self.push_overflow_text(entry, out);
-                return true;
-            }
             self.table.overflow_bytes(entry)
         };
         let emitted = withhold_into(
             &mut self.pending,
             &mut self.reported,
             self.fed,
-            || self.fast_limit == 0,
+            || true,
             bytes,
             out,
         );
         if emitted {
             self.fast_limit = active_limit(self.skip_special_tokens);
-        } else if !self.pending.bytes.is_empty() {
-            self.fast_limit = 0;
         }
         emitted
     }
