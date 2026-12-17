@@ -4051,12 +4051,21 @@ impl Decoder for HuggingFaceTokenizer {
     }
 }
 
-/// What a marked render reports of how it ended, beside its text.
+/// What a marked render reports of how it ended, beside its text: one
+/// variant per renderer that renders a marked prompt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MarkedEnding {
-    /// Whether the final message was continued: the Jinja template says,
-    /// and the DeepSeek V3.2 and V4 encoders continue none.
-    Continued(bool),
+    /// The marked Jinja template: whether it continued the final message.
+    Jinja(bool),
+    /// The DeepSeek V3.2 encoder reports nothing. Its shim asks for no
+    /// continuation, and the encoder reads no `wo_eos`: it closes every
+    /// assistant message with EOS.
+    DeepseekV32,
+    /// The DeepSeek V4 encoder reports nothing. Its shim asks for no
+    /// continuation, but the encoder still leaves open a final assistant
+    /// message that carries `wo_eos` itself, which the flags do not report;
+    /// only a caller passing raw JSON can send one.
+    DeepseekV4,
     /// What the DeepSeek V4.1 encoder wrote last.
     DeepseekV41(deepseek_v41::Ending),
 }
@@ -4075,14 +4084,14 @@ impl HuggingFaceTokenizer {
             // message comes with the render.
             Renderer::Jinja if self.chat_template.marked() => self
                 .apply_jinja(Cow::Borrowed(messages), params)
-                .map(|(marked, continued)| (marked, MarkedEnding::Continued(continued))),
+                .map(|(marked, continued)| (marked, MarkedEnding::Jinja(continued))),
             Renderer::Jinja | Renderer::Glm53(_) | Renderer::Inkling2 => Err(Error::msg(
                 "the Jinja, GLM and Inkling2 renderers render no marked prompt",
             )),
             Renderer::DeepseekV32 => apply_deepseek_v32(messages, &params)
-                .map(|marked| (marked, MarkedEnding::Continued(false))),
+                .map(|marked| (marked, MarkedEnding::DeepseekV32)),
             Renderer::DeepseekV4 => apply_deepseek_v4(messages, &params)
-                .map(|marked| (marked, MarkedEnding::Continued(false))),
+                .map(|marked| (marked, MarkedEnding::DeepseekV4)),
             // The encoder says how it ended the prompt.
             Renderer::DeepseekV41(table) => apply_deepseek_v41(messages, &params, table)
                 .map(|(marked, ending)| (marked, MarkedEnding::DeepseekV41(ending))),
@@ -4104,28 +4113,27 @@ impl HuggingFaceTokenizer {
         // (`deepseek_v41::Ending`): a continuation where it left the final
         // assistant message open (`wo_eos`, which the request asks for or the
         // message carries itself), the header where the assistant header ends
-        // the prompt. V3.2 and V4 continue no message (V4 closes it with EOS).
-        // For V4 the header is read from the marked render (its encoder's
-        // final transition, after its own preprocessing); for V3.2 from the
-        // final message's role: that encoder writes the header inside every
-        // user, developer and tool-result render, before any trailing system
-        // text.
+        // the prompt. The V3.2 and V4 shims ask for no continuation, so the
+        // flags report none; V4's encoder still leaves open a final assistant
+        // message that carries `wo_eos` itself, which they do not report (only
+        // a caller passing raw JSON can send one). For V4 the header is read
+        // from the marked render (its encoder's final transition, after its
+        // own preprocessing); for V3.2 from the final message's role: that
+        // encoder writes the header inside every user, developer and
+        // tool-result render, before any trailing system text.
         let generation_prompt_unless_continued = params.generation_prompt_unless_continued();
         let (mut marked, ending) = self.render_marked(messages, params)?;
-        let continued_final_message = match ending {
-            MarkedEnding::Continued(continued) => continued,
-            MarkedEnding::DeepseekV41(ending) => ending == deepseek_v41::Ending::LeftOpen,
-        };
-        let generation_prompt = match self.renderer {
-            Renderer::DeepseekV32 => !final_message_is_assistant(messages),
-            Renderer::DeepseekV4 => ends_with_generation_header(&marked),
-            Renderer::DeepseekV41(_) => {
-                ending == MarkedEnding::DeepseekV41(deepseek_v41::Ending::AssistantHeader)
-            }
+        let (continued_final_message, generation_prompt) = match ending {
             // The template's header is the flag it rendered under.
-            Renderer::Jinja => generation_prompt_unless_continued && !continued_final_message,
-            // No marked prompt: `render_marked` refused above.
-            Renderer::Glm53(_) | Renderer::Inkling2 => false,
+            MarkedEnding::Jinja(continued) => {
+                (continued, generation_prompt_unless_continued && !continued)
+            }
+            MarkedEnding::DeepseekV32 => (false, !final_message_is_assistant(messages)),
+            MarkedEnding::DeepseekV4 => (false, ends_with_generation_header(&marked)),
+            MarkedEnding::DeepseekV41(ending) => (
+                ending == deepseek_v41::Ending::LeftOpen,
+                ending == deepseek_v41::Ending::AssistantHeader,
+            ),
         };
         if let Some(prefix) = assistant_prefix {
             // Request text: a mark a client wrote into it is no mark.
