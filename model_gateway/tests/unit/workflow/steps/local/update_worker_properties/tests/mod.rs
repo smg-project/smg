@@ -1,4 +1,5 @@
 mod label_refresh;
+mod plain_text_warning;
 
 use std::{collections::HashMap, time::Duration};
 

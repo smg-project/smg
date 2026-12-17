@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use async_trait::async_trait;
 use openai_protocol::{model_card::ModelCard, worker::MmProcessingMode};
@@ -10,11 +10,14 @@ use smg_worker::{
     },
     workflow::{require_host, WorkerKind},
 };
+use symphony::formats::{is_deepseek_v4_1_card, Table};
 use tracing::{info, warn};
 use wfaas::{StepExecutor, StepId, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
 
 use crate::{
     admin::worker_service::{control_character_refusal, logged_strings},
+    app_context::AppContext,
+    config::RouterConfig,
     routers::{
         common::snapshot::WorkerRegistry,
         grpc::{
@@ -75,11 +78,7 @@ impl StepExecutor<WorkerWorkflowData> for CheckLocalWorkerStep {
             &app_context.worker_registry,
         );
 
-        let flags = Names {
-            table: None,
-            tool: app_context.router_config.tool_call_parser.clone(),
-            reasoning: app_context.router_config.reasoning_parser.clone(),
-        };
+        let flags = parser_flags(&app_context.router_config);
         if let Some(message) = registry_reads_over_the_flags(
             &model_card,
             &config.url,
@@ -121,6 +120,7 @@ impl StepExecutor<WorkerWorkflowData> for CheckLocalWorkerStep {
             message,
         })?;
 
+        warn_if_read_as_plain_text(app_context, None, first.as_ref(), &mut HashSet::new());
         // Publish the table's counters only after the worker is registered.
         context.data.host_notes.symphony_table =
             symphony_table_of(&model_card, *connection_mode, &flags, &app_context.by_alias);
@@ -261,6 +261,108 @@ fn symphony_table_of(
         by_alias,
     };
     Some(table_label_read(&names, &card.id))
+}
+
+/// The gateway's parser flags, which name a reader for every model.
+fn parser_flags(router_config: &RouterConfig) -> Names {
+    Names {
+        table: None,
+        tool: router_config.tool_call_parser.clone(),
+        reasoning: router_config.reasoning_parser.clone(),
+    }
+}
+
+/// Logs the warnings owed where `worker`'s card is built: at its registration, at an update, and
+/// at an import from a mesh peer or a controller's list. `warned` holds the models this job has
+/// warned of, so that one job warns of each model once.
+pub(crate) fn warn_if_read_as_plain_text(
+    app_context: &AppContext,
+    replaced: Option<&dyn Worker>,
+    worker: &dyn Worker,
+    warned: &mut HashSet<String>,
+) {
+    let flags = parser_flags(&app_context.router_config);
+    for message in plain_text_warnings(replaced, worker, &flags, &app_context.by_alias, warned) {
+        warn!(worker = %worker.redacted_url(), "{message}");
+    }
+}
+
+/// One warning for each model of `worker` that `models_read_as_plain_text` holds, unless
+/// `warned` holds it or `replaced`, the worker it takes the place of, read it so too: that one
+/// was said when the replaced card was built. Each model warned of joins `warned`.
+fn plain_text_warnings(
+    replaced: Option<&dyn Worker>,
+    worker: &dyn Worker,
+    flags: &Names,
+    by_alias: &[ByAlias],
+    warned: &mut HashSet<String>,
+) -> Vec<String> {
+    let said_before: HashSet<String> = replaced
+        .map(|replaced| models_read_as_plain_text(replaced, flags, by_alias))
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    models_read_as_plain_text(worker, flags, by_alias)
+        .into_iter()
+        .filter(|model| !said_before.contains(model) && warned.insert(model.clone()))
+        .map(|model| {
+            // The gateway's parser flags are not offered: behind a worker label naming a parser
+            // the gateway does not know, they read after the registry, which may list the name
+            // with the plain table.
+            format!(
+                "model '{model}' is a DeepSeek-V4.1 checkpoint on a worker whose labels name no \
+                 parser the gateway knows, under a name the gateway reads with the plain table: \
+                 unless another worker of the model carries tool_parser or reasoning_parser \
+                 labels, its thinking and the tool calls no tool_choice forces arrive as plain \
+                 text, unparsed. Serve it under a name listed for DeepSeek-V4.1, or set this \
+                 worker's tool_parser and reasoning_parser labels to '{name}'.",
+                name = Table::DeepSeekV4_1.name(),
+            )
+        })
+        .collect()
+}
+
+/// The models of a gRPC or ZMQ `worker` whose card `reads_as_plain_text`, each card read once;
+/// none of an HTTP worker, whose output the gateway does not read.
+fn models_read_as_plain_text(
+    worker: &dyn Worker,
+    flags: &Names,
+    by_alias: &[ByAlias],
+) -> Vec<String> {
+    let mut models = Vec::new();
+    if *worker.connection_mode() != ConnectionMode::Http {
+        worker.any_model(&mut |card| {
+            if reads_as_plain_text(card, flags, by_alias) {
+                models.push(card.id.clone());
+            }
+            false
+        });
+    }
+    models
+}
+
+/// Whether `card` names a DeepSeek-V4.1 checkpoint read with the plain table that no parser name
+/// set for it asks for: a name no table answers to, which an import may carry unchecked, asks for
+/// none. Labels on the model's other workers are left out, since they may leave or change with
+/// nothing checked then.
+fn reads_as_plain_text(card: &ModelCard, flags: &Names, by_alias: &[ByAlias]) -> bool {
+    if !is_deepseek_v4_1_card(&card.architectures, card.hf_model_type.as_deref()) {
+        return false;
+    }
+    let names = ModelNames {
+        labels: card_names(card),
+        flags,
+        by_alias,
+    };
+    let asks_for_plain = |names: &Names| {
+        [&names.tool, &names.reasoning]
+            .into_iter()
+            .flatten()
+            .any(|name| Table::named(name) == Some(Table::Plain))
+    };
+    table_label_read(&names, &card.id) == Table::Plain.name()
+        && !asks_for_plain(&names.labels)
+        && !asks_for_plain(flags)
 }
 
 /// Without a card mark or worker selector, gateway flags precede the registry unless

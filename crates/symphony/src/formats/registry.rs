@@ -217,6 +217,19 @@ impl Marks {
     }
 }
 
+/// What a DeepSeek-V4.1 checkpoint's configuration says of it; its table's row holds none of it.
+const DEEPSEEK_V4_1: Marks = Marks {
+    architectures: &["DeepseekV41ForCausalLM"],
+    model_types: &["deepseek_v41"],
+    id_part: None,
+};
+
+/// Whether a card's `architectures` or `model_type` say a DeepSeek-V4.1 checkpoint; no table
+/// is chosen by it ([`table_for_card`]).
+pub fn is_deepseek_v4_1_card<A: AsRef<str>>(architectures: &[A], model_type: Option<&str>) -> bool {
+    DEEPSEEK_V4_1.mark(architectures, model_type, "")
+}
+
 /// Whether `text` holds `part` in any ASCII case, without an allocation; no text holds an empty
 /// part.
 fn holds(text: &str, part: &str) -> bool {
