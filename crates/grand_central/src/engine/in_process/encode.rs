@@ -124,6 +124,12 @@ pub struct EncodeLists<'a> {
     /// The encode class each prefill names, by its place in the prefill list
     /// ([`EncodeClasses::prefill_class`](crate::engine::EncodeClasses::prefill_class)).
     pub prefill_classes: &'a [u32],
+    /// Whether any encoder in [`Self::facts`] uses
+    /// [`EncodeHandoff::PreparedInput`](crate::store::EncodeHandoff::PreparedInput).
+    /// `true` is always safe; `false` is valid only where no encoder in [`Self::facts`] uses
+    /// prepared input. [`Self::of`] starts at `true` so callers that omit it still read encoder
+    /// counts.
+    pub prepared_input: bool,
 }
 
 impl<'a> EncodeLists<'a> {
@@ -150,6 +156,7 @@ impl<'a> EncodeLists<'a> {
             encoders_held: &[],
             facts,
             prefill_classes,
+            prepared_input: true,
         }
     }
 
@@ -530,14 +537,12 @@ impl EncodeLists<'_> {
             // The word the lists were asked under is kept for the encoders, which are written
             // behind the host's admission.
             let mut asked_under = 0;
-            let prepared =
-                |of: &EncoderFacts| of.handoff == crate::store::EncodeHandoff::PreparedInput;
             // Rows are filled with no read of a worker object where all three lists stand and no
             // veto is stated, except for a request the pass may spread (several items, a
             // prepared-input encoder): the spread reads each encoder's count, which such rows lack.
             let live = live.rested_where(stands, |word| {
                 asked_under = word;
-                (items.keys.len() < 2 || !self.facts.iter().any(prepared))
+                (items.keys.len() < 2 || !self.prepared_input)
                     && pair.prefill_stalled.is_empty()
                     && pair.decode_stalled.is_empty()
                     && self.encoders_stalled.is_empty()

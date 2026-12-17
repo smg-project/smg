@@ -1719,10 +1719,28 @@ pub(crate) fn filter_chat_request_by_tool_choice(
 /// Responses API keeps withholding the request's function tools under `none`
 /// (`regular::responses::conversions::chat_tools`, for its replayed tool-loop
 /// histories), so the same request renders a different prompt through it: a
-/// divergence kept until that API's rule is decided on its own.
+/// divergence kept until that API's rule is decided on its own. A model whose
+/// contract fixes its prompt's tools renders those instead
+/// ([`ProviderProfile::prompt_tools`]: DeepSeek's API lists only the tools the
+/// choice lets the model call).
 pub fn request_as_rendered(
     request: &ChatCompletionRequest,
 ) -> std::borrow::Cow<'_, ChatCompletionRequest> {
+    request_as_rendered_for(request, ProviderProfile::for_model(&request.model))
+}
+
+/// [`request_as_rendered`] under `provider`, the model's profile the caller
+/// derived already.
+pub(crate) fn request_as_rendered_for(
+    request: &ChatCompletionRequest,
+    provider: ProviderProfile,
+) -> std::borrow::Cow<'_, ChatCompletionRequest> {
+    let declared = request.tools.as_deref().unwrap_or_default();
+    if let Some(listed) = provider.prompt_tools(declared, request.tool_choice.as_ref()) {
+        let mut rendered = request.clone();
+        rendered.tools = (!listed.is_empty()).then(|| listed.into());
+        return std::borrow::Cow::Owned(rendered);
+    }
     match request.tool_choice {
         Some(ToolChoice::Function { .. }) => std::borrow::Cow::Borrowed(request),
         _ => filter_chat_request_by_tool_choice(request),
@@ -2156,7 +2174,7 @@ where
                 panicked_on_pool(&failed).to_owned(),
             )),
             _ => {
-                *rendered = request_as_rendered(request);
+                *rendered = request_as_rendered_for(request, provider);
                 render_or_prepare_chat(
                     rendered,
                     &**tokenizer,
