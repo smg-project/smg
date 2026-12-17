@@ -7256,11 +7256,11 @@ fn a_request_the_engine_places_observes_its_match_ratio() {
         let (went_back, cache_aware) = observed(cache_aware, inputs);
         assert!(went_back, "the prompt's next request goes to its worker");
         for series in [
-            "smg_cache_aware_match_ratio_bucket{le=\"0\"} 1",
-            "smg_cache_aware_match_ratio_bucket{le=\"0.9\"} 1",
-            "smg_cache_aware_match_ratio_bucket{le=\"1\"} 2",
-            "smg_cache_aware_match_ratio_sum 1",
-            "smg_cache_aware_match_ratio_count 2",
+            "smg_cache_aware_match_ratio_bucket{selection=\"engine\",le=\"0\"} 1",
+            "smg_cache_aware_match_ratio_bucket{selection=\"engine\",le=\"0.9\"} 1",
+            "smg_cache_aware_match_ratio_bucket{selection=\"engine\",le=\"1\"} 2",
+            "smg_cache_aware_match_ratio_sum{selection=\"engine\"} 1",
+            "smg_cache_aware_match_ratio_count{selection=\"engine\"} 2",
         ] {
             assert!(
                 cache_aware.iter().any(|line| line == series),
@@ -7342,11 +7342,11 @@ fn a_pair_the_engine_places_observes_its_prefills_match_ratio_once() {
     let (went_back, both) = observed("cache_aware", "cache_aware");
     assert!(went_back, "the prompt's next pair goes to its prefill");
     for series in [
-        "smg_cache_aware_match_ratio_bucket{le=\"0\"} 1",
-        "smg_cache_aware_match_ratio_bucket{le=\"0.9\"} 1",
-        "smg_cache_aware_match_ratio_bucket{le=\"1\"} 2",
-        "smg_cache_aware_match_ratio_sum 1",
-        "smg_cache_aware_match_ratio_count 2",
+        "smg_cache_aware_match_ratio_bucket{selection=\"engine\",le=\"0\"} 1",
+        "smg_cache_aware_match_ratio_bucket{selection=\"engine\",le=\"0.9\"} 1",
+        "smg_cache_aware_match_ratio_bucket{selection=\"engine\",le=\"1\"} 2",
+        "smg_cache_aware_match_ratio_sum{selection=\"engine\"} 1",
+        "smg_cache_aware_match_ratio_count{selection=\"engine\"} 2",
     ] {
         assert!(
             both.iter().any(|line| line == series),

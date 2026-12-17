@@ -1,0 +1,51 @@
+shows: Under count-first over least-load, with no request in flight, every request follows a queue that moves from one worker to the other.
+
+gateway:
+  # One runtime thread: no scrape or pick runs between the engine's restating
+  # of the load limit and its storing of the loads that placement reads.
+  args: [--runtime-worker-threads, "1"]
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  - send: { as: prime, count: 2, headers: { x-setup: "on" } }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: setup }, is: 2 }
+  # A queue of a million tokens on `a` outweighs the 20 sends at 1,024 tokens
+  # each. `2 - 4/128` holds once the engine has read both reports: an older
+  # report counts at most the one prime in flight, so no mix with it does.
+  - state_load: { worker: a, load: { num_running_reqs: 2, num_waiting_reqs: 1, num_waiting_uncached_tokens: 1000000 } }
+  - state_load: { worker: b, load: { num_running_reqs: 2, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0 } }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers{admission="setup"} - smg_policy_admission_load_limit_use_ratio
+        labels: { admission: setup }
+        is: 1.96875
+  - send: { as: a-queued, count: 20 }
+  # The queue moves to `b`; running count 3 on each yields `2 - 6/128`.
+  - state_load: { worker: a, load: { num_running_reqs: 3, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0 } }
+  - state_load: { worker: b, load: { num_running_reqs: 3, num_waiting_reqs: 1, num_waiting_uncached_tokens: 1000000 } }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers{admission="setup"} - smg_policy_admission_load_limit_use_ratio
+        labels: { admission: setup }
+        is: 1.953125
+  - send: { as: b-queued, count: 20 }
+
+expect:
+  - answers: { of: prime, status: 200, worker: { a: 1, b: 1 } }
+  - answers:
+      of: a-queued
+      status: 200
+      worker: { b: 20 }
+  - answers:
+      of: b-queued
+      status: 200
+      worker: { a: 20 }
+  - received: { a: 21, b: 21 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: follow }
+      is: 40
