@@ -17,7 +17,7 @@ use tracing::{error, info, warn};
 use super::port::{BatchFacts, BatchOutcome, KvEventSink, ResyncReason, SnapshotChunk};
 use crate::{
     common_proto::{kv_cache_event, EngineLoad, KvEventBatch, KvSnapshotChunk},
-    connection::engine::{EngineConnection, LoadRecordStream},
+    connection::engine::{EngineConnection, LoadObservationStream},
     health::liveness,
     identity::{basic::Worker, endpoint::Endpoint},
     load::monitor::WorkerMonitor,
@@ -61,6 +61,19 @@ pub trait PushedLoadSink: Send + Sync {
         record: &EngineLoad,
         received_at: Instant,
     );
+
+    /// A native cache may know the exact sample time separately from
+    /// stream delivery. Other sinks can keep using the record's age.
+    fn push_observation(
+        self: Arc<Self>,
+        worker: &Arc<dyn Worker>,
+        dp_rank: i32,
+        record: &EngineLoad,
+        received_at: Instant,
+        _observed_at: Instant,
+    ) {
+        self.push_load(worker, dp_rank, record, received_at);
+    }
 }
 
 impl<G: Generation> PushedLoadSink for WorkerMonitor<G> {
@@ -72,6 +85,17 @@ impl<G: Generation> PushedLoadSink for WorkerMonitor<G> {
         received_at: Instant,
     ) {
         self.apply_pushed_load(worker, dp_rank, record, received_at);
+    }
+
+    fn push_observation(
+        self: Arc<Self>,
+        worker: &Arc<dyn Worker>,
+        dp_rank: i32,
+        record: &EngineLoad,
+        received_at: Instant,
+        observed_at: Instant,
+    ) {
+        self.apply_load_observation(worker, dp_rank, record, received_at, Some(observed_at));
     }
 }
 
@@ -192,7 +216,7 @@ enum Round {
 /// How a subscribe call under its deadline came out.
 enum Subscribed {
     /// The server answered with a stream.
-    Stream(LoadRecordStream),
+    Stream(LoadObservationStream),
     /// The server refused, or did not answer within the deadline.
     Refused(tonic::Status),
     /// The worker was heard from on another path while the call hung; a
@@ -328,15 +352,23 @@ async fn subscribe_with_deadline(
     shutdown_rx: &mut oneshot::Receiver<()>,
     deadline: Duration,
 ) -> Subscribed {
-    let call = async {
-        match kind {
-            SubscriptionKind::Events => backend_client
-                .subscribe_kv_events(start_seq)
-                .await
-                .map(|stream| Box::pin(stream) as LoadRecordStream),
-            SubscriptionKind::Loads => backend_client.subscribe_load_records_for(dp_rank).await,
-        }
-    };
+    let call =
+        async {
+            match kind {
+                SubscriptionKind::Events => backend_client
+                    .subscribe_kv_events(start_seq)
+                    .await
+                    .map(|stream| {
+                        use futures::TryStreamExt;
+                        Box::pin(stream.map_ok(|batch| (batch, None))) as LoadObservationStream
+                    }),
+                SubscriptionKind::Loads => {
+                    backend_client
+                        .subscribe_load_observations_for(dp_rank)
+                        .await
+                }
+            }
+        };
     tokio::select! {
         attempt = tokio::time::timeout(deadline, call) => match attempt {
             Ok(Ok(stream)) => Subscribed::Stream(stream),
@@ -714,6 +746,7 @@ impl Rounds {
         sub: &WorkerSubscription<'_, S>,
         batch: &KvEventBatch,
         load: &EngineLoad,
+        observed_at: Option<Instant>,
     ) {
         let dp_rank = batch.dp_rank.unwrap_or(0);
         if dp_rank < 0
@@ -726,7 +759,12 @@ impl Rounds {
         }
         liveness::on_contact(sub.worker);
         if let Some(sink) = sub.load_sink.and_then(Weak::upgrade) {
-            sink.push_load(sub.worker, dp_rank, load, Instant::now());
+            let now = Instant::now();
+            if let Some(at) = observed_at {
+                sink.push_observation(sub.worker, dp_rank, load, now, at);
+            } else {
+                sink.push_load(sub.worker, dp_rank, load, now);
+            }
         }
     }
 
@@ -739,13 +777,14 @@ impl Rounds {
     /// The worker's removal ends the stream at once.
     async fn drain_stream<S: KvEventSink<Batch = KvEventBatch>>(
         sub: &WorkerSubscription<'_, S>,
-        stream: impl futures::Stream<Item = Result<KvEventBatch, tonic::Status>> + Unpin,
+        stream: LoadObservationStream,
         snapshot: &mut Option<SnapshotProgress>,
         shutdown_rx: &mut oneshot::Receiver<()>,
     ) -> Drained {
         let mut applied = false;
-        let on_load =
-            |batch: &KvEventBatch, load: &EngineLoad| Self::forward_record(sub, batch, load);
+        let on_load = |batch: &KvEventBatch, load: &EngineLoad, at| {
+            Self::forward_record(sub, batch, load, at);
+        };
         let result = match sub.role {
             Role::Index { sink, id } => {
                 let on_batch = || {
@@ -775,10 +814,10 @@ impl Rounds {
     /// `not_indexed`. Nothing is admitted and no gap is looked for: the
     /// stream has no cursor.
     async fn process_records(
-        mut stream: impl futures::Stream<Item = Result<KvEventBatch, tonic::Status>> + Unpin,
+        mut stream: LoadObservationStream,
         worker_url: &str,
         mut on_batch: impl FnMut(&KvEventBatch),
-        mut on_load: impl FnMut(&KvEventBatch, &EngineLoad),
+        mut on_load: impl FnMut(&KvEventBatch, &EngineLoad, Option<Instant>),
     ) -> StreamResult {
         use futures::StreamExt;
 
@@ -786,13 +825,13 @@ impl Rounds {
         // of the runtime does: a stream whose batches stand ready gives its
         // thread back when the budget is spent.
         while let Some(result) = cooperative(stream.next()).await {
-            let batch = match result {
+            let (batch, observed_at) = match result {
                 Ok(batch) => batch,
                 Err(e) => return StreamResult::Error(e),
             };
             on_batch(&batch);
             if let Some(load) = &batch.load {
-                on_load(&batch, load);
+                on_load(&batch, load, observed_at);
             }
             let disposition = if Self::is_load_only(&batch) {
                 "load_only"
@@ -812,13 +851,13 @@ impl Rounds {
     /// is said to the operator. A batch the sink took is `on_batch`'s;
     /// a gap ends the stream, for a replay.
     async fn process_stream<S: KvEventSink<Batch = KvEventBatch>>(
-        mut stream: impl futures::Stream<Item = Result<KvEventBatch, tonic::Status>> + Unpin,
+        mut stream: LoadObservationStream,
         worker_url: &str,
         sink: &S,
         id: S::Id,
         snapshot: &mut Option<SnapshotProgress>,
         mut on_batch: impl FnMut(),
-        mut on_load: impl FnMut(&KvEventBatch, &EngineLoad),
+        mut on_load: impl FnMut(&KvEventBatch, &EngineLoad, Option<Instant>),
     ) -> StreamResult {
         use futures::StreamExt;
 
@@ -827,12 +866,12 @@ impl Rounds {
         // The read takes one unit of the task's budget, as in
         // `process_records`.
         while let Some(result) = cooperative(stream.next()).await {
-            let batch = match result {
+            let (batch, observed_at) = match result {
                 Ok(batch) => batch,
                 Err(e) => return StreamResult::Error(e),
             };
             if let Some(load) = &batch.load {
-                on_load(&batch, load);
+                on_load(&batch, load, observed_at);
                 if Self::is_load_only(&batch) {
                     Metrics::record_kv_event_batch(worker_url, "load_only");
                     continue;
@@ -2151,7 +2190,7 @@ mod tests {
     }
 
     /// The event stream `client` answers a subscription with.
-    async fn event_stream(client: &ScriptedEngine) -> LoadRecordStream {
+    async fn event_stream(client: &ScriptedEngine) -> LoadObservationStream {
         let (_leave, mut leaving) = oneshot::channel::<()>();
         let Subscribed::Stream(stream) = subscribe_with_deadline(
             client,
@@ -2231,7 +2270,7 @@ mod tests {
                 reason = "the case awaits the task to its end"
             )]
             let drain = tokio::spawn(async move {
-                Rounds::process_stream(stream, URL, &sink, 7, &mut None, || {}, |_, _| {}).await
+                Rounds::process_stream(stream, URL, &sink, 7, &mut None, || {}, |_, _, _| {}).await
             });
             assert!(
                 matches!(drain.await, Ok(StreamResult::Ended)),
@@ -2254,7 +2293,7 @@ mod tests {
         let stream = event_stream(&client).await;
         let sink = Said::default();
         let ended =
-            Rounds::process_stream(stream, URL, &sink, 7, &mut None, || {}, |_, _| {}).await;
+            Rounds::process_stream(stream, URL, &sink, 7, &mut None, || {}, |_, _, _| {}).await;
         assert!(matches!(ended, StreamResult::Ended), "the stream ends");
         assert_eq!(sink.calls(), ["admit 7 rank 0 seq 1"]);
     }
@@ -2431,7 +2470,7 @@ mod tests {
                             7,
                             &mut snapshot,
                             || taken.set(taken.get() + 1),
-                            |_, _| {},
+                            |_, _, _| {},
                         );
                         most_in_a_poll(drain, &taken).await
                     }
@@ -2440,7 +2479,7 @@ mod tests {
                             stream,
                             URL,
                             |_| taken.set(taken.get() + 1),
-                            |_, _| {},
+                            |_, _, _| {},
                         );
                         most_in_a_poll(drain, &taken).await
                     }

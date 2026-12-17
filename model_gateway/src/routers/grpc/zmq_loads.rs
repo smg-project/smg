@@ -5,7 +5,7 @@ use std::{collections::VecDeque, time::Instant};
 use engine_zmq_client::protocol::EngineLoad as NativeLoad;
 use futures::stream;
 use smg_grpc_client::common_proto::{EngineLoad, KvEventBatch};
-use smg_worker::connection::engine::LoadRecordStream;
+use smg_worker::connection::engine::LoadObservationStream;
 use tokio::sync::watch;
 use tonic::Status;
 
@@ -33,7 +33,7 @@ pub(super) fn ensure_alive(client: &ZmqEngineClient) -> Result<(), Status> {
 }
 
 impl ZmqLoads {
-    async fn next(&mut self) -> Result<KvEventBatch, Status> {
+    async fn next(&mut self) -> Result<(KvEventBatch, Option<Instant>), Status> {
         loop {
             // Mark the version before checking liveness so a concurrent
             // shutdown wakes changed(). Only consume updates for a new scan.
@@ -43,7 +43,7 @@ impl ZmqLoads {
             ensure_alive(&self.client)?;
             if let Some((rank, load, received_at)) = self.pending.pop_front() {
                 self.sample += 1;
-                return Ok(KvEventBatch {
+                let batch = KvEventBatch {
                     sequence_number: 0,
                     timestamp: chrono::Utc::now().timestamp_millis() as f64 / 1000.0,
                     dp_rank: Some(rank),
@@ -75,7 +75,8 @@ impl ZmqLoads {
                         ..Default::default()
                     }),
                     ..Default::default()
-                });
+                };
+                return Ok((batch, Some(received_at)));
             }
             for (slot, &(rank, index)) in self.ranks.iter().enumerate() {
                 let Some((load, received_at)) = self.client.engine_load_observation(index) else {
@@ -97,7 +98,7 @@ impl ZmqLoads {
 pub(super) fn records(
     client: &ZmqEngineClient,
     dp_rank: Option<usize>,
-) -> Result<LoadRecordStream, Status> {
+) -> Result<LoadObservationStream, Status> {
     ensure_alive(client)?;
     if !client.has_load_heartbeat() {
         return Err(Status::unimplemented(
