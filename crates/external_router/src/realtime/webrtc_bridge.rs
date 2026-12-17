@@ -1,9 +1,7 @@
-//! WebRTC-to-WebRTC relay bridge.
+//! WebRTC-to-WebRTC relay bridge, the counterpart of [`super::proxy`] for WebSocket.
 //!
-//! Analogous to [`super::proxy`] for WebSocket, this module implements a
-//! bidirectional bridge between a client-facing and an upstream-facing WebRTC
-//! peer connection.  SMG terminates both connections and relays data-channel
-//! messages plus audio RTP packets, giving it full visibility into the traffic.
+//! SMG terminates the client-facing and the upstream-facing peer connection and relays
+//! data-channel messages and audio RTP packets between them.
 
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -26,56 +24,38 @@ use tracing::{debug, info, trace, warn};
 use super::registry::{ConnectionState, RealtimeRegistry};
 use crate::upstream_body;
 
-// ---------------------------------------------------------------------------
-// Termination policy
-// ---------------------------------------------------------------------------
-
-/// Tear down a bridge that has received no peer traffic for this long. A live
-/// call carries constant RTP plus ICE/DTLS keepalives, so total silence this
-/// long means the peer vanished without a graceful close (network drop, crash).
-/// This is the backstop for the case `Event::Closed` never arrives — without it
-/// the relay task, its two UDP sockets, both `Rtc` states, the registry entry,
-/// and the worker-load guard would leak until process restart.
+/// Tear down a bridge with no peer traffic for this long. A live call carries constant RTP and
+/// ICE/DTLS keepalives, so this much silence means the peer vanished without `Event::Closed`;
+/// without the backstop the relay task, sockets, registry entry and load guard leak.
 const BRIDGE_MAX_IDLE: Duration = Duration::from_secs(60);
 
-/// Absolute cap on a single bridged call — a final backstop against any leak,
-/// generous enough not to cut off a legitimately long realtime session.
+/// Absolute cap on a single bridged call: a final backstop against any leak, long enough for a
+/// legitimate realtime session.
 const BRIDGE_MAX_SESSION: Duration = Duration::from_secs(4 * 60 * 60);
 
-/// Whether the relay should terminate on its idle / max-duration backstop.
-/// Pure and side-effect-free for testability.
+/// Whether the relay should terminate on its idle / max-duration backstop. Pure.
 fn bridge_should_time_out(session_elapsed: Duration, idle_elapsed: Duration) -> bool {
     session_elapsed > BRIDGE_MAX_SESSION || idle_elapsed > BRIDGE_MAX_IDLE
 }
 
-/// Classify a bridge's terminal outcome. `true` = success (client hangup,
-/// cancellation, or max-session with both peers healthy); `false` = worker
-/// failure (upstream died, or timed out silently, while the client was still
-/// connected — recorded as a 502). Pure and side-effect-free for testability.
+/// Classify a bridge's terminal outcome. `true` = success (client hangup, cancellation, or
+/// max-session with both peers healthy); `false` = worker failure (upstream died, or timed out
+/// silently, while the client was still connected; recorded as a 502). Pure.
 fn bridge_ended_successfully(
     cancelled: bool,
     upstream_timed_out: bool,
     client_alive: bool,
     upstream_alive: bool,
 ) -> bool {
-    // Failure only when the upstream failed (died or timed out silently) *while
-    // the client was still connected*. A client that hung up first is always a
-    // success, even if the upstream had also gone idle by then.
+    // A client that hung up first is a success, even if the upstream had also gone idle by then.
     cancelled || !client_alive || (!upstream_timed_out && upstream_alive)
 }
-
-// ---------------------------------------------------------------------------
-// Error types
-// ---------------------------------------------------------------------------
 
 /// Error returned by [`WebRtcBridge::setup`].
 #[derive(Debug)]
 pub enum BridgeSetupError {
-    /// Upstream returned a non-success HTTP status (e.g. 401, 400). Carries
-    /// the answer as read ([`upstream_body::read_error`]: bounded, the
-    /// provider's account identifiers removed, its words in the log) so the
-    /// caller answers the client under the upstream's status instead of a
-    /// 502.
+    /// Upstream returned a non-success HTTP status (e.g. 401, 400); carries the answer as read by
+    /// [`upstream_body::read_error`], so the caller answers under that status instead of a 502.
     UpstreamHttp { error: upstream_body::UpstreamError },
     /// Any other setup failure (network, SDP parsing, ICE, etc.).
     Other(anyhow::Error),
@@ -130,17 +110,13 @@ impl From<str0m::error::SdpError> for BridgeSetupError {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Public API
-// ---------------------------------------------------------------------------
-
 /// Opaque handle returned by [`WebRtcBridge::setup`] that the caller can
 /// `tokio::spawn` to run the relay loop.
 pub struct WebRtcBridge {
     client_rtc: Rtc,
     client_socket: UdpSocket,
-    /// The candidate address advertised in ICE (resolved IP + port).
-    /// Used as `destination` in `Receive::new` so str0m matches packets.
+    /// The candidate address advertised in ICE (resolved IP + port); the `destination` of
+    /// `Receive::new`, so str0m matches packets.
     client_candidate_addr: SocketAddr,
 
     upstream_rtc: Rtc,
@@ -150,13 +126,11 @@ pub struct WebRtcBridge {
 
     /// Data channel id on the *client* peer (set when ChannelOpen fires).
     client_channel: Option<ChannelId>,
-    /// Data channel id on the *upstream* peer.
-    /// Negotiated channel id, set at construction from the SDP exchange.
-    /// Present early but NOT writable until `Event::ChannelOpen` fires.
+    /// Data channel id on the *upstream* peer, negotiated at construction from the SDP exchange;
+    /// not writable until `Event::ChannelOpen` fires.
     upstream_channel: Option<ChannelId>,
-    /// `true` only after `Event::ChannelOpen` for `upstream_channel`.
-    /// Needed because `upstream_channel` is `Some` from construction,
-    /// before DTLS + SCTP complete and the channel becomes writable.
+    /// `true` only after `Event::ChannelOpen` for `upstream_channel`, which is `Some` from
+    /// construction, before DTLS + SCTP complete.
     upstream_channel_ready: bool,
 
     /// Audio mid on the *upstream* peer — used to look up a TX stream for
@@ -233,21 +207,15 @@ impl WebRtcBridge {
         model: &str,
         on_send: impl FnOnce(),
     ) -> Result<(Self, String), BridgeSetupError> {
-        // The client's certificate is checked by a sha-256 digest alone, as
-        // the upstream's is: an offer that names none fails ahead of any
-        // socket or upstream request.
+        // As for the upstream's, the client's certificate is checked by a sha-256 digest alone.
         let Some(client_sdp_offer) = sha256_fingerprints_only(client_sdp_offer_str) else {
             return Err(anyhow::anyhow!("client SDP offer names no sha-256 fingerprint").into());
         };
 
-        // -- 1. Bind two UDP sockets (ephemeral ports) -----------------------
-        // In production, `bind_addr` is typically `0.0.0.0` and both sockets
-        // share the same bind/candidate IP (the server's routable address).
-        //
-        // For local development the user may set `--webrtc-bind-addr 127.0.0.1`
-        // so the browser (same machine) can reach the client-facing peer.
-        // A loopback address can't reach external servers, so the upstream
-        // socket falls back to the unspecified address of its family.
+        // Both sockets bind ephemeral ports; `bind_addr` is typically `0.0.0.0`. For local
+        // development `--webrtc-bind-addr 127.0.0.1` lets a same-machine browser reach the
+        // client-facing peer; loopback can't reach external servers, so the upstream socket
+        // falls back to the unspecified address of its family.
         let upstream_bind = match bind_addr {
             IpAddr::V4(ip) if ip.is_loopback() => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             IpAddr::V6(ip) if ip.is_loopback() => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
@@ -265,9 +233,8 @@ impl WebRtcBridge {
         let upstream_candidate =
             SocketAddr::new(upstream_candidate_ip, upstream_socket.local_addr()?.port());
 
-        // -- 1b. Gather server-reflexive candidate for *upstream* via STUN ---
-        // Client-facing peer uses ICE-lite (host candidates only), so no STUN
-        // needed there.
+        // Only the upstream peer gathers a server-reflexive candidate via STUN; the client-facing
+        // peer is ICE-lite (host candidates only).
         let upstream_srflx = match stun_server {
             Some(stun) => {
                 let srflx = stun_gather_srflx(&upstream_socket, stun).await;
@@ -287,7 +254,6 @@ impl WebRtcBridge {
             "Bound UDP sockets for WebRTC bridge"
         );
 
-        // -- 2. Create upstream Rtc (offerer) --------------------------------
         let now = Instant::now();
         let mut upstream_rtc = RtcConfig::new().set_rtp_mode(true).build(now);
         upstream_rtc.add_local_candidate(Candidate::host(upstream_candidate, Protocol::Udp)?);
@@ -299,7 +265,6 @@ impl WebRtcBridge {
             )?);
         }
 
-        // Add audio transceiver + data channel
         let mut sdp_api = upstream_rtc.sdp_api();
         let upstream_audio_mid =
             sdp_api.add_media(MediaKind::Audio, Direction::SendRecv, None, None, None);
@@ -308,7 +273,6 @@ impl WebRtcBridge {
             .apply()
             .ok_or_else(|| anyhow::anyhow!("SDP apply produced no offer"))?;
 
-        // -- 3. Send offer to OpenAI, get answer ----------------------------
         on_send();
         let upstream_answer = send_sdp_to_upstream(
             http_client,
@@ -324,10 +288,8 @@ impl WebRtcBridge {
             .sdp_api()
             .accept_answer(pending, upstream_answer)?;
 
-        // -- 4. Create client Rtc (answerer, ICE-lite) ----------------------
-        // ICE-lite: SMG only responds to the browser's connectivity checks.
-        // This avoids needing to resolve mDNS candidates the browser may
-        // advertise, and is the standard mode for SFU/relay servers.
+        // ICE-lite: SMG only responds to the browser's connectivity checks, so it need not resolve
+        // the mDNS candidates the browser may advertise.
         let mut client_rtc = RtcConfig::new()
             .set_rtp_mode(true)
             .set_ice_lite(true)
@@ -340,8 +302,8 @@ impl WebRtcBridge {
 
         let answer_sdp = client_answer.to_sdp_string();
 
-        // Log sanitized SDP metadata (never the raw SDP which contains
-        // ICE credentials, candidate IPs, and DTLS fingerprints).
+        // Log sanitized SDP metadata only: the raw SDP holds ICE credentials, candidate IPs and
+        // DTLS fingerprints.
         let ice_candidates = answer_sdp
             .lines()
             .filter(|l| l.starts_with("a=candidate:"))
@@ -406,35 +368,30 @@ impl WebRtcBridge {
     pub async fn run(mut self, registry: Arc<RealtimeRegistry>) -> bool {
         registry.set_call_state(&self.call_id, ConnectionState::Connected);
 
-        // 4096 bytes is sufficient for RTP packets (~1200-1500 bytes) and
-        // DTLS handshake fragments (up to MTU). Larger DTLS messages are
-        // fragmented at the DTLS layer before hitting UDP.
+        // 4096 bytes covers RTP packets (~1200-1500 bytes) and DTLS handshake fragments (up to
+        // MTU); larger DTLS messages are fragmented at the DTLS layer before UDP.
         let mut buf_client = vec![0u8; 4096];
         let mut buf_upstream = vec![0u8; 4096];
 
         let mut cancelled = false;
-        // Set when the idle backstop fires with the *upstream* side silent, so the
-        // outcome is classified as a worker failure (502) rather than success.
+        // Set when the idle backstop fires with the *upstream* side silent: a worker failure (502).
         let mut upstream_timed_out = false;
 
-        // Liveness backstop: a peer that vanishes without a graceful
-        // `Event::Closed` (network drop, crash, sustained ICE disconnect) simply
-        // stops sending. Track per-peer when we last accepted a *valid* packet so
-        // the loop tears down even when only one side goes silent while the other
-        // keeps sending — otherwise the live side would refresh a shared timer.
+        // Liveness backstop for a peer that vanishes without `Event::Closed` (network drop, crash,
+        // sustained ICE disconnect). The last *valid* packet is tracked per peer, so one silent
+        // side is detected while the other keeps sending; a shared timer would be refreshed.
         let session_start = Instant::now();
         let mut client_last_activity = Instant::now();
         let mut upstream_last_activity = Instant::now();
 
-        // Seed initial timeout by draining any outputs produced during setup.
+        // Drain the outputs produced during setup to seed the first timeout.
         let t_c = self.process_outputs(Side::Client).await;
         let t_u = self.process_outputs(Side::Upstream).await;
         let mut next_timeout = earliest_timeout(t_c, t_u);
 
         loop {
-            // Dynamic timeout driven by str0m's internal state machines
-            // (DTLS retransmits, ICE keepalives, RTCP timers). Falls back to
-            // 50ms if neither peer has a scheduled timeout.
+            // Driven by str0m's timers (DTLS retransmits, ICE keepalives, RTCP); `earliest_timeout`
+            // falls back to 50ms if neither peer has one.
             let sleep_dur = next_timeout.saturating_duration_since(Instant::now());
 
             tokio::select! {
@@ -463,15 +420,12 @@ impl WebRtcBridge {
                 }
             }
 
-            // Drain outputs from both peers and compute next timeout.
             let t_c = self.process_outputs(Side::Client).await;
             let t_u = self.process_outputs(Side::Upstream).await;
             next_timeout = earliest_timeout(t_c, t_u);
 
-            // Backstop for a peer that vanished without a graceful close: if
-            // *either* side is silent past the idle limit (or the session hits its
-            // max), tear down. Record an upstream-side idle timeout so the outcome
-            // is classified as a worker failure below.
+            // Tear down if *either* side is silent past the idle limit or the session hits its
+            // max. An upstream-side idle timeout is recorded so the outcome is a worker failure.
             let client_idle = client_last_activity.elapsed();
             let upstream_idle = upstream_last_activity.elapsed();
             if bridge_should_time_out(session_start.elapsed(), client_idle.max(upstream_idle)) {
@@ -486,7 +440,6 @@ impl WebRtcBridge {
                 break;
             }
 
-            // Exit if either peer is dead
             if !self.client_rtc.is_alive() || !self.upstream_rtc.is_alive() {
                 info!(
                     call_id = self.call_id,
@@ -498,8 +451,6 @@ impl WebRtcBridge {
             }
         }
 
-        // Upstream dying — or timing out silently — while the client is still
-        // connected is a worker failure; cancellation and client hangup succeed.
         let success = bridge_ended_successfully(
             cancelled,
             upstream_timed_out,
@@ -515,10 +466,6 @@ impl WebRtcBridge {
         success
     }
 }
-
-// ---------------------------------------------------------------------------
-// Internal: side abstraction for deduplication
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
 enum Side {
@@ -556,16 +503,11 @@ impl WebRtcBridge {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Internal: UDP recv + output processing
-// ---------------------------------------------------------------------------
-
 impl WebRtcBridge {
-    /// Feed a received datagram into the peer's `Rtc`. Returns `true` only when a
-    /// valid datagram was accepted by str0m, so the caller counts it as liveness
-    /// activity — a recv error, a datagram `Rtc::accepts` turns down, or a
-    /// rejected/garbage datagram must not refresh the idle timeout (otherwise a
-    /// peer could be kept "alive" by junk traffic).
+    /// Feed a received datagram into the peer's `Rtc`. Returns `true` only when str0m accepted a
+    /// valid datagram, which the caller counts as liveness; a recv error, or a datagram that
+    /// `Receive::new` cannot parse, `Rtc::accepts` turns down or `handle_input` rejects, must not
+    /// refresh the idle timeout, or junk traffic could keep a peer "alive".
     fn handle_udp_recv(
         &mut self,
         result: std::io::Result<(usize, SocketAddr)>,
@@ -605,10 +547,8 @@ impl WebRtcBridge {
         }
     }
 
-    /// Drain all pending outputs from one Rtc peer.
-    ///
-    /// Returns the `Instant` at which str0m next needs a timeout input,
-    /// used by the caller to compute a precise sleep duration.
+    /// Drain all pending outputs from one `Rtc` peer. Returns the `Instant` at which str0m next
+    /// needs a timeout input.
     async fn process_outputs(&mut self, side: Side) -> Option<Instant> {
         loop {
             let output = match side {
@@ -646,10 +586,6 @@ impl WebRtcBridge {
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// Internal: event handling
-// ---------------------------------------------------------------------------
 
 impl WebRtcBridge {
     fn handle_client_event(&mut self, event: Event) {
@@ -705,10 +641,9 @@ impl WebRtcBridge {
             Event::MediaAdded(added) => {
                 debug!(call_id = self.call_id, mid = ?added.mid, kind = ?added.kind, "Client media added");
             }
-            // Graceful peer close (DTLS close_notify / SCTP association lost,
-            // e.g. a browser `pc.close()`). str0m does not flip `is_alive()`
-            // itself, so disconnect the reporting side to make the relay loop's
-            // `is_alive()` exit fire — otherwise the call leaks until restart.
+            // Graceful peer close (DTLS close_notify / SCTP association lost, e.g. a browser
+            // `pc.close()`). str0m does not flip `is_alive()` itself, so disconnect the reporting
+            // side to make the relay loop's `is_alive()` exit fire; else the call leaks.
             Event::Closed => {
                 info!(
                     call_id = self.call_id,
@@ -773,8 +708,7 @@ impl WebRtcBridge {
             Event::MediaAdded(added) => {
                 debug!(call_id = self.call_id, mid = ?added.mid, kind = ?added.kind, "Upstream media added");
             }
-            // Graceful peer close — disconnect the reporting side so the relay
-            // loop's `is_alive()` exit fires (str0m does not flip it itself).
+            // Graceful peer close: disconnect so the relay loop's `is_alive()` exit fires.
             Event::Closed => {
                 info!(
                     call_id = self.call_id,
@@ -832,9 +766,8 @@ impl WebRtcBridge {
         };
         let Some(mid) = mid else { return };
         if let Some(tx) = rtc.direct_api().stream_tx_by_mid(mid, None) {
-            // str0m 0.20 replaced the positional write_rtp args with an
-            // RtpWrite builder; optional fields default off, so marker/
-            // ext_vals/nackable must be set explicitly to preserve behavior.
+            // `RtpWrite`'s optional fields default off, so marker, ext_vals and nackable are set
+            // explicitly.
             tx.write_rtp(
                 RtpWrite::new(
                     pkt.header.payload_type,
@@ -851,11 +784,8 @@ impl WebRtcBridge {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Logging helpers — mirror proxy.rs patterns
-// ---------------------------------------------------------------------------
-
-/// Log a data channel message with appropriate verbosity based on event type.
+/// Log a data channel message at a verbosity chosen by its event type. The levels mirror the
+/// WebSocket proxy's (`forward_client_to_upstream` and `relayed_text` in `proxy.rs`).
 fn log_data_channel(call_id: &str, data: &ChannelData, direction: &str) {
     if data.binary {
         trace!(call_id, bytes = data.data.len(), "{direction} binary");
@@ -865,8 +795,7 @@ fn log_data_channel(call_id: &str, data: &ChannelData, direction: &str) {
         return;
     };
 
-    // Extract the raw "type" field from JSON so we always log the actual
-    // event type, even for events our protocol crate doesn't recognise yet.
+    // Read the raw "type" field so events our protocol crate doesn't recognise yet are logged.
     let et = serde_json::from_str::<serde_json::Value>(text)
         .ok()
         .and_then(|v| v.get("type")?.as_str().map(String::from));
@@ -894,21 +823,15 @@ fn log_data_channel(call_id: &str, data: &ChannelData, direction: &str) {
         | "error" => {
             info!(call_id, event_type = et, "{direction}");
         }
-        // Everything else → debug
         _ => {
             debug!(call_id, event_type = et, "{direction}");
         }
     }
 }
 
-// ---------------------------------------------------------------------------
-// Upstream SDP exchange
-// ---------------------------------------------------------------------------
-
-/// Send SMG's SDP offer to upstream (OpenAI) and parse the returned SDP
-/// answer.  Supports multipart (with session config) and direct SDP. A
-/// refusal is read here, where the response is ([`upstream_body::read_error`]
-/// under `model`), and carried to the caller.
+/// Send SMG's SDP offer to upstream (OpenAI) and parse the returned SDP answer. Supports
+/// multipart (with session config) and direct SDP. A refusal is read here
+/// ([`upstream_body::read_error`] under `model`) and carried to the caller.
 async fn send_sdp_to_upstream(
     client: &reqwest::Client,
     upstream_url: &str,
@@ -953,14 +876,12 @@ async fn send_sdp_to_upstream(
     Ok(SdpAnswer::from_sdp_string(&answer_text)?)
 }
 
-/// `sdp` with every DTLS fingerprint line of another hash than `sha-256`
-/// (the name in any case) left out, or `None` where no `sha-256` line
-/// stands. The certificate of a remote peer is then checked by a `sha-256`
-/// digest alone, whichever level of the text the parser reads it from.
+/// `sdp` with every DTLS fingerprint line of another hash than `sha-256` (the name in any case)
+/// left out, or `None` where no `sha-256` line stands. The certificate of a remote peer is then
+/// checked by a `sha-256` digest alone, whichever level of the text the parser reads it from.
 ///
-/// Both legs of the bridge pass through it: [`WebRtcBridge::setup`] runs
-/// the client offer through it ahead of any socket or upstream request,
-/// and `send_sdp_to_upstream` the upstream answer ahead of its parse.
+/// [`WebRtcBridge::setup`] runs the client offer through it ahead of any socket or upstream
+/// request, and `send_sdp_to_upstream` the upstream answer ahead of its parse.
 pub(crate) fn sha256_fingerprints_only(sdp: &str) -> Option<String> {
     let mut kept = String::with_capacity(sdp.len());
     let mut named = false;
@@ -978,12 +899,7 @@ pub(crate) fn sha256_fingerprints_only(sdp: &str) -> Option<String> {
     named.then_some(kept)
 }
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-/// Pick the earliest `Instant` from two optional str0m timeouts.
-/// Falls back to `now + 50ms` if neither peer has a scheduled timeout.
+/// Pick the earliest of two optional str0m timeouts, or `now + 50ms` if neither is scheduled.
 fn earliest_timeout(a: Option<Instant>, b: Option<Instant>) -> Instant {
     match (a, b) {
         (Some(a), Some(b)) => a.min(b),
@@ -992,22 +908,19 @@ fn earliest_timeout(a: Option<Instant>, b: Option<Instant>) -> Instant {
     }
 }
 
-/// The public addresses a route probe aims at when there is no STUN server
-/// of the socket's family: nothing is sent, the routing table only picks the
-/// outbound interface.
+/// Public addresses a route probe aims at when there is no STUN server of the socket's family:
+/// nothing is sent, the routing table only picks the outbound interface.
 const IPV4_ROUTE_PROBE: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 80);
 const IPV6_ROUTE_PROBE: SocketAddr = SocketAddr::new(
     IpAddr::V6(Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888)),
     80,
 );
 
-/// Resolve the effective IP for ICE candidates.
-///
-/// When `addr` is unspecified (`0.0.0.0` / `::`), performs a non-sending UDP
-/// "connect" of a socket of that family, to the STUN server when it is of the
-/// family and to a public address otherwise, to let the OS routing table pick
-/// the default outbound interface. A `::` socket is dual-stack on Linux, so a
-/// host without an IPv6 route still gets its IPv4 address. No traffic is sent.
+/// Resolve the effective IP for ICE candidates. When `addr` is unspecified (`0.0.0.0` / `::`),
+/// a non-sending UDP "connect" of a socket of that family, to the STUN server when it is of the
+/// family and to a public address otherwise, lets the OS routing table pick the default
+/// outbound interface. A `::` socket is dual-stack on Linux, so a host without an IPv6 route
+/// still gets its IPv4 address.
 async fn resolve_candidate_ip(addr: IpAddr, probe: Option<SocketAddr>) -> anyhow::Result<IpAddr> {
     if !addr.is_unspecified() {
         return Ok(addr);
@@ -1039,13 +952,10 @@ async fn default_route_ip(bind: IpAddr, probe: SocketAddr) -> anyhow::Result<IpA
     Ok(sock.local_addr()?.ip())
 }
 
-/// Find the first audio Mid in an Rtc instance (after SDP negotiation).
-///
-/// str0m's `Rtc` only exposes `media(mid)` for individual lookup — there is no
-/// public iterator over all media sections.  SDP mid values are string
-/// representations of small integers ("0", "1", …).  OpenAI realtime sessions
-/// typically have ≤3 media lines (audio + data channel), so probing 0..16
-/// provides generous headroom while keeping the search bounded.
+/// Find the first audio Mid in an Rtc instance (after SDP negotiation). `Rtc` exposes only
+/// `media(mid)`, no iterator over media sections; mids are small integers as strings, and OpenAI
+/// realtime sessions typically have ≤3 media lines, so probing 0..16 leaves headroom and stays
+/// bounded.
 fn find_audio_mid(rtc: &Rtc) -> Option<Mid> {
     (0..16u32).find_map(|i| {
         let mid = Mid::from(i.to_string().as_str());
@@ -1055,20 +965,16 @@ fn find_audio_mid(rtc: &Rtc) -> Option<Mid> {
     })
 }
 
-// ---------------------------------------------------------------------------
-// STUN binding — minimal client for server-reflexive candidate gathering
-// ---------------------------------------------------------------------------
-
-/// Perform a STUN Binding Request (RFC 5389) on `socket` to discover its
-/// server-reflexive (public) address.  Returns `None` on timeout or parse
-/// failure — callers should proceed with host-only candidates in that case.
+/// Perform a STUN Binding Request (RFC 5389) on `socket` to discover its server-reflexive
+/// (public) address. Returns `None` on timeout or parse failure; callers should then proceed with
+/// host-only candidates.
 async fn stun_gather_srflx(socket: &UdpSocket, stun_server: SocketAddr) -> Option<SocketAddr> {
-    // 20-byte STUN Binding Request
+    // 20-byte header with no attributes, so the length field (bytes 2..4) stays 0.
     let mut req = [0u8; 20];
     req[0..2].copy_from_slice(&0x0001u16.to_be_bytes()); // Binding Request
-                                                         // Length = 0 (no attributes)
     req[4..8].copy_from_slice(&0x2112_A442u32.to_be_bytes()); // Magic Cookie
-                                                              // STUN transaction ID is 12 bytes (RFC 5389); truncate the 16-byte UUID.
+
+    // The STUN transaction ID is 12 bytes (RFC 5389): the 16-byte UUID, truncated.
     let txn = uuid::Uuid::now_v7();
     req[8..20].copy_from_slice(&txn.as_bytes()[..12]);
 
@@ -1101,8 +1007,8 @@ async fn stun_gather_srflx(socket: &UdpSocket, stun_server: SocketAddr) -> Optio
     addr
 }
 
-/// Parse the XOR-MAPPED-ADDRESS attribute from a STUN Binding Success
-/// Response.  Returns the decoded `SocketAddr` or `None`.
+/// Parse the XOR-MAPPED-ADDRESS attribute from a STUN Binding Success Response. Returns the
+/// decoded `SocketAddr` or `None`.
 fn parse_stun_xor_mapped_address(resp: &[u8], txn_id: &[u8]) -> Option<SocketAddr> {
     if resp.len() < 20 || resp[0] != 0x01 || resp[1] != 0x01 {
         return None;

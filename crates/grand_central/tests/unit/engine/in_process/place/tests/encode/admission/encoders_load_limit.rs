@@ -285,3 +285,26 @@ fn a_pair_whose_host_lends_no_encoders_list_is_judged_by_its_own_load_limits() {
     );
     drop(placed);
 }
+
+/// The empty-pool shortcut of an admission with no scheduler keeps no word for the encoders.
+#[test]
+fn an_empty_prefill_list_leaves_the_encoders_list_asked() {
+    let encoders_only = json!({ "load_limits": {
+        "encode": [{ "limit": 4, "metrics": [{ "name": "load.queued" }] }],
+    }});
+    let engine = admitting(by_turns(), encoders_only);
+    let three = Three::of([0, 1, 1], |_, _| false);
+    let said: Said<'_> = (&[PLAIN; 1], &[]);
+    let item = EncodeItems {
+        keys: &KEYS,
+        ..EncodeItems::default()
+    };
+    let unplaced = sent(engine, &three, said, Some(item)).map(drop);
+    assert!(unplaced.is_err(), "no prefill: {unplaced:?}");
+    let own = engine.loaded();
+    let encoders = own.members_of(three.published[2].lent());
+    assert!(
+        encoders.load_limits[LoadLimits::ENCODERS].get().is_some(),
+        "the encoders' load limit is read"
+    );
+}

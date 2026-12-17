@@ -121,8 +121,7 @@ impl Reading {
         // A gateway rollup can hold a whole fleet. Classify it once before publication.
         let busy = state == SampleState::Live
             && load
-                .loads
-                .iter()
+                .current_ranks()
                 .any(|row| row.num_running_reqs > 0 || row.num_waiting_reqs > 0);
         Self {
             load,
@@ -416,6 +415,53 @@ impl TestFeed {
             .collect();
         self.0
             .send_replace(LoadSnapshot::from_loads_for_test(loads));
+    }
+
+    /// Publish `loads`, and a starting record for each of `joined`: the
+    /// snapshot of a monitor whose workers in `joined` have not reported
+    /// yet. A url in both keeps its report.
+    pub fn publish_with_starting(
+        &self,
+        loads: &HashMap<String, WorkerLoadResponse>,
+        joined: &[&str],
+    ) {
+        let now = Instant::now();
+        let publication = next_publication();
+        let idle = Arc::new(WorkerLoadResponse {
+            dp_rank_count: 1,
+            dp_rank_count_unverified: true,
+            loads: vec![SchedulerLoadSnapshot {
+                num_resident_tokens: Some(0),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let reported = loads.iter().map(|(url, load)| {
+            let at = load.sampled_at.unwrap_or(now);
+            let sample = Reading::new(Arc::new(load.clone()), at, SampleState::Live);
+            (url.as_str(), sample)
+        });
+        let starting = joined
+            .iter()
+            .filter(|url| !loads.contains_key(**url))
+            .map(|url| {
+                (
+                    *url,
+                    Reading::new(Arc::clone(&idle), now, SampleState::Starting),
+                )
+            });
+        let entries = reported
+            .chain(starting)
+            .map(|(url, sample)| {
+                let entry = LoadEntry {
+                    source: LoadSnapshot::no_source(),
+                    publication,
+                    sample: Some(sample),
+                };
+                (Arc::<str>::from(url), entry)
+            })
+            .collect();
+        self.0.send_replace(Arc::new(LoadSnapshot { entries }));
     }
 
     /// Publish `loads` while reconciling each worker's `local_at_sample`
@@ -793,7 +839,10 @@ impl<G: Generation> LoadState<G> {
 }
 
 fn row_is_busy(row: &SchedulerLoadSnapshot) -> bool {
-    row.num_running_reqs > 0 || row.num_waiting_reqs > 0 || row.num_waiting_uncached_tokens > 0
+    !row.verdict_excluded
+        && (row.num_running_reqs > 0
+            || row.num_waiting_reqs > 0
+            || row.num_waiting_uncached_tokens > 0)
 }
 
 /// Reconcile local in-flight baseline against `load`'s busy-rank sample window
@@ -852,7 +901,11 @@ fn resolve_local_at_sample(
     let mut kept_older = false;
     for nr in &new.loads {
         match old.load.loads.iter().find(|r| r.dp_rank == nr.dp_rank) {
-            Some(or) if nr.sampled_at.is_some() && nr.sampled_at == or.sampled_at => {
+            Some(or)
+                if nr.sampled_at.is_some()
+                    && nr.sampled_at == or.sampled_at
+                    && nr.verdict_excluded == or.verdict_excluded =>
+            {
                 kept_older = true;
             }
             Some(or) if row_is_busy(nr) || row_is_busy(or) => return fresh,
@@ -956,6 +1009,37 @@ mod tests {
             let _ = state.publish(vec![(Arc::clone(&worker), Empty)]);
             assert!(state.snapshot().report_for(&worker).is_none());
         }
+    }
+
+    #[test]
+    fn a_failed_poll_does_not_keep_an_excluded_busy_rank_for_scoring() {
+        let (registry, state) = setup();
+        let worker = ready_worker("http://w1:8080", "m");
+        registry.register(Arc::clone(&worker)).expect("registered");
+        let withdrawn = SchedulerLoadSnapshot {
+            dp_rank: 0,
+            num_running_reqs: 1,
+            num_waiting_reqs: 8,
+            verdict_excluded: true,
+            ..Default::default()
+        };
+        let idle = SchedulerLoadSnapshot {
+            dp_rank: 1,
+            ..Default::default()
+        };
+        let report = WorkerLoadResponse {
+            dp_rank_count: 2,
+            loads: vec![withdrawn, idle],
+            ..Default::default()
+        };
+        let _ = state.publish(vec![(
+            Arc::clone(&worker),
+            LoadOutcome::report(Arc::new(report)),
+        )]);
+        let _ = state.publish(vec![(Arc::clone(&worker), Failed)]);
+        let snapshot = state.snapshot();
+        assert!(snapshot.report_or_kept(worker.url()).is_none());
+        assert!(snapshot.report_for(&worker).is_some());
     }
 
     /// Whether `sample` is a starting record, idle on every rank it lists.

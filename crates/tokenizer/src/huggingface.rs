@@ -1773,7 +1773,8 @@ impl HuggingFaceTokenizer {
             deepseek_v31.is_some() && deepseek_v31::Checkpoint::renders_tools_block(&chat_template);
         let byte_level =
             ByteLevelTable::build_with_max_id(&tokenizer, model_max_id, listing.as_deref());
-        let pieces = PieceTable::build_with_max_id(&tokenizer, model_max_id, listing.as_deref());
+        let pieces = PieceTable::build_with_max_id(&tokenizer, model_max_id, listing.as_deref())
+            .map(|t| t.with_bytes(&byte_fallback_values));
         let token_texts =
             TokenTextTable::build_with_max_id(&tokenizer, model_max_id, listing.as_deref());
         log_decode_path(
@@ -1999,6 +2000,12 @@ impl HuggingFaceTokenizer {
         finish_byte_level_chain(decoder, tokens)
             .map(|tokens| tokens.concat())
             .map_err(|error| Error::msg(format!("Decoding failed: {error}")))
+    }
+
+    /// The packed byte-fallback piece table (see `byte_fallback`); `None` when
+    /// the decoder chain is not the one `PieceTable` serves.
+    pub(crate) fn byte_fallback_pieces(&self) -> Option<&Arc<PieceTable>> {
+        self.pieces.as_ref()
     }
 
     /// The token-text table (see `token_text`); `None` for a decoder it does
@@ -2567,7 +2574,7 @@ impl HuggingFaceTokenizer {
                 .get_decoder()
                 .is_some_and(end_reads_through_stages);
         let byte_level = ByteLevelTable::build(&tokenizer);
-        let pieces = PieceTable::build(&tokenizer);
+        let pieces = PieceTable::build(&tokenizer).map(|t| t.with_bytes(&byte_fallback_values));
         let token_texts = TokenTextTable::build(&tokenizer);
         log_decode_path(
             &tokenizer,

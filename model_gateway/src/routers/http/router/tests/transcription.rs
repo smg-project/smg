@@ -149,7 +149,10 @@ impl Bed {
             worker_overload_shed: shed,
             ..RouterConfig::default()
         };
+        // The pool states its overload by each worker's flag, and reports no
+        // load: the engine reads the flags under no load limit.
         let document = config
+            .unreported()
             .policy_document()
             .expect("the settings mean a document");
         let worker_registry = Arc::new(WorkerRegistry::new());
