@@ -12,7 +12,7 @@ use metrics::histogram;
 use crate::metrics::recorder;
 
 /// The histogram families the gateway records with no `worker` label.
-const FAMILIES: [&str; 31] = [
+const FAMILIES: [&str; 32] = [
     "router_mesh_sync_round_duration_seconds",
     "smg_cache_aware_match_ratio",
     "smg_discovery_sync_duration_seconds",
@@ -23,6 +23,7 @@ const FAMILIES: [&str; 31] = [
     "smg_mm_media_per_request",
     "smg_mm_processing_seconds",
     "smg_mm_request_images",
+    "smg_pd_admission_wait_seconds",
     "smg_pd_decode_ttft_seconds",
     "smg_pd_kv_transfer_duration_seconds",
     "smg_pd_prefill_admission_wait_seconds",

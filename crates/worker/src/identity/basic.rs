@@ -374,6 +374,25 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         0
     }
 
+    /// Claim `rooms` without queueing when no older waiter needs as few rooms.
+    fn pd_try_claim_immediate(&self, rooms: usize, window: usize) -> bool {
+        self.try_admit_pd(rooms, window)
+    }
+
+    /// Claim `rooms` immediately if unblocked, or enqueue under the same lock.
+    fn pd_try_admit_or_enqueue(
+        &self,
+        rooms: usize,
+        window: usize,
+    ) -> Option<(u64, Option<Arc<Notify>>)> {
+        if self.try_admit_pd(rooms, window) {
+            None
+        } else {
+            let place = self.pd_enqueue(rooms);
+            Some((place, self.pd_wake(place)))
+        }
+    }
+
     /// Take a place at the back of this worker's admission queue for a
     /// dispatch that needs `rooms`. The gate lets it claim only while no older
     /// place needs as few rooms ([`Worker::pd_may_claim`]), which is what
@@ -1963,6 +1982,21 @@ impl Worker for BasicWorker {
 
     fn pd_waiting_rooms(&self) -> usize {
         self.runtime.load().pd_waiting_rooms()
+    }
+
+    fn pd_try_claim_immediate(&self, rooms: usize, window: usize) -> bool {
+        self.runtime.load().pd_try_claim_immediate(rooms, window)
+    }
+
+    fn pd_try_admit_or_enqueue(
+        &self,
+        rooms: usize,
+        window: usize,
+    ) -> Option<(u64, Option<Arc<Notify>>)> {
+        self.runtime
+            .load()
+            .pd_try_admit_or_enqueue(rooms, window)
+            .map(|(place, wake)| (place, Some(wake)))
     }
 
     fn pd_enqueue(&self, rooms: usize) -> u64 {

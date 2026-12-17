@@ -21,22 +21,19 @@
 //! them. Reading the in-flight count and then sending would let two dispatches
 //! both take the last free room, which is the burst this exists to stop.
 //!
-//! The wait is first come, first served. A dispatch takes a place in the
-//! decode worker's queue the moment it arrives ([`Worker::pd_enqueue`]) and
-//! claims only while no older place needs as few rooms as it does, so a room
-//! that frees goes to the request that has waited longest for one — not to
-//! whichever attempt happens to run first, which under a steady arrival rate
-//! is a newcomer's first try, made before any sleeping waiter wakes; a waiter
-//! that lost that race once kept losing it until the budget shed it. A
-//! request that needs more rooms than the ones behind it (a fan-out, a
-//! batch) does not hold them back while its rooms free one at a time: they
-//! pass it, and it claims when its rooms are free together, as before. The
+//! The wait is first come, first served. An arrival claims immediately without
+//! entering the queue when no older waiter needs as few rooms and the window
+//! has room ([`Worker::pd_try_admit_or_enqueue`]); otherwise it takes a place
+//! at the back under the same lock and claims only while no older place needs
+//! as few rooms as it does, so a room that frees goes to the request that has
+//! waited longest for one. A request that needs more rooms than the ones behind
+//! it (a fan-out, a batch) does not hold them back while its rooms free one at
+//! a time: they pass it, and it claims when its rooms are free together. The
 //! place is given back on every way out of the wait: a claim, the shed, a
 //! dispatch dropped mid-wait. The worker wakes the waits that may claim when
 //! rooms are released or a place ahead of them leaves, so the right one
 //! claims the moment it can; the queue and its notifiers live on the worker
-//! with its rooms, not in a registry of their own, and a request that finds
-//! nobody waiting still claims at once.
+//! with its rooms, not in a registry of their own.
 //!
 //! With `--disable-pd-admission` the decode engine owns admission.
 //! Nothing here runs when the engine does not report a window: admission is
@@ -143,23 +140,54 @@ impl std::fmt::Debug for PdAdmissionGuard {
     }
 }
 
-/// A place in the decode worker's admission queue ([`Worker::pd_enqueue`]),
-/// taken when the dispatch arrives and given back however its wait ends: a
-/// claim, the shed at the deadline, or the dispatch dropped mid-wait (its
-/// client gone). A place may claim only while no older one needs as few
-/// rooms, which is what makes the wait first come, first served; giving the
-/// place back promptly is what lets the next one through.
+/// Attempt one claim for `rooms` under the window `read` gives. A record may
+/// narrow the window meanwhile, so a claim holds only if the window read after
+/// it is no narrower; a narrower reading gives the claim back and tries again.
+fn claim_under_window(
+    worker: &dyn Worker,
+    rooms: usize,
+    mut read: impl FnMut() -> usize,
+    mut try_claim: impl FnMut(usize) -> bool,
+) -> (Try, usize) {
+    let mut window = read();
+    loop {
+        if rooms > window {
+            return (Try::Wider, window);
+        }
+        if !try_claim(window) {
+            return (Try::Full, window);
+        }
+        let after = read();
+        if after >= window {
+            return (Try::Claimed, window);
+        }
+        worker.release_pd(rooms);
+        window = after;
+    }
+}
+
+/// A place in the decode worker's admission queue, held only while a dispatch
+/// is actually waiting and given back however its wait ends: a claim, the shed
+/// at the deadline, or the dispatch dropped mid-wait.
 struct Place<'a> {
     worker: &'a dyn Worker,
     place: u64,
+    queued_at: Instant,
 }
 
 impl<'a> Place<'a> {
-    fn take(worker: &'a dyn Worker, rooms: usize) -> Self {
+    fn from_queued(worker: &'a dyn Worker, place: u64, queued_at: Instant) -> Self {
+        Metrics::record_pd_admission_queue_entered();
         Self {
             worker,
-            place: worker.pd_enqueue(rooms),
+            place,
+            queued_at,
         }
+    }
+
+    #[cfg(test)]
+    fn take(worker: &'a dyn Worker, rooms: usize) -> Self {
+        Self::from_queued(worker, worker.pd_enqueue(rooms), Instant::now())
     }
 
     /// Whether no older place still waiting needs as few rooms as this one:
@@ -168,37 +196,18 @@ impl<'a> Place<'a> {
         self.worker.pd_may_claim(self.place)
     }
 
-    /// The notifier the worker fires when this place is worth a new try.
-    fn wake(&self) -> Option<Arc<Notify>> {
-        self.worker.pd_wake(self.place)
-    }
-
-    /// One try for `rooms`, under the window `read` gives, and the reading
-    /// that decided it. A record may narrow the window meanwhile, so a claim
-    /// holds only if the window read after it is no narrower. A narrower
-    /// reading gives the claim back and decides the try again.
-    fn claim(&self, rooms: usize, mut read: impl FnMut() -> usize) -> (Try, usize) {
-        let mut window = read();
-        loop {
-            if rooms > window {
-                return (Try::Wider, window);
-            }
-            if !(self.may_claim() && self.worker.try_admit_pd(rooms, window)) {
-                return (Try::Full, window);
-            }
-            let after = read();
-            if after >= window {
-                return (Try::Claimed, window);
-            }
-            self.worker.release_pd(rooms);
-            window = after;
-        }
+    fn claim(&self, rooms: usize, read: impl FnMut() -> usize) -> (Try, usize) {
+        claim_under_window(self.worker, rooms, read, |window| {
+            self.may_claim() && self.worker.try_admit_pd(rooms, window)
+        })
     }
 }
 
 impl Drop for Place<'_> {
     fn drop(&mut self) {
         self.worker.pd_dequeue(self.place);
+        Metrics::record_pd_admission_queue_exited();
+        Metrics::record_pd_admission_wait_duration(self.queued_at.elapsed());
     }
 }
 
@@ -225,31 +234,24 @@ enum Claim {
     Wider,
 }
 
-/// Retry `try_claim` until it claims, finds the plan wider than the window,
-/// or `wait` elapses: again as soon as `wake` fires, and at least every
-/// [`CLAIM_RETRY_INTERVAL`].
-///
-/// The claim itself is what makes admission safe under concurrency, so this
-/// never reads a count: every attempt is the same all-or-nothing reservation,
-/// and the first one to succeed owns the rooms.
+/// Retry `try_claim` for a queued waiter until it claims, finds the plan wider
+/// than the window, or `wait` elapses: again as soon as `wake` fires, and at
+/// least every [`CLAIM_RETRY_INTERVAL`].
 async fn claim_within(
     wait: Duration,
     wake: Option<&Notify>,
     mut try_claim: impl FnMut() -> Try,
 ) -> Claim {
     let deadline = Instant::now() + wait;
-    let mut first = true;
     loop {
         // Registered before the try, so a room released between this try and
         // the wait below still wakes it.
         let woken = wake.map(Notify::notified);
         match try_claim() {
-            Try::Claimed if first => return Claim::Immediate,
             Try::Claimed => return Claim::Waited,
             Try::Wider => return Claim::Wider,
             Try::Full => {}
         }
-        first = false;
         let now = Instant::now();
         if now >= deadline {
             return Claim::Refused;
@@ -284,25 +286,41 @@ pub(crate) async fn admit_decode(
     let rooms = rooms.max(1);
 
     let wait = admission_wait();
-    // Refused before it takes a place, whose rooms placement counts as waiting.
-    let claim = if rooms > window {
-        Claim::Wider
-    } else {
-        // The place is taken before the first try, so a request that arrives
-        // while others of its size (or narrower) wait joins behind them even
-        // when a room happens to be free, and one that finds nobody it must
-        // yield to claims without a wait, as before. The guard gives the
-        // place back on every way out of the wait, the dispatch dropped
-        // mid-wait included.
-        let place = Place::take(decode.as_ref(), rooms);
-        let wake = place.wake();
-        // The reading that decided the last try names the answer.
-        claim_within(wait, wake.as_deref(), || {
-            let (tried, read) = place.claim(rooms, || window_now(decode.as_ref(), window));
-            window = read;
-            tried
-        })
-        .await
+    let mut queued = None;
+    let (tried, read) = claim_under_window(
+        decode.as_ref(),
+        rooms,
+        || window_now(decode.as_ref(), window),
+        |w| {
+            if wait.is_zero() {
+                decode.pd_try_claim_immediate(rooms, w)
+            } else {
+                match decode.pd_try_admit_or_enqueue(rooms, w) {
+                    None => true,
+                    Some(ticket) => {
+                        queued = Some(ticket);
+                        false
+                    }
+                }
+            }
+        },
+    );
+    window = read;
+    let claim = match tried {
+        Try::Claimed => Claim::Immediate,
+        Try::Wider => Claim::Wider,
+        Try::Full => match queued {
+            None => Claim::Refused,
+            Some((place, wake)) => {
+                let place = Place::from_queued(decode.as_ref(), place, Instant::now());
+                claim_within(wait, wake.as_deref(), || {
+                    let (tried, read) = place.claim(rooms, || window_now(decode.as_ref(), window));
+                    window = read;
+                    tried
+                })
+                .await
+            }
+        },
     };
     match claim {
         Claim::Immediate => Ok(Some(PdAdmissionGuard {
@@ -371,18 +389,19 @@ pub(crate) enum Tried {
 
 /// One try at `decode`'s gate for `rooms`, with no wait: for a dispatch
 /// that holds its claim at another decode's gate and would move to this
-/// one. The try runs under the gate's own order. It takes a place, claims
-/// while no older place needs as few rooms and the rooms are free, and gives
-/// the place back whatever it came to. So a move passes no request that
-/// waits at `decode`, and a try that fails holds nothing.
+/// one. Claims immediately when no older waiter needs as few rooms and the
+/// rooms are free, without entering the queue.
 pub(crate) fn try_admit_decode(decode: &Arc<dyn Worker>, rooms: usize) -> Tried {
     let Some(window) = admission_window(decode.as_ref()).map(usize::from) else {
         return Tried::NoWindow;
     };
     let rooms = rooms.max(1);
-    let place = Place::take(decode.as_ref(), rooms);
-    let (tried, _) = place.claim(rooms, || window_now(decode.as_ref(), window));
-    drop(place);
+    let (tried, _) = claim_under_window(
+        decode.as_ref(),
+        rooms,
+        || window_now(decode.as_ref(), window),
+        |w| decode.pd_try_claim_immediate(rooms, w),
+    );
     if matches!(tried, Try::Claimed) {
         Tried::Claimed(PdAdmissionGuard {
             worker: Arc::clone(decode),

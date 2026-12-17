@@ -779,6 +779,10 @@ impl PdQueue {
         false
     }
 
+    fn may_claim_newcomer(&self, rooms: usize) -> bool {
+        self.waiting.iter().all(|waiting| rooms < waiting.rooms)
+    }
+
     /// The notifiers of the places that may claim now (see
     /// [`Self::may_claim`]): the front, and behind it each place that needs
     /// fewer rooms than every place ahead of it. Woken when rooms are
@@ -1496,19 +1500,43 @@ impl WorkerRuntime {
         }
     }
 
-    /// Join the admission queue at the back, needing `rooms`; the place comes
-    /// back through [`Self::pd_dequeue`] on every way out of the wait.
-    pub fn pd_enqueue(&self, rooms: usize) -> u64 {
-        let mut queue = self.pd_queue.lock();
+    fn enqueue_locked(&self, queue: &mut PdQueue, rooms: usize) -> (u64, Arc<Notify>) {
         let place = queue.next;
         queue.next += 1;
+        let wake = Arc::new(Notify::new());
         queue.waiting.push_back(PdPlace {
             place,
             rooms,
-            wake: Arc::new(Notify::new()),
+            wake: Arc::clone(&wake),
         });
         self.pd_waiting_rooms.fetch_add(rooms, Ordering::Relaxed);
-        place
+        (place, wake)
+    }
+
+    /// Claim `rooms` without queueing when no older waiter needs as few rooms.
+    pub fn pd_try_claim_immediate(&self, rooms: usize, window: usize) -> bool {
+        let queue = self.pd_queue.lock();
+        queue.may_claim_newcomer(rooms) && self.try_admit_pd(rooms, window)
+    }
+
+    /// Claim `rooms` immediately if unblocked, or enqueue under the same lock.
+    pub fn pd_try_admit_or_enqueue(
+        &self,
+        rooms: usize,
+        window: usize,
+    ) -> Option<(u64, Arc<Notify>)> {
+        let mut queue = self.pd_queue.lock();
+        if queue.may_claim_newcomer(rooms) && self.try_admit_pd(rooms, window) {
+            None
+        } else {
+            Some(self.enqueue_locked(&mut queue, rooms))
+        }
+    }
+
+    /// Join the admission queue at the back, needing `rooms`; the place comes
+    /// back through [`Self::pd_dequeue`] on every way out of the wait.
+    pub fn pd_enqueue(&self, rooms: usize) -> u64 {
+        self.enqueue_locked(&mut self.pd_queue.lock(), rooms).0
     }
 
     /// Whether `place` may claim: no older place still waiting needs as few

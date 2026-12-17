@@ -761,6 +761,14 @@ pub(crate) fn init_metrics() {
         "smg_pd_prefill_admission_rejections_total",
         "Prefill admission rejections by reason"
     );
+    describe_gauge!(
+        "smg_pd_admission_queued",
+        "PD dispatches waiting for a decode admission slot"
+    );
+    describe_histogram!(
+        "smg_pd_admission_wait_seconds",
+        "Time spent waiting for a decode admission slot"
+    );
     describe_counter!(
         "smg_pd_admission_waits_total",
         "PD dispatches that waited for a decode admission slot"
@@ -2134,6 +2142,21 @@ impl Metrics {
     /// Record a PD dispatch that had to wait for a decode admission slot.
     pub fn record_pd_admission_wait() {
         counter!("smg_pd_admission_waits_total").increment(1);
+    }
+
+    /// Track a PD dispatch entering the decode admission wait queue.
+    pub fn record_pd_admission_queue_entered() {
+        gauge!("smg_pd_admission_queued").increment(1.0);
+    }
+
+    /// Track a PD dispatch leaving the decode admission wait queue.
+    pub fn record_pd_admission_queue_exited() {
+        gauge!("smg_pd_admission_queued").decrement(1.0);
+    }
+
+    /// Record time spent waiting in the decode admission queue.
+    pub fn record_pd_admission_wait_duration(duration: Duration) {
+        histogram!("smg_pd_admission_wait_seconds").record(duration.as_secs_f64());
     }
 
     /// Record a PD dispatch shed because no decode slot freed in time.

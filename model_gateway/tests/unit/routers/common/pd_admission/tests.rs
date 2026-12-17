@@ -882,3 +882,194 @@ async fn the_shed_is_the_overload_503_with_retry_after() {
     );
     set_pd_admission_wait_secs(DEFAULT_PD_ADMISSION_WAIT_SECS);
 }
+
+fn metric_value(rendered: &str, name: &str) -> Option<f64> {
+    rendered.lines().find_map(|line| {
+        line.strip_prefix(name)?
+            .strip_prefix(' ')?
+            .trim()
+            .parse::<f64>()
+            .ok()
+    })
+}
+
+/// Concurrent arrivals against an uncontended decode window count zero waits,
+/// while a request that waits on a full window counts exactly one.
+#[test]
+fn uncontended_concurrent_arrivals_count_zero_waits_while_a_contended_one_counts_one() {
+    use std::sync::Barrier;
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let decode = decode_worker("grpc://127.0.0.1:9920", Some(64));
+    let threads = 8;
+    let rounds = 200;
+    let start = Barrier::new(threads);
+    let release = Barrier::new(threads);
+
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            let decode = Arc::clone(&decode);
+            let recorder = &recorder;
+            let start = &start;
+            let release = &release;
+            scope.spawn(move || {
+                let _guard = metrics::set_default_local_recorder(recorder);
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_time()
+                    .build()
+                    .expect("runtime");
+                for _ in 0..rounds {
+                    start.wait();
+                    let guard = rt
+                        .block_on(admit_alone(&decode, 1))
+                        .expect("no shed")
+                        .expect("a claim");
+                    release.wait();
+                    drop(guard);
+                }
+            });
+        }
+    });
+
+    let rendered = recorder.handle().render();
+    assert_eq!(
+        metric_value(&rendered, "smg_pd_admission_waits_total"),
+        None,
+        "uncontended concurrent arrivals must not record waits:\n{rendered}"
+    );
+    assert_eq!(
+        metric_value(&rendered, "smg_pd_admission_queued"),
+        None,
+        "uncontended arrivals must not enter the queue:\n{rendered}"
+    );
+    assert_eq!(
+        metric_value(&rendered, "smg_pd_admission_wait_seconds_count"),
+        None,
+        "uncontended arrivals must not record wait durations:\n{rendered}"
+    );
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .expect("runtime");
+    rt.block_on(async {
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let one = decode_worker("grpc://127.0.0.1:9921", Some(1));
+        let holder = admit_alone(&one, 1)
+            .await
+            .expect("no shed")
+            .expect("a claim");
+        let mut waiter = Box::pin(admit_alone(&one, 1));
+        assert!(futures::poll!(waiter.as_mut()).is_pending());
+        drop(holder);
+        let admitted = waiter.await.expect("no shed").expect("a claim");
+        drop(admitted);
+    });
+
+    let rendered = recorder.handle().render();
+    assert_eq!(
+        metric_value(&rendered, "smg_pd_admission_waits_total"),
+        Some(1.0),
+        "a contended arrival must count exactly one wait:\n{rendered}"
+    );
+}
+
+/// The wait-duration histogram observes held requests and the queued gauge
+/// rises and falls across workers as requests enter and leave the queue.
+#[tokio::test(start_paused = true)]
+async fn wait_histogram_and_queued_gauge_track_held_requests() {
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let decode_a = decode_worker("grpc://127.0.0.1:9922", Some(1));
+    let decode_b = decode_worker("grpc://127.0.0.1:9923", Some(1));
+
+    let holder_a = admit_alone(&decode_a, 1)
+        .await
+        .expect("no shed")
+        .expect("a claim");
+    let holder_b = admit_alone(&decode_b, 1)
+        .await
+        .expect("no shed")
+        .expect("a claim");
+
+    let rendered = recorder.handle().render();
+    assert_eq!(metric_value(&rendered, "smg_pd_admission_queued"), None);
+    assert_eq!(
+        metric_value(&rendered, "smg_pd_admission_wait_seconds_count"),
+        None
+    );
+
+    let mut waiter_a = Box::pin(admit_alone(&decode_a, 1));
+    assert!(futures::poll!(waiter_a.as_mut()).is_pending());
+    assert_eq!(
+        metric_value(&recorder.handle().render(), "smg_pd_admission_queued"),
+        Some(1.0)
+    );
+
+    let mut waiter_b = Box::pin(admit_alone(&decode_b, 1));
+    assert!(futures::poll!(waiter_b.as_mut()).is_pending());
+    assert_eq!(
+        metric_value(&recorder.handle().render(), "smg_pd_admission_queued"),
+        Some(2.0)
+    );
+
+    tokio::time::advance(Duration::from_millis(100)).await;
+    drop(waiter_b);
+    let rendered = recorder.handle().render();
+    assert_eq!(
+        metric_value(&rendered, "smg_pd_admission_queued"),
+        Some(1.0)
+    );
+    assert_eq!(
+        metric_value(&rendered, "smg_pd_admission_wait_seconds_count"),
+        Some(1.0)
+    );
+    let sum_after_cancel =
+        metric_value(&rendered, "smg_pd_admission_wait_seconds_sum").expect("wait sum");
+    assert!(
+        (sum_after_cancel - 0.1).abs() < 1e-3,
+        "expected ~0.1s wait sum after cancel, got {sum_after_cancel}"
+    );
+
+    tokio::time::advance(Duration::from_millis(250)).await;
+    drop(holder_a);
+    let admitted_a = waiter_a.await.expect("no shed").expect("a claim");
+    let rendered = recorder.handle().render();
+    assert_eq!(
+        metric_value(&rendered, "smg_pd_admission_queued"),
+        Some(0.0)
+    );
+    assert_eq!(
+        metric_value(&rendered, "smg_pd_admission_wait_seconds_count"),
+        Some(2.0)
+    );
+    let sum_after_admit =
+        metric_value(&rendered, "smg_pd_admission_wait_seconds_sum").expect("wait sum");
+    assert!(
+        (sum_after_admit - 0.45).abs() < 1e-3,
+        "expected ~0.45s wait sum after admit, got {sum_after_admit}"
+    );
+
+    // Shedding at the deadline also leaves the queue and records the wait.
+    let shed = admit_alone(&decode_b, 1).await;
+    assert!(shed.is_err());
+    let rendered = recorder.handle().render();
+    assert_eq!(
+        metric_value(&rendered, "smg_pd_admission_queued"),
+        Some(0.0)
+    );
+    assert_eq!(
+        metric_value(&rendered, "smg_pd_admission_wait_seconds_count"),
+        Some(3.0)
+    );
+    let sum_after_shed =
+        metric_value(&rendered, "smg_pd_admission_wait_seconds_sum").expect("wait sum");
+    assert!(
+        sum_after_shed >= 30.4,
+        "expected shed wait included in sum, got {sum_after_shed}"
+    );
+
+    drop(admitted_a);
+    drop(holder_b);
+}

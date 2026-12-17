@@ -362,6 +362,36 @@ fn test_pd_admission_queue_is_arrival_ordered_and_closes_over_departures() {
 }
 
 #[test]
+fn test_pd_immediate_claim_skips_queue_and_respects_older_waiters() {
+    use crate::test_support::BasicWorkerBuilder;
+    let worker = BasicWorkerBuilder::new("grpc://w:30001").build();
+
+    assert!(worker.pd_try_admit_or_enqueue(1, 2).is_none());
+    assert_eq!(worker.pd_admitted(), 1);
+    assert_eq!(worker.pd_waiting_rooms(), 0);
+
+    // A wider waiter does not block a narrower immediate claim when room exists.
+    let wide = worker.pd_enqueue(2);
+    assert!(worker.pd_try_claim_immediate(1, 2));
+    assert_eq!(worker.pd_admitted(), 2);
+
+    // When full, try_admit_or_enqueue atomically enqueues behind existing waiters.
+    let (queued, wake) = worker
+        .pd_try_admit_or_enqueue(1, 2)
+        .expect("full window enqueues");
+    assert!(wake.is_some());
+    assert_eq!(worker.pd_waiting_rooms(), 3);
+
+    // Freeing a room still blocks a newcomer of equal size while `queued` waits.
+    worker.release_pd(1);
+    assert!(!worker.pd_try_claim_immediate(1, 2));
+    worker.pd_dequeue(queued);
+    worker.pd_dequeue(wide);
+    assert_eq!(worker.pd_waiting_rooms(), 0);
+    assert!(worker.pd_try_claim_immediate(1, 2));
+}
+
+#[test]
 fn test_pd_admission_queue_lets_a_narrower_place_pass_a_wider_older_one() {
     use crate::test_support::BasicWorkerBuilder;
     let worker = BasicWorkerBuilder::new("grpc://w:30000").build();
