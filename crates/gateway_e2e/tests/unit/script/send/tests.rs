@@ -491,3 +491,109 @@ fn open_send_honors_harness_injected_content_type_over_lower_priority_header() {
     assert!(receipts.ambiguity(&probe_id).is_some());
     assert_eq!(receipts.attempts(&probe_id), 0);
 }
+
+#[tokio::test]
+async fn open_send_resolves_transport_request_id_headers_without_misattributing_receipts() {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        sync::mpsc,
+    };
+
+    use crate::bed::tests::gateway_of;
+
+    let client = http::client().unwrap();
+    let id_headers = vec!["content-length".to_string(), "x-correlation-id".to_string()];
+    let open_send: SendStep =
+        serde_yaml::from_str("{ as: hold, open: true, headers: { x-correlation-id: \"84\" } }")
+            .unwrap();
+    let closed_send: SendStep = serde_yaml::from_str("{ as: probe }").unwrap();
+
+    // Verify reqwest's wire `content-length` and `host` match what the harness computes.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0_u8; 4096];
+        let n = stream.read(&mut buf).unwrap_or(0);
+        let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+        let _ = stream
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}");
+    });
+    let mut live_bed = bed();
+    *gateway_of(&mut live_bed) = format!("http://{addr}");
+    let mut live_receipts = Receipts::default();
+    let (_, req) = requests(
+        &open_send,
+        &id_headers,
+        &live_bed,
+        &client,
+        &mut live_receipts,
+    )
+    .unwrap()
+    .into_iter()
+    .next()
+    .unwrap();
+    let _ = req.send().await.unwrap();
+    let wire = rx.recv().unwrap().to_ascii_lowercase();
+    let expected_len = chat(None).to_string().len().to_string();
+    assert!(
+        wire.contains(&format!("content-length: {expected_len}\r\n")),
+        "{wire}"
+    );
+    assert!(wire.contains(&format!("host: {addr}\r\n")), "{wire}");
+
+    let bed = bed();
+    let mut receipts = Receipts::default();
+    requests(&open_send, &id_headers, &bed, &client, &mut receipts).unwrap();
+    requests(&closed_send, &id_headers, &bed, &client, &mut receipts).unwrap();
+    // Simulate the closed request echoing the gateway's selected `content-length` ID.
+    receipts.rebind("probe", 0, &expected_len);
+
+    assert_eq!(receipts.sent[0].effective_id(), expected_len);
+    assert_eq!(receipts.sent[1].effective_id(), expected_len);
+    let closed_id = receipts.sent[1].id.clone();
+
+    let u1 = "01945a2b-1234-7def-89ab-cdef01234567";
+    let u2 = "01945a2b-1234-7def-89ab-cdef01234568";
+    receipts.ingest([
+        crate::receipts::Receipt {
+            worker: "a".to_string(),
+            role: None,
+            seq: 1,
+            arrived_unix_ns: 100,
+            request_id: format!("{expected_len}-{u1}"),
+            x_request_id: None,
+        },
+        crate::receipts::Receipt {
+            worker: "b".to_string(),
+            role: None,
+            seq: 1,
+            arrived_unix_ns: 200,
+            request_id: format!("{expected_len}-{u2}"),
+            x_request_id: None,
+        },
+    ]);
+    assert_eq!(
+        receipts.attempts(&closed_id),
+        0,
+        "open send's transport-selected receipt must not be attributed to closed send"
+    );
+    assert!(receipts.ambiguity(&closed_id).is_some());
+
+    // Same for `host` transport header selection.
+    let host_headers = vec!["host".to_string(), "x-correlation-id".to_string()];
+    let mut host_receipts = Receipts::default();
+    requests(&open_send, &host_headers, &bed, &client, &mut host_receipts).unwrap();
+    requests(
+        &closed_send,
+        &host_headers,
+        &bed,
+        &client,
+        &mut host_receipts,
+    )
+    .unwrap();
+    assert_eq!(host_receipts.sent[0].effective_id(), "127.0.0.1:1");
+    assert_eq!(host_receipts.sent[1].effective_id(), "127.0.0.1:1");
+}

@@ -46,15 +46,16 @@ So it cannot sum to every request, and this rule does not read it.
 ## Decisions under a controller
 
 A cell that declares `controller` expects its controller, not a gateway's own engine, to decide every request unless the cell explicitly expects a positive `smg_policy_placed_without_controller_total` on that gateway (the first gateway when `of` is omitted, every gateway under `of: each`, or the named gateway).
-After the gateways come to rest, the harness checks three signals on every gateway of the bed:
+An exempt gateway is held to none of the three signals below, though its explain records are still read and an error reading them still fails the cell.
+After the gateways come to rest, the harness checks the three signals on every other gateway of the bed:
 
-- `smg_policy_placed_without_controller_total` must be zero across every `reason` on each non-exempt gateway.
+- `smg_policy_placed_without_controller_total` must be zero across every `reason`.
 - `smg_policy_sheds_total` on each gateway's own page must be zero (refusals decided by the controller count on the controller's page alone).
 - When `spec.yaml` sets `explain.sample`, `GET /policy/explain/{id}` on each gateway must not hold a local decision for any request sent to that gateway.
   A hit on an ID that several requests to that gateway share fails too, since one record cannot be pinned to one request.
   `DECISION_NOT_KEPT` leaves a request unclassified, and any other refusal, such as `EXPLAIN_SAMPLE_OFF`, fails the cell.
 
-The summary is written into `trace` in `seen.json`: `explained_locally` names the requests with a local decision, and `explained_ambiguous` names the shared IDs.
+The summary is written into `trace` in `seen.json`: `explained_locally` names the requests with a local decision, and `explained_ambiguous` names the shared IDs (prefixed with `<gateway>:` when the bed has more than one gateway).
 
 ## No rule reads a worker's peak
 

@@ -93,7 +93,11 @@ expect:
 ",
     )
     .unwrap();
-    assert!(!expects_local_placement(&expect_none.expect));
+    assert!(!expects_local_placement_for(
+        &expect_none.expect,
+        "gateway",
+        true
+    ));
 
     let expect_local = cell::parse(
         "
@@ -106,7 +110,11 @@ expect:
 ",
     )
     .unwrap();
-    assert!(expects_local_placement(&expect_local.expect));
+    assert!(expects_local_placement_for(
+        &expect_local.expect,
+        "gateway",
+        true
+    ));
 }
 
 #[tokio::test]
@@ -517,8 +525,206 @@ expect:
     let trace = trace.unwrap();
     assert_eq!(
         trace.explained_locally,
-        BTreeSet::from([id1, id2]),
+        BTreeSet::from([format!("gateway:{id1}"), format!("g2:{id2}")]),
         "shared rid on independent gateways must attribute both local decisions: {trace:?}"
     );
     assert!(trace.explained_ambiguous.is_empty(), "{trace:?}");
+}
+
+#[tokio::test]
+async fn explain_lookup_failure_still_checks_and_merges_later_gateways() {
+    use std::path::PathBuf;
+
+    use crate::bed::tests::{add_gateway, bed_of, gateway_of, hanging_up};
+
+    let failing = hanging_up(
+        "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+    );
+    let miss = writing(|_| {
+        let body = r#"{"error":"missing","code":"DECISION_NOT_KEPT"}"#;
+        format!(
+            "HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+             connection: close\r\n\r\n{body}",
+            body.len()
+        )
+    });
+    let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    *gateway_of(&mut bed) = failing;
+    add_gateway(&mut bed, "g2", &miss, "http://127.0.0.1:7101/metrics");
+    let loaded = Loaded {
+        name: "controller/explain-error-keeps-later-gateways".to_string(),
+        dir: PathBuf::new(),
+        cell: cell::parse(
+            "
+shows: Explain failure on gateway still checks and merges g2.
+controller: { replicas: [c1] }
+gateways: [gateway, g2]
+workers: [{ name: a }]
+script:
+  - send: { as: one, via: gateway }
+  - send: { as: two, via: g2 }
+expect:
+  - answers: { of: one, status: 200 }
+  - answers: { of: two, status: 200 }
+",
+        )
+        .unwrap(),
+        spec_text: b"apiVersion: smg.policy/v1\nexplain: { sample: 1 }\n".to_vec(),
+    };
+    let mut receipts = Receipts::default();
+    receipts.issue("one", 0, None, false, None, None);
+    receipts.set_via("one", 0, Some("gateway"));
+    receipts.issue("two", 0, None, false, None, None);
+    receipts.set_via("two", 0, Some("g2"));
+
+    let g1_page = metrics::parse("smg_worker_selection_total{policy=\"controller\"} 1\n");
+    let g2_page = metrics::parse("smg_policy_placed_without_controller_total{reason=\"late\"} 1\n");
+    let client = http::client().unwrap();
+    let (trace, findings) = check(
+        &loaded,
+        &receipts,
+        &bed,
+        &client,
+        &[("gateway", g1_page.as_slice()), ("g2", g2_page.as_slice())],
+    )
+    .await;
+    let trace = trace.unwrap();
+    assert_eq!(
+        trace.placed_locally(),
+        1,
+        "later gateway fallback count must still be merged into trace: {trace:?}"
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|finding| finding.contains("`gateway`") && finding.contains("500")),
+        "expected gateway explain failure in findings: {findings:?}"
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|finding| finding.contains("`g2`") && finding.contains("without its controller")),
+        "expected g2 fallback finding even after gateway explain failure: {findings:?}"
+    );
+
+    // A missing gateway URL on the first entry must still check and merge `g2`.
+    let (missing_trace, missing_findings) = check(
+        &loaded,
+        &receipts,
+        &bed,
+        &client,
+        &[("gone", g1_page.as_slice()), ("g2", g2_page.as_slice())],
+    )
+    .await;
+    assert_eq!(missing_trace.unwrap().placed_locally(), 1);
+    assert!(
+        missing_findings
+            .iter()
+            .any(|finding| finding.contains("`gone`") && finding.contains("could not find gateway")),
+        "{missing_findings:?}"
+    );
+    assert!(
+        missing_findings
+            .iter()
+            .any(|finding| finding.contains("`g2`") && finding.contains("without its controller")),
+        "{missing_findings:?}"
+    );
+}
+
+#[tokio::test]
+async fn multi_gateway_explain_hits_preserve_gateway_identity_for_reused_request_id() {
+    use std::path::PathBuf;
+
+    use crate::bed::tests::{add_gateway, bed_of, gateway_of};
+
+    let responder = |hit: bool| {
+        writing(move |_| {
+            if hit {
+                let body = r#"{"outcome":"pick"}"#;
+                format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                     connection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            } else {
+                let body = r#"{"error":"missing","code":"DECISION_NOT_KEPT"}"#;
+                format!(
+                    "HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                     connection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            }
+        })
+    };
+    let loaded = Loaded {
+        name: "controller/reused-id-across-gateways".to_string(),
+        dir: PathBuf::new(),
+        cell: cell::parse(
+            "
+shows: Reused x-request-id across gateways preserves which gateway hit.
+gateways: [gateway, g2]
+workers: [{ name: a }]
+script:
+  - send: { as: one, via: gateway, headers: { x-request-id: dup } }
+  - send: { as: two, via: g2, headers: { x-request-id: dup } }
+expect:
+  - answers: { of: one, status: 200 }
+  - answers: { of: two, status: 200 }
+",
+        )
+        .unwrap(),
+        spec_text: b"apiVersion: smg.policy/v1\nexplain: { sample: 1 }\n".to_vec(),
+    };
+    let mut receipts = Receipts::default();
+    receipts.issue("one", 0, None, false, Some("dup"), None);
+    receipts.set_via("one", 0, Some("gateway"));
+    receipts.issue("two", 0, None, false, Some("dup"), None);
+    receipts.set_via("two", 0, Some("g2"));
+    let client = http::client().unwrap();
+
+    let run_case = |g1_hit: bool, g2_hit: bool| {
+        let loaded = &loaded;
+        let receipts = &receipts;
+        let client = &client;
+        async move {
+            let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+            *gateway_of(&mut bed) = responder(g1_hit);
+            add_gateway(
+                &mut bed,
+                "g2",
+                &responder(g2_hit),
+                "http://127.0.0.1:7101/metrics",
+            );
+            check(
+                loaded,
+                receipts,
+                &bed,
+                client,
+                &[("gateway", &[]), ("g2", &[])],
+            )
+            .await
+            .0
+            .unwrap()
+        }
+    };
+
+    let only_g1 = run_case(true, false).await;
+    let only_g2 = run_case(false, true).await;
+    let both = run_case(true, true).await;
+
+    assert_eq!(
+        only_g1.explained_locally,
+        BTreeSet::from(["gateway:dup".to_string()]),
+        "{only_g1:?}"
+    );
+    assert_eq!(
+        only_g2.explained_locally,
+        BTreeSet::from(["g2:dup".to_string()]),
+        "{only_g2:?}"
+    );
+    assert_eq!(
+        both.explained_locally,
+        BTreeSet::from(["gateway:dup".to_string(), "g2:dup".to_string()]),
+        "{both:?}"
+    );
 }

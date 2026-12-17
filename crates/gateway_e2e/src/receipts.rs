@@ -69,6 +69,7 @@ pub struct Receipt {
 
 /// Every request the script sent and every worker receipt indexed by request ID.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "ReceiptsRepr")]
 pub struct Receipts {
     #[serde(skip)]
     next: u64,
@@ -88,6 +89,36 @@ pub struct Receipts {
     pub unmatched: Vec<Receipt>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ambiguous: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+struct ReceiptsRepr {
+    #[serde(default)]
+    sent: Vec<Sent>,
+    #[serde(default)]
+    by_id: BTreeMap<String, Vec<Receipt>>,
+    #[serde(default)]
+    unmatched: Vec<Receipt>,
+    #[serde(default)]
+    ambiguous: BTreeMap<String, String>,
+}
+
+impl From<ReceiptsRepr> for Receipts {
+    fn from(raw: ReceiptsRepr) -> Self {
+        let mut receipts = Self {
+            sent: raw.sent,
+            by_id: raw.by_id,
+            unmatched: raw.unmatched,
+            ambiguous: raw.ambiguous,
+            ..Self::default()
+        };
+        let owners = owner_maps(&receipts.sent);
+        let (notes, by_sent) =
+            classify_ambiguity(&receipts.sent, &owners, &receipts.unmatched, None);
+        receipts.ambiguous_notes = notes;
+        receipts.ambiguous_by_sent = by_sent;
+        receipts
+    }
 }
 
 impl Receipts {
@@ -184,175 +215,26 @@ impl Receipts {
         self.ambiguous.clear();
         self.ambiguous_notes.clear();
         self.ambiguous_by_sent.clear();
-        self.ambiguous_by_sent.resize(self.sent.len(), None);
 
-        let mut sent_id_owners: HashMap<&str, Ownership> = HashMap::new();
-        let mut effective_id_owners: HashMap<&str, Ownership> = HashMap::new();
-        let mut http_owners: HashMap<&str, Ownership> = HashMap::new();
-        let mut wire_owners: HashMap<&str, Ownership> = HashMap::new();
-        for (idx, entry) in self.sent.iter().enumerate() {
-            record_owner(&mut sent_id_owners, entry.id.as_str(), idx);
-            record_owner(&mut effective_id_owners, entry.effective_id(), idx);
-            record_owner(&mut http_owners, entry.id.as_str(), idx);
-            if !is_acceptable_inbound_id(&entry.id) {
-                if let Some(echoed) = entry.echoed_id.as_deref() {
-                    record_owner(&mut http_owners, echoed, idx);
-                }
-            }
-            let wire_key = entry.wire_key();
-            if !wire_key.is_empty() {
-                record_owner(&mut wire_owners, wire_key, idx);
-            }
-        }
-
-        let mut ambiguous_sent_keys: HashMap<&str, usize> = HashMap::new();
-        let mut ambiguous_effective_keys: HashMap<&str, usize> = HashMap::new();
-        let mut ambiguous_http_keys: HashMap<&str, usize> = HashMap::new();
-        let mut ambiguous_wire_keys: HashMap<&str, usize> = HashMap::new();
-
-        for (&key, &ownership) in &sent_id_owners {
-            if let Ownership::Shared {
-                first,
-                shown,
-                total,
-                ..
-            } = ownership
-            {
-                let note =
-                    format_shared_note("request id", key, &self.sent, &first[..shown], total);
-                let note_idx = self.ambiguous_notes.len();
-                self.ambiguous_notes.push(note.clone());
-                self.ambiguous.entry(key.to_string()).or_insert(note);
-                ambiguous_sent_keys.insert(key, note_idx);
-            }
-        }
-        for (&key, &ownership) in &effective_id_owners {
-            if let Ownership::Shared {
-                first,
-                shown,
-                total,
-                ..
-            } = ownership
-            {
-                let note = format_shared_note(
-                    "effective request id",
-                    key,
-                    &self.sent,
-                    &first[..shown],
-                    total,
-                );
-                let note_idx = self.ambiguous_notes.len();
-                self.ambiguous_notes.push(note.clone());
-                self.ambiguous.entry(key.to_string()).or_insert(note);
-                ambiguous_effective_keys.insert(key, note_idx);
-            }
-        }
-
+        let owners = owner_maps(&self.sent);
         for receipt in receipts {
-            match resolve(&receipt, &http_owners, &effective_id_owners, &wire_owners) {
-                Resolved::Matched(idx) => {
-                    self.by_sent[idx].push(receipt);
-                }
-                Resolved::AmbiguousKey(key, ownership, kind) => {
-                    let target = match kind {
-                        AmbiguousKind::Http => &mut ambiguous_http_keys,
-                        AmbiguousKind::Effective => &mut ambiguous_effective_keys,
-                        AmbiguousKind::Wire => &mut ambiguous_wire_keys,
-                    };
-                    if !target.contains_key(key) {
-                        if let Ownership::Shared {
-                            first,
-                            shown,
-                            total,
-                            ..
-                        } = ownership
-                        {
-                            let note = format_shared_note(
-                                kind.label(),
-                                key,
-                                &self.sent,
-                                &first[..shown],
-                                total,
-                            );
-                            let note_idx = self.ambiguous_notes.len();
-                            self.ambiguous_notes.push(note.clone());
-                            self.ambiguous.entry(key.to_string()).or_insert(note);
-                            target.insert(key, note_idx);
-                        }
-                    }
-                    self.unmatched.push(receipt);
-                }
-                Resolved::AmbiguousOverlap {
-                    wire,
-                    uniques,
-                    shared,
-                } => {
-                    for (key, ownership) in &shared {
-                        if !ambiguous_wire_keys.contains_key(key) {
-                            if let Ownership::Shared {
-                                first,
-                                shown,
-                                total,
-                                ..
-                            } = *ownership
-                            {
-                                let note = format_shared_note(
-                                    "gRPC wire id",
-                                    key,
-                                    &self.sent,
-                                    &first[..shown],
-                                    total,
-                                );
-                                let note_idx = self.ambiguous_notes.len();
-                                self.ambiguous_notes.push(note.clone());
-                                self.ambiguous.entry((*key).to_string()).or_insert(note);
-                                ambiguous_wire_keys.insert(key, note_idx);
-                            }
-                        }
-                    }
-                    if uniques
-                        .iter()
-                        .any(|&idx| self.ambiguous_by_sent[idx].is_none())
-                    {
-                        let note = format_overlap_note(wire, &self.sent, &uniques, &shared);
-                        let note_idx = self.ambiguous_notes.len();
-                        self.ambiguous_notes.push(note.clone());
-                        for &idx in &uniques {
-                            self.ambiguous_by_sent[idx].get_or_insert(note_idx);
-                            self.ambiguous
-                                .entry(self.sent[idx].id.clone())
-                                .or_insert_with(|| note.clone());
-                        }
-                    }
-                    self.unmatched.push(receipt);
-                }
-                Resolved::Unmatched => self.unmatched.push(receipt),
+            match resolve(&receipt, &owners.http, &owners.effective, &owners.wire) {
+                Resolved::Matched(idx) => self.by_sent[idx].push(receipt),
+                Resolved::AmbiguousKey(..)
+                | Resolved::AmbiguousOverlap { .. }
+                | Resolved::Unmatched => self.unmatched.push(receipt),
             }
         }
-        for (idx, entry) in self.sent.iter().enumerate() {
-            if self.ambiguous_by_sent[idx].is_some() {
-                continue;
-            }
-            let note_idx = ambiguous_sent_keys
-                .get(entry.id.as_str())
-                .or_else(|| ambiguous_effective_keys.get(entry.effective_id()))
-                .or_else(|| ambiguous_http_keys.get(entry.id.as_str()))
-                .or_else(|| {
-                    (!is_acceptable_inbound_id(&entry.id))
-                        .then_some(entry.echoed_id.as_deref())
-                        .flatten()
-                        .and_then(|echoed| ambiguous_http_keys.get(echoed))
-                })
-                .or_else(|| {
-                    let wire_key = entry.wire_key();
-                    (!wire_key.is_empty())
-                        .then(|| ambiguous_wire_keys.get(wire_key))
-                        .flatten()
-                });
-            if let Some(&note_idx) = note_idx {
-                self.ambiguous_by_sent[idx] = Some(note_idx);
-            }
-        }
+        self.unmatched
+            .sort_by_key(|receipt| (receipt.arrived_unix_ns, receipt.seq));
+        let (notes, by_sent) = classify_ambiguity(
+            &self.sent,
+            &owners,
+            &self.unmatched,
+            Some(&mut self.ambiguous),
+        );
+        self.ambiguous_notes = notes;
+        self.ambiguous_by_sent = by_sent;
         for (idx, group) in self.by_sent.iter_mut().enumerate() {
             if group.is_empty() {
                 continue;
@@ -360,23 +242,15 @@ impl Receipts {
             group.sort_by_key(|receipt| (receipt.arrived_unix_ns, receipt.seq));
             let entry = &self.sent[idx];
             let key = if matches!(
-                sent_id_owners.get(entry.id.as_str()),
+                owners.sent.get(entry.id.as_str()),
                 Some(Ownership::Unique(_))
             ) {
                 entry.id.clone()
             } else {
-                unique_bucket_key(
-                    entry,
-                    idx,
-                    &sent_id_owners,
-                    &effective_id_owners,
-                    &self.by_id,
-                )
+                unique_bucket_key(entry, idx, &owners.sent, &owners.effective, &self.by_id)
             };
             self.by_id.insert(key, group.clone());
         }
-        self.unmatched
-            .sort_by_key(|receipt| (receipt.arrived_unix_ns, receipt.seq));
     }
 
     /// Reason why `id`'s receipts cannot be unambiguously attributed, if any.
@@ -500,6 +374,188 @@ fn generated_id(seq: u64, send: &str) -> String {
     } else {
         format!("e2e-{seq}-{slug}")
     }
+}
+
+struct OwnerMaps<'a> {
+    sent: HashMap<&'a str, Ownership>,
+    effective: HashMap<&'a str, Ownership>,
+    http: HashMap<&'a str, Ownership>,
+    wire: HashMap<&'a str, Ownership>,
+}
+
+fn owner_maps(sent: &[Sent]) -> OwnerMaps<'_> {
+    let mut owners = OwnerMaps {
+        sent: HashMap::new(),
+        effective: HashMap::new(),
+        http: HashMap::new(),
+        wire: HashMap::new(),
+    };
+    for (idx, entry) in sent.iter().enumerate() {
+        record_owner(&mut owners.sent, entry.id.as_str(), idx);
+        record_owner(&mut owners.effective, entry.effective_id(), idx);
+        record_owner(&mut owners.http, entry.id.as_str(), idx);
+        if !is_acceptable_inbound_id(&entry.id) {
+            if let Some(echoed) = entry.echoed_id.as_deref() {
+                record_owner(&mut owners.http, echoed, idx);
+            }
+        }
+        let wire_key = entry.wire_key();
+        if !wire_key.is_empty() {
+            record_owner(&mut owners.wire, wire_key, idx);
+        }
+    }
+    owners
+}
+
+fn classify_ambiguity(
+    sent: &[Sent],
+    owners: &OwnerMaps<'_>,
+    unmatched: &[Receipt],
+    mut public_map: Option<&mut BTreeMap<String, String>>,
+) -> (Vec<String>, Vec<Option<usize>>) {
+    let mut notes = Vec::new();
+    let mut by_sent = vec![None; sent.len()];
+    let mut ambiguous_sent_keys: HashMap<&str, usize> = HashMap::new();
+    let mut ambiguous_effective_keys: HashMap<&str, usize> = HashMap::new();
+    let mut ambiguous_http_keys: HashMap<&str, usize> = HashMap::new();
+    let mut ambiguous_wire_keys: HashMap<&str, usize> = HashMap::new();
+
+    for (&key, &ownership) in &owners.sent {
+        if let Ownership::Shared {
+            first,
+            shown,
+            total,
+            ..
+        } = ownership
+        {
+            let note = format_shared_note("request id", key, sent, &first[..shown], total);
+            let note_idx = notes.len();
+            notes.push(note.clone());
+            if let Some(map) = public_map.as_deref_mut() {
+                map.entry(key.to_string()).or_insert(note);
+            }
+            ambiguous_sent_keys.insert(key, note_idx);
+        }
+    }
+    for (&key, &ownership) in &owners.effective {
+        if let Ownership::Shared {
+            first,
+            shown,
+            total,
+            ..
+        } = ownership
+        {
+            let note =
+                format_shared_note("effective request id", key, sent, &first[..shown], total);
+            let note_idx = notes.len();
+            notes.push(note.clone());
+            if let Some(map) = public_map.as_deref_mut() {
+                map.entry(key.to_string()).or_insert(note);
+            }
+            ambiguous_effective_keys.insert(key, note_idx);
+        }
+    }
+
+    for receipt in unmatched {
+        match resolve(receipt, &owners.http, &owners.effective, &owners.wire) {
+            Resolved::AmbiguousKey(key, ownership, kind) => {
+                let target = match kind {
+                    AmbiguousKind::Http => &mut ambiguous_http_keys,
+                    AmbiguousKind::Effective => &mut ambiguous_effective_keys,
+                    AmbiguousKind::Wire => &mut ambiguous_wire_keys,
+                };
+                if !target.contains_key(key) {
+                    if let Ownership::Shared {
+                        first,
+                        shown,
+                        total,
+                        ..
+                    } = ownership
+                    {
+                        let note =
+                            format_shared_note(kind.label(), key, sent, &first[..shown], total);
+                        let note_idx = notes.len();
+                        notes.push(note.clone());
+                        if let Some(map) = public_map.as_deref_mut() {
+                            map.entry(key.to_string()).or_insert(note);
+                        }
+                        target.insert(key, note_idx);
+                    }
+                }
+            }
+            Resolved::AmbiguousOverlap {
+                wire,
+                uniques,
+                shared,
+            } => {
+                for (key, ownership) in &shared {
+                    if !ambiguous_wire_keys.contains_key(key) {
+                        if let Ownership::Shared {
+                            first,
+                            shown,
+                            total,
+                            ..
+                        } = *ownership
+                        {
+                            let note = format_shared_note(
+                                "gRPC wire id",
+                                key,
+                                sent,
+                                &first[..shown],
+                                total,
+                            );
+                            let note_idx = notes.len();
+                            notes.push(note.clone());
+                            if let Some(map) = public_map.as_deref_mut() {
+                                map.entry((*key).to_string()).or_insert(note);
+                            }
+                            ambiguous_wire_keys.insert(key, note_idx);
+                        }
+                    }
+                }
+                if uniques.iter().any(|&idx| by_sent[idx].is_none()) {
+                    let note = format_overlap_note(wire, sent, &uniques, &shared);
+                    let note_idx = notes.len();
+                    notes.push(note.clone());
+                    for &idx in &uniques {
+                        by_sent[idx].get_or_insert(note_idx);
+                        if let Some(map) = public_map.as_deref_mut() {
+                            map.entry(sent[idx].id.clone())
+                                .or_insert_with(|| note.clone());
+                        }
+                    }
+                }
+            }
+            Resolved::Matched(_) | Resolved::Unmatched => {}
+        }
+    }
+
+    for (idx, entry) in sent.iter().enumerate() {
+        if by_sent[idx].is_some() {
+            continue;
+        }
+        let note_idx = ambiguous_sent_keys
+            .get(entry.id.as_str())
+            .or_else(|| ambiguous_effective_keys.get(entry.effective_id()))
+            .or_else(|| ambiguous_http_keys.get(entry.id.as_str()))
+            .or_else(|| {
+                (!is_acceptable_inbound_id(&entry.id))
+                    .then_some(entry.echoed_id.as_deref())
+                    .flatten()
+                    .and_then(|echoed| ambiguous_http_keys.get(echoed))
+            })
+            .or_else(|| {
+                let wire_key = entry.wire_key();
+                (!wire_key.is_empty())
+                    .then(|| ambiguous_wire_keys.get(wire_key))
+                    .flatten()
+            });
+        if let Some(&note_idx) = note_idx {
+            by_sent[idx] = Some(note_idx);
+        }
+    }
+
+    (notes, by_sent)
 }
 
 #[derive(Clone, Copy)]

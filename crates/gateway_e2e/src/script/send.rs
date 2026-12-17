@@ -236,19 +236,11 @@ fn requests(
         .iter()
         .find(|(name, _)| name.eq_ignore_ascii_case(REQUEST_ID_HEADER))
         .map(|(_, value)| value.as_str());
-    let custom_id = send
+    let selected_id = send
         .to
         .is_none()
         .then(|| crate::cell::selected_request_id_header(send, id_headers))
-        .flatten()
-        .and_then(|selected| match selected {
-            crate::cell::SelectedRequestId::Known { name, value }
-                if !name.eq_ignore_ascii_case(REQUEST_ID_HEADER) =>
-            {
-                Some(value)
-            }
-            _ => None,
-        });
+        .flatten();
     let requests = (0..send.count)
         .map(|number| {
             let body = match &send.body {
@@ -268,8 +260,18 @@ fn requests(
             if let Some(via) = via.as_deref() {
                 receipts.set_via(&send.name, number, Some(via));
             }
-            if let Some(template) = custom_id {
-                let selected = fill(template, Some(number), bed);
+            let selected = match selected_id {
+                Some(crate::cell::SelectedRequestId::Known { name, value })
+                    if !name.eq_ignore_ascii_case(REQUEST_ID_HEADER) =>
+                {
+                    Some(fill(value, Some(number), bed))
+                }
+                Some(crate::cell::SelectedRequestId::Transport(name)) => {
+                    transport_header_value(name, &url, &body)
+                }
+                _ => None,
+            };
+            if let Some(selected) = selected {
                 if crate::receipts::is_acceptable_inbound_id(&selected) {
                     receipts.rebind(&send.name, number, &selected);
                 }
@@ -291,6 +293,22 @@ fn requests(
         })
         .collect();
     Ok(requests)
+}
+
+/// The HTTP/1.1 transport header value reqwest writes on the wire for `name`.
+fn transport_header_value(name: &str, url: &str, body: &Value) -> Option<String> {
+    if name.eq_ignore_ascii_case("content-length") {
+        return Some(body.to_string().len().to_string());
+    }
+    if name.eq_ignore_ascii_case("host") {
+        let parsed = reqwest::Url::parse(url).ok()?;
+        let host = parsed.host_str()?;
+        return Some(match parsed.port() {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_string(),
+        });
+    }
+    None
 }
 
 /// The chat the harness writes for a send that states no body: a prompt of

@@ -262,3 +262,45 @@ fn unrelated_duplicate_header_does_not_invalidate_uniquely_matched_http_receipt(
     );
     assert!(receipts.ambiguity("shared").is_some());
 }
+
+#[test]
+fn deserialized_receipts_preserve_shared_grpc_wire_id_ambiguity() {
+    let mut receipts = Receipts::default();
+    let id_a = receipts.issue("burst", 0, None, false, None, Some("shared"));
+    let id_b = receipts.issue("burst", 1, None, false, None, Some("shared"));
+    let http_only = receipts.issue("other", 0, None, false, None, None);
+    receipts.ingest([
+        receipt("a", 1, 100, "shared", None),
+        receipt("b", 1, 200, "", Some(&http_only)),
+    ]);
+    assert!(receipts.ambiguity(&id_a).is_some());
+    assert!(receipts.ambiguity(&id_b).is_some());
+    assert!(receipts.ambiguity(&http_only).is_none());
+
+    let json = serde_json::to_string(&receipts).unwrap();
+    let round_tripped: Receipts = serde_json::from_str(&json).unwrap();
+    assert!(
+        round_tripped.ambiguity(&id_a).is_some(),
+        "deserialized Receipts must preserve shared gRPC wire-id ambiguity for `{id_a}`"
+    );
+    assert!(
+        round_tripped.ambiguity(&id_b).is_some(),
+        "deserialized Receipts must preserve shared gRPC wire-id ambiguity for `{id_b}`"
+    );
+    assert!(round_tripped.ambiguity(&http_only).is_none());
+
+    // Namespace isolation must still hold after deserialization too.
+    let mut isolated = Receipts::default();
+    isolated.issue("dup", 0, None, false, Some("shared"), None);
+    isolated.issue("dup", 1, None, false, Some("shared"), None);
+    let checked = isolated.issue("checked", 0, None, false, None, Some("shared"));
+    isolated.ingest([
+        receipt("a", 1, 100, "", Some("shared")),
+        receipt("a", 2, 200, "", Some("shared")),
+        receipt("b", 1, 300, "", Some(&checked)),
+    ]);
+    let isolated_back: Receipts =
+        serde_json::from_str(&serde_json::to_string(&isolated).unwrap()).unwrap();
+    assert_eq!(isolated_back.ambiguity(&checked), None);
+    assert!(isolated_back.ambiguity("shared").is_some());
+}

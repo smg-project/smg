@@ -95,7 +95,7 @@ impl Trace {
         self.local_sheds.values().sum()
     }
 
-    fn merge(&mut self, other: Self) {
+    fn merge(&mut self, other: Self, gateway: Option<&str>) {
         self.by_controller += other.by_controller;
         for (reason, count) in other.without_controller {
             *self.without_controller.entry(reason).or_default() += count;
@@ -103,8 +103,14 @@ impl Trace {
         for (key, count) in other.local_sheds {
             *self.local_sheds.entry(key).or_default() += count;
         }
-        self.explained_locally.extend(other.explained_locally);
-        self.explained_ambiguous.extend(other.explained_ambiguous);
+        let qualify = |id: String| match gateway {
+            Some(name) => format!("{name}:{id}"),
+            None => id,
+        };
+        self.explained_locally
+            .extend(other.explained_locally.into_iter().map(qualify));
+        self.explained_ambiguous
+            .extend(other.explained_ambiguous.into_iter().map(qualify));
     }
 }
 
@@ -114,18 +120,6 @@ pub fn spec_explain_sample(spec_text: &[u8]) -> Option<u64> {
     spec["explain"]["sample"]
         .as_u64()
         .filter(|sample| *sample > 0)
-}
-
-/// Whether `expected` explicitly expects positive local placements without a controller.
-pub fn expects_local_placement(expected: &[Entry]) -> bool {
-    expected.iter().any(|entry| {
-        let Expectation::Metric(metric) = &entry.expectation else {
-            return false;
-        };
-        metric.name == PLACED_WITHOUT_CONTROLLER
-            && (metric.is.is_some_and(|value| value > 0.0)
-                || metric.min.is_some_and(|value| value > 0.0))
-    })
 }
 
 /// Whether `expected` explicitly expects positive local placements without a controller
@@ -186,7 +180,7 @@ pub fn check_controller(trace: &Trace, allow_local: bool) -> Vec<String> {
     findings
 }
 
-/// Queries `GET /policy/explain/{id}` on the gateway for each request sent to a gateway,
+/// Queries `GET /policy/explain/{id}` on one gateway for every gateway-sent request,
 /// recording shared lookup keys as ambiguous instead of attributing one decision
 /// to multiple requests.
 pub async fn explain_requests(
@@ -315,31 +309,30 @@ pub async fn check(
             } else {
                 bed.gateway(Some(name))
             };
-            let url = match target {
-                Ok(url) => url,
+            match target {
+                Ok(url) => {
+                    match explain_requests_via(url, name, is_first, client, receipts).await {
+                        Ok(explained) => {
+                            gw_trace.explained_locally = explained.locally;
+                            gw_trace.explained_ambiguous = explained.ambiguous;
+                        }
+                        Err(error) => {
+                            findings.push(label(
+                                name,
+                                format!(
+                                    "decision origin: could not read explain records: {error:#}"
+                                ),
+                            ));
+                        }
+                    }
+                }
                 Err(error) => {
-                    trace.merge(gw_trace);
                     findings.push(label(
                         name,
                         format!(
                             "decision origin: could not find gateway for explain check: {error:#}"
                         ),
                     ));
-                    return (Some(trace), findings);
-                }
-            };
-            match explain_requests_via(url, name, is_first, client, receipts).await {
-                Ok(explained) => {
-                    gw_trace.explained_locally = explained.locally;
-                    gw_trace.explained_ambiguous = explained.ambiguous;
-                }
-                Err(error) => {
-                    trace.merge(gw_trace);
-                    findings.push(label(
-                        name,
-                        format!("decision origin: could not read explain records: {error:#}"),
-                    ));
-                    return (Some(trace), findings);
                 }
             }
         }
@@ -349,7 +342,7 @@ pub async fn check(
                 findings.push(label(name, finding));
             }
         }
-        trace.merge(gw_trace);
+        trace.merge(gw_trace, many.then_some(name));
     }
     (Some(trace), findings)
 }
