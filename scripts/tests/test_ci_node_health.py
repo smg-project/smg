@@ -877,9 +877,17 @@ def test_refused_snapshot_alerts_and_leaves_the_failed_runner_issue_alone(mod, s
     assert not any(op.number == 99 for op in ops)
 
 
-@pytest.mark.parametrize("pools", [LEGACY_POOLS, None], ids=["old trigger", "no snapshot"])
-def test_main_leaves_the_failed_runner_issue_open_without_a_ten_pool_snapshot(
-    mod, monkeypatch, pools
+@pytest.mark.parametrize(
+    ("pools", "code", "expected"),
+    [
+        (LEGACY_POOLS, 1, [("update", 98)]),
+        (None, 0, []),
+        (ALL_POOLS, 0, [("close", 99), ("close", 98)]),
+    ],
+    ids=["old trigger", "no snapshot", "ten-pool trigger"],
+)
+def test_main_closes_runner_issues_only_on_a_ten_pool_snapshot(
+    mod, monkeypatch, pools, code, expected
 ):
     ops = []
     monkeypatch.setattr(mod, "apply_ops", lambda gh, planned, dry_run: ops.extend(planned))
@@ -905,9 +913,10 @@ def test_main_leaves_the_failed_runner_issue_open_without_a_ten_pool_snapshot(
             }
         ),
     )
-    assert mod.main(["--dry-run", "--repo", "x/y"]) == (1 if pools else 0)
-    # A refused snapshot updates the open blind issue; a missing one touches neither issue.
-    assert [(op.kind, op.number) for op in ops] == ([("update", 98)] if pools else [])
+    assert mod.main(["--dry-run", "--repo", "x/y"]) == code
+    # A refused snapshot updates the open blind issue, a missing one touches neither issue,
+    # and only a ten-pool snapshot closes them.
+    assert [(op.kind, op.number) for op in ops] == expected
 
 
 @pytest.mark.parametrize("github_summary", [False, True])
