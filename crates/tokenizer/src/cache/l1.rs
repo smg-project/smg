@@ -138,8 +138,8 @@ pub(super) struct SpecialTokenBoundaries {
     ids: Vec<TokenIdType>,
 }
 
-/// Probe texts: letters, a space-led word, digits, non-ASCII. A pre-tokenizer or flag that treats
-/// text after the token differently off the input start shows up on one.
+/// Probe texts: letters, a space-led word, digits, non-ASCII. A pre-tokenizer or added-token flag
+/// that treats text after the token differently off the input start shows up on one.
 const SPLICE_PROBES: [&str; 4] = ["ab", " x", "1 2", "\u{e9}t\u{e9}"];
 
 impl SpecialTokenBoundaries {
@@ -1786,8 +1786,10 @@ mod tests {
         assert_eq!(ends(matcher.find("a</think>b /think c")), vec![17]);
     }
 
-    /// Entry points that encode split where the encoder splices, the lookup at every special token:
-    /// a prefix behind a dropped token (`<w>`, `</think>`) is found only where the chains agree.
+    /// Entry points that encode split where the encoder splices exactly, the lookup at every
+    /// special token: a prefix behind a dropped token is found only where the chains agree, behind
+    /// `<w>` (plain text to the encoder's matcher) and `</think>` (matched to hide the `/think`
+    /// inside).
     #[test]
     fn a_lookup_finds_a_prefix_stored_behind_a_token_the_encoder_dropped() {
         let rows: [(&dyn Encoder, &[&str], &str, usize); 2] = [

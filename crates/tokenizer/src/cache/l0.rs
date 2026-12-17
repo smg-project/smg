@@ -506,7 +506,7 @@ mod tests {
         cache.insert("b".to_string(), false, mock_encoding(vec![2]));
         assert_eq!(cache.len(), 2);
 
-        // Insert into map_special — should evict from map_plain (the larger map)
+        // An entry under the other flag counts against the same bound.
         cache.insert("c".to_string(), true, mock_encoding(vec![3]));
         assert_eq!(cache.len(), 2, "total entries must not exceed max_entries");
     }
