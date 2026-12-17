@@ -2154,9 +2154,12 @@ fn word_pieces_with_an_id_at_70_000() -> Arc<dyn crate::TokenizerTrait> {
     wrapped
 }
 
-/// Asserts the expected streaming road (`expect_direct`) and render-count bound
-/// for a run test. Direct-stream fixtures must select `sequence_decoder` with
-/// zero window renders AND still stay within the linear render bound when
+/// Asserts the streaming road `Sequence` actually installed (`actual_direct`
+/// vs `expect_direct`) and the render-count bound for a run test. Direct-stream
+/// fixtures (either `sequence_decoder` or `ByteFallbackStream`) must install a
+/// direct stream, read zero window ids when `expect_zero_renders` is true
+/// (plain, skipped-special, and unknown-id runs; U+FFFD runs on byte-fallback
+/// keep the linear bound), AND stay within the linear render bound when
 /// replayed through the window path (`ForwardingTokenizer::window_only`), which
 /// production logprob replay (`replay_boundaries`) continues to use.
 #[expect(
@@ -2168,7 +2171,9 @@ fn assert_run_render_budget(
     ids: &[u32],
     skip: bool,
     stop_matching: bool,
+    actual_direct: bool,
     expect_direct: bool,
+    expect_zero_renders: bool,
     rendered: u64,
     expected_text: &str,
     case: &str,
@@ -2177,30 +2182,17 @@ fn assert_run_render_budget(
         huggingface::rendered_ids, token_text::tests::ForwardingTokenizer, SequenceDecoderOutput,
         StopSequenceConfig, StopSequenceDecoder,
     };
-    // The road `Sequence` really takes: a piece table alone is not enough, the
-    // vocabulary must also pass `supports_direct_stream` (no non-special empty
-    // piece and no special byte token), as `byte_fallback_stream` asks.
-    let has_direct_stream = tokenizer.sequence_decoder(skip).is_some()
-        || tokenizer
-            .as_any()
-            .downcast_ref::<crate::huggingface::HuggingFaceTokenizer>()
-            .is_some_and(|hf| {
-                hf.byte_fallback_pieces()
-                    .is_some_and(|pieces| pieces.supports_direct_stream())
-            });
     if expect_direct {
         assert!(
-            has_direct_stream,
-            "{case}: expected direct stream for this fixture"
+            actual_direct,
+            "{case}: Sequence did not install a direct stream for this fixture"
         );
-        if tokenizer.sequence_decoder(skip).is_some() {
+        if expect_zero_renders {
             assert_eq!(
                 rendered, 0,
                 "{case}: direct stream should perform no window renders"
             );
         } else {
-            // `ByteFallbackStream` skips plain/skipped/unknown runs with 0
-            // window renders and delegates U+FFFD runs to the bounded window.
             assert!(
                 rendered <= 8 * ids.len() as u64,
                 "{case}: byte-fallback stream read {rendered} ids for {} tokens",
@@ -2214,6 +2206,10 @@ fn assert_run_render_budget(
         } else {
             StopSequenceDecoder::new(window_tok, config, skip)
         };
+        assert!(
+            !win_decoder.has_direct_stream(),
+            "{case} (window replay): expected window fallback"
+        );
         let before = rendered_ids();
         let mut emitted = String::new();
         for &id in ids {
@@ -2233,7 +2229,7 @@ fn assert_run_render_budget(
         );
     } else {
         assert!(
-            !has_direct_stream,
+            !actual_direct,
             "{case}: expected window fallback for this fixture"
         );
         assert!(
@@ -2299,6 +2295,8 @@ fn skipped_special_run_costs_each_token_no_render() {
                     &ids,
                     true,
                     stop_matching,
+                    decoder.has_direct_stream(),
+                    expect_direct,
                     expect_direct,
                     rendered,
                     &expected,
@@ -2564,6 +2562,8 @@ fn unknown_id_run_costs_each_token_no_render() {
                     &ids,
                     skip,
                     stop_matching,
+                    decoder.has_direct_stream(),
+                    expect_direct,
                     expect_direct,
                     rendered,
                     &expected,
@@ -2845,17 +2845,60 @@ fn replacement_token_run_costs_each_token_no_render() {
             assert!(texts[1..=RUN].iter().all(|text| text.is_empty()), "{case}");
             let expected = tokenizer.decode(&ids, true).unwrap();
             assert_eq!(texts.concat(), expected, "{case}");
+            let expect_zero_renders = tokenizer.sequence_decoder(true).is_some();
             assert_run_render_budget(
                 &tokenizer,
                 &ids,
                 true,
                 stop_matching,
+                decoder.has_direct_stream(),
                 expect_direct,
+                expect_zero_renders,
                 rendered,
                 &expected,
                 &case,
             );
         }
+    }
+}
+
+#[test]
+fn direct_stream_token_ids_and_text_retain_seed_across_append_and_finish_for_both_families() {
+    use crate::{
+        byte_fallback::tests::synthetic, huggingface::HuggingFaceTokenizer, sequence::Sequence,
+        traits::Tokenizer as TokenizerTrait,
+    };
+
+    let wp: Arc<dyn TokenizerTrait> = word_pieces().1;
+    let bf: Arc<dyn TokenizerTrait> =
+        Arc::new(HuggingFaceTokenizer::from_tokenizer(synthetic(true)));
+
+    // Both an existing incremental family (WordPiece) and direct byte-fallback
+    // follow the same `Sequence::token_ids()` / `Sequence::text()` contract:
+    // retained seed only across `append_token*` and `finish()`, cleared by `clear()`.
+    for (name, tok, seed_id, next_id, expected_seed_text, expected_delta) in [
+        ("wordpiece", wp, 1u32, 3u32, "hello", " world"),
+        ("byte_fallback", bf, 4u32, 5u32, "hello", " world"),
+    ] {
+        let mut seq = Sequence::with_tokens_and_options(Arc::clone(&tok), vec![seed_id], true);
+        assert!(seq.has_direct_stream(), "{name}: expected direct stream");
+        assert_eq!(seq.append_token(next_id).unwrap(), expected_delta, "{name}");
+        assert_eq!(seq.token_ids(), &[seed_id], "{name} after append");
+        assert_eq!(
+            seq.text().unwrap(),
+            expected_seed_text,
+            "{name} after append"
+        );
+        assert_eq!(seq.finish().unwrap(), "", "{name} finish");
+        assert_eq!(seq.token_ids(), &[seed_id], "{name} after finish");
+        assert_eq!(
+            seq.text().unwrap(),
+            expected_seed_text,
+            "{name} after finish"
+        );
+        seq.clear();
+        assert!(seq.token_ids().is_empty(), "{name} after clear");
+        assert_eq!(seq.text().unwrap(), "", "{name} after clear");
     }
 }
 

@@ -338,6 +338,12 @@ impl StopSequenceDecoder {
         self.sequence.window_len()
     }
 
+    /// Whether the underlying `Sequence` installed a direct stream decoder.
+    #[cfg(test)]
+    pub(crate) fn has_direct_stream(&self) -> bool {
+        self.sequence.has_direct_stream()
+    }
+
     fn with_sequence(sequence: Sequence, rules: StopRules) -> Self {
         StopSequenceDecoder {
             sequence,

@@ -488,6 +488,13 @@ impl Sequence {
         Ok(true)
     }
 
+    /// Whether `Sequence` installed a direct stream decoder (`Incremental` or
+    /// `ByteFallbackStream`) rather than falling back to the generic window.
+    #[cfg(test)]
+    pub(crate) fn has_direct_stream(&self) -> bool {
+        self.incremental.is_some()
+    }
+
     /// Get the current token ids in the buffer (sliding window, not full history).
     /// When a direct stream decoder (`sequence_decoder` or byte-fallback direct
     /// stream) is installed, this retains only any seed tokens across

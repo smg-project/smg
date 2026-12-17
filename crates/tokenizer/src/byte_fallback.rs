@@ -2404,4 +2404,73 @@ pub(crate) mod tests {
             }
         }
     }
+
+    #[test]
+    fn wordlevel_duplicate_byte_id_declines_direct_stream_and_matches_window() {
+        use crate::{
+            huggingface::HuggingFaceTokenizer, sequence::Sequence as Seq,
+            token_text::tests::ForwardingTokenizer, traits::Tokenizer as TokenizerTrait,
+        };
+
+        // WordLevel mapping both "<0x41>" and "x" to id 1 while "x" wins reverse
+        // lookup: `byte_fallback_values[1]` classifies id 1 as a byte while
+        // `PieceTable` sees plain "x". Under `Strip(" ", 1, 0)` with seed `[1]`
+        // and next piece `"\u{2581}world"`, the window path discards id 1 as a
+        // completed seed byte run and strips the leading space ("world").
+        let raw = r#"{
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [],
+            "normalizer": null,
+            "pre_tokenizer": null,
+            "post_processor": null,
+            "decoder": {
+                "type": "Sequence",
+                "decoders": [
+                    {"type": "Replace", "pattern": {"String": "\u2581"}, "content": " "},
+                    {"type": "ByteFallback"},
+                    {"type": "Fuse"},
+                    {"type": "Strip", "content": " ", "start": 1, "stop": 0}
+                ]
+            },
+            "model": {
+                "type": "WordLevel",
+                "vocab": {
+                    "<unk>": 0,
+                    "<0x41>": 1,
+                    "x": 1,
+                    "\u2581world": 2
+                },
+                "unk_token": "<unk>"
+            }
+        }"#;
+        let hf: HfTokenizer = raw.parse().expect("wordlevel tokenizer");
+        assert_eq!(hf.id_to_token(1).as_deref(), Some("x"));
+        assert_eq!(hf.token_to_id("<0x41>"), Some(1));
+        let tok = HuggingFaceTokenizer::from_tokenizer(hf);
+        let table = tok.byte_fallback_pieces().expect("piece table");
+        assert!(!table.has_empty_piece);
+        assert!(!table.has_special_byte);
+        assert!(table.has_byte_alias);
+        assert!(!table.supports_direct_stream());
+
+        let direct: Arc<dyn TokenizerTrait> = Arc::new(tok);
+        let window = ForwardingTokenizer::window_only(Arc::clone(&direct));
+        for skip in [false, true] {
+            let mut sd = Seq::with_tokens_and_options(Arc::clone(&direct), vec![1], skip);
+            let mut sw = Seq::with_tokens_and_options(Arc::clone(&window), vec![1], skip);
+            assert!(!sd.has_direct_stream());
+            assert_eq!(sd.append_token(2).unwrap(), "world");
+            assert_eq!(sw.append_token(2).unwrap(), "world");
+            assert_eq!(sd.finish().unwrap(), sw.finish().unwrap());
+
+            let mut su = Seq::new_with_options(Arc::clone(&direct), skip);
+            let mut wu = Seq::new_with_options(Arc::clone(&window), skip);
+            for id in [1u32, 2] {
+                assert_eq!(su.append_token(id).unwrap(), wu.append_token(id).unwrap());
+            }
+            assert_eq!(su.finish().unwrap(), wu.finish().unwrap());
+        }
+    }
 }
