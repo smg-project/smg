@@ -3447,3 +3447,65 @@ fn pixtral_append_wire_keeps_thread_scratch_within_24_kib() {
         );
     }
 }
+
+/// A multi-image batch where a trailing image needs a large source RGB
+/// conversion (e.g. `2 x 2048x2048` grayscale, or grayscale after RGB8) stays
+/// within the two-pass peak (`peak < rgb_bytes + wire_cap`), declining the
+/// one-pass wire rather than holding the batch wire live alongside the
+/// trailing RGB conversion.
+#[test]
+fn pixtral_batch_of_large_converting_images_stays_within_two_pass_peak() {
+    use common::counting_alloc::HELD_BYTES;
+    use llm_multimodal::vision::processors::PixtralProcessor;
+
+    let _window = window();
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "the pins count the calling thread alone: this test must own the process's mode"
+    );
+    let processor = PixtralProcessor::new();
+    // 2048x2048 -> 1024x1024: rgb conversion = 12 MiB, batch-2 planes_cap = 8 MiB,
+    // wire_cap = 16 MiB (bf16) / 32 MiB (f32).
+    let gray = DynamicImage::ImageLuma8(image::GrayImage::new(2048, 2048));
+    let rgb = DynamicImage::ImageRgb8(RgbImage::new(2048, 2048));
+    let rgb_bytes = 2048 * 2048 * 3;
+    for (label, batch) in [
+        ("2x 2048x2048 gray", [&gray, &gray]),
+        ("rgb then gray 2048x2048", [&rgb, &gray]),
+    ] {
+        for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float32] {
+            let wire_bytes = 2 * 1024 * 1024 * 3 * dtype.element_size();
+            let wire_cap = wire_bytes.next_power_of_two();
+            let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+            let (out, peak_bytes) = std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        let [held, _] = HELD_BYTES.get();
+                        HELD_BYTES.set([held, held]);
+                        let wire = match processor.preprocess_wire(&batch, dtype) {
+                            Some(res) => res
+                                .expect("wire succeeds")
+                                .encoder_input
+                                .into_bytes_as(dtype)
+                                .expect("wire bytes"),
+                            None => processor
+                                .preprocess(&batch)
+                                .expect("two-pass succeeds")
+                                .encoder_input
+                                .write_as(dtype),
+                        };
+                        let [_, peak] = HELD_BYTES.get();
+                        (wire, peak.saturating_sub(held))
+                    })
+                    .join()
+                    .expect("wire thread")
+            });
+            drop(out);
+            assert!(
+                peak_bytes < rgb_bytes + wire_cap,
+                "{label} ({dtype}): peak live {peak_bytes} >= rgb ({rgb_bytes}) + wire_cap ({wire_cap}); batch wire held live during trailing conversion"
+            );
+        }
+    }
+}

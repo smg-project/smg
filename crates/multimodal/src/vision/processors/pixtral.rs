@@ -1557,5 +1557,32 @@ mod tests {
                 assert_eq!(got, expected, "stale scratch check {label} ({dtype})");
             }
         }
+
+        // Multi-image large-conversion peak decline: a batch of 2 large
+        // converting images (or gray behind RGB) declines to two-pass (`None`),
+        // while a single converting image and a batch of 2 RGB images stay on
+        // the one-pass road.
+        let big_gray = DynamicImage::ImageLuma8(image::GrayImage::new(2048, 2048));
+        let big_rgb = DynamicImage::ImageRgb8(RgbImage::new(2048, 2048));
+        for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float32] {
+            let before = wire_road_counts();
+            assert!(
+                default_proc
+                    .preprocess_wire(&[&big_gray, &big_gray], dtype)
+                    .is_none(),
+                "2x 2048x2048 gray ({dtype}) declines to two-pass"
+            );
+            assert!(
+                default_proc
+                    .preprocess_wire(&[&big_rgb, &big_gray], dtype)
+                    .is_none(),
+                "rgb then gray 2048x2048 ({dtype}) declines to two-pass"
+            );
+            assert_eq!(delta(before, wire_road_counts()), (0, 0));
+            assert!(default_proc.preprocess_wire(&[&big_gray], dtype).is_some());
+            assert!(default_proc
+                .preprocess_wire(&[&big_rgb, &big_rgb], dtype)
+                .is_some());
+        }
     }
 }
