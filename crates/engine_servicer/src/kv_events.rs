@@ -2315,8 +2315,14 @@ fn ceil_ms(duration: Duration) -> u64 {
 /// inside one still held, even one whose stream sleeps on it; the clock
 /// never runs past the held slots; and refunds in any order leave nothing
 /// behind: once every held slot is refunded, the next starts now. A slot
-/// refunded with held slots after it leaves a hole that is spent only
-/// until those end.
+/// refunded with held slots after it leaves a hole, and the hole stays
+/// spent while any held slot follows it, slots reserved after the refund
+/// included: a new slot goes after the last held end, never into a hole.
+/// So streams cancelled and replaced faster than one chunk span apart can
+/// push the clock ahead with few bytes sent, and the newest stream sleeps
+/// that long. Pacing is opt-in; reclaiming the holes in front of sleeping
+/// slots (a new slot in the earliest gap that fits it, over disjoint
+/// intervals) is left to a follow-up.
 struct SnapshotPacer {
     rate: u64,
     slots: parking_lot::Mutex<PacerSlots>,
@@ -2469,7 +2475,8 @@ impl Reservation {
 }
 
 /// A paced chunk's bytes, refunded to the pacer unless [`Self::sent`]: a
-/// stream dropped while its chunk waits leaves no debt to the others (see
+/// stream dropped while its chunk waits gives its slot back, though the
+/// time stays spent while any held slot follows it (see
 /// [`SnapshotPacer`]).
 struct PacerRefund<'a> {
     pacer: &'a SnapshotPacer,
