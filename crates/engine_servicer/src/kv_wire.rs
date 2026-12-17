@@ -26,6 +26,7 @@
 use std::{
     collections::{HashMap, HashSet},
     fmt,
+    sync::Arc,
 };
 
 use serde::{
@@ -708,26 +709,28 @@ impl Namespace {
     }
 }
 
-/// What this stream remembers about a stored engine hash until its last physical copy is
-/// removed. Engines keep up to two copies of a block and remove them one at a time, and the
-/// gateway counts them the same way, so a child stored after one copy went still has its parent.
-#[derive(Clone, Debug, Default)]
-struct BlockRecord {
-    /// The namespace it was stored under, for children that omit theirs.
-    namespace: Option<Namespace>,
-    /// Physical copies stored and not yet removed, capped as the gateway
-    /// caps them.
-    copies: u32,
-    /// Its recomputed full digest when the hash check ran: what a child
-    /// chains on.
-    digest: Option<Digest32>,
+/// Per-tier live block metadata kept by the normalizer.
+///
+/// Copy counts stay in a compact `(i64 -> u8)` table while namespaces (LoRA /
+/// cache salt) and optional hash-check digests live in sparse side tables that
+/// stay empty (0 B) on ordinary unnamespaced streams without hash checking.
+#[derive(Default)]
+struct TierState {
+    /// Physical copies stored and not yet removed, capped at [`COPIES_CAP`].
+    copies: HashMap<i64, u8>,
+    /// The namespace a block was stored under, for children that omit theirs.
+    namespaces: HashMap<i64, Arc<Namespace>>,
+    /// Recomputed full digests when `hash_check` is enabled, for child chaining.
+    digests: HashMap<i64, Digest32>,
 }
+
+const _: () = assert!(COPIES_CAP <= u8::MAX as u32);
+const COPIES_CAP_U8: u8 = COPIES_CAP as u8;
 
 #[derive(Default)]
 struct RankState {
-    /// Per tier: the engine hashes this stream has seen stored and not yet
-    /// removed, with what it remembers about each.
-    tiers: HashMap<i32, HashMap<i64, BlockRecord>>,
+    /// Per tier: live block copies and sparse namespace/digest records.
+    tiers: HashMap<i32, TierState>,
     /// KV cache groups seen on stores: whether each is a main-attention group.
     groups: HashMap<u32, bool>,
     /// Hashes forwarded as `Lane::WindowOnly`: the record holds them as main-lane blocks, so
@@ -1186,40 +1189,41 @@ impl Normalizer {
             .or_default();
         // A chain stays in one namespace, so a child fills what it omits from its parent:
         // vLLM names the salt on block 0 only, while SGLang repeats it.
-        if namespace.lora_name.is_none() || namespace.cache_salt.is_none() {
+        if (namespace.lora_name.is_none() || namespace.cache_salt.is_none())
+            && !blocks_state.namespaces.is_empty()
+        {
             if let Some(parent) = stored
                 .parent_block_hash
-                .and_then(|parent| blocks_state.get(&parent.0))
-                .and_then(|record| record.namespace.clone())
+                .and_then(|parent| blocks_state.namespaces.get(&parent.0))
             {
                 if namespace.lora_name.is_none() {
-                    namespace.lora_name = parent.lora_name;
+                    namespace.lora_name.clone_from(&parent.lora_name);
                 }
                 if namespace.cache_salt.is_none() {
-                    namespace.cache_salt = parent.cache_salt;
+                    namespace.cache_salt.clone_from(&parent.cache_salt);
                 }
             }
         }
-        let stored_namespace = (!namespace.is_empty()).then(|| namespace.clone());
+        let stored_namespace = (!namespace.is_empty()).then(|| Arc::new(namespace.clone()));
         let mut all_seen = true;
         for hash in &stored.block_hashes {
-            match blocks_state.get_mut(&hash.0) {
-                // A further physical copy: the record and its digest stay, and one more copy
-                // is counted.
-                Some(record) => {
-                    record.copies = record.copies.saturating_add(1).min(COPIES_CAP);
-                    record.namespace.clone_from(&stored_namespace);
+            match blocks_state.copies.get_mut(&hash.0) {
+                // A second physical copy: the record stays, its digest with
+                // it, with one more copy counted.
+                Some(copies) => {
+                    *copies = copies.saturating_add(1).min(COPIES_CAP_U8);
+                    if let Some(ns) = &stored_namespace {
+                        blocks_state.namespaces.insert(hash.0, Arc::clone(ns));
+                    } else if !blocks_state.namespaces.is_empty() {
+                        blocks_state.namespaces.remove(&hash.0);
+                    }
                 }
                 None => {
                     all_seen = false;
-                    blocks_state.insert(
-                        hash.0,
-                        BlockRecord {
-                            namespace: stored_namespace.clone(),
-                            copies: 1,
-                            digest: None,
-                        },
-                    );
+                    blocks_state.copies.insert(hash.0, 1);
+                    if let Some(ns) = &stored_namespace {
+                        blocks_state.namespaces.insert(hash.0, Arc::clone(ns));
+                    }
                 }
             }
         }
@@ -1301,30 +1305,53 @@ impl Normalizer {
         } = self.admit(&removed.tail, rank, event_id, false)?;
         let block_hashes: Vec<i64> = removed.block_hashes.iter().map(|hash| hash.0).collect();
         if let Some(state) = self.ranks.get_mut(&rank) {
-            // The record follows the main lane. A window-only rank's removal names blocks
-            // forwarded as its main signal; once the rank has a main group, a `Lane::Group`
-            // removal touches the record only for hashes in `window_forwarded`.
-            let recorded: Vec<i64> = match lane {
-                Lane::Main => block_hashes.clone(),
-                Lane::WindowOnly => {
-                    for hash in &block_hashes {
-                        state.window_forwarded.remove(hash);
+            // The relay's record follows the main lane. A window-only rank's
+            // removal names blocks forwarded as its main signal; once the rank
+            // has a main group, a group's removal touches the record only for
+            // the blocks forwarded while it had none.
+            let drop_copy = |blocks_state: &mut TierState, hash: i64| {
+                if let Some(copies) = blocks_state.copies.get_mut(&hash) {
+                    *copies = copies.saturating_sub(1);
+                    if *copies == 0 {
+                        blocks_state.copies.remove(&hash);
+                        if !blocks_state.namespaces.is_empty() {
+                            blocks_state.namespaces.remove(&hash);
+                        }
+                        if !blocks_state.digests.is_empty() {
+                            blocks_state.digests.remove(&hash);
+                        }
                     }
-                    block_hashes.clone()
                 }
-                Lane::Group => block_hashes
-                    .iter()
-                    .copied()
-                    .filter(|hash| state.window_forwarded.remove(hash))
-                    .collect(),
             };
-            if let Some(blocks_state) = state.tiers.get_mut(&(tier as i32)) {
-                // One physical copy goes; the record goes with the last.
-                for hash in &recorded {
-                    if let Some(record) = blocks_state.get_mut(hash) {
-                        record.copies = record.copies.saturating_sub(1);
-                        if record.copies == 0 {
-                            blocks_state.remove(hash);
+            match lane {
+                Lane::Main => {
+                    if let Some(blocks_state) = state.tiers.get_mut(&(tier as i32)) {
+                        for &hash in &block_hashes {
+                            drop_copy(blocks_state, hash);
+                        }
+                    }
+                }
+                Lane::WindowOnly => {
+                    for &hash in &block_hashes {
+                        state.window_forwarded.remove(&hash);
+                    }
+                    if let Some(blocks_state) = state.tiers.get_mut(&(tier as i32)) {
+                        for &hash in &block_hashes {
+                            drop_copy(blocks_state, hash);
+                        }
+                    }
+                }
+                Lane::Group => {
+                    let blocks_state = state.tiers.get_mut(&(tier as i32));
+                    if let Some(blocks_state) = blocks_state {
+                        for &hash in &block_hashes {
+                            if state.window_forwarded.remove(&hash) {
+                                drop_copy(blocks_state, hash);
+                            }
+                        }
+                    } else {
+                        for &hash in &block_hashes {
+                            state.window_forwarded.remove(&hash);
                         }
                     }
                 }
@@ -1370,13 +1397,13 @@ struct HashInput<'a> {
 /// forwarded never changes. Digests are kept on the records so children can chain on them.
 fn verify_hashes(
     check: EngineHash,
-    records: &mut HashMap<i64, BlockRecord>,
+    records: &mut TierState,
     counts: &mut Counts,
     input: HashInput<'_>,
 ) {
     let blocks = input.hashes.len() as u64;
     let mut prior: Option<Digest32> = match input.parent {
-        Some(parent) => match records.get(&parent.0).and_then(|record| record.digest) {
+        Some(parent) => match records.digests.get(&parent.0).copied() {
             Some(digest) => Some(digest),
             None => {
                 counts.hash_unverifiable += blocks;
@@ -1423,8 +1450,8 @@ fn verify_hashes(
         if expected != hash.0 {
             counts.hash_mismatch += 1;
         }
-        if let Some(record) = records.get_mut(&hash.0) {
-            record.digest = Some(digest);
+        if records.copies.contains_key(&hash.0) {
+            records.digests.insert(hash.0, digest);
         }
         prior = Some(digest);
     }

@@ -783,71 +783,182 @@ pub(crate) enum UnknownId {
     Reject,
 }
 
+/// Largest token position recorded in [`Withheld`]'s seven-byte `seed_fed`
+/// (`2^56 - 1`: 256 PiB of `u32` ids, past every 64-bit hardware user virtual
+/// address space so no in-memory `Sequence` seed can ever reach it).
+const MAX_SEED_FED: u64 = (1u64 << 56) - 1;
+
+/// Shortest valid UTF-8 prefix that the first withheld token marks checked.
+/// A shorter valid prefix followed by a split character stays unchecked so the
+/// completing token settles in one `from_utf8` pass ([`Settled::Valid`])
+/// without running `String::from_utf8_lossy`. Any later withheld token, or a
+/// valid prefix of at least this length, advances `checked`, so a withheld run
+/// re-reads at most `REREAD_PREFIX - 1` bytes once and chained splits stay
+/// linear.
+const REREAD_PREFIX: usize = 32;
+
 /// The bytes a stream withholds, with how far they were read.
 #[repr(C)]
 #[derive(Default)]
 struct Withheld {
     bytes: Vec<u8>,
     /// How many leading bytes render the same whatever follows
-    /// ([`cut_start`] of `bytes`): every character and every invalid
-    /// sequence in them is complete. A step reads the bytes behind them
-    /// alone, so a run that stays withheld costs each token its own bytes.
+    /// (`<=` [`cut_start`] of `bytes`): every character and every invalid
+    /// sequence in them is complete. A step reads only the bytes behind
+    /// `checked`; on the first withheld token a valid prefix shorter than
+    /// [`REREAD_PREFIX`] stays at `0` so the completing token settles in one
+    /// pass, and any later withheld token advances `checked` past it.
     checked: usize,
     /// Whether the text of the `checked` bytes ends in U+FFFD, written in
     /// the bytes or standing for an invalid sequence.
     ends_replaced: bool,
-    /// Explicit zeroed padding between `ends_replaced` and `seed_fed` so
-    /// `Default::default` zeroes all eight tail bytes (`0x20..0x27`) in one
-    /// store.
-    _pad: [u8; 3],
-    /// `fed` count recorded when `seed` left bytes withheld (`0` when none or
-    /// when `fed` exceeded `u32::MAX`). Kept in `Withheld`'s tail padding so
-    /// [`ByteLevelIncremental`] stays 64 bytes with unchanged step offsets and
-    /// `new` zeroes `ends_replaced` and `seed_fed` together.
-    seed_fed: u32,
+    /// High three little-endian bytes of the 56-bit `fed` count recorded when
+    /// `seed` left bytes withheld (`[0; 3]` for every stream up to `u32::MAX`).
+    /// Sits in `Withheld`'s tail padding (`0x21..0x23`) so `Default::default`
+    /// zeroes `ends_replaced`, `seed_fed_hi`, and `seed_fed_lo` together in
+    /// one 8-byte store and [`ByteLevelIncremental`] stays 64 bytes with
+    /// unchanged step offsets.
+    seed_fed_hi: [u8; 3],
+    /// Low 32 bits of the 56-bit `fed` count recorded when `seed` left bytes
+    /// withheld (`0` when none; `seed` rejects and resets if bytes stay
+    /// withheld past [`MAX_SEED_FED`]). While `fed` still equals the full
+    /// 56-bit count, `finish_into` resets and releases nothing; rejected steps
+    /// put `fed` back on the cold error road so only an accepted `step` /
+    /// `step_into` ends suppression.
+    seed_fed_lo: u32,
+}
+
+/// Outcome of checking [`Withheld`] for settled text.
+enum Settled<'a> {
+    /// Still incomplete or ending in U+FFFD; keep withholding.
+    Pending,
+    /// Settled and all of `pending.bytes` validated as UTF-8 in one pass.
+    Valid(&'a str),
+    /// Settled after an invalid sequence or a previously checked prefix; emit
+    /// through `String::from_utf8_lossy`.
+    Lossy,
 }
 
 impl Withheld {
-    /// Whether the lossy text of the bytes is [`settled`], read from the
-    /// bytes behind `checked` alone: the text of the bytes before them is
-    /// final, so the whole is converted once, at the step that emits it,
-    /// and not at every token of a run that stays withheld (a run of U+FFFD
-    /// tokens, or of bytes that never form a character).
+    /// Checks whether the lossy text of the bytes is [`settled`], reading only
+    /// the bytes behind `checked`. `had_pending` reports whether `bytes` was
+    /// already non-empty before the current token was appended; it is queried
+    /// only when an incomplete trailing sequence follows a short valid prefix.
+    /// When `checked` started at zero and the whole buffer validates as UTF-8
+    /// on the first pass, returns [`Settled::Valid`] borrowing the validated
+    /// `&str` so the caller skips `from_utf8_lossy`.
     #[inline(always)]
-    fn settled(&mut self) -> bool {
-        let mut rest = &self.bytes[self.checked..];
+    fn settled_str(&mut self, had_pending: impl FnOnce() -> bool) -> Settled<'_> {
+        let rest = &self.bytes[self.checked..];
+        match std::str::from_utf8(rest) {
+            Ok(text) => {
+                #[cfg(test)]
+                count_validated(rest.len());
+                let whole = rest.len() == self.bytes.len();
+                self.checked = self.bytes.len();
+                if !text.is_empty() {
+                    self.ends_replaced = text.ends_with(char::REPLACEMENT_CHARACTER);
+                }
+                if self.checked == 0 || self.ends_replaced {
+                    return Settled::Pending;
+                }
+                if whole {
+                    Settled::Valid(text)
+                } else {
+                    Settled::Lossy
+                }
+            }
+            Err(error) => {
+                let valid = error.valid_up_to();
+                let Some(invalid) = error.error_len() else {
+                    // The start of a character whose other bytes have not come:
+                    // it renders as U+FFFD until they do. On the first withheld
+                    // token keep `checked` at 0 for valid prefixes shorter than
+                    // `REREAD_PREFIX` so the completing token validates the
+                    // whole slice once and takes `Settled::Valid`; any later
+                    // withheld token advances `checked` so chained splits do
+                    // not re-validate completed characters.
+                    #[cfg(test)]
+                    count_validated(rest.len());
+                    if valid != 0 && (valid >= REREAD_PREFIX || had_pending()) {
+                        self.checked += valid;
+                        self.ends_replaced = rest[..valid].ends_with("\u{FFFD}".as_bytes());
+                    }
+                    return Settled::Pending;
+                };
+                #[cfg(test)]
+                count_validated(valid + invalid);
+                self.checked += valid + invalid;
+                self.ends_replaced = true;
+                let tail = &rest[valid + invalid..];
+                if tail.is_empty() {
+                    return Settled::Pending;
+                }
+                if Self::settle_after_invalid(
+                    tail,
+                    self.bytes.len(),
+                    &mut self.checked,
+                    &mut self.ends_replaced,
+                ) {
+                    Settled::Lossy
+                } else {
+                    Settled::Pending
+                }
+            }
+        }
+    }
+
+    /// Scans the tail behind `checked` after an invalid sequence already made
+    /// [`Settled::Valid`] unreachable, advancing `checked` past any valid
+    /// prefix ahead of an incomplete trailing character. Returns `true` when
+    /// the buffered bytes settle (`Settled::Lossy`), `false` when still pending.
+    #[cold]
+    #[inline(always)]
+    fn settle_after_invalid(
+        mut rest: &[u8],
+        total_len: usize,
+        checked: &mut usize,
+        ends_replaced: &mut bool,
+    ) -> bool {
         loop {
             match std::str::from_utf8(rest) {
                 Ok(text) => {
                     #[cfg(test)]
                     count_validated(rest.len());
-                    self.checked = self.bytes.len();
+                    *checked = total_len;
                     if !text.is_empty() {
-                        self.ends_replaced = text.ends_with(char::REPLACEMENT_CHARACTER);
+                        *ends_replaced = text.ends_with(char::REPLACEMENT_CHARACTER);
                     }
-                    return self.checked != 0 && !self.ends_replaced;
+                    return !*ends_replaced;
                 }
                 Err(error) => {
                     let valid = error.valid_up_to();
                     let Some(invalid) = error.error_len() else {
-                        // The start of a character whose other bytes have
-                        // not come: it renders as U+FFFD until they do.
                         #[cfg(test)]
                         count_validated(rest.len());
-                        self.checked += valid;
+                        *checked += valid;
                         if valid != 0 {
-                            self.ends_replaced = rest[..valid].ends_with("\u{FFFD}".as_bytes());
+                            *ends_replaced = rest[..valid].ends_with("\u{FFFD}".as_bytes());
                         }
                         return false;
                     };
                     #[cfg(test)]
                     count_validated(valid + invalid);
-                    self.checked += valid + invalid;
-                    self.ends_replaced = true;
+                    *checked += valid + invalid;
+                    *ends_replaced = true;
                     rest = &rest[valid + invalid..];
+                    if rest.is_empty() {
+                        return false;
+                    }
                 }
             }
         }
+    }
+
+    /// Whether the lossy text of the bytes is [`settled`].
+    #[inline(always)]
+    fn settled(&mut self, had_pending: impl FnOnce() -> bool) -> bool {
+        !matches!(self.settled_str(had_pending), Settled::Pending)
     }
 
     /// Forgets the bytes with what was read of them.
@@ -855,6 +966,25 @@ impl Withheld {
         self.bytes.clear();
         self.checked = 0;
         self.ends_replaced = false;
+    }
+
+    /// Full 56-bit `fed` count recorded by `seed` (`0` when none).
+    fn seed_fed(&self) -> u64 {
+        u64::from(self.seed_fed_lo)
+            | (u64::from(self.seed_fed_hi[0]) << 32)
+            | (u64::from(self.seed_fed_hi[1]) << 40)
+            | (u64::from(self.seed_fed_hi[2]) << 48)
+    }
+
+    /// Clears `ends_replaced` and all seven `seed_fed` bytes together so the
+    /// compiler emits one 8-byte zero store on `0x20..0x27` when `bytes` is
+    /// empty (where `ends_replaced` is already `false`).
+    #[inline(always)]
+    fn clear_empty_seed_fed(&mut self) {
+        debug_assert!(self.bytes.is_empty() && !self.ends_replaced);
+        self.ends_replaced = false;
+        self.seed_fed_hi = [0; 3];
+        self.seed_fed_lo = 0;
     }
 }
 
@@ -868,7 +998,9 @@ pub(crate) struct ByteLevelIncremental {
     fast_limit: u8,
     skip_special_tokens: bool,
     unknown: UnknownId,
-    /// Tokens fed so far, to place the once-per-stream report.
+    /// Accepted tokens fed so far: places the once-per-stream invalid-UTF-8
+    /// report and distinguishes a post-seed step from an immediate `finish_into`
+    /// (`self.fed as u64 == self.pending.seed_fed()`).
     fed: usize,
     /// Whether this stream's invalid bytes were reported already.
     reported: bool,
@@ -954,10 +1086,13 @@ pub(crate) fn cut_start(bytes: &[u8]) -> usize {
 }
 
 impl ByteLevelIncremental {
-    /// Formats the error for an absent id under [`UnknownId::Reject`].
+    /// Undoes the speculative `fed` increment on the cold reject road and
+    /// formats the error for an absent id under [`UnknownId::Reject`], keeping
+    /// immediate-finish suppression intact when no token was accepted.
     #[cold]
     #[inline(never)]
-    fn reject_unknown<T>(token_id: TokenIdType) -> Result<T> {
+    fn reject_unknown<T>(&mut self, token_id: TokenIdType) -> Result<T> {
+        self.fed -= 1;
         Err(anyhow!("unknown token id {token_id}"))
     }
 
@@ -998,7 +1133,14 @@ impl ByteLevelIncremental {
             }
             self.table.overflow_bytes(entry)
         };
-        let emitted = withhold_into(&mut self.pending, &mut self.reported, self.fed, bytes, out);
+        let emitted = withhold_into(
+            &mut self.pending,
+            &mut self.reported,
+            self.fed,
+            || self.fast_limit == 0,
+            bytes,
+            out,
+        );
         if emitted {
             self.fast_limit = active_limit(self.skip_special_tokens);
         } else if !self.pending.bytes.is_empty() {
@@ -1037,7 +1179,7 @@ impl ByteLevelIncremental {
             self.table.overflow_bytes(entry)
         };
         self.pending.bytes.extend_from_slice(bytes);
-        if self.pending.settled() {
+        if self.pending.settled(|| self.fast_limit == 0) {
             if !self.reported && std::str::from_utf8(&self.pending.bytes).is_err() {
                 self.reported = true;
                 tracing::warn!(
@@ -1058,23 +1200,48 @@ impl ByteLevelIncremental {
         self.reset();
         anyhow!("unknown token id {id}")
     }
+
+    #[cold]
+    #[inline(never)]
+    fn record_high_seed_fed(&mut self, seed_len: usize) -> Result<()> {
+        let fed = self.fed as u64;
+        if fed > MAX_SEED_FED {
+            self.reset();
+            return Err(anyhow!(
+                "a {seed_len}-id seed leaves bytes withheld after {fed} tokens, past {MAX_SEED_FED}"
+            ));
+        }
+        let bytes = fed.to_le_bytes();
+        self.pending.seed_fed_lo = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        self.pending.seed_fed_hi = [bytes[4], bytes[5], bytes[6]];
+        Ok(())
+    }
 }
 
 /// Adds `bytes` to the withheld run and, where its text settles, appends it
 /// straight into `out` and clears the run: `true` when settled text was
 /// appended, `false` while the run stays withheld. `fed` counts the tokens
-/// with this one.
+/// with this one; `had_pending` reports whether bytes were already withheld
+/// before this token (`fast_limit == 0`), read lazily only when `settled_str`
+/// asks.
 #[inline(always)]
 fn withhold_into(
     pending: &mut Withheld,
     reported: &mut bool,
     fed: usize,
+    had_pending: impl FnOnce() -> bool,
     bytes: &[u8],
     out: &mut String,
 ) -> bool {
     pending.bytes.extend_from_slice(bytes);
-    if !pending.settled() {
-        return false;
+    match pending.settled_str(had_pending) {
+        Settled::Pending => return false,
+        Settled::Valid(settled) => {
+            out.push_str(settled);
+            pending.clear();
+            return true;
+        }
+        Settled::Lossy => {}
     }
     #[cfg(test)]
     count_validated(pending.bytes.len());
@@ -1103,7 +1270,7 @@ impl IncrementalDecoder for ByteLevelIncremental {
         let Some(&entry) = self.table.entries.get(token_id as usize) else {
             return match self.unknown {
                 UnknownId::Drop => Ok(String::new()),
-                UnknownId::Reject => Self::reject_unknown(token_id),
+                UnknownId::Reject => self.reject_unknown(token_id),
             };
         };
         let flag = entry.flag();
@@ -1117,7 +1284,7 @@ impl IncrementalDecoder for ByteLevelIncremental {
             if flag == ABSENT {
                 return match self.unknown {
                     UnknownId::Drop => Ok(String::new()),
-                    UnknownId::Reject => Self::reject_unknown(token_id),
+                    UnknownId::Reject => self.reject_unknown(token_id),
                 };
             }
         }
@@ -1129,7 +1296,7 @@ impl IncrementalDecoder for ByteLevelIncremental {
         let Some(&entry) = self.table.entries.get(token_id as usize) else {
             return match self.unknown {
                 UnknownId::Drop => Ok(false),
-                UnknownId::Reject => Self::reject_unknown(token_id),
+                UnknownId::Reject => self.reject_unknown(token_id),
             };
         };
         let flag = entry.flag();
@@ -1151,7 +1318,7 @@ impl IncrementalDecoder for ByteLevelIncremental {
             if flag == ABSENT {
                 return match self.unknown {
                     UnknownId::Drop => Ok(false),
-                    UnknownId::Reject => Self::reject_unknown(token_id),
+                    UnknownId::Reject => self.reject_unknown(token_id),
                 };
             }
         }
@@ -1162,7 +1329,7 @@ impl IncrementalDecoder for ByteLevelIncremental {
         if self.pending.bytes.is_empty() {
             return Ok(false);
         }
-        if self.fed == self.pending.seed_fed as usize {
+        if self.fed as u64 == self.pending.seed_fed() {
             self.reset();
             return Ok(false);
         }
@@ -1177,7 +1344,7 @@ impl IncrementalDecoder for ByteLevelIncremental {
 
     fn reset(&mut self) {
         self.pending.clear();
-        self.pending.seed_fed = 0;
+        self.pending.clear_empty_seed_fed();
         self.fast_limit = active_limit(self.skip_special_tokens);
         self.fed = 0;
         self.reported = false;
@@ -1215,11 +1382,14 @@ impl IncrementalDecoder for ByteLevelIncremental {
             self.seed_entry(entry, base_fed + offset);
         }
         self.fed = base_fed + ids.len();
-        self.pending.seed_fed = if self.pending.bytes.is_empty() {
-            0
+        if self.pending.bytes.is_empty() {
+            self.pending.clear_empty_seed_fed();
+        } else if (self.fed as u64) <= u64::from(u32::MAX) {
+            debug_assert_eq!(self.pending.seed_fed_hi, [0; 3]);
+            self.pending.seed_fed_lo = self.fed as u32;
         } else {
-            u32::try_from(self.fed).unwrap_or(0)
-        };
+            return self.record_high_seed_fed(ids.len());
+        }
         Ok(())
     }
 }
@@ -1585,13 +1755,16 @@ pub(crate) mod tests {
         dec: &mut ByteLevelIncremental,
         token_id: TokenIdType,
     ) -> Result<Option<String>> {
-        dec.fed += 1;
         let Some((piece, special)) = dec.table.entry(token_id) else {
             return match dec.unknown {
-                UnknownId::Drop => Ok(None),
+                UnknownId::Drop => {
+                    dec.fed += 1;
+                    Ok(None)
+                }
                 UnknownId::Reject => Err(anyhow!("unknown token id {token_id}")),
             };
         };
+        dec.fed += 1;
         if dec.skip_special_tokens && special {
             return Ok(None);
         }
@@ -1601,7 +1774,7 @@ pub(crate) mod tests {
             }
         }
         dec.pending.bytes.extend_from_slice(piece.as_bytes());
-        if !dec.pending.settled() {
+        if !dec.pending.settled(|| dec.fast_limit == 0) {
             if !dec.pending.bytes.is_empty() {
                 dec.fast_limit = 0;
             }
@@ -2118,16 +2291,66 @@ pub(crate) mod tests {
                 if ids == [7] {
                     assert_eq!(st_o, "\u{00E9}BYTE");
                 }
+
+                // 3. Seed both tables at every split `k` so every `OVERFLOW_*`
+                // branch of `seed_entry` (text with nothing pending, text while
+                // bytes are withheld, and overflow byte pieces) is exercised
+                // against the packed table.
+                for k in 0..=ids.len() {
+                    let (seed_ids, tail_ids) = ids.split_at(k);
+                    let mut d_o =
+                        ByteLevelIncremental::new(Arc::clone(&over), skip, UnknownId::Drop);
+                    let mut d_p =
+                        ByteLevelIncremental::new(Arc::clone(&packed), skip, UnknownId::Drop);
+                    d_o.seed(seed_ids).unwrap();
+                    d_p.seed(seed_ids).unwrap();
+                    assert_eq!(
+                        d_o.pending(),
+                        d_p.pending(),
+                        "seed pending skip={skip} ids={ids:?} k={k}"
+                    );
+                    assert_eq!(d_o.fed, d_p.fed);
+                    assert_eq!(d_o.reported, d_p.reported);
+
+                    let (mut o_out, mut p_out) = (String::new(), String::new());
+                    for &id in tail_ids {
+                        assert_eq!(
+                            d_o.step_into(id, &mut o_out).unwrap(),
+                            d_p.step_into(id, &mut p_out).unwrap(),
+                            "seeded step skip={skip} ids={ids:?} k={k} id={id}"
+                        );
+                        assert_eq!(
+                            o_out, p_out,
+                            "seeded out skip={skip} ids={ids:?} k={k} id={id}"
+                        );
+                    }
+                    assert_eq!(
+                        d_o.finish_into(&mut o_out).unwrap(),
+                        d_p.finish_into(&mut p_out).unwrap(),
+                        "seeded finish skip={skip} ids={ids:?} k={k}"
+                    );
+                    assert_eq!(o_out, p_out);
+
+                    // Immediate finish right after seeding releases nothing.
+                    let mut imm_o =
+                        ByteLevelIncremental::new(Arc::clone(&over), skip, UnknownId::Drop);
+                    imm_o.seed(seed_ids).unwrap();
+                    let mut imm_out = String::new();
+                    assert!(!imm_o.finish_into(&mut imm_out).unwrap());
+                    assert!(imm_out.is_empty());
+                }
             }
 
             // Whole overflow text (`id 5`, `id 9`, and kept `id 6`) with nothing
-            // pending validates 0 bytes and retains 0 pending capacity on both
-            // `step_into` and owned `step`.
+            // pending validates 0 bytes and retains 0 pending capacity on
+            // `step_into`, owned `step`, and `seed`.
             let overflow_text_ids: &[u32] = if skip { &[5, 9] } else { &[5, 6, 9] };
             for &id in overflow_text_ids {
                 let mut d_into =
                     ByteLevelIncremental::new(Arc::clone(&over), skip, UnknownId::Drop);
                 let mut d_own = ByteLevelIncremental::new(Arc::clone(&over), skip, UnknownId::Drop);
+                let mut d_seed =
+                    ByteLevelIncremental::new(Arc::clone(&over), skip, UnknownId::Drop);
                 let mut out = String::new();
                 let v0 = validated_bytes();
                 assert!(d_into.step_into(id, &mut out).unwrap());
@@ -2138,6 +2361,10 @@ pub(crate) mod tests {
                 assert_eq!(validated_bytes() - v1, 0, "step validated id={id}");
                 assert_eq!(d_own.pending.bytes.capacity(), 0, "step cap id={id}");
                 assert_eq!(owned, out);
+                let v2 = validated_bytes();
+                d_seed.seed(&[id]).unwrap();
+                assert_eq!(validated_bytes() - v2, 0, "seed validated id={id}");
+                assert_eq!(d_seed.pending.bytes.capacity(), 0, "seed cap id={id}");
             }
         }
     }
@@ -2874,12 +3101,108 @@ pub(crate) mod tests {
             assert!(!dec.finish_into(&mut out).expect("finish after failed seed"));
             assert_eq!(out, "");
 
-            // Fresh behavior after failed seed: stepping 0, 2, 3 emits "hié" with no leaked space.
+            // Repeat the failed seed and step directly without `finish_into`
+            // first: if `reject_unknown_seed` failed to reset, `[b' ', 0xC3]`
+            // would still be pending and `step(0)` would emit `" \u{FFFD}hi"`.
+            assert!(dec.seed(&[1, u32::MAX]).is_err());
             assert_eq!(dec.step(0).expect("step 0"), "hi");
             assert_eq!(dec.step(2).expect("step 2"), "");
             assert_eq!(dec.step(3).expect("step 3"), "\u{00E9}");
             assert!(!dec.finish_into(&mut out).expect("clean end"));
             assert_eq!(out, "");
+        }
+    }
+
+    /// A rejected step (`UnknownId::Reject`, both out-of-range and in-range
+    /// `ABSENT`) after `seed` does not count as a stepped token, so an
+    /// immediate `finish_into` still suppresses seed-held bytes and resets.
+    #[test]
+    fn rejected_step_after_seed_keeps_immediate_finish_suppressed() {
+        let mut b = ByteLevelTableBuilder::with_capacity(4);
+        b.push(b"hi", false); // 0
+        b.push(&[b' ', 0xC3], false); // 1: space + incomplete UTF-8 lead
+        b.push_absent(); // 2: in-range ABSENT
+        b.push(&[0xA9], false); // 3: continuation ('é')
+        let table = b.finish();
+
+        for skip in [false, true] {
+            for bad_id in [2u32, 99u32] {
+                // `step` returning `Err` must preserve suppression.
+                let mut dec =
+                    ByteLevelIncremental::new(Arc::clone(&table), skip, UnknownId::Reject);
+                dec.seed(&[1]).expect("seed");
+                assert!(dec.step(bad_id).is_err());
+                let mut out = String::new();
+                assert!(
+                    !dec.finish_into(&mut out).expect("finish after rejected step"),
+                    "rejected step({bad_id}) must not release prompt bytes (skip={skip}, got {out:?})"
+                );
+                assert_eq!(out, "");
+                assert_eq!(dec.step(0).expect("reuse after suppressed finish"), "hi");
+
+                // `step_into` returning `Err` must preserve suppression too.
+                let mut dec =
+                    ByteLevelIncremental::new(Arc::clone(&table), skip, UnknownId::Reject);
+                dec.seed(&[1]).expect("seed");
+                let mut out = String::new();
+                assert!(dec.step_into(bad_id, &mut out).is_err());
+                assert!(
+                    !dec.finish_into(&mut out)
+                        .expect("finish after rejected step_into"),
+                    "rejected step_into({bad_id}) must not release prompt bytes (skip={skip}, got {out:?})"
+                );
+                assert_eq!(out, "");
+
+                // A valid token after a rejected step still completes the seed's
+                // withheld character.
+                let mut dec =
+                    ByteLevelIncremental::new(Arc::clone(&table), skip, UnknownId::Reject);
+                dec.seed(&[1]).expect("seed");
+                assert!(dec.step(bad_id).is_err());
+                assert_eq!(dec.step(3).expect("step 3 after reject"), " \u{00E9}");
+
+                // Converse 1: a rejected step must not re-arm suppression over
+                // bytes the stream generated itself (`step` and `step_into`).
+                let mut dec =
+                    ByteLevelIncremental::new(Arc::clone(&table), skip, UnknownId::Reject);
+                assert_eq!(dec.step(1).expect("generated lead"), "");
+                assert!(dec.step(bad_id).is_err());
+                let mut out = String::new();
+                assert!(dec.finish_into(&mut out).expect("finish generated bytes"));
+                assert_eq!(out, " ");
+
+                let mut dec =
+                    ByteLevelIncremental::new(Arc::clone(&table), skip, UnknownId::Reject);
+                let mut out = String::new();
+                assert!(!dec.step_into(1, &mut out).expect("generated lead into"));
+                assert!(dec.step_into(bad_id, &mut out).is_err());
+                assert!(dec
+                    .finish_into(&mut out)
+                    .expect("finish generated bytes after step_into"));
+                assert_eq!(out, " ");
+
+                // Converse 2: an accepted step after a rejected step must still
+                // end seed suppression even when bytes stay withheld.
+                let mut dec =
+                    ByteLevelIncremental::new(Arc::clone(&table), skip, UnknownId::Reject);
+                dec.seed(&[1]).expect("seed");
+                assert!(dec.step(bad_id).is_err());
+                assert_eq!(dec.step(1).expect("accepted after reject"), "");
+                let mut out = String::new();
+                assert!(dec.finish_into(&mut out).expect("finish after step 1"));
+                assert_eq!(out, " \u{FFFD} ");
+
+                let mut dec =
+                    ByteLevelIncremental::new(Arc::clone(&table), skip, UnknownId::Reject);
+                dec.seed(&[1]).expect("seed");
+                let mut out = String::new();
+                assert!(dec.step_into(bad_id, &mut out).is_err());
+                assert!(!dec
+                    .step_into(1, &mut out)
+                    .expect("accepted step_into after reject"));
+                assert!(dec.finish_into(&mut out).expect("finish after step_into 1"));
+                assert_eq!(out, " \u{FFFD} ");
+            }
         }
     }
 
@@ -2969,6 +3292,7 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[cfg(target_pointer_width = "64")]
     fn seed_fed_fits_in_64_bytes_and_handles_u32_bound_without_wraparound() {
         assert_eq!(size_of::<ByteLevelIncremental>(), 64);
 
@@ -2984,12 +3308,12 @@ pub(crate) mod tests {
         at_max.fed = u32::MAX as usize - 1;
         at_max.seed(&[1]).expect("seed at u32::MAX");
         assert_eq!(at_max.fed, u32::MAX as usize);
-        assert_eq!(at_max.pending.seed_fed, u32::MAX);
+        assert_eq!(at_max.pending.seed_fed(), u64::from(u32::MAX));
         let mut out = String::new();
         assert!(!at_max.finish_into(&mut out).expect("finish at u32::MAX"));
         assert!(out.is_empty());
         assert_eq!(at_max.fed, 0);
-        assert_eq!(at_max.pending.seed_fed, 0);
+        assert_eq!(at_max.pending.seed_fed(), 0);
 
         // One step past u32::MAX: finish flushes normally.
         let mut past_max = ByteLevelIncremental::new(Arc::clone(&table), false, UnknownId::Drop);
@@ -3005,11 +3329,11 @@ pub(crate) mod tests {
             .expect("finish past u32::MAX"));
         assert_eq!(out, "\u{FFFD}");
 
-        // Wraparound past 2^32 steps: (fed as u32) == seed_fed, yet usize
-        // comparison must still recognize the stream was stepped and flush.
+        // Wraparound past 2^32 steps: (fed as u32) == seed_fed_lo, yet full
+        // 56-bit comparison must still recognize the stream was stepped and flush.
         let mut wrapped = ByteLevelIncremental::new(Arc::clone(&table), false, UnknownId::Drop);
         wrapped.seed(&[1]).expect("seed for wraparound check");
-        assert_eq!(wrapped.pending.seed_fed, 1);
+        assert_eq!(wrapped.pending.seed_fed(), 1);
         wrapped.fed = (1usize << 32) + 1;
         let mut out = String::new();
         assert!(wrapped
@@ -3017,17 +3341,457 @@ pub(crate) mod tests {
             .expect("finish after 2^32 steps"));
         assert_eq!(out, "\u{FFFD}");
 
-        // Seeding past u32::MAX safely disables suppression (stores 0) instead
-        // of truncating and aliasing a lower token count.
-        let mut overflow = ByteLevelIncremental::new(Arc::clone(&table), false, UnknownId::Drop);
-        overflow.fed = u32::MAX as usize;
-        overflow.seed(&[1]).expect("seed past u32::MAX");
-        assert_eq!(overflow.fed, u32::MAX as usize + 1);
-        assert_eq!(overflow.pending.seed_fed, 0);
+        // Seeding past u32::MAX (2^32..=MAX_SEED_FED) succeeds using the
+        // 56-bit counter: immediate finish suppresses, and stepping flushes.
+        let mut above_u32 = ByteLevelIncremental::new(Arc::clone(&table), false, UnknownId::Drop);
+        above_u32.fed = u32::MAX as usize;
+        above_u32.seed(&[1]).expect("seed at 2^32");
+        assert_eq!(above_u32.fed, 1usize << 32);
+        assert_eq!(above_u32.pending.seed_fed(), 1u64 << 32);
         let mut out = String::new();
-        assert!(overflow
+        assert!(!above_u32.finish_into(&mut out).expect("finish at 2^32"));
+        assert!(out.is_empty());
+        assert_eq!(above_u32.pending.seed_fed(), 0);
+
+        let mut at_max_56 = ByteLevelIncremental::new(Arc::clone(&table), false, UnknownId::Drop);
+        at_max_56.fed = MAX_SEED_FED as usize - 1;
+        at_max_56.seed(&[1]).expect("seed at MAX_SEED_FED");
+        assert_eq!(at_max_56.pending.seed_fed(), MAX_SEED_FED);
+        let mut out = String::new();
+        assert!(!at_max_56
             .finish_into(&mut out)
-            .expect("finish after overflow seed"));
+            .expect("finish at MAX_SEED_FED"));
+        assert!(out.is_empty());
+
+        // Seeding past MAX_SEED_FED (2^56 - 1) with bytes withheld is rejected
+        // with the overflowing position in the message and resets the decoder.
+        let mut overflow = ByteLevelIncremental::new(Arc::clone(&table), false, UnknownId::Drop);
+        overflow.seed(&[1]).expect("initial pending seed");
+        overflow.fed = MAX_SEED_FED as usize;
+        let err = overflow.seed(&[1]).expect_err("seed past MAX_SEED_FED");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("1-id") && msg.contains(&(MAX_SEED_FED + 1).to_string()),
+            "expected overflowing position in error, got {msg:?}"
+        );
+        assert_eq!(overflow.fed, 0);
+        assert_eq!(overflow.pending.seed_fed(), 0);
+        assert!(overflow.pending().is_empty());
+        let mut out = String::new();
+        assert!(!overflow
+            .finish_into(&mut out)
+            .expect("finish after rejected overflow seed"));
+        assert!(out.is_empty());
+        assert_eq!(overflow.step(2).expect("fresh step after reset"), "a");
+    }
+
+    /// A seed whose token count crosses `2^32` while leaving an incomplete
+    /// UTF-8 lead byte withheld must stay on the incremental decoder rather
+    /// than rejecting and making `Sequence` fall back to generic window decode
+    /// (which would replay `"a"` before `"\u{00E9}"`).
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn sequence_seed_past_u32_max_stays_incremental_without_replaying_prompt() {
+        use std::any::Any;
+
+        use crate::{
+            sequence::Sequence,
+            traits::{Decoder, Encoder, Encoding, SpecialTokens, Tokenizer},
+        };
+
+        struct PreFedTok(Arc<ByteLevelTable>, SpecialTokens, usize);
+        impl Encoder for PreFedTok {
+            fn encode(&self, _: &str, _: bool) -> Result<Encoding> {
+                Err(anyhow!("unused in decode test"))
+            }
+            fn encode_batch(&self, _: &[&str], _: bool) -> Result<Vec<Encoding>> {
+                Err(anyhow!("unused in decode test"))
+            }
+        }
+        impl Decoder for PreFedTok {
+            fn decode(&self, ids: &[TokenIdType], skip: bool) -> Result<String> {
+                Ok(self.0.decode(ids, skip))
+            }
+            fn sequence_decoder(&self, skip: bool) -> Option<Box<dyn IncrementalDecoder>> {
+                let mut dec =
+                    ByteLevelIncremental::new(Arc::clone(&self.0), skip, UnknownId::Reject);
+                dec.fed = self.2;
+                Some(Box::new(dec))
+            }
+        }
+        impl Tokenizer for PreFedTok {
+            fn vocab_size(&self) -> usize {
+                self.0.ids() as usize
+            }
+            fn get_special_tokens(&self) -> &SpecialTokens {
+                &self.1
+            }
+            fn token_to_id(&self, _: &str) -> Option<TokenIdType> {
+                None
+            }
+            fn id_to_token(&self, _: TokenIdType) -> Option<String> {
+                None
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+        }
+
+        // Same token ids as the tiktoken fixture (`0="a"`, `2=[0xC3]`, `3=[0xA9]`).
+        let mut b = ByteLevelTableBuilder::with_capacity(4);
+        b.push(b"a", false); // 0
+        b.push(b"b", false); // 1
+        b.push(&[0xC3], false); // 2: incomplete UTF-8 lead
+        b.push(&[0xA9], false); // 3: continuation ('é')
+        let table = b.finish();
+
+        // Pre-advance `fed` to `2^32 - 2` (equivalent to 2^32 - 2 skipped
+        // specials ahead of `[0, 2]`), so seeding `[0, 2]` lands at `fed == 2^32`
+        // with `0xC3` withheld without allocating 16 GiB.
+        let tok: Arc<dyn Tokenizer> = Arc::new(PreFedTok(
+            table,
+            SpecialTokens::default(),
+            (1usize << 32) - 2,
+        ));
+        let mut seq = Sequence::with_tokens_and_options(Arc::clone(&tok), vec![0, 2], true);
+        assert_eq!(
+            seq.append_token(3).expect("step 3 after 2^32 seed"),
+            "\u{00E9}"
+        );
+        assert_eq!(seq.finish().expect("finish"), "");
+
+        // `Sequence::finish` resets without calling `finish_into` when nothing
+        // was appended, so this only checks that path; the decoder's own
+        // immediate-finish suppression at 2^32 is `above_u32` in
+        // `seed_fed_fits_in_64_bytes_and_handles_u32_bound_without_wraparound`.
+        let mut imm = Sequence::with_tokens_and_options(tok, vec![0, 2], true);
+        assert_eq!(imm.finish().expect("immediate finish"), "");
+    }
+
+    /// A valid split UTF-8 character (alone or behind a short valid prefix
+    /// under [`REREAD_PREFIX`]) validates its settled bytes once (skipping
+    /// `from_utf8_lossy`), while a valid prefix of at least [`REREAD_PREFIX`]
+    /// bytes takes the checked-prefix [`Settled::Lossy`] road, invalid
+    /// sequences (lone continuation, overlong, surrogate, 40-byte run, literal
+    /// U+FFFD) emit exact replacement text, and `finish_into` drops a
+    /// truncated tail and clears `pending`.
+    #[test]
+    fn split_utf8_validates_once_and_invalid_and_finish_paths_hold() {
+        let mut prefix_31 = vec![b'a'; REREAD_PREFIX - 1];
+        prefix_31.push(0xC3);
+        let mut prefix_32 = vec![b'a'; REREAD_PREFIX];
+        prefix_32.push(0xC3);
+
+        let mut b = ByteLevelTableBuilder::with_capacity(16);
+        b.push(b"a", false); // 0: plain
+        b.push(&[0xC3], false); // 1: 2-byte lead ('é')
+        b.push(&[0xA9], false); // 2: continuation
+        b.push(&[0xE4], false); // 3: 3-byte lead ('中')
+        b.push(&[0xB8], false); // 4: mid
+        b.push(&[0xAD], false); // 5: tail
+        b.push(&[0xF0, 0x9F], false); // 6: 4-byte head ('😀')
+        b.push(&[0x98], false); // 7: mid
+        b.push(&[0x80], false); // 8: tail / lone continuation
+        b.push(&[b' ', 0xC3], false); // 9: 1-byte valid prefix + lead (< REREAD_PREFIX)
+        b.push(&[0xC0, 0xAF], false); // 10: overlong '/'
+        b.push(&[0xED, 0xA0, 0x80], false); // 11: UTF-16 surrogate
+        b.push(&[0xFF], false); // 12: lone invalid byte
+        b.push("\u{FFFD}".as_bytes(), false); // 13: literal U+FFFD
+        b.push(&prefix_31, false); // 14: 31-byte valid prefix + lead (< REREAD_PREFIX)
+        b.push(&prefix_32, false); // 15: 32-byte valid prefix + lead (== REREAD_PREFIX)
+        let table = b.finish();
+
+        // 1. Valid 2-, 3-, and 4-byte split runs — alone or behind a valid
+        //    prefix shorter than `REREAD_PREFIX` — keep `checked == 0` and
+        //    validate the settled bytes once through `Settled::Valid`.
+        let want_31 = format!("{}\u{00E9}", "a".repeat(REREAD_PREFIX - 1));
+        for &(ids, want, settled_len) in &[
+            (&[1u32, 2][..], "\u{00E9}", 2u64),
+            (&[3u32, 4, 5][..], "\u{4E2D}", 3),
+            (&[6u32, 7, 8][..], "\u{1F600}", 4),
+            (&[9u32, 2][..], " \u{00E9}", 3),
+            (
+                &[14u32, 2][..],
+                want_31.as_str(),
+                (REREAD_PREFIX + 1) as u64,
+            ),
+        ] {
+            let mut dec = ByteLevelIncremental::new(Arc::clone(&table), true, UnknownId::Drop);
+            let mut out = String::new();
+            for &id in &ids[..ids.len() - 1] {
+                assert!(!dec.step_into(id, &mut out).expect("withhold"));
+                assert_eq!(dec.pending.checked, 0, "short prefix must keep checked=0");
+            }
+            let before = validated_bytes();
+            assert!(dec
+                .step_into(*ids.last().expect("last"), &mut out)
+                .expect("settle"));
+            assert_eq!(out, want);
+            assert_eq!(
+                validated_bytes() - before,
+                settled_len,
+                "settling step must validate {settled_len} bytes once, not twice"
+            );
+            assert!(!dec.finish_into(&mut out).expect("clean finish"));
+        }
+
+        // 2. A valid prefix of `REREAD_PREFIX` bytes advances `checked` on the
+        //    first withheld token and settles through the checked-prefix
+        //    `Settled::Lossy` road; invalid runs (lone continuation, overlong,
+        //    surrogate, 40-byte run, literal U+FFFD) emit the exact lossy text.
+        {
+            let mut dec = ByteLevelIncremental::new(Arc::clone(&table), true, UnknownId::Drop);
+            let mut out = String::new();
+            assert!(!dec
+                .step_into(15, &mut out)
+                .expect("withhold 32-byte prefix"));
+            assert_eq!(
+                dec.pending.checked, REREAD_PREFIX,
+                "32-byte valid prefix must advance checked to REREAD_PREFIX"
+            );
+            let before = validated_bytes();
+            assert!(dec.step_into(2, &mut out).expect("settle checked prefix"));
+            let want_32 = format!("{}\u{00E9}", "a".repeat(REREAD_PREFIX));
+            assert_eq!(out, want_32);
+            // Settling reads the 2-byte unchecked suffix and then runs
+            // `from_utf8_lossy` over all 34 buffered bytes.
+            assert_eq!(
+                validated_bytes() - before,
+                (2 + want_32.len()) as u64,
+                "32-byte checked prefix must take the checked-prefix Settled::Lossy road"
+            );
+            assert!(dec.pending().is_empty());
+        }
+        let invalid_40: Vec<u32> = std::iter::repeat_n(12, 40).chain([0]).collect();
+        let want_40 = format!("{}a", "\u{FFFD}".repeat(40));
+        for &(ids, want) in &[
+            (&[8u32, 0][..], "\u{FFFD}a"),
+            (&[10u32, 0][..], "\u{FFFD}\u{FFFD}a"),
+            (&[11u32, 0][..], "\u{FFFD}\u{FFFD}\u{FFFD}a"),
+            (&[13u32, 0][..], "\u{FFFD}a"),
+            (&invalid_40[..], want_40.as_str()),
+        ] {
+            let mut dec = ByteLevelIncremental::new(Arc::clone(&table), true, UnknownId::Drop);
+            let mut out = String::new();
+            for &id in &ids[..ids.len() - 1] {
+                assert!(!dec.step_into(id, &mut out).expect("withhold"));
+            }
+            assert!(dec
+                .step_into(*ids.last().expect("last"), &mut out)
+                .expect("settle"));
+            assert_eq!(out, want, "ids={ids:?}");
+            assert!(dec.pending().is_empty());
+        }
+
+        // 3. `finish_into` flushes invalid bytes, drops truncated tail, and clears `pending`.
+        let mut dec = ByteLevelIncremental::new(Arc::clone(&table), true, UnknownId::Drop);
+        let mut out = String::new();
+        assert!(!dec.step_into(12, &mut out).expect("invalid"));
+        assert!(!dec.step_into(3, &mut out).expect("truncated lead"));
+        assert!(dec.finish_into(&mut out).expect("finish"));
         assert_eq!(out, "\u{FFFD}");
+        assert!(dec.pending().is_empty());
+        // Calling `finish_into` again or stepping plain text sees clean state.
+        assert!(!dec.finish_into(&mut out).expect("second finish"));
+        assert_eq!(out, "\u{FFFD}");
+        assert!(dec.step_into(0, &mut out).expect("step after finish"));
+        assert_eq!(out, "\u{FFFD}a");
+    }
+
+    /// Chained multi-token UTF-8 splits (2-, 3-, and 4-byte characters split at
+    /// every position for 8 to 512 characters) and `[0xA9, b' ', 0xC3]` prefix
+    /// cycles advance `checked` on every subsequent withheld token so total
+    /// validation work stays linear within `4 *` input bytes.
+    #[test]
+    fn chained_split_utf8_and_prefix_cycles_stay_linear() {
+        let run_tokens = |tokens: &[&[u8]], want: &str| -> u64 {
+            let mut b = ByteLevelTableBuilder::with_capacity(tokens.len());
+            let mut ids = Vec::with_capacity(tokens.len());
+            let mut total_bytes = 0usize;
+            for (i, &tok) in tokens.iter().enumerate() {
+                b.push(tok, false);
+                ids.push(i as u32);
+                total_bytes += tok.len();
+            }
+            let table = b.finish();
+            let mut dec = ByteLevelIncremental::new(table, true, UnknownId::Drop);
+            let mut out = String::new();
+            let before = validated_bytes();
+            for &id in &ids {
+                dec.step_into(id, &mut out).expect("step");
+            }
+            dec.finish_into(&mut out).expect("finish");
+            let work = validated_bytes() - before;
+            assert_eq!(out, want);
+            let bound = 4 * total_bytes as u64;
+            assert!(
+                work > 0 && work <= bound,
+                "validated {work} bytes for {total_bytes} input bytes (bound {bound})"
+            );
+            work
+        };
+
+        // 1. `[0xC3]`, `[0xA9, 0xC3]` x 15, `[0xA9]` (32 bytes): matches the
+        //    80-byte linear baseline rather than re-validating completed chars.
+        let mut chain_16: Vec<&[u8]> = Vec::with_capacity(17);
+        chain_16.push(&[0xC3]);
+        chain_16.extend(std::iter::repeat_n(&[0xA9u8, 0xC3][..], 15));
+        chain_16.push(&[0xA9]);
+        let work_16 = run_tokens(&chain_16, &"\u{00E9}".repeat(16));
+        assert_eq!(work_16, 80);
+
+        // 2. Chains of 2-, 3-, and 4-byte characters split at every position,
+        //    8 to 512 characters long.
+        let cases: [(&str, &[usize]); 11] = [
+            ("\u{00E9}", &[1, 1]),
+            ("\u{4E2D}", &[1, 2]),
+            ("\u{4E2D}", &[2, 1]),
+            ("\u{4E2D}", &[1, 1, 1]),
+            ("\u{1F600}", &[1, 3]),
+            ("\u{1F600}", &[2, 2]),
+            ("\u{1F600}", &[3, 1]),
+            ("\u{1F600}", &[1, 1, 2]),
+            ("\u{1F600}", &[1, 2, 1]),
+            ("\u{1F600}", &[2, 1, 1]),
+            ("\u{1F600}", &[1, 1, 1, 1]),
+        ];
+        for (ch, splits) in cases {
+            let raw = ch.as_bytes();
+            let mut pieces = Vec::with_capacity(splits.len());
+            let mut pos = 0;
+            for &len in splits {
+                pieces.push(&raw[pos..pos + len]);
+                pos += len;
+            }
+            let mut bridge =
+                Vec::with_capacity(pieces.last().expect("last").len() + pieces[0].len());
+            bridge.extend_from_slice(pieces.last().expect("last"));
+            bridge.extend_from_slice(pieces[0]);
+
+            // Build one small vocab per topology and cycle token ids across
+            // lengths 8..=512.
+            let mut b = ByteLevelTableBuilder::with_capacity(pieces.len() + 1);
+            for &p in &pieces {
+                b.push(p, false);
+            }
+            let bridge_id = pieces.len() as u32;
+            b.push(&bridge, false);
+            let table = b.finish();
+
+            for &count in &[8usize, 16, 32, 64, 128, 256, 512] {
+                let mut ids = Vec::with_capacity(count * splits.len());
+                ids.push(0u32);
+                for _ in 0..count - 1 {
+                    for mid in 1..pieces.len() - 1 {
+                        ids.push(mid as u32);
+                    }
+                    ids.push(bridge_id);
+                }
+                for tail in 1..pieces.len() {
+                    ids.push(tail as u32);
+                }
+                let input_bytes = raw.len() * count;
+                let bound = 4 * input_bytes as u64;
+                let mut dec = ByteLevelIncremental::new(Arc::clone(&table), true, UnknownId::Drop);
+                let mut out = String::new();
+                let before = validated_bytes();
+                for &id in &ids {
+                    dec.step_into(id, &mut out).expect("step");
+                }
+                dec.finish_into(&mut out).expect("finish");
+                let work = validated_bytes() - before;
+                assert_eq!(out, ch.repeat(count), "ch={ch} splits={splits:?} n={count}");
+                assert!(
+                    work > 0 && work <= bound,
+                    "ch={ch} splits={splits:?} n={count}: validated {work} > bound {bound}"
+                );
+            }
+        }
+
+        // 3. `[b' ', 0xC3]` followed by 1,024 `[0xA9, b' ', 0xC3]` tokens and
+        //    `[0xA9]` stays linear within `4 *` its bytes.
+        let mut b = ByteLevelTableBuilder::with_capacity(3);
+        b.push(&[b' ', 0xC3], false); // 0
+        b.push(&[0xA9, b' ', 0xC3], false); // 1
+        b.push(&[0xA9], false); // 2
+        let table = b.finish();
+        let mut dec = ByteLevelIncremental::new(table, true, UnknownId::Drop);
+        let mut out = String::new();
+        let before = validated_bytes();
+        assert!(!dec.step_into(0, &mut out).expect("open"));
+        for _ in 0..1_024 {
+            assert!(!dec.step_into(1, &mut out).expect("cycle"));
+        }
+        assert!(dec.step_into(2, &mut out).expect("close"));
+        let work = validated_bytes() - before;
+        let input_bytes = 2 + 1_024 * 3 + 1;
+        let bound = 4 * input_bytes as u64;
+        assert_eq!(out, " \u{00E9}".repeat(1_025));
+        assert!(
+            work > 0 && work <= bound,
+            "prefix cycle validated {work} bytes for {input_bytes} input bytes (bound {bound})"
+        );
+    }
+
+    /// An invalid byte followed by a short valid prefix (`< REREAD_PREFIX`) and
+    /// an incomplete UTF-8 lead byte in the very first withheld token already
+    /// leaves `checked > 0`, so `Settled::Valid` is unreachable and `checked`
+    /// must advance past the valid prefix immediately instead of re-validating
+    /// it on the completing step.
+    #[test]
+    fn invalid_byte_before_split_prefix_advances_checked_on_first_token() {
+        let mut cases: Vec<(&str, Vec<u8>, usize, String)> = Vec::new();
+        for prefix_len in [30usize, 31, 32] {
+            let mut tok = Vec::with_capacity(1 + prefix_len + 1);
+            tok.push(0xFF);
+            tok.resize(1 + prefix_len, b'a');
+            tok.push(0xC3);
+            let want = format!("\u{FFFD}{}\u{00E9}", "a".repeat(prefix_len));
+            cases.push(("invalid first", tok, 1 + prefix_len, want));
+        }
+        // Invalid byte in the middle: 15 ASCII + 0xFF + 15 ASCII + 0xC3.
+        let mut mid = vec![b'a'; 15];
+        mid.push(0xFF);
+        mid.extend(std::iter::repeat_n(b'b', 15));
+        mid.push(0xC3);
+        let want_mid = format!("{}\u{FFFD}{}\u{00E9}", "a".repeat(15), "b".repeat(15));
+        cases.push(("invalid middle", mid, 31, want_mid));
+
+        let mut b = ByteLevelTableBuilder::with_capacity(cases.len() + 1);
+        for (_, tok, _, _) in &cases {
+            b.push(tok, false);
+        }
+        let cont_id = cases.len() as u32;
+        b.push(&[0xA9], false);
+        let table = b.finish();
+
+        for (idx, (label, tok, expect_checked, want)) in cases.iter().enumerate() {
+            let mut dec = ByteLevelIncremental::new(Arc::clone(&table), true, UnknownId::Drop);
+            let mut out = String::new();
+            assert!(
+                !dec.step_into(idx as u32, &mut out).expect("withhold"),
+                "{label} checked={expect_checked}"
+            );
+            assert_eq!(
+                dec.pending.checked, *expect_checked,
+                "{label}: first token must advance checked past valid prefix after invalid byte"
+            );
+            let before = validated_bytes();
+            assert!(
+                dec.step_into(cont_id, &mut out).expect("settle"),
+                "{label} checked={expect_checked}"
+            );
+            let work = validated_bytes() - before;
+            // Completing step reads only the 2-byte suffix (`[0xC3, 0xA9]`)
+            // plus one `from_utf8_lossy` pass over all `tok.len() + 1` bytes
+            // (e.g. `2 + 34 = 36` rather than `33 + 34 = 67` for 31-byte prefix).
+            let expect_work = (2 + tok.len() + 1) as u64;
+            assert_eq!(out, *want, "{label} checked={expect_checked}");
+            assert_eq!(
+                work, expect_work,
+                "{label} checked={expect_checked}: expected {expect_work} validated bytes on completion, got {work}"
+            );
+            assert!(dec.pending().is_empty());
+        }
     }
 }

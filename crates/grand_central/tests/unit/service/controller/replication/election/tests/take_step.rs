@@ -343,7 +343,7 @@ fn the_old_leaders_snapshot_does_not_replace_the_document_a_take_applied() {
     let taking = Arc::clone(&door);
     elector.at_take(move || {
         taking.at_take();
-        let restored = follower.restore(cut_under(1), Some(&told));
+        let restored = follower.restore(cut_under(1), Some(&told), Default::default());
         seen.lock().get_or_insert(restored);
     });
     let (standing, _stood) = watch::channel(ElectionObservation::default());

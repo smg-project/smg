@@ -34,7 +34,7 @@ use std::{fmt, sync::Arc};
 
 use axum::http::StatusCode;
 use smg_external_router::retry::REQUEST_TIMEOUT_CODE;
-use smg_grpc_client::{is_constraint_failure, is_request_timeout};
+use smg_grpc_client::{is_constraint_failure, is_constraint_refusal, is_request_timeout};
 use smg_worker::identity::{
     basic::{ConnectionModeExt, Worker, WorkerTypeExt},
     endpoint::Endpoint,
@@ -46,7 +46,10 @@ use super::{
     isolation::{Panicked, READER_PANICKED_CODE},
     metrics::error_type_from_status,
     pd_bootstrap::{account_pd_side_failure, dead_rendezvous_of, DeadRendezvous},
-    tonic_ext::{is_the_engines_own_report, TonicStatusExt, CONSTRAINT_FAILED_CODE},
+    tonic_ext::{
+        is_the_engines_own_report, TonicStatusExt, CONSTRAINT_FAILED_CODE,
+        UNSUPPORTED_CONSTRAINT_CODE,
+    },
 };
 use crate::{
     observability::metrics::{metrics_labels, Metrics},
@@ -282,13 +285,18 @@ impl StreamFailure {
     /// The `code` of the SSE error event that ends the response, when the
     /// failure has one of its own: `constraint_failed` for a worker's report
     /// that the engine could not continue the request under its constraint,
-    /// `call_upstream_timeout` for a stream the gateway's request timeout
+    /// `unsupported_constraint` for a worker's refusal of a constraint its
+    /// engine cannot enforce (a grammar it failed to compile after the call
+    /// returned), `call_upstream_timeout` for a stream the gateway's request timeout
     /// cut, `reader_panicked` for a reading that panicked; each the code the
     /// HTTP answer to the same failure carries. `None` otherwise.
     pub(crate) fn code(&self) -> Option<&'static str> {
         match self {
             Self::Upstream { status, .. } if is_constraint_failure(status) => {
                 Some(CONSTRAINT_FAILED_CODE)
+            }
+            Self::Upstream { status, .. } if is_constraint_refusal(status) => {
+                Some(UNSUPPORTED_CONSTRAINT_CODE)
             }
             Self::Upstream { status, .. } if is_request_timeout(status) => {
                 Some(REQUEST_TIMEOUT_CODE)
@@ -320,9 +328,13 @@ impl From<&str> for StreamFailure {
 impl fmt::Display for StreamFailure {
     /// The `message` of the SSE error event; an upstream failure keeps the
     /// wording clients have been reading, with the dead rendezvous port the
-    /// gateway found behind it, when it did, after the engine's report.
+    /// gateway found behind it, when it did, after the engine's report. A
+    /// refused constraint is the worker's words alone, as its collected 400 is.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Upstream { status, .. } if is_constraint_refusal(status) => {
+                f.write_str(status.message())
+            }
             Self::Upstream {
                 status,
                 stream: UpstreamStream::Answer,
