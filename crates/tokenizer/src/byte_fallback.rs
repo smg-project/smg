@@ -806,11 +806,16 @@ impl ByteFallbackStream {
         self.step_slow_into(token_id, out)
     }
 
-    pub(crate) fn finish_into(&mut self, out: &mut String) -> Result<bool> {
-        let (was_window, seeded) = (self.state == STREAM_WINDOW, self.seeded);
+    #[inline]
+    pub(crate) fn finish(&mut self) -> Result<String> {
+        let was_window = self.state == STREAM_WINDOW;
+        let seeded = self.seeded;
         (self.state, self.fast_limit, self.seeded) = (STREAM_EMPTY, 0, false);
-        let Some(w) = self.window.as_mut().filter(|_| was_window) else {
-            return Ok(false);
+        if !was_window {
+            return Ok(String::new());
+        }
+        let Some(w) = self.window.as_mut() else {
+            return Ok(String::new());
         };
         let (ids, pfx, idx) = (&mut w.token_ids, &mut w.cached_prefix, &mut w.prefix_index);
         let skip = self.skip_special_tokens;
@@ -819,10 +824,10 @@ impl ByteFallbackStream {
         } else {
             self.tokenizer.finish_unseeded_decode(ids, pfx, idx, skip)?
         };
-        self.mismatches += u32::from(step.prefix_mismatch);
-        let text = step.into_text();
-        out.push_str(&text);
-        Ok(!text.is_empty())
+        if step.prefix_mismatch {
+            self.mismatches += 1;
+        }
+        Ok(step.into_text())
     }
 
     pub(crate) fn reset(&mut self) {
@@ -2738,5 +2743,149 @@ pub(crate) mod tests {
                 assert_eq!(sd.finish().unwrap(), sw.finish().unwrap());
             }
         }
+    }
+
+    /// `ByteFallbackStream::finish` moves `step.into_text()` by pointer, clears
+    /// stream state for reuse, carries mismatches, and no-ops when unstepped.
+    #[test]
+    fn finish_moves_step_text_clears_state_and_carries_mismatches() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::{
+            huggingface::HuggingFaceTokenizer,
+            sequence::Sequence as Seq,
+            traits::{
+                DecodeStep, Decoder, Encoder, Encoding, SpecialTokens, Tokenizer as TokTrait,
+            },
+        };
+
+        struct ProbeTokenizer {
+            inner: Arc<dyn TokTrait>,
+            finish_calls: AtomicUsize,
+            last_ptr: AtomicUsize,
+        }
+        impl Encoder for ProbeTokenizer {
+            fn encode(&self, input: &str, add_special_tokens: bool) -> Result<Encoding> {
+                self.inner.encode(input, add_special_tokens)
+            }
+            fn encode_batch(
+                &self,
+                inputs: &[&str],
+                add_special_tokens: bool,
+            ) -> Result<Vec<Encoding>> {
+                self.inner.encode_batch(inputs, add_special_tokens)
+            }
+        }
+        impl Decoder for ProbeTokenizer {
+            fn decode(
+                &self,
+                token_ids: &[TokenIdType],
+                skip_special_tokens: bool,
+            ) -> Result<String> {
+                self.inner.decode(token_ids, skip_special_tokens)
+            }
+            fn finish_decode(
+                &self,
+                token_ids: &mut Vec<TokenIdType>,
+                cached_prefix: &mut String,
+                prefix_index: &mut usize,
+                _skip_special_tokens: bool,
+            ) -> Result<DecodeStep> {
+                self.finish_calls.fetch_add(1, Ordering::SeqCst);
+                token_ids.clear();
+                cached_prefix.clear();
+                *prefix_index = 0;
+                Ok(DecodeStep::default())
+            }
+            fn finish_unseeded_decode(
+                &self,
+                token_ids: &mut Vec<TokenIdType>,
+                cached_prefix: &mut String,
+                prefix_index: &mut usize,
+                _skip_special_tokens: bool,
+            ) -> Result<DecodeStep> {
+                self.finish_calls.fetch_add(1, Ordering::SeqCst);
+                token_ids.clear();
+                cached_prefix.clear();
+                *prefix_index = 0;
+                let text = String::from("held-tail-buffer");
+                self.last_ptr
+                    .store(text.as_ptr() as usize, Ordering::SeqCst);
+                Ok(DecodeStep {
+                    text: Some(text),
+                    prefix_mismatch: true,
+                })
+            }
+        }
+        impl TokTrait for ProbeTokenizer {
+            fn vocab_size(&self) -> usize {
+                self.inner.vocab_size()
+            }
+            fn token_to_id(&self, token: &str) -> Option<TokenIdType> {
+                self.inner.token_to_id(token)
+            }
+            fn id_to_token(&self, id: TokenIdType) -> Option<String> {
+                self.inner.id_to_token(id)
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn get_special_tokens(&self) -> &SpecialTokens {
+                self.inner.get_special_tokens()
+            }
+        }
+
+        let hf = HuggingFaceTokenizer::from_tokenizer(synthetic(true));
+        let table = Arc::clone(hf.byte_fallback_pieces().expect("piece table"));
+        let inner: Arc<dyn TokTrait> = Arc::new(hf);
+
+        // 1. Unstepped stream (unseeded and seeded) returns "" without invoking finish_decode.
+        let probe = Arc::new(ProbeTokenizer {
+            inner: Arc::clone(&inner),
+            finish_calls: AtomicUsize::new(0),
+            last_ptr: AtomicUsize::new(0),
+        });
+        let probe_dyn: Arc<dyn TokTrait> = probe.clone();
+        let mut unstepped = ByteFallbackStream::new(
+            Arc::clone(&table),
+            Arc::clone(&probe_dyn),
+            true,
+            false,
+            None,
+        );
+        assert_eq!(unstepped.finish().unwrap(), "");
+        assert_eq!(probe.finish_calls.load(Ordering::SeqCst), 0);
+        unstepped.seed(&[4]).unwrap();
+        assert_eq!(unstepped.finish().unwrap(), "");
+        assert_eq!(probe.finish_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(unstepped.step(4).unwrap(), "hello");
+
+        // 2. Window-held stream moves `step.into_text()` (exact heap pointer), carries
+        //    `prefix_mismatches`, clears state on finish, and strips cleanly on reuse.
+        let mut stream = ByteFallbackStream::new(Arc::clone(&table), probe_dyn, true, false, None);
+        assert_eq!(stream.step(14).unwrap(), "");
+        let flushed = stream.finish().unwrap();
+        assert_eq!(flushed, "held-tail-buffer");
+        assert_eq!(
+            flushed.as_ptr() as usize,
+            probe.last_ptr.load(Ordering::SeqCst),
+            "finish() must move step.into_text() without copying into a second String"
+        );
+        assert_eq!(probe.finish_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(stream.prefix_mismatches(), 1);
+        // Second finish sees cleared state (no repeat call) and preserves mismatches.
+        assert_eq!(stream.finish().unwrap(), "");
+        assert_eq!(probe.finish_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(stream.prefix_mismatches(), 1);
+        // Reuse after finish starts fresh (Strip removes leading space of `\u{2581}hello`).
+        assert_eq!(stream.step(4).unwrap(), "hello");
+        stream.reset();
+        assert_eq!(stream.prefix_mismatches(), 0);
+
+        // 3. Through `Sequence::finish()` on an unstepped seeded sequence: releases nothing.
+        let mut seeded_seq = Seq::with_tokens_and_options(Arc::clone(&inner), vec![4], true);
+        assert!(seeded_seq.has_direct_stream());
+        assert_eq!(seeded_seq.finish().unwrap(), "");
+        assert_eq!(seeded_seq.append_token(4).unwrap(), "hello");
     }
 }
