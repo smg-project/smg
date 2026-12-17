@@ -332,11 +332,21 @@ static DIRECT_WAV_WATCH_HITS: std::sync::atomic::AtomicUsize =
 #[cfg(test)]
 thread_local! {
     static DIRECT_WAV_DEADLINE_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DIRECT_WAV_EXPIRE_ON_CHECK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn check_direct_wav_deadline(started: Instant, timeout: Duration) -> Result<(), TransformError> {
     #[cfg(test)]
-    DIRECT_WAV_DEADLINE_CHECKS.with(|c| c.set(c.get() + 1));
+    {
+        let count = DIRECT_WAV_DEADLINE_CHECKS.with(|c| {
+            let next = c.get() + 1;
+            c.set(next);
+            next
+        });
+        if DIRECT_WAV_EXPIRE_ON_CHECK.with(std::cell::Cell::get) == count {
+            return ensure_symphonia_deadline(started, Duration::ZERO);
+        }
+    }
     ensure_symphonia_deadline(started, timeout)
 }
 
@@ -500,6 +510,9 @@ fn try_decode_wav_pcm_mono_f32(
             DirectWavLayout::Float32Mono => decode_f32_mono_chunk(chunk, &mut mono),
             DirectWavLayout::Float32Stereo => decode_f32_stereo_chunk(chunk, &mut mono),
         }
+    }
+    if let Err(err) = check_direct_wav_deadline(started, timeout) {
+        return Some(Err(err));
     }
     Some(finish_decoded_audio(mono, sample_rate))
 }
@@ -2286,7 +2299,7 @@ mod tests {
                 "order sr={sr} ch={ch} cap={cap}"
             );
         }
-        // Deadline cadence pinned to 1 pre-loop + ceil(frames / 1,152) packet checks.
+        // Deadline cadence: 1 pre-loop + ceil(frames / 1,152) per-packet + 1 post-final-packet.
         for frames in [1_usize, 1_152, 1_153, 4_096, 4_097, 10_000] {
             let raw = vec![0_u8; frames * 2];
             let w = make_wav((1, 1, 16_000, 16), &[], &[], &raw, &[]);
@@ -2302,9 +2315,53 @@ mod tests {
             let checks = DIRECT_WAV_DEADLINE_CHECKS.with(std::cell::Cell::get);
             assert_eq!(
                 checks,
-                1 + frames.div_ceil(SYMPHONIA_WAV_MAX_FRAMES_PER_PACKET),
+                2 + frames.div_ceil(SYMPHONIA_WAV_MAX_FRAMES_PER_PACKET),
                 "deadline check count for {frames} frames"
             );
+        }
+    }
+
+    /// Direct WAV deadline fires before the loop, in the first/middle/last packet, and after
+    /// final-packet conversion before return, matching Symphonia's timeout error kind.
+    #[test]
+    fn direct_wav_deadline_fires_at_every_stage_including_final_packet() {
+        struct ResetExpire;
+        impl Drop for ResetExpire {
+            fn drop(&mut self) {
+                DIRECT_WAV_EXPIRE_ON_CHECK.with(|c| c.set(0));
+            }
+        }
+        let _guard = ResetExpire;
+        let (cap, to) = (DEFAULT_AUDIO_MAX_DECODED_BYTES, Duration::from_secs(5));
+        let sym_ref = decode_audio_mono_f32_symphonia_only(
+            Bytes::from(make_wav((1, 1, 16_000, 16), &[], &[], &[0; 4], &[])),
+            cap,
+            Instant::now(),
+            Duration::ZERO,
+        )
+        .unwrap_err();
+        assert!(matches!(sym_ref, TransformError::ShapeError(ref m) if m.contains("timed out")));
+
+        // 1-packet (100f -> checks 1..=3) and 3-packet (3,000f -> checks 1..=5: pre-loop,
+        // first packet, between packets, last packet, and after final conversion before return).
+        for (frames, total_checks) in [(100_usize, 3_usize), (3_000_usize, 5_usize)] {
+            let wav = make_wav((1, 1, 16_000, 16), &[], &[], &vec![0_u8; frames * 2], &[]);
+            for expire_at in 1..=total_checks {
+                DIRECT_WAV_DEADLINE_CHECKS.with(|c| c.set(0));
+                DIRECT_WAV_EXPIRE_ON_CHECK.with(|c| c.set(expire_at));
+                let err = try_decode_wav_pcm_mono_f32(&wav, cap, Instant::now(), to)
+                    .unwrap()
+                    .unwrap_err();
+                assert!(
+                    matches!(err, TransformError::ShapeError(ref m) if m.contains("Symphonia timed out")),
+                    "frames={frames} expire_at={expire_at}: {err:?}"
+                );
+                assert_eq!(
+                    DIRECT_WAV_DEADLINE_CHECKS.with(std::cell::Cell::get),
+                    expire_at,
+                    "frames={frames} expire_at={expire_at}"
+                );
+            }
         }
     }
 
