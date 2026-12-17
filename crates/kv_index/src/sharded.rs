@@ -1,15 +1,15 @@
 //! The chain index split into shards: each shard is a complete [`ChainIndex`] holding the workers
 //! assigned to it, a lookup walks every shard and unions the scores.
 //!
-//! Why: with lanes on both sockets of a host, a single index has every run's version, length,
-//! coverage words and child table, the arena's bump pointer and free lists, and the run slab
-//! written from both sockets; the replay's duplicated corpus turns that into true sharing, and
-//! the lane CPU per event doubles to triples against one socket. One shard per socket, each
-//! written only by the lanes of that socket, removes every such line: no run state is shared
-//! between shards, and the lookup, which writes nothing, reads them all.
+//! Why: with lanes on both sockets, a single index has every run's version, length, coverage
+//! words and child table, the arena's bump pointer and free lists, and the run slab written from
+//! both sockets; the replay's duplicated corpus turns that into true sharing, and the lane CPU
+//! per event doubles to triples against one socket. One shard per socket, written only by that
+//! socket's lanes, removes every such line: no run state is shared between shards, and the
+//! lookup, which writes nothing, reads them all.
 //!
 //! Exactness does not depend on the assignment: a shard is exact for its own workers whatever
-//! the caller's affinity, the worker sets of the shards are disjoint, so the union of their
+//! the caller's affinity, and the shards' worker sets are disjoint, so the union of their
 //! scores is the single index's answer. A caller with no control over which thread applies
 //! which worker (the gateway's runtime workers on both sockets) is exact and merely pays the
 //! sharing it did not avoid. `shards = 1` is the chain index itself behind one indirection:
@@ -125,7 +125,7 @@ impl ShardedChainIndex {
     }
 
     /// Intern `name`, in the shard it already has or else the next one round robin: for a
-    /// caller without a placement of its own (exact whatever the shard, see the module notes).
+    /// caller without a placement of its own.
     pub fn intern_worker(&self, name: &str) -> Result<u32, WorkerIdExhausted> {
         if let Some(id) = self.worker_id(name) {
             return Ok(id);
@@ -198,8 +198,7 @@ impl ShardedChainIndex {
         self.shards.iter().map(ChainIndex::current_size).sum()
     }
 
-    /// Distinct blocks held, per shard and summed: content held on two shards counts twice,
-    /// which is exactly the memory the split costs.
+    /// Distinct blocks held, per shard and summed: content held on two shards counts twice.
     pub fn entry_count(&self) -> usize {
         self.shards.iter().map(ChainIndex::entry_count).sum()
     }
@@ -241,8 +240,7 @@ impl ShardedChainIndex {
         let first = hash_of(first);
         let mut walked = 0;
         for (shard, index) in self.shards.iter().enumerate() {
-            // A shard whose root has no run starting with the request's first block holds
-            // nothing of it: one probe of its root table and the shard is passed over.
+            // No run at the shard's root starts with the first block: one probe skips the shard.
             let Some(entry) = index.head_entry(first) else {
                 continue;
             };
@@ -260,11 +258,10 @@ impl ShardedChainIndex {
     }
 
     /// The lookup over one shard alone, for a caller that fans a lookup out to one thread per
-    /// shard (one per socket) and merges: the call walks only that shard's memory, and `report`
-    /// receives `(worker, score)` with the worker's global id, exactly the pairs
-    /// [`score_into`](Self::score_into) would report for the shard. Worker sets are disjoint
-    /// across shards, so the concatenation of every shard's reports is `score_into`'s answer.
-    /// Returns the runs walked on the shard.
+    /// shard (one per socket) and merges. It walks only that shard's memory; `report` receives
+    /// `(worker, score)` with the worker's global id, the pairs [`score_into`](Self::score_into)
+    /// would report for the shard. Worker sets are disjoint, so the concatenation of every
+    /// shard's reports is `score_into`'s answer. Returns the runs walked on the shard.
     pub fn score_shard_into<T>(
         &self,
         shard: usize,
