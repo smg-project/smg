@@ -17,7 +17,7 @@ Once every request has ended, the gateway and controller hold no booking, ticket
 
 | Gauge | What it counts | Must be shown |
 | --- | --- | --- |
-| `smg_worker_requests_active{worker}` | The requests the gateway placed on a worker that have not ended. | A row for each worker that has counted a request of the gateway, read just before the page. |
+| `smg_worker_requests_active{worker}` | The requests the gateway placed on a worker that have not ended. | A row for each listed worker that has counted a request of the gateway, read just before the page. A removed worker's series is retired on removal. |
 | `smg_policy_admission_held{admission}` | The tickets an admission holds now. | A row for each admission that a binding in the cell's last applied spec names and whose scheduler is `enforce`, on the gateway and on the controller where one runs. An admission no binding names is off and shows none. |
 | `smg_admission_inflight`, `smg_admission_queue_depth` | Legacy gateway concurrency permits and waiters. | Every row shown must read 0. |
 | `smg_scheduler_inflight`, `smg_scheduler_queue_depth` | Priority-scheduler slots and waiters, sampled every 5 s. | When `--priority-scheduler-enabled` is set, a row for each class (`bulk`, `default`, `interactive`, `system`) must be shown and every row must read 0 after waiting 6 s past live drain (one sampler tick plus margin), with a 5 s settle margin. |
@@ -25,7 +25,7 @@ Once every request has ended, the gateway and controller hold no booking, ticket
 | `smg_policy_admission_load_limit_use_ratio` | Dispatch-credit load limits whose metrics are all `sent.*`. | Every row shown whose matching `smg_policy_admission_load_limit_workers` reads above 0 must read 0, on the gateway and controller. Limits whose first binding's primary profile for that role sets `sent_report_delay_ms` or `sent_ttl_ms` are skipped unless every metric is `sent.in_flight`. |
 
 A worker counts a request only after a gateway booked it, so its row is on that gateway's page read next.
-With more than one gateway, each worker that counted a request of the gateways appears on at least one gateway's page, and every gateway's bookings and holds read 0.
+With more than one gateway, each listed worker that counted a request of the gateways appears on at least one gateway's page, and every gateway's bookings and holds read 0.
 Under a controller, the leader's holds read 0 as well.
 A send that names a worker raises its count too, by as many of the send's requests as it counted.
 Its row is due once its count passes those, so a request it refused hides no row.
@@ -53,7 +53,7 @@ The gateway answers each request the script sent it once.
 `smg_http_responses_total{path,status_code}` counts each request once: by its status once the answer has gone out in full, or as 499 when the client cut it first.
 Its `path` is the route the request matched, such as `/v1/responses/{response_id}`, or `other`.
 So the rule sums the rows of every route and status, apart from the routes the harness reads itself.
-Those are `/workers` and `/readiness`, and a send on one of them is not counted either.
+Those are `/workers`, `/workers/{worker_id}` and `/readiness`, and a send on one of them is not counted either.
 A send that names a worker goes past the gateway and is not counted.
 The rows of each gateway sum to the requests the script sent that gateway.
 A placed request, one held then placed, one refused and one shed each count once.
