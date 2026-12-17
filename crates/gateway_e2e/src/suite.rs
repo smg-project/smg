@@ -21,7 +21,7 @@ use tokio::{sync::Semaphore, task::JoinSet, time::timeout};
 pub use crate::files::RunFolder;
 use crate::{
     bed::{self, Bed, Programs},
-    cell::{self, Loaded, CELL_FILE},
+    cell::{self, Loaded},
     expect,
     files::{self, new_folder},
     http, invariants,
@@ -202,7 +202,7 @@ fn unshared(made: &[(&str, PathBuf)]) -> Result<()> {
 /// not stand yet names nothing to hold a file against.
 fn outside(cells: &[Loaded], out: &Path) -> Result<()> {
     for cell in cells {
-        for file in [cell.dir.join(CELL_FILE), cell.spec()] {
+        for file in cell.files() {
             let reading = || format!("reading {}", file.display());
             let way = path::absolute(&file).with_context(reading)?;
             let mut at = PathBuf::new();
@@ -395,7 +395,7 @@ where
     for cell in &cells {
         let of = || format!("the cell {}", cell.name);
         inside(&cell.name, &settings.out).with_context(of)?;
-        cell.cell.check().with_context(of)?;
+        cell.check().with_context(of)?;
     }
     // Each named cell's run folder is made, or taken as the harness's own,
     // here, ahead of every cell: two names are one where the file system of

@@ -20,6 +20,7 @@ mod topology;
 mod worker;
 
 use std::{
+    collections::BTreeMap,
     io::{self, Write},
     path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
@@ -143,6 +144,7 @@ pub struct Bed {
     /// the client.
     paths: Programs,
     dir: PathBuf,
+    specs: BTreeMap<String, Vec<u8>>,
     client: Client,
     /// The bed's ports, held here so that they go back when the bed is gone.
     ports: Ports,
@@ -192,7 +194,7 @@ impl Bed {
             dir.display(),
             cell.name
         );
-        cell.cell.check()?;
+        cell.check()?;
         Self::start_checked_with_cleanup(cell, programs, dir, client, cleanup_errors).await
     }
 
@@ -237,7 +239,10 @@ impl Bed {
             )
             .await
             {
-                Ok(bed) => return Ok(bed),
+                Ok(mut bed) => {
+                    bed.specs = cell.specs.clone();
+                    return Ok(bed);
+                }
                 Err(error) if try_again(&error, tries, deadline) => tries += 1,
                 Err(error) => return Err(error),
             }
@@ -281,6 +286,7 @@ impl Bed {
             programs: Vec::new(),
             paths: paths.clone(),
             dir: dir.to_path_buf(),
+            specs: BTreeMap::new(),
             client: client.clone(),
             ports,
             cleanup_errors,
@@ -475,6 +481,16 @@ impl Bed {
             }
         }
         Ok(())
+    }
+
+    /// Atomically replaces the run folder's `spec.yaml` with the loaded spec
+    /// named `name`.
+    pub(crate) fn replace_spec(&self, name: &str) -> Result<()> {
+        let bytes = self
+            .specs
+            .get(name)
+            .with_context(|| format!("the cell loaded no spec file `{name}`"))?;
+        files::publish(&self.dir.join(SPEC_FILE), bytes)
     }
 
     /// Ends every program, the last started first, and waits for each to be gone.
