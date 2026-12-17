@@ -1767,10 +1767,13 @@ mod tests {
         });
     }
 
-    /// An unrepresentable wire layout (`1x1` with `patch_size = 1 << 30` on
-    /// `float32`, a 12 EiB wire that does not overflow `usize` but exceeds
-    /// `isize::MAX`) is refused with `ReserveRefused` before resizing `images[0]`,
-    /// rather than aborting inside an infallible resize allocation.
+    /// Unrepresentable and overflowing same-size wire layouts (`1x1` with
+    /// `patch_size = 1 << 30`: single `float32` 12 EiB exceeding `isize::MAX`,
+    /// 2-image `bfloat16`/`float32`, and 3-image `bfloat16`/`float32` whose
+    /// trailing images would otherwise allocate) are refused with
+    /// `ReserveRefused` ahead of `batch_tail_allocates` and before resizing
+    /// `images[0]`, while `uint8`/`float16`, empty-image refusals, and
+    /// representable allocating-tail batches keep their expected roads.
     #[test]
     fn pixtral_wire_refuses_unrepresentable_layout_before_resize() {
         let cfg = PreProcessorConfig {
@@ -1781,16 +1784,73 @@ mod tests {
             ..Default::default()
         };
         let proc = PixtralProcessor::from_preprocessor_config(&cfg);
+        let default_proc = PixtralProcessor::from_preprocessor_config(&checkpoint_config());
         let img = DynamicImage::ImageRgb8(RgbImage::new(1, 1));
+        let empty = DynamicImage::ImageRgb8(RgbImage::new(16, 0));
         let before = wire_road_counts();
-        let err = proc
-            .preprocess_wire(&[&img], EncoderDtype::Float32)
-            .expect("returns Some")
-            .expect_err("unrepresentable 12 EiB layout is refused");
+
+        // Single 1x1 f32 (12 EiB), 2x 1x1 bf16/f32 (12/24 EiB), and 3x 1x1
+        // bf16/f32 (18/36 EiB) must all return ReserveRefused in-process.
+        let refused_cases: [(&str, Vec<&DynamicImage>, EncoderDtype); 5] = [
+            ("1x 1x1 f32 (12 EiB)", vec![&img], EncoderDtype::Float32),
+            (
+                "2x 1x1 bf16 (12 EiB)",
+                vec![&img, &img],
+                EncoderDtype::BFloat16,
+            ),
+            (
+                "2x 1x1 f32 (24 EiB)",
+                vec![&img, &img],
+                EncoderDtype::Float32,
+            ),
+            (
+                "3x 1x1 bf16 (18 EiB)",
+                vec![&img, &img, &img],
+                EncoderDtype::BFloat16,
+            ),
+            (
+                "3x 1x1 f32 (36 EiB)",
+                vec![&img, &img, &img],
+                EncoderDtype::Float32,
+            ),
+        ];
+        for (label, batch, dtype) in &refused_cases {
+            let err = proc
+                .preprocess_wire(batch, *dtype)
+                .expect("overflowing wire returns Some")
+                .expect_err("overflowing wire is refused");
+            assert!(
+                matches!(err, TransformError::ReserveRefused(_)),
+                "{label}: expected ReserveRefused, got {err:?}"
+            );
+        }
+
+        // Dtype check stays first: uint8 and float16 remain declined to two-pass.
+        for dtype in [EncoderDtype::Uint8, EncoderDtype::Float16] {
+            assert!(
+                proc.preprocess_wire(&[&img, &img, &img], dtype).is_none(),
+                "3x 1x1 ({dtype}) stays declined to main's road"
+            );
+        }
+
+        // Empty-image refusal stays ahead of layout validation.
+        let empty_err = proc
+            .preprocess_wire(&[&empty], EncoderDtype::Float32)
+            .expect("empty image returns Some")
+            .expect_err("empty image is refused");
         assert!(
-            matches!(err, TransformError::ReserveRefused(_)),
-            "expected ReserveRefused, got {err:?}"
+            matches!(empty_err, TransformError::ShapeError(_)),
+            "empty image keeps ShapeError ahead of layout check, got {empty_err:?}"
         );
-        assert_eq!(wire_road_counts(), before, "refusal enters no wire road");
+
+        // A representable batch whose tail allocates still takes the tail guard (`None`).
+        for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float32] {
+            assert!(
+                default_proc.preprocess_wire(&[&img, &img], dtype).is_none(),
+                "representable resizing batch [1x1, 1x1] ({dtype}) still declines via tail guard"
+            );
+        }
+
+        assert_eq!(wire_road_counts(), before, "refusals enter no wire road");
     }
 }
