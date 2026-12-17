@@ -27,6 +27,8 @@
 use std::{mem, sync::Arc, time::Instant};
 
 use rustc_hash::FxHashMap;
+#[cfg(feature = "controller")]
+use rustc_hash::FxHashSet;
 
 #[cfg(feature = "in-process")]
 use crate::engine::in_process::Loaded;
@@ -546,10 +548,10 @@ impl Vetoes {
 /// changes once published.
 pub struct StoreSnapshot {
     origin: Instant,
-    /// Every member's id, in id order, as the last join or leave ahead of
-    /// this publication left the list ([`Self::lists`]).
+    /// Every member's id as the last join or leave ahead of this publication
+    /// left the set ([`Self::lists`]).
     #[cfg(feature = "controller")]
-    members: Arc<[WorkerId]>,
+    members: Arc<FxHashSet<WorkerId>>,
     /// The standing vetoes, a run a gateway, sorted by gateway: empty
     /// while no veto stands in the store.
     vetoes: Arc<[GatewayRun]>,
@@ -616,13 +618,13 @@ impl StoreSnapshot {
 
     /// Whether worker `id` was a member when this world was published:
     /// one that serves a model, or one that offers none. Its join's write
-    /// listed it, and no leave took it out since. One binary search of the
-    /// members by id. It is the test of a decision's pick: a worker this
-    /// world does not list is asked of the store
+    /// listed it, and no leave took it out since. One set lookup by id.
+    /// It is the test of a decision's pick: a worker this world does not
+    /// list is asked of the store
     /// ([`MemoryStore::lists`](crate::store::MemoryStore::lists)).
     #[cfg(feature = "controller")]
     pub(crate) fn lists(&self, id: WorkerId) -> bool {
-        self.members.binary_search(&id).is_ok()
+        self.members.contains(&id)
     }
 
     /// `gateway`'s standing vetoes, lent for one decision and read by
@@ -670,10 +672,10 @@ pub(super) fn left_models(old: &mut WorkerFacts, new: &WorkerFacts) -> Vec<Strin
 /// order they were made.
 pub(super) struct Writer {
     origin: Instant,
-    /// Every member's id, in id order: copied once by each join, leave and cut
-    /// laid whole, and carried by each world itself ([`StoreSnapshot::lists`]).
+    /// Every member's id, copied once by each join, leave and cut laid whole,
+    /// and carried by each world itself ([`StoreSnapshot::lists`]).
     #[cfg(feature = "controller")]
-    members: Arc<[WorkerId]>,
+    members: Arc<FxHashSet<WorkerId>>,
     /// Replaced worlds a reader still held ([`Self::replaced`]), so a decider's drop
     /// frees nothing; a publication frees each once no reader holds it.
     worlds: Vec<Arc<StoreSnapshot>>,
@@ -755,16 +757,13 @@ impl Writer {
         Ok((self.publish(), before))
     }
 
-    /// Put `id` among the members' ids, at its place. `false` where the
-    /// list holds it already.
+    /// Put `id` among the members' ids. `false` where the set holds it already.
     #[cfg(feature = "controller")]
     fn put(&mut self, id: WorkerId) -> bool {
-        let Err(at) = self.members.binary_search(&id) else {
+        if self.members.contains(&id) {
             return false;
-        };
-        let (under, over) = self.members.split_at(at);
-        let with = under.iter().chain([&id]).chain(over);
-        self.members = with.copied().collect();
+        }
+        Arc::make_mut(&mut self.members).insert(id);
         true
     }
 
@@ -775,10 +774,8 @@ impl Writer {
     fn take(&mut self, id: WorkerId, at: Instant) -> bool {
         let mut moved = false;
         #[cfg(feature = "controller")]
-        if let Ok(place) = self.members.binary_search(&id) {
-            let (under, from) = self.members.split_at(place);
-            let over = from.get(1..).unwrap_or_default();
-            self.members = under.iter().chain(over).copied().collect();
+        if self.members.contains(&id) {
+            Arc::make_mut(&mut self.members).remove(&id);
             moved = true;
         }
         if let Some(vetoes) = self.vetoes.without(id, at) {
@@ -831,7 +828,9 @@ impl Writer {
         }
         #[cfg(feature = "controller")]
         {
-            self.members = ids.into();
+            let mut members = FxHashSet::with_capacity_and_hasher(ids.len(), Default::default());
+            members.extend(ids);
+            self.members = Arc::new(members);
         }
         self.publish()
     }

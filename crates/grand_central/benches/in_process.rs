@@ -606,6 +606,12 @@ const CELLS: &[Cell] = &[
         ..Cell::PLAIN
     },
     Cell {
+        name: "least_load_excluded",
+        document: || preset("least_load"),
+        request: excluded_quarter,
+        ..Cell::PLAIN
+    },
+    Cell {
         name: "least_load_beside_a_keyed_ring",
         document: || beside_a_keyed_ring("least_load"),
         ..Cell::PLAIN
@@ -1670,6 +1676,16 @@ fn retried(seed: u64) -> Request<'static> {
     if let Some(ListOrder(_, ids)) = RING.get() {
         let tried = &ids[seed as usize % ids.len()];
         request.facts.tried = std::slice::from_ref(tried);
+    }
+    request
+}
+
+fn excluded_quarter(seed: u64) -> Request<'static> {
+    let mut request = plain(seed);
+    if let Some(ListOrder(_, ids)) = RING.get() {
+        let count = (ids.len() / 4).max(1);
+        let start = seed as usize % (ids.len() - count + 1);
+        request.constraints.excluded = &ids[start..start + count];
     }
     request
 }

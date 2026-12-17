@@ -22,6 +22,7 @@ pub(crate) mod decision_slot;
 pub(crate) mod demands;
 pub(crate) mod explain;
 pub(crate) mod framework;
+pub(crate) mod id_set;
 #[cfg(feature = "in-process")]
 pub(crate) mod in_process;
 #[cfg(feature = "in-process")]

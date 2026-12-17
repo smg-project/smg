@@ -1699,13 +1699,15 @@ impl Table {
         }
         first.clear();
         first.extend_from_slice(holders);
-        // None of the first draw passes: exclude them, already by row for
-        // the search below.
+        // None of the first draw passes: mark them in a reusable bitset for O(1) checks.
         refused.clear();
-        refused.extend(holders.iter().map(|holder| holder.row));
+        refused.resize(workers.len().div_ceil(64), 0);
+        for holder in holders.iter() {
+            set(refused, holder.row as usize);
+        }
         let seed = facts.seed ^ SECOND_READ_STREAM;
         let mut draw = Draw::new(seed);
-        let gone = |row: u32| refused.binary_search(&row).is_ok();
+        let gone = |row: u32| is_set(refused, row as usize);
         let more = self.cap.saturating_mul(MORE_CAPS);
         self.draw_sent(
             sent, blocks, workers, places, gone, more, &mut draw, holders,
@@ -2579,9 +2581,9 @@ struct Buffers {
     /// The mask a naming's second read is kept within: the request's own,
     /// less the holders its pass refused.
     passing: Vec<u64>,
-    /// The rows of a tree's first draw that its pass refused, which the
-    /// second draw skips.
-    refused: Vec<u32>,
+    /// Bitset of rows from a tree's first draw that its pass refused, which
+    /// the second draw skips in O(1).
+    refused: Vec<u64>,
     /// The column a single decision is handed where its profile is named
     /// no row.
     column: Column,

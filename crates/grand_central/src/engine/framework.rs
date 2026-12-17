@@ -48,6 +48,7 @@ use crate::{
             PARTNERED, PARTNERS, SHADOW_FRAMES, TARGET_WORKER, TRACE_TOP, VISION, WRITTEN_ROWS,
         },
         explain::shadow::SHADOW_FLOOR,
+        id_set::{with_id_set, IdSet, TRIED_LINEAR_LIMIT},
         sticky_sessions::{self, Claim, SessionRule, SessionTable, SessionVerdict},
         view::{
             mean_in_flight, AffinityRows, Candidate, Constraints, LoadReportCutoff, Phase,
@@ -4886,6 +4887,24 @@ fn side_fold<'a>(facts: &RequestFacts<'_>, set: Set<'a>, cx: &Constraints<'_>) -
     SideFold::Whole(tests.asked(facts, cx), classes)
 }
 
+#[inline(always)]
+fn uses_tried_index(tests: RowTests, facts: &RequestFacts<'_>, cx: &Constraints<'_>) -> bool {
+    tests.tests_tried() && facts.tried.len() + cx.excluded.len() > TRIED_LINEAR_LIMIT
+}
+
+fn with_tried<R>(
+    indexed: bool,
+    facts: &RequestFacts<'_>,
+    cx: &Constraints<'_>,
+    run: impl FnOnce(Option<&IdSet>) -> R,
+) -> R {
+    if indexed {
+        with_id_set(facts.tried, cx.excluded, run)
+    } else {
+        run(None)
+    }
+}
+
 /// The filter half of a pass over one side of a pair by the profile's one
 /// test of a row: the rows of `classes` that every filter keeps are left
 /// in `kept`, in the list's order. Says whether it kept one, and leaves
@@ -4932,8 +4951,8 @@ fn keep_side_folded(
     );
     kept.clear();
     match only(classes) {
-        Some(one) if !tests.masked(cx) => {
-            side_pass(tests, facts, candidates, cx, kept, false, |c| {
+        Some(one) if !tests.masked(cx) && !uses_tried_index(tests, facts, cx) => {
+            side_pass(tests, facts, candidates, cx, kept, false, None, |c| {
                 c.pair_class == one
             })
         }
@@ -4965,14 +4984,19 @@ fn keep_side_unusual(
     if masked && cx.stalled.len() >= candidates.len() {
         return false;
     }
-    match only(classes) {
-        Some(one) => side_pass(tests, facts, candidates, cx, kept, masked, |c| {
-            c.pair_class == one
-        }),
-        None => side_pass(tests, facts, candidates, cx, kept, masked, |c| {
-            classed(classes, c.pair_class)
-        }),
-    }
+    with_tried(
+        uses_tried_index(tests, facts, cx),
+        facts,
+        cx,
+        |tried| match only(classes) {
+            Some(one) => side_pass(tests, facts, candidates, cx, kept, masked, tried, |c| {
+                c.pair_class == one
+            }),
+            None => side_pass(tests, facts, candidates, cx, kept, masked, tried, |c| {
+                classed(classes, c.pair_class)
+            }),
+        },
+    )
 }
 
 /// [`keep_side_folded`] over a side its host holds to places: the one
@@ -5008,9 +5032,11 @@ fn keep_side_held(
 ) -> bool {
     kept.clear();
     match only(classes) {
-        Some(one) if !tests.masked(cx) => {
+        Some(one) if !tests.masked(cx) && !uses_tried_index(tests, facts, cx) => {
             let rows = places::held(candidates, cx);
-            side_pass_over::<true>(tests, facts, rows, cx, kept, false, |c| c.pair_class == one)
+            side_pass_over::<true>(tests, facts, rows, cx, kept, false, None, |c| {
+                c.pair_class == one
+            })
         }
         _ => keep_side_held_unusual(tests, facts, candidates, classes, cx, kept),
     }
@@ -5035,15 +5061,17 @@ fn keep_side_held_unusual(
     if masked && cx.stalled.len() >= candidates.len() {
         return false;
     }
-    let rows = places::held(candidates, cx);
-    match only(classes) {
-        Some(one) => side_pass_over::<true>(tests, facts, rows, cx, kept, masked, |c| {
-            c.pair_class == one
-        }),
-        None => side_pass_over::<true>(tests, facts, rows, cx, kept, masked, |c| {
-            classed(classes, c.pair_class)
-        }),
-    }
+    with_tried(uses_tried_index(tests, facts, cx), facts, cx, |tried| {
+        let rows = places::held(candidates, cx);
+        match only(classes) {
+            Some(one) => side_pass_over::<true>(tests, facts, rows, cx, kept, masked, tried, |c| {
+                c.pair_class == one
+            }),
+            None => side_pass_over::<true>(tests, facts, rows, cx, kept, masked, tried, |c| {
+                classed(classes, c.pair_class)
+            }),
+        }
+    })
 }
 
 /// One pass of a side's fold over `candidates`, the rows it keeps pushed
@@ -5052,6 +5080,10 @@ fn keep_side_held_unusual(
 /// whether a row is kept; its caller emptied `kept`. Every row of the
 /// list is passed, each with its place in it ([`side_pass_over`]).
 #[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "forwards optional exclusion table alongside the side pass state"
+)]
 fn side_pass(
     tests: RowTests,
     facts: &RequestFacts<'_>,
@@ -5059,10 +5091,11 @@ fn side_pass(
     cx: &Constraints<'_>,
     kept: &mut Vec<u32>,
     masked: bool,
+    tried: Option<&IdSet>,
     of_class: impl Fn(&Candidate) -> bool,
 ) -> bool {
     let rows = (0u32..).zip(candidates);
-    side_pass_over::<false>(tests, facts, rows, cx, kept, masked, of_class)
+    side_pass_over::<false>(tests, facts, rows, cx, kept, masked, tried, of_class)
 }
 
 /// [`side_pass`] over `rows`, each with its place in the side's list:
@@ -5088,6 +5121,10 @@ fn side_pass(
 /// holds no call and keeps its registers. A debug build refuses rows that
 /// could outnumber the room.
 #[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "optional exclusion table folds away on the common unindexed path"
+)]
 fn side_pass_over<'r, const HELD: bool>(
     tests: RowTests,
     facts: &RequestFacts<'_>,
@@ -5095,8 +5132,17 @@ fn side_pass_over<'r, const HELD: bool>(
     cx: &Constraints<'_>,
     kept: &mut Vec<u32>,
     masked: bool,
+    tried: Option<&IdSet>,
     of_class: impl Fn(&Candidate) -> bool,
 ) -> bool {
+    let row_tests = if tried.is_some() {
+        tests.without_tried()
+    } else {
+        tests
+    };
+    let row_ok = |c: &Candidate| {
+        row_tests.keeps(facts, c, cx) && tried.is_none_or(|ids| !ids.contains(c.id))
+    };
     let mut refused = 0;
     loop {
         let Some((i, c)) = rows.next() else {
@@ -5105,7 +5151,7 @@ fn side_pass_over<'r, const HELD: bool>(
         if !of_class(c) {
             continue;
         }
-        if !tests.keeps(facts, c, cx) {
+        if !row_ok(c) {
             refused += 1;
             if refused == FOLD_LEAD {
                 return false;
@@ -5119,7 +5165,7 @@ fn side_pass_over<'r, const HELD: bool>(
     // would cost them more than it spares ([`ROOM_PAYS`]).
     if !HELD || places::count(cx) <= ROOM_PAYS {
         for (i, c) in rows {
-            if of_class(c) && tests.keeps(facts, c, cx) && !(masked && cx.masks(i)) {
+            if of_class(c) && row_ok(c) && !(masked && cx.masks(i)) {
                 kept.push(i);
             }
         }
@@ -5139,7 +5185,7 @@ fn side_pass_over<'r, const HELD: bool>(
     );
     let mut len = 0;
     for (i, c) in rows {
-        if of_class(c) && tests.keeps(facts, c, cx) && !(masked && cx.masks(i)) {
+        if of_class(c) && row_ok(c) && !(masked && cx.masks(i)) {
             let Some(slot) = room.get_mut(len) else {
                 break;
             };
@@ -5553,7 +5599,11 @@ fn keep_folded(
         "a request held to places is the staged pass's"
     );
     kept.clear();
-    if tests.masked(cx) {
+    let masked = tests.masked(cx);
+    if uses_tried_index(tests, facts, cx) {
+        return keep_folded_indexed(tests, facts, candidates, cx, kept, masked);
+    }
+    if masked {
         if cx.stalled.len() < candidates.len() {
             for (i, c) in (0u32..).zip(candidates) {
                 if tests.keeps(facts, c, cx) && !cx.masks(i) {
@@ -5568,6 +5618,36 @@ fn keep_folded(
             }
         }
     }
+    !kept.is_empty()
+}
+
+#[inline(never)]
+fn keep_folded_indexed(
+    tests: RowTests,
+    facts: &RequestFacts<'_>,
+    candidates: &[Candidate],
+    cx: &Constraints<'_>,
+    kept: &mut Vec<u32>,
+    masked: bool,
+) -> bool {
+    if masked && cx.stalled.len() >= candidates.len() {
+        return false;
+    }
+    with_id_set(facts.tried, cx.excluded, |tried| {
+        let row_tests = if tried.is_some() {
+            tests.without_tried()
+        } else {
+            tests
+        };
+        for (i, c) in (0u32..).zip(candidates) {
+            if row_tests.keeps(facts, c, cx)
+                && tried.is_none_or(|ids| !ids.contains(c.id))
+                && !(masked && cx.masks(i))
+            {
+                kept.push(i);
+            }
+        }
+    });
     !kept.is_empty()
 }
 
@@ -5601,17 +5681,20 @@ fn keep_held(
     kept: &mut Vec<u32>,
 ) -> bool {
     kept.clear();
-    if tests.masked(cx) {
-        return keep_held_masked(tests, facts, candidates, cx, kept);
+    let masked = tests.masked(cx);
+    let indexed = uses_tried_index(tests, facts, cx);
+    if masked || indexed {
+        return keep_held_masked(tests, facts, candidates, cx, kept, masked, indexed);
     }
     let rows = places::held(candidates, cx);
-    side_pass_over::<true>(tests, facts, rows, cx, kept, false, |_| true)
+    side_pass_over::<true>(tests, facts, rows, cx, kept, false, None, |_| true)
 }
 
-/// [`keep_held`] under a standing veto of the request's host: the mask is
-/// asked at each row the tests keep. Its caller emptied `kept`.
+/// [`keep_held`] under a standing veto of the request's host or a large
+/// tried/excluded list: the mask is asked at each row the tests keep. Its
+/// caller emptied `kept`.
 ///
-/// Out of line: a request under no veto holds nothing of the mask.
+/// Out of line: a request under no veto or large exclusion holds nothing of it.
 #[inline(never)]
 fn keep_held_masked(
     tests: RowTests,
@@ -5619,12 +5702,16 @@ fn keep_held_masked(
     candidates: &[Candidate],
     cx: &Constraints<'_>,
     kept: &mut Vec<u32>,
+    masked: bool,
+    indexed: bool,
 ) -> bool {
-    if cx.stalled.len() >= candidates.len() {
+    if masked && cx.stalled.len() >= candidates.len() {
         return false;
     }
-    let rows = places::held(candidates, cx);
-    side_pass_over::<true>(tests, facts, rows, cx, kept, true, |_| true)
+    with_tried(indexed, facts, cx, |tried| {
+        let rows = places::held(candidates, cx);
+        side_pass_over::<true>(tests, facts, rows, cx, kept, masked, tried, |_| true)
+    })
 }
 
 /// The opening of a single request's set where its host holds the request

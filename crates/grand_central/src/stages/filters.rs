@@ -7,7 +7,8 @@ use crate::{
     document::spec::Needs,
     engine::{
         framework::Filter,
-        view::{Candidate, Constraints, LoadReportCutoff, LoadRow, Phase, RequestFacts},
+        id_set::{with_id_set, TRIED_LINEAR_LIMIT},
+        view::{Candidate, Constraints, LoadReportCutoff, LoadRow, Phase, RequestFacts, WorkerId},
     },
     load::signals::{SignalColumn, SignalSums, SignalTerm},
     stages::cost_terms::{Coefficients, CostTerm},
@@ -724,12 +725,32 @@ impl Filter for NotTried {
         if Self::names_none(facts, cx) {
             return;
         }
+        if facts.tried.len() + cx.excluded.len() > TRIED_LINEAR_LIMIT && kept.len() > 8 {
+            retain_not_tried(facts.tried, cx.excluded, candidates, kept);
+            return;
+        }
         kept.retain(|&i| self.keep(facts, &candidates[i as usize], cx));
     }
 
     fn soft(&self) -> bool {
         true
     }
+}
+
+#[inline(never)]
+fn retain_not_tried(
+    tried: &[WorkerId],
+    excluded: &[WorkerId],
+    candidates: &[Candidate],
+    kept: &mut Vec<u32>,
+) {
+    with_id_set(tried, excluded, |ids| match ids {
+        Some(ids) => kept.retain(|&i| !ids.contains(candidates[i as usize].id)),
+        None => kept.retain(|&i| {
+            let id = candidates[i as usize].id;
+            !tried.contains(&id) && !excluded.contains(&id)
+        }),
+    });
 }
 
 /// The filters of this file as one test of a row: the set of them a
@@ -831,9 +852,14 @@ impl RowTests {
     /// Whether the set holds the test of the workers a retry tried. A
     /// profile that does not list that filter keeps those workers, so a
     /// pass that leaves them itself does not stand for its decision.
-    #[cfg(feature = "in-process")]
     pub(crate) const fn tests_tried(self) -> bool {
         self.0 & Self::NOT_TRIED != 0
+    }
+
+    /// The set without the tried/excluded test, for passes that test an
+    /// indexed exclusion set alongside the row-word bitmask.
+    pub(crate) const fn without_tried(self) -> Self {
+        Self(self.0 & !Self::NOT_TRIED)
     }
 
     /// The test of a row's health bits the set leaves out, by its filter's

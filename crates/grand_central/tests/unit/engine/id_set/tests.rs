@@ -1,0 +1,88 @@
+use super::*;
+use crate::{
+    document::{AppliedSpec, PolicySpec},
+    engine::{
+        framework::{Filter, Scratch},
+        view::{Candidate, Constraints, Health, PoolFacts, RequestFacts},
+    },
+    stages::filters::NotTried,
+};
+
+fn pool(n: usize) -> Vec<Candidate> {
+    (0..n)
+        .map(|i| Candidate {
+            position: i as u32,
+            id: WorkerId(if i == 0 { 0 } else { (i as u64) * 17 + 3 }),
+            health: Health {
+                healthy: true,
+                ..Health::default()
+            },
+            ..Candidate::default()
+        })
+        .collect()
+}
+
+#[test]
+fn id_set_handles_zero_duplicates_and_reuse() {
+    let mut set = IdSet::new();
+    let first: Vec<WorkerId> = (0..64).map(|i| WorkerId(i * 3)).collect();
+    let second: Vec<WorkerId> = (32..96).map(|i| WorkerId(i * 3)).collect();
+    set.fill(&first, &second);
+    for id in 0..320 {
+        let expected = id < 96 * 3 && id % 3 == 0;
+        assert_eq!(set.contains(WorkerId(id)), expected, "id {id}");
+    }
+
+    let small = [WorkerId(7), WorkerId(11), WorkerId(7)];
+    set.fill(&small, &[]);
+    assert!(!set.contains(WorkerId(0)));
+    assert!(set.contains(WorkerId(7)));
+    assert!(set.contains(WorkerId(11)));
+    assert!(!set.contains(WorkerId(3)));
+    assert!(!set.contains(WorkerId(9)));
+}
+
+#[test]
+fn not_tried_retain_and_folded_pass_match_row_wise_keep_for_large_exclusions() {
+    let candidates = pool(512);
+    let tried: Vec<WorkerId> = candidates.iter().step_by(7).map(|c| c.id).collect();
+    let excluded: Vec<WorkerId> = candidates
+        .iter()
+        .skip(3)
+        .step_by(11)
+        .map(|c| c.id)
+        .collect();
+
+    let facts = RequestFacts {
+        tried: &tried,
+        ..RequestFacts::default()
+    };
+    let cx = Constraints {
+        excluded: &excluded,
+        ..Constraints::default()
+    };
+
+    let mut kept: Vec<u32> = (0..512).collect();
+    NotTried.retain(&facts, &candidates, &cx, &mut kept);
+    let expected: Vec<u32> = (0..512)
+        .filter(|&i| NotTried.keep(&facts, &candidates[i as usize], &cx))
+        .collect();
+    assert_eq!(kept, expected);
+
+    let spec = PolicySpec::preset("least_load").expect("preset validates");
+    let applied = AppliedSpec::validate(&spec).expect("spec validates");
+    let pool_facts = PoolFacts {
+        pool_size: candidates.len() as u32,
+        ..PoolFacts::default()
+    };
+    let mut scratch = Scratch::new();
+    let decision = applied
+        .engine()
+        .decide(&facts, &pool_facts, &candidates, &cx, &mut scratch);
+    let pick = decision.pick().expect("survivors remain");
+    assert_eq!(pick.trace.survivors.get(), Some(expected.len() as u32));
+    let picked_id = pick.targets.first().expect("a target").id;
+    assert!(expected
+        .iter()
+        .any(|&i| candidates[i as usize].id == picked_id));
+}
