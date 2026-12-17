@@ -43,12 +43,12 @@ impl Deref for Loaded<'_, '_> {
 }
 
 impl<'d> Loaded<'_, 'd> {
-    #[inline]
+    #[inline(always)]
     pub(super) fn for_request(self, request: &PlaceRequest<'_>) -> Self {
         self.for_ticket(request.ticket.map(|ticket| ticket.id), GatewayId::LOCAL)
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn for_ticket(self, id: Option<u64>, gateway: GatewayId) -> Self {
         Self {
             reserved: id.and_then(|id| self.tickets.reserved_room(id, gateway)),
