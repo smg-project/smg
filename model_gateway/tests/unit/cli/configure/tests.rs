@@ -1448,13 +1448,7 @@ fn stock_cli_breaker_defaults_match_worker_crate_and_flags_override() {
             .collect()
     };
 
-    let stock = router_config(&argv(&[
-        "--grand-central",
-        "on",
-        "--grand-central-address",
-        "127.0.0.1:30100",
-    ]))
-    .expect("stock remote gateway parses");
+    let stock = router_config(&argv(&[])).expect("stock gateway parses");
     assert_eq!(
         stock.registration_settings().circuit_breaker,
         WorkerBreaker::default(),
@@ -1471,10 +1465,6 @@ fn stock_cli_breaker_defaults_match_worker_crate_and_flags_override() {
     );
 
     let overridden = router_config(&argv(&[
-        "--grand-central",
-        "on",
-        "--grand-central-address",
-        "127.0.0.1:30100",
         "--cb-failure-threshold",
         "7",
         "--cb-success-threshold",
@@ -1495,14 +1485,8 @@ fn stock_cli_breaker_defaults_match_worker_crate_and_flags_override() {
         }
     );
 
-    let disabled = router_config(&argv(&[
-        "--grand-central",
-        "on",
-        "--grand-central-address",
-        "127.0.0.1:30100",
-        "--disable-circuit-breaker",
-    ]))
-    .expect("disabled breaker flag parses");
+    let disabled =
+        router_config(&argv(&["--disable-circuit-breaker"])).expect("disabled breaker flag parses");
     let registration = disabled.registration_settings();
     assert!(!registration.circuit_breaker_enabled);
     assert_eq!(registration.circuit_breaker.failure_threshold, u32::MAX);

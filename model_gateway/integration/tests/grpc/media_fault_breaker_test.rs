@@ -28,7 +28,7 @@ use smg_grpc_client::{
     stamp_media_code, tokenspeed_scheduler::tokenspeed_proto as ts, WorkerMediaFault,
 };
 use smg_worker::{
-    health::circuit_breaker::CircuitState,
+    health::circuit_breaker::{CircuitBreakerConfig, CircuitState},
     identity::basic::{ConnectionMode, RuntimeType, Worker, WorkerType},
 };
 use tokio::{net::TcpListener, time::timeout};
@@ -329,6 +329,7 @@ async fn media_faults_are_answered_for_the_media_and_leave_the_worker_in_rotatio
 /// the breaker opens at its threshold.
 #[tokio::test]
 async fn a_workers_own_failure_still_opens_the_breaker() {
+    let threshold = CircuitBreakerConfig::DEFAULT.failure_threshold as usize;
     for (name, refusal, status) in [
         (
             "the engine refuses",
@@ -344,7 +345,7 @@ async fn a_workers_own_failure_still_opens_the_breaker() {
             StatusCode::INTERNAL_SERVER_ERROR,
         ),
     ] {
-        let (answers, worker) = answers_of(refusal, 20, 5).await;
+        let (answers, worker) = answers_of(refusal, threshold * 2, threshold).await;
         for answer in &answers {
             assert_eq!(answer.status, status, "{name}: {}", answer.body);
             assert_eq!(

@@ -93,7 +93,7 @@ pub const DEFAULT_CB_FAILURE_THRESHOLD: u32 = 10;
 pub const DEFAULT_CB_SUCCESS_THRESHOLD: u32 = 3;
 /// Default seconds an open circuit breaker waits before attempting half-open.
 pub const DEFAULT_CB_TIMEOUT_DURATION_SECS: u64 = 60;
-/// Default seconds after which a closed circuit breaker starts a new failure streak.
+/// Default seconds after a closed circuit breaker's last failure past which its next failure starts a new streak.
 pub const DEFAULT_CB_WINDOW_DURATION_SECS: u64 = 120;
 
 /// Retry configuration for request handling

@@ -5057,7 +5057,7 @@ fn mesh_import_skips_https_inference_pool_workers_and_keeps_http_or_manual_https
 }
 
 /// Mesh-imported workers take the shared default circuit breaker (10 / 3 / 60 s / 120 s),
-/// matching locally built workers on both the bare and spec import paths.
+/// matching locally built workers on stock gateway settings for both bare and spec imports.
 #[test]
 fn mesh_imported_worker_uses_shared_default_circuit_breaker() {
     use crate::worker::WorkerSpec;
