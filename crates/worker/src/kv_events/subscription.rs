@@ -757,7 +757,9 @@ impl Rounds {
         {
             return;
         }
-        liveness::on_contact(sub.worker);
+        if observed_at.is_none_or(|o| o.revision == 0) {
+            liveness::on_contact(sub.worker);
+        }
         if let Some(sink) = sub.load_sink.and_then(Weak::upgrade) {
             let now = Instant::now();
             if let Some(at) = observed_at {
@@ -1551,6 +1553,19 @@ mod tests {
                 panic!("the server answers with a stream");
             };
             worker.set_stall(Some(StallReason::Unreachable));
+            Rounds::forward_record(
+                &sub,
+                &KvEventBatch {
+                    dp_rank: rank,
+                    ..Default::default()
+                },
+                &EngineLoad::default(),
+                Some(LoadObservation {
+                    sampled_at: Instant::now(),
+                    revision: 1,
+                }),
+            );
+            assert_eq!(worker.stall_reason(), Some(StallReason::Unreachable));
             let mut snapshot = None;
             let drained = tokio::time::timeout(
                 Duration::from_secs(5),

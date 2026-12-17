@@ -1173,7 +1173,17 @@ async fn an_emptied_rank_sheds_its_stale_queue_counts() {
     // it behind rank 1's real work.
     let _held = client.submit(request_for("held", 1)).await.unwrap();
     engines[1].recv().await.unwrap();
+    let mut updates = client.load_updates();
+    let (_, at, before) = client.engine_load_revision(0).unwrap();
     let _next = unpinned_request_lands_on(&client, &mut engines[0], "next").await;
+    tokio::time::timeout(TIMEOUT, updates.changed())
+        .await
+        .expect("admission wakes the stream")
+        .unwrap();
+    let (live, after, revision) = client.engine_load_revision(0).unwrap();
+    assert_eq!(at, after);
+    assert!(revision > before);
+    assert_ne!(live.active_kv_usage, Some(0.0));
 }
 
 #[tokio::test]
@@ -1200,9 +1210,17 @@ async fn a_local_abort_awaits_engine_reconciliation_before_zeroing_active_kv() {
         .await
         .unwrap();
     assert!(!req.next().await.expect("mid chunk").unwrap().finished());
+    let mut updates = client.load_updates();
+    let (_, at, before) = client.engine_load_revision(0).unwrap();
     drop(req);
     engines[0].recv().await.unwrap();
-    let aborted = client.engine_load(0).expect("snapshot after local abort");
+    tokio::time::timeout(TIMEOUT, updates.changed())
+        .await
+        .expect("local abort wakes the stream")
+        .unwrap();
+    let (aborted, after, revision) = client.engine_load_revision(0).unwrap();
+    assert_eq!(at, after);
+    assert!(revision > before);
     assert_eq!((aborted.num_running, aborted.num_waiting), (0, 0));
     assert_eq!(
         (aborted.kv_cache_usage, aborted.active_kv_usage),
