@@ -3341,10 +3341,12 @@ pub(crate) mod tests {
         }
     }
 
-    /// Direct `ByteLevelIncremental::seed` leaves the exact same `pending`,
-    /// `fed`, `reported`, and follow-on stream output as stepping every seed
-    /// id and discarding its text across multi-byte UTF-8 splits, invalid
-    /// bytes straddling the seed end, skipped specials, and dropped unknowns.
+    /// Direct `ByteLevelIncremental::seed` leaves the exact same `pending`
+    /// bytes, `checked`, `ends_replaced`, `fast_limit`, `fed`, `reported`,
+    /// and follow-on stream output as stepping every seed id and discarding
+    /// its text across multi-byte UTF-8 splits, incomplete pieces back to
+    /// back, invalid bytes straddling the seed end, skipped specials, and
+    /// dropped unknowns.
     #[test]
     fn direct_byte_level_seed_matches_stepping_on_utf8_and_invalid_boundaries() {
         let mut b = ByteLevelTableBuilder::with_capacity(10);
@@ -3371,6 +3373,11 @@ pub(crate) mod tests {
             (&[4, 7], &[5, 0]),
             (&[6, 1, 99], &[6, 7]),
             (&[1, 1, 99], &[2, 3]),
+            // Two incomplete leads back to back: the second arrives while
+            // bytes are withheld and must be read as a step reads it.
+            (&[2, 2], &[0]),
+            (&[2, 2, 2], &[3, 0]),
+            (&[4, 2], &[3, 0]),
         ];
 
         for skip in [false, true] {
@@ -3395,6 +3402,19 @@ pub(crate) mod tests {
                 assert_eq!(
                     seeded.reported, stepped.reported,
                     "reported skip={skip} seed={seed:?}"
+                );
+                assert_eq!(
+                    (
+                        seeded.pending.checked,
+                        seeded.pending.ends_replaced,
+                        seeded.fast_limit
+                    ),
+                    (
+                        stepped.pending.checked,
+                        stepped.pending.ends_replaced,
+                        stepped.fast_limit
+                    ),
+                    "checked, ends_replaced, fast_limit skip={skip} seed={seed:?}"
                 );
 
                 // Continuing steps + finish must match byte-for-byte.
