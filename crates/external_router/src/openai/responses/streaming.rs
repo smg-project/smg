@@ -1,4 +1,5 @@
-//! Relay OpenAI Responses SSE streams, with MCP tool interception when the request has tools.
+//! Relay OpenAI Responses SSE streams, with MCP tool interception when the request's `mcp` or
+//! built-in tools bind an MCP server (see `ensure_request_mcp_routing`).
 //! A `false` result of a send or forward function means the client disconnected.
 
 use std::{
@@ -353,9 +354,9 @@ pub(super) struct SseEventData<'a> {
     pub pre_parsed: Option<Value>,
 }
 
-/// Events of a client call pass as the upstream wrote them (as `function_call` events). In a
-/// turn holding no client call, `function_call_arguments.delta` is not relayed: the loop's
-/// calls send their whole arguments at `arguments.done`, after one synthetic delta.
+/// Events of a client call pass as the upstream wrote them (as `function_call` events). Any other
+/// `function_call_arguments.delta` is not relayed: the loop's calls send their whole arguments at
+/// `arguments.done`, after one synthetic delta.
 pub(super) async fn forward_streaming_event(
     event: SseEventData<'_>,
     handler: &mut StreamingToolHandler,

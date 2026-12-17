@@ -38,8 +38,9 @@ pub(crate) enum StreamAction {
     Forward,
     /// Accumulate the event for tool execution, do not send downstream.
     Buffer,
-    /// Drop the event, no tool run: a hosted call's early `output_item.done`, or the upstream's
-    /// `output_item.done` of a call the loop took.
+    /// Drop the event, no tool run: a hosted call's early `output_item.done`, the upstream's
+    /// `output_item.done` of a call the loop took, or a `function_call_arguments.done` that leaves
+    /// a pending call with no arguments (the call then waits for its closing item).
     Drop,
     /// Run the MCP tool. A triggering `function_call_arguments.done` is forwarded (as
     /// `mcp_call_arguments.done`) if the flag is set; a triggering `output_item.done` is not.
@@ -146,8 +147,9 @@ pub(crate) struct StreamingToolHandler {
     /// Upstream indices taken by `take_pending_calls` or `take_half_open_calls`. The loop writes
     /// their `output_item.done` (also for calls closed unexecuted), so the upstream's is dropped.
     dispatched_tool_call_indices: HashSet<usize>,
-    /// Non-function items opened after a handoff and not yet closed to the client, by upstream
-    /// index; a cut turn closes them (see [`Self::take_open_items`]).
+    /// Items not yet closed to the client, by upstream index: client calls from the whole turn and
+    /// non-function items opened after a handoff. A cut turn closes them (see
+    /// [`Self::take_open_items`]).
     open_items: OpenItems,
     /// Upstream indices of non-function items, and of client calls, closed this turn (see
     /// [`Self::take_closed_items`]).
@@ -401,9 +403,9 @@ impl StreamingToolHandler {
                     && done_output_index
                         .is_some_and(|idx| self.native_passthrough_tool_call_indices.remove(&idx))
                 {
-                    // OpenAI may send `output_item.done` before `<type>.completed`.
-                    // Remove the index so only the first is dropped. Forward completion
-                    // and the repeated `output_item.done` in that order.
+                    // OpenAI may send `output_item.done` before `<type>.completed`, then repeat
+                    // it after. Remove the index so only the first is dropped; the completion and
+                    // the repeat are forwarded as they arrive.
                     StreamAction::Drop
                 } else {
                     // Dropping the first native closing event leaves a tracked item open.
