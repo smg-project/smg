@@ -222,8 +222,9 @@ pub(crate) struct ByteLevelTable {
     /// Partition offset inside `bytes`: every packed non-special `BYTES` span
     /// with `start < incomplete_end` is a valid UTF-8 prefix shorter than
     /// [`REREAD_PREFIX`] followed by an incomplete trailing character (zero
-    /// invalid bytes, non-empty). Placed at the tail so all existing table
-    /// offsets and all flag values `0..=8` remain unchanged.
+    /// invalid bytes, non-empty). [`ByteLevelTableBuilder::finish`] prepends
+    /// these pieces to `bytes` and shifts every other byte span to start at
+    /// or above `incomplete_end`, so no flag value changes.
     incomplete_end: usize,
 }
 
