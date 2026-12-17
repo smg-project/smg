@@ -219,6 +219,13 @@ pub(crate) struct ByteLevelTable {
     /// whose store end passes `u32::MAX`; empty (0 bytes allocated) for all
     /// ordinary vocabularies.
     overflow: Box<[(usize, usize)]>,
+    /// Partition offset inside `bytes`: every packed non-special `BYTES` span
+    /// with `start < incomplete_end` is a valid UTF-8 prefix shorter than
+    /// [`REREAD_PREFIX`] followed by an incomplete trailing character (zero
+    /// invalid bytes, non-empty). [`ByteLevelTableBuilder::finish`] prepends
+    /// these pieces to `bytes` and shifts every other byte span to start at
+    /// or above `incomplete_end`, so no flag value changes.
+    incomplete_end: usize,
 }
 
 /// The largest id of the vocabulary, added tokens included: the model's as
@@ -246,6 +253,17 @@ pub(crate) struct ByteLevelTableBuilder {
     text: String,
     bytes: Vec<u8>,
     overflow: Vec<(usize, usize)>,
+    /// Partitioned staging buffer for packed non-special incomplete byte pieces
+    /// (prepended ahead of `bytes` in [`Self::finish`], setting
+    /// `ByteLevelTable::incomplete_end`).
+    incomplete_bytes: Vec<u8>,
+    /// Entry indices of packed non-incomplete byte pieces (`BYTES` /
+    /// `SPECIAL_BYTES`) placed in `bytes` whose offsets shift by
+    /// `incomplete_bytes.len()` in [`Self::finish`].
+    other_byte_ids: Vec<u32>,
+    /// Indices into `overflow` whose spans refer to `bytes` (not `text`) and
+    /// shift by `incomplete_bytes.len()` in [`Self::finish`].
+    overflow_byte_indices: Vec<usize>,
     #[cfg(test)]
     max_end: usize,
     #[cfg(test)]
@@ -259,6 +277,9 @@ impl ByteLevelTableBuilder {
             text: String::with_capacity(ids * 4),
             bytes: Vec::new(),
             overflow: Vec::new(),
+            incomplete_bytes: Vec::new(),
+            other_byte_ids: Vec::new(),
+            overflow_byte_indices: Vec::new(),
             #[cfg(test)]
             max_end: u32::MAX as usize,
             #[cfg(test)]
@@ -278,41 +299,95 @@ impl ByteLevelTableBuilder {
         }
     }
 
+    /// Records a non-settled or invalid byte piece on the cold path. When
+    /// `is_incomplete` is true (derived in [`Self::push`] from the first
+    /// `std::str::from_utf8` scan: non-special, `error_len().is_none()`, and
+    /// `valid_up_to() < REREAD_PREFIX`), routes packed pieces into
+    /// `incomplete_bytes` so [`Self::finish`] prepends them below
+    /// `incomplete_end` without changing any flag value `0..=8`.
+    #[cold]
+    #[inline(never)]
+    fn push_bytes(&mut self, bytes: &[u8], special: bool, is_incomplete: bool) {
+        if is_incomplete {
+            let start = self.incomplete_bytes.len();
+            let end = start + bytes.len();
+            let within_limits = {
+                #[cfg(test)]
+                {
+                    end <= self.max_end && bytes.len() <= self.max_len
+                }
+                #[cfg(not(test))]
+                {
+                    true
+                }
+            };
+            if let Some(entry) = within_limits
+                .then(|| Entry::try_new(BYTES, start, end))
+                .flatten()
+            {
+                self.incomplete_bytes.extend_from_slice(bytes);
+                self.entries.push(entry);
+                return;
+            }
+        }
+
+        let start = self.bytes.len();
+        self.bytes.extend_from_slice(bytes);
+        let end = self.bytes.len();
+        let (flag, overflow_flag) = if special {
+            (SPECIAL_BYTES, OVERFLOW_SPECIAL_BYTES)
+        } else {
+            (BYTES, OVERFLOW_BYTES)
+        };
+        let within_limits = {
+            #[cfg(test)]
+            {
+                end <= self.max_end && (end - start) <= self.max_len
+            }
+            #[cfg(not(test))]
+            {
+                true
+            }
+        };
+        let entry = within_limits
+            .then(|| Entry::try_new(flag, start, end))
+            .flatten()
+            .unwrap_or_else(|| {
+                let index = self.overflow.len();
+                self.overflow.push((start, end));
+                self.overflow_byte_indices.push(index);
+                Entry::overflow(overflow_flag, index)
+            });
+        if entry.flag() == flag {
+            self.other_byte_ids.push(self.entries.len() as u32);
+        }
+        self.entries.push(entry);
+    }
+
     /// The next id decodes to `bytes`; `special` marks a token that
     /// `skip_special_tokens` strips. A token that is whole on its own goes to
     /// the text store, classified here once rather than on every step.
     pub(crate) fn push(&mut self, bytes: &[u8], special: bool) {
-        let (start, flag, overflow_flag, text) = match std::str::from_utf8(bytes) {
-            Ok(text) if settled(text) => (
-                self.text.len(),
-                if special { SPECIAL_TEXT } else { TEXT },
-                if special {
-                    OVERFLOW_SPECIAL_TEXT
-                } else {
-                    OVERFLOW_TEXT
-                },
-                Some(text),
-            ),
-            _ => (
-                self.bytes.len(),
-                if special { SPECIAL_BYTES } else { BYTES },
-                if special {
-                    OVERFLOW_SPECIAL_BYTES
-                } else {
-                    OVERFLOW_BYTES
-                },
-                None,
-            ),
+        let text = match std::str::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(e) => {
+                let is_incomplete =
+                    !special && e.error_len().is_none() && e.valid_up_to() < REREAD_PREFIX;
+                self.push_bytes(bytes, special, is_incomplete);
+                return;
+            }
         };
-        let end = match text {
-            Some(text) => {
-                self.text.push_str(text);
-                self.text.len()
-            }
-            None => {
-                self.bytes.extend_from_slice(bytes);
-                self.bytes.len()
-            }
+        if !settled(text) {
+            self.push_bytes(bytes, special, false);
+            return;
+        }
+        let start = self.text.len();
+        self.text.push_str(text);
+        let end = self.text.len();
+        let (flag, overflow_flag) = if special {
+            (SPECIAL_TEXT, OVERFLOW_SPECIAL_TEXT)
+        } else {
+            (TEXT, OVERFLOW_TEXT)
         };
         let within_limits = {
             #[cfg(test)]
@@ -341,6 +416,45 @@ impl ByteLevelTableBuilder {
     }
 
     pub(crate) fn finish(mut self) -> Arc<ByteLevelTable> {
+        let incomplete_end = self.incomplete_bytes.len();
+        if incomplete_end != 0 {
+            self.incomplete_bytes.extend_from_slice(&self.bytes);
+            self.bytes = self.incomplete_bytes;
+            for id in self.other_byte_ids {
+                let slot = &mut self.entries[id as usize];
+                let flag = slot.flag();
+                let new_start = slot.start() + incomplete_end;
+                let new_end = new_start + slot.len();
+                let within_limits = {
+                    #[cfg(test)]
+                    {
+                        new_end <= self.max_end && slot.len() <= self.max_len
+                    }
+                    #[cfg(not(test))]
+                    {
+                        true
+                    }
+                };
+                *slot = within_limits
+                    .then(|| Entry::try_new(flag, new_start, new_end))
+                    .flatten()
+                    .unwrap_or_else(|| {
+                        let index = self.overflow.len();
+                        self.overflow.push((new_start, new_end));
+                        let ov_flag = if flag == SPECIAL_BYTES {
+                            OVERFLOW_SPECIAL_BYTES
+                        } else {
+                            OVERFLOW_BYTES
+                        };
+                        Entry::overflow(ov_flag, index)
+                    });
+            }
+            for ov_idx in self.overflow_byte_indices {
+                let span = &mut self.overflow[ov_idx];
+                span.0 += incomplete_end;
+                span.1 += incomplete_end;
+            }
+        }
         self.text.shrink_to_fit();
         self.bytes.shrink_to_fit();
         Arc::new(ByteLevelTable {
@@ -348,6 +462,7 @@ impl ByteLevelTableBuilder {
             text: self.text,
             bytes: self.bytes,
             overflow: self.overflow.into_boxed_slice(),
+            incomplete_end,
         })
     }
 }
@@ -574,6 +689,12 @@ impl ByteLevelTable {
             self.bytes.as_slice()
         };
         &store[self.overflow_span(entry)]
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn is_incomplete(&self, entry: Entry) -> bool {
+        entry.flag() == BYTES && entry.start() < self.incomplete_end
     }
 
     /// The raw bytes of a present [`Entry`], packed or `OVERFLOW_*`, from
@@ -1118,7 +1239,14 @@ impl ByteLevelIncremental {
             "step_withheld expects an active token entry"
         );
         let bytes = if entry.flag() == BYTES {
-            &self.table.bytes[entry.span()]
+            let span = entry.span();
+            let bytes = &self.table.bytes[span.clone()];
+            if self.fast_limit != 0 && span.start < self.table.incomplete_end {
+                self.pending.bytes.extend_from_slice(bytes);
+                self.fast_limit = 0;
+                return false;
+            }
+            bytes
         } else if entry.flag().wrapping_sub(BYTES) < 4 {
             let store = if entry.flag().wrapping_sub(TEXT) < 2 {
                 self.table.text.as_bytes()
@@ -1164,7 +1292,14 @@ impl ByteLevelIncremental {
     #[inline(never)]
     fn seed_entry(&mut self, entry: Entry, token_index: usize) {
         let bytes = if entry.flag() == BYTES {
-            &self.table.bytes[entry.span()]
+            let span = entry.span();
+            let bytes = &self.table.bytes[span.clone()];
+            if self.fast_limit != 0 && span.start < self.table.incomplete_end {
+                self.pending.bytes.extend_from_slice(bytes);
+                self.fast_limit = 0;
+                return;
+            }
+            bytes
         } else if entry.flag().wrapping_sub(BYTES) < 4 {
             let store = if entry.flag().wrapping_sub(TEXT) < 2 {
                 self.table.text.as_bytes()
@@ -3206,10 +3341,12 @@ pub(crate) mod tests {
         }
     }
 
-    /// Direct `ByteLevelIncremental::seed` leaves the exact same `pending`,
-    /// `fed`, `reported`, and follow-on stream output as stepping every seed
-    /// id and discarding its text across multi-byte UTF-8 splits, invalid
-    /// bytes straddling the seed end, skipped specials, and dropped unknowns.
+    /// Direct `ByteLevelIncremental::seed` leaves the exact same `pending`
+    /// bytes, `checked`, `ends_replaced`, `fast_limit`, `fed`, `reported`,
+    /// and follow-on stream output as stepping every seed id and discarding
+    /// its text across multi-byte UTF-8 splits, incomplete pieces back to
+    /// back, invalid bytes straddling the seed end, skipped specials, and
+    /// dropped unknowns.
     #[test]
     fn direct_byte_level_seed_matches_stepping_on_utf8_and_invalid_boundaries() {
         let mut b = ByteLevelTableBuilder::with_capacity(10);
@@ -3236,6 +3373,11 @@ pub(crate) mod tests {
             (&[4, 7], &[5, 0]),
             (&[6, 1, 99], &[6, 7]),
             (&[1, 1, 99], &[2, 3]),
+            // Two incomplete leads back to back: the second arrives while
+            // bytes are withheld and must be read as a step reads it.
+            (&[2, 2], &[0]),
+            (&[2, 2, 2], &[3, 0]),
+            (&[4, 2], &[3, 0]),
         ];
 
         for skip in [false, true] {
@@ -3260,6 +3402,19 @@ pub(crate) mod tests {
                 assert_eq!(
                     seeded.reported, stepped.reported,
                     "reported skip={skip} seed={seed:?}"
+                );
+                assert_eq!(
+                    (
+                        seeded.pending.checked,
+                        seeded.pending.ends_replaced,
+                        seeded.fast_limit
+                    ),
+                    (
+                        stepped.pending.checked,
+                        stepped.pending.ends_replaced,
+                        stepped.fast_limit
+                    ),
+                    "checked, ends_replaced, fast_limit skip={skip} seed={seed:?}"
                 );
 
                 // Continuing steps + finish must match byte-for-byte.
@@ -3631,14 +3786,15 @@ pub(crate) mod tests {
             work
         };
 
-        // 1. `[0xC3]`, `[0xA9, 0xC3]` x 15, `[0xA9]` (32 bytes): matches the
-        //    80-byte linear baseline rather than re-validating completed chars.
+        // 1. `[0xC3]`, `[0xA9, 0xC3]` x 15, `[0xA9]` (32 bytes): Token 1 (`[0xC3]`)
+        //    sits below `incomplete_end` and skips `from_utf8` (saving 1 byte),
+        //    so total work is 79 bytes rather than re-validating completed chars.
         let mut chain_16: Vec<&[u8]> = Vec::with_capacity(17);
         chain_16.push(&[0xC3]);
         chain_16.extend(std::iter::repeat_n(&[0xA9u8, 0xC3][..], 15));
         chain_16.push(&[0xA9]);
         let work_16 = run_tokens(&chain_16, &"\u{00E9}".repeat(16));
-        assert_eq!(work_16, 80);
+        assert_eq!(work_16, 79);
 
         // 2. Chains of 2-, 3-, and 4-byte characters split at every position,
         //    8 to 512 characters long.
@@ -3793,5 +3949,218 @@ pub(crate) mod tests {
             );
             assert!(dec.pending().is_empty());
         }
+    }
+
+    /// Every packed non-special `BYTES` entry sits below `incomplete_end`
+    /// (`table.is_incomplete(entry)`) if and only if `std::str::from_utf8`
+    /// reports an incomplete trailing character (`error_len().is_none()`) after
+    /// a valid prefix shorter than [`REREAD_PREFIX`]. Invalid sequences,
+    /// literal U+FFFD, empty pieces, special entries, overflow entries, and
+    /// prefixes of `>= REREAD_PREFIX` bytes never sit below `incomplete_end`.
+    /// Stepping or seeding an incomplete entry when `pending` is empty
+    /// validates 0 bytes, while a second incomplete token, `finish_into`,
+    /// shift-to-overflow in `finish`, and rejected post-seed steps match the
+    /// full validation path.
+    #[test]
+    fn incomplete_partition_matches_from_utf8_and_skips_first_token_validation() {
+        let mut p31 = vec![b'a'; REREAD_PREFIX - 1];
+        p31.push(0xC3);
+        let mut p32 = vec![b'a'; REREAD_PREFIX];
+        p32.push(0xC3);
+        let mut fffd_lead = "\u{FFFD}".as_bytes().to_vec();
+        fffd_lead.push(0xC3);
+
+        // Cover every single byte 0x00..=0xFF plus multi-byte boundary cases.
+        let mut cases: Vec<(Vec<u8>, bool)> = (0u8..=255).map(|byte| (vec![byte], false)).collect();
+        cases.extend([
+            (vec![], false),                         // empty: Ok("") -> BYTES
+            (vec![0xE4, 0xB8], false),               // 3-byte incomplete prefix -> incomplete
+            (vec![0xF0, 0x9F], false),               // 4-byte incomplete prefix -> incomplete
+            (vec![0xF0, 0x9F, 0x98], false),         // 4-byte 3-byte prefix -> incomplete
+            (vec![b' ', 0xC3], false),               // 1-byte valid prefix + lead -> incomplete
+            (p31.clone(), false),                    // 31-byte valid prefix + lead -> incomplete
+            (p32.clone(), false), // 32-byte valid prefix + lead -> non-incomplete BYTES
+            (fffd_lead.clone(), false), // literal U+FFFD + lead -> incomplete
+            (vec![0xC0, 0xAF], false), // overlong -> BYTES
+            (vec![0xED, 0xA0, 0x80], false), // UTF-16 surrogate -> BYTES
+            (vec![0xE4, 0xB8, 0x20], false), // broken 3-byte -> BYTES
+            ("\u{FFFD}".as_bytes().to_vec(), false), // literal U+FFFD -> BYTES
+            (vec![0xC3], true),   // special incomplete -> SPECIAL_BYTES
+            (b"<|s|>".to_vec(), true), // special text -> SPECIAL_TEXT
+            (b"a".to_vec(), false), // plain text -> TEXT
+        ]);
+
+        let mut b = ByteLevelTableBuilder::with_capacity(cases.len());
+        for (raw, special) in &cases {
+            b.push(raw, *special);
+        }
+        let table = b.finish();
+
+        for (idx, (raw, special)) in cases.iter().enumerate() {
+            let entry = table.entries[idx];
+            let expect_incomplete = !*special
+                && matches!(
+                    std::str::from_utf8(raw),
+                    Err(e) if e.error_len().is_none() && e.valid_up_to() < REREAD_PREFIX
+                );
+            assert_eq!(
+                table.is_incomplete(entry),
+                expect_incomplete,
+                "partition mismatch at idx={idx} special={special} raw={raw:02X?}"
+            );
+            assert_eq!(
+                table.token_bytes(idx as u32),
+                Some((raw.as_slice(), *special)),
+                "token_bytes round-trip at idx={idx}"
+            );
+            if expect_incomplete {
+                // Token 1 via `step_into` validates 0 bytes and leaves pending state exact.
+                let mut dec = ByteLevelIncremental::new(Arc::clone(&table), true, UnknownId::Drop);
+                let mut out = String::new();
+                let before = validated_bytes();
+                assert!(!dec.step_into(idx as u32, &mut out).expect("withhold"));
+                assert_eq!(validated_bytes() - before, 0, "Token 1 must skip from_utf8");
+                assert_eq!(dec.pending(), raw.as_slice());
+                assert_eq!(dec.pending.checked, 0);
+                assert_eq!(dec.fast_limit, 0);
+
+                // Token 1 via `seed` also validates 0 bytes and suppresses immediate finish.
+                let mut seeded =
+                    ByteLevelIncremental::new(Arc::clone(&table), true, UnknownId::Reject);
+                let before_s = validated_bytes();
+                seeded.seed(&[idx as u32]).expect("seed incomplete");
+                assert_eq!(validated_bytes() - before_s, 0, "seed must skip from_utf8");
+                assert_eq!(seeded.pending(), raw.as_slice());
+                assert_eq!(seeded.fast_limit, 0);
+                // Rejected step after seeding an incomplete token keeps suppression intact.
+                assert!(seeded.step_into(u32::MAX, &mut out).is_err());
+                out.clear();
+                assert!(!seeded.finish_into(&mut out).expect("suppressed finish"));
+                assert!(out.is_empty());
+                assert!(seeded.pending().is_empty());
+            }
+        }
+
+        // Overflow incomplete entry must NOT sit below incomplete_end (uses OVERFLOW_BYTES),
+        // and a non-incomplete byte entry whose shifted end passes `max_end` in `finish`
+        // spills cleanly to `OVERFLOW_BYTES` / `OVERFLOW_SPECIAL_BYTES` with exact bytes.
+        let mut ov = ByteLevelTableBuilder::with_limits(1, 64, 2);
+        ov.push(&[b' ', b' ', 0xC3], false);
+        let ov_table = ov.finish();
+        assert_eq!(ov_table.entries[0].flag(), OVERFLOW_BYTES);
+        assert!(!ov_table.is_incomplete(ov_table.entries[0]));
+
+        let mut shift = ByteLevelTableBuilder::with_limits(3, 4, 4);
+        shift.push(&[0x80, 0x81, 0x82], false); // 0: non-incomplete BYTES (3 B)
+        shift.push(&[0xC3, 0xA9, 0xC3], false); // 1: incomplete (3 B) -> shifts id 0 to 3..6 > max_end 4
+        shift.push(&[0xFF], true); // 2: SPECIAL_BYTES (1 B) -> shifts to 6..7 > max_end 4
+        let shift_table = shift.finish();
+        assert_eq!(shift_table.entries[0].flag(), OVERFLOW_BYTES);
+        assert!(shift_table.is_incomplete(shift_table.entries[1]));
+        assert_eq!(shift_table.entries[2].flag(), OVERFLOW_SPECIAL_BYTES);
+        assert_eq!(
+            shift_table.token_bytes(0),
+            Some((&[0x80u8, 0x81, 0x82][..], false))
+        );
+        assert_eq!(
+            shift_table.token_bytes(1),
+            Some((&[0xC3u8, 0xA9, 0xC3][..], false))
+        );
+        assert_eq!(shift_table.token_bytes(2), Some((&[0xFFu8][..], true)));
+
+        // Second incomplete token (`[0xC3]`, `[0xC3]`, `b"a"`) runs from_utf8 and emits U+FFFD,
+        // and `finish_into` right after literal-U+FFFD + lead emits `"\u{FFFD}"`.
+        let lead_c3 = 0xC3u32;
+        let cont_a9 = 0xA9u32;
+        let plain_a = (cases.len() - 1) as u32;
+        let special_s = (cases.len() - 2) as u32;
+        let fffd_lead_id = (256 + 7) as u32;
+        let invalid_80 = 0x80u32;
+
+        let mut dec = ByteLevelIncremental::new(Arc::clone(&table), true, UnknownId::Drop);
+        let mut out = String::new();
+        assert!(!dec.step_into(lead_c3, &mut out).expect("first lead"));
+        assert!(!dec.step_into(lead_c3, &mut out).expect("second lead"));
+        assert!(dec.step_into(plain_a, &mut out).expect("settle"));
+        assert_eq!(out, "\u{FFFD}\u{FFFD}a");
+
+        // Invalid token (`0x80`) still takes BYTES and emits U+FFFD.
+        out.clear();
+        assert!(!dec.step_into(invalid_80, &mut out).expect("invalid"));
+        assert!(dec.step_into(plain_a, &mut out).expect("settle invalid"));
+        assert_eq!(out, "\u{FFFD}a");
+
+        // Unseeded `finish_into` right after `"\u{FFFD}" + [0xC3]` flushes `"\u{FFFD}"`.
+        out.clear();
+        assert!(!dec.step_into(fffd_lead_id, &mut out).expect("fffd+lead"));
+        assert!(dec.finish_into(&mut out).expect("finish fffd+lead"));
+        assert_eq!(out, "\u{FFFD}");
+
+        // `skip_special_tokens` true vs false with a special token between an incomplete token and cont.
+        for skip in [true, false] {
+            let mut d = ByteLevelIncremental::new(Arc::clone(&table), skip, UnknownId::Drop);
+            let mut s = String::new();
+            assert!(!d.step_into(lead_c3, &mut s).expect("lead"));
+            let _ = d.step_into(special_s, &mut s).expect("special");
+            let _ = d.step_into(cont_a9, &mut s).expect("cont");
+            let _ = d.finish_into(&mut s).expect("finish");
+            let want = if skip {
+                "\u{00E9}"
+            } else {
+                "\u{FFFD}<|s|>\u{FFFD}"
+            };
+            assert_eq!(s, want, "skip={skip}");
+        }
+    }
+
+    /// The seed road's bound is exact at both edges of the packed region: a
+    /// one-byte incomplete piece stored last below `incomplete_end` seeds
+    /// without a UTF-8 check, and the first byte piece stored at
+    /// `incomplete_end` is checked on seeding exactly as the same bytes stored
+    /// further up.
+    #[test]
+    fn seed_takes_exactly_the_pieces_below_incomplete_end_as_incomplete() {
+        // ids: 0 = two-byte incomplete, 1 = one-byte incomplete (last below the
+        // bound), 2 = stray continuation byte (first at the bound), 3 = the same
+        // byte stored again (above the bound), 4 = plain text.
+        let mut b = ByteLevelTableBuilder::with_capacity(5);
+        b.push(&[0xE4, 0xB8], false);
+        b.push(&[0xC3], false);
+        b.push(&[0x80], false);
+        b.push(&[0x80], false);
+        b.push(b"a", false);
+        let table = b.finish();
+        assert_eq!(table.incomplete_end, 3);
+        assert_eq!(table.entries[1].start(), table.incomplete_end - 1);
+        assert_eq!(table.entries[2].start(), table.incomplete_end);
+        assert!(table.entries[3].start() > table.incomplete_end);
+
+        // (bytes validated by the seed, pending bytes, checked prefix, text of
+        // the next plain step)
+        let seeded = |id: u32| {
+            let mut dec = ByteLevelIncremental::new(Arc::clone(&table), true, UnknownId::Reject);
+            let before = validated_bytes();
+            dec.seed(&[id]).expect("seed");
+            let work = validated_bytes() - before;
+            let pending = dec.pending().to_vec();
+            let checked = dec.pending.checked;
+            assert_eq!(dec.fast_limit, 0, "id={id}");
+            let mut out = String::new();
+            assert!(dec.step_into(4, &mut out).expect("plain step"), "id={id}");
+            (work, pending, checked, out)
+        };
+
+        // Below the bound, down to its last byte: withheld with no UTF-8 check.
+        assert_eq!(
+            seeded(1),
+            (0, vec![0xC3], 0, "\u{FFFD}a".to_string()),
+            "the last piece below incomplete_end"
+        );
+        assert_eq!(seeded(0), (0, vec![0xE4, 0xB8], 0, "\u{FFFD}a".to_string()));
+        // At the bound: a byte piece that is not an incomplete character is
+        // checked when it is seeded, wherever it is stored.
+        let at_bound = seeded(2);
+        assert_eq!(at_bound, (1, vec![0x80], 1, "\u{FFFD}a".to_string()));
+        assert_eq!(at_bound, seeded(3), "the first piece at incomplete_end");
     }
 }
