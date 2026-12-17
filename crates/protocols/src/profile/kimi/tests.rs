@@ -1678,7 +1678,7 @@ fn only_what_the_walk_cannot_read_unsettles_a_declaration() {
         json!({"not": {"not": {"properties": {"next": {"$ref": "#/$defs/Loop"}}}}});
     let node = json!({"type": "object", "unevaluatedProperties": false,
                       "anyOf": [false, twice_negated_loop]});
-    for (shape, schema, verdict) in [
+    let rows = [
         (
             "a twice negated true beside an unevaluated reader",
             head(json!({"minProperties": 1, "unevaluatedProperties": false,
@@ -1769,18 +1769,32 @@ fn only_what_the_walk_cannot_read_unsettles_a_declaration() {
             Verdict::Finite,
         ),
         (
+            "a second name only an endless property gives, beside an empty fallback",
+            json!({"type": "object", "required": ["a"], "minProperties": 2,
+                   "propertyNames": {"enum": ["a", "next"]}, "properties": {"next": {"$ref": "#"}},
+                   "dependentSchemas": {"a": {"additionalProperties": {}}}}),
+            Verdict::Endless,
+        ),
+        (
+            "a size cap twice negated in a draft-04 embedded resource",
+            json!({"$schema": "http://json-schema.org/draft-04/schema#", "type": "array",
+                   "not": {"not": {"id": "urn:example:cap", "maxItems": 0}},
+                   "items": {"type": "array", "minItems": 1, "items": {"$ref": "#/items"}}}),
+            Verdict::Finite,
+        ),
+        (
             "an unevaluated reader a pointer outside the definitions reaches",
             json!({"type": "object", "properties": {"n": {"$ref": "#/components/schemas/Node"}},
                    "components": {"schemas": {"Node": node}}, "$defs": {"Loop": lists}}),
             Verdict::Finite,
         ),
-    ] {
-        assert_eq!(
-            judge(&schema, &mut WORK_PER_REQUEST.clone()),
-            verdict,
-            "{shape}"
-        );
-    }
+    ];
+    let wrong: Vec<_> = rows
+        .iter()
+        .filter(|(_, schema, verdict)| judge(schema, &mut WORK_PER_REQUEST.clone()) != *verdict)
+        .map(|(shape, _, _)| *shape)
+        .collect();
+    assert!(wrong.is_empty(), "wrong: {wrong:?}");
 }
 
 /// Each required name reads each unread pattern once.

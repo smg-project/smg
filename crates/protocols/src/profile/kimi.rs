@@ -389,8 +389,17 @@ impl Dialect {
     }
 
     fn identifier(self, schema: &Keywords) -> Option<&str> {
-        let key = if self == Self::Draft4 { "id" } else { "$id" };
-        self.local_keywords(schema)?.get(key)?.as_str()
+        self.local_keywords(schema)?
+            .get(self.identifier_keyword())?
+            .as_str()
+    }
+
+    fn identifier_keyword(self) -> &'static str {
+        if self == Self::Draft4 {
+            "id"
+        } else {
+            "$id"
+        }
     }
 
     /// The keywords whose rules apply once a named property is present.
@@ -569,12 +578,12 @@ fn reference_or_annotation(key: &str) -> bool {
 }
 
 /// The schema a `not` of a `not` negates, beside which the inner negation
-/// asserts nothing. A negation with its own `$id` would move the base of
-/// what it negates.
-fn negated_twice(negation: &Value) -> Option<&Value> {
+/// asserts nothing. A negation with its own identifier would move the base
+/// of what it negates.
+fn negated_twice(negation: &Value, dialect: Dialect) -> Option<&Value> {
     let negation = negation
         .as_object()
-        .filter(|map| !map.contains_key("$id"))?;
+        .filter(|map| !map.contains_key(dialect.identifier_keyword()))?;
     let mut asserted = negation.iter().filter(|(key, _)| !annotation(key));
     match (asserted.next(), asserted.next()) {
         (Some((key, negated)), None) if key == "not" => Some(negated),
@@ -585,26 +594,28 @@ fn negated_twice(negation: &Value) -> Option<&Value> {
 /// The schema a part's `not` of a `not` holds, and whether it applies no
 /// subschema, where the walk reads it: such a plain schema, or the part's
 /// only assertion, which reference sharing would otherwise unwrap.
-fn held_through_negations(part: &Keywords) -> Option<(&Value, bool)> {
+fn held_through_negations(part: &Keywords, dialect: Dialect) -> Option<(&Value, bool)> {
     let negation = part.get("not")?;
-    if let Some(plain) = twice_negated(negation) {
+    if let Some(plain) = twice_negated(negation, dialect) {
         return Some((plain, true));
     }
     let sole = part.keys().all(|key| key == "not" || annotation(key));
-    negated_twice(negation)
+    negated_twice(negation, dialect)
         .filter(|_| sole)
         .map(|held| (held, false))
 }
 
 /// The schema a `not` of nothing but another `not` holds, when that schema
 /// applies no subschema: a negation drops only the annotations subschemas make.
-fn twice_negated(negation: &Value) -> Option<&Value> {
-    let inner = negated_twice(negation)?;
+fn twice_negated(negation: &Value, dialect: Dialect) -> Option<&Value> {
+    let inner = negated_twice(negation, dialect)?;
     match inner {
         Value::Bool(_) => Some(inner),
         _ => inner
             .as_object()
-            .filter(|schema| !schema.contains_key("$id") && !applies_a_subschema(schema))
+            .filter(|schema| {
+                !schema.contains_key(dialect.identifier_keyword()) && !applies_a_subschema(schema)
+            })
             .map(|_| inner),
     }
 }
@@ -675,7 +686,7 @@ fn schema_reads_annotations(resource: &Value, inherited: Dialect) -> bool {
 /// beside which a schema asserts nothing, and which therefore means the same
 /// as the schema. A negation drops the annotations an `unevaluated*` keyword
 /// reads, so where one may read them only a schema that makes none unwraps.
-fn sole_conjunct(schema: &Keywords, annotations_read: bool) -> Option<&Value> {
+fn sole_conjunct(schema: &Keywords, annotations_read: bool, dialect: Dialect) -> Option<&Value> {
     let mut asserted = schema.iter().filter(|(key, _)| !annotation(key));
     match (asserted.next(), asserted.next()) {
         (Some((key, Value::Array(list))), None)
@@ -687,9 +698,9 @@ fn sole_conjunct(schema: &Keywords, annotations_read: bool) -> Option<&Value> {
             }
         }
         (Some((key, negation)), None) if key == "not" && annotations_read => {
-            twice_negated(negation)
+            twice_negated(negation, dialect)
         }
-        (Some((key, negation)), None) if key == "not" => negated_twice(negation),
+        (Some((key, negation)), None) if key == "not" => negated_twice(negation, dialect),
         _ => None,
     }
 }
@@ -1416,7 +1427,7 @@ impl<'a> SchemaGraph<'a> {
             }
             // Its annotations dropped, a held schema whose `unevaluated*`
             // readers may miss them declares nothing optional.
-            if let Some((held, plain)) = held_through_negations(part) {
+            if let Some((held, plain)) = held_through_negations(part, self.dialect) {
                 if !plain && self.resources.annotations_read {
                     self.nodes[index].unsettled_miss = true;
                 }
@@ -1442,9 +1453,10 @@ impl<'a> SchemaGraph<'a> {
         let (mut missed_properties, mut absent, mut unsettled) = (Vec::new(), Vec::new(), false);
         // A value misses the schema of its `not` as it misses an excluded one,
         // save one that negates a schema the value then holds.
+        let dialect = self.dialect;
         let negated = parts
             .iter()
-            .filter(|&&part| held_through_negations(part).is_none())
+            .filter(|&&part| held_through_negations(part, dialect).is_none())
             .filter_map(|&part| part.get("not"));
         for schema in next.excluded.iter().copied().chain(negated) {
             let kinds = self.named_bounds(schema)?.kinds;
@@ -2592,6 +2604,9 @@ impl<'a> SchemaGraph<'a> {
             (count, id)
         });
         let has_patterns = rules.iter().any(|rule| patterns(rule).is_some());
+        // A name the default schema holds stands for every other undeclared
+        // name only where no `propertyNames` may leave none.
+        let names_limited = rules.iter().any(|rule| limits_names(rule, self.dialect));
         let mut read_default = false;
         let required = &object.required;
         for &id in required {
@@ -2601,6 +2616,7 @@ impl<'a> SchemaGraph<'a> {
             if schemas.is_empty()
                 && excluded.is_empty()
                 && !has_patterns
+                && !names_limited
                 && std::mem::replace(&mut read_default, true)
             {
                 continue;
@@ -3345,9 +3361,9 @@ impl<'a> SchemaGraph<'a> {
                 {
                     target
                 }
-                [] => match local
-                    .and_then(|map| sole_conjunct(map, self.resources.annotations_read))
-                {
+                [] => match local.and_then(|map| {
+                    sole_conjunct(map, self.resources.annotations_read, self.dialect)
+                }) {
                     Some(member) => member,
                     None => break at,
                 },
