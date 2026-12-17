@@ -81,14 +81,14 @@ pub(in crate::openai) async fn route_responses(
         }
     };
 
-    // Validate reasoning.effort against the selected worker's matching model
-    // card without rewriting the caller's outbound `model_id` / `body.model`.
+    // Resolve the selected worker's provider profile once, validate
+    // `reasoning.effort` against its matching model card, and preserve the
+    // caller's outbound `model_id` / `body.model`.
+    let canonical = worker.canonical_model_id(model);
+    let resolved = canonical.as_deref().unwrap_or(model);
+    let profile = ProviderProfile::for_resolved_model(resolved, model);
     if let Some(effort) = body.reasoning.as_ref().and_then(|r| r.effort) {
-        let canonical = worker.canonical_model_id(model);
-        let resolved = canonical.as_deref().unwrap_or(model);
-        if !ProviderProfile::for_resolved_model(resolved, model)
-            .allows_responses_reasoning_effort(effort)
-        {
+        if !profile.allows_responses_reasoning_effort(effort) {
             super::record_error(
                 model,
                 metrics_labels::ERROR_VALIDATION,
@@ -126,6 +126,7 @@ pub(in crate::openai) async fn route_responses(
     let mut request_body = body.clone();
     request_body.model = model_id.to_string();
     request_body.conversation = None;
+    profile.normalize_responses_for_upstream(&mut request_body);
 
     // The stored state as the caller's tenant may see it.
     let tenant = storage_tenant(tenant_meta);

@@ -497,39 +497,67 @@ async fn responses_websocket_prewarm_rejects_ultra_for_preserved_zai_slot() {
 )]
 #[tokio::test]
 async fn external_openai_responses_validates_effort_against_selected_worker_card() {
-    use std::sync::Mutex;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex,
+    };
 
-    use axum::{body::to_bytes, http::StatusCode, routing::post, Json, Router};
+    use axum::{
+        body::to_bytes,
+        http::StatusCode,
+        routing::{get, post},
+        Json, Router,
+    };
     use openai_protocol::{profile::ProviderProfile, worker::WorkerStatus};
+    use smg::workflow::steps::{external::ModelInfo, group_models_into_cards};
     use smg_test_harness::test_app::create_test_app_context_with_config;
     use smg_worker::identity::basic::Worker;
 
     let slot = "ext-openai-ultra-test/slot";
+    let dated_slot = "ext-openai-ultra-test/slot-2025-01-01";
     let ds = "ext-openai-ultra-test/deepseek-v4-pro";
     let shared_fast = "ext-openai-ultra-test/shared-fast";
     let shared_glm = "ext-openai-ultra-test/shared/glm-5.3";
     let shared_ds = "ext-openai-ultra-test/shared/deepseek-v4-pro";
     ProviderProfile::register_model_aliases([("ext-openai-ultra-test/glm-5.3", slot), (slot, ds)]);
 
-    let spawn_stub = |recorded: Arc<Mutex<Vec<Value>>>| async move {
-        let app = Router::new().route(
-            "/v1/responses",
-            post(move |Json(payload): Json<Value>| {
-                let recorded = Arc::clone(&recorded);
-                async move {
-                    let model = payload["model"].as_str().unwrap_or("m").to_owned();
-                    recorded.lock().unwrap().push(payload);
-                    Json(json!({
-                        "id": "resp_stub",
-                        "object": "response",
-                        "created_at": 1,
-                        "status": "completed",
-                        "model": model,
-                        "output": [],
-                    }))
-                }
-            }),
-        );
+    let spawn_stub = |recorded: Arc<Mutex<Vec<Value>>>,
+                      models_served: Vec<String>,
+                      models_calls: Arc<AtomicUsize>| async move {
+        let app = Router::new()
+            .route(
+                "/v1/models",
+                get(move || {
+                    let models_served = models_served.clone();
+                    let models_calls = Arc::clone(&models_calls);
+                    async move {
+                        models_calls.fetch_add(1, Ordering::SeqCst);
+                        let data: Vec<Value> = models_served
+                            .iter()
+                            .map(|id| json!({ "id": id, "object": "model" }))
+                            .collect();
+                        Json(json!({ "object": "list", "data": data }))
+                    }
+                }),
+            )
+            .route(
+                "/v1/responses",
+                post(move |Json(payload): Json<Value>| {
+                    let recorded = Arc::clone(&recorded);
+                    async move {
+                        let model = payload["model"].as_str().unwrap_or("m").to_owned();
+                        recorded.lock().unwrap().push(payload);
+                        Json(json!({
+                            "id": "resp_stub",
+                            "object": "response",
+                            "created_at": 1,
+                            "status": "completed",
+                            "model": model,
+                            "output": [],
+                        }))
+                    }
+                }),
+            );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let handle = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -539,9 +567,25 @@ async fn external_openai_responses_validates_effort_against_selected_worker_card
     let slot_recorded = Arc::new(Mutex::new(Vec::<Value>::new()));
     let glm_recorded = Arc::new(Mutex::new(Vec::<Value>::new()));
     let ds_recorded = Arc::new(Mutex::new(Vec::<Value>::new()));
-    let (slot_url, slot_abort) = spawn_stub(Arc::clone(&slot_recorded)).await;
-    let (glm_url, glm_abort) = spawn_stub(Arc::clone(&glm_recorded)).await;
-    let (ds_url, ds_abort) = spawn_stub(Arc::clone(&ds_recorded)).await;
+    let slot_models_calls = Arc::new(AtomicUsize::new(0));
+    let (slot_url, slot_abort) = spawn_stub(
+        Arc::clone(&slot_recorded),
+        vec![slot.to_owned(), dated_slot.to_owned()],
+        Arc::clone(&slot_models_calls),
+    )
+    .await;
+    let (glm_url, glm_abort) = spawn_stub(
+        Arc::clone(&glm_recorded),
+        vec![shared_glm.to_owned()],
+        Arc::new(AtomicUsize::new(0)),
+    )
+    .await;
+    let (ds_url, ds_abort) = spawn_stub(
+        Arc::clone(&ds_recorded),
+        vec![shared_ds.to_owned()],
+        Arc::new(AtomicUsize::new(0)),
+    )
+    .await;
     let _servers = Servers(vec![slot_abort, glm_abort, ds_abort]);
 
     let mut config = RouterConfig::builder()
@@ -550,12 +594,28 @@ async fn external_openai_responses_validates_effort_against_selected_worker_card
     config.health_check.disable_health_check = true;
     let context = create_test_app_context_with_config(&config).await;
 
+    // Seed `slot_worker` with the grouped discovery cards (`slot` + dated alias
+    // `slot-2025-01-01`), matching `DiscoverModelsStep`.
+    let slot_cards = group_models_into_cards(vec![
+        ModelInfo {
+            id: slot.to_owned(),
+            object: "model".to_owned(),
+            created: None,
+            owned_by: None,
+        },
+        ModelInfo {
+            id: dated_slot.to_owned(),
+            object: "model".to_owned(),
+            created: None,
+            owned_by: None,
+        },
+    ]);
     let slot_worker: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new(slot_url)
             .worker_type(WorkerType::Regular)
             .connection_mode(ConnectionMode::Http)
             .runtime_type(RuntimeType::External)
-            .model(ModelCard::new(slot))
+            .models(slot_cards)
             .health_config(HealthCheckConfig {
                 disable_health_check: true,
                 ..Default::default()
@@ -631,16 +691,19 @@ async fn external_openai_responses_validates_effort_against_selected_worker_card
         }
     };
 
-    // 1. Preserved Z.ai `slot` rejects `ultra` with 400 and never hits upstream.
-    let (status, err) = post_responses(json!({
-        "model": slot,
-        "input": "hello",
-        "reasoning": { "effort": "ultra" }
-    }))
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{err}");
-    assert_eq!(err["error"]["code"], "reasoning_effort_not_allowed");
-    assert_eq!(err["error"]["param"], "reasoning.effort");
+    // 1. Preserved Z.ai `slot` and its dated alias `slot-2025-01-01` reject
+    //    `ultra` with 400 and never hit upstream.
+    for target_model in [slot, dated_slot] {
+        let (status, err) = post_responses(json!({
+            "model": target_model,
+            "input": "hello",
+            "reasoning": { "effort": "ultra" }
+        }))
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{target_model}: {err}");
+        assert_eq!(err["error"]["code"], "reasoning_effort_not_allowed");
+        assert_eq!(err["error"]["param"], "reasoning.effort");
+    }
     assert!(slot_recorded.lock().unwrap().is_empty());
 
     // 2. Allowed effort on `slot` reaches upstream with `model` unchanged.
@@ -658,8 +721,9 @@ async fn external_openai_responses_validates_effort_against_selected_worker_card
     }
 
     // 3. `shared_fast` + `ultra` selects the available DeepSeek worker, passes
-    //    validation against its card (not the unavailable GLM claimant), and
-    //    forwards `model == shared_fast` verbatim.
+    //    validation against its card (not the unavailable GLM claimant),
+    //    normalizes `ultra` -> `max` for DeepSeek upstream, and forwards
+    //    `model == shared_fast` verbatim.
     let (status, ok) = post_responses(json!({
         "model": shared_fast,
         "input": "hello",
@@ -671,6 +735,7 @@ async fn external_openai_responses_validates_effort_against_selected_worker_card
         let calls = ds_recorded.lock().unwrap();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0]["model"], shared_fast);
+        assert_eq!(calls[0]["reasoning"]["effort"], "max");
     }
     assert!(glm_recorded.lock().unwrap().is_empty());
 
@@ -688,4 +753,134 @@ async fn external_openai_responses_validates_effort_against_selected_worker_card
     assert_eq!(err["error"]["code"], "reasoning_effort_not_allowed");
     assert_eq!(err["error"]["param"], "reasoning.effort");
     assert!(glm_recorded.lock().unwrap().is_empty());
+
+    // 5. An unrelated selection miss triggers `refresh_worker_models` against
+    //    `/v1/models` returning `[slot, slot-2025-01-01]`. Date-suffix grouping
+    //    must survive refresh so `slot-2025-01-01` + `ultra` is STILL rejected.
+    let (miss_status, _) = post_responses(json!({
+        "model": "ext-openai-ultra-test/nonexistent-model",
+        "input": "hello"
+    }))
+    .await;
+    assert_eq!(miss_status, StatusCode::NOT_FOUND);
+    assert!(
+        slot_models_calls.load(Ordering::SeqCst) >= 1,
+        "selection miss must have refreshed slot worker's /v1/models"
+    );
+    let (status_after, err_after) = post_responses(json!({
+        "model": dated_slot,
+        "input": "hello",
+        "reasoning": { "effort": "ultra" }
+    }))
+    .await;
+    assert_eq!(
+        status_after,
+        StatusCode::BAD_REQUEST,
+        "dated alias must remain grouped under Z.ai slot after /v1/models refresh: {err_after}"
+    );
+    assert_eq!(err_after["error"]["code"], "reasoning_effort_not_allowed");
+    assert_eq!(err_after["error"]["param"], "reasoning.effort");
+    assert_eq!(
+        slot_recorded.lock().unwrap().len(),
+        1,
+        "rejected dated-alias ultra request after refresh must not hit upstream"
+    );
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synthetic CPU fixture: failed startup or protocol assertions must fail the test"
+)]
+#[tokio::test]
+async fn native_responses_websocket_prewarm_uses_registry_alias_resolution() {
+    use smg_test_harness::test_app::create_test_app_context_with_config;
+
+    let shared_fast = "native-ws-prewarm-test/shared-fast";
+    let native_glm = "native-ws-prewarm-test/glm-5.3";
+    let native_ds = "native-ws-prewarm-test/deepseek-v4-pro";
+
+    let mut config = RouterConfig::builder()
+        .mode(RoutingMode::Regular {
+            worker_urls: vec![],
+        })
+        .grpc_connection()
+        .random_policy()
+        .build_unchecked();
+    config.api_key = Some("fixture-key".into());
+    config.enable_responses_websocket = true;
+    config.health_check.disable_health_check = true;
+    let context = create_test_app_context_with_config(&config).await;
+
+    // Register two ready native workers advertising `shared_fast`: GLM first,
+    // DeepSeek second. Native generation resolves `shared_fast` -> GLM via the
+    // registry and rejects `ultra` with 400, so prewarm must reject it too.
+    context
+        .worker_registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new("grpc://native-glm-first:50051")
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Sglang)
+                .model(ModelCard::new(native_glm).with_alias(shared_fast))
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build(),
+        ))
+        .unwrap();
+    context
+        .worker_registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new("grpc://native-ds-second:50052")
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Sglang)
+                .model(ModelCard::new(native_ds).with_alias(shared_fast))
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build(),
+        ))
+        .unwrap();
+
+    let router = RouterFactory::create_router(&context).await.unwrap();
+    let app = create_test_app_with_context(router.into(), context);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/v1/responses", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let _servers = Servers(vec![server.abort_handle()]);
+
+    let mut request = url.into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("authorization", "Bearer fixture-key".parse().unwrap());
+    let (mut socket, _) = connect_async(request).await.unwrap();
+
+    socket
+        .send(Message::Text(
+            json!({
+                "type": "response.create",
+                "generate": false,
+                "model": shared_fast,
+                "input": "fixture",
+                "reasoning": { "effort": "ultra" }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let refusal = timeout(Duration::from_secs(3), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .into_text()
+        .unwrap();
+    let refusal: Value = serde_json::from_str(&refusal).unwrap();
+    assert_eq!(refusal["status"], 400, "{refusal}");
+    assert_eq!(refusal["error"]["code"], "reasoning_effort_not_allowed");
+    assert_eq!(refusal["error"]["param"], "reasoning.effort");
 }

@@ -388,8 +388,13 @@ fn v1_responses(
                 if let Err(unavailable) = selector.discover_openai_model(&model, &refresh).await {
                     return unavailable;
                 }
+                let uses_external_openai = state.context.router_config.enable_igw
+                    || matches!(
+                        state.context.router_config.mode,
+                        crate::config::RoutingMode::OpenAI { .. }
+                    );
                 if let Some(response) =
-                    selector.reject_unsupported_openai_prewarm_effort(&model, &body)
+                    selector.reject_unsupported_prewarm_effort(&model, &body, uses_external_openai)
                 {
                     return response;
                 }

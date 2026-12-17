@@ -24,14 +24,17 @@ use smg_worker::{
 };
 use tokio::sync::OnceCell;
 
-use crate::routers::{
-    common::{
-        header_utils::{apply_provider_headers, extract_auth_header},
-        overload,
-        responses_compat::reject_unsupported_responses_effort,
-        snapshot::{WorkerRegistry, WorkerRegistryExt},
+use crate::{
+    routers::{
+        common::{
+            header_utils::{apply_provider_headers, extract_auth_header},
+            overload,
+            responses_compat::reject_unsupported_responses_effort,
+            snapshot::{WorkerRegistry, WorkerRegistryExt},
+        },
+        error,
     },
-    error,
+    workflow::steps::{external::ModelInfo, group_models_into_cards},
 };
 
 /// Canonical model ID of `worker`'s card matching `model_id` (preferring an
@@ -175,45 +178,50 @@ impl<'a> WorkerSelector<'a> {
     /// Enforce resolved-model `reasoning.effort` support for WebSocket prewarm
     /// (`generate: false`) after [`Self::discover_openai_model`] succeeds.
     ///
-    /// Mirrors `openai::responses::route::route_responses` by inspecting the
-    /// candidate OpenAI workers that can actually serve `model_id` (preferring
-    /// currently available workers, falling back to all matching OpenAI
-    /// workers, then the registry alias table when only non-OpenAI workers
-    /// serve `model_id`), allowing prewarm whenever at least one candidate's
-    /// matching card supports the requested effort.
-    pub(crate) fn reject_unsupported_openai_prewarm_effort(
+    /// When external OpenAI routing is active (`uses_external_openai == true`)
+    /// and external OpenAI workers serve `model_id`, mirrors
+    /// `openai::responses::route::route_responses` by inspecting available
+    /// `RuntimeType::External` candidates (falling back to all matching
+    /// external OpenAI workers). For native routes (or models handled by native
+    /// workers in IGW mode), uses the worker registry's alias resolution,
+    /// matching native gRPC/HTTP Responses routing.
+    pub(crate) fn reject_unsupported_prewarm_effort(
         &self,
         model_id: &str,
         request: &ResponsesRequest,
+        uses_external_openai: bool,
     ) -> Option<Response> {
         let effort = request.reasoning.as_ref().and_then(|r| r.effort)?;
-        let req = SelectWorkerRequest {
-            model_id,
-            router: Some(smg_external_router::known::OPENAI),
-            ..Default::default()
-        };
-        let mut candidates = self.candidate_pool(&req, true);
-        if candidates.is_empty() {
-            candidates = self.candidate_pool(&req, false);
+        if uses_external_openai {
+            let req = SelectWorkerRequest {
+                model_id,
+                router: Some(smg_external_router::known::OPENAI),
+                runtime_type: Some(RuntimeType::External),
+                ..Default::default()
+            };
+            let mut candidates = self.candidate_pool(&req, true);
+            if candidates.is_empty() {
+                candidates = self.candidate_pool(&req, false);
+            }
+            if !candidates.is_empty() {
+                let any_allows = candidates.iter().any(|worker| {
+                    let canonical = canonical_model_id_of(worker.as_ref(), model_id);
+                    let resolved = canonical.as_deref().unwrap_or(model_id);
+                    ProviderProfile::for_resolved_model(resolved, model_id)
+                        .allows_responses_reasoning_effort(effort)
+                });
+                return (!any_allows).then(|| {
+                    error::bad_request_param(
+                        "reasoning_effort_not_allowed",
+                        "reasoning.effort",
+                        "reasoning.effort 'ultra' is not supported for this model",
+                    )
+                });
+            }
         }
-        if candidates.is_empty() {
-            let canonical = self.registry.resolve_model_alias(model_id);
-            let resolved = canonical.as_deref().unwrap_or(model_id);
-            return reject_unsupported_responses_effort(resolved, model_id, request);
-        }
-        let any_allows = candidates.iter().any(|worker| {
-            let canonical = canonical_model_id_of(worker.as_ref(), model_id);
-            let resolved = canonical.as_deref().unwrap_or(model_id);
-            ProviderProfile::for_resolved_model(resolved, model_id)
-                .allows_responses_reasoning_effort(effort)
-        });
-        (!any_allows).then(|| {
-            error::bad_request_param(
-                "reasoning_effort_not_allowed",
-                "reasoning.effort",
-                "reasoning.effort 'ultra' is not supported for this model",
-            )
-        })
+        let canonical = self.registry.resolve_model_alias(model_id);
+        let resolved = canonical.as_deref().unwrap_or(model_id);
+        reject_unsupported_responses_effort(resolved, model_id, request)
     }
 
     fn matches_worker_filters(worker: &Arc<dyn Worker>, req: &SelectWorkerRequest<'_>) -> bool {
@@ -460,10 +468,32 @@ async fn refresh_worker_models(
                         .and_then(serde_json::Value::as_array)
                         .ok_or(())?;
                     let provider = ProviderType::from_url(&url);
-                    let model_cards = ListModelsResponse::parse_upstream(&json, provider);
+                    let parsed_cards = ListModelsResponse::parse_upstream(&json, provider.clone());
 
-                    let complete = data.len() == model_cards.len();
-                    if !model_cards.is_empty() {
+                    let complete = data.len() == parsed_cards.len();
+                    if !parsed_cards.is_empty() {
+                        // Preserve the same date-suffix alias grouping as initial
+                        // external model discovery so refreshing an unchanged
+                        // inventory never splits dated aliases into standalone
+                        // generic cards.
+                        let mut model_cards = group_models_into_cards(
+                            parsed_cards
+                                .into_iter()
+                                .map(|card| ModelInfo {
+                                    id: card.id,
+                                    object: String::new(),
+                                    created: None,
+                                    owned_by: None,
+                                })
+                                .collect(),
+                        );
+                        if let Some(ref url_provider) = provider {
+                            for card in &mut model_cards {
+                                if card.provider.is_none() {
+                                    card.provider = Some(url_provider.clone());
+                                }
+                            }
+                        }
                         tracing::info!(
                             "Model refresh: found {} models from {}",
                             model_cards.len(),

@@ -72,8 +72,9 @@ pub fn group_models_into_cards(models: Vec<ModelInfo>) -> Vec<ModelCard> {
         groups.entry(base).or_default().push(model.id.clone());
     }
 
-    // Create ModelCard for each group
-    groups
+    // Create ModelCard for each group in deterministic ID order so repeated
+    // refreshes of an unchanged inventory preserve snapshot equality.
+    let mut cards: Vec<ModelCard> = groups
         .into_values()
         .map(|mut variants| {
             // Sort: shortest first (base name), then alphabetically
@@ -95,7 +96,9 @@ pub fn group_models_into_cards(models: Vec<ModelInfo>) -> Vec<ModelCard> {
 
             card
         })
-        .collect()
+        .collect();
+    cards.sort_by(|a, b| a.id.cmp(&b.id));
+    cards
 }
 
 /// Infer ModelType from model ID string.
