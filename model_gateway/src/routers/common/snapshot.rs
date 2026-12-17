@@ -103,6 +103,8 @@ pub(crate) struct EncodeColumns {
     /// Whether an encoder's end in this set is of the pushing form: only
     /// such a fleet places a request's items as one.
     pub(crate) pushes: bool,
+    /// Whether an encoder in this set takes a prepared input.
+    pub(crate) prepared_input: bool,
 }
 
 /// How many spellings of a model keep their labels in one snapshot: its id
@@ -303,6 +305,9 @@ impl ModelWorkerSnapshot {
                 pushes: of_encoders
                     .iter()
                     .any(|offer| offer.handoff == EncodeHandoff::Push),
+                prepared_input: of_encoders
+                    .iter()
+                    .any(|offer| offer.handoff == EncodeHandoff::PreparedInput),
             }
         })
     }

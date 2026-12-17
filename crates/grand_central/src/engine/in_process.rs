@@ -276,6 +276,7 @@ pub struct InProcess {
 /// image or video.
 #[derive(Clone, Copy, Debug, Default)]
 #[non_exhaustive]
+#[repr(u8)]
 pub enum WorkerLists<'a> {
     #[default]
     None,

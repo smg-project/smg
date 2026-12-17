@@ -113,6 +113,7 @@ struct Sides {
     encoders: PublishedList,
     facts: Vec<EncoderFacts>,
     prefill_classes: Vec<u32>,
+    prepared_input: bool,
     /// Positions in prefill, decode and encoder order.
     places: Option<[Vec<u32>; 3]>,
     /// Precompute text and fingerprints as a host would keep a hex content hash per item.
@@ -182,6 +183,7 @@ impl Sides {
         let encoders_places = places(2);
         let mut encode_lists = EncodeLists::of(pair, encoders, &self.facts, &self.prefill_classes);
         encode_lists.encoders_places = encoders_places;
+        encode_lists.prepared_input = self.prepared_input;
         encode_lists
     }
 
@@ -391,6 +393,7 @@ pub(super) fn runs(run: &Run) -> bool {
         encoders: PublishedList::with_facts(Arc::clone(&encoders), |_| sees),
         facts: vec![class; encoders.len()],
         prefill_classes: vec![class.class; prefills.len()],
+        prepared_input: prepared,
         places: name.starts_with("encode_held_").then(|| {
             [prefills.len(), decodes.len(), encoders.len()]
                 .map(|workers| (0..workers as u32).collect())

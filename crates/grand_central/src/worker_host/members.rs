@@ -38,7 +38,7 @@ pub struct Members {
     /// The columns an encode request's decision reads beside the encoder
     /// and prefill lists: derived at the first ask, once.
     #[cfg(feature = "in-process")]
-    encode: OnceLock<EncodeColumns>,
+    encode: OnceLock<Box<EncodeColumns>>,
     /// The members by role: each role's list with its cell, its facts and
     /// its reach, cut at the generation's first ask, all four by one pass
     /// over the members.
