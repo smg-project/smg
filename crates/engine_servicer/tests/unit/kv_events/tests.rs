@@ -1457,6 +1457,7 @@ fn restart_rules_read_the_same_on_every_wire() {
                 (seq, PayloadDigest::of(&bytes))
             })
             .collect(),
+        ..ReplayedAhead::default()
     };
     record.cursor = Some(500);
     record.replayed_ahead = Some(digests(495..=500));
@@ -1494,6 +1495,23 @@ fn restart_rules_read_the_same_on_every_wire() {
         record.admit_live(501, false, &payload(501)),
         Admission::Accept
     );
+    // The cursor's own sequence, which the sequence alone reads as a
+    // duplicate: the replay's payload is the copy, another is a restart.
+    assert_eq!(
+        record.admit_live(500, false, &payload(500)),
+        Admission::Duplicate
+    );
+    assert_eq!(
+        record.admit_live(500, false, &payload(499)),
+        restart(RestartReason::ReplayedPayloadChanged)
+    );
+    // With no replay to compare, a repeat of the cursor stays a duplicate.
+    let replayed = record.replayed_ahead.take();
+    assert_eq!(
+        record.admit_live(500, false, &payload(499)),
+        Admission::Duplicate
+    );
+    record.replayed_ahead = replayed;
     // A replay from the publisher's first batch: the live copy of 0 or 1 is
     // a duplicate by its payload; another payload is the restart.
     record.replayed_ahead = Some(digests(0..=500));
@@ -3771,6 +3789,78 @@ async fn a_start_replay_ended_at_a_roll_is_filled_at_the_next_live_batch() {
         ),
         (5, 2, 2, 2, 0),
         "{counts:?}"
+    );
+}
+
+/// A start replay that ends at the publisher's batch 1, and a live batch 1
+/// with another payload: the sequence alone reads as a repeat of the
+/// cursor's, but the payload is not the one the replay gave, so it is a
+/// publisher that restarted and counted up to 1 again (its live 0 missed).
+#[tokio::test]
+async fn the_replay_tips_sequence_live_with_another_payload_is_a_restart() {
+    let mut lab = start_lab_unanswered(100, true).await;
+    let old = store_payload(1.0, &[-1], None);
+    let new = store_payload(100.0, &[-10], None);
+    let request = lab.replay_requested(0).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    lab.send_replay(&request, &[(0, old.clone()), (1, old.clone())])
+        .await;
+    wait_relayed(&lab.relay, 2).await;
+    lab.publish(1, &new).await;
+    wait_relayed(&lab.relay, 3).await;
+    let counts = lab.relay.counts();
+    assert_eq!(
+        (
+            counts.relayed,
+            counts.publisher_restarts,
+            counts.live_duplicates,
+        ),
+        (3, 1, 0),
+        "{counts:?}"
+    );
+}
+
+/// The live copies of what the start replay relayed, queued while it paged,
+/// are the engine's progress: each tells the load source once, a repeat of
+/// one does not, and a new live batch does as usual.
+#[tokio::test]
+async fn the_live_copies_of_replayed_batches_are_the_engines_progress_once() {
+    let loads = StubLoads::new(1, 0);
+    let mut lab = start_lab_unanswered(100, true).await;
+    lab.relay.set_load_source(Arc::<StubLoads>::clone(&loads));
+    let batch2 = golden::bytes(golden::BATCH2);
+    let request = lab.replay_requested(0).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    lab.send_truncated_replay(&request, &[(0, batch2.clone()), (1, batch2.clone())])
+        .await;
+    let request = lab.replay_requested(2).await;
+    for sequence in 0..=4 {
+        lab.publish(sequence, &batch2).await;
+    }
+    lab.send_replay(
+        &request,
+        &[
+            (2, batch2.clone()),
+            (3, batch2.clone()),
+            (4, batch2.clone()),
+        ],
+    )
+    .await;
+    wait_progress(&loads, 5).await;
+    lab.publish(4, &batch2).await;
+    lab.publish(5, &batch2).await;
+    wait_relayed(&lab.relay, 6).await;
+    wait_progress(&loads, 6).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let counts = lab.relay.counts();
+    assert_eq!(
+        (
+            loads.progress(),
+            counts.live_duplicates,
+            counts.publisher_restarts
+        ),
+        (6, 6, 0),
+        "five copies and one new batch, not the repeat: {counts:?}"
     );
 }
 
