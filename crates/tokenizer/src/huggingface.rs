@@ -4652,7 +4652,9 @@ fn explicit_thinking_kwarg(params: &ChatTemplateParams) -> Option<bool> {
 /// server (its `tokenizers/deepseek_v4.py`) with the effort read as DeepSeek's
 /// API reads it: thinking is on unless the request says otherwise, and a
 /// thinking prompt carries the `high` effort unless `reasoning_effort` names
-/// another level.
+/// another level. Each tool is written as the API writes it too: its name,
+/// description and parameters, where the engine writes the function object
+/// whole.
 ///
 /// The thinking mode mirrors the gateway's parser-arming precedence
 /// (`resolve_thinking_pref` in `model_gateway/src/routers/grpc/utils/parsers.rs`),

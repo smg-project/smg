@@ -5,10 +5,14 @@
 //! `encoding/encoding.py` (`deepseek-ai/DeepSeek-V4.1-Flash`) — or, for the
 //! shapes that encoder cannot render, the serving engine's port of it — and the text it
 //! produced; each case names its oracle. Rendering it through
-//! `HuggingFaceTokenizer` must reproduce that text byte-for-byte, and the flat
-//! encode of the text must reproduce the ids in `render_ids_fixtures.json`,
-//! recorded with the checkpoint's `tokenizer.json` (its sha256 is in the
-//! fixture).
+//! `HuggingFaceTokenizer` must reproduce that text byte-for-byte but for its
+//! tool lines, which the renderer writes as DeepSeek's API does
+//! (`with_the_apis_tool_lines`). The flat encode of the recorded text must
+//! reproduce the ids in `render_ids_fixtures.json`, recorded with the
+//! checkpoint's `tokenizer.json` (its sha256 is in the fixture). A render
+//! whose tool lines differ from the recording must encode to the ids
+//! `render_ids_api_tool_lines.json` records for the recording with the API's
+//! tool lines, encoded the same way.
 //!
 //! The real tokenizer comes from `DEEPSEEK_V41_MODEL_DIR` or a one-time
 //! download into `.tokenizer_cache/deepseek_v41/`; with neither available the
@@ -29,10 +33,12 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
-use crate::common;
+use crate::common::{self, deepseek_tool_lines::with_the_apis_tool_lines};
 
 const RENDER_FIXTURES: &str = include_str!("../fixtures/deepseek_v41/render_fixtures.json");
 const RENDER_IDS_FIXTURES: &str = include_str!("../fixtures/deepseek_v41/render_ids_fixtures.json");
+const RENDER_IDS_API_TOOL_LINES: &str =
+    include_str!("../fixtures/deepseek_v41/render_ids_api_tool_lines.json");
 
 /// The mode the generator asked the reference encoder for.
 #[derive(Deserialize)]
@@ -123,54 +129,6 @@ fn as_the_generator_folded(messages: &[Value]) -> Vec<Value> {
         .collect()
 }
 
-/// `text`, a recorded prompt, with each line of its tools sections written
-/// as DeepSeek's API writes it: `name`, `description` (`""` when absent or
-/// null) and `parameters` (`{}` when absent or null), in that order and
-/// nothing else. The renderer writes the API's line where the checkpoint's
-/// `encoding.py` wrote the function object whole: the one place where it
-/// departs from the recordings. Each value keeps its recorded spelling.
-#[expect(
-    clippy::expect_used,
-    reason = "test helper: a recorded tool line that is not JSON is a loud failure"
-)]
-fn with_the_apis_tool_lines(text: &str) -> String {
-    use std::fmt::Write as _;
-
-    use serde_json::value::RawValue;
-
-    const SECTION: &str = "### Available Tool Schemas\n\n";
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find(SECTION) {
-        let (before, section) = rest.split_at(at + SECTION.len());
-        out.push_str(before);
-        let end = section.find("\n\n").unwrap_or(section.len());
-        for (index, line) in section[..end].split('\n').enumerate() {
-            let fields: HashMap<String, &RawValue> =
-                serde_json::from_str(line).expect("a recorded tool line is a JSON object");
-            let field = |key: &str| {
-                fields
-                    .get(key)
-                    .map(|raw| raw.get())
-                    .filter(|raw| *raw != "null")
-            };
-            if index > 0 {
-                out.push('\n');
-            }
-            let _ = write!(
-                out,
-                "{{\"name\": {}, \"description\": {}, \"parameters\": {}}}",
-                field("name").unwrap_or("null"),
-                field("description").unwrap_or("\"\""),
-                field("parameters").unwrap_or("{}"),
-            );
-        }
-        rest = &section[end..];
-    }
-    out.push_str(rest);
-    out
-}
-
 /// The template kwargs the gateway forwards for a case. `reasoning_effort`
 /// is passed exactly as recorded (an effort name or an integer budget, which
 /// the renderer refuses) and omitted when the fixture has none.
@@ -237,8 +195,8 @@ fn load(dir: &Path) -> HuggingFaceTokenizer {
 /// DeepSeek's API writes them (`with_the_apis_tool_lines`), the renderer
 /// reports a flat encode, and encoding the rendered text yields the recorded
 /// ids. Where the API's tool lines change the text, the recorded ids stay
-/// pinned on the recorded text, and the rendered text encodes to the flat
-/// encode of the recording with the API's tool lines. Each case renders
+/// pinned on the recorded text, and the rendered text encodes to the ids
+/// `render_ids_api_tool_lines.json` records for it. Each case renders
 /// through the tokenizer files beside the encoder table of the revision that
 /// recorded it. Thinking-mode cases with a native effort name render again
 /// without the `thinking` kwarg and must reproduce the text. A case recorded
@@ -256,6 +214,17 @@ fn deepseek_v41_render_text_matches_reference_fixtures_and_vendor_token_ids() {
         .expect("render_fixtures.json must match the Case schema");
     let id_fixtures: IdFixtures = serde_json::from_str(RENDER_IDS_FIXTURES)
         .expect("render_ids_fixtures.json must match the IdCase schema");
+    let api_id_fixtures: IdFixtures = serde_json::from_str(RENDER_IDS_API_TOOL_LINES)
+        .expect("render_ids_api_tool_lines.json must match the IdCase schema");
+    assert_eq!(
+        api_id_fixtures.tokenizer_sha256, id_fixtures.tokenizer_sha256,
+        "both id files were recorded with the same tokenizer.json"
+    );
+    let api_ids: HashMap<&str, &[u32]> = api_id_fixtures
+        .cases
+        .iter()
+        .map(|case| (case.name.as_str(), case.ids.as_slice()))
+        .collect();
     assert!(
         !fixtures.cases.is_empty(),
         "render_fixtures.json holds no cases"
@@ -286,6 +255,7 @@ fn deepseek_v41_render_text_matches_reference_fixtures_and_vendor_token_ids() {
     let mut effort_name_second_renders = 0;
     let mut integer_budget_refused = false;
     let mut current_revision_cases = 0;
+    let mut rewritten: Vec<&str> = Vec::new();
     for (case, expected) in fixtures.cases.iter().zip(&id_fixtures.cases) {
         let name = &case.name;
         let revision = case
@@ -391,7 +361,7 @@ fn deepseek_v41_render_text_matches_reference_fixtures_and_vendor_token_ids() {
                 .to_vec()
         };
         let expected_ids = if expected_text == case.text {
-            expected.ids.clone()
+            expected.ids.as_slice()
         } else {
             assert_eq!(
                 flat(&case.text),
@@ -399,7 +369,11 @@ fn deepseek_v41_render_text_matches_reference_fixtures_and_vendor_token_ids() {
                 "case {name}: the recorded text's ids differ from the reference (recorded with tokenizer.json sha256 {})",
                 id_fixtures.tokenizer_sha256
             );
-            flat(&expected_text)
+            rewritten.push(name.as_str());
+            api_ids
+                .get(name.as_str())
+                .copied()
+                .unwrap_or_else(|| panic!("case {name}: no recorded ids for its API tool lines"))
         };
         assert_eq!(
             flat(&rendered.text),
@@ -419,6 +393,13 @@ fn deepseek_v41_render_text_matches_reference_fixtures_and_vendor_token_ids() {
     assert!(
         current_revision_cases > 0,
         "no case recorded at the current revision"
+    );
+    let mut stored: Vec<&str> = api_ids.keys().copied().collect();
+    stored.sort_unstable();
+    rewritten.sort_unstable();
+    assert_eq!(
+        rewritten, stored,
+        "the cases the API's tool lines rewrite are the ones render_ids_api_tool_lines.json records"
     );
 }
 

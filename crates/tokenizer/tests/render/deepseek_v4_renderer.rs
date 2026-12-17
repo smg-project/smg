@@ -12,11 +12,14 @@
 //! one-time download into `.tokenizer_cache/deepseek_v4/`; offline, the id
 //! check prints a skip notice and passes).
 //!
-//! One deliberate difference: the engine reads `reasoning_effort: "medium"`
-//! as `low`, where DeepSeek's API reads it as `high`
-//! (<https://api-docs.deepseek.com/api/create-chat-completion/>), and the
-//! gateway follows the API. A `medium` case is held to the engine's prompt
-//! for the same request at `high` ([`expected`]).
+//! Two deliberate differences, where the gateway follows DeepSeek's API
+//! (<https://api-docs.deepseek.com/api/create-chat-completion/>):
+//! - the engine reads `reasoning_effort: "medium"` as `low`, where the API
+//!   reads it as `high`. A `medium` case is held to the engine's prompt for
+//!   the same request at `high` ([`expected`]).
+//! - the engine writes each tool's function object whole, where the API
+//!   writes its name, description and parameters alone. The cases' tools
+//!   already have that shape, so their lines are the engine's.
 
 use std::{collections::HashMap, fs};
 

@@ -19,10 +19,11 @@
 //! `encoding.py`: each tool is written as the API writes it
 //! (`push_tool_line`), where the script writes the function object whole.
 //! V3.2, which the API does not serve, keeps the script's line
-//! (`tool_schemas`). Only the line follows the API: the tools a V4.1 system
-//! message carries itself (from a direct caller; the gateway's DeepSeek
-//! profile clears them) still sit in the script's full tools template, where
-//! the API writes them after the message under `### Updated Tool Schemas`.
+//! (`tool_schemas`). Only the line follows the API: the tools a V4 or V4.1
+//! system message carries itself (from a direct caller; the gateway's
+//! DeepSeek profile clears them) still sit in the script's full tools
+//! template. The API writes them after the message under
+//! `### Updated Tool Schemas` on V4.1 and refuses the request on V4.
 
 use std::{borrow::Cow, fmt::Write as _, sync::OnceLock};
 
@@ -831,49 +832,6 @@ where
         .filter(|line| line.starts_with('{'))
         .map(str::to_owned)
         .collect()
-}
-
-/// `text`, a prompt a checkpoint's `encoding.py` recorded, with each line of
-/// its tools sections written as DeepSeek's API writes it, as the V4 and
-/// V4.1 renderers write it in its place (`push_tool_line`): the one place
-/// where they depart from the recordings, which keep the script's lines.
-/// Each value keeps its recorded spelling.
-#[cfg(test)]
-pub(crate) fn with_the_apis_tool_lines(text: &str) -> String {
-    use std::collections::HashMap;
-
-    use serde_json::value::RawValue;
-
-    const SECTION: &str = "### Available Tool Schemas\n\n";
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find(SECTION) {
-        let (before, section) = rest.split_at(at + SECTION.len());
-        out.push_str(before);
-        let end = section.find("\n\n").unwrap_or(section.len());
-        for (index, line) in section[..end].split('\n').enumerate() {
-            let fields: HashMap<String, &RawValue> = serde_json::from_str(line).unwrap();
-            let field = |key: &str| {
-                fields
-                    .get(key)
-                    .map(|raw| raw.get())
-                    .filter(|raw| *raw != "null")
-            };
-            if index > 0 {
-                out.push('\n');
-            }
-            let _ = write!(
-                out,
-                "{{\"name\": {}, \"description\": {}, \"parameters\": {}}}",
-                field("name").unwrap_or("null"),
-                field("description").unwrap_or("\"\""),
-                field("parameters").unwrap_or("{}"),
-            );
-        }
-        rest = &section[end..];
-    }
-    out.push_str(rest);
-    out
 }
 
 /// The lines DeepSeek's API writes for `tool_lines_through`'s tools: the V4

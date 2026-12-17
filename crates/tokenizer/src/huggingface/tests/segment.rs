@@ -771,8 +771,8 @@ struct IdCase {
 /// stay text. A prompt whose tool lines DeepSeek's API writes otherwise
 /// than the recording renders with the API's lines
 /// (`with_the_apis_tool_lines`): its recorded ids stay pinned on the
-/// recorded text, and its render's flat and segment encodes are the flat
-/// encode of the recording with the API's tool lines.
+/// recorded text, and its render's flat and segment encodes are the ids
+/// `render_ids_api_tool_lines.json` records for it.
 #[test]
 #[expect(
     clippy::print_stderr,
@@ -805,6 +805,15 @@ fn the_recorded_prompts_of_the_real_vocabulary_encode_the_same_by_segments() {
     )
     .expect("the IdCase shape");
     assert_eq!(cases.len(), ids.len());
+    let api_ids: Vec<IdCase> = serde_json::from_value(
+        serde_json::from_str::<Value>(include_str!(
+            "../../../tests/fixtures/deepseek_v41/render_ids_api_tool_lines.json"
+        ))
+        .expect("API tool-line id fixtures")["cases"]
+            .clone(),
+    )
+    .expect("the IdCase shape");
+    let mut rewritten = 0;
     let mut controls_seen = 0;
     for (case, expected) in cases.iter().zip(&ids) {
         assert_eq!(case.name, expected.name);
@@ -877,7 +886,7 @@ fn the_recorded_prompts_of_the_real_vocabulary_encode_the_same_by_segments() {
                 .to_vec()
         };
         let expected_ids = if expected_text == case.text {
-            expected.ids.clone()
+            &expected.ids
         } else {
             assert_eq!(
                 flat(&case.text),
@@ -885,11 +894,16 @@ fn the_recorded_prompts_of_the_real_vocabulary_encode_the_same_by_segments() {
                 "case {}: the recorded ids of the recorded text",
                 case.name
             );
-            flat(&expected_text)
+            rewritten += 1;
+            &api_ids
+                .iter()
+                .find(|api| api.name == case.name)
+                .unwrap_or_else(|| panic!("case {}: no ids for its API tool lines", case.name))
+                .ids
         };
-        assert_eq!(flat(&text), expected_ids, "case {}: flat", case.name);
+        assert_eq!(&flat(&text), expected_ids, "case {}: flat", case.name);
         assert_eq!(
-            tok.core.encode_segments(&segments).expect("segment encode"),
+            &tok.core.encode_segments(&segments).expect("segment encode"),
             expected_ids,
             "case {}: by segments",
             case.name
@@ -897,6 +911,11 @@ fn the_recorded_prompts_of_the_real_vocabulary_encode_the_same_by_segments() {
         controls_seen += controls.len();
     }
     assert!(controls_seen > cases.len());
+    assert_eq!(
+        rewritten,
+        api_ids.len(),
+        "every case the API's tool lines rewrite has its ids recorded, and only those"
+    );
 
     for (typed, structural) in [
         ("<｜User｜>", 1),

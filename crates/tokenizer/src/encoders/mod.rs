@@ -24,8 +24,13 @@ pub mod kimi_k25_tools;
 pub mod kimi_k3_xtml;
 pub(crate) mod marks;
 
+// The V4.1 fixture replays' rewrite of a recording's tool lines, from the
+// file the render integration test reads too, so the rule is written once.
 #[cfg(test)]
-pub(crate) use deepseek_common::with_the_apis_tool_lines;
+#[path = "../../tests/common/deepseek_tool_lines.rs"]
+mod deepseek_tool_lines;
+#[cfg(test)]
+pub(crate) use deepseek_tool_lines::with_the_apis_tool_lines;
 
 /// One piece of a rendered prompt, tagged with how special-token strings in
 /// it must be encoded (the Kimi reference's `EncodeSegment { text,
