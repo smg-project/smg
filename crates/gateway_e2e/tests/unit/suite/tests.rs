@@ -647,7 +647,7 @@ async fn a_spec_step_file_linking_into_the_run_folder_is_refused() {
     fs::create_dir_all(&out).unwrap();
     fs::write(
         out.join("target.yaml"),
-        b"apiVersion: smg.policy/v1\n# replacement\n",
+        b"apiVersion: smg.policy/v1\nprofiles: {}\n",
     )
     .unwrap();
     let cell_yaml = "

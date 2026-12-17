@@ -267,8 +267,8 @@ impl Loaded {
         }
     }
 
-    /// Checks the cell and that every `spec` step names a loaded file whose
-    /// bytes differ from the spec in force.
+    /// Checks the cell and that every `spec` step names a loaded file that
+    /// differs from the spec in force.
     pub fn check(&self) -> Result<()> {
         self.cell.check()?;
         spec_change::check_loaded(&self.cell, &self.spec_text, &self.specs)
@@ -663,7 +663,13 @@ impl Cell {
                     }
                 },
                 Step::StateLoad(state) => state.check(&known).with_context(at)?,
-                Step::Spec(spec) => spec.check().with_context(at)?,
+                Step::Spec(spec) => {
+                    if gateways.len() > 1 {
+                        return Err(not_supported_yet("`spec` with more than one gateway"))
+                            .with_context(at);
+                    }
+                    spec.check().with_context(at)?;
+                }
                 Step::Wait(_) => {}
                 unbuilt => {
                     let word = format!("`{}`", unbuilt.word());

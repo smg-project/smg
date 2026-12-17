@@ -153,7 +153,7 @@ impl Coverage {
 
 fn accepted_specs(cell: &Loaded) -> Result<Vec<(&str, &[u8])>> {
     let mut files = vec![(SPEC_FILE, cell.spec_text.as_slice())];
-    let mut seen = BTreeSet::from([SPEC_FILE]);
+    let mut seen = BTreeSet::new();
     for step in &cell.cell.script {
         let Step::Spec(change) = step else { continue };
         if change.refused || !seen.insert(change.file.as_str()) {
@@ -170,7 +170,7 @@ fn accepted_specs(cell: &Loaded) -> Result<Vec<(&str, &[u8])>> {
     Ok(files)
 }
 
-fn read_spec(bytes: &[u8]) -> Result<Value> {
+pub(crate) fn read_spec(bytes: &[u8]) -> Result<Value> {
     let yaml = serde_yaml::Deserializer::from_slice(bytes);
     let mut left = SPEC_BUILT_BYTES;
     Ok(SpecValue(&mut left).deserialize(yaml)?)

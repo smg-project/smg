@@ -1464,6 +1464,12 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
             "step 2 of the script: `spec` under `controller`",
         ),
         (
+            edited(REPORT_READ, "")
+                .replacen("- wait: { ms: 5 }", "- spec: { file: spec-2.yaml }", 1)
+                .replacen("workers:", "gateways: [g1, g2]\nworkers:", 1),
+            "step 2 of the script: `spec` with more than one gateway",
+        ),
+        (
             top("not_under: [{ mode: controller, why: A reason. }]"),
             "`not_under`",
         ),
@@ -1933,7 +1939,10 @@ fn load_refuses_a_spec_step_that_repeats_the_spec_in_force() {
         write_script(steps);
         let error = format!("{:#}", load(root.path(), &dir).unwrap_err());
         assert!(
-            error.contains(step_no) && error.contains(file) && error.contains("spec in force"),
+            error.contains("the cell spec/repeat")
+                && error.contains(step_no)
+                && error.contains(file)
+                && error.contains("spec in force"),
             "{steps}: {error}"
         );
     }
@@ -1942,4 +1951,75 @@ fn load_refuses_a_spec_step_that_repeats_the_spec_in_force() {
     write_script("  - spec: { file: spec-2.yaml }\n  - spec: { file: spec.yaml }\n");
     let loaded = load(root.path(), &dir).unwrap();
     assert_eq!(loaded.specs[SPEC_FILE], b"first\n");
+}
+
+#[test]
+fn load_refuses_canonical_noop_spec_edits_and_allows_malformed_refusals() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("spec/canonical");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join(SPEC_FILE),
+        b"apiVersion: grand-central/v1\ngeneration: 1\nprofiles: { rr: { pick: round-robin } }\n",
+    )
+    .unwrap();
+    let write_cell = |file: &str, refused: bool| {
+        let cell_yaml = format!(
+            "shows: Canonical spec edit.\nworkers: [{{ name: a }}]\nscript:\n\
+             \x20 - send: {{ as: one }}\n  - spec: {{ file: {file}, refused: {refused} }}\n\
+             expect: [{{ answers: {{ of: one, status: 200 }} }}]\n"
+        );
+        fs::write(dir.join(CELL_FILE), cell_yaml).unwrap();
+    };
+
+    for (file, body) in [
+        (
+            "comment.yaml",
+            "# comment only\napiVersion: grand-central/v1\ngeneration: 1\nprofiles: { rr: { pick: round-robin } }\n",
+        ),
+        (
+            "order.yaml",
+            "profiles:\n  rr:\n    pick: round-robin\napiVersion: grand-central/v1\ngeneration: 1\n",
+        ),
+        (
+            "gen.yaml",
+            "apiVersion: grand-central/v1\ngeneration: 2\nprofiles: { rr: { pick: round-robin } }\n",
+        ),
+        (
+            "no-gen.yaml",
+            "apiVersion: grand-central/v1\nprofiles: { rr: { pick: round-robin } }\n",
+        ),
+    ] {
+        fs::write(dir.join(file), body).unwrap();
+        write_cell(file, false);
+        let error = format!("{:#}", load(root.path(), &dir).unwrap_err());
+        assert!(
+            error.contains("the cell spec/canonical")
+                && error.contains("step 2")
+                && error.contains(file)
+                && error.contains("spec in force"),
+            "{file}: {error}"
+        );
+    }
+
+    // Intentionally malformed refusal fixtures stay allowed at load.
+    for (file, body) in [
+        ("bad-syntax.yaml", "broken: [\n"),
+        (
+            "bad-gen.yaml",
+            "apiVersion: grand-central/v1\ngeneration: -1\nprofiles: { rr: { pick: round-robin } }\n",
+        ),
+        (
+            "str-gen.yaml",
+            "apiVersion: grand-central/v1\ngeneration: \"two\"\nprofiles: { rr: { pick: round-robin } }\n",
+        ),
+        (
+            "dup-key.yaml",
+            "apiVersion: grand-central/v1\napiVersion: grand-central/v1\nprofiles: { rr: { pick: round-robin } }\n",
+        ),
+    ] {
+        fs::write(dir.join(file), body).unwrap();
+        write_cell(file, true);
+        load(root.path(), &dir).unwrap_or_else(|e| panic!("{file} should load: {e:#}"));
+    }
 }

@@ -229,7 +229,7 @@ async fn a_page_that_comes_after_the_deadline_is_not_read() {
 
 #[test]
 fn two_gateways_count_their_own_sends_and_share_booked_workers_at_rest() {
-    let cell = crate::cell::parse(
+    let cell = cell::parse(
         "
 shows: Two gateways.
 controller: { replicas: [lead] }

@@ -6,7 +6,7 @@ use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 
 use super::{Cell, Step, CELL_FILE, SPEC_FILE};
-use crate::files;
+use crate::{coverage, files};
 
 /// The policy spec replaced by another file of the cell's folder.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -36,7 +36,7 @@ impl SpecChange {
 }
 
 /// Reads every file named by a `spec` step of `cell` from `dir`, refusing any
-/// step whose bytes already match the spec in force.
+/// step that repeats the spec in force.
 pub(super) fn read_specs(
     dir: &Path,
     cell: &Cell,
@@ -59,7 +59,7 @@ pub(super) fn read_specs(
         };
         specs.insert(change.file.clone(), bytes);
     }
-    check_loaded(cell, spec_text, &specs)?;
+    check_loaded(cell, spec_text, &specs).with_context(|| format!("the cell {name}"))?;
     Ok(specs)
 }
 
@@ -83,7 +83,7 @@ pub(super) fn check_loaded(
             )
         })?;
         ensure!(
-            bytes.as_slice() != in_force,
+            !same_spec(bytes, in_force),
             "step {} of the script: `{}` is the spec in force: the gateway neither applies nor \
              refuses it",
             index + 1,
@@ -94,4 +94,38 @@ pub(super) fn check_loaded(
         }
     }
     Ok(())
+}
+
+/// Whether `candidate` matches `standing` closely enough that the gateway treats
+/// it as unchanged: identical bytes, or valid YAML values equal once comments,
+/// key order and a valid `generation` integer are ignored. Malformed fixtures
+/// fall back to byte equality so `refused: true` tests stay allowed.
+fn same_spec(candidate: &[u8], standing: &[u8]) -> bool {
+    if candidate == standing {
+        return true;
+    }
+    let (Ok(mut left), Ok(mut right)) = (
+        coverage::read_spec(candidate),
+        coverage::read_spec(standing),
+    ) else {
+        return false;
+    };
+    if !strip_valid_generation(&mut left) || !strip_valid_generation(&mut right) {
+        return false;
+    }
+    left == right
+}
+
+fn strip_valid_generation(value: &mut serde_json::Value) -> bool {
+    let Some(map) = value.as_object_mut() else {
+        return true;
+    };
+    match map.get("generation") {
+        None => true,
+        Some(v) if v.as_u64().is_some() => {
+            map.remove("generation");
+            true
+        }
+        Some(_) => false,
+    }
 }
