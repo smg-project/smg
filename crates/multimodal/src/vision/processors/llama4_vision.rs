@@ -534,16 +534,13 @@ fn tile_blocks(
 ) {
     let splitter = RgbSplitter::detect();
     let block = tile * tile;
-    // A pooled buffer: a full tile covers it, a partial one clears it first.
+    // A pooled buffer: a full tile covers it, a partial one clears its margin.
     let mut bytes = buffer_pool::take(3 * block);
     for tile_y in 0..rows {
         for tile_x in 0..columns {
             let left = (tile_x * tile).min(width);
             let top = (tile_y * tile).min(height);
             let (inside, filled) = ((width - left).min(tile), (height - top).min(tile));
-            if inside < tile || filled < tile {
-                bytes.fill(0);
-            }
             let (r, rest) = bytes.split_at_mut(block);
             let (g, b) = rest.split_at_mut(block);
             for y in 0..filled {
@@ -551,12 +548,37 @@ fn tile_blocks(
                 let at = y * tile..y * tile + inside;
                 splitter.split(row, &mut r[at.clone()], &mut g[at.clone()], &mut b[at]);
             }
+            if inside < tile || filled < tile {
+                clear_tile_margin(&mut bytes, tile, inside, filled);
+            }
             for (channel, of_channel) in bytes.chunks_exact(block).enumerate() {
                 run(channel, of_channel);
             }
         }
     }
     buffer_pool::recycle(bytes);
+}
+
+/// Zeroes only the uncovered right columns and bottom rows of a partial tile
+/// buffer after the covered `inside` x `filled` pixels have been split.
+#[cold]
+#[inline(never)]
+fn clear_tile_margin(bytes: &mut [u8], tile: usize, inside: usize, filled: usize) {
+    let block = tile * tile;
+    if inside == 0 || filled == 0 {
+        bytes.fill(0);
+        return;
+    }
+    for plane in bytes.chunks_exact_mut(block) {
+        if inside < tile {
+            for row in plane[..filled * tile].chunks_exact_mut(tile) {
+                row[inside..].fill(0);
+            }
+        }
+        if filled < tile {
+            plane[filled * tile..].fill(0);
+        }
+    }
 }
 
 /// Whether Python reads a JSON value as true: null, `false`, zero and an
