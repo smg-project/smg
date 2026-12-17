@@ -80,7 +80,7 @@ impl EncodeRooms {
     }
 }
 
-/// Bind any advertised port before registration and serving so it is up when health answers.
+/// Bind any advertised port before serving so it is up when health answers.
 /// No port yields `None`. A bind error names the port and stops the worker.
 pub(crate) async fn bind(host: &str, port: Option<u16>) -> Result<Option<TcpListener>, String> {
     let Some(port) = port else {
