@@ -41,6 +41,7 @@ mod worker_identity_tests;
 #[cfg(any(test, feature = "test-util"))]
 pub use common::stages::SelectionBench;
 pub mod zmq_client; // ZMQ backend adapter behind the vLLM client surface
+mod zmq_loads;
 
 pub use multimodal::worker as worker_media;
 pub use proto_wrapper::{MultimodalData, TensorBytes};

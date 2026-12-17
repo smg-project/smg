@@ -788,15 +788,26 @@ pub(crate) enum UnknownId {
 /// address space so no in-memory `Sequence` seed can ever reach it).
 const MAX_SEED_FED: u64 = (1u64 << 56) - 1;
 
+/// Shortest valid UTF-8 prefix that the first withheld token marks checked.
+/// A shorter valid prefix followed by a split character stays unchecked so the
+/// completing token settles in one `from_utf8` pass ([`Settled::Valid`])
+/// without running `String::from_utf8_lossy`. Any later withheld token, or a
+/// valid prefix of at least this length, advances `checked`, so a withheld run
+/// re-reads at most `REREAD_PREFIX - 1` bytes once and chained splits stay
+/// linear.
+const REREAD_PREFIX: usize = 32;
+
 /// The bytes a stream withholds, with how far they were read.
 #[repr(C)]
 #[derive(Default)]
 struct Withheld {
     bytes: Vec<u8>,
     /// How many leading bytes render the same whatever follows
-    /// ([`cut_start`] of `bytes`): every character and every invalid
-    /// sequence in them is complete. A step reads the bytes behind them
-    /// alone, so a run that stays withheld costs each token its own bytes.
+    /// (`<=` [`cut_start`] of `bytes`): every character and every invalid
+    /// sequence in them is complete. A step reads only the bytes behind
+    /// `checked`; on the first withheld token a valid prefix shorter than
+    /// [`REREAD_PREFIX`] stays at `0` so the completing token settles in one
+    /// pass, and any later withheld token advances `checked` past it.
     checked: usize,
     /// Whether the text of the `checked` bytes ends in U+FFFD, written in
     /// the bytes or standing for an invalid sequence.
@@ -817,47 +828,137 @@ struct Withheld {
     seed_fed_lo: u32,
 }
 
+/// Outcome of checking [`Withheld`] for settled text.
+enum Settled<'a> {
+    /// Still incomplete or ending in U+FFFD; keep withholding.
+    Pending,
+    /// Settled and all of `pending.bytes` validated as UTF-8 in one pass.
+    Valid(&'a str),
+    /// Settled after an invalid sequence or a previously checked prefix; emit
+    /// through `String::from_utf8_lossy`.
+    Lossy,
+}
+
 impl Withheld {
-    /// Whether the lossy text of the bytes is [`settled`], read from the
-    /// bytes behind `checked` alone: the text of the bytes before them is
-    /// final, so the whole is converted once, at the step that emits it,
-    /// and not at every token of a run that stays withheld (a run of U+FFFD
-    /// tokens, or of bytes that never form a character).
+    /// Checks whether the lossy text of the bytes is [`settled`], reading only
+    /// the bytes behind `checked`. `had_pending` reports whether `bytes` was
+    /// already non-empty before the current token was appended; it is queried
+    /// only when an incomplete trailing sequence follows a short valid prefix.
+    /// When `checked` started at zero and the whole buffer validates as UTF-8
+    /// on the first pass, returns [`Settled::Valid`] borrowing the validated
+    /// `&str` so the caller skips `from_utf8_lossy`.
     #[inline(always)]
-    fn settled(&mut self) -> bool {
-        let mut rest = &self.bytes[self.checked..];
+    fn settled_str(&mut self, had_pending: impl FnOnce() -> bool) -> Settled<'_> {
+        let rest = &self.bytes[self.checked..];
+        match std::str::from_utf8(rest) {
+            Ok(text) => {
+                #[cfg(test)]
+                count_validated(rest.len());
+                let whole = rest.len() == self.bytes.len();
+                self.checked = self.bytes.len();
+                if !text.is_empty() {
+                    self.ends_replaced = text.ends_with(char::REPLACEMENT_CHARACTER);
+                }
+                if self.checked == 0 || self.ends_replaced {
+                    return Settled::Pending;
+                }
+                if whole {
+                    Settled::Valid(text)
+                } else {
+                    Settled::Lossy
+                }
+            }
+            Err(error) => {
+                let valid = error.valid_up_to();
+                let Some(invalid) = error.error_len() else {
+                    // The start of a character whose other bytes have not come:
+                    // it renders as U+FFFD until they do. On the first withheld
+                    // token keep `checked` at 0 for valid prefixes shorter than
+                    // `REREAD_PREFIX` so the completing token validates the
+                    // whole slice once and takes `Settled::Valid`; any later
+                    // withheld token advances `checked` so chained splits do
+                    // not re-validate completed characters.
+                    #[cfg(test)]
+                    count_validated(rest.len());
+                    if valid != 0 && (valid >= REREAD_PREFIX || had_pending()) {
+                        self.checked += valid;
+                        self.ends_replaced = rest[..valid].ends_with("\u{FFFD}".as_bytes());
+                    }
+                    return Settled::Pending;
+                };
+                #[cfg(test)]
+                count_validated(valid + invalid);
+                self.checked += valid + invalid;
+                self.ends_replaced = true;
+                let tail = &rest[valid + invalid..];
+                if tail.is_empty() {
+                    return Settled::Pending;
+                }
+                if Self::settle_after_invalid(
+                    tail,
+                    self.bytes.len(),
+                    &mut self.checked,
+                    &mut self.ends_replaced,
+                ) {
+                    Settled::Lossy
+                } else {
+                    Settled::Pending
+                }
+            }
+        }
+    }
+
+    /// Scans the tail behind `checked` after an invalid sequence already made
+    /// [`Settled::Valid`] unreachable, advancing `checked` past any valid
+    /// prefix ahead of an incomplete trailing character. Returns `true` when
+    /// the buffered bytes settle (`Settled::Lossy`), `false` when still pending.
+    #[cold]
+    #[inline(always)]
+    fn settle_after_invalid(
+        mut rest: &[u8],
+        total_len: usize,
+        checked: &mut usize,
+        ends_replaced: &mut bool,
+    ) -> bool {
         loop {
             match std::str::from_utf8(rest) {
                 Ok(text) => {
                     #[cfg(test)]
                     count_validated(rest.len());
-                    self.checked = self.bytes.len();
+                    *checked = total_len;
                     if !text.is_empty() {
-                        self.ends_replaced = text.ends_with(char::REPLACEMENT_CHARACTER);
+                        *ends_replaced = text.ends_with(char::REPLACEMENT_CHARACTER);
                     }
-                    return self.checked != 0 && !self.ends_replaced;
+                    return !*ends_replaced;
                 }
                 Err(error) => {
                     let valid = error.valid_up_to();
                     let Some(invalid) = error.error_len() else {
-                        // The start of a character whose other bytes have
-                        // not come: it renders as U+FFFD until they do.
                         #[cfg(test)]
                         count_validated(rest.len());
-                        self.checked += valid;
+                        *checked += valid;
                         if valid != 0 {
-                            self.ends_replaced = rest[..valid].ends_with("\u{FFFD}".as_bytes());
+                            *ends_replaced = rest[..valid].ends_with("\u{FFFD}".as_bytes());
                         }
                         return false;
                     };
                     #[cfg(test)]
                     count_validated(valid + invalid);
-                    self.checked += valid + invalid;
-                    self.ends_replaced = true;
+                    *checked += valid + invalid;
+                    *ends_replaced = true;
                     rest = &rest[valid + invalid..];
+                    if rest.is_empty() {
+                        return false;
+                    }
                 }
             }
         }
+    }
+
+    /// Whether the lossy text of the bytes is [`settled`].
+    #[inline(always)]
+    fn settled(&mut self, had_pending: impl FnOnce() -> bool) -> bool {
+        !matches!(self.settled_str(had_pending), Settled::Pending)
     }
 
     /// Forgets the bytes with what was read of them.
@@ -1032,7 +1133,14 @@ impl ByteLevelIncremental {
             }
             self.table.overflow_bytes(entry)
         };
-        let emitted = withhold_into(&mut self.pending, &mut self.reported, self.fed, bytes, out);
+        let emitted = withhold_into(
+            &mut self.pending,
+            &mut self.reported,
+            self.fed,
+            || self.fast_limit == 0,
+            bytes,
+            out,
+        );
         if emitted {
             self.fast_limit = active_limit(self.skip_special_tokens);
         } else if !self.pending.bytes.is_empty() {
@@ -1071,7 +1179,7 @@ impl ByteLevelIncremental {
             self.table.overflow_bytes(entry)
         };
         self.pending.bytes.extend_from_slice(bytes);
-        if self.pending.settled() {
+        if self.pending.settled(|| self.fast_limit == 0) {
             if !self.reported && std::str::from_utf8(&self.pending.bytes).is_err() {
                 self.reported = true;
                 tracing::warn!(
@@ -1113,18 +1221,27 @@ impl ByteLevelIncremental {
 /// Adds `bytes` to the withheld run and, where its text settles, appends it
 /// straight into `out` and clears the run: `true` when settled text was
 /// appended, `false` while the run stays withheld. `fed` counts the tokens
-/// with this one.
+/// with this one; `had_pending` reports whether bytes were already withheld
+/// before this token (`fast_limit == 0`), read lazily only when `settled_str`
+/// asks.
 #[inline(always)]
 fn withhold_into(
     pending: &mut Withheld,
     reported: &mut bool,
     fed: usize,
+    had_pending: impl FnOnce() -> bool,
     bytes: &[u8],
     out: &mut String,
 ) -> bool {
     pending.bytes.extend_from_slice(bytes);
-    if !pending.settled() {
-        return false;
+    match pending.settled_str(had_pending) {
+        Settled::Pending => return false,
+        Settled::Valid(settled) => {
+            out.push_str(settled);
+            pending.clear();
+            return true;
+        }
+        Settled::Lossy => {}
     }
     #[cfg(test)]
     count_validated(pending.bytes.len());
@@ -1657,7 +1774,7 @@ pub(crate) mod tests {
             }
         }
         dec.pending.bytes.extend_from_slice(piece.as_bytes());
-        if !dec.pending.settled() {
+        if !dec.pending.settled(|| dec.fast_limit == 0) {
             if !dec.pending.bytes.is_empty() {
                 dec.fast_limit = 0;
             }
@@ -3349,5 +3466,332 @@ pub(crate) mod tests {
         // `seed_fed_fits_in_64_bytes_and_handles_u32_bound_without_wraparound`.
         let mut imm = Sequence::with_tokens_and_options(tok, vec![0, 2], true);
         assert_eq!(imm.finish().expect("immediate finish"), "");
+    }
+
+    /// A valid split UTF-8 character (alone or behind a short valid prefix
+    /// under [`REREAD_PREFIX`]) validates its settled bytes once (skipping
+    /// `from_utf8_lossy`), while a valid prefix of at least [`REREAD_PREFIX`]
+    /// bytes takes the checked-prefix [`Settled::Lossy`] road, invalid
+    /// sequences (lone continuation, overlong, surrogate, 40-byte run, literal
+    /// U+FFFD) emit exact replacement text, and `finish_into` drops a
+    /// truncated tail and clears `pending`.
+    #[test]
+    fn split_utf8_validates_once_and_invalid_and_finish_paths_hold() {
+        let mut prefix_31 = vec![b'a'; REREAD_PREFIX - 1];
+        prefix_31.push(0xC3);
+        let mut prefix_32 = vec![b'a'; REREAD_PREFIX];
+        prefix_32.push(0xC3);
+
+        let mut b = ByteLevelTableBuilder::with_capacity(16);
+        b.push(b"a", false); // 0: plain
+        b.push(&[0xC3], false); // 1: 2-byte lead ('é')
+        b.push(&[0xA9], false); // 2: continuation
+        b.push(&[0xE4], false); // 3: 3-byte lead ('中')
+        b.push(&[0xB8], false); // 4: mid
+        b.push(&[0xAD], false); // 5: tail
+        b.push(&[0xF0, 0x9F], false); // 6: 4-byte head ('😀')
+        b.push(&[0x98], false); // 7: mid
+        b.push(&[0x80], false); // 8: tail / lone continuation
+        b.push(&[b' ', 0xC3], false); // 9: 1-byte valid prefix + lead (< REREAD_PREFIX)
+        b.push(&[0xC0, 0xAF], false); // 10: overlong '/'
+        b.push(&[0xED, 0xA0, 0x80], false); // 11: UTF-16 surrogate
+        b.push(&[0xFF], false); // 12: lone invalid byte
+        b.push("\u{FFFD}".as_bytes(), false); // 13: literal U+FFFD
+        b.push(&prefix_31, false); // 14: 31-byte valid prefix + lead (< REREAD_PREFIX)
+        b.push(&prefix_32, false); // 15: 32-byte valid prefix + lead (== REREAD_PREFIX)
+        let table = b.finish();
+
+        // 1. Valid 2-, 3-, and 4-byte split runs — alone or behind a valid
+        //    prefix shorter than `REREAD_PREFIX` — keep `checked == 0` and
+        //    validate the settled bytes once through `Settled::Valid`.
+        let want_31 = format!("{}\u{00E9}", "a".repeat(REREAD_PREFIX - 1));
+        for &(ids, want, settled_len) in &[
+            (&[1u32, 2][..], "\u{00E9}", 2u64),
+            (&[3u32, 4, 5][..], "\u{4E2D}", 3),
+            (&[6u32, 7, 8][..], "\u{1F600}", 4),
+            (&[9u32, 2][..], " \u{00E9}", 3),
+            (
+                &[14u32, 2][..],
+                want_31.as_str(),
+                (REREAD_PREFIX + 1) as u64,
+            ),
+        ] {
+            let mut dec = ByteLevelIncremental::new(Arc::clone(&table), true, UnknownId::Drop);
+            let mut out = String::new();
+            for &id in &ids[..ids.len() - 1] {
+                assert!(!dec.step_into(id, &mut out).expect("withhold"));
+                assert_eq!(dec.pending.checked, 0, "short prefix must keep checked=0");
+            }
+            let before = validated_bytes();
+            assert!(dec
+                .step_into(*ids.last().expect("last"), &mut out)
+                .expect("settle"));
+            assert_eq!(out, want);
+            assert_eq!(
+                validated_bytes() - before,
+                settled_len,
+                "settling step must validate {settled_len} bytes once, not twice"
+            );
+            assert!(!dec.finish_into(&mut out).expect("clean finish"));
+        }
+
+        // 2. A valid prefix of `REREAD_PREFIX` bytes advances `checked` on the
+        //    first withheld token and settles through the checked-prefix
+        //    `Settled::Lossy` road; invalid runs (lone continuation, overlong,
+        //    surrogate, 40-byte run, literal U+FFFD) emit the exact lossy text.
+        {
+            let mut dec = ByteLevelIncremental::new(Arc::clone(&table), true, UnknownId::Drop);
+            let mut out = String::new();
+            assert!(!dec
+                .step_into(15, &mut out)
+                .expect("withhold 32-byte prefix"));
+            assert_eq!(
+                dec.pending.checked, REREAD_PREFIX,
+                "32-byte valid prefix must advance checked to REREAD_PREFIX"
+            );
+            let before = validated_bytes();
+            assert!(dec.step_into(2, &mut out).expect("settle checked prefix"));
+            let want_32 = format!("{}\u{00E9}", "a".repeat(REREAD_PREFIX));
+            assert_eq!(out, want_32);
+            // Settling reads the 2-byte unchecked suffix and then runs
+            // `from_utf8_lossy` over all 34 buffered bytes.
+            assert_eq!(
+                validated_bytes() - before,
+                (2 + want_32.len()) as u64,
+                "32-byte checked prefix must take the checked-prefix Settled::Lossy road"
+            );
+            assert!(dec.pending().is_empty());
+        }
+        let invalid_40: Vec<u32> = std::iter::repeat_n(12, 40).chain([0]).collect();
+        let want_40 = format!("{}a", "\u{FFFD}".repeat(40));
+        for &(ids, want) in &[
+            (&[8u32, 0][..], "\u{FFFD}a"),
+            (&[10u32, 0][..], "\u{FFFD}\u{FFFD}a"),
+            (&[11u32, 0][..], "\u{FFFD}\u{FFFD}\u{FFFD}a"),
+            (&[13u32, 0][..], "\u{FFFD}a"),
+            (&invalid_40[..], want_40.as_str()),
+        ] {
+            let mut dec = ByteLevelIncremental::new(Arc::clone(&table), true, UnknownId::Drop);
+            let mut out = String::new();
+            for &id in &ids[..ids.len() - 1] {
+                assert!(!dec.step_into(id, &mut out).expect("withhold"));
+            }
+            assert!(dec
+                .step_into(*ids.last().expect("last"), &mut out)
+                .expect("settle"));
+            assert_eq!(out, want, "ids={ids:?}");
+            assert!(dec.pending().is_empty());
+        }
+
+        // 3. `finish_into` flushes invalid bytes, drops truncated tail, and clears `pending`.
+        let mut dec = ByteLevelIncremental::new(Arc::clone(&table), true, UnknownId::Drop);
+        let mut out = String::new();
+        assert!(!dec.step_into(12, &mut out).expect("invalid"));
+        assert!(!dec.step_into(3, &mut out).expect("truncated lead"));
+        assert!(dec.finish_into(&mut out).expect("finish"));
+        assert_eq!(out, "\u{FFFD}");
+        assert!(dec.pending().is_empty());
+        // Calling `finish_into` again or stepping plain text sees clean state.
+        assert!(!dec.finish_into(&mut out).expect("second finish"));
+        assert_eq!(out, "\u{FFFD}");
+        assert!(dec.step_into(0, &mut out).expect("step after finish"));
+        assert_eq!(out, "\u{FFFD}a");
+    }
+
+    /// Chained multi-token UTF-8 splits (2-, 3-, and 4-byte characters split at
+    /// every position for 8 to 512 characters) and `[0xA9, b' ', 0xC3]` prefix
+    /// cycles advance `checked` on every subsequent withheld token so total
+    /// validation work stays linear within `4 *` input bytes.
+    #[test]
+    fn chained_split_utf8_and_prefix_cycles_stay_linear() {
+        let run_tokens = |tokens: &[&[u8]], want: &str| -> u64 {
+            let mut b = ByteLevelTableBuilder::with_capacity(tokens.len());
+            let mut ids = Vec::with_capacity(tokens.len());
+            let mut total_bytes = 0usize;
+            for (i, &tok) in tokens.iter().enumerate() {
+                b.push(tok, false);
+                ids.push(i as u32);
+                total_bytes += tok.len();
+            }
+            let table = b.finish();
+            let mut dec = ByteLevelIncremental::new(table, true, UnknownId::Drop);
+            let mut out = String::new();
+            let before = validated_bytes();
+            for &id in &ids {
+                dec.step_into(id, &mut out).expect("step");
+            }
+            dec.finish_into(&mut out).expect("finish");
+            let work = validated_bytes() - before;
+            assert_eq!(out, want);
+            let bound = 4 * total_bytes as u64;
+            assert!(
+                work > 0 && work <= bound,
+                "validated {work} bytes for {total_bytes} input bytes (bound {bound})"
+            );
+            work
+        };
+
+        // 1. `[0xC3]`, `[0xA9, 0xC3]` x 15, `[0xA9]` (32 bytes): matches the
+        //    80-byte linear baseline rather than re-validating completed chars.
+        let mut chain_16: Vec<&[u8]> = Vec::with_capacity(17);
+        chain_16.push(&[0xC3]);
+        chain_16.extend(std::iter::repeat_n(&[0xA9u8, 0xC3][..], 15));
+        chain_16.push(&[0xA9]);
+        let work_16 = run_tokens(&chain_16, &"\u{00E9}".repeat(16));
+        assert_eq!(work_16, 80);
+
+        // 2. Chains of 2-, 3-, and 4-byte characters split at every position,
+        //    8 to 512 characters long.
+        let cases: [(&str, &[usize]); 11] = [
+            ("\u{00E9}", &[1, 1]),
+            ("\u{4E2D}", &[1, 2]),
+            ("\u{4E2D}", &[2, 1]),
+            ("\u{4E2D}", &[1, 1, 1]),
+            ("\u{1F600}", &[1, 3]),
+            ("\u{1F600}", &[2, 2]),
+            ("\u{1F600}", &[3, 1]),
+            ("\u{1F600}", &[1, 1, 2]),
+            ("\u{1F600}", &[1, 2, 1]),
+            ("\u{1F600}", &[2, 1, 1]),
+            ("\u{1F600}", &[1, 1, 1, 1]),
+        ];
+        for (ch, splits) in cases {
+            let raw = ch.as_bytes();
+            let mut pieces = Vec::with_capacity(splits.len());
+            let mut pos = 0;
+            for &len in splits {
+                pieces.push(&raw[pos..pos + len]);
+                pos += len;
+            }
+            let mut bridge =
+                Vec::with_capacity(pieces.last().expect("last").len() + pieces[0].len());
+            bridge.extend_from_slice(pieces.last().expect("last"));
+            bridge.extend_from_slice(pieces[0]);
+
+            // Build one small vocab per topology and cycle token ids across
+            // lengths 8..=512.
+            let mut b = ByteLevelTableBuilder::with_capacity(pieces.len() + 1);
+            for &p in &pieces {
+                b.push(p, false);
+            }
+            let bridge_id = pieces.len() as u32;
+            b.push(&bridge, false);
+            let table = b.finish();
+
+            for &count in &[8usize, 16, 32, 64, 128, 256, 512] {
+                let mut ids = Vec::with_capacity(count * splits.len());
+                ids.push(0u32);
+                for _ in 0..count - 1 {
+                    for mid in 1..pieces.len() - 1 {
+                        ids.push(mid as u32);
+                    }
+                    ids.push(bridge_id);
+                }
+                for tail in 1..pieces.len() {
+                    ids.push(tail as u32);
+                }
+                let input_bytes = raw.len() * count;
+                let bound = 4 * input_bytes as u64;
+                let mut dec = ByteLevelIncremental::new(Arc::clone(&table), true, UnknownId::Drop);
+                let mut out = String::new();
+                let before = validated_bytes();
+                for &id in &ids {
+                    dec.step_into(id, &mut out).expect("step");
+                }
+                dec.finish_into(&mut out).expect("finish");
+                let work = validated_bytes() - before;
+                assert_eq!(out, ch.repeat(count), "ch={ch} splits={splits:?} n={count}");
+                assert!(
+                    work > 0 && work <= bound,
+                    "ch={ch} splits={splits:?} n={count}: validated {work} > bound {bound}"
+                );
+            }
+        }
+
+        // 3. `[b' ', 0xC3]` followed by 1,024 `[0xA9, b' ', 0xC3]` tokens and
+        //    `[0xA9]` stays linear within `4 *` its bytes.
+        let mut b = ByteLevelTableBuilder::with_capacity(3);
+        b.push(&[b' ', 0xC3], false); // 0
+        b.push(&[0xA9, b' ', 0xC3], false); // 1
+        b.push(&[0xA9], false); // 2
+        let table = b.finish();
+        let mut dec = ByteLevelIncremental::new(table, true, UnknownId::Drop);
+        let mut out = String::new();
+        let before = validated_bytes();
+        assert!(!dec.step_into(0, &mut out).expect("open"));
+        for _ in 0..1_024 {
+            assert!(!dec.step_into(1, &mut out).expect("cycle"));
+        }
+        assert!(dec.step_into(2, &mut out).expect("close"));
+        let work = validated_bytes() - before;
+        let input_bytes = 2 + 1_024 * 3 + 1;
+        let bound = 4 * input_bytes as u64;
+        assert_eq!(out, " \u{00E9}".repeat(1_025));
+        assert!(
+            work > 0 && work <= bound,
+            "prefix cycle validated {work} bytes for {input_bytes} input bytes (bound {bound})"
+        );
+    }
+
+    /// An invalid byte followed by a short valid prefix (`< REREAD_PREFIX`) and
+    /// an incomplete UTF-8 lead byte in the very first withheld token already
+    /// leaves `checked > 0`, so `Settled::Valid` is unreachable and `checked`
+    /// must advance past the valid prefix immediately instead of re-validating
+    /// it on the completing step.
+    #[test]
+    fn invalid_byte_before_split_prefix_advances_checked_on_first_token() {
+        let mut cases: Vec<(&str, Vec<u8>, usize, String)> = Vec::new();
+        for prefix_len in [30usize, 31, 32] {
+            let mut tok = Vec::with_capacity(1 + prefix_len + 1);
+            tok.push(0xFF);
+            tok.resize(1 + prefix_len, b'a');
+            tok.push(0xC3);
+            let want = format!("\u{FFFD}{}\u{00E9}", "a".repeat(prefix_len));
+            cases.push(("invalid first", tok, 1 + prefix_len, want));
+        }
+        // Invalid byte in the middle: 15 ASCII + 0xFF + 15 ASCII + 0xC3.
+        let mut mid = vec![b'a'; 15];
+        mid.push(0xFF);
+        mid.extend(std::iter::repeat_n(b'b', 15));
+        mid.push(0xC3);
+        let want_mid = format!("{}\u{FFFD}{}\u{00E9}", "a".repeat(15), "b".repeat(15));
+        cases.push(("invalid middle", mid, 31, want_mid));
+
+        let mut b = ByteLevelTableBuilder::with_capacity(cases.len() + 1);
+        for (_, tok, _, _) in &cases {
+            b.push(tok, false);
+        }
+        let cont_id = cases.len() as u32;
+        b.push(&[0xA9], false);
+        let table = b.finish();
+
+        for (idx, (label, tok, expect_checked, want)) in cases.iter().enumerate() {
+            let mut dec = ByteLevelIncremental::new(Arc::clone(&table), true, UnknownId::Drop);
+            let mut out = String::new();
+            assert!(
+                !dec.step_into(idx as u32, &mut out).expect("withhold"),
+                "{label} checked={expect_checked}"
+            );
+            assert_eq!(
+                dec.pending.checked, *expect_checked,
+                "{label}: first token must advance checked past valid prefix after invalid byte"
+            );
+            let before = validated_bytes();
+            assert!(
+                dec.step_into(cont_id, &mut out).expect("settle"),
+                "{label} checked={expect_checked}"
+            );
+            let work = validated_bytes() - before;
+            // Completing step reads only the 2-byte suffix (`[0xC3, 0xA9]`)
+            // plus one `from_utf8_lossy` pass over all `tok.len() + 1` bytes
+            // (e.g. `2 + 34 = 36` rather than `33 + 34 = 67` for 31-byte prefix).
+            let expect_work = (2 + tok.len() + 1) as u64;
+            assert_eq!(out, *want, "{label} checked={expect_checked}");
+            assert_eq!(
+                work, expect_work,
+                "{label} checked={expect_checked}: expected {expect_work} validated bytes on completion, got {work}"
+            );
+            assert!(dec.pending().is_empty());
+        }
     }
 }
