@@ -3127,12 +3127,13 @@ async fn a_late_subscriber_joins_the_snapshot_and_gets_the_windows_since_its_cut
     );
 }
 
-/// A subscriber from zero does not join a snapshot whose cut a rank's
-/// window has a hole after: the windows since the cut would reach it with a
-/// gap a snapshot of its own does not have. It gets a fresh snapshot, cut
-/// past the hole.
+/// A subscriber from zero joins the snapshot in flight across a hole after
+/// its cut, and sees the hole as a gap: the window's batches since the cut,
+/// holes skipped. The gap is the gateway's signal (past 1,024 lost batches,
+/// to clear the rank); a fresh cut would hide it, though the live state can
+/// still hold blocks evicted in the lost range.
 #[tokio::test]
-async fn a_late_subscriber_does_not_join_a_snapshot_across_a_hole_after_its_cut() {
+async fn a_late_subscriber_joins_across_a_hole_after_the_cut_and_sees_the_gap() {
     let mut lab = start_rank_lab(2, 50).await;
     lab.prime_then_preload(ranked_batches(2, 100, 4)).await;
     // Never read: it holds the build.
@@ -3146,13 +3147,12 @@ async fn a_late_subscriber_does_not_join_a_snapshot_across_a_hole_after_its_cut(
     lab.publish(0, 102, &store_payload(102.0, &[-102], None))
         .await;
     wait_relayed(&lab.relay, 2 + 200 + 1).await;
-    let mut late = lab.subscribe(0).expect("a fresh snapshot");
-    assert_eq!(lab.relay.counts().snapshots_built, 2);
-    let first_chunk = read(&mut late).await;
-    assert_eq!(
-        (first_chunk.dp_rank, first_chunk.sequence_number),
-        (Some(0), 102)
-    );
+    let mut late = lab.subscribe(0).expect("the same snapshot");
+    assert_eq!(lab.relay.counts().snapshots_built, 1, "joined, not rebuilt");
+    let (cut, blocks, after) = snapshot_then_live(&mut late, 1).await;
+    assert_eq!(cut, BTreeMap::from([(Some(0), 100), (Some(1), 100)]));
+    assert_eq!(blocks, 2 * (1 + 100 * 4));
+    assert_eq!(after, vec![(Some(0), 102)], "101 is a gap");
 }
 
 /// A subscriber that goes away before its snapshot is ready leaves no work

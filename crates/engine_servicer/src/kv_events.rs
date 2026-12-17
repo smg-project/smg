@@ -62,14 +62,13 @@
 //!   the blocking pool in short holds of that lock. Subscribers from zero
 //!   that come while a snapshot is built or served share it, and get each
 //!   rank's window since its cut after its chunks, so the same holds for
-//!   them; a restart since the cut, a window that no longer reaches back to it
-//!   or has a hole after it, a rank whose unknown count changed since it (the
-//!   chunks' `unknown_before` would be stale) or a failed build starts a
-//!   snapshot of their own. A relay serves a few snapshot streams at once
-//!   (`SMG_KV_EVENT_SNAPSHOT_STREAMS`) and builds each chunk on the blocking
-//!   pool, so a burst of snapshots takes little of the runtime it shares with
-//!   the engine link (the RPC layer still encodes each chunk as it sends it).
-//!   Their bytes can also be paced together
+//!   them; a restart since the cut, a window that no longer reaches back to it,
+//!   a rank whose unknown count changed since it (the chunks' `unknown_before`
+//!   would be stale) or a failed build starts a snapshot of their own. A relay
+//!   serves a few snapshot streams at once (`SMG_KV_EVENT_SNAPSHOT_STREAMS`)
+//!   and builds each chunk on the blocking pool, so a burst of snapshots takes
+//!   little of the runtime it shares with the engine link (the RPC layer still
+//!   encodes each chunk as it sends it). Their bytes can also be paced together
 //!   (`SMG_KV_EVENT_SNAPSHOT_BYTES_PER_SEC`; unset or 0, the default, unpaced).
 //!   Pacing stretches a snapshot's send, and the live batches behind its cut
 //!   wait in the live channel meanwhile: a rate too low for the history's
@@ -1947,8 +1946,7 @@ impl KvEventRelay {
 
     /// The build in flight or served, and what each rank relayed since its
     /// cut; `None` when it cannot be joined: none, failed, cut before a
-    /// restart, a window that no longer reaches back to its cut or has a
-    /// hole after it, or a rank
+    /// restart, a window that no longer reaches back to its cut, or a rank
     /// whose unknown count settled otherwise since (a start replay that was
     /// still relaying at the cut).
     /// A build it refuses goes to `rejected`, to be dropped after the lock:
@@ -1982,9 +1980,7 @@ impl KvEventRelay {
         for (source, record) in self.config.sources.iter().zip(&shared.ranks) {
             let since = match build.cuts.get(&Some(source.rank)) {
                 Some(cut) if cut.unknown_before != record.unknown_before() => return None,
-                // A hole since the cut would reach the joiner as a gap that
-                // a snapshot of its own does not have.
-                Some(cut) => record.history.whole_after(cut.through)?,
+                Some(cut) => record.history.after(cut.through).ok()?,
                 None if record.history.is_empty() => Vec::new(),
                 None if record.history.complete_from_start() => record.history.all(),
                 None => return None,
