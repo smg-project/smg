@@ -34,8 +34,9 @@ const MAX_IDS: usize = 15;
 /// starts here and grows.
 pub(super) const MIN_SLOTS: usize = 64;
 /// Slots reserved, not written, for a thread's table: the size it reaches over its first few
-/// thousand pieces. The tables grown through were 97 % of a cold call's page faults under threads
-/// (measured).
+/// thousand pieces. A growth step extends the table into the reservation, so a thread that grows
+/// to it touches its pages once, where growth through new tables touched every table's (measured:
+/// those tables were 97 % of a cold call's page faults under threads).
 pub(super) const THREAD_BACKING_SLOTS: usize = 16_384;
 
 /// A thread table's first growth step, inside its reservation: about 25 KiB written sooner, so no
@@ -47,8 +48,8 @@ const FIRST_GROWTH_SLOTS: usize = 1_024;
 const GROW_BY_FOUR_UP_TO: usize = 4_096;
 /// The tag of an empty slot; a stored slot's tag has its high bit set.
 const EMPTY_TAG: u8 = 0;
-/// Salts for the two halves of a key before they are multiplied: a short piece's high half is
-/// its length alone, and still spreads over the slots.
+/// Salts for the two halves of a key before they are multiplied, so a short piece, whose high
+/// half is its length alone, still spreads over the slots.
 const LOW_SALT: u64 = 0x2545_F491_4F6C_DD1D;
 const HIGH_SALT: u64 = 0x9E37_79B9_7F4A_7C15;
 /// `KEEP_LOW[n]` keeps the low `n` bytes of a sixteen-byte word, for a piece read from the text
@@ -1781,8 +1782,8 @@ mod tests {
         assert_eq!(table.len(), 1);
     }
 
-    /// A table grows at the fill bound while `bound` entries take more (by four, then by two above
-    /// `GROW_BY_FOUR_UP_TO`), keeps every piece, spilled too, and refuses at `bound`.
+    /// A table grows at the fill bound by four, up to the slots for `bound`, keeps every piece,
+    /// spilled too, and refuses at those slots' fill bound (at least `bound`); a probe still ends.
     #[test]
     fn a_table_starts_small_grows_by_four_then_doubles_and_refuses_at_its_bound() {
         let mut table = ShortPieceTable::for_entries(0);
