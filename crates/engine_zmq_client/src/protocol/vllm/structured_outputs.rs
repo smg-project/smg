@@ -21,10 +21,10 @@ use crate::error::{Error, Result};
 /// backend pins it on every request; otherwise this client stamps the default, xgrammar, on every
 /// constraint: a triggered-tags structural tag compiles on xgrammar alone (guidance knows only the
 /// legacy structures/triggers shape), so an engine that may receive one must settle on xgrammar
-/// whichever constraint arrives first.
-/// xgrammar compiles a schema with features it lacks by dropping those keywords (an answer off
-/// the schema, not an error), so a sender that stamps it refuses such a schema first, as vLLM's
-/// frontend does ([`has_xgrammar_unsupported_json_features`]).
+/// whichever constraint arrives first. xgrammar compiles a schema with features it lacks by
+/// dropping those keywords (an answer off the schema, not an error), so a sender that stamps it
+/// refuses such a schema first, as vLLM's frontend does under `backend=xgrammar`
+/// ([`has_xgrammar_unsupported_json_features`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum StructuredOutputBackend {
@@ -274,11 +274,12 @@ pub enum XgrammarRefusal {
 /// bound is set against the weakest upper one, so the pair leaves no value whichever the converter
 /// reads: on a number, a lower bound above the upper one, or at it where either is exclusive; on
 /// an integer, no whole number between them (a double with no fraction part counts as whole up to
-/// 2^53; a pair with any other non-integer bound is left to the engine); on an array, `minItems`
-/// above `maxItems`, each written as an integer (a double count is left to the engine, which
-/// refuses it with another error). The text is scanned for each rule's keys and parsed once, only
-/// where a scan finds them, so the common schema costs the scans alone. `None` for a text that
-/// breaks neither rule, and for one that is not JSON, which xgrammar refuses at compile.
+/// 2^53 in magnitude; a pair with any other non-integer bound is left to the engine); on an array,
+/// `minItems` above `maxItems`, each written as an integer (a count written as a double is left to
+/// the engine, which refuses it with another error). The text is scanned for each rule's keys and
+/// parsed once, only where a scan finds them, so the common schema costs the scans alone. `None`
+/// for a text that breaks neither rule, and for one that is not JSON, which xgrammar refuses at
+/// compile.
 pub fn xgrammar_refusal_in_text(text: &str, structural_tag: bool) -> Option<XgrammarRefusal> {
     let names_a_keyword = text_names_an_xgrammar_unsupported_keyword(text);
     let names_a_pair = text_names_a_bounds_pair(text);
@@ -340,8 +341,8 @@ enum Places {
     Every,
     /// A schema object: only the values the converter compiles as schemas under the type the
     /// object names ([`SCHEMA_KEYWORDS`]), so never the literal values of `const`, `enum`,
-    /// `default` or `examples`; an object with a sole keyword ([`SOLE_KEYWORDS`]) is read through
-    /// it alone, and a fallback beside its preferred keyword ([`FALLBACK_KEYWORDS`]) is not read.
+    /// `default` or `examples`; an object holding one of [`SOLE_KEYWORDS`] is read through it
+    /// alone, and a fallback beside its preferred keyword ([`FALLBACK_KEYWORDS`]) is not read.
     Schemas,
     /// An object that maps names to schemas (`properties` and its kin): a name here is no
     /// keyword, and every value is a schema.
@@ -815,8 +816,8 @@ fn json_whitespace_trimmed(bytes: &[u8]) -> &[u8] {
     &bytes[blank..]
 }
 
-/// Drops default-`false` flags from the serialized map, matching the sparse `omit_defaults` wire
-/// shape.
+/// `true` for a `false` flag, which `skip_serializing_if` then drops from the serialized map,
+/// matching the sparse `omit_defaults` wire shape.
 #[expect(
     clippy::trivially_copy_pass_by_ref,
     reason = "serde's skip_serializing_if takes a by-reference predicate"

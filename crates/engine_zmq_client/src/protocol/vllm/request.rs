@@ -430,7 +430,7 @@ mod tests {
     }
 
     /// A pooling request carries typed `pooling_params` at position 4 and no sampling params; the
-    /// nested array is byte-identical to vLLM's `msgspec` encoding of
+    /// nested array is byte-identical to vLLM's `msgspec` encoding of the verified
     /// `PoolingParams(task="embed")`.
     #[test]
     fn pooling_request_nests_vllm_encoded_pooling_params() {
