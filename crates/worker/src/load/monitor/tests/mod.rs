@@ -4826,11 +4826,13 @@ async fn a_reset_says_forget_for_a_lost_pusher_and_then_the_reset() {
     );
 }
 
-fn admission_worker() -> (Arc<WorkerMonitor>, Arc<dyn Worker>) {
+fn admission_worker(reply: WorkerLoadResponse) -> (Arc<WorkerMonitor>, Arc<dyn Worker>) {
     let (registry, monitor) = build_monitor();
     let worker: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("grpc://admission:9000")
             .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("admission"))
+            .engine_connection(ScriptedAnswers::answering_loads(reply))
             .build(),
     );
     worker.set_status(WorkerStatus::Ready);
@@ -4855,7 +4857,7 @@ fn admission_poll(rows: i32, width: i32, slots: i32) -> WorkerLoadResponse {
 
 #[tokio::test]
 async fn admission_window_a_delayed_push_cannot_undo_a_confirmed_shrink() {
-    let (monitor, w) = admission_worker();
+    let (monitor, w) = admission_worker(admission_poll(2, 2, 3));
     polled(&monitor, &w, admission_poll(3, 3, 4));
     assert_eq!(w.max_running_requests(), Some(12));
     polled(&monitor, &w, admission_poll(2, 2, 4));
@@ -4864,20 +4866,26 @@ async fn admission_window_a_delayed_push_cannot_undo_a_confirmed_shrink() {
     let mut row = pushed(1);
     row.snapshot.max_running_requests = 4;
     monitor.apply_pushed_load(&w, 0, &row, at);
+    row.width = Some(3);
     row.age = Duration::from_millis(200);
     row.snapshot.max_running_requests = 16;
     monitor.apply_pushed_load(&w, 1, &row, at);
     monitor.flush_pushed();
     assert_eq!(w.max_running_requests(), Some(8));
+    row.width = Some(2);
     row.age = Duration::ZERO;
     monitor.apply_pushed_load(&w, 1, &row, at + Duration::from_millis(10));
     monitor.flush_pushed();
     assert_eq!(w.max_running_requests(), Some(20));
+    assert_eq!(
+        monitor.poll_mode_for(&w, at + Duration::from_millis(20), monitor.interval()),
+        PollMode::Suppressed
+    );
 }
 
 #[tokio::test]
 async fn admission_window_only_a_trusted_listing_can_lower_the_rank_count() {
-    let (monitor, w) = admission_worker();
+    let (monitor, w) = admission_worker(admission_poll(2, 2, 3));
     polled(&monitor, &w, admission_poll(3, 3, 4));
     let mut partial = admission_poll(2, 2, 16);
     partial.dp_rank_count_unverified = true;
@@ -4891,7 +4899,7 @@ async fn admission_window_only_a_trusted_listing_can_lower_the_rank_count() {
 
 #[tokio::test]
 async fn admission_window_a_narrow_push_cannot_erase_a_missing_peer() {
-    let (monitor, w) = admission_worker();
+    let (monitor, w) = admission_worker(admission_poll(2, 2, 3));
     let t = Instant::now() - Duration::from_secs(1);
     let mut row = pushed(1);
     row.width = Some(2);
@@ -4908,47 +4916,100 @@ async fn admission_window_a_narrow_push_cannot_erase_a_missing_peer() {
         monitor.flush_pushed();
         assert_eq!(w.max_running_requests(), Some(8));
     }
-    polled(&monitor, &w, admission_poll(2, 2, 3));
+    let group = group_keys_for_worker(&w).pop().unwrap();
+    let now = Instant::now();
+    assert_eq!(
+        monitor.poll_mode_for(&w, now, monitor.interval()),
+        PollMode::Fallback
+    );
+    poll_group_once(&monitor, &group, monitor.interval(), now).await;
     assert_eq!(w.max_running_requests(), Some(6));
 }
 
 #[tokio::test]
-async fn admission_window_an_expired_peer_cannot_complete_a_fresh_push() {
-    let (monitor, w) = admission_worker();
-    let t = Instant::now();
+async fn admission_window_a_fresh_receipt_can_carry_an_old_ordered_sample() {
+    let (monitor, w) = admission_worker(admission_poll(2, 2, 3));
+    let now = Instant::now();
     let mut row = pushed(1);
     row.width = Some(2);
+    row.age = monitor.interval() + Duration::from_secs(1);
     row.snapshot.max_running_requests = 4;
     for rank in [0, 1] {
-        monitor.apply_pushed_load(&w, rank, &row, t);
+        monitor.apply_pushed_load(&w, rank, &row, now);
     }
     monitor.flush_pushed();
-    let next = t + monitor.interval() + Duration::from_millis(100);
-    row.snapshot.max_running_requests = 16;
-    monitor.apply_pushed_load(&w, 1, &row, next);
-    monitor.flush_pushed();
+    let group = group_keys_for_worker(&w).pop().unwrap();
+    assert_eq!(
+        monitor.poll_mode_for(&w, now, monitor.interval()),
+        PollMode::Suppressed
+    );
+    poll_group_once(&monitor, &group, monitor.interval(), now).await;
     assert_eq!(w.max_running_requests(), Some(8));
-    monitor.apply_pushed_load(&w, 0, &row, next);
-    monitor.flush_pushed();
-    assert_eq!(w.max_running_requests(), Some(32));
+}
+
+#[tokio::test]
+async fn admission_window_a_busy_rank_can_confirm_a_smaller_listing() {
+    for (width, slots, expected, mode) in [
+        (1, 5, 5, PollMode::Suppressed),
+        (2, 16, 8, PollMode::Fallback),
+    ] {
+        let (monitor, w) = admission_worker(admission_poll(1, 1, 4));
+        let asked = Instant::now() - Duration::from_millis(100);
+        let interval = Duration::from_secs(1);
+        let mut row = pushed(1);
+        row.snapshot.max_running_requests = 4;
+        row.width = Some(2);
+        for rank in [0, 1] {
+            monitor.apply_pushed_load(&w, rank, &row, asked - interval);
+        }
+        monitor.flush_pushed();
+        assert_eq!(w.max_running_requests(), Some(8));
+        let group = group_keys_for_worker(&w).pop().unwrap();
+        let workers = std::slice::from_ref(&w);
+        let mut open = OpenFetches::new(&monitor);
+        open.ask(&monitor, &group, interval, asked, workers);
+        assert_eq!(open.asked.len(), 1);
+        row.width = Some(width);
+        row.snapshot.max_running_requests = slots;
+        monitor.apply_pushed_load(&w, 0, &row, asked + Duration::from_millis(10));
+        let answer = futures::StreamExt::next(&mut open.answers).await.unwrap();
+        assert!(open.publish(&monitor, w.model_id(), workers, vec![answer]));
+        assert_eq!(w.max_running_requests(), Some(expected));
+
+        // Only an agreed listing releases the old floor. Otherwise a
+        // subsequent narrow push still needs a confirming poll.
+        row.width = Some(1);
+        row.snapshot.max_running_requests = 6;
+        let next = asked + Duration::from_millis(100);
+        monitor.apply_pushed_load(&w, 0, &row, next);
+        monitor.flush_pushed();
+        assert_eq!(monitor.poll_mode_for(&w, next, interval), mode);
+        assert_eq!(
+            w.max_running_requests(),
+            Some(if width == 1 { 6 } else { 8 })
+        );
+    }
 }
 
 #[tokio::test]
 async fn admission_window_a_replayed_rank_cannot_raise_its_limit() {
-    let (monitor, w) = admission_worker();
+    let (monitor, w) = admission_worker(admission_poll(2, 2, 3));
     let t = Instant::now();
     let mut row = pushed(1);
     row.snapshot.max_running_requests = 4;
     monitor.apply_pushed_load(&w, 0, &row, t);
     monitor.flush_pushed();
     row.snapshot.max_running_requests = 16;
+    row.width = Some(2);
     for age in [120, 100] {
         row.age = Duration::from_millis(age);
         monitor.apply_pushed_load(&w, 0, &row, t + Duration::from_millis(100));
         monitor.flush_pushed();
         assert_eq!(w.max_running_requests(), Some(4));
     }
+    // A widthless retry must not inherit the replay's wider claim.
     row.age = Duration::ZERO;
+    row.width = None;
     monitor.apply_pushed_load(&w, 0, &row, t + Duration::from_millis(200));
     monitor.flush_pushed();
     assert_eq!(w.max_running_requests(), Some(16));
@@ -4956,7 +5017,7 @@ async fn admission_window_a_replayed_rank_cannot_raise_its_limit() {
 
 #[tokio::test]
 async fn admission_window_a_late_poll_cannot_reopen_a_retired_rank() {
-    let (monitor, w) = admission_worker();
+    let (monitor, w) = admission_worker(admission_poll(2, 2, 3));
     let previous = Instant::now() - Duration::from_millis(100);
     polled(&monitor, &w, admission_poll(2, 2, 4));
     let answer = PollAnswer::new(

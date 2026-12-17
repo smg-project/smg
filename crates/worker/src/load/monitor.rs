@@ -614,6 +614,16 @@ impl RankCoverage {
         }
     }
 
+    // A gRPC push dates its pressure with a transport margin. Compare
+    // its send time to the poll request without redating that pressure.
+    fn current_push(&self, sampled: Instant) -> bool {
+        self.window_since.is_none_or(|asked| {
+            sampled
+                .checked_add(PUSHED_ONE_WAY_MARGIN)
+                .is_some_and(|sent| sent >= asked)
+        })
+    }
+
     /// Count global rank IDs, including those seen only on a previous poll.
     fn floor(self) -> usize {
         self.expected.max(self.observed.count_ones() as usize)
@@ -623,7 +633,6 @@ impl RankCoverage {
         &self,
         worker: &Arc<dyn Worker>,
         load: &WorkerLoadResponse,
-        interval: Duration,
         file: Option<&PushedFile>,
     ) -> bool {
         if *worker.connection_mode() != ConnectionMode::Grpc
@@ -632,19 +641,16 @@ impl RankCoverage {
         {
             return true;
         }
-        let now = tokio::time::Instant::now().into_std();
-        let now = now.max(load.sampled_at.unwrap_or(now));
-        let interval = group_interval(std::slice::from_ref(worker), interval);
         load.loads.len() >= self.window_width
             && (load.dp_rank_count <= 0 || load.dp_rank_count as usize == load.loads.len())
             && file.is_none_or(PushedFile::current_limits)
             && rank_mask(load).count_ones() as usize == load.loads.len()
             && load.loads.iter().all(|row| {
                 !row.is_placeholder
-                    && row.sampled_at.or(load.sampled_at).is_some_and(|at| {
-                        self.window_since.is_none_or(|start| at >= start)
-                            && now.saturating_duration_since(at) < interval
-                    })
+                    && row
+                        .sampled_at
+                        .or(load.sampled_at)
+                        .is_some_and(|at| self.current_push(at))
             })
     }
 
@@ -853,11 +859,7 @@ impl PushedFile {
             })
     }
 
-    fn take_queued(
-        &mut self,
-        timestamp: &mut Option<String>,
-        interval: Duration,
-    ) -> Option<LoadOutcome> {
+    fn take_queued(&mut self, timestamp: &mut Option<String>) -> Option<LoadOutcome> {
         self.queued = false;
         if self.report.loads.is_empty() {
             return None;
@@ -880,9 +882,7 @@ impl PushedFile {
                 .max(self.pushed_dp_ranks(load.loads.len())),
         )
         .unwrap_or(i32::MAX);
-        let update = self
-            .coverage
-            .allows_window(&self.pusher, &load, interval, Some(self));
+        let update = self.coverage.allows_window(&self.pusher, &load, Some(self));
         Some(LoadOutcome::report(Arc::new(load)).with_window(update))
     }
 
@@ -1027,9 +1027,6 @@ impl RankSample {
     ) {
         self.version = version;
         self.received = Some(received);
-        if self.window_sample.is_none_or(|(time, _)| at > time) {
-            self.window_sample = Some((at, entry.max_running_requests));
-        }
         self.unpublished = true;
         self.verdict_excluded = false;
         let kept = entry.kept;
@@ -1497,11 +1494,24 @@ impl<G: Generation> WorkerMonitor<G> {
             stated.date(&mut report.loads[at], (sampled_at, received_at), version);
             if file.pusher.dp_rank().is_none() {
                 file.coverage.observed |= rank_bit(dp_rank);
-                if let Some(width) = record.dp_rank_count() {
-                    report.loads[at].is_placeholder = width == 0;
-                    if width > 0 {
-                        stated.pushed_width = width as usize;
-                        file.coverage.window_width = file.coverage.window_width.max(width as usize);
+                let width = record.dp_rank_count();
+                if let Some(n) = width {
+                    report.loads[at].is_placeholder = n == 0;
+                }
+                // A rejected advertisement must not survive through either
+                // the per-rank width or the worker's admission floor.
+                let grpc = *file.pusher.connection_mode() == ConnectionMode::Grpc;
+                if !grpc
+                    || (file.coverage.current_push(sampled_at)
+                        && stated
+                            .window_sample
+                            .is_none_or(|(time, _)| sampled_at > time))
+                {
+                    stated.window_sample =
+                        Some((sampled_at, report.loads[at].max_running_requests));
+                    if let Some(n) = width.filter(|&n| n > 0) {
+                        stated.pushed_width = n as usize;
+                        file.coverage.window_width = file.coverage.window_width.max(n as usize);
                     }
                 }
             }
@@ -1612,11 +1622,14 @@ impl<G: Generation> WorkerMonitor<G> {
             return PollMode::Poll;
         };
         // Fresh pushes can name an entirely different frontend. Ask for
-        // membership until a poll reconciles the historical rank IDs.
+        // membership until a poll reconciles the historical rank IDs
+        // or confirms a smaller width after a transient expansion.
         let advertised = file.advertised_pushed_dp_ranks();
         if advertised > 0
             && file.report.loads.len() >= advertised
-            && file.coverage.observed.count_ones() as usize > advertised
+            && (file.coverage.observed.count_ones() as usize > advertised
+                || (*worker.connection_mode() == ConnectionMode::Grpc
+                    && file.coverage.window_width > advertised))
         {
             return PollMode::Fallback;
         }
@@ -1700,7 +1713,7 @@ impl<G: Generation> WorkerMonitor<G> {
                     .unwrap_or_default(),
             };
             window = coverage.window_since.is_none_or(|t| asked >= t)
-                && coverage.allows_window(worker, load, self.interval(), file);
+                && coverage.allows_window(worker, load, file);
             let mut learned = coverage.floor();
             if let Some(file) = file {
                 learned = learned
@@ -1781,6 +1794,7 @@ impl<G: Generation> WorkerMonitor<G> {
         let on_file = file.report.loads.len();
         let listed = load.loads.len();
         let mut pushed = 0;
+        let mut matching_width = true;
         let mut excluded = false;
         file.retain_rows(|row, sample| {
             let rank = &row.dp_rank;
@@ -1820,6 +1834,9 @@ impl<G: Generation> WorkerMonitor<G> {
                     return !leaving;
                 }
             }
+            // The poll still establishes membership when a newer push
+            // replaces a listed row and advertises the same width.
+            matching_width &= sample.pushed_width == width.polled && !row.is_placeholder;
             sample.unpublished = false;
             if let Some(i) = slot {
                 load.loads[i].clone_from(row);
@@ -1864,7 +1881,7 @@ impl<G: Generation> WorkerMonitor<G> {
             };
             let reset_width = !stale_version && (width.complete || departed);
             file.coverage
-                .observe_window(&width, asked, verified && pushed == 0);
+                .observe_window(&width, asked, verified && matching_width);
             file.coverage.observe(&width, ranks, reset_width, remapped);
         }
         let pushed_floor = file.pushed_dp_ranks(retained);
@@ -2257,7 +2274,7 @@ impl<G: Generation> WorkerMonitor<G> {
             .get_mut(worker.url())
             .filter(|f| f.queued && f.pushed_by(worker))?;
         self.unqueue(file);
-        file.take_queued(timestamp, self.interval())
+        file.take_queued(timestamp)
     }
 
     /// A join takes its own queued push under the same lock as the flusher.
@@ -2300,7 +2317,7 @@ impl<G: Generation> WorkerMonitor<G> {
             if file.series_held && !self.load_state.is_current_incarnation(worker) {
                 return true;
             }
-            if let Some(report) = file.take_queued(&mut timestamp, self.interval()) {
+            if let Some(report) = file.take_queued(&mut timestamp) {
                 fresh.push((Arc::clone(worker), report));
             }
             false
