@@ -25,17 +25,17 @@ pub(crate) mod rate_limit;
 const BOOKED: &str = "smg_worker_requests_active";
 /// The tickets an admission holds now.
 const HELD: &str = "smg_policy_admission_held";
-/// Every booking and hold gauge that must read zero once every request ended.
-const ZERO_AT_REST: [&str; 8] = [
+/// Every live booking and hold gauge that must read zero once every request ended.
+const ZERO_AT_REST: [&str; 6] = [
     BOOKED,
     HELD,
     "smg_admission_inflight",
     "smg_admission_queue_depth",
-    "smg_scheduler_inflight",
-    "smg_scheduler_queue_depth",
     "smg_pd_prefill_admission_inflight",
     "smg_pd_prefill_admission_queued",
 ];
+/// Priority-scheduler gauges refreshed on a 5 s sampler tick rather than live.
+const SAMPLED_ZERO_AT_REST: [&str; 2] = ["smg_scheduler_inflight", "smg_scheduler_queue_depth"];
 /// Load-limit use ratio: reads zero at rest for pure `sent.*` dispatch-credit limits.
 const LOAD_LIMIT_USE: &str = "smg_policy_admission_load_limit_use_ratio";
 /// Workers counted by a load limit: zero means stale reports, where use ratio reads 1.
@@ -52,6 +52,9 @@ const HARNESS_ROUTES: [&str; 2] = ["/workers", "/readiness"];
 /// a request the script cut ends at the gateway a moment after the cut, and
 /// is answered and let go of only then.
 const REST_WITHIN: Duration = Duration::from_secs(5);
+/// Wait past one 5 s scheduler sampler tick after live drain before reading
+/// `SAMPLED_ZERO_AT_REST`, so neither a stale zero nor a stale busy sample decides the rule.
+const SCHEDULER_SAMPLE_WAIT: Duration = Duration::from_secs(6);
 /// The pause between two reads of the page.
 const POLL: Duration = Duration::from_millis(50);
 
@@ -90,43 +93,9 @@ pub async fn check(cell: &Loaded, seen: &Seen, bed: &Bed, client: &Client) -> Ve
             (name.as_str(), page)
         })
         .collect();
-    let controller_fallback = match bed
+    let controller = bed
         .controller_name()
-        .filter(|name| rate_limit::needs_controller(&spec) && seen.page(name).is_none())
-    {
-        Some(name) => {
-            let scraped = match bed.metrics_page(Some(name)) {
-                Ok(url) => http::get_text(client, url).await,
-                Err(error) => Err(error),
-            };
-            match scraped {
-                Ok(page) => Some(Ok((
-                    name,
-                    metrics::parse(&page),
-                    seen.started_at
-                        .map_or(seen.duration, |start| start.elapsed()),
-                ))),
-                Err(error) => {
-                    findings.push(format!(
-                        "rate limit: could not read controller `{name}`'s metrics page: {error:#}"
-                    ));
-                    Some(Err(()))
-                }
-            }
-        }
-        None => None,
-    };
-    let controller_page = match (&controller_fallback, bed.controller_name()) {
-        (Some(Ok((name, page, window))), _) => {
-            rate_limit::ControllerPage::Read(name, page, *window)
-        }
-        (Some(Err(())), _) => rate_limit::ControllerPage::Failed,
-        (None, Some(name)) => match seen.page(name) {
-            Some(page) => rate_limit::ControllerPage::Read(name, page, seen.duration),
-            None => rate_limit::ControllerPage::None,
-        },
-        (None, None) => rate_limit::ControllerPage::None,
-    };
+        .map(|name| (name, seen.page(name).unwrap_or(&[])));
     let fill = |text: &str, number: u32| script::fill(text, Some(number), bed);
     findings.extend(rate_limit::check(
         &cell.cell,
@@ -134,7 +103,7 @@ pub async fn check(cell: &Loaded, seen: &Seen, bed: &Bed, client: &Client) -> Ve
         seen,
         &gateways,
         seen.duration,
-        controller_page,
+        controller,
         &fill,
     ));
     let holds: Vec<Series> = holding(&spec).collect();
@@ -148,6 +117,17 @@ pub async fn check(cell: &Loaded, seen: &Seen, bed: &Bed, client: &Client) -> Ve
         )
         .await,
     );
+    if priority_scheduler_enabled(&cell.cell.gateway.args) {
+        findings.extend(
+            settle_after(
+                sleep(SCHEDULER_SAMPLE_WAIT),
+                || sleep(REST_WITHIN),
+                || gateway_pages(bed, client),
+                |pages| scheduler_rules_at_rest(pages),
+            )
+            .await,
+        );
+    }
     findings
 }
 
@@ -249,6 +229,65 @@ async fn settle<T, F: Future<Output = Result<T>>>(
     })
 }
 
+/// Waits for `ready` before polling `read` until `rules` breaks none or
+/// `deadline` runs out.
+async fn settle_after<T, F: Future<Output = Result<T>>, D: Future<Output = ()>>(
+    ready: impl Future<Output = ()>,
+    deadline: impl FnOnce() -> D,
+    read: impl FnMut() -> F,
+    rules: impl Fn(&T) -> Vec<String>,
+) -> Vec<String> {
+    ready.await;
+    settle(deadline(), read, rules).await
+}
+
+fn priority_scheduler_enabled(args: &[String]) -> bool {
+    args.iter().any(|arg| arg == "--priority-scheduler-enabled")
+}
+
+async fn gateway_pages(bed: &Bed, client: &Client) -> Result<Vec<(String, Vec<Sample>)>> {
+    let mut gateways = Vec::new();
+    for name in bed.gateway_names() {
+        let url = bed
+            .metrics_page(Some(&name))
+            .with_context(|| format!("gateway `{name}`'s metrics page"))?;
+        let page = http::get_text(client, url)
+            .await
+            .with_context(|| format!("gateway `{name}`'s metrics page"))?;
+        gateways.push((name, metrics::parse(&page)));
+    }
+    Ok(gateways)
+}
+
+fn scheduler_rules_at_rest(gateways: &[(String, Vec<Sample>)]) -> Vec<String> {
+    let many = gateways.len() > 1;
+    let mut findings = Vec::new();
+    for (name, page) in gateways {
+        for finding in scheduler_nothing_held(page) {
+            if many {
+                findings.push(format!("`{name}`: {finding}"));
+            } else {
+                findings.push(finding);
+            }
+        }
+    }
+    findings
+}
+
+/// Rule "nothing held at rest" for priority-scheduler gauges, sampled every 5 s.
+pub fn scheduler_nothing_held(page: &[Sample]) -> Vec<String> {
+    page.iter()
+        .filter(|sample| SAMPLED_ZERO_AT_REST.contains(&sample.name.as_str()))
+        .filter(|row| row.value != 0.0)
+        .map(|row| {
+            format!(
+                "nothing held at rest: `{}` {:?} reads {} once every request ended",
+                row.name, row.labels, row.value
+            )
+        })
+        .collect()
+}
+
 /// One reading at rest: the bookings the pages must show, then every
 /// gateway's page and the controller's. Each worker's count is read first, so
 /// a request it counted was booked at its gateway before the pages are read.
@@ -267,16 +306,7 @@ async fn at_rest(seen: &Seen, bed: &Bed, client: &Client) -> Result<AtRest> {
             });
         }
     }
-    let mut gateways = Vec::new();
-    for name in bed.gateway_names() {
-        let url = bed
-            .metrics_page(Some(&name))
-            .with_context(|| format!("gateway `{name}`'s metrics page"))?;
-        let page = http::get_text(client, url)
-            .await
-            .with_context(|| format!("gateway `{name}`'s metrics page"))?;
-        gateways.push((name, metrics::parse(&page)));
-    }
+    let gateways = gateway_pages(bed, client).await?;
     let controller = match bed.controller_name() {
         Some(name) => {
             let url = bed
@@ -358,12 +388,12 @@ pub fn nothing_held(page: &[Sample], shown: &[Series]) -> Vec<String> {
 }
 
 /// Pure `sent.*` load limits whose dispatch credit clears at rest: either
-/// `sent.in_flight` alone, or `sent.*` with no `sent_report_delay_ms` on any
-/// profile bound to the admission.
+/// `sent.in_flight` alone, or `sent.*` with neither `sent_report_delay_ms`
+/// nor `sent_ttl_ms` on any profile bound to the admission.
 pub fn credit_limits(spec: &Value) -> Vec<CreditLimit> {
     let mut out = Vec::new();
     for (name, admission) in bound_admissions(spec) {
-        let delayed = has_report_delay(spec, name);
+        let retained = retains_sent_after_end(spec, name);
         let roles = admission["load_limits"].as_object().into_iter().flatten();
         for (role, rules) in roles {
             let rules = rules.as_array().into_iter().flatten();
@@ -377,7 +407,7 @@ pub fn credit_limits(spec: &Value) -> Vec<CreditLimit> {
                 let only_in_flight = metrics
                     .iter()
                     .all(|m| m["name"].as_str() == Some("sent.in_flight"));
-                if all_sent && (only_in_flight || !delayed) {
+                if all_sent && (only_in_flight || !retained) {
                     out.push(CreditLimit {
                         admission: name.to_string(),
                         role: role.clone(),
@@ -427,22 +457,21 @@ pub fn credits_at_rest(credits: &[CreditLimit], page: &[Sample]) -> Vec<String> 
     findings
 }
 
-fn has_report_delay(spec: &Value, admission: &str) -> bool {
+fn retains_sent_after_end(spec: &Value, admission: &str) -> bool {
     let bindings = spec["bindings"].as_array().into_iter().flatten();
     let profiles = &spec["profiles"];
     bindings
         .filter(|binding| binding["admission"].as_str() == Some(admission))
         .flat_map(binding_profiles)
-        .any(|name| !profiles[name]["sent_report_delay_ms"].is_null())
+        .any(|name| {
+            !profiles[name]["sent_report_delay_ms"].is_null()
+                || !profiles[name]["sent_ttl_ms"].is_null()
+        })
 }
 
 fn binding_profiles(binding: &Value) -> Vec<&str> {
     let mut names = Vec::new();
-    for slot in [
-        &binding["profile"],
-        &binding["canary"]["profile"],
-        &binding["shadow"]["profile"],
-    ] {
+    for slot in [&binding["profile"], &binding["canary"]["profile"]] {
         if let Some(name) = slot.as_str() {
             names.push(name);
         } else if let Some(map) = slot.as_object() {

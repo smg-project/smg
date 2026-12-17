@@ -107,9 +107,6 @@ pub struct Seen {
     /// The gateways' names, in the cell's order.
     #[serde(skip)]
     pub gateways: Vec<String>,
-    /// Monotonic instant when the script began running.
-    #[serde(skip)]
-    pub started_at: Option<Instant>,
     /// Elapsed monotonic time from the script's start through the metrics scrapes.
     #[serde(skip)]
     pub duration: Duration,
@@ -133,10 +130,7 @@ pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
     let started = Instant::now();
     let mut open = JoinSet::new();
     let mut own: BTreeMap<&str, u64> = BTreeMap::new();
-    let mut seen = Seen {
-        started_at: Some(started),
-        ..Seen::default()
-    };
+    let mut seen = Seen::default();
     // The count of requests held before a held send, and the requests the
     // send holds: the `until` behind it waits for that count to rise.
     let mut held: Option<(f64, u64)> = None;

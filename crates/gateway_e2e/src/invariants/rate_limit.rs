@@ -2,11 +2,14 @@
 //! per cell from the rate-limit counters over the script's span and from every
 //! sliding window of routed answers' monotonic `[sent_at, ended_at]` intervals.
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use serde_json::Value;
 
-use super::bound_admissions;
+use super::{bound_admissions, counted, CHAT};
 use crate::{
     cell::{Cell, SendStep, Step},
     metrics::{self, Sample},
@@ -23,18 +26,17 @@ const LIMIT_SLACK: f64 = 1.0 + 4096.0 * f64::EPSILON;
 
 type Span = (Duration, Duration);
 
-/// State of the controller's metrics page for a cell's rate-limit check.
-#[derive(Clone, Copy)]
-pub(crate) enum ControllerPage<'a> {
-    None,
-    Read(&'a str, &'a [Sample], Duration),
-    Failed,
-}
-
 #[derive(Default)]
 struct Routed {
     all: Vec<Span>,
     by_tenant: BTreeMap<String, Vec<Span>>,
+}
+
+#[derive(Default)]
+struct ScriptTraffic {
+    combined_tenants: BTreeSet<String>,
+    by_gateway_tenants: BTreeMap<String, BTreeSet<String>>,
+    open_placed: BTreeSet<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -44,12 +46,18 @@ enum Share {
 }
 
 impl Share {
-    fn resolve(self, page: &[Sample]) -> f64 {
+    fn resolve(self, page: &[Sample]) -> Result<f64, String> {
         match self {
-            Self::Fixed(share) => share,
+            Self::Fixed(share) => Ok(share),
             Self::Auto => match metrics::sum(page, HOSTS, &BTreeMap::new()) {
-                Some(hosts) if hosts >= 1.0 => 1.0 / hosts,
-                _ => 1.0,
+                None => Err(format!("rate limit: the page shows no `{HOSTS}` row")),
+                Some(hosts) if !hosts.is_finite() || hosts < 0.0 || hosts.fract() != 0.0 => {
+                    Err(format!(
+                        "rate limit: `{HOSTS}` reads {hosts}, expected a finite nonnegative integer"
+                    ))
+                }
+                Some(0.0) => Ok(1.0),
+                Some(hosts) => Ok(1.0 / hosts),
             },
         }
     }
@@ -78,10 +86,6 @@ struct WindowExcess {
     window: Duration,
 }
 
-pub(crate) fn needs_controller(spec: &Value) -> bool {
-    !policy_rate_limits(spec).is_empty()
-}
-
 /// Maximum requests a policy token bucket can admit inside `window_secs`.
 pub(crate) fn max_admitted(rpm: u64, share: f64, burst_s: u64, window_secs: f64) -> u64 {
     let whole = (rpm as f64) * share * LIMIT_SLACK;
@@ -107,8 +111,8 @@ pub(crate) fn check(
     spec: &Value,
     seen: &Seen,
     gateways: &[(&str, &[Sample])],
-    gateway_window: Duration,
-    controller: ControllerPage<'_>,
+    window: Duration,
+    controller: Option<(&str, &[Sample])>,
     fill: &dyn Fn(&str, u32) -> String,
 ) -> Vec<String> {
     let mut findings = Vec::new();
@@ -118,13 +122,15 @@ pub(crate) fn check(
         return findings;
     }
     let tenant_hdr = trusted_tenant_header(&cell.gateway.args);
+    let traffic = script_traffic(cell, tenant_hdr, fill);
     let (combined, by_gateway) = routed_intervals(cell, seen, tenant_hdr, fill);
     for limit in &policy_limits {
         check_policy_limit(
             limit,
             gateways,
-            gateway_window,
+            window,
             controller,
+            &traffic,
             &combined,
             &by_gateway,
             &mut findings,
@@ -142,11 +148,13 @@ pub(crate) fn check(
             let routed = by_gateway
                 .get(gw_name)
                 .map_or(&[][..], |entry| entry.all.as_slice());
-            let placed_here = !routed.is_empty() || (!many && any_placed);
+            let placed_here = !routed.is_empty()
+                || traffic.open_placed.contains(gw_name)
+                || (!many && any_placed);
             check_gateway_limit(
                 gw,
                 gw_page,
-                gateway_window,
+                window,
                 placed_here,
                 routed,
                 &prefix,
@@ -250,11 +258,16 @@ fn worst_window(intervals: &[Span], allowed: impl Fn(f64) -> u64) -> Option<Wind
     worst
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "checks policy counters and sliding windows across gateways and controller"
+)]
 fn check_policy_limit(
     limit: &PolicyRateLimit,
     gateways: &[(&str, &[Sample])],
-    gateway_window: Duration,
-    controller: ControllerPage<'_>,
+    window: Duration,
+    controller: Option<(&str, &[Sample])>,
+    traffic: &ScriptTraffic,
     combined: &Routed,
     by_gateway: &BTreeMap<String, Routed>,
     findings: &mut Vec<String>,
@@ -267,64 +280,111 @@ fn check_policy_limit(
             String::new()
         }
     };
+    let empty = Routed::default();
+    let gw_tenants = |name: &str| {
+        traffic
+            .by_gateway_tenants
+            .get(name)
+            .map_or(0, BTreeSet::len) as u64
+    };
     match controller {
-        ControllerPage::Failed => {}
-        ControllerPage::Read(ctl_name, ctl_page, ctl_window) => {
+        Some((ctl_name, ctl_page)) => {
             let ctl_prefix = format!("`{ctl_name}`: ");
             check_policy_metric(
                 limit,
                 ctl_page,
-                1.0,
-                ctl_window,
+                Some(1.0),
+                window,
+                traffic.combined_tenants.len() as u64,
                 true,
                 &ctl_prefix,
                 findings,
             );
-            let mut single_decider = true;
+            let mut all_gw_zero = true;
+            let mut gw_resolved = Vec::with_capacity(gateways.len());
             for &(gw_name, gw_page) in gateways {
-                let gw_share = limit.share.resolve(gw_page);
                 let prefix = gw_prefix(gw_name);
+                let gw_share = match limit.share.resolve(gw_page) {
+                    Ok(share) => Some(share),
+                    Err(err) => {
+                        push_unique(findings, format!("{prefix}{err}"));
+                        None
+                    }
+                };
                 check_policy_metric(
                     limit,
                     gw_page,
                     gw_share,
-                    gateway_window,
+                    window,
+                    gw_tenants(gw_name),
                     false,
                     &prefix,
                     findings,
                 );
-                if rate_limit_metric(gw_page, &limit.admission, limit.index, "passed")
-                    .unwrap_or(0.0)
-                    != 0.0
-                {
-                    single_decider = false;
+                if !reported_zero_admissions(gw_page, limit) {
+                    all_gw_zero = false;
+                }
+                gw_resolved.push((gw_name, gw_page, gw_share, prefix));
+            }
+            if limit.all_bindings {
+                if all_gw_zero {
+                    check_policy_windows(limit, ctl_page, 1.0, combined, "", findings);
+                } else if reported_zero_admissions(ctl_page, limit) {
+                    for (gw_name, gw_page, gw_share, prefix) in gw_resolved {
+                        if let Some(share) = gw_share {
+                            let routed = by_gateway.get(gw_name).unwrap_or(&empty);
+                            check_policy_windows(limit, gw_page, share, routed, &prefix, findings);
+                        }
+                    }
                 }
             }
-            if limit.all_bindings && single_decider {
-                check_policy_windows(limit, ctl_page, 1.0, combined, "", findings);
-            }
         }
-        ControllerPage::None => {
-            let empty = Routed::default();
+        None => {
             for &(gw_name, gw_page) in gateways {
-                let gw_share = limit.share.resolve(gw_page);
                 let prefix = gw_prefix(gw_name);
+                let gw_share = match limit.share.resolve(gw_page) {
+                    Ok(share) => Some(share),
+                    Err(err) => {
+                        push_unique(findings, format!("{prefix}{err}"));
+                        None
+                    }
+                };
                 check_policy_metric(
                     limit,
                     gw_page,
                     gw_share,
-                    gateway_window,
+                    window,
+                    gw_tenants(gw_name),
                     true,
                     &prefix,
                     findings,
                 );
                 if limit.all_bindings {
-                    let routed = by_gateway.get(gw_name).unwrap_or(&empty);
-                    check_policy_windows(limit, gw_page, gw_share, routed, &prefix, findings);
+                    if let Some(share) = gw_share {
+                        let routed = by_gateway.get(gw_name).unwrap_or(&empty);
+                        check_policy_windows(limit, gw_page, share, routed, &prefix, findings);
+                    }
                 }
             }
         }
     }
+}
+
+fn push_unique(findings: &mut Vec<String>, message: String) {
+    if !findings.contains(&message) {
+        findings.push(message);
+    }
+}
+
+fn has_uncounted(page: &[Sample], limit: &PolicyRateLimit) -> bool {
+    ["no-tenant", "past-bound"].into_iter().any(|result| {
+        rate_limit_metric(page, &limit.admission, limit.index, result).is_some_and(|v| v != 0.0)
+    })
+}
+
+fn reported_zero_admissions(page: &[Sample], limit: &PolicyRateLimit) -> bool {
+    rate_limit_metric(page, &limit.admission, limit.index, "passed") == Some(0.0)
+        && !has_uncounted(page, limit)
 }
 
 fn check_policy_windows(
@@ -350,10 +410,7 @@ fn check_policy_windows(
         }
         return;
     }
-    let uncounted = ["no-tenant", "past-bound"].into_iter().any(|result| {
-        rate_limit_metric(deciding_page, &limit.admission, limit.index, result).unwrap_or(0.0) > 0.0
-    });
-    if uncounted {
+    if has_uncounted(deciding_page, limit) {
         return;
     }
     for (tenant, intervals) in &routed.by_tenant {
@@ -371,15 +428,31 @@ fn check_policy_windows(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "verifies one rate-limit counter row with its share, window and tenant bound"
+)]
 fn check_policy_metric(
     limit: &PolicyRateLimit,
     page: &[Sample],
-    share: f64,
+    share: Option<f64>,
     window: Duration,
+    tenants: u64,
     required: bool,
     prefix: &str,
     findings: &mut Vec<String>,
 ) {
+    for result in ["no-tenant", "past-bound"] {
+        if let Some(count) = rate_limit_metric(page, &limit.admission, limit.index, result) {
+            if !count.is_finite() {
+                findings.push(format!(
+                    "{prefix}rate limit: admission `{}` rate_limit `{}` {result} {count}, which \
+                     is not finite",
+                    limit.admission, limit.index
+                ));
+            }
+        }
+    }
     let Some(passed) = rate_limit_metric(page, &limit.admission, limit.index, "passed") else {
         if required {
             findings.push(format!(
@@ -398,18 +471,33 @@ fn check_policy_metric(
         ));
         return;
     }
-    if !limit.shared {
+    let Some(share) = share else {
         return;
-    }
-    let allowed = max_admitted(limit.rpm, share, limit.burst_s, window.as_secs_f64());
+    };
+    let per_bucket = max_admitted(limit.rpm, share, limit.burst_s, window.as_secs_f64());
+    let allowed = if limit.shared {
+        per_bucket
+    } else {
+        per_bucket.saturating_mul(tenants)
+    };
     if passed > allowed as f64 {
-        findings.push(format!(
-            "{prefix}rate limit: admission `{}` rate_limit `{}` passed {passed} over {:.3} s, \
-             above the limit's {allowed}",
-            limit.admission,
-            limit.index,
-            window.as_secs_f64()
-        ));
+        if limit.shared {
+            findings.push(format!(
+                "{prefix}rate limit: admission `{}` rate_limit `{}` passed {passed} over {:.3} s, \
+                 above the limit's {allowed}",
+                limit.admission,
+                limit.index,
+                window.as_secs_f64()
+            ));
+        } else {
+            findings.push(format!(
+                "{prefix}rate limit: admission `{}` rate_limit `{}` passed {passed} over {:.3} s \
+                 across at most {tenants} tenant(s), above the limit's {allowed}",
+                limit.admission,
+                limit.index,
+                window.as_secs_f64()
+            ));
+        }
     }
 }
 
@@ -468,6 +556,50 @@ fn rate_limit_metric(page: &[Sample], admission: &str, index: usize, result: &st
         ("result".to_string(), result.to_string()),
     ]);
     metrics::sum(page, RATE_LIMIT_REQUESTS, &labels)
+}
+
+fn script_traffic(
+    cell: &Cell,
+    tenant_hdr: Option<&str>,
+    fill: &dyn Fn(&str, u32) -> String,
+) -> ScriptTraffic {
+    let gateways = cell.gateway_names();
+    let default = gateways.first().map(String::as_str);
+    let mut traffic = ScriptTraffic::default();
+    for step in &cell.script {
+        let Step::Send(send) = step else { continue };
+        if send.to.is_some() || send.count == 0 {
+            continue;
+        }
+        let via = send.via.as_ref().and_then(Option::as_deref).or(default);
+        if send.open && !send.held {
+            if let Some(via) = via {
+                traffic.open_placed.insert(via.to_string());
+            }
+        }
+        if !counted(send.path.as_deref().unwrap_or(CHAT)) {
+            continue;
+        }
+        let varies = tenant_hdr.is_some_and(|header| {
+            send.headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(header))
+                .is_some_and(|(_, raw)| raw.contains("${"))
+        });
+        let iterations = if varies { send.count } else { 1 };
+        for number in 0..iterations {
+            let tenant = request_tenant(send, number, tenant_hdr, fill);
+            traffic.combined_tenants.insert(tenant.clone());
+            if let Some(via) = via {
+                traffic
+                    .by_gateway_tenants
+                    .entry(via.to_string())
+                    .or_default()
+                    .insert(tenant);
+            }
+        }
+    }
+    traffic
 }
 
 fn routed_intervals(
