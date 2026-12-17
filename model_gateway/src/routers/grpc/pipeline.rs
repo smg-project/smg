@@ -27,6 +27,7 @@ use openai_protocol::{
     embedding::EmbeddingRequest,
     generate::{GenerateRequest, GenerateResponse},
     messages::CreateMessageRequest,
+    profile::ProviderProfile,
 };
 use smg_external_router::header_utils::insert_routed_worker_id;
 use smg_grand_central::tracking::Placed;
@@ -1094,6 +1095,33 @@ impl RequestPipeline {
         retry_config: Option<&RetryConfig>,
         stream_start: Option<StreamStartupSender>,
     ) -> Response {
+        self.execute_chat_with_provider(
+            request,
+            headers,
+            model_id,
+            components,
+            tenant_request_meta,
+            rate_limit_cell,
+            retry_config,
+            stream_start,
+            None,
+        )
+        .await
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) async fn execute_chat_with_provider(
+        &self,
+        request: Arc<ChatCompletionRequest>,
+        headers: Option<http::HeaderMap>,
+        model_id: String,
+        components: Arc<SharedComponents>,
+        tenant_request_meta: Option<TenantRequestMeta>,
+        rate_limit_cell: Option<Arc<RateLimitCell>>,
+        retry_config: Option<&RetryConfig>,
+        stream_start: Option<StreamStartupSender>,
+        provider: Option<ProviderProfile>,
+    ) -> Response {
         const ENDPOINT: &str = metrics_labels::ENDPOINT_CHAT;
         let run = {
             let mut ctx = Box::new(RequestContext::for_chat(
@@ -1101,6 +1129,7 @@ impl RequestPipeline {
             ));
             ctx.input.tenant_request_meta = tenant_request_meta;
             ctx.input.rate_limit_cell = rate_limit_cell;
+            ctx.state.provider = provider;
             self.run_signalling(ctx, Some(ENDPOINT), retry_config, stream_start)
         };
         match run.await {
@@ -1506,6 +1535,7 @@ impl RequestPipeline {
         model_id: String,
         components: Arc<SharedComponents>,
         tenant_request_meta: Option<TenantRequestMeta>,
+        provider: Option<ProviderProfile>,
     ) -> Result<(ChatCompletionResponse, Option<IssuedHeader>), Response> {
         let rate_limit_cell = Arc::new(RateLimitCell::new());
         let run = {
@@ -1514,6 +1544,7 @@ impl RequestPipeline {
             ));
             ctx.input.tenant_request_meta = tenant_request_meta.as_ref().map(iteration_charge);
             ctx.input.rate_limit_cell = Some(rate_limit_cell.clone());
+            ctx.state.provider = provider;
             self.run(ctx, None, None)
         };
         let run = processor::SCORE_LAYOUT.scope(Default::default(), run);

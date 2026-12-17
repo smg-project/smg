@@ -5054,7 +5054,9 @@ fn validate_responses_cross_parameters(request: &ResponsesRequest) -> Result<(),
     // `ultra` is a provider extension (DeepSeek aliases it to `max`), not an
     // OpenAI or Z.ai Responses tier.
     if let Some(effort) = request.reasoning.as_ref().and_then(|r| r.effort) {
-        if !ProviderProfile::for_model(&request.model).allows_responses_reasoning_effort(effort) {
+        if !ProviderProfile::for_responses_validation(&request.model)
+            .allows_responses_reasoning_effort(effort)
+        {
             return Err(invalid_at(
                 "reasoning.effort",
                 "reasoning_effort_not_allowed",

@@ -169,7 +169,12 @@ pub(crate) async fn prepare_chat_like(
         // the render that reads it (the thinking the prompt is rendered with);
         // the stages after this one read it from the state (the output
         // budget, the constraint's tool-call reading, the response spec).
-        let provider = ProviderProfile::for_model(&request.model);
+        // Responses requests carry their resolved profile in `ctx.state.provider`
+        // so overlapping aliases cannot downgrade it here.
+        let provider = ctx
+            .state
+            .provider
+            .unwrap_or_else(|| ProviderProfile::for_model(&request.model));
         ctx.state.provider = Some(provider);
 
         // Step 1: Process messages and apply chat template (a render long

@@ -2759,6 +2759,92 @@ async fn route_responses_rejects_ultra_effort_for_card_only_zai_alias() {
     assert_eq!(err["error"]["param"], "reasoning.effort", "{err}");
 }
 
+#[tokio::test]
+async fn route_responses_carries_resolved_deepseek_profile_into_grpc_prompt_rendering() {
+    use openai_protocol::profile::ProviderProfile;
+
+    let model = "grpc-ultra-test/deepseek-v4-pro";
+    let local = "grpc-ultra-test/local";
+    // Register `local=MiniMax-M3` before `deepseek-v4-pro=local` so
+    // `ProviderProfile::for_model(model)` returns MiniMax, whose filter drops
+    // `ultra` (causing templates that default unset effort to fall back to
+    // `high`). A real worker serving `model` must keep DeepSeek's profile.
+    ProviderProfile::register_model_aliases([
+        (local, "grpc-ultra-test/MiniMax-M3"),
+        (model, local),
+    ]);
+    assert_eq!(ProviderProfile::for_model(model), ProviderProfile::Minimax);
+
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    // Mirrors DeepSeek V4's template contract: `ultra` maps to `max`, and an
+    // unset effort (dropped by MiniMax) defaults to `high`. Space-separated so
+    // `MockTokenizer` encodes the rendered effort token into `input_ids`.
+    const EFFORT_TEMPLATE: &str = "{%- if reasoning_effort == 'ultra' or reasoning_effort == 'max' -%}effort=max{%- else -%}effort={{ reasoning_effort | default('high') }}{%- endif %} {% for m in messages %}{{ m.content }}{% endfor %}";
+    let tokenizer: Arc<dyn llm_tokenizer::traits::Tokenizer> = Arc::new(
+        llm_tokenizer::mock::MockTokenizer::new()
+            .with_chat_template(EFFORT_TEMPLATE)
+            .expect("chat template")
+            .with_tokens(&[
+                ("effort=max", 101),
+                ("effort=high", 102),
+                ("hi", 103),
+                ("Hello", 11),
+            ]),
+    );
+    ctx.tokenizer_registry
+        .load(model, model, "mock", || async move { Ok(tokenizer) })
+        .await
+        .expect("register tokenizer");
+
+    let seen = Arc::new(std::sync::Mutex::new(None));
+    let port = spawn_recording_engine(Arc::clone(&seen), None).await;
+    register_worker(
+        &ctx,
+        &format!("grpc://127.0.0.1:{port}"),
+        WorkerType::Regular,
+        ModelCard::new(model),
+    );
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+    let tenant_meta = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+
+    for stream in [false, true] {
+        *seen.lock().expect("clear recorded request") = None;
+        let body: ResponsesRequest = serde_json::from_value(json!({
+            "model": model,
+            "input": "hi",
+            "stream": stream,
+            "reasoning": { "effort": "ultra" }
+        }))
+        .expect("responses request");
+        let response = router
+            .route_responses(None, &tenant_meta, body, model)
+            .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "stream={stream} responses request should succeed"
+        );
+        // Drain body so streaming execution completes and records the request.
+        let _ = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("response body");
+        let recorded = seen
+            .lock()
+            .expect("recorded request")
+            .clone()
+            .expect("engine must receive GenerateRequest");
+        let input_ids = recorded
+            .tokenized
+            .as_ref()
+            .map(|t| t.input_ids.as_slice())
+            .unwrap_or(&[]);
+        assert!(
+            input_ids.contains(&101) && !input_ids.contains(&102),
+            "stream={stream}: resolved DeepSeek profile must render ultra as effort=max (token 101), not MiniMax fallback effort=high (token 102); got input_ids={input_ids:?}"
+        );
+    }
+}
+
 /// The router is built at start-up, outside any request: the storage context
 /// its Responses contexts store is `None` by construction, not a read of
 /// whatever task-local happens to cover the constructor. Every Responses

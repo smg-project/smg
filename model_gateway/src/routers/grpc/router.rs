@@ -14,6 +14,7 @@ use openai_protocol::{
         CountMessageTokensRequest, CountMessageTokensResponse, CreateMessageRequest, Message,
         MessageDelta, MessageDeltaUsage, MessageStreamEvent, StopReason, ToolChoice, Usage,
     },
+    profile::ProviderProfile,
     responses::ResponsesRequest,
     transcription::{AudioFile, TranscriptionRequest},
     UNKNOWN_MODEL_ID,
@@ -457,6 +458,8 @@ impl GrpcRouter {
 
         let canonical_model_id =
             canonicalize_responses_request(&self.worker_registry, &mut body, model_id);
+        let resolved_provider =
+            ProviderProfile::for_resolved_model(canonical_model_id.as_ref(), model_id);
         if let Some(error_response) =
             reject_unsupported_responses_effort(canonical_model_id.as_ref(), model_id, &body)
         {
@@ -473,6 +476,7 @@ impl GrpcRouter {
                 let request_context = smg_data_connector::current_request_context();
                 let ctx = ResponsesContext {
                     request_context,
+                    resolved_provider: Some(resolved_provider),
                     ..responses_context.clone()
                 };
                 return self
@@ -487,6 +491,7 @@ impl GrpcRouter {
         // task-local is gone.
         let ctx = ResponsesContext {
             request_context: smg_data_connector::current_request_context(),
+            resolved_provider: Some(resolved_provider),
             ..responses_context.clone()
         };
         responses::route_responses(

@@ -103,6 +103,7 @@ async fn execute_without_mcp(
             params.model_id,
             ctx.components.clone(),
             Some(params.tenant_request_meta),
+            ctx.resolved_provider,
         )
         .await?;
 
@@ -198,6 +199,7 @@ pub(super) async fn execute_tool_loop(
             params.model_id.clone(),
             ctx.components.clone(),
             Some(params.tenant_request_meta.clone()),
+            ctx.resolved_provider,
         );
         let (chat_response, issued) = match turn_entered {
             Some(entered) => entered.scope(generation).await,

@@ -2520,6 +2520,47 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn responses_ultra_effort_accepts_overlapping_deepseek_aliases_in_both_orders() {
+        use crate::profile::ProviderProfile;
+
+        let local_a = "validated-ultra-test/order-a-local";
+        let fast_a = "validated-ultra-test/order-a-fast";
+        ProviderProfile::register_model_aliases([
+            (local_a, "zai-org/GLM-5.3"),
+            ("validated-ultra-test/a/deepseek-v4-pro", local_a),
+            (fast_a, local_a),
+        ]);
+
+        let local_b = "validated-ultra-test/order-b-local";
+        let fast_b = "validated-ultra-test/order-b-fast";
+        ProviderProfile::register_model_aliases([
+            ("validated-ultra-test/b/deepseek-v4-pro", local_b),
+            (fast_b, local_b),
+            (local_b, "zai-org/GLM-5.3"),
+        ]);
+
+        for model in [fast_a, local_a, fast_b, local_b] {
+            let body = serde_json::json!({
+                "model": model,
+                "input": "hello",
+                "reasoning": { "effort": "ultra" }
+            })
+            .to_string();
+            let req = Request::builder()
+                .method("POST")
+                .uri("/")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap();
+            let extracted = ValidatedJson::<ResponsesRequest>::from_request(req, &()).await;
+            assert!(
+                extracted.is_ok(),
+                "{model} with ultra effort must pass ValidatedJson in both alias orders"
+            );
+        }
+    }
+
     /// A rule checked across fields names its field, which the envelope
     /// reports as `param`; a rule over the whole request that names none
     /// keeps `param` null; neither prints the key the validator crate files

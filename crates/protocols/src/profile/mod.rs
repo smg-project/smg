@@ -32,13 +32,13 @@ use crate::{
     responses::{ReasoningEffort, ResponsesRequest},
 };
 
-/// What the configured model aliases record. An alias is resolved into the
-/// request's model id before the response side reads it, so the served name
-/// has to select the profile its vendor-named alias does, or a request that
-/// entered under the vendor name loses the profile half-way; and a profile's
-/// reading of a version from the model name (Kimi K3, the Z.ai GLM-5.3
-/// series) goes through the same record ([`served_under`]), so a request
-/// under an opaque alias of a versioned model is read as that model.
+/// What the configured model aliases record for a name. An alias is resolved
+/// into the request's model id before the response side reads it, so the
+/// served name has to select the profile its vendor-named alias does, or a
+/// request that entered under the vendor name loses the profile half-way; and
+/// a profile's reading of a version from the model name (Kimi K3, the Z.ai
+/// GLM-5.3 series) goes through the same record ([`served_under`]), so a
+/// request under an opaque alias of a versioned model is read as that model.
 enum Registered {
     /// A configured alias: the served model id it resolves to, that model's
     /// profile, recorded so a request under the alias finds it in one step,
@@ -64,12 +64,14 @@ enum Registered {
     },
 }
 
-/// The registered alias table plus a side index of canonical served-model
-/// contracts. Keeping `entries` unchanged preserves existing [`ProviderProfile::for_model`]
-/// and [`served_under`] semantics, while `canonical_contracts` ensures
-/// [`ProviderProfile::for_canonical_model`] does not lose a served model's
-/// vendor contract when an alias of the same name overwrites its entry in
-/// `entries`.
+/// The registered names ([`Registered`]), which [`ProviderProfile::for_model`]
+/// and [`served_under`] read, and beside them the vendor contract each served
+/// model took from its vendor-named aliases. A served model id that is also
+/// configured as an alias loses its `Contract` entry to that alias in
+/// `entries`; `canonical_contracts` keeps the contract for
+/// [`ProviderProfile::for_canonical_model`] and
+/// [`ProviderProfile::for_responses_validation`], which judge the canonical
+/// served model without letting an overlapping alias mask it.
 #[derive(Default)]
 struct AliasRegistry {
     entries: HashMap<String, Registered>,
@@ -191,6 +193,30 @@ impl ProviderProfile {
                 }
             });
         registered.unwrap_or_else(|| Self::from_model_segments(model))
+    }
+
+    /// Provider profile used at Responses body-validation time, before the
+    /// router resolves `model` against registered workers. Consults preserved
+    /// canonical contracts for `model` and for its alias target so an
+    /// overlapping alias of the same name cannot mask a served model's vendor
+    /// contract in either registration order; otherwise matches
+    /// [`Self::for_model`].
+    pub fn for_responses_validation(model: &str) -> Self {
+        let reg = registry().read().unwrap_or_else(|e| e.into_inner());
+        if let Some(&contract) = reg.canonical_contracts.get(model) {
+            return contract;
+        }
+        match reg.entries.get(model) {
+            Some(Registered::Alias {
+                served, profile, ..
+            }) => reg
+                .canonical_contracts
+                .get(served.as_ref())
+                .copied()
+                .unwrap_or(*profile),
+            Some(Registered::Contract { profile, .. }) => *profile,
+            None => Self::from_model_segments(model),
+        }
     }
 
     /// Provider profile for a canonical model id after worker-registry alias
@@ -1575,10 +1601,43 @@ mod tests {
             served_under(overlap_local, |name| name.contains("GLM-5.3")),
             "served_under keeps reading the alias target when an alias overwrites a contract entry"
         );
+        // An alias of the overlapping name is read as that name, not through
+        // the contract its own alias overwrote (`glm-5.3=slot`, `fast=slot`,
+        // `slot=glm-5.2` must not give `fast` GLM-5.3's rules).
+        assert!(
+            served_under(overlap_fast, |name| name == overlap_local),
+            "an alias of an overwritten contract is read as its served name"
+        );
+        assert_eq!(
+            ProviderProfile::for_responses_validation(overlap_fast),
+            ProviderProfile::DeepSeek,
+            "Responses validation must see the alias target's preserved canonical DeepSeek contract"
+        );
+        assert_eq!(
+            ProviderProfile::for_responses_validation(overlap_local),
+            ProviderProfile::DeepSeek,
+            "Responses validation must see a shadowed canonical model's DeepSeek contract"
+        );
 
-        // Chained alias where the target is an opaque non-vendor model keeps
-        // existing `for_model` behavior (the alias entry overwrites the
-        // intermediate contract rather than leaving `for_model` split).
+        // Reverse registration order: vendor alias before overlapping alias.
+        let rev_local = "resolved-model-test/rev-overlap-local";
+        let rev_fast = "resolved-model-test/rev-overlap-fast";
+        ProviderProfile::register_model_aliases([
+            ("resolved-model-test/rev/deepseek-v4-pro", rev_local),
+            (rev_fast, rev_local),
+            (rev_local, "zai-org/GLM-5.3"),
+        ]);
+        assert_eq!(
+            ProviderProfile::for_responses_validation(rev_fast),
+            ProviderProfile::DeepSeek,
+            "Responses validation must see DeepSeek in reverse alias registration order too"
+        );
+
+        // A chained alias whose target is an opaque non-vendor model: the
+        // second pass reads `entries`, where `chain_local`'s own alias has
+        // already overwritten the contract `chain_kimi` gave it, so both names
+        // read Generic. Registered the other way round, `chain_kimi` records
+        // Kimi before the overwrite; the configured order comes from a `HashMap`.
         let chain_local = "resolved-model-test/chain-local";
         let chain_other = "resolved-model-test/chain-other";
         let chain_kimi = "resolved-model-test/kimi-k3";

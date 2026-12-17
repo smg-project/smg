@@ -108,7 +108,7 @@ pub(super) async fn convert_chat_stream_to_responses_stream(
     let reservation = Arc::new(RateLimitCell::new());
     let chat_response = ctx
         .pipeline
-        .execute_chat(
+        .execute_chat_with_provider(
             chat_request,
             params.headers,
             params.model_id,
@@ -118,6 +118,7 @@ pub(super) async fn convert_chat_stream_to_responses_stream(
             None,
             // Check status before forwarding, so no startup barrier is needed.
             None,
+            ctx.resolved_provider,
         )
         .await;
 
@@ -946,7 +947,7 @@ async fn execute_tool_loop_streaming_internal(
         let startup_pending = startup.is_some();
         let reservation = Arc::new(RateLimitCell::new());
         let chat_request = Arc::new(chat_request);
-        let generation = ctx.pipeline.execute_chat(
+        let generation = ctx.pipeline.execute_chat_with_provider(
             Arc::clone(&chat_request),
             params.headers.clone(),
             params.model_id.clone(),
@@ -956,6 +957,7 @@ async fn execute_tool_loop_streaming_internal(
             // Tool-loop iterations are not retried.
             None,
             startup.take(),
+            ctx.resolved_provider,
         );
         let response = match turn_entered {
             Some(entered) => entered.scope(generation).await,
