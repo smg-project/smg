@@ -853,8 +853,8 @@ impl NameClaim {
         Self::confirm(own, member, socket, under, pods);
     }
 
-    /// Gives the promoted namesake `name` at `socket` the provisional claims of its
-    /// discovery there marked at or after `since`.
+    /// Gives the promoted namesake `name` at `socket` its discovery's provisional claims there
+    /// confirmed at or after `since`, and unties the rest from `name` so no later one ends them.
     fn adopt(own: &mut NodeState, name: &str, socket: &str, since: u64) {
         let adopted: Vec<String> = Self::each(own)
             .filter(|(_, claim)| {
@@ -874,6 +874,7 @@ impl NameClaim {
                 vec![name.to_owned()],
             );
         }
+        Self::expire_provisional(own, socket, name, &[]);
     }
 
     /// Gives the pod `name` returning to `socket` only the provisional claims bound for
@@ -975,8 +976,9 @@ impl NameClaim {
     }
 
     /// Leaves the claims the ended pod `name` was only credited with, and provisional ones
-    /// bound while its sight `ended_gen` was away, detached with a fresh mark so a waiting
-    /// namesake takes them while a replacement UID or earlier detached claims do not.
+    /// bound while its sight `ended_gen` was away, detached under the mark of their last
+    /// confirmation: a waiting namesake takes those confirmed after it was queued, a
+    /// replacement UID none.
     fn unfollow(own: &mut NodeState, name: &str, ended_gen: Option<u64>) {
         let affected: Vec<(String, Self)> = Self::each(own)
             .filter(|(_, claim)| {
@@ -1004,7 +1006,6 @@ impl NameClaim {
                 if !seen {
                     claim.under.push((name.to_owned(), 0));
                 }
-                claim.mark = next_claim_mark();
             }
             claim.write(own, &member);
         }
@@ -2127,10 +2128,10 @@ impl MemberTable {
         });
     }
 
-    /// Current monotonic claim mark; a waiting pod captures it when queued so deferred
-    /// adoption skips claims detached before it waited.
+    /// Takes a claim mark of its own, after every claim confirmed before it; a waiting pod
+    /// takes one when queued so deferred adoption skips claims confirmed before it waited.
     pub fn claim_mark() -> u64 {
-        NEXT_CLAIM_MARK.load(Ordering::Relaxed)
+        next_claim_mark()
     }
 
     /// Writes the pod `name` gone, where the rule lets it.
