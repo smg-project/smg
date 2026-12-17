@@ -4180,7 +4180,9 @@ impl RouterTrait for PDRouter {
             headers,
             Some(tenant_meta),
             tenant_meta,
-            super::chat_for_upstream(Arc::unwrap_or_clone(body)),
+            super::chat_for_upstream(Arc::unwrap_or_clone(body), |model| {
+                self.worker_registry.resolve_model_alias(model)
+            }),
             model_id,
         )
         .await
@@ -4435,7 +4437,9 @@ impl RouterTrait for PDRouter {
         if let Err(response) = lower_responses_request_for_local_backend(&mut body) {
             return response;
         }
-        let body = super::responses_for_upstream(body);
+        let body = super::responses_for_upstream(body, |model| {
+            self.worker_registry.resolve_model_alias(model)
+        });
         self.route_pd(headers, Some(tenant_meta), tenant_meta, body, model_id)
             .await
     }
@@ -6551,6 +6555,50 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// A Responses request under a name that only the workers' model card
+    /// declares reaches both sides with DeepSeek's effort alias read as the
+    /// level its server knows, as under the model's own name.
+    #[tokio::test]
+    async fn responses_under_a_card_alias_send_deepseek_effort_levels() {
+        let (prefill_url, prefill_seen) = spawn_recording_stub("{}").await;
+        let (decode_url, decode_seen) = spawn_recording_stub("{}").await;
+        let router = create_test_pd_router();
+        for (url, worker_type) in [
+            (prefill_url, WorkerType::Prefill),
+            (decode_url, WorkerType::Decode),
+        ] {
+            let worker = BasicWorkerBuilder::new(url)
+                .worker_type(worker_type)
+                .model(ModelCard::new("deepseek-ai/DeepSeek-V4.1-Flash-1214").with_alias("fast"))
+                .build();
+            worker.set_status(openai_protocol::worker::WorkerStatus::Ready);
+            router.worker_registry.register(Arc::new(worker)).unwrap();
+        }
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+
+        let responses: ResponsesRequest = serde_json::from_value(json!({
+            "model": "fast",
+            "input": "hi",
+            "reasoning": { "effort": "ultra" },
+        }))
+        .expect("valid responses request");
+        let response = router
+            .route_responses(None, &tenant, responses, "fast")
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        for seen in [&prefill_seen, &decode_seen] {
+            let seen = seen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let [(path, body)] = seen.as_slice() else {
+                panic!("one request per side, got {}", seen.len());
+            };
+            assert_eq!(path, "/v1/responses");
+            assert_eq!(body["reasoning"]["effort"], "max", "{path}");
         }
     }
 

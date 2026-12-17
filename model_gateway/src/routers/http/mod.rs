@@ -13,6 +13,8 @@ pub(crate) mod tenant_rate_limit;
 pub(crate) mod test_support;
 pub(crate) mod usage;
 
+use std::sync::Arc;
+
 use axum::response::Response;
 use openai_protocol::{
     chat::ChatCompletionRequest, profile::ProviderProfile, responses::ResponsesRequest,
@@ -28,19 +30,42 @@ use crate::routers::error;
 /// `xhigh` and `ultra` efforts) goes out as the level it reads, because an
 /// upstream that renders with the model's own encoder knows only the levels;
 /// a chat-template kwarg goes out as sent. This is applied once, where the
-/// request is committed to an HTTP upstream. The profile is the one request
-/// validation selected, from the model the client asked for.
-pub(crate) fn chat_for_upstream(mut body: ChatCompletionRequest) -> ChatCompletionRequest {
-    ProviderProfile::for_model(&body.model).normalize_chat_for_upstream(&mut body);
+/// request is committed to an HTTP upstream, under [`upstream_profile`].
+pub(crate) fn chat_for_upstream(
+    mut body: ChatCompletionRequest,
+    served: impl FnOnce(&str) -> Option<Arc<str>>,
+) -> ChatCompletionRequest {
+    upstream_profile(&body.model, served).normalize_chat_for_upstream(&mut body);
     body
 }
 
 /// The Responses request as the upstream reads it, mirroring
 /// [`chat_for_upstream`]: DeepSeek's effort aliases go out as their canonical
 /// levels for both HTTP routers.
-pub(crate) fn responses_for_upstream(mut body: ResponsesRequest) -> ResponsesRequest {
-    ProviderProfile::for_model(&body.model).normalize_responses_for_upstream(&mut body);
+pub(crate) fn responses_for_upstream(
+    mut body: ResponsesRequest,
+    served: impl FnOnce(&str) -> Option<Arc<str>>,
+) -> ResponsesRequest {
+    upstream_profile(&body.model, served).normalize_responses_for_upstream(&mut body);
     body
+}
+
+/// The profile a body goes out under: the requested model's, or, where that
+/// name selects none, the profile of the model `served` names under it (the
+/// worker registry's resolution, asked only then). An alias that only a worker's model
+/// card declares is not in the profile registry
+/// ([`ProviderProfile::register_model_aliases`]), so `fast` naming
+/// `deepseek-v4-pro` would otherwise reach a DeepSeek upstream under the
+/// generic profile, with its effort aliases unread.
+fn upstream_profile(
+    requested: &str,
+    served: impl FnOnce(&str) -> Option<Arc<str>>,
+) -> ProviderProfile {
+    let profile = ProviderProfile::for_model(requested);
+    if profile != ProviderProfile::Generic {
+        return profile;
+    }
+    served(requested).map_or(profile, |served| ProviderProfile::for_model(&served))
 }
 
 /// Rewrite the `model` field of an outbound request body.

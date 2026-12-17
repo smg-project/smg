@@ -7080,10 +7080,10 @@ mod tests {
         assert_eq!(ReasoningEffort::parse("bogus"), None);
     }
 
-    /// Every OpenAI tier deserializes inside `reasoning`; an absent effort
-    /// still defaults to medium.
+    /// OpenAI's seven tiers and DeepSeek's `ultra` deserialize inside
+    /// `reasoning`; an absent effort still defaults to medium.
     #[test]
-    fn reasoning_param_accepts_every_openai_tier() {
+    fn reasoning_param_accepts_every_known_tier() {
         for tier in [
             "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
         ] {

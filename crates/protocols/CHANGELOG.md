@@ -4,8 +4,17 @@ All notable changes to `openai-protocol` are recorded here, newest first.
 
 ## Unreleased
 
+### Added
+
+- `ProviderProfile::normalize_responses_for_upstream`, the Responses counterpart of
+  `normalize_chat_for_upstream`: under the DeepSeek profile it writes `reasoning.effort` as the
+  level DeepSeek's server reads (`ultra` as `max`), for a router that forwards the typed request.
+
 ### Changed
 
+- A Responses request's `reasoning.effort` takes `ultra`, DeepSeek's alias for `max`, as the chat
+  route already did; it was refused as an unknown variant. Breaking: `ReasoningEffort` gains
+  `Ultra`.
 - A GLM-5.3-Flash chat request's `max_tokens` or `max_completion_tokens` above 131,072 is no
   longer refused under `max_tokens_out_of_range`: 131,072 is z.ai's hosted API maximum, a limit
   of that service rather than of the model, whose window is 1,048,576 tokens. A self-hosted
