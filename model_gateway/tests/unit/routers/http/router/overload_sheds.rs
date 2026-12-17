@@ -941,3 +941,115 @@ async fn a_streamed_chat_is_sent_on_to_an_overloaded_worker_where_the_gateway_do
     read.expect("the answer to its end");
     assert_eq!(at_workers(&taken), 1, "the chat reaches one worker");
 }
+
+/// An IGW gateway whose fleet is regular HTTP alone (as under `--grand-central-address`)
+/// streams through `HTTP_REGULAR` and refuses an overloaded open body unread; once a
+/// non-HTTP-regular worker joins, the layer buffers under `model_selection`.
+#[tokio::test]
+async fn an_igw_gateway_over_regular_http_workers_refuses_an_overloaded_open_body_unread() {
+    use crate::{
+        app_context::testing::app_context_for_tests,
+        config::{RetryConfig, RoutingMode},
+        routers::gateway::Gateway,
+        server::ServerConfig,
+    };
+
+    let mut router_config = RouterConfig::builder()
+        .mode(RoutingMode::Regular {
+            worker_urls: vec![],
+        })
+        .policy(PolicyConfig::RoundRobin)
+        .igw(true)
+        .worker_startup_timeout_secs(1)
+        .build_unchecked();
+    router_config.retry = RetryConfig {
+        max_retries: 1,
+        ..RetryConfig::default()
+    };
+    let registry = Arc::new(WorkerRegistry::new());
+    let worker = Arc::new(worker_of("http://127.0.0.1:9", "m"));
+    registry.register(worker).expect("register http worker");
+    let ctx = app_context_for_tests(router_config.clone(), Arc::clone(&registry));
+    let document = shedding_policy(PolicyConfig::RoundRobin);
+    let queued = vec![(
+        "http://127.0.0.1:9".to_owned(),
+        one_rank_load_reqs_only(8, 0.0, 0.0),
+    )];
+    let (_feed, loads) = watch::channel(LoadSnapshot::from_loads_for_test(queued));
+    let spec = router_config
+        .hosted_policy(&document, &router_config.stage_table(None))
+        .expect("hosted policy");
+    let members = Arc::clone(&registry);
+    let (engine, task) = InProcess::start(spec, WorkerData::of(members, Some(loads), None));
+    let mut task = std::pin::pin!(task);
+    assert!(futures::poll!(&mut task).is_pending());
+    ctx.policy_registry.set_engine(engine);
+    for w in registry.get_all() {
+        assert!(registry.set_worker_overloaded(&w, true));
+    }
+
+    let gateway = Gateway::from_config(&ServerConfig::minimal(router_config), &ctx)
+        .await
+        .expect("igw gateway");
+    assert!(
+        gateway.router_count() > 1,
+        "IGW mounts multiple router families"
+    );
+
+    let route = "/v1/chat/completions";
+    let app = axum::Router::new()
+        .route(
+            route,
+            post(|req: Request| async move {
+                let _ = to_bytes(req.into_body(), 1024 * 1024).await;
+                StatusCode::IM_A_TEAPOT
+            }),
+        )
+        .route_layer(StreamBodyState::new(gateway.clone(), Arc::clone(&ctx)).layer());
+
+    let (open, body) = mpsc::channel::<Result<Bytes, Infallible>>(1);
+    let mut request = Request::builder()
+        .method(Method::POST)
+        .uri(route)
+        .header(CONTENT_TYPE, "application/json")
+        .header(CONTENT_LENGTH, 64)
+        .body(Body::from_stream(ReceiverStream::new(body)))
+        .expect("open request");
+    request
+        .extensions_mut()
+        .insert(TenantRequestMeta::new(TenantKey::new("test-tenant")));
+
+    let send = async {
+        tokio::time::timeout(Duration::from_millis(500), app.clone().oneshot(request)).await
+    };
+    let (answer, rows) = with_rows("smg_", send).await;
+    let answer = answer
+        .expect("must shed unread without waiting for body bytes")
+        .expect("route response");
+    assert_eq!(told(&answer), SHED);
+    assert!(open.is_closed(), "open body dropped unread");
+    assert_eq!(
+        rows_of(&rows, "smg_router_request_body_path_total{"),
+        [r#"smg_router_request_body_path_total{path="streamed",reason="pure_forward"} 1"#]
+    );
+
+    // Once a gRPC worker joins the fleet, dispatch is multi-family again and must buffer.
+    let grpc_worker = BasicWorkerBuilder::new("grpc://127.0.0.1:10")
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .health_config(no_health_check())
+        .models(vec![ModelCard::new("m")])
+        .build();
+    registry
+        .register(Arc::new(grpc_worker))
+        .expect("register grpc worker");
+    let (answer, rows) = with_rows("smg_", async {
+        app.oneshot(streamed_chat()).await.expect("buffered route")
+    })
+    .await;
+    assert_eq!(answer.status(), StatusCode::IM_A_TEAPOT);
+    assert_eq!(
+        rows_of(&rows, "smg_router_request_body_path_total{"),
+        [r#"smg_router_request_body_path_total{path="buffered",reason="model_selection"} 1"#]
+    );
+}

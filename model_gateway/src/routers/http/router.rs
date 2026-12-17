@@ -4110,19 +4110,18 @@ impl StreamBodyState {
             })
     }
 
-    /// The regular HTTP router a request may be streamed through, or the
-    /// reason it is buffered instead: the family's own [`BodyPolicy`], or a
-    /// registration race that turned dispatch model-addressed again (either
-    /// arm of the manager lookup).
-    fn forward_capable_router(&self) -> Result<Arc<dyn RouterTrait>, &'static str> {
-        if let BodyPolicy::MustBuffer(reason) = self.router.request_body_policy() {
-            return Err(reason);
-        }
+    /// The regular HTTP router a request on `route` may be streamed through,
+    /// or the reason it is buffered instead: the family's own [`BodyPolicy`],
+    /// or multi-family dispatch requiring model selection.
+    fn forward_capable_router(&self, route: &str) -> Result<Arc<dyn RouterTrait>, &'static str> {
         let resolved = match self.router.as_any().downcast_ref::<Gateway>() {
-            Some(manager) => manager
-                .select_router_for_request(None)
-                .ok_or(REASON_MODEL_SELECTION)?,
-            None => Arc::clone(&self.router),
+            Some(manager) => manager.forward_capable_router(route)?,
+            None => {
+                if let BodyPolicy::MustBuffer(reason) = self.router.request_body_policy() {
+                    return Err(reason);
+                }
+                Arc::clone(&self.router)
+            }
         };
         if resolved.as_any().downcast_ref::<Router>().is_none() {
             return Err(REASON_MODEL_SELECTION);
@@ -4193,7 +4192,7 @@ where
         let Some(route) = streamable_route(req.uri().path()) else {
             return Either::Left(self.inner.call(req));
         };
-        let resolved = match self.state.forward_capable_router() {
+        let resolved = match self.state.forward_capable_router(route) {
             Ok(resolved) => resolved,
             Err(reason) => {
                 Metrics::record_request_body_path(BODY_PATH_BUFFERED, reason);
