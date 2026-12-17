@@ -128,7 +128,7 @@ The worker's process keeps running so its received count stays readable.
 A worker leaves once, and no later `until.report_read` may name it.
 Refused under `controller` and over gRPC.
 
-**`restart`** ends a running worker process and starts it again on the same ports, preserving its earlier received count: `restart: a`.
+**`restart`** ends a running worker process and starts it again on the same ports, preserving its earlier received count and receipts: `restart: a`.
 If the worker is listed, the step waits until every gateway lists it as healthy.
 Restarting a gateway or controller, or restarting under `controller` or over gRPC, is not supported yet.
 

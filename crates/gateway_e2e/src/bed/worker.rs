@@ -46,6 +46,8 @@ pub struct Worker {
     pub(super) listed: bool,
     /// Generation requests counted before earlier restarts of this worker.
     pub(super) prior_received: u64,
+    /// Generation-request receipts collected before earlier restarts of this worker.
+    pub(super) prior_receipts: Vec<Receipt>,
 }
 
 impl Worker {
@@ -77,6 +79,7 @@ impl Bed {
                 place: place.clone(),
                 listed: true,
                 prior_received: 0,
+                prior_receipts: Vec::new(),
             });
         }
         self.workers.extend(started.iter().cloned());
@@ -147,10 +150,11 @@ impl Bed {
         Ok(worker.prior_received + current)
     }
 
-    /// Generation-request receipts recorded by `worker`, mapped to the cell's worker name.
+    /// Generation-request receipts recorded by `worker` across any restarts in
+    /// this bed, mapped to the cell's worker name.
     pub async fn receipts(&self, client: &Client, worker: &Worker) -> Result<Vec<Receipt>> {
         let mut since = 0_u64;
-        let mut all = Vec::new();
+        let mut all = worker.prior_receipts.clone();
         loop {
             let url = format!(
                 "{}/admin/received/{}?since={since}&limit={RECEIPTS_PAGE_LIMIT}",
@@ -183,8 +187,12 @@ impl Bed {
         for worker in &self.workers {
             match self.receipts(client, worker).await {
                 Ok(records) => all.extend(records),
-                Err(error) if first_error.is_ok() => first_error = Err(error),
-                Err(_) => {}
+                Err(error) => {
+                    all.extend(worker.prior_receipts.iter().cloned());
+                    if first_error.is_ok() {
+                        first_error = Err(error);
+                    }
+                }
             }
         }
         (all, first_error)

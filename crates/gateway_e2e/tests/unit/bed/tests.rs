@@ -41,6 +41,7 @@ pub(crate) fn bed_of(workers: &[(&str, &str)]) -> Bed {
                 },
                 listed: true,
                 prior_received: 0,
+                prior_receipts: Vec::new(),
             })
             .collect(),
         later: Vec::new(),

@@ -243,18 +243,40 @@ async fn restart_keeps_ports_and_accumulates_prior_received() {
     let worker_port = port_of(&worker_addr);
 
     let listener = format!("http:{worker_port}");
+    let receipts_now = Arc::new(Mutex::new(vec!["req-1".to_string()]));
     let admin_starts = starts.clone();
     let admin_need = Arc::clone(&need_lines);
     let admin_count = Arc::clone(&count);
     let admin_flip = Arc::clone(&flip_on_read);
-    let admin_addr = writing(move |_| {
+    let admin_receipts = Arc::clone(&receipts_now);
+    let (admin_addr, _) = mock_server(move |first, _| {
         if started_lines(&admin_starts) < admin_need.load(Ordering::SeqCst) {
             return String::new();
+        }
+        if first.starts_with("GET /admin/received/") {
+            let records: Vec<Value> = admin_receipts
+                .lock()
+                .unwrap()
+                .iter()
+                .enumerate()
+                .map(|(index, id)| {
+                    json!({
+                        "seq": index + 1,
+                        "arrived_unix_ns": (index + 1) * 100,
+                        "role": null,
+                        "request_id": "",
+                        "x_request_id": id,
+                    })
+                })
+                .collect();
+            let next = records.len();
+            return ok(&json!({ "records": records, "next": next }).to_string());
         }
         let n = admin_count.load(Ordering::SeqCst);
         if admin_flip.swap(false, Ordering::SeqCst) {
             admin_need.fetch_add(1, Ordering::SeqCst);
             admin_count.store(0, Ordering::SeqCst);
+            admin_receipts.lock().unwrap().clear();
         }
         ok(&json!({ "workers": [{ "worker": listener, "requests": n }] }).to_string())
     });
@@ -291,20 +313,42 @@ async fn restart_keeps_ports_and_accumulates_prior_received() {
     let client = http::client().unwrap();
     assert_eq!(bed.received(&client, &bed.workers[0]).await.unwrap(), 3);
 
+    let receipt_ids = |records: Vec<crate::receipts::Receipt>| -> Vec<Option<String>> {
+        records.into_iter().map(|r| r.x_request_id).collect()
+    };
+
     flip_on_read.store(true, Ordering::SeqCst);
     bed.restart_worker("a").await.unwrap();
     assert_eq!(bed.received(&client, &bed.workers[0]).await.unwrap(), 3);
+    assert_eq!(
+        receipt_ids(bed.receipts(&client, &bed.workers[0]).await.unwrap()),
+        vec![Some("req-1".to_string())]
+    );
 
     // Simulate 2 more requests, then restart a second time to catch double-counting.
     count.store(2, Ordering::SeqCst);
+    receipts_now.lock().unwrap().push("req-2".to_string());
     assert_eq!(bed.received(&client, &bed.workers[0]).await.unwrap(), 5);
 
     flip_on_read.store(true, Ordering::SeqCst);
     bed.restart_worker("a").await.unwrap();
     assert_eq!(bed.received(&client, &bed.workers[0]).await.unwrap(), 5);
+    assert_eq!(
+        receipt_ids(bed.receipts(&client, &bed.workers[0]).await.unwrap()),
+        vec![Some("req-1".to_string()), Some("req-2".to_string())]
+    );
 
     count.store(4, Ordering::SeqCst);
+    receipts_now.lock().unwrap().push("req-3".to_string());
     assert_eq!(bed.received(&client, &bed.workers[0]).await.unwrap(), 9);
+    assert_eq!(
+        receipt_ids(bed.receipts(&client, &bed.workers[0]).await.unwrap()),
+        vec![
+            Some("req-1".to_string()),
+            Some("req-2".to_string()),
+            Some("req-3".to_string()),
+        ]
+    );
     assert_eq!(bed.workers[0].url, worker_url);
 
     let lines: Vec<String> = fs::read_to_string(&starts)

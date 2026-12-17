@@ -249,9 +249,7 @@ async fn run_steps<'a>(
                     .await
                     .with_context(at)?;
             }
-            Step::Join(worker) => membership::join(worker, bed, open)
-                .await
-                .with_context(at)?,
+            Step::Join(worker) => membership::join(worker, bed, open).await.with_context(at)?,
             Step::Leave(worker) => membership::leave(worker, bed, open)
                 .await
                 .with_context(at)?,
