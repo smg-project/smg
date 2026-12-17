@@ -1195,7 +1195,8 @@ mod worker_loads {
     use tokio::{sync::watch, time::Instant};
 
     use super::super::{
-        HeldLoads, Metrics, ENGINE_RUNNING_REQUESTS, ENGINE_WAITING_REQUESTS, WORKERS_OVERLOADED,
+        HeldLoads, Metrics, ENGINE_CACHE_HIT_RATE, ENGINE_KV_CAPACITY_TOKENS,
+        ENGINE_RUNNING_REQUESTS, ENGINE_TOKEN_USAGE, ENGINE_WAITING_REQUESTS, WORKERS_OVERLOADED,
     };
     use crate::{
         service::controller::{decision_slots::DecideStats, metrics::LoadTotals, readiness::State},
@@ -1253,8 +1254,11 @@ mod worker_loads {
         )
     }
 
-    const FAMILIES: [&str; 3] = [
+    const FAMILIES: [&str; 6] = [
+        ENGINE_CACHE_HIT_RATE,
+        ENGINE_KV_CAPACITY_TOKENS,
         ENGINE_RUNNING_REQUESTS,
+        ENGINE_TOKEN_USAGE,
         ENGINE_WAITING_REQUESTS,
         WORKERS_OVERLOADED,
     ];
@@ -1289,8 +1293,12 @@ mod worker_loads {
         assert_eq!(
             samples(&rendered),
             [
+                r#"smg_engine_cache_hit_rate{worker="http://w:1",model="m",dp_rank="0",role="null"} 0"#,
+                r#"smg_engine_cache_hit_rate{worker="http://w:2",model="m",dp_rank="0",role="decode"} 0"#,
                 r#"smg_engine_running_requests{worker="http://w:1",model="m",dp_rank="0",role="null"} 3"#,
                 r#"smg_engine_running_requests{worker="http://w:2",model="m",dp_rank="0",role="decode"} 9"#,
+                r#"smg_engine_token_usage{worker="http://w:1",model="m",dp_rank="0",role="null"} 0.5"#,
+                r#"smg_engine_token_usage{worker="http://w:2",model="m",dp_rank="0",role="decode"} 0.5"#,
                 r#"smg_engine_waiting_requests{worker="http://w:1",model="m",dp_rank="0",role="null"} 1"#,
                 r#"smg_engine_waiting_requests{worker="http://w:2",model="m",dp_rank="0",role="decode"} 40"#,
                 r#"smg_workers_overloaded{model="m"} 1"#,
@@ -1304,10 +1312,24 @@ mod worker_loads {
         rank: i32,
         running: T,
         waiting: T,
-    ) -> [String; 2] {
+    ) -> [String; 4] {
+        rank_series(address, model, rank, running, waiting, 0.5, 0)
+    }
+
+    fn rank_series<R: Display, W: Display, U: Display, H: Display>(
+        address: &str,
+        model: &str,
+        rank: i32,
+        running: R,
+        waiting: W,
+        token_usage: U,
+        cache_hit_rate: H,
+    ) -> [String; 4] {
         let labels = format!(r#"worker="{address}",model="{model}",dp_rank="{rank}",role="null""#);
         [
+            format!("smg_engine_cache_hit_rate{{{labels}}} {cache_hit_rate}"),
             format!("smg_engine_running_requests{{{labels}}} {running}"),
+            format!("smg_engine_token_usage{{{labels}}} {token_usage}"),
             format!("smg_engine_waiting_requests{{{labels}}} {waiting}"),
         ]
     }
@@ -1349,8 +1371,9 @@ mod worker_loads {
         };
         poll_group_once_for_test(&monitor, &group, interval, received + 2 * interval).await;
         assert!(monitor.load_snapshot().get(URL).is_none());
-        let mut expected = Vec::from(requests(URL, "old", 0, 3, 2));
+        let mut expected = Vec::from(rank_series(URL, "old", 0, 3, 2, 0, 0));
         expected.push(r#"smg_workers_overloaded{model="old"} 0"#.to_owned());
+        expected.sort_unstable();
         for metrics in [&live, &current] {
             assert_eq!(samples(&scrape(metrics)), expected);
         }
@@ -1370,8 +1393,9 @@ mod worker_loads {
         };
         monitor.apply_pushed_load(&new, 0, &record, received);
         monitor.flush_pushed_for_test();
-        let mut expected = Vec::from(requests(URL, "new", 0, 7, 4));
+        let mut expected = Vec::from(rank_series(URL, "new", 0, 7, 4, 0, 0));
         expected.push(r#"smg_workers_overloaded{model="new"} 0"#.to_owned());
+        expected.sort_unstable();
         assert_eq!(samples(&scrape(&current)), expected);
     }
 
@@ -1406,8 +1430,17 @@ mod worker_loads {
             monitor.apply_pushed_load(&worker, 0, &record, received);
             monitor.flush_pushed_for_test();
             let overload = r#"smg_workers_overloaded{model="m"} 0"#;
-            let mut expected = Vec::from(requests(URL, "m", 0, running_requests, waiting_requests));
+            let mut expected = Vec::from(rank_series(
+                URL,
+                "m",
+                0,
+                running_requests,
+                waiting_requests,
+                0,
+                0,
+            ));
             expected.push(overload.to_owned());
+            expected.sort_unstable();
             assert_eq!(samples(&scrape(&metrics)), expected);
 
             // The stream goes quiet and the worker has no connector to answer the poll.
@@ -1570,7 +1603,7 @@ mod worker_loads {
                     "a gauge was written twice for {rows} rows and {ranks} ranks"
                 );
             });
-            assert_eq!(keys.len(), models.len() * (1 + 2 * ranks as usize));
+            assert_eq!(keys.len(), models.len() * (1 + 4 * ranks as usize));
         }
     }
 
@@ -1584,23 +1617,43 @@ mod worker_loads {
         let (publish, loads) = watch::channel(Arc::new(LoadSnapshot::default()));
         let metrics = Metrics::new();
         metrics.worker_loads(Arc::clone(&registry), loads);
-        let rows = [("a", 0, 3, 1), ("a", 1, 2, 8), ("b", 0, 9, 40)];
+        let rows = [
+            ("a", 0, 3, 1, 0.25, 0.5, 1000),
+            ("a", 1, 2, 8, 0.4, 0.25, 2000),
+            ("b", 0, 9, 40, 0.75, 1.0, 3000),
+        ];
         let mut expected = Vec::new();
         for model in ["m", "n"] {
-            expected.extend(requests(gateway, model, 0, 12, 41));
-            expected.extend(requests(gateway, model, 1, 2, 8));
+            expected.extend(rank_series(gateway, model, 0, 12, 41, 0.5, 0.75));
+            expected.push(format!(
+                r#"smg_engine_kv_capacity_tokens{{worker="{gateway}",model="{model}",dp_rank="0",role="null"}} 4000"#
+            ));
+            expected.extend(rank_series(gateway, model, 1, 2, 8, 0.4, 0.25));
+            expected.push(format!(
+                r#"smg_engine_kv_capacity_tokens{{worker="{gateway}",model="{model}",dp_rank="1",role="null"}} 2000"#
+            ));
             expected.push(format!(r#"smg_workers_overloaded{{model="{model}"}} 0"#));
         }
         expected.sort_unstable();
-        let downstream =
-            |(name, dp_rank, num_running_reqs, num_waiting_reqs)| SchedulerLoadSnapshot {
-                worker: Some(format!("http://{name}:1")),
-                worker_type: Some("decode".to_owned()),
-                dp_rank,
-                num_running_reqs,
-                num_waiting_reqs,
-                ..Default::default()
-            };
+        let downstream = |(
+            name,
+            dp_rank,
+            num_running_reqs,
+            num_waiting_reqs,
+            token_usage,
+            cache_hit_rate,
+            max_total_num_tokens,
+        )| SchedulerLoadSnapshot {
+            worker: Some(format!("http://{name}:1")),
+            worker_type: Some("decode".to_owned()),
+            dp_rank,
+            num_running_reqs,
+            num_waiting_reqs,
+            token_usage,
+            cache_hit_rate,
+            max_total_num_tokens,
+            ..Default::default()
+        };
         for order in [rows, [rows[2], rows[1], rows[0]]] {
             let response = WorkerLoadResponse {
                 dp_rank_count: 3,
@@ -1683,7 +1736,9 @@ mod worker_loads {
         assert_eq!(
             samples(&scrape(&metrics)),
             [
+                r#"smg_engine_cache_hit_rate{worker="http://left:1",model="gone",dp_rank="0",role="null"} 0"#,
                 r#"smg_engine_running_requests{worker="http://left:1",model="gone",dp_rank="0",role="null"} 5"#,
+                r#"smg_engine_token_usage{worker="http://left:1",model="gone",dp_rank="0",role="null"} 0.5"#,
                 r#"smg_engine_waiting_requests{worker="http://left:1",model="gone",dp_rank="0",role="null"} 5"#,
                 r#"smg_workers_overloaded{model="gone"} 1"#,
                 r#"smg_workers_overloaded{model="m"} 0"#,
@@ -1696,7 +1751,13 @@ mod worker_loads {
             samples(&remaining),
             [r#"smg_workers_overloaded{model="m"} 0"#]
         );
-        for name in [ENGINE_RUNNING_REQUESTS, ENGINE_WAITING_REQUESTS] {
+        for name in [
+            ENGINE_RUNNING_REQUESTS,
+            ENGINE_WAITING_REQUESTS,
+            ENGINE_TOKEN_USAGE,
+            ENGINE_CACHE_HIT_RATE,
+            ENGINE_KV_CAPACITY_TOKENS,
+        ] {
             assert!(!remaining.contains(name), "{name}\n{remaining}");
         }
         registry
@@ -1713,7 +1774,9 @@ mod worker_loads {
     fn the_load_series_read_as_the_worker_crates_own_writes() {
         let busy = worker("http://w:2", WorkerType::Prefill, &["m"]);
         busy.set_overloaded(true);
-        let response = report(9, 40);
+        let mut response = report(9, 40);
+        response.loads[0].cache_hit_rate = 0.75;
+        response.loads[0].max_total_num_tokens = 131_072;
         let recorder = PrometheusBuilder::new().build_recorder();
         metrics::with_local_recorder(&recorder, || {
             describe_series();
@@ -1738,8 +1801,8 @@ mod worker_loads {
         let own = of(&recorder.handle().render());
         assert_eq!(
             own.len(),
-            9,
-            "three descriptions, three types and three series: {own:?}"
+            18,
+            "six descriptions, six types and six series: {own:?}"
         );
         assert_eq!(of(&rendered), own);
     }

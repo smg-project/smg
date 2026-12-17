@@ -128,19 +128,22 @@ A spec source adds the four spec series.
 | `smg_policy_faults_total` | Panics the engine held and counted, by `kind` (`decision`, `event` or `upkeep`). |
 | `smg_policy_shadow_decisions_total` | Shadow decisions beside live ones, by `binding`, `side` and `kind`. |
 | `smg_worker_health_checks_total` | Health probes of the controller's workers that completed, by `worker_type` and `result` (`success` or `failure`). |
-| `smg_engine_running_requests` | Running requests by `worker`, `model`, `dp_rank` and `role`. Both request gauges require the registered worker's own report. |
-| `smg_engine_waiting_requests` | Waiting requests with the same labels. For a gateway registered as a worker, both gauges sum downstream counts by rank. |
+| `smg_engine_running_requests` | Running requests by `worker`, `model`, `dp_rank` and `role`. All engine load gauges require the registered worker's own report. |
+| `smg_engine_waiting_requests` | Waiting requests with the same labels. For a gateway registered as a worker, request counts and KV capacity sum by rank. |
+| `smg_engine_token_usage` | KV token usage ratio (0.0–1.0) with the same labels. For a gateway registered as a worker, usage averages across rows per rank. |
+| `smg_engine_cache_hit_rate` | Prefix cache hit rate (0.0–1.0) with the same labels. Averages across downstream rows sharing a rank. |
+| `smg_engine_kv_capacity_tokens` | KV cache capacity in tokens with the same labels. Absent until the engine reports a positive token capacity. |
 | `smg_workers_overloaded` | Overloaded workers by `model`. Each worker counts once per distinct label. A label with no overloaded workers shows 0 until its last worker leaves. |
 
-After a failed poll, both request gauges disappear if every rank last reported zero running and waiting requests.
-If any rank reported work, both gauges keep their last values.
+After a failed poll, the engine load gauges disappear if every rank last reported zero running and waiting requests.
+If any rank reported work, they keep their last values.
 The controller drops that report when the worker answers again or leaves, or on the first poll that finds the sample at least 30 seconds old.
 
 The `worker` label masks URL user information and drops the query and fragment.
 When this changes the URL, the controller appends the registry ID in brackets to distinguish workers with the same masked address.
-A replacement at the same URL has no request gauges until it reports its own load.
+A replacement at the same URL has no engine load gauges until it reports its own load.
 
-All three gauges share the gateway's limit of 1,024 distinct model IDs per process.
+All six gauges share the gateway's limit of 1,024 distinct model IDs per process.
 New IDs beyond that limit and IDs longer than 256 bytes share the label `other`.
 
 **`smg_worker_health_checks_total`.**
@@ -293,7 +296,7 @@ The table below sets the classic gateway's metrics beside those of a gateway tha
 | `smg_router_requests_total`, `smg_router_request_errors_total`, `smg_router_request_duration_seconds`, `smg_router_tokens_total`, `smg_router_ttft_seconds`, `smg_router_dispatch_wait_seconds`, `smg_router_dispatch_wait_after_body_seconds`, `smg_router_tpot_seconds`, `smg_http_responses_total`, `smg_http_request_duration_seconds`, `smg_http_inflight_request_age_count`, `smg_http_connections_active` | Same | Kept. Request and HTTP metrics. |
 | `smg_tenant_tokens_total`, `smg_tenant_token_usage_outcomes_total` | Same | Kept. Opt-in per-tenant HTTP token usage and outcome metrics (`--tenant-token-metrics-enabled`, regular HTTP workers, configured `tenant_api_keys` tenants). |
 | `smg_admission_inflight`, `smg_admission_queue_depth`, `smg_admission_queue_rejected_total`, `smg_scheduler_admit_total`, `smg_scheduler_inflight`, `smg_scheduler_queue_depth` | Same | Kept. Admission and scheduling. |
-| `smg_engine_running_requests`, `smg_engine_waiting_requests`, `smg_engine_token_usage`, `smg_engine_cache_hit_rate`, `smg_worker_health`, `smg_worker_cb_state`, `smg_worker_health_checks_total`, `smg_worker_retries_total`, `smg_worker_retries_exhausted_total` | Same | Kept. Worker reports and resilience. The stock controller serves `smg_worker_health_checks_total` too, for its own probes: see [The service's metrics](#the-services-metrics). |
+| `smg_engine_running_requests`, `smg_engine_waiting_requests`, `smg_engine_token_usage`, `smg_engine_cache_hit_rate`, `smg_worker_health`, `smg_worker_cb_state`, `smg_worker_health_checks_total`, `smg_worker_retries_total`, `smg_worker_retries_exhausted_total` | Same | Kept on standalone gateways. Under a remote controller, the controller exports engine load gauges and `smg_worker_health_checks_total`: see [The service's metrics](#the-services-metrics). |
 | `smg_kv_event_lag_seconds`, `smg_kv_event_gaps_total`, `smg_kv_event_resyncs_total`, `smg_kv_event_missed_batches_total`, `smg_kv_event_stream_errors_total`, `smg_kv_event_degraded_ranks`, `smg_kv_index_entries` | Same | Kept. Gateway cache event and index metrics. |
 | `smg_symphony_outputs_total`, `smg_symphony_malformed_total`, `smg_symphony_refused_total`, `smg_symphony_calls_suppressed_total`, `smg_tokenizer_cache_lookups_total` | Same | Kept. Output parsing and tokenization. |
 | `smg_tokio_worker_busy_ratio`, `smg_tokio_event_loop_stalls_total`, `smg_tokio_event_loop_delay_seconds`, `smg_tokio_alive_tasks`, `smg_tokio_global_queue_depth`, `smg_log_dropped_lines` | Same | Kept. Runtime and logging. |

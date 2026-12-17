@@ -43,7 +43,7 @@ use tonic::{codegen::tokio_stream::wrappers::ReceiverStream, Code, Streaming};
 
 use crate::{
     config,
-    engines::polled_engine,
+    engines::{mock_engine, polled_engine},
     net::{http_get, loopback},
     ready, stating,
 };
@@ -863,6 +863,67 @@ bindings:
     let probe = async {
         let bounded = timeout(PATIENCE * 3, asked).await;
         bounded.expect("the frames are answered inside the patience");
+        stop.send(()).expect("the serve is listening for the stop");
+    };
+    let (served, ()) = tokio::join!(serve, probe);
+    served.expect("a clean stop");
+}
+
+/// The controller's `/metrics` page exports `smg_engine_token_usage`,
+/// `smg_engine_cache_hit_rate`, and `smg_engine_kv_capacity_tokens` from held load snapshots.
+#[tokio::test]
+async fn the_serve_renders_engine_kv_usage_gauges() {
+    const PATIENCE: Duration = Duration::from_secs(30);
+
+    let (streaming_addr, _streaming) = mock_engine(1).await.expect("a streaming mock engine");
+    let streaming = format!("http://{streaming_addr}");
+
+    let mut configuration = config();
+    configuration.load_poll_interval = Duration::from_secs(1);
+    let controller = Controller::bind(configuration)
+        .await
+        .expect("the controller binds");
+    let admin = controller.addresses().admin;
+    let (store, loads, holder) = (controller.store(), controller.loads(), controller.workers());
+    ready_row(&holder, &store, &streaming, WireModes::GRPC, None).expect("streaming row");
+
+    let mut readiness = controller.readiness();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serve = controller.serve(async {
+        let _ = stopped.await;
+    });
+    let probe = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+        let started = Instant::now();
+        let page = loop {
+            let reported = loads.borrow().report(&streaming).is_some();
+            let (status, page) = http_get(admin, "/metrics").await.expect("the metrics page");
+            assert_eq!(status, 200);
+            if reported
+                && page.contains(&format!(
+                    "smg_engine_running_requests{{worker=\"{streaming}\""
+                ))
+            {
+                break page;
+            }
+            assert!(
+                started.elapsed() < PATIENCE,
+                "timed out waiting for load report: {page}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+
+        let labels = format!(r#"worker="{streaming}",model="m",dp_rank="0",role="null""#);
+        for prefix in [
+            format!("smg_engine_token_usage{{{labels}}} "),
+            format!("smg_engine_cache_hit_rate{{{labels}}} "),
+            format!("smg_engine_kv_capacity_tokens{{{labels}}} "),
+        ] {
+            assert!(
+                page.lines().any(|line| line.starts_with(&prefix)),
+                "missing expected series prefix `{prefix}` on controller /metrics:\n{page}"
+            );
+        }
         stop.send(()).expect("the serve is listening for the stop");
     };
     let (served, ()) = tokio::join!(serve, probe);
