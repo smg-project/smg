@@ -77,6 +77,7 @@ mod asked;
 mod best_fit;
 mod charged_here;
 mod first_fit;
+mod found;
 mod order;
 mod room;
 mod smallest_first;
@@ -908,6 +909,10 @@ struct Ticket {
     /// The number of the spec it was issued under ([`Rooms::number`]), whose limits charged its
     /// request.
     under: u64,
+    /// The word of the ask that filed it ([`Asked::minted_under`]): under a controller, the term
+    /// whose counters charged its request, though its number may be an older leader's. None
+    /// where the ask found its request charged under another spec or term ([`found`]).
+    filed_under: u64,
     /// What its end still counts. One byte: a larger record grows every entry of the file's
     /// map, so the rings keep each ticket's tenant instead ([`tenant_fair::Rings`]).
     counts: Counts,
@@ -2588,13 +2593,27 @@ impl Tickets {
                 };
                 (admission, model)
             });
-            // A dropped ticket's request files with the charge it paid, the end still owed and
-            // its starved turn. Its issue is this filing's, as every ticket's is: the orders read
-            // issue order as number order.
-            let (under, charged_cached, held_blocks, starved) = paid.take().map_or_else(
-                || (rooms.number(), 0, asked.held_blocks, false),
-                |paid| (paid.under, paid.cached, paid.held_blocks, paid.starved()),
-            );
+            // A dropped ticket's request files with the charge it paid, the term that charged it,
+            // the end still owed and its starved turn. Its issue is this filing's, as every
+            // ticket's is: the orders read issue order as number order.
+            let (under, filed_under, charged_cached, held_blocks, starved) =
+                paid.take().map_or_else(
+                    || {
+                        let under = rooms.number();
+                        let (gateway, stated) = (asked.gateway, asked.ticket);
+                        let word = found::filed_under(gateway, stated, under, asked.minted_under);
+                        (under, word, 0, asked.held_blocks, false)
+                    },
+                    |paid| {
+                        (
+                            paid.under,
+                            paid.filed_under,
+                            paid.cached,
+                            paid.held_blocks,
+                            paid.starved(),
+                        )
+                    },
+                );
             let held = file.held.entry(Arc::clone(&admission)).or_default();
             held.waiting += 1;
             held.orders
@@ -2625,6 +2644,7 @@ impl Tickets {
                     stands: Stands::Waiting,
                     issued: now,
                     under,
+                    filed_under,
                     counts: Counts::End,
                     starved,
                     seek: Seek::Idle,
@@ -3277,7 +3297,8 @@ impl Tickets {
     }
 
     /// [`Self::own_for`], returning the number of the spec that issued the ticket, as
-    /// [`Self::turned_under`] does for a ticket the engine's own call carried.
+    /// [`Self::turned_under`] does for a ticket the engine's own call carried, and the word of
+    /// the ask that filed it. The thread keeps what it found for the request's filing ([`found`]).
     pub(crate) fn own_under(
         &self,
         id: u64,
@@ -3285,12 +3306,14 @@ impl Tickets {
         admission: &str,
         model: &str,
         pools: u8,
-    ) -> Option<u64> {
+    ) -> Option<(u64, u64)> {
         let file = self.file.lock();
         let Some(ticket) = file.tickets.get(&id) else {
-            return file
+            let own = file
                 .charged_here
                 .under(id, gateway, admission, model, pools);
+            found::keep(gateway, id, own);
+            return own;
         };
         let plan = *ticket.model == *model && ticket.pools == pools;
         let stands = match ticket.stands {
@@ -3298,7 +3321,10 @@ impl Tickets {
             Stands::Waiting => *ticket.admission == *admission,
             Stands::Closed => false,
         };
-        (ticket.gateway == gateway && plan && stands).then_some(ticket.under)
+        let own = (ticket.gateway == gateway && plan && stands)
+            .then_some((ticket.under, ticket.filed_under));
+        found::keep(gateway, id, own);
+        own
     }
 
     /// The count ticket `id` kept from its request's first call ([`Asked::held_blocks`]). The

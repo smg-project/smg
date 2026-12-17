@@ -158,6 +158,8 @@ This table says what each section of this page means for such a gateway:
   [What to alert on](watch-it.md#what-to-alert-on) covers a standby that stays at 0.
 - [Run more than one controller](run-as-a-service.md#6-run-more-than-one-controller) has the setup.
 - Such a standby keeps the worker list and each worker's status: its list counts as proven at once, and a worker that a `RegisterWorker` call registered stays.
+- When both replicas support rate-limit copies, the standby keeps the spending it last received for each limit.
+  A charge or refund after that sample can be lost.
 - A standby that copied nothing takes over with no worker, as a restarted controller does.
 - Once a standby leads, it applies its own spec file: give every replica the same file, or the spec changes with the leader.
 - The leader keeps its requests in flight in memory, and no standby keeps a copy of them.
@@ -177,7 +179,7 @@ What a new leader does not keep:
 
 | What | What happens |
 |---|---|
-| Rate-limit counters | None is copied to a standby. Each starts full on a replica that has not led before. A replica that led before keeps its own counters from then, refilled since. |
+| Rate-limit spending without a matching copy | The limit starts full or keeps its earlier spending on that replica, with the usual refill. |
 | Circuit breakers | Each starts closed; a worker the old leader held back is tried again. |
 | Failed-probe counts | They start from nothing. |
 | Kept decision records | They can no longer be read. |
