@@ -1,5 +1,3 @@
-//! Workflow definition types
-
 use std::{
     collections::{HashMap, HashSet},
     fmt,
@@ -14,22 +12,23 @@ use crate::{
     types::{FailureAction, RetryPolicy, StepId, WorkflowContext, WorkflowData, WorkflowId},
 };
 
-/// A condition function that determines whether a step should run.
 pub type StepCondition<D> = Arc<dyn Fn(&WorkflowContext<D>) -> bool + Send + Sync>;
 
-/// Errors that can occur during workflow validation
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum ValidationError {
-    /// A step depends on another step that doesn't exist
     #[error("Step '{step}' depends on non-existent step '{dependency}'")]
     MissingDependency { step: StepId, dependency: StepId },
 
-    /// A cycle was detected in the workflow DAG
     #[error("Cycle detected involving step '{0}'")]
     CycleDetected(StepId),
 }
 
-/// Definition of a single step within a workflow
+/// A dependency is satisfied when it succeeds or is skipped. Both lists apply.
+/// - Every `depends_on` entry must be satisfied. One failure in this list blocks the step.
+/// - At least one entry in a nonempty `depends_on_any` must be satisfied.
+///   Failures in this list block the step only if every entry fails.
+///
+/// With both lists empty, the step is eligible for parallel scheduling at startup.
 pub struct StepDefinition<D: WorkflowData> {
     pub id: StepId,
     pub name: String,
@@ -37,15 +36,10 @@ pub struct StepDefinition<D: WorkflowData> {
     pub retry_policy: Option<RetryPolicy>,
     pub timeout: Option<Duration>,
     pub on_failure: FailureAction,
-    /// Dependencies that must ALL complete before this step runs
     pub depends_on: Vec<StepId>,
-    /// Dependencies where ANY completing triggers this step (used with depends_on)
     pub depends_on_any: Vec<StepId>,
-    /// Delay before starting the step (after dependencies satisfied)
     pub delay: Option<Duration>,
-    /// Run step at or after this time (after dependencies satisfied)
     pub scheduled_at: Option<DateTime<Utc>>,
-    /// Condition to evaluate; if false, step is skipped
     pub run_if: Option<StepCondition<D>>,
 }
 
@@ -102,68 +96,36 @@ impl<D: WorkflowData> StepDefinition<D> {
         self
     }
 
-    /// Set dependencies for this step.
-    /// The step will only run after ALL specified dependencies have completed successfully.
-    /// Empty slice means no dependencies - step can run immediately in parallel with others.
+    /// An empty slice clears this list without changing `depends_on_any`.
+    /// See [`StepDefinition`] for the combined requirements.
     pub fn depends_on(mut self, deps: &[&str]) -> Self {
         self.depends_on = deps.iter().map(|s| StepId::new(*s)).collect();
         self
     }
 
-    /// Set "any of" dependencies for this step.
-    /// The step will run when ANY of these dependencies complete (in addition to
-    /// all `depends_on` dependencies).
-    ///
-    /// **Combined semantics** (when both `depends_on` and `depends_on_any` are set):
-    /// - ALL `depends_on` must complete successfully, AND
-    /// - AT LEAST ONE `depends_on_any` must complete successfully
-    ///
-    /// **Failure handling**:
-    /// - For `depends_on`: if ANY fails, this step is blocked
-    /// - For `depends_on_any`: only blocked if ALL fail (since we only need one)
-    ///
-    /// **Skipped dependencies**: A skipped dependency (e.g., via `run_if`) counts as
-    /// "completed" for dependency satisfaction purposes.
+    /// A nonempty list adds a requirement to `depends_on`. See [`StepDefinition`].
     pub fn depends_on_any(mut self, deps: &[&str]) -> Self {
         self.depends_on_any = deps.iter().map(|s| StepId::new(*s)).collect();
         self
     }
 
-    /// Set a delay before starting the step (after dependencies are satisfied).
-    ///
-    /// If both `delay` and `scheduled_at` are set, the step will wait for the
-    /// scheduled time AND THEN wait for the delay duration (they stack).
+    /// The delay starts once dependencies are satisfied and any scheduled time has passed.
     pub fn with_delay(mut self, delay: Duration) -> Self {
         self.delay = Some(delay);
         self
     }
 
-    /// Schedule the step to run at or after the specified time.
-    /// The step will wait until this time even if dependencies are satisfied earlier.
-    ///
-    /// If the scheduled time is in the past when the step becomes ready, it will
-    /// proceed immediately (a debug log is emitted).
-    ///
-    /// If both `delay` and `scheduled_at` are set, the step will wait for the
-    /// scheduled time AND THEN wait for the delay duration (they stack).
+    /// The step cannot start before this time. If it has passed when the step becomes
+    /// ready, the engine logs at debug level and skips just the scheduled wait.
+    /// See [`Self::with_delay`] for how the waits combine.
     pub fn scheduled_at(mut self, time: DateTime<Utc>) -> Self {
         self.scheduled_at = Some(time);
         self
     }
 
-    /// Set a condition for running this step.
-    /// If the condition returns false, the step is skipped.
-    ///
-    /// **Skipped step semantics**: When a step is skipped:
-    /// - It is marked as `StepStatus::Skipped`
-    /// - Downstream steps that depend on it (via `depends_on`) will consider it satisfied
-    /// - This allows conditional branches without blocking the workflow
-    ///
-    /// **Error handling**: If the context cannot be retrieved to evaluate the condition,
-    /// the step will **fail** (not proceed blindly). This is a safety measure.
-    ///
-    /// **Note**: The condition closure is not serializable, so workflows with `run_if`
-    /// cannot be persisted and resumed from external storage.
+    /// A false condition marks the step `Skipped` (see [`StepDefinition`]).
+    /// Failure to load the context fails the step. The closure cannot be serialized,
+    /// so workflows using `run_if` cannot be persisted and resumed from external storage.
     pub fn run_if<F>(mut self, condition: F) -> Self
     where
         F: Fn(&WorkflowContext<D>) -> bool + Send + Sync + 'static,
@@ -172,22 +134,18 @@ impl<D: WorkflowData> StepDefinition<D> {
         self
     }
 
-    /// Iterator over all dependencies (both `depends_on` and `depends_on_any`)
     pub fn all_dependencies(&self) -> impl Iterator<Item = &StepId> {
         self.depends_on.iter().chain(self.depends_on_any.iter())
     }
 }
 
-/// Complete workflow definition
 pub struct WorkflowDefinition<D: WorkflowData> {
     pub id: WorkflowId,
     pub name: String,
     pub steps: Vec<StepDefinition<D>>,
     pub default_retry_policy: RetryPolicy,
     pub default_timeout: Duration,
-    /// Pre-computed reverse dependencies: step_id -> indices of steps that depend on it
     reverse_deps: HashMap<StepId, Vec<usize>>,
-    /// Pre-computed indices of steps with no dependencies (can start immediately)
     initial_step_indices: Vec<usize>,
 }
 
@@ -243,18 +201,13 @@ impl<D: WorkflowData> WorkflowDefinition<D> {
         step.timeout.unwrap_or(self.default_timeout)
     }
 
-    /// Validate the workflow DAG structure and build dependency graph.
-    /// Returns an error if:
-    /// - A step depends on a non-existent step
-    /// - There's a cycle in the dependencies
-    ///
-    /// On success, pre-computes reverse dependencies for O(1) dependent lookup.
+    /// Rejects missing dependencies and cycles across both dependency lists.
+    /// On success, caches initial step indices and indexes dependents for O(1) lookup.
     #[must_use = "validation result should be checked"]
     pub fn validate(&mut self) -> Result<(), ValidationError> {
         let steps_map: HashMap<&StepId, &StepDefinition<D>> =
             self.steps.iter().map(|s| (&s.id, s)).collect();
 
-        // Check all dependencies exist (both depends_on and depends_on_any)
         for step in &self.steps {
             for dep in step.all_dependencies() {
                 if !steps_map.contains_key(dep) {
@@ -266,7 +219,6 @@ impl<D: WorkflowData> WorkflowDefinition<D> {
             }
         }
 
-        // Check for cycles using DFS (considers both dependency types)
         let mut visited = HashSet::new();
         let mut rec_stack = HashSet::new();
 
@@ -278,8 +230,6 @@ impl<D: WorkflowData> WorkflowDefinition<D> {
             }
         }
 
-        // Build reverse dependency map: for each step, which steps depend on it?
-        // Include both depends_on and depends_on_any
         self.reverse_deps.clear();
         for (idx, step) in self.steps.iter().enumerate() {
             for dep_id in step.all_dependencies() {
@@ -290,8 +240,6 @@ impl<D: WorkflowData> WorkflowDefinition<D> {
             }
         }
 
-        // Cache indices of steps with no dependencies (can start immediately)
-        // A step with only depends_on_any still needs at least one to complete
         self.initial_step_indices = self
             .steps
             .iter()
@@ -303,7 +251,6 @@ impl<D: WorkflowData> WorkflowDefinition<D> {
         Ok(())
     }
 
-    /// DFS helper for cycle detection with O(1) HashMap lookup
     fn has_cycle<'a>(
         step_id: &'a StepId,
         steps_map: &HashMap<&'a StepId, &'a StepDefinition<D>>,
@@ -311,16 +258,15 @@ impl<D: WorkflowData> WorkflowDefinition<D> {
         rec_stack: &mut HashSet<&'a StepId>,
     ) -> bool {
         if rec_stack.contains(step_id) {
-            return true; // Back edge found - cycle!
+            return true;
         }
         if visited.contains(step_id) {
-            return false; // Already fully processed
+            return false;
         }
 
         visited.insert(step_id);
         rec_stack.insert(step_id);
 
-        // Check both depends_on and depends_on_any for cycles
         if let Some(step) = steps_map.get(step_id) {
             for dep in step.all_dependencies() {
                 if Self::has_cycle(dep, steps_map, visited, rec_stack) {
@@ -333,7 +279,6 @@ impl<D: WorkflowData> WorkflowDefinition<D> {
         false
     }
 
-    /// Get indices of steps that depend on the given step
     pub fn get_dependent_indices(&self, step_id: &StepId) -> &[usize] {
         self.reverse_deps
             .get(step_id)
@@ -341,7 +286,6 @@ impl<D: WorkflowData> WorkflowDefinition<D> {
             .unwrap_or(&[])
     }
 
-    /// Get indices of steps with no dependencies
     pub fn get_initial_step_indices(&self) -> &[usize] {
         &self.initial_step_indices
     }
