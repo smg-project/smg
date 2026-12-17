@@ -2235,16 +2235,42 @@ impl RankLab {
         panic!("the relay never saw every rank's sequence 0");
     }
 
-    /// [`Self::prime`], then `batches` recorded after every rank's sequence
-    /// 0 once the priming's repeats (duplicates of 0 so far, a restart past
-    /// it) have drained.
+    /// [`Self::prime`], then `batches` (from sequence 1, each a store) after
+    /// every rank's sequence 0. The priming's repeats of 0 must drain first:
+    /// one still queued past the preload is a restart. So each rank's
+    /// sequence 1 is published, and once the relay has relayed them all,
+    /// every repeat before them has been read; the rest are recorded.
     async fn prime_then_preload(
         &mut self,
         batches: impl IntoIterator<Item = common::KvEventBatch>,
     ) {
         self.prime().await;
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        self.relay.preload(batches);
+        let relayed = self.relay.counts().relayed;
+        let mut rest = Vec::new();
+        let mut published = 0;
+        for batch in batches {
+            if batch.sequence_number != 1 {
+                rest.push(batch);
+                continue;
+            }
+            let hashes: Vec<i64> = batch
+                .events
+                .iter()
+                .filter_map(|event| match &event.data {
+                    Some(kv_cache_event::Data::Stored(stored)) => Some(&stored.blocks),
+                    _ => None,
+                })
+                .flatten()
+                .map(|block| block.block_hash)
+                .collect();
+            let rank = batch.dp_rank.unwrap_or_default() as usize;
+            self.publish(rank, 1, &store_payload(batch.timestamp, &hashes, None))
+                .await;
+            published += 1;
+        }
+        assert_eq!(published, self.publishers.len(), "a sequence 1 per rank");
+        wait_relayed(&self.relay, relayed + published as u64).await;
+        self.relay.preload(rest);
     }
 
     fn subscribe(&self, cursor: u64) -> Result<BoxStream<common::KvEventBatch>, Status> {
@@ -3138,18 +3164,26 @@ async fn a_snapshot_nobody_waits_for_any_more_is_dropped() {
     let mut lab = start_rank_lab(2, 50).await;
     lab.prime_then_preload(ranked_batches(2, 4_000, 64)).await;
     drop(lab.subscribe(0).expect("a snapshot"));
+    // The build counts itself abandoned after its last step releases the
+    // copy, so that is waited for too.
     let mut released = false;
     for _ in 0..250 {
         released = {
             let shared = lock(&lab.relay.shared);
-            shared.state.copies_in_flight() == 0 && shared.snapshot_build.strong_count() == 0
+            shared.state.copies_in_flight() == 0
+                && shared.snapshot_build.strong_count() == 0
+                && shared.counts.snapshots_abandoned == 1
         };
         if released {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert!(released, "the build was never released");
+    assert!(
+        released,
+        "the build was never released and counted abandoned: {:?}",
+        lab.relay.counts()
+    );
     let counts = lab.relay.counts();
     assert_eq!(
         (counts.snapshots_built, counts.snapshots_failed),
