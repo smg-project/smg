@@ -578,6 +578,11 @@ struct PushedFile {
     /// When `completed_set` became whole, and under which policy/term version.
     completed_at: Option<Instant>,
     completed_version: Option<(u64, u64)>,
+    /// Monotonic generation of the stream or stated width on this file.
+    stream_generation: u64,
+    /// When a push last started a new stream generation, and its version.
+    stream_changed_at: Option<Instant>,
+    stream_changed_version: Option<(u64, u64)>,
 }
 
 fn pushed_expected_dp_ranks(worker: &Arc<dyn Worker>) -> usize {
@@ -620,7 +625,8 @@ impl RankCoverage {
     }
 
     /// An attested listing replaces speculative IDs even before KV profiling.
-    /// Only a complete poll or a departure can shrink the independent width.
+    /// Only a complete poll, a verified ZMQ listing, or a departure shrinks
+    /// the independent width.
     fn observe(&mut self, poll: &PolledWidth, ranks: u64, reset_width: bool, verified: bool) {
         let expected = poll.declared.max(poll.polled);
         self.expected = if reset_width {
@@ -768,6 +774,9 @@ impl PushedFile {
             completed_set: 0,
             completed_at: None,
             completed_version: None,
+            stream_generation: 0,
+            stream_changed_at: None,
+            stream_changed_version: None,
         }
     }
 
@@ -797,9 +806,18 @@ impl PushedFile {
         }
         let width = advertised.map_or(0, |width| width as usize);
         if width != self.set_width || self.reopened {
+            let had_named = self.samples.iter().any(|sample| sample.set != 0);
+            let reopened = self.reopened;
             self.set += 1;
             self.set_width = width;
             self.reopened = false;
+            if reopened || had_named {
+                if !reopened {
+                    self.stream_generation += 1;
+                }
+                self.stream_changed_at = Some(received_at);
+                self.stream_changed_version = version;
+            }
         }
         let set = self.set;
         let newly_named = self
@@ -823,11 +841,12 @@ impl PushedFile {
         if named == rows {
             self.grew_across_sets = false;
         }
+        let declared = pushed_expected_dp_ranks(&self.pusher);
         let retired = if width != 0 && rows > width && named >= width && named < rows {
             self.retain_rows(|_, sample| sample.set == set);
             self.grew_across_sets = false;
             self.coverage = RankCoverage {
-                expected: pushed_expected_dp_ranks(&self.pusher).max(width),
+                expected: declared.max(width),
                 observed: rank_mask(&self.report),
             };
             true
@@ -835,6 +854,7 @@ impl PushedFile {
             false
         };
         if width != 0
+            && width >= declared
             && set != self.completed_set
             && self.report.loads.len() == width
             && self.samples.iter().all(|sample| sample.set == set)
@@ -847,23 +867,17 @@ impl PushedFile {
     }
 
     /// When a file spans two frontends, a complete set of matching
-    /// push advertisements from the current stream corroborates the new
-    /// poll's smaller ID set.
+    /// push advertisements corroborates the new poll's smaller ID set.
     fn confirms_pushed_set(&self, poll: &PolledWidth) -> bool {
-        poll.polled > 0
-            && self.set_width == poll.polled
-            && self
-                .report
-                .loads
-                .iter()
-                .zip(&self.samples)
-                .filter(|(row, sample)| {
-                    poll.ranks & rank_bit(row.dp_rank) != 0
-                        && sample.set == self.set
-                        && sample.pushed_width == poll.polled
-                })
-                .count()
-                == poll.polled
+        self.report
+            .loads
+            .iter()
+            .zip(&self.samples)
+            .filter(|(row, sample)| {
+                poll.ranks & rank_bit(row.dp_rank) != 0 && sample.pushed_width == poll.polled
+            })
+            .count()
+            == poll.polled
     }
 
     /// The rank count a report of `rows` rows publishes at least, from the
@@ -1623,12 +1637,16 @@ impl<G: Generation> WorkerMonitor<G> {
     /// A new stream of `worker` opened, possibly on another frontend: its
     /// pushes name their ranks afresh.
     pub fn note_stream_opened(&self, worker: &Arc<dyn Worker>) {
+        if worker.dp_rank().is_some() {
+            return;
+        }
         let mut reports = self.pushed_reports.lock();
         if let Some(file) = reports
             .get_mut(worker.url())
             .filter(|file| file.pushed_by(worker))
         {
             file.reopened = true;
+            file.stream_generation += 1;
         }
     }
 
@@ -1661,28 +1679,30 @@ impl<G: Generation> WorkerMonitor<G> {
         worker: &Arc<dyn Worker>,
         now: Instant,
         interval: Duration,
-    ) -> PollMode {
+    ) -> (PollMode, u64) {
         let mode = self.sink.poll_mode(worker, now, interval);
+        let reports = self.pushed_reports.lock();
+        let file = reports
+            .get(worker.url())
+            .filter(|file| file.pushed_by(worker));
+        let generation = file.map_or(0, |file| file.stream_generation);
         if mode == PollMode::Poll || self.classic.is_none() {
-            return mode;
+            return (mode, generation);
         }
         // A replacement can be polled before eviction drops its predecessor's receipts.
-        let reports = self.pushed_reports.lock();
-        let Some(file) = reports
-            .get(worker.url())
-            .filter(|file| file.pushed_by(worker))
-        else {
-            return PollMode::Poll;
+        let Some(file) = file else {
+            return (PollMode::Poll, 0);
         };
         // Fresh pushes can name a smaller or remapped rank set than an earlier
-        // poll saw. Keep polling until a poll reconciles the historical coverage.
+        // poll or declared width requires. Keep polling until reconciled.
         let advertised = file.advertised_pushed_dp_ranks();
-        let floor = advertised.max(pushed_expected_dp_ranks(&file.pusher));
-        if advertised > 0 && file.report.loads.len() >= advertised && file.coverage.floor() > floor
+        if advertised > 0
+            && file.report.loads.len() >= advertised
+            && file.coverage.floor() > advertised
         {
-            return PollMode::Fallback;
+            return (PollMode::Fallback, generation);
         }
-        mode
+        (mode, generation)
     }
 
     #[cfg(test)]
@@ -1794,7 +1814,7 @@ impl<G: Generation> WorkerMonitor<G> {
             .filter(|file| worker.as_ref().is_none_or(|w| file.pushed_by(w)));
         match (file, &worker) {
             (Some(file), _) => {
-                self.lay_polled(file, &mut load, None, (polled_at, polled_at), None)
+                self.lay_polled(file, &mut load, None, (polled_at, polled_at), None, None)
                     .pushed
             }
             (None, Some(worker)) => {
@@ -1810,8 +1830,8 @@ impl<G: Generation> WorkerMonitor<G> {
     /// are dropped and the file's report is republished instead. Otherwise an
     /// omitted row is published with the poll only if its push is newer than
     /// the poll, or is unpublished and its rank does not leave. The poll takes
-    /// the place of the queued flush. The file's expected rank width shrinks
-    /// only on a confirmed membership change.
+    /// the place of the queued flush. Membership and width confirm only when
+    /// the stream did not change during the poll.
     fn lay_polled(
         &self,
         file: &mut PushedFile,
@@ -1819,8 +1839,18 @@ impl<G: Generation> WorkerMonitor<G> {
         host: Option<&HostRanks>,
         (asked, received): (Instant, Instant),
         version: Option<(u64, u64)>,
+        asked_generation: Option<u64>,
     ) -> MergedPoll {
         let width = PolledWidth::of(&file.pusher, load);
+        let stream_changed_during_poll = file.pusher.dp_rank().is_none()
+            && match asked_generation {
+                Some(generation) => file.stream_generation != generation,
+                None => {
+                    file.stream_changed_version > version
+                        || (file.stream_changed_version == version
+                            && file.stream_changed_at.is_some_and(|at| at >= asked))
+                }
+            };
         let completed_since = file.completed_set != 0
             && !file.report.loads.is_empty()
             && (file.completed_version > version
@@ -1843,6 +1873,9 @@ impl<G: Generation> WorkerMonitor<G> {
             self.unqueue(file);
             file.queued = false;
             load.loads.clone_from(&file.report.loads);
+            for (row, sample) in load.loads.iter_mut().zip(&file.samples) {
+                row.verdict_excluded = sample.verdict_excluded;
+            }
             load.dp_rank_count = file.report.dp_rank_count;
             load.dp_rank_count_unverified = true;
             load.sampled_at = Some(
@@ -1864,10 +1897,10 @@ impl<G: Generation> WorkerMonitor<G> {
             classic.merge(url, load, Some(&file.report), asked, &mut local);
         }
         let stale_version = file.samples.iter().any(|sample| sample.version > version);
-        let clear_pushed_width = !stale_version && width.complete;
         let on_file = file.report.loads.len();
         let listed = load.loads.len();
         let mut pushed = 0;
+        let mut newer_width = 0;
         let mut excluded = false;
         file.retain_rows(|row, sample| {
             let rank = &row.dp_rank;
@@ -1882,18 +1915,17 @@ impl<G: Generation> WorkerMonitor<G> {
                 }
                 None => (local.newer.contains(rank), local.leaving.contains(rank)),
             };
+            let leaving = leaving && !stream_changed_during_poll;
             let slot = load.loads.iter().position(|r| r.dp_rank == row.dp_rank);
-            if !sample.keeps_rank(version, newer) {
+            let kept = sample.keeps_rank(version, newer);
+            if kept {
+                newer_width = newer_width.max(sample.pushed_width);
+            } else {
                 if let Some(i) = slot {
                     let polled_row = &load.loads[i];
                     row.clone_from(polled_row);
                     let at = *row.sampled_at.get_or_insert(received);
-                    let pushed_width = if clear_pushed_width {
-                        0
-                    } else {
-                        sample.pushed_width
-                    };
-                    *sample = RankSample::polled(at, version, pushed_width, sample.set);
+                    *sample = RankSample::polled(at, version, sample.pushed_width, sample.set);
                     return true;
                 }
                 // An omitted pre-poll row stays out of overload verdicts until
@@ -1924,16 +1956,15 @@ impl<G: Generation> WorkerMonitor<G> {
         // A concurrent push can add a rank to the membership seen by
         // the poll. A same-rank replacement leaves the ID set intact.
         let same_members = load.loads.len() == listed;
-        let verified = !stale_version && same_members && width.verified;
+        let can_confirm =
+            !stale_version && !stream_changed_during_poll && width.polled >= newer_width;
+        let verified = can_confirm && same_members && width.verified;
         let zmq_confirmed = verified
-            && !width.complete
             && *file.pusher.connection_mode() == ConnectionMode::Zmq
-            && file.pusher.dp_rank().is_none()
-            && width.polled >= file.advertised_pushed_dp_ranks()
-            && file.confirms_pushed_set(&width);
+            && file.pusher.dp_rank().is_none();
         // A narrow zero-capacity answer retires ranks only as a verified ZMQ
-        // listing matching the complete pushed set (`zmq_confirmed`); otherwise
-        // keep the identities as well as the width of every row that survives.
+        // listing (`zmq_confirmed`); otherwise keep the identities as well as
+        // the width of every row that survives.
         let remapped = verified
             && !width.complete
             && file.pusher.dp_rank().is_none()
@@ -1943,11 +1974,33 @@ impl<G: Generation> WorkerMonitor<G> {
                     .expected
                     .max(file.advertised_pushed_dp_ranks())
             && (width.polled >= on_file || file.confirms_pushed_set(&width));
+        let authoritative =
+            can_confirm && same_members && (width.complete || remapped || zmq_confirmed);
         if remapped || zmq_confirmed {
             // An attested remap at the same or greater width, or a verified
-            // ZMQ poll matching the complete pushed set, retires old IDs
-            // without waiting for KV capacity profiling.
+            // ZMQ poll from the current stream, retires old IDs without waiting
+            // for KV capacity profiling.
             file.retain_rows(|row, _| width.ranks & rank_bit(row.dp_rank) != 0);
+        }
+        if authoritative {
+            if file.pusher.dp_rank().is_none() {
+                for (row, sample) in file.report.loads.iter().zip(&mut file.samples) {
+                    if sample.received.is_none() && (width.ranks & rank_bit(row.dp_rank) != 0) {
+                        sample.pushed_width = 0;
+                        if !row.is_placeholder && (sample.set != 0 || width.verified) {
+                            sample.set = file.set;
+                        }
+                    }
+                }
+            }
+            file.grew_across_sets = false;
+            if pushed == 0
+                && file.set_width != 0
+                && width.polled > 0
+                && width.polled != file.set_width
+            {
+                file.set_width = width.polled;
+            }
         }
         let retained = file.report.loads.len();
         let departed = retained < on_file;
@@ -1957,13 +2010,9 @@ impl<G: Generation> WorkerMonitor<G> {
             } else {
                 rank_mask(load)
             };
-            let reset_width = !stale_version && (width.complete || departed || zmq_confirmed);
-            file.coverage.observe(&width, ranks, reset_width, remapped);
-        }
-        if (clear_pushed_width || remapped || zmq_confirmed)
-            && (pushed == 0 || file.samples.iter().all(|sample| sample.set == file.set))
-        {
-            file.grew_across_sets = false;
+            let reset_width = can_confirm && (width.complete || departed || zmq_confirmed);
+            file.coverage
+                .observe(&width, ranks, reset_width, remapped || zmq_confirmed);
         }
         let pushed_floor = file.pushed_dp_ranks(retained);
         let report = &mut file.report;
@@ -1978,8 +2027,22 @@ impl<G: Generation> WorkerMonitor<G> {
             // Pushed files stay unverified until per-rank width tracking lands,
             // so any poll carrying pushed rows stays conservatively unverified.
             load.dp_rank_count_unverified = true;
+            let mut floor = file.pushed_dp_ranks(load.loads.len());
+            if stream_changed_during_poll
+                && pushed < load.loads.len()
+                && file.pusher.dp_rank().is_none()
+            {
+                floor = floor.max(load.loads.len().saturating_add(1));
+            }
+            load.dp_rank_count = load
+                .dp_rank_count
+                .max(i32::try_from(floor).unwrap_or(i32::MAX));
             // Date each row so a carried push cannot acknowledge a later send.
-            load.sampled_at = Some(report.sampled_at.map_or(received, |at| at.min(received)));
+            load.sampled_at = Some(
+                file.report
+                    .sampled_at
+                    .map_or(received, |at| at.min(received)),
+            );
             for row in &mut load.loads {
                 row.sampled_at.get_or_insert(received);
             }
@@ -2101,8 +2164,14 @@ impl<G: Generation> WorkerMonitor<G> {
                 true
             });
             let times = (answer.asked, answer.received);
-            let capacity =
-                self.merge_poll(&mut reports, &mut engine, times, answer.version, &failures);
+            let capacity = self.merge_poll(
+                &mut reports,
+                &mut engine,
+                times,
+                answer.version,
+                answer.asked_generation,
+                &failures,
+            );
             for ((worker, response), carries_capacity) in engine.into_iter().zip(capacity) {
                 let Some(load) = response else {
                     let push = self.queued_report(&mut reports, &worker, &mut timestamp);
@@ -2176,7 +2245,14 @@ impl<G: Generation> WorkerMonitor<G> {
         self.tell_failure(engine, polled_at);
         let times = (polled_at, Instant::now());
         let mut reports = self.pushed_reports.lock();
-        self.merge_poll(&mut reports, engine, times, version, &FxHashMap::default())
+        self.merge_poll(
+            &mut reports,
+            engine,
+            times,
+            version,
+            None,
+            &FxHashMap::default(),
+        )
     }
 
     // A host can reenter here. The gateway applies failures under the reports lock.
@@ -2200,6 +2276,7 @@ impl<G: Generation> WorkerMonitor<G> {
         engine: &mut [MemberAnswer],
         (asked, received): (Instant, Instant),
         version: Option<(u64, u64)>,
+        asked_generation: Option<u64>,
         retired: &FxHashMap<usize, u64>,
     ) -> Vec<bool> {
         if self.classic.is_none() && engine.iter().all(|(_, response)| response.is_none()) {
@@ -2258,6 +2335,7 @@ impl<G: Generation> WorkerMonitor<G> {
                                 host.as_ref(),
                                 (asked, sampled_at),
                                 version,
+                                asked_generation,
                             );
                             if merged.pushed > 0 && merged.pushed == load.loads.len() {
                                 file.stamp(load, &mut timestamp);
@@ -4078,6 +4156,7 @@ struct PollAnswer {
     asked: Instant,
     received: Instant,
     version: Option<(u64, u64)>,
+    asked_generation: Option<u64>,
     engine: EngineAnswer,
     completed: u64,
 }
@@ -4090,6 +4169,7 @@ impl PollAnswer {
             asked,
             received: tokio::time::Instant::now().into_std(),
             version,
+            asked_generation: None,
             engine,
             completed: NEXT_POLL_COMPLETION.fetch_add(1, Ordering::Relaxed),
         }
@@ -4272,19 +4352,24 @@ impl OpenFetches {
         for engine in polled_engines(workers) {
             // A member asked in another group is asked behind that answer.
             let mut members = self.claims.claim(engine);
+            let mut asked_generation = None;
             members.retain(|worker| {
-                let mode = monitor.poll_mode_for(worker, now, interval);
+                let (mode, generation) = monitor.poll_mode_for(worker, now, interval);
                 monitor
                     .poll_counts
                     .decided(worker.url(), mode, on_connection);
                 if mode == PollMode::Suppressed {
                     self.claims.release([Arc::as_ptr(worker).addr()]);
+                    false
+                } else {
+                    asked_generation = Some(generation);
+                    true
                 }
-                mode != PollMode::Suppressed
             });
             let Some(first) = members.first() else {
                 continue;
             };
+            let asked_generation = (members.len() == 1).then_some(asked_generation).flatten();
             self.asked.push(Arc::clone(first));
             let native_loads_memo = Arc::clone(&monitor.native_loads_memo);
             let counts = Arc::clone(&monitor.poll_counts);
@@ -4297,7 +4382,9 @@ impl OpenFetches {
                     &counts,
                 )
                 .await;
-                PollAnswer::new(now, version, answer)
+                let mut answer = PollAnswer::new(now, version, answer);
+                answer.asked_generation = asked_generation;
+                answer
             }));
         }
     }
@@ -4387,10 +4474,10 @@ async fn poll_group<G: Generation>(
     // A gRPC worker is served by its stream alone: its report, verdicts and
     // gauges are current from `apply_pushed_load`, and nothing here touches
     // its entry. So is a worker whose stream pushed a record on every pushing
-    // rank within the interval (`skipped_fresh_push`) with no historical
-    // coverage left to confirm. The others are polled: no record ever (`poll`),
-    // or records gone quiet or historical coverage to confirm (`fallback`). A
-    // worker whose engine has not answered an earlier tick has no decision at
+    // rank within the interval (`skipped_fresh_push`) with no rank coverage
+    // left to confirm. The others are polled: no record ever (`poll`), or
+    // records gone quiet or rank coverage to confirm (`fallback`). A worker
+    // whose engine has not answered an earlier tick has no decision at
     // this one, nor has a worker that took its URL since. The answer that comes
     // is published for a worker that holds its URL still, and the engine is
     // asked again behind it.

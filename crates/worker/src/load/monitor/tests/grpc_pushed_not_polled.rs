@@ -1001,3 +1001,757 @@ async fn a_delayed_zmq_poll_cannot_confirm_a_rank_set_mixed_across_streams() {
     assert!(retired.lists_every_rank());
     assert_eq!(worker.max_running_requests(), Some(16));
 }
+
+#[tokio::test]
+async fn a_fresh_verified_zmq_remap_retires_obsolete_ranks() {
+    let unprofiled = |ranks: &[i32]| WorkerLoadResponse {
+        loads: ranks
+            .iter()
+            .map(|&dp_rank| SchedulerLoadSnapshot {
+                dp_rank,
+                max_total_num_tokens: 0,
+                max_running_requests: 8,
+                ..Default::default()
+            })
+            .collect(),
+        dp_rank_count: i32::try_from(ranks.len()).unwrap(),
+        ..Default::default()
+    };
+    let (registry, monitor) = build_monitor();
+    let (interval, t0) = (Duration::from_secs(10), Instant::now());
+
+    // Same-width remap: [0, 1] -> reopen -> push [2] -> fresh verified [1, 2].
+    let same_width = zmq_worker(
+        "tcp://engine-k.invalid:5555",
+        QueuedLoads::of([unprofiled(&[1, 2])]),
+    );
+    registry.register(Arc::clone(&same_width)).unwrap();
+    let width_of = |n| EngineLoad {
+        dp_rank_count: Some(n),
+        max_running_requests: 8,
+        ..Default::default()
+    };
+    monitor.apply_pushed_load(&same_width, 0, &width_of(2), t0);
+    monitor.apply_pushed_load(&same_width, 1, &width_of(2), t0);
+    monitor.flush_pushed();
+    monitor.note_stream_opened(&same_width);
+    monitor.apply_pushed_load(&same_width, 2, &width_of(2), t0 + Duration::from_secs(1));
+    monitor.flush_pushed();
+
+    poll_group_once(
+        &monitor,
+        &group(ConnectionMode::Zmq),
+        interval,
+        t0 + Duration::from_secs(2),
+    )
+    .await;
+    let after_poll = monitor
+        .load_state
+        .snapshot()
+        .get(same_width.url())
+        .expect("verified remap poll")
+        .clone();
+    let poll_ranks: Vec<i32> = after_poll.loads.iter().map(|r| r.dp_rank).collect();
+    assert_eq!(poll_ranks, vec![1, 2]);
+    assert_eq!((after_poll.loads.len(), after_poll.dp_rank_count), (2, 2));
+    assert!(after_poll.lists_every_rank());
+    assert_eq!(after_poll.verified_dp_rank_count(), Some(2));
+    assert!(!monitor.has_receipt(same_width.url(), 0));
+
+    monitor.apply_pushed_load(&same_width, 2, &width_of(2), t0 + Duration::from_secs(3));
+    monitor.flush_pushed();
+    let after_push = monitor
+        .load_state
+        .snapshot()
+        .get(same_width.url())
+        .expect("post-remap push")
+        .clone();
+    let push_ranks: Vec<i32> = after_push.loads.iter().map(|r| r.dp_rank).collect();
+    assert_eq!(push_ranks, vec![1, 2]);
+    assert_eq!((after_push.loads.len(), after_push.dp_rank_count), (2, 2));
+    assert!(after_push.lists_every_rank());
+
+    // Subsequent reopen onto [3, 4] stays partial until both new ranks arrive.
+    monitor.note_stream_opened(&same_width);
+    monitor.apply_pushed_load(&same_width, 3, &width_of(2), t0 + Duration::from_secs(4));
+    monitor.flush_pushed();
+    let mixed = monitor
+        .load_state
+        .snapshot()
+        .get(same_width.url())
+        .expect("mixed after second reopen")
+        .clone();
+    assert_eq!((mixed.loads.len(), mixed.dp_rank_count), (3, 4));
+    assert!(!mixed.lists_every_rank());
+
+    // Narrower remap with an idle surviving rank holding an older pushed_width:
+    // [0, 1, 2] at width 3 -> reopen -> push [0] at width 2 -> fresh verified [0, 1].
+    let narrow = zmq_worker(
+        "tcp://engine-k2.invalid:5555",
+        QueuedLoads::of([unprofiled(&[0, 1])]),
+    );
+    registry.register(Arc::clone(&narrow)).unwrap();
+    for rank in [0, 1, 2] {
+        monitor.apply_pushed_load(&narrow, rank, &width_of(3), t0);
+    }
+    monitor.flush_pushed();
+    assert_eq!(narrow.max_running_requests(), Some(24));
+    monitor.note_stream_opened(&narrow);
+    monitor.apply_pushed_load(&narrow, 0, &width_of(2), t0 + Duration::from_secs(1));
+    monitor.flush_pushed();
+
+    poll_group_once(
+        &monitor,
+        &group(ConnectionMode::Zmq),
+        interval,
+        t0 + interval + Duration::from_secs(2),
+    )
+    .await;
+    let shrunk = monitor
+        .load_state
+        .snapshot()
+        .get(narrow.url())
+        .expect("verified narrow remap")
+        .clone();
+    let shrunk_ranks: Vec<i32> = shrunk.loads.iter().map(|r| r.dp_rank).collect();
+    assert_eq!(shrunk_ranks, vec![0, 1]);
+    assert_eq!((shrunk.loads.len(), shrunk.dp_rank_count), (2, 2));
+    assert!(shrunk.lists_every_rank());
+    assert_eq!(narrow.max_running_requests(), Some(16));
+
+    monitor.apply_pushed_load(
+        &narrow,
+        0,
+        &width_of(2),
+        t0 + interval + Duration::from_secs(3),
+    );
+    monitor.flush_pushed();
+    let after_narrow_push = monitor
+        .load_state
+        .snapshot()
+        .get(narrow.url())
+        .expect("post-narrow-remap push")
+        .clone();
+    let after_narrow_ranks: Vec<i32> = after_narrow_push.loads.iter().map(|r| r.dp_rank).collect();
+    assert_eq!(after_narrow_ranks, vec![0, 1]);
+    assert_eq!(
+        (
+            after_narrow_push.loads.len(),
+            after_narrow_push.dp_rank_count
+        ),
+        (2, 2)
+    );
+    assert!(after_narrow_push.lists_every_rank());
+}
+
+#[tokio::test]
+async fn a_same_stream_push_during_a_verified_zmq_poll_keeps_the_set_complete() {
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let fallback_answer = WorkerLoadResponse {
+        loads: vec![
+            SchedulerLoadSnapshot {
+                dp_rank: 0,
+                max_total_num_tokens: 0,
+                num_resident_tokens: Some(30),
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 1,
+                max_total_num_tokens: 0,
+                num_resident_tokens: Some(20),
+                ..Default::default()
+            },
+        ],
+        dp_rank_count: 2,
+        ..Default::default()
+    };
+    let connection = GatedQueuedLoads {
+        answers: Mutex::new(VecDeque::from([GatedAnswer {
+            response: fallback_answer,
+            gate: Some((Arc::clone(&entered), Arc::clone(&release))),
+        }])),
+    };
+    let (registry, monitor) = build_monitor();
+    let worker = zmq_worker("tcp://engine-l.invalid:5555", connection);
+    registry.register(Arc::clone(&worker)).unwrap();
+    let (interval, t0) = (Duration::from_secs(10), Instant::now());
+    let width_two = |resident| EngineLoad {
+        dp_rank_count: Some(2),
+        num_resident_tokens: Some(resident),
+        ..Default::default()
+    };
+
+    monitor.apply_pushed_load(&worker, 0, &width_two(10), t0);
+    monitor.flush_pushed();
+    monitor.note_stream_opened(&worker);
+    monitor.apply_pushed_load(&worker, 1, &width_two(20), t0 + interval / 2);
+    monitor.flush_pushed();
+    let mixed = monitor
+        .load_state
+        .snapshot()
+        .get(worker.url())
+        .expect("mixed before fallback")
+        .clone();
+    assert_eq!((mixed.loads.len(), mixed.dp_rank_count), (2, 3));
+    assert_eq!(mixed.total_resident_tokens(), None);
+
+    let asked = t0 + interval;
+    let zmq_group = group(ConnectionMode::Zmq);
+    let poll = poll_group_once(&monitor, &zmq_group, interval, asked);
+    tokio::pin!(poll);
+    tokio::select! {
+        () = &mut poll => panic!("fallback poll finished without calling get_loads"),
+        () = entered.notified() => {}
+    }
+    // Ordinary same-stream update while the verified fallback poll is in flight.
+    monitor.apply_pushed_load(&worker, 1, &width_two(40), asked + Duration::from_secs(1));
+    monitor.flush_pushed();
+    release.notify_one();
+    poll.await;
+
+    let after_poll = monitor
+        .load_state
+        .snapshot()
+        .get(worker.url())
+        .expect("after verified fallback")
+        .clone();
+    assert_eq!((after_poll.loads.len(), after_poll.dp_rank_count), (2, 2));
+    assert!(after_poll.lists_every_rank());
+    assert_eq!(after_poll.total_resident_tokens(), Some(70));
+
+    monitor.apply_pushed_load(&worker, 1, &width_two(50), asked + Duration::from_secs(2));
+    monitor.flush_pushed();
+    let after_push = monitor
+        .load_state
+        .snapshot()
+        .get(worker.url())
+        .expect("after same-stream push")
+        .clone();
+    assert_eq!((after_push.loads.len(), after_push.dp_rank_count), (2, 2));
+    assert!(after_push.lists_every_rank());
+    assert_eq!(after_push.total_resident_tokens(), Some(80));
+}
+
+#[tokio::test]
+async fn a_delayed_zmq_poll_keeps_a_mixed_stream_report_partial_even_at_matching_coverage() {
+    let unprofiled = |rows: &[(i32, i32)]| WorkerLoadResponse {
+        loads: rows
+            .iter()
+            .map(|&(dp_rank, max_running_requests)| SchedulerLoadSnapshot {
+                dp_rank,
+                max_total_num_tokens: 0,
+                max_running_requests,
+                ..Default::default()
+            })
+            .collect(),
+        dp_rank_count: i32::try_from(rows.len()).unwrap(),
+        ..Default::default()
+    };
+    let width_slots = |width, max_running_requests| EngineLoad {
+        dp_rank_count: Some(width),
+        max_running_requests,
+        ..Default::default()
+    };
+
+    // Case A: two-rank coverage [0(16), 1(4)], delayed poll races reopen onto [1(16), 2(4)].
+    {
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let two = unprofiled(&[(0, 16), (1, 4)]);
+        let connection = GatedQueuedLoads {
+            answers: Mutex::new(VecDeque::from([
+                GatedAnswer {
+                    response: two.clone(),
+                    gate: None,
+                },
+                GatedAnswer {
+                    response: two,
+                    gate: Some((Arc::clone(&entered), Arc::clone(&release))),
+                },
+            ])),
+        };
+        let (registry, monitor) = build_monitor();
+        let worker = zmq_worker("tcp://engine-m.invalid:5555", connection);
+        registry.register(Arc::clone(&worker)).unwrap();
+        let (interval, t0) = (Duration::from_secs(10), Instant::now());
+
+        poll_group_once(&monitor, &group(ConnectionMode::Zmq), interval, t0).await;
+        assert_eq!(worker.max_running_requests(), Some(20));
+
+        monitor.apply_pushed_load(&worker, 0, &width_slots(2, 16), t0 + Duration::from_secs(1));
+        monitor.flush_pushed();
+
+        let asked = t0 + interval + Duration::from_secs(2);
+        let zmq_group = group(ConnectionMode::Zmq);
+        let poll = poll_group_once(&monitor, &zmq_group, interval, asked);
+        tokio::pin!(poll);
+        tokio::select! {
+            () = &mut poll => panic!("fallback poll finished without calling get_loads"),
+            () = entered.notified() => {}
+        }
+        monitor.note_stream_opened(&worker);
+        monitor.apply_pushed_load(
+            &worker,
+            1,
+            &width_slots(2, 16),
+            asked + Duration::from_secs(1),
+        );
+        monitor.flush_pushed();
+        assert_eq!(worker.max_running_requests(), Some(20));
+        release.notify_one();
+        poll.await;
+
+        let after_poll = monitor
+            .load_state
+            .snapshot()
+            .get(worker.url())
+            .expect("after delayed two-rank poll")
+            .clone();
+        assert_eq!((after_poll.loads.len(), after_poll.dp_rank_count), (2, 3));
+        assert!(!after_poll.lists_every_rank());
+        assert_eq!(worker.max_running_requests(), Some(20));
+
+        monitor.apply_pushed_load(
+            &worker,
+            1,
+            &width_slots(2, 16),
+            asked + Duration::from_secs(2),
+        );
+        monitor.flush_pushed();
+        let after_push = monitor
+            .load_state
+            .snapshot()
+            .get(worker.url())
+            .expect("after subsequent rank-1 push")
+            .clone();
+        assert_eq!((after_push.loads.len(), after_push.dp_rank_count), (2, 3));
+        assert!(!after_push.lists_every_rank());
+        assert_eq!(worker.max_running_requests(), Some(20));
+
+        monitor.apply_pushed_load(
+            &worker,
+            2,
+            &width_slots(2, 4),
+            asked + Duration::from_secs(3),
+        );
+        monitor.flush_pushed();
+        let retired = monitor
+            .load_state
+            .snapshot()
+            .get(worker.url())
+            .expect("after rank-2 push")
+            .clone();
+        let ranks: Vec<i32> = retired.loads.iter().map(|r| r.dp_rank).collect();
+        assert_eq!(ranks, vec![1, 2]);
+        assert_eq!((retired.loads.len(), retired.dp_rank_count), (2, 2));
+        assert!(retired.lists_every_rank());
+        assert_eq!(worker.max_running_requests(), Some(20));
+    }
+
+    // Case B: three-rank coverage [0(16), 1(4), 2(4)] where rank 2 never pushed;
+    // the delayed poll merges 3 rows while only 2 rows sit on file.
+    {
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let three = unprofiled(&[(0, 16), (1, 4), (2, 4)]);
+        let connection = GatedQueuedLoads {
+            answers: Mutex::new(VecDeque::from([
+                GatedAnswer {
+                    response: three.clone(),
+                    gate: None,
+                },
+                GatedAnswer {
+                    response: three,
+                    gate: Some((Arc::clone(&entered), Arc::clone(&release))),
+                },
+            ])),
+        };
+        let (registry, monitor) = build_monitor();
+        let worker = zmq_worker("tcp://engine-m2.invalid:5555", connection);
+        registry.register(Arc::clone(&worker)).unwrap();
+        let (interval, t0) = (Duration::from_secs(10), Instant::now());
+
+        poll_group_once(&monitor, &group(ConnectionMode::Zmq), interval, t0).await;
+        assert_eq!(worker.max_running_requests(), Some(24));
+
+        monitor.apply_pushed_load(&worker, 0, &width_slots(3, 16), t0 + Duration::from_secs(1));
+        monitor.flush_pushed();
+
+        let asked = t0 + interval + Duration::from_secs(2);
+        let zmq_group = group(ConnectionMode::Zmq);
+        let poll = poll_group_once(&monitor, &zmq_group, interval, asked);
+        tokio::pin!(poll);
+        tokio::select! {
+            () = &mut poll => panic!("fallback poll finished without calling get_loads"),
+            () = entered.notified() => {}
+        }
+        monitor.note_stream_opened(&worker);
+        monitor.apply_pushed_load(
+            &worker,
+            1,
+            &width_slots(3, 16),
+            asked + Duration::from_secs(1),
+        );
+        monitor.flush_pushed();
+        release.notify_one();
+        poll.await;
+
+        let after_poll = monitor
+            .load_state
+            .snapshot()
+            .get(worker.url())
+            .expect("after delayed three-rank poll")
+            .clone();
+        assert_eq!((after_poll.loads.len(), after_poll.dp_rank_count), (3, 4));
+        assert!(!after_poll.lists_every_rank());
+        assert_eq!(worker.max_running_requests(), Some(24));
+    }
+}
+
+#[tokio::test]
+async fn a_narrow_push_below_declared_width_cannot_drop_a_full_width_poll() {
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let two_ranks = WorkerLoadResponse {
+        loads: vec![
+            SchedulerLoadSnapshot {
+                dp_rank: 0,
+                max_running_requests: 8,
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 1,
+                max_running_requests: 8,
+                ..Default::default()
+            },
+        ],
+        dp_rank_count: 2,
+        ..Default::default()
+    };
+    let connection = GatedQueuedLoads {
+        answers: Mutex::new(VecDeque::from([
+            GatedAnswer {
+                response: two_ranks.clone(),
+                gate: Some((Arc::clone(&entered), Arc::clone(&release))),
+            },
+            GatedAnswer {
+                response: two_ranks,
+                gate: None,
+            },
+        ])),
+    };
+    let (registry, monitor) = build_monitor();
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("tcp://engine-n.invalid:5555")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Zmq)
+            .model(ModelCard::new("m"))
+            .zmq_engine_group(2)
+            .engine_connection(connection)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+    );
+    worker.set_status(WorkerStatus::Ready);
+    registry.register(Arc::clone(&worker)).unwrap();
+
+    let (interval, asked) = (Duration::from_secs(10), Instant::now());
+    let zmq_group = group(ConnectionMode::Zmq);
+    let poll = poll_group_once(&monitor, &zmq_group, interval, asked);
+    tokio::pin!(poll);
+    tokio::select! {
+        () = &mut poll => panic!("initial poll finished without calling get_loads"),
+        () = entered.notified() => {}
+    }
+    monitor.apply_pushed_load(
+        &worker,
+        0,
+        &EngineLoad {
+            dp_rank_count: Some(1),
+            max_running_requests: 8,
+            ..Default::default()
+        },
+        asked + Duration::from_secs(1),
+    );
+    monitor.flush_pushed();
+    release.notify_one();
+    poll.await;
+
+    let published = monitor
+        .load_state
+        .snapshot()
+        .get(worker.url())
+        .expect("published full-width poll")
+        .clone();
+    let ranks: Vec<i32> = published.loads.iter().map(|r| r.dp_rank).collect();
+    assert_eq!(ranks, vec![0, 1]);
+    assert_eq!((published.loads.len(), published.dp_rank_count), (2, 2));
+    assert!(published.lists_every_rank());
+    assert_eq!(worker.max_running_requests(), Some(16));
+
+    // A fresh narrow push below declared width must still trigger fallback polling
+    // rather than suppressing the poll and leaving rank 1 missing indefinitely.
+    monitor.apply_pushed_load(
+        &worker,
+        0,
+        &EngineLoad {
+            dp_rank_count: Some(1),
+            max_running_requests: 8,
+            ..Default::default()
+        },
+        asked + Duration::from_secs(2),
+    );
+    monitor.flush_pushed();
+    let partial = monitor
+        .load_state
+        .snapshot()
+        .get(worker.url())
+        .expect("partial push")
+        .clone();
+    assert_eq!((partial.loads.len(), partial.dp_rank_count), (1, 2));
+    assert!(!partial.lists_every_rank());
+
+    poll_group_once(
+        &monitor,
+        &group(ConnectionMode::Zmq),
+        interval,
+        asked + interval / 2,
+    )
+    .await;
+    assert_eq!(
+        monitor.poll_totals(),
+        PollTotals {
+            polls: 1,
+            fallbacks: 1,
+            rows: 4,
+            ..PollTotals::default()
+        }
+    );
+    let recovered = monitor
+        .load_state
+        .snapshot()
+        .get(worker.url())
+        .expect("fallback poll restores missing rank")
+        .clone();
+    let recovered_ranks: Vec<i32> = recovered.loads.iter().map(|r| r.dp_rank).collect();
+    assert_eq!(recovered_ranks, vec![0, 1]);
+    assert_eq!((recovered.loads.len(), recovered.dp_rank_count), (2, 2));
+    assert!(recovered.lists_every_rank());
+}
+
+#[tokio::test]
+async fn a_reopen_during_an_in_flight_poll_prevents_retiring_ranks_before_the_new_stream_pushes() {
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let narrow_profiled = WorkerLoadResponse {
+        loads: vec![SchedulerLoadSnapshot {
+            dp_rank: 0,
+            max_total_num_tokens: 1000,
+            max_running_requests: 8,
+            ..Default::default()
+        }],
+        dp_rank_count: 1,
+        ..Default::default()
+    };
+    let connection = GatedQueuedLoads {
+        answers: Mutex::new(VecDeque::from([GatedAnswer {
+            response: narrow_profiled,
+            gate: Some((Arc::clone(&entered), Arc::clone(&release))),
+        }])),
+    };
+    let (registry, monitor) = build_monitor();
+    let worker = zmq_worker("tcp://engine-o.invalid:5555", connection);
+    registry.register(Arc::clone(&worker)).unwrap();
+    let (interval, t0) = (Duration::from_secs(10), Instant::now());
+    let width_two = EngineLoad {
+        dp_rank_count: Some(2),
+        max_running_requests: 8,
+        ..Default::default()
+    };
+    monitor.apply_pushed_load(&worker, 0, &width_two, t0);
+    monitor.apply_pushed_load(&worker, 1, &width_two, t0);
+    monitor.flush_pushed();
+    assert_eq!(worker.max_running_requests(), Some(16));
+
+    let asked = t0 + interval + Duration::from_secs(1);
+    let zmq_group = group(ConnectionMode::Zmq);
+    let poll = poll_group_once(&monitor, &zmq_group, interval, asked);
+    tokio::pin!(poll);
+    tokio::select! {
+        () = &mut poll => panic!("fallback poll finished without calling get_loads"),
+        () = entered.notified() => {}
+    }
+    // Stream reopens while the narrow poll from the previous stream is in flight.
+    monitor.note_stream_opened(&worker);
+    release.notify_one();
+    poll.await;
+
+    monitor.apply_pushed_load(&worker, 0, &width_two, asked + Duration::from_secs(1));
+    monitor.flush_pushed();
+    let after_push = monitor
+        .load_state
+        .snapshot()
+        .get(worker.url())
+        .expect("after push on reopened stream")
+        .clone();
+    let ranks: Vec<i32> = after_push.loads.iter().map(|r| r.dp_rank).collect();
+    assert_eq!(ranks, vec![0, 1]);
+    assert_eq!((after_push.loads.len(), after_push.dp_rank_count), (2, 2));
+    assert!(after_push.lists_every_rank());
+    assert_eq!(worker.max_running_requests(), Some(16));
+}
+
+#[tokio::test]
+async fn connection_mode_change_and_reregistration_at_same_url_isolate_load_sources() {
+    let unprofiled = |ranks: &[i32]| WorkerLoadResponse {
+        loads: ranks
+            .iter()
+            .map(|&dp_rank| SchedulerLoadSnapshot {
+                dp_rank,
+                max_total_num_tokens: 0,
+                max_running_requests: 8,
+                ..Default::default()
+            })
+            .collect(),
+        dp_rank_count: i32::try_from(ranks.len()).unwrap(),
+        ..Default::default()
+    };
+    let (interval, t0) = (Duration::from_secs(10), Instant::now());
+
+    // Grpc -> Zmq replacement ahead of eviction: new ZMQ worker is polled, not suppressed.
+    {
+        let (registry, monitor) = build_monitor();
+        let connector = Arc::new(CountedConnect::default());
+        let old_grpc = grpc_worker(&registry, "tcp://mode-a.invalid:5555", &connector);
+        let id = registry.get_id_by_url(old_grpc.url()).unwrap();
+        monitor.apply_pushed_load(&old_grpc, 0, &pushed(7), t0);
+        monitor.flush_pushed();
+
+        let next_zmq = zmq_worker(
+            old_grpc.url(),
+            ScriptedAnswers::answering_loads(answer_of(0, 3)),
+        );
+        assert!(registry.replace(&id, Arc::clone(&next_zmq)));
+        poll_group_once(
+            &monitor,
+            &group(ConnectionMode::Zmq),
+            interval,
+            t0 + interval / 2,
+        )
+        .await;
+        assert_eq!(
+            monitor.poll_totals(),
+            PollTotals {
+                polls: 1,
+                rows: 1,
+                ..PollTotals::default()
+            }
+        );
+        monitor.evict_worker_loads(&old_grpc);
+        monitor.flush_pending_evictions();
+        let report = monitor
+            .load_state
+            .snapshot()
+            .get(next_zmq.url())
+            .expect("ZMQ replacement kept after old eviction")
+            .clone();
+        assert_eq!(report.loads[0].num_running_reqs, 3);
+    }
+
+    // Zmq -> Grpc replacement ahead of eviction: new gRPC worker is never polled and
+    // inherits no polled coverage from its ZMQ predecessor.
+    {
+        let (registry, monitor) = build_monitor();
+        let old_zmq = zmq_worker(
+            "tcp://mode-b.invalid:5555",
+            QueuedLoads::of([unprofiled(&[0, 1])]),
+        );
+        let id = registry.register(Arc::clone(&old_zmq)).unwrap();
+        poll_group_once(&monitor, &group(ConnectionMode::Zmq), interval, t0).await;
+        assert_eq!(old_zmq.max_running_requests(), Some(16));
+
+        let connector = Arc::new(CountedConnect::default());
+        let next_grpc: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(old_zmq.url())
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new("m"))
+                .engine_connector(Arc::clone(&connector) as Arc<dyn EngineConnector>)
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build(),
+        );
+        next_grpc.set_status(WorkerStatus::Ready);
+        assert!(registry.replace(&id, Arc::clone(&next_grpc)));
+        poll_group_once(
+            &monitor,
+            &group(ConnectionMode::Grpc),
+            interval,
+            t0 + interval,
+        )
+        .await;
+        assert_eq!(connector.tries(), 0);
+        monitor.apply_pushed_load(
+            &next_grpc,
+            0,
+            &EngineLoad {
+                dp_rank_count: Some(1),
+                max_running_requests: 8,
+                ..Default::default()
+            },
+            t0 + interval + Duration::from_secs(1),
+        );
+        monitor.flush_pushed();
+        let report = monitor
+            .load_state
+            .snapshot()
+            .get(next_grpc.url())
+            .expect("gRPC push")
+            .clone();
+        assert_eq!((report.loads.len(), report.dp_rank_count), (1, 1));
+        assert!(report.lists_every_rank());
+        assert_eq!(next_grpc.max_running_requests(), Some(8));
+    }
+
+    // Remove and re-register under the same URL: ZMQ successor starts fresh with no
+    // inherited coverage or pushed receipts.
+    {
+        let (registry, monitor) = build_monitor();
+        let url = "tcp://reregister.invalid:5555";
+        let first = zmq_worker(url, QueuedLoads::of([unprofiled(&[0, 1])]));
+        let id = registry.register(Arc::clone(&first)).unwrap();
+        poll_group_once(&monitor, &group(ConnectionMode::Zmq), interval, t0).await;
+        monitor.apply_pushed_load(&first, 0, &pushed(7), t0 + Duration::from_secs(1));
+        monitor.flush_pushed();
+        assert_eq!(first.max_running_requests(), Some(16));
+
+        registry.remove(&id);
+        monitor.evict_worker_loads(&first);
+        monitor.flush_pending_evictions();
+
+        let second = zmq_worker(url, QueuedLoads::of([unprofiled(&[0])]));
+        registry.register(Arc::clone(&second)).unwrap();
+        poll_group_once(
+            &monitor,
+            &group(ConnectionMode::Zmq),
+            interval,
+            t0 + Duration::from_secs(2),
+        )
+        .await;
+        assert_eq!(monitor.poll_totals().suppressed, 0);
+        let report = monitor
+            .load_state
+            .snapshot()
+            .get(url)
+            .expect("re-registered ZMQ polled")
+            .clone();
+        assert_eq!((report.loads.len(), report.dp_rank_count), (1, 1));
+        assert!(report.lists_every_rank());
+        assert_eq!(second.max_running_requests(), Some(8));
+    }
+}
