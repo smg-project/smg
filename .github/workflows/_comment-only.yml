@@ -1,0 +1,64 @@
+name: Classify a comment-only pull request
+
+# Called by every benchmark-*.yml. A pull request that edits nothing but comments in Rust
+# sources builds the program its base built, so a benchmark has nothing to measure and would
+# hold a runner for up to two hours. The benchmark jobs skip where this says `true`, and run
+# on anything else: the label ci:full, a verdict of no, a script that failed, or no verdict.
+#
+# Pull requests alone. On main a push cancels the benchmark run of the push before it, so a
+# comment-only push has to measure the code change it replaced.
+on:
+  workflow_call:
+    outputs:
+      comment-only:
+        description: "'true' when the pull request edits nothing but comments"
+        value: ${{ jobs.classify.outputs.comment-only }}
+
+permissions:
+  contents: read
+
+jobs:
+  classify:
+    name: Classify
+    if: >-
+      github.event_name == 'pull_request'
+      && (github.repository == 'smg-project/smg' || vars.SMG_RUN_BENCHMARKS == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      comment-only: ${{ steps.comment-only.outputs.comment-only }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # These two steps are PR Test's (pr-test-rust.yml, detect-changes), word for word:
+      # scripts/tests/test_benchmarks_skip_comment_only.py holds them equal.
+      - name: Find the commit this change was made on
+        id: change-base
+        env:
+          BEFORE: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          echo "base=$(scripts/ci_change_base.sh "$GITHUB_EVENT_NAME" "$BEFORE" "$HEAD_SHA")" >> "$GITHUB_OUTPUT"
+
+      - name: Classify a comment-only change
+        id: comment-only
+        env:
+          FORCE_FULL: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:full') }}
+          BASE: ${{ steps.change-base.outputs.base }}
+        run: |
+          comment_only=false
+          if [ "$FORCE_FULL" = "true" ]; then
+            echo "the label ci:full: every lane"
+          elif [[ ! "$BASE" =~ ^[0-9a-f]{40}$ || "$BASE" =~ ^0{40}$ ]]; then
+            echo "no commit to classify against (${BASE:-none}): every lane"
+          elif ! git fetch --quiet --depth=1 origin "$BASE"; then
+            echo "cannot fetch $BASE: every lane"
+          elif verdict=$(python3 scripts/ci_comments_only.py "$BASE" HEAD); then
+            comment_only=true
+            echo "$verdict" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "$verdict"
+          fi
+          echo "comment-only=$comment_only" >> "$GITHUB_OUTPUT"

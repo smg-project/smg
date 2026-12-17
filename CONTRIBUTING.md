@@ -232,12 +232,16 @@ The `benchmark-*` workflows are gated so a fork does not silently burn its
 runners on them:
 
 ```yaml
-if: github.repository == 'smg-project/smg' || vars.SMG_RUN_BENCHMARKS == 'true'
+github.repository == 'smg-project/smg' || vars.SMG_RUN_BENCHMARKS == 'true'
 ```
 
 They stay off in a fork until you set `SMG_RUN_BENCHMARKS` to `true`. Only
 `benchmark-radix-tree` runs on the self-hosted CPU pool, so it also needs
-`SMG_RUNNER_CPU`; the other four are on `ubuntu-latest` and need nothing else.
+`SMG_RUNNER_CPU`; the others are on `ubuntu-latest` and need nothing else.
+
+They skip a pull request that edits nothing but comments in Rust sources
+(`.github/workflows/_comment-only.yml`), since it builds the program its base
+built. The label `ci:full` runs them all the same.
 
 The model benchmarks never start by themselves: no push, pull request, label or
 schedule runs them. In `PR Test (SMG)` (`.github/workflows/pr-test-rust.yml`)

@@ -1,0 +1,80 @@
+"""Every benchmark workflow skips a pull request that edits nothing but comments.
+
+`.github/workflows/_comment-only.yml` gives the verdict, with PR Test's two steps, and each
+`benchmark-*.yml` reads it. Only the verdict `true` skips: a pull request whose verdict is
+missing, for whatever reason, is measured.
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+import pytest
+import yaml
+
+WORKFLOWS = Path(__file__).resolve().parents[2] / ".github" / "workflows"
+BENCHMARKS = sorted(WORKFLOWS.glob("benchmark-*.yml"))
+VERDICT = "./.github/workflows/_comment-only.yml"
+STATUS_FUNCTION = re.compile(r"\b(always|cancelled|failure|success)\(\)")
+
+
+def jobs_of(workflow: Path) -> dict[str, dict]:
+    return yaml.safe_load(workflow.read_text())["jobs"]
+
+
+def starts(condition: str, *, verdict: str, cancelled: bool = False, fork: bool = False) -> bool:
+    """A job's `if`, read for one run. An unknown name or operator fails the test."""
+    python = " ".join(condition.split())
+    for name, value in (
+        ("!cancelled()", str(not cancelled)),
+        ("needs.comment-only.outputs.comment-only", repr(verdict)),
+        ("github.repository", repr("someone/smg" if fork else "smg-project/smg")),
+        ("vars.SMG_RUN_BENCHMARKS", repr("")),
+        ("&&", "and"),
+        ("||", "or"),
+    ):
+        python = python.replace(name, value)
+    return eval(python, {"__builtins__": {}})
+
+
+def test_there_are_benchmark_workflows_to_hold() -> None:
+    assert len(BENCHMARKS) >= 12
+
+
+@pytest.mark.parametrize("workflow", BENCHMARKS, ids=lambda path: path.name)
+def test_every_job_of_a_benchmark_waits_for_the_verdict(workflow: Path) -> None:
+    jobs = jobs_of(workflow)
+    assert jobs.pop("comment-only") == {"uses": VERDICT}
+    gated = {name for name, job in jobs.items() if job.get("needs") == "comment-only"}
+    assert gated
+    for name in gated:
+        condition = jobs[name]["if"]
+        assert not starts(condition, verdict="true")
+        assert starts(condition, verdict="false")
+        assert starts(condition, verdict=""), "no verdict (it failed or did not run) measures"
+        assert not starts(condition, verdict="false", cancelled=True)
+        assert not starts(condition, verdict="false", fork=True)
+    # A job behind a gated one skips with it, as long as no status function keeps it going.
+    for name in jobs.keys() - gated:
+        assert jobs[name]["needs"] in gated, name
+        assert not STATUS_FUNCTION.search(str(jobs[name].get("if", ""))), name
+
+
+def test_the_verdict_is_given_on_pull_requests_alone() -> None:
+    """A push to main cancels the run of the push before it, so it measures that one's code."""
+    document = yaml.safe_load((WORKFLOWS / "_comment-only.yml").read_text())
+    # PyYAML reads the bare key `on` as the boolean true.
+    call = document[True]["workflow_call"]
+    assert call["outputs"]["comment-only"]["value"] == "${{ jobs.classify.outputs.comment-only }}"
+    classify = document["jobs"]["classify"]
+    assert classify["if"].startswith("github.event_name == 'pull_request' && (")
+    assert classify["outputs"] == {"comment-only": "${{ steps.comment-only.outputs.comment-only }}"}
+
+
+def test_the_verdicts_steps_are_the_ones_pr_test_runs() -> None:
+    shared = ("change-base", "comment-only")
+    steps = [step for step in jobs_of(WORKFLOWS / "_comment-only.yml")["classify"]["steps"][1:]]
+    pr_test = jobs_of(WORKFLOWS / "pr-test-rust.yml")["detect-changes"]["steps"]
+    assert steps == [step for step in pr_test if step.get("id") in shared]
+    assert [step["id"] for step in steps] == list(shared)
