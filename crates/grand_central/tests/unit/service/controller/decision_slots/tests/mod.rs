@@ -130,6 +130,7 @@ mod faults;
 mod fence;
 mod gateway;
 mod leases;
+mod match_ratio;
 #[path = "deciders/measured.rs"]
 mod measured;
 mod named;
@@ -1580,7 +1581,7 @@ async fn a_decider_counts_what_its_decisions_move_in_its_own_part() {
     assert_eq!((bed.counts.undialed(), bed.counts.hashes_cut()), (3, 2));
     let (buckets, nanos) = bed.counts.answer_times(0);
     assert_eq!((buckets[0], nanos), (3, 0), "all three sheds");
-    assert_eq!((size_of::<Part>(), align_of::<Part>()), (640, 128));
+    assert_eq!((size_of::<Part>(), align_of::<Part>()), (896, 128));
     let counts = DecideStats::default();
     for index in 0..PARTS + 2 {
         let part = counts.part(index);

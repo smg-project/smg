@@ -33,7 +33,7 @@
 //!   lease over, once a term and not under the last ([`Deciding::leave_at`]).
 
 use std::{
-    io, mem,
+    array, io, mem,
     panic::{catch_unwind, AssertUnwindSafe},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -65,7 +65,7 @@ use super::{
 };
 use crate::{
     engine::{
-        decision::{Decision, NO_STAGE},
+        decision::{Decision, Overlap, OverlapSource, NO_STAGE},
         decision_engine::{DecisionRefused, DecodeRefused},
         decision_slot::DecisionSlot,
         explain::{DecisionRecord, SampleCount, Samples},
@@ -98,6 +98,8 @@ pub(crate) struct Part {
     pub(crate) hashes_cut: AtomicU64,
     /// Answer times in the order of [`DecideStats::OUTCOMES`].
     answer_times: [AnswerTimes; 2],
+    /// Chosen worker's cached prefix overlap ratio for decisions that state one.
+    match_ratios: MatchRatios,
 }
 
 /// Inclusive upper bounds. The last bucket holds times beyond them all.
@@ -117,20 +119,121 @@ pub(crate) const ANSWER_TIME_BOUNDS: [Duration; 13] = [
     Duration::from_millis(100),
 ];
 const ANSWER_BUCKETS: usize = ANSWER_TIME_BOUNDS.len() + 1;
+/// Decile upper bounds (`0, 0.1, ..., 1`) plus `+Inf`, matching the gateway's histogram.
+pub(crate) const MATCH_RATIO_BUCKETS: usize = 12;
+/// Fixed-point denominator for `smg_cache_aware_match_ratio_sum` (`10^12`).
+pub(crate) const MATCH_RATIO_SCALE: u64 = 1_000_000_000_000;
+const MATCH_RATIO_STEP: u64 = MATCH_RATIO_SCALE / 10;
 
-#[derive(Debug, Default)]
-struct AnswerTimes {
+#[derive(Debug)]
+struct Histogram<const BUCKETS: usize> {
     /// The low bit selects the batch. The other bits count reservations in it.
     active: AtomicU64,
-    batches: [AnswerBatch; 2],
+    batches: [HistogramBatch<BUCKETS>; 2],
+}
+
+impl<const BUCKETS: usize> Default for Histogram<BUCKETS> {
+    fn default() -> Self {
+        Self {
+            active: AtomicU64::new(0),
+            batches: array::from_fn(|_| HistogramBatch::default()),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct HistogramBatch<const BUCKETS: usize> {
+    buckets: [AtomicU64; BUCKETS],
+    low: AtomicU64,
+    high: AtomicU64,
+}
+
+impl<const BUCKETS: usize> Default for HistogramBatch<BUCKETS> {
+    fn default() -> Self {
+        Self {
+            buckets: array::from_fn(|_| AtomicU64::new(0)),
+            low: AtomicU64::new(0),
+            high: AtomicU64::new(0),
+        }
+    }
+}
+
+impl<const BUCKETS: usize> Histogram<BUCKETS> {
+    #[must_use = "increment the bucket with release ordering to publish the observation"]
+    fn add(&self, bucket: usize, amount: u128) -> &AtomicU64 {
+        let active = self.active.fetch_add(2, Ordering::Acquire);
+        let batch = &self.batches[(active & 1) as usize];
+        if amount != 0 {
+            let before = batch.low.fetch_add(amount as u64, Ordering::Relaxed);
+            let carries = (u128::from(before) + amount) >> u64::BITS;
+            if carries != 0 {
+                batch.high.fetch_add(carries as u64, Ordering::Relaxed);
+            }
+        }
+        &batch.buckets[bucket]
+    }
+}
+
+#[derive(Debug)]
+struct HistogramTotals<const BUCKETS: usize> {
+    pending: [u64; PARTS],
+    buckets: [u64; BUCKETS],
+    sum: u128,
+}
+
+impl<const BUCKETS: usize> Default for HistogramTotals<BUCKETS> {
+    fn default() -> Self {
+        Self {
+            pending: [0; PARTS],
+            buckets: [0; BUCKETS],
+            sum: 0,
+        }
+    }
+}
+
+impl<const BUCKETS: usize> HistogramTotals<BUCKETS> {
+    /// A scrape adds a closed batch only when every reservation has a bucket.
+    /// Until then it leaves both batches in place and deciders keep writing to the active one.
+    fn collect(&mut self, index: usize, histogram: &Histogram<BUCKETS>) {
+        let state = histogram.active.load(Ordering::Relaxed);
+        let active = (state & 1) as usize;
+        let next = active ^ 1;
+        let pending = self.pending[index];
+        if pending != 0 && !self.drain(&histogram.batches[next], pending) {
+            return;
+        }
+        self.pending[index] = 0;
+        if state >> 1 == 0 {
+            return;
+        }
+        // A decider reserving the next batch must see its counters cleared.
+        let count = histogram.active.swap(next as u64, Ordering::Release) >> 1;
+        if !self.drain(&histogram.batches[active], count) {
+            self.pending[index] = count;
+        }
+    }
+
+    fn drain(&mut self, batch: &HistogramBatch<BUCKETS>, count: u64) -> bool {
+        let buckets = batch
+            .buckets
+            .each_ref()
+            .map(|bucket| bucket.load(Ordering::Acquire));
+        if buckets.iter().sum::<u64>() != count {
+            return false;
+        }
+        for (index, observations) in buckets.into_iter().enumerate() {
+            self.buckets[index] += observations;
+            batch.buckets[index].store(0, Ordering::Relaxed);
+        }
+        let low = batch.low.swap(0, Ordering::Relaxed);
+        let high = batch.high.swap(0, Ordering::Relaxed);
+        self.sum += (u128::from(high) << u64::BITS) | u128::from(low);
+        true
+    }
 }
 
 #[derive(Debug, Default)]
-struct AnswerBatch {
-    buckets: [AtomicU64; ANSWER_BUCKETS],
-    nanos: AtomicU64,
-    carries: AtomicU64,
-}
+struct AnswerTimes(Histogram<ANSWER_BUCKETS>);
 
 impl AnswerTimes {
     /// The bucket publishes both words of the sum, even when deciders share this part.
@@ -141,64 +244,38 @@ impl AnswerTimes {
     #[must_use = "increment the bucket with release ordering to publish the answer"]
     fn add_time(&self, took: Duration) -> &AtomicU64 {
         let bucket = ANSWER_TIME_BOUNDS.partition_point(|bound| *bound < took);
-        let nanos = took.as_nanos();
-        let active = self.active.fetch_add(2, Ordering::Acquire);
-        let batch = &self.batches[(active & 1) as usize];
-        let before = batch.nanos.fetch_add(nanos as u64, Ordering::Relaxed);
-        let carries = (u128::from(before) + nanos) >> u64::BITS;
-        if carries != 0 {
-            batch.carries.fetch_add(carries as u64, Ordering::Relaxed);
-        }
-        &batch.buckets[bucket]
+        self.0.add(bucket, took.as_nanos())
     }
 }
 
 #[derive(Debug, Default)]
-struct AnswerTotals {
-    pending: [u64; PARTS],
-    buckets: [u64; ANSWER_BUCKETS],
-    nanos: u128,
+struct MatchRatios(Histogram<MATCH_RATIO_BUCKETS>);
+
+impl MatchRatios {
+    fn record(&self, blocks: u16, of: u16) {
+        self.add_ratio(blocks, of).fetch_add(1, Ordering::Release);
+    }
+
+    #[must_use = "increment the bucket with release ordering to publish the observation"]
+    fn add_ratio(&self, blocks: u16, of: u16) -> &AtomicU64 {
+        let (bucket, scaled) = match_ratio_bin(blocks, of);
+        self.0.add(bucket, u128::from(scaled))
+    }
 }
 
-impl AnswerTotals {
-    /// A scrape adds a closed batch only when every reservation has a bucket.
-    /// Until then it leaves both batches in place and deciders keep writing to the active one.
-    fn collect(&mut self, index: usize, times: &AnswerTimes) {
-        let state = times.active.load(Ordering::Relaxed);
-        let active = (state & 1) as usize;
-        let next = active ^ 1;
-        let pending = self.pending[index];
-        if pending != 0 && !self.drain(&times.batches[next], pending) {
-            return;
-        }
-        self.pending[index] = 0;
-        if state >> 1 == 0 {
-            return;
-        }
-        // A decider reserving the next batch must see its counters cleared.
-        let count = times.active.swap(next as u64, Ordering::Release) >> 1;
-        if !self.drain(&times.batches[active], count) {
-            self.pending[index] = count;
-        }
+fn match_ratio_bin(blocks: u16, of: u16) -> (usize, u64) {
+    if blocks == 0 {
+        return (0, 0);
     }
-
-    fn drain(&mut self, batch: &AnswerBatch, count: u64) -> bool {
-        let buckets = batch
-            .buckets
-            .each_ref()
-            .map(|bucket| bucket.load(Ordering::Acquire));
-        if buckets.iter().sum::<u64>() != count {
-            return false;
-        }
-        for (index, answers) in buckets.into_iter().enumerate() {
-            self.buckets[index] += answers;
-            batch.buckets[index].store(0, Ordering::Relaxed);
-        }
-        let low = batch.nanos.swap(0, Ordering::Relaxed);
-        let high = batch.carries.swap(0, Ordering::Relaxed);
-        self.nanos += (u128::from(high) << u64::BITS) | u128::from(low);
-        true
+    if blocks == of {
+        return (10, MATCH_RATIO_SCALE);
     }
+    let of = u64::from(of);
+    let scaled = (u64::from(blocks) * MATCH_RATIO_SCALE + of / 2) / of;
+    // Rounding error (<= 0.5e-12) is six orders of magnitude below the smallest gap
+    // between any u16 fraction and a decile boundary (>= 1 / 655_350).
+    let bucket = (scaled.saturating_add(MATCH_RATIO_STEP - 1) / MATCH_RATIO_STEP).min(11);
+    (bucket as usize, scaled)
 }
 
 /// One of the parts' counts, summed over `parts`.
@@ -276,10 +353,13 @@ pub(crate) struct DecideStats {
     /// Answers whose stream had ended: at their decider's send, or with
     /// them still in its queue.
     dropped_gone: AtomicU64,
-    /// [`Self::undialed`], [`Self::hashes_cut`] and [`Self::answer_times`] sum these parts.
+    /// [`Self::undialed`], [`Self::hashes_cut`], [`Self::answer_times`] and
+    /// [`Self::match_ratios`] sum these parts.
     parts: [Part; PARTS],
     /// Only scrapes take these locks.
-    totals: [Mutex<AnswerTotals>; 2],
+    totals: [Mutex<HistogramTotals<ANSWER_BUCKETS>>; 2],
+    /// Only scrapes take this lock.
+    match_ratio_totals: Mutex<HistogramTotals<MATCH_RATIO_BUCKETS>>,
     /// Decisions cut at their last read, with under 1 µs of budget or 1 ms of dispatch span
     /// left: `Busy` under the reason a late arrival is told, and this count is of them alone.
     outlasted: AtomicU64,
@@ -410,9 +490,18 @@ impl DecideStats {
     pub(crate) fn answer_times(&self, outcome: usize) -> ([u64; ANSWER_BUCKETS], u128) {
         let mut totals = self.totals[outcome].lock();
         for (index, part) in self.parts.iter().enumerate() {
-            totals.collect(index, &part.answer_times[outcome]);
+            totals.collect(index, &part.answer_times[outcome].0);
         }
-        (totals.buckets, totals.nanos)
+        (totals.buckets, totals.sum)
+    }
+
+    /// Each decile bucket's own count and the scaled sum (`* MATCH_RATIO_SCALE`).
+    pub(crate) fn match_ratios(&self) -> ([u64; MATCH_RATIO_BUCKETS], u128) {
+        let mut totals = self.match_ratio_totals.lock();
+        for (index, part) in self.parts.iter().enumerate() {
+            totals.collect(index, &part.match_ratios.0);
+        }
+        (totals.buckets, totals.sum)
     }
 }
 
@@ -942,8 +1031,12 @@ impl Deciding {
         let would_refuse = in_process::take_would_refuse();
         let caught = mem::take(&mut self.caught);
         let faulted = decided.is_err() || caught;
+        let mut overlap = Overlap::NONE;
         let answer = match decided {
             Ok(Ok((term, decision, lease))) => {
+                if let Decision::Pick(pick) = &decision {
+                    overlap = pick.overlap();
+                }
                 // An id at or past the term's mark: the word follows this answer, where the term
                 // has not said it. A decode call's answer minted no id: its lease is its pair's.
                 if lease.is_some_and(|leased| past_mark(leased.lease.id) && leased.minted()) {
@@ -997,6 +1090,9 @@ impl Deciding {
         let took = last_read.saturating_duration_since(received);
         let part = self.reads.counts.part(self.index);
         part.answer_times[outcome].record(took);
+        if overlap.of != 0 && overlap.source != OverlapSource::Map {
+            part.match_ratios.record(overlap.blocks, overlap.of);
+        }
         answer
     }
 

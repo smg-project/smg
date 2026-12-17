@@ -41,7 +41,7 @@ use smg_worker::{
 use tokio::task::{self, JoinHandle};
 
 use super::{
-    decision_slots::{DecideCounter, DecideStats, ANSWER_TIME_BOUNDS},
+    decision_slots::{DecideCounter, DecideStats, ANSWER_TIME_BOUNDS, MATCH_RATIO_SCALE},
     policy::generations::Generations,
     readiness::{Sample, State},
     settings::Mismatches,
@@ -169,6 +169,10 @@ pub(crate) const DECIDE_BUDGET_OUTLASTED_TOTAL: &str =
 /// last clock read before the answer, by `outcome` (`decision`, `busy`). A
 /// request answered before it reaches a decider is not in it.
 pub(crate) const DECIDE_SECONDS: &str = "smg_grand_central_decide_seconds";
+/// A histogram of the chosen worker's cached prefix overlap ratio (`0..1`) for
+/// decisions that state one, matching the gateway's series. Absent until the
+/// first decision states an overlap.
+pub(crate) const CACHE_AWARE_MATCH_RATIO: &str = "smg_cache_aware_match_ratio";
 /// Members whose engine family or zone the standing generation's list does
 /// not name, by `list` (`engines`, `zones`). Such a member is admitted and
 /// reads position 0 in that field. A generation with no list counts none.
@@ -862,6 +866,7 @@ impl Metrics {
         self.observe_store(store().into(), &mut one);
         let mut page = self.handle.render();
         write_decide_seconds(decides, &mut page);
+        write_match_ratio(decides, &mut page);
         if let Some(held) = self.held_loads.get() {
             held.render(&mut page);
         }
@@ -1036,6 +1041,33 @@ fn write_decide_seconds(counts: &DecideStats, page: &mut String) {
         let _ = writeln!(page, "{name}_sum{{outcome=\"{outcome}\"}} {seconds}");
         let _ = writeln!(page, "{name}_count{{outcome=\"{outcome}\"}} {under}");
     }
+}
+
+const MATCH_RATIO_BOUNDS: [&str; 11] = [
+    "0", "0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "1",
+];
+
+/// Emits `smg_cache_aware_match_ratio` once at least one decision states an overlap.
+fn write_match_ratio(counts: &DecideStats, page: &mut String) {
+    let (buckets, scaled) = counts.match_ratios();
+    if buckets.iter().sum::<u64>() == 0 {
+        return;
+    }
+    let name = CACHE_AWARE_MATCH_RATIO;
+    let help = "Share of the request's blocks that the policy engine's pick states the chosen worker holds (0..1), one observation per decision that states a share, under selection=\"engine\"";
+    let _ = writeln!(page, "\n# HELP {name} {help}\n# TYPE {name} histogram");
+    let bounds = MATCH_RATIO_BOUNDS.iter().copied().chain(["+Inf"]);
+    let mut under = 0_u64;
+    for (bound, count) in bounds.zip(buckets) {
+        under += count;
+        let _ = writeln!(
+            page,
+            "{name}_bucket{{selection=\"engine\",le=\"{bound}\"}} {under}"
+        );
+    }
+    let sum = scaled as f64 / MATCH_RATIO_SCALE as f64;
+    let _ = writeln!(page, "{name}_sum{{selection=\"engine\"}} {sum}");
+    let _ = writeln!(page, "{name}_count{{selection=\"engine\"}} {under}");
 }
 
 #[cfg(test)]

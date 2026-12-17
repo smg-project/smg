@@ -1,0 +1,11 @@
+apiVersion: smg.policy/v1
+profiles:
+  cache:
+    filter: [healthy]
+    score:
+      - prefix-affinity: { weight: 4 }
+      - least-load
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: cache

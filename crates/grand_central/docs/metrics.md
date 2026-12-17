@@ -122,6 +122,7 @@ A spec source adds the four spec series.
 | `smg_grand_central_decide_candidates_undialed_total` | Candidates removed by the asking gateway's wire constraints. |
 | `smg_grand_central_decide_budget_outlasted_total` | Decisions cut at the final decision check because the budget or dispatch span was too short. |
 | `smg_grand_central_decide_seconds` | Histogram from receipt to the decider's last clock read before answering, by `outcome`. It excludes early stream refusals, including a full queue. The stream may send a `decision` as `Busy`. |
+| `smg_cache_aware_match_ratio` | Histogram of the chosen worker's cached prefix overlap ratio (0..1) on decile buckets under `selection="engine"`. Absent until a decision states an overlap; pairs count once for prefill. |
 | `smg_grand_central_members_outside_list` | Members whose runtime family or zone a configured list does not hold, by `list`: `engines` for `view.runtimes`, or `zones`. A member that names none is not counted. |
 | `smg_grand_central_overload_flips_total` | Overload verdicts of a worker that changed, either way. The monitor takes every verdict off and counts each one when it stops or rebuilds its groups. |
 | `smg_grand_central_lifecycle_faults_total` | Panics contained while applying dispatch, completion, release, dispatch expiry or a decode call's issue. |
@@ -273,7 +274,7 @@ The table below sets the classic gateway's metrics beside those of a gateway tha
 | `smg_routing_key_source_total{source}` | Same | Kept. Under the engine a placed request counts once for each side whose sessions rule read its key as an override. Silent where a controller decides. |
 | `smg_cache_aware_policy_branch_total{selection,branch}`, `smg_selection_decisions_total{selection,outcome}`, `smg_selection_time_to_first_token_seconds{model,selection,outcome}`, `smg_manual_policy_branch_total{branch}`, `smg_consistent_hashing_policy_branch_total{branch}`, `smg_prefix_hash_policy_branch_total{branch}` | — | — |
 | `smg_policy_inflight_reconciled_total{policy}` | — | Planned rename to `smg_policy_lease_expired_total{kind}`. No code writes the new name yet. |
-| `smg_cache_aware_match_ratio{selection}` | Same | Kept. Under the engine `selection` is `engine`. [The match ratio](#the-match-ratio) has the rules. |
+| `smg_cache_aware_match_ratio{selection}` | Same | Kept on standalone gateways and on the controller for remote decisions, under `selection="engine"`. [The match ratio](#the-match-ratio) has the rules. |
 | `smg_kv_index_lookup_seconds` | — | Written by the classic `cache_aware` policy alone, at its index lookup. |
 | `smg_cache_placement_entries` | Same | Kept under a hash index: each sweep of the placement maps the gateway lends the engine writes it, as the classic policy's placement sweep does. |
 | `smg_cache_tree_tokens`, `smg_cache_tree_chars`, `smg_cache_tree_tenants` | Same | Kept for the trees the gateway lends the engine. See [The tree sizes](#the-tree-sizes). |
@@ -354,6 +355,9 @@ Under the engine `smg_cache_aware_match_ratio` is observed from the overlap a pi
 
 - The gateway observes it from the placement the one call answers (`Placement::overlap`): once at most for each placement, a single request's or a pair's.
   A placement that states none observes nothing.
+
+- Under a remote controller, the controller observes `Pick::overlap` once for each decision it accepts that states a share, and exports `smg_cache_aware_match_ratio` on its `/metrics`.
+  The gateway observes only decisions it makes locally.
 
 - It does so where the placement's worker is the one its pick's first target names.
 
