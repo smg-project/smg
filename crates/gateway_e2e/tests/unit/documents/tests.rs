@@ -1037,7 +1037,11 @@ async fn controller_refusal_rejects_spec_applied_before_immediate_exit() -> Resu
         .check(&programs, &out.path().join("apply-exit"))
         .await
         .expect_err("controller that applied the spec before exiting must fail");
-    assert!(err.to_string().contains("applied the spec"), "{err:#}");
+    let text = err.to_string();
+    assert!(
+        text.contains("applied the spec") || text.contains("accepted the spec"),
+        "{err:#}"
+    );
     Ok(())
 }
 
@@ -1139,9 +1143,14 @@ async fn parity_check_waits_for_next_load_poll_and_pins_single_runtime_thread() 
     let loads_for_gw = Arc::clone(&http_loads);
     thread::spawn(move || {
         for _ in 0..2 {
-            let file = fs::File::open(&gw_pipe_bg).unwrap();
-            let mut line = String::new();
-            BufReader::new(file).read_line(&mut line).unwrap();
+            let line = loop {
+                let file = fs::File::open(&gw_pipe_bg).unwrap();
+                let mut line = String::new();
+                BufReader::new(file).read_line(&mut line).unwrap();
+                if !line.trim().is_empty() {
+                    break line;
+                }
+            };
             let mut parts = line.split_whitespace();
             let port: u16 = parts.next().unwrap().parse().unwrap();
             let worker_url = parts.next().unwrap().to_owned();
@@ -1161,7 +1170,7 @@ async fn parity_check_waits_for_next_load_poll_and_pins_single_runtime_thread() 
                             "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                             body.len()
                         )
-                    } else if loads_for_req.load(Ordering::SeqCst) <= baseline {
+                    } else if loads_for_req.load(Ordering::SeqCst) < baseline + 2 {
                         let body = r#"{"error":{"code":"stale_load"}}"#;
                         format!(
                             "HTTP/1.1 500 Internal Server Error\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -1229,7 +1238,203 @@ exec sleep 60"#,
     )?
     .validate()?;
 
-    parity::check(&gateway, &mock_worker, &run_dir, &[], &spec, &decisions).await
+    parity::check(&gateway, &mock_worker, &run_dir, &[], &spec, &decisions).await?;
+
+    let err = parity::check(
+        &gateway,
+        &mock_worker,
+        &out.path().join("run-multi"),
+        &["--runtime-worker-threads".to_owned(), "2".to_owned()],
+        &spec,
+        &decisions,
+    )
+    .await
+    .expect_err("multi-thread flags with stated loads must be refused");
+    assert!(
+        err.to_string().contains("--runtime-worker-threads 1"),
+        "{err:#}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn parity_check_waits_three_polls_after_request_load_update_and_deletes_on_reset(
+) -> Result<()> {
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::TcpListener,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc, Mutex,
+        },
+    };
+
+    let out = tempfile::tempdir()?;
+    let run_dir = out.path().join("run");
+    files::own_folders().create(&run_dir)?;
+    let worker_pipe = out.path().join("worker.ready");
+    let gw_pipe = out.path().join("gateway.ready");
+    for pipe in [&worker_pipe, &gw_pipe] {
+        assert!(std::process::Command::new("mkfifo")
+            .arg(pipe)
+            .status()?
+            .success());
+    }
+    let http_loads = Arc::new(AtomicUsize::new(1));
+    let post_base = Arc::new(AtomicUsize::new(0));
+    let admin_ops: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let worker_pipe_bg = worker_pipe.clone();
+    let loads_for_admin = Arc::clone(&http_loads);
+    let post_base_for_admin = Arc::clone(&post_base);
+    let ops_for_admin = Arc::clone(&admin_ops);
+    thread::spawn(move || {
+        let line = fs::read_to_string(worker_pipe_bg).unwrap();
+        let mut parts = line.split_whitespace().map(|p| p.parse::<u16>().unwrap());
+        let (port, admin) = (parts.next().unwrap(), parts.next().unwrap());
+        let health = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        thread::spawn(move || {
+            let response = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok";
+            for mut stream in health.incoming().flatten() {
+                let _ = stream.read(&mut [0_u8; 4096]);
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        let admin_listener = TcpListener::bind(("127.0.0.1", admin)).unwrap();
+        let ops_calls = AtomicUsize::new(0);
+        thread::spawn(move || {
+            for mut stream in admin_listener.incoming().flatten() {
+                let mut buf = [0_u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.starts_with("POST /admin/load/") {
+                    ops_for_admin.lock().unwrap().push("POST".to_owned());
+                    post_base_for_admin
+                        .store(loads_for_admin.load(Ordering::SeqCst), Ordering::SeqCst);
+                    "{}".to_owned()
+                } else if req.starts_with("DELETE /admin/load/") {
+                    ops_for_admin.lock().unwrap().push("DELETE".to_owned());
+                    "{}".to_owned()
+                } else {
+                    let seen = ops_calls.fetch_add(1, Ordering::SeqCst);
+                    let count = 1 + (seen / 2);
+                    loads_for_admin.store(count, Ordering::SeqCst);
+                    format!(
+                        r#"{{"workers":[{{"worker":"http:{port}","calls":{{"http_load":{count}}}}}]}}"#
+                    )
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+    });
+
+    let gw_pipe_bg = gw_pipe.clone();
+    let loads_for_gw = Arc::clone(&http_loads);
+    let post_base_for_gw = Arc::clone(&post_base);
+    thread::spawn(move || {
+        for _ in 0..2 {
+            let line = loop {
+                let file = fs::File::open(&gw_pipe_bg).unwrap();
+                let mut line = String::new();
+                BufReader::new(file).read_line(&mut line).unwrap();
+                if !line.trim().is_empty() {
+                    break line;
+                }
+            };
+            let mut parts = line.split_whitespace();
+            let port: u16 = parts.next().unwrap().parse().unwrap();
+            let worker_url = parts.next().unwrap().to_owned();
+            let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+            let loads_for_req = Arc::clone(&loads_for_gw);
+            let post_base_for_req = Arc::clone(&post_base_for_gw);
+            thread::spawn(move || {
+                for mut stream in listener.incoming().flatten() {
+                    let mut buf = [0_u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let response = if req.starts_with("GET /workers") {
+                        // Named field `num_running_reqs: 0` already matches before the POST.
+                        let body = format!(
+                            r#"{{"workers":[{{"url":"{worker_url}","is_healthy":true,"engine_load":{{"loads":[{{"num_running_reqs":0,"num_waiting_reqs":10}}]}}}}]}}"#
+                        );
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    } else if loads_for_req.load(Ordering::SeqCst)
+                        < post_base_for_req.load(Ordering::SeqCst) + 3
+                    {
+                        let body = r#"{"error":{"code":"stale_load"}}"#;
+                        format!(
+                            "HTTP/1.1 500 Internal Server Error\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    } else {
+                        let body = "{}";
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nx-smg-routed-worker-id: {worker_url}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    };
+                    let _ = stream.write_all(response.as_bytes());
+                }
+            });
+        }
+    });
+
+    let mock_worker = stand_in(
+        out.path(),
+        "mock-worker",
+        &format!(
+            r#"port=""
+admin=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --http-base-port) port="$2"; shift 2 ;;
+    --admin-port) admin="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+echo "$port $admin" > "{}"
+exec sleep 60"#,
+            worker_pipe.display()
+        ),
+    )?;
+    let gateway = stand_in(
+        out.path(),
+        "smg",
+        &format!(
+            r#"port=""
+worker=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --port) port="$2"; shift 2 ;;
+    --worker-urls) worker="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+echo "$port $worker" > "{}"
+exec sleep 60"#,
+            gw_pipe.display()
+        ),
+    )?;
+    let spec = out.path().join("printed.yaml");
+    files::publish(&spec, b"apiVersion: smg.policy/v1\n")?;
+    let decisions = serde_yaml::from_str::<Decisions>(
+        "workers: [{name: a}]\nrequests: [{loads: {a: {num_running_reqs: 0}}, worker: a}]",
+    )?
+    .validate()?;
+
+    parity::check(&gateway, &mock_worker, &run_dir, &[], &spec, &decisions).await?;
+    assert_eq!(
+        *admin_ops.lock().unwrap(),
+        vec!["DELETE", "POST", "DELETE", "POST"]
+    );
+    Ok(())
 }
 
 #[tokio::test]

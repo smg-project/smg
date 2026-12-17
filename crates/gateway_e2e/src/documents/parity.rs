@@ -28,6 +28,12 @@ use crate::{
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const POLL: Duration = Duration::from_millis(50);
+// On `--runtime-worker-threads 1`, two `/v1/loads` polls after `/workers` shows
+// the stated loads (three after a mid-run POST, whose first poll may still be in
+// flight) force at least one `MissedTickBehavior::Skip` timer park behind
+// `publish`+`end_tick`, draining Grand Central's `keep_loads` task first.
+const STARTUP_LOAD_POLLS: u64 = 2;
+const UPDATE_LOAD_POLLS: u64 = 3;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -159,6 +165,24 @@ impl Decisions {
     fn total_requests(&self) -> usize {
         self.requests.iter().map(|req| req.count.get()).sum()
     }
+
+    fn has_loads(&self) -> bool {
+        self.workers.iter().any(|worker| worker.load.is_some())
+            || self.requests.iter().any(|req| !req.loads.is_empty())
+    }
+}
+
+fn runtime_worker_threads_flag(flags: &[String]) -> Option<&str> {
+    let mut args = flags.iter();
+    while let Some(arg) = args.next() {
+        if let Some(value) = arg.strip_prefix("--runtime-worker-threads=") {
+            return Some(value);
+        }
+        if arg == "--runtime-worker-threads" {
+            return args.next().map(String::as_str);
+        }
+    }
+    None
 }
 
 #[derive(Clone)]
@@ -284,9 +308,7 @@ impl Runner<'_> {
             "--load-monitor-interval-ms",
             LOAD_READ_MS,
         ]);
-        if !flags.iter().any(|arg| {
-            arg == "--runtime-worker-threads" || arg.starts_with("--runtime-worker-threads=")
-        }) {
+        if runtime_worker_threads_flag(flags).is_none() {
             cmd.args(["--runtime-worker-threads", "1"]);
         }
         if let Some(spec) = spec {
@@ -337,50 +359,66 @@ impl Runner<'_> {
             )
         })??;
 
-        // `/workers` exposes the monitor snapshot before `WorkerMonitor::end_tick`
-        // updates overload flags and before Grand Central's task stores `newest`.
-        // On `--runtime-worker-threads 1`, waiting for the next `/get_load` poll
-        // on every load-bearing worker proves the previous poll finished `end_tick`
-        // and yielded to its timer, draining Grand Central's task first.
-        let stated: Vec<&RunningWorker> = workers.iter().filter(|w| w.load.is_some()).collect();
-        if !stated.is_empty() {
-            let mut before = Vec::with_capacity(stated.len());
-            for worker in &stated {
-                before.push(http_load_count(&self.client, worker).await?);
+        let targets: Vec<(&RunningWorker, u64)> = {
+            let mut out = Vec::new();
+            for worker in workers.iter().filter(|w| w.load.is_some()) {
+                let target = http_load_count(&self.client, worker)
+                    .await?
+                    .saturating_add(STARTUP_LOAD_POLLS);
+                out.push((worker, target));
             }
-            timeout_at(deadline.into(), async {
-                loop {
-                    let mut all_advanced = true;
-                    for (worker, &prev) in stated.iter().zip(&before) {
-                        match http_load_count(&self.client, worker).await {
-                            Ok(now) if now > prev => {}
-                            _ => {
-                                all_advanced = false;
-                                break;
-                            }
-                        }
-                    }
-                    if all_advanced {
-                        if let Ok(list) = http::get_json(&self.client, &url).await {
-                            if workers_ready(&list, workers) {
-                                return Ok::<(), anyhow::Error>(());
-                            }
-                        }
-                    }
-                    bed::standing(slice::from_mut(proc))?;
-                    bed::standing(worker_procs)?;
-                    sleep(POLL).await;
-                }
-            })
-            .await
-            .with_context(|| {
-                format!(
-                    "{} gateway did not complete a follow-up load poll\n{}",
-                    proc.name,
-                    proc.tail()
-                )
-            })??;
+            out
+        };
+        if !targets.is_empty() {
+            self.wait_load_polls(gw_url, workers, &targets, proc, worker_procs, deadline)
+                .await?;
         }
+        bed::standing(slice::from_mut(proc))?;
+        bed::standing(worker_procs)
+    }
+
+    async fn wait_load_polls(
+        &self,
+        gw_url: &str,
+        workers: &[RunningWorker],
+        targets: &[(&RunningWorker, u64)],
+        proc: &mut Program,
+        worker_procs: &mut [Program],
+        deadline: Instant,
+    ) -> Result<()> {
+        let url = format!("{gw_url}/workers");
+        timeout_at(deadline.into(), async {
+            loop {
+                let mut all_advanced = true;
+                for &(worker, min_polls) in targets {
+                    match http_load_count(&self.client, worker).await {
+                        Ok(now) if now >= min_polls => {}
+                        _ => {
+                            all_advanced = false;
+                            break;
+                        }
+                    }
+                }
+                if all_advanced {
+                    if let Ok(list) = http::get_json(&self.client, &url).await {
+                        if workers_ready(&list, workers) {
+                            return Ok::<(), anyhow::Error>(());
+                        }
+                    }
+                }
+                bed::standing(slice::from_mut(proc))?;
+                bed::standing(worker_procs)?;
+                sleep(POLL).await;
+            }
+        })
+        .await
+        .with_context(|| {
+            format!(
+                "{} gateway did not complete follow-up /v1/loads polls\n{}",
+                proc.name,
+                proc.tail()
+            )
+        })??;
         bed::standing(slice::from_mut(proc))?;
         bed::standing(worker_procs)
     }
@@ -405,9 +443,21 @@ impl Runner<'_> {
                     post_load(&self.client, &worker.admin, &worker.listener, load).await?;
                     worker.load = Some(load.clone());
                 }
-                self.wait_loads_ready(
+                let mut targets = Vec::with_capacity(request.loads.len());
+                for name in request.loads.keys() {
+                    let worker = active
+                        .iter()
+                        .find(|w| w.name == *name)
+                        .with_context(|| format!("unknown worker `{name}`"))?;
+                    let target = http_load_count(&self.client, worker)
+                        .await?
+                        .saturating_add(UPDATE_LOAD_POLLS);
+                    targets.push((worker, target));
+                }
+                self.wait_load_polls(
                     gw_url,
                     &active,
+                    &targets,
                     proc,
                     worker_procs,
                     Instant::now() + START_TIMEOUT,
@@ -473,6 +523,14 @@ pub(super) async fn check(
     printed_spec: &Path,
     decisions: &Decisions,
 ) -> Result<()> {
+    if decisions.has_loads() {
+        if let Some(threads) = runtime_worker_threads_flag(flags) {
+            ensure!(
+                threads == "1",
+                "decision parity with stated loads requires `--runtime-worker-threads 1`, got `{threads}`"
+            );
+        }
+    }
     let client = http::client()?;
     let mut worker_bed = start_workers(&client, mock_worker, dir, &decisions.workers).await?;
     let runner = Runner {
