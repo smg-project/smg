@@ -231,8 +231,8 @@ pub(crate) struct MropeTable {
     pub scalar: i64,
 }
 
-/// Read a grid tensor's `(t, h, w)` rows: shape `[n, 3]` or `[3]`, any integer dtype
-/// (the engine reads them with `tolist()`).
+/// Read a grid tensor's `(t, h, w)` rows: shape `[n, 3]` or `[3]`, a 32- or 64-bit integer
+/// dtype, signed or not (the engine reads any integer dtype with `tolist()`).
 pub(crate) fn grid_rows(
     key: &str,
     tensor: &tokenspeed_proto::TensorData,
@@ -367,8 +367,9 @@ struct Segment {
 /// The Qwen3.5 rule over the un-padded prompt: the engine's
 /// `_compute_qwen35_mrope_positions_from_offsets` then `_build_qwen35_mrope_positions`.
 /// Each precondition under which the engine would abandon this rule (and rescan the prompt)
-/// is an error naming it, rather than a guess. A request whose items carry no grid gets what
-/// the engine's rescan gives: linear positions on all three axes and a zero delta.
+/// is an error naming it: the gateway's media pipeline builds spans that meet them, so this
+/// path refuses anything else rather than guess. A request whose items carry no grid gets
+/// what the engine's rescan gives: linear positions on all three axes and a zero delta.
 pub(crate) fn qwen35_positions(
     layout: MropeLayout,
     input_ids: &[u32],
@@ -720,9 +721,9 @@ pub(crate) fn qwen3_omni_positions(
                         ));
                     }
                     // One time position per temporal step, as the engine's float32
-                    // `arange * clock` truncated; the span check above bounds `t` by the prompt. A
-                    // product
-                    // past what a position holds is refused (the engine's cast would wrap).
+                    // `arange * clock` truncated; the span check above bounds `t` by the
+                    // prompt. A product past what a position holds is refused (the engine's
+                    // cast would wrap).
                     let steps = (0..t)
                         .map(|step| {
                             let product = step as f32 * clock;
