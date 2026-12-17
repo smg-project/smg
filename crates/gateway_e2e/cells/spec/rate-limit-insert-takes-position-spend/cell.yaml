@@ -6,10 +6,10 @@ workers:
 script:
   # Spend 3 of the 4/min budget at position 0.
   - send: { as: before, count: 3 }
-  # Insert a 5/min limit at position 0 and shift the 4/min limit to position 1.
+  # Insert a 7/min limit at position 0 and shift the 4/min limit to position 1.
   - spec: { file: spec-2.yaml }
-  # Position 0 inherits the 3 spent (2 left of 5); position 1 starts full (4 left).
-  - send: { as: after-pass, count: 2 }
+  # Position 0 inherits the 3 spent (4 left of 7); position 1 starts full (4 left).
+  - send: { as: after-pass, count: 4 }
   - send: { as: after-refused, count: 2 }
 
 expect:
@@ -20,17 +20,17 @@ expect:
   - answers:
       of: after-pass
       status: 200
-      worker: { a: 2 }
+      worker: { a: 4 }
   - answers:
       of: after-refused
       status: 429
       code: policy_rate_limit_exceeded
-  - received: { a: 5 }
+  - received: { a: 7 }
   - metric: { name: smg_policy_spec_generation, is: 2 }
   - metric:
       name: smg_policy_admission_rate_limit_requests_total
       labels: { admission: gate, rate_limit: "0", result: passed }
-      is: 5
+      is: 7
   - metric:
       name: smg_policy_admission_rate_limit_requests_total
       labels: { admission: gate, rate_limit: "0", result: refused, amount: requests }
@@ -38,8 +38,8 @@ expect:
   - metric:
       name: smg_policy_admission_rate_limit_requests_total
       labels: { admission: gate, rate_limit: "1", result: passed }
-      is: 2
+      is: 4
   - metric:
       name: smg_policy_admission_rate_limit_requests_total
       labels: { admission: gate, rate_limit: "1", result: refused, amount: requests }
-      is: 0
+      is: 2

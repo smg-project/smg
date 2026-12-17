@@ -6,7 +6,7 @@ admissions:
   gate:
     rate_limits:
       - by: admission
-        requests_per_minute: 5
+        requests_per_minute: 7
         mode: enforce
       - by: admission
         requests_per_minute: 4

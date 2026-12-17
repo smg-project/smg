@@ -1,19 +1,27 @@
 shows: A streamed request admitted before a live spec push keeps its stated token charge and is not trued up for output tokens when it ends.
 
 workers:
-  # Each answer sleeps 3 s so the push lands mid-stream, then states 1 input
-  # token and 60 output tokens (over the 50/min output budget).
+  # Realistic mode emits one SSE token delta every 150 ms: 40 tokens run ~6 s,
+  # so the spec push lands mid-stream after frames have started flowing.
   - name: a
-    args: [--gen-ms, "3000", --output-tokens, "60"]
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "150", --decode-per-req-ms, "0"]
 
 script:
-  # 100 words: estimated at 130 tokens on HTTP (leaving 70 of 200).
+  # 100 words: estimated at 130 tokens on HTTP (leaving 70 of 200). 40 output
+  # tokens exceed the 10/min output budget and stream for ~6 s.
   - send:
       as: inflight
       open: true
       path: /v1/messages
-      body: { model: mock-model, max_tokens: 64, messages: [{ role: user, content: &long "word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word" }], stream: true }
+      body: { model: mock-model, max_tokens: 40, messages: [{ role: user, content: &long "word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word" }], stream: true }
+  - until:
+      metric: { name: smg_worker_requests_active, labels: { worker: "${a}" }, is: 1 }
   - spec: { file: spec-2.yaml }
+  # Confirm the stream is still open under generation 2: a push that landed
+  # after its end would have trued it up under generation 1.
+  - until:
+      metric: { name: smg_worker_requests_active, labels: { worker: "${a}" }, is: 1 }
+      within_ms: 500
   - until:
       metric:
         name: smg_http_responses_total
@@ -24,20 +32,20 @@ script:
   - send:
       as: still-charged
       path: /v1/messages
-      body: { model: mock-model, max_tokens: 64, messages: [{ role: user, content: *long }] }
-  # The in-flight stream's 60 output tokens were never charged, so the 50/min
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: *long }] }
+  # The in-flight stream's 40 output tokens were never charged, so the 10/min
   # output budget is untouched and this short stream passes and trues up under
   # generation 2.
   - send:
       as: no-output-debt
       path: /v1/messages
-      body: { model: mock-model, max_tokens: 64, messages: [{ role: user, content: hello }], stream: true }
-  # Generation 2's stream did true up its 60 output tokens, putting the 50/min
+      body: { model: mock-model, max_tokens: 12, messages: [{ role: user, content: hello }], stream: true }
+  # Generation 2's stream did true up its 12 output tokens, putting the 10/min
   # output budget into debt.
   - send:
       as: gen2-trued-up
       path: /v1/messages
-      body: { model: mock-model, max_tokens: 64, messages: [{ role: user, content: hello }] }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
 
 expect:
   - answers:
@@ -70,7 +78,7 @@ expect:
       name: smg_policy_admission_rate_limit_requests_total
       labels: { admission: tokens, rate_limit: "0", result: refused, amount: output_tokens }
       is: 1
-  # Only the generation-2 stream trued up: 1 input token and 60 output tokens.
+  # Only the generation-2 stream trued up: 1 input token and 12 output tokens.
   - metric:
       name: smg_policy_admission_rate_limit_tokens_total
       labels: { admission: tokens, rate_limit: "0", kind: uncached }
@@ -78,4 +86,4 @@ expect:
   - metric:
       name: smg_policy_admission_rate_limit_tokens_total
       labels: { admission: tokens, rate_limit: "0", kind: output }
-      is: 60
+      is: 12

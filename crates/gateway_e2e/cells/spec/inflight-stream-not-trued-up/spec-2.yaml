@@ -1,3 +1,5 @@
+# spec.yaml with another pick: the `spec` step refuses an unchanged spec, so
+# the push changes the profile alone and keeps the admission and its limit.
 apiVersion: smg.policy/v1
 profiles:
   default:
@@ -7,7 +9,7 @@ admissions:
     rate_limits:
       - by: admission
         tokens_per_minute: 200
-        output_tokens_per_minute: 50
+        output_tokens_per_minute: 10
         mode: enforce
 bindings:
   - match: { model: "*" }

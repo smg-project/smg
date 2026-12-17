@@ -13,6 +13,8 @@ script:
   - until:
       metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: old_gate }, is: 0 }
   - state_load: { worker: old, load: { num_running_reqs: 2 } }
+  # The new worker is full under the same limit too: a ticket that new_gate's
+  # load limit decided would stay held, so only the release places the two.
   - state_load: { worker: new, load: { num_running_reqs: 2 } }
   - until:
       metric:
