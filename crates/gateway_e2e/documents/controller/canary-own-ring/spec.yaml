@@ -1,0 +1,21 @@
+apiVersion: smg.policy/v1
+view:
+  routing_key:
+    sources: [{ header: x-smg-routing-key }]
+profiles:
+  live:
+    filter: [healthy]
+    score:
+      - consistent-hash: { prefix_tokens: 64 }
+    pick: best
+  trial:
+    filter: [healthy]
+    score:
+      - consistent-hash: { prefix_tokens: 128 }
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: live
+    canary:
+      percent: 10
+      profile: trial

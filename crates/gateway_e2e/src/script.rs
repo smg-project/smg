@@ -28,8 +28,10 @@ mod spec_change;
 mod state_load;
 mod until;
 
+pub(crate) use self::send::{MODEL, ROUTED_WORKER};
+
 /// The route of a send that names none.
-const CHAT: &str = "/v1/chat/completions";
+pub(crate) const CHAT: &str = "/v1/chat/completions";
 /// The pause between two looks at a condition the script waits for.
 const POLL: Duration = Duration::from_millis(50);
 
@@ -71,8 +73,7 @@ impl Answer {
 
     /// The code in the body: `error.code` of an error's envelope.
     pub fn code(&self) -> Option<String> {
-        let body: Value = serde_json::from_str(&self.body).ok()?;
-        body["error"]["code"].as_str().map(str::to_string)
+        error_code(&self.body)
     }
 
     /// The answer in a few words, for a finding.
@@ -85,6 +86,12 @@ impl Answer {
             format!("status {} ({body})", self.status)
         }
     }
+}
+
+/// The code in an error response body: `error.code` of the envelope.
+pub(crate) fn error_code(body: &str) -> Option<String> {
+    let body: Value = serde_json::from_str(body).ok()?;
+    body["error"]["code"].as_str().map(str::to_string)
 }
 
 /// Gateway metrics snapshots captured around an accepted `spec` step.
