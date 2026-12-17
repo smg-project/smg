@@ -20,9 +20,34 @@ const RATE_LIMIT_REQUESTS: &str = "smg_policy_admission_rate_limit_requests_tota
 const HTTP_RATE_LIMIT: &str = "smg_http_rate_limit_total";
 const HOSTS: &str = "smg_policy_hosts";
 const DEFAULT_TENANT_HEADER: &str = "x-smg-tenant-id";
+const OWN_REQUEST_ID_HEADER: &str = "x-smg-request-id";
+const DEFAULT_REQUEST_ID_HEADERS: [&str; 4] = [
+    "x-request-id",
+    "x-correlation-id",
+    "x-trace-id",
+    "request-id",
+];
+/// Matches `MAX_INBOUND_REQUEST_ID_LEN` in `model_gateway/src/middleware/request_id.rs`.
+const MAX_INBOUND_REQUEST_ID_LEN: usize = 128;
 const MINUTE_SECS: f64 = 60.0;
 /// Matches `SLACK` in `crates/grand_central/src/engine/framework/limits/mod.rs`.
 const LIMIT_SLACK: f64 = 1.0 + 4096.0 * f64::EPSILON;
+
+struct TenantConfig<'a> {
+    header: Option<&'a str>,
+    restates_request_id: bool,
+    request_id_headers: Vec<String>,
+}
+
+impl<'a> TenantConfig<'a> {
+    fn new(args: &'a [String], spec: &Value) -> Self {
+        Self {
+            header: trusted_tenant_header(args),
+            restates_request_id: spec_restates_request_id(spec),
+            request_id_headers: request_id_headers(args),
+        }
+    }
+}
 
 type Span = (Duration, Duration);
 
@@ -121,9 +146,9 @@ pub(crate) fn check(
     if policy_limits.is_empty() && gw_limit.is_none() {
         return findings;
     }
-    let tenant_hdr = trusted_tenant_header(&cell.gateway.args);
-    let traffic = script_traffic(cell, tenant_hdr, fill);
-    let (combined, by_gateway) = routed_intervals(cell, seen, tenant_hdr, fill);
+    let tenant_cfg = TenantConfig::new(&cell.gateway.args, spec);
+    let traffic = script_traffic(cell, &tenant_cfg, fill);
+    let (combined, by_gateway) = routed_intervals(cell, seen, &tenant_cfg, fill);
     for limit in &policy_limits {
         check_policy_limit(
             limit,
@@ -296,7 +321,6 @@ fn check_policy_limit(
                 Some(1.0),
                 window,
                 traffic.combined_tenants.len() as u64,
-                true,
                 &ctl_prefix,
                 findings,
             );
@@ -317,7 +341,6 @@ fn check_policy_limit(
                     gw_share,
                     window,
                     gw_tenants(gw_name),
-                    false,
                     &prefix,
                     findings,
                 );
@@ -355,7 +378,6 @@ fn check_policy_limit(
                     gw_share,
                     window,
                     gw_tenants(gw_name),
-                    true,
                     &prefix,
                     findings,
                 );
@@ -376,15 +398,15 @@ fn push_unique(findings: &mut Vec<String>, message: String) {
     }
 }
 
-fn has_uncounted(page: &[Sample], limit: &PolicyRateLimit) -> bool {
-    ["no-tenant", "past-bound"].into_iter().any(|result| {
-        rate_limit_metric(page, &limit.admission, limit.index, result).is_some_and(|v| v != 0.0)
-    })
+fn zero_uncounted(page: &[Sample], limit: &PolicyRateLimit) -> bool {
+    ["no-tenant", "past-bound"]
+        .into_iter()
+        .all(|result| rate_limit_metric(page, &limit.admission, limit.index, result) == Some(0.0))
 }
 
 fn reported_zero_admissions(page: &[Sample], limit: &PolicyRateLimit) -> bool {
     rate_limit_metric(page, &limit.admission, limit.index, "passed") == Some(0.0)
-        && !has_uncounted(page, limit)
+        && zero_uncounted(page, limit)
 }
 
 fn check_policy_windows(
@@ -410,7 +432,7 @@ fn check_policy_windows(
         }
         return;
     }
-    if has_uncounted(deciding_page, limit) {
+    if !zero_uncounted(deciding_page, limit) {
         return;
     }
     for (tenant, intervals) in &routed.by_tenant {
@@ -428,39 +450,36 @@ fn check_policy_windows(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "verifies one rate-limit counter row with its share, window and tenant bound"
-)]
 fn check_policy_metric(
     limit: &PolicyRateLimit,
     page: &[Sample],
     share: Option<f64>,
     window: Duration,
     tenants: u64,
-    required: bool,
     prefix: &str,
     findings: &mut Vec<String>,
 ) {
     for result in ["no-tenant", "past-bound"] {
-        if let Some(count) = rate_limit_metric(page, &limit.admission, limit.index, result) {
-            if !count.is_finite() {
-                findings.push(format!(
-                    "{prefix}rate limit: admission `{}` rate_limit `{}` {result} {count}, which \
-                     is not finite",
-                    limit.admission, limit.index
-                ));
-            }
+        match rate_limit_metric(page, &limit.admission, limit.index, result) {
+            None => findings.push(format!(
+                "{prefix}rate limit: the page shows no `{RATE_LIMIT_REQUESTS}` {result} row for \
+                 admission `{}` rate_limit `{}`",
+                limit.admission, limit.index
+            )),
+            Some(count) if !count.is_finite() => findings.push(format!(
+                "{prefix}rate limit: admission `{}` rate_limit `{}` {result} {count}, which \
+                 is not finite",
+                limit.admission, limit.index
+            )),
+            Some(_) => {}
         }
     }
     let Some(passed) = rate_limit_metric(page, &limit.admission, limit.index, "passed") else {
-        if required {
-            findings.push(format!(
-                "{prefix}rate limit: the page shows no `{RATE_LIMIT_REQUESTS}` passed row for \
-                 admission `{}` rate_limit `{}`",
-                limit.admission, limit.index
-            ));
-        }
+        findings.push(format!(
+            "{prefix}rate limit: the page shows no `{RATE_LIMIT_REQUESTS}` passed row for \
+             admission `{}` rate_limit `{}`",
+            limit.admission, limit.index
+        ));
         return;
     };
     if !passed.is_finite() {
@@ -560,13 +579,13 @@ fn rate_limit_metric(page: &[Sample], admission: &str, index: usize, result: &st
 
 fn script_traffic(
     cell: &Cell,
-    tenant_hdr: Option<&str>,
+    tenant_cfg: &TenantConfig<'_>,
     fill: &dyn Fn(&str, u32) -> String,
 ) -> ScriptTraffic {
     let gateways = cell.gateway_names();
     let default = gateways.first().map(String::as_str);
     let mut traffic = ScriptTraffic::default();
-    for step in &cell.script {
+    for (step_index, step) in cell.script.iter().enumerate() {
         let Step::Send(send) = step else { continue };
         if send.to.is_some() || send.count == 0 {
             continue;
@@ -580,15 +599,13 @@ fn script_traffic(
         if !counted(send.path.as_deref().unwrap_or(CHAT)) {
             continue;
         }
-        let varies = tenant_hdr.is_some_and(|header| {
-            send.headers
-                .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case(header))
-                .is_some_and(|(_, raw)| raw.contains("${"))
-        });
-        let iterations = if varies { send.count } else { 1 };
+        let iterations = if tenant_varies_per_request(send, tenant_cfg) {
+            send.count
+        } else {
+            1
+        };
         for number in 0..iterations {
-            let tenant = request_tenant(send, number, tenant_hdr, fill);
+            let tenant = request_tenant(send, step_index, number, tenant_cfg, fill);
             traffic.combined_tenants.insert(tenant.clone());
             if let Some(via) = via {
                 traffic
@@ -605,14 +622,14 @@ fn script_traffic(
 fn routed_intervals(
     cell: &Cell,
     seen: &Seen,
-    tenant_hdr: Option<&str>,
+    tenant_cfg: &TenantConfig<'_>,
     fill: &dyn Fn(&str, u32) -> String,
 ) -> (Routed, BTreeMap<String, Routed>) {
     let gateways = cell.gateway_names();
     let default = gateways.first().map(String::as_str);
     let mut combined = Routed::default();
     let mut by_gateway: BTreeMap<String, Routed> = BTreeMap::new();
-    for step in &cell.script {
+    for (step_index, step) in cell.script.iter().enumerate() {
         let Step::Send(send) = step else { continue };
         if send.to.is_some() || send.open {
             continue;
@@ -626,7 +643,7 @@ fn routed_intervals(
                 continue;
             }
             let span = (answer.sent_at, answer.ended_at);
-            let tenant = request_tenant(send, number as u32, tenant_hdr, fill);
+            let tenant = request_tenant(send, step_index, number as u32, tenant_cfg, fill);
             combined.all.push(span);
             combined
                 .by_tenant
@@ -645,24 +662,113 @@ fn routed_intervals(
 
 fn request_tenant(
     send: &SendStep,
+    step_index: usize,
     number: u32,
-    tenant_hdr: Option<&str>,
+    cfg: &TenantConfig<'_>,
     fill: &dyn Fn(&str, u32) -> String,
 ) -> String {
-    if let Some(header) = tenant_hdr {
-        if let Some((_, raw)) = send
-            .headers
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(header))
-        {
+    let Some(header) = cfg.header else {
+        return "ip".to_string();
+    };
+    let first_id = cfg
+        .request_id_headers
+        .iter()
+        .find_map(|name| header_raw(send, name).map(|raw| (name.as_str(), raw)));
+    if header.eq_ignore_ascii_case(OWN_REQUEST_ID_HEADER) && cfg.restates_request_id {
+        if let Some((_, raw)) = first_id {
             let filled = fill(raw, number);
-            let trimmed = filled.trim();
-            if !trimmed.is_empty() {
-                return format!("header:{trimmed}");
+            if is_acceptable_inbound_id(&filled) {
+                return format!("header:{filled}");
             }
+        }
+        return format!("generated:{step_index}:{number}");
+    }
+    if let Some((_, raw)) = first_id.filter(|(name, _)| name.eq_ignore_ascii_case(header)) {
+        let filled = fill(raw, number);
+        if is_acceptable_inbound_id(&filled) {
+            return format!("header:{filled}");
+        }
+        return format!("generated:{step_index}:{number}");
+    }
+    if let Some(raw) = header_raw(send, header) {
+        let filled = fill(raw, number);
+        let trimmed = filled.trim();
+        if !trimmed.is_empty() {
+            return format!("header:{trimmed}");
         }
     }
     "ip".to_string()
+}
+
+fn tenant_varies_per_request(send: &SendStep, cfg: &TenantConfig<'_>) -> bool {
+    let Some(header) = cfg.header else {
+        return false;
+    };
+    let first_id = cfg
+        .request_id_headers
+        .iter()
+        .find_map(|name| header_raw(send, name).map(|raw| (name.as_str(), raw)));
+    if header.eq_ignore_ascii_case(OWN_REQUEST_ID_HEADER) && cfg.restates_request_id {
+        return match first_id {
+            Some((_, raw)) => raw.contains("${") || !is_acceptable_inbound_id(raw),
+            None => true,
+        };
+    }
+    if let Some((_, raw)) = first_id.filter(|(name, _)| name.eq_ignore_ascii_case(header)) {
+        return raw.contains("${") || !is_acceptable_inbound_id(raw);
+    }
+    header_raw(send, header).is_some_and(|raw| raw.contains("${"))
+}
+
+fn header_raw<'a>(send: &'a SendStep, header: &str) -> Option<&'a str> {
+    send.headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(header))
+        .map(|(_, value)| value.as_str())
+}
+
+fn spec_restates_request_id(spec: &Value) -> bool {
+    if spec["explain"]["sample"].as_u64().is_some_and(|n| n > 0) {
+        return true;
+    }
+    spec["bindings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|binding| binding["sessions"].as_str())
+        .any(|name| spec["sessions"][name]["issue_session_id"].as_bool() == Some(true))
+}
+
+fn is_acceptable_inbound_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_INBOUND_REQUEST_ID_LEN
+        && value.bytes().all(|byte| (b'!'..=b'~').contains(&byte))
+}
+
+fn request_id_headers(args: &[String]) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut iter = args.iter().peekable();
+    while let Some(arg) = iter.next() {
+        if arg == "--request-id-headers" {
+            while let Some(next) = iter.peek() {
+                if next.starts_with('-') {
+                    break;
+                }
+                found.push((*next).clone());
+                iter.next();
+            }
+        } else if let Some(rest) = arg.strip_prefix("--request-id-headers=") {
+            found.push(rest.to_string());
+        }
+    }
+    if found.is_empty() {
+        DEFAULT_REQUEST_ID_HEADERS
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect()
+    } else {
+        found
+    }
 }
 
 fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {

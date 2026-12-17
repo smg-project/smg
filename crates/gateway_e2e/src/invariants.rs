@@ -36,6 +36,9 @@ const ZERO_AT_REST: [&str; 6] = [
 ];
 /// Priority-scheduler gauges refreshed on a 5 s sampler tick rather than live.
 const SAMPLED_ZERO_AT_REST: [&str; 2] = ["smg_scheduler_inflight", "smg_scheduler_queue_depth"];
+/// Priority-scheduler classes emitted by `sample_metrics` on every tick
+/// (`Class::ALL` in `model_gateway/src/middleware/scheduler/class.rs`).
+const SCHEDULER_CLASSES: [&str; 4] = ["bulk", "default", "interactive", "system"];
 /// Load-limit use ratio: reads zero at rest for pure `sent.*` dispatch-credit limits.
 const LOAD_LIMIT_USE: &str = "smg_policy_admission_load_limit_use_ratio";
 /// Workers counted by a load limit: zero means stale reports, where use ratio reads 1.
@@ -52,8 +55,10 @@ const HARNESS_ROUTES: [&str; 2] = ["/workers", "/readiness"];
 /// a request the script cut ends at the gateway a moment after the cut, and
 /// is answered and let go of only then.
 const REST_WITHIN: Duration = Duration::from_secs(5);
-/// Wait past one 5 s scheduler sampler tick after live drain before reading
+/// Wait past one tick of the gateway's scheduler sampler (`SAMPLER_INTERVAL`, 5 s, in
+/// `model_gateway/src/middleware/scheduler/state.rs`) after live drain before reading
 /// `SAMPLED_ZERO_AT_REST`, so neither a stale zero nor a stale busy sample decides the rule.
+/// Keep it above that interval.
 const SCHEDULER_SAMPLE_WAIT: Duration = Duration::from_secs(6);
 /// The pause between two reads of the page.
 const POLL: Duration = Duration::from_millis(50);
@@ -276,16 +281,31 @@ fn scheduler_rules_at_rest(gateways: &[(String, Vec<Sample>)]) -> Vec<String> {
 
 /// Rule "nothing held at rest" for priority-scheduler gauges, sampled every 5 s.
 pub fn scheduler_nothing_held(page: &[Sample]) -> Vec<String> {
-    page.iter()
+    let mut findings = Vec::new();
+    for gauge in SAMPLED_ZERO_AT_REST {
+        for class in SCHEDULER_CLASSES {
+            let shown = page.iter().any(|sample| {
+                sample.name == gauge
+                    && sample.labels.get("class").map(String::as_str) == Some(class)
+            });
+            if !shown {
+                findings.push(format!(
+                    "nothing held at rest: the page shows no `{gauge}` of class `{class}`"
+                ));
+            }
+        }
+    }
+    for row in page
+        .iter()
         .filter(|sample| SAMPLED_ZERO_AT_REST.contains(&sample.name.as_str()))
         .filter(|row| row.value != 0.0)
-        .map(|row| {
-            format!(
-                "nothing held at rest: `{}` {:?} reads {} once every request ended",
-                row.name, row.labels, row.value
-            )
-        })
-        .collect()
+    {
+        findings.push(format!(
+            "nothing held at rest: `{}` {:?} reads {} once every request ended",
+            row.name, row.labels, row.value
+        ));
+    }
+    findings
 }
 
 /// One reading at rest: the bookings the pages must show, then every
@@ -388,14 +408,14 @@ pub fn nothing_held(page: &[Sample], shown: &[Series]) -> Vec<String> {
 }
 
 /// Pure `sent.*` load limits whose dispatch credit clears at rest: either
-/// `sent.in_flight` alone, or `sent.*` with neither `sent_report_delay_ms`
-/// nor `sent_ttl_ms` on any profile bound to the admission.
+/// `sent.in_flight` alone, or `sent.*` whose first binding's primary profile
+/// for that role sets neither `sent_report_delay_ms` nor `sent_ttl_ms`.
 pub fn credit_limits(spec: &Value) -> Vec<CreditLimit> {
     let mut out = Vec::new();
     for (name, admission) in bound_admissions(spec) {
-        let retained = retains_sent_after_end(spec, name);
         let roles = admission["load_limits"].as_object().into_iter().flatten();
         for (role, rules) in roles {
+            let retained = retains_sent_after_end(spec, name, role);
             let rules = rules.as_array().into_iter().flatten();
             for (index, rule) in rules.enumerate() {
                 let Some(metrics) = rule["metrics"].as_array().filter(|m| !m.is_empty()) else {
@@ -457,28 +477,28 @@ pub fn credits_at_rest(credits: &[CreditLimit], page: &[Sample]) -> Vec<String> 
     findings
 }
 
-fn retains_sent_after_end(spec: &Value, admission: &str) -> bool {
-    let bindings = spec["bindings"].as_array().into_iter().flatten();
-    let profiles = &spec["profiles"];
-    bindings
-        .filter(|binding| binding["admission"].as_str() == Some(admission))
-        .flat_map(binding_profiles)
-        .any(|name| {
-            !profiles[name]["sent_report_delay_ms"].is_null()
-                || !profiles[name]["sent_ttl_ms"].is_null()
-        })
+fn retains_sent_after_end(spec: &Value, admission: &str, role: &str) -> bool {
+    let Some(first) = spec["bindings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|binding| binding["admission"].as_str() == Some(admission))
+    else {
+        return false;
+    };
+    let Some(profile_name) = primary_profile_for_role(&first["profile"], role) else {
+        return false;
+    };
+    let profile = &spec["profiles"][profile_name];
+    !profile["sent_report_delay_ms"].is_null() || !profile["sent_ttl_ms"].is_null()
 }
 
-fn binding_profiles(binding: &Value) -> Vec<&str> {
-    let mut names = Vec::new();
-    for slot in [&binding["profile"], &binding["canary"]["profile"]] {
-        if let Some(name) = slot.as_str() {
-            names.push(name);
-        } else if let Some(map) = slot.as_object() {
-            names.extend(map.values().filter_map(Value::as_str));
-        }
+fn primary_profile_for_role<'a>(slot: &'a Value, role: &str) -> Option<&'a str> {
+    if let Some(name) = slot.as_str() {
+        (role == "single").then_some(name)
+    } else {
+        slot.as_object()?.get(role)?.as_str()
     }
-    names
 }
 
 /// Rule "metrics add up": the gateway's answers, of every route and status

@@ -309,14 +309,13 @@ expect:
 
 #[test]
 fn gateway_admission_scheduler_and_prefill_bookings_nonzero_at_rest_are_findings() {
-    let page = [
+    let mut page = vec![
         sample("smg_admission_inflight", &[], 1.0),
         sample("smg_admission_queue_depth", &[], 2.0),
-        sample("smg_scheduler_inflight", &[("class", "default")], 1.0),
-        sample("smg_scheduler_queue_depth", &[("class", "default")], 1.0),
         sample("smg_pd_prefill_admission_inflight", &[], 1.0),
         sample("smg_pd_prefill_admission_queued", &[], 1.0),
     ];
+    page.extend(scheduler_page(1.0, 1.0));
     let findings = nothing_held(&page, &[]);
     assert_eq!(findings.len(), 4, "{findings:?}");
     let scheduler = scheduler_nothing_held(&page);
@@ -470,6 +469,65 @@ fn timed_answer(worker: Option<&str>, sent_ms: u64, ended_ms: u64) -> script::An
     }
 }
 
+fn scheduler_page(default_inflight: f64, default_queue: f64) -> Vec<Sample> {
+    let mut rows = Vec::new();
+    for class in SCHEDULER_CLASSES {
+        let inflight = if class == "default" {
+            default_inflight
+        } else {
+            0.0
+        };
+        let queue = if class == "default" {
+            default_queue
+        } else {
+            0.0
+        };
+        rows.push(sample(
+            "smg_scheduler_inflight",
+            &[("class", class)],
+            inflight,
+        ));
+        rows.push(sample(
+            "smg_scheduler_queue_depth",
+            &[("class", class)],
+            queue,
+        ));
+    }
+    rows
+}
+
+fn rl_rows(admission: &str, index: &str, passed: f64) -> [Sample; 3] {
+    [
+        sample(
+            "smg_policy_admission_rate_limit_requests_total",
+            &[
+                ("admission", admission),
+                ("rate_limit", index),
+                ("result", "passed"),
+            ],
+            passed,
+        ),
+        sample(
+            "smg_policy_admission_rate_limit_requests_total",
+            &[
+                ("admission", admission),
+                ("rate_limit", index),
+                ("result", "no-tenant"),
+            ],
+            0.0,
+        ),
+        sample(
+            "smg_policy_admission_rate_limit_requests_total",
+            &[
+                ("admission", admission),
+                ("rate_limit", index),
+                ("result", "past-bound"),
+            ],
+            0.0,
+        ),
+    ]
+}
+
 #[test]
 fn policy_rate_limit_metric_over_window_and_missing_series_are_findings() {
     let spec = json!({
@@ -494,15 +552,7 @@ fn policy_rate_limit_metric_over_window_and_missing_series_are_findings() {
     let window = Duration::from_millis(500);
 
     // Gateway takes share 0.5 -> budget 5.
-    let ok_page = [sample(
-        "smg_policy_admission_rate_limit_requests_total",
-        &[
-            ("admission", "ten"),
-            ("rate_limit", "0"),
-            ("result", "passed"),
-        ],
-        5.0,
-    )];
+    let ok_page = rl_rows("ten", "0", 5.0);
     assert!(rate_limit::check(
         &cell,
         &spec,
@@ -514,15 +564,7 @@ fn policy_rate_limit_metric_over_window_and_missing_series_are_findings() {
     )
     .is_empty());
 
-    let over_page = [sample(
-        "smg_policy_admission_rate_limit_requests_total",
-        &[
-            ("admission", "ten"),
-            ("rate_limit", "0"),
-            ("result", "passed"),
-        ],
-        6.0,
-    )];
+    let over_page = rl_rows("ten", "0", 6.0);
     let findings = rate_limit::check(
         &cell,
         &spec,
@@ -535,7 +577,7 @@ fn policy_rate_limit_metric_over_window_and_missing_series_are_findings() {
     assert_eq!(findings.len(), 1, "{findings:?}");
     assert!(findings[0].contains("passed 6"), "{findings:?}");
 
-    // Missing passed series fails.
+    // Missing attribution series fails.
     let missing = rate_limit::check(
         &cell,
         &spec,
@@ -545,28 +587,15 @@ fn policy_rate_limit_metric_over_window_and_missing_series_are_findings() {
         None,
         &fill,
     );
-    assert_eq!(missing.len(), 1, "{missing:?}");
-    assert!(missing[0].contains("shows no"), "{missing:?}");
+    assert_eq!(missing.len(), 3, "{missing:?}");
+    assert!(
+        missing.iter().all(|f| f.contains("shows no")),
+        "{missing:?}"
+    );
 
     // Under a controller, the controller ignores `share` (budget 10).
-    let gw_zero = [sample(
-        "smg_policy_admission_rate_limit_requests_total",
-        &[
-            ("admission", "ten"),
-            ("rate_limit", "0"),
-            ("result", "passed"),
-        ],
-        0.0,
-    )];
-    let ctl_ok = [sample(
-        "smg_policy_admission_rate_limit_requests_total",
-        &[
-            ("admission", "ten"),
-            ("rate_limit", "0"),
-            ("result", "passed"),
-        ],
-        10.0,
-    )];
+    let gw_zero = rl_rows("ten", "0", 0.0);
+    let ctl_ok = rl_rows("ten", "0", 10.0);
     assert!(rate_limit::check(
         &cell,
         &spec,
@@ -577,15 +606,7 @@ fn policy_rate_limit_metric_over_window_and_missing_series_are_findings() {
         &fill
     )
     .is_empty());
-    let ctl_over = [sample(
-        "smg_policy_admission_rate_limit_requests_total",
-        &[
-            ("admission", "ten"),
-            ("rate_limit", "0"),
-            ("result", "passed"),
-        ],
-        11.0,
-    )];
+    let ctl_over = rl_rows("ten", "0", 11.0);
     let findings = rate_limit::check(
         &cell,
         &spec,
@@ -623,18 +644,8 @@ fn policy_rate_limit_burst_inside_long_run_trips_sliding_window() {
         "  - send: { as: first, count: 1 }\n  - send: { as: later, count: 3 }",
         "  - answers: { of: first, status: 200 }\n  - answers: { of: later, status: 200 }",
     );
-    let page = [
-        sample("smg_policy_hosts", &[], 0.0),
-        sample(
-            "smg_policy_admission_rate_limit_requests_total",
-            &[
-                ("admission", "burst"),
-                ("rate_limit", "0"),
-                ("result", "passed"),
-            ],
-            4.0,
-        ),
-    ];
+    let mut page = vec![sample("smg_policy_hosts", &[], 0.0)];
+    page.extend(rl_rows("burst", "0", 4.0));
     let fill = |text: &str, _: u32| text.to_string();
     // Over 5 s the whole-run metric allows 7, so 4 passes it; 3 routed in 50 ms breaks burst_s = 2.
     let over_burst = Seen {
@@ -715,18 +726,8 @@ fn per_tenant_rate_limit_sliding_window_isolates_tenants_and_respects_uncounted(
         "  - send: { as: red, count: 2, headers: { x-smg-tenant-id: red } }\n  - send: { as: blue, count: 2, headers: { x-smg-tenant-id: blue } }",
         "  - answers: { of: red, status: 200 }\n  - answers: { of: blue, status: 200 }",
     );
-    let page = [
-        sample("smg_policy_hosts", &[], 0.0),
-        sample(
-            "smg_policy_admission_rate_limit_requests_total",
-            &[
-                ("admission", "rpm"),
-                ("rate_limit", "0"),
-                ("result", "passed"),
-            ],
-            4.0,
-        ),
-    ];
+    let mut page = vec![sample("smg_policy_hosts", &[], 0.0)];
+    page.extend(rl_rows("rpm", "0", 4.0));
     let fill = |text: &str, _: u32| text.to_string();
     let window = Duration::from_millis(100);
 
@@ -823,6 +824,15 @@ fn per_tenant_rate_limit_sliding_window_isolates_tenants_and_respects_uncounted(
                 ("result", "no-tenant"),
             ],
             1.0,
+        ),
+        sample(
+            "smg_policy_admission_rate_limit_requests_total",
+            &[
+                ("admission", "rpm"),
+                ("rate_limit", "0"),
+                ("result", "past-bound"),
+            ],
+            0.0,
         ),
     ];
     assert!(rate_limit::check(
@@ -938,8 +948,14 @@ async fn check_reads_controller_metrics_for_rate_limit_and_at_rest_rules() {
         "smg_http_responses_total{path=\"/v1/chat/completions\",status_code=\"200\"} 3\n",
         "smg_policy_hosts 0\n",
         "smg_policy_admission_rate_limit_requests_total{admission=\"two\",rate_limit=\"0\",result=\"passed\"} 0\n",
+        "smg_policy_admission_rate_limit_requests_total{admission=\"two\",rate_limit=\"0\",result=\"no-tenant\"} 0\n",
+        "smg_policy_admission_rate_limit_requests_total{admission=\"two\",rate_limit=\"0\",result=\"past-bound\"} 0\n",
     );
-    let ctl_body = "smg_policy_admission_rate_limit_requests_total{admission=\"two\",rate_limit=\"0\",result=\"passed\"} 3\n";
+    let ctl_body = concat!(
+        "smg_policy_admission_rate_limit_requests_total{admission=\"two\",rate_limit=\"0\",result=\"passed\"} 3\n",
+        "smg_policy_admission_rate_limit_requests_total{admission=\"two\",rate_limit=\"0\",result=\"no-tenant\"} 0\n",
+        "smg_policy_admission_rate_limit_requests_total{admission=\"two\",rate_limit=\"0\",result=\"past-bound\"} 0\n",
+    );
     *metrics_of(&mut bed) = format!("{}/metrics", http_page(gw_body));
     with_controller(
         &mut bed,
@@ -1017,27 +1033,9 @@ fn non_finite_rate_limit_samples_are_findings() {
     let window = Duration::from_millis(500);
 
     for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-        let page = [
-            sample("smg_policy_hosts", &[], 0.0),
-            sample(
-                "smg_policy_admission_rate_limit_requests_total",
-                &[
-                    ("admission", "ten"),
-                    ("rate_limit", "0"),
-                    ("result", "passed"),
-                ],
-                bad,
-            ),
-            sample(
-                "smg_policy_admission_rate_limit_requests_total",
-                &[
-                    ("admission", "ten"),
-                    ("rate_limit", "1"),
-                    ("result", "passed"),
-                ],
-                bad,
-            ),
-        ];
+        let mut page = vec![sample("smg_policy_hosts", &[], 0.0)];
+        page.extend(rl_rows("ten", "0", bad));
+        page.extend(rl_rows("ten", "1", bad));
         let findings = rate_limit::check(
             &policy_cell,
             &policy_spec,
@@ -1163,17 +1161,7 @@ fn two_gateways_rate_limits_and_rest_rules_check_each_gateway() {
     );
     let fill = |text: &str, _: u32| text.to_string();
     let window = Duration::from_millis(200);
-    let rl_sample = |v: f64| {
-        sample(
-            "smg_policy_admission_rate_limit_requests_total",
-            &[
-                ("admission", "ten"),
-                ("rate_limit", "0"),
-                ("result", "passed"),
-            ],
-            v,
-        )
-    };
+    let rl_sample = |v: f64| rl_rows("ten", "0", v);
     let gw_sample = |v: f64| sample("smg_http_rate_limit_total", &[("result", "allowed")], v);
 
     // Without a controller, each gateway gets its own share (2): 2 on g1 + 2 on g2 pass.
@@ -1197,8 +1185,10 @@ fn two_gateways_rate_limits_and_rest_rules_check_each_gateway() {
         ]),
         ..Seen::default()
     };
-    let g1_ok = [rl_sample(2.0), gw_sample(2.0)];
-    let g2_ok = [rl_sample(2.0), gw_sample(2.0)];
+    let mut g1_ok = rl_sample(2.0).to_vec();
+    g1_ok.push(gw_sample(2.0));
+    let mut g2_ok = rl_sample(2.0).to_vec();
+    g2_ok.push(gw_sample(2.0));
     assert!(rate_limit::check(
         &two_gw_cell,
         &policy_spec,
@@ -1211,7 +1201,8 @@ fn two_gateways_rate_limits_and_rest_rules_check_each_gateway() {
     .is_empty());
 
     // Excess on `g2` alone is caught and prefixed with `` `g2`: ``.
-    let g2_over = [rl_sample(3.0), gw_sample(f64::NAN)];
+    let mut g2_over = rl_sample(3.0).to_vec();
+    g2_over.push(gw_sample(f64::NAN));
     let g2_burst = Seen {
         answers: BTreeMap::from([
             (
@@ -1248,9 +1239,11 @@ fn two_gateways_rate_limits_and_rest_rules_check_each_gateway() {
     );
 
     // Under a controller (budget 4 across both gateways), 2 via g1 + 3 via g2 = 5 trips the shared window.
-    let g1_ctl = [rl_sample(0.0), gw_sample(2.0)];
-    let g2_ctl = [rl_sample(0.0), gw_sample(2.0)];
-    let ctl_page = [rl_sample(4.0)];
+    let mut g1_ctl = rl_sample(0.0).to_vec();
+    g1_ctl.push(gw_sample(2.0));
+    let mut g2_ctl = rl_sample(0.0).to_vec();
+    g2_ctl.push(gw_sample(2.0));
+    let ctl_page = rl_sample(4.0);
     let findings = rate_limit::check(
         &two_gw_cell,
         &policy_spec,
@@ -1353,14 +1346,7 @@ async fn settle_after_waits_for_fresh_scheduler_sample_and_catches_leak() {
                 if reads > 1 {
                     yield_now().await;
                 }
-                Ok(vec![(
-                    "gateway".to_string(),
-                    vec![sample(
-                        "smg_scheduler_inflight",
-                        &[("class", "default")],
-                        val,
-                    )],
-                )])
+                Ok(vec![("gateway".to_string(), scheduler_page(val, 0.0))])
             }
         },
         |pages| scheduler_rules_at_rest(pages),
@@ -1380,16 +1366,7 @@ async fn settle_after_waits_for_fresh_scheduler_sample_and_catches_leak() {
         || {
             attempt += 1;
             let val = if attempt == 1 { 1.0 } else { 0.0 };
-            async move {
-                Ok(vec![(
-                    "gateway".to_string(),
-                    vec![sample(
-                        "smg_scheduler_inflight",
-                        &[("class", "default")],
-                        val,
-                    )],
-                )])
-            }
+            async move { Ok(vec![("gateway".to_string(), scheduler_page(val, 0.0))]) }
         },
         |pages| scheduler_rules_at_rest(pages),
     )
@@ -1470,8 +1447,17 @@ fn controller_local_fallback_checks_gateway_windows_and_missing_gw_counter_block
     let hosts = sample("smg_policy_hosts", &[], 0.0);
 
     // Controller reported zero passed/uncounted while gateway placed all three locally in 50 ms.
-    let ctl_zero = [rl("passed", 0.0)];
-    let gw_fallback = [hosts.clone(), rl("passed", 3.0)];
+    let ctl_zero = [
+        rl("passed", 0.0),
+        rl("no-tenant", 0.0),
+        rl("past-bound", 0.0),
+    ];
+    let gw_fallback = [
+        hosts.clone(),
+        rl("passed", 3.0),
+        rl("no-tenant", 0.0),
+        rl("past-bound", 0.0),
+    ];
     let findings = rate_limit::check(
         &cell,
         &spec,
@@ -1488,7 +1474,11 @@ fn controller_local_fallback_checks_gateway_windows_and_missing_gw_counter_block
     );
 
     // Controller with uncounted passes does not blame gateway windows when gateway also passed.
-    let ctl_uncounted = [rl("passed", 0.0), rl("no-tenant", 1.0)];
+    let ctl_uncounted = [
+        rl("passed", 0.0),
+        rl("no-tenant", 1.0),
+        rl("past-bound", 0.0),
+    ];
     let findings = rate_limit::check(
         &cell,
         &spec,
@@ -1500,8 +1490,12 @@ fn controller_local_fallback_checks_gateway_windows_and_missing_gw_counter_block
     );
     assert!(findings.is_empty(), "{findings:?}");
 
-    // Missing gateway `passed` counter does not let the controller act as sole decider.
-    let ctl_active = [rl("passed", 3.0)];
+    // Missing gateway attribution counters report missing-series findings instead of silently skipping.
+    let ctl_active = [
+        rl("passed", 3.0),
+        rl("no-tenant", 0.0),
+        rl("past-bound", 0.0),
+    ];
     let gw_missing = [hosts];
     let findings = rate_limit::check(
         &cell,
@@ -1512,7 +1506,11 @@ fn controller_local_fallback_checks_gateway_windows_and_missing_gw_counter_block
         Some(("lead", &ctl_active)),
         &fill,
     );
-    assert!(findings.is_empty(), "{findings:?}");
+    assert_eq!(findings.len(), 3, "{findings:?}");
+    assert!(
+        findings.iter().all(|f| f.contains("shows no")),
+        "{findings:?}"
+    );
 }
 
 #[test]
@@ -1544,18 +1542,8 @@ fn per_tenant_passed_counter_is_bounded_even_when_shed_requests_have_no_worker()
         )]),
         ..Seen::default()
     };
-    let page = [
-        sample("smg_policy_hosts", &[], 0.0),
-        sample(
-            "smg_policy_admission_rate_limit_requests_total",
-            &[
-                ("admission", "rpm"),
-                ("rate_limit", "0"),
-                ("result", "passed"),
-            ],
-            3.0,
-        ),
-    ];
+    let mut page = vec![sample("smg_policy_hosts", &[], 0.0)];
+    page.extend(rl_rows("rpm", "0", 3.0));
     let findings = rate_limit::check(
         &cell,
         &spec,
@@ -1577,18 +1565,8 @@ fn per_tenant_passed_counter_is_bounded_even_when_shed_requests_have_no_worker()
         "  - send: { as: red, count: 3, headers: { x-smg-tenant-id: red } }\n  - send: { as: blue, open: true, count: 2, headers: { x-smg-tenant-id: blue } }",
         "  - answers: { of: red, status: 200 }",
     );
-    let five_passed = [
-        sample("smg_policy_hosts", &[], 0.0),
-        sample(
-            "smg_policy_admission_rate_limit_requests_total",
-            &[
-                ("admission", "rpm"),
-                ("rate_limit", "0"),
-                ("result", "passed"),
-            ],
-            5.0,
-        ),
-    ];
+    let mut five_passed = vec![sample("smg_policy_hosts", &[], 0.0)];
+    five_passed.extend(rl_rows("rpm", "0", 5.0));
     let findings = rate_limit::check(
         &two_tenant_cell,
         &spec,
@@ -1662,21 +1640,13 @@ fn unreadable_policy_hosts_sample_reports_finding_instead_of_widening_auto_share
     );
     let fill = |text: &str, _: u32| text.to_string();
     let window = Duration::from_millis(200);
-    let passed = sample(
-        "smg_policy_admission_rate_limit_requests_total",
-        &[
-            ("admission", "auto_rl"),
-            ("rate_limit", "0"),
-            ("result", "passed"),
-        ],
-        3.0,
-    );
+    let passed = rl_rows("auto_rl", "0", 3.0);
 
     let missing = rate_limit::check(
         &cell,
         &spec,
         &Seen::default(),
-        &[("gateway", std::slice::from_ref(&passed))],
+        &[("gateway", &passed)],
         window,
         None,
         &fill,
@@ -1685,7 +1655,8 @@ fn unreadable_policy_hosts_sample_reports_finding_instead_of_widening_auto_share
     assert!(missing[0].contains("smg_policy_hosts"), "{missing:?}");
 
     for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, 1.5] {
-        let page = [sample("smg_policy_hosts", &[], bad), passed.clone()];
+        let mut page = vec![sample("smg_policy_hosts", &[], bad)];
+        page.extend(passed.clone());
         let findings = rate_limit::check(
             &cell,
             &spec,
@@ -1702,7 +1673,8 @@ fn unreadable_policy_hosts_sample_reports_finding_instead_of_widening_auto_share
         );
     }
 
-    let two_hosts = [sample("smg_policy_hosts", &[], 2.0), passed.clone()];
+    let mut two_hosts = vec![sample("smg_policy_hosts", &[], 2.0)];
+    two_hosts.extend(passed.clone());
     let findings = rate_limit::check(
         &cell,
         &spec,
@@ -1715,12 +1687,331 @@ fn unreadable_policy_hosts_sample_reports_finding_instead_of_widening_auto_share
     assert_eq!(findings.len(), 1, "{findings:?}");
     assert!(findings[0].contains("passed 3"), "{findings:?}");
 
-    let zero_hosts = [sample("smg_policy_hosts", &[], 0.0), passed];
+    let mut zero_hosts = vec![sample("smg_policy_hosts", &[], 0.0)];
+    zero_hosts.extend(passed);
     assert!(rate_limit::check(
         &cell,
         &spec,
         &Seen::default(),
         &[("gateway", &zero_hosts)],
+        window,
+        None,
+        &fill,
+    )
+    .is_empty());
+}
+
+#[test]
+fn missing_gateway_attribution_counter_under_controller_reports_finding() {
+    let spec = json!({
+        "admissions": {
+            "burst": {
+                "rate_limits": [
+                    { "shared": true, "requests_per_minute": 60, "burst_s": 2, "mode": "enforce" },
+                ],
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "default", "admission": "burst" }],
+    });
+    let cell = rate_cell(
+        "controller: { replicas: [lead] }",
+        "  - send: { as: later, count: 3 }",
+        "  - answers: { of: later, status: 200 }",
+    );
+    let fill = |text: &str, _: u32| text.to_string();
+    let seen = Seen {
+        answers: BTreeMap::from([(
+            "later".to_string(),
+            vec![
+                timed_answer(Some("a"), 4000, 4030),
+                timed_answer(Some("a"), 4005, 4040),
+                timed_answer(Some("a"), 4010, 4050),
+            ],
+        )]),
+        ..Seen::default()
+    };
+    let rl = |result: &str, value: f64| {
+        sample(
+            "smg_policy_admission_rate_limit_requests_total",
+            &[
+                ("admission", "burst"),
+                ("rate_limit", "0"),
+                ("result", result),
+            ],
+            value,
+        )
+    };
+    let ctl_active = [
+        rl("passed", 3.0),
+        rl("no-tenant", 0.0),
+        rl("past-bound", 0.0),
+    ];
+    let gw_missing_passed = [
+        sample("smg_policy_hosts", &[], 0.0),
+        rl("no-tenant", 0.0),
+        rl("past-bound", 0.0),
+    ];
+    let findings = rate_limit::check(
+        &cell,
+        &spec,
+        &seen,
+        &[("gateway", &gw_missing_passed)],
+        Duration::from_secs(5),
+        Some(("lead", &ctl_active)),
+        &fill,
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.contains("shows no") && f.contains("passed row")),
+        "{findings:?}"
+    );
+}
+
+#[test]
+fn canary_ttl_does_not_suppress_primary_dispatch_credit_check() {
+    let spec = json!({
+        "profiles": {
+            "plain": { "pick": "round-robin" },
+            "timed": { "pick": "round-robin", "sent_ttl_ms": 60000 },
+        },
+        "admissions": {
+            "single_adm": {
+                "load_limits": {
+                    "single": [
+                        { "limit": 4, "metrics": [{ "name": "sent.requests" }] },
+                    ]
+                },
+            },
+            "pd_adm": {
+                "load_limits": {
+                    "prefill": [
+                        { "limit": 4, "metrics": [{ "name": "sent.requests" }] },
+                    ],
+                    "decode": [
+                        { "limit": 4, "metrics": [{ "name": "sent.requests" }] },
+                    ],
+                },
+            },
+        },
+        "bindings": [
+            {
+                "match": { "model": "a" },
+                "profile": "plain",
+                "canary": { "profile": "timed", "percent": 10 },
+                "admission": "single_adm",
+            },
+            {
+                "match": { "model": "b" },
+                "plan": "pd-pair",
+                "profile": { "prefill": "timed", "decode": "plain" },
+                "admission": "pd_adm",
+            },
+        ],
+    });
+    assert_eq!(
+        credit_limits(&spec),
+        [
+            CreditLimit {
+                admission: "pd_adm".to_string(),
+                role: "decode".to_string(),
+                load_limit: "0".to_string(),
+            },
+            CreditLimit {
+                admission: "single_adm".to_string(),
+                role: "single".to_string(),
+                load_limit: "0".to_string(),
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn scheduler_missing_gauges_after_busy_reading_fails_settle_after() {
+    let deadline = Notify::new();
+    let mut attempt = 0;
+    let findings = settle_after(
+        ready(()),
+        || deadline.notified(),
+        || {
+            attempt += 1;
+            if attempt > 2 {
+                deadline.notify_one();
+            }
+            async move {
+                if attempt > 2 {
+                    yield_now().await;
+                }
+                let page = if attempt == 1 {
+                    vec![sample(
+                        "smg_scheduler_inflight",
+                        &[("class", "default")],
+                        1.0,
+                    )]
+                } else {
+                    Vec::new()
+                };
+                Ok(vec![("gateway".to_string(), page)])
+            }
+        },
+        |pages| scheduler_rules_at_rest(pages),
+    )
+    .await;
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.contains("shows no `smg_scheduler_inflight`"))
+            && findings
+                .iter()
+                .any(|f| f.contains("shows no `smg_scheduler_queue_depth`")),
+        "{findings:?}"
+    );
+}
+
+#[test]
+fn gateway_supplied_request_id_tenant_header_does_not_false_positive() {
+    let spec = json!({
+        "explain": { "sample": 1 },
+        "admissions": {
+            "one": {
+                "rate_limits": [
+                    { "shared": false, "requests_per_minute": 1, "mode": "enforce" },
+                ],
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "default", "admission": "one" }],
+    });
+    let fill = |text: &str, number: u32| text.replace("${n}", &number.to_string());
+    let window = Duration::from_secs(1);
+    let page = |passed: f64| {
+        [
+            sample("smg_policy_hosts", &[], 0.0),
+            sample(
+                "smg_policy_admission_rate_limit_requests_total",
+                &[
+                    ("admission", "one"),
+                    ("rate_limit", "0"),
+                    ("result", "passed"),
+                ],
+                passed,
+            ),
+            sample(
+                "smg_policy_admission_rate_limit_requests_total",
+                &[
+                    ("admission", "one"),
+                    ("rate_limit", "0"),
+                    ("result", "no-tenant"),
+                ],
+                0.0,
+            ),
+            sample(
+                "smg_policy_admission_rate_limit_requests_total",
+                &[
+                    ("admission", "one"),
+                    ("rate_limit", "0"),
+                    ("result", "past-bound"),
+                ],
+                0.0,
+            ),
+        ]
+    };
+
+    // Two open requests with distinct x-request-id values restate distinct x-smg-request-id tenants.
+    let distinct_req_ids = rate_cell(
+        "gateway: { args: [--trust-tenant-header, --tenant-header-name, x-smg-request-id] }",
+        "  - send: { as: a, open: true, count: 1, headers: { x-request-id: req-a } }\n  - send: { as: b, open: true, count: 1, headers: { x-request-id: req-b } }",
+        "  - received: { a: 0 }",
+    );
+    let findings = rate_limit::check(
+        &distinct_req_ids,
+        &spec,
+        &Seen::default(),
+        &[("gateway", &page(2.0))],
+        window,
+        None,
+        &fill,
+    );
+    assert!(findings.is_empty(), "{findings:?}");
+
+    // Without inbound request-id headers, the gateway generates distinct IDs per request.
+    let generated_ids = rate_cell(
+        "gateway: { args: [--trust-tenant-header, --tenant-header-name, x-smg-request-id] }",
+        "  - send: { as: a, open: true, count: 2 }",
+        "  - received: { a: 0 }",
+    );
+    assert!(rate_limit::check(
+        &generated_ids,
+        &spec,
+        &Seen::default(),
+        &[("gateway", &page(2.0))],
+        window,
+        None,
+        &fill,
+    )
+    .is_empty());
+    let over_generated = rate_limit::check(
+        &generated_ids,
+        &spec,
+        &Seen::default(),
+        &[("gateway", &page(3.0))],
+        window,
+        None,
+        &fill,
+    );
+    assert_eq!(over_generated.len(), 1, "{over_generated:?}");
+
+    // Two requests sharing the same valid x-request-id still share one tenant bucket.
+    let same_req_id = rate_cell(
+        "gateway: { args: [--trust-tenant-header, --tenant-header-name, x-smg-request-id] }",
+        "  - send: { as: a, open: true, count: 2, headers: { x-request-id: shared } }",
+        "  - received: { a: 0 }",
+    );
+    let over_same = rate_limit::check(
+        &same_req_id,
+        &spec,
+        &Seen::default(),
+        &[("gateway", &page(2.0))],
+        window,
+        None,
+        &fill,
+    );
+    assert_eq!(over_same.len(), 1, "{over_same:?}");
+    assert!(over_same[0].contains("passed 2"), "{over_same:?}");
+
+    // Invalid inbound x-request-id is replaced per request by RequestIdLayer.
+    let invalid_inbound = rate_cell(
+        "gateway: { args: [--trust-tenant-header, --tenant-header-name, x-request-id] }",
+        "  - send: { as: a, open: true, count: 2, headers: { x-request-id: \"   \" } }",
+        "  - received: { a: 0 }",
+    );
+    assert!(rate_limit::check(
+        &invalid_inbound,
+        &spec,
+        &Seen::default(),
+        &[("gateway", &page(2.0))],
+        window,
+        None,
+        &fill,
+    )
+    .is_empty());
+
+    // `issue_session_id: true` also activates `restate` for `x-smg-request-id`.
+    let issued_spec = json!({
+        "sessions": { "s": { "issue_session_id": true } },
+        "admissions": {
+            "one": {
+                "rate_limits": [
+                    { "shared": false, "requests_per_minute": 1, "mode": "enforce" },
+                ],
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "default", "sessions": "s", "admission": "one" }],
+    });
+    assert!(rate_limit::check(
+        &distinct_req_ids,
+        &issued_spec,
+        &Seen::default(),
+        &[("gateway", &page(2.0))],
         window,
         None,
         &fill,
