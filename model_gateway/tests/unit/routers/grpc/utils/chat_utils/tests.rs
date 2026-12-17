@@ -5742,17 +5742,16 @@ fn a_v4_request_that_ends_with_an_assistant_message_renders_and_reports_the_gene
 
 /// The gateway continues a DeepSeek V4 message itself: it renders the
 /// messages before the continued one and appends its text. With thinking
-/// on that render keeps main's prompt, no header after a final assistant
-/// message and none alone, where the header would open the thought and put
-/// the text inside it. Both readings of the prompt then start as on main:
-/// the tokenizer's thinking switch in content, and the DeepSeek V4 table
-/// that reads the response inside the thought, as it starts every turn no
-/// opener begins (DeepSeek's API instead writes an empty thought before a
-/// prefix and the text after it). With thinking off the render ends with the
-/// header and the text, DeepSeek's API's prefix render, and both readings
-/// start in content.
+/// on that render keeps the engine's ending, no header after a final
+/// assistant message and none alone, where the header would open the
+/// thought and put the text inside it. The tokenizer's thinking switch then
+/// starts in content, and the DeepSeek V4 table that reads the response
+/// inside the thought, as it starts every turn no opener begins (DeepSeek's
+/// API instead writes an empty thought before a prefix and the text after
+/// it). With thinking off the render ends with the header and the text,
+/// DeepSeek's API's prefix render, and both readings start in content.
 #[test]
-fn a_v4_continuation_renders_as_main_in_thinking_mode_and_as_the_api_with_thinking_off() {
+fn a_v4_continuation_ends_as_the_engine_in_thinking_mode_and_as_the_api_with_thinking_off() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("tokenizer.json"),

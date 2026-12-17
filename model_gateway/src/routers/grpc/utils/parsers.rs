@@ -545,7 +545,9 @@ pub fn chat_reasoning_starts_in_prefill(
 /// with an encoder of its own writes the generation header whatever the
 /// request asked, as the engines' own encoders do (DeepSeek V4's writes it
 /// after a final assistant message only when the request asks for it, as
-/// DeepSeek's API does), and its prompt arms as before; a prompt rendered
+/// DeepSeek's API does, and in thinking mode none before a continued
+/// message's text when an assistant message, or no message, comes before
+/// it), and its prompt arms as before; a prompt rendered
 /// without the header (`add_generation_prompt: false`, honoured by the
 /// renderer, and no continued message) opens no `<think>`: the completion
 /// starts in content mode after the closed last message.
