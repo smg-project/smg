@@ -954,12 +954,14 @@ fn carries_per_rank_telemetry(worker: &dyn Worker, load: &WorkerLoadResponse) ->
 
 /// Whether a poll establishes the complete set of managed DP ranks.
 ///
-/// Requires absolute token capacity on non-empty responses so ratio-only
-/// `/metrics` scrapes and zero-capacity partial gRPC replies (e.g. from older
-/// servicers) cannot shrink an established rank width or retract pushed ranks.
-fn confirms_complete_ranks(load: &WorkerLoadResponse) -> bool {
+/// A direct ZMQ cache knows the connected rank table even without token
+/// capacity. Remote replies still need absolute capacity so an aggregate
+/// scrape or an older servicer cannot retract an omitted rank.
+fn confirms_complete_ranks(worker: &dyn Worker, load: &WorkerLoadResponse) -> bool {
     if load.loads.is_empty() {
         load.dp_rank_count <= 0
+    } else if *worker.connection_mode() == ConnectionMode::Zmq {
+        load.verified_dp_rank_count().is_some()
     } else {
         load.has_absolute_token_data() && load.lists_every_rank()
     }
@@ -1013,8 +1015,8 @@ impl PolledWidth {
         let polled = if pinned {
             usize::from(!load.loads.is_empty())
         } else {
-            // gRPC servicers (e.g. Python vLLM `scheduler_loads.py`) advertise
-            // managed width via `dp_rank_count`; HTTP `/v1/loads` uses row count.
+            // Native counts include connected ranks without a reading.
+            // TokenSpeed uses its ZMQ rank table. HTTP uses the row count.
             let advertised = if matches!(
                 worker.connection_mode(),
                 ConnectionMode::Grpc | ConnectionMode::Zmq
@@ -1035,7 +1037,7 @@ impl PolledWidth {
             pinned,
             declared: declared_dp_ranks(worker).unwrap_or(1),
             polled,
-            complete: !self_contradicts && confirms_complete_ranks(load),
+            complete: !self_contradicts && confirms_complete_ranks(worker.as_ref(), load),
             mask: if carries_per_rank_telemetry(worker.as_ref(), load) {
                 mask
             } else {
@@ -2090,6 +2092,42 @@ impl<G: Generation> WorkerMonitor<G> {
         let slot = report
             .loads
             .binary_search_by_key(&dp_rank, |load| load.dp_rank);
+        // The native cache and stream share a clock. A cancellation can
+        // clear the cached counts without advancing that clock. The queued
+        // copy must neither restore them nor vote without poll-only ranks.
+        if observed_at.is_some() && *worker.connection_mode() == ConnectionMode::Zmq {
+            let published = self.load_snapshot();
+            let cached = slot
+                .ok()
+                .filter(|&i| file.samples[i].belongs_to(version))
+                .map(|i| &report.loads[i])
+                .or_else(|| {
+                    published
+                        .get(url)?
+                        .loads
+                        .iter()
+                        .find(|row| row.dp_rank == dp_rank)
+                });
+            if cached.is_some_and(|row| row.sampled_at == observed_at) {
+                if slot.is_ok() {
+                    file.last_push_receipt = file.last_push_receipt.max(Some(received_at));
+                    if let Some(classic) = &self.classic {
+                        classic.record_receipt(url, dp_rank, received_at);
+                    }
+                }
+                liveness::on_load_report(
+                    worker,
+                    runtime.as_deref(),
+                    published
+                        .get(url)
+                        .map_or_else(|| report.total_waiting_reqs(), |r| r.total_waiting_reqs()),
+                    record.engine_silence(),
+                    record.reports_every_step(),
+                    record.prefill_pending(),
+                );
+                return;
+            }
+        }
         // Out-of-order pushes prove liveness but cannot replace a newer
         // push or vote down its veto. A cold placeholder must also postdate
         // the receipt of the last live poll row.
@@ -2519,10 +2557,10 @@ impl<G: Generation> WorkerMonitor<G> {
     ) -> MergedPoll {
         let mut local = PolledRanks::default();
         if let Some(classic) = &self.classic {
-            let url = file.pusher.url();
-            classic.merge(url, load, Some(&file.report), asked, &mut local);
+            classic.merge(&file.pusher, load, Some(&file.report), asked, &mut local);
         }
         let margin = push_margin(file.pusher.as_ref());
+        let native = *file.pusher.connection_mode() == ConnectionMode::Zmq;
         let width = PolledWidth::of(&file.pusher, load);
         let stale_version = file.samples.iter().any(|sample| sample.version > version);
         let older_poll = file.width.is_older_poll(asked);
@@ -2576,7 +2614,7 @@ impl<G: Generation> WorkerMonitor<G> {
             };
             // A rejected receipt dates stream liveness only. Classify
             // both freshness and departure using the accepted reading.
-            if sample.rejected && host.is_none() {
+            if (sample.rejected || native) && host.is_none() {
                 let fresh = sample.received.is_some_and(|at| at >= asked);
                 return (
                     fresh,
@@ -3021,12 +3059,17 @@ impl<G: Generation> WorkerMonitor<G> {
                 row.sampled_at.get_or_insert(received);
             }
         }
+        // The cache minimum can belong to a row that the merge
+        // replaced. Date native reports from the surviving rows only.
+        if native && (pushed > 0 || copied_pressure > 0) {
+            load.sampled_at = load.loads.iter().filter_map(|row| row.sampled_at).min();
+        }
         // A rejected receipt can flush the file again. An omitted,
         // already published push does not date the new poll.
         if !stale && refreshed {
             // A replay of a mixed file must retain the oldest part of
             // the publication, even when a push arrived during the RPC.
-            file.report.sampled_at = if pushed == 0 {
+            file.report.sampled_at = if pushed == 0 && !native {
                 Some(oldest_copied)
             } else {
                 load.sampled_at

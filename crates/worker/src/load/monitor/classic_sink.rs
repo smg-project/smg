@@ -196,7 +196,7 @@ impl<G: Generation> ClassicLoadSink<G> {
     /// listing. The collector checks the version before dropping a row.
     pub(super) fn merge(
         &self,
-        url: &str,
+        worker: &Arc<dyn Worker>,
         load: &WorkerLoadResponse,
         on_file: Option<&WorkerLoadResponse>,
         polled_at: Instant,
@@ -212,13 +212,8 @@ impl<G: Generation> ClassicLoadSink<G> {
         let Some(report) = on_file else {
             return;
         };
-        // A backend-wide gauge has no token capacity. A short answer may
-        // feed the rank cache but cannot establish that a rank left.
-        let lists_ranks = if load.loads.is_empty() {
-            load.dp_rank_count <= 0
-        } else {
-            load.has_absolute_token_data() && load.lists_every_rank()
-        };
+        let url = worker.url();
+        let lists_ranks = super::confirms_complete_ranks(worker.as_ref(), load);
         let pushed_at = self.pushed_at.lock();
         let receipts = pushed_at.get(url);
         for row in &report.loads {
@@ -263,7 +258,7 @@ impl<G: Generation> ClassicLoadSink<G> {
         let url = worker.url();
         match member.answer {
             Some(load) => {
-                self.merge(url, load, member.on_file, polled_at, ranks);
+                self.merge(worker, load, member.on_file, polled_at, ranks);
                 if !load.loads.is_empty() {
                     return;
                 }
