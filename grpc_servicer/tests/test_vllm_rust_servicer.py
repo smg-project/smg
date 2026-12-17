@@ -706,6 +706,35 @@ def test_server_extras_hand_the_binding_the_engines_processor_kwargs(tmp_path, m
     assert extras["smg_media_processor"]["source"] == "flag"
 
 
+def test_server_extras_count_the_leaders_ranks_only_to_a_binding_that_takes_it(
+    tmp_path, monkeypatch
+):
+    """A multi-node leader tells the binding how many ranks it launched; an
+    older binding, whose constructor has no such keyword, is not told."""
+    from smg_grpc_servicer.vllm import mm_processor
+
+    monkeypatch.setattr(mm_processor, "vllm_default_video_frames", lambda: None)
+    for name in ("PROCESSOR", "MAX_INFLIGHT", "MAX_ITEM_BYTES", "MAX_ITEMS"):
+        monkeypatch.delenv(f"SMG_VLLM_MM_{name}", raising=False)
+    launcher = rust.VllmLauncher()
+    launcher.vllm_config = _engine_config()
+    launcher.multinode_launch = (
+        argparse.Namespace(data_parallel_size_local=2),
+        launcher.vllm_config,
+    )
+
+    class OlderBinding:
+        def __init__(self, *, bind_address): ...
+
+    class Binding:
+        def __init__(self, *, bind_address, data_parallel_size_local=None): ...
+
+    for binding, told in ((OlderBinding, None), (Binding, 2)):
+        _install_fake_servicer(monkeypatch, binding)
+        extras = launcher.server_extras(argparse.Namespace(mm_processor="smg"), str(tmp_path))
+        assert extras.get("data_parallel_size_local") == told, binding
+
+
 def test_model_info_advertises_device_side_normalization():
     assert rust.model_info_from_config(_config())["mm_device_do_normalize"] is False
     config = _config(
@@ -1072,7 +1101,7 @@ def test_model_info_with_scalar_eos_and_no_generation_config():
 # ---------------------------------------------------------------------------
 
 
-def _stub_frontend_args(monkeypatch):
+def _stub_frontend_args(monkeypatch, module="vllm.entrypoints.launchers.cli_args"):
     @dataclasses.dataclass
     class FrontendArgs:
         host: str | None = None
@@ -1082,8 +1111,11 @@ def _stub_frontend_args(monkeypatch):
 
     _install(monkeypatch, "vllm")
     _install(monkeypatch, "vllm.entrypoints")
-    _install(monkeypatch, "vllm.entrypoints.launchers")
-    _install(monkeypatch, "vllm.entrypoints.launchers.cli_args", FrontendArgs=FrontendArgs)
+    if module != "vllm.entrypoints.common.cli_args":
+        # A layout without the 0.33+ module: the import falls through to `module`.
+        monkeypatch.setitem(sys.modules, "vllm.entrypoints.common.cli_args", None)
+    _install(monkeypatch, module.rpartition(".")[0])
+    _install(monkeypatch, module, FrontendArgs=FrontendArgs)
 
 
 def _stub_engine_exceptions(monkeypatch):
@@ -1124,6 +1156,33 @@ def test_headless_namespace_is_built_from_the_parsed_args_not_argv(monkeypatch):
     assert ns.host == "127.0.0.1" and ns.port == 50051
     # The launcher's own namespace is not mutated.
     assert not hasattr(args, "headless")
+
+
+def test_frontend_defaults_come_from_the_vllm_0_33_module(monkeypatch):
+    """vLLM 0.33+ keeps `FrontendArgs` in `vllm.entrypoints.common.cli_args`;
+    the frontend fields `run_headless` reads still get their defaults."""
+    _stub_frontend_args(monkeypatch, module="vllm.entrypoints.common.cli_args")
+    ns = argparse.Namespace(model="org/m", port=50051)
+    rust._fill_frontend_defaults(ns)
+    assert ns.reasoning_parser_plugin == "" and ns.middleware == []
+    assert ns.host is None and ns.port == 50051
+
+
+def test_headless_namespace_sets_the_client_handshake_address(monkeypatch):
+    """vLLM 0.34+ `run_headless` reads `headless_client_handshake_address`,
+    which only the `vllm serve` parser defines: a namespace without it gets
+    upstream's default `None`; a value already parsed is kept."""
+    _stub_frontend_args(monkeypatch, module="vllm.entrypoints.common.cli_args")
+    args = argparse.Namespace(model="org/m")
+    ns = rust.headless_namespace(args, handshake_port=24321, data_parallel_size=2)
+    assert ns.headless_client_handshake_address is None
+    assert not hasattr(args, "headless_client_handshake_address")
+
+    args = argparse.Namespace(
+        model="org/m", headless_client_handshake_address="tcp://10.0.0.1:5555"
+    )
+    ns = rust.headless_namespace(args, handshake_port=24321, data_parallel_size=2)
+    assert ns.headless_client_handshake_address == "tcp://10.0.0.1:5555"
 
 
 def test_headless_namespace_from_the_vllm_serve_grpc_form(monkeypatch):
@@ -1537,7 +1596,11 @@ def test_serve_rust_multinode_constructs_the_server_with_keywords_the_binding_ta
     )
     _stub_engine_core_launch(monkeypatch, parallel, is_moe=True)
     _stub_engine_exceptions(monkeypatch)
-    _install_fake_servicer(monkeypatch, FakeServer)
+
+    class Binding(FakeServer):
+        __signature__ = signature
+
+    _install_fake_servicer(monkeypatch, Binding)
     monkeypatch.setattr(rust, "resolve_tokenizer_dir", lambda *a, **k: str(tmp_path))
     base_facts = rust.model_info_from_config(_config())
     monkeypatch.setattr(
@@ -1573,6 +1636,8 @@ def test_serve_rust_multinode_constructs_the_server_with_keywords_the_binding_ta
 
     kwargs = constructed["kwargs"]
     assert "parallel_config" in kwargs
+    takes_the_count = "data_parallel_size_local" in signature.parameters
+    assert kwargs.get("data_parallel_size_local") == (2 if takes_the_count else None)
     unexpected = sorted(set(kwargs) - set(signature.parameters))
     assert not unexpected, f"keywords the binding's constructor does not take: {unexpected}"
     signature.bind(**kwargs)

@@ -66,10 +66,10 @@ The manual workflow accepts `reasoning_parser` for both servers. Set `smg_reason
 |---|---|---|---|---|
 | Qwen3.8-27B (`qwen3.8`) | `4-gpu-h100` | 2 | `qwen3_xml` / `qwen3` | `qwen3_tagged` / — |
 | gpt-oss-120b (`gpt-oss`) | `4-gpu-h100` | 2 | `openai` / — | _(none — SMG auto-routes harmony)_ / — |
-| DeepSeek-V4.1-Flash-1017 (`deepseek-v4.1`) | `blackwell` | 8 (seq) | `deepseek_v41` / `deepseek_v41` (+`--tokenizer-mode deepseek_v41 --trust-remote-code`; per-commit vLLM main wheel) | `deepseek_v4.1` / — |
+| DeepSeek-V4.1-Flash-1214 (`deepseek-v4.1`) | `blackwell` | 8 (seq) | `deepseek_v41` / `deepseek_v41` (+`--tokenizer-mode deepseek_v41 --trust-remote-code`; vLLM 0.35.0 wheel) | `deepseek_v4.1` / — |
 | MiniMax-M3 MXFP8 (`minimax-m3`) | `blackwell` | 4 | `minimax_m3` / `minimax_m3` (+`--trust-remote-code --block-size 128 --attention_config.indexer_kv_dtype fp8`) | `minimax_m3` / `minimax_m3` |
 | GLM-5.3-Flash (`glm-5.3-flash`) | `blackwell` | 4 | `glm47` / `glm45` (+`--trust-remote-code --kv-cache-dtype fp8`; per-commit vLLM main wheel) | `glm` / — |
-| DeepSeek-V4.1-Flash-1017 (`deepseek-v4.1-amd`) | `8-gpu-mi300x` | 4 | `deepseek_v41` / `deepseek_v41` (+`--tokenizer-mode deepseek_v41 --trust-remote-code --moe-backend aiter --engram-config {"cpu_offload":true} --compilation-config {"cudagraph_mode":"FULL_DECODE_ONLY"}`; vLLM ROCm 10.0 nightly image) | `deepseek_v4.1` / — |
+| DeepSeek-V4.1-Flash-1214 (`deepseek-v4.1-amd`) | `8-gpu-mi300x` | 4 | `deepseek_v41` / `deepseek_v41` (+`--tokenizer-mode deepseek_v41 --trust-remote-code --moe-backend aiter --engram-config {"cpu_offload":true} --compilation-config {"cudagraph_mode":"FULL_DECODE_ONLY"}`; vLLM 0.35.0 ROCm image) | `deepseek_v4.1` / — |
 | MiniMax-M3 MXFP8 (`minimax-m3-amd`) | `8-gpu-mi300x` | 8 (seq) | `minimax_m3` / `minimax_m3` (+`--trust-remote-code --block-size 128 --attention-backend TRITON_ATTN --language-model-only --async-scheduling --max-num-batched-tokens 16384`; vLLM ROCm nightly image) | `minimax_m3` / `minimax_m3` |
 | GLM-5.3-Flash (`glm-5.3-flash-amd`) | `8-gpu-mi300x` | 4 | `glm47` / `glm45` (+`--trust-remote-code --attention-backend ROCM_AITER_MLA_SPARSE --max-num-seqs 512`; vLLM ROCm nightly image) | `glm` / — |
 
@@ -97,11 +97,11 @@ a GitHub Actions matrix — one leg per model, `fail-fast: false`, each on its o
 - `8-gpu-mi300x` (AMD Instinct MI300X; label overridable with the repo variable
   `SMG_RUNNER_AMD_GPU_8`) — `gpt-oss-amd` and `qwen3.8-amd`: the H100 legs'
   models and parsers, TP=1 per arm, both arms concurrent on GPUs 0 and 1. The
-  legs run in vLLM's ROCm image of the same CI pin
-  (`vllm/vllm-openai-rocm:v0.31.0`, set up by
-  `scripts/ci_setup_vllm_rocm_image.sh`), so an AMD leg and its H100 counterpart
-  differ only in hardware, and the runner needs only Docker and the GPUs, not a
-  particular ROCm release. These legs need an AMD-provided self-hosted runner
+  legs run in vLLM's ROCm image, held at `vllm/vllm-openai-rocm:v0.31.0` (set up
+  by `scripts/ci_setup_vllm_rocm_image.sh`) while the H100 legs run the CUDA pin
+  in `scripts/ci_install_vllm.sh`, so an AMD leg and its H100 counterpart differ
+  in hardware and in vLLM release. The runner needs only Docker and the GPUs, not
+  a particular ROCm release. These legs need an AMD-provided self-hosted runner
   and `SMG_RUN_AMD_BFCL=true`, including explicit `workflow_dispatch` requests.
   With that gate enabled, `SMG_RUN_AMD_LEGS=true` selects AMD automatically;
   otherwise a dispatch must ask for it with `only` or `hardware: amd`.
@@ -109,10 +109,10 @@ a GitHub Actions matrix — one leg per model, `fail-fast: false`, each on its o
   admission and process-owned teardown are qualified: the container-local BFCL
   lock does not provide cross-CI exclusion.
 
-  The AMD legs whose models need ROCm fixes newer than the pin run in a pinned
-  vLLM ROCm nightly instead, on the channel the model's vLLM recipe names, with
-  the flags and engine environment (`vllm_env`) of the configuration that recipe
-  marks verified on MI300X:
+  The AMD legs whose models need ROCm fixes newer than v0.31.0 run in a newer
+  pinned vLLM ROCm image instead (a nightly on the channel the model's vLLM recipe
+  names, or vLLM 0.35.0 for DeepSeek-V4.1-Flash-1214), with the flags and engine
+  environment (`vllm_env`) of the configuration that recipe marks verified on MI300X:
   - `deepseek-v4.1-amd` — DeepSeek-V4.1-Flash, TP=4 per arm with the Engram
     tables in host memory, both arms concurrent (GPUs 0-3 + 4-7).
   - `minimax-m3-amd` — MiniMax-M3 MXFP8 on the whole node (TP=8, arms
@@ -150,8 +150,11 @@ is a tiny non-live subset (`simple_python,irrelevance`) for every leg.
 A leg whose model the pinned vLLM release (`scripts/ci_install_vllm.sh`) cannot serve
 sets `vllm_commit` + `vllm_version` in its matrix entry; the job then swaps in that
 per-commit main wheel from `wheels.vllm.ai/<commit>` for **both** arms (the A/B stays
-engine-identical). `deepseek-v4.1` and `glm-5.3-flash` share one such wheel until a
-vLLM release ships both models and the CI pin moves; drop the keys then. The AMD legs
+engine-identical). `deepseek-v4.1` takes vLLM 0.35.0's wheel, the first release whose
+encoder matches the 1214 checkpoint's, and `glm-5.3-flash` a main wheel; drop a leg's
+keys once the CI pin carries what it needs. While a leg has keys it runs their
+wheel, not the pin, unless its `vllm_version` is the pin, as `deepseek-v4.1`'s 0.35.0
+now is: its keys can go after its next clean run. The AMD legs
 cannot take these wheels (they are CUDA builds); an AMD leg sets its own `image` instead.
 
 ## Gotchas discovered while bringing this up (read before debugging)

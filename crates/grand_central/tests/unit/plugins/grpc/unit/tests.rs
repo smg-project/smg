@@ -5,7 +5,6 @@ use crate::plugins::shared::{breaker::Latency, config::BreakerSpec, Budget};
 
 const BUDGET: u64 = 1_000;
 
-/// A decision's budget as seeded with `micros`.
 fn seeded(micros: u64) -> Budget {
     Budget::seeded(u32::try_from(micros).unwrap_or(u32::MAX))
 }
@@ -14,9 +13,7 @@ fn unit() -> Unit {
     Unit::new("unit", BreakerSpec::default())
 }
 
-/// The charges of a decision are one sample, taken at the plugin's last
-/// close of it: on a pair neither side is past half the budget, the
-/// decision is, and a window of them reads slow at its first read.
+/// Neither side spends half the budget on its own. Together they cross the median threshold.
 #[test]
 fn the_last_close_of_a_decision_takes_its_charges_as_one_sample() {
     let unit = unit();
@@ -32,11 +29,7 @@ fn the_last_close_of_a_decision_takes_its_charges_as_one_sample() {
     assert_eq!(unit.opens(), 1, "the window's first read");
 }
 
-/// Under a budget wider than the frames of a decision's round trips, the
-/// sample is taken over those frames: a request in process may state no
-/// budget, and its decision is then seeded with the widest. A plugin that
-/// used six tenths of its one frame reads slow there, where its charge
-/// over that budget read as nothing.
+/// An in-process request may omit its budget. The maximum seed alone would hide a 60% frame charge.
 #[test]
 fn a_charge_is_read_against_its_frame_under_a_wider_budget() {
     let unit = unit();
@@ -49,9 +42,7 @@ fn a_charge_is_read_against_its_frame_under_a_wider_budget() {
     assert_eq!(unit.opens(), 1, "the window's first read");
 }
 
-/// The frames of a decision add up: three round trips that each used
-/// four tenths of their frame are four tenths of the decision's frames,
-/// not twelve tenths of one.
+/// Three calls at 40% of their frames still use 40% of the combined frames.
 #[test]
 fn three_calls_under_half_their_frames_are_no_slow_sample() {
     let unit = unit();
@@ -66,8 +57,6 @@ fn three_calls_under_half_their_frames_are_no_slow_sample() {
     assert_eq!(unit.opens(), 0);
 }
 
-/// A decision's charges start over with the decision: one slow decision
-/// in front of a window of fast ones is one slow sample.
 #[test]
 fn the_charges_of_a_decision_do_not_carry_into_the_next() {
     let unit = unit();
@@ -79,8 +68,7 @@ fn the_charges_of_a_decision_do_not_carry_into_the_next() {
     assert_eq!(unit.opens(), 0);
 }
 
-/// A charge is the decision it names: one that names another decision
-/// (a frame read after its decision closed) is nobody's sample.
+/// A frame may be read after its decision closed.
 #[test]
 fn a_charge_that_names_another_decision_is_dropped() {
     let unit = unit();
@@ -92,8 +80,6 @@ fn a_charge_that_names_another_decision_is_dropped() {
     assert_eq!(unit.opens(), 0);
 }
 
-/// A decision that charged the plugin nothing is no sample: it does not
-/// thin a slow window out.
 #[test]
 fn a_decision_that_charged_nothing_is_no_sample() {
     let unit = unit();
@@ -110,9 +96,6 @@ fn a_decision_that_charged_nothing_is_no_sample() {
     assert_eq!(unit.opens(), 1, "the 64 charged decisions are the window");
 }
 
-/// What a decision charged so far is the plugin's own spend in it, read
-/// by the decision's number: another decision's reads nothing, and the
-/// next decision starts over.
 #[test]
 fn what_a_decision_charged_so_far_is_read_by_its_number() {
     let unit = unit();
@@ -127,8 +110,6 @@ fn what_a_decision_charged_so_far_is_read_by_its_number() {
     unit.leave(2, &seeded(BUDGET), || 5);
 }
 
-/// A failure marks its decision for the plugin's later opens of it and
-/// for nothing after; a failure with no decision to mark counts alone.
 #[test]
 fn a_failure_marks_its_decision_and_a_report_marks_none() {
     let unit = unit();
@@ -151,15 +132,10 @@ fn a_failure_marks_its_decision_and_a_report_marks_none() {
     assert_eq!(unit.opens(), 1);
 }
 
-/// The breaker hears a plugin's streams as one lane: at most one failure
-/// a pause. Two threads' streams end together, and each is asked for
-/// again a pause after its own failure: the first at 100, 200 and 300
-/// ms, the second, whose decisions come later, at 151 and 251. Under a
-/// threshold of four the count reads one thread's: closed through 251,
-/// open at 300. Counted by half a pause, the second thread's reopens
-/// count too and the breaker opens at 251.
+/// Count at most one `Decide` failure per plugin per 100 ms pause from the last counted failure.
 #[test]
 fn the_streams_of_one_plugin_count_as_one_lane_at_any_phases() {
+    // A half pause would count the second thread's retries and open the breaker at 251 ms.
     let unit = Unit::new(
         "unit",
         BreakerSpec {

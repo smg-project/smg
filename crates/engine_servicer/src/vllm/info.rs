@@ -12,7 +12,7 @@ use tracing::info;
 
 use super::{State, HEALTHY, SERVER_TYPE};
 use crate::{
-    load_report::{rank_entries, rank_entry, Capacity, RankFigures},
+    load_report::{rank_entries_verified, rank_entry_with_status, Capacity, RankFigures},
     servicer::proto_token_ids,
 };
 
@@ -204,11 +204,13 @@ fn reported_entry(
         .estimate(load.dp_rank, load.num_waiting_reqs);
     vllm::SchedulerLoad {
         dp_rank: figures.dp_rank,
+        is_placeholder: false,
         num_running_reqs: figures.running,
         num_waiting_reqs: figures.waiting,
         num_total_reqs: figures.total,
         num_used_tokens: figures.used_tokens,
         token_usage: figures.usage,
+        active_token_usage: load.active_token_usage,
         utilization: figures.usage,
         max_running_requests: capacity.max_running_requests,
         max_total_num_tokens: capacity.max_total_num_tokens,
@@ -233,6 +235,7 @@ fn reported_entry(
 fn unreported_entry(state: &State, dp_rank: i32, capacity: &Capacity) -> vllm::SchedulerLoad {
     let estimate = state.shared.loads.estimate(dp_rank, i32::MAX);
     vllm::SchedulerLoad {
+        is_placeholder: true,
         dp_rank,
         max_running_requests: capacity.max_running_requests,
         max_total_num_tokens: capacity.max_total_num_tokens,
@@ -255,8 +258,8 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<vllm::GetLoad
     let ready = client.ready_response();
     let capacity = Capacity::of(&state.shared, state.model.max_num_seqs);
     let ranks = state.shared.rank_count(state.model.data_parallel_size);
-    let (loads, _) = rank_entries(
-        client.get_loads().loads,
+    let (loads, _, dp_rank_count_verified) = rank_entries_verified(
+        client.get_loads(),
         capacity.max_total_num_tokens,
         ranks,
         dp_rank,
@@ -273,6 +276,7 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<vllm::GetLoad
             .unwrap_or_else(|| "1".to_string()),
         dp_rank_count,
         loads,
+        dp_rank_count_verified,
     })
 }
 
@@ -281,10 +285,13 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<vllm::GetLoad
 /// rank's estimate only, for the record the relay attaches to every batch
 /// and tick. `None` names the answer's first entry, rank 0 (a connected
 /// engine makes it a rank); a rank past the connected ones has no entry.
-pub(super) fn rank_load(state: &State, dp_rank: Option<i32>) -> Option<vllm::SchedulerLoad> {
+pub(super) fn rank_load_with_status(
+    state: &State,
+    dp_rank: Option<i32>,
+) -> Option<(vllm::SchedulerLoad, bool)> {
     let client = state.shared.engine().ok()?;
     let capacity = Capacity::of(&state.shared, state.model.max_num_seqs);
-    rank_entry(
+    rank_entry_with_status(
         |index| client.rank_load(index),
         capacity.max_total_num_tokens,
         state.shared.rank_count(state.model.data_parallel_size),

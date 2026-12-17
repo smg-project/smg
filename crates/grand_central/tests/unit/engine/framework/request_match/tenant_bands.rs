@@ -1,6 +1,5 @@
-//! The cases of the table of a document's priorities: the band a request
-//! asks, by its header, its host's number and its tenant's words, and the
-//! cap that the band is cut to.
+//! The engine keeps a priority table for tenant priorities or caps, `view.priority`, priority
+//! matches or bindings to admissions with load limits. Otherwise bands pass through.
 
 use super::super::*;
 use crate::{
@@ -9,19 +8,14 @@ use crate::{
     stages::registry::StageRegistry,
 };
 
-/// The section that the JSON object `written` states.
 fn section(written: &str) -> BTreeMap<String, TenantSpec> {
     serde_json::from_str(written).expect("a well-formed section")
 }
 
-/// The table of that section under the unwritten priority table.
 fn bands(written: &str) -> TenantBands {
     TenantBands::of(&section(written), &PrioritySpec::default())
 }
 
-/// The table of the design page's example: a header of the spec's own with
-/// three values, a tenant with a cap, one with a priority, and a cap for
-/// every other request.
 fn example() -> TenantBands {
     let priority = r#"{"header":"x-importance","values":{"high":100,"normal":0,"low":-100}}"#;
     let priority: PrioritySpec = serde_json::from_str(priority).expect("a well-formed table");
@@ -30,10 +24,6 @@ fn example() -> TenantBands {
     TenantBands::of(&section(tenants), &priority)
 }
 
-/// The engine of a document of one profile and one binding, with the
-/// members `more` behind them, under a host that states each request's
-/// tenant. `matched` is what the binding asks of a request beside its
-/// model.
 fn engine(matched: &str, more: &str) -> Engine {
     let written = format!(
         r#"{{"apiVersion":"smg.policy/v1",
@@ -46,13 +36,6 @@ fn engine(matched: &str, more: &str) -> Engine {
     engine.expect("the document validates")
 }
 
-/// An engine holds the table under a document that states a priority or
-/// reads one: one an entry of whose `tenants` writes a priority or a cap,
-/// one that writes `view.priority`, one a binding of which matches by
-/// priority and one a binding of which names an admission that states a
-/// load limit. It then cuts a request's band by it. One whose document
-/// does none of the four holds no table, and hands each band back as it
-/// was stated: an entry that only lists its tenant is none of the four.
 #[test]
 fn an_engine_holds_the_table_under_a_document_that_states_a_priority_or_reads_one() {
     let admitted = r#"{"apiVersion":"smg.policy/v1",
@@ -89,10 +72,7 @@ fn an_engine_holds_the_table_under_a_document_that_states_a_priority_or_reads_on
     }
 }
 
-/// The engine asks a request's tenant of its host where the section
-/// states a priority under a tenant's id: its own, or its cap. It asks
-/// none for the key `"*"` alone, which reads no tenant, nor for an entry
-/// that only lists its tenant.
+/// A named tenant's priority or cap needs its ID. A bare listing or `*` alone does not.
 #[test]
 fn a_document_reads_the_tenant_whose_entry_states_a_priority() {
     for stated in [r#""max_priority":5"#, r#""priority":-5"#] {
@@ -106,9 +86,7 @@ fn a_document_reads_the_tenant_whose_entry_states_a_priority() {
     assert_eq!(engine("", "").asks_of_callers(), (false, false));
 }
 
-/// A request's band is cut to its tenant's cap, and never raised to it. An
-/// entry that writes no cap reads that of `"*"`, as every other request
-/// does: one of another tenant, and one of no tenant.
+/// Caps only lower bands. A missing cap falls back to `*`, then to the table default.
 #[test]
 fn a_band_is_cut_to_its_tenants_cap_and_every_other_to_the_stars() {
     let bands = bands(r#"{"acme":{"max_priority":-1},"free":{},"*":{"max_priority":5}}"#);
@@ -124,14 +102,10 @@ fn a_band_is_cut_to_its_tenants_cap_and_every_other_to_the_stars() {
     assert_eq!(bands.cut(of("other"), 9), 5);
     assert_eq!(bands.cut(of("other"), 5), 5);
     assert_eq!(bands.cut(Identity::NONE, 9), 5, "no tenant lifts no cap");
-    // The key names no tenant: a request of a tenant `*` is one that no
-    // id names.
+    // `*` is a fallback key even for a request whose tenant ID is literally `*`.
     assert_eq!(bands.cut(of("*"), 9), 5);
 }
 
-/// With no key `"*"` a tenant that writes no cap is held at the table's
-/// default: so is every request under a table of no `tenants` at all. A
-/// request may still lower its band.
 #[test]
 fn a_tenant_with_no_cap_is_held_at_the_tables_default() {
     let named = bands(r#"{"acme":{"max_priority":4}}"#);
@@ -146,11 +120,7 @@ fn a_tenant_with_no_cap_is_held_at_the_tables_default() {
     assert_eq!(raised.cut(Identity::NONE, 9), 2);
 }
 
-/// The band a request asks is the first that is stated of four: its
-/// header's value through the table, the number its host states, its
-/// tenant's own priority, the table's default. The header's value is read
-/// trimmed and with no regard to ASCII case, and one that the table lacks,
-/// or that is no text, states nothing.
+/// Try the mapped header, nonzero host number, tenant priority and table default in order.
 #[test]
 fn the_band_a_request_asks_is_the_first_stated_of_four() {
     let bands = example();
@@ -178,8 +148,7 @@ fn the_band_a_request_asks_is_the_first_stated_of_four() {
     assert_eq!(bands.asked(Identity::NONE, 0, None), 0);
 }
 
-/// A document that writes no table reads the four built-in values of the
-/// header, with no regard to their case and to the blanks around them.
+/// Trim header values and ignore ASCII case. Unknown or invalid UTF-8 values fall through.
 #[test]
 fn the_unwritten_table_reads_the_four_built_in_values() {
     let stock = bands("{}");
@@ -195,9 +164,7 @@ fn the_unwritten_table_reads_the_four_built_in_values() {
     }
 }
 
-/// The design page's example, row for row: the band a request asks, cut
-/// to its tenant's cap. The call that makes a request's copy reads the two
-/// by one lookup of the tenant, and answers as the two reads do.
+/// The single tenant lookup in `asked_and_cut` must agree with the separate reads.
 #[test]
 fn the_design_pages_example_reads_row_for_row() {
     let bands = example();
@@ -225,10 +192,7 @@ fn the_design_pages_example_reads_row_for_row() {
     assert_eq!(made("other", None), 0, "the table's default");
 }
 
-/// An entry that writes no priority reads that of `"*"`, and asks it
-/// whole: where it stands above the entry's own cap, the cut lowers it as
-/// it lowers a header's value, so a controller that such a request is asked
-/// of cuts it by its own document.
+/// Ask for the full inherited priority so the controller can apply its own cap.
 #[test]
 fn a_priority_read_from_the_star_is_asked_whole_and_cut_to_the_entrys_cap() {
     let bands = bands(r#"{"*":{"priority":40,"max_priority":50},"low":{"max_priority":10}}"#);
@@ -239,8 +203,6 @@ fn a_priority_read_from_the_star_is_asked_whole_and_cut_to_the_entrys_cap() {
     assert_eq!(bands.asked(Identity::NONE, 0, None), 40);
 }
 
-/// The table reads its header among a request's headers by the header's
-/// name: the unwritten one, and one that the document names.
 #[test]
 fn the_table_reads_its_header_by_its_name() {
     let headers = [("x-smg-priority", "bulk"), ("x-importance", "high")];
@@ -257,8 +219,6 @@ fn the_table_reads_its_header_by_its_name() {
     assert_eq!(own.stated_by(&none), None);
 }
 
-/// The values that no request can claim are those above every cap of the
-/// document: above the default alone where it writes no cap.
 #[test]
 fn the_values_no_request_can_claim_stand_above_every_cap() {
     let unclaimed = |written: &str| {
@@ -277,8 +237,6 @@ fn the_values_no_request_can_claim_stand_above_every_cap() {
     );
 }
 
-/// A request that states its tenant's fingerprint alone reads that
-/// tenant's cap. Among the most ids a section lists, each is found.
 #[test]
 fn a_tenant_is_found_by_its_fingerprint_alone_among_the_most_ids() {
     let most = i32::try_from(TENANTS).expect("the bound fits a number");
@@ -301,10 +259,7 @@ fn a_tenant_is_found_by_its_fingerprint_alone_among_the_most_ids() {
     assert_eq!(bands.cut(Identity::plain(&past), 7), 0, "the default");
 }
 
-/// Two ids of one fingerprint are told apart by their text, byte for
-/// byte. A request that states the fingerprint alone reads the first of
-/// the two. One that states another text of that fingerprint is of no
-/// tenant that the section names.
+/// On collision, compare IDs byte for byte. With no text, use the first matching fingerprint.
 #[test]
 fn two_ids_of_one_fingerprint_are_told_apart_by_their_text() {
     // No two ids of one fingerprint are at hand: the rows' are forged.

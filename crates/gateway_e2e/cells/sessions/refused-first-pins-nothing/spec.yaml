@@ -1,0 +1,21 @@
+# A budget of one request a minute, enforced, and a sessions rule.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-session-id]
+profiles:
+  default:
+    pick: round-robin
+sessions:
+  sticky:
+    sticky_header: x-session-id
+admissions:
+  minute:
+    rate_limits:
+      - by: admission
+        requests_per_minute: 1
+        mode: enforce
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: minute
+    sessions: sticky

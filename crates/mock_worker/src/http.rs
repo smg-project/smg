@@ -41,7 +41,7 @@ use tokio::{
 };
 
 use crate::{
-    admin_ops::{AdminOps, HttpConcurrency, ProfileOptions},
+    admin_ops::{AdminOps, Call, HttpConcurrency, ProfileOptions},
     bootstrap::{accept_and_close, bind},
     config::{Config, Role},
     drain::InFlight,
@@ -71,7 +71,7 @@ struct AppState {
 
 /// Build the router serving the mock HTTP worker contract.
 fn router(state: Arc<AppState>, overrides: Arc<WorkerOverrides>) -> Router {
-    let probe = get(health).with_state(overrides);
+    let probe = get(health).with_state((overrides, Arc::clone(&state.ops)));
     let generate_routes = Router::new()
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/completions", post(completions))
@@ -205,7 +205,10 @@ pub async fn serve_with_listener_until(
     tokio::join!(server, bootstrap);
 }
 
-async fn health(State(worker): State<Arc<WorkerOverrides>>) -> (StatusCode, &'static str) {
+async fn health(
+    State((worker, ops)): State<(Arc<WorkerOverrides>, Arc<AdminOps>)>,
+) -> (StatusCode, &'static str) {
+    ops.record_call(Call::HttpHealth);
     if worker.serving() {
         (StatusCode::OK, "OK")
     } else {
@@ -229,6 +232,7 @@ async fn models(State(state): State<Arc<AppState>>) -> Response {
 }
 
 async fn loads(State(state): State<Arc<AppState>>) -> Response {
+    state.ops.record_call(Call::HttpLoad);
     if let Some(status) = state.engine.as_ref().and_then(Engine::load_refused) {
         return injected_error(status);
     }
@@ -384,6 +388,7 @@ fn profile_answer(result: Result<String, String>) -> Response {
 /// rendezvous on, as the engines' server info carries them; the mock moves
 /// no KV cache and names the one transport the gateway pairs its workers on.
 async fn server_info(State(state): State<Arc<AppState>>) -> Response {
+    state.ops.record_call(Call::HttpServerInfo);
     let mut info = json!({ "model_path": state.cfg.model_id });
     if let Some(role) = state.cfg.role {
         info["disaggregation_mode"] = json!(role.as_str());
@@ -400,6 +405,7 @@ async fn server_info(State(state): State<Arc<AppState>>) -> Response {
 /// the server info does, and that the model generates; the gateway keeps
 /// each as a label of the worker.
 async fn model_info(State(state): State<Arc<AppState>>) -> Response {
+    state.ops.record_call(Call::HttpModelInfo);
     Json(json!({ "model_path": state.cfg.model_id, "is_generation": true })).into_response()
 }
 

@@ -1,18 +1,16 @@
-//! How long a list's table stands, how it tracks a number that changes hands,
-//! and how it reads a model's first and last blocks.
+//! A list normally reuses its table for one second without asking the host again. If an
+//! index number changes hands during lookup, neither named rows nor a pair side's column
+//! can use that lookup. The next decision refreshes the table to find the new owner.
+
+use smg_worker::test_support::without_runtime_state;
 
 use super::*;
 
-/// A list's table is read once, then again by a decision a second later:
-/// the decisions between read what stands and ask the host nothing.
 #[test]
 fn a_lists_table_stands_for_a_second() {
     let (affinity, host, _) = hosted(true);
-    // The index holds a block, another worker's of another prompt. A
-    // table's read asks the host twice: for its index, and for its token
-    // tree, which a request of text reads beside an index where the host
-    // lends no string tree. A host that hands no index while it holds no
-    // block is asked for its tree too.
+    // Without a string tree, text can use the token tree even with a nonempty index.
+    // This table also asks for the token tree if the host withholds an empty index.
     let index = host.index.as_ref().expect("the index");
     store(index, 3, &hashes_of(&prompt(9_000, 1)));
     let bed = Bed::new(affinity, preset("cache_aware"), 4);
@@ -27,41 +25,28 @@ fn a_lists_table_stands_for_a_second() {
     assert_eq!(asks(), 2, "the table stands");
     bed.holders(&asked, NOW + SECOND);
     assert_eq!(asks(), 4, "a second read");
-    // Blocks stored behind a read are named by the next one.
     store(index, 2, &hashes_of(&asked));
     assert!(bed.holders(&asked, NOW + SECOND + 1).is_empty());
     assert_eq!(bed.holders(&asked, NOW + 2 * SECOND), [(2, 4, 0)]);
 }
 
-/// A number of the index that one worker handed back and the next worker
-/// took names the new worker to the next decision: the list's table, which
-/// kept the number for the first, is read again before its second is up.
 #[test]
 fn a_number_that_changed_hands_names_its_new_worker() {
     let (affinity, _, index) = hosted(true);
     let index = index.expect("an index");
     let bed = Bed::new(affinity, preset("cache_aware"), 4);
     let asked = prompt(1_000, 4);
-    // Worker 0 holds another prompt under its number when the table is read.
     let (number, map) = stored(&index, 0, &hashes_of(&prompt(5_000, 2)));
     assert!(bed.holders(&asked, NOW).is_empty());
-    // Its stream ends and worker 1's opens: worker 1 takes the number and
-    // alone holds the asked prompt.
     index.remove_worker(number, map);
     store(&index, 1, &hashes_of(&asked));
     assert_eq!(index.worker_id(&address(1)), Some(number));
     assert_eq!(bed.holders(&asked, NOW), [(1, 4, 0)]);
 }
 
-/// A number that changes hands under a decision's own lookup names nobody
-/// to it: the table read the number for its former worker, and the lookup
-/// finds the blocks of its new one. The next decision reads the table again
-/// and names the new worker. A side's column holds nothing of the request
-/// under such a lookup, and the next column holds the new worker's blocks.
 #[test]
 fn a_number_handed_on_under_a_lookup_names_nobody() {
-    /// A chain index whose first lookup is met by a handoff: the stream of
-    /// worker 0 ends and worker 1 stores the asked prompt under its number.
+    /// Transfer worker 0's number to worker 1 during the first lookup.
     struct HandedOn {
         index: ChainIndex,
         handoff: Mutex<Option<(u32, ChainBlockMap, Vec<u64>)>>,
@@ -120,8 +105,6 @@ fn a_number_handed_on_under_a_lookup_names_nobody() {
     let asked = prompt(1_000, 4);
     let handed_on = |spec: AppliedSpec| {
         let index = ChainIndex::new();
-        // Worker 0 holds another prompt under its number when the table is
-        // read.
         let (number, map) = stored(&index, 0, &hashes_of(&prompt(5_000, 2)));
         let handed = Arc::new(HandedOn {
             index,
@@ -138,7 +121,6 @@ fn a_number_handed_on_under_a_lookup_names_nobody() {
     assert_eq!(handed.index.worker_id(&address(1)), Some(number));
     assert_eq!(bed.holders(&asked, NOW), [(1, 4, 0)]);
 
-    // A side's column is filled by a lookup of its own.
     let (bed, handed, number) = handed_on(paired());
     let facts = request(&asked, 7, NOW);
     assert_eq!(held(&bed.column(&facts, Phase::Prefill).0), [(0, 0); 4]);
@@ -149,45 +131,35 @@ fn a_number_handed_on_under_a_lookup_names_nobody() {
     );
 }
 
-/// A model's first block names a single request its young worker. The
-/// host lends its index while it holds no block, as a gateway lends its
-/// own from a model's first enrolment, and a worker admitted beside older
-/// ones is named no warming row: the warm-up catches a worker up to what
-/// the index of cache events holds. Once another worker's events store a
-/// block, the next decision finds the index's word moved, reads the table
-/// again inside its second and names the young worker by its age. The
-/// classic policy calls its warm-up slice on its road of cache events
-/// alone, which it takes once the index holds a block
-/// (`event_index_for`, `model_gateway/src/policies/cache_aware.rs`).
+/// Warm-up catches new workers up to the cache-event index. The classic gateway policy
+/// only runs it on the event path, which requires a nonempty index (`event_index_for`).
 #[test]
 fn a_models_first_block_names_a_single_request_its_young_worker() {
     let (affinity, index, _tree) = lending_whenever();
-    let mut bed = Bed::new(affinity, warming_by(1), 7);
-    // Seven workers are older than the window of one second, and the
-    // eighth is admitted now.
-    thread::sleep(Duration::from_millis(1_100));
+    let mut bed = Bed::new(affinity, warming_by(3_600), 7);
+    // The first seven track no admission: at two hours in, they are past the
+    // hour's warm-up window, and the eighth, admitted now, is not.
+    let aged = bed.workers.drain(..).map(without_runtime_state).collect();
+    bed.workers = aged;
     bed.workers.push(ready_worker(&address(7), MODEL));
     bed.ids.push(WorkerId(8));
     let asked = prompt(50_000, 2);
     let warming = || {
-        let named = bed.decide(&request(&asked, 7, NOW), None);
+        let named = bed.decide(&request(&asked, 7, 7_200 * SECOND), None);
         named.map_or_else(Vec::new, |rows| rows.warming)
     };
     assert!(warming().is_empty(), "under an index that holds no block");
-    // The events of a worker outside the list store a prompt: the model's
-    // index holds a block and no worker of the list holds one. The next
-    // decision, at the same instant, names the young worker.
+    // As in the gateway, the host lends the index from the model's first enrolment.
+    // Even a first block from outside the list triggers refresh on the next decision.
     store(&index, 9, &hashes_of(&prompt(1_000, 8)));
     assert_eq!(warming(), [7], "from the model's first block");
 }
 
-/// A host that hands no index while its index holds no block, and whose
-/// index keeps the word's default, is decided as before: the engine learns
-/// of a model's first block, and of its last block's leaving, with the
-/// list's next table, up to a second later.
+/// If the host withholds an empty index and uses the default `holds_a_block`, switching
+/// can lag the first block's arrival or last block's removal by up to a second.
 #[test]
 fn a_host_that_hands_no_empty_index_learns_of_a_block_with_the_next_table() {
-    /// A chain index that keeps the default word of holding a block.
+    /// The default `holds_a_block` stays true after the last block leaves.
     struct Quiet(Arc<ChainIndex>);
 
     impl CacheIndex for Quiet {
@@ -216,7 +188,6 @@ fn a_host_that_hands_no_empty_index_learns_of_a_block_with_the_next_table() {
         }
     }
 
-    /// Hands the index while it holds a block, and its token tree.
     struct Lends {
         index: Arc<ChainIndex>,
         tree: Arc<TokenTree>,
@@ -248,29 +219,22 @@ fn a_host_that_hands_no_empty_index_learns_of_a_block_with_the_next_table() {
         .set_indexes(Arc::new(lends) as Arc<dyn CacheIndexes>);
     let asked = tokens(1_000, 4);
     let hashes = hashed(&asked);
-    // What the request is named at `now`, decided by a shed.
     let named_at = |now: u64| {
         let key = TokenKey::of(Cow::Borrowed(&asked[..]), 0);
         let named = bed.decide_keyed(&request(&hashes, 7, now), Some(key), None);
         named.expect("rows named").holders
     };
-    // No index is handed: the tree decides, and is written for worker 1.
     assert!(bed.keyed(&asked, 0, Some(1)).is_empty());
     assert_eq!(named_at(NOW), [(1, 0, 4)]);
-    // The model's first block. The table that stands was handed no index
-    // and asks nobody: the tree decides until its second is up.
     let (number, mut map) = stored(&index, 2, &hashes_of(&hashes));
     assert_eq!(named_at(NOW + SECOND - 1), [(1, 0, 4)]);
     assert_eq!(named_at(NOW + SECOND), [(2, 4, 0)]);
-    // The last block leaves. The index's word is the default, so the table
-    // stands for its second and its lookup names nobody.
+    // Until refresh, the empty index returns no holders and the tree stays unused.
     index.apply_cleared(number, &mut map);
     assert_eq!(named_at(NOW + 2 * SECOND - 1), []);
     assert_eq!(named_at(NOW + 2 * SECOND), [(1, 0, 4)]);
 }
 
-/// A model whose profile reads affinity is named its rows. Another model's
-/// profile reads none, as its list's table records.
 #[test]
 fn a_profile_that_reads_affinity_is_named_its_rows_beside_one_that_reads_none() {
     let mut document = PolicySpec::preset("least_load").expect("the preset");
@@ -288,7 +252,6 @@ fn a_profile_that_reads_affinity_is_named_its_rows_beside_one_that_reads_none() 
     let asked = prompt(1_000, 4);
     store(&index, 2, &hashes_of(&asked));
     let bed = Bed::new(affinity, spec, 4);
-    // The other model's list records that its profile reads no row.
     let other = RequestFacts {
         model: "model-b",
         ..request(&asked, 7, NOW)
