@@ -56,9 +56,11 @@ use crate::{
 ///   when its document names none. The controller names those numbers and
 ///   this module reads them, so a configuration at them is the preset
 ///   itself.
-/// - The overload veto's switch and its shed word land on every binding.
-///   The pairing mode lands on the pair plan, the index settings under
-///   every model, and the block size and the cache boundaries in the view.
+/// - The two overload thresholds land as load limits of each binding's
+///   roles, one admission a plan. The overload switch and the shed word
+///   land on every binding. The pairing mode lands on the pair plan, the
+///   index settings under every model, and the block size and the cache
+///   boundaries in the view.
 /// - The manual policy's settings land in the binding's session rule.
 /// - The keyed policies' key sources land once, for every binding. The two
 ///   rings name them in the view, under `view.routing_key`. The manual
@@ -100,19 +102,13 @@ use crate::{
 /// What the gateway keeps for itself under the controller is no part of the
 /// document. That is the pools and their addresses, discovery, the probes
 /// and the load poll, retries and the breaker, the prefill queue and the
-/// decode rooms. The two overload thresholds are the gateway's too: the
-/// default it builds its worker objects with, under each worker's own
-/// registration. No document carries a threshold, so one off its default
-/// means the same document. Both at none leave no default to veto by, and
-/// the settings' own document switches the block off. Beside a supplied
-/// document the two are no difference, whatever they are: its host says
-/// what a block that is on means over no threshold. The pin of a sticky key
-/// to one engine of a grouped worker is the dispatch's as well: it runs
-/// behind the decision, on the worker the decision names. Its key is the
-/// gateway's own, read from the routing-key headers. A supplied document
-/// names its own key sources, which need not be that key, so the pin is
-/// refused beside one. The copy of the cache boundaries at the top of the
-/// configuration decides nothing either: each policy reads its own.
+/// decode rooms. The pin of a sticky key to one engine of a grouped worker
+/// is the dispatch's as well: it runs behind the decision, on the worker
+/// the decision names. Its key is the gateway's own, read from the
+/// routing-key headers. A supplied document names its own key sources,
+/// which need not be that key, so the pin is refused beside one. The copy
+/// of the cache boundaries at the top of the configuration decides nothing
+/// either: each policy reads its own.
 ///
 /// The record is closed, so a gateway can name every setting in one literal:
 /// a setting that joins then stops its build until the gateway states it. A
@@ -163,13 +159,14 @@ pub struct RoutingSettings {
     /// The sticky override, and the headers a request's routing key is read
     /// from.
     pub routing_key_override: RoutingKeyOverrideSettings,
-    /// The overload veto is on.
+    /// Writes each threshold as a load limit. With protection off or both
+    /// thresholds unset, every binding disables the controller's defaults.
     pub worker_overload_protection: bool,
     /// The waiting requests at which a worker counts as overloaded. None
-    /// switches the signal off. The gateway's own: no document carries it.
+    /// writes no limit of them.
     pub worker_overload_waiting_requests: Option<usize>,
     /// The KV-cache token usage at which a worker counts as overloaded. None
-    /// switches the signal off. The gateway's own: no document carries it.
+    /// writes no limit of it.
     pub worker_overload_token_usage: Option<f64>,
     /// A request is refused where every worker it could use is overloaded.
     pub worker_overload_shed: bool,
@@ -183,8 +180,7 @@ impl Default for RoutingSettings {
     /// The warm-up numbers are the ones the controller's stages run at when
     /// a document names none, so settings at them write none into a
     /// document. The overload thresholds are the worker crate's two
-    /// defaults, 8 queued requests and a usage of 0.8, and no document
-    /// carries one at any value.
+    /// defaults, 8 queued requests and a usage of 0.8.
     fn default() -> Self {
         Self {
             mode: ModeSettings::Regular,
@@ -1078,29 +1074,17 @@ impl RoutingSettings {
         named.filter(|(_, model)| !model.is_empty())
     }
 
-    /// The document a gateway of these settings runs. Without a supplied
-    /// document, it is the one the routing settings mean. A supplied
-    /// document takes effect if the settings describe the same document or
-    /// the document of `defaults` for this mode. `defaults` are the
-    /// settings of a gateway that sets none: [`RoutingSettings::default`],
-    /// or the gateway's own where its configuration defaults a setting to
-    /// another value. A conflict names the first difference and the two
-    /// values.
+    /// Runs the settings' document unless the gateway supplies one.
+    /// Both launchers reject routing flags beside a supplied document. A hand-built
+    /// configuration must match that document or the gateway's `defaults` for
+    /// this mode. A conflict names the first difference and both values.
     ///
-    /// The two overload thresholds are no part of the comparison with the
-    /// document of `defaults`, since no document carries one. So beside
-    /// settings that state nothing else they stand beside a supplied
-    /// document whatever they are, both at none too. Settings that state a
-    /// policy of their own are held to their whole document, whose block is
-    /// off for both at none. What a supplied document's switch means over
-    /// no threshold is its host's to say.
+    /// A nondefault protection switch or threshold is refused by name.
+    /// A supplied document can omit the generated limits and set the controller
+    /// switch independently. Its shed setting still counts in the comparison.
     ///
-    /// Both launchers refuse a routing setting beside a document before
-    /// this runs, so the comparison judges a configuration built by hand.
-    /// The generation is no part of it: it numbers the document, and no
-    /// routing setting says it. A document that names none is this
-    /// gateway's first and takes number 1, since a store applies only a
-    /// number above the one it holds.
+    /// No flag sets the generation. An unnumbered document takes number 1
+    /// because a store applies only a number above the one it holds.
     pub fn policy_document_in_force(
         &self,
         defaults: &Self,
@@ -1117,9 +1101,8 @@ impl RoutingSettings {
         defaults: &Self,
         stages: &StageRegistry,
     ) -> Result<PolicySpec, RoutingSettingsError> {
-        let mut said = self.policy_document_in(stages)?;
         let Some(given) = &self.policy_spec else {
-            return Ok(said);
+            return self.policy_document_in(stages);
         };
         // The dispatch pins a sticky key by the gateway's own key. A supplied
         // document names its own key sources: where they are not that key,
@@ -1138,35 +1121,36 @@ impl RoutingSettings {
         // The default configuration of this gateway's kind: a provider mode
         // has a document under the multi-router setting alone, and a pair
         // mode binds a single request by how the gateway reaches its workers.
-        // The two overload thresholds are the gateway's own beside a
-        // document, so the default configuration states them as they are.
         let plain = Self {
             mode: self.mode.with_defaults(),
             enable_igw: self.enable_igw,
             connection_mode: self.connection_mode,
-            worker_overload_waiting_requests: self.worker_overload_waiting_requests,
-            worker_overload_token_usage: self.worker_overload_token_usage,
             ..defaults.clone()
+        };
+        let overload = |settings: &Self| {
+            let thresholds = (
+                settings.worker_overload_waiting_requests,
+                settings.worker_overload_token_usage,
+            );
+            (settings.worker_overload_protection, thresholds)
+        };
+        if overload(self) != overload(&plain) {
+            return Err(self.overload_off_default(&plain));
         }
-        .policy_document_in(stages)?;
-        if said == plain {
+        let mut said = self.policy_document_in(stages)?;
+        if said == plain.policy_document_in(stages)? {
             return Ok(given);
         }
         said.generation = given.generation;
         said.match_saved_ring_defaults(&given);
+        said.match_overload_defaults(&given);
         if said == given {
             return Ok(given);
         }
-
-        let written = |spec| {
-            serde_json::to_value(spec)
-                .map_err(|error| SpecError::NoCanonicalForm(error.to_string()))
-        };
-        let flags = written(&said)?;
-        let document = written(&given)?;
-        if let Some(difference) = first_difference(Some(&flags), Some(&document), String::new()) {
+        if let Some(difference) = Self::differences(&said, &given)? {
             return Err(difference);
         }
+        let (flags, document) = (written_form(&said)?, written_form(&given)?);
 
         // A field the reader accepts to report a validation error can be
         // absent from the written form. Let the document name that error.
@@ -1176,6 +1160,54 @@ impl RoutingSettings {
             flags: flags.to_string(),
             document: document.to_string(),
         })
+    }
+
+    fn overload_thresholds(&self) -> (Option<usize>, Option<f64>) {
+        if self.worker_overload_protection {
+            (
+                self.worker_overload_waiting_requests,
+                self.worker_overload_token_usage,
+            )
+        } else {
+            (None, None)
+        }
+    }
+
+    /// The refusal of an overload setting off the default beside a supplied
+    /// document, by the first that differs: the document states its own
+    /// load limits.
+    fn overload_off_default(&self, plain: &Self) -> RoutingSettingsError {
+        const STATES_ITS_OWN: &str = "a supplied document states its own load limits";
+        fn shown(value: Option<impl ToString>) -> String {
+            value.map_or_else(|| "none".to_owned(), |value| value.to_string())
+        }
+        if self.worker_overload_protection != plain.worker_overload_protection {
+            unsupported(
+                "worker_overload_protection",
+                self.worker_overload_protection,
+                STATES_ITS_OWN,
+            )
+        } else if self.worker_overload_waiting_requests != plain.worker_overload_waiting_requests {
+            let waiting = shown(self.worker_overload_waiting_requests);
+            unsupported("worker_overload_waiting_requests", waiting, STATES_ITS_OWN)
+        } else {
+            let usage = shown(self.worker_overload_token_usage);
+            unsupported("worker_overload_token_usage", usage, STATES_ITS_OWN)
+        }
+    }
+
+    /// The first place the settings' document `flags` differs from
+    /// `document`, in their written forms.
+    fn differences(
+        flags: &PolicySpec,
+        document: &PolicySpec,
+    ) -> Result<Option<RoutingSettingsError>, RoutingSettingsError> {
+        let (flags, document) = (written_form(flags)?, written_form(document)?);
+        Ok(first_difference(
+            Some(&flags),
+            Some(&document),
+            String::new(),
+        ))
     }
 }
 
@@ -1246,6 +1278,11 @@ fn first_difference(
             })
         }
     }
+}
+
+/// A document's written form, as the comparison reads it.
+fn written_form(spec: &PolicySpec) -> Result<Value, RoutingSettingsError> {
+    serde_json::to_value(spec).map_err(|error| SpecError::NoCanonicalForm(error.to_string()).into())
 }
 
 /// The settings that decide a placement today and that no document says.

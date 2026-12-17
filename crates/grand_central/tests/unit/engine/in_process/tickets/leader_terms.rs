@@ -118,7 +118,9 @@ fn an_older_terms_ticket_passes_no_ticket_ahead_of_its_number() {
     assert_eq!(
         first,
         Admitted::Arrived {
-            booked: Some((PART, 1))
+            booked: Some((PART, 1)),
+            returned: false,
+            listable: false,
         },
         "ahead of every ticket that waits"
     );

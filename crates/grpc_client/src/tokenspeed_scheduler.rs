@@ -475,6 +475,7 @@ impl From<tokenspeed_proto::SchedulerLoad> for openai_protocol::worker::Schedule
                 },
             );
         Self {
+            is_placeholder: load.is_placeholder,
             dp_rank: load.dp_rank,
             num_running_reqs: load.num_running_reqs,
             num_waiting_reqs: load.num_waiting_reqs,
@@ -485,6 +486,8 @@ impl From<tokenspeed_proto::SchedulerLoad> for openai_protocol::worker::Schedule
             token_usage: load.token_usage,
             active_token_usage: load.active_token_usage,
             num_resident_tokens: load.num_resident_tokens,
+            estimated_running_prefill_tokens: load.estimated_running_prefill_tokens,
+            estimated_prefill_token_rate: load.estimated_prefill_token_rate,
             gen_throughput: load.gen_throughput,
             prefill_throughput: load.prefill_throughput,
             cache_hit_rate: load.cache_hit_rate,
@@ -511,13 +514,40 @@ impl From<tokenspeed_proto::GetLoadsResponse> for openai_protocol::worker::Worke
                 avg_utilization: aggregate.avg_utilization,
             }
         });
+        // Before is_placeholder, Rust TokenSpeed reported active usage
+        // even at zero. Its cold rows alone omitted that field. Older
+        // Python replies can omit it on every row, including idle ranks.
+        let legacy_mixed = !resp.dp_rank_count_verified
+            && !resp.loads.iter().any(|row| row.is_placeholder)
+            && resp
+                .loads
+                .iter()
+                .any(|row| row.active_token_usage.is_some());
         Self {
             timestamp: resp.timestamp,
             version: resp.version,
             dp_rank_count: resp.dp_rank_count,
-            loads: resp.loads.into_iter().map(Into::into).collect(),
+            loads: resp
+                .loads
+                .into_iter()
+                .map(|mut row| {
+                    if legacy_mixed
+                        && row.active_token_usage.is_none()
+                        && row.num_resident_tokens.is_none()
+                        && row.num_running_reqs == 0
+                        && row.num_waiting_reqs == 0
+                        && row.num_used_tokens == 0
+                        && row.token_usage == 0.0
+                    {
+                        row.is_placeholder = true;
+                    }
+                    row.into()
+                })
+                .collect(),
             aggregate,
             sampled_at: None,
+            dp_rank_count_unverified: !resp.dp_rank_count_verified,
+            source: openai_protocol::worker::LoadReportSource::Poll,
         }
     }
 }
@@ -665,6 +695,7 @@ mod load_conversion_tests {
             version: "dsv4-engine/0.1.0".to_owned(),
             dp_rank_count: 1,
             loads: vec![tokenspeed_proto::SchedulerLoad {
+                is_placeholder: false,
                 dp_rank: 0,
                 num_running_reqs: 3,
                 num_waiting_reqs: 2,
@@ -692,6 +723,8 @@ mod load_conversion_tests {
                     retracted: 0,
                 }),
                 num_resident_tokens: None,
+                estimated_running_prefill_tokens: Some(3_000_000_000.),
+                estimated_prefill_token_rate: Some(8000.),
                 values: Vec::new(),
             }],
             aggregate: Some(tokenspeed_proto::AggregateMetrics {
@@ -702,12 +735,16 @@ mod load_conversion_tests {
                 avg_throughput: 105.25,
                 avg_utilization: 0.5,
             }),
+            dp_rank_count_verified: true,
         };
 
         let converted = openai_protocol::worker::WorkerLoadResponse::from(response);
+        assert!(!converted.dp_rank_count_unverified);
         assert_eq!(converted.timestamp, "2026-08-09T12:34:56Z");
         assert_eq!(converted.version, "dsv4-engine/0.1.0");
         let load = &converted.loads[0];
+        assert_eq!(load.estimated_running_prefill_tokens, Some(3_000_000_000.));
+        assert_eq!(load.estimated_prefill_token_rate, Some(8000.));
         assert_eq!(load.active_token_usage, Some(0.25));
         assert_eq!(converted.effective_kv_pressure(), 0.25);
         assert_eq!(converted.effective_token_usage(), 0.5);

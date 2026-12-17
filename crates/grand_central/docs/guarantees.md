@@ -346,9 +346,39 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
 - A shared lease keeps a ring of watched events for replication.
   Load reports are not replicated.
 
+- A standby requests rate-limit spending with `ReplicaHello.rate_limit_copies`.
+  The leader confirms with the response header `x-smg-rate-limit-copies` set to `1`.
+  Older peers can still follow without copies.
+
+- On reconnect, the optional request header `x-smg-rate-limit-through-bin` gives the generation followed by one position per limit in policy order.
+  Each field is a big-endian 64-bit integer.
+  Each position covers installed spending in the hello's term.
+  Zero means the limit still needs its first copy.
+
+- With copies enabled, `StepDown` waits for all initial copies, their replacements or the policy that removes the limits.
+  Pointers earn no credit.
+  Later samples preserve reported positions under that policy.
+  Without a valid report, the leader waits for any copies ahead of the hello.
+
+- When both replicas agree to copy spending, the leader samples on connection, on policy changes and about once a second.
+  Only changed limits need another log entry.
+  A snapshot sends each page separately, with at most 32,768 tenants and 2 MiB per page.
+
+- With copies enabled, sync requires all limits for the matching policy generation.
+  Each copy's digest covers effective amounts, burst sizes and refill rates, not the document, so builds that digest documents differently still agree.
+  A standby rejects a copy if it cannot establish the same fixed budget.
+
+- Refill includes the time from sampling to send and from receipt through installation.
+  All pages use the longest observed refill interval.
+  A batch short of the head keeps sync while each limit holds a copy.
+  Debt carries over.
+  Charges and refunds after the last applied sample can be lost.
+
 - History gaps require a snapshot.
 
-- The leader can release a stalled restore after 60 seconds.
+- Snapshots and split samples share four slots on the leader.
+  After 60 seconds without a frame, the leader can release the slot even if the stream stops polling.
+  A standby that loses the rest of a sample needs a snapshot.
 
 - At default lease settings, a synced standby leads within 4 s of the leader's death and an unsynced standby within 6 s.
   These bounds assume the lease stops changing, the standby checks on time and the lease store responds without delay.

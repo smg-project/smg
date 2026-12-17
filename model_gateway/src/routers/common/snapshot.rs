@@ -103,7 +103,14 @@ pub(crate) struct EncodeColumns {
     /// Whether an encoder's end in this set is of the pushing form: only
     /// such a fleet places a request's items as one.
     pub(crate) pushes: bool,
+    /// Whether an encoder in this set takes a prepared input.
+    pub(crate) prepared_input: bool,
 }
+
+/// How many spellings of a model keep their labels in one snapshot: its id
+/// and its aliases, the names that reach it (`WorkerRegistry::model_generation`).
+/// A fixed count, so what a client writes cannot grow it.
+const KEPT_SPELLINGS: usize = 4;
 
 /// Every role in a PD or EPD selection must come from one generation.
 /// Two lookups could pair workers that never coexisted.
@@ -112,7 +119,8 @@ pub(crate) struct EncodeColumns {
 #[derive(Debug)]
 #[repr(align(128))]
 pub struct ModelWorkerSnapshot {
-    routing: RoutingSnapshot,
+    /// Shared with the pair indexes built from its pools.
+    routing: Arc<RoutingSnapshot>,
     /// Each pool's list as Grand Central is lent it: the list, the cell
     /// the engine keeps its value of the list in, and what this gateway
     /// states of each worker beside its object. Made where the engine is
@@ -125,9 +133,9 @@ pub struct ModelWorkerSnapshot {
     /// The pools' window floors, each kept with the model id it was read
     /// for (see [`Self::window_floor`]).
     window_floors: [OnceLock<(Box<str>, WindowFloor)>; RoutingPool::COUNT],
-    /// What the workers of this generation say together, kept with the
-    /// model id it was read for (see [`Self::labels`]).
-    labels: OnceLock<(Box<str>, ModelLabels)>,
+    /// What the workers of this generation say together, each kept with
+    /// the spelling of the model it was read for (see [`Self::labels`]).
+    labels: [OnceLock<(Box<str>, ModelLabels)>; KEPT_SPELLINGS],
     /// What the media gates read from the workers of this generation
     /// together (see [`Self::media`]). `MediaFacts` stays with the gates in
     /// `routers::grpc::multimodal`, so this module depends on that one.
@@ -151,11 +159,11 @@ pub struct ModelWorkerSnapshot {
 impl ModelWorkerSnapshot {
     fn new(all: WorkerSnapshot) -> Self {
         Self {
-            routing: RoutingSnapshot::of(all),
+            routing: Arc::new(RoutingSnapshot::of(all)),
             lent: std::array::from_fn(|_| OnceLock::new()),
             pd_pairs: std::array::from_fn(|_| std::array::from_fn(|_| OnceLock::new())),
             window_floors: std::array::from_fn(|_| OnceLock::new()),
-            labels: OnceLock::new(),
+            labels: std::array::from_fn(|_| OnceLock::new()),
             media: OnceLock::new(),
             encode_columns: std::array::from_fn(|_| OnceLock::new()),
             encode_rules: std::array::from_fn(|_| RuleCell::new()),
@@ -205,20 +213,23 @@ impl ModelWorkerSnapshot {
     /// stage that prepares a request's reading.
     ///
     /// The answers are kept with the model id they were read for, as
-    /// spelled, like a window floor ([`Self::window_floor`]). `None` for
-    /// another spelling than the kept one, and for a snapshot without a
-    /// worker (the one every unknown model shares keeps no client's model
-    /// id): the caller then reads the workers itself.
+    /// spelled, one cell each: a cell is set once, so a spelling finds its
+    /// answers in the first cell it took. `None` for a spelling past
+    /// [`KEPT_SPELLINGS`], and for a snapshot without a worker (the one
+    /// every unknown model shares keeps no client's model id): the caller
+    /// then reads the workers itself.
     pub(crate) fn labels(
         &self,
         model_id: &str,
-        read: impl FnOnce(&[Arc<dyn Worker>]) -> ModelLabels,
+        read: impl Fn(&[Arc<dyn Worker>]) -> ModelLabels,
     ) -> Option<&ModelLabels> {
         if self.is_empty() {
             return None;
         }
-        let (spelling, labels) = self.labels.get_or_init(|| (model_id.into(), read(self)));
-        (**spelling == *model_id).then_some(labels)
+        self.labels.iter().find_map(|cell| {
+            let (spelling, labels) = cell.get_or_init(|| (model_id.into(), read(self)));
+            (**spelling == *model_id).then_some(labels)
+        })
     }
 
     /// What the media gates read from the snapshot's workers together:
@@ -285,8 +296,12 @@ impl ModelWorkerSnapshot {
                 members(encoders, &of_encoders),
                 members(prefills, &of_prefills),
             );
+            let facts: Box<[EncoderFacts]> = classes.encoder_facts(&of_encoders);
+            let prepared_input = facts
+                .iter()
+                .any(|of| of.handoff == EncodeHandoff::PreparedInput);
             EncodeColumns {
-                facts: classes.encoder_facts(&of_encoders),
+                facts,
                 // One entry a prefill, whether or not a class stands.
                 prefill_classes: (0..prefills.len())
                     .map(|at| classes.prefill_class(at))
@@ -294,6 +309,7 @@ impl ModelWorkerSnapshot {
                 pushes: of_encoders
                     .iter()
                     .any(|offer| offer.handoff == EncodeHandoff::Push),
+                prepared_input,
             }
         })
     }
@@ -377,15 +393,7 @@ impl ModelWorkerSnapshot {
     /// request path.
     pub(crate) fn pd_pairs(&self, wire: PdWire, mode: PdPairingMode) -> Arc<PdPairIndex> {
         self.pd_pairs[wire.index()][mode.index()]
-            .get_or_init(|| {
-                let (prefill, decode) = wire.pools();
-                Arc::new(PdPairIndex::build(
-                    Arc::clone(self.pool(prefill)),
-                    Arc::clone(self.pool(decode)),
-                    wire,
-                    mode,
-                ))
-            })
+            .get_or_init(|| Arc::new(PdPairIndex::of(Arc::clone(&self.routing), wire, mode)))
             .clone()
     }
 

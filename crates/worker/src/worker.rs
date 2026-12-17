@@ -6,7 +6,7 @@
 
 use std::{
     borrow::Cow,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, LazyLock},
     time::Duration,
 };
@@ -1324,6 +1324,13 @@ pub struct WorkerInfo {
 
     /// Job status for async operations (if available).
     pub job_status: Option<JobStatus>,
+
+    /// Operator-owned bootstrap port (explicit `spec.bootstrap_port` or an
+    /// operator-supplied `disaggregation_bootstrap_port` label override), used
+    /// by manifest export without pinning engine-discovered ports or changing
+    /// the public `/workers` JSON shape.
+    #[serde(skip)]
+    pub operator_bootstrap_port: Option<u16>,
 }
 
 impl WorkerInfo {
@@ -1341,6 +1348,7 @@ impl WorkerInfo {
             stalled: None,
             engine_load: None,
             job_status,
+            operator_bootstrap_port: None,
         }
     }
 }
@@ -1831,6 +1839,11 @@ pub struct SchedulerLoadSnapshot {
     /// `regular`, `prefill`, `decode`, or `encode`. Set alongside `worker`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worker_type: Option<String>,
+    /// The servicer filled this row before the rank reported its first snapshot.
+    /// A legacy response without a marker keeps its original row count.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub is_placeholder: bool,
     pub dp_rank: i32,
     pub num_running_reqs: i32,
     pub num_waiting_reqs: i32,
@@ -1854,6 +1867,12 @@ pub struct SchedulerLoadSnapshot {
     /// Actual non-cached input tokens per active prefill second; unknown/stale is None.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prefill_throughput: Option<f64>,
+    /// Estimated running prefill work; absent on older engines.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimated_running_prefill_tokens: Option<f64>,
+    /// Token-work decay rate, sampled with the running estimate.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimated_prefill_token_rate: Option<f64>,
     pub cache_hit_rate: f64,
     pub utilization: f64,
     pub max_running_requests: i32,
@@ -1930,24 +1949,40 @@ pub struct SchedulerLoadSnapshot {
     #[serde(skip)]
     #[schemars(skip)]
     pub kept_total_tokens_age_ms: Option<u32>,
-    /// When this rank's state was sampled, on this process's clock, where
-    /// the entry's writer knows it apart from its report's
-    /// ([`WorkerLoadResponse::sampled_at`]). The load monitor states it
-    /// for each row of a worker that pushes its load: a record's receipt
-    /// less its age and the one-way margin, or the instant the poll that
-    /// laid the row is dated at. A report of several ranks is dated by its
-    /// last record of any rank, so a reader that dates one rank's values
-    /// takes this instant. `None`: the entry is as old as its report, as
-    /// the entries of a polled answer are, unless the poll carries a push's
-    /// instant: then each entry the poll laid states the poll's read. Not
-    /// serialized: it is meaningful
-    /// only in the process that set it.
+    /// This rank's sample time on the gateway clock. A push or a cached
+    /// ZMQ observation can predate the other rows in its report. An unstamped
+    /// row uses the report's sample time.
     #[serde(skip)]
     #[schemars(skip)]
     pub sampled_at: Option<std::time::Instant>,
+    /// A newer poll of the worker left this rank out, and the rank has not
+    /// pushed since: its counts stay on file, and no overload verdict
+    /// reads them. The load monitor sets it. Not serialized.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub verdict_excluded: bool,
 }
 
 impl SchedulerLoadSnapshot {
+    /// Express the running-work projection at another local sample instant.
+    /// Rebasing rank samples keeps aggregate reports on their shared clock.
+    pub fn rebase_prefill_work(&mut self, from: std::time::Instant, to: std::time::Instant) {
+        if let (Some(work), Some(rate)) = (
+            self.estimated_running_prefill_tokens,
+            self.estimated_prefill_token_rate,
+        ) {
+            if work.is_finite() && work >= 0. && rate.is_finite() && rate >= 0. {
+                let rebased = work + rate * from.saturating_duration_since(to).as_secs_f64()
+                    - rate * to.saturating_duration_since(from).as_secs_f64();
+                self.estimated_running_prefill_tokens = Some(if rebased.is_nan() {
+                    rebased
+                } else {
+                    rebased.max(0.)
+                });
+            }
+        }
+    }
+
     /// Puts [`Self::values`] under the bounds a report holds named values
     /// to, in place, and answers how many entries left the list. A report
     /// considers a list's first 64 entries. Of those it drops each one
@@ -2014,6 +2049,28 @@ impl SchedulerLoadSnapshot {
             age_ms: age.filter(|_| self.kept.contains(part)),
         });
         self.values.iter().cloned().chain(fixed)
+    }
+
+    /// Non-evictable KV tokens currently allocated on this rank for active
+    /// requests, or `None` when the rank reports no positive KV capacity
+    /// (such as a ratio-only Prometheus scrape) or when the selected ratio is
+    /// non-finite (`NaN` or `±inf`).
+    ///
+    /// Derived from `active_token_usage` when present, otherwise `token_usage`,
+    /// multiplied by `max_total_num_tokens`. Both ratios are core fields that
+    /// stay fresh across core-only pushed records, reflect active occupancy
+    /// (including PD decode transfer allocations), and exclude reclaimable
+    /// prefix cache on engines that distinguish it.
+    pub fn active_kv_tokens(&self) -> Option<u64> {
+        if self.max_total_num_tokens <= 0 {
+            return None;
+        }
+        let ratio = self.active_token_usage.unwrap_or(self.token_usage);
+        if !ratio.is_finite() {
+            return None;
+        }
+        let tokens = (ratio.clamp(0.0, 1.0) * f64::from(self.max_total_num_tokens)).round();
+        Some(tokens as u64)
     }
 }
 
@@ -2087,6 +2144,14 @@ pub trait LoadRecord {
     /// across every client of the sender: the prefill work in hand. `None`
     /// when the sender does not report it.
     fn prefill_pending(&self) -> Option<u64>;
+
+    /// Managed DP rank count of the sender when the record states it: `Some(n)`
+    /// with `n >= 1` for an authoritative width, `Some(0)` for a zero-filled
+    /// placeholder whose rank has no engine snapshot yet, or `None` when the
+    /// sender predates the field.
+    fn dp_rank_count(&self) -> Option<u32> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
@@ -2151,6 +2216,24 @@ impl EngineAggregateMetricsSnapshot {
     }
 }
 
+/// Where a [`WorkerLoadResponse`] came from, recorded where the report is written.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LoadReportSource {
+    /// Synthetic starting record; no engine stated this load.
+    None,
+    /// Push-path publication (`version = "pushed"`): load records pushed on the
+    /// worker's event stream, whose rows may include quiet ranks refreshed by
+    /// a fallback poll.
+    Events,
+    /// Prometheus `/metrics` scrape of an engine without a native load route.
+    Scrape,
+    /// Polled load response (HTTP native route, gRPC or ZMQ `GetLoads`, a
+    /// host's `LoadSource`, or a fleet rollup). Default so an unstamped
+    /// report reads as a poll rather than a synthetic starting record.
+    #[default]
+    Poll,
+}
+
 /// Full load response for a single worker across all DP ranks.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
@@ -2162,20 +2245,33 @@ pub struct WorkerLoadResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub aggregate: Option<EngineAggregateMetricsSnapshot>,
     /// When the engine's state behind this report was sampled, on the
-    /// gateway's clock: the poll's receipt, or a pushed record's receipt
-    /// less its age and the one-way latency. A policy that books in-flight
-    /// work locally releases only what it dispatched before this instant.
+    /// gateway's clock: the poll's sample time, or a pushed record's receipt
+    /// less its age and any servicer margin. A policy releases only the
+    /// dispatches it made before this instant.
     /// Not serialized: it is meaningful only in the process that set it.
     #[serde(skip)]
     #[schemars(skip)]
     pub sampled_at: Option<std::time::Instant>,
+    /// Whether `dp_rank_count` has not been verified against an authoritative
+    /// managed rank width (for example, a synthetic `/metrics` scrape, a
+    /// legacy unverified response, or a partial pushed report).
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub dp_rank_count_unverified: bool,
+    /// Where this report came from, recorded where the report is written.
+    /// Not serialized: provenance is process-local.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub source: LoadReportSource,
 }
 
 impl WorkerLoadResponse {
     /// Scope a backend response to one virtual DP worker. A missing rank is
     /// unavailable; it must never inherit another rank or an aggregate. A
     /// gateway fleet rollup cannot be projected because its rank IDs repeat
-    /// independently under each annotated worker.
+    /// independently under each annotated worker. An unpinned empty answer
+    /// keeps a positive managed width so it cannot retract ranks. Scoping
+    /// never upgrades an unverified answer, even if other ranks are absent.
     pub fn for_dp_rank(mut self, rank: Option<usize>) -> Option<Self> {
         if rank.is_some() && !self.ranks_are_dp_ranks() {
             return None;
@@ -2183,10 +2279,12 @@ impl WorkerLoadResponse {
         if let Some(rank) = rank {
             let rank = i32::try_from(rank).ok()?;
             self.loads.retain(|load| load.dp_rank == rank);
+            self.sampled_at = self.loads.first()?.sampled_at.or(self.sampled_at);
             self.aggregate = None;
-            self.dp_rank_count = i32::try_from(self.loads.len()).ok()?;
+            self.dp_rank_count = 1;
+            self.dp_rank_count_unverified |= self.loads.len() != 1;
         }
-        if self.loads.is_empty() {
+        if self.loads.is_empty() && (rank.is_some() || self.dp_rank_count <= 0) {
             return None;
         }
         Some(self)
@@ -2217,6 +2315,66 @@ impl WorkerLoadResponse {
         self.loads.iter().map(|l| l.num_used_tokens as i64).sum()
     }
 
+    /// Number of independently serving DP ranks verified by this report, or
+    /// `None` when rank coverage is unverified (`dp_rank_count_unverified`),
+    /// `dp_rank_count` is non-positive, row count differs from `dp_rank_count`,
+    /// the report is a nested-gateway fleet rollup (`!ranks_are_dp_ranks()`),
+    /// any row is a placeholder, or any `dp_rank` is negative or duplicated.
+    pub fn verified_dp_rank_count(&self) -> Option<u32> {
+        if self.dp_rank_count_unverified
+            || self.dp_rank_count <= 0
+            || !self.lists_every_rank()
+            || !self.ranks_are_dp_ranks()
+        {
+            return None;
+        }
+        let expected = usize::try_from(self.dp_rank_count).ok()?;
+        if self.loads.len() != expected
+            || self
+                .loads
+                .iter()
+                .any(|load| load.dp_rank < 0 || load.is_placeholder)
+        {
+            return None;
+        }
+        let sorted_unique = self.loads.windows(2).all(|w| w[0].dp_rank < w[1].dp_rank);
+        if !sorted_unique {
+            if self.loads.len() <= 16 {
+                let has_dup = self.loads.iter().enumerate().any(|(i, load)| {
+                    self.loads[..i]
+                        .iter()
+                        .any(|earlier| earlier.dp_rank == load.dp_rank)
+                });
+                if has_dup {
+                    return None;
+                }
+            } else {
+                let mut seen = HashSet::with_capacity(self.loads.len());
+                if !self.loads.iter().all(|load| seen.insert(load.dp_rank)) {
+                    return None;
+                }
+            }
+        }
+        u32::try_from(self.loads.len()).ok()
+    }
+
+    /// Sums per-rank active KV tokens across `self.loads` without re-checking
+    /// rank coverage; callers that already checked [`Self::verified_dp_rank_count`]
+    /// call this to avoid running the coverage check twice.
+    pub fn sum_active_kv_tokens(&self) -> Option<u64> {
+        self.loads.iter().try_fold(0u64, |sum, rank| {
+            Some(sum.saturating_add(rank.active_kv_tokens()?))
+        })
+    }
+
+    /// Total non-evictable KV tokens held by active requests summed across all
+    /// DP ranks; `None` unless [`Self::verified_dp_rank_count`] succeeds and
+    /// every rank reports positive KV capacity and a finite active usage ratio.
+    pub fn total_active_kv_tokens(&self) -> Option<u64> {
+        self.verified_dp_rank_count()?;
+        self.sum_active_kv_tokens()
+    }
+
     /// Whether this response carries real absolute per-rank token counts
     /// (as opposed to a ratio-only snapshot synthesized from Prometheus
     /// `/metrics`, which knows KV *usage* but not token capacity).
@@ -2238,6 +2396,14 @@ impl WorkerLoadResponse {
             .iter()
             .map(|l| l.num_waiting_uncached_tokens as i64)
             .sum()
+    }
+
+    /// The ranks whose counts are current. A rank a newer poll left out and
+    /// that has not pushed since is on file but in no load reading: the
+    /// busy test, the report served onward and the load limits skip it. The
+    /// `total_*` sums here still add every row.
+    pub fn current_ranks(&self) -> impl Iterator<Item = &SchedulerLoadSnapshot> {
+        self.loads.iter().filter(|rank| !rank.verdict_excluded)
     }
 
     /// Whether the report lists at least one entry and as many as the ranks it
@@ -2796,7 +2962,7 @@ mod load_snapshot_tests {
     #[test]
     fn a_load_entry_takes_the_pinned_bytes() {
         assert_eq!(size_of::<Option<std::time::Instant>>(), 16);
-        assert_eq!(size_of::<SchedulerLoadSnapshot>(), 352);
+        assert_eq!(size_of::<SchedulerLoadSnapshot>(), 384);
     }
 
     /// A count the entry keeps from an older record is offered where the
@@ -3264,5 +3430,150 @@ mod debug_tests {
             .filter(|line| line.starts_with(|c: char| c.is_ascii_lowercase()))
             .count();
         assert_eq!(field_count, 30);
+    }
+}
+
+#[cfg(test)]
+mod active_kv_and_rank_coverage_tests {
+    use super::{SchedulerLoadSnapshot, WorkerLoadResponse};
+
+    fn rank(
+        dp_rank: i32,
+        capacity: i32,
+        used: i32,
+        token_usage: f64,
+        active_token_usage: Option<f64>,
+    ) -> SchedulerLoadSnapshot {
+        SchedulerLoadSnapshot {
+            dp_rank,
+            max_total_num_tokens: capacity,
+            num_used_tokens: used,
+            token_usage,
+            active_token_usage,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn active_kv_tokens_prefers_active_usage_and_clamps() {
+        for (snap, expected) in [
+            (rank(0, 100_000, 75_000, 0.75, Some(0.0)), Some(0)),
+            (rank(0, 100_000, 75_000, 0.75, Some(0.25)), Some(25_000)),
+            (rank(0, 100_000, 75_000, 0.75, Some(1.5)), Some(100_000)),
+            (rank(0, 100_000, 75_000, 0.75, None), Some(75_000)),
+            // Fresh core `token_usage` (`0.0`) wins over stale kept `num_used_tokens`,
+            // and negative float noise clamps to `0` matching `effective_kv_pressure`.
+            (rank(0, 100_000, 42_000, 0.0, None), Some(0)),
+            (rank(0, 0, 0, 0.5, Some(0.5)), None),
+            (rank(0, 100_000, 10_000, 0.1, Some(-0.01)), Some(0)),
+            (rank(0, 100_000, 10_000, f64::NAN, None), None),
+            (rank(0, 100_000, 10_000, 0.1, Some(f64::INFINITY)), None),
+            (rank(0, 100_000, 10_000, f64::NEG_INFINITY, None), None),
+        ] {
+            assert_eq!(snap.active_kv_tokens(), expected, "{snap:?}");
+        }
+    }
+
+    #[test]
+    fn verified_dp_rank_count_and_total_active_kv_tokens_require_complete_unique_ranks() {
+        let complete = WorkerLoadResponse {
+            dp_rank_count: 2,
+            loads: vec![
+                rank(1, 100_000, 40_000, 0.4, Some(0.3)),
+                rank(0, 100_000, 80_000, 0.8, Some(0.5)),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(complete.verified_dp_rank_count(), Some(2));
+        assert_eq!(complete.total_active_kv_tokens(), Some(80_000));
+
+        let mut unverified = complete.clone();
+        unverified.dp_rank_count_unverified = true;
+        assert_eq!(unverified.verified_dp_rank_count(), None);
+        assert_eq!(unverified.total_active_kv_tokens(), None);
+
+        let mut partial = complete.clone();
+        partial.loads.pop();
+        assert_eq!(partial.verified_dp_rank_count(), None);
+
+        let mut duplicate = complete.clone();
+        duplicate.loads[0].dp_rank = 0;
+        assert_eq!(duplicate.verified_dp_rank_count(), None);
+
+        let mut negative = complete.clone();
+        negative.loads[0].dp_rank = -1;
+        assert_eq!(negative.verified_dp_rank_count(), None);
+
+        // `for_dp_rank` projects a matching unique rank as verified, returns
+        // `None` when the requested rank is absent, and rejects duplicate rows.
+        let scoped = complete.clone().for_dp_rank(Some(1)).expect("rank 1");
+        assert_eq!(scoped.verified_dp_rank_count(), Some(1));
+        assert_eq!(scoped.total_active_kv_tokens(), Some(30_000));
+        assert!(complete.for_dp_rank(Some(9)).is_none());
+        let dup_scoped = duplicate.for_dp_rank(Some(0)).expect("dup rank 0");
+        assert_eq!(dup_scoped.verified_dp_rank_count(), None);
+
+        // Unpinned empty responses preserve a positive managed width so
+        // reconciliation distinguishes missing telemetry from rank removal.
+        let empty_managed = WorkerLoadResponse {
+            dp_rank_count: 2,
+            dp_rank_count_unverified: true,
+            ..Default::default()
+        };
+        let preserved = empty_managed
+            .clone()
+            .for_dp_rank(None)
+            .expect("positive managed width survives unpinned projection");
+        assert_eq!(preserved.dp_rank_count, 2);
+        assert!(preserved.loads.is_empty());
+        assert!(empty_managed.for_dp_rank(Some(0)).is_none());
+        assert!(WorkerLoadResponse::default().for_dp_rank(None).is_none());
+
+        // Only an attested answer can verify its unique row for a pinned worker.
+        assert_eq!(
+            partial
+                .clone()
+                .for_dp_rank(Some(1))
+                .unwrap()
+                .verified_dp_rank_count(),
+            Some(1)
+        );
+        assert_eq!(
+            unverified
+                .for_dp_rank(Some(1))
+                .expect("untrusted row")
+                .verified_dp_rank_count(),
+            None
+        );
+        let mut partial_unverified = partial.clone();
+        partial_unverified.dp_rank_count_unverified = true;
+        assert_eq!(
+            partial_unverified
+                .for_dp_rank(Some(1))
+                .expect("reported row")
+                .verified_dp_rank_count(),
+            None
+        );
+    }
+}
+
+#[cfg(test)]
+mod prefill_work_tests {
+    use super::*;
+    #[test]
+    fn rank_estimates_share_an_aggregate_clock_without_double_aging() {
+        let base = std::time::Instant::now();
+        let newer = base + Duration::from_secs(1);
+        let mut rank = SchedulerLoadSnapshot {
+            estimated_running_prefill_tokens: Some(24000.),
+            estimated_prefill_token_rate: Some(8000.),
+            ..Default::default()
+        };
+        rank.rebase_prefill_work(newer, base);
+        assert_eq!(rank.estimated_running_prefill_tokens, Some(32000.));
+        rank.rebase_prefill_work(base, base + Duration::from_secs(2));
+        assert_eq!(rank.estimated_running_prefill_tokens, Some(16000.));
+        rank.rebase_prefill_work(base + Duration::from_secs(2), base + Duration::from_secs(8));
+        assert_eq!(rank.estimated_running_prefill_tokens, Some(0.));
     }
 }

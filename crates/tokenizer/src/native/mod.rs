@@ -110,8 +110,8 @@ use pattern::Pattern;
 use sentencepiece::{CharSymbols, Marker, WORD_MARKER};
 pub(crate) use short_pieces::ShortVocab;
 use short_pieces::{
-    Entry, ShortPieceKey, ShortPieceTable, Vacancy, INLINE_IDS, MIN_SLOTS, SHORT_PIECE_MAX_BYTES,
-    THREAD_BACKING_SLOTS,
+    Entry, ShortPieceKey, ShortPieceTable, Vacancy, WindowKey, INLINE_IDS, MIN_SLOTS,
+    SHORT_PIECE_MAX_BYTES, THREAD_BACKING_SLOTS,
 };
 use wide_pieces::{WideKey, WidePieceTable};
 
@@ -256,12 +256,30 @@ const PROBE_SLOTS: usize = 1_024;
 /// an empty slot's tag in both tables) and `mask`, which holds `len`
 /// entries, leaves the run of taken slots it makes shorter than
 /// [`PROBE_SLOTS`]. Every taken slot holds an entry, so a table of fewer
-/// than `PROBE_SLOTS - 1` entries fits with no walk; else a walk out of the
-/// slot both ways, eight tags a step, which ends at the count.
+/// than `PROBE_SLOTS - 1` entries fits with no walk; when an empty slot sits
+/// within eight slots on both sides of `slot`, the merged run is at most 15
+/// slots long (`< PROBE_SLOTS`); else the full walk runs out of line.
+#[inline(always)]
 fn run_fits(tags: &[u8], mask: usize, slot: usize, len: usize) -> bool {
     if len + 1 < PROBE_SLOTS {
         return true;
     }
+    if let (Some(before), Some(after)) = (
+        tags.get(..slot).and_then(|s| s.last_chunk::<8>()),
+        tags.get(slot + 1..).and_then(|s| s.first_chunk::<8>()),
+    ) {
+        if zero_bytes(u64::from_le_bytes(*before)) != 0
+            && zero_bytes(u64::from_le_bytes(*after)) != 0
+        {
+            return true;
+        }
+    }
+    run_fits_slow(tags, mask, slot)
+}
+
+#[cold]
+#[inline(never)]
+fn run_fits_slow(tags: &[u8], mask: usize, slot: usize) -> bool {
     let behind = taken_behind(tags, mask, slot, PROBE_SLOTS - 1);
     behind + 1 < PROBE_SLOTS
         && behind + 1 + taken_ahead(tags, mask, slot, PROBE_SLOTS - 1 - behind) < PROBE_SLOTS
@@ -802,14 +820,26 @@ struct PieceCache {
 
 /// In test builds, which walk asks by the folded key read and compare: the
 /// walk running on this thread (tagged by [`Walks::enter`]) and, by walk,
-/// the units it took, the keys read by `ShortPieceKey::at_folded` and the
-/// compares `Entry::holds` made (in `ShortPieceTable::probe_folded`).
+/// the units it took, the keys read by `ShortPieceKey::at_folded`,
+/// `ShortPieceKey::in_window`, or `ShortPieceKey::in_window_split`, the
+/// per-arm classifications (`Hit`, `Long`, `Edge`) of
+/// `ShortPieceKey::in_window_split`, the four `chain::Scanner` loop entries
+/// (`pieces_by_blocks` and `pieces_as`, per `WORDS`), and the compares
+/// `Entry::holds` made (in `ShortPieceTable::probe_folded`).
 #[cfg(test)]
 #[derive(Clone, Copy, Debug)]
 struct Walks {
     walk: usize,
     units: [usize; Walks::COUNT],
     folded_reads: [usize; Walks::COUNT],
+    split_reads: [usize; Walks::COUNT],
+    split_hits: [usize; Walks::COUNT],
+    split_longs: [usize; Walks::COUNT],
+    split_edges: [usize; Walks::COUNT],
+    chain_block_words: usize,
+    chain_block_non_words: usize,
+    chain_as_words: usize,
+    chain_as_non_words: usize,
     folded_compares: [usize; Walks::COUNT],
 }
 
@@ -835,6 +865,14 @@ impl Walks {
         walk: Self::NONE,
         units: [0; Self::COUNT],
         folded_reads: [0; Self::COUNT],
+        split_reads: [0; Self::COUNT],
+        split_hits: [0; Self::COUNT],
+        split_longs: [0; Self::COUNT],
+        split_edges: [0; Self::COUNT],
+        chain_block_words: 0,
+        chain_block_non_words: 0,
+        chain_as_words: 0,
+        chain_as_non_words: 0,
         folded_compares: [0; Self::COUNT],
     };
 
@@ -868,9 +906,47 @@ impl Walks {
         WalkTag(before)
     }
 
-    /// Counts a key read by `ShortPieceKey::at_folded` for the walk running.
+    /// Counts a key read by `ShortPieceKey::at_folded`,
+    /// `ShortPieceKey::in_window`, or `ShortPieceKey::in_window_split` for the
+    /// walk running.
     fn count_folded_read() {
         Self::update(|walks| walks.folded_reads[walks.walk] += 1);
+    }
+
+    /// Counts a key classification by `ShortPieceKey::in_window_split` and
+    /// which [`WindowKey`] arm it returned for the walk running.
+    fn count_split_arm(arm: WindowKey) {
+        Self::update(|walks| {
+            walks.split_reads[walks.walk] += 1;
+            match arm {
+                WindowKey::Hit(_) => walks.split_hits[walks.walk] += 1,
+                WindowKey::Long => walks.split_longs[walks.walk] += 1,
+                WindowKey::Edge => walks.split_edges[walks.walk] += 1,
+            }
+        });
+    }
+
+    /// Counts a `chain::Scanner::pieces_by_blocks::<WORDS>` entry on this
+    /// thread.
+    fn count_chain_by_blocks(words: bool) {
+        Self::update(|walks| {
+            if words {
+                walks.chain_block_words += 1;
+            } else {
+                walks.chain_block_non_words += 1;
+            }
+        });
+    }
+
+    /// Counts a `chain::Scanner::pieces_as::<WORDS>` entry on this thread.
+    fn count_chain_as(words: bool) {
+        Self::update(|walks| {
+            if words {
+                walks.chain_as_words += 1;
+            } else {
+                walks.chain_as_non_words += 1;
+            }
+        });
     }
 
     /// Counts a compare by `Entry::holds` for the walk running.
@@ -991,6 +1067,19 @@ impl PieceCache {
     fn short_full(&self, share: usize) -> bool {
         self.counted_entries(share) >= share
             || (share >= PIECE_CACHE_CAPACITY && self.packed.len() >= FULL_SHARE_PACKED)
+    }
+
+    /// Whether inserting up to `extra` packed entries cannot reach
+    /// [`Self::short_full`] under `share` (so a batch of `extra` waiting
+    /// pieces need not re-check `short_full` on every entry).
+    #[inline(always)]
+    fn batch_fits(&self, share: usize, extra: usize) -> bool {
+        if share < PIECE_CACHE_CAPACITY {
+            self.short_entries() + extra <= share
+        } else {
+            self.wide.len() + self.short.len() < share
+                && self.packed.len() + extra <= FULL_SHARE_PACKED
+        }
     }
 
     /// Counts `asked` asks of the learned table, `of_use` of them answered
@@ -4489,8 +4578,10 @@ impl NativeEncoder {
                 // ends (the template's match, the block pass's cut): out of
                 // line it costs 16.5 to 18.2 of a token's 155 to 177
                 // instructions. Only its hit is compiled in; a miss is a call
-                // (`tokenize_piece_in_place`): with the whole probe there the
-                // walk kept less of its state in registers around a hit. The
+                // (`tokenize_piece_in_place` on the block-words walk,
+                // `tokenize_piece_in_place_split` on the other chain walks):
+                // with the whole probe there the walk kept less of its state in
+                // registers around a hit. The
                 // closure is `move` for `model`, an `Option<&ModelWrapper>`:
                 // without `move` it would hold a pointer to that option,
                 // while `self`, `text` and the reborrowed buffers are held
@@ -4501,23 +4592,42 @@ impl NativeEncoder {
                 let _walk = Walks::enter(Walks::CHAIN);
                 let (mapped, ids, cache) = (&mut *mapped, &mut *ids, &mut *cache);
                 let fallback = &mut fallback;
-                chain.pieces(
-                    text,
-                    words,
-                    #[inline(always)]
-                    move |start, end| {
-                        if let Err(declined) = self.tokenize_piece_in_place(
-                            model,
-                            text,
-                            start..end,
-                            mapped,
-                            ids,
-                            cache,
-                        ) {
-                            *fallback = Some(declined);
-                        }
-                    },
-                );
+                if words && chain.by_blocks(text, true) {
+                    chain.pieces_block_words(
+                        text,
+                        #[inline(always)]
+                        move |start, end| {
+                            if let Err(declined) = self.tokenize_piece_in_place(
+                                model,
+                                text,
+                                start..end,
+                                mapped,
+                                ids,
+                                cache,
+                            ) {
+                                *fallback = Some(declined);
+                            }
+                        },
+                    );
+                } else {
+                    chain.pieces_other(
+                        text,
+                        words,
+                        #[inline(always)]
+                        move |start, end| {
+                            if let Err(declined) = self.tokenize_piece_in_place_split(
+                                model,
+                                text,
+                                start..end,
+                                mapped,
+                                ids,
+                                cache,
+                            ) {
+                                *fallback = Some(declined);
+                            }
+                        },
+                    );
+                }
             }
             (None, [stage], None)
                 if matches!(stage.pieces.walk(), Walk::Apart { matches: true, .. }) =>
@@ -5195,11 +5305,13 @@ impl NativeEncoder {
     /// one range test, and the count shifted out of the stored key in place
     /// of a mask. [`Self::encode_single_stage`] and the uncased block walk
     /// ([`Self::tokenize_piece_at_by`]) call it, and the uncased walk that
-    /// asks ahead reads its keys by [`ShortPieceKey::at_folded`]; the chain,
-    /// cased block and sentencepiece walks keep the key read by
-    /// `ShortPieceKey::at` (in the loops of the chain and of a long
-    /// sentencepiece unit, `in_window`) and the masked compare, the forms
-    /// their loops were laid out around. It and
+    /// asks ahead reads its keys by [`ShortPieceKey::at_folded`]. The chain's
+    /// block-words loop reads by [`ShortPieceKey::in_window`] and its template
+    /// and non-word loops read by [`ShortPieceKey::in_window_split`], both
+    /// probing by [`ShortPieceTable::lookup_inline`] (folded); a long
+    /// sentencepiece unit's loop reads by [`ShortPieceKey::in_window`] and
+    /// probes by [`ShortPieceTable::lookup`] (the masked compare); the cased
+    /// block walk keeps [`ShortPieceKey::at`] and the masked compare. It and
     /// [`Self::tokenize_piece_at`] are two bodies, not one generic over the
     /// forms: written as one, the uncased block walk ran more instructions
     /// a token on short warm texts (counted).
@@ -5260,7 +5372,42 @@ impl NativeEncoder {
         }
     }
 
-    /// The rest of [`Self::tokenize_piece_in_place`], for a short piece its
+    /// [`Self::tokenize_piece_in_place`] via [`ShortPieceKey::in_window_split`]
+    /// for the chain's template and non-word loops: keeps the slow-path call
+    /// out of the window check's fall-through so non-ASCII template prose and
+    /// short units avoid spilling loop registers, while the block-words loop
+    /// keeps [`Self::tokenize_piece_in_place`].
+    #[inline(always)]
+    fn tokenize_piece_in_place_split(
+        &self,
+        model: Option<&ModelWrapper>,
+        text: &str,
+        piece: Range<usize>,
+        mapped: &mut String,
+        ids: &mut Vec<u32>,
+        cache: &mut PieceCache,
+    ) -> Result<(), Fallback> {
+        let bytes = text.as_bytes();
+        match ShortPieceKey::in_window_split(bytes, piece.start, piece.end) {
+            WindowKey::Hit(key) => match cache.packed.lookup_inline(key, ids) {
+                Ok(()) => Ok(()),
+                Err(Some(vacancy)) if self.seeded(vacancy, ids, cache) => Ok(()),
+                Err(missed) => {
+                    let unseeded = missed.is_some();
+                    self.tokenize_missed_piece(model, text, piece, unseeded, mapped, ids, cache)
+                }
+            },
+            WindowKey::Long => {
+                self.tokenize_piece_slow(model, &bytes[piece], None, mapped, ids, cache)
+            }
+            WindowKey::Edge => {
+                self.tokenize_missed_piece(model, text, piece, false, mapped, ids, cache)
+            }
+        }
+    }
+
+    /// The rest of [`Self::tokenize_piece_in_place`] and
+    /// [`Self::tokenize_piece_in_place_split`], for a short piece its
     /// loop did not answer. `unseeded` is a miss the seed's call did not
     /// answer either: it goes to the slow path from its vacancy, found by a
     /// second probe, since a loop that kept the vacancy across the seed's
@@ -5369,9 +5516,10 @@ impl NativeEncoder {
     /// the ids behind each hole move to their place once, and the holes
     /// before it stay where they are. (Spliced in one at a time, each such
     /// answer moved every id behind its hole: with new words in front of a
-    /// long text the thread knows, that text moved once for each word.) A
-    /// piece the seed does not hold asks the thread's table once more
-    /// before it is merged: one met twice while it waited is merged once.
+    /// long text the thread knows, that text moved once for each word.) Each
+    /// piece reads the thread's table first at its recorded vacancy slot
+    /// before asking the seed: one met twice while it waited is answered from
+    /// that hit with no second seed probe, no merge, and no `keep` or insert.
     /// A thread that shares (`PieceCache::shares`) then asks what the
     /// threads have merged
     /// ([`Self::learned_pieces`], its lines read early behind the seed's):
@@ -5388,107 +5536,132 @@ impl NativeEncoder {
     fn answer_waiting(&self, ids: &mut Vec<u32>, cache: &mut PieceCache) {
         let waiting = std::mem::take(&mut cache.waiting);
         let mut answer = std::mem::take(&mut cache.answer);
-        let mut touched = 0u8;
-        for piece in &waiting {
-            touched ^= self.seed.touch(piece.vacancy.key());
-        }
         let learned = cache.shares.then(|| self.learned_pieces());
-        if let Some(learned) = learned {
+        if waiting.len() > 1 {
+            let mut touched = 0u8;
             for piece in &waiting {
-                touched ^= learned.touch(piece.vacancy.key());
+                touched ^= self.seed.touch(piece.vacancy.key());
             }
+            if let Some(learned) = learned {
+                for piece in &waiting {
+                    touched ^= learned.touch(piece.vacancy.key());
+                }
+            }
+            std::hint::black_box(touched);
         }
-        std::hint::black_box(touched);
         // The answers that are not one id: the hole of each and where its ids
         // begin in the scratch list, the last hole first.
         let mut late = [(0usize, 0usize); WAITING_PIECES];
         let mut late_len = 0;
         // The asks of the learned table here, and those it answers.
         let (mut asked, mut of_use) = (0u32, 0u32);
+        let batch_fits = cache.batch_fits(cache.share, waiting.len());
         answer.clear();
         for piece in waiting.iter().rev() {
+            debug_assert!(
+                !batch_fits || !cache.short_full(cache.share),
+                "batch_fits promised the count-bounded tiers stay under the share for the whole batch"
+            );
             let key = piece.vacancy.key();
-            // By reference: as a copy the vacancy was written to the stack
-            // for every piece, for the calls that few pieces make.
-            let anew;
-            let mut vacancy = Some(&piece.vacancy);
             let mut one = None;
             let from = answer.len();
-            if cache.answered_clears != cache.clears {
-                match cache.packed.probe(key) {
-                    Ok(entry) => {
+            // Fast path when no clear happened since these pieces queued:
+            // inspect the recorded vacancy slot once. An empty slot with an
+            // unchanged mask proves the key is not yet in `cache.packed` (so
+            // non-seeded pieces skip re-probing `cache.packed`), while a key
+            // match answers an in-batch duplicate directly without probing
+            // `self.seed`, merging, or calling `remember_seeded`.
+            let mut fresh_vacancy = None;
+            let mut need_reprobe = cache.answered_clears != cache.clears;
+            if !need_reprobe {
+                match cache.packed.vacancy_state(&piece.vacancy) {
+                    short_pieces::VacancyState::Hit(entry) => {
                         one = cache.packed.one_or_append(entry, &mut answer);
-                        vacancy = None;
                     }
+                    short_pieces::VacancyState::Empty => {
+                        if let Ok(entry) = self.seed.probe(key) {
+                            one = self.seed.one_or_append(entry, &mut answer);
+                            if (!batch_fits && cache.short_full(cache.share))
+                                || !cache.packed.keep_empty(piece.vacancy, entry)
+                            {
+                                answer.extend(one);
+                                self.remember_seeded(piece.vacancy, from, &answer, cache);
+                                if one.is_some() {
+                                    answer.truncate(from);
+                                }
+                            }
+                        } else {
+                            std::hint::cold_path();
+                            fresh_vacancy = Some(piece.vacancy);
+                        }
+                    }
+                    short_pieces::VacancyState::Other => need_reprobe = true,
+                }
+            }
+            if need_reprobe {
+                std::hint::cold_path();
+                let hash = ShortPieceTable::hash_of(key);
+                match cache.packed.probe_hashed(key, hash) {
+                    Ok(entry) => one = cache.packed.one_or_append(entry, &mut answer),
                     Err(fresh) => {
-                        anew = fresh;
-                        vacancy = Some(&anew);
+                        if let Ok(entry) = self.seed.probe_hashed(key, hash) {
+                            one = self.keep_answer(
+                                &self.seed,
+                                entry,
+                                &fresh,
+                                from,
+                                &mut answer,
+                                cache,
+                            );
+                        } else {
+                            fresh_vacancy = Some(fresh);
+                        }
                     }
                 }
             }
-            if let Some(vacancy) = vacancy {
-                if let Ok(entry) = self.seed.probe(key) {
-                    one = self.keep_answer(&self.seed, entry, vacancy, from, &mut answer, cache);
-                } else {
-                    // The seed does not hold it: the thread's table (a
-                    // copy of a piece of this batch), the learned table
-                    // or a merge answers. The hint lays the loop out for
-                    // the pieces the seed answers; all three ride the
-                    // cold edge.
-                    std::hint::cold_path();
-                    match cache.packed.probe(key) {
-                        Ok(entry) => one = cache.packed.one_or_append(entry, &mut answer),
-                        Err(fresh) => {
-                            let part = learned.and_then(|learned| learned.read(key));
-                            let held = part
-                                .as_deref()
-                                .and_then(|table| Some((table, table.probe(key).ok()?)));
-                            asked += 1;
-                            if let Some((table, entry)) = held {
-                                // Another thread, or this one before a
-                                // clear, has merged it.
-                                one = self.keep_answer(
-                                    table,
-                                    entry,
-                                    &fresh,
-                                    from,
-                                    &mut answer,
-                                    cache,
-                                );
-                                of_use += 1;
-                            } else {
-                                // A writer needs the part to itself.
-                                drop(part);
-                                // Nobody holds it: it is merged as the slow
-                                // call of its path merges a piece (the table
-                                // from its pre-formed characters when it has
-                                // them, the sentencepiece path from the
-                                // character symbols of the raw piece the key
-                                // holds), and the thread remembers it.
-                                let (bytes, len) = key.bytes();
-                                let piece = &bytes[..len];
-                                debug_assert!(
-                                    self.misses_wait || self.chars.is_some(),
-                                    "every short piece is merged"
-                                );
-                                if let Some(chars) = &self.chars {
-                                    // A piece is cut between characters:
-                                    // nothing of it is replaced here.
-                                    let raw = String::from_utf8_lossy(piece);
-                                    chars.merge_raw(&raw, &mut cache.symbols, &mut answer);
-                                } else if let Some(table) = &self.merges {
-                                    if piece.is_ascii()
-                                        || !table.merge_preformed(piece, &mut answer)
-                                    {
-                                        table.merge(piece, &mut answer);
-                                    }
-                                }
-                                self.remember_piece(piece, Some(fresh), from, &answer, cache);
-                                if let Some(learned) = learned {
-                                    learned.learn(key, &answer[from..]);
-                                }
-                            }
+            if let Some(fresh) = fresh_vacancy {
+                // Neither `cache.packed` nor `self.seed` holds the piece:
+                // check `learned` (when sharing) or merge it once.
+                std::hint::cold_path();
+                let mut answered_from_learned = false;
+                if let Some(learned) = learned {
+                    // A writer needs the part to itself: this read ends with the
+                    // block, before `learned.learn` below takes the write lock
+                    // (its `try_write` would skip the piece silently otherwise).
+                    let part = learned.read(key);
+                    let held = part
+                        .as_deref()
+                        .and_then(|table| Some((table, table.probe(key).ok()?)));
+                    asked += 1;
+                    if let Some((table, entry)) = held {
+                        one = self.keep_answer(table, entry, &fresh, from, &mut answer, cache);
+                        of_use += 1;
+                        answered_from_learned = true;
+                    }
+                }
+                if !answered_from_learned {
+                    let (bytes, len) = key.bytes();
+                    let piece = &bytes[..len];
+                    debug_assert!(
+                        self.misses_wait || self.chars.is_some(),
+                        "every short piece is merged"
+                    );
+                    if let Some(chars) = &self.chars {
+                        // A piece is cut between characters:
+                        // nothing of it is replaced here.
+                        chars.merge_raw_bytes(piece, &mut cache.symbols, &mut answer);
+                    } else if let Some(table) = &self.merges {
+                        if piece.is_ascii() || !table.merge_preformed(piece, &mut answer) {
+                            table.merge(piece, &mut answer);
                         }
+                    }
+                    if batch_fits {
+                        cache.packed.insert_at(fresh, &answer[from..], cache.share);
+                    } else {
+                        self.remember_piece(piece, Some(fresh), from, &answer, cache);
+                    }
+                    if let Some(learned) = learned {
+                        learned.learn(key, &answer[from..]);
                     }
                 }
             }

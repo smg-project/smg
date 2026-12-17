@@ -70,7 +70,8 @@ use crate::{
     settings::UnhealthyRemovalScope,
     worker::{
         EngineAggregateMetricsSnapshot, EngineDial, FlushCacheResult, HealthCheckConfig,
-        ProfileOptions, ProfileResult, SchedulerLoadSnapshot, WorkerLoadResponse, WorkerStatus,
+        LoadReportSource, ProfileOptions, ProfileResult, SchedulerLoadSnapshot, WorkerLoadResponse,
+        WorkerStatus,
     },
 };
 
@@ -2159,7 +2160,8 @@ impl WorkerManager {
     ///
     /// Workers the monitor has no load for are left out rather than reported
     /// as idle, so a gateway that has not polled yet answers with an empty
-    /// `loads` array.
+    /// `loads` array. A withdrawn rank lists no row but still counts in
+    /// `dp_rank_count`, so the answer reads as short of a rank.
     ///
     /// A rank names its worker by the masked address: the route is public,
     /// and a registered address may carry a password or a token.
@@ -2176,7 +2178,7 @@ impl WorkerManager {
         let mut workers = worker_registry.get_all();
         workers.sort_by(|a, b| a.url().cmp(b.url()));
 
-        let mut loads = Vec::new();
+        let (mut loads, mut rank_count) = (Vec::new(), 0);
         for worker in workers {
             if model_id.is_some_and(|model| !worker.supports_model(model)) {
                 continue;
@@ -2185,7 +2187,10 @@ impl WorkerManager {
                 continue;
             };
             let worker_type = worker.worker_type().to_string();
-            loads.extend(report.loads.iter().map(|rank| SchedulerLoadSnapshot {
+            rank_count += usize::try_from(report.dp_rank_count)
+                .unwrap_or(0)
+                .max(report.loads.len());
+            loads.extend(report.current_ranks().map(|rank| SchedulerLoadSnapshot {
                 worker: Some(worker.redacted_url().to_string()),
                 worker_type: Some(worker_type.clone()),
                 ..rank.clone()
@@ -2195,10 +2200,12 @@ impl WorkerManager {
         WorkerLoadResponse {
             timestamp: Utc::now().to_rfc3339(),
             version: version.to_string(),
-            dp_rank_count: loads.len() as i32,
+            dp_rank_count: i32::try_from(rank_count).unwrap_or(i32::MAX),
             aggregate: EngineAggregateMetricsSnapshot::from_ranks(&loads),
             loads,
             sampled_at: None,
+            dp_rank_count_unverified: false,
+            source: LoadReportSource::Poll,
         }
     }
 

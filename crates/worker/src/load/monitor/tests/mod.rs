@@ -345,6 +345,7 @@ async fn a_pushed_load_record_becomes_the_workers_report_at_the_next_publish() {
     let snapshot = monitor.load_state.snapshot();
     let report = snapshot.get("grpc://w1:9000").expect("published");
     assert_eq!(report.version, "pushed");
+    assert_eq!(report.source, LoadReportSource::Events);
     assert_eq!(report.loads.len(), 1);
     let rank0 = &report.loads[0];
     assert_eq!(

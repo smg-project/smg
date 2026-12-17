@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 
-use crate::worker::{SchedulerLoadSnapshot, WorkerLoadResponse};
+use crate::worker::{LoadReportSource, SchedulerLoadSnapshot, WorkerLoadResponse};
 
 /// Minimal Prometheus text-format scraper: metric name -> sample values
 /// (one per label-set). Only the flat `name{labels} value` / `name value`
@@ -134,6 +134,10 @@ pub(super) fn sglang(text: &str) -> Option<SchedulerLoadSnapshot> {
 pub(super) fn single_rank(snapshot: SchedulerLoadSnapshot) -> WorkerLoadResponse {
     WorkerLoadResponse {
         dp_rank_count: 1,
+        // `/metrics` aggregates all DP ranks into one synthetic row, so its
+        // `dp_rank_count: 1` is not an authoritative managed scheduler width.
+        dp_rank_count_unverified: true,
+        source: LoadReportSource::Scrape,
         loads: vec![snapshot],
         ..Default::default()
     }
@@ -278,5 +282,14 @@ sglang:utilization{model="llama"} 0.9
         assert!(vllm(first).is_none());
         let second = "sglang:num_running_reqs 2\nsglang:token_usage NaN\n";
         assert!(sglang(second).is_none());
+    }
+
+    #[test]
+    fn scraped_metrics_snapshots_mark_rank_coverage_unverified() {
+        let body = "vllm:num_requests_running 2.0\nvllm:kv_cache_usage_perc 0.4\n";
+        let resp = single_rank(vllm(body).expect("valid vllm metrics"));
+        assert!(resp.dp_rank_count_unverified);
+        assert_eq!(resp.source, LoadReportSource::Scrape);
+        assert_eq!(resp.verified_dp_rank_count(), None);
     }
 }

@@ -1,0 +1,26 @@
+# Every request goes to one of two workers in turn, among those under the
+# load limit of 8 waiting requests.
+# The setup binding shares the admission, which one plan's bindings must, and
+# rotates over the workers so each takes one setup request.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-setup]
+  max_report_age_ms: 5000
+profiles:
+  default:
+    filter: [has-capacity]
+    pick: round-robin
+  setup:
+    pick: round-robin
+admissions:
+  worker_load:
+    load_limits:
+      single:
+        - { limit: 8, metrics: [{ name: load.queued }] }
+bindings:
+  - match: { model: "*", header: { name: x-setup, values: ["on"] } }
+    profile: setup
+    admission: worker_load
+  - match: { model: "*" }
+    profile: default
+    admission: worker_load

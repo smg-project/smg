@@ -27,7 +27,7 @@ use std::{
 
 use crate::{
     chat::{thinking_from_reasoning_effort, ChatCompletionRequest, ChatMessage},
-    common::{invalid, Tool},
+    common::{invalid, Tool, ToolChoice},
     ext::retain_if,
 };
 
@@ -146,6 +146,27 @@ impl ProviderProfile {
     /// unambiguous. Other profiles keep the parser gated on declared tools.
     pub fn parses_tool_calls_without_tools(self) -> bool {
         matches!(self, ProviderProfile::Minimax)
+    }
+
+    /// The tools this contract's prompt lists for a request that declares
+    /// `declared` under `choice`, where the contract fixes them: DeepSeek's
+    /// API lists only the tools the choice lets the model call (see
+    /// `deepseek.rs`). `None` where the prompt lists what the gateway renders
+    /// by default, and for a request that declares no tool. Only the prompt
+    /// follows it: the output constraint and the response reader read the
+    /// request's own tools.
+    pub fn prompt_tools(self, declared: &[Tool], choice: Option<&ToolChoice>) -> Option<Vec<Tool>> {
+        if declared.is_empty() {
+            return None;
+        }
+        match self {
+            ProviderProfile::DeepSeek => deepseek::prompt_tools(declared, choice?),
+            ProviderProfile::Kimi
+            | ProviderProfile::Minimax
+            | ProviderProfile::Zai
+            | ProviderProfile::OpenAi
+            | ProviderProfile::Generic => None,
+        }
     }
 
     /// Select the profile for a model id.
@@ -1175,6 +1196,7 @@ mod tests {
         let thinking_on = [
             serde_json::json!({}),
             serde_json::json!({"thinking": {"type": "enabled"}}),
+            serde_json::json!({"thinking": {"type": "adaptive"}}),
             serde_json::json!({"chat_template_kwargs": {"thinking": true}}),
             serde_json::json!({"reasoning_effort": "high"}),
         ];
@@ -1194,17 +1216,6 @@ mod tests {
                 }
             }
         }
-        // The adaptive thinking type is still no DeepSeek V4 setting.
-        let mut req = request(
-            "deepseek-v4.1-flash",
-            named,
-            serde_json::json!({"thinking": {"type": "adaptive"}}),
-        );
-        ProviderProfile::DeepSeek.normalize_chat(&mut req);
-        assert_eq!(
-            code(ProviderProfile::DeepSeek, &req).as_deref(),
-            Some("thinking_type_not_supported")
-        );
     }
 
     /// A tool result no call of the assistant turn right before it issued is

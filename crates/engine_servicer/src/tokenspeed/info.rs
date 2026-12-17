@@ -15,7 +15,7 @@ use tonic::Status;
 use super::{generate, State};
 use crate::{
     health_probe::{self, Verdict},
-    load_report::{mean, rank_entries, rank_entry, Capacity, RankFigures},
+    load_report::{mean, rank_entries_verified, rank_entry_with_status, Capacity, RankFigures},
     proto_json::{insert_capacity, struct_from_json},
     servicer::{proto_token_ids, RequestOrigin},
 };
@@ -196,7 +196,7 @@ pub(super) fn server_info(state: &State) -> ts::GetServerInfoResponse {
 /// The servicer estimates queued work only when the engine omits it, and
 /// supplies the throughput and hit rate from its own bookkeeping.
 pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<ts::GetLoadsResponse, Status> {
-    let client = state.shared.engine()?;
+    let client = state.shared.loads_engine()?;
     if state.encode_role.is_some() {
         // An encode worker has no scheduler: its engine runs the vision
         // tower alone, with no running batch, no waiting queue and no KV
@@ -210,12 +210,20 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<ts::GetLoadsR
             dp_rank_count: 0,
             loads: Vec::new(),
             aggregate: Some(ts::AggregateMetrics::default()),
+            dp_rank_count_verified: false,
         });
     }
     let capacity = Capacity::of(&state.shared, state.model.max_running_requests);
     let ranks = state.shared.rank_count(state.model.data_parallel_size);
-    let (loads, aggregate) = rank_entries(
-        client.get_loads().loads,
+    let mut snapshot = client.get_loads_by_rank();
+    let now = std::time::Instant::now();
+    for load in &mut snapshot.loads {
+        if let Some(sampled_at) = load.sampled_at {
+            load.rebase_prefill_work(sampled_at, now);
+        }
+    }
+    let (loads, aggregate, dp_rank_count_verified) = rank_entries_verified(
+        snapshot,
         capacity.max_total_num_tokens,
         ranks,
         dp_rank,
@@ -236,6 +244,7 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<ts::GetLoadsR
         dp_rank_count: i32::try_from(loads.len()).unwrap_or(i32::MAX),
         loads,
         aggregate: Some(aggregate),
+        dp_rank_count_verified,
     })
 }
 
@@ -245,14 +254,17 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<ts::GetLoadsR
 /// and tick. `None` names the answer's first entry, rank 0 (a connected
 /// engine makes it a rank); a rank past the connected ones has no entry, and
 /// an encode worker has none at all (it answers `GetLoads` with no rank).
-pub(super) fn rank_load(state: &State, dp_rank: Option<i32>) -> Option<ts::SchedulerLoad> {
+pub(super) fn rank_load_with_status(
+    state: &State,
+    dp_rank: Option<i32>,
+) -> Option<(ts::SchedulerLoad, bool)> {
     let client = state.shared.engine().ok()?;
     if state.encode_role.is_some() {
         return None;
     }
     let capacity = Capacity::of(&state.shared, state.model.max_running_requests);
-    rank_entry(
-        |index| client.rank_load(index),
+    rank_entry_with_status(
+        |rank| client.rank_load_by_rank(rank),
         capacity.max_total_num_tokens,
         state.shared.rank_count(state.model.data_parallel_size),
         dp_rank,
@@ -276,6 +288,7 @@ fn reported_entry(
         .estimate(load.dp_rank, load.num_waiting_reqs);
     ts::SchedulerLoad {
         dp_rank: figures.dp_rank,
+        is_placeholder: false,
         num_running_reqs: figures.running,
         num_waiting_reqs: figures.waiting,
         num_total_reqs: figures.total,
@@ -285,12 +298,15 @@ fn reported_entry(
         token_usage: figures.usage,
         utilization: figures.usage,
         // The direct TokenSpeed wire reports active pages, excluding
-        // retained cache (unlike the Python legacy GetLoad projection).
-        active_token_usage: Some(figures.usage),
+        // retained cache (unlike the Python legacy GetLoad projection); prefer
+        // the connector's idle-KV override once the rank drains.
+        active_token_usage: Some(load.active_token_usage.unwrap_or(figures.usage)),
         num_resident_tokens: load.num_resident_tokens,
+        estimated_running_prefill_tokens: load.estimated_running_prefill_tokens,
+        estimated_prefill_token_rate: load.estimated_prefill_token_rate,
         // The shared snapshot maps absence to zero; read the wire's presence here.
         num_waiting_uncached_tokens: client
-            .engine_load(load.dp_rank as u32)
+            .engine_load_by_rank(load.dp_rank as u32)
             .and_then(|load| load.num_waiting_uncached_tokens)
             .map_or(estimate.queued_token_work, |tokens| {
                 i32::try_from(tokens).unwrap_or(i32::MAX)
@@ -307,6 +323,7 @@ fn reported_entry(
 fn unreported_entry(state: &State, dp_rank: i32, capacity: &Capacity) -> ts::SchedulerLoad {
     let estimate = state.shared.loads.estimate(dp_rank, i32::MAX);
     ts::SchedulerLoad {
+        is_placeholder: true,
         dp_rank,
         max_running_requests: capacity.max_running_requests,
         max_total_num_tokens: capacity.max_total_num_tokens,

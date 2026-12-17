@@ -66,6 +66,7 @@ impl Three {
             encoders_held: &[],
             facts: &[PLAIN],
             prefill_classes: &[1, 1],
+            prepared_input: false,
         }
     }
 }

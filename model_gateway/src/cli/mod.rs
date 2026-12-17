@@ -8,8 +8,7 @@ pub(crate) mod value;
 
 use std::{io, path::PathBuf, process::ExitCode};
 
-use clap::{builder::TypedValueParser as _, ArgAction, Parser, Subcommand, ValueEnum};
-use llm_tokenizer::ChatRenderer;
+use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use openai_protocol::worker::{MmProcessingMode, TransportMode};
 use smg_grand_central::document::{FilterSpec, PickSpec, PolicySpec, ScoreSpec};
 use tracing_subscriber::fmt::{format::Writer, writer::BoxMakeWriter};
@@ -174,11 +173,8 @@ struct CliArgs {
 /// typed beside a document is refused by both names, at its default value
 /// too. A flag the gateway still reads under a document is not listed, but
 /// for `grouped_dp_sticky`: the dispatch pins by the gateway's own key, and
-/// a supplied document names its own key sources. The two overload
-/// thresholds are not listed: no document names one, and the gateway builds
-/// its worker objects with them unless the document switches its overload
-/// block off.
-const DOCUMENT_REPLACES: [&str; 43] = [
+/// a supplied document names its own key sources.
+const DOCUMENT_REPLACES: [&str; 45] = [
     "policy",
     "cache_threshold",
     "balance_abs_threshold",
@@ -190,6 +186,8 @@ const DOCUMENT_REPLACES: [&str; 43] = [
     "overload_token_usage_threshold",
     "worker_overload_protection",
     "disable_worker_overload_protection",
+    "worker_overload_waiting_requests",
+    "worker_overload_token_usage",
     "worker_overload_shed",
     "overlap_decay",
     "selection_temperature",
@@ -477,24 +475,22 @@ struct RoutingArgs {
     #[arg(long, default_value_t = 1.0, help_heading = "Routing Policy")]
     overload_token_usage_threshold: f32,
 
-    /// Worker overload protection (the default; kept so existing command
-    /// lines still parse). A worker whose load report is at or above
-    /// --worker-overload-waiting-requests or --worker-overload-token-usage is
-    /// left out of routing while another worker is under them; when every
-    /// worker is over them the request goes to the least-loaded one, unless
-    /// --worker-overload-shed asks for a 503 instead. Unless
-    /// --worker-overload-shed is set, a cache-aware prefill pool of gRPC and
-    /// HTTP prefill/decode pair placement is not steered by them: its spill
-    /// gate balances it; nor is a regular request that consistent_hashing
-    /// places by its routing key, which stays on its ring owner.
-    /// Evaluated once per load report, never per request. Per-worker `overload` blocks on a
-    /// WorkerSpec override the gateway values per signal
+    /// Worker overload protection is on by default. Steer away from workers at or above
+    /// --worker-overload-waiting-requests or --worker-overload-token-usage.
+    /// Under --grand-central each threshold becomes a load limit for every role.
+    /// Local registration drops worker overrides. A worker regains capacity as
+    /// soon as its load falls below both limits. If all workers are overloaded, the profile
+    /// picks one unless --worker-overload-shed asks for a 503.
+    /// Classic routing checks each report against the gateway thresholds with
+    /// per-signal WorkerSpec overrides. Without shedding it falls back to the
+    /// least-loaded worker. The cache-aware prefill spill gate still balances
+    /// HTTP and gRPC pairs, and consistent_hashing keeps a keyed request on its owner
     #[arg(long, default_value_t = true, help_heading = "Routing Policy")]
     worker_overload_protection: bool,
 
-    /// Switch worker overload protection off: no worker is ever left out of
-    /// routing for its waiting queue or KV usage (per-worker `overload` blocks
-    /// on a WorkerSpec still apply)
+    /// Disable the gateway thresholds. Classic routing still applies worker
+    /// overrides. Under --grand-central the generated spec sets overload.enabled
+    /// to false and omits the load limits
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
     disable_worker_overload_protection: bool,
 
@@ -514,13 +510,10 @@ struct RoutingArgs {
     #[arg(long, default_value_t = 0.8, value_parser = parse_unit_fraction, help_heading = "Routing Policy")]
     worker_overload_token_usage: f64,
 
-    /// Refuse a request with a 503 (worker_overload_protection_shed,
-    /// Retry-After the load poll interval) when every worker it could use is
-    /// overloaded, instead of routing it to the least-loaded one (or, for a
-    /// cache-aware prefill pool or a regular request that consistent_hashing
-    /// places by its routing key, by its policy); also sheds a worker that
-    /// crossed a threshold between selection and dispatch. Off by default:
-    /// steering never turns a load signal into an outage
+    /// Return 503 (worker_overload_protection_shed) when all usable workers
+    /// are overloaded. Retry-After uses the configured load monitor interval.
+    /// Classic routing also checks the chosen worker at dispatch. Grand Central
+    /// checks the limits only at placement. Off by default
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
     worker_overload_shed: bool,
 
@@ -797,11 +790,10 @@ struct RoutingArgs {
 
     /// Run this policy document in place of the one the routing flags mean.
     /// The document replaces those flags. A policy name, a policy's own
-    /// setting, the overload switch and shed flag, the warm-up and pairing
-    /// settings, --routing-key-override, --grouped-dp-sticky and
+    /// setting, the overload flags, the warm-up and pairing settings,
+    /// --routing-key-override, --grouped-dp-sticky and
     /// --dp-minimum-tokens-scheduler are each refused beside it by name. The
-    /// two overload thresholds stand beside it: the gateway builds its workers
-    /// with them, unless the document switches its overload block off.
+    /// document states its own load limits.
     /// A file named `.json` is read as JSON, any other name as YAML
     #[arg(
         long,
@@ -1736,25 +1728,6 @@ struct ModelArgs {
     #[arg(long, help_heading = "Tokenizer")]
     trust_remote_code: bool,
 
-    /// What renders chat prompts: `auto` uses the model's own prompt encoder
-    /// where SMG has one (DeepSeek V3.2/V4/V4.1, Kimi K2.5/K3, Inkling2,
-    /// GLM-5.3; for DeepSeek, the prompt DeepSeek's API serves) and the chat
-    /// template otherwise; `encoder` requires the encoder; `template` renders
-    /// through the chat template (--chat-template or the checkpoint's). Under
-    /// `auto`, --chat-template does not reach a checkpoint the encoder renders,
-    /// except Kimi K2.5, whose encoder renders through it, and GLM-5.3, whose
-    /// encoder renders only GLM-5.3's own template (another one renders as
-    /// given). One choice for every model the gateway loads: `encoder` refuses
-    /// a model without an encoder and `template` one without a template
-    #[arg(
-        long,
-        default_value = "auto",
-        value_parser = clap::builder::PossibleValuesParser::new(ChatRenderer::ALL.map(ChatRenderer::as_str))
-            .map(|value| value.parse::<ChatRenderer>().expect("a listed value parses")),
-        help_heading = "Tokenizer"
-    )]
-    chat_renderer: ChatRenderer,
-
     /// Disable automatic tokenizer loading at startup and worker registration
     #[arg(long, default_value_t = false, help_heading = "Tokenizer")]
     disable_tokenizer_autoload: bool,
@@ -2506,35 +2479,38 @@ mod tests {
         assert_eq!(config.policy_document_in_force(), Ok(document));
     }
 
-    /// No document names an overload threshold. The two flags stand beside
-    /// a document, the document stays in force, and under a document whose
-    /// overload block is on the settings a worker object is built with hold
-    /// the two.
+    /// A supplied document states its own load limits: either overload
+    /// threshold typed beside it is refused, at its default value too.
     #[test]
-    fn the_overload_thresholds_stand_beside_a_document() {
-        let (file, document) = policy_file("round_robin").expect("a policy document file");
+    fn numeric_overload_flags_conflict_with_a_supplied_spec() {
+        let (file, _) = policy_file("round_robin").expect("a policy document file");
         let path = file.path().to_str().expect("a UTF-8 path");
-        let config = cli_args_from(&[
-            "--grand-central",
-            "on",
-            "--policy-spec",
-            path,
-            "--worker-overload-waiting-requests",
-            "32",
-            "--worker-overload-token-usage",
-            "0.9",
-        ])
-        .to_router_config(vec![], vec![])
-        .expect("the routing configuration");
-        assert_eq!(config.policy_document_in_force(), Ok(document));
-        let built = config.registration_settings().overload_defaults;
-        assert_eq!(built.waiting_requests, Some(32));
-        assert_eq!(built.token_usage, Some(0.9));
+        for (flag, value) in [
+            ("--worker-overload-waiting-requests", "8"),
+            ("--worker-overload-token-usage", "0.9"),
+        ] {
+            let line = [
+                "smg",
+                "--grand-central",
+                "on",
+                "--policy-spec",
+                path,
+                flag,
+                value,
+            ];
+            let refusal =
+                Cli::try_parse_from(line).expect_err("the flag is typed beside a document");
+            assert_eq!(
+                refusal.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "{flag}: {refusal}"
+            );
+        }
     }
 
     /// The flags under the routing policy heading a document does not
     /// replace: the controller's own, and what the gateway reads itself.
-    const BESIDE_A_DOCUMENT: [&str; 12] = [
+    const BESIDE_A_DOCUMENT: [&str; 10] = [
         "grand_central",
         "grand_central_address",
         "grand_central_answer_wait_ms",
@@ -2545,8 +2521,6 @@ mod tests {
         "dp_aware",
         "routing_key_headers",
         "enable_igw",
-        "worker_overload_waiting_requests",
-        "worker_overload_token_usage",
     ];
 
     #[test]
@@ -3846,25 +3820,6 @@ mod tests {
                 "{flag} {bad} should be rejected"
             );
         }
-    }
-
-    /// `--chat-renderer` takes `auto` (the default), `encoder` or
-    /// `template` into the routing configuration and refuses any other value
-    /// at parse time.
-    #[test]
-    fn chat_renderer_flows_into_router_config() {
-        for (flags, renderer) in [
-            (&[][..], ChatRenderer::Auto),
-            (&["--chat-renderer", "auto"][..], ChatRenderer::Auto),
-            (&["--chat-renderer", "encoder"][..], ChatRenderer::Encoder),
-            (&["--chat-renderer", "template"][..], ChatRenderer::Template),
-        ] {
-            let config = cli_args_from(flags)
-                .to_router_config(vec![], vec![])
-                .expect("the routing configuration");
-            assert_eq!(config.chat_renderer, renderer, "{flags:?}");
-        }
-        assert!(Cli::try_parse_from(["smg", "--chat-renderer", "jinja"]).is_err());
     }
 
     /// The PD admission wait is a router-only setting and must flow into

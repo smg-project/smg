@@ -305,6 +305,50 @@ fn a_decode_step_on_a_byte_fallback_vocabulary_allocates_nothing_across_a_byte_r
     );
 }
 
+#[test]
+fn a_seeded_byte_fallback_stream_keeps_bounded_state_for_100k_ids() {
+    let tokenizer = byte_fallback();
+    // 100,000-id plain-tail seed: only the 48-byte boxed stream allocates (1 call,
+    // zero copy of the seed vector), and 33 fast steps allocate nothing.
+    let plain_seed = vec![3u32; 100_000];
+    let (mut seq, ctor_calls) = allocations_during(|| {
+        Sequence::with_tokens_and_options(Arc::clone(&tokenizer), plain_seed, true)
+    });
+    assert_eq!(
+        ctor_calls, 1,
+        "a 100,000-id plain-tail seed on a byte-fallback vocabulary should allocate only the \
+         48-byte stream (1 call), never copying the seed ids"
+    );
+    let mut out = String::with_capacity(256);
+    for i in 0..33u32 {
+        let (_, step_calls) = allocations_during(|| {
+            seq.append_token_into(3 + (i % 4), &mut out)
+                .expect("a fast step")
+        });
+        assert_eq!(
+            step_calls, 0,
+            "fast step {i} after a 100,000-id plain-tail seed must allocate nothing"
+        );
+    }
+
+    // 100,000-id byte-tail seed (17 trailing byte tokens): refuses direct stream
+    // before any allocation (0 calls) and stays on Sequence's own window road.
+    let mut byte_seed = vec![3u32; 99_983];
+    byte_seed.extend([14u32, 15, 16].into_iter().cycle().take(17));
+    let (mut byte_seq, byte_ctor_calls) = allocations_during(|| {
+        Sequence::with_tokens_and_options(Arc::clone(&tokenizer), byte_seed, true)
+    });
+    assert_eq!(
+        byte_ctor_calls, 0,
+        "a 100,000-id byte-tail seed must fall straight to the window road with 0 allocations"
+    );
+    out.clear();
+    let _ = byte_seq
+        .append_token_into(16, &mut out)
+        .expect("window step completing cut UTF-8 run across seed boundary");
+    assert_eq!(out, "中中中中中中");
+}
+
 /// A byte-level tiktoken vocabulary (one token per byte) with the four control
 /// tokens the segmented renderer writes, under a configuration that selects
 /// that renderer and the checkpoint's own piece cuts, as the served
@@ -1100,12 +1144,12 @@ fn ideographs_beside_ascii_are_mapped_without_the_librarys_string() {
 
 /// Every stretch containing a stopping character calls the library once per
 /// stretch (`>= 64` allocator calls for 64 more stretches): inputs with no
-/// CJK character before the stop or with a single ideograph right before it
-/// go to the library whole, and inputs with an earlier CJK prefix split so
-/// `map_taken` walks the prefix and the library normalizes the tail.
-/// Stretches with no stopping character (line feeds between ideographs,
-/// Extension A, compatibility ideographs, CJK punctuation and kana) are
-/// walked whole with zero library calls (`< 16` calls).
+/// admitted character before the stop or with a single ideograph right before
+/// it go to the library whole, and inputs with an earlier admitted prefix
+/// split so `map_taken` walks the prefix and the library normalizes the tail.
+/// Stretches whose characters are all admitted (two-byte Latin, Greek,
+/// Cyrillic, Hebrew, Arabic, General Punctuation quotes/dashes, CJK and line
+/// feeds) are walked whole with zero library calls (`< 16` calls).
 #[test]
 fn stopping_classes_go_to_the_library_and_cjk_stretches_walk_whole() {
     let tokenizer = unigram_without_map_entries();
@@ -1126,9 +1170,9 @@ fn stopping_classes_go_to_the_library_and_cjk_stretches_walk_whole() {
         encoded(65) - encoded(1)
     };
     for stretch in [
-        "abc\u{e9} ",
+        "abc\u{301} ",
         "abc\u{e01} ",
-        "abc\u{2014} ",
+        "abc\u{200d} ",
         "abc\u{302a} ",
         "abc\u{3099} ",
         "abc\u{4dc0} ",
@@ -1137,8 +1181,8 @@ fn stopping_classes_go_to_the_library_and_cjk_stretches_walk_whole() {
         "abc\u{ff71} ",
         "abc\u{1f600} ",
         "abc\r ",
-        "\u{4e2d}\u{e9}abc",
-        "\u{4e2d}\u{6587}\u{e9}abc",
+        "\u{4e2d}\u{d55c}abc",
+        "\u{4e2d}\u{6587}\u{d55c}abc",
     ] {
         let calls = more_stretches(stretch);
         assert!(
@@ -1147,6 +1191,13 @@ fn stopping_classes_go_to_the_library_and_cjk_stretches_walk_whole() {
         );
     }
     for stretch in [
+        "abc\u{e9} ",
+        "abc\u{2014} ",
+        "abc\u{201c}\u{4e2d}\u{201d} ",
+        "abc\u{43f}\u{440}\u{438}\u{432}\u{435}\u{442} ",
+        "abc\u{3b1}\u{3b2}\u{5d0}\u{627} ",
+        "\u{4e2d}\u{e9}abc",
+        "\u{4e2d}\u{6587}\u{e9}abc",
         "\u{4e2d}\n\u{6587}abc",
         "\u{3400}\u{4dbf}abc",
         "\u{f900}\u{faff}abc",

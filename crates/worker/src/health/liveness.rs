@@ -753,10 +753,10 @@ fn stall_reason_of(worker: &Arc<dyn Worker>, state: Option<&WorkerRuntime>) -> O
 /// probe reads (a ZMQ worker outright: its handshake is its health read);
 /// any other demotion is the health checker's to lift, at its success
 /// threshold. A reachable transport is not health: an engine whose
-/// `/health` answers 503 while it drains, or a servicer whose health is held
-/// through a warm-up, still relays KV batches and answers `GetLoads`, and a
-/// worker promoted on one of those takes requests its engine is not ready
-/// for.
+/// `/health` answers 503 while it drains still relays KV batches on open
+/// streams and answers `GetLoads` (as older servicers also do while held
+/// through a warm-up), and a worker promoted on one of those takes requests
+/// its engine is not ready for.
 pub fn on_contact(worker: &Arc<dyn Worker>) {
     let state = worker.runtime_state();
     let state = state.as_deref();
