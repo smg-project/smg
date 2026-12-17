@@ -1,3 +1,4 @@
+mod gauges;
 mod joined;
 mod prom_scrape;
 mod worker_load_manager;
@@ -487,7 +488,7 @@ async fn removed_event_evicts_cached_loads() {
     monitor.start_event_loop();
 
     let report = LoadOutcome::report(Arc::new(WorkerLoadResponse::default()));
-    let _ = monitor
+    monitor
         .load_state
         .publish(vec![(Arc::clone(&worker), report)]);
     assert!(monitor.load_state.snapshot().contains(&url));
@@ -583,7 +584,7 @@ async fn status_changed_away_from_ready_evicts_worker() {
 
     // Seed the load snapshot + DP cache as if a poll had succeeded.
     let report = LoadOutcome::report(Arc::new(WorkerLoadResponse::default()));
-    let _ = monitor
+    monitor
         .load_state
         .publish(vec![(Arc::clone(&worker), report)]);
     assert!(monitor.load_state.snapshot().contains(&url));
@@ -665,7 +666,7 @@ async fn a_stopped_monitor_ends_its_tasks_and_starts_again_over_the_registry() {
 
     // What a tick leaves: a published report and a veto.
     let report = LoadOutcome::report(Arc::new(WorkerLoadResponse::default()));
-    let _ = monitor
+    monitor
         .load_state
         .publish(vec![(Arc::clone(&worker), report)]);
     assert!(reports.borrow().contains(worker.url()));
@@ -1088,6 +1089,7 @@ async fn a_pushed_records_telemetry_feeds_the_gauges_and_outlives_core_only_reco
         .disaggregation(3.5, 0.0, 9, 0, "prefill");
     let rendered = render_with_recorder(|| {
         monitor.apply_pushed_load(&worker, 0, &full, Instant::now());
+        monitor.flush_pushed();
     });
     let gauge = |name: &str| {
         rendered
@@ -1970,9 +1972,8 @@ async fn a_quiet_ranks_figures_follow_the_poll_rather_than_its_last_pushed_recor
     );
     monitor.apply_polled_load(url, &poll(0.91), polled_at);
     // The next heartbeat names rank 0 only: the report it publishes carries
-    // rank 1 at the poll's figure and rank 0 at its own, and the record sets
-    // its own rank's gauges alone (rank 1's took the poll's figure from the
-    // poll itself, as every polled rank's do).
+    // rank 1 at the poll's figure and rank 0 at its own, and the gauges
+    // mirror that published snapshot.
     let rendered = render_with_recorder(|| {
         monitor.apply_pushed_load(
             &worker,
@@ -1980,8 +1981,8 @@ async fn a_quiet_ranks_figures_follow_the_poll_rather_than_its_last_pushed_recor
             &record(5, 0.5),
             polled_at + Duration::from_millis(2),
         );
+        monitor.flush_pushed();
     });
-    monitor.flush_pushed();
     let snapshot = monitor.load_state.snapshot();
     let report = snapshot.get(url).expect("published");
     assert_eq!(report.version, "pushed");
@@ -1997,11 +1998,7 @@ async fn a_quiet_ranks_figures_follow_the_poll_rather_than_its_last_pushed_recor
             .map(|l| l.rsplit(' ').next().unwrap_or("").to_string())
     };
     assert_eq!(hit_rate_of("0").as_deref(), Some("0.5"), "{rendered}");
-    assert_eq!(
-        hit_rate_of("1"),
-        None,
-        "a record touches no other rank's series:\n{rendered}"
-    );
+    assert_eq!(hit_rate_of("1").as_deref(), Some("0.91"), "{rendered}");
 
     // The receipts are the stream's: rank 1 is still quiet, the worker
     // stays polled, and each poll's figure replaces the last. A rank
@@ -3629,10 +3626,10 @@ async fn a_queued_eviction_leaves_the_row_its_worker_published_since() {
     assert!(running_series(&rendered).ends_with(" 9"), "{rendered}");
 }
 
-/// A reset applies the queue too: a worker that came back keeps the series
-/// of what it reported since, and its receipt.
+/// A stop clears the load snapshot and its engine gauges while keeping
+/// the receipt of a worker that stayed `Ready`.
 #[tokio::test]
-async fn a_reset_leaves_the_series_a_returned_worker_reported_since() {
+async fn a_reset_clears_series_and_keeps_receipt_of_a_returned_worker() {
     let rendered = render_with_recorder(|| {
         let monitor = a_pusher_back_ahead_of_its_queued_eviction();
 
@@ -3640,7 +3637,7 @@ async fn a_reset_leaves_the_series_a_returned_worker_reported_since() {
 
         assert!(monitor.has_receipt("http://w:1", 0));
     });
-    assert!(running_series(&rendered).ends_with(" 9"), "{rendered}");
+    assert!(running_series(&rendered).ends_with(" -1"), "{rendered}");
 }
 
 /// The series is held back with the rows. A record of a worker that is not
@@ -3809,11 +3806,10 @@ async fn a_held_series_is_written_for_a_worker_back_ahead_of_the_batch() {
     assert!(running_series(&rendered).ends_with(" 9"), "{rendered}");
 }
 
-/// A worker can leave `Ready` ahead of its first publish. Its record wrote
-/// its series and no row stands for the batch to remove: the eviction
-/// writes the sentinel with the report it removes.
+/// A worker that leaves `Ready` ahead of its first publish never wrote an
+/// engine gauge, so eviction leaves no stale series behind.
 #[tokio::test]
-async fn an_eviction_ahead_of_the_first_publish_writes_the_sentinel() {
+async fn an_eviction_ahead_of_the_first_publish_leaves_no_stale_series() {
     let rendered = render_with_recorder(|| {
         let (registry, monitor) = build_monitor();
         let worker = ready_worker("http://w:1", "m");
@@ -3824,14 +3820,16 @@ async fn an_eviction_ahead_of_the_first_publish_writes_the_sentinel() {
         monitor.evict_worker_loads(&worker);
         monitor.flush_pending_evictions();
     });
-    assert!(running_series(&rendered).ends_with(" -1"), "{rendered}");
+    assert!(
+        !rendered.contains("smg_engine_running_requests{"),
+        "{rendered}"
+    );
 }
 
-/// The same for a worker replaced ahead of its first publish: the series
-/// of the URL read the sentinel until its successor reports, not the
-/// replaced worker's last load.
+/// The same for a worker replaced ahead of its first publish: no gauge was
+/// written before scoring saw it.
 #[tokio::test]
-async fn a_replaced_workers_eviction_ahead_of_its_first_publish_writes_the_sentinel() {
+async fn a_replaced_workers_eviction_ahead_of_its_first_publish_leaves_no_stale_series() {
     let rendered = render_with_recorder(|| {
         let (registry, monitor) = build_monitor();
         let first = ready_worker("http://w:1", "m");
@@ -3842,13 +3840,14 @@ async fn a_replaced_workers_eviction_ahead_of_its_first_publish_writes_the_senti
         monitor.evict_worker_loads(&first);
         monitor.flush_pending_evictions();
     });
-    assert!(running_series(&rendered).ends_with(" -1"), "{rendered}");
+    assert!(
+        !rendered.contains("smg_engine_running_requests{"),
+        "{rendered}"
+    );
 }
 
-/// A replaced worker's row can still stand when its successor's first
-/// record has written the series. The batch removes the row and writes no
-/// sentinel: the series are its successor's, whose report stands at the
-/// URL.
+/// A replaced worker's eviction clears its series while its successor has not
+/// published yet, and leaves its successor's series untouched once published.
 #[tokio::test]
 async fn a_replaced_workers_sentinel_leaves_its_successors_series() {
     let rendered = render_with_recorder(|| {
@@ -3860,11 +3859,12 @@ async fn a_replaced_workers_sentinel_leaves_its_successors_series() {
         let next = ready_worker("http://w:1", "m");
         assert!(registry.replace(&id, Arc::clone(&next)));
         monitor.apply_pushed_load(&next, 0, &pushed(9), Instant::now());
+        monitor.flush_pushed();
 
         monitor.evict_worker_loads(&first);
         monitor.flush_pending_evictions();
 
-        assert!(monitor.load_state.snapshot().get("http://w:1").is_none());
+        assert_eq!(published_rows(&monitor), vec![(0, 9)]);
     });
     assert!(running_series(&rendered).ends_with(" 9"), "{rendered}");
 }
@@ -3933,7 +3933,7 @@ async fn the_evictions_sentinel_covers_every_rank_of_the_report() {
 }
 
 /// A leave's eviction can take the lock behind the worker's return. The
-/// report goes, and the series keep what the worker wrote: it is the
+/// report goes, and the series keep what the worker published: it is the
 /// registry's `Ready` worker again.
 #[tokio::test]
 async fn an_eviction_behind_the_workers_return_writes_no_sentinel() {
@@ -3942,6 +3942,7 @@ async fn an_eviction_behind_the_workers_return_writes_no_sentinel() {
         let worker = ready_worker("http://w:1", "m");
         registry.register(Arc::clone(&worker)).unwrap();
         monitor.apply_pushed_load(&worker, 0, &pushed(7), Instant::now());
+        monitor.flush_pushed();
 
         monitor.evict_worker_loads(&worker);
         monitor.flush_pending_evictions();
@@ -3972,16 +3973,24 @@ async fn a_held_successor_does_not_keep_its_predecessors_sentinel_away() {
     assert!(running_series(&rendered).ends_with(" -1"), "{rendered}");
 }
 
-/// A successor's first record takes its predecessor's report off the
-/// file, and the predecessor's series go with it. The rank the record
-/// names reads its load, and a rank the successor has not reported reads
-/// the sentinel.
+fn a_flushed_replaced_pusher() -> (Arc<WorkerMonitor>, Arc<dyn Worker>, Arc<dyn Worker>) {
+    let (registry, monitor, id) = a_pusher_no_event_reaches();
+    monitor.flush_pushed();
+    let replaced = registry.get(&id).unwrap();
+    let next = ready_worker("http://w:1", "m");
+    assert!(registry.replace(&id, Arc::clone(&next)));
+    (monitor, replaced, next)
+}
+
+/// A successor's first publish replaces its predecessor's snapshot row, so
+/// the rank the successor holds reads its load and the dropped rank reads `-1`.
 #[tokio::test]
 async fn a_successors_first_record_clears_the_ranks_its_predecessor_reported() {
     let rendered = render_with_recorder(|| {
-        let (monitor, _replaced, next) = a_replaced_pusher_ahead_of_its_event();
+        let (monitor, _replaced, next) = a_flushed_replaced_pusher();
 
         monitor.apply_pushed_load(&next, 0, &pushed(9), Instant::now());
+        monitor.flush_pushed();
     });
     assert!(running_series(&rendered).ends_with(" 9"), "{rendered}");
     assert!(
@@ -4141,13 +4150,12 @@ async fn an_eviction_leaves_the_series_a_polled_successor_wrote() {
     assert!(running_series(&rendered).ends_with(" 9"), "{rendered}");
 }
 
-/// The same where the successor's stream then pushes. Its first record
-/// takes its predecessor's report off the file and clears no series: the
-/// tick wrote every rank's.
+/// A successor's poll replaces its predecessor's series, and an unpublished
+/// push leaves the polled snapshot's series standing until it flushes.
 #[tokio::test]
 async fn a_polled_successors_first_record_leaves_the_series_its_poll_wrote() {
     let rendered = render_with_recorder(|| {
-        let (monitor, _replaced, next) = a_replaced_pusher_ahead_of_its_event();
+        let (monitor, _replaced, next) = a_flushed_replaced_pusher();
         let mut answer = answer_of(0, 9);
         answer.loads.push(SchedulerLoadSnapshot {
             dp_rank: 1,
@@ -4158,7 +4166,7 @@ async fn a_polled_successors_first_record_leaves_the_series_its_poll_wrote() {
 
         monitor.apply_pushed_load(&next, 0, &pushed(5), Instant::now());
     });
-    assert!(running_series(&rendered).ends_with(" 5"), "{rendered}");
+    assert!(running_series(&rendered).ends_with(" 9"), "{rendered}");
     assert!(
         running_series_of(&rendered, 1).ends_with(" 8"),
         "{rendered}"
@@ -4186,16 +4194,17 @@ async fn a_held_successor_does_not_keep_a_polled_predecessors_sentinel_away() {
     assert!(running_series(&rendered).ends_with(" -1"), "{rendered}");
 }
 
-/// The guard is by rank. A polled successor's row keeps the ranks it
-/// holds, and a rank of the evicted worker's report that the row does not
-/// hold reads the sentinel.
+/// The diff is by rank. A polled successor's row keeps the ranks it
+/// holds, and a rank of the predecessor's report that the row does not
+/// hold reads `-1`.
 #[tokio::test]
 async fn an_eviction_clears_the_ranks_a_polled_successor_does_not_hold() {
     let rendered = render_with_recorder(|| {
-        let (monitor, replaced, next) = a_replaced_pusher_ahead_of_its_event();
+        let (monitor, replaced, next) = a_flushed_replaced_pusher();
         polled(&monitor, &next, answer_of(0, 9));
 
         monitor.evict_worker_loads(&replaced);
+        monitor.flush_pending_evictions();
     });
     assert!(running_series(&rendered).ends_with(" 9"), "{rendered}");
     assert!(
@@ -4204,15 +4213,16 @@ async fn an_eviction_clears_the_ranks_a_polled_successor_does_not_hold() {
     );
 }
 
-/// The same at the successor's first record: a rank of the replaced
-/// report that the successor's row does not hold reads the sentinel.
+/// The same at the successor's first publish: a rank of the replaced
+/// report that the successor's row does not hold reads `-1`.
 #[tokio::test]
 async fn a_first_record_clears_the_ranks_its_workers_row_does_not_hold() {
     let rendered = render_with_recorder(|| {
-        let (monitor, _replaced, next) = a_replaced_pusher_ahead_of_its_event();
+        let (monitor, _replaced, next) = a_flushed_replaced_pusher();
         polled(&monitor, &next, answer_of(0, 9));
 
         monitor.apply_pushed_load(&next, 0, &pushed(5), Instant::now());
+        monitor.flush_pushed();
     });
     assert!(running_series(&rendered).ends_with(" 5"), "{rendered}");
     assert!(
@@ -4269,11 +4279,13 @@ async fn an_eviction_clears_the_series_of_a_model_its_successor_does_not_serve()
         let first = ready_worker("http://w:1", "a");
         let id = registry.register(Arc::clone(&first)).unwrap();
         monitor.apply_pushed_load(&first, 0, &pushed(7), Instant::now());
+        monitor.flush_pushed();
         let next = ready_worker("http://w:1", "b");
         assert!(registry.replace(&id, Arc::clone(&next)));
         polled(&monitor, &next, a_pair_answer(9, 4));
 
         monitor.evict_worker_loads(&first);
+        monitor.flush_pending_evictions();
     });
     assert!(
         running_series_under(&rendered, "a").ends_with(" -1"),
@@ -4303,11 +4315,13 @@ async fn an_eviction_leaves_the_series_its_successor_shares_past_the_label_cap()
         let first = ready_worker("http://w:1", "a-model-past-the-cap");
         let id = registry.register(Arc::clone(&first)).unwrap();
         monitor.apply_pushed_load(&first, 0, &pushed(7), Instant::now());
+        monitor.flush_pushed();
         let next = ready_worker("http://w:1", "another-model-past-the-cap");
         assert!(registry.replace(&id, Arc::clone(&next)));
         polled(&monitor, &next, answer_of(0, 9));
 
         monitor.evict_worker_loads(&first);
+        monitor.flush_pending_evictions();
     });
     assert!(
         running_series_under(&rendered, "other").ends_with(" 9"),
@@ -4411,11 +4425,13 @@ async fn a_pushers_eviction_clears_the_role_its_polled_successor_does_not_report
         let id = registry.register(Arc::clone(&first)).unwrap();
         let record = pushed(7).disaggregation(3.5, 0.5, 0, 5, "decode");
         monitor.apply_pushed_load(&first, 0, &record, Instant::now());
+        monitor.flush_pushed();
         let next = ready_worker("http://w:1", "m");
         assert!(registry.replace(&id, Arc::clone(&next)));
         polled(&monitor, &next, a_pair_answer(9, 4));
 
         monitor.evict_worker_loads(&first);
+        monitor.flush_pending_evictions();
     });
     assert!(
         decode_queue_series(&rendered).ends_with(" -1"),
@@ -4511,6 +4527,7 @@ async fn a_pushing_successor_of_another_role_keeps_no_sentinel_from_its_predeces
         assert!(registry.replace(&id, Arc::clone(&next)));
         let record = pushed(9).disaggregation(3.5, 0.5, 4, 0, "prefill");
         monitor.apply_pushed_load(&next, 0, &record, Instant::now());
+        monitor.flush_pushed();
 
         monitor.evict_worker_loads(&first);
         monitor.flush_pending_evictions();
@@ -4557,55 +4574,66 @@ async fn an_eviction_leaves_every_series_of_a_rank_its_successors_row_names_twic
     assert!(capacity.ends_with(" 1000"), "{rendered}");
 }
 
-/// A rollup's row names a rank once for each downstream worker that holds
-/// it. The sentinel walks a rank once, however often the ended row names
-/// it: a rank past the width is asked about as often as the width's own.
+/// A rollup with repeated rank IDs clears each written rank without
+/// creating series for unseen ranks.
 #[test]
-fn the_sentinel_walks_a_rank_once_however_often_the_ended_row_names_it() {
-    let worker = ready_worker("http://w:1", "m");
-    let ended = WorkerLoadResponse {
-        loads: [0, 1, 2, 2, 1, 2]
-            .into_iter()
-            .map(|dp_rank| SchedulerLoadSnapshot {
-                dp_rank,
-                ..Default::default()
-            })
-            .collect(),
-        ..Default::default()
-    };
-    let asked = std::cell::RefCell::new(Vec::new());
-    write_sentinel(&worker, Some(&ended), |_, rank, _| {
-        asked.borrow_mut().push(rank);
-        true
+fn a_rollup_with_repeated_ranks_clears_each_written_rank_without_unseen_ranks() {
+    let rendered = render_with_recorder(|| {
+        let (registry, monitor) = build_monitor();
+        let worker = ready_worker("http://w:1", "m");
+        let id = registry.register(Arc::clone(&worker)).unwrap();
+        let answer = WorkerLoadResponse {
+            loads: [0, 1, 2, 2, 1, 2]
+                .into_iter()
+                .map(|dp_rank| SchedulerLoadSnapshot {
+                    dp_rank,
+                    num_running_reqs: 3,
+                    worker: Some(format!("http://down-{dp_rank}:8000")),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        polled(&monitor, &worker, answer);
+        registry.transition_status(&id, WorkerStatus::NotReady);
+        monitor.evict_worker_loads(&worker);
+        monitor.flush_pending_evictions();
     });
-    let asked = asked.into_inner();
-    let asks = |rank: i32| asked.iter().filter(|&&seen| seen == rank).count();
-    assert!(asks(0) > 0, "the width's own rank is asked about");
-    assert_eq!(asks(1), asks(0), "rank 1, named twice: {asked:?}");
-    assert_eq!(asks(2), asks(0), "rank 2, named three times: {asked:?}");
+    for rank in [0, 1, 2] {
+        assert!(
+            running_series_of(&rendered, rank).ends_with(" -1"),
+            "rank {rank}:\n{rendered}"
+        );
+    }
+    assert!(!rendered.contains("dp_rank=\"3\""), "{rendered}");
 }
 
-/// A grouped HTTP prefill may report a routing width above the telemetry
-/// bound. Cleanup only visits publishable ranks and any actual older rows.
+/// A grouped HTTP worker with a large `dp_size` clears only the ranks it
+/// actually published and creates no phantom series for unseen ranks.
 #[test]
-fn a_grouped_http_workers_sentinel_uses_its_telemetry_width() {
+fn a_grouped_http_worker_clears_only_the_ranks_it_published() {
     let limit = i32::try_from(value_bounds::MAX_RANKS).unwrap();
-    let mut spec = crate::worker::WorkerSpec::new("http://w:1");
-    spec.dp_size = Some(value_bounds::MAX_RANKS * 2);
-    let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::from_spec(spec).build());
-    let ended = WorkerLoadResponse {
-        loads: vec![SchedulerLoadSnapshot {
-            dp_rank: limit + 2,
-            ..Default::default()
-        }],
-        ..Default::default()
-    };
-    let asked = std::cell::RefCell::new(std::collections::BTreeSet::new());
-    write_sentinel(&worker, Some(&ended), |_, rank, _| {
-        asked.borrow_mut().insert(rank);
-        true
+    let rendered = render_with_recorder(|| {
+        let (registry, monitor) = build_monitor();
+        let mut spec = crate::worker::WorkerSpec::new("http://w:1");
+        spec.dp_size = Some(value_bounds::MAX_RANKS * 2);
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::from_spec(spec)
+                .model(ModelCard::new("m"))
+                .build(),
+        );
+        worker.set_status(WorkerStatus::Ready);
+        let id = registry.register(Arc::clone(&worker)).unwrap();
+        polled(&monitor, &worker, answer_of(limit + 2, 5));
+        registry.transition_status(&id, WorkerStatus::NotReady);
+        monitor.evict_worker_loads(&worker);
+        monitor.flush_pending_evictions();
     });
-    assert_eq!(asked.into_inner(), (0..limit).chain([limit + 2]).collect());
+    assert!(
+        running_series_of(&rendered, limit + 2).ends_with(" -1"),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("dp_rank=\"0\""), "{rendered}");
 }
 
 /// A poll's series and its rows go out under one hold of the lock of the
@@ -4669,9 +4697,11 @@ async fn a_far_rank_has_its_own_sentinel_and_no_rank_between() {
         for rank in [0, 63] {
             monitor.apply_pushed_load(&worker, rank, &pushed(7), Instant::now());
         }
+        monitor.flush_pushed();
         registry.transition_status(&id, WorkerStatus::NotReady);
 
         monitor.evict_worker_loads(&worker);
+        monitor.flush_pending_evictions();
     });
     assert!(
         running_series_of(&rendered, 63).ends_with(" -1"),

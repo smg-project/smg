@@ -1817,123 +1817,89 @@ impl Metrics {
         STRING_INTERNER.remove(worker_url);
     }
 
-    /// Sentinel-out one rank's `smg_engine_*` series at a worker's URL: the
-    /// six load gauges under each of `models`, which carry the worker, the
-    /// model and the rank, and the four pair gauges under every role
-    /// (prefill/decode/null), which carry the worker, the engine's role
-    /// and the rank, and no model. The collector sets them for a worker
-    /// whose load feed ended while its URL stays registered: its status
-    /// left `Ready`, or a same-URL replacement took its place (see
-    /// `WorkerMonitor::clear_series`). The worker series store keeps those
-    /// series, so the last load would read as live. Each gauge is set to
-    /// -1, an impossible value for gauges whose 0 is meaningful. A removed
-    /// worker needs no sentinel: the store drops every `worker`-labelled
-    /// series with the registration ([`Self::remove_worker_metrics`]) and
-    /// no-ops the writes that follow, this one included.
-    ///
-    /// A series a live writer writes is left. The writer asks `live`,
-    /// series by series: does a live writer at the URL hold an entry of
-    /// this rank that passes the series' test, under a model's label for
-    /// the load gauges and under any (`None`) for the pair gauges? A load
-    /// series carries its model's label, and two models share one past
-    /// the label cap ([`intern_model_label`]). The tests are
-    /// [`Self::record_engine_rank_load`]'s own conditions: any entry of a
-    /// writer registered in the same role for the five core gauges, one
-    /// that carries the capacity for the capacity gauge, one that reports
-    /// the role and carries the figure for a pair gauge. A load series
-    /// carries its worker's registered role, so `role` is the ended
-    /// worker's and the test of a live writer's entry is told that
-    /// writer's ([`LoadTest`]): a successor registered in another role
-    /// writes other series and keeps no sentinel from these. The collector
-    /// answers over every entry of the rank its live writers hold: a
-    /// rollup's row names a rank once a downstream worker, and a poll
-    /// writes each. The label sets must
-    /// match that writer's exactly, or a fresh series is created instead
-    /// of overwriting the live one. One call a rank: no rank between two
-    /// is written, and the rank's label is built once.
-    pub(crate) fn remove_engine_rank_metrics(
+    /// Set one rank's core `smg_engine_*` gauges (and `smg_engine_kv_capacity_tokens`
+    /// when `capacity` is true) to `-1.0` under the interned `model` label and
+    /// registered `role`. For a removed worker, `WorkerSeries::retire` has
+    /// already dropped its series and turns these writes into no-ops.
+    pub(crate) fn clear_engine_rank_gauges(
         worker_url: &str,
-        models: &[String],
+        model: &Arc<str>,
         dp_rank: i32,
         role: &'static str,
-        live: impl Fn(Option<&str>, &LoadTest<'_>) -> bool,
+        core: bool,
+        capacity: bool,
     ) {
         let worker = intern_string(worker_url);
         let dp_rank = rank_label(dp_rank);
-        for model_id in models {
-            let model = intern_model_label(model_id);
-            let core = live(Some(&model), &|_, writer| writer == role);
-            let capacity = live(Some(&model), &|load, writer| {
-                writer == role && load.max_total_num_tokens > 0
-            });
-            if core && capacity {
-                continue;
-            }
-            for (name, written) in [
-                ("smg_engine_running_requests", core),
-                ("smg_engine_waiting_requests", core),
-                ("smg_engine_token_usage", core),
-                ("smg_engine_gen_throughput", core),
-                ("smg_engine_cache_hit_rate", core),
-                ("smg_engine_kv_capacity_tokens", capacity),
+        if core {
+            for name in [
+                "smg_engine_running_requests",
+                "smg_engine_waiting_requests",
+                "smg_engine_token_usage",
+                "smg_engine_gen_throughput",
+                "smg_engine_cache_hit_rate",
             ] {
-                if !written {
-                    gauge!(
-                        name,
-                        "worker" => Arc::clone(&worker),
-                        "model" => Arc::clone(&model),
-                        "dp_rank" => Arc::clone(&dp_rank),
-                        "role" => role,
-                    )
-                    .set(-1.0);
-                }
+                gauge!(
+                    name,
+                    "worker" => Arc::clone(&worker),
+                    "model" => Arc::clone(model),
+                    "dp_rank" => Arc::clone(&dp_rank),
+                    "role" => role,
+                )
+                .set(-1.0);
             }
         }
-        for role in ["prefill", "decode", "null"] {
-            let carries = |figure: fn(&crate::worker::SchedulerLoadSnapshot) -> bool| {
-                live(None, &|load, _writer| {
-                    load.disagg_mode.as_deref() == Some(role) && figure(load)
-                })
-            };
-            for (name, written) in [
-                (
-                    "smg_engine_pd_kv_transfer_latency_ms",
-                    carries(|load| load.kv_transfer_latency_ms.is_some()),
-                ),
-                (
-                    "smg_engine_pd_kv_transfer_speed_gb_s",
-                    carries(|load| load.kv_transfer_speed_gb_s.is_some()),
-                ),
-                (
-                    "smg_engine_pd_prefill_queue_reqs",
-                    carries(|load| load.prefill_queue_reqs.is_some()),
-                ),
-                (
-                    "smg_engine_pd_decode_queue_reqs",
-                    carries(|load| load.decode_queue_reqs.is_some()),
-                ),
-            ] {
-                if !written {
-                    gauge!(
-                        name,
-                        "worker" => Arc::clone(&worker),
-                        "role" => role,
-                        "dp_rank" => Arc::clone(&dp_rank),
-                    )
-                    .set(-1.0);
-                }
+        if capacity {
+            gauge!(
+                "smg_engine_kv_capacity_tokens",
+                "worker" => worker,
+                "model" => Arc::clone(model),
+                "dp_rank" => dp_rank,
+                "role" => role,
+            )
+            .set(-1.0);
+        }
+    }
+
+    /// Set the `smg_engine_pd_*` gauges selected by `mask` ([`engine_pd_mask`])
+    /// to `-1.0` under `(worker_url, role, dp_rank)`.
+    pub(crate) fn clear_engine_pd_gauges(
+        worker_url: &str,
+        role: &Arc<str>,
+        dp_rank: i32,
+        mask: u8,
+    ) {
+        let worker = intern_string(worker_url);
+        let dp_rank = rank_label(dp_rank);
+        for (bit, name) in [
+            "smg_engine_pd_kv_transfer_latency_ms",
+            "smg_engine_pd_kv_transfer_speed_gb_s",
+            "smg_engine_pd_prefill_queue_reqs",
+            "smg_engine_pd_decode_queue_reqs",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if mask & (1 << bit) != 0 {
+                gauge!(
+                    name,
+                    "worker" => Arc::clone(&worker),
+                    "role" => Arc::clone(role),
+                    "dp_rank" => Arc::clone(&dp_rank),
+                )
+                .set(-1.0);
             }
         }
     }
 }
 
-/// A test of one entry of a load, for the sentinel's guard
-/// ([`Metrics::remove_engine_rank_metrics`]): whether the entry carries
-/// the figure of the series in question. The second argument is the
-/// registered role of the live writer that holds the entry
-/// ([`registered_engine_role`]), the role that writer's load series carry.
-pub(crate) type LoadTest<'t> =
-    dyn Fn(&crate::worker::SchedulerLoadSnapshot, &'static str) -> bool + 't;
+/// Bitmask of the optional `smg_engine_pd_*` figures carried by `load`.
+pub(crate) fn engine_pd_mask(load: &crate::worker::SchedulerLoadSnapshot) -> u8 {
+    u8::from(load.kv_transfer_latency_ms.is_some())
+        | (u8::from(load.kv_transfer_speed_gb_s.is_some()) << 1)
+        | (u8::from(load.prefill_queue_reqs.is_some()) << 2)
+        | (u8::from(load.decode_queue_reqs.is_some()) << 3)
+}
 
 /// The `role` label of a worker's engine load series: the type the worker is
 /// registered under. `prefill` and `decode` for the two sides of a

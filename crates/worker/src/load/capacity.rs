@@ -615,7 +615,7 @@ mod tests {
                 ..Default::default()
             };
             let report = LoadOutcome::report(Arc::new(record));
-            let _ = state.publish(vec![(Arc::clone(&worker), report)]);
+            state.publish(vec![(Arc::clone(&worker), report)]);
             let told = timeout(Duration::from_secs(2), rx.changed()).await;
             assert!(told.is_ok(), "no recompute after a record stated {window}");
             assert_eq!(i32::from(*rx.borrow_and_update()), window);

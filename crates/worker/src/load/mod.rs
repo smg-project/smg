@@ -6,6 +6,7 @@
 
 pub mod capacity;
 pub mod counts;
+mod gauges;
 pub mod inflight;
 pub mod metrics_aggregator;
 pub mod monitor;
