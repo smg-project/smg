@@ -32,8 +32,10 @@ use crate::{
 /// The record of the lease a pick asks on `side`: a credit on its first target, dated on the
 /// engine's clock at the decision's first read, with its dispatch span; the store mints its id.
 /// It keeps the pick's word of its first target ([`Pick::overlap`]) where the document's count of
-/// sends credits a send's remainder, as under a host that holds its decisions. Else it keeps
-/// none: the dispatch is lent the whole pick, also behind a later document that credits.
+/// sends credits a send's remainder or tracks active prefill windows (which also surfaces the
+/// held share to `OutWord`/`sent_on_file` when an admission preempts, matching the in-process
+/// host). Else it keeps none: the dispatch is lent the whole pick, also behind a later document
+/// that credits.
 #[inline(always)]
 fn record_of(
     front: Loaded<'_, '_>,

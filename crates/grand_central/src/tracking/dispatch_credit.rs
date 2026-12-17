@@ -209,6 +209,10 @@ impl DispatchCredit {
     #[inline]
     pub(crate) fn enable_prefill_window(&self) {
         self.tracks_prefill.store(true, Ordering::Relaxed);
+        #[cfg(feature = "in-process")]
+        if let Some(leader) = self.follows.get() {
+            leader.enable_prefill_window();
+        }
     }
 
     /// Whether a `least-load` stage reads active prefill windows from this count.
@@ -259,6 +263,9 @@ impl DispatchCredit {
         debug_assert!(self.credits.tally.load().is_empty(), "no word yet");
         let set = self.follows.set(Arc::clone(leader));
         debug_assert!(set.is_ok(), "a count follows one count");
+        if self.tracks_prefill() {
+            leader.enable_prefill_window();
+        }
     }
 
     /// The count whose entries this one reads and writes: the count it

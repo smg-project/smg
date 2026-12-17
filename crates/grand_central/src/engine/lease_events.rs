@@ -61,7 +61,8 @@ pub(crate) fn stages_hear(decision: &Decision, side: Side) -> bool {
 /// share ([`Pick::share_at`](super::decision::Pick::share_at)) of the size
 /// `lease` states ([`Lease::prompt_size`]). Zero for a dispatch to any
 /// target but the pick's first, or where no share or no size is stated.
-/// Only a count of sends that credits a send's remainder reads it.
+/// Only a count of sends that credits a send's remainder or tracks active
+/// prefill windows reads it.
 fn holding(decision: &Decision, lease: &Lease) -> u32 {
     held_at(decision, lease, usize::from(lease.target_index))
 }

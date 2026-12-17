@@ -178,9 +178,8 @@ impl ProvisionalPrefills {
             .map(|&(_, start, dur)| Self::effective_until(start, dur, ttl_micros))
             .max()
             .unwrap_or(0);
-        if entries.is_empty() {
-            map.remove(&rank);
-        }
+        // Keep the emptied Vec in the map so subsequent reserve/retire cycles
+        // stay allocation-free after warm-up; `forget` reaps departed ranks.
         if let Some(row) = tally.load().get(&rank) {
             row.set_provisional_prefill(max_until);
         }
@@ -583,15 +582,15 @@ impl Credits {
                     .chain(later.filter_map(|tally| tally.get(rank)))
                     .map(Arc::as_ref)
                     .collect();
-                let prefill_states: Vec<(u64, u64)> =
-                    rows.iter().map(|row| row.prefill_state()).collect();
+                let helds: Vec<HeldSends> = rows.into_iter().map(|row| row.held_sends()).collect();
+                let longest_idx = Self::longest_read_index(&helds);
                 let copy = RankCredit::default();
                 // The ended sends of the row read go with its sends.
-                copy.hold(&Self::longest_read(
-                    rows.into_iter().map(|row| row.held_sends()),
-                ));
-                for (raw_done, latest_start) in prefill_states {
-                    copy.restore_prefill(raw_done, latest_start, dst_ttl_micros);
+                if let Some(longest) = helds.get(longest_idx) {
+                    copy.hold(longest);
+                }
+                for (idx, held) in helds.iter().enumerate() {
+                    copy.restore_prefill_from(held, dst_ttl_micros, idx != longest_idx);
                 }
                 next.insert(*rank, Arc::new(copy));
             }
@@ -740,22 +739,28 @@ impl Credits {
     /// the instant its last release counted through, or its worker's
     /// note. The copy stands behind it, so the end of a send that a
     /// report let go takes nothing of the copy either.
-    pub(super) fn longest_read(reads: impl Iterator<Item = HeldSends>) -> HeldSends {
-        let counted = |(folds, lanes, _): &HeldSends| {
+    pub(super) fn longest_read_index(reads: &[HeldSends]) -> usize {
+        let counted = |(folds, lanes, _, _): &HeldSends| {
             let singles: usize = lanes.iter().map(Vec::len).sum();
             folds.sends() as usize + singles
         };
-        let since = |(_, _, [(_, since), _]): &HeldSends| *since;
-        let longest = reads.reduce(|longest, read| {
-            let (most, more) = (counted(&longest), counted(&read));
-            let later = more == 0 && most == 0 && since(&read) > since(&longest);
+        let since = |(_, _, [(_, since), _], _): &HeldSends| *since;
+        let mut best = 0usize;
+        for (idx, read) in reads.iter().enumerate().skip(1) {
+            let (most, more) = (counted(&reads[best]), counted(read));
+            let later = more == 0 && most == 0 && since(read) > since(&reads[best]);
             if more > most || later {
-                read
-            } else {
-                longest
+                best = idx;
             }
-        });
-        longest.unwrap_or_default()
+        }
+        best
+    }
+
+    #[cfg(test)]
+    pub(super) fn longest_read(reads: impl Iterator<Item = HeldSends>) -> HeldSends {
+        let reads: Vec<HeldSends> = reads.collect();
+        let best = Self::longest_read_index(&reads);
+        reads.into_iter().nth(best).unwrap_or_default()
     }
 
     /// Credits the rank a dispatch landed on and always returns it. `credit` gets

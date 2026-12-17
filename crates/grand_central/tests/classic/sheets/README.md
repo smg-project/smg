@@ -688,10 +688,14 @@ fails once the reason no longer holds.
   evenly again (`a-worker-away-at-a-registration-is-listed-no-longer`). The other 22 rows replay. The replay
   reports a `join` to the engine as a host in process reports a registration, and an `unserve` as the model that
   left the worker's id.
-- `cache_aware.json`: none. All 59 rows replay. Under the uncached credit the crate still counts a send by what its
-  worker holds of the prompt after a spill too (`tests/unit/tracking/dispatch_credit/uncached.rs` pins that rule);
-  `events-under-the-uncached-credit-a-spill-is-booked-the-whole-prompt` now agrees with the classic sheet because the
-  active prefill window on worker 1 outweighs worker 2's higher reported load 1 ms after dispatch.
+- `cache_aware.json`: one row is decided apart, and the replay names it with the outcome the crate gives. The crate
+  prices a worker's active prefill window, which the classic sheet does not: worker 1's uncached 512-token prefill
+  outweighs worker 0's full cache hit, which opens no window, so the third pick goes to worker 0
+  (`events-under-the-uncached-credit-a-booking-is-never-under-the-mean-prefill`). The other 58 rows replay.
+  `events-under-the-uncached-credit-a-spill-is-booked-the-whole-prompt` agrees with the classic sheet because the
+  active prefill window on worker 1 outweighs worker 2's higher reported load 1 ms after dispatch; under the
+  uncached credit the crate still counts a send by what its worker holds of the prompt after a spill too
+  (`tests/unit/tracking/dispatch_credit/uncached.rs` pins that rule).
 - `sticky_override.json`: none. All 22 rows replay. The six rows with a request that carries no key replay a
   second time through the one call of a host in process, over worker objects. The round robin row is held to
   its recorded turns from the row's own first pick: a rotation starts where its policy first sights its list.

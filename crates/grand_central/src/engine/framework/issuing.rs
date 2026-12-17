@@ -203,9 +203,10 @@ impl Engine {
     /// worker holds by that decision's statement, and none where it
     /// states none ([`Stated::holding`]). A tally whose profile credits a
     /// send's remainder counts the send less those
-    /// ([`DispatchCredit::dispatched_holding_capped`]). The word is asked once,
-    /// and only by an engine that holds such a tally: under any other
-    /// document no instruction of it runs. So is the word of a part the
+    /// ([`DispatchCredit::dispatched_holding_capped`]), and one that tracks
+    /// active prefill windows sizes the uncached remainder from it. The word is
+    /// asked once, and only by an engine that holds such a tally: under any
+    /// other document no instruction of it runs. So is the word of a part the
     /// send's request booked on an admission's load limits
     /// (`Stated::booked`): a document that turns an admission on asks
     /// it, and no other.

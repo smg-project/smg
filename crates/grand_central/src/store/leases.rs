@@ -138,8 +138,9 @@ impl PickRecord {
 
     /// This record with what its pick stated of its first target ([`Pick::overlap`]). A
     /// controller hands it where the spec it decided under has a send count that credits a send's
-    /// remainder, which reads it (`Sides::stating`). Under any other spec the record keeps none,
-    /// and so does a pair's decode side: a pick states nothing of a decode.
+    /// remainder or tracks active prefill windows, which reads it (`Sides::stating`). Under any
+    /// other spec the record keeps none, and so does a pair's decode side: a pick states nothing
+    /// of a decode.
     #[cfg(feature = "controller")]
     #[must_use]
     pub(crate) fn stating(mut self, stated: Overlap) -> Self {
@@ -679,10 +680,11 @@ impl Sides {
     }
 
     /// The pick of no target and no trace carrying the record's statement (`PickRecord::stating`)
-    /// to a send count that credits a send's remainder: at a single's or a prefill's dispatch,
-    /// which counts the send less what its worker holds (`lease_events::holding`), and at a
-    /// single's end after that dispatch, which gives it back. `None`, and the usual pick is lent,
-    /// for an end with no dispatch ahead, no statement or a miss, or an `untold` side.
+    /// to a send count that credits a send's remainder or tracks active prefill windows: at a
+    /// single's or a prefill's dispatch, which reads what its worker holds
+    /// (`lease_events::holding`), and at a single's end after that dispatch, which gives it back.
+    /// `None`, and the usual pick is lent, for an end with no dispatch ahead, no statement or a
+    /// miss, or an `untold` side.
     #[inline]
     fn stating(&self, said: Said) -> Option<Decision> {
         let stated = self.record.picked.stated;

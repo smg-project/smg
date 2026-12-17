@@ -1665,4 +1665,42 @@ fn a_prefill_window_retires_provisional_on_release_and_clamps_wire_dispatch_skew
         done <= receipt_us + MAX_PREFILL_WINDOW_MICROS,
         "wire u32::MAX skew must be clamped to controller receipt time (done={done}, receipt={receipt_us})"
     );
+
+    // 3. A dispatch redirected outside the pick (`target_index` past picked targets)
+    // skips `with_held_single`'s closure, yet must still retire target 0's provisional
+    // prefill reservation immediately instead of leaving it active until expiry.
+    let mut redirected = lease(A, 3, t0);
+    redirected.lease.generation = 1;
+    redirected.lease.issued_micros = now_us;
+    redirected.lease.tokens = 8_192;
+    redirected.target = w0;
+    let mut w0_targets = Targets::new();
+    w0_targets.push(Target {
+        id: w0,
+        dp_rank: 0,
+        ..Target::default()
+    });
+    redirected.picked = PickRecord::of(&w0_targets);
+    store.issue(redirected).expect("redirected lease");
+    store.with_snapshot(|world| {
+        world
+            .spec()
+            .engine()
+            .prefill_reserved((w0, 0), 3, now_us, 8_192, 0, || true);
+    });
+    assert!(
+        prefill_done(w0) > now_us,
+        "provisional prefill should be visible before out-of-pick dispatch"
+    );
+    let outside = proto::Dispatched {
+        target_index: 5,
+        ..a_dispatched(3)
+    };
+    dispatched(&store, &hand, &outside, t0 + Duration::from_millis(1))
+        .expect("out-of-pick dispatch reads");
+    assert_eq!(
+        prefill_done(w0),
+        0,
+        "out-of-pick dispatch must immediately retire target 0's provisional prefill"
+    );
 }

@@ -65,3 +65,46 @@ fn a_singles_send_is_read_as_a_singles_under_any_side() {
         assert_eq!(sent, (Side::Single, Some((4_096, 3_072))), "{side:?}");
     }
 }
+
+/// A panicking lifecycle callback must still retire the lease's provisional
+/// prefill reservation via [`RetirePrefill`]'s drop guard.
+#[test]
+fn retire_prefill_guard_runs_on_unwind() {
+    use crate::{
+        document::{AppliedSpec, PolicySpec},
+        engine::view::{Candidate, LoadRow},
+        stages::StageRegistry,
+        tracking::dispatch_credit::ReportedSends,
+    };
+
+    let document = PolicySpec::preset("least_load").expect("least_load preset");
+    let digest = document.digest().expect("digest");
+    let applied = AppliedSpec::validate_digested(&document, digest, &StageRegistry::builtin(), &[])
+        .expect("applied spec");
+    let engine = applied.engine();
+    let rank = (WorkerId(7), 0);
+    engine.prefill_reserved(rank, 42, 1_000_000, 8_192, 0, || true);
+    let read_prefill = || {
+        let row = Candidate {
+            id: WorkerId(7),
+            load: Some(LoadRow::default()),
+            ..Candidate::default()
+        };
+        engine.sent_credits[0]
+            .reads_unlimited()
+            .rows()
+            .reported_with_prefill(&row)
+            .1
+    };
+    assert!(read_prefill() > 1_000_000);
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        let _guard = RetirePrefill(engine, rank, 42);
+        panic!("simulated release callback panic");
+    }));
+    assert!(unwound.is_err());
+    assert_eq!(
+        read_prefill(),
+        0,
+        "RetirePrefill drop guard must retire provisional prefill even when a callback unwinds"
+    );
+}

@@ -149,15 +149,12 @@ fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(Worke
         let outs = booked && hearers.sends.puts_out();
         let _out = outs.then(|| OutWord(world, found, said));
         let _ends = ends.then(|| Unbooks(world, lease, pools, settles));
+        let _retire = (!found.record.untold)
+            .then(|| found.record.target_at(0))
+            .flatten()
+            .map(|first| RetirePrefill(hearers.sends, first, found.record.lease.id.0));
         found.with_held_single(said, |held| {
             lease_events::single(&hearers, held, said);
-            if !found.record.untold {
-                if let Some(first) = found.record.target_at(0) {
-                    hearers
-                        .sends
-                        .prefill_retired(first, found.record.lease.id.0);
-                }
-            }
         });
         return;
     }
@@ -169,22 +166,32 @@ fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(Worke
     let outs = booked && hearers.sends.puts_out();
     let _out = outs.then(|| OutWord(world, found, said));
     let _ends = (booked || trues).then(|| PairEnds(world, found, said));
+    let retires_prefill = match said {
+        Said::Dispatched(dispatch, _) => dispatch.side != Side::Decode,
+        Said::Completed(outcome) => outcome.side != Side::Decode,
+        Said::Released(side, _) => matches!(side, None | Some(Side::Prefill)),
+    };
+    let _retire = (retires_prefill && !found.record.untold)
+        .then(|| found.record.target_at(0))
+        .flatten()
+        .map(|first| RetirePrefill(hearers.sends, first, found.record.lease.id.0));
     let micros = |at| world.micros(at);
     found.with_held_pair(said, |held, said| {
         lease_events::pair(&hearers, held, said, micros);
-        let retires_prefill = match said {
-            Said::Dispatched(dispatch, _) => dispatch.side != Side::Decode,
-            Said::Completed(outcome) => outcome.side != Side::Decode,
-            Said::Released(side, _) => matches!(side, None | Some(Side::Prefill)),
-        };
-        if retires_prefill && !found.record.untold {
-            if let Some(first) = found.record.target_at(0) {
-                hearers
-                    .sends
-                    .prefill_retired(first, found.record.lease.id.0);
-            }
-        }
     });
+}
+
+/// Retires the provisional prefill reservation for a lease's first target at
+/// drop: runs behind `lease_events::{single,pair}` (so a committed prefill
+/// window is booked before the provisional reservation leaves) and still runs
+/// when a dispatch is redirected outside the pick or a stage callback unwinds.
+struct RetirePrefill<'a>(&'a Engine, (WorkerId, u16), u64);
+
+impl Drop for RetirePrefill<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.prefill_retired(self.1, self.2);
+    }
 }
 
 /// Ends at its drop the booking of a lease whose request booked its part on an admission's load

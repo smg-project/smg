@@ -61,9 +61,16 @@ impl RankCredit {
 
 /// A read of a row that holds `folds` and, in its first lane, `sends`.
 fn read_of(folds: Folds, sends: Vec<(u64, SendSize)>) -> HeldSends {
-    let mut lanes: [Vec<(u64, SendSize)>; DISPATCH_LANES] = Default::default();
-    lanes[0] = sends;
-    (folds, lanes, Default::default())
+    let mut lanes: [Vec<LaneDispatch>; DISPATCH_LANES] = Default::default();
+    lanes[0] = sends
+        .into_iter()
+        .map(|(at_micros, size)| LaneDispatch {
+            at_micros,
+            size,
+            prefill_raw_dur: 0,
+        })
+        .collect();
+    (folds, lanes, Default::default(), PrefillFrontier::default())
 }
 
 /// A lane's dispatches are held by instant and let go through one: one
@@ -74,22 +81,29 @@ fn a_lanes_dispatches_are_held_by_instant_and_let_go_through_one() {
     let mut dispatches = Dispatches::default();
     assert_eq!(dispatches.oldest(), None);
     // The first held is the oldest. A later one is not.
-    dispatches.hold(20, SendSize::stated(2));
-    dispatches.hold(30, SendSize::stated(3));
+    dispatches.hold(20, SendSize::stated(2), 0);
+    dispatches.hold(30, SendSize::stated(3), 0);
     assert_eq!(dispatches.oldest(), Some(20));
-    dispatches.hold(10, SendSize::stated(1));
-    dispatches.hold(25, SendSize::stated(4));
-    dispatches.hold(20, SendSize::stated(5));
+    dispatches.hold(10, SendSize::stated(1), 0);
+    dispatches.hold(25, SendSize::stated(4), 0);
+    dispatches.hold(20, SendSize::stated(5), 0);
     assert_eq!((dispatches.oldest(), dispatches.len()), (Some(10), 5));
     // The oldest stays while the instant is before it and goes at its
     // own instant. The next stays one microsecond short of its own.
     assert_eq!(dispatches.let_go(9), None);
-    assert_eq!(dispatches.let_go(10), Some((10, SendSize::stated(1))));
+    assert_eq!(
+        dispatches.let_go(10),
+        Some(LaneDispatch {
+            at_micros: 10,
+            size: SendSize::stated(1),
+            prefill_raw_dur: 0,
+        })
+    );
     assert_eq!(dispatches.let_go(19), None);
     assert_eq!(dispatches.oldest(), Some(20));
     // Oldest first, and of one instant the earlier held first.
     let gone: Vec<(u64, u32)> = std::iter::from_fn(|| dispatches.let_go(u64::MAX))
-        .map(|(at, size)| (at, size.tokens()))
+        .map(|entry| (entry.at_micros, entry.size.tokens()))
         .collect();
     assert_eq!(gone, [(20, 2), (20, 5), (25, 4), (30, 3)]);
     assert_eq!((dispatches.oldest(), dispatches.len()), (None, 0));
@@ -201,8 +215,8 @@ fn a_read_between_a_releases_writes_counts_no_more_unsized_dispatches_than_dispa
     let mut gone = 0;
     let mut held_lanes = row.lock_lanes();
     for dispatches in &mut held_lanes {
-        while let Some((_, size)) = dispatches.let_go(u64::from(HELD)) {
-            let unpriced = row.unprice(size);
+        while let Some(entry) = dispatches.let_go(u64::from(HELD)) {
+            let unpriced = row.unprice(entry.size);
             // An instant ahead of every dispatch releases none.
             let read = row.sent_through(0);
             assert_eq!(
@@ -238,8 +252,8 @@ fn a_read_between_a_releases_writes_adds_no_estimate_of_a_dispatch_let_go() {
     let mut gone = 0;
     let mut held_lanes = row.lock_lanes();
     for dispatches in &mut held_lanes {
-        while let Some((_, size)) = dispatches.let_go(u64::from(HELD)) {
-            let unpriced = row.unprice(size);
+        while let Some(entry) = dispatches.let_go(u64::from(HELD)) {
+            let unpriced = row.unprice(entry.size);
             let read = row.counts_through(0);
             let counts = DispatchCounts {
                 requests: HELD - gone,
@@ -347,7 +361,8 @@ fn a_copy_holds_each_dispatch_in_the_lane_it_stood_in() {
     for at in [91_300, 91_305] {
         row.record(at, SendSize::stated(317));
     }
-    let instants = |read: &[(u64, SendSize)]| read.iter().map(|&(at, _)| at).collect::<Vec<_>>();
+    let instants =
+        |read: &[LaneDispatch]| read.iter().map(|entry| entry.at_micros).collect::<Vec<_>>();
     let read = row.held_sends();
     assert_eq!(instants(&read.1[0]), [91_310, 91_320, 91_330]);
     assert_eq!(instants(&read.1[1]), [91_300, 91_305]);
@@ -1311,7 +1326,13 @@ fn a_copy_of_a_row_whose_count_ran_past_its_width_is_read_behind_a_settle() {
     const EVERY: u64 = 1 << REQUEST_BITS;
     const HELD: u64 = 57_344;
     let worker = WorkerId(7);
-    let sends: Vec<_> = (1..=EVERY).map(|at| (at, SendSize::estimated(3))).collect();
+    let sends: Vec<_> = (1..=EVERY)
+        .map(|at_micros| LaneDispatch {
+            at_micros,
+            size: SendSize::estimated(3),
+            prefill_raw_dur: 0,
+        })
+        .collect();
     for spread in [true, false] {
         let standing = Credits::default();
         let row = standing.entry((worker, 0)).expect("the rank's entry");
@@ -1397,7 +1418,13 @@ fn a_settle_at_the_far_bound_lets_go_in_one_exact_step_past_the_counts_width() {
             _ if at > every - UNSIZED_KEPT => SendSize::estimated(5),
             _ => SendSize::stated(1),
         };
-        let sends: Vec<_> = (1..=every).map(|at| (at, size(at))).collect();
+        let sends: Vec<_> = (1..=every)
+            .map(|at_micros| LaneDispatch {
+                at_micros,
+                size: size(at_micros),
+                prefill_raw_dur: 0,
+            })
+            .collect();
         let standing = Credits::default();
         let row = standing.entry((worker, 0)).expect("the rank's entry");
         for (run, sends) in sends.chunks(RANK_CREDIT_KEPT as usize).enumerate() {
@@ -1432,7 +1459,13 @@ fn a_settle_at_the_far_bound_lets_go_in_one_exact_step_past_the_counts_width() {
 #[test]
 fn a_read_beside_a_settle_at_the_far_bound_finds_one_end_of_its_step() {
     const EVERY: u64 = 49_152 + 147_456 + RANK_CREDIT_KEPT;
-    let sends: Vec<_> = (1..=EVERY).map(|at| (at, SendSize::stated(1))).collect();
+    let sends: Vec<_> = (1..=EVERY)
+        .map(|at_micros| LaneDispatch {
+            at_micros,
+            size: SendSize::stated(1),
+            prefill_raw_dur: 0,
+        })
+        .collect();
     for _ in 0..4 {
         let row = RankCredit::default();
         for (run, sends) in sends.chunks(RANK_CREDIT_KEPT as usize).enumerate() {

@@ -1764,17 +1764,141 @@ fn sent_ttl_ms_caps_prefill_window_and_copy_fullest_preserves_committed_prefill(
         "reloaded tally via copy_fullest must preserve active prefill window: {scores:?}"
     );
 
+    // Reloading to a shorter sent_ttl_ms=17 must expire the copied window at +40 ms.
+    // Give both workers equal reported load so a stale un-recomputed deadline
+    // would still penalize worker 0 below worker 1.
+    let mut equal_pool = [candidate(0, 3), candidate(1, 3)];
+    for row in &mut equal_pool {
+        row.role = Role::Single;
+        row.load_sampled_at_micros = 1_010_000;
+        row.load = Some(report(3, 0));
+    }
     let shorter = Arc::new(DispatchCredit::new(SentSettings {
         ttl_ms: Some(17),
         ..SentSettings::default()
     }));
     let shorter_ll = LeastLoad::of_profile(0.0, 1024, 2000.0, Arc::clone(&shorter));
     shorter.copy_fullest(&[src]);
+    // At +10 ms (inside the 17 ms destination TTL), worker 0 is still penalized.
+    shorter_ll.score(
+        &RequestFacts {
+            now_micros: 1_010_000,
+            ..RequestFacts::default()
+        },
+        &equal_pool,
+        &kept(2),
+        &mut scores,
+    );
+    assert!(
+        scores[1] > scores[0],
+        "reloaded sent_ttl_ms=17 must still penalize worker 0 at +10 ms: {scores:?}"
+    );
     // At +40 ms (past the destination's 17 ms TTL, well inside the 140 ms source window),
-    // the copied prefill window must have expired.
+    // the copied prefill window must have expired so equal workers tie.
     shorter_ll.score(
         &RequestFacts {
             now_micros: 1_040_000,
+            ..RequestFacts::default()
+        },
+        &equal_pool,
+        &kept(2),
+        &mut scores,
+    );
+    assert!(
+        (scores[0] - scores[1]).abs() < 1e-6,
+        "reloading to a shorter sent_ttl_ms=17 must expire the copied window at +40 ms (expected tie): {scores:?}"
+    );
+
+    // Preserving per-send (start, raw_dur) pairs across reload: with a 200 ms TTL,
+    // a 65,536-token send at t=0 followed 100 ms later by a 1,024-token send
+    // expires at +205 ms (max(0+200, 100+105)), NOT +300 ms (100+200).
+    let paired_src = Arc::new(DispatchCredit::new(SentSettings {
+        ttl_ms: Some(200),
+        report_delay_ms: Some(50),
+        ..SentSettings::default()
+    }));
+    let _paired_src_ll = LeastLoad::of_profile(0.0, 1024, 2000.0, Arc::clone(&paired_src));
+    let huge_lease = Lease {
+        issued_micros: 1_000_000,
+        tokens: 65_536,
+        ..Lease::default()
+    };
+    let small_lease = Lease {
+        issued_micros: 1_100_000,
+        tokens: 1_024,
+        ..Lease::default()
+    };
+    paired_src.dispatched(
+        &huge_lease,
+        &target_of(&equal_pool[0]),
+        Side::Single,
+        0,
+        || true,
+    );
+    paired_src.dispatched(
+        &small_lease,
+        &target_of(&equal_pool[0]),
+        Side::Single,
+        0,
+        || true,
+    );
+    let paired_dst = Arc::new(DispatchCredit::new(SentSettings {
+        ttl_ms: Some(200),
+        report_delay_ms: Some(60),
+        ..SentSettings::default()
+    }));
+    let paired_dst_ll = LeastLoad::of_profile(0.0, 1024, 2000.0, Arc::clone(&paired_dst));
+    paired_dst.copy_fullest(&[paired_src]);
+    // Sample reports past both dispatches so only prefill_done could separate the equal workers.
+    for row in &mut equal_pool {
+        row.load_sampled_at_micros = 1_200_000;
+    }
+    paired_dst_ll.score(
+        &RequestFacts {
+            now_micros: 1_220_000,
+            ..RequestFacts::default()
+        },
+        &equal_pool,
+        &kept(2),
+        &mut scores,
+    );
+    assert!(
+        (scores[0] - scores[1]).abs() < 1e-6,
+        "reload must not mix earlier send raw completion with later send start (+220 ms must be expired): {scores:?}"
+    );
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn following_a_non_prefill_tally_propagates_prefill_tracking_to_leader() {
+    let leader = Arc::new(DispatchCredit::new(SentSettings::default()));
+    assert!(!leader.tracks_prefill());
+    let follower = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let ll = LeastLoad::of_profile(0.0, 1024, 2000.0, Arc::clone(&follower));
+    assert!(follower.tracks_prefill());
+    follower.follow(&leader);
+    assert!(
+        leader.tracks_prefill(),
+        "following a non-prefill tally from least-load must enable prefill tracking on the leader"
+    );
+
+    let mut pool = [candidate(0, 3), candidate(1, 3)];
+    for row in &mut pool {
+        row.role = Role::Single;
+        row.load_sampled_at_micros = 1_010_000;
+        row.load = Some(report(3, 0));
+    }
+    let lease = Lease {
+        issued_micros: 1_000_000,
+        tokens: 4_096,
+        ..Lease::default()
+    };
+    // Dispatches recorded on the installed leader must now book prefill windows visible to `ll`.
+    leader.dispatched(&lease, &target_of(&pool[0]), Side::Single, 0, || true);
+    let mut scores = [0.0f32; 2];
+    ll.score(
+        &RequestFacts {
+            now_micros: 1_015_000,
             ..RequestFacts::default()
         },
         &pool,
@@ -1782,8 +1906,8 @@ fn sent_ttl_ms_caps_prefill_window_and_copy_fullest_preserves_committed_prefill(
         &mut scores,
     );
     assert!(
-        scores[0] > scores[1],
-        "reloading to a shorter sent_ttl_ms=17 must expire the copied window at +40 ms: {scores:?}"
+        scores[1] > scores[0],
+        "prefill booked on followed leader must steer least-load away from worker 0: {scores:?}"
     );
 }
 
@@ -1814,7 +1938,15 @@ fn provisional_prefill_steers_before_dispatch_and_retires_per_lease() {
         "provisional reservation must steer away before dispatch arrives: {scores:?}"
     );
 
-    // Reloading to a shorter sent_ttl_ms=17 must also cap copied provisional windows.
+    // Reloading to a shorter sent_ttl_ms=17 must cap copied provisional windows
+    // (latest start 1_005_000 + 17_000 = 1_022_000). Use equal-load workers so
+    // an un-recomputed 140 ms window would still penalize worker 0 at +25 ms.
+    let mut equal_pool = [candidate(0, 3), candidate(1, 3)];
+    for row in &mut equal_pool {
+        row.role = Role::Single;
+        row.load_sampled_at_micros = 1_010_000;
+        row.load = Some(report(3, 0));
+    }
     let short_dst = Arc::new(DispatchCredit::new(SentSettings {
         ttl_ms: Some(17),
         ..SentSettings::default()
@@ -1823,16 +1955,29 @@ fn provisional_prefill_steers_before_dispatch_and_retires_per_lease() {
     short_dst.copy_fullest(&[Arc::clone(&sent)]);
     short_ll.score(
         &RequestFacts {
-            now_micros: 1_030_000,
+            now_micros: 1_015_000,
             ..RequestFacts::default()
         },
-        &pool,
+        &equal_pool,
         &kept(2),
         &mut scores,
     );
     assert!(
-        scores[0] > scores[1],
-        "shorter sent_ttl_ms reload must expire copied provisional reservations at +25 ms: {scores:?}"
+        scores[1] > scores[0],
+        "copied provisional reservation under sent_ttl_ms=17 must still be active at 1_015_000: {scores:?}"
+    );
+    short_ll.score(
+        &RequestFacts {
+            now_micros: 1_030_000,
+            ..RequestFacts::default()
+        },
+        &equal_pool,
+        &kept(2),
+        &mut scores,
+    );
+    assert!(
+        (scores[0] - scores[1]).abs() < 1e-6,
+        "shorter sent_ttl_ms reload must expire copied provisional reservations at 1_030_000 (expected tie): {scores:?}"
     );
 
     // Retiring lease 101 (e.g., abandoned or redirected) leaves lease 102 active.
