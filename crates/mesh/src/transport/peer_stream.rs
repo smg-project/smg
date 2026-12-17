@@ -1,26 +1,6 @@
-//! The shared life of one end of a `sync_stream`: what the dialer
-//! ([`gossip_controller`](crate::gossip_controller)) and the acceptor
-//! ([`gossip_service`](crate::gossip_service)) both do with a peer stream once
-//! it is open.
-//!
-//! - [`send_round`]: one tick of the periodic sender — the fresh
-//!   [`RoundBatch`] for the peer (once per batch, by `Arc` identity, decided
-//!   by [`plan_sender_tick`]) and then the CRDT ops the peer has not acked.
-//! - [`next_frame`]: the next inbound frame under [`STREAM_IDLE_TIMEOUT`];
-//!   `None` ends the stream (closed, failed or idle).
-//! - [`handle_frame`]: one inbound frame — a heartbeat is handed back for the
-//!   end to answer (the acceptor) or not (the dialer), a stream batch and a
-//!   CRDT batch are applied to the mesh KV (the CRDT one acked back), a CRDT
-//!   ack advances the send watermark, the retired v1 message types are
-//!   ignored; an ack or a nack is handed back as a [`Frame`] for the end to
-//!   log or record.
-//! - [`StreamSink`]: the end's outbound channel; the dialer sends plain
-//!   messages, the acceptor sends `Result`s for tonic.
-//!
-//! What stays with each end: its loop (the interval, the acceptor's exit when
-//! its channel closes, the dialer's round metrics), its sequence source, how
-//! it knows the peer's name (given up front, or learned from the first frame
-//! and held to it) and its connection accounting.
+//! Shared `sync_stream` sender and receiver for the dialer and acceptor. Each end owns
+//! its loop, sequence numbers and connection accounting. The dialer knows the peer up front.
+//! The acceptor binds to the first nonempty inbound `peer_id`.
 
 use std::sync::Arc;
 
@@ -46,19 +26,15 @@ use crate::{
     },
 };
 
-/// Why a frame could not be queued on a [`StreamSink`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SinkError {
-    /// The channel is full: the frame is dropped (at-most-once; the next
-    /// round regenerates what matters).
+    /// Drop the frame without ending the stream.
     Full,
     /// The other side of the channel is gone: the stream is over.
     Closed,
 }
 
-/// One end's outbound channel. The dialer's carries `StreamMessage`s, the
-/// acceptor's carries `Result`s for tonic's response stream; the shared code
-/// only needs to queue a frame.
+/// The dialer queues messages directly. Tonic requires `Result` on the acceptor's response stream.
 pub(crate) trait StreamSink: Send + Sync + 'static {
     /// Queue `msg` without waiting.
     fn try_send(&self, msg: StreamMessage) -> Result<(), SinkError>;
@@ -83,33 +59,22 @@ impl StreamSink for mpsc::Sender<Result<StreamMessage, Status>> {
     }
 }
 
-/// The sender state that outlives a tick: the round batch last emitted, so
-/// an unchanged one (the same `Arc`) is not sent again.
 #[derive(Debug, Default)]
 pub(crate) struct SenderState {
     last_stream_batch: Option<Arc<RoundBatch>>,
 }
 
-/// How a sender tick ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RoundOutcome {
-    /// The round went out (frames a full channel could not take were
-    /// dropped, as at-most-once delivery allows).
+    /// A full channel may have dropped frames even when the round returns `Sent`.
     Sent,
-    /// The outbound channel is closed: the sender has nobody to send to.
     Closed,
 }
 
-/// One tick of the periodic sender for `peer`.
-///
-/// The stream batches first: emitted when the round batch is fresh (not the
-/// `Arc` emitted last) and the peer is known, as [`plan_sender_tick`] decides;
-/// a skipped tick leaves the watermark untouched so the same batch is
-/// re-evaluated next tick. Then the CRDT op-log, every tick: only the ops
-/// `acked` does not cover yet (acks shrink the delta even when the round
-/// batch is unchanged; the watermark advances solely on `CrdtAck`, so an
-/// unacked key retries next round). `next_sequence` numbers each frame the
-/// end's way.
+/// Try stream batches first for a known peer and a fresh `Arc` (see `plan_sender_tick`).
+/// Unless the channel closed during that send, filter CRDT ops against `acked` even when
+/// stream batches were skipped. Only `CrdtAck` advances the watermark, so unacked ops
+/// remain eligible next round. Each end supplies `next_sequence` for its outgoing frames.
 pub(crate) fn send_round<S: StreamSink>(
     state: &mut SenderState,
     stream_batch: &Arc<RoundBatch>,
@@ -164,9 +129,8 @@ pub(crate) fn send_round<S: StreamSink>(
     RoundOutcome::Sent
 }
 
-/// The next inbound frame from `peer`, or `None` when the stream ended,
-/// failed, or sat idle for [`STREAM_IDLE_TIMEOUT`] (so an unhealthy peer
-/// does not pin the task and its channel indefinitely).
+/// Return `None` on end, error or `STREAM_IDLE_TIMEOUT` so an idle peer cannot hold the task
+/// and channel indefinitely.
 pub(crate) async fn next_frame(
     incoming: &mut tonic::Streaming<StreamMessage>,
     peer: &str,
@@ -188,35 +152,28 @@ pub(crate) async fn next_frame(
     }
 }
 
-/// What the end does after [`handle_frame`] saw one inbound frame.
+/// The dialer logs the sequence of each ack and nack returned by [`handle_frame`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Frame {
     /// Handled here; read the next one.
     Continue,
-    /// The peer sent a heartbeat. The accepting end answers it; the dialing
-    /// end does not, or the two would answer each other's answers for as
-    /// long as the stream lives.
+    /// Only the acceptor replies. A dialer reply would start an endless exchange.
     Heartbeat,
-    /// The peer acked (`success` from its payload when it carried one); the
-    /// end logs or records it.
+    /// The acceptor records `success` only when the frame carries an ack payload.
     Ack {
         success: Option<bool>,
         sequence: u64,
     },
-    /// The peer nacked; the end logs or records it.
+    /// The acceptor records a nack even without a payload.
     Nack { sequence: u64 },
-    /// Frame reported a non-empty `peer_id` that conflicts with this
-    /// connection's bound/dialed peer identity; the end closes the stream
-    /// without dispatching the payload.
+    /// A nonempty frame `peer_id` conflicts with the bound or dialed peer's nonempty name.
+    /// Close the stream without dispatching the payload.
     PeerMismatch,
 }
 
-/// One inbound frame from `peer`, the same on both ends: a heartbeat is
-/// returned for the end to answer or not, a stream batch is applied
-/// to `mesh_kv`, a CRDT batch is merged and its per-key versions acked back
-/// (the ack may be dropped on a full channel: the peer resends unacked keys
-/// next round), a CRDT ack advances `acked`, the retired v1 message types are
-/// logged and ignored. An ack or a nack is returned for the end to handle.
+/// Batches require a matching payload and `mesh_kv`.
+/// A full channel may drop a CRDT ack. The peer can resend unacked keys next round.
+/// Ignore retired v1 updates and snapshot messages.
 pub(crate) async fn handle_frame<S: StreamSink>(
     msg: StreamMessage,
     peer: &Arc<str>,
@@ -290,33 +247,19 @@ pub(crate) async fn handle_frame<S: StreamSink>(
     }
 }
 
-/// Outcome of one tick of either end's sender.
-///
-/// [`send_round`] only marks a `RoundBatch` consumed (advances
-/// `last_stream_batch`) when [`SenderTick::Emit`] is returned. The two
-/// skip variants preserve `last_stream_batch` so the same `Arc` is
-/// retried on the next tick — important because before peer identity
-/// is learned, we cannot build the correct per-peer batch, and consuming
-/// the batch anyway would silently drop its targeted entries.
+/// Only `Emit` advances `last_stream_batch`, before queueing. A skip leaves the same `Arc`
+/// for the next tick to reevaluate if still current. Consuming it before learning the peer
+/// would lose targeted entries.
 #[derive(Debug)]
 enum SenderTick {
-    /// Peer identity not yet known: on the acceptor, the inbound handler
-    /// has not recorded the dialer's `peer_id` from the first frame yet;
-    /// on the dialer, only an empty peer name gets here.
+    /// The acceptor has no peer ID yet, or the dialer has an empty name.
     SkipPeerUnknown,
-    /// Round batch unchanged since the last successful emit.
+    /// The same `Arc` as the last `Emit`.
     SkipBatchUnchanged,
-    /// Build successful — emit these batches and advance the watermark.
     Emit(Vec<StreamBatch>),
 }
 
-/// Decide what one tick of either end's sender should do.
-///
-/// Splitting this from [`send_round`] makes the per-tick decision
-/// pinnable in unit tests without standing up an interval timer, a
-/// real mpsc, or a tokio runtime. `send_round` advances the freshness
-/// watermark and does the channel I/O; this function is responsible only
-/// for the "what should we do this tick" decision.
+/// Keep the decision independent of timers and channel I/O so tests need no runtime.
 fn plan_sender_tick(
     last_stream_batch: Option<&Arc<RoundBatch>>,
     current_stream_batch: &Arc<RoundBatch>,

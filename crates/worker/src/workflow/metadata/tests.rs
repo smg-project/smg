@@ -370,6 +370,51 @@ fn the_server_infos_max_running_requests_is_optional() {
     assert!(!labels.contains_key("max_running_requests"));
 }
 
+#[test]
+fn the_server_info_surfaces_pd_pairing_metadata() {
+    let body = serde_json::json!({
+        "model_path": "org/model",
+        "disaggregation_mode": "prefill",
+        "disaggregation_transfer_backend": "mooncake",
+        "disaggregation_bootstrap_port": 8999,
+        "kv_cache_dtype": "fp8_e4m3",
+        "page_size": 256,
+        "attention_backend": null,
+        "dsv4_attn_backend": "flashmla_mega",
+        "dtype": "bfloat16",
+        "pairing_protocol": "v2",
+    });
+    let info: ServerInfo = serde_json::from_value(body).expect("deserialize ServerInfo");
+    let labels = flat_labels(&info);
+    assert_eq!(
+        labels
+            .get("disaggregation_transfer_backend")
+            .map(String::as_str),
+        Some("mooncake")
+    );
+    assert_eq!(
+        labels
+            .get("disaggregation_bootstrap_port")
+            .map(String::as_str),
+        Some("8999")
+    );
+    assert_eq!(
+        labels.get("kv_cache_dtype").map(String::as_str),
+        Some("fp8_e4m3")
+    );
+    assert_eq!(labels.get("page_size").map(String::as_str), Some("256"));
+    assert!(!labels.contains_key("attention_backend"));
+    assert_eq!(
+        labels.get("dsv4_attn_backend").map(String::as_str),
+        Some("flashmla_mega")
+    );
+    assert_eq!(labels.get("dtype").map(String::as_str), Some("bfloat16"));
+    assert_eq!(
+        labels.get("pairing_protocol").map(String::as_str),
+        Some("v2")
+    );
+}
+
 #[tokio::test]
 async fn the_info_routes_read_uses_the_model_lists_identity() {
     use http::StatusCode;
