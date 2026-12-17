@@ -438,6 +438,11 @@ class InProcess(unittest.TestCase):
             ),
             (
                 "--no-capacity",
+                "half",
+                "--cell pair_round_robin --entry place_but_first --labels 4",
+            ),
+            (
+                "--no-capacity",
                 "all",
                 "--cell pair_power_of_two --entry place --live-gates 1 --refused-set 1 --flips 1",
             ),

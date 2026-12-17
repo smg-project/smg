@@ -910,11 +910,14 @@ pub(super) fn runs(run: &Run) -> bool {
         capacities > 0 || (run.refused == Refused::No && !run.flips && run.cell.caller.is_none()),
         "--no-capacity closing every prefill measures its own refusal and cannot combine with --refused, --flips or conversations"
     );
-    let admits_open_prefill = match run.entry.as_str() {
-        ruled::HELD => false,
-        ruled::BUT_FIRST | ruled::BUT_FIRST_KEPT => capacities > 1,
-        _ => true,
-    };
+    let admits_open_prefill = (0..capacities).any(|at| {
+        let by_rule = match run.entry.as_str() {
+            ruled::HELD => at + 1 == prefills.len(),
+            ruled::BUT_FIRST | ruled::BUT_FIRST_KEPT => at != 0,
+            _ => true,
+        };
+        by_rule && (run.labels == 0 || at.is_multiple_of(run.labels))
+    });
     assert!(
         no_capacity == 0 || capacities == 0 || admits_open_prefill,
         "--no-capacity leaves no prefill admitted by {}",
