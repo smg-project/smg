@@ -6,7 +6,7 @@ workers:
   - name: c
 
 script:
-  # `a` waits eight, the default overload threshold. `b` runs four, over
+  # `a` waits eight, the spec's load limit. `b` runs four, over
   # its room of one. `c` runs one and fills the most of its KV cache.
   - state_load: { worker: a, load: { num_running_reqs: 0, num_waiting_reqs: 8, token_usage: 0.1 } }
   - state_load: { worker: b, load: { num_running_reqs: 4, num_waiting_reqs: 0, token_usage: 0.2 } }

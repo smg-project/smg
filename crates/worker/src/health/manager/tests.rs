@@ -3403,6 +3403,38 @@ fn make_model_worker(url: &str, model: &str) -> Arc<dyn Worker> {
     )
 }
 
+/// A rank the poll left out counts whether or not the report still carries its row.
+#[test]
+fn fleet_loads_counts_each_report_at_its_stated_width() {
+    let registry = WorkerRegistry::new();
+    registry.register(make_worker("http://w:1", 1, 1)).unwrap();
+    let mut carried = load_report(&[(0, 2, 0, 0.5), (1, 9, 8, 1.0)]);
+    carried.loads[1].verdict_excluded = true;
+    let mut uncarried = load_report(&[(0, 2, 0, 0.5)]);
+    uncarried.dp_rank_count = 2;
+    for (case, report) in [("carried", carried), ("uncarried", uncarried)] {
+        let snapshot = LoadSnapshot::from_loads_for_test(vec![("http://w:1".to_string(), report)]);
+        let body = WorkerManager::fleet_loads(&registry, &snapshot, None, "smg-1.2.3");
+        assert_eq!((body.dp_rank_count, body.loads.len()), (2, 1), "{case}");
+    }
+}
+
+/// Two reports whose stated widths add past `i32::MAX` keep the total at the ceiling, so the answer stays short of a rank.
+#[test]
+fn fleet_loads_saturates_the_total_width() {
+    let registry = WorkerRegistry::new();
+    let mut reports = Vec::new();
+    for (url, width) in [("http://w:1", i32::MAX), ("http://w:2", 1)] {
+        registry.register(make_worker(url, 1, 1)).unwrap();
+        let mut report = load_report(&[(0, 2, 0, 0.5)]);
+        report.dp_rank_count = width;
+        reports.push((url.to_string(), report));
+    }
+    let snapshot = LoadSnapshot::from_loads_for_test(reports);
+    let body = WorkerManager::fleet_loads(&registry, &snapshot, None, "smg-1.2.3");
+    assert_eq!((body.dp_rank_count, body.loads.len()), (i32::MAX, 2));
+}
+
 #[test]
 fn fleet_loads_tags_ranks_and_aggregates() {
     let registry = WorkerRegistry::new();
@@ -3410,17 +3442,20 @@ fn fleet_loads_tags_ranks_and_aggregates() {
     registry.register(make_worker("http://w:2", 1, 1)).unwrap();
     registry.register(make_worker("http://w:1", 1, 1)).unwrap();
 
+    let mut withdrawn = load_report(&[(0, 2, 0, 0.5), (1, 9, 8, 1.0)]);
+    withdrawn.loads[1].verdict_excluded = true;
     let snapshot = LoadSnapshot::from_loads_for_test(vec![
         (
             "http://w:1".to_string(),
             load_report(&[(0, 4, 1, 0.25), (1, 6, 3, 0.75)]),
         ),
-        ("http://w:2".to_string(), load_report(&[(0, 2, 0, 0.5)])),
+        ("http://w:2".to_string(), withdrawn),
     ]);
 
     let body = WorkerManager::fleet_loads(&registry, &snapshot, None, "smg-1.2.3");
 
-    assert_eq!(body.dp_rank_count, 3);
+    // A withdrawn rank lists no row, so the answer reads as short of a rank.
+    assert_eq!(body.dp_rank_count, 4);
     assert_eq!(body.loads.len(), 3);
     assert_eq!(body.version, "smg-1.2.3");
     assert!(!body.timestamp.is_empty());
@@ -3536,6 +3571,33 @@ fn fleet_loads_names_a_worker_by_its_masked_address() {
     assert_eq!(named.len(), 2, "{named:?}");
     assert!(named[0].starts_with("http://***@w:1"), "{named:?}");
     assert_eq!(named[1], plain);
+}
+
+/// A withdrawn rank lists no row and adds nothing to the aggregate, but still
+/// counts in `dp_rank_count`, so the answer reads as short of a rank.
+#[test]
+fn fleet_loads_omits_verdict_excluded_ranks_across_json_round_trip() {
+    let registry = WorkerRegistry::new();
+    registry
+        .register(make_worker("http://w:1", 1, 1))
+        .expect("registered");
+    let mut report = load_report(&[(0, 1, 8, 0.9), (1, 0, 0, 0.1)]);
+    report.loads[0].verdict_excluded = true;
+    let snapshot = LoadSnapshot::from_loads_for_test(vec![("http://w:1".to_string(), report)]);
+
+    let body = WorkerManager::fleet_loads(&registry, &snapshot, None, "smg-1.2.3");
+    assert_eq!(body.dp_rank_count, 2);
+    assert_eq!(body.loads.len(), 1);
+    assert_eq!(body.loads[0].dp_rank, 1);
+    let aggregate = body.aggregate.as_ref().expect("aggregate");
+    assert_eq!(aggregate.total_waiting_reqs, 0);
+
+    let json = serde_json::to_string(&body).expect("serialize");
+    let decoded: WorkerLoadResponse = serde_json::from_str(&json).expect("deserialize");
+    assert_eq!(decoded.dp_rank_count, 2);
+    assert_eq!(decoded.loads.len(), 1);
+    assert_eq!(decoded.loads[0].dp_rank, 1);
+    assert_eq!(decoded.loads[0].num_waiting_reqs, 0);
 }
 
 /// A fleet where one worker's admin endpoint fails: both calls count the failed worker in

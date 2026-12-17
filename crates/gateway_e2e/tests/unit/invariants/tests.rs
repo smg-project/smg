@@ -1,9 +1,13 @@
-use std::future::{pending, ready};
+use std::{
+    future::{pending, ready},
+    path::PathBuf,
+};
 
 use serde_json::json;
 use tokio::{sync::Notify, task::yield_now};
 
 use super::*;
+use crate::{bed::tests::bed_of, cell};
 
 fn sample(name: &str, labels: &[(&str, &str)], value: f64) -> Sample {
     Sample {
@@ -167,6 +171,9 @@ fn a_send_is_counted_under_whatever_label_its_route_takes() {
         ("/v1/responses/abc", true),
         ("/no/such/route", true),
         ("/workers", false),
+        ("/workers/{worker_id}", false),
+        ("/workers/abc", false),
+        ("/workers/abc/extra", true),
         ("/readiness?x=1", false),
     ];
     for (path, expected) in cases {
@@ -174,6 +181,11 @@ fn a_send_is_counted_under_whatever_label_its_route_takes() {
     }
     let page = [
         sample(ANSWERED, &[("path", CHAT), ("status_code", "200")], 1.0),
+        sample(
+            ANSWERED,
+            &[("path", "/workers/{worker_id}"), ("status_code", "202")],
+            1.0,
+        ),
         sample(
             ANSWERED,
             &[
@@ -225,7 +237,7 @@ async fn a_page_that_comes_after_the_deadline_is_not_read() {
 
 #[test]
 fn two_gateways_count_their_own_sends_and_share_booked_workers_at_rest() {
-    let cell = crate::cell::parse(
+    let cell = cell::parse(
         "
 shows: Two gateways.
 controller: { replicas: [lead] }
@@ -301,5 +313,35 @@ expect:
     assert_eq!(
         rules_at_rest(&broken, &holds, &sent),
         ["`lead`: nothing held at rest: the page shows no `smg_policy_admission_held` of admission `gate`"]
+    );
+}
+
+#[tokio::test]
+async fn a_missing_final_spec_is_a_finding_and_does_not_fall_back() {
+    let cell = cell::parse(
+        "
+shows: Missing final spec.
+workers: [{ name: a }]
+script:
+  - send: { as: one }
+  - spec: { file: spec-2.yaml }
+  - spec: { file: spec-3.yaml }
+expect: [{ answers: { of: one, status: 200 } }]
+",
+    )
+    .unwrap();
+    let loaded = Loaded {
+        name: "spec/missing".to_string(),
+        dir: PathBuf::from("cells/spec/missing"),
+        cell,
+        spec_text: b"{}\n".to_vec(),
+        specs: BTreeMap::from([("spec-2.yaml".to_string(), b"{}\n".to_vec())]),
+    };
+    let bed = bed_of(&[]);
+    let client = http::client().unwrap();
+    let findings = check(&loaded, &Seen::default(), &bed, &client).await;
+    assert_eq!(
+        findings,
+        vec!["the rules could not read the cell's spec: its final spec file was not loaded"]
     );
 }

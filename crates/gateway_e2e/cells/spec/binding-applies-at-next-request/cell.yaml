@@ -1,0 +1,26 @@
+shows: Moving a binding to another worker label in a live spec edit sends the very next request there.
+
+workers:
+  - name: long
+    args: [--context-length, "65536"]
+  - name: short
+    args: [--context-length, "32768"]
+
+script:
+  - send: { as: before, count: 4 }
+  - spec: { file: spec-2.yaml }
+  - send: { as: after, count: 4 }
+
+expect:
+  - answers:
+      of: before
+      status: 200
+      worker: { long: 4 }
+  - answers:
+      of: after
+      status: 200
+      worker: { short: 4 }
+  - received: { long: 4, short: 4 }
+  - metric: { name: smg_policy_spec_generation, is: 2 }
+  - metric: { name: smg_policy_spec_apply_total, labels: { result: applied }, is: 2 }
+  - metric: { name: smg_policy_spec_apply_total, labels: { result: rejected }, is: 0 }
