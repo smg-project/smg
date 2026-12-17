@@ -7,11 +7,11 @@
 //! one's wire name once, as an associated `const` ([`ResponseEvent::CREATED`] is
 //! `"response.created"`); `as_str` maps a variant to its name and `Display` prints it. [`ItemType`]
 //! holds the `type` discriminators of output items the same way.
-//! The writers of a Responses stream put these constants in an event's `type` field and its readers
-//! match an incoming `type` against the same constants. A serde-tagged enum spells its names again
-//! in `#[serde(rename)]`, which cannot take a `const` ([`crate::realtime_events`] does so for the
-//! Realtime events), and some Realtime relays match raw literals, so these constants are the shared
-//! spelling of a name, not its only one.
+//! Writers of a Responses stream put these constants in an event's `type` field; readers match an
+//! incoming `type` against them. They are the shared spelling of a name, not its only one: a
+//! serde-tagged enum repeats its names in `#[serde(rename)]`, which cannot take a `const`
+//! ([`crate::realtime_events`] does so for the Realtime events), and some Realtime relays match
+//! raw literals.
 
 use std::fmt;
 
@@ -19,9 +19,8 @@ use std::fmt;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ResponseEvent {
     Created,
-    /// A background response has been accepted and waits for its turn; the
-    /// public API emits it right after `response.created` on a stream that
-    /// was created with `background: true`.
+    /// A background response is accepted and waits for its turn. Emitted right after
+    /// `response.created` on a stream created with `background: true`.
     Queued,
     InProgress,
     Completed,
@@ -158,10 +157,6 @@ impl fmt::Display for OutputTextEvent {
     }
 }
 
-// ============================================================================
-// MCP Events
-// ============================================================================
-
 /// MCP (Model Context Protocol) call events
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum McpEvent {
@@ -204,10 +199,6 @@ impl fmt::Display for McpEvent {
         f.write_str(self.as_str())
     }
 }
-
-// ============================================================================
-// Built-in Tool Events
-// ============================================================================
 
 /// Web search call events for streaming
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -297,8 +288,7 @@ impl fmt::Display for FileSearchCallEvent {
 ///
 /// Mirrors OpenAI Python SDK 2.8.1 `response_image_gen_call_*_event.py` and
 /// `.claude/_audit/openai-responses-api-spec.md` §tools (image_generation).
-/// `PartialImage` is emitted 0-3 times per call when the tool is configured
-/// with `partial_images`.
+/// `PartialImage` is emitted 0-3 times per call, when the tool sets `partial_images`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ImageGenerationCallEvent {
     InProgress,
@@ -369,12 +359,10 @@ impl ItemType {
         }
     }
 
-    /// Check if this is a function call variant (FunctionCall or FunctionToolCall)
     pub const fn is_function_call(self) -> bool {
         matches!(self, Self::FunctionCall | Self::FunctionToolCall)
     }
 
-    /// Check if this is a builtin tool call variant
     pub const fn is_builtin_tool_call(self) -> bool {
         matches!(
             self,
@@ -391,10 +379,6 @@ impl fmt::Display for ItemType {
         f.write_str(self.as_str())
     }
 }
-
-// ============================================================================
-// Realtime Client Events
-// ============================================================================
 
 /// Realtime API client events sent over WebSocket/WebRTC/SIP connections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -447,10 +431,6 @@ impl fmt::Display for RealtimeClientEvent {
         f.write_str(self.as_str())
     }
 }
-
-// ============================================================================
-// Realtime Server Events
-// ============================================================================
 
 /// Realtime API server events received over WebSocket/WebRTC/SIP connections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -520,10 +500,8 @@ pub enum RealtimeServerEvent {
 }
 
 impl RealtimeServerEvent {
-    // Session events
     pub const SESSION_CREATED: &'static str = "session.created";
     pub const SESSION_UPDATED: &'static str = "session.updated";
-    // Conversation events
     pub const CONVERSATION_CREATED: &'static str = "conversation.created";
     pub const CONVERSATION_ITEM_CREATED: &'static str = "conversation.item.created";
     pub const CONVERSATION_ITEM_ADDED: &'static str = "conversation.item.added";
@@ -531,7 +509,6 @@ impl RealtimeServerEvent {
     pub const CONVERSATION_ITEM_DELETED: &'static str = "conversation.item.deleted";
     pub const CONVERSATION_ITEM_RETRIEVED: &'static str = "conversation.item.retrieved";
     pub const CONVERSATION_ITEM_TRUNCATED: &'static str = "conversation.item.truncated";
-    // Input audio transcription events
     pub const CONVERSATION_ITEM_INPUT_AUDIO_TRANSCRIPTION_COMPLETED: &'static str =
         "conversation.item.input_audio_transcription.completed";
     pub const CONVERSATION_ITEM_INPUT_AUDIO_TRANSCRIPTION_DELTA: &'static str =
@@ -540,7 +517,6 @@ impl RealtimeServerEvent {
         "conversation.item.input_audio_transcription.failed";
     pub const CONVERSATION_ITEM_INPUT_AUDIO_TRANSCRIPTION_SEGMENT: &'static str =
         "conversation.item.input_audio_transcription.segment";
-    // Input audio buffer events
     pub const INPUT_AUDIO_BUFFER_CLEARED: &'static str = "input_audio_buffer.cleared";
     pub const INPUT_AUDIO_BUFFER_COMMITTED: &'static str = "input_audio_buffer.committed";
     pub const INPUT_AUDIO_BUFFER_SPEECH_STARTED: &'static str = "input_audio_buffer.speech_started";
@@ -549,48 +525,36 @@ impl RealtimeServerEvent {
         "input_audio_buffer.timeout_triggered";
     pub const INPUT_AUDIO_BUFFER_DTMF_EVENT_RECEIVED: &'static str =
         "input_audio_buffer.dtmf_event_received";
-    // Output audio buffer events
     pub const OUTPUT_AUDIO_BUFFER_STARTED: &'static str = "output_audio_buffer.started";
     pub const OUTPUT_AUDIO_BUFFER_STOPPED: &'static str = "output_audio_buffer.stopped";
     pub const OUTPUT_AUDIO_BUFFER_CLEARED: &'static str = "output_audio_buffer.cleared";
-    // Response lifecycle events
     pub const RESPONSE_CREATED: &'static str = "response.created";
     pub const RESPONSE_DONE: &'static str = "response.done";
-    // Response output item events
     pub const RESPONSE_OUTPUT_ITEM_ADDED: &'static str = "response.output_item.added";
     pub const RESPONSE_OUTPUT_ITEM_DONE: &'static str = "response.output_item.done";
-    // Response content part events
     pub const RESPONSE_CONTENT_PART_ADDED: &'static str = "response.content_part.added";
     pub const RESPONSE_CONTENT_PART_DONE: &'static str = "response.content_part.done";
-    // Response text events
     pub const RESPONSE_OUTPUT_TEXT_DELTA: &'static str = "response.output_text.delta";
     pub const RESPONSE_OUTPUT_TEXT_DONE: &'static str = "response.output_text.done";
-    // Response audio events
     pub const RESPONSE_OUTPUT_AUDIO_DELTA: &'static str = "response.output_audio.delta";
     pub const RESPONSE_OUTPUT_AUDIO_DONE: &'static str = "response.output_audio.done";
-    // Response audio transcript events
     pub const RESPONSE_OUTPUT_AUDIO_TRANSCRIPT_DELTA: &'static str =
         "response.output_audio_transcript.delta";
     pub const RESPONSE_OUTPUT_AUDIO_TRANSCRIPT_DONE: &'static str =
         "response.output_audio_transcript.done";
-    // Response function call events
     pub const RESPONSE_FUNCTION_CALL_ARGUMENTS_DELTA: &'static str =
         "response.function_call_arguments.delta";
     pub const RESPONSE_FUNCTION_CALL_ARGUMENTS_DONE: &'static str =
         "response.function_call_arguments.done";
-    // Response MCP call events
     pub const RESPONSE_MCP_CALL_ARGUMENTS_DELTA: &'static str = "response.mcp_call_arguments.delta";
     pub const RESPONSE_MCP_CALL_ARGUMENTS_DONE: &'static str = "response.mcp_call_arguments.done";
     pub const RESPONSE_MCP_CALL_IN_PROGRESS: &'static str = "response.mcp_call.in_progress";
     pub const RESPONSE_MCP_CALL_COMPLETED: &'static str = "response.mcp_call.completed";
     pub const RESPONSE_MCP_CALL_FAILED: &'static str = "response.mcp_call.failed";
-    // MCP list tools events
     pub const MCP_LIST_TOOLS_IN_PROGRESS: &'static str = "mcp_list_tools.in_progress";
     pub const MCP_LIST_TOOLS_COMPLETED: &'static str = "mcp_list_tools.completed";
     pub const MCP_LIST_TOOLS_FAILED: &'static str = "mcp_list_tools.failed";
-    // Rate limits
     pub const RATE_LIMITS_UPDATED: &'static str = "rate_limits.updated";
-    // Error
     pub const ERROR: &'static str = "error";
 
     pub const fn as_str(self) -> &'static str {
@@ -663,7 +627,7 @@ impl fmt::Display for RealtimeServerEvent {
     }
 }
 
-/// Check if an event type string matches any response lifecycle event
+/// Whether `event_type` is the wire name of a `ResponseEvent`.
 pub fn is_response_event(event_type: &str) -> bool {
     matches!(
         event_type,
@@ -676,7 +640,6 @@ pub fn is_response_event(event_type: &str) -> bool {
     )
 }
 
-/// Check if an item type string is a function call variant
 pub fn is_function_call_type(item_type: &str) -> bool {
     item_type == ItemType::FUNCTION_CALL || item_type == ItemType::FUNCTION_TOOL_CALL
 }
