@@ -21,7 +21,8 @@ use crate::{
         rgb_runs::{self, RgbSplitter},
         transforms::{
             buffer_over_decoder_limit, pil_to_filter, resize_bicubic_torch_aa_rgb,
-            resize_rgb_bytes, rgb_bytes, round_half_to_even, TransformError, TENSOR_PIXEL_BYTES,
+            resize_rgb_bytes, rgb_bytes, round_half_to_even, ClipBicubic, TransformError,
+            TENSOR_PIXEL_BYTES,
         },
     },
 };
@@ -480,6 +481,45 @@ impl Pixels {
     }
 }
 
+/// Shared bicubic kernels checked against both source and target sizes.
+struct ClipResize {
+    kernels: ClipBicubic,
+    target: (usize, usize),
+}
+
+impl ClipResize {
+    fn new(
+        frames: usize,
+        source: (u32, u32),
+        target: (usize, usize),
+        do_resize: bool,
+        filter: FilterType,
+    ) -> Option<Self> {
+        if !do_resize
+            || filter != FilterType::CatmullRom
+            || (source.0 as usize, source.1 as usize) == target
+        {
+            return None;
+        }
+        let target_u32 = (u32::try_from(target.0).ok()?, u32::try_from(target.1).ok()?);
+        let kernels = ClipBicubic::torch_aa(frames, source, target_u32)?;
+        Some(Self { kernels, target })
+    }
+
+    fn resize(
+        &self,
+        source_w: u32,
+        source_h: u32,
+        target: (usize, usize),
+        raw: &[u8],
+    ) -> Option<Vec<u8>> {
+        if target != self.target {
+            return None;
+        }
+        self.kernels.resize(source_w, source_h, raw)
+    }
+}
+
 /// One frame's content as the reference lays it out before its zero padding:
 /// the frame resized to the content size. The reference image and video
 /// processors resize with the torchvision antialiased kernel on the bytes
@@ -519,16 +559,54 @@ fn prepare<'a, F: RgbSource>(
     Ok(Cow::Owned(resized.into_raw()))
 }
 
+fn prepare_shared<'a, F: RgbSource>(
+    frame: &'a F,
+    geometry: Geometry,
+    filter: FilterType,
+    do_resize: bool,
+    shared: Option<&ClipResize>,
+) -> Result<Cow<'a, [u8]>, TransformError> {
+    let (source_w, source_h) = frame.dimensions();
+    let raw = frame.rgb()?;
+    let (content_h, content_w) = geometry.content;
+    if !do_resize || (source_w as usize, source_h as usize) == (content_w, content_h) {
+        return Ok(raw);
+    }
+    if let Some(bytes) =
+        shared.and_then(|kernels| kernels.resize(source_w, source_h, (content_w, content_h), &raw))
+    {
+        return Ok(Cow::Owned(bytes));
+    }
+    let resized = if filter == FilterType::CatmullRom {
+        resize_bicubic_torch_aa_rgb(
+            raw.as_ref(),
+            source_w,
+            source_h,
+            content_w as u32,
+            content_h as u32,
+        )?
+    } else {
+        resize_rgb_bytes(
+            raw.as_ref(),
+            source_w,
+            source_h,
+            content_w as u32,
+            content_h as u32,
+            filter,
+        )?
+    };
+    Ok(Cow::Owned(resized.into_raw()))
+}
+
 /// Append resized RGB frames to `values` as merged patch rows with temporal
 /// padding; a `values` with no allocation yet takes a pooled buffer first.
 /// After an error `values` holds a partial append.
-fn encode<F: RgbSource>(
+fn encode<const IS_VIDEO: bool, F: RgbSource>(
     frames: &[F],
     budget_frames: usize,
     params: Params,
     pixels: &Pixels,
     values: &mut Vec<u8>,
-    is_video: bool,
 ) -> Result<Patches, TransformError> {
     let first = frames.first().ok_or(TransformError::EmptyBatch)?;
     let source_size = first.dimensions();
@@ -539,7 +617,7 @@ fn encode<F: RgbSource>(
     let geometry = params.input_geometry(
         do_resize,
         budget_frames,
-        is_video,
+        IS_VIDEO,
         source_size.1 as usize,
         source_size.0 as usize,
     )?;
@@ -555,7 +633,7 @@ fn encode<F: RgbSource>(
         "GLM features",
     )?;
     let expected = product(&[count, features], "GLM patch output size")?;
-    if is_video {
+    if IS_VIDEO {
         reserve_video_buffer(VideoBuffer::OutputElements(expected))?;
         if do_resize && (content_w, content_h) != (source_size.0 as usize, source_size.1 as usize) {
             let resized_bytes = product(
@@ -567,30 +645,70 @@ fn encode<F: RgbSource>(
     }
     let refused =
         |error| TransformError::ReserveRefused(format!("cannot reserve GLM patch output: {error}"));
-    if values.capacity() == 0 {
-        *values = buffer_pool::take_empty(expected).map_err(refused)?;
-    }
-    values.try_reserve_exact(expected).map_err(refused)?;
-    // Write bounded row slices rather than growing the Vec for each pixel.
     let written = values.len();
-    values.resize(written + expected, 0);
-    let mut remaining = &mut values[written..];
+    let unfilled = IS_VIDEO && written == 0;
+    if unfilled {
+        // Every sub-patch is written whole below (partial edge sub-patches
+        // zeroed first), so a pooled take skips zero-filling the whole clip.
+        *values = buffer_pool::try_take(expected).map_err(refused)?;
+    } else {
+        if values.capacity() == 0 {
+            *values = buffer_pool::take_empty(expected).map_err(refused)?;
+        }
+        values.try_reserve_exact(expected).map_err(refused)?;
+        // Write bounded row slices rather than growing the Vec for each pixel.
+        values.resize(written + expected, 0);
+    }
     let norm = pixels.norm;
     let filter = pixels.filter;
+    let shared = if IS_VIDEO {
+        ClipResize::new(
+            frames.len(),
+            source_size,
+            (content_w, content_h),
+            do_resize,
+            filter,
+        )
+    } else {
+        None
+    };
     let merged_patch = params.merge * params.patch;
     let splitter = RgbSplitter::detect();
+    let short_rows = IS_VIDEO && splits_short_rows(params.patch);
+    let whole_rows = IS_VIDEO && params.patch >= rgb_runs::WHOLE_RUN;
     // One channel of a patch holds its plane once per frame of the temporal patch.
     let plane = params.patch * params.patch;
     let channel = params.temporal * plane;
 
+    let mut remaining = &mut values[written..];
     for temporal_index in 0..grid_t {
         let start = temporal_index * params.temporal;
         let end = (start + params.temporal).min(frames.len());
-        let prepared = frames[start..end]
+        let prepared = match frames[start..end]
             .iter()
-            .map(|frame| prepare(frame, geometry, filter, do_resize))
-            .collect::<Result<Vec<_>, _>>()?;
-        TransformError::if_empty(&prepared)?;
+            .map(|frame| {
+                if IS_VIDEO {
+                    prepare_shared(frame, geometry, filter, do_resize, shared.as_ref())
+                } else {
+                    prepare(frame, geometry, filter, do_resize)
+                }
+            })
+            .collect::<Result<Vec<_>, _>>()
+        {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                if unfilled {
+                    values.clear();
+                }
+                return Err(error);
+            }
+        };
+        if let Err(error) = TransformError::if_empty(&prepared) {
+            if unfilled {
+                values.clear();
+            }
+            return Err(error);
+        }
         for patch_row in 0..grid_h / params.merge {
             for patch_col in 0..grid_w / params.merge {
                 let (y0, x0) = (patch_row * merged_patch, patch_col * merged_patch);
@@ -598,24 +716,55 @@ fn encode<F: RgbSource>(
                     for merge_w in 0..params.merge {
                         let (patch, rest) = remaining.split_at_mut(3 * channel);
                         remaining = rest;
-                        let (red, rest) = patch.split_at_mut(channel);
-                        let (green, blue) = rest.split_at_mut(channel);
-                        // The canvas past the content is zero bytes, which
-                        // `values` holds there already.
                         let top = y0 + merge_h * params.patch;
                         let left = (x0 + merge_w * params.patch).min(content_w);
                         let run = (content_w - left).min(params.patch);
                         let rows = content_h.saturating_sub(top).min(params.patch);
-                        for (temporal, raw) in prepared.iter().enumerate() {
-                            for patch_y in 0..rows {
-                                let row = ((top + patch_y) * content_w + left) * 3;
-                                let at = temporal * plane + patch_y * params.patch;
-                                splitter.split(
-                                    &raw[row..row + run * 3],
-                                    &mut red[at..at + run],
-                                    &mut green[at..at + run],
-                                    &mut blue[at..at + run],
+                        let full = run == params.patch && rows == params.patch;
+                        if unfilled && !full {
+                            // Partial edge sub-patches clear canvas padding before splitting.
+                            patch.fill(0);
+                        }
+                        let (red, rest) = patch.split_at_mut(channel);
+                        let (green, blue) = rest.split_at_mut(channel);
+                        if full && short_rows {
+                            let first = (top * content_w + left) * 3;
+                            for (temporal, raw) in prepared.iter().enumerate() {
+                                let at = temporal * plane;
+                                splitter.split_rows_short(
+                                    &raw[first..],
+                                    content_w,
+                                    &mut red[at..at + plane],
+                                    &mut green[at..at + plane],
+                                    &mut blue[at..at + plane],
+                                    params.patch,
                                 );
+                            }
+                        } else if full && whole_rows {
+                            let first = (top * content_w + left) * 3;
+                            for (temporal, raw) in prepared.iter().enumerate() {
+                                let at = temporal * plane;
+                                splitter.split_rows(
+                                    &raw[first..],
+                                    content_w,
+                                    &mut red[at..at + plane],
+                                    &mut green[at..at + plane],
+                                    &mut blue[at..at + plane],
+                                    params.patch,
+                                );
+                            }
+                        } else {
+                            for (temporal, raw) in prepared.iter().enumerate() {
+                                for patch_y in 0..rows {
+                                    let row = ((top + patch_y) * content_w + left) * 3;
+                                    let at = temporal * plane + patch_y * params.patch;
+                                    splitter.split(
+                                        &raw[row..row + run * 3],
+                                        &mut red[at..at + run],
+                                        &mut green[at..at + run],
+                                        &mut blue[at..at + run],
+                                    );
+                                }
                             }
                         }
                         // A frame past the clip's end repeats the last one.
@@ -1044,7 +1193,7 @@ fn preprocess_video_frames<F: RgbSource>(
         .ok_or(TransformError::EmptyBatch)?
         .dimensions();
     let mut values = Vec::new();
-    let patches = encode(frames, frames.len(), params, pixels, &mut values, true)?;
+    let patches = encode::<true, _>(frames, frames.len(), params, pixels, &mut values)?;
     let fps = clip.sample_fps;
     if !fps.is_finite() || fps <= 0.0 {
         return Err(shape(format!("GLM video fps must be positive, got {fps}")));
@@ -1376,13 +1525,12 @@ impl VisionPreProcessor for Glm53FlashProcessor {
         })?;
         let mut outputs = ImageOutputs::with_capacity(images.len());
         for image in images {
-            let patches = encode(
+            let patches = encode::<false, _>(
                 std::slice::from_ref(*image),
                 params.temporal,
                 params,
                 &self.pixels,
                 &mut values,
-                false,
             )?;
             outputs.push(patches.grid, patches.count, patches.tokens);
         }
@@ -2323,7 +2471,7 @@ mod tests {
                     })
                     .collect();
                 let mut values = vec![0xAA];
-                encode(&clip, count, params, &pixels, &mut values, true).unwrap();
+                encode::<true, _>(&clip, count, params, &pixels, &mut values).unwrap();
 
                 let (patch, merged) = (params.patch, params.merge * params.patch);
                 let mut expected = vec![0xAA];
