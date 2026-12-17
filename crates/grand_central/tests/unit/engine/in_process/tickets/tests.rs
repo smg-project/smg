@@ -1106,11 +1106,9 @@ fn a_turns_booking_is_its_own_documents() {
 }
 
 /// Between two lists of its host a pool's load limits count no worker, and a
-/// request alone asks the next list. The list falls and the upkeep
-/// passes: the tickets still wait. Where the room says that no list
-/// stands, one ticket's turn comes with nothing booked, and the others
-/// wait: its request has the next list asked. The room says it once a
-/// pass of its load limits.
+/// request alone asks the next list. Where the room says that no list stands,
+/// one waiting ticket wakes while keeping its place; if the next list has no
+/// room it stays held on the same ticket, and if it has room it books a turn.
 #[test]
 fn between_two_lists_one_tickets_turn_has_the_next_list_asked() {
     let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
@@ -1123,23 +1121,67 @@ fn between_two_lists_one_tickets_turn_has_the_next_list_asked() {
     spec.pool().unlisted.set(true);
     tickets.sweep(&spec, now);
     assert_eq!(stands(&tickets, first), Some(Wait::Now));
-    assert_eq!(stands(&tickets, second), None, "one turn a word");
+    assert_eq!(stands(&tickets, second), None, "one wake a word");
     assert_eq!(spec.pool().booked.get(), 0);
-    assert!(spec.pool().waits.get(), "two wait still");
+    assert!(spec.pool().waits.get(), "all three stay in order");
     tickets.reported(&spec, now);
     assert_eq!(stands(&tickets, second), None, "the word was taken");
+
+    // Returning with no room keeps the ticket held at its place, not filed again.
     let again = Asked {
         ticket: Some(first),
         ..asked(-100, 1)
     };
     let answer = tickets.admit(&again, spec.pool(), &spec, now);
-    assert_eq!(answer, Admitted::Passed { booked: None });
+    assert!(
+        matches!(
+            answer,
+            Admitted::Held {
+                id,
+                filed: false,
+                ..
+            } if id == first
+        ),
+        "no room keeps the ticket held: {answer:?}"
+    );
+    assert_eq!(stands(&tickets, first), None, "waiting on a fresh waiter");
 
-    // The load limits' next pass finds no list still, and says so again.
+    // Unlisted again wakes `first`; a second unlisted pass before `first` returns wakes `second`.
+    spec.pool().unlisted.set(true);
+    tickets.reported(&spec, now);
+    assert_eq!(stands(&tickets, first), Some(Wait::Now));
+    assert_eq!(stands(&tickets, second), None);
     spec.pool().unlisted.set(true);
     tickets.reported(&spec, now);
     assert_eq!(stands(&tickets, second), Some(Wait::Now));
     assert_eq!(stands(&tickets, third), None);
+
+    // Once room opens, `first` books the place and `second` stays held.
+    spec.pool().free.set(1);
+    let answer = tickets.admit(&again, spec.pool(), &spec, now);
+    assert_eq!(
+        answer,
+        Admitted::Passed {
+            booked: Some((again.part, again.pools)),
+        }
+    );
+    assert_eq!(spec.pool().booked.get(), 1);
+    let second_again = Asked {
+        ticket: Some(second),
+        ..asked(-100, 2)
+    };
+    let answer = tickets.admit(&second_again, spec.pool(), &spec, now);
+    assert!(
+        matches!(
+            answer,
+            Admitted::Held {
+                id,
+                filed: false,
+                ..
+            } if id == second
+        ),
+        "second stays held with no room left: {answer:?}"
+    );
 }
 
 /// The longest wait: the file takes the ticket off and answers a hint
@@ -1321,4 +1363,79 @@ fn a_turned_ticket_is_not_held_again_under_another_admission() {
         [(-100, TicketEnd::Turn, Duration::ZERO)]
     );
     assert!(ended(other).is_empty());
+}
+
+/// An unlisted-list wake keeps the ticket in order across unstaffed lists, close,
+/// spec removal, and abandonment.
+#[test]
+fn an_asked_ticket_tracks_unstaffed_close_apply_and_abandonment() {
+    let now = Instant::now();
+
+    // Unstaffed list: returning asked ticket passes unbooked and wakes the rest.
+    let (tickets, spec) = (Tickets::default(), Spec::of(0));
+    let first = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+    let second = held(tickets.admit(&asked(-100, 2), spec.pool(), &spec, now));
+    spec.pool().unlisted.set(true);
+    tickets.sweep(&spec, now);
+    assert!(!tickets.turned_for(first, MODEL, 1));
+    assert!(tickets.local_charged(first, ADMISSION, MODEL, 1).is_some());
+    assert!(tickets.local_charged(first, "other", MODEL, 1).is_none());
+    spec.pool().unstaffed.set(true);
+    let again = Asked {
+        ticket: Some(first),
+        ..asked(-100, 1)
+    };
+    assert_eq!(
+        tickets.admit(&again, spec.pool(), &spec, now),
+        Admitted::Passed { booked: None }
+    );
+    assert_eq!(stands(&tickets, second), Some(Wait::Now));
+
+    // Close ends an asked ticket cleanly and clears any remote turn listing.
+    let (tickets, spec) = (Tickets::default(), Spec::of(0));
+    let gw = GatewayId(9);
+    let remote = Asked {
+        gateway: gw,
+        ..asked(-100, 1)
+    };
+    let id = held(tickets.admit(&remote, spec.pool(), &spec, now));
+    spec.pool().unlisted.set(true);
+    tickets.sweep(&spec, now);
+    assert_eq!(tickets.close(&spec, now), Some(1));
+    assert_eq!(tickets.turned_of(gw).take(), Vec::<u64>::new());
+    let again = Asked {
+        ticket: Some(id),
+        ..remote
+    };
+    assert!(matches!(
+        tickets.admit(&again, spec.pool(), &spec, now),
+        Admitted::Closed { .. }
+    ));
+
+    // Removal of the admission in a pushed spec releases an asked ticket cleanly.
+    let (tickets, spec) = (Tickets::default(), Spec::of(0));
+    let id = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+    spec.pool().unlisted.set(true);
+    tickets.sweep(&spec, now);
+    let gone = Spec::default().later();
+    tickets.pushing().applied(&gone, now);
+    assert_eq!(stands(&tickets, id), Some(Wait::Now));
+    assert!(tickets.waiting().iter().all(|(_, n)| *n == 0));
+    assert_eq!(
+        by_name(&gone),
+        [(ADMISSION.to_owned(), -100, TicketEnd::Turn, Duration::ZERO)]
+    );
+
+    // Abandoning an asked ticket expires it after DISPATCH_TTL with wait measured to ask time.
+    let (tickets, spec) = (Tickets::default(), Spec::of(0));
+    let id = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+    let asked_at = now + Duration::from_secs(1);
+    spec.pool().unlisted.set(true);
+    tickets.sweep(&spec, asked_at);
+    tickets.sweep(&spec, asked_at + DISPATCH_TTL);
+    assert!(tickets.waiter(id).is_none());
+    assert_eq!(
+        ended(spec.pool()),
+        [(-100, TicketEnd::Abandoned, Duration::from_secs(1))]
+    );
 }

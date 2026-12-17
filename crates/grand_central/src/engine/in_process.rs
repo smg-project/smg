@@ -1998,6 +1998,7 @@ impl Loaded<'_, '_> {
                     } else {
                         None
                     };
+                    let own = unfiled.as_ref().map_or(own, |unfiled| unfiled.loaded(own));
                     let sends_to = |target: &_| maker.sends_to(target);
                     let counted = || maker.session_counted_under();
                     let spec = &own.document.spec;

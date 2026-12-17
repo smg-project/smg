@@ -369,7 +369,7 @@ impl<'d> Loaded<'_, 'd> {
             return None;
         }
         let (admitted, limits) = self.worker_limits(facts, pools, loads, now)?;
-        let reserved = facts.attempt == 0 && self.reserved(limits.number());
+        let reserved = facts.attempt == 0 && self.reserved_for(limits, facts.model, now);
         let band = (!reserved).then_some(facts.priority);
         Some(admitted.verdicts(limits, band))
     }
@@ -526,15 +526,16 @@ pub(super) fn pair_keeping<'m>(
 ///
 /// - Skipped, and tested by no caller: a retry, a decision a placing call makes again and an ask
 ///   its host states as made again ([`first_ask`]): each was charged at its first ask, if at all.
-/// - Skipped too: a ticket's turn ([`Tickets::turned_for`]) and a controller's ask on its own
-///   ticket ([`Tickets::own_for`](super::tickets::Tickets::own_for)): charged when it was taken.
+/// - Skipped too: a ticket's turn or list-ask wake ([`Tickets::local_charged`]) and a
+///   controller's ask on its own ticket ([`Tickets::own_for`](super::tickets::Tickets::own_for)):
+///   charged when it was taken.
 /// - Any other ticket is a new arrival: on the engine's own call, a request whose ticket still
 ///   waits under its admission is charged once more, and the hold answers that ticket again.
 /// - The hold takes the ticket behind this read, so a request that hands its ticket back ahead of
 ///   its turn may be charged twice, where the turn comes between.
 /// - Two requests that hand one turned ticket back at once both pass here uncharged.
 ///
-/// [`Tickets::turned_for`]: super::tickets::Tickets::turned_for
+/// [`Tickets::local_charged`]: super::tickets::Tickets::local_charged
 #[cold]
 #[inline(never)]
 pub(super) fn charge(
@@ -637,10 +638,14 @@ fn charge_telling(
         Some(asker) => asker
             .ticket
             .is_some_and(|id| tickets.own_for(id, asker.gateway, named, model, pools)),
-        // The engine's own call: the turn of the ticket it carried.
+        // The engine's own call: the turn or list-ask wake of the ticket it carried.
         None => {
             let carried = late.and_then(Made::ticket);
-            carried.is_some_and(|ticket| tickets.turned_for(ticket.id, model, pools))
+            carried.is_some_and(|ticket| {
+                tickets
+                    .local_charged(ticket.id, named, model, pools)
+                    .is_some()
+            })
         }
     };
     if charged {
@@ -766,10 +771,15 @@ fn charge_at(
             let (tickets, model) = (&own.tickets, facts.model);
             tickets.own_under(id, asker.gateway, named, model, pools)
         }),
-        // The engine's own call: the turn of the ticket it carried.
+        // The engine's own call: the turn or list-ask wake of the ticket it carried.
         None => {
             let carried = late.and_then(Made::ticket);
-            carried.and_then(|ticket| own.tickets.turned_under(ticket.id, facts.model, pools))
+            carried.and_then(|ticket| {
+                let (.., named) = admitted.limited_of(at)?;
+                own.tickets
+                    .local_charged(ticket.id, named, facts.model, pools)
+                    .map(|(under, _)| under)
+            })
         }
     };
     if let Some(under) = issued {
@@ -865,7 +875,7 @@ impl Owed<'_> {
 /// - [`limits::look_ahead`] can settle a refusal but cannot charge the request. A refund before
 ///   [`charge_owed`] still leaves both parts subject to their limits.
 /// - A ticket's turn takes the cached part its ticket kept of the first charge
-///   ([`Tickets::turned_charged`]) to correct the cached and uncached charges at the end. It
+///   ([`Tickets::local_charged`]) to correct the cached and uncached charges at the end. It
 ///   takes that part whatever its profile reads: a spec pushed since the charge may have turned
 ///   the profile to one that names no holder, and the part still stands in the cached budget.
 /// - A retry and a later ask take [`charge_keeping`]'s word, with no estimate: the first word ended
@@ -878,7 +888,7 @@ impl Owed<'_> {
 /// [`Admitted::estimates_at`]: crate::engine::framework::admission::Admitted::estimates_at
 /// [`Admitted::untrued`]: crate::engine::framework::admission::Admitted::untrued
 /// [`Engine::profile_reads_affinity`]: crate::engine::Engine::profile_reads_affinity
-/// [`Tickets::turned_charged`]: super::tickets::Tickets::turned_charged
+/// [`Tickets::local_charged`]: super::tickets::Tickets::local_charged
 #[inline(never)]
 #[expect(
     clippy::result_large_err,
@@ -918,7 +928,10 @@ pub(super) fn charge_looking<'d>(
     // the profile, and the part still stands in the cached budget.
     let turn = sized.zip(late.and_then(Made::ticket)).filter(|_| first());
     let turn = turn.and_then(|(place, ticket)| {
-        let (under, cached) = own.tickets.turned_charged(ticket.id, facts.model, pools)?;
+        let (.., named) = admitted.limited_of(at)?;
+        let (under, cached) = own
+            .tickets
+            .local_charged(ticket.id, named, facts.model, pools)?;
         let again = |gives| Charged::again(list, place, tenant, body_tokens, gives);
         Some(turned(under, Rooms::number(own.document), again).holding(cached))
     });

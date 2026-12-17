@@ -730,9 +730,12 @@ fn a_ticket_that_went_in_the_orders_own_turns_leaves_its_line_at_a_pass() {
     let (tickets, spec, now) = (Tickets::default(), fair(), Instant::now());
     let arrivals = [of_tenant(1, A), of_tenant(2, A), of_tenant(3, B)];
     let [first, second, other] = filed(&tickets, &spec, now, arrivals);
-    spec.pool().unlisted.set(true);
-    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
-    assert_eq!(stands(&tickets, first), Some(Wait::Now), "one turn a word");
+    wake(&tickets, ADMISSION, MODEL, Spec::of(1).pool(), now);
+    assert_eq!(
+        stands(&tickets, first),
+        Some(Wait::Now),
+        "one turn by arrival"
+    );
     assert_eq!(stands(&tickets, second), None);
     assert_eq!(
         ring(&tickets),
@@ -776,9 +779,8 @@ fn the_rings_hold_fewer_than_twice_the_tickets_that_wait() {
     let asked = [1, 2, 3, 4].map(|seed| of_tenant(seed, A));
     let [first, second, third, fourth] = filed(&tickets, &spec, now, asked);
     let by_arrival = |id: u64| {
-        spec.pool().unlisted.set(true);
-        wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
-        assert_eq!(stands(&tickets, id), Some(Wait::Now), "one turn a word");
+        wake(&tickets, ADMISSION, MODEL, Spec::of(1).pool(), now);
+        assert_eq!(stands(&tickets, id), Some(Wait::Now), "one turn by arrival");
     };
     by_arrival(first);
     by_arrival(second);
@@ -808,19 +810,16 @@ fn a_pushed_document_drops_rings_in_which_no_ticket_waits() {
     let (tickets, spec, now) = (Tickets::default(), fair(), Instant::now());
     let plain = filed_in_no_line(&tickets, now, BAND, 1);
     let [first, second] = filed(&tickets, &spec, now, [of_tenant(2, A), of_tenant(3, A)]);
-    spec.pool().unlisted.set(true);
-    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    wake(&tickets, ADMISSION, MODEL, Spec::of(1).pool(), now);
     assert_eq!(stands(&tickets, plain), Some(Wait::Now), "the earliest");
-    spec.pool().unlisted.set(true);
-    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    wake(&tickets, ADMISSION, MODEL, Spec::of(1).pool(), now);
     assert_eq!(stands(&tickets, first), Some(Wait::Now));
     assert_eq!(ring(&tickets), Some(vec![first]), "its line keeps it");
     tickets.pushing().applied(&spec, now);
     assert_eq!(ring(&tickets), Some(vec![second]), "the one that waits");
     assert_eq!(lined(&tickets), Some(1));
 
-    spec.pool().unlisted.set(true);
-    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    wake(&tickets, ADMISSION, MODEL, Spec::of(1).pool(), now);
     assert_eq!(stands(&tickets, second), Some(Wait::Now));
     tickets.pushing().applied(&spec, now);
     assert_eq!(ring(&tickets), None, "no ticket waits in a line");
@@ -991,8 +990,7 @@ fn a_push_reads_no_place_of_a_line_whose_tickets_wait_no_more() {
             now,
             [upper, of_tenant(2, B), of_tenant(3, A)],
         );
-        spec.pool().unlisted.set(true);
-        wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+        wake(&tickets, ADMISSION, MODEL, Spec::of(1).pool(), now);
         assert_eq!(stands(&tickets, a_up), Some(Wait::Now), "by its arrival");
         let joined = ordered(&[((BAND, under), QueueOrder::TenantFair)]).later();
         tickets.pushing().applied(&joined, now);
@@ -1127,8 +1125,7 @@ fn the_close_takes_every_ticket_out_of_its_line() {
 fn a_take_of_the_lead_leaves_no_line_of_a_ticket_it_dropped_at_its_turn() {
     let (tickets, spec, now) = (Tickets::default(), fair(), Instant::now());
     let [first, _] = filed(&tickets, &spec, now, [of_tenant(1, A), of_tenant(2, A)]);
-    spec.pool().unlisted.set(true);
-    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    wake(&tickets, ADMISSION, MODEL, Spec::of(1).pool(), now);
     assert_eq!(stands(&tickets, first), Some(Wait::Now));
     assert_eq!(
         lined(&tickets),
@@ -1138,4 +1135,38 @@ fn a_take_of_the_lead_leaves_no_line_of_a_ticket_it_dropped_at_its_turn() {
 
     assert!(tickets.lead_taken(&spec, 3 << LeaseId::MINTED_UNDER, now));
     assert_eq!(lined(&tickets), None);
+}
+
+/// An unlisted wake keeps a tenant-fair ticket in its ring and preserves round-robin order.
+#[test]
+fn an_unlisted_wake_keeps_a_tenant_fair_ticket_in_its_ring() {
+    let (tickets, spec, now) = (Tickets::default(), fair(), Instant::now());
+    let [a1, a2, b1] = filed(
+        &tickets,
+        &spec,
+        now,
+        [of_tenant(1, A), of_tenant(2, A), of_tenant(3, B)],
+    );
+    spec.pool().unlisted.set(true);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    assert_eq!(stands(&tickets, a1), Some(Wait::Now));
+    assert_eq!(ring(&tickets), Some(vec![a1, b1]));
+
+    // With one place open, `a1` (still `Asked` at the front of tenant A's line) takes its
+    // booked turn and rotates tenant A behind tenant B, so `b1` goes next, not `a2`.
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    assert_eq!(spec.pool().booked.get(), 1);
+    let a1_again = Asked {
+        ticket: Some(a1),
+        ..of_tenant(1, A)
+    };
+    assert!(matches!(
+        tickets.admit(&a1_again, spec.pool(), &spec, now),
+        Admitted::Passed { booked: Some(_) }
+    ));
+    spec.pool().unbook(a1_again.part, a1_again.pools);
+    assert_eq!(ring(&tickets), Some(vec![b1, a2]));
+    assert_eq!(next_turn(&tickets, &spec, &[a2, b1], now), Some(b1));
+    assert_eq!(next_turn(&tickets, &spec, &[a2], now), Some(a2));
 }

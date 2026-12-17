@@ -149,9 +149,20 @@ pub(super) struct Booking<'m> {
     /// Whether the request took its ticket's turn up: that turn is out on
     /// `pools` until this value's drop.
     turn: bool,
+    /// Whether the ticket's turn came starved (`Counts::Aged`) on `load_limits`.
+    aged: bool,
 }
 
 impl Booking<'_> {
+    #[inline(always)]
+    pub(super) fn loaded<'e, 'd>(&self, own: Loaded<'e, 'd>) -> Loaded<'e, 'd> {
+        if self.turn {
+            own.with_turn_reserved(self.aged.then(|| self.load_limits.number()))
+        } else {
+            own
+        }
+    }
+
     fn release_turn(&mut self) {
         if self.turn {
             self.turn = false;
@@ -645,6 +656,13 @@ impl<'m> Unfiled<'m> {
         (booking.is_some() || word.any()).then_some(Self { booking, word })
     }
 
+    #[inline(always)]
+    pub(super) fn loaded<'e, 'd>(&self, own: Loaded<'e, 'd>) -> Loaded<'e, 'd> {
+        self.booking
+            .as_ref()
+            .map_or(own, |booking| booking.loaded(own))
+    }
+
     /// Behind the pair's `decision`: the booking is kept under the request's seed, as under any
     /// document ([`Booking::keep_unfiled`]), and the word waits with the calling thread under no key,
     /// as a single request's does ([`charged_unfiled`]). The thread files the lease in the same turn
@@ -761,14 +779,14 @@ fn step_as<'m>(
     // An arrival leaves the counts alone until the pick names its workers.
     if ticket.is_none() && load_limits.open() {
         let booked = keeps.then_some((part, booked_on));
-        return passed(load_limits, facts, true, booked, false);
+        return passed(load_limits, facts, true, booked, false, false);
     }
     if ticket.is_none() && load_limits.hold().entries.banded() {
         // Reserved bands and bands with preemption have their own latch bits.
         let (booked, fits) = under_reserve(load_limits, part, booked_on, keeps, facts);
         if fits {
             let booked = booked.then_some((part, booked_on));
-            return passed(load_limits, facts, true, booked, false);
+            return passed(load_limits, facts, true, booked, false, false);
         }
         // Under entries that may put a request out, an arrival that does not fit goes on to the file,
         // which looks for one to put out behind its ticket's filing ([`tickets::Tickets::admit`]) and
@@ -788,7 +806,7 @@ fn step_as<'m>(
         // request is decided at once. That file passes, with nothing booked, a request at a pool of its
         // own road that holds no worker.
         if load_limits.unstaffed_on(road) {
-            return passed(load_limits, facts, true, None, false);
+            return passed(load_limits, facts, true, None, false, false);
         }
         load_limits.count(facts.priority, Judged::WouldHold);
         return Step::Go;
@@ -797,7 +815,7 @@ fn step_as<'m>(
     // lists hold no worker passes here unbooked, as under `count-only`, and its decision sheds it.
     // One that comes back with a ticket takes its turn's booking at the file.
     if ticket.is_none() && road & ENCODERS != 0 && load_limits.unstaffed_on(ENCODERS) {
-        return passed(load_limits, facts, true, None, false);
+        return passed(load_limits, facts, true, None, false, false);
     }
     filed(own, load_limits, facts, (part, booked_on), late, asker, now)
 }
@@ -878,6 +896,7 @@ fn passed<'m>(
     counted: bool,
     booked: Option<(Part, u8)>,
     turn: bool,
+    aged: bool,
 ) -> Step<'m> {
     if counted {
         load_limits.count(facts.priority, Judged::Passed);
@@ -893,6 +912,7 @@ fn passed<'m>(
         part,
         pools,
         turn,
+        aged,
     };
     if load_limits.prices_sends() {
         return Step::Booked(booking);
@@ -1016,7 +1036,8 @@ fn filed<'m>(
     // Under an entry that says an order other than `fifo` the order may
     // choose a ticket at its filing: the ask's own pass, out of line.
     let room = &**load_limits;
-    match own.tickets.admit(&asked, room, own.document, now) {
+    let (admitted, aged) = own.tickets.admit_with_aged(&asked, room, own.document, now);
+    match admitted {
         // A new arrival's pass is counted, whatever ticket it stated but
         // one its host minted itself.
         tickets::Admitted::Arrived {
@@ -1036,13 +1057,19 @@ fn filed<'m>(
                 first_answer(&asked, asker.ticket, returned),
                 booked,
                 false,
+                false,
             )
         }
         // A turn's pass is its ticket's, and so is the pass of an earlier
         // document's request that states one.
-        tickets::Admitted::Passed { booked } => {
-            passed(load_limits, facts, asker.ticket.is_none(), booked, true)
-        }
+        tickets::Admitted::Passed { booked } => passed(
+            load_limits,
+            facts,
+            asker.ticket.is_none(),
+            booked,
+            true,
+            aged,
+        ),
         tickets::Admitted::Held {
             id,
             max_wait_micros,
@@ -1185,6 +1212,7 @@ pub(super) fn single<'a>(
         Step::Answer(decision) => return decision,
         Step::Booked(booking) => Some(booking),
     };
+    let own = booking.as_ref().map_or(own, |booking| booking.loaded(own));
     let unstepped = single::Unstepped;
     let mut decision = binding_labels::decide(
         own, request, members, maker, late, loads, now, said, unstepped,
@@ -1574,6 +1602,7 @@ pub(super) fn single_charged<'a>(
         }
         Step::Booked(booking) => Some(booking),
     };
+    let own = booking.as_ref().map_or(own, |booking| booking.loaded(own));
     let unstepped = single::Unstepped;
     let mut decision = binding_labels::decide(
         own, request, members, maker, late, loads, now, said, unstepped,

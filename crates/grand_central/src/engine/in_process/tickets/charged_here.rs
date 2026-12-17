@@ -89,7 +89,7 @@ impl ChargedHere {
     ) {
         let paid = |(&id, ticket): (&u64, &Ticket)| {
             let turned = match ticket.stands {
-                Stands::Waiting => None,
+                Stands::Waiting | Stands::Asked(_) => None,
                 Stands::Turned(at, _) => Some(at),
                 Stands::Closed => return None,
             };

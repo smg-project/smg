@@ -2,7 +2,7 @@
 
 #[cfg(feature = "controller")]
 use std::sync::atomic::Ordering;
-use std::{ops::Deref, sync::Arc};
+use std::{ops::Deref, sync::Arc, time::Instant};
 
 use smg_worker::identity::basic::Worker;
 
@@ -16,9 +16,22 @@ use super::{
 use crate::engine::{decision_engine::RequestMaker, view::Phase};
 use crate::{
     document::spec::AppliedSpec,
-    engine::view::{FixedFacts, WorkerId},
+    engine::{
+        framework::admission::LoadLimits,
+        view::{FixedFacts, WorkerId},
+    },
     store::GatewayId,
 };
+
+/// Whether the request's ticket already holds a starved turn on a room, or was
+/// woken to lend a worker list and may take a starved turn after staffing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Reserved {
+    #[default]
+    None,
+    Room(u64),
+    Asked(u64),
+}
 
 /// Read [`InProcess::in_force`] once on entry and pass this value throughout the decision.
 /// Read document state only through [`Self::document`], since the engine may already hold
@@ -29,8 +42,8 @@ pub(crate) struct Loaded<'e, 'd> {
     /// A request guard can keep this reference past the decision.
     pub(crate) object: &'e InProcess,
     pub(in crate::engine) document: &'d InForce,
-    /// The room the request's ticket was granted, where it was.
-    pub(super) reserved: Option<u64>,
+    /// The room the request's ticket was granted, or its asked ticket pending staffing.
+    pub(super) reserved: Reserved,
 }
 
 impl Deref for Loaded<'_, '_> {
@@ -51,13 +64,33 @@ impl<'d> Loaded<'_, 'd> {
     #[inline]
     pub(crate) fn for_ticket(self, id: Option<u64>, gateway: GatewayId) -> Self {
         Self {
-            reserved: id.and_then(|id| self.tickets.reserved_room(id, gateway)),
+            reserved: id.map_or(Reserved::None, |id| self.tickets.reserved(id, gateway)),
             ..self
         }
     }
 
-    pub(super) fn reserved(self, room: u64) -> bool {
-        self.reserved == Some(room)
+    #[inline(always)]
+    pub(super) fn with_turn_reserved(self, room: Option<u64>) -> Self {
+        Self {
+            reserved: room.map_or(Reserved::None, Reserved::Room),
+            ..self
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn reserved_for(self, limits: &LoadLimits, model: &str, now: Instant) -> bool {
+        match self.reserved {
+            Reserved::None => false,
+            Reserved::Room(room) => room == limits.number(),
+            Reserved::Asked(id) => self.asked_reserved(id, limits, model, now),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn asked_reserved(self, id: u64, limits: &LoadLimits, model: &str, now: Instant) -> bool {
+        self.tickets
+            .asked_reserved(id, limits, model, self.document, now)
     }
 
     /// Only if a send count credits the remainder should the controller keep the pick's

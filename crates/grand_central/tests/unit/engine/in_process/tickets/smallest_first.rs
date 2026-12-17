@@ -624,11 +624,10 @@ fn an_unstaffed_pools_turns_take_every_ticket_out_of_the_order_by_size() {
     assert!(none_by_size(&tickets), "both left the order by size");
 }
 
-/// Between two lists of its host one ticket's turn comes with nothing
-/// booked: the order's first one, by arrival. It leaves the order by size
-/// too, and the others wait there.
+/// Between two lists of its host, waking a ticket to lend the list keeps it in
+/// the by-size order so the smallest ticket still goes first once room opens.
 #[test]
-fn an_unlisted_pools_one_turn_takes_its_ticket_out_of_the_order_by_size() {
+fn an_unlisted_pools_wake_keeps_its_ticket_in_the_order_by_size() {
     let spec = smallest_first();
     let (tickets, now) = (Tickets::default(), Instant::now());
     let first = filed(&tickets, &spec, &large(-100, 1), now);
@@ -637,13 +636,37 @@ fn an_unlisted_pools_one_turn_takes_its_ticket_out_of_the_order_by_size() {
     spec.pool().unlisted.set(true);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
     assert_eq!(stands(&tickets, first), Some(Wait::Now), "by arrival");
-    assert_eq!(stands(&tickets, small), None, "one turn a pass");
-    assert!(!none_by_size(&tickets), "the small one waits by size");
+    assert_eq!(stands(&tickets, small), None, "one wake a pass");
+    assert!(!none_by_size(&tickets), "both stay by size");
 
     spec.pool().unlisted.set(true);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
     assert_eq!(stands(&tickets, small), Some(Wait::Now));
-    assert!(none_by_size(&tickets), "both left the order by size");
+    assert!(!none_by_size(&tickets), "neither left the order by size");
+
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    let small_again = Asked {
+        ticket: Some(small),
+        ..of_size(-100, 2, 2)
+    };
+    assert!(matches!(
+        tickets.admit(&small_again, spec.pool(), &spec, now),
+        Admitted::Passed { booked: Some(_) }
+    ));
+    let first_again = Asked {
+        ticket: Some(first),
+        ..large(-100, 1)
+    };
+    assert!(matches!(
+        tickets.admit(&first_again, spec.pool(), &spec, now),
+        Admitted::Held {
+            id,
+            filed: false,
+            ..
+        } if id == first
+    ));
+    assert!(!none_by_size(&tickets), "first stays in the order by size");
 }
 
 /// A ticket whose record the file holds no more leaves the order by size

@@ -743,3 +743,41 @@ fn a_request_whose_turn_came_starved_before_a_take_is_never_put_out() {
         assert_eq!(ends, [TicketEnd::Turn], "{case}");
     }
 }
+
+/// Lead takeover records a `Stands::Asked` ticket as waiting under its admission, not turned.
+#[test]
+fn a_take_of_the_lead_records_an_asked_ticket_as_waiting_under_its_admission() {
+    let (tickets, before, now) = (Tickets::default(), Spec::of(0), Instant::now());
+    let id = held(tickets.admit(&under(1, NORTH, 1), before.pool(), &before, now));
+    let asked_at = now + Duration::from_secs(1);
+    before.pool().unlisted.set(true);
+    tickets.sweep(&before, asked_at);
+    assert_eq!(stands(&tickets, id), Some(Wait::Now));
+
+    assert!(tickets.lead_taken(&before, led(3), asked_at));
+    assert_eq!(
+        tickets.own_under(id, NORTH, ADMISSION, MODEL, 1),
+        Some(before.number())
+    );
+    // An un-turned ticket matches only its own admission, unlike a granted turn.
+    assert_eq!(tickets.own_under(id, NORTH, "other", MODEL, 1), None);
+
+    // Its kept charge expires at deadline + DISPATCH_TTL as `Waited`, not asked_at + DISPATCH_TTL.
+    tickets.sweep(&before, asked_at + DISPATCH_TTL);
+    assert_eq!(
+        tickets.own_under(id, NORTH, ADMISSION, MODEL, 1),
+        Some(before.number())
+    );
+    let end = now + TERMS.queue_timeout + DISPATCH_TTL;
+    tickets.sweep(&before, end);
+    assert_eq!(tickets.own_under(id, NORTH, ADMISSION, MODEL, 1), None);
+    assert_eq!(
+        by_name(&before),
+        [(
+            ADMISSION.to_owned(),
+            -100,
+            TicketEnd::Waited,
+            TERMS.queue_timeout
+        )]
+    );
+}

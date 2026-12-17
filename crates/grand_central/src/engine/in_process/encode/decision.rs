@@ -633,6 +633,7 @@ pub(super) fn decided_unfiled<'p>(
     ),
     booking: super::super::hold::Booking<'_>,
 ) -> Decision {
+    let own = booking.loaded(own);
     let counted = move || counted();
     let mut decision = undecided();
     decide(
@@ -710,6 +711,7 @@ pub(super) fn decided_keeping<'p>(
         }
         Step::Booked(booked) => Some(booked),
     };
+    let own = booking.as_ref().map_or(own, |booking| booking.loaded(own));
     // The closure is this road's own, as at [`decided_unfiled`].
     let counted = move || counted();
     let mut decision = undecided();
@@ -765,6 +767,7 @@ fn decided_booked<'p>(
     ),
     (booking, answer): (super::super::hold::Booking<'_>, &mut DecideOutcome),
 ) {
+    let own = booking.loaded(own);
     let shadowed = own.document.any_shadow;
     let mut said: SidesSaid = [None; 2];
     let room = shadowed.then_some((&mut said, lends));
@@ -852,6 +855,7 @@ fn decided_settling<'p>(
         decided_sizing(by, of, calls, (late, sized, Some(word), answer));
         return;
     }
+    let own = booking.as_ref().map_or(own, |booking| booking.loaded(own));
     let shadowed = own.document.any_shadow;
     let mut said: SidesSaid = [None; 2];
     let room = shadowed.then_some((&mut said, lends));

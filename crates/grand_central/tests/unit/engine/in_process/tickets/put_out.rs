@@ -874,3 +874,51 @@ fn a_deferred_seek_displaced_by_a_higher_band_ticket_stays_deferred_until_head_a
         "canceling the higher-priority newcomer must restore the displaced head's deferred eviction"
     );
 }
+
+/// A deferred preemption check that races an unlisted wake keeps `Seek::Deferred`
+/// and runs once the unbook hold clears and the ticket returns to waiting.
+#[test]
+fn a_deferred_seek_racing_an_unlisted_wake_survives_and_evicts() {
+    use std::rc::Rc;
+
+    let spec = Rc::new(Spec::of(0));
+    let tickets = Rc::new(Tickets::default());
+    let now = Instant::now();
+
+    spec.pool().unbooking.set(true);
+    let head = held(tickets.admit(&asked(-10, 1), spec.pool(), &*spec, now));
+
+    // Between `put_out_checked` returning `PutOut::Deferred` and `file.defer_seek`,
+    // an unlisted sweep transitions `head` to `Stands::Asked`.
+    let spec_hook = Rc::clone(&spec);
+    let tickets_hook = Rc::clone(&tickets);
+    at_the_seek_deferred(move || {
+        spec_hook.pool().unlisted.set(true);
+        tickets_hook.sweep(&*spec_hook, now);
+    });
+    tickets.sought(head, spec.pool(), -10, now);
+    assert_eq!(stands(&tickets, head), Some(Wait::Now));
+
+    // The unbook hold clears and the asked ticket returns with no free room: it
+    // returns to `Waiting` and its deferred preemption must run, not stay stranded.
+    spec.pool().unbooking.set(false);
+    let again = Asked {
+        ticket: Some(head),
+        ..asked(-10, 1)
+    };
+    let answer = tickets.admit(&again, spec.pool(), &*spec, now);
+    assert!(matches!(
+        answer,
+        Admitted::Held {
+            id,
+            filed: false,
+            ..
+        } if id == head
+    ));
+    tickets.reported(&*spec, now);
+    assert_eq!(
+        *spec.pool().seekers.borrow(),
+        [-10],
+        "deferred seek must not stay stranded in Seek::Claimed after an unlisted wake"
+    );
+}

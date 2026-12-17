@@ -1,12 +1,26 @@
 //! The cases of a load limit that reads a reported value across a pushed
 //! spec, fed by the engine's own task.
 
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex,
+    },
+    time::Duration,
+};
 
 use smg_worker::{load::state::one_rank_load_reqs_only, worker::WorkerLoadResponse};
+use tokio::{task::yield_now, time::advance};
 
 use super::*;
-use crate::engine::in_process::task::tests::{monitor, spawned};
+use crate::{
+    engine::{
+        in_process::task::tests::{monitor, spawned},
+        RequestHold,
+    },
+    tracking::Placement,
+};
 
 /// One report a worker of the list, sampled now: the worker at each place
 /// states that many running requests.
@@ -25,16 +39,61 @@ fn stating(runs: &[i32]) -> HashMap<String, WorkerLoadResponse> {
 }
 
 /// The cases' load limit: what each worker reports as running, and what
+/// this host sent it since. `limit` requests a worker.
+fn running_and_sent_of(limit: u32) -> Value {
+    let metrics = json!([{ "name": "sent.requests" }, { "name": "load.running" }]);
+    json!({ "single": [{ "limit": limit, "metrics": metrics }] })
+}
+
+/// The cases' load limit: what each worker reports as running, and what
 /// this host sent it since. Two requests a worker.
 fn running_and_sent() -> Value {
-    let metrics = json!([{ "name": "sent.requests" }, { "name": "load.running" }]);
-    json!({ "single": [{ "limit": 2, "metrics": metrics }] })
+    running_and_sent_of(2)
 }
 
 /// `document` whose reports stay fresh for a minute.
 fn fresh(mut document: PolicySpec) -> PolicySpec {
     document.view.max_report_age_ms = Some(60_000);
     document
+}
+
+fn holding_limit(number: u64, limit: u32) -> PolicySpec {
+    let queues = json!([{ "priority": -1, "size": 8, "timeout_ms": 60_000 }]);
+    fresh(queued(
+        holding(stock("round_robin"), number, running_and_sent_of(limit), 8),
+        queues,
+    ))
+}
+
+async fn settle() {
+    for _ in 0..8 {
+        yield_now().await;
+    }
+}
+
+/// Drives one request through `RequestHold` until it places, as a gateway route does.
+async fn place_with_hold(
+    engine: &'static InProcess,
+    lists: Arc<Mutex<Arc<PublishedList>>>,
+    placed: Arc<AtomicUsize>,
+) -> Placement<'static> {
+    let mut hold = RequestHold::default();
+    loop {
+        let attempt = {
+            let members = Arc::clone(&lists.lock().expect("list lock"));
+            let req = request(-100, 0, hold.stated(), WorkerLists::Single(members.lent()));
+            engine.place(&req).map(Placement::kept)
+        };
+        match attempt {
+            Ok(placement) => {
+                placed.fetch_add(1, Ordering::SeqCst);
+                return placement;
+            }
+            Err(miss) => RequestHold::keep(Some(&hold), engine, &miss),
+        }
+        let turn = hold.turn().expect("held on ticket");
+        hold = turn.await.expect("ticket did not time out or close");
+    }
 }
 
 /// A request right behind a pushed spec is judged on the last report. The
@@ -134,4 +193,330 @@ async fn behind_a_spec_that_read_no_report_a_request_is_judged_on_the_last_repor
     );
     drop((behind, more, feed));
     task.abort();
+}
+
+/// Lowering a load limit in a pushed spec releases no held request past the new limit.
+#[tokio::test(start_paused = true)]
+async fn a_lowered_load_limit_in_a_pushed_spec_releases_no_held_request() {
+    let engine = hosted(&holding_limit(1, 2));
+    let list = pool(1);
+    let lists = Arc::new(Mutex::new(Arc::new(PublishedList::new(Arc::clone(&list)))));
+    let (feed, channel) = monitor(&stating(&[0]));
+    engine.set_loads(channel);
+    let task = spawned(engine.run()).await;
+    {
+        let members = Arc::clone(&lists.lock().expect("list lock"));
+        let prime = request(-100, 0, None, WorkerLists::Single(members.lent()));
+        drop(engine.place(&prime).expect("prime places"));
+    }
+
+    feed.publish(&stating(&[2]));
+    settle().await;
+
+    let placed = Arc::new(AtomicUsize::new(0));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the case holds the task's handle and joins or aborts it"
+    )]
+    let first = tokio::spawn(place_with_hold(
+        engine,
+        Arc::clone(&lists),
+        Arc::clone(&placed),
+    ));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the case holds the task's handle and joins or aborts it"
+    )]
+    let second = tokio::spawn(place_with_hold(
+        engine,
+        Arc::clone(&lists),
+        Arc::clone(&placed),
+    ));
+    settle().await;
+    assert_eq!(placed.load(Ordering::SeqCst), 0);
+    assert_eq!(counted(engine, AdmissionResult::Held), 2);
+
+    // Lower the limit from 2 to 1 while 2 requests are running.
+    engine
+        .apply(validated(&holding_limit(2, 1)))
+        .expect("a number above the standing");
+    for _ in 0..2 {
+        advance(Duration::from_secs(1)).await;
+        settle().await;
+    }
+    assert_eq!(
+        placed.load(Ordering::SeqCst),
+        0,
+        "lowering the limit must not release a held request"
+    );
+    assert_eq!(
+        counted(engine, AdmissionResult::Held),
+        2,
+        "re-holding after lending the worker list must not double-count"
+    );
+
+    // Dropping load from 2 to 1 still meets the new limit of 1.
+    feed.publish(&stating(&[1]));
+    advance(Duration::from_secs(1)).await;
+    settle().await;
+    assert_eq!(
+        placed.load(Ordering::SeqCst),
+        0,
+        "load 1 still meets lowered limit 1"
+    );
+
+    // Dropping load to 0 opens one place under limit 1.
+    feed.publish(&stating(&[0]));
+    settle().await;
+    let one = first.await.expect("first places at load 0");
+    settle().await;
+    assert_eq!(placed.load(Ordering::SeqCst), 1);
+    assert!(
+        !second.is_finished(),
+        "second waits while first holds the one place"
+    );
+
+    drop(one);
+    settle().await;
+    let two = second.await.expect("second places after first ends");
+    drop((two, feed));
+    task.abort();
+}
+
+/// Raising a load limit in a pushed spec releases held requests only up to the new limit.
+#[tokio::test(start_paused = true)]
+async fn a_raised_load_limit_in_a_pushed_spec_releases_only_up_to_the_new_limit() {
+    let engine = hosted(&holding_limit(1, 2));
+    let list = pool(1);
+    let lists = Arc::new(Mutex::new(Arc::new(PublishedList::new(Arc::clone(&list)))));
+    let (feed, channel) = monitor(&stating(&[0]));
+    engine.set_loads(channel);
+    let task = spawned(engine.run()).await;
+    {
+        let members = Arc::clone(&lists.lock().expect("list lock"));
+        let prime = request(-100, 0, None, WorkerLists::Single(members.lent()));
+        drop(engine.place(&prime).expect("prime places"));
+    }
+
+    feed.publish(&stating(&[2]));
+    settle().await;
+
+    let placed = Arc::new(AtomicUsize::new(0));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the case holds the task's handle and joins or aborts it"
+    )]
+    let first = tokio::spawn(place_with_hold(
+        engine,
+        Arc::clone(&lists),
+        Arc::clone(&placed),
+    ));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the case holds the task's handle and joins or aborts it"
+    )]
+    let second = tokio::spawn(place_with_hold(
+        engine,
+        Arc::clone(&lists),
+        Arc::clone(&placed),
+    ));
+    settle().await;
+    assert_eq!(placed.load(Ordering::SeqCst), 0);
+
+    // Raise the limit from 2 to 3: only one place opens beside the 2 running.
+    engine
+        .apply(validated(&holding_limit(2, 3)))
+        .expect("a number above the standing");
+    advance(Duration::from_secs(1)).await;
+    settle().await;
+    let one = first.await.expect("first takes the one opened place");
+    settle().await;
+    assert_eq!(
+        placed.load(Ordering::SeqCst),
+        1,
+        "only one held request fits under limit 3 with 2 running"
+    );
+    assert!(!second.is_finished(), "second stays held at limit 3");
+
+    drop(one);
+    settle().await;
+    let two = second.await.expect("second places after first ends");
+    drop((two, feed));
+    task.abort();
+}
+
+/// Replacing the host's worker list while at capacity releases no held request past the limit.
+#[tokio::test(start_paused = true)]
+async fn a_replaced_worker_list_releases_no_held_request_past_the_limit() {
+    let engine = hosted(&holding_limit(1, 2));
+    let first_list = pool(1);
+    let next_list: Arc<[Arc<dyn Worker>]> = first_list.iter().cloned().collect();
+    let lists = Arc::new(Mutex::new(Arc::new(PublishedList::new(first_list))));
+    let (feed, channel) = monitor(&stating(&[0]));
+    engine.set_loads(channel);
+    let task = spawned(engine.run()).await;
+    {
+        let members = Arc::clone(&lists.lock().expect("list lock"));
+        let prime = request(-100, 0, None, WorkerLists::Single(members.lent()));
+        drop(engine.place(&prime).expect("prime places"));
+    }
+
+    feed.publish(&stating(&[2]));
+    settle().await;
+
+    let placed = Arc::new(AtomicUsize::new(0));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the case holds the task's handle and joins or aborts it"
+    )]
+    let first = tokio::spawn(place_with_hold(
+        engine,
+        Arc::clone(&lists),
+        Arc::clone(&placed),
+    ));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the case holds the task's handle and joins or aborts it"
+    )]
+    let second = tokio::spawn(place_with_hold(
+        engine,
+        Arc::clone(&lists),
+        Arc::clone(&placed),
+    ));
+    settle().await;
+    assert_eq!(placed.load(Ordering::SeqCst), 0);
+
+    // Drop the old list and publish a new one while load stays at limit 2.
+    *lists.lock().expect("list lock") = Arc::new(PublishedList::new(next_list));
+    for _ in 0..2 {
+        advance(Duration::from_secs(1)).await;
+        settle().await;
+    }
+    assert_eq!(
+        placed.load(Ordering::SeqCst),
+        0,
+        "replacing the worker list must not release a held request"
+    );
+
+    feed.publish(&stating(&[1]));
+    settle().await;
+    let one = first.await.expect("first places once load falls below 2");
+    settle().await;
+    assert_eq!(placed.load(Ordering::SeqCst), 1);
+    assert!(!second.is_finished(), "second waits at limit 2");
+
+    drop(one);
+    settle().await;
+    let two = second.await.expect("second places after first ends");
+    drop((two, feed));
+    task.abort();
+}
+
+/// A starved low-band ticket woken across a pushed spec takes reserved headroom.
+#[test]
+fn a_starved_ticket_woken_across_a_pushed_spec_takes_reserved_headroom() {
+    use smg_worker::load::state::LoadSnapshot;
+
+    use crate::engine::decision::Decision;
+
+    let snapshot = |runs: &[i32], at: Instant| {
+        let mut map = HashMap::new();
+        for (i, &r) in runs.iter().enumerate() {
+            let mut report = WorkerLoadResponse {
+                sampled_at: Some(at),
+                ..one_rank_load_reqs_only(0, 0.0, 0.0)
+            };
+            report.loads[0].num_running_reqs = r;
+            map.insert(url(i), report);
+        }
+        LoadSnapshot::from_loads_for_test(map.into_iter().collect())
+    };
+
+    let spec_for = |generation: u64, sized: bool| {
+        let load_limits = if sized {
+            json!({
+                "single": [{
+                    "limit": 200,
+                    "metrics": [
+                        { "name": "load.running", "multiplier": 100.0 },
+                        { "name": "sent.uncached_tokens" }
+                    ]
+                }]
+            })
+        } else {
+            json!({
+                "single": [{
+                    "limit": 2,
+                    "metrics": [{ "name": "load.running" }, { "name": "sent.requests" }]
+                }]
+            })
+        };
+        let queues = json!([
+            { "priority": -100, "size": 4, "timeout_ms": 60_000, "starvation_threshold_ms": 50 },
+            { "priority": -1, "size": 4, "timeout_ms": 60_000, "reserved_share": 0.75 },
+        ]);
+        let mut doc = fresh(queued(
+            holding(stock("round_robin"), generation, load_limits, 4),
+            queues,
+        ));
+        doc.bindings[0]
+            .overload
+            .get_or_insert_default()
+            .shed_when_all_vetoed = true;
+        doc
+    };
+
+    for (sized, pushed) in [(false, true), (true, true), (false, false), (true, false)] {
+        let engine = hosted(&spec_for(1, sized));
+        let first_list = pool(1);
+        let next_list: Arc<[Arc<dyn Worker>]> = first_list.iter().cloned().collect();
+        let mut members = PublishedList::new(first_list);
+        let t0 = Instant::now();
+        let loads = snapshot(&[1], t0);
+        engine.reported(&loads, t0);
+
+        let ask = |members: &PublishedList, ticket: Option<u64>, at: Instant| {
+            let mut asks = Asks::of(stated(), Some(members));
+            asks.request.facts.priority = -100;
+            asks.request.facts.prompt_tokens = 10;
+            asks.loads = Some(Arc::clone(&loads));
+            let asker = Asker {
+                ticket,
+                wait_left: None,
+                minted_under: LeaseId::OWN,
+                holds: true,
+                gateway: GatewayId::LOCAL,
+                body_tokens: 0,
+            };
+            let doc = engine.in_force();
+            let own = engine.under(&doc).for_ticket(ticket, GatewayId::LOCAL);
+            own.decide_without_lease_beside(&asks, Some(&asker), at, None)
+                .expect("decision succeeds")
+                .0
+        };
+
+        // Load 1 exceeds band -100's 0.5 ceiling (100 of 200 for sized), so it takes a ticket.
+        let Decision::Queue(queued) = ask(&members, None, t0) else {
+            panic!("sized={sized} pushed={pushed}: band -100 must be held at load 1");
+        };
+        let id = queued.ticket;
+
+        // Pushed spec or worker-list replacement drops the room's list; sweep sets `Stands::Asked`.
+        if pushed {
+            engine
+                .apply(validated(&spec_for(2, sized)))
+                .expect("gen 2 applies");
+        } else {
+            members = PublishedList::new(next_list);
+        }
+        let t1 = t0 + Duration::from_millis(100);
+        engine.sweep(t1);
+
+        // Returning past starvation_threshold_ms must take reserved headroom and pick worker 0.
+        let decision = ask(&members, Some(id), t1);
+        assert!(
+            matches!(decision, Decision::Pick(_)),
+            "sized={sized} pushed={pushed}: starved asked ticket must pick reserved headroom, got {decision:?}"
+        );
+    }
 }

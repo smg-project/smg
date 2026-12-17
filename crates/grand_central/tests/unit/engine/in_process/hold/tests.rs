@@ -1582,7 +1582,7 @@ fn the_step_holds_its_callers_word_to_the_load_limits_own() {
 }
 
 /// When the new spec keeps the admission, tickets retain their order. Its limits count no
-/// workers until a request asks for the model's list. One unbooked turn prompts that lookup.
+/// workers until a request lends the model's list, and that request books under the new limits.
 #[tokio::test]
 async fn a_ticket_that_waits_across_a_pushed_spec_has_a_list_asked() {
     let load_limits =
@@ -1606,12 +1606,12 @@ async fn a_ticket_that_waits_across_a_pushed_spec_has_a_list_asked() {
     assert_eq!(
         engine.turn(first).await,
         Turn::Now,
-        "one ticket's turn has the list asked"
+        "one ticket wakes to lend the list"
     );
-    let placed = place(Some(first)).expect("its turn came");
+    let placed = place(Some(first)).expect("room opened on the new limits");
     assert_eq!(counted(engine, AdmissionResult::Held), 2);
     engine.sweep(Instant::now());
-    assert_eq!(held(engine).1, 0, "the turn booked nothing");
+    assert_eq!(held(engine).1, 1, "the turn booked on the new limits");
     drop((fitted, placed));
     engine.sweep(Instant::now());
     assert_eq!(
