@@ -135,3 +135,36 @@ fn write_row_prints_health_checks_off_only_when_disabled() {
         .expect("utf8")
         .contains("health_checks=off"));
 }
+
+#[test]
+fn register_request_clears_signals_on_explicit_http_wire() {
+    let args = |wire, kv_events| RegisterArgs {
+        url: "http://127.0.0.1:30001".to_owned(),
+        wire,
+        role: None,
+        models: Vec::new(),
+        runtime: None,
+        labels: Vec::new(),
+        health_checks: Toggle::On,
+        kv_events,
+        mode: RegisterMode::Upsert,
+    };
+
+    let http_default = register_request(args(Some(Wire::Http), None))
+        .spec
+        .expect("spec");
+    assert_eq!(http_default.signals, Some(Signals::default()));
+
+    let grpc_default = register_request(args(Some(Wire::Grpc), None))
+        .spec
+        .expect("spec");
+    assert_eq!(grpc_default.signals, None);
+
+    let inherited_wire = register_request(args(None, None)).spec.expect("spec");
+    assert_eq!(inherited_wire.signals, None);
+
+    let grpc_events = register_request(args(Some(Wire::Grpc), Some(Toggle::On)))
+        .spec
+        .expect("spec");
+    assert!(grpc_events.signals.is_some_and(|signals| signals.events));
+}

@@ -719,6 +719,48 @@ async fn worker_rejects_missing_or_unsupported_grpc_runtime() -> Result<()> {
         let (_, error) = command(url, "operator", args, 2).await?;
         assert_worker_usage(&error, "--runtime");
     }
+    for args in [
+        &[
+            "register",
+            "--mode",
+            "upsert",
+            "--url",
+            "http://127.0.0.1:30001",
+            "--runtime",
+            "generic",
+        ][..],
+        &[
+            "register",
+            "--mode",
+            "upsert",
+            "--url",
+            "http://127.0.0.1:30001",
+            "--runtime",
+            "bogus",
+        ],
+        &[
+            "register",
+            "--mode",
+            "replace",
+            "--url",
+            "http://127.0.0.1:30001",
+            "--runtime",
+            "generic",
+        ],
+        &[
+            "register",
+            "--mode",
+            "replace",
+            "--url",
+            "http://127.0.0.1:30001",
+            "--runtime",
+            "bogus",
+        ],
+    ] {
+        let (_, error) = command(url, "operator", args, 2).await?;
+        assert_worker_usage(&error, "--runtime");
+        assert!(error.contains("--wire http"), "{error}");
+    }
     Ok(())
 }
 
@@ -1004,6 +1046,122 @@ async fn http_url_grpc_worker_upsert_enables_kv_events_in_place() -> Result<()> 
         assert_eq!(field(&rows, "url")?, "http://127.0.0.1:30005");
         assert_eq!(field(&rows, "wire")?, "grpc");
         assert!(rows.contains("kv_events=on"), "{rows}");
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn http_url_grpc_worker_switch_to_http_clears_kv_events() -> Result<()> {
+    leader(async |control, _| {
+        let (_, added) = worker(
+            control,
+            &[
+                "register",
+                "--url",
+                "http://127.0.0.1:30006",
+                "--wire",
+                "grpc",
+                "--role",
+                "single",
+                "--runtime",
+                "sglang",
+                "--model",
+                "m1",
+                "--kv-events",
+                "on",
+                "--health-checks",
+                "off",
+            ],
+            0,
+        )
+        .await?;
+        assert!(added.starts_with("registered "), "{added}");
+        assert_eq!(field(&added, "wire")?, "grpc");
+        assert!(added.contains("kv_events=on"), "{added}");
+        let grpc_id = field(&added, "id")?.to_owned();
+
+        let (out, switched) = worker(
+            control,
+            &[
+                "register",
+                "--mode",
+                "upsert",
+                "--url",
+                "http://127.0.0.1:30006",
+                "--wire",
+                "http",
+                "--runtime",
+                "generic",
+                "--health-checks",
+                "off",
+            ],
+            0,
+        )
+        .await?;
+        assert!(out.is_empty(), "{out:?}");
+        assert!(switched.starts_with("replaced "), "{switched}");
+        assert_eq!(field(&switched, "old")?, grpc_id);
+        let http_id = field(&switched, "id")?.to_owned();
+        assert_ne!(http_id, grpc_id);
+        assert_eq!(field(&switched, "wire")?, "http");
+        assert_eq!(field(&switched, "runtime")?, "generic");
+        assert_eq!(field(&switched, "status")?, "ready");
+        assert!(!switched.contains("kv_events=on"), "{switched}");
+
+        let (rows, meta) = worker(control, &["list"], 0).await?;
+        assert!(meta.contains("workers=1"), "{meta}");
+        assert_eq!(field(&rows, "id")?, http_id);
+        assert_eq!(field(&rows, "wire")?, "http");
+        assert_eq!(field(&rows, "runtime")?, "generic");
+        assert!(!rows.contains("kv_events=on"), "{rows}");
+
+        let (_, back_to_grpc) = worker(
+            control,
+            &[
+                "register",
+                "--mode",
+                "upsert",
+                "--url",
+                "http://127.0.0.1:30006",
+                "--wire",
+                "grpc",
+                "--runtime",
+                "sglang",
+                "--kv-events",
+                "on",
+                "--health-checks",
+                "off",
+            ],
+            0,
+        )
+        .await?;
+        assert_eq!(field(&back_to_grpc, "wire")?, "grpc");
+        assert!(back_to_grpc.contains("kv_events=on"), "{back_to_grpc}");
+
+        let (_, replaced_http) = worker(
+            control,
+            &[
+                "register",
+                "--mode",
+                "replace",
+                "--url",
+                "http://127.0.0.1:30006",
+                "--wire",
+                "http",
+                "--health-checks",
+                "off",
+            ],
+            0,
+        )
+        .await?;
+        assert!(replaced_http.starts_with("replaced "), "{replaced_http}");
+        assert_eq!(field(&replaced_http, "wire")?, "http");
+        assert!(!replaced_http.contains("kv_events=on"), "{replaced_http}");
+
+        let (rows, _) = worker(control, &["list"], 0).await?;
+        assert_eq!(field(&rows, "wire")?, "http");
+        assert!(!rows.contains("kv_events=on"), "{rows}");
         Ok(())
     })
     .await

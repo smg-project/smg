@@ -90,7 +90,7 @@ pub(super) struct RegisterArgs {
     /// Subscribe to KV-cache events on this gRPC worker
     #[arg(long, value_enum)]
     pub(super) kv_events: Option<Toggle>,
-    /// Registration mode (upsert and replace take labels and health checks whole from this call, and signals when --kv-events is set)
+    /// Registration mode (upsert and replace take labels and health checks whole from this call, and signals when --kv-events or --wire http is set)
     #[arg(long, value_enum, default_value = "add")]
     pub(super) mode: RegisterMode,
 }
@@ -226,22 +226,26 @@ fn validate_register(args: &RegisterArgs) -> Result<(), (ErrorKind, String)> {
             ))
         }
     }
+    const GRPC_RUNTIMES: &str = "sglang, vllm, trtllm, mlx or tokenspeed";
     let grpc = args.wire == Some(Wire::Grpc) || scheme == "grpc";
-    if grpc {
-        const GRPC_RUNTIMES: &str = "sglang, vllm, trtllm, mlx or tokenspeed";
-        match args.runtime.as_deref() {
-            None if args.wire == Some(Wire::Grpc) => {
-                return Err(missing(&format!(
-                    "--wire grpc requires --runtime ({GRPC_RUNTIMES})"
-                )));
-            }
-            Some(runtime) if !is_grpc_runtime(runtime) => {
-                return Err(invalid(&format!(
-                    "--wire grpc requires a supported --runtime ({GRPC_RUNTIMES})"
-                )));
-            }
-            _ => {}
+    let may_be_grpc = grpc || (args.wire.is_none() && scheme == "http");
+    match args.runtime.as_deref() {
+        None if args.wire == Some(Wire::Grpc) => {
+            return Err(missing(&format!(
+                "--wire grpc requires --runtime ({GRPC_RUNTIMES})"
+            )));
         }
+        Some(runtime) if grpc && !is_grpc_runtime(runtime) => {
+            return Err(invalid(&format!(
+                "--wire grpc requires a supported --runtime ({GRPC_RUNTIMES})"
+            )));
+        }
+        Some(runtime) if may_be_grpc && !is_grpc_runtime(runtime) => {
+            return Err(invalid(&format!(
+                "--runtime on an http:// URL without --wire must be a supported gRPC runtime ({GRPC_RUNTIMES}); pass --wire http for an HTTP worker runtime"
+            )));
+        }
+        _ => {}
     }
     if args.kv_events == Some(Toggle::On) && !grpc {
         return Err(invalid(
