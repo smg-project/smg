@@ -3930,10 +3930,9 @@ fn a_replaced_workers_alias_goes_with_a_model_its_refresh_left_out() {
     assert!(registry.get_by_model("qwen-latest").is_empty());
 }
 
-/// An alias stays while a peer still serves its model, though a refresh
-/// wrote the peer's cards with no alias: the cards of the minute cannot
-/// tell an alias the peer registered from a stale one. The alias goes
-/// with the model's last worker.
+/// An alias stays while a peer that registered it still serves its model, even
+/// after a refresh drops the non-dated alias from the peer's live cards. The
+/// alias goes with the model's last worker.
 #[test]
 fn an_alias_stays_while_a_refreshed_peer_still_serves_its_model() {
     let registry = WorkerRegistry::new();
@@ -3967,9 +3966,9 @@ fn an_alias_stays_through_a_replacement_while_a_refreshed_peer_serves_its_model(
     );
 }
 
-/// Two workers registered with one aliased model, each refreshed since:
-/// a refresh writes the cards an endpoint's model list names, with no
-/// alias. Returns their ids.
+/// Two workers registered with one aliased model, each refreshed since with
+/// only the canonical model ID (dropping the non-dated alias from their live
+/// cards). Returns their ids.
 fn two_refreshed_workers_of_an_aliased_model(registry: &WorkerRegistry) -> (WorkerId, WorkerId) {
     let registered = |url: &str| {
         let worker: Arc<dyn Worker> = Arc::new(
@@ -4052,6 +4051,74 @@ fn a_refreshed_workers_sole_alias_is_removed_when_remaining_peer_never_declared_
     assert!(registry.refresh_models(&aliased, vec![ModelCard::new("slot")]));
     assert!(registry.remove(&id_aliased).is_some());
     assert!(registry.resolve_model_alias("slot-2025-01-01").is_none());
+}
+
+/// If a dated alias moves to another indexed peer via `refresh_models` before
+/// the originally declaring worker leaves, the existing mapping stays alive
+/// while that peer still advertises the grouped alias, and is cleaned up once
+/// the remaining peer also leaves.
+#[test]
+fn an_alias_stays_when_refresh_moves_the_grouped_alias_to_a_remaining_peer() {
+    let registry = WorkerRegistry::new();
+    let grouped = || ModelCard::new("slot").with_alias("slot-2025-01-01");
+    let worker_a: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://a:8080")
+            .model(grouped())
+            .build(),
+    );
+    let worker_b: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://b:8080")
+            .model(ModelCard::new("slot"))
+            .build(),
+    );
+    let id_a = registry.register(Arc::clone(&worker_a)).unwrap();
+    let id_b = registry.register(Arc::clone(&worker_b)).unwrap();
+
+    // Swap live inventories via refresh: A drops the alias, B gains the
+    // grouped alias card.
+    assert!(registry.refresh_models(&worker_a, vec![ModelCard::new("slot")]));
+    assert!(registry.refresh_models(&worker_b, vec![grouped()]));
+
+    assert!(registry.remove(&id_a).is_some());
+    assert_eq!(
+        registry.resolve_model_alias("slot-2025-01-01").as_deref(),
+        Some("slot")
+    );
+    let remaining = registry.get_by_model("slot-2025-01-01");
+    assert_eq!(remaining.len(), 1);
+    assert!(Arc::ptr_eq(&remaining[0], &worker_b));
+
+    assert!(registry.remove(&id_b).is_some());
+    assert!(registry.resolve_model_alias("slot-2025-01-01").is_none());
+}
+
+/// A wildcard worker whose `models_override` was populated via `set_models`
+/// before registration must register and retain the aliases declared in those
+/// effective cards.
+#[test]
+fn a_wildcard_worker_with_pre_populated_override_registers_its_aliases() {
+    let registry = WorkerRegistry::new();
+    let worker: Arc<dyn Worker> =
+        Arc::new(BasicWorkerBuilder::new("http://prepopulated:8080").build());
+    worker.set_models(vec![ModelCard::new("slot").with_alias("fast")]);
+
+    let id = registry.register(Arc::clone(&worker)).unwrap();
+    assert_eq!(registry.get_by_model("slot").len(), 1);
+    assert_eq!(
+        registry.resolve_model_alias("fast").as_deref(),
+        Some("slot")
+    );
+    assert_eq!(registry.get_by_model("fast").len(), 1);
+
+    // Subsequent refresh without the alias retains it while this worker stays,
+    // and removal cleans it up.
+    assert!(registry.refresh_models(&worker, vec![ModelCard::new("slot")]));
+    assert_eq!(
+        registry.resolve_model_alias("fast").as_deref(),
+        Some("slot")
+    );
+    assert!(registry.remove(&id).is_some());
+    assert!(registry.resolve_model_alias("fast").is_none());
 }
 
 /// A removal frees its URL ahead of its walk of the index, so a

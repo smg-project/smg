@@ -20,6 +20,7 @@ use smg_worker::{
         basic::{try_http_client, RuntimeType, Worker},
         endpoint::Endpoint,
     },
+    registry::Generation,
 };
 use tokio::sync::OnceCell;
 
@@ -33,7 +34,7 @@ use crate::{
         },
         error,
     },
-    workflow::steps::group_models_into_cards,
+    workflow::steps::external::group_model_ids_into_cards,
 };
 
 /// Canonical model ID of `worker`'s card matching `model_id` (preferring an
@@ -174,16 +175,21 @@ impl<'a> WorkerSelector<'a> {
         }
     }
 
-    /// Whether IGW mode dispatches unscoped requests for `model_id` to the
-    /// external OpenAI router, matching `Gateway::select_router_for_model`.
+    /// Whether IGW mode should validate `model_id` against external OpenAI
+    /// worker cards, matching `Gateway::select_router_for_model`.
+    ///
+    /// Returns `true` when the resolved routing snapshot puts an OpenAI-taken
+    /// external worker first in `RoutingPool::External`, or when the snapshot
+    /// is empty (no native or indexed worker owns `model_id`, such as a dated
+    /// alias discovered via lazy `/v1/models` refresh, which updates live cards
+    /// without re-indexing). Returns `false` when a native worker or non-OpenAI
+    /// external provider owns `model_id`.
     pub(crate) fn igw_routes_to_external_openai(&self, model_id: &str) -> bool {
-        self.registry
-            .get_routing_snapshot(model_id)
-            .pool(RoutingPool::External)
-            .first()
-            .is_some_and(|external| {
-                smg_external_router::known::OPENAI.takes(external.provider_for_model(model_id))
-            })
+        let snapshot = self.registry.get_routing_snapshot(model_id);
+        if let Some(external) = snapshot.pool(RoutingPool::External).first() {
+            return smg_external_router::known::OPENAI.takes(external.provider_for_model(model_id));
+        }
+        snapshot.members().is_empty()
     }
 
     /// Enforce resolved-model `reasoning.effort` support for WebSocket prewarm
@@ -447,7 +453,7 @@ fn filter_by_router(
 ///
 /// Auth headers are adapted per-vendor via [`apply_provider_headers`] (e.g.
 /// Anthropic uses `x-api-key`, OpenAI uses `Authorization: Bearer`). Model IDs
-/// are grouped by date suffix via [`group_models_into_cards`], matching initial
+/// are grouped by date suffix via [`group_model_ids_into_cards`], matching initial
 /// external discovery so dated aliases stay attached to their canonical card
 /// and provider contract.
 async fn refresh_worker_models(
@@ -489,7 +495,7 @@ async fn refresh_worker_models(
                     let complete = data.len() == ids.len();
                     if !ids.is_empty() {
                         let provider = ProviderType::from_url(&url);
-                        let mut model_cards = group_models_into_cards(ids);
+                        let mut model_cards = group_model_ids_into_cards(ids);
                         if let Some(ref url_provider) = provider {
                             for card in &mut model_cards {
                                 if card.provider.is_none() {

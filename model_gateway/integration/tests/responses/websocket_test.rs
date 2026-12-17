@@ -509,7 +509,7 @@ async fn external_openai_responses_validates_effort_against_selected_worker_card
         Json, Router,
     };
     use openai_protocol::{profile::ProviderProfile, worker::WorkerStatus};
-    use smg::workflow::steps::group_models_into_cards;
+    use smg::workflow::steps::{external::ModelInfo, group_models_into_cards};
     use smg_test_harness::test_app::create_test_app_context_with_config;
     use smg_worker::identity::basic::Worker;
 
@@ -596,7 +596,20 @@ async fn external_openai_responses_validates_effort_against_selected_worker_card
 
     // Seed `slot_worker` with the grouped discovery cards (`slot` + dated alias
     // `slot-2025-01-01`), matching `DiscoverModelsStep`.
-    let slot_cards = group_models_into_cards([slot.to_owned(), dated_slot.to_owned()]);
+    let slot_cards = group_models_into_cards(vec![
+        ModelInfo {
+            id: slot.to_owned(),
+            object: "model".to_owned(),
+            created: None,
+            owned_by: None,
+        },
+        ModelInfo {
+            id: dated_slot.to_owned(),
+            object: "model".to_owned(),
+            created: None,
+            owned_by: None,
+        },
+    ]);
     let slot_worker: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new(slot_url)
             .worker_type(WorkerType::Regular)
@@ -878,12 +891,18 @@ async fn native_responses_websocket_prewarm_uses_registry_alias_resolution() {
 )]
 #[tokio::test]
 async fn igw_responses_websocket_prewarm_follows_resolved_model_snapshot() {
+    use openai_protocol::profile::ProviderProfile;
     use smg_test_harness::test_app::create_test_app_context_with_config;
+    use smg_worker::identity::basic::Worker;
 
     let native_fast = "igw-ws-prewarm-test/native-fast";
     let ext_fast = "igw-ws-prewarm-test/ext-fast";
+    let ext_shared = "igw-ws-prewarm-test/ext-shared";
+    let lazy_slot = "igw-ws-prewarm-test/lazy-slot";
+    let lazy_dated = "igw-ws-prewarm-test/lazy-slot-2025-01-01";
     let native_ds = "igw-ws-prewarm-test/deepseek-v4-pro";
     let ext_glm = "igw-ws-prewarm-test/glm-5.3";
+    ProviderProfile::register_model_aliases([("igw-ws-prewarm-test/glm-5.3-lazy", lazy_slot)]);
 
     let mut config = RouterConfig::builder()
         .mode(RoutingMode::Regular {
@@ -933,10 +952,13 @@ async fn igw_responses_websocket_prewarm_follows_resolved_model_snapshot() {
         ))
         .unwrap();
 
-    // 2. External GLM owns `ext_fast` (registered first), while a native
-    //    DeepSeek worker also advertises `ext_fast`. IGW generation dispatches
-    //    `ext_fast` to the external OpenAI router (GLM), so prewarm must
-    //    reject `ultra` with 400.
+    // 2. External GLM owns `ext_fast` and `ext_shared` (registered first),
+    //    while a native DeepSeek worker also advertises `ext_fast` and a
+    //    second external DeepSeek worker also advertises `ext_shared`.
+    //    - `ext_fast` has only GLM in the external pool -> rejects `ultra`.
+    //    - `ext_shared` has both GLM (first claimant in registry) and external
+    //      DeepSeek -> external candidate check accepts `ultra` (unlike the
+    //      registry-only path, which would refuse via GLM).
     context
         .worker_registry
         .register(Arc::new(
@@ -944,7 +966,29 @@ async fn igw_responses_websocket_prewarm_follows_resolved_model_snapshot() {
                 .worker_type(WorkerType::Regular)
                 .connection_mode(ConnectionMode::Http)
                 .runtime_type(RuntimeType::External)
-                .model(ModelCard::new("igw-ws-prewarm-test/glm-5.3-owner").with_alias(ext_fast))
+                .model(
+                    ModelCard::new("igw-ws-prewarm-test/glm-5.3-owner")
+                        .with_alias(ext_fast)
+                        .with_alias(ext_shared),
+                )
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build(),
+        ))
+        .unwrap();
+    context
+        .worker_registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new("http://igw-ext-ds-peer:8082")
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Http)
+                .runtime_type(RuntimeType::External)
+                .model(
+                    ModelCard::new("igw-ws-prewarm-test/ext/deepseek-v4-pro")
+                        .with_alias(ext_shared),
+                )
                 .health_config(HealthCheckConfig {
                     disable_health_check: true,
                     ..Default::default()
@@ -971,6 +1015,39 @@ async fn igw_responses_websocket_prewarm_follows_resolved_model_snapshot() {
         ))
         .unwrap();
 
+    // 3. External worker registered with `lazy_slot` only, then refreshed to
+    //    return `[lazy_slot, lazy_slot-2025-01-01]` (grouped card). Refresh
+    //    leaves `model_alias_index` empty for `lazy_dated`, so the routing
+    //    snapshot is empty; IGW prewarm must still validate the discovered
+    //    external Z.ai card and reject `ultra` with 400.
+    let lazy_worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://igw-ext-lazy-zai:8083")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .runtime_type(RuntimeType::External)
+            .model(ModelCard::new(lazy_slot))
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+    );
+    context
+        .worker_registry
+        .register(Arc::clone(&lazy_worker))
+        .unwrap();
+    assert!(context.worker_registry.refresh_models(
+        &lazy_worker,
+        vec![ModelCard::new(lazy_slot).with_alias(lazy_dated)]
+    ));
+    assert!(
+        context
+            .worker_registry
+            .resolve_model_alias(lazy_dated)
+            .is_none(),
+        "lazy refresh must leave model_alias_index untouched for the dated alias"
+    );
+
     let router = RouterFactory::create_router(&context).await.unwrap();
     let app = create_test_app_with_context(router.into(), context);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -984,61 +1061,67 @@ async fn igw_responses_websocket_prewarm_follows_resolved_model_snapshot() {
         .insert("authorization", "Bearer fixture-key".parse().unwrap());
     let (mut socket, _) = connect_async(request).await.unwrap();
 
-    // Native-owned `native_fast` + `ultra` must complete prewarm.
-    socket
-        .send(Message::Text(
-            json!({
-                "type": "response.create",
-                "generate": false,
-                "model": native_fast,
-                "input": "fixture",
-                "reasoning": { "effort": "ultra" }
-            })
-            .to_string()
-            .into(),
-        ))
-        .await
-        .unwrap();
-    let completed = timeout(Duration::from_secs(3), async {
-        loop {
-            let event = socket.next().await.unwrap().unwrap().into_text().unwrap();
-            let value: Value = serde_json::from_str(&event).unwrap();
-            if value["type"] != "response.created" {
-                break value;
+    // Native-owned `native_fast` and externally shared `ext_shared` + `ultra`
+    // both complete prewarm.
+    for allowed_model in [native_fast, ext_shared] {
+        socket
+            .send(Message::Text(
+                json!({
+                    "type": "response.create",
+                    "generate": false,
+                    "model": allowed_model,
+                    "input": "fixture",
+                    "reasoning": { "effort": "ultra" }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        let completed = timeout(Duration::from_secs(3), async {
+            loop {
+                let event = socket.next().await.unwrap().unwrap().into_text().unwrap();
+                let value: Value = serde_json::from_str(&event).unwrap();
+                if value["type"] != "response.created" {
+                    break value;
+                }
             }
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(
-        completed["type"], "response.completed",
-        "IGW native-owned DeepSeek alias must accept ultra on prewarm: {completed}"
-    );
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            completed["type"], "response.completed",
+            "{allowed_model} must accept ultra on IGW prewarm: {completed}"
+        );
+    }
 
-    // External-owned `ext_fast` + `ultra` must be rejected with 400.
-    socket
-        .send(Message::Text(
-            json!({
-                "type": "response.create",
-                "generate": false,
-                "model": ext_fast,
-                "input": "fixture",
-                "reasoning": { "effort": "ultra" }
-            })
-            .to_string()
-            .into(),
-        ))
-        .await
-        .unwrap();
-    let refusal = timeout(Duration::from_secs(3), socket.next())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap()
-        .into_text()
-        .unwrap();
-    let refusal: Value = serde_json::from_str(&refusal).unwrap();
-    assert_eq!(refusal["status"], 400, "{refusal}");
-    assert_eq!(refusal["error"]["code"], "reasoning_effort_not_allowed");
-    assert_eq!(refusal["error"]["param"], "reasoning.effort");
+    // External GLM-owned `ext_fast` and lazy-discovered Z.ai `lazy_dated`
+    // both reject `ultra` with 400.
+    for rejected_model in [ext_fast, lazy_dated] {
+        socket
+            .send(Message::Text(
+                json!({
+                    "type": "response.create",
+                    "generate": false,
+                    "model": rejected_model,
+                    "input": "fixture",
+                    "reasoning": { "effort": "ultra" }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        let refusal = timeout(Duration::from_secs(3), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_text()
+            .unwrap();
+        let refusal: Value = serde_json::from_str(&refusal).unwrap();
+        assert_eq!(refusal["status"], 400, "{rejected_model}: {refusal}");
+        assert_eq!(refusal["error"]["code"], "reasoning_effort_not_allowed");
+        assert_eq!(refusal["error"]["param"], "reasoning.effort");
+    }
 }

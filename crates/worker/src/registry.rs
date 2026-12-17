@@ -160,6 +160,10 @@ fn capped_shard_amount(parallelism: NonZeroUsize) -> usize {
         .next_power_of_two()
 }
 
+/// Per-worker registration-time `(alias, canonical_id)` declarations keyed by
+/// the worker handle address.
+type RegisteredAliases = Arc<DashMap<usize, Vec<(String, String)>, FxBuildHasher>>;
+
 /// Model alias to canonical model ID.
 type ModelAliasIndex = Arc<DashMap<String, Arc<str>, FxBuildHasher>>;
 
@@ -337,6 +341,14 @@ pub struct WorkerRegistry<G> {
     /// removed in `remove()` teardown.
     worker_origins: Arc<DashMap<WorkerId, WorkerOrigin>>,
 
+    /// `(alias, canonical_id)` pairs captured from each worker's effective
+    /// model cards at registration or replacement time, keyed by the worker's
+    /// handle address (`worker_handle_key`). Preserves registration-time alias
+    /// declarations across `refresh_models` overrides and supports workers
+    /// registered with pre-populated `set_models` cards. Removed when the
+    /// worker handle leaves `model_index`.
+    registered_aliases: RegisteredAliases,
+
     /// The publication a mesh import was last built from (its owner's
     /// `version`, and whether the import was built from the spec it carried
     /// or is the minimal worker), written with the import and removed with
@@ -428,6 +440,10 @@ impl<G: Generation> WorkerRegistry<G> {
             retry_overrides_allowing: AtomicUsize::new(0),
             retry_overrides_stored: AtomicUsize::new(0),
             worker_origins: Arc::new(DashMap::with_shard_amount(capped_shards)),
+            registered_aliases: Arc::new(DashMap::with_hasher_and_shard_amount(
+                FxBuildHasher,
+                capped_shards,
+            )),
             import_records: Arc::new(DashMap::with_shard_amount(capped_shards)),
             // Sized for fleet-scale bursts (startup registration, probe
             // storms): a lagged subscriber forces a full state resync, so
@@ -1692,7 +1708,11 @@ impl<G: Generation> WorkerRegistry<G> {
         }
 
         let old_models: HashSet<String> = self.models_left_by(&old_worker).into_iter().collect();
-        let new_models: HashSet<String> = worker_model_ids(&new_worker).into_iter().collect();
+        let new_cards = new_worker.models();
+        let new_models: HashSet<String> = model_ids_from_cards(&new_cards, new_worker.model_id())
+            .into_iter()
+            .collect();
+        let new_aliases = aliases_from_cards(&new_cards);
 
         // URL changes are not supported via replace — use remove + register instead
         if old_worker.url() != new_worker.url() {
@@ -1702,6 +1722,10 @@ impl<G: Generation> WorkerRegistry<G> {
                 "replace() does not support URL changes"
             );
             return false;
+        }
+        if !new_aliases.is_empty() {
+            self.registered_aliases
+                .insert(worker_handle_key(&new_worker), new_aliases.clone());
         }
 
         // Release the verdict while `old_worker` is still the current handle
@@ -1803,10 +1827,8 @@ impl<G: Generation> WorkerRegistry<G> {
         for (alias, canonical_id) in self.aliases_left_by(&old_worker, &emptied) {
             self.remove_model_alias_if_unused(&alias, &canonical_id);
         }
-        for model in new_worker.models() {
-            for alias in model.aliases {
-                self.add_model_alias(&alias, &model.id);
-            }
+        for (alias, canonical_id) in new_aliases {
+            self.add_model_alias(&alias, &canonical_id);
         }
 
         self.warn_on_sampling_defaults_divergence_for_worker(&new_worker);
@@ -2328,29 +2350,28 @@ impl<G: Generation> WorkerRegistry<G> {
             .collect()
     }
 
-    /// The aliases a removal or a replacement asks after: the ones the
-    /// registration-time cards of `worker` declare, and every alias of a model
-    /// the write `emptied`.
-    ///
-    /// Reading `metadata().spec.models` rather than `worker.models()` keeps
-    /// alias cleanup symmetric with registration even after
-    /// [`Self::refresh_models`] replaces a worker's live cards (refresh never
-    /// modifies `model_index` or `model_alias_index`). The emptied-model scan
-    /// covers any alias whose declaring card was supplied only outside `spec`.
+    /// The aliases a removal or a replacement asks after: the aliases of any
+    /// model the write `emptied`, the declarations captured when `worker`
+    /// entered the registry (removing that entry), and any aliases on
+    /// `worker`'s current refreshed cards.
     fn aliases_left_by(
         &self,
         worker: &Arc<dyn Worker>,
         emptied: &[String],
     ) -> Vec<(String, String)> {
         let mut aliases = self.aliases_of(emptied);
-        for model in worker.metadata().spec.models.all() {
+        if let Some((_, registered)) = self.registered_aliases.remove(&worker_handle_key(worker)) {
+            aliases.extend(registered);
+        }
+        worker.any_model(&mut |model| {
             aliases.extend(
                 model
                     .aliases
                     .iter()
                     .map(|alias| (alias.clone(), model.id.clone())),
             );
-        }
+            false
+        });
         aliases
     }
 
@@ -2744,7 +2765,13 @@ impl<G: Generation> WorkerRegistry<G> {
 
         // Read before the worker is current, so no refresh of its cards
         // falls between the fleet's read of them and the index's.
-        let model_ids = worker_model_ids(&worker);
+        let registered_cards = worker.models();
+        let model_ids = model_ids_from_cards(&registered_cards, worker.model_id());
+        let registered_aliases = aliases_from_cards(&registered_cards);
+        if !registered_aliases.is_empty() {
+            self.registered_aliases
+                .insert(worker_handle_key(&worker), registered_aliases.clone());
+        }
         let update = self.global_routing_update.lock();
         let left = self.workers.insert(worker_id.clone(), Arc::clone(&worker));
         self.membership_changed(update, Some(worker.as_ref()), left.is_some());
@@ -2770,10 +2797,8 @@ impl<G: Generation> WorkerRegistry<G> {
             // entry is held (see the lock order on `model_alias_index`).
             self.drop_alias_shadowed_by_model(&model_id);
         }
-        for model in worker.models() {
-            for alias in model.aliases {
-                self.add_model_alias(&alias, &model.id);
-            }
+        for (alias, canonical_id) in registered_aliases {
+            self.add_model_alias(&alias, &canonical_id);
         }
         self.warn_on_sampling_defaults_divergence_for_worker(&worker);
 
@@ -3113,7 +3138,7 @@ impl<G: Generation> WorkerRegistry<G> {
             workers
                 .members()
                 .iter()
-                .any(|worker| Self::worker_declares_alias(worker, canonical_id, alias))
+                .any(|worker| self.worker_declares_alias(worker, canonical_id, alias))
         })
     }
 
@@ -3128,17 +3153,39 @@ impl<G: Generation> WorkerRegistry<G> {
                 .value()
                 .members()
                 .iter()
-                .any(|worker| Self::worker_declares_alias(worker, canonical_id, alias))
+                .any(|worker| self.worker_declares_alias(worker, canonical_id, alias))
                 .then(|| canonical_id.clone())
         })
     }
 
-    /// Whether `worker`'s registration-time cards declare `alias` under
-    /// `canonical_id`. Consults `metadata().spec.models` rather than transient
-    /// `models_override` cards written by [`Self::refresh_models`], which
-    /// never rebuilds `model_index` or `model_alias_index`.
-    fn worker_declares_alias(worker: &Arc<dyn Worker>, canonical_id: &str, alias: &str) -> bool {
-        worker.metadata().spec.models.all().iter().any(|model| {
+    /// Whether `worker` declares `alias` under `canonical_id` either in the
+    /// declarations captured when it entered the registry or in its current
+    /// live cards.
+    ///
+    /// Checking both retains an existing indexed alias when:
+    /// - a peer whose registration declared the alias had its live cards
+    ///   narrowed by `refresh_models` (for example, to a standalone dated ID),
+    /// - a worker entered the registry with pre-populated `set_models` cards, or
+    /// - an indexed peer acquired the grouped alias via `refresh_models` before
+    ///   the original declaring worker was removed.
+    fn worker_declares_alias(
+        &self,
+        worker: &Arc<dyn Worker>,
+        canonical_id: &str,
+        alias: &str,
+    ) -> bool {
+        let registered = self
+            .registered_aliases
+            .get(&worker_handle_key(worker))
+            .is_some_and(|entries| {
+                entries
+                    .iter()
+                    .any(|(candidate, canonical)| candidate == alias && canonical == canonical_id)
+            });
+        if registered {
+            return true;
+        }
+        worker.any_model(&mut |model| {
             model.id == canonical_id && model.aliases.iter().any(|candidate| candidate == alias)
         })
     }
@@ -3687,6 +3734,35 @@ impl<G: Generation> WorkerRegistry<G> {
     }
 }
 
+fn worker_handle_key(worker: &Arc<dyn Worker>) -> usize {
+    Arc::as_ptr(worker).cast::<()>() as usize
+}
+
+fn model_ids_from_cards(cards: &[ModelCard], fallback: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut model_ids: Vec<String> = cards
+        .iter()
+        .map(|model| model.id.clone())
+        .filter(|model_id| seen.insert(model_id.clone()))
+        .collect();
+
+    if model_ids.is_empty() {
+        model_ids.push(fallback.to_string());
+    }
+
+    model_ids
+}
+
+fn aliases_from_cards(cards: &[ModelCard]) -> Vec<(String, String)> {
+    let mut aliases = Vec::new();
+    for model in cards {
+        for alias in &model.aliases {
+            aliases.push((alias.clone(), model.id.clone()));
+        }
+    }
+    aliases
+}
+
 /// Collect the unique model IDs advertised by a worker.
 ///
 /// Public so workflow steps can share the same de-duplication rule
@@ -3695,19 +3771,7 @@ impl<G: Generation> WorkerRegistry<G> {
 /// `models()` list is empty. Does not touch the registry; emits no
 /// events.
 pub fn worker_model_ids(worker: &Arc<dyn Worker>) -> Vec<String> {
-    let mut seen = HashSet::new();
-    let mut model_ids: Vec<String> = worker
-        .models()
-        .into_iter()
-        .map(|model| model.id)
-        .filter(|model_id| seen.insert(model_id.clone()))
-        .collect();
-
-    if model_ids.is_empty() {
-        model_ids.push(worker.model_id().to_string());
-    }
-
-    model_ids
+    model_ids_from_cards(&worker.models(), worker.model_id())
 }
 
 /// The distinct models `members` show.
