@@ -19,6 +19,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from smg.router_args import RouterArgs
 from smg.serve import (
+    _SERVICER_TLS_ENV_PREFIX,
     BACKEND_ARG_ADDERS,
     BACKEND_CHOICES,
     BACKEND_LAUNCHERS,
@@ -58,6 +59,8 @@ def _no_inherited_environment(monkeypatch):
         "SMG_REDIS_URL_FILE",
         "REDIS_URL",
         *(f"SMG_{backend.upper()}_SERVICER_METRICS_PORT" for backend in BACKEND_LAUNCHERS),
+        # One of the servicer's TLS variables with a value refuses every launch.
+        *(name for name in os.environ if name.startswith(_SERVICER_TLS_ENV_PREFIX)),
     ):
         monkeypatch.delenv(name, raising=False)
 
