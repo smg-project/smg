@@ -1926,6 +1926,158 @@ mod tests {
         }
     }
 
+    /// Pin `write_floats` on `Float16` against `f32_to_f16_bits` across zeros, subnormals,
+    /// ties-to-even, overflows, infinities, NaN payloads, seeded floats, and every chunk length.
+    #[test]
+    fn floats_on_the_float16_wire_take_the_word_of_each_value_alone() {
+        let mut values = Vec::new();
+        for sign in [0_u32, 1 << 31] {
+            // Zeros, subnormal boundaries (2^-25, 2^-24, 3*2^-25), max half, overflow, infs, NaNs.
+            for bits in [
+                0x0000_0000_u32,
+                0x32ff_ffff,
+                0x3300_0000,
+                0x3300_0001,
+                0x3340_0000,
+                0x3380_0000,
+                0x33c0_0000,
+                0x387f_efff,
+                0x387f_f000,
+                0x3880_0000,
+                0x477f_e000,
+                0x477f_efff,
+                0x477f_f000,
+                0x4780_0000,
+                0x7f80_0000,
+                0x7f80_0001,
+                0x7f80_2000,
+                0x7fbf_ffff,
+                0x7fc0_0000,
+                0x7fc0_2000,
+                0x7fff_ffff,
+            ] {
+                values.push(f32::from_bits(sign | bits));
+            }
+            for exponent in 0_u32..=255 {
+                for mantissa in [
+                    0_u32, 1, 0x0fff, 0x1000, 0x1001, 0x1fff, 0x2000, 0x2fff, 0x3000, 0x3001,
+                    0x40_0000, 0x7f_dfff, 0x7f_e000, 0x7f_ffff,
+                ] {
+                    values.push(f32::from_bits(sign | exponent << 23 | mantissa));
+                }
+            }
+        }
+        let mut state = 0x9e37_79b9_u32;
+        values.extend((0..20_000).map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            f32::from_bits(state)
+        }));
+        let expected: Vec<u8> = values
+            .iter()
+            .flat_map(|&v| f32_to_f16_bits(v).to_le_bytes())
+            .collect();
+        let mut wire = vec![0xA5_u8; 2 * values.len()];
+        write_floats(&mut wire, &values, EncoderDtype::Float16);
+        assert_eq!(wire, expected, "the whole run");
+        const {
+            assert!(
+                F16_WORDS_OUT_OF_LINE >= 8,
+                "lengths below 8 stay on the inline scalar loop"
+            );
+        };
+        let max_len = 2 * F16_WORDS_OUT_OF_LINE + 25;
+        for start in (0..values.len() - max_len).step_by(61) {
+            for len in 0..=max_len {
+                let src = &values[start..start + len];
+                let mut wire = vec![0xA5_u8; 2 * len];
+                write_floats(&mut wire, src, EncoderDtype::Float16);
+                assert_eq!(
+                    wire,
+                    expected[2 * start..2 * (start + len)],
+                    "{start}+{len}"
+                );
+            }
+        }
+        // Distinct values at every position across chunk and tail boundaries into
+        // dirty `0xA5` destinations, pinning both `write_f16_words`'s returned
+        // count and the exact scalar tail length.
+        let distinct: Vec<f32> = (0..40usize)
+            .map(|i| (i as f32) * 0.375 - 6.125 + (i as f32) * 0.001953125)
+            .collect();
+        let distinct_want: Vec<u8> = distinct
+            .iter()
+            .flat_map(|&v| f32_to_f16_bits(v).to_le_bytes())
+            .collect();
+        let has_f16c = {
+            #[cfg(all(
+                target_arch = "x86_64",
+                not(all(target_feature = "avx2", target_feature = "f16c"))
+            ))]
+            {
+                std::arch::is_x86_feature_detected!("avx2")
+                    && std::arch::is_x86_feature_detected!("f16c")
+            }
+            #[cfg(not(all(
+                target_arch = "x86_64",
+                not(all(target_feature = "avx2", target_feature = "f16c"))
+            )))]
+            {
+                false
+            }
+        };
+        for len in [7usize, 8, 9, 15, 16, 17, 24, 31, 32, 33] {
+            let src = &distinct[..len];
+            let mut raw = vec![0xA5_u8; 2 * len];
+            let done = write_f16_words(&mut raw, src);
+            let want_done = if has_f16c { (len / 8) * 8 } else { 0 };
+            assert_eq!(done, want_done, "write_f16_words count at len={len}");
+            assert_eq!(
+                &raw[..done * 2],
+                &distinct_want[..done * 2],
+                "write_f16_words prefix bytes at len={len}"
+            );
+            assert!(
+                raw[done * 2..].iter().all(|&b| b == 0xA5),
+                "write_f16_words must not touch tail past done={done} at len={len}"
+            );
+
+            let tail_before = F16_SCALAR_TAIL_VALUES.with(std::cell::Cell::get);
+            let mut wire = vec![0xA5_u8; 2 * len];
+            write_floats(&mut wire, src, EncoderDtype::Float16);
+            let tail_used = F16_SCALAR_TAIL_VALUES.with(std::cell::Cell::get) - tail_before;
+            assert_eq!(
+                wire,
+                distinct_want[..2 * len],
+                "write_floats distinct len={len}"
+            );
+            let want_tail = if has_f16c && len >= 8 { len % 8 } else { len };
+            assert_eq!(tail_used, want_tail, "scalar tail count at len={len}");
+        }
+        // Zero-row and zero-column tensors stay empty into a dirty destination.
+        for shape in [vec![1, 3, 0, 16], vec![1, 3, 16, 0], vec![0, 3, 16, 16]] {
+            let input = EncoderInput::F32(ArrayD::zeros(IxDyn(&shape)));
+            assert!(input.write_as(EncoderDtype::Float16).is_empty());
+        }
+        #[cfg(all(
+            target_arch = "x86_64",
+            not(all(target_feature = "avx2", target_feature = "f16c"))
+        ))]
+        if has_f16c {
+            for (len, want_calls) in [(7usize, 0usize), (8, 1), (9, 1)] {
+                let before = F16C_CALLS.with(std::cell::Cell::get);
+                let mut buf = vec![0xA5_u8; 2 * len];
+                write_floats(&mut buf, &distinct[..len], EncoderDtype::Float16);
+                assert_eq!(
+                    F16C_CALLS.with(std::cell::Cell::get) - before,
+                    want_calls,
+                    "F16C dispatch cutoff at len={len}"
+                );
+            }
+        }
+    }
+
     /// A span names the rows a slice copies, with the shape and the error a
     /// slice has, and none for a value with no first dimension.
     #[test]
