@@ -569,6 +569,26 @@ impl StripWriter for F16Formula {
     }
 }
 
+/// Plain `Copy` 1-byte verdict decided once when a processor resolves its `PixelNorm`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct F16FormulaVerdict(bool);
+
+impl F16FormulaVerdict {
+    /// Validates `norm` once at processor construction.
+    #[inline]
+    pub(crate) fn for_norm(norm: &PixelNorm) -> Self {
+        #[cfg(test)]
+        tests::f16_formula_probe::record_for_norm();
+        Self(F16Formula::for_norm(norm).is_some())
+    }
+
+    /// Returns the `float16` formula for `norm` when validated at construction.
+    #[inline]
+    pub(crate) fn formula(self, norm: &PixelNorm) -> Option<F16Formula> {
+        self.0.then(|| F16Formula::from_validated(norm)).flatten()
+    }
+}
+
 /// Placeholder when the runtime AVX2+F16C `float16` strip writer is disabled.
 #[cfg(not(all(
     target_arch = "x86_64",
@@ -582,42 +602,17 @@ pub(crate) enum F16Formula {}
     not(all(target_feature = "avx2", target_feature = "f16c"))
 )))]
 impl F16Formula {
-    /// Always declines when the runtime AVX2+F16C strip kernel is disabled.
     #[inline]
-    pub(crate) fn for_norm(_norm: &PixelNorm) -> Option<Self> {
+    pub(crate) fn for_norm(_: &PixelNorm) -> Option<Self> {
         None
     }
-
-    /// Bytes per written `float16` element.
-    #[inline(always)]
-    pub(crate) const fn element_size(&self) -> usize {
-        let _ = self;
-        2
+    #[inline]
+    fn from_validated(_: &PixelNorm) -> Option<Self> {
+        None
     }
-
-    /// Unreachable on targets where `F16Formula` is uninhabited.
     #[inline(always)]
-    pub(crate) fn write_run(&self, dst: &mut [u8], src: &[u8], channel: usize) {
-        let _ = (dst, src, channel);
+    pub(crate) fn write_run(&self, _: &mut [u8], _: &[u8], _: usize) {
         match *self {}
-    }
-}
-
-#[cfg(all(test, target_arch = "x86_64"))]
-pub(crate) mod f16_formula_probe {
-    use std::cell::Cell;
-
-    thread_local! {
-        static CALLS: Cell<usize> = const { Cell::new(0) };
-    }
-
-    #[cfg(not(all(target_feature = "avx2", target_feature = "f16c")))]
-    pub(super) fn record() {
-        CALLS.with(|c| c.set(c.get() + 1));
-    }
-
-    pub(crate) fn count() -> usize {
-        CALLS.with(Cell::get)
     }
 }
 
@@ -1349,35 +1344,35 @@ mod formula {
         /// supports AVX2+F16C and the formula reproduces all 768 table words.
         #[inline(never)]
         pub(crate) fn for_norm(norm: &PixelNorm) -> Option<Self> {
-            if !vector::detected_f16c() {
-                return None;
-            }
-            let tables = norm.table_f32().map(|ch| ch.map(super::f32_to_f16_bits));
-            Self::reproducing_with(norm, &tables, true)
+            vector::detected_f16c().then(|| {
+                let t = norm.table_f32().map(|ch| ch.map(super::f32_to_f16_bits));
+                Self::check(norm, &t, true)
+            })?
         }
 
-        pub(super) fn reproducing_with(
-            norm: &PixelNorm,
-            tables: &[[u16; 256]; 3],
-            f16c_available: bool,
-        ) -> Option<Self> {
-            if !f16c_available {
+        /// Reconstructs affine parameters for a `norm` validated by [`Self::for_norm`].
+        #[inline]
+        #[expect(clippy::unnecessary_wraps, reason = "stub returns None")]
+        pub(super) fn from_validated(norm: &PixelNorm) -> Option<Self> {
+            let r = norm.divisor.map(|d| 1.0 / d);
+            Some(Self {
+                slope: r.map(|v| norm.scale * v),
+                intercept: std::array::from_fn(|c| -norm.offset[c] * r[c]),
+            })
+        }
+
+        pub(super) fn check(n: &PixelNorm, t: &[[u16; 256]; 3], ok: bool) -> Option<Self> {
+            let f = ok.then(|| Self::from_validated(n)).flatten()?;
+            if !f.slope.iter().chain(&f.intercept).all(|v| v.is_finite()) {
                 return None;
             }
-            let reciprocal = norm.divisor.map(|d| 1.0 / d);
-            let slope = reciprocal.map(|r| norm.scale * r);
-            let intercept = std::array::from_fn(|ch| -norm.offset[ch] * reciprocal[ch]);
-            if !slope.iter().chain(&intercept).all(|v| v.is_finite()) {
-                return None;
-            }
-            let input = every_byte();
-            let mut output = [0u8; 512];
+            let (input, mut output) = (every_byte(), [0u8; 512]);
             (0..3)
-                .all(|ch| {
-                    vector::write_f16_affine(&mut output, &input, slope[ch], intercept[ch]);
-                    matches_u16_table(&output, &tables[ch])
+                .all(|c| {
+                    vector::write_f16_affine(&mut output, &input, f.slope[c], f.intercept[c]);
+                    matches_u16_table(&output, &t[c])
                 })
-                .then_some(Self { slope, intercept })
+                .then_some(f)
         }
 
         /// Writes `src` pixel bytes of `channel` as IEEE-754 `float16` words into `dst`.
@@ -1385,7 +1380,7 @@ mod formula {
         pub(crate) fn write_run(&self, dst: &mut [u8], src: &[u8], channel: usize) {
             debug_assert_eq!(dst.len(), src.len() * 2);
             #[cfg(test)]
-            super::f16_formula_probe::record();
+            super::tests::f16_formula_probe::record();
             vector::write_f16_affine(dst, src, self.slope[channel], self.intercept[channel]);
         }
     }
@@ -1602,12 +1597,14 @@ mod avx2 {
     use core::arch::x86_64::{
         __m128i, __m256, __m256i, _mm256_add_epi32, _mm256_add_ps, _mm256_and_si256,
         _mm256_andnot_si256, _mm256_blend_epi16, _mm256_castps_si256, _mm256_castsi256_ps,
-        _mm256_cvtepi32_ps, _mm256_cvtepu8_epi16, _mm256_cvtepu8_epi32, _mm256_cvtps_ph,
-        _mm256_div_ps, _mm256_fmadd_ps, _mm256_mul_ps, _mm256_or_si256, _mm256_packus_epi32,
+        _mm256_cvtepi32_ps, _mm256_cvtepu8_epi16, _mm256_cvtepu8_epi32, _mm256_div_ps,
+        _mm256_fmadd_ps, _mm256_mul_ps, _mm256_or_si256, _mm256_packus_epi32,
         _mm256_permute4x64_epi64, _mm256_set1_epi32, _mm256_set1_ps, _mm256_set_m128i,
         _mm256_shuffle_epi8, _mm256_srli_epi32, _mm256_sub_ps, _mm_or_si128, _mm_shuffle_epi8,
-        _mm_srli_si128, _MM_FROUND_TO_NEAREST_INT,
+        _mm_srli_si128,
     };
+    #[cfg(not(all(target_feature = "avx2", target_feature = "f16c")))]
+    use core::arch::x86_64::{_mm256_cvtps_ph, _MM_FROUND_TO_NEAREST_INT};
 
     use multiversion::multiversion;
 
@@ -5063,14 +5060,14 @@ mod tests {
         {
             let clip_tables = clip.table_f32().map(|ch| ch.map(f32_to_f16_bits));
             assert!(
-                F16Formula::reproducing_with(&clip, &clip_tables, false).is_none(),
+                F16Formula::check(&clip, &clip_tables, false).is_none(),
                 "missing F16C must decline F16Formula"
             );
             for ch in 0..3 {
                 let mut bad = clip_tables;
                 bad[ch][128] ^= 1;
                 assert!(
-                    F16Formula::reproducing_with(&clip, &bad, true).is_none(),
+                    F16Formula::check(&clip, &bad, true).is_none(),
                     "1-ULP mismatch on channel {ch} must decline"
                 );
             }
@@ -5178,5 +5175,36 @@ mod tests {
             0,
             "non-reproducible norm must take WireWriter table fallback"
         );
+    }
+
+    pub(super) mod f16_formula_probe {
+        use std::cell::Cell;
+
+        thread_local! {
+            static CALLS: Cell<usize> = const { Cell::new(0) };
+            static FOR_NORM_CALLS: Cell<usize> = const { Cell::new(0) };
+        }
+
+        #[cfg(all(
+            target_arch = "x86_64",
+            not(all(target_feature = "avx2", target_feature = "f16c"))
+        ))]
+        pub(crate) fn record() {
+            CALLS.with(|c| c.set(c.get() + 1));
+        }
+
+        pub(crate) fn record_for_norm() {
+            FOR_NORM_CALLS.with(|c| c.set(c.get() + 1));
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        pub(super) fn count() -> usize {
+            CALLS.with(Cell::get)
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        pub(super) fn for_norm_count() -> usize {
+            FOR_NORM_CALLS.with(Cell::get)
+        }
     }
 }

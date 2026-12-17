@@ -9,7 +9,7 @@ use super::qwen_vl_base::pixel_norm;
 use crate::{
     buffer_pool,
     encoder_inputs::{EncoderDtype, EncoderInput, ModelSpecificValue, PixelNorm},
-    pixel_convert::{F16Formula, StripWriter, WireWriter},
+    pixel_convert::{F16Formula, F16FormulaVerdict, StripWriter, WireWriter},
     types::{Modality, RgbFrameRef},
     vision::{
         execution,
@@ -1185,6 +1185,7 @@ pub struct Glm53FlashProcessor {
     modality: Modality,
     params: Params,
     pixels: Pixels,
+    f16_formula: F16FormulaVerdict,
 }
 
 impl Default for Glm53FlashProcessor {
@@ -1229,10 +1230,12 @@ impl Glm53FlashProcessor {
         if pixels.do_resize && params.max_pixels < params.factor * params.factor * params.temporal {
             return Err(shape("GLM max_pixels is smaller than one aligned patch"));
         }
+        let f16_formula = F16FormulaVerdict::for_norm(&pixels.norm);
         Ok(Self {
             modality,
             params,
             pixels,
+            f16_formula,
         })
     }
 
@@ -1432,7 +1435,7 @@ impl VisionPreProcessor for Glm53FlashProcessor {
             return None;
         }
         if dtype == EncoderDtype::Float16 {
-            if let Some(formula) = F16Formula::for_norm(&self.pixels.norm) {
+            if let Some(formula) = self.f16_formula.formula(&self.pixels.norm) {
                 return Some(self.preprocess_into_wire_with(
                     images,
                     EncoderDtype::Float16,

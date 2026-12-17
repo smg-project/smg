@@ -32,7 +32,7 @@ use ndarray::Array3;
 use crate::{
     buffer_pool,
     encoder_inputs::{EncoderDtype, EncoderInput, PixelNorm},
-    pixel_convert::{F16Formula, StripWriter, WireWriter},
+    pixel_convert::{F16Formula, F16FormulaVerdict, StripWriter, WireWriter},
     types::RgbFrameRef,
     vision::{
         execution::{scope as parallel_scope, task_count},
@@ -641,10 +641,17 @@ struct QwenTransforms {
     filter: FilterType,
     do_resize: bool,
     norm: PixelNorm,
+    f16_formula: F16FormulaVerdict,
 }
 
 impl QwenTransforms {
     fn resolve(geometry: &QwenVLConfig, config: &PreProcessorConfig) -> Self {
+        let norm = pixel_norm(
+            config,
+            geometry.mean,
+            geometry.std,
+            geometry.channel_block(),
+        );
         Self {
             // Qwen2VL/Qwen3VL image processors default to BICUBIC (PIL resample=3)
             // when the preprocessor config omits `resample`. The global pil_to_filter
@@ -652,12 +659,8 @@ impl QwenTransforms {
             // degrades VLM accuracy, so pin the HF-correct default here.
             filter: pil_to_filter(config.resampling.or(Some(3))),
             do_resize: config.do_resize.unwrap_or(true),
-            norm: pixel_norm(
-                config,
-                geometry.mean,
-                geometry.std,
-                geometry.channel_block(),
-            ),
+            norm,
+            f16_formula: F16FormulaVerdict::for_norm(&norm),
         }
     }
 }
@@ -1800,6 +1803,7 @@ impl QwenVLProcessorBase {
             filter,
             do_resize,
             norm,
+            ..
         } = self.transforms;
 
         let patch_size = self.config.patch_size;
@@ -1876,7 +1880,7 @@ impl QwenVLProcessorBase {
             Err(error) => return Some(Err(error)),
         };
         if dtype == EncoderDtype::Float16 {
-            if let Some(formula) = F16Formula::for_norm(&batch.norm) {
+            if let Some(formula) = self.transforms.f16_formula.formula(&batch.norm) {
                 return Some(self.preprocess_batch_into_wire(
                     images,
                     batch,

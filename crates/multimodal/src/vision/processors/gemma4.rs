@@ -28,7 +28,7 @@ use ndarray::Array3;
 use crate::{
     buffer_pool,
     encoder_inputs::{EncoderDtype, EncoderInput, ModelSpecificValue, PixelNorm},
-    pixel_convert::{F16Formula, StripWriter, WireWriter},
+    pixel_convert::{F16FormulaVerdict, StripWriter, WireWriter},
     types::{Modality, RgbFrameRef},
     vision::{
         preprocessor_config::PreProcessorConfig,
@@ -576,6 +576,7 @@ pub struct Gemma4Processor {
     modality: Modality,
     params: Params,
     pixels: Pixels,
+    f16_formula: F16FormulaVerdict,
 }
 
 impl Default for Gemma4Processor {
@@ -614,10 +615,13 @@ impl Gemma4Processor {
             }
         };
         let params = Params::from_config(config, video)?;
+        let pixels = Pixels::from_config(config)?;
+        let f16_formula = F16FormulaVerdict::for_norm(&pixels.norm);
         Ok(Self {
             modality,
             params,
-            pixels: Pixels::from_config(config)?,
+            pixels,
+            f16_formula,
         })
     }
 
@@ -749,7 +753,7 @@ impl VisionPreProcessor for Gemma4Processor {
             return None;
         }
         if dtype == EncoderDtype::Float16 {
-            if let Some(formula) = F16Formula::for_norm(&self.pixels.norm) {
+            if let Some(formula) = self.f16_formula.formula(&self.pixels.norm) {
                 return Some(self.preprocess_into_wire(images, EncoderDtype::Float16, &formula));
             }
         }
