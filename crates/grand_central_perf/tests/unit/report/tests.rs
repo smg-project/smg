@@ -3,6 +3,7 @@ use std::fs;
 use gateway_perf::cells::SideResults;
 
 use super::*;
+use crate::table::Table;
 
 /// One side's repeats of `ids`: each id with its value in every repeat.
 fn side(ids: &[(&str, &[f64])]) -> SideResults {
@@ -219,7 +220,7 @@ fn a_runs_code_is_the_worse_of_the_gates_and_the_bars() {
     );
     let turned = ["admitted".to_string()];
     let failing = FailingMetrics::new(vec!["allocation_calls_per_decision".to_string()]);
-    let pages = pages(&slow, &["admitted"], &turned, None, None, &failing).unwrap();
+    let pages = pages(&slow, &["admitted"], &turned, None, None, None, &failing).unwrap();
     assert_eq!(pages.code, 1);
     assert!(pages.gate.contains("### Benchmark gate: PASS"));
     assert!(pages.bars.contains("### Speed bar: FAIL"));
@@ -238,7 +239,16 @@ fn a_runs_code_is_the_worse_of_the_gates_and_the_bars() {
         &[("admitted/64/ns_added_per_decision", &[400.0, 410.0, 420.0])],
         &[("admitted/64/ns_added_per_decision", &[400.0, 410.0, 420.0])],
     );
-    let pages = super::pages(&level, &[], &[], None, None, &FailingMetrics::default()).unwrap();
+    let pages = super::pages(
+        &level,
+        &[],
+        &[],
+        None,
+        None,
+        None,
+        &FailingMetrics::default(),
+    )
+    .unwrap();
     assert_eq!(pages.code, 0);
     assert!(!pages.numbers.contains("different line"));
     assert!(!pages.failures.contains("speed bar"), "{}", pages.failures);
@@ -257,18 +267,18 @@ fn the_summary_puts_the_rows_over_a_gate_first_and_folds_the_rest() {
             ("plain/8/allocation_calls_per_decision", &[1.0, 1.0, 1.0]),
             ("plain/8/rss_anon_peak_mb", &[5.0, 5.0, 5.0]),
             (
-                "turn-fifo/8/valgrind_instructions_per_decision",
+                "admitted/8/valgrind_instructions_per_decision",
                 &[9000.0, 9000.0, 9000.0],
             ),
             (
-                "turn-fifo/64/valgrind_instructions_per_decision",
+                "admitted/64/valgrind_instructions_per_decision",
                 &[9100.0, 9100.0, 9100.0],
             ),
             (
-                "turn-fifo/64/allocation_calls_per_decision",
+                "admitted/64/allocation_calls_per_decision",
                 &[4.0, 4.0, 4.0],
             ),
-            ("turn-fifo/64/ns_per_decision", &[900.0, 900.0, 900.0]),
+            ("admitted/64/ns_per_decision", &[900.0, 900.0, 900.0]),
         ],
         &[
             (
@@ -278,22 +288,22 @@ fn the_summary_puts_the_rows_over_a_gate_first_and_folds_the_rest() {
             ("plain/8/allocation_calls_per_decision", &[1.0, 1.0, 1.0]),
             ("plain/8/rss_anon_peak_mb", &[5.1, 5.0, 5.2]),
             (
-                "turn-fifo/8/valgrind_instructions_per_decision",
+                "admitted/8/valgrind_instructions_per_decision",
                 &[8000.0, 8000.0, 8000.0],
             ),
             (
-                "turn-fifo/64/valgrind_instructions_per_decision",
+                "admitted/64/valgrind_instructions_per_decision",
                 &[9500.0, 9500.0, 9500.0],
             ),
             (
-                "turn-fifo/64/allocation_calls_per_decision",
+                "admitted/64/allocation_calls_per_decision",
                 &[5.0, 5.0, 5.0],
             ),
-            ("turn-fifo/64/ns_per_decision", &[9000.0, 9000.0, 9000.0]),
+            ("admitted/64/ns_per_decision", &[9000.0, 9000.0, 9000.0]),
         ],
     );
     let rows = verdicts(&results, None).unwrap();
-    let page = summary(&["plain", "turn-fifo"], &rows);
+    let page = summary(&["plain", "admitted"], &rows);
     let lines: Vec<&str> = page.lines().collect();
     assert_eq!(
         lines[0], "### Grand Central perf: 1 of 3 over their gate",
@@ -303,8 +313,8 @@ fn the_summary_puts_the_rows_over_a_gate_first_and_folds_the_rest() {
     let head = "| cell | workers | instructions / decision (valgrind), gate 1 % | allocation calls / decision, gate 1 % | anonymous memory, MB, gate 35 % |";
     assert!(page.contains(head), "{page}");
     assert!(!page.contains("perf stat"), "{page}");
-    let over = "| **turn-fifo** | 64 | 9,100.0 -> 9,500.0 (+4.4 %) **over its gate** | 4.000 -> 5.000 (+1.000) **over its gate** | - |";
-    let better = "| turn-fifo | 8 | 9,000.0 -> 8,000.0 (-11.1 %) (better) | - | - |";
+    let over = "| **admitted** | 64 | 9,100.0 -> 9,500.0 (+4.4 %) **over its gate** | 4.000 -> 5.000 (+1.000) **over its gate** | - |";
+    let better = "| admitted | 8 | 9,000.0 -> 8,000.0 (-11.1 %) (better) | - | - |";
     let within = "| plain | 8 | 3,000.0 -> 3,001.0 (+0.0 %) | 1.000 -> 1.000 (+0.000) | 5.00 -> 5.10 (+2.0 %) |";
     let at = |line: &str| {
         page.find(line)
@@ -324,6 +334,7 @@ fn a_summary_with_every_row_within_its_gates_has_only_the_folded_table() {
         &level,
         &["plain"],
         &[],
+        None,
         None,
         None,
         &FailingMetrics::default(),
@@ -385,6 +396,7 @@ fn the_gate_page_names_the_metrics_of_fewer_runs_than_the_repeats() {
         &results,
         &["plain"],
         &[],
+        None,
         None,
         None,
         &FailingMetrics::default(),
@@ -449,7 +461,7 @@ fn a_run_fails_on_the_gates_of_the_metrics_it_names_alone() {
     };
     let judged = |calls: &'static [f64], failing: &FailingMetrics| {
         let results = results(base, &head(calls));
-        pages(&results, &["plain"], &[], None, None, failing).unwrap()
+        pages(&results, &["plain"], &[], None, None, None, failing).unwrap()
     };
     let calls = FailingMetrics::new(vec!["allocation_calls_per_decision".to_string()]);
 
@@ -522,6 +534,7 @@ fn a_run_refuses_to_fail_on_a_metric_no_gate_judges_in_it() {
             &[],
             None,
             None,
+            None,
             &FailingMetrics::new(named),
         ) else {
             panic!("a run that fails on {metric} gave a verdict");
@@ -564,5 +577,449 @@ fn the_pages_print_the_result_lines_first_and_end_on_the_failures() {
     assert_eq!(
         pages.printed(),
         "results\nnumbers\nscaling\ngate\nbars\nsummary\nfailures"
+    );
+}
+
+#[test]
+fn valgrind_gate_excludes_unsteady_cells_and_fails_a_steady_two_percent_regression() {
+    let dir = tempfile::tempdir().unwrap();
+    let no_bars = dir.path().join("no-bars.toml");
+    fs::write(&no_bars, "").unwrap();
+    let unsteady = [
+        "eviction",
+        "ticket",
+        "scheduler-pass",
+        "rate-limit-refused",
+        "turn-fifo",
+        "turn-first-fit",
+        "turn-best-fit",
+        "turn-smallest-first",
+        "turn-tenant-fair",
+    ];
+    let mut base_ids: Vec<(String, Vec<f64>)> = Vec::new();
+    let mut head_ids: Vec<(String, Vec<f64>)> = Vec::new();
+    for cell in unsteady {
+        let id = format!("{cell}/64/valgrind_instructions_per_decision");
+        base_ids.push((id.clone(), vec![10_000.0, 10_000.0]));
+        head_ids.push((id, vec![12_000.0, 12_000.0]));
+        let alloc = format!("{cell}/64/allocation_calls_per_decision");
+        base_ids.push((alloc.clone(), vec![2.0, 2.0, 2.0]));
+        head_ids.push((alloc, vec![2.0, 2.0, 2.0]));
+    }
+    for cell in ["plain", "rate-limit", "rate-limit-kinds", "admitted"] {
+        let id = format!("{cell}/64/valgrind_instructions_per_decision");
+        base_ids.push((id.clone(), vec![3_000.0, 3_003.0]));
+        head_ids.push((id, vec![3_001.0, 3_004.0]));
+        let alloc = format!("{cell}/64/allocation_calls_per_decision");
+        base_ids.push((alloc.clone(), vec![1.0, 1.0, 1.0]));
+        head_ids.push((alloc, vec![1.0, 1.0, 1.0]));
+    }
+    fn to_refs(items: &[(String, Vec<f64>)]) -> Vec<(&str, &[f64])> {
+        items
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_slice()))
+            .collect()
+    }
+    let failing = FailingMetrics::new(vec![
+        "allocation_calls_per_decision".to_string(),
+        "valgrind_instructions_per_decision".to_string(),
+    ]);
+    let identical = results(&to_refs(&base_ids), &to_refs(&head_ids));
+    let out = pages(&identical, &[], &[], None, Some(&no_bars), None, &failing).unwrap();
+    assert_eq!(
+        out.code, 0,
+        "identical steady + unsteady jump must pass:\n{}",
+        out.failures
+    );
+    for cell in unsteady {
+        let id = format!("{cell}/64/valgrind_instructions_per_decision");
+        let row = out.gate.lines().find(|line| line.contains(&id)).unwrap();
+        assert!(row.ends_with("| report only |"), "{row}");
+    }
+
+    // A planted 2% regression on a steady cell across 2 separated repeats must fail.
+    let replace = |target: &str, vals: Vec<f64>| -> Vec<(String, Vec<f64>)> {
+        head_ids
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.clone(),
+                    if k == target { vals.clone() } else { v.clone() },
+                )
+            })
+            .collect()
+    };
+    let regressed_head = replace(
+        "plain/64/valgrind_instructions_per_decision",
+        vec![3_062.0, 3_064.0],
+    );
+    let regressed = results(&to_refs(&base_ids), &to_refs(&regressed_head));
+    let out = pages(&regressed, &[], &[], None, Some(&no_bars), None, &failing).unwrap();
+    assert_eq!(
+        out.code, 1,
+        "planted 2% regression must fail:\n{}",
+        out.failures
+    );
+    assert!(
+        out.failures
+            .contains("- `plain/64/valgrind_instructions_per_decision`: 3,001.5 -> 3,063.0 (+2.0 %), gate 1 % **over its gate**"),
+        "{}",
+        out.failures
+    );
+
+    // Overlapping repeats with a +2% median shift stay suspect and do not fail.
+    let overlap_head = replace(
+        "plain/64/valgrind_instructions_per_decision",
+        vec![3_002.0, 3_124.0],
+    );
+    let overlap = results(&to_refs(&base_ids), &to_refs(&overlap_head));
+    let out = pages(&overlap, &[], &[], None, Some(&no_bars), None, &failing).unwrap();
+    assert_eq!(
+        out.code, 0,
+        "overlapping repeats must stay suspect:\n{}",
+        out.failures
+    );
+    assert!(out.gate.contains("suspect (runs overlap)"), "{}", out.gate);
+
+    // Unsteady cells stay gated under perf stat (`user_instructions_per_decision`).
+    let perf_run = results(
+        &[(
+            "turn-fifo/64/user_instructions_per_decision",
+            &[10_000.0, 10_000.0],
+        )],
+        &[(
+            "turn-fifo/64/user_instructions_per_decision",
+            &[10_200.0, 10_200.0],
+        )],
+    );
+    let (_, code) = gate_page(&perf_run, None).unwrap();
+    assert_eq!(code, 1);
+}
+
+#[test]
+fn growth_gate_fails_a_flat_cell_that_grows_past_1_02_from_64_to_512() {
+    let dir = tempfile::tempdir().unwrap();
+    let no_growth = dir.path().join("no-growth.toml");
+    fs::write(&no_growth, "").unwrap();
+    let same_sides = results(
+        &[
+            (
+                "plain/64/valgrind_instructions_per_decision",
+                &[3_000.0, 3_001.0],
+            ),
+            (
+                "plain/512/valgrind_instructions_per_decision",
+                &[3_120.0, 3_121.0],
+            ),
+            (
+                "all-overloaded/64/valgrind_instructions_per_decision",
+                &[30_000.0, 30_000.0],
+            ),
+            (
+                "all-overloaded/512/valgrind_instructions_per_decision",
+                &[195_000.0, 195_000.0],
+            ),
+            (
+                "canary-half/64/valgrind_instructions_per_decision",
+                &[3_890.0, 3_890.0],
+            ),
+            (
+                "canary-half/512/valgrind_instructions_per_decision",
+                &[5_915.0, 5_915.0],
+            ),
+        ],
+        &[
+            (
+                "plain/64/valgrind_instructions_per_decision",
+                &[3_000.0, 3_001.0],
+            ),
+            (
+                "plain/512/valgrind_instructions_per_decision",
+                &[3_120.0, 3_121.0],
+            ),
+            (
+                "all-overloaded/64/valgrind_instructions_per_decision",
+                &[30_000.0, 30_000.0],
+            ),
+            (
+                "all-overloaded/512/valgrind_instructions_per_decision",
+                &[195_000.0, 195_000.0],
+            ),
+            (
+                "canary-half/64/valgrind_instructions_per_decision",
+                &[3_890.0, 3_890.0],
+            ),
+            (
+                "canary-half/512/valgrind_instructions_per_decision",
+                &[5_915.0, 5_915.0],
+            ),
+        ],
+    );
+    let out = pages(
+        &same_sides,
+        &["plain", "all-overloaded", "canary-half"],
+        &[],
+        None,
+        None,
+        None,
+        &FailingMetrics::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        out.code, 1,
+        "512/64 flat ratio 1.04 must fail:\n{}",
+        out.failures
+    );
+    assert!(
+        out.failures
+            .starts_with("### Grand Central perf: 1 over a gate that fails the run\n"),
+        "{}",
+        out.failures
+    );
+    assert!(
+        out.failures
+            .contains("Growth gate (1 over bound; fails the run regardless of --fail-on):"),
+        "{}",
+        out.failures
+    );
+    assert!(
+        out.failures.contains("- `plain` (flat, 512/64):"),
+        "{}",
+        out.failures
+    );
+    assert!(
+        out.scaling.contains("### Growth gate: FAIL"),
+        "{}",
+        out.scaling
+    );
+    assert!(out.scaling.contains("allowed (#11831)"), "{}", out.scaling);
+
+    // An empty `--growth` file disables the growth gate, matching `--bars`.
+    let disabled = pages(
+        &same_sides,
+        &["plain"],
+        &[],
+        None,
+        None,
+        Some(&no_growth),
+        &FailingMetrics::default(),
+    )
+    .unwrap();
+    assert_eq!(disabled.code, 0);
+    assert!(!disabled.scaling.contains("### Growth gate:"));
+}
+
+#[test]
+fn valgrind_gate_pins_exact_nine_unsteady_cells_against_table() {
+    let (gates, table) = (gates_of(None).unwrap(), Table::current().unwrap());
+    let mut excluded: Vec<&str> = table
+        .cells
+        .iter()
+        .filter(|cell| {
+            let id = format!("{}/64/valgrind_instructions_per_decision", cell.name);
+            gates.threshold_for(&id).unwrap().is_none()
+        })
+        .map(|cell| cell.name.as_str())
+        .collect();
+    excluded.sort_unstable();
+    assert_eq!(
+        excluded,
+        [
+            "eviction",
+            "rate-limit-refused",
+            "scheduler-pass",
+            "ticket",
+            "turn-best-fit",
+            "turn-fifo",
+            "turn-first-fit",
+            "turn-smallest-first",
+            "turn-tenant-fair",
+        ]
+    );
+    // A future steady cell with a `turn-` prefix must stay gated.
+    assert!(gates
+        .threshold_for("turn-steady/64/valgrind_instructions_per_decision")
+        .unwrap()
+        .is_some());
+}
+
+#[test]
+fn growth_only_failure_counts_in_failures_header_and_names_pool_sizes() {
+    let dir = tempfile::tempdir().unwrap();
+    let no_bars = dir.path().join("no-bars.toml");
+    fs::write(&no_bars, "").unwrap();
+    let run = results(
+        &[
+            (
+                "plain/64/valgrind_instructions_per_decision",
+                &[3_000.0, 3_000.0],
+            ),
+            (
+                "plain/512/valgrind_instructions_per_decision",
+                &[3_120.0, 3_120.0],
+            ),
+        ],
+        &[
+            (
+                "plain/64/valgrind_instructions_per_decision",
+                &[3_000.0, 3_000.0],
+            ),
+            (
+                "plain/512/valgrind_instructions_per_decision",
+                &[3_120.0, 3_120.0],
+            ),
+        ],
+    );
+    let failing = FailingMetrics::new(vec!["valgrind_instructions_per_decision".to_string()]);
+    let out = pages(&run, &["plain"], &[], None, Some(&no_bars), None, &failing).unwrap();
+    assert_eq!(out.code, 1);
+    assert!(
+        out.failures
+            .starts_with("### Grand Central perf: 1 over a gate that fails the run\n"),
+        "{}",
+        out.failures
+    );
+    assert!(
+        out.failures
+            .contains("- `plain` (flat, 512/64): 64 workers 3,000.0, 512 workers 3,120.0, ratio 1.0400 over bound 1.02"),
+        "{}",
+        out.failures
+    );
+    assert!(
+        out.failures.contains("regardless of --fail-on"),
+        "{}",
+        out.failures
+    );
+}
+
+#[test]
+fn fewer_runs_reports_each_side_separately_when_counts_are_asymmetric() {
+    let make_row = |id: &str, base: &[f64], pr: &[f64]| Row {
+        bench_id: id.to_string(),
+        base: base.to_vec(),
+        pr: pr.to_vec(),
+        gate: None,
+        verdict: "report only".to_string(),
+    };
+    let mut two = results(&[], &[]);
+    two.repeats = 2;
+    let asym_two = fewer_runs(
+        &two,
+        &[make_row(
+            "plain/64/valgrind_instructions_per_decision",
+            &[1_000.0],
+            &[1_005.0, 1_020.0],
+        )],
+    );
+    assert!(
+        asym_two.contains(
+            "Fewer runs a side than the 2 repeats: valgrind_instructions_per_decision (base 1, head 2)."
+        ),
+        "{asym_two:?}"
+    );
+
+    let three = results(&[], &[]);
+    let asym_three = fewer_runs(
+        &three,
+        &[
+            make_row(
+                "plain/8/valgrind_instructions_per_decision",
+                &[1_000.0],
+                &[1_000.0],
+            ),
+            make_row(
+                "plain/64/valgrind_instructions_per_decision",
+                &[1_000.0],
+                &[1_005.0, 1_020.0],
+            ),
+        ],
+    );
+    assert!(
+        asym_three.contains(
+            "Fewer runs a side than the 3 repeats: valgrind_instructions_per_decision (base 1, head 1-2)."
+        ),
+        "{asym_three:?}"
+    );
+
+    let mixed_sym = fewer_runs(
+        &three,
+        &[
+            make_row(
+                "plain/8/valgrind_instructions_per_decision",
+                &[1_000.0],
+                &[1_000.0],
+            ),
+            make_row(
+                "plain/64/valgrind_instructions_per_decision",
+                &[1_000.0, 1_001.0],
+                &[1_000.0, 1_001.0],
+            ),
+        ],
+    );
+    assert!(
+        mixed_sym.contains(
+            "Fewer runs a side than the 3 repeats: valgrind_instructions_per_decision 1-2."
+        ),
+        "{mixed_sym:?}"
+    );
+}
+
+#[test]
+fn sparse_non_instruction_metrics_stay_unpaired_while_instructions_stay_paired() {
+    let mut run = results(
+        &[
+            ("plain/64/rss_anon_kb_per_10k_decisions", &[100.0]),
+            ("plain/64/valgrind_instructions_per_decision", &[1_000.0]),
+            ("plain/512/valgrind_instructions_per_decision", &[1_040.0]),
+        ],
+        &[
+            ("plain/64/rss_anon_kb_per_10k_decisions", &[120.0, 100.0]),
+            (
+                "plain/64/valgrind_instructions_per_decision",
+                &[1_005.0, 1_020.0],
+            ),
+            (
+                "plain/512/valgrind_instructions_per_decision",
+                &[1_040.0, 1_040.0],
+            ),
+        ],
+    );
+    run.repeats = 2;
+    let gates = gate::parse_gates(
+        "[[gate]]\npattern = \"/rss_anon_kb_per_10k_decisions$\"\nthreshold = 0.01\n\
+         [[gate]]\npattern = \"/valgrind_instructions_per_decision$\"\nthreshold = 0.01\n",
+    )
+    .unwrap();
+    let growth = Growth::builtin().unwrap();
+    let out = pages_with(
+        &run,
+        &["plain"],
+        &[],
+        &gates,
+        &Bars::default(),
+        &growth,
+        &FailingMetrics::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        out.code, 0,
+        "failures:\n{}\ngate:\n{}",
+        out.failures, out.gate
+    );
+    assert!(
+        out.gate.contains("plain/64/rss_anon_kb_per_10k_decisions") && out.gate.contains("suspect"),
+        "{}",
+        out.gate
+    );
+    assert!(
+        out.gate
+            .contains("rss_anon_kb_per_10k_decisions (base 1, head 2)"),
+        "{}",
+        out.gate
+    );
+    assert!(
+        out.gate.contains("valgrind_instructions_per_decision 1"),
+        "{}",
+        out.gate
     );
 }

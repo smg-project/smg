@@ -1,6 +1,12 @@
 # A worker has room while it runs at most one request, and capacity while
-# it is under the overload thresholds. Both filters stand in one list.
+# it is under the load limit of 8 waiting requests. Both filters stand in
+# one list.
 apiVersion: smg.policy/v1
+admissions:
+  worker_load:
+    load_limits:
+      single:
+        - { limit: 8, metrics: [{ name: load.queued }] }
 profiles:
   default:
     filter:
@@ -9,3 +15,7 @@ profiles:
           capacity_per_worker: 1
       - has-capacity
     pick: round-robin
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: worker_load

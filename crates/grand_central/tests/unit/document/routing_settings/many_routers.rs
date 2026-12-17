@@ -18,10 +18,15 @@ fn the_default_document_of_many_routers_binds_three_sides_ahead_of_single_worker
         json!([
             {
                 "match": { "model": "*" },
+                "overload": { "enabled": false, "shed_when_all_vetoed": false },
                 "plan": "epd",
                 "profile": { "decode": "decode", "encode": "encode", "prefill": "prefill" },
             },
-            { "match": { "model": "*" }, "profile": "random" },
+            {
+                "match": { "model": "*" },
+                "overload": { "enabled": false, "shed_when_all_vetoed": false },
+                "profile": "random",
+            },
         ]),
     );
     assert_eq!(
@@ -107,8 +112,7 @@ fn a_setting_of_the_binding_lands_on_both_bindings_of_many_routers() {
     keyed.routing_key_override.headers = vec!["x-user".to_string()];
     let single = keyed.policy_document().expect("the regular document");
     let regular = single.bindings.first().expect("the regular binding");
-    // The block states its shed word and no number: a threshold off its
-    // default lands on no binding.
+    // The block states its shed word and no number.
     let sheds = OverloadSpec {
         shed_when_all_vetoed: true,
         ..OverloadSpec::default()
