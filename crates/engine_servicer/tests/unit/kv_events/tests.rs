@@ -3663,6 +3663,35 @@ async fn a_stream_whose_snapshot_build_fails_gives_its_permit_back_as_it_ends() 
     drop(failed);
 }
 
+/// A stream that opened after a rank's restart was counted, but before the
+/// restart's notice reached the live channel, stays open through the
+/// notice: its cut is of the new incarnation. A stream opened before the
+/// restart still ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stream_opened_after_a_restart_was_counted_outlives_its_notice() {
+    let relay = relay_with_snapshot(1, 0);
+    let mut holder = subscribe_from_zero(&relay);
+    let mut queued = subscribe_from_zero(&relay);
+    let _ = read_snapshot(&mut holder).await;
+    // The publisher task's order: count the restart, then (after the lock)
+    // send its notice; the queued stream opens in between.
+    let generation = lock(&relay.shared).restart_rank(0, Some(0));
+    relay.preload((0..=150).map(|seq| synthetic_batch(seq, 4)));
+    let chunks = read_snapshot(&mut queued).await;
+    assert_eq!(chunks.last().map(|chunk| chunk.sequence_number), Some(150));
+    let _ = relay.live.send(Live::Restart { generation });
+    let batch = synthetic_batch(151, 4);
+    relay.preload([batch.clone()]);
+    let receivers = relay.live.receiver_count();
+    let _ = relay
+        .live
+        .send(Live::Batch(Arc::new(LiveBatch::new(batch, receivers))));
+    let live = read(&mut queued).await;
+    assert_eq!((live.sequence_number, live.snapshot), (151, None));
+    let status = read_error(&mut holder).await;
+    assert_eq!(status.code(), tonic::Code::DataLoss, "{status:?}");
+}
+
 /// A stream queued for a permit ends when its relay goes away, though the
 /// stream holding the one permit is alive and unread: the queued stream
 /// holds no reference to the relay that could keep it waiting.
