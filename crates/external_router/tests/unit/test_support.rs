@@ -349,7 +349,7 @@ pub(crate) mod counting_alloc {
     static GLOBAL: Counting = Counting;
 
     /// The count moves by one per allocation and per reallocation, not per free; the bytes by
-    /// what was requested.
+    /// what was requested, a reallocation's growth once.
     #[test]
     fn the_count_follows_this_threads_allocation_calls() {
         let before = calls();

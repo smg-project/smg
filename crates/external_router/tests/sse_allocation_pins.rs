@@ -39,7 +39,9 @@ fn terminal() -> serde_json::Value {
     serde_json::json!({"type": "response.completed", "text": "x".repeat(40 * 1024)})
 }
 
-/// Ten delta frames after the first are cut from the encoder's block: no allocation.
+/// Ten delta frames after the first are cut from the encoder's block: no allocation. The first
+/// frame is left out of the count: its split promotes the block once, and the frames after it
+/// share that block.
 #[test]
 fn delta_frames_are_cut_from_one_block() {
     let mut enc = SseEncoder::new();
@@ -107,9 +109,10 @@ fn a_longer_frame_after_a_large_frame_takes_one_block() {
 }
 
 /// A frame after large frames that nothing holds any more (the channel wrote and dropped them)
-/// takes their block back whole: no allocation. The second frame is a little longer than the
-/// first, so it leaves a tail under a block; a reservation on that tail would reallocate the
-/// dead block.
+/// takes their block back whole: no allocation. The second frame went into a fresh block of the
+/// first one's length and a block more, and is a little longer than the first, so it leaves a
+/// tail under a block. Reserving the last frame's length and a block more on that tail would
+/// reallocate the dead block, one call.
 #[test]
 fn a_frame_after_dropped_large_frames_takes_their_block_back() {
     let mut enc = SseEncoder::new();

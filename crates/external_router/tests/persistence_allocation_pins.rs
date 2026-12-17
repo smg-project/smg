@@ -200,8 +200,11 @@ fn stores() -> Stores {
     )
 }
 
-/// Pins the bytes of a persist against the items' content: under 1.5x without a conversation,
-/// under 0.5x when handed its response, and linking into a conversation adds under 2.5x.
+/// Pins the bytes of a persist against the items' content. Without a conversation it copies the
+/// content once, into the record it stores: under 1.5x. Handed its response, it copies none:
+/// under 0.5x. Linking into a conversation copies it twice more and not a third time (the output
+/// list the item records are built from, and the memory store's own copy of the record): the
+/// linking stays under 2.5x.
 ///
 /// Spare room in `output` and `tools` costs one more call each: it is shrunk before the record
 /// keeps it.

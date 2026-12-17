@@ -1,7 +1,6 @@
 //! Regression tests for streaming event ordering on image-generation-style built-in tool calls.
 //!
-//! `response.output_item.done` must be the last event emitted for an item (see
-//! `.claude/_audit/openai-responses-api-spec.md`, heading "streaming" and its events). When the
+//! `response.output_item.done` must be the last event emitted for an item. When the
 //! upstream signals tool completion with a direct `response.output_item.done` (no preceding
 //! `response.function_call_arguments.done`), that event must not be forwarded: the tool loop emits
 //! its own umbrella `output_item.done` after `<tool>.completed`, and a forwarded one would
@@ -774,9 +773,9 @@ fn native_passthrough_gate_coexists_with_mcp_dispatch_gate() {
 
 #[test]
 fn native_passthrough_done_drops_even_when_pending_function_call_complete() {
-    // R6.7c must not depend on `pending_calls` being empty: with an MCP function_call in flight
-    // (`has_complete_calls()` is true), a passthrough done at another output_index still drops,
-    // because `belongs_to_pending_call` is false for its own index.
+    // R6.7c must not depend on `pending_calls` being empty: with a complete MCP function_call
+    // pending at index 0, a passthrough done at another output_index still drops, because
+    // `belongs_to_pending_call` is false for its own index.
     let mut handler = StreamingToolHandler::with_starting_index(0);
     bootstrap_function_call_added(&mut handler); // complete pending call @ idx 0
     bootstrap_native_hosted_tool_added(&mut handler, ItemType::WEB_SEARCH_CALL, 2, "ws_native");
