@@ -38,7 +38,7 @@ use smg_grpc_client::{
     constraint_refused_status, sglang_managed::proto as managed, sglang_proto, tokenspeed_proto,
     trtllm_proto, vllm_proto as vllm,
 };
-use tokio::time::Instant;
+use tokio::{sync::watch, time::Instant};
 
 #[cfg(unix)]
 use crate::sockets::{is_leftover_handshake_socket, unlink_stale_socket};
@@ -2177,6 +2177,61 @@ impl ZmqEngineClient {
         }
     }
 
+    /// TokenSpeed resends unchanged load every second, even when idle.
+    /// This keeps samples within the cache-aware policy's 6 s freshness
+    /// limit and contact within the default 15 s liveness timeout.
+    /// Engines without idle heartbeats rely on polling.
+    pub fn has_load_heartbeat(&self) -> bool {
+        matches!(self.backend, ZmqBackend::TokenSpeed(_))
+    }
+
+    /// Notification that native load reports changed or the connection stopped.
+    pub fn load_updates(&self) -> watch::Receiver<()> {
+        match &self.backend {
+            ZmqBackend::Vllm(client) => client.load_updates(),
+            ZmqBackend::TokenSpeed(client) => client.load_updates(),
+            ZmqBackend::Sglang(client) => client.load_updates(),
+            ZmqBackend::Trtllm(client) => client.load_updates(),
+        }
+    }
+
+    /// The latest load and its receipt time, read together.
+    pub fn engine_load_observation(
+        &self,
+        engine_index: u32,
+    ) -> Option<(EngineLoad, std::time::Instant)> {
+        match &self.backend {
+            ZmqBackend::Vllm(client) => client.engine_load_observation(engine_index),
+            ZmqBackend::TokenSpeed(client) => client.engine_load_observation(engine_index),
+            ZmqBackend::Sglang(client) => client.engine_load_observation(engine_index),
+            ZmqBackend::Trtllm(client) => client.engine_load_observation(engine_index),
+        }
+    }
+
+    /// Routing rank and engine index for a pinned worker or the whole connection.
+    pub fn load_rank_indices(&self, dp_rank: Option<usize>) -> Vec<(i32, u32)> {
+        if let ZmqBackend::TokenSpeed(_) = &self.backend {
+            let ranks = &self.meta.tokenspeed.ranks;
+            return (0..ranks.len())
+                .filter(|&rank| dp_rank.is_none_or(|pin| pin == rank))
+                .filter_map(|rank| {
+                    Some((
+                        i32::try_from(rank).ok()?,
+                        ranks.index_of(u32::try_from(rank).ok()?)?,
+                    ))
+                })
+                .collect();
+        }
+        self.engines()
+            .iter()
+            .filter_map(|engine| {
+                let index = engine.engine_id.engine_index()?;
+                Some((i32::try_from(index).ok()?, index))
+            })
+            .filter(|&(rank, _)| dp_rank.is_none_or(|pin| usize::try_from(rank) == Ok(pin)))
+            .collect()
+    }
+
     /// The engine's silence on the requests in flight on it (the ZMQ client's
     /// `output_silence`): the time since its last output of any kind, `None`
     /// while nothing is in flight.
@@ -2297,13 +2352,7 @@ impl ZmqEngineClient {
             .filter_map(|engine| self.reported_load(engine.engine_id.engine_index()?))
             .collect();
         let all_covered = expected > 0 && loads.len() == expected;
-        WorkerLoadResponse {
-            timestamp: String::new(),
-            dp_rank_count: i32::try_from(expected.max(loads.len())).unwrap_or(i32::MAX),
-            dp_rank_count_unverified: !all_covered,
-            loads,
-            ..Default::default()
-        }
+        Self::load_report(expected, all_covered, loads)
     }
 
     /// [`get_loads`](Self::get_loads) with each entry numbered by the rank a
@@ -2329,8 +2378,17 @@ impl ZmqEngineClient {
                 .iter()
                 .enumerate()
                 .all(|(rank, row)| i32::try_from(rank) == Ok(row.dp_rank));
+        Self::load_report(expected_ranks, all_covered, loads)
+    }
+
+    fn load_report(
+        expected_ranks: usize,
+        all_covered: bool,
+        loads: Vec<SchedulerLoadSnapshot>,
+    ) -> WorkerLoadResponse {
         WorkerLoadResponse {
-            timestamp: String::new(),
+            // A shared poll can only acknowledge dispatches through its oldest row.
+            sampled_at: loads.iter().filter_map(|row| row.sampled_at).min(),
             dp_rank_count: i32::try_from(expected_ranks.max(loads.len())).unwrap_or(i32::MAX),
             dp_rank_count_unverified: !all_covered,
             loads,
@@ -2350,8 +2408,15 @@ impl ZmqEngineClient {
                 self.meta.engines_compared.fetch_add(1, Ordering::Relaxed);
                 engine.engine_id.engine_index() == Some(dp_rank)
             })
-            .then(|| self.reported_load(dp_rank))
+            .then(|| self.relay_load(dp_rank))
             .flatten()
+    }
+
+    /// The gRPC relay sends a current estimate without a local timestamp.
+    fn relay_load(&self, engine_index: u32) -> Option<SchedulerLoadSnapshot> {
+        let (mut load, received_at) = self.observed_load(engine_index)?;
+        load.rebase_prefill_work(received_at, std::time::Instant::now());
+        Some(load)
     }
 
     /// Resolve a handshake DP rank to its connected engine index (through
@@ -2371,7 +2436,7 @@ impl ZmqEngineClient {
             return self.rank_load(dp_rank);
         };
         let index = self.engine_index_of_rank(dp_rank)?;
-        let mut load = self.reported_load(index)?;
+        let mut load = self.relay_load(index)?;
         load.dp_rank = i32::try_from(dp_rank).ok()?;
         Some(load)
     }
@@ -2400,20 +2465,39 @@ impl ZmqEngineClient {
     /// which [`rank_load`](Self::rank_load) finds out by a search of the
     /// engines.
     fn reported_load(&self, engine_index: u32) -> Option<SchedulerLoadSnapshot> {
-        self.engine_load(engine_index)
-            .map(|load| SchedulerLoadSnapshot {
-                dp_rank: i32::try_from(engine_index).unwrap_or(i32::MAX),
-                num_running_reqs: i32::try_from(load.num_running).unwrap_or(i32::MAX),
-                num_waiting_reqs: i32::try_from(load.num_waiting).unwrap_or(i32::MAX),
-                token_usage: load.kv_cache_usage,
-                active_token_usage: load.active_kv_usage,
-                num_resident_tokens: load
-                    .num_resident_tokens
-                    .map(|tokens| i64::try_from(tokens).unwrap_or(i64::MAX)),
-                num_waiting_uncached_tokens: load
-                    .num_waiting_uncached_tokens
-                    .map_or(0, |tokens| i32::try_from(tokens).unwrap_or(i32::MAX)),
-                ..Default::default()
+        self.observed_load(engine_index)
+            .map(|(mut load, received_at)| {
+                load.sampled_at = self.has_load_heartbeat().then_some(received_at);
+                load
+            })
+    }
+
+    /// One connected engine's report and its original receipt time.
+    pub fn observed_load(
+        &self,
+        engine_index: u32,
+    ) -> Option<(SchedulerLoadSnapshot, std::time::Instant)> {
+        self.engine_load_observation(engine_index)
+            .map(|(load, received_at)| {
+                (
+                    SchedulerLoadSnapshot {
+                        dp_rank: i32::try_from(engine_index).unwrap_or(i32::MAX),
+                        num_running_reqs: i32::try_from(load.num_running).unwrap_or(i32::MAX),
+                        num_waiting_reqs: i32::try_from(load.num_waiting).unwrap_or(i32::MAX),
+                        token_usage: load.kv_cache_usage,
+                        active_token_usage: load.active_kv_usage,
+                        num_resident_tokens: load
+                            .num_resident_tokens
+                            .map(|tokens| i64::try_from(tokens).unwrap_or(i64::MAX)),
+                        num_waiting_uncached_tokens: load
+                            .num_waiting_uncached_tokens
+                            .map_or(0, |tokens| i32::try_from(tokens).unwrap_or(i32::MAX)),
+                        estimated_running_prefill_tokens: load.estimated_running_prefill_tokens,
+                        estimated_prefill_token_rate: load.estimated_prefill_token_rate,
+                        ..Default::default()
+                    },
+                    received_at,
+                )
             })
     }
 
@@ -4020,6 +4104,15 @@ mod tests {
                     .collect::<Vec<_>>(),
                 "{count} engines by rank"
             );
+            let by_rank = client.get_loads_by_rank();
+            let indices = client.load_rank_indices(None);
+            assert_eq!(indices.len(), count as usize);
+            for (rank, index) in indices {
+                let pin = usize::try_from(rank).unwrap();
+                assert_eq!(client.load_rank_indices(Some(pin)), [(rank, index)]);
+                let (_, received_at) = client.engine_load_observation(index).unwrap();
+                assert_eq!(by_rank.loads[pin].sampled_at, Some(received_at));
+            }
             compared_by_both_reads.push((count, compared()));
 
             // One rank alone: the last engine of the list is found behind

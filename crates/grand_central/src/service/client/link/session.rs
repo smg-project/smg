@@ -18,11 +18,12 @@ use std::{
     collections::{BTreeSet, VecDeque},
     mem,
     ops::Deref,
-    pin::pin,
+    pin::{pin, Pin},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Weak,
     },
+    task::{ready, Context, Poll},
     time::Duration,
 };
 
@@ -35,18 +36,14 @@ use tokio::{
     task::JoinHandle,
     time::{error::Elapsed, sleep, timeout_at, Instant},
 };
-use tokio_stream::{
-    iter,
-    wrappers::{ReceiverStream, UnboundedReceiverStream},
-    Stream, StreamExt,
-};
+use tokio_stream::{iter, wrappers::UnboundedReceiverStream, Stream, StreamExt};
 use tonic::Status;
 use tracing::warn;
 
 use super::{
     records::{ended, Held, Id, Keys, Pins, Unanswered},
-    states_demand, DecisionUnavailable, Open, State, Waiting, DECIDE_ENDED, ENTRY_MAX, LINE,
-    PAGE_LEASES, PAGE_PINS, SESSION_ENDED, TICKET_KEPT, TURNS, WINDOW_GRAIN,
+    states_demand, DecisionUnavailable, Open, Queued, State, Waiting, DECIDE_ENDED, ENTRY_MAX,
+    LINE, PAGE_LEASES, PAGE_PINS, SESSION_ENDED, TICKET_KEPT, TURNS, WINDOW_GRAIN,
 };
 use crate::{
     engine::{
@@ -111,6 +108,53 @@ impl SessionPlace<'_> {
 impl Drop for SessionPlace<'_> {
     fn drop(&mut self) {
         self.shared.unseat(self.session);
+    }
+}
+
+/// The reports of a session's queue, numbered on from its first frames while it stands. The
+/// queue's reading end stays in the session, so its end hands back what is unread at once.
+struct Unread {
+    shared: Weak<Shared>,
+    session: u64,
+    seq: u64,
+}
+
+impl Stream for Unread {
+    type Item = GatewayFrame;
+
+    fn poll_next(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<GatewayFrame>> {
+        let this = self.get_mut();
+        let Some(shared) = this.shared.upgrade() else {
+            return Poll::Ready(None);
+        };
+        let mut state = shared.state.lock();
+        let floor = state.floor;
+        let Some(queue) = state
+            .current(this.session)
+            .and_then(|open| open.unread.as_mut())
+        else {
+            return Poll::Ready(None);
+        };
+        // Pending wakes again where the queue takes a report or the session's end drops it.
+        let Some((frame, _)) = ready!(queue.poll_recv(context)) else {
+            return Poll::Ready(None);
+        };
+        this.seq += 1;
+        Poll::Ready(Some(numbered(this.seq, floor, frame)))
+    }
+}
+
+impl Drop for Unread {
+    /// A stream dropped while its session stands hands back what its queue holds unread.
+    fn drop(&mut self) {
+        let Some(shared) = self.shared.upgrade() else {
+            return;
+        };
+        let mut state = shared.state.lock();
+        let mut unread = state
+            .current(self.session)
+            .and_then(|open| open.unread.take());
+        state.hand_back(unread.as_mut());
     }
 }
 
@@ -311,7 +355,7 @@ impl Shared {
         &self,
         stub: Stub,
         floor: u64,
-        reports: mpsc::Sender<gateway_frame::Frame>,
+        reports: mpsc::Sender<Queued>,
         requests: mpsc::UnboundedSender<DecideRequest>,
     ) -> (SessionPlace<'_>, u64) {
         let (stop, stopped) = watch::channel(());
@@ -327,6 +371,7 @@ impl Shared {
         state.seated = Some(Open {
             stub,
             reports,
+            unread: None,
             requests,
             credit: 0,
             pending: FxHashMap::default(),
@@ -362,17 +407,17 @@ impl Shared {
         self: &Arc<Self>,
         session: u64,
         first: Vec<GatewayFrame>,
-        queued: mpsc::Receiver<gateway_frame::Frame>,
+        queued: mpsc::Receiver<Queued>,
     ) -> impl Stream<Item = GatewayFrame> + use<> {
-        let shared = Arc::downgrade(self);
-        let mut seq = first.last().map_or(0, |last| last.seq);
-        iter(first).chain(ReceiverStream::new(queued).map_while(move |frame| {
-            let shared = shared.upgrade()?;
-            let state = shared.state.lock();
-            state.is_current(session).then_some(())?;
-            seq += 1;
-            Some(numbered(seq, state.floor, frame))
-        }))
+        if let Some(seated) = self.state.lock().current(session) {
+            seated.unread = Some(queued);
+        }
+        let queued = Unread {
+            shared: Arc::downgrade(self),
+            session,
+            seq: first.last().map_or(0, |last| last.seq),
+        };
+        iter(first).chain(queued)
     }
 
     pub(super) fn decide_requests(
@@ -444,13 +489,14 @@ impl Shared {
             // The grace period the waiting reports' leases lived under.
             let grace = Duration::from_millis(u64::from(state.welcome.grace_period_ms));
             let mut line = mem::take(&mut state.line);
-            while let Some((made, frame)) = line.pop_front() {
+            while let Some((made, frame, single)) = line.pop_front() {
                 let late = made.elapsed() >= grace;
                 let lease = ended(&frame);
                 // The line is no longer than half the session's queue, so only a queue whose
                 // stream is gone refuses. What it refuses waits for the next session with the rest.
-                if let Err(refused) = open.reports.try_send(waited(frame, late)) {
-                    line.push_front((made, refused.into_inner()));
+                let queued = (waited(frame, late), single.then_some(made));
+                if let Err(refused) = open.reports.try_send(queued) {
+                    line.push_front((made, refused.into_inner().0, single));
                     state.line = mem::take(&mut line);
                     break;
                 }
@@ -741,9 +787,9 @@ impl Shared {
             (None, None) => return Ok(()),
         };
         let sent = if queue.capacity() > spare {
-            queue.try_send(frame)
+            queue.try_send((frame, None))
         } else {
-            Err(mpsc::error::TrySendError::Full(frame))
+            Err(mpsc::error::TrySendError::Full((frame, None)))
         };
         if !matches!(sent, Err(mpsc::error::TrySendError::Full(_))) {
             return Ok(());
@@ -784,7 +830,7 @@ impl Shared {
             return;
         };
         // A full queue ends the session, as it does under a report.
-        if let Err(mpsc::error::TrySendError::Full(_)) = open.reports.try_send(frame) {
+        if let Err(mpsc::error::TrySendError::Full(_)) = open.reports.try_send((frame, None)) {
             let full = state.close(Error::FrameQueueFull);
             drop(state);
             drop(full);
@@ -801,7 +847,9 @@ impl Shared {
     /// holds the side when its end comes. A cancelled end whose wait sent
     /// no byte states no time to a first token: its client heard none,
     /// whatever token its host read, and no byte goes behind that end.
-    pub(super) fn report(&self, mut frame: gateway_frame::Frame) {
+    /// `single` says the caller knows `frame` ends a single's lease, which
+    /// the table may not hold (a late answer's).
+    pub(super) fn report(&self, mut frame: gateway_frame::Frame, single: bool) {
         let mut state = self.state.lock();
         if let gateway_frame::Frame::Completed(ended) = &mut frame {
             let cancelled = ended.class() == completed::Class::Cancelled;
@@ -828,23 +876,29 @@ impl Shared {
             }
         }
         let lease = ended(&frame);
+        let single = single
+            || lease
+                .and_then(|(lease, _)| state.leases.get(&lease))
+                .is_some_and(Held::single);
         let Some(open) = state.open.as_ref() else {
-            state.wait(frame);
+            state.wait(frame, single);
             return;
         };
-        match open.reports.try_send(frame) {
+        match open.reports.try_send((frame, single.then(Instant::now))) {
             Ok(()) => state.left(lease),
             // The session took no report for as long as its queue covers:
             // it ends, and this report waits for the next one.
-            Err(mpsc::error::TrySendError::Full(frame)) => {
+            Err(mpsc::error::TrySendError::Full((frame, _))) => {
                 let full = state.close(Error::FrameQueueFull);
-                state.wait(frame);
+                state.wait(frame, single);
                 drop(state);
                 drop(full);
             }
             // The session's stream is gone, and its reader has yet to say
             // so.
-            Err(mpsc::error::TrySendError::Closed(frame)) => state.wait(frame),
+            Err(mpsc::error::TrySendError::Closed((frame, _))) => {
+                state.wait(frame, single);
+            }
         }
     }
 
@@ -860,7 +914,7 @@ impl Shared {
         let queue = &open.reports;
         if queue.capacity() > queue.max_capacity() / 2 {
             // A queue whose stream is gone takes nothing.
-            let _ = queue.try_send(frame);
+            let _ = queue.try_send((frame, None));
         }
     }
 
@@ -1202,7 +1256,7 @@ impl Shared {
                 // An unknown side gives back the whole lease.
                 side: side.into(),
             });
-            self.report(frame);
+            self.report(frame, side == Side::Single);
         }
         // A queue's ticket is given up by name where no request of this host waits on it; a
         // ticket on file here is still its request's, which asks again with it. Letting it go
@@ -1211,11 +1265,14 @@ impl Shared {
             let ticket = queue.ticket;
             if ticket != 0 && !self.waited_on(ticket) {
                 self.lets_go(ticket);
-                self.report(gateway_frame::Frame::Released(Released {
-                    what: Some(released::What::Ticket(ticket)),
-                    reason: released::Reason::LateDecision.into(),
-                    side: Side::Unspecified.into(),
-                }));
+                self.report(
+                    gateway_frame::Frame::Released(Released {
+                        what: Some(released::What::Ticket(ticket)),
+                        reason: released::Reason::LateDecision.into(),
+                        side: Side::Unspecified.into(),
+                    }),
+                    false,
+                );
             }
         }
     }

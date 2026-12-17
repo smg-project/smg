@@ -255,7 +255,7 @@ fn a_decodes_byte_behind_its_prefills_end_in_the_line_keeps_its_first_token() {
         ..Completed::default()
     }));
     let state = link.shared.state();
-    let decode_end = state.line.back().map(|(_, frame)| frame);
+    let decode_end = state.line.back().map(|(_, frame, _)| frame);
     let Some(gateway_frame::Frame::Completed(ended)) = decode_end else {
         panic!("the decode's end waits in the line");
     };
@@ -383,4 +383,25 @@ async fn a_keyed_sides_dispatch_pins_its_own_key_where_the_side_went() {
     took(&mut peer, 2, pair(8, &[72], &[82], false)).await;
     link.queue_frame(sent_of(8, Side::Decode, 0));
     assert_eq!(pinned(&link, PAGED), (2, pins));
+}
+
+/// A pair's sides' ends left unread at its session's end are dropped with
+/// the queue: the single's end beside them alone rides the next session.
+#[tokio::test]
+async fn a_pairs_sides_ends_unread_at_its_sessions_end_are_not_handed_back() {
+    let mut peer = paged_session(&Link::idle());
+    let link = peer.link.clone();
+    took(&mut peer, 1, pair(7, &[70], &[80], true)).await;
+    let _ = taken(&mut peer, 2, picked(9, &[70])).await;
+    link.queue_frame(ended_of(7, Side::Prefill));
+    link.queue_frame(ended_of(7, Side::Decode));
+    link.queue_frame(completed(9));
+    peer.end_session().await;
+    drop(peer);
+
+    let mut next = paged_session(&link);
+    assert_eq!(opened_with(&mut next).await, (0, 0));
+    let said = within(next.reports.next()).await.expect("a report");
+    assert_eq!(said.frame, Some(completed(9)));
+    assert!(poll(pin!(next.reports.next())).is_pending());
 }
