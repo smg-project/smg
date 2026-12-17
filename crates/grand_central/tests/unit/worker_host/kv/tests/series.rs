@@ -98,6 +98,41 @@ fn a_snapshot_chunk_counts_under_its_own_words_and_publishes_no_pace() {
     });
 }
 
+#[test]
+fn a_snapshot_chunk_publishes_no_event_lag() {
+    const STAMPED_AT: f64 = 1_700_000_000.0;
+
+    let series = Series::new();
+    metrics::with_local_recorder(&series.recorder, || {
+        let f = Fixture::single(Some(BLOCK_SIZE));
+        let (_host, sink) = opened(&f);
+        let chunk = BatchFacts {
+            snapshot: Some(SnapshotChunk {
+                unknown_before: false,
+            }),
+            ..facts(7)
+        };
+        let mut snapshot_batch = wide(1, 32);
+        snapshot_batch.timestamp = STAMPED_AT;
+        assert_eq!(
+            sink.admit(f.row, 0, chunk, &snapshot_batch),
+            BatchOutcome::Applied
+        );
+        assert_eq!(series.read("smg_kv_event_lag_seconds_count", &[]), None);
+
+        let mut live_batch = wide(2, 32);
+        live_batch.timestamp = STAMPED_AT;
+        assert_eq!(
+            sink.admit(f.row, 0, facts(8), &live_batch),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            series.read("smg_kv_event_lag_seconds_count", &[]),
+            Some(1.0)
+        );
+    });
+}
+
 /// A gap counts the collector's replay request. A batch behind the lane cursor counts as stale.
 #[test]
 fn a_stale_batch_and_a_gap_count_under_their_own_words() {
