@@ -28,10 +28,12 @@ use crate::{
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const POLL: Duration = Duration::from_millis(50);
-// On `--runtime-worker-threads 1`, two `/v1/loads` polls after `/workers` shows
-// the stated loads (three after a mid-run POST, whose first poll may still be in
-// flight) force at least one `MissedTickBehavior::Skip` timer park behind
-// `publish`+`end_tick`, draining Grand Central's `keep_loads` task first.
+// On `--runtime-worker-threads 1`, the monitor asks an engine again only after
+// publishing its last answer, and awaits each fetch before it asks the next.
+// So the 2nd `/v1/loads` call counted after `/workers` shows the stated loads
+// (the 3rd after a mid-run POST, whose 1st may read the old statement) means
+// the monitor yielded after that publish, and the one worker thread ran Grand
+// Central's woken `keep_loads` task at that yield.
 const STARTUP_LOAD_POLLS: u64 = 2;
 const UPDATE_LOAD_POLLS: u64 = 3;
 
@@ -338,26 +340,30 @@ impl Runner<'_> {
         deadline: Instant,
     ) -> Result<()> {
         let url = format!("{gw_url}/workers");
-        timeout_at(deadline.into(), async {
+        let mut blocked = format!("reading {url}");
+        let waited = timeout_at(deadline.into(), async {
             loop {
-                if let Ok(list) = http::get_json(&self.client, &url).await {
-                    if workers_ready(&list, workers) {
-                        return Ok::<(), anyhow::Error>(());
-                    }
+                match http::get_json(&self.client, &url).await {
+                    Ok(list) => match workers_not_ready_reason(&list, workers) {
+                        None => return Ok::<(), anyhow::Error>(()),
+                        Some(reason) => blocked = reason,
+                    },
+                    Err(error) => blocked = format!("reading {url}: {error:#}"),
                 }
                 bed::standing(slice::from_mut(proc))?;
                 bed::standing(worker_procs)?;
                 sleep(POLL).await;
             }
         })
-        .await
-        .with_context(|| {
-            format!(
-                "{} gateway did not observe healthy workers and loads\n{}",
+        .await;
+        match waited {
+            Ok(inner) => inner?,
+            Err(_) => bail!(
+                "{} gateway did not observe healthy workers and loads: {blocked}\n{}",
                 proc.name,
                 proc.tail()
-            )
-        })??;
+            ),
+        }
 
         let targets: Vec<(&RunningWorker, u64)> = {
             let mut out = Vec::new();
@@ -370,55 +376,17 @@ impl Runner<'_> {
             out
         };
         if !targets.is_empty() {
-            self.wait_load_polls(gw_url, workers, &targets, proc, worker_procs, deadline)
-                .await?;
-        }
-        bed::standing(slice::from_mut(proc))?;
-        bed::standing(worker_procs)
-    }
-
-    async fn wait_load_polls(
-        &self,
-        gw_url: &str,
-        workers: &[RunningWorker],
-        targets: &[(&RunningWorker, u64)],
-        proc: &mut Program,
-        worker_procs: &mut [Program],
-        deadline: Instant,
-    ) -> Result<()> {
-        let url = format!("{gw_url}/workers");
-        timeout_at(deadline.into(), async {
-            loop {
-                let mut all_advanced = true;
-                for &(worker, min_polls) in targets {
-                    match http_load_count(&self.client, worker).await {
-                        Ok(now) if now >= min_polls => {}
-                        _ => {
-                            all_advanced = false;
-                            break;
-                        }
-                    }
-                }
-                if all_advanced {
-                    if let Ok(list) = http::get_json(&self.client, &url).await {
-                        if workers_ready(&list, workers) {
-                            return Ok::<(), anyhow::Error>(());
-                        }
-                    }
-                }
-                bed::standing(slice::from_mut(proc))?;
-                bed::standing(worker_procs)?;
-                sleep(POLL).await;
-            }
-        })
-        .await
-        .with_context(|| {
-            format!(
-                "{} gateway did not complete follow-up /v1/loads polls\n{}",
-                proc.name,
-                proc.tail()
+            wait_load_polls(
+                &self.client,
+                gw_url,
+                workers,
+                &targets,
+                proc,
+                worker_procs,
+                deadline,
             )
-        })??;
+            .await?;
+        }
         bed::standing(slice::from_mut(proc))?;
         bed::standing(worker_procs)
     }
@@ -433,6 +401,7 @@ impl Runner<'_> {
         let endpoint = format!("{gw_url}{CHAT}");
         let mut active = self.workers.clone();
         let mut answers = Vec::new();
+        let mut request_index = 0usize;
         for request in requests {
             if !request.loads.is_empty() {
                 for (name, load) in &request.loads {
@@ -443,18 +412,15 @@ impl Runner<'_> {
                     post_load(&self.client, &worker.admin, &worker.listener, load).await?;
                     worker.load = Some(load.clone());
                 }
-                let mut targets = Vec::with_capacity(request.loads.len());
-                for name in request.loads.keys() {
-                    let worker = active
-                        .iter()
-                        .find(|w| w.name == *name)
-                        .with_context(|| format!("unknown worker `{name}`"))?;
+                let mut targets = Vec::new();
+                for worker in active.iter().filter(|w| w.load.is_some()) {
                     let target = http_load_count(&self.client, worker)
                         .await?
                         .saturating_add(UPDATE_LOAD_POLLS);
                     targets.push((worker, target));
                 }
-                self.wait_load_polls(
+                wait_load_polls(
+                    &self.client,
                     gw_url,
                     &active,
                     &targets,
@@ -462,7 +428,8 @@ impl Runner<'_> {
                     worker_procs,
                     Instant::now() + START_TIMEOUT,
                 )
-                .await?;
+                .await
+                .with_context(|| format!("waiting for loads before request {request_index}"))?;
             }
             let body = json!({
                 "model": MODEL,
@@ -500,10 +467,77 @@ impl Runner<'_> {
                     worker: routed,
                     error_code,
                 });
+                request_index += 1;
             }
         }
         Ok(answers)
     }
+}
+
+pub(super) async fn wait_load_polls(
+    client: &Client,
+    gw_url: &str,
+    workers: &[RunningWorker],
+    targets: &[(&RunningWorker, u64)],
+    proc: &mut Program,
+    worker_procs: &mut [Program],
+    deadline: Instant,
+) -> Result<()> {
+    let url = format!("{gw_url}/workers");
+    let mut blocked = "waiting for follow-up /v1/loads polls".to_owned();
+    let waited = timeout_at(deadline.into(), async {
+        loop {
+            let mut all_advanced = true;
+            for &(worker, min_polls) in targets {
+                match http_load_count(client, worker).await {
+                    Ok(now) if now >= min_polls => {}
+                    Ok(now) => {
+                        blocked = format!(
+                            "`{}` answered {now} of {min_polls} /v1/loads polls",
+                            worker.name
+                        );
+                        all_advanced = false;
+                        break;
+                    }
+                    Err(error) => {
+                        blocked = format!(
+                            "reading `{}`'s /v1/loads polls: {error:#}",
+                            worker.name
+                        );
+                        all_advanced = false;
+                        break;
+                    }
+                }
+            }
+            if all_advanced {
+                match http::get_json(client, &url).await {
+                    Ok(list) => match workers_not_ready_reason(&list, workers) {
+                        None => return Ok::<(), anyhow::Error>(()),
+                        Some(reason) => {
+                            blocked = format!(
+                                "follow-up /v1/loads polls completed, but /workers does not show stated loads: {reason}"
+                            );
+                        }
+                    },
+                    Err(error) => {
+                        blocked = format!(
+                            "follow-up /v1/loads polls completed, but reading {url} failed: {error:#}"
+                        );
+                    }
+                }
+            }
+            bed::standing(slice::from_mut(proc))?;
+            bed::standing(worker_procs)?;
+            sleep(POLL).await;
+        }
+    })
+    .await;
+    match waited {
+        Ok(inner) => inner?,
+        Err(_) => bail!("{} gateway: {blocked}\n{}", proc.name, proc.tail()),
+    }
+    bed::standing(slice::from_mut(proc))?;
+    bed::standing(worker_procs)
 }
 
 async fn http_load_count(client: &Client, worker: &RunningWorker) -> Result<u64> {
@@ -679,36 +713,56 @@ pub(super) async fn wait_worker_ready(
     bed::standing(procs)
 }
 
-pub(super) fn workers_ready(list: &Value, workers: &[RunningWorker]) -> bool {
-    workers.iter().all(|worker| {
+fn workers_not_ready_reason(list: &Value, workers: &[RunningWorker]) -> Option<String> {
+    for worker in workers {
         let Some(row) = bed::rows(list)
             .find(|row| row["url"] == worker.url.as_str() && row["is_healthy"] == true)
         else {
-            return false;
+            return Some(format!(
+                "worker `{}` ({}) is not healthy in /workers",
+                worker.name, worker.url
+            ));
         };
         let Some(load) = &worker.load else {
-            return true;
+            continue;
         };
         let Ok(expected) = normalize_rank0_load(load) else {
-            return false;
+            return Some(format!("worker `{}` has invalid stated load", worker.name));
         };
         let Some(first) = row["engine_load"]["loads"]
             .as_array()
             .and_then(|loads| loads.first())
         else {
-            return false;
+            return Some(format!(
+                "worker `{}` has no engine_load in /workers",
+                worker.name
+            ));
         };
-        expected.iter().all(|(key, want)| match want {
-            Value::Number(num) => match (num.as_i64(), first[key].as_i64()) {
-                (Some(a), Some(b)) => a == b,
-                _ => match (num.as_f64(), first[key].as_f64()) {
-                    (Some(a), Some(b)) => (a - b).abs() < 1e-6,
-                    _ => false,
+        for (key, want) in &expected {
+            let matches = match want {
+                Value::Number(num) => match (num.as_i64(), first[key].as_i64()) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => match (num.as_f64(), first[key].as_f64()) {
+                        (Some(a), Some(b)) => (a - b).abs() < 1e-6,
+                        _ => false,
+                    },
                 },
-            },
-            _ => &first[key] == want,
-        })
-    })
+                _ => &first[key] == want,
+            };
+            if !matches {
+                return Some(format!(
+                    "worker `{}` field `{key}` is {} in /workers, expected {want}",
+                    worker.name, first[key]
+                ));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+pub(super) fn workers_ready(list: &Value, workers: &[RunningWorker]) -> bool {
+    workers_not_ready_reason(list, workers).is_none()
 }
 
 pub(super) fn compare(

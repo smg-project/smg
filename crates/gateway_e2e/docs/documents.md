@@ -136,7 +136,10 @@ and expected `error_code`). The harness starts mock workers, posts any stated
 loads, and runs the same requests through `smg launch --grand-central on <flags>`
 and through `smg launch --grand-central on --policy-spec printed.yaml`. Every
 request must produce the exact same status, routed worker, and error code on
-both gateways.
+both gateways. Both gateways run on one runtime thread
+(`--runtime-worker-threads 1`), so Grand Central holds each stated load before
+the next request. A case with stated loads whose `flags` set
+`--runtime-worker-threads` to any other value is refused.
 
 ## Read the results
 
