@@ -4,9 +4,9 @@
 //! Reads of the named rows walk them with a forward cursor; a row asked before the cursor
 //! restarts it by a search. A read of one row alone searches the named rows.
 //!
-//! The types are the view's ([`super::view`]). Three of their methods are written here:
-//! [`AffinityRows::walk`], [`RequestFacts::feed`] and [`RequestFacts::affinity_at`]. The view
-//! names nothing of this module.
+//! The types read here are the view's ([`super::view`]). Three of their methods are written
+//! here: [`AffinityRows::walk`], [`RequestFacts::feed`] and [`RequestFacts::affinity_at`]. The
+//! view names nothing of this module.
 
 use super::view::{AffinityFacts, AffinityHolder, AffinityRows, RequestFacts};
 

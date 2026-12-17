@@ -225,8 +225,8 @@ impl PromptHashes {
     /// seed and the sizes, which are the token count, or the text's length in bytes and, where
     /// `sized` says a stage of the document reads a request's size, in characters. A size the
     /// facts already hold stays; a prompt held in neither form writes nothing. The size of one
-    /// block stays `0`, the view's ([`RequestFacts::block_size`]), so no size of record is looked
-    /// up.
+    /// block stays `0`, which reads the view's ([`RequestFacts::block_size`]), so no size of
+    /// record is looked up.
     #[cfg(feature = "in-process")]
     #[inline]
     pub(crate) fn sizes_into(

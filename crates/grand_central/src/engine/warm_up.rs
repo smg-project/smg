@@ -20,7 +20,7 @@ pub struct WarmUpState {
     /// The rows named are the thin.
     pub thin: bool,
     /// The instant from which the rows are named: `0`, unless every row was young; such a fleet
-    /// has nobody to catch up to until its first row is young no more.
+    /// has nobody to catch up to until the first of its rows is young no more.
     pub from: u64,
 }
 
@@ -80,9 +80,9 @@ impl WarmUpRule {
     /// until its window is over, as the stage rules a column of the same sizes and ages. A row is
     /// admitted with nothing indexed, so its growth since admission is its size.
     ///
-    /// The rows stand for every later instant of that clock while the sizes do: a host names the
-    /// rows whose end is past an instant, and nobody before [`WarmUpState::from`]. So a host that
-    /// reads the sizes at its own pace still ends a young row's naming on time.
+    /// The rows stand for every later instant of that clock while the sizes do: at an instant, a
+    /// host names the rows whose end is past it, and nobody before [`WarmUpState::from`]. So a
+    /// host that reads the sizes at its own pace still ends a young row's naming on time.
     ///
     /// [`AffinityRows::warming`]: crate::engine::view::AffinityRows::warming
     pub fn list_warming_rows(
