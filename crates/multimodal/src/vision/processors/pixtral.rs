@@ -587,7 +587,13 @@ fn batch_tail_exceeds_planes(images: &[&DynamicImage], height: usize, width: usi
         let resize = if (w, h) == (width, height) {
             0
         } else {
-            plane_bytes.saturating_add(w.saturating_mul(3).saturating_mul(64))
+            // x86-64 runs the 64-row banded resize (`3 * w * 64` scratch);
+            // portable targets materialize the whole `h x width` horizontal pass.
+            #[cfg(target_arch = "x86_64")]
+            let scratch = w.saturating_mul(3).saturating_mul(64);
+            #[cfg(not(target_arch = "x86_64"))]
+            let scratch = width.saturating_mul(h).saturating_mul(3);
+            plane_bytes.saturating_add(scratch)
         };
         conv.saturating_add(resize) > batch_planes
     })
