@@ -1269,9 +1269,9 @@ async fn a_restart_right_after_replay_drains_is_detected_before_the_next_live_ba
     let mut lab = start_lab(100, true).await;
     let batch2 = golden::bytes(golden::BATCH2);
     // Late join: live 3 triggers recover_start(3), and replay covers 0..=3.
-    lab.publish(3, &batch2).await;
-    lab.answer_replay(
-        0,
+    let request = lab.publish_until_replay_requested(3, &batch2, 0).await;
+    lab.send_replay(
+        &request,
         &[
             (0, cleared_payload()),
             (1, batch2.clone()),
@@ -1288,6 +1288,144 @@ async fn a_restart_right_after_replay_drains_is_detected_before_the_next_live_ba
     let err = read_error(&mut stream).await;
     assert_eq!(err.code(), tonic::Code::DataLoss);
     assert_eq!(lab.relay.counts().publisher_restarts, 1);
+}
+
+#[tokio::test]
+async fn a_rolled_forward_replay_starting_at_the_held_live_batch_keeps_its_suffix() {
+    let mut lab = start_lab(100, true).await;
+    lab.prime().await;
+    let batch2 = golden::bytes(golden::BATCH2);
+    lab.publish(1, &batch2).await;
+    wait_relayed(&lab.relay, 2).await;
+    let mut stream = lab.subscribe(1).expect("caught up");
+
+    // Live 4 reveals gap 2..=3. The publisher's replay buffer already rolled
+    // forward to 4 and holds [4, 5]; 5's SUB copy is never delivered.
+    lab.publish(4, &batch2).await;
+    lab.answer_replay(2, &[(4, batch2.clone()), (5, batch2.clone())])
+        .await;
+    assert_eq!(read(&mut stream).await.sequence_number, 4);
+    assert_eq!(read(&mut stream).await.sequence_number, 5);
+    let counts = lab.relay.counts();
+    assert_eq!(counts.publisher_restarts, 0);
+    assert_eq!(counts.gap_batches_lost, 2);
+    assert_eq!(counts.gap_batches_recovered, 2);
+}
+
+#[tokio::test]
+async fn a_consecutive_duplicate_live_batch_behind_replay_is_not_a_restart() {
+    let mut lab = start_lab(100, true).await;
+    lab.prime().await;
+    let batch2 = golden::bytes(golden::BATCH2);
+    lab.publish(1, &batch2).await;
+    wait_relayed(&lab.relay, 2).await;
+    let mut stream = lab.subscribe(1).expect("caught up");
+
+    // Live 4 triggers replay through 6; a second live 4 without a clear arrives
+    // before live 5, so live never regressed even though cursor is already 6.
+    lab.publish(4, &batch2).await;
+    lab.publish(4, &batch2).await;
+    lab.publish(5, &batch2).await;
+    lab.answer_replay(
+        2,
+        &[
+            (2, batch2.clone()),
+            (3, batch2.clone()),
+            (4, batch2.clone()),
+            (5, batch2.clone()),
+            (6, batch2.clone()),
+        ],
+    )
+    .await;
+    for expected in 2..=6 {
+        assert_eq!(read(&mut stream).await.sequence_number, expected);
+    }
+    lab.publish(7, &batch2).await;
+    assert_eq!(read(&mut stream).await.sequence_number, 7);
+    assert_eq!(lab.relay.counts().publisher_restarts, 0);
+}
+
+#[tokio::test]
+async fn a_priming_replay_with_an_interior_hole_accepts_the_missing_live_batch() {
+    let mut lab = start_lab_without_replay_socket_yet().await;
+    let (lab, replay_endpoint) = (&mut lab.0, lab.1);
+    let batch2 = golden::bytes(golden::BATCH2);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut router = RouterSocket::new();
+    router.bind(&replay_endpoint).await.expect("replay binds");
+    lab.router = Some(router);
+
+    // Priming replay has an interior hole at 2: relay must stop at 1 rather
+    // than jumping to 3 and misclassifying live 2 as a sequence regression.
+    lab.answer_replay(0, &[(1, batch2.clone()), (3, batch2.clone())])
+        .await;
+    wait_relayed(&lab.relay, 1).await;
+    let mut stream = lab.subscribe(1).expect("caught up at 1");
+
+    // Queued live 1 drains as a duplicate, then live 2 and 3 are accepted.
+    lab.publish(1, &batch2).await;
+    lab.publish(2, &batch2).await;
+    lab.publish(3, &batch2).await;
+    assert_eq!(read(&mut stream).await.sequence_number, 2);
+    assert_eq!(read(&mut stream).await.sequence_number, 3);
+    let counts = lab.relay.counts();
+    assert_eq!(counts.publisher_restarts, 0);
+    assert_eq!(counts.gap_batches_lost, 0);
+}
+
+#[tokio::test]
+async fn a_publisher_restart_after_priming_is_detected() {
+    let mut lab = start_lab(100, true).await;
+    let batch1 = golden::bytes(golden::BATCH1);
+    let batch2 = golden::bytes(golden::BATCH2);
+    // Ensure SUB is subscribed before priming so the restart publication lands.
+    let mut priming_sub = lab.subscribe(0).expect("empty relay triggers prime");
+    lab.answer_replay(
+        0,
+        &[
+            (1, batch2.clone()),
+            (2, batch2.clone()),
+            (3, batch2.clone()),
+        ],
+    )
+    .await;
+    for expected in [1, 2, 3] {
+        assert_eq!(read(&mut priming_sub).await.sequence_number, expected);
+    }
+    let mut stream = lab.subscribe(3).expect("caught up at 3");
+    // Publisher restarts immediately and emits sequence 1 with a fresh payload
+    // (different bytes/timestamp than primed 1): must be detected as a restart,
+    // not swallowed as a replay-overlap duplicate. Retry briefly in case the
+    // PUB subscription has not finished propagating yet; any repeat after the
+    // restart is a harmless duplicate of sequence 1.
+    for _ in 0..250 {
+        lab.publish(1, &batch1).await;
+        if lab.relay.counts().publisher_restarts >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let err = read_error(&mut stream).await;
+    assert_eq!(err.code(), tonic::Code::DataLoss);
+    assert_eq!(lab.relay.counts().publisher_restarts, 1);
+
+    // Even a byte-identical restart payload is caught once the overlap deadline
+    // expires.
+    let mut record = RankRecord::new(10, usize::MAX);
+    record.cursor = Some(3);
+    let now = Instant::now();
+    record.replayed.push_back(ReplayedEntry {
+        sequence: 1,
+        digest: payload_digest(&batch2),
+    });
+    record.replayed_until = Some(now + Duration::from_secs(2));
+    assert_eq!(
+        record.admit_live(1, false, &batch2, now + Duration::from_secs(3)),
+        Admission::Restart {
+            reason: RestartReason::CounterRestarted,
+            last: 3,
+        }
+    );
 }
 
 #[tokio::test]
@@ -1455,7 +1593,9 @@ fn restart_rules_read_the_same_on_every_wire() {
         started_at: Some(0),
         unknown_before: 0,
         cleared: false,
+        last_live: None,
         replayed: VecDeque::new(),
+        replayed_until: None,
     };
     let restart = |reason| Admission::Restart { reason, last: 500 };
     assert_eq!(record.admit(501, false), Admission::Accept);
