@@ -1173,7 +1173,7 @@ fn the_runs_end_waits_on_no_blocked_call() {
 }
 
 /// The run's own call ends it so: a start refused after a stage of the
-/// host's left a blocking call gives its code inside five seconds.
+/// host's left a blocking call gives its code inside five seconds of it.
 #[test]
 fn a_refused_start_ends_the_run_with_a_call_still_blocked() {
     let dir = tempfile::tempdir().expect("a directory");
@@ -1217,9 +1217,12 @@ fn a_refused_start_ends_the_run_with_a_call_still_blocked() {
     thread::spawn(move || {
         let _ = ended.send(super::run_with(cli, stages, None));
     });
+    // The start takes the machine's time, under a minute that only catches a
+    // hang; the bound is `END_WAIT` and the teardown, from the call left blocked.
+    let left = leaves.recv_timeout(Duration::from_secs(60));
+    left.expect("the stage left a blocking call");
     let waited = end.recv_timeout(Duration::from_secs(5));
     drop(release);
-    leaves.try_recv().expect("the stage left a blocking call");
     assert_eq!(
         waited,
         Ok(ExitCode::FAILURE),

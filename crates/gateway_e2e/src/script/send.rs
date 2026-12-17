@@ -57,7 +57,8 @@ pub(super) async fn run<'a>(
     };
     let sent = u64::from(send.count);
     if send.held {
-        let page = page_beside(open, client, bed).await?;
+        let via = send.via.as_ref().and_then(Option::as_deref);
+        let page = page_beside(open, client, bed, via).await?;
         *held = Some((held_so_far(&page), sent));
     }
     if send.open {
@@ -182,7 +183,7 @@ fn own_rise(worker: &str, before: u64, now: u64, sent: u64) -> Result<u64> {
 fn requests(send: &SendStep, bed: &Bed, client: &Client) -> Result<Vec<RequestBuilder>> {
     let target = match &send.to {
         Some(worker) => bed.worker(worker)?.url.as_str(),
-        None => bed.gateway(None)?,
+        None => bed.gateway(send.via.clone().flatten().as_deref())?,
     };
     let url = format!("{target}{}", send.path.as_deref().unwrap_or(CHAT));
     // A send that names its own content type sends that one alone: the

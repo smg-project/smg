@@ -437,22 +437,20 @@ impl Router {
                         let response_headers =
                             header_utils::preserve_response_headers(res.headers());
 
-                        match read_body_capped(res.bytes_stream(), self.max_payload_size).await {
+                        match Self::read_worker_body_capped(
+                            res.bytes_stream(),
+                            self.max_payload_size,
+                            worker.url(),
+                        )
+                        .await
+                        {
                             Ok(body) => {
                                 let mut response = Response::new(Body::from(body));
                                 *response.status_mut() = status;
                                 *response.headers_mut() = response_headers;
                                 response
                             }
-                            Err(BodyReadError::TooLarge) => {
-                                worker_body_too_large(self.max_payload_size, worker.url())
-                            }
-                            // The worker's answer ended before it was whole:
-                            // the upstream's failure, under the code it had.
-                            Err(BodyReadError::Transport(e)) => error::bad_gateway(
-                                "read_response_failed",
-                                format!("Failed to read response: {}", cause(&e)),
-                            ),
+                            Err(refusal) => refusal,
                         }
                     }
                     Err(e) => {
@@ -1667,10 +1665,18 @@ impl Router {
     ) -> Response {
         // TODO: currently the sglang worker is using in-memory state management, so this implementation has to fan out to all workers.
         // Eventually, we need to have router to manage the chat history with a proper database, will update this implementation accordingly.
-        let mut workers = self.worker_registry.get_all();
-        if let Some(pool) = scope {
-            workers.retain(|worker| pool.accepts(worker.as_ref()));
-        }
+        // A background response lives on the HTTP worker that answered it: a
+        // regular or provider worker, or the decode worker of a PD pair. The
+        // provider and PD routers have no cancel, so this one asks theirs.
+        let workers: Vec<_> = {
+            let fleet = self.worker_registry.global_generation();
+            [RoutingPool::HttpRegular, RoutingPool::HttpDecode]
+                .into_iter()
+                .flat_map(|family| fleet.pool(family).iter())
+                .filter(|worker| scope.is_none_or(|pool| pool.accepts(worker.as_ref())))
+                .cloned()
+                .collect()
+        };
         if workers.is_empty() {
             return match scope {
                 Some(pool) => {
@@ -1759,34 +1765,28 @@ impl Router {
                     let response_headers = header_utils::preserve_response_headers(res.headers());
                     let worker_url = res.url().clone();
 
-                    match read_body_capped(res.bytes_stream(), self.max_payload_size).await {
+                    let answer = match Self::read_worker_body_capped(
+                        res.bytes_stream(),
+                        self.max_payload_size,
+                        worker_url.as_str(),
+                    )
+                    .await
+                    {
                         Ok(body) => {
                             let mut response = Response::new(Body::from(body));
                             *response.status_mut() = status;
                             *response.headers_mut() = response_headers;
-
-                            if status.is_success() {
-                                return response;
-                            }
-                            last_response = Some(response);
+                            response
                         }
-                        Err(BodyReadError::TooLarge) => {
-                            let refusal =
-                                worker_body_too_large(self.max_payload_size, worker_url.as_str());
-                            // A 2xx is the worker that holds the call: its
-                            // answer ends the fan-out, over the limit too.
-                            if status.is_success() {
-                                return refusal;
-                            }
-                            last_response = Some(refusal);
-                        }
-                        Err(BodyReadError::Transport(e)) => {
-                            last_response = Some(error::bad_gateway(
-                                "read_response_failed",
-                                format!("Failed to read response: {}", cause(&e)),
-                            ));
-                        }
+                        Err(refusal) => refusal,
+                    };
+                    // A 2xx is the worker that holds the call: its answer ends
+                    // the fan-out, a body over the limit, cut short or timed
+                    // out too.
+                    if status.is_success() {
+                        return answer;
                     }
+                    last_response = Some(answer);
                 }
                 Err(e) => {
                     last_response = Some(e);
@@ -2111,7 +2111,11 @@ impl Router {
         let snapshot = self.worker_registry.get_routing_snapshot(model_id);
         let all_workers = snapshot.pool(RoutingPool::HttpRegular);
         if let Some(pool) = scope {
-            if !all_workers.iter().any(|w| pool.accepts(w.as_ref())) {
+            if snapshot
+                .routing()
+                .inference_pool(pool.key())
+                .is_none_or(|c| c.http() == 0)
+            {
                 return Err(self.report_refusal(
                     "Router::route_multipart_transcription",
                     model_id,
@@ -2168,7 +2172,11 @@ impl Router {
             let snapshot = self.worker_registry.get_routing_snapshot(model_id);
             let pool_workers = snapshot.pool(pool);
             if let Some(scope) = attempt.scope {
-                if !pool_workers.iter().any(|w| scope.accepts(w.as_ref())) {
+                if snapshot
+                    .routing()
+                    .inference_pool(scope.key())
+                    .is_none_or(|c| c.http() == 0)
+                {
                     return Err(self.report_refusal(
                         "Router::route_multipart_transcription",
                         model_id,
@@ -3721,7 +3729,7 @@ impl Router {
         // generation holds, so with one among them nothing is kept, and
         // each question below walks the generation's pool to its first yes
         // at every decision.
-        let generation = self.worker_registry.global_generation();
+        let (generation, held_back_edit) = self.worker_registry.fleet_and_held_back_body_edit();
         let kept = generation.body_facts(kept_body_facts);
         let live = || generation.pool(RoutingPool::HttpRegular);
         decide_body_path(&BodyPathInputs {
@@ -3738,10 +3746,11 @@ impl Router {
                     Some(facts) => facts.aliased,
                     None => live().iter().any(names_an_alias),
                 },
-            worker_mutates_body: match kept {
-                Some(facts) => facts.mutates,
-                None => live().iter().any(|worker| worker.mutates_request()),
-            },
+            worker_mutates_body: held_back_edit
+                || match kept {
+                    Some(facts) => facts.mutates,
+                    None => live().iter().any(|worker| worker.mutates_request()),
+                },
             wasm_request_hooks,
             content_length: header_utils::content_length(Some(headers)).map(|len| len as u64),
             // The model sits inside the unread body, so any per-model retry
@@ -3768,17 +3777,17 @@ impl Router {
     /// whether it streams or buffers. The classic road asks the model-less
     /// id's policy and reads no worker for a name.
     ///
-    /// `None` where the fleet serves several models, counted as the body's
-    /// path counts them ([`Self::request_body_path`]): untagged workers
-    /// beside a model make two. A fleet of untagged workers names the
-    /// model-less id itself, and one with no HTTP worker names nobody: the
-    /// request is placed under that id, as before.
-    fn worker_of_the_served_model(&self) -> Option<Arc<dyn Worker>> {
-        if self.worker_registry.model_count() > 1 {
-            return None;
-        }
+    /// `Err` is why the fleet it reads names nobody: several models, which
+    /// untagged workers beside a model make, or no HTTP worker. A typed
+    /// request is then placed under the model-less id, which a fleet of
+    /// untagged workers names itself, and a streamed body is read first.
+    fn worker_of_the_served_model(&self) -> Result<Arc<dyn Worker>, &'static str> {
         let fleet = self.worker_registry.global_generation();
-        fleet.pool(RoutingPool::HttpRegular).first().cloned()
+        if fleet.routing().several_models() {
+            return Err(REASON_MODEL_AMBIGUOUS);
+        }
+        let first = fleet.pool(RoutingPool::HttpRegular).first().cloned();
+        first.ok_or(REASON_NO_AVAILABLE_WORKER)
     }
 
     /// What a streamed request states where the engine decides or a
@@ -3865,10 +3874,17 @@ impl Router {
             };
             // The engine finds a request's binding by its model. The route
             // states the one this fleet serves, as a typed request names it.
+            // A fleet that names none says nothing of the body's model, and
+            // a fleet published next may serve it: the body is read first.
             named_by = self.worker_of_the_served_model();
-            served = named_by
-                .as_deref()
-                .map_or(model_id, |worker| worker.model_id());
+            let named = match named_by.as_deref() {
+                Ok(named) => named,
+                Err(&reason) => {
+                    Metrics::record_request_body_path(BODY_PATH_BUFFERED, reason);
+                    return Err(req);
+                }
+            };
+            served = named.model_id();
             let decider = own.decider(&self.policy_registry);
             // Wait without reading the body, then ask again with the ticket.
             let mut hold = placement::RequestHold::default();
@@ -4649,7 +4665,10 @@ pub(super) mod usage_frame;
 mod tests {
     use std::{
         net::SocketAddr,
-        sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering},
+        sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering},
+            mpsc as thread_mpsc,
+        },
     };
 
     use axum::http::header::{CONTENT_LENGTH, RETRY_AFTER};
@@ -5417,6 +5436,71 @@ mod tests {
                 (StatusCode::BAD_GATEWAY, Some(too_large)),
                 (StatusCode::OK, None)
             ]
+        );
+    }
+
+    /// A `2xx` whose body is cut short is the `502` of the worker that holds
+    /// the call: a later worker's `404` does not replace it.
+    #[tokio::test]
+    async fn a_cancel_answer_cut_short_ends_the_fan_out() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        let holder = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let holder_addr = holder.local_addr().unwrap();
+        let held = Arc::new(tokio::sync::Notify::new());
+        let answered = Arc::clone(&held);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test stub server lives for the duration of the test process"
+        )]
+        tokio::spawn(async move {
+            let (mut socket, _) = holder.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                let read = socket.read(&mut chunk).await.unwrap();
+                request.extend_from_slice(&chunk[..read]);
+            }
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 64\r\n\r\n{\"id\"")
+                .await
+                .unwrap();
+            drop(socket);
+            answered.notify_one();
+        });
+        // The other worker answers `404` once the holder has answered.
+        let app = axum::Router::new().fallback(move || {
+            let held = Arc::clone(&held);
+            async move {
+                held.notified().await;
+                StatusCode::NOT_FOUND
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let late = listener.local_addr().unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test stub server lives for the duration of the test process"
+        )]
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let workers = vec![
+            plain_worker(&format!("http://{holder_addr}")),
+            plain_worker(&format!("http://{late}")),
+        ];
+        let router = streaming_router(PolicyConfig::RoundRobin, 1024, workers);
+
+        let response = router.cancel_response(None, &tenant, "resp_1").await;
+
+        let code = response.headers().get(error::HEADER_X_SMG_ERROR_CODE);
+        assert_eq!(
+            (response.status(), code.cloned()),
+            (
+                StatusCode::BAD_GATEWAY,
+                Some(HeaderValue::from_static("read_response_body_failed"))
+            )
         );
     }
 
@@ -7064,12 +7148,14 @@ mod tests {
     /// A regular worker of another type around a built-in one. It answers
     /// [`Worker::as_any`] with the worker it wraps, says whether it
     /// rewrites its body from a flag that changes on the handle, and counts
-    /// how often it is asked.
+    /// how often it is asked. A test may pause its next metadata read.
     #[derive(Debug)]
     struct Wrapper {
         inner: BasicWorker,
         mutates: AtomicBool,
         asked: AtomicUsize,
+        metadata_pause:
+            parking_lot::Mutex<Option<(thread_mpsc::Sender<()>, thread_mpsc::Receiver<()>)>>,
     }
 
     impl Wrapper {
@@ -7078,6 +7164,7 @@ mod tests {
                 inner: plain_worker(url),
                 mutates: AtomicBool::new(false),
                 asked: AtomicUsize::new(0),
+                metadata_pause: parking_lot::Mutex::new(None),
             }
         }
     }
@@ -7133,6 +7220,13 @@ mod tests {
             self.inner.increment_processed();
         }
         fn metadata(&self) -> &WorkerMetadata {
+            let pause = self.metadata_pause.lock().take();
+            if let Some((reached, resume)) = pause {
+                reached.send(()).expect("the test waits for the pause");
+                resume
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("the test lets the read go");
+            }
             self.inner.metadata()
         }
         fn circuit_breaker_state(&self) -> CircuitState {
@@ -7217,6 +7311,54 @@ mod tests {
             );
         }
         assert_eq!(counted.asked.load(AtomicOrdering::SeqCst), 0);
+    }
+
+    /// A worker a batch holds back from the fleet is routable already, so a
+    /// body edit of its own buffers the body before the fleet shows it.
+    #[test]
+    fn the_body_decision_counts_the_body_edit_of_a_worker_a_batch_holds_back() {
+        let router = streaming_router(least_load_policy(), 1024 * 1024, vec![]);
+        let registry = &router.worker_registry;
+        registry.register_or_replace(Arc::new(Wrapper::around("http://worker1:8080")));
+        let headers = headers_with_content_length(Some("64"));
+        let editing = Arc::new(Wrapper::around("http://worker2:8080"));
+        editing.mutates.store(true, AtomicOrdering::SeqCst);
+
+        let path = registry.batch_membership(2, || {
+            registry.register_or_replace(editing);
+            router.request_body_path(&headers, false)
+        });
+        assert_eq!(path, BodyPath::Buffer(REASON_WORKER_MUTATES_BODY));
+    }
+
+    /// A batch publishing mid-decision leaves its edit in the flag or the fleet read.
+    #[test]
+    fn the_body_decision_counts_a_body_edit_published_while_it_decides() {
+        let router = streaming_router(least_load_policy(), 1024 * 1024, vec![]);
+        let registry = &router.worker_registry;
+        let standing = Arc::new(Wrapper::around("http://worker1:8080"));
+        registry.register_or_replace(Arc::clone(&standing) as Arc<dyn Worker>);
+        let headers = headers_with_content_length(Some("64"));
+        let editing = Arc::new(Wrapper::around("http://worker2:8080"));
+        editing.mutates.store(true, AtomicOrdering::SeqCst);
+        let (reached, at_pause) = thread_mpsc::channel();
+        let (resume, paused) = thread_mpsc::channel();
+
+        let path = std::thread::scope(|scope| {
+            let decision = registry.batch_membership(2, || {
+                registry.register_or_replace(editing);
+                // The decision pauses as it walks the fleet it read.
+                *standing.metadata_pause.lock() = Some((reached, paused));
+                let decision = scope.spawn(|| router.request_body_path(&headers, false));
+                at_pause
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("the decision reads the fleet");
+                decision
+            });
+            resume.send(()).expect("the decision waits");
+            decision.join().expect("the decision ends")
+        });
+        assert_eq!(path, BodyPath::Buffer(REASON_WORKER_MUTATES_BODY));
     }
 
     #[test]
@@ -8594,7 +8736,7 @@ mod tests {
     /// client files the read as a decode fault, and the conversion answers
     /// it as the upstream's failure. No route hands the conversion a
     /// body-read fault today (the relay's own reads answer under their codes;
-    /// see `a_proxied_get_whose_body_is_cut_short_is_an_upstream_failure`):
+    /// see `a_body_cut_short_is_one_upstream_failure_on_every_buffered_route`):
     /// the case pins the arm for a caller that will.
     #[tokio::test]
     async fn a_body_cut_short_is_an_upstream_failure() {
@@ -8616,32 +8758,43 @@ mod tests {
         );
     }
 
-    /// The relay's own read of the body of a proxied GET, cut short by the
-    /// worker: the upstream's failure under the code it had.
+    /// Each route that buffers a worker's answer reads it through
+    /// `read_worker_body_capped`, so a body cut short is the same 502.
     #[tokio::test]
-    async fn a_proxied_get_whose_body_is_cut_short_is_an_upstream_failure() {
-        let addr = spawn_short_body_stub().await;
-        let worker_registry = Arc::new(WorkerRegistry::new());
-        worker_registry.register_or_replace(Arc::new(
-            BasicWorkerBuilder::new(format!("http://{addr}"))
-                .worker_type(WorkerType::Regular)
-                .health_config(no_health_check())
-                .build(),
-        ));
-        let router = Router {
-            worker_registry,
-            ..create_test_regular_router()
-        };
+    async fn a_body_cut_short_is_one_upstream_failure_on_every_buffered_route() {
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        for route in ["proxied GET", "response cancel"] {
+            let addr = spawn_short_body_stub().await;
+            let worker_registry = Arc::new(WorkerRegistry::new());
+            worker_registry.register_or_replace(Arc::new(
+                BasicWorkerBuilder::new(format!("http://{addr}"))
+                    .worker_type(WorkerType::Regular)
+                    .health_config(no_health_check())
+                    .build(),
+            ));
+            let router = Router {
+                worker_registry,
+                ..create_test_regular_router()
+            };
 
-        let response = router
-            .proxy_get_request(Request::new(Body::empty()), "health")
-            .await;
+            let response = match route {
+                "proxied GET" => {
+                    router
+                        .proxy_get_request(Request::new(Body::empty()), "health")
+                        .await
+                }
+                _ => router.cancel_response(None, &tenant, "resp_1").await,
+            };
 
-        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
-        assert_eq!(
-            response.headers()[error::HEADER_X_SMG_ERROR_CODE],
-            "read_response_failed"
-        );
+            assert_eq!(
+                (
+                    response.status(),
+                    extract_error_code_from_response(&response)
+                ),
+                (StatusCode::BAD_GATEWAY, "read_response_body_failed"),
+                "{route}"
+            );
+        }
     }
 
     /// A worker's 200 that is not the JSON the route asked for, handed to

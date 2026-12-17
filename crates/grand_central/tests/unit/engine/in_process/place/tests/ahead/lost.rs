@@ -1,11 +1,6 @@
-//! The cases of a list whose pass kept nobody of a pick asked ahead of a
-//! whole decision ([`Loaded::pick_ahead`]): the list keeps the process's
-//! word of published states, and while that word stands a pick whose turn
-//! finds its worker refused runs no pass. That the pass runs again behind
-//! a published state that moved and when the kept word's count is spent,
-//! that a rule which asks every worker keeps no word, and that a worker
-//! whose circuit's timeout ran out is placed by the decision behind a pick
-//! that did not read it.
+//! After an empty pass, a refused turn skips the pass while the process's published
+//! word is unchanged and the skip count lasts. A state change on another list can
+//! invalidate the cached miss. The whole decision still reads the list once per request.
 
 use smg_worker::{
     health::circuit_breaker::CircuitBreakerConfig,
@@ -19,7 +14,6 @@ use smg_worker::{
 use super::*;
 use crate::engine::records::PoolRecords;
 
-/// A list of `size` workers none of which is ready, as a host publishes it.
 fn none_ready(size: usize) -> (Arc<[Arc<dyn Worker>]>, PublishedList) {
     let list = pool(size);
     for worker in list.iter() {
@@ -29,9 +23,7 @@ fn none_ready(size: usize) -> (Arc<[Arc<dyn Worker>]>, PublishedList) {
     (list, members)
 }
 
-/// One plain request placed by the call over `members`, a list no worker
-/// of which can be sent to: whether a pass ran for it ([`passed_by`]). The
-/// request is answered no place, and a pass that ran kept nobody.
+/// Requires a list with no sendable worker. Distinguishes an empty pass from no pass.
 fn passed_over(engine: &'static InProcess, members: &PublishedList) -> bool {
     let request = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
     let (passed, placed) = passed_by(|| engine.place(&request));
@@ -40,9 +32,7 @@ fn passed_over(engine: &'static InProcess, members: &PublishedList) -> bool {
     passed.is_some()
 }
 
-/// What `round` answers once no worker of the process published a state
-/// while it ran: another case's worker moves the process's word at any
-/// instant, and a round it moved under is run again.
+/// Other tests can change the process-wide word, so discard rounds that overlap a change.
 fn while_the_word_stands<T>(mut round: impl FnMut() -> T) -> T {
     for _ in 0..100_000 {
         let word = published_word();
@@ -54,9 +44,8 @@ fn while_the_word_stands<T>(mut round: impl FnMut() -> T) -> T {
     panic!("the process's word of published states never stood still");
 }
 
-/// What `round` answers under a word of published states that no list
-/// kept: a worker of no list publishes a state first, `round` is handed
-/// the word that leaves, and a round the word moved under is run again.
+/// Like `while_the_word_stands`, but publish from an unrelated worker before each
+/// round so the test list cannot have cached the new word.
 fn under_a_new_word<T>(mut round: impl FnMut(u64) -> T) -> T {
     let other = pool(1);
     let mut overloaded = false;
@@ -72,11 +61,6 @@ fn under_a_new_word<T>(mut round: impl FnMut(u64) -> T) -> T {
     panic!("the process's word of published states never stood still");
 }
 
-/// A list's first pick ahead that finds its turn's worker refused passes
-/// over the list and keeps nobody. Behind it, while no published state of
-/// the process moves, a pick over that list runs no pass: the whole
-/// decision behind it reads the list, once a request. Under the rotation
-/// and under the picker that draws, over 3 and 16 workers.
 #[test]
 fn a_list_that_kept_nobody_is_passed_over_once_while_its_word_stands() {
     for (name, size) in [("round_robin", 3), ("round_robin", 16), ("random", 16)] {
@@ -85,8 +69,7 @@ fn a_list_that_kept_nobody_is_passed_over_once_while_its_word_stands() {
         let (_list, members) = none_ready(size);
         let first = passed_over(engine, &members);
         assert!(first, "{name}, {size} workers: the pass");
-        // The round's own first pick keeps the word it runs under, where
-        // another case moved the word the list kept.
+        // Prime the cache inside the round in case another test invalidated the first pass.
         let behind = while_the_word_stands(|| {
             passed_over(engine, &members);
             [passed_over(engine, &members), passed_over(engine, &members)]
@@ -95,9 +78,6 @@ fn a_list_that_kept_nobody_is_passed_over_once_while_its_word_stands() {
     }
 }
 
-/// A published state that moves ends what a list kept: the next pick over
-/// the list passes over it again, and keeps the new word. The state is
-/// another list's worker's: the word is the process's.
 #[test]
 fn a_published_state_that_moves_ends_what_a_list_kept() {
     let engine = hosted(preset("round_robin"));
@@ -111,20 +91,13 @@ fn a_published_state_that_moves_ends_what_a_list_kept() {
     }
 }
 
-/// A kept word serves a count of picks and no more: the pick that keeps
-/// nobody passes over the list, [`PoolRecords::LOST_SKIPS`] picks behind it
-/// run no pass, and the next passes over the list again and keeps the word
-/// with a full count. So a worker that publishes no state, whose read
-/// could pass under a word that never moved, is read again within that
-/// many requests of one thread. Picks of more threads at the same moment
-/// may take one of the count between them
-/// ([`PoolRecords::lost_under`]), so it can serve more of them.
+/// After `LOST_SKIPS` skips on one thread, rescan even workers that publish nothing.
+/// Another empty pass resets the count. Concurrent picks may share a decrement.
 #[test]
 fn a_kept_word_serves_a_count_of_picks_and_then_the_list_is_read_again() {
     let skips = usize::try_from(PoolRecords::LOST_SKIPS).expect("a small count");
     let engine = hosted(preset("round_robin"));
     let (_list, members) = none_ready(2);
-    // The list keeps nothing under the word the round runs under.
     let passes = under_a_new_word(|_| {
         let passes = (0..skips + 2).map(|_| passed_over(engine, &members));
         passes.collect::<Vec<bool>>()
@@ -135,10 +108,8 @@ fn a_kept_word_serves_a_count_of_picks_and_then_the_list_is_read_again() {
     assert_eq!(passes, held, "the pass, the count of picks, the pass");
 }
 
-/// A rule that asks every worker itself runs no pass, and its list keeps
-/// no word: the rule's own pick read every worker, and the pick behind it
-/// reads them again, as before. So no pick of such a rule is answered by
-/// what a list kept.
+/// Pickers like passthrough that check every worker on a miss need no separate pass.
+/// They neither cache nor reuse an empty pass.
 #[test]
 fn a_rule_that_asks_every_worker_keeps_no_word() {
     let engine = hosted(preset("passthrough"));
@@ -148,23 +119,12 @@ fn a_rule_that_asks_every_worker_keeps_no_word() {
     let records = records.expect("a published list's records");
     for _ in 0..3 {
         assert!(!passed_over(engine, &members), "no pass");
-        // A list that kept nothing answers no under every word.
         assert!(!records.lost_under(published_word()), "no word is kept");
     }
 }
 
-/// The one way a pick that reads no worker could turn a place into no
-/// place, held: a worker whose circuit is open, and whose timeout ran out
-/// while the list's kept word stood. No published state moved, so the pick
-/// behind a refused turn reads no other worker and runs no pass. The whole
-/// decision behind it reads every worker, and its read of that worker lets
-/// the circuit through and publishes the move: the request is placed on
-/// it, and the process's word has moved.
-///
-/// The timeout is long beside the pace at which the other cases' workers
-/// move the process's word. So behind the timeout the case keeps the
-/// list's answer again, under the word that stands at the pick: what the
-/// list holds where no worker of the process published a state meanwhile.
+/// A breaker timeout can expire without a publication. The whole decision must read
+/// the skipped worker, let the request through and publish the change.
 #[test]
 fn a_worker_whose_circuits_timeout_ran_out_is_placed_behind_a_pick_that_read_it_not() {
     const TIMEOUT: Duration = Duration::from_millis(40);
@@ -172,9 +132,8 @@ fn a_worker_whose_circuits_timeout_ran_out_is_placed_behind_a_pick_that_read_it_
         timeout_duration: TIMEOUT,
         ..CircuitBreakerConfig::default()
     };
-    // Another case's worker may still move the word between the keeping
-    // and the pick's own read of it. Such a pick runs its pass and says
-    // nothing here: the next attempt is made over a list of its own.
+    // Restore the cached miss after the timeout to simulate an unchanged word.
+    // If another test invalidates it before the pick, discard that attempt.
     for attempt in 0..50 {
         let engine = hosted(preset("round_robin"));
         let down = ready_worker("http://worker-0:8000", MODEL);
@@ -192,7 +151,6 @@ fn a_worker_whose_circuits_timeout_ran_out_is_placed_behind_a_pick_that_read_it_
         let list: Arc<[Arc<dyn Worker>]> = [down, tripped].into();
         let members = PublishedList::new(Arc::clone(&list));
         let lent = members.lent();
-        // The list's first pick passes over both workers and keeps nobody.
         assert!(passed_over(engine, &members), "attempt {attempt}");
         thread::sleep(TIMEOUT + Duration::from_millis(20));
         // The next turn lands on the worker that is not ready.

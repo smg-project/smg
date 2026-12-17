@@ -1,5 +1,4 @@
-//! Streamed request-body pass-through: byte accounting for the ingress
-//! payload cap and client-wait tracking for the stall watchdog.
+//! Request body limits and client stall detection during streaming uploads.
 
 use std::{
     io,
@@ -16,20 +15,13 @@ use bytes::Bytes;
 use futures_util::Stream;
 use tokio::{sync::Notify, time::Instant};
 
-/// Sentinel for `waiting_since_ms`: no client wait is in progress.
 const NOT_WAITING: u64 = u64::MAX;
 
-/// Shared view of a streamed request body: client-wait state for the stall
-/// watchdog, plus the terminal payload-limit flag the dispatcher maps to 413.
-///
-/// The stall clock runs only while the upstream sender is actively waiting on
-/// the client — an inbound poll returned `Pending`. While the worker applies
-/// backpressure the body is not polled, no wait is recorded, and the watchdog
-/// stays disarmed: a slow worker read must never be blamed on the client.
+/// An inbound `Pending` starts a client wait. Consecutive pending polls keep its start time.
+/// Worker backpressure leaves the body unpolled and must not count as a client stall.
 pub(crate) struct StreamProgress {
     started: Instant,
-    /// Milliseconds after `started` at which the current client wait began,
-    /// or [`NOT_WAITING`].
+    /// Wait start in milliseconds since `started`, or `NOT_WAITING` when no wait is active.
     waiting_since_ms: AtomicU64,
     wait_started: Notify,
     body_complete: AtomicBool,
@@ -49,8 +41,6 @@ impl StreamProgress {
         }
     }
 
-    /// An inbound poll returned `Pending`: the sender wants bytes the client
-    /// has not produced. Starts the wait clock unless one is already running.
     fn client_pending(&self) {
         if self.waiting_since_ms.load(Ordering::Relaxed) != NOT_WAITING {
             return;
@@ -62,7 +52,6 @@ impl StreamProgress {
         self.wait_started.notify_one();
     }
 
-    /// The inbound stream yielded (bytes, error, or end): stop the wait clock.
     fn client_progress(&self) {
         self.waiting_since_ms.store(NOT_WAITING, Ordering::Relaxed);
     }
@@ -71,15 +60,13 @@ impl StreamProgress {
         self.limit_exceeded.load(Ordering::Relaxed)
     }
 
-    /// True when the inbound body stream itself failed (client disconnect or
-    /// reset mid-upload) — a client-caused abort, never worker-attributed.
+    /// Treat non-limit inbound stream errors as client aborts, never as worker failures.
     pub(crate) fn inbound_error(&self) -> bool {
         self.inbound_error.load(Ordering::Relaxed)
     }
 
-    /// Resolves once a single client wait has lasted `idle`. Never resolves
-    /// while no wait is in progress (worker backpressure), after the body is
-    /// fully forwarded, or when `idle` is `None` (watchdog disabled).
+    /// Resolves after a single client wait lasts `idle`. Stays pending with no active wait,
+    /// after the body is fully forwarded, or when `idle` is `None`.
     pub(crate) async fn stalled(&self, idle: Option<Duration>) {
         let Some(idle) = idle else {
             return std::future::pending().await;
@@ -90,8 +77,7 @@ impl StreamProgress {
             }
             let seen = self.waiting_since_ms.load(Ordering::Relaxed);
             if seen == NOT_WAITING {
-                // notify_one stores a permit, so a wait that starts between
-                // the load above and this await is not missed.
+                // `notify_one` saves a permit if a wait starts between the load and this await.
                 self.wait_started.notified().await;
                 continue;
             }
@@ -99,8 +85,7 @@ impl StreamProgress {
                 .checked_add(idle)
                 .and_then(|window| self.started.checked_add(window))
             {
-                // An unrepresentable deadline can never pass: park like a
-                // disabled watchdog.
+                // An unrepresentable deadline can never pass.
                 None => std::future::pending::<()>().await,
                 Some(deadline) => tokio::time::sleep_until(deadline).await,
             }
@@ -114,11 +99,9 @@ impl StreamProgress {
     }
 }
 
-/// Counts request-body bytes against `limit` as they stream to the worker,
-/// reporting client-wait transitions to [`StreamProgress`]. An over-limit
-/// body — caught by this counter or surfaced as an ingress `LengthLimitError`
-/// from the inner stream — flags the shared limit marker and terminates with
-/// an error, which aborts the upstream send.
+/// Exceeding `limit` bytes or finding an ingress `LengthLimitError` in the error chain sets
+/// the limit flag in [`StreamProgress`]. The stream ends with an error to abort the upstream
+/// send. The dispatcher maps a failed send with that flag to 413.
 pub(crate) struct CappedBodyStream<S> {
     inner: S,
     progress: Arc<StreamProgress>,
@@ -188,7 +171,6 @@ where
     }
 }
 
-/// True when `err`'s source chain contains the ingress body-limit error.
 fn is_length_limit_error(err: &(dyn std::error::Error + 'static)) -> bool {
     let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err);
     while let Some(err) = current {

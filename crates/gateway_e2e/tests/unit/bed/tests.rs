@@ -19,6 +19,7 @@ pub(crate) fn bed_of(workers: &[(&str, &str)]) -> Bed {
             url: "http://127.0.0.1:1".to_string(),
             metrics: "http://127.0.0.1:2/metrics".to_string(),
         }],
+        controller: None,
         workers: workers
             .iter()
             .map(|(name, url)| Worker {
@@ -45,6 +46,24 @@ pub(crate) fn gateway_of(bed: &mut Bed) -> &mut String {
 /// The address of the default gateway's metrics page, for a test to set.
 pub(crate) fn metrics_of(bed: &mut Bed) -> &mut String {
     &mut bed.gateways[0].metrics
+}
+
+/// Adds a named gateway to `bed`, for a unit test.
+pub(crate) fn add_gateway(bed: &mut Bed, name: &str, url: &str, metrics: &str) {
+    bed.gateways.push(Gateway {
+        name: name.to_string(),
+        url: url.to_string(),
+        metrics: metrics.to_string(),
+    });
+}
+
+/// Sets the controller of `bed`, for a unit test.
+pub(crate) fn with_controller(bed: &mut Bed, name: &str, address: &str, metrics: &str) {
+    bed.controller = Some(Controller {
+        name: name.to_string(),
+        address: address.to_string(),
+        metrics: metrics.to_string(),
+    });
 }
 
 /// Gives the bed's worker `name` an admin API at `admin`, which calls the
@@ -190,6 +209,7 @@ expect: [{ answers: { of: one, status: 200 } }]
     let programs = Programs {
         gateway: PathBuf::from("true"),
         mock_worker: PathBuf::from("true"),
+        controller: Some(PathBuf::from("true")),
     };
     let client = http::client().unwrap();
     for dir in [own.clone(), root.path().join("plans/../plans/only")] {
@@ -237,6 +257,7 @@ expect: [{ answers: { of: one, status: 200 } }]
     let programs = Programs {
         gateway: PathBuf::from("true"),
         mock_worker: PathBuf::from("true"),
+        controller: Some(PathBuf::from("true")),
     };
     let client = http::client().unwrap();
     for kind in ["symbolic", "hard"] {
@@ -296,6 +317,7 @@ expect: [{ answers: { of: one, status: 200 } }]
     let programs = Programs {
         gateway: PathBuf::from("true"),
         mock_worker: PathBuf::from("true"),
+        controller: Some(PathBuf::from("true")),
     };
     let client = http::client().unwrap();
     let run = root.path().join("run");
@@ -399,7 +421,7 @@ async fn an_invalid_selected_cell_leaves_all_run_folders_untouched() {
         assert!(!fresh.exists());
         assert_eq!(
             format!("{:#}", refused.unwrap_err()),
-            "the cell changed: `controller` is not supported yet"
+            "the cell changed: `controller` is null: name its replica, or leave the key out"
         );
     }
     let ran = suite::run(cells, &["first".to_string()], settings(&out))
@@ -432,6 +454,7 @@ fn stand_ins() -> Programs {
     Programs {
         gateway: PathBuf::from("true"),
         mock_worker: PathBuf::from("true"),
+        controller: Some(PathBuf::from("true")),
     }
 }
 
@@ -806,7 +829,8 @@ async fn a_bed_whose_port_was_taken_before_its_worker_bound_it_starts_on_its_sec
     let stand_in = script_file(root.path(), &script);
     let programs = Programs {
         gateway: stand_in.clone(),
-        mock_worker: stand_in,
+        mock_worker: stand_in.clone(),
+        controller: Some(stand_in),
     };
     // Three programs start: a worker on each try, then the gateway.
     let (sent, mut words) = mpsc::unbounded_channel();
@@ -1155,8 +1179,8 @@ async fn a_bed_starts_its_workers_then_its_controller_then_its_gateways() {
         ),
         (
             format!("{controller}\nworkers: [{later}]"),
-            "`controller` is not supported yet",
-            vec![],
+            "lead ended: ",
+            vec!["lead.log"],
         ),
         (
             format!("gateways: [g1, g2]\nworkers: [{later}]"),

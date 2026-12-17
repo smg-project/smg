@@ -1,13 +1,17 @@
-//! The programs of one cell: its mock workers and the gateways in front of
-//! them, each where the cell's topology places it.
+//! The programs of one cell: its mock workers, the controller where the cell
+//! states one, and the gateways in front of them, each where the cell's
+//! topology places it.
 //!
 //! Each program is a process of its own on free loopback ports, with its
 //! output in a file of the cell's run folder. The workers start first, then
-//! the gateways with their addresses and the cell's spec. The bed is up once
+//! the controller with their addresses and the cell's spec, then the
+//! gateways with the cell's spec and the controller's address, or the
+//! workers' addresses where no controller runs. The bed is up once
 //! each gateway reads every worker as healthy. A worker stated for later
 //! starts when the bed is told, and every program ends when the bed is
 //! stopped or dropped.
 
+mod controller;
 mod gateway;
 mod ports;
 mod run_folder;
@@ -34,6 +38,7 @@ pub(crate) use self::run_folder::own_run_folder;
 #[cfg(test)]
 pub(crate) use self::run_folder::RUN_MARKER;
 use self::{
+    controller::Controller,
     gateway::Gateway,
     ports::{Ports, HANDED},
     topology::{Topology, WorkerPlace},
@@ -51,6 +56,10 @@ const HOST: &str = "127.0.0.1";
 const START_TIMEOUT: Duration = Duration::from_secs(60);
 /// The pause between two looks at a program that is coming up.
 const POLL: Duration = Duration::from_millis(50);
+/// How often a start is tried again where the program file is held open for
+/// writing, and the pause between two tries.
+const BUSY_TRIES: u32 = 100;
+const BUSY_PAUSE: Duration = Duration::from_millis(10);
 /// How often a bed is started again where a program found its port taken:
 /// a port is free when the harness picks it, and another process can take
 /// it before the program binds it.
@@ -89,6 +98,8 @@ pub struct Programs {
     pub gateway: PathBuf,
     /// The mock worker.
     pub mock_worker: PathBuf,
+    /// The controller, where a cell to run states one.
+    pub controller: Option<PathBuf>,
 }
 
 /// The whole path of the program file that stands at `path`. A bare name
@@ -113,6 +124,8 @@ struct Program {
 pub struct Bed {
     /// The gateways, the default one first.
     gateways: Vec<Gateway>,
+    /// The leading controller replica, where the cell states one.
+    controller: Option<Controller>,
     /// The workers that have started, in the order they did.
     pub workers: Vec<Worker>,
     /// The workers that start later, each on the ports kept for it.
@@ -151,8 +164,8 @@ impl Bed {
     }
 
     /// What `start` does once the cell has passed its check. The bed places
-    /// words that the check refuses yet (`gateways`, `controller`, `joins`):
-    /// its own tests start them from here.
+    /// words that the check refuses yet (`joins`): its own tests start them
+    /// from here.
     async fn start_checked(
         cell: &Loaded,
         programs: &Programs,
@@ -162,7 +175,7 @@ impl Bed {
         // The cell's files were read at load (see `Loaded`). A start that
         // fails early shows no log of an earlier run as its own.
         own_run_folder(dir)?;
-        for program in Topology::programs(&cell.cell)? {
+        for program in cell.cell.programs()? {
             make_way(&dir.join(format!("{program}.log")))?;
         }
         files::publish(&dir.join(SPEC_FILE), &cell.spec_text)?;
@@ -201,6 +214,7 @@ impl Bed {
     fn empty(paths: &Programs, dir: &Path, client: &Client, ports: Ports) -> Self {
         Self {
             gateways: Vec::new(),
+            controller: None,
             workers: Vec::new(),
             later: Vec::new(),
             programs: Vec::new(),
@@ -222,11 +236,11 @@ impl Bed {
     ) -> Result<()> {
         self.later = topology.later;
         self.start_workers(&topology.workers, deadline).await?;
-        let no_controller = topology.controller.is_none();
-        ensure!(no_controller, "`controller` is not supported yet");
-        for place in &topology.gateways {
-            self.start_gateway(place, cell, deadline).await?;
+        if let Some(place) = &topology.controller {
+            self.start_controller(place, deadline).await?;
         }
+        self.start_gateways(&topology.gateways, cell, deadline)
+            .await?;
         Ok(())
     }
 
@@ -279,13 +293,13 @@ impl Bed {
         for name in NOT_HANDED {
             command.env_remove(name);
         }
-        let child = command
+        command
             .env("TOKIO_WORKER_THREADS", RUNTIME_THREADS)
             .stdin(Stdio::null())
             .stdout(out)
             .stderr(err)
-            .kill_on_drop(true)
-            .spawn()
+            .kill_on_drop(true);
+        let child = spawn_past_busy_file(&mut command)
             .with_context(|| format!("starting {name}: {:?}", command.as_std().get_program()))?;
         self.programs.push(Program { name, log, child });
         Ok(())
@@ -411,6 +425,25 @@ fn try_again(error: &anyhow::Error, tries: u32, deadline: Instant) -> bool {
 /// list and the mock worker's admin API both give.
 fn rows(answer: &Value) -> impl Iterator<Item = &Value> {
     answer["workers"].as_array().into_iter().flatten()
+}
+
+/// Starts `command`. A program file that was written a moment ago can still
+/// be held open for writing by a child that another thread forked and that
+/// has not yet become its own program: the start then fails with "text file
+/// busy" until that child has gone on, which takes no more than a moment.
+fn spawn_past_busy_file(command: &mut Command) -> std::io::Result<Child> {
+    let mut tries = 0;
+    loop {
+        match command.spawn() {
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < BUSY_TRIES =>
+            {
+                tries += 1;
+                std::thread::sleep(BUSY_PAUSE);
+            }
+            started => return started,
+        }
+    }
 }
 
 #[cfg(test)]
