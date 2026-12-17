@@ -132,6 +132,7 @@ async fn a_worker_credential_refusal_in_trailers_is_safe_in_collected_and_stream
         model: "model".into(),
         created: 1,
         weight_version: None,
+        selection: None,
     };
     let source = StreamSource::new(None, &dispatch, metrics_labels::ENDPOINT_CHAT);
     let check = |bytes: &[u8]| {

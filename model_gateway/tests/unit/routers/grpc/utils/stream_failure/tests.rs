@@ -19,6 +19,7 @@ fn dispatch() -> DispatchMetadata {
         model: "stream-failure-test".to_string(),
         created: 1,
         weight_version: None,
+        selection: None,
     }
 }
 
