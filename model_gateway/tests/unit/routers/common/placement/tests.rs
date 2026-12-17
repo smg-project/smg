@@ -3050,6 +3050,77 @@ fn an_unbound_plans_refusal_is_written_under_its_own_sentence_and_allowance() {
     assert_eq!(count(), before + 1, "an allowance of its own");
 }
 
+/// An overload shed is reported through the same refusal throttle as other
+/// gateway refusals: marked with `ReportedRefusal`, written at WARN with its
+/// reason and pool state, throttled per model under an allowance of its own.
+#[test]
+fn an_overload_shed_is_marked_and_throttled_under_its_own_allowance() {
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let _subscriber = test_subscriber(EventLines(tracing::Level::WARN, Arc::clone(&lines)));
+    let registry = WorkerRegistry::new();
+    for model in ["shed-1", "shed-2"] {
+        let worker = BasicWorkerBuilder::new(format!("http://{model}:8080"))
+            .model(ModelCard::new(model))
+            .worker_type(WorkerType::Regular)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build();
+        worker.set_overloaded(true);
+        registry.register(Arc::new(worker)).unwrap();
+    }
+    let site = RefusalSite {
+        function: "Router::route_typed_request",
+        mode: "Regular",
+        pools: &[("regular", RoutingPool::HttpRegular)],
+    };
+    let throttle = KeyedLogThrottle::new(1, Duration::from_secs(60), REFUSAL_LOG_MODELS);
+    let refuse = |model: &str| {
+        let shed = overload::selection_shed(model);
+        report_refusal_under(&throttle, &registry, site, Some("req-shed"), model, shed)
+    };
+    let count = || lines.lock().unwrap().len();
+
+    let refused = refuse("shed-1");
+    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        error::extract_error_code_from_response(&refused),
+        overload::WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE
+    );
+    assert!(refused.extensions().get::<ReportedRefusal>().is_some());
+    assert_eq!(count(), 1);
+    let line = lines.lock().unwrap()[0].clone();
+    for expected in [
+        "message=Overload protection shed request for model",
+        "function=\"Router::route_typed_request\"",
+        "request_id=\"req-shed\"",
+        "model_id=\"shed-1\"",
+        "reason=\"All workers for model 'shed-1' are overloaded\"",
+        "suppressed=0",
+    ] {
+        assert!(line.contains(expected), "{expected} missing from {line:?}");
+    }
+    refuse("shed-1");
+    assert_eq!(count(), 1, "the model's second shed is counted");
+    refuse("shed-2");
+    assert_eq!(count(), 2, "another model's first shed line is its own");
+
+    let model = "shed-1";
+    for _ in 0..=REFUSAL_LINES_PER_SECOND {
+        report_refusal(&registry, site, None, model, no_available_workers("down"));
+    }
+    let before = count();
+    report_refusal(
+        &registry,
+        site,
+        None,
+        model,
+        overload::selection_shed(model),
+    );
+    assert_eq!(count(), before + 1, "an allowance of its own");
+}
+
 /// A `no_available_workers` 503 for a name with no workers on any role
 /// (the HTTP PD router's answer for a name nobody serves) is an unknown
 /// name: it shares one allowance with every other such name, as the 404

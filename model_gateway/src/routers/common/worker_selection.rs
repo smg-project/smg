@@ -18,13 +18,14 @@ use smg_worker::{
         basic::{try_http_client, RuntimeType, Worker},
         endpoint::Endpoint,
     },
+    registry::RoutingPool,
 };
 use tokio::sync::OnceCell;
 
 use crate::routers::{
     common::{
         header_utils::{apply_provider_headers, extract_auth_header},
-        overload,
+        overload, placement,
         snapshot::{WorkerRegistry, WorkerRegistryExt},
     },
     error,
@@ -257,7 +258,23 @@ impl<'a> WorkerSelector<'a> {
         let candidates = self.candidate_pool(req, false);
         let shedding = self.registry.overload_shed_enabled();
         if let Some(shed) = overload::shed_if_all_overloaded(&candidates, req.model_id, shedding) {
-            return Some(Err(shed));
+            let pools: &[(&'static str, RoutingPool)] =
+                if req.runtime_type == Some(RuntimeType::External) {
+                    &[("external", RoutingPool::External)]
+                } else {
+                    &[("regular", RoutingPool::HttpRegular)]
+                };
+            return Some(Err(placement::report_refusal(
+                self.registry,
+                placement::RefusalSite {
+                    function: "WorkerSelector::select_worker",
+                    mode: "Regular",
+                    pools,
+                },
+                None,
+                req.model_id,
+                shed,
+            )));
         }
         overload::fallback_if_all_vetoed(&candidates, req.model_id, STAGE_SELECTION, shedding)
             .map(Ok)

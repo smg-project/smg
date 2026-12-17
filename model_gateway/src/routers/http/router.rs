@@ -1172,7 +1172,7 @@ impl Router {
             attempt.model_id,
             self.worker_registry.overload_shed_enabled(),
         ) {
-            return shed;
+            return self.report_refusal(site, route_id, shed);
         }
 
         let mut decision_adapter =
@@ -1384,7 +1384,9 @@ impl Router {
             SelectionRefusal::Ready(response) | SelectionRefusal::OfModel(response) => {
                 self.report_refusal(function, model, response)
             }
-            SelectionRefusal::AllOverloaded => overload::selection_shed(model),
+            SelectionRefusal::AllOverloaded => {
+                self.report_refusal(function, model, overload::selection_shed(model))
+            }
         }
     }
 
@@ -1955,6 +1957,11 @@ impl Router {
             attempt.model_id,
             self.worker_registry.overload_shed_enabled(),
         ) {
+            let resp = self.report_refusal(
+                "Router::route_multipart_transcription",
+                attempt.model_id,
+                resp,
+            );
             outcome.pre_send_error(&resp);
             return resp;
         }
@@ -3962,6 +3969,7 @@ impl Router {
         // sends, before its body is read.
         let shedding = self.worker_registry.overload_shed_enabled();
         if let Some(shed) = overload::shed_if_worker_overloaded(worker.as_ref(), served, shedding) {
+            let shed = self.report_refusal(STREAMED_SITE, served, shed);
             return Ok(self.refused_unread(route, stream_reason, shed));
         }
         Metrics::record_request_body_path(BODY_PATH_STREAMED, stream_reason);

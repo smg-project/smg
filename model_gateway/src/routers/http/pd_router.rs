@@ -1199,7 +1199,11 @@ impl PDRouter {
                     overload::shed_if_worker_overloaded(decode.as_ref(), context.model_id, shedding)
                 })
         {
-            return shed;
+            return self.report_refusal(
+                "PDRouter::execute_dual_dispatch_attempt",
+                context.model_id,
+                shed,
+            );
         }
 
         let raw_body_len = header_utils::content_length(headers);
@@ -4324,7 +4328,11 @@ impl RouterTrait for PDRouter {
             model_id,
             self.worker_registry.overload_shed_enabled(),
         ) {
-            return response;
+            return self.report_refusal(
+                "PDRouter::route_messages_count_tokens",
+                model_id,
+                response,
+            );
         }
         let body = match Self::count_tokens_wire(body, canonical_model.as_deref()) {
             Ok(bytes) => bytes,

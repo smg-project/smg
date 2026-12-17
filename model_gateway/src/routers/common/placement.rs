@@ -2669,17 +2669,23 @@ fn admitted_pool(
 /// line recognises the 404 by.
 pub(crate) const MODEL_NOT_FOUND_CODE: &str = "model_not_found";
 
-/// The reason a `no_available_workers` refusal names (the role that is down,
-/// the policy that declined), carried on the response for its log line.
+/// The reason a refusal's line names, carried on the response for its log line.
 #[derive(Clone, Debug)]
 struct RefusalReason(String);
+
+pub(crate) fn attach_refusal_reason(response: &mut Response, reason: impl Into<String>) {
+    response
+        .extensions_mut()
+        .insert(RefusalReason(reason.into()));
+}
 
 /// Lines per second the gateway writes for each refusal it answers on its
 /// own: a model whose workers are all unavailable (`no_available_workers`),
 /// a model nobody serves (`model_not_found`), a model none of whose
 /// workers processes the media references forwarded to it
-/// (`no_media_ref_capable_worker`) and a model the policy spec in force
-/// binds no plan of the request's kind for (`no_policy_plan_for_model`).
+/// (`no_media_ref_capable_worker`), a model the policy spec in force
+/// binds no plan of the request's kind for (`no_policy_plan_for_model`) and
+/// a request shed by overload protection (`worker_overload_protection_shed`).
 /// One line per refusal, with
 /// the request id, the model and the pool's state, shows the condition and
 /// whom it hits; past this rate the lines are counted and the next one
@@ -2717,6 +2723,12 @@ static NO_PLAN_BOUND_LOG: KeyedLogThrottle = KeyedLogThrottle::new(
     REFUSAL_LOG_MODELS,
 );
 
+static OVERLOAD_SHED_LOG: KeyedLogThrottle = KeyedLogThrottle::new(
+    REFUSAL_LINES_PER_SECOND,
+    Duration::from_secs(1),
+    REFUSAL_LOG_MODELS,
+);
+
 /// The router answering a refusal, as its line names it.
 #[derive(Clone, Copy)]
 pub(crate) struct RefusalSite<'a> {
@@ -2743,6 +2755,9 @@ enum Refusal {
     /// model ([`no_plan_bound`]): a verdict that holds until the spec
     /// changes, keyed and capped like the pool's 503.
     NoPlanBound,
+    /// Worker overload protection shed (`worker_overload_protection_shed`):
+    /// keyed and capped like the pool's 503 under its own allowance.
+    OverloadShed,
 }
 
 impl Refusal {
@@ -2752,6 +2767,7 @@ impl Refusal {
             MODEL_NOT_FOUND_CODE => Some(Self::ModelNotFound),
             NO_MEDIA_REF_CAPABLE_WORKER_CODE => Some(Self::NoMediaRefCapableWorker),
             NO_PLAN_BOUND_CODE => Some(Self::NoPlanBound),
+            overload::WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE => Some(Self::OverloadShed),
             _ => None,
         }
     }
@@ -2762,6 +2778,7 @@ impl Refusal {
             Self::ModelNotFound => &MODEL_NOT_FOUND_LOG,
             Self::NoMediaRefCapableWorker => &NO_MEDIA_REF_CAPABLE_WORKER_LOG,
             Self::NoPlanBound => &NO_PLAN_BOUND_LOG,
+            Self::OverloadShed => &OVERLOAD_SHED_LOG,
         }
     }
 
@@ -2771,6 +2788,7 @@ impl Refusal {
             Self::ModelNotFound => "No worker serves model",
             Self::NoMediaRefCapableWorker => "No worker processes media references for model",
             Self::NoPlanBound => "No plan of the policy spec in force for model",
+            Self::OverloadShed => "Overload protection shed request for model",
         }
     }
 
@@ -2786,7 +2804,10 @@ impl Refusal {
     /// shares one allowance with every other such name, for the same reason.
     fn key(self, model_id: &str, registered: bool) -> &str {
         match self {
-            Self::NoAvailableWorkers | Self::NoMediaRefCapableWorker | Self::NoPlanBound
+            Self::NoAvailableWorkers
+            | Self::NoMediaRefCapableWorker
+            | Self::NoPlanBound
+            | Self::OverloadShed
                 if registered =>
             {
                 model_id
@@ -2794,6 +2815,7 @@ impl Refusal {
             Self::NoAvailableWorkers
             | Self::NoMediaRefCapableWorker
             | Self::NoPlanBound
+            | Self::OverloadShed
             | Self::ModelNotFound => "",
         }
     }
@@ -2860,7 +2882,10 @@ pub(crate) fn report_refusal_under(
     // pool lookup per role, no walk over the workers; the 404 needs none.
     let registered = matches!(
         kind,
-        Refusal::NoAvailableWorkers | Refusal::NoMediaRefCapableWorker | Refusal::NoPlanBound
+        Refusal::NoAvailableWorkers
+            | Refusal::NoMediaRefCapableWorker
+            | Refusal::NoPlanBound
+            | Refusal::OverloadShed
     ) && site
         .pools
         .iter()
