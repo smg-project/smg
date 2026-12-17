@@ -1,51 +1,21 @@
-//! A compiled table's layout, learned from the model's chat template.
+//! A response template may accept many spellings of a call. Structural tags need the
+//! one the chat template renders so constraints follow the model's training text.
+//! [`learn`] infers that [`Layout`] from probe conversations for tagged parameters.
+//! Without a layout the table has no structural tag for calls.
 //!
-//! A response template reads more than one spelling of a call: `\s*` takes any whitespace, a skip
-//! such as `[^>]*?` any attributes, and the text outside every field is dropped whatever it is. A
-//! structural tag writes one spelling, and it should be the one the model's chat template renders,
-//! or the constraint pushes the model off the text it was trained on. symphony's [`Layout`] is that
-//! spelling. [`learn`] reads it off the chat template's renderings of a probe conversation: the
-//! probe's [`tools`], and the conversations of each [`Case`].
+//! - Read each selected turn through the table after its prompt, up to the first stop.
+//!   Require the probe's calls (names and typed arguments) or its answer, plus the
+//!   probe's thought when requested, with no extra content or reasoning.
+//! - Use events and shape captures to locate the parts, including the actual closing
+//!   terminals when the template allows several. Calls and parameters must agree
+//!   apart from tool names, keys and values. Parameters follow schema order.
+//! - The parts must reproduce the calls byte for byte and agree across the applicable
+//!   one-call, thought and answer probes. If the two-call probe is absent or reads as
+//!   just its first call, learning from one call limits a tag to one call.
+//!   The layout must pass [`Layout::check`].
 //!
-//! - **Read back.** Each turn's rendering, after the prompt's rendering and up to the first text
-//!   of a token the model stops on, is read through the table as the model's output would be read:
-//!   the prompt, the turn, the stop. The turn with the calls must read back as exactly the probe's
-//!   calls (their names, and their arguments equal once the table has typed them), with no content
-//!   and no thought; the turn with the answer as the probe's answer alone; a turn with the probe's
-//!   thought as that thought and the rest. A chat template that writes one call in a turn (the turn
-//!   with the calls reads back as its first call alone, or has no rendering) is read with the turn
-//!   with one call, and its layout holds one call in a tag. One that renders no turn without a
-//!   thought (it raises) is read from the turns with the probe's thought, in the first field whose
-//!   turns read back as that thought.
-//! - **Parts.** Each part is the text the rendering wrote there, cut where the table's events and
-//!   the shape's patterns cut it: the text before the call's terminal (the lead, with the tool's
-//!   name in its place), the header (with the name where the header captures it), the text before
-//!   the first parameter, a parameter (with the key and the value where its tag captures them), the
-//!   text between two parameters and after the last, the trailer and the close; then the text
-//!   between two calls and after the last, how `true`, `null`, a list and an object are spelled,
-//!   and the text around the thought and the answer, with the terminal that closed each (a
-//!   template may close a region more than one way, and the tags write the close it renders).
-//!   Where a thought comes before the first call (the prompt opened it, or the turn writes one),
-//!   the text between its close and the call is the thought's, and the lead is empty.
-//! - **Checks.** Every call and every parameter is written alike but for the name, the key and the
-//!   value, the parameters in the order of the tool's schema; numbers are JSON, and `true` and
-//!   `null` are spelled as JSON or as Python spells them; the parts write the turn with the calls
-//!   again byte for byte, and the turns with one call and with the thought write the same parts,
-//!   the answer too; the answer's text stands right after the terminal that opens its region and
-//!   right before the one that closes it; the text after a thought, and before the terminal that
-//!   opens an answer's region, holds no terminal of the table, since the structural tags write the
-//!   rows into a region themselves; no text the layout writes for every tool names one; and the
-//!   layout fits the table ([`Layout::check`]).
-//!
-//! The renderings also say whether the template thinks first ([`Learned::thinks_first`]): it
-//! writes a thought before every call and answer, its own opener included, in turns whose message
-//! has none; or it renders no turn without one; or it writes one before the calls and renders no
-//! answer without one. The structural tags then write the thought first where the prompt has not
-//! opened it. A template that writes its own thought before the calls but not before the answer,
-//! or the other way round, gives no layout.
-//!
-//! Anything else gives no layout, with a stable code ([`NoLayout::code`]); a table without a
-//! layout has no structural tag for its calls.
+//! See [`Learned`] for when tags must write a thought first and [`NoLayout::code`]
+//! for stable failure codes.
 
 #[cfg(test)]
 #[path = "../../tests/unit/to_symphony/layout/tests.rs"]
@@ -64,18 +34,14 @@ use symphony::{
     CallSyntax, Declared, DropReason, Engine, EngineFinish, Event, Events, Format, Input, Parser,
 };
 
-/// The user's message every conversation of the probe starts with.
 const ASK: &str = "Call the probe tools.";
-/// The thought a probe turn writes where it writes one.
 const THOUGHT: &str = "Probe thought.";
-/// The probe's answer, a JSON object.
 const ANSWER: &str = "{\"probe\": 1}";
 /// The keys of `fn_alpha`'s parameters, in the order of its schema.
 const ALPHA_KEYS: [&str; 7] = ["s", "i", "n", "b", "a", "o", "z"];
 
-/// The probe's tools, as a request's `tools`: `fn_alpha`, with a required parameter of each JSON
-/// type (`s` a string, `i` an integer, `n` a number, `b` a boolean, `a` a list of integers, `o` an
-/// object, `z` a nullable string), and `fn_beta`, with one string `q`.
+/// Request `tools` for the probe. `fn_alpha` covers every JSON type and `fn_beta`
+/// takes one string.
 pub fn tools() -> Value {
     json!([
         {
@@ -113,8 +79,6 @@ pub fn tools() -> Value {
     ])
 }
 
-/// The probe's calls: `fn_alpha` with a value of each type, then `fn_beta`, each with its id and
-/// its arguments as an object.
 fn probe_calls() -> [Value; 2] {
     [
         json!({
@@ -136,15 +100,11 @@ fn probe_calls() -> [Value; 2] {
     ]
 }
 
-/// The message field a probe turn writes its thought in. Chat templates read an assistant's
-/// reasoning from one of these.
+/// Assistant message fields chat templates may read for reasoning.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ThoughtField {
-    /// `reasoning_content`.
     ReasoningContent,
-    /// `reasoning`.
     Reasoning,
-    /// `thinking`.
     Thinking,
 }
 
@@ -152,7 +112,6 @@ impl ThoughtField {
     /// Every field, in the order [`learn`] tries them.
     pub const ALL: [Self; 3] = [Self::ReasoningContent, Self::Reasoning, Self::Thinking];
 
-    /// The field's key in a message.
     pub fn key(self) -> &'static str {
         match self {
             Self::ReasoningContent => "reasoning_content",
@@ -199,8 +158,7 @@ impl Case {
         Self::ThoughtAnswer(ThoughtField::Thinking),
     ];
 
-    /// The case's name: `prompt`, `calls`, `one_call`, `answer`, and each of the last three with
-    /// `+` and the thought's field (`calls+reasoning_content`).
+    /// Cases with a thought append the field name, e.g. `calls+reasoning_content`.
     pub fn name(self) -> String {
         match self {
             Self::Prompt => "prompt".to_owned(),
@@ -213,9 +171,8 @@ impl Case {
         }
     }
 
-    /// The conversation, as a request's `messages`. Each call's arguments are an object; where the
-    /// chat template raises on that, a renderer passes them as compact JSON text instead, as
-    /// `scripts/record_chat_template_renders.py` does.
+    /// Request `messages`. If the chat template raises on object arguments, render them
+    /// as compact JSON text instead, as in `scripts/record_chat_template_renders.py`.
     pub fn messages(self) -> Value {
         let user = json!({"role": "user", "content": ASK});
         let [alpha, beta] = probe_calls();
@@ -237,12 +194,10 @@ impl Case {
         json!([user, turn])
     }
 
-    /// Whether the rendering adds the generation prompt: the prompt's does, a turn's does not.
     pub fn generation_prompt(self) -> bool {
         self == Self::Prompt
     }
 
-    /// The same turn with the probe's thought in `field`.
     fn thinking(self, field: ThoughtField) -> Self {
         match self {
             Self::Calls => Self::ThoughtCalls(field),
@@ -259,59 +214,48 @@ impl fmt::Display for Case {
     }
 }
 
-/// Why a table gets no layout from its chat template's renderings, each with a stable code
-/// ([`NoLayout::code`]).
+/// Why [`learn`] could not infer a layout.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum NoLayout {
-    /// The table's calls are not tagged parameters given as data, the one way of writing calls a
-    /// layout has places for.
+    /// Layouts only support shaped calls with tagged parameters.
     #[error("the table's calls are not tagged parameters given as data")]
     Calls,
-    /// The table does not pass its own check, so no engine reads it.
+    /// An invalid table cannot run in the engine.
     #[error("the table is not valid: {0}")]
     Table(String),
     /// A case the layout needs has no rendering: the chat template raised, or it was not rendered.
     #[error("the chat template has no rendering of {0}")]
     Unrendered(Case),
-    /// A turn's rendering does not begin with the prompt's, so what the model writes after the
-    /// prompt is not known.
+    /// Without the prompt prefix, the model's part of the rendering is unknown.
     #[error("the rendering of {0} does not begin with the prompt's")]
     Prompt(Case),
-    /// A turn's rendering does not read back through the table as the probe's message: the chat
-    /// template writes no calls, or writes them otherwise than the response template reads them.
+    /// The table failed to read the turn or read a different message than the probe sent.
     #[error("the rendering of {case} reads back as {read}, not as the probe's message")]
     ReadBack { case: Case, read: String },
-    /// A part written differently from one call or parameter to the next, or by the turn with one
-    /// call or with the thought than by the turn with the calls.
+    /// A part varies between calls, parameters or probe turns.
     #[error("the {0} is not written alike in every call and turn")]
     Uneven(&'static str),
-    /// A text the layout writes for every tool that names one: the probe's tools are named where
-    /// the layout has no place for a name (the text after a thought, where the prompt opened it,
-    /// holds the call's lead too).
+    /// Text shared across tools contains a probe tool's name outside a name slot.
     #[error("the {0} names a tool where the layout has no place for its name")]
     Named(&'static str),
-    /// Parameters written in another order than the tool's schema's.
+    /// The parameter order differs from the tool schema.
     #[error("the parameters are not written in the order of the tool's schema")]
     Order,
-    /// A value spelled in a way a layout has no words for: a number that is not JSON, or `true`
-    /// and `null` spelled otherwise than as JSON or as Python spells them.
+    /// Numbers, lists and objects must be JSON. The pair `true`, `null` must use JSON or Python.
     #[error("the {0} is spelled in a way a layout does not write")]
     Spelling(&'static str),
-    /// The parts taken from a turn do not write it again as the structural tags write them, or its
-    /// events cannot be cut into them: text stands between the answer's text and the terminals of
-    /// its region, or the text after a thought, or before the terminal that opens an answer's
-    /// region, holds a terminal of the table, which the tags write themselves on the way in.
+    /// The events cannot be split into parts that reproduce the turn. Tags write transitions,
+    /// so thought suffixes and prefixes before answer openers must contain no table markers.
     #[error("the parts taken from the rendering of {0} do not write it again")]
     Unexplained(Case),
-    /// The layout taken from the renderings does not fit the table.
+    /// The inferred layout failed [`Layout::check`].
     #[error("the layout does not fit the table: {0}")]
     Unfit(LayoutError),
 }
 
 impl NoLayout {
-    /// The stable code: `Calls`, `Table`, `Unrendered`, `Prompt`, `ReadBack`, `Uneven`, `Named`,
-    /// `Order`, `Spelling`, `Unexplained` or `Unfit`.
+    /// Stable code matching the variant name.
     pub fn code(&self) -> &'static str {
         match self {
             Self::Calls => "Calls",
@@ -329,23 +273,20 @@ impl NoLayout {
     }
 }
 
-/// What a table learns from its chat template's renderings: the layout of its turns, and whether
-/// the template thinks first.
+/// If `thinks_first` is set, tags write a thought first unless the prompt opened one.
+/// Set it when neither plain call turn renders, or when the template opens its own
+/// thought before plain calls and either does the same for the plain answer or leaves
+/// that answer unrendered. When both plain turns render, they must agree on whether
+/// to open a thought.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Learned {
-    /// How the chat template writes a turn where the response template's patterns leave the text
-    /// open.
     pub layout: Layout,
-    /// Whether the template writes a thought before every call and answer: the turns with the
-    /// calls and with the answer write one, its opener included, where the message has none; the
-    /// template renders no turn without one; or the turn with the calls writes one and the
-    /// template renders no answer without one.
+    /// Whether to start with a thought, as described on [`Learned`].
     pub thinks_first: bool,
 }
 
 impl Learned {
-    /// `format` with what it learned: the layout ([`Format::with_layout`]), and the mark of a
-    /// template that thinks first ([`Format::thinks_first`]) where it does.
+    /// Apply the layout and mark [`Format::thinks_first`] when learned.
     pub fn apply(self, format: Format) -> Format {
         let format = format.with_layout(self.layout);
         if self.thinks_first {
@@ -356,12 +297,10 @@ impl Learned {
     }
 }
 
-/// The layout of `format`'s turns, learned from the chat template's renderings of the probe.
-/// `render` gives the rendering of each [`Case`], with the probe's [`tools`] and with the
-/// generation prompt where the case asks for it, or `None` for one that raised or was not
-/// rendered. `stops` are the texts of the tokens the model stops on, as
-/// [`compile`](super::compile) takes them: a turn's rendering ends at the first one. The module
-/// documentation says how the layout is read and checked; anything else gives no layout.
+/// Learn a layout for `format`. Render each [`Case`] with [`tools`], [`Case::messages`]
+/// and a generation prompt only for [`Case::Prompt`]. Return `None` from `render` if
+/// the template raised or the case was not rendered. Supply stop token texts as for
+/// [`compile`](super::compile). The first nonempty stop in a turn ends it.
 pub fn learn(
     format: &Format,
     stops: &[&str],
@@ -390,8 +329,7 @@ pub fn learn(
     .learn()
 }
 
-/// A layout in one line, for logs and pinned lists: each part as written, `{name}`, `{key}` and
-/// `{value}` standing for its places.
+/// One line for logs and pinned lists, with `{name}`, `{key}` and `{value}` placeholders.
 pub fn summary(layout: &Layout) -> String {
     let call = &layout.call;
     let message = |message: Option<&Message>| match message {
@@ -427,7 +365,6 @@ pub fn summary(layout: &Layout) -> String {
     )
 }
 
-/// A written text with its places spelled `{name}`, `{key}` and `{value}`.
 fn spelled(written: &Written) -> String {
     written
         .0
@@ -442,8 +379,6 @@ fn spelled(written: &Written) -> String {
         .collect()
 }
 
-/// What a layout is learned with: the table, its call's shape, the stops, the probe's tools, the
-/// prompt's rendering and the renderings.
 struct Learner<'a, R> {
     format: &'a Format,
     shape: &'static CallShape,
@@ -455,17 +390,13 @@ struct Learner<'a, R> {
     render: &'a R,
 }
 
-/// A turn's rendering read back through the table: the output (what follows the prompt's
-/// rendering, up to the first stop text) and the table's events for it, each with the bytes of
-/// the output it accounts for.
+/// Event ranges are byte offsets in the output between the prompt and the first stop.
 struct Reading {
     case: Case,
     output: String,
     events: Vec<(Range<usize>, Event<'static>)>,
 }
 
-/// What a reading says, as the Chat API's message holds it: the thought, the content, and each
-/// call's name and arguments.
 #[derive(Debug, PartialEq)]
 struct Said {
     reasoning: Option<String>,
@@ -474,8 +405,6 @@ struct Said {
 }
 
 impl Said {
-    /// The probe's message: its first `calls` calls, or its answer for none, with or without its
-    /// thought.
     fn probe(calls: usize, thought: bool) -> Self {
         let called = probe_calls()
             .into_iter()
@@ -503,40 +432,32 @@ impl Said {
     }
 }
 
-/// One call as a turn wrote it: where each of its parts stands in the output.
 struct Call {
     name: String,
-    /// The terminal that opened the call's region.
     terminal: Range<usize>,
-    /// The header after the terminal, and where it captured the name.
     header: Range<usize>,
     name_at: Option<Range<usize>>,
     params: Vec<Param>,
     /// Where the trailer starts, in the text from the last parameter to the close.
     trailer_at: usize,
-    /// What the call's end accounts for: the terminal that closed the region, or nothing where
-    /// the stream's stop closed it.
+    /// Empty when a stream stop closed the call.
     close: Range<usize>,
 }
 
-/// One parameter as a turn wrote it: its tag through the end its value took, and where its key and
-/// its value stand.
+/// `span` includes the tag through the matched end of the value.
 struct Param {
     span: Range<usize>,
     key: Range<usize>,
     value: Range<usize>,
 }
 
-/// A turn's thought: the terminal that opened it, where the turn wrote one (none where the prompt
-/// opened it), and the terminal that closed it.
+/// No `open` when the prompt opened the thought.
 struct Thought {
     open: Option<Range<usize>>,
     close: Range<usize>,
 }
 
-/// A turn's answer: the terminal that opened its region, where it has one (none where the answer
-/// is the text the turn starts in), its text, and the terminal that closed it (none where the
-/// stop ended it).
+/// No `open` when the turn starts in the answer region, no `close` when a stop ends it.
 struct Answer {
     open: Option<Range<usize>>,
     text: Range<usize>,
@@ -544,7 +465,6 @@ struct Answer {
 }
 
 impl Answer {
-    /// Where the answer's region starts: its opener, or its text.
     fn start(&self) -> usize {
         self.open
             .as_ref()
@@ -552,9 +472,8 @@ impl Answer {
     }
 }
 
-/// The answer as a turn wrote it: the text around it, the turn's text from where the answer's
-/// region starts, whether the turn was the one without the probe's thought, and whether it wrote a
-/// thought of its own, its opener included, before the answer.
+/// `region` runs from the answer's opener (or text) to the turn's end. `plain` means
+/// no probe thought was supplied. `opened` means the turn opened a thought itself.
 struct Answered {
     message: Message,
     region: String,
@@ -562,15 +481,13 @@ struct Answered {
     opened: bool,
 }
 
-/// The calls a turn wrote, and the thought before the first.
 struct Calls {
     reading: Reading,
     calls: Vec<Call>,
     thought: Option<Thought>,
 }
 
-/// The turn the layout of the calls is learned from: its calls, whether it holds both, and the
-/// field of the probe's thought it writes, if any.
+/// `many` distinguishes both calls from just the first. `field` identifies the probe thought.
 struct Turn {
     calls: Calls,
     many: bool,
@@ -592,13 +509,9 @@ impl<R: Fn(Case) -> Option<String>> Learner<'_, R> {
             self.check_one_call(&turn, &layout)?;
         }
         let (thought, field) = match turn.field {
-            // The turn with the calls writes the probe's thought: the chat template writes no
-            // turn without one.
             Some(field) => (held(&turn.calls), Some(field)),
             None => self.thought(&turn.calls, &layout)?,
         };
-        // The tags write the rows from the thought's close into a call or an answer themselves, so
-        // the text the layout writes after the thought holds none of the table's markers.
         if thought
             .as_ref()
             .is_some_and(|thought| self.marked(&thought.after))
@@ -618,10 +531,6 @@ impl<R: Fn(Case) -> Option<String>> Learner<'_, R> {
             self.check_thought_answer(field, &layout, &answer.region)?;
         }
         layout.check(self.format).map_err(NoLayout::Unfit)?;
-        // The template thinks first where it renders no turn without a thought, or where its turns
-        // without one write a thought of their own before the calls and before the answer, or
-        // before the calls where it renders no answer without the probe's thought. A thought of
-        // its own before the calls alone, or before the answer alone, no tag writes as it does.
         let opened = |thought: Option<&Thought>| thought.is_some_and(|t| t.open.is_some());
         let thinks_first = match turn.field {
             Some(_) => true,
@@ -639,11 +548,8 @@ impl<R: Fn(Case) -> Option<String>> Learner<'_, R> {
         })
     }
 
-    /// The turn with the calls: both, or the first alone where the chat template writes one call
-    /// in a turn (the turn with the calls reads back as the first call alone, or has no
-    /// rendering). Where the chat template writes no turn with calls and without a thought (it
-    /// requires one, and raises), the turn with the probe's thought in the first field whose
-    /// turns read back as the thought and the calls.
+    /// If neither plain call turn renders, try thought fields in order until the
+    /// thought and calls read back together.
     fn calls(&self) -> Result<Turn, NoLayout> {
         if let Some(turn) = self.calls_in(None)? {
             return Ok(turn);
@@ -656,14 +562,12 @@ impl<R: Fn(Case) -> Option<String>> Learner<'_, R> {
         Err(NoLayout::Unrendered(Case::Calls))
     }
 
-    /// The turn with both calls, or with the first alone, with the probe's thought in `field` or
-    /// without one. `None` where neither turn is rendered, or, with a thought, where neither reads
-    /// back as the thought and the calls (the chat template does not read that field, or its
-    /// rendering of it does not follow the prompt).
+    /// Try one call when the two-call turn is absent or reads back as just the first.
+    /// With a thought, `Prompt` and `ReadBack` errors also allow a one-call attempt.
+    /// Skip fields that do not yield the probe thought and calls.
     fn calls_in(&self, field: Option<ThoughtField>) -> Result<Option<Turn>, NoLayout> {
         let thought = field.is_some();
         let case = |case: Case| field.map_or(case, |field| case.thinking(field));
-        // With a thought, a field the chat template does not read is no error: the next is tried.
         let skip = |error: &NoLayout| match error {
             NoLayout::Unrendered(_) => true,
             NoLayout::Prompt(_) | NoLayout::ReadBack { .. } => thought,
@@ -706,14 +610,12 @@ impl<R: Fn(Case) -> Option<String>> Learner<'_, R> {
                     read: read.describe(),
                 })
             }
-            // A turn with the calls that read back as the first call alone needs the turn with
-            // one call.
+            // If the plain two-call turn gave only the first call, the one-call turn is required.
             Err(error) if skip(&error) && (thought || !first_only) => Ok(None),
             Err(error) => Err(error),
         }
     }
 
-    /// The rendering of `case`, read back through the table.
     fn read(&self, case: Case) -> Result<Reading, NoLayout> {
         let rendering = (self.render)(case).ok_or(NoLayout::Unrendered(case))?;
         let turn = rendering
@@ -751,8 +653,7 @@ impl<R: Fn(Case) -> Option<String>> Learner<'_, R> {
                 read: error.to_string(),
             });
         }
-        // Every byte of the output is in one event, in order (conservation), so each event's
-        // bytes stand where the bytes before them end.
+        // Events account for every output byte once, in order, so their spans are contiguous.
         if out.text() != output {
             return Err(NoLayout::Unexplained(case));
         }
@@ -770,7 +671,6 @@ impl<R: Fn(Case) -> Option<String>> Learner<'_, R> {
         })
     }
 
-    /// Where each call's parts stand in `reading`, and the thought before the first call.
     fn cut(&self, reading: Reading) -> Result<Calls, NoLayout> {
         let calls = self
             .cut_calls(&reading)
@@ -783,10 +683,9 @@ impl<R: Fn(Case) -> Option<String>> Learner<'_, R> {
         })
     }
 
-    /// Where each call's parts stand: its terminal is the bytes dropped just before its start, its
-    /// header its start's bytes, its parameters its arguments' bytes, with their key and value where
-    /// the shape's tag captures them, and its close its end's bytes; the trailer is the earliest
-    /// text before the close that the shape's trailer reads. `None` for events that do not cut so.
+    /// The dropped bytes directly before a call start must be its terminal.
+    /// Start, argument and end events supply the header, tagged parameters (with key
+    /// and value captures) and close. Return `None` if the events cannot be split this way.
     fn cut_calls(&self, reading: &Reading) -> Option<Vec<Call>> {
         let output = reading.output.as_str();
         let mut calls: Vec<Call> = Vec::new();
@@ -829,8 +728,7 @@ impl<R: Fn(Case) -> Option<String>> Learner<'_, R> {
         Some(calls)
     }
 
-    /// Where the header at `header` captured the tool's name, as the shape's header reads it on
-    /// the output from there; `Some(None)` for a name the template writes itself.
+    /// `Some(None)` for a name supplied by the template itself.
     fn header_name(&self, output: &str, header: Range<usize>) -> Option<Option<Range<usize>>> {
         if !matches!(self.shape.name, NameSource::Header) {
             return Some(None);
@@ -850,8 +748,6 @@ impl<R: Fn(Case) -> Option<String>> Learner<'_, R> {
         Some(Some(header.start + span.start..header.start + span.end))
     }
 
-    /// The parameter whose tag starts at `span`: where its key and its value stand, as the shape's
-    /// tag and ends read them on the output from there.
     fn param(&self, output: &str, span: Range<usize>) -> Option<Param> {
         let before = output[..span.start].chars().next_back();
         let found = matched(
@@ -875,9 +771,8 @@ impl<R: Fn(Case) -> Option<String>> Learner<'_, R> {
         })
     }
 
-    /// Where the trailer starts in the text from `from` to `close` (the closing terminal, or the
-    /// end of the output where the stop closed the call): the earliest place the shape's trailer
-    /// reads from up to there, or `close` for a shape without one.
+    /// Earliest trailer in `from..close` ending at the closing terminal or output end at a stop.
+    /// Without a trailer, return `close`.
     fn trailer_start(&self, output: &str, from: usize, close: usize) -> Option<usize> {
         let trailer = &self.shape.trailer;
         if trailer.0.is_empty() {
@@ -890,9 +785,8 @@ impl<R: Fn(Case) -> Option<String>> Learner<'_, R> {
         Some(from + start)
     }
 
-    /// Where the turn with the calls wrote both: the turn with one call, where the chat template
-    /// renders it, writes the first call as that turn does, then what the layout writes after the
-    /// last call.
+    /// If both calls were learned and the one-call turn renders, it must reproduce
+    /// the first call followed by the layout's suffix for the last call.
     fn check_one_call(&self, turn: &Turn, layout: &Layout) -> Result<(), NoLayout> {
         let case = turn
             .field
@@ -916,13 +810,9 @@ impl<R: Fn(Case) -> Option<String>> Learner<'_, R> {
         Ok(())
     }
 
-    /// The thought as the turns write it, and the field the chat template reads it from. It comes
-    /// from the turn with the calls and the probe's thought in the first field whose rendering
-    /// reads back as that thought and the calls: the text before the thought's opener, where the
-    /// turn writes one, and the text between its close and the first call's lead. That turn writes
-    /// its calls as `layout` does. Where the turn with the calls holds a thought too (the prompt
-    /// opened it), what follows its close is the same. Where no turn writes the probe's thought,
-    /// the thought the turn with the calls holds, if any.
+    /// Try fields in order for a thought that reads back with the calls. Its close and
+    /// following text up to the first lead must agree with any thought in the base turn.
+    /// The calls must match the layout. Fall back to the base turn's thought, if any.
     fn thought(
         &self,
         calls: &Calls,
@@ -962,7 +852,6 @@ impl<R: Fn(Case) -> Option<String>> Learner<'_, R> {
             {
                 return Err(NoLayout::Uneven("thought"));
             }
-            // After the thought, the turn writes its calls as the turn without it does.
             let from = first.terminal.start - first_lead.len();
             if write_calls(output, layout, &turn.calls) != output[from..] {
                 return Err(NoLayout::Uneven("turn with the thought"));
@@ -972,15 +861,9 @@ impl<R: Fn(Case) -> Option<String>> Learner<'_, R> {
         Ok((held, None))
     }
 
-    /// The answer as the turn with the probe's answer writes it, or, where the chat template
-    /// renders no such turn without a thought, the turn with the probe's thought in `field`: the
-    /// text before the terminal that opens its region (before its text, where the answer is the
-    /// text the turn starts in), and the text after its close, or after its text where the stop
-    /// ends it. A thought before it writes the thought's text after its close first. The answer's
-    /// text stands right after the terminal that opens its region and right before the one that
-    /// closes it, and the text before that opener holds no terminal of the table. Says too
-    /// whether the turn was the one without the probe's thought, and whether it wrote a thought of
-    /// its own before the answer.
+    /// Only an unrendered plain answer permits fallback to the learned thought field.
+    /// After a thought, its suffix must come before the answer's prefix. The answer's
+    /// suffix starts after its close, or after its text if the stream stop ends it.
     fn answer(&self, layout: &Layout, field: Option<ThoughtField>) -> Result<Answered, NoLayout> {
         let (reading, plain) = match (self.read(Case::Answer), field) {
             (Ok(reading), _) => (reading, true),
@@ -1009,8 +892,6 @@ impl<R: Fn(Case) -> Option<String>> Learner<'_, R> {
             }
             None => &output[..answer.start()],
         };
-        // The tags write the rows into the answer's region themselves, the terminal that opens it
-        // last, so the text the layout writes before that terminal holds none of the markers.
         if answer.open.is_some() && self.marked(before) {
             return Err(NoLayout::Unexplained(reading.case));
         }
@@ -1042,11 +923,9 @@ impl<R: Fn(Case) -> Option<String>> Learner<'_, R> {
             .any(|terminal| !terminal.is_empty() && text.contains(terminal))
     }
 
-    /// The turn with the answer and the probe's thought in `field`, where the chat template
-    /// renders it with a thought: it reads back as the probe's thought and answer; between the
-    /// thought's close and the answer's region it writes the thought's text after and the answer's
-    /// text before, as the other turns do; and from there on it writes what the turn without the
-    /// thought writes from its answer's region on (`region`).
+    /// When the turn reads with reasoning, require the probe's thought and answer.
+    /// The gap must equal the thought suffix plus the answer prefix. From the answer
+    /// region onward, the bytes must match the plain turn.
     fn check_thought_answer(
         &self,
         field: ThoughtField,
@@ -1058,8 +937,7 @@ impl<R: Fn(Case) -> Option<String>> Learner<'_, R> {
             Err(NoLayout::Unrendered(_) | NoLayout::Prompt(_)) => return Ok(()),
             Err(error) => return Err(error),
         };
-        // A chat template that writes the thought before calls but not before an answer leaves
-        // nothing to compare; one that writes it there reads back as the thought and the answer.
+        // A template may render the thought with calls alone, leaving nothing to compare here.
         if said(&reading).reasoning.is_none() {
             return Ok(());
         }
@@ -1087,8 +965,6 @@ impl<R: Fn(Case) -> Option<String>> Learner<'_, R> {
     }
 }
 
-/// The layout of a call, the text between two calls and after the last, and the spelling of
-/// the values, from the turn with the calls. The thought and the answer come from other turns.
 fn call_layout(turn: &Calls) -> Result<Layout, NoLayout> {
     let Calls {
         reading,
@@ -1097,8 +973,7 @@ fn call_layout(turn: &Calls) -> Result<Layout, NoLayout> {
     } = turn;
     let output = reading.output.as_str();
     let first = &calls[0];
-    // The lead: what the turn writes before the first call's terminal when nothing comes
-    // before the call. After a thought, that text is the thought's.
+    // After a thought, the gap to the first call's terminal belongs to the thought.
     let lead = match thought {
         Some(_) => Written::default(),
         None => named(&output[..first.terminal.start], &first.name),
@@ -1152,8 +1027,7 @@ fn call_layout(turn: &Calls) -> Result<Layout, NoLayout> {
     if order != ALPHA_KEYS {
         return Err(NoLayout::Order);
     }
-    // The close: the terminal each call's end took, or none where the stream's stop closed the
-    // last; a call before it is then closed by a terminal of the text between two calls.
+    // If a stop closed the last call, an earlier close belongs to the gap between calls.
     let last = &calls[calls.len() - 1];
     let stopped = last.close.is_empty();
     if !stopped {
@@ -1192,7 +1066,6 @@ fn call_layout(turn: &Calls) -> Result<Layout, NoLayout> {
         thought: None,
         answer: None,
     };
-    // The parts write the calls again, from the first call's lead to the end of the turn.
     let from = first.terminal.start - fill(&lead, &first.name).len();
     if write_calls(output, &layout, calls) != output[from..] {
         return Err(NoLayout::Unexplained(reading.case));
@@ -1200,7 +1073,6 @@ fn call_layout(turn: &Calls) -> Result<Layout, NoLayout> {
     Ok(layout)
 }
 
-/// The bytes of the output an event accounts for.
 fn bytes_of<'a>(event: &'a Event<'_>) -> &'a str {
     match event {
         Event::Content(text) | Event::Reasoning(text) => &text.text,
@@ -1213,7 +1085,6 @@ fn bytes_of<'a>(event: &'a Event<'_>) -> &'a str {
     }
 }
 
-/// What `reading` says, as the Chat API's message holds it.
 fn said(reading: &Reading) -> Said {
     let message = adapt::chat::message(0, reading.events.iter().map(|(_, event)| event)).message;
     Said {
@@ -1235,7 +1106,6 @@ fn said(reading: &Reading) -> Said {
     }
 }
 
-/// That `reading` says what `wanted` says.
 fn expect(reading: &Reading, wanted: &Said) -> Result<(), NoLayout> {
     let read = said(reading);
     if read == *wanted {
@@ -1247,9 +1117,8 @@ fn expect(reading: &Reading, wanted: &Said) -> Result<(), NoLayout> {
     })
 }
 
-/// The thought `reading` holds, closed no later than `before` (a place in the output): the
-/// terminal that opened it is the bytes dropped just before its start, where the output wrote
-/// one, and the terminal that closed it the bytes dropped just before its end.
+/// The first thought must close by byte offset `before`. Dropped bytes immediately
+/// before reasoning start and end supply the opener (if present) and close.
 fn thought_of(reading: &Reading, before: usize) -> Option<Thought> {
     let events = &reading.events;
     let start = events
@@ -1273,9 +1142,7 @@ fn thought_of(reading: &Reading, before: usize) -> Option<Thought> {
     })
 }
 
-/// The text a turn writes around its `thought`, before the first call at `call`: the text before
-/// the thought's opener (none where the prompt opened it), and the text from its close to the
-/// call.
+/// A prompt-opened thought has no prefix. The suffix extends to the call terminal.
 fn around(output: &str, thought: &Thought, call: usize) -> Message {
     let before = thought
         .open
@@ -1289,8 +1156,6 @@ fn around(output: &str, thought: &Thought, call: usize) -> Message {
     }
 }
 
-/// Whether a turn closed its thought with `close`, another terminal than the one the layout's
-/// thought was closed with.
 fn closed_otherwise(layout: &Layout, close: &str) -> bool {
     layout
         .thought
@@ -1299,18 +1164,14 @@ fn closed_otherwise(layout: &Layout, close: &str) -> bool {
         .is_some_and(|written| written != close)
 }
 
-/// The thought the turn with the calls holds before its first call (one the prompt opened, or the
-/// probe's), with the text the turn writes around it.
 fn held(calls: &Calls) -> Option<Message> {
     let first = calls.calls[0].terminal.start;
     let thought = calls.thought.as_ref()?;
     Some(around(&calls.reading.output, thought, first))
 }
 
-/// The answer `reading` holds: its text is its content's bytes; the terminal that opened its
-/// region is the last bytes before its text that were dropped as other than whitespace a trimmed
-/// state drops, where those come after the turn's other regions; its close the first such bytes
-/// after its text.
+/// Look outward from the content for nonempty dropped bytes on each side.
+/// Skip whitespace drops and stop at the first event that isn't a drop.
 fn answer_of(reading: &Reading) -> Option<Answer> {
     let events = &reading.events;
     let first = events
@@ -1333,9 +1194,8 @@ fn answer_of(reading: &Reading) -> Option<Answer> {
     })
 }
 
-/// That `reading` writes its answer's text right after the terminal that opens the answer's region
-/// and right before the one that closes it: a layout has no place for text between them (a
-/// trimmed newline), and the tags would not write it.
+/// Answer text must touch its opening and closing terminals when present.
+/// Tags cannot reproduce a gap such as a trimmed newline.
 fn whole(reading: &Reading, answer: &Answer) -> Result<(), NoLayout> {
     let opens = answer
         .open
@@ -1352,8 +1212,7 @@ fn whole(reading: &Reading, answer: &Answer) -> Result<(), NoLayout> {
     }
 }
 
-/// What `pattern`, followed by one of `ends`, matches at the start of `text`, `before` being the
-/// character before it; `None` without a match.
+/// `before` is the character preceding `text`. Match at the start, including any required end.
 fn matched(
     pattern: &Pattern,
     ends: &[End],
@@ -1389,7 +1248,6 @@ fn written(output: &str, range: Range<usize>, places: &[(Range<usize>, Slot)]) -
     Written(segments.into())
 }
 
-/// `text` with a place for the tool's name wherever `name` stands in it.
 fn named(text: &str, name: &str) -> Written {
     let places: Vec<(Range<usize>, Slot)> = text
         .match_indices(name)
@@ -1398,7 +1256,6 @@ fn named(text: &str, name: &str) -> Written {
     written(text, 0..text.len(), &places)
 }
 
-/// `written` with `name` in its places.
 fn fill(written: &Written, name: &str) -> String {
     written
         .0
@@ -1412,7 +1269,6 @@ fn fill(written: &Written, name: &str) -> String {
         .collect()
 }
 
-/// That every part as written is the same.
 fn alike<T: PartialEq>(
     part: &'static str,
     parts: impl IntoIterator<Item = T>,
@@ -1424,8 +1280,7 @@ fn alike<T: PartialEq>(
     }
 }
 
-/// The calls the layout writes, with the names, the keys and the values the turn wrote: the turn
-/// from the first call's lead to its end, where the parts are right.
+/// Must reproduce the turn from the first lead onward using the rendered names, keys and values.
 fn write_calls(output: &str, layout: &Layout, calls: &[Call]) -> String {
     let call = &layout.call;
     let mut text = String::new();
@@ -1459,8 +1314,6 @@ fn write_calls(output: &str, layout: &Layout, calls: &[Call]) -> String {
     text
 }
 
-/// How the turn spelled `fn_alpha`'s values that are not strings: its numbers, its list and its
-/// object must be JSON, and its `true` and `null` JSON's words or Python's.
 fn spellings(output: &str, call: &Call) -> Result<Spellings, NoLayout> {
     let value = |key: &str| {
         call.params
@@ -1477,8 +1330,7 @@ fn spellings(output: &str, call: &Call) -> Result<Spellings, NoLayout> {
         ("True", "None") => Words::Python,
         _ => return Err(NoLayout::Spelling("boolean or null")),
     };
-    // A list or an object written as other text would not read back as the probe's: its
-    // parameter's type casts JSON alone.
+    // List and object casts accept JSON alone.
     if json(value("a")) != Some(json!([1, 2])) || json(value("o")) != Some(json!({"m": "mu"})) {
         return Err(NoLayout::Spelling("list or object"));
     }
@@ -1488,8 +1340,7 @@ fn spellings(output: &str, call: &Call) -> Result<Spellings, NoLayout> {
     })
 }
 
-/// That no text the layout writes for every tool names one of the probe's tools: each name stands
-/// in a place for the name, or the text is the tool's alone.
+/// A probe name in shared text would hard-code one tool's name for all tools.
 fn unnamed(layout: &Layout) -> Result<(), NoLayout> {
     let literals = |written: &Written| -> String {
         written
