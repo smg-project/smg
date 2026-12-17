@@ -42,8 +42,8 @@ use super::{
 // every `use` in this block; the version's own constants follow the imports).
 use super::{
     deepseek_common::{
-        mark_grounding_tokens, ASSISTANT, BOS, DSML, EOS, LATEST_REMINDER, THINKING_END,
-        THINKING_START, USER,
+        mark_grounding_tokens, PromptScratchHold, ASSISTANT, BOS, DSML, EOS, LATEST_REMINDER,
+        THINKING_END, THINKING_START, USER,
     },
     marks::{self, control},
 };
@@ -830,11 +830,11 @@ pub(crate) fn render_messages(
         full_messages =
             drop_thinking_messages_keeping(full_messages, last_user_idx, KEPT_ROLES, holds_image);
     }
-    let mut prompt = if params.add_default_bos_token {
-        BOS.to_string()
-    } else {
-        String::new()
-    };
+    let mut scratch = PromptScratchHold::take();
+    let prompt = scratch.buf();
+    if params.add_default_bos_token {
+        prompt.push_str(BOS);
+    }
     let carrier = request_tools.as_ref().and_then(|_| {
         full_messages
             .iter()
@@ -850,7 +850,7 @@ pub(crate) fn render_messages(
     let last_user_idx = find_last_turn_index(&full_messages);
     for idx in 0..full_messages.len() {
         render_message(
-            &mut prompt,
+            prompt,
             idx,
             &full_messages,
             (carrier == Some(idx)).then_some(&carried_tools),
@@ -861,7 +861,7 @@ pub(crate) fn render_messages(
             params.effort_table,
         )?;
     }
-    Ok(prompt)
+    Ok(scratch.finish())
 }
 
 // ---------------------------------------------------------------------------

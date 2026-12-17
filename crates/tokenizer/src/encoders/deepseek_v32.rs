@@ -18,7 +18,8 @@ use super::{
     deepseek_common::{
         after_last_user, at_or_after_last_user, drop_thinking_messages, drop_thinking_would_change,
         find_last_user_index, push_tools_and_response_format, render_system_message, to_json,
-        tool_schemas, Turn, ASSISTANT, BOS, DSML, EOS, THINKING_END, THINKING_START, USER,
+        tool_schemas, PromptScratchHold, Turn, ASSISTANT, BOS, DSML, EOS, THINKING_END,
+        THINKING_START, USER,
     },
     marks, RendererProfile,
 };
@@ -469,25 +470,19 @@ pub(crate) fn render_messages(
         &clean
     };
 
-    let mut prompt = if params.add_default_bos_token {
-        BOS.to_string()
-    } else {
-        String::new()
-    };
+    let mut scratch = PromptScratchHold::take();
+    let prompt = scratch.buf();
+    if params.add_default_bos_token {
+        prompt.push_str(BOS);
+    }
 
     // Read behind the drop, which can move the last user turn.
     let last_user_idx = find_last_user_index(full_messages);
     for idx in 0..full_messages.len() {
-        render_message(
-            &mut prompt,
-            idx,
-            full_messages,
-            last_user_idx,
-            thinking_mode,
-        )?;
+        render_message(prompt, idx, full_messages, last_user_idx, thinking_mode)?;
     }
 
-    Ok(prompt)
+    Ok(scratch.finish())
 }
 
 // ---------------------------------------------------------------------------

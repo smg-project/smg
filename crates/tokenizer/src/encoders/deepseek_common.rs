@@ -782,6 +782,68 @@ pub(super) fn object_arguments_render_one_parameter_per_key_through<F, E>(
     }
 }
 
+/// Max capacity a thread keeps in its DeepSeek prompt buffer (holds 100 KB turns after growth).
+const PROMPT_SCRATCH_KEPT: usize = 256 * 1024;
+
+thread_local! {
+    /// This thread's reusable prompt buffer between DeepSeek renders.
+    static PROMPT_SCRATCH: std::cell::Cell<String> = const {
+        std::cell::Cell::new(String::new())
+    };
+}
+
+/// A render's hold of its thread's prompt buffer, put back cleared on every return.
+pub(super) struct PromptScratchHold(String);
+
+impl PromptScratchHold {
+    /// Takes this thread's cleared buffer, or a fresh empty one on re-entry or teardown.
+    pub(super) fn take() -> Self {
+        let buf = PROMPT_SCRATCH
+            .try_with(std::cell::Cell::take)
+            .unwrap_or_default();
+        debug_assert!(buf.is_empty());
+        Self(buf)
+    }
+
+    /// Mutable access to the render buffer.
+    pub(super) fn buf(&mut self) -> &mut String {
+        &mut self.0
+    }
+
+    /// Returns the rendered prompt with `capacity == len`.
+    pub(super) fn finish(mut self) -> String {
+        if self.0.capacity() <= PROMPT_SCRATCH_KEPT {
+            String::from(self.0.as_str())
+        } else {
+            let mut out = std::mem::take(&mut self.0);
+            out.shrink_to_fit();
+            out
+        }
+    }
+}
+
+impl Drop for PromptScratchHold {
+    fn drop(&mut self) {
+        if self.0.capacity() > 0 && self.0.capacity() <= PROMPT_SCRATCH_KEPT {
+            self.0.clear();
+            let buf = std::mem::take(&mut self.0);
+            // Fails only while the thread's locals are torn down, where the buffer drops.
+            let _ = PROMPT_SCRATCH.try_with(|kept| kept.set(buf));
+        }
+    }
+}
+
+/// Capacity currently kept in this thread's prompt buffer (for tests).
+#[cfg(test)]
+pub(super) fn kept_prompt_scratch_capacity() -> usize {
+    PROMPT_SCRATCH.with(|cell| {
+        let buf = cell.take();
+        let cap = buf.capacity();
+        cell.set(buf);
+        cap
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::{json, Value};
