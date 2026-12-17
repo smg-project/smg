@@ -7,6 +7,7 @@
 //! keyed single was sent last, the pages that list them, and the keys the
 //! table lets go. A pair's two sides have a module of their own.
 
+mod lost_ends;
 mod pairs;
 
 use super::*;

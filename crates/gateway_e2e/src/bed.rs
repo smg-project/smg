@@ -37,6 +37,7 @@ use tokio::{
 #[cfg(test)]
 pub(crate) use self::run_folder::RUN_MARKER;
 use self::{
+    controller::Controller,
     gateway::Gateway,
     topology::{Topology, WorkerPlace},
 };
@@ -126,9 +127,8 @@ pub(crate) struct Program {
 pub struct Bed {
     /// The gateways, the default one first.
     gateways: Vec<Gateway>,
-    /// The address the gateways dial the controller at, where the cell
-    /// states one.
-    controller: Option<String>,
+    /// The leading controller replica, where the cell states one.
+    controller: Option<Controller>,
     /// The workers that have started, in the order they did.
     pub workers: Vec<Worker>,
     /// The workers that start later, each on the ports kept for it.
@@ -242,9 +242,8 @@ impl Bed {
         if let Some(place) = &topology.controller {
             self.start_controller(place, deadline).await?;
         }
-        for place in &topology.gateways {
-            self.start_gateway(place, cell, deadline).await?;
-        }
+        self.start_gateways(&topology.gateways, cell, deadline)
+            .await?;
         Ok(())
     }
 
