@@ -240,7 +240,7 @@ async fn rank_width_stale_generation_floors_the_outgoing_union() {
         (asked, asked + Duration::from_secs(1)),
         Some((1, 1)),
     );
-    monitor.floor_rank_count(&w, Some(file), &mut poll, 2);
+    monitor.floor_rank_count(&w, Some(file), &mut poll, 2, false);
     assert_eq!(poll.dp_rank_count, 3);
     assert!(!poll.lists_every_rank());
 }

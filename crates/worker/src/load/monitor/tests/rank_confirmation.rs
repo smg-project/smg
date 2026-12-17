@@ -2175,12 +2175,48 @@ async fn rank_width_a_placeholder_poll_preserves_a_complete_queued_window() {
         (at(1000), at(1040)),
         poll_response(&[(0, 0)], 2, true),
     );
-    for ms in [2000, 3000] {
+    for (ms, peer) in [(2000, 1995), (3000, 3005)] {
+        let mut live = live.clone();
+        live.snapshot.max_running_requests = if ms == 2000 { 4 } else { 6 };
         monitor.apply_pushed_load(&w, 0, &live, at(ms - 5));
-        monitor.apply_pushed_load(&w, 1, &live, at(ms + 5));
+        monitor.apply_pushed_load(&w, 1, &live, at(peer));
         let mut reply = poll_response(&[(0, 0), (1, 0)], 2, true);
         reply.loads[1].is_placeholder = true;
         polled_between(&monitor, &w, (at(ms), at(ms + 10)), reply);
-        assert_eq!(w.max_running_requests(), Some(8));
+        assert_eq!(
+            w.max_running_requests(),
+            Some(if ms == 2000 { 8 } else { 12 })
+        );
+        if peer < ms {
+            let report = published_report(&monitor, w.url());
+            assert!(report.loads[1].is_placeholder);
+            assert_eq!(report.verified_dp_rank_count(), None);
+        }
     }
+}
+
+#[tokio::test]
+async fn rank_width_an_explicit_batch_outweighs_a_short_legacy_reply() {
+    let (monitor, w) = rank_monitor("grpc://legacy-omission:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    for rank in [0, 1] {
+        monitor.apply_pushed_load(&w, rank, &rank_push(2, 8), t);
+    }
+    monitor.flush_pushed();
+    assert_eq!(w.max_running_requests(), Some(16));
+    for rank in [0, 1] {
+        monitor.apply_pushed_load(&w, rank, &rank_push(2, 4), at(3010));
+    }
+    polled_between(
+        &monitor,
+        &w,
+        (at(3000), at(3020)),
+        poll_response(&[(0, 0)], 1, true),
+    );
+    assert_eq!(w.max_running_requests(), Some(8));
+    assert_eq!(
+        published_report(&monitor, w.url()).verified_dp_rank_count(),
+        None
+    );
 }

@@ -1014,6 +1014,8 @@ struct MergedPoll {
     stale: bool,
     pushed: usize,
     replaced_push: bool,
+    /// All outgoing limits came from one eligible pushed batch.
+    queued_window: bool,
     /// Rows with a polled window but an already judged push's pressure.
     copied_pressure: usize,
     /// Membership changed enough to judge an all-push report again.
@@ -2615,7 +2617,8 @@ impl<G: Generation> WorkerMonitor<G> {
 
     /// Floor the merged count at the expanded row count, retained rows, learned
     /// width (including fallback unions) and widest outstanding push. An outgoing
-    /// placeholder needs one more than the row count to keep the report partial.
+    /// placeholder keeps the report partial unless a queued batch supplies
+    /// every slot. The placeholder still prevents width verification.
     /// That extra slot is temporary and never becomes a learned rank.
     fn floor_rank_count(
         &self,
@@ -2623,6 +2626,7 @@ impl<G: Generation> WorkerMonitor<G> {
         file: Option<&PushedFile>,
         load: &mut WorkerLoadResponse,
         polled_rows: usize,
+        queued_window: bool,
     ) {
         let is_grpc = *worker.connection_mode() == ConnectionMode::Grpc;
         let mut min_count = if load.loads.len() > polled_rows {
@@ -2662,7 +2666,10 @@ impl<G: Generation> WorkerMonitor<G> {
                 f.exceeds_conflict_width(load.loads.len())
                     || f.invalidated_ranks(load.loads.len()) & rank_mask(load) != 0
             });
-            if overfull || invalidated || load.loads.iter().any(|row| row.is_placeholder) {
+            if overfull
+                || invalidated
+                || (!queued_window && load.loads.iter().any(|row| row.is_placeholder))
+            {
                 min_count = min_count.max(load.loads.len().saturating_add(1));
             }
         }
@@ -2899,6 +2906,7 @@ impl<G: Generation> WorkerMonitor<G> {
         // is verified. Keep the floor checks on the outgoing report.
         let queued_width = file.samples.len();
         let matches_listing = poll_target == queued_width
+            || (unprofiled_omission && file.report.verified_dp_rank_count().is_some())
             || (unprofiled_omission
                 // The pushed IDs themselves contribute to observed.
                 // Only a separately declared width can corroborate them.
@@ -3335,6 +3343,7 @@ impl<G: Generation> WorkerMonitor<G> {
             stale,
             pushed,
             replaced_push,
+            queued_window: queued_window && load.loads.len() == queued_width,
             copied_pressure,
             rejudge,
         }
@@ -3635,7 +3644,13 @@ impl<G: Generation> WorkerMonitor<G> {
                         None => self.note_polled_width(worker, load, (asked, received)),
                     }
                     if !load.loads.is_empty() {
-                        self.floor_rank_count(worker, file.as_deref(), load, polled_rows);
+                        self.floor_rank_count(
+                            worker,
+                            file.as_deref(),
+                            load,
+                            polled_rows,
+                            merged.queued_window,
+                        );
                     }
                     // A zero-row partial reply can still consume the
                     // only racing receipt. A zero-width retraction cannot.
