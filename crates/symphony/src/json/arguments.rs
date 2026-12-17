@@ -10,12 +10,11 @@
 //! [`Assembler`](super::Assembler)), and at the first byte that does not, one `Malformed` event of
 //! no bytes with `InvalidArguments` says so, the rest of the value staying the call's own
 //! fragments, as the model wrote them (as `json::fragments` says it for the object readers). The
-//! fragments are the model's own bytes, spacing included,
-//! but for a raw control character inside a string, which JSON forbids and the fragment writes as
-//! its escape ([`Prefix::escaped`]); only `source` keeps the model's byte there.
-//! A word being spelled (`nu`) is held until it is a literal or is refused, which the judge does
-//! from its first letter, so that where the chunks were cut does not decide which of its bytes
-//! were sent.
+//! fragments are the model's own bytes, spacing included, but for a raw control character inside a
+//! string, which JSON forbids and the fragment writes as its escape ([`Prefix::escaped`]); only
+//! `source` keeps the model's byte there. A word being spelled (`nu`) is held until it is a
+//! literal or is refused, which the judge does from its first letter, so where the chunks were cut
+//! does not decide which of its bytes were sent.
 //!
 //! A reader of the template's values may type a member of an object's top level whose value is a
 //! string (a string `"5"` the tool declares an integer is written `5`), which it can do only with
@@ -26,10 +25,10 @@
 //! The value ends where it is whole: at its closing bracket or quote, or before the byte after a
 //! number or a literal; a number or a literal that the text ends on is whole once the caller says
 //! no more bytes come. `feed` returns how many of a piece's bytes the value took, all of them
-//! before its end and up to it in the piece that carries it, so the caller routes what follows (a
-//! trailer, a closing marker, text that belongs to no value) itself. The call's start and end are
-//! the caller's too, since it knows the name and where the call closes: a forced function starts
-//! its call at the value's first byte, a format at its header.
+//! before its end and up to it in the piece that carries it, so the caller routes what follows
+//! (a trailer, a closing marker, text that belongs to no value) itself. The call's start and end
+//! are the caller's too: a forced function starts its call at the value's first byte, a format at
+//! its header.
 
 use std::borrow::Cow;
 
@@ -70,7 +69,6 @@ pub struct Arguments {
     index: u32,
     /// The value's bytes so far, from its first one.
     value: String,
-    /// Whether the value's first byte has arrived.
     started: bool,
     /// Bytes of `value` sent as fragments.
     emitted: usize,
@@ -78,11 +76,9 @@ pub struct Arguments {
     prefix: Prefix,
     /// Where the value stopped being a JSON prefix, if it did.
     invalid_from: Option<usize>,
-    /// Where the value ended, once it is whole.
     whole: Option<usize>,
     /// Whether the value ends where its bytes stop being a JSON prefix: the bytes from there on
-    /// are then the caller's ([`Self::refused_tail`]), for a shaped call's trailer to read, rather
-    /// than the call's fragments after the break.
+    /// are the caller's ([`Self::refused_tail`]), not the call's fragments.
     ends_where_refused: bool,
     /// The last character of the whitespace before the value, if any came: what stands before a
     /// value refused at its first byte ([`Self::refused_tail`]).
@@ -99,7 +95,6 @@ struct Members {
     at: usize,
     /// Containers open around `at`: one inside the top-level object.
     depth: usize,
-    /// Whether the value is an object.
     object: bool,
     /// Inside the top-level object, whether a key comes next.
     key_next: bool,
@@ -259,7 +254,6 @@ impl Arguments {
         Some((tail, before))
     }
 
-    /// Whether the value is whole.
     pub fn whole(&self) -> bool {
         self.whole.is_some()
     }
@@ -365,11 +359,11 @@ impl Arguments {
     /// No more bytes come: a number or a literal the bytes end on is whole now, and a word they
     /// end on is sent as the prefix it is. A value that is no whole one, whether it began (a
     /// string or a container left open, a word that is no literal's prefix) or no byte of it came
-    /// (the end right after the header that opened the call, whitespace alone), is said to be
-    /// none, by a `Malformed` event of no bytes after its fragments, unless it broke, which was
-    /// said at the break: nothing sent is revised, nothing is made up for what the model never
-    /// finished, and a call whose value never began is not handed over as a whole one with an
-    /// empty string for its arguments. Returns whether the value is whole.
+    /// (the end right after the header, whitespace alone), is said to be none, by a `Malformed`
+    /// event of no bytes after its fragments, unless it broke, which was said at the break:
+    /// nothing sent is revised, nothing is made up for what the model never finished, and a call
+    /// whose value never began is not handed over as a whole one with an empty string for its
+    /// arguments. Returns whether the value is whole.
     pub fn finish(&mut self, out: &mut Events) -> bool {
         if self.whole.is_none() && self.whole_at_the_end() {
             self.whole = Some(self.value.len());
@@ -640,9 +634,9 @@ mod tests {
     }
 
     /// What the partial parser tolerates and a strict reader refuses is refused from the first
-    /// such byte: the fragments before it stand, the break is said there once with no bytes, the
-    /// rest of the value stays the value's own as written, the value is never whole, and the cut
-    /// changes nothing of it.
+    /// such byte: the fragments before it stand, the break is said once with no bytes, the rest
+    /// of the value stays the value's own as written, the value is never whole, and the cut
+    /// changes nothing.
     #[test]
     fn what_a_strict_reader_refuses_is_said_to_at_the_first_such_byte_and_kept_whole() {
         for (text, expected_fragments) in [
@@ -710,11 +704,10 @@ mod tests {
         }
     }
 
-    /// A value that ends where refused takes the piece that breaks it, sends the prefix before
-    /// the break and says the break, in a `Malformed` event of no bytes, and nothing after it:
-    /// the bytes from the break on are handed back once with the character before them, and it
-    /// takes nothing more; its end adds no word. A value refused at the end of a piece has no
-    /// tail.
+    /// A value that ends where refused sends the prefix before the break, says the break once
+    /// (`Malformed`, no bytes) and hands the bytes from there back once with the character before
+    /// them; it takes nothing more, and its end adds no word. A value refused at the end of a
+    /// piece has no tail.
     #[test]
     fn a_value_ending_where_refused_hands_its_tail_back_once() {
         let mut arguments = Arguments::new(0).ending_where_refused();
@@ -789,9 +782,9 @@ mod tests {
         assert_eq!(plain.refused_tail(), None);
     }
 
-    /// Whitespace alone, or nothing at all, is no value: the end says so, by the one `Malformed`
-    /// event of no bytes a value cut short gets, so that a call whose arguments never began is
-    /// not handed over as whole with an empty string for them.
+    /// Whitespace alone, or nothing at all, is no value: the end says so by one `Malformed` event
+    /// of no bytes, so a call whose arguments never began is not handed over whole with an empty
+    /// string for them.
     #[test]
     fn whitespace_alone_is_no_value() {
         let none = Event::Malformed {

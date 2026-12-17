@@ -2,28 +2,27 @@
 //! [`Layout`] says the model's chat template writes one.
 //!
 //! A shape's patterns read many spellings of a call; the tag writes the layout's. A call is the
-//! region's terminal and the header as written, the tool's name in its place; then the tool's
-//! parameters, one per property of its schema in the schema's order, each optional unless the
-//! schema requires it (past the node bound of the `schema` module, where an end closes the tag
-//! and the same parameters as alternatives, any number of them, take fewer nodes, those
-//! alternatives), each written as the layout writes a
-//! parameter (its tag with the key, the value, the end), with the layout's text before the first,
-//! between two and after the last; then the trailer and the terminal that closes the call. What
-//! follows a parameter whether another
-//! follows or not (the text the layout writes between two parameters and after the last begin with
-//! alike, as the newline a template writes after each) is the parameter's own, so a call that
-//! writes no parameter has the header, the text before the first and the rest of the text after the
-//! last. The terminal triggers the tag, so free text cannot write a call the tag does not
-//! constrain. Where the request asks for a call at once, the layout's lead comes first: the text
-//! the template writes before the terminal, such as a message's header the response template reads
-//! as text outside every field, written for each tool where it names one.
+//! region's terminal and the header as written, the tool's name in its place; then one parameter
+//! per property of the tool's schema in the schema's order, each optional unless the schema
+//! requires it, each written as the layout writes a parameter (its tag with the key, the value,
+//! the end), with the layout's text before the first, between two and after the last; then the
+//! trailer and the terminal that closes the call. Past the node bound of the `schema` module,
+//! where an end closes the tag, the same parameters as alternatives, any number of them, take
+//! fewer nodes and are written instead. What follows a parameter whether another follows or not
+//! (the text `between` and `after` begin with alike, as the newline a template writes after each)
+//! is the parameter's own, so a call that writes no parameter has the header, the text before
+//! the first and the rest of the text after the last. The terminal triggers the tag, so free
+//! text cannot write a call the tag does not constrain. Where the request asks for a call at
+//! once, the layout's lead comes first: the text the template writes before the terminal, such
+//! as a message's header the response template reads as text outside every field, written for
+//! each tool where it names one.
 //!
 //! A value follows its property's type. A string is any text that holds none of the texts a
-//! value's ends begin with, nor a terminal that takes the call out of its region, so the value ends
-//! where the tag ends it; a string `enum` is one of its values. A number is JSON; a boolean or null
-//! the word the layout spells it with; a list or an object JSON the property's schema accepts, or
-//! any text where the template writes it as text. A property without a type takes any text, and a
-//! schema without properties any parameters.
+//! value's ends begin with, nor a terminal that takes the call out of its region; a string `enum`
+//! is one of its values. A number is JSON; a boolean or null the word the layout spells it with;
+//! a list or an object JSON the property's schema accepts, or any text where the template writes
+//! it as text. A property without a type takes any text, and a schema without properties any
+//! parameters.
 //!
 //! A tool whose name the header does not read back as written (a character its class leaves out)
 //! has no tag; nor has one whose schema requires a key the parameter's tag does not read back, and
@@ -46,18 +45,18 @@
 //! reads free text before triggered tags so that the prefix could end inside the call's terminal
 //! and the triggered tags' free text write the rest, a call no tag constrains.
 //!
-//! Arguments that are one JSON value (Kimi K2's) are written as the tool's schema where the value
-//! stands, right after the header the layout spells and before the trailer and the close; the
-//! layout writes no parameter and nothing around the value. Where the header numbers the call
-//! ([`Segment::Index`], the `N` of `functions.NAME:N`), the tag writes any run of digits there,
-//! since the model counts its calls and no request knows the count ahead: the header's text up to
-//! the index begins the tag, and the digits with the rest of the header open its content. Where
-//! the calls sit in a block of the table's (a wrapper state with a row into the arguments state),
-//! the calls are written between the block's ways in and its close, one after another, as the
-//! tagged syntaxes write theirs ([`in_block`](super::calls::in_block)): the layout's text between
-//! and after the calls is not written there, the block's being the table's own, and the lead, the
-//! text before a call's terminal, stands before each call inside the block. Arguments as an
-//! object that names the call have no tag yet: a layout has no places for them.
+//! Arguments that are one JSON value (Kimi K2's) are written as the tool's schema right after the
+//! header the layout spells and before the trailer and the close; the layout writes no parameter
+//! and nothing around the value. Where the header numbers the call ([`Segment::Index`], the `N`
+//! of `functions.NAME:N`), the tag writes any run of digits there, since no request knows the
+//! count ahead: the header's text up to the index begins the tag, and the digits with the rest of
+//! the header open its content. Where the calls sit in a block of the table's (a wrapper state
+//! with a row into the arguments state), they are written between the block's ways in and its
+//! close, one after another, as the tagged syntaxes write theirs
+//! ([`in_block`](super::calls::in_block)): the layout's text between and after the calls is not
+//! written there, the block's being the table's own, and the lead stands before each call inside
+//! the block. Arguments as an object that names the call have no tag: a layout has no places
+//! for them.
 //!
 //! [`CallSyntax::Shaped`]: crate::CallSyntax::Shaped
 
@@ -114,9 +113,8 @@ pub(super) fn calls(
         call.close.as_deref().unwrap_or("")
     );
     let one = count.one || layout.between_calls.is_none();
-    // Where the stop closes the last call, its region stays open after its parameters: with no
-    // call owed and more than one allowed, free text after a tag would be the call's own, where a
-    // parameter no tag constrains would count, so there is no tag.
+    // Where the stop closes the last call, no call is owed and more than one is allowed, there is
+    // no tag: free text after it would be the call's own (see the module documentation).
     if call.close.is_none() && !one && !count.at_least_one {
         return None;
     }
@@ -346,10 +344,10 @@ impl<'l> Parameters<'l> {
     /// the separator between two. `None` when the tag does not read back a key the schema
     /// requires, or, for a tag the stop ends (`limited`), a value with no text after it, which an
     /// engine could not end. A schema without properties takes any parameters, at most one in a
-    /// tag the stop ends. Where an end closes the tag, one whose pairs, joined, would take more
-    /// nodes than [`schema::NODES`] takes the same pairs as alternatives, any number of them
-    /// ([`schema::alternatives`]), where those take fewer ([`schema::takes_alternatives`]); a
-    /// tag the stop ends holds no repetition, so its pairs stay joined.
+    /// tag the stop ends. Where an end closes the tag, pairs whose joined form would take more
+    /// nodes than [`schema::NODES`] become alternatives ([`schema::alternatives`]) where those
+    /// take fewer ([`schema::takes_alternatives`]); a tag the stop ends holds no repetition, so
+    /// its pairs stay joined.
     fn of_tool(
         &self,
         shape: &CallShape,
@@ -474,7 +472,6 @@ impl Values {
         }
     }
 
-    /// The value of a property, by the type its schema pins and the layout's spelling.
     fn of(&self, property: &Value, definitions: Definitions<'_>) -> Grammar {
         let python = self.spellings.words == Words::Python;
         let words = |json: &[&str], spelled: &[&str]| {
