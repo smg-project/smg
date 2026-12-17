@@ -4437,7 +4437,10 @@ fn render_values_sized(
         kwargs: params.template_kwargs.map(Value::from_serialize),
     });
 
+    // Size from the last render, or from the input when it exceeds `RENDERED_LENGTH_CAP`.
     let hint = rendered_buffer_hint(output_len.hint(), input_bytes);
+    // Mirrors minijinja 2.24.0's private `Template::_eval` via `unstable_machinery` so output
+    // writes straight into `rendered`; re-diff against `Template::_eval` when the pin moves.
     let compiled = get_compiled_template(&tmpl);
     let mut rendered = String::with_capacity(hint);
     Vm::new(env)
@@ -4486,7 +4489,8 @@ fn render_values_sized(
 struct RenderContext {
     messages: Value,
     add_generation_prompt: Value,
-    /// Optional fixed clock for `strftime_now`; `None` reads the wall clock on call.
+    /// Fixed instant for `strftime_now`; `None` reads the wall clock on the first call
+    /// in a render and reuses that instant for every later call in the same render.
     now: Option<DateTime<FixedOffset>>,
     /// Built only when the template reads `strftime_now`.
     strftime_now: OnceLock<Value>,
