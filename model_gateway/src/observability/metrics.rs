@@ -478,7 +478,7 @@ fn mm_modality_label(modality: llm_multimodal::Modality) -> &'static str {
     }
 }
 
-/// [`crate::stock_allocator!`] and the Python and Go bindings export `_rjem_malloc_conf` beside
+/// [`crate::stock_allocator!`] and the Python bindings export `_rjem_malloc_conf` beside
 /// the global allocator. Keep the copy in `crates/multimodal/examples/mm_baseline.rs` identical.
 ///
 /// Where supported, background purging reclaims dirty pages after 10 s and muzzy pages at once.
