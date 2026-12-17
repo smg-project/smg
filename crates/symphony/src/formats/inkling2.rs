@@ -170,9 +170,9 @@ mod tests {
 
     #[test]
     fn what_a_table_or_its_variant_keeps_replays_as_the_whole_prompt() {
-        // A forced call's variant has no unopened row (its state is not a thought's) and walks what
-        // was kept, the close included: it rests where the whole prompt leaves it, whichever table
-        // kept the text.
+        // A forced call's variant has no unopened row (the row's state is not a thought's) and
+        // walks what was kept, the close alone included: it rests where the whole prompt leaves
+        // it, whichever table kept the text.
         let table = inkling2();
         let variants = [
             table.clone(),

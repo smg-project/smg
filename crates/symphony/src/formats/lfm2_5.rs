@@ -16,11 +16,12 @@
 //!
 //! A JSON answer's whitespace is bounded. Held to a schema's JSON after a long thought, with the
 //! grammar starting at the first token, the model drifted into runs of tabs and newlines inside the
-//! object until the budget ended. A run of at most thirty-two characters ends a drift of thousands
-//! and leaves pretty-printing its room: a newline and four-space indentation to a depth of seven,
-//! two-space to fifteen; past that the model writes the next token early, the JSON still valid. The
-//! bound goes with the table to every model that reads with it (the d1 family's checkpoints too, on
-//! which the drift was not measured).
+//! object until the budget ended, where its own server, which lets no thought precede the answer,
+//! stopped every time. A run of at most thirty-two characters ends a drift of thousands and leaves
+//! pretty-printing its room: a newline and four-space indentation to a depth of seven, two-space to
+//! fifteen; past that the model writes the next token early, the JSON still valid. The bound goes
+//! with the table to every model that reads with it (the d1 family's checkpoints too, on which the
+//! drift was not measured).
 
 use crate::{
     format::{CallSyntax, Emits, Format},
@@ -180,7 +181,7 @@ mod tests {
     #[test]
     fn a_thought_is_reasoning_ahead_of_its_turns_content_and_calls() {
         // The thought is reasoning, and its close hands the turn to content, from which the calls
-        // open.
+        // open, also behind an earlier turn whose thought the template kept (`kept`).
         let kept = "<|im_start|>user\nWeather in Kyiv?<|im_end|>\n<|im_start|>assistant\n\
                     <think>One lookup.</think>Sunny in Kyiv.<|im_end|>\n<|im_start|>user\n\
                     And in Lviv and Odesa?<|im_end|>\n<|im_start|>assistant\n";
