@@ -38,7 +38,7 @@ pub use channel::{
     classify_rpc_error, connect_channel, connect_channel_with, connect_channel_with_timeout,
     dial_failure_without_peer, is_connect_failure, is_keep_alive_timeout, is_transport_failure,
     keep_alive_timeout_status, normalize_grpc_endpoint, Channel, RpcErrorOrigin,
-    DEFAULT_CONNECT_TIMEOUT,
+    DEFAULT_CONNECT_TIMEOUT, ENGINE_UNAVAILABLE_METADATA_KEY,
 };
 pub use constraint_failure::{
     constraint_failed_status, constraint_refused_status, is_constraint_failure,

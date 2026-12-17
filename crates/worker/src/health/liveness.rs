@@ -731,10 +731,11 @@ pub fn ms_at(at: Instant) -> u64 {
 /// transport failure there and no connection code here. The one exception is
 /// isolated-KV primary confirmation
 /// ([`crate::connection::engine::PrimaryStatusKind::from_status`]), which
-/// leaves sourceless wire `Unavailable` inconclusive so an engine application
-/// error (such as missing load-page geometry) does not veto a working primary
-/// inference connection, while still vetoing on connection-level transport
-/// faults.
+/// leaves unmarked sourceless wire `Unavailable` inconclusive so a load-only
+/// engine error (such as missing load-page geometry) does not veto a working
+/// primary inference connection, while still vetoing on connection-level
+/// transport faults and servicer engine-link `Unavailable` statuses tagged
+/// with [`crate::connection::engine::ENGINE_UNAVAILABLE_METADATA_KEY`].
 pub fn is_connection_code(code: tonic::Code) -> bool {
     matches!(
         code,

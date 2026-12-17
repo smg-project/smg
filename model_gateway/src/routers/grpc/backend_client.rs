@@ -2265,6 +2265,15 @@ mod tests {
                 conn.classify_primary_error(&tonic::Status::unimplemented("no GetLoads")),
                 PrimaryStatusKind::ServerReply
             );
+            let mut engine_down = tonic::Status::unavailable("engine is still connecting");
+            engine_down.metadata_mut().insert(
+                smg_grpc_client::ENGINE_UNAVAILABLE_METADATA_KEY,
+                tonic::metadata::MetadataValue::from_static("1"),
+            );
+            assert_eq!(
+                conn.classify_primary_error(&engine_down),
+                PrimaryStatusKind::TransportFailure
+            );
             assert_eq!(
                 conn.classify_primary_error(&tonic::Status::unavailable(
                     "KV page geometry is unavailable"

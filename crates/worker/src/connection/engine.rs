@@ -153,6 +153,13 @@ pub enum PrimaryErrorOrigin {
     Inconclusive,
 }
 
+/// gRPC trailer metadata key stamped by `engine_servicer` on `UNAVAILABLE`
+/// errors returned while its engine link is connecting or down, allowing
+/// [`PrimaryStatusKind::from_status`] to report disconnected engines to
+/// liveness while keeping unmarked load-only `UNAVAILABLE` statuses (such as
+/// missing load-page geometry) inconclusive.
+pub const ENGINE_UNAVAILABLE_METADATA_KEY: &str = "smg-engine-unavailable";
+
 /// Classification of an error status returned by [`EngineConnection::get_loads`]
 /// when confirming primary-channel reachability after an isolated KV-event
 /// transport failure.
@@ -162,14 +169,16 @@ pub enum PrimaryStatusKind {
     /// though it does not implement `GetLoads` (`Unimplemented` with no
     /// client-side transport error source).
     ServerReply,
-    /// The primary path itself is unreachable (connect/dial failure, keep-alive
-    /// timeout, or connection-level HTTP/2 fault such as GOAWAY or I/O close).
+    /// The primary path or underlying engine link itself is unavailable
+    /// (connect/dial failure, keep-alive timeout, connection-level HTTP/2
+    /// fault such as GOAWAY or I/O close, or a servicer `Unavailable` carrying
+    /// [`ENGINE_UNAVAILABLE_METADATA_KEY`]).
     TransportFailure,
-    /// Neither a proven `Unimplemented` server reply nor a primary transport
-    /// outage (for example a single-stream `RST_STREAM` pushback, a sourceless
-    /// engine application status such as TokenSpeed's `Unavailable` for missing
-    /// load-page geometry or `Internal`, a local send-policy refusal, or a
-    /// protobuf decode failure); leave worker liveness unchanged.
+    /// Neither a proven `Unimplemented` server reply nor a primary/engine
+    /// outage (for example a single-stream `RST_STREAM` pushback, an unmarked
+    /// load-specific application status such as TokenSpeed's `Unavailable` for
+    /// missing load-page geometry or `Internal`, a local send-policy refusal,
+    /// or a protobuf decode failure); leave worker liveness unchanged.
     Inconclusive,
 }
 
@@ -178,17 +187,28 @@ impl PrimaryStatusKind {
     /// provenance into a single liveness verdict.
     ///
     /// Unlike [`crate::health::liveness::is_connection_code`], isolated-KV
-    /// primary confirmation treats sourceless wire statuses other than
-    /// `Unimplemented` as `Inconclusive` so an engine application `Unavailable`
+    /// primary confirmation treats unmarked sourceless wire statuses other
+    /// than `Unimplemented` as `Inconclusive` so a load-only engine error
     /// (such as TokenSpeed's missing load-page geometry) cannot veto a working
-    /// inference connection; connection-level transport faults still classify
-    /// as `TransportFailure`.
+    /// inference connection; connection-level transport faults and servicer
+    /// engine-link `Unavailable` statuses tagged with
+    /// [`ENGINE_UNAVAILABLE_METADATA_KEY`] still classify as
+    /// `TransportFailure`.
     pub fn from_status(status: &tonic::Status, origin: PrimaryErrorOrigin) -> Self {
         match origin {
             PrimaryErrorOrigin::TransportFailure => Self::TransportFailure,
             PrimaryErrorOrigin::Inconclusive => Self::Inconclusive,
             PrimaryErrorOrigin::WireStatus if status.code() == tonic::Code::Unimplemented => {
                 Self::ServerReply
+            }
+            PrimaryErrorOrigin::WireStatus
+                if status.code() == tonic::Code::Unavailable
+                    && status
+                        .metadata()
+                        .get(ENGINE_UNAVAILABLE_METADATA_KEY)
+                        .is_some() =>
+            {
+                Self::TransportFailure
             }
             PrimaryErrorOrigin::WireStatus => Self::Inconclusive,
         }

@@ -234,12 +234,20 @@ pub async fn connect_channel_with(
 /// it from the code alone (`worker::health::liveness::is_connection_code` in the
 /// gateway crate); the two are not interchangeable. The one exception is
 /// isolated-KV primary confirmation (`PrimaryStatusKind::from_status`), which
-/// relies on [`classify_rpc_error`] and leaves sourceless wire `Unavailable`
-/// inconclusive so engine application errors do not veto a working primary
-/// inference connection.
+/// relies on [`classify_rpc_error`] and leaves unmarked sourceless wire
+/// `Unavailable` inconclusive (so load-only engine errors do not veto a
+/// working primary inference connection), while still reporting
+/// connection-level transport faults and engine-link `Unavailable` statuses
+/// tagged with [`ENGINE_UNAVAILABLE_METADATA_KEY`].
 pub fn is_transport_failure(status: &tonic::Status) -> bool {
     sources(status).any(|error| error.is::<h2::Error>())
 }
+
+/// gRPC trailer metadata key stamped by `engine_servicer` on `UNAVAILABLE`
+/// errors returned while its engine link is connecting or down, so isolated-KV
+/// primary confirmation can distinguish an unavailable engine from load-only
+/// application `UNAVAILABLE` statuses (such as missing load-page geometry).
+pub const ENGINE_UNAVAILABLE_METADATA_KEY: &str = "smg-engine-unavailable";
 
 /// Whether `status` is this client's own for a call whose connection it
 /// dropped at the keep-alive timeout ([`keep_alive_timeout_status`]): the

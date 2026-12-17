@@ -2825,7 +2825,9 @@ async fn classify_rpc_error_distinguishes_transport_policy_and_server_statuses()
 
     #[cfg(feature = "engine-port")]
     {
-        use smg_worker::connection::engine::PrimaryStatusKind;
+        use smg_worker::connection::engine::{
+            PrimaryStatusKind, ENGINE_UNAVAILABLE_METADATA_KEY as WORKER_ENGINE_UNAVAILABLE_KEY,
+        };
 
         use crate::classify_primary_status;
 
@@ -2844,6 +2846,19 @@ async fn classify_rpc_error_distinguishes_transport_policy_and_server_statuses()
         assert_eq!(
             classify_primary_status(&tonic::Status::unimplemented("no GetLoads")),
             PrimaryStatusKind::ServerReply
+        );
+        assert_eq!(
+            crate::ENGINE_UNAVAILABLE_METADATA_KEY,
+            WORKER_ENGINE_UNAVAILABLE_KEY
+        );
+        let mut engine_down = tonic::Status::unavailable("engine is still connecting");
+        engine_down.metadata_mut().insert(
+            crate::ENGINE_UNAVAILABLE_METADATA_KEY,
+            tonic::metadata::MetadataValue::from_static("1"),
+        );
+        assert_eq!(
+            classify_primary_status(&engine_down),
+            PrimaryStatusKind::TransportFailure
         );
         assert_eq!(
             classify_primary_status(&tonic::Status::unavailable(

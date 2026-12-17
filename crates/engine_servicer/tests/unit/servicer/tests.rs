@@ -136,10 +136,24 @@ fn the_engine_error_reads_the_link() {
     let status = shared.engine().err().expect("no client yet");
     assert_eq!(status.code(), tonic::Code::Unavailable);
     assert_eq!(status.message(), "engine is still connecting");
+    assert_eq!(
+        status
+            .metadata()
+            .get(smg_grpc_client::ENGINE_UNAVAILABLE_METADATA_KEY)
+            .and_then(|v| v.to_str().ok()),
+        Some("1")
+    );
 
     shared.engine.fail("refused".to_string());
     let status = shared.engine().err().expect("still no client");
     assert_eq!(status.message(), "engine connection failed: refused");
+    assert_eq!(
+        status
+            .metadata()
+            .get(smg_grpc_client::ENGINE_UNAVAILABLE_METADATA_KEY)
+            .and_then(|v| v.to_str().ok()),
+        Some("1")
+    );
     assert_eq!(shared.health_message("healthy"), "Engine connection failed");
     assert_eq!(shared.snapshot().state, Some(ServicerState::EngineDown));
 }

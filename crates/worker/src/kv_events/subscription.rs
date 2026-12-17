@@ -2768,7 +2768,10 @@ mod tests {
         };
 
         use crate::{
-            connection::engine::{AdminAnswer, HealthAnswer, PrimaryStatusKind},
+            connection::engine::{
+                AdminAnswer, HealthAnswer, PrimaryErrorOrigin, PrimaryStatusKind,
+                ENGINE_UNAVAILABLE_METADATA_KEY,
+            },
             registry::event::WorkerSignal,
             worker::{HealthCheckConfig, ProfileOptions, WorkerLoadResponse, WorkerStatus},
         };
@@ -2778,6 +2781,7 @@ mod tests {
             Healthy,
             Unimplemented,
             Dead,
+            EngineDisconnected,
             SlowTimeout,
             GoAwayInternal,
             AppInternal,
@@ -2806,26 +2810,18 @@ mod tests {
                 Err(Status::unavailable("secondary socket refused"))
             }
             fn classify_primary_error(&self, status: &Status) -> PrimaryStatusKind {
-                match self.mode.load(Ordering::Relaxed) {
-                    x if x == PrimaryMode::GoAwayInternal as u8 => {
-                        PrimaryStatusKind::TransportFailure
+                let origin = match self.mode.load(Ordering::Relaxed) {
+                    x if x == PrimaryMode::Dead as u8 || x == PrimaryMode::GoAwayInternal as u8 => {
+                        PrimaryErrorOrigin::TransportFailure
                     }
-                    x if x == PrimaryMode::AppInternal as u8
-                        || x == PrimaryMode::StreamPushback as u8
+                    x if x == PrimaryMode::StreamPushback as u8
                         || x == PrimaryMode::InconclusivePolicy as u8 =>
                     {
-                        PrimaryStatusKind::Inconclusive
+                        PrimaryErrorOrigin::Inconclusive
                     }
-                    _ => {
-                        if status.code() == tonic::Code::Unimplemented {
-                            PrimaryStatusKind::ServerReply
-                        } else if liveness::is_connection_code(status.code()) {
-                            PrimaryStatusKind::TransportFailure
-                        } else {
-                            PrimaryStatusKind::Inconclusive
-                        }
-                    }
-                }
+                    _ => PrimaryErrorOrigin::WireStatus,
+                };
+                PrimaryStatusKind::from_status(status, origin)
             }
             async fn health_answer(&self) -> Result<HealthAnswer, Status> {
                 self.health_calls.fetch_add(1, Ordering::Relaxed);
@@ -2842,6 +2838,14 @@ mod tests {
                     }
                     x if x == PrimaryMode::Dead as u8 => {
                         Err(Status::unavailable("primary socket dead"))
+                    }
+                    x if x == PrimaryMode::EngineDisconnected as u8 => {
+                        let mut status = Status::unavailable("engine is still connecting");
+                        status.metadata_mut().insert(
+                            ENGINE_UNAVAILABLE_METADATA_KEY,
+                            tonic::metadata::MetadataValue::from_static("1"),
+                        );
+                        Err(status)
                     }
                     x if x == PrimaryMode::GoAwayInternal as u8 => {
                         Err(Status::internal("h2 GOAWAY"))
@@ -2963,7 +2967,30 @@ mod tests {
                 .transport_failure_pending(),
             "dead primary right after KV heartbeat must immediately note transport failure"
         );
+        // Before the stall threshold elapses (pending transport failure, no
+        // Unreachable veto yet), an inconclusive reply must still choose
+        // wake-on-contact `Backoff` and keep the pending flag armed.
+        mode.store(PrimaryMode::AppInternal as u8, Ordering::Relaxed);
+        let round = Rounds::subscription_round(&sub, &mut backoff, &mut rx).await;
+        assert!(
+            matches!(round, Round::Backoff),
+            "pending transport failure before veto must keep wake-on-contact Backoff on inconclusive reply"
+        );
+        assert_eq!(
+            worker.stall_reason(),
+            None,
+            "worker must not be vetoed before the stall grace elapses"
+        );
+        assert!(
+            worker
+                .runtime_state()
+                .expect("runtime state")
+                .transport_failure_pending(),
+            "inconclusive reply must leave pending transport failure armed"
+        );
+
         // Once the stall threshold elapses, another failed confirmation vetoes immediately.
+        mode.store(PrimaryMode::Dead as u8, Ordering::Relaxed);
         tokio::time::sleep(Duration::from_millis(2100)).await;
         let round = Rounds::subscription_round(&sub, &mut backoff, &mut rx).await;
         assert!(matches!(round, Round::Backoff));
@@ -3158,6 +3185,26 @@ mod tests {
             matches!(sub_res, Subscribed::Refused(ref s) if s.code() == tonic::Code::Unimplemented),
             "stale contact permit from on_probe_passed must not cancel next subscribe header wait"
         );
+
+        // A restarted servicer whose engine link is still connecting or failed
+        // stamps `ENGINE_UNAVAILABLE_METADATA_KEY` on its wire `Unavailable`:
+        // `PrimaryStatusKind::from_status` must classify it as TransportFailure
+        // so the 2 s stall veto arms immediately.
+        mode.store(PrimaryMode::EngineDisconnected as u8, Ordering::Relaxed);
+        let round = Rounds::subscription_round(&sub, &mut backoff, &mut rx).await;
+        assert!(
+            matches!(round, Round::Backoff),
+            "servicer engine-link Unavailable must return wake-on-contact Backoff"
+        );
+        assert!(
+            worker
+                .runtime_state()
+                .expect("runtime state")
+                .transport_failure_pending(),
+            "servicer engine-link Unavailable must arm transport_failure_pending"
+        );
+        // Clear pending failure again before testing SlowTimeout.
+        liveness::on_contact(&worker);
 
         // 4. Slow primary get_loads (> SUBSCRIBE_DEADLINE): inconclusive,
         //    must NOT veto or taint transport_failure_pending.

@@ -172,10 +172,15 @@ impl Shared {
         if let Some(client) = self.engine.client.get() {
             return Ok(client);
         }
-        Err(match self.engine.error() {
+        let mut status = match self.engine.error() {
             Some(error) => Status::unavailable(format!("engine connection failed: {error}")),
             None => Status::unavailable("engine is still connecting"),
-        })
+        };
+        status.metadata_mut().insert(
+            smg_grpc_client::ENGINE_UNAVAILABLE_METADATA_KEY,
+            tonic::metadata::MetadataValue::from_static("1"),
+        );
+        Err(status)
     }
 
     /// The engine's handshake answer, once the link is up.
