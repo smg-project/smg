@@ -55,10 +55,11 @@ const REST_WITHIN: Duration = Duration::from_secs(5);
 /// The pause between two reads of the page.
 const POLL: Duration = Duration::from_millis(50);
 
+/// One reading at rest across every gateway and the controller, where one runs.
 struct AtRest {
     booked: Vec<Series>,
-    gateway: Vec<Sample>,
-    controller: Option<Vec<Sample>>,
+    gateways: Vec<(String, Vec<Sample>)>,
+    controller: Option<(String, Vec<Sample>)>,
 }
 
 /// A pure `sent.*` load limit whose dispatch credit must return to zero at rest.
@@ -77,72 +78,134 @@ pub async fn check(cell: &Loaded, seen: &Seen, bed: &Bed, client: &Client) -> Ve
         Err(error) => return vec![format!("the rules could not read the cell's spec: {error}")],
     };
     let mut findings = Vec::new();
-    let controller_at_end = match bed
-        .controller_metrics_page()
-        .filter(|_| rate_limit::needs_controller(&spec))
+    let gateway_names = bed.gateway_names();
+    let gateways: Vec<(&str, &[Sample])> = gateway_names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            let page = seen
+                .page(name)
+                .or_else(|| (index == 0).then_some(seen.metrics.as_slice()))
+                .unwrap_or(&[]);
+            (name.as_str(), page)
+        })
+        .collect();
+    let controller_fallback = match bed
+        .controller_name()
+        .filter(|name| rate_limit::needs_controller(&spec) && seen.page(name).is_none())
     {
-        Some(url) => match http::get_text(client, url).await {
-            Ok(page) => Some(Ok((
-                metrics::parse(&page),
-                seen.started_at
-                    .map_or(seen.duration, |start| start.elapsed()),
-            ))),
-            Err(error) => {
-                findings.push(format!(
-                    "rate limit: could not read the controller's metrics page: {error:#}"
-                ));
-                Some(Err(()))
+        Some(name) => {
+            let scraped = match bed.metrics_page(Some(name)) {
+                Ok(url) => http::get_text(client, url).await,
+                Err(error) => Err(error),
+            };
+            match scraped {
+                Ok(page) => Some(Ok((
+                    name,
+                    metrics::parse(&page),
+                    seen.started_at
+                        .map_or(seen.duration, |start| start.elapsed()),
+                ))),
+                Err(error) => {
+                    findings.push(format!(
+                        "rate limit: could not read controller `{name}`'s metrics page: {error:#}"
+                    ));
+                    Some(Err(()))
+                }
             }
-        },
+        }
         None => None,
     };
-    let controller_page = match &controller_at_end {
-        None => rate_limit::ControllerPage::None,
-        Some(Ok((page, window))) => rate_limit::ControllerPage::Read(page, *window),
-        Some(Err(())) => rate_limit::ControllerPage::Failed,
+    let controller_page = match (&controller_fallback, bed.controller_name()) {
+        (Some(Ok((name, page, window))), _) => {
+            rate_limit::ControllerPage::Read(name, page, *window)
+        }
+        (Some(Err(())), _) => rate_limit::ControllerPage::Failed,
+        (None, Some(name)) => match seen.page(name) {
+            Some(page) => rate_limit::ControllerPage::Read(name, page, seen.duration),
+            None => rate_limit::ControllerPage::None,
+        },
+        (None, None) => rate_limit::ControllerPage::None,
     };
     let fill = |text: &str, number: u32| script::fill(text, Some(number), bed);
     findings.extend(rate_limit::check(
         &cell.cell,
         &spec,
         seen,
-        &seen.metrics,
+        &gateways,
         seen.duration,
         controller_page,
         &fill,
     ));
     let holds: Vec<Series> = holding(&spec).collect();
     let credits = credit_limits(&spec);
-    let sent = sent_to_gateway(&cell.cell);
+    let sent = sent_by_gateway(&cell.cell);
     findings.extend(
         settle(
             sleep(REST_WITHIN),
             || at_rest(seen, bed, client),
-            |read: &AtRest| rules_at_rest(read, &holds, &credits, sent),
+            |read: &AtRest| rules_at_rest(read, &holds, &credits, &sent),
         )
         .await,
     );
     findings
 }
 
+/// Applies every at-rest rule across the bed's gateways and controller.
 fn rules_at_rest(
     read: &AtRest,
     holds: &[Series],
     credits: &[CreditLimit],
-    sent: u64,
+    sent: &BTreeMap<String, u64>,
 ) -> Vec<String> {
-    let shown = [read.booked.as_slice(), holds].concat();
-    let mut findings = nothing_held(&read.gateway, &shown);
-    findings.extend(credits_at_rest(credits, &read.gateway));
-    if let Some(controller) = &read.controller {
-        for finding in nothing_held(controller, holds) {
-            findings.push(format!("controller: {finding}"));
+    let many = read.gateways.len() > 1;
+    let label = |name: &str, finding: String| {
+        if many {
+            format!("`{name}`: {finding}")
+        } else {
+            finding
         }
-        for finding in credits_at_rest(credits, controller) {
-            findings.push(format!("controller: {finding}"));
+    };
+    let mut findings = Vec::new();
+    if many {
+        for row in &read.booked {
+            let shown = read
+                .gateways
+                .iter()
+                .any(|(_, page)| page.iter().any(|sample| row.is(sample)));
+            if !shown {
+                findings.push(format!(
+                    "nothing held at rest: no gateway's page shows `{}` of {} `{}`",
+                    row.gauge, row.label, row.value
+                ));
+            }
         }
     }
-    findings.extend(metrics_add_up(sent, &read.gateway));
+    for (name, page) in &read.gateways {
+        let shown = if many {
+            holds.to_vec()
+        } else {
+            [read.booked.as_slice(), holds].concat()
+        };
+        for finding in nothing_held(page, &shown) {
+            findings.push(label(name, finding));
+        }
+        for finding in credits_at_rest(credits, page) {
+            findings.push(label(name, finding));
+        }
+        let sent_here = sent.get(name).copied().unwrap_or(0);
+        if let Some(finding) = metrics_add_up(sent_here, page) {
+            findings.push(label(name, finding));
+        }
+    }
+    if let Some((name, page)) = &read.controller {
+        for finding in nothing_held(page, holds) {
+            findings.push(format!("`{name}`: {finding}"));
+        }
+        for finding in credits_at_rest(credits, page) {
+            findings.push(format!("`{name}`: {finding}"));
+        }
+    }
     findings
 }
 
@@ -159,7 +222,9 @@ async fn settle<T, F: Future<Output = Result<T>>>(
             let findings = match read().await {
                 Ok(page) => rules(&page),
                 Err(error) => {
-                    return vec![format!("the rules could not read at rest: {error:#}")];
+                    return vec![format!(
+                        "the rules could not read the bed at rest: {error:#}"
+                    )]
                 }
             };
             if findings.is_empty() {
@@ -184,10 +249,9 @@ async fn settle<T, F: Future<Output = Result<T>>>(
     })
 }
 
-/// One reading at rest: the bookings the page must show, then the gateway's
-/// page and, where a controller runs, the controller's page. Each worker's
-/// count is read first, so a request it counted was booked at the gateway
-/// before the page is read.
+/// One reading at rest: the bookings the pages must show, then every
+/// gateway's page and the controller's. Each worker's count is read first, so
+/// a request it counted was booked at its gateway before the pages are read.
 async fn at_rest(seen: &Seen, bed: &Bed, client: &Client) -> Result<AtRest> {
     let mut booked = Vec::new();
     for worker in &bed.workers {
@@ -203,25 +267,31 @@ async fn at_rest(seen: &Seen, bed: &Bed, client: &Client) -> Result<AtRest> {
             });
         }
     }
-    let gateway_url = bed
-        .metrics_page(None)
-        .context("the gateway's metrics page")?;
-    let gateway = metrics::parse(
-        &http::get_text(client, gateway_url)
+    let mut gateways = Vec::new();
+    for name in bed.gateway_names() {
+        let url = bed
+            .metrics_page(Some(&name))
+            .with_context(|| format!("gateway `{name}`'s metrics page"))?;
+        let page = http::get_text(client, url)
             .await
-            .context("the gateway's metrics page")?,
-    );
-    let controller = match bed.controller_metrics_page() {
-        Some(url) => Some(metrics::parse(
-            &http::get_text(client, url)
+            .with_context(|| format!("gateway `{name}`'s metrics page"))?;
+        gateways.push((name, metrics::parse(&page)));
+    }
+    let controller = match bed.controller_name() {
+        Some(name) => {
+            let url = bed
+                .metrics_page(Some(name))
+                .with_context(|| format!("controller `{name}`'s metrics page"))?;
+            let page = http::get_text(client, url)
                 .await
-                .context("the controller's metrics page")?,
-        )),
+                .with_context(|| format!("controller `{name}`'s metrics page"))?;
+            Some((name.to_string(), metrics::parse(&page)))
+        }
         None => None,
     };
     Ok(AtRest {
         booked,
-        gateway,
+        gateways,
         controller,
     })
 }
@@ -419,17 +489,23 @@ fn counted(path: &str) -> bool {
     !HARNESS_ROUTES.contains(&route)
 }
 
-/// The script's requests to the gateway that the rule counts: a send that
-/// names a worker goes past the gateway.
-fn sent_to_gateway(cell: &Cell) -> u64 {
-    let sends = cell.script.iter().filter_map(|step| match step {
-        Step::Send(send) if send.to.is_none() => Some(send),
-        _ => None,
-    });
-    sends
-        .filter(|send| counted(send.path.as_deref().unwrap_or(CHAT)))
-        .map(|send| u64::from(send.count))
-        .sum()
+/// The script's requests to each gateway that the rule counts: a send that
+/// names a worker goes past every gateway.
+fn sent_by_gateway(cell: &Cell) -> BTreeMap<String, u64> {
+    let gateways = cell.gateway_names();
+    let mut counts: BTreeMap<String, u64> = gateways.iter().map(|name| (name.clone(), 0)).collect();
+    let default = gateways.first().map(String::as_str);
+    for step in &cell.script {
+        let Step::Send(send) = step else { continue };
+        if send.to.is_some() || !counted(send.path.as_deref().unwrap_or(CHAT)) {
+            continue;
+        }
+        let via = send.via.as_ref().and_then(Option::as_deref).or(default);
+        if let Some(via) = via {
+            *counts.entry(via.to_string()).or_default() += u64::from(send.count);
+        }
+    }
+    counts
 }
 
 /// The admissions a binding names, by name: the gateway turns on only these,

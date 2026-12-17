@@ -216,6 +216,95 @@ async fn a_page_that_comes_after_the_deadline_is_not_read() {
         findings[0].starts_with("the rules finished no reading at rest"),
         "{findings:?}"
     );
+    let broken = || ready(Err::<Vec<Sample>, _>(anyhow::anyhow!("connection refused")));
+    assert_eq!(
+        settle(pending(), broken, rules).await,
+        ["the rules could not read the bed at rest: connection refused"]
+    );
+}
+
+#[test]
+fn two_gateways_count_their_own_sends_and_share_booked_workers_at_rest() {
+    let cell = crate::cell::parse(
+        "
+shows: Two gateways.
+controller: { replicas: [lead] }
+gateways: [g1, g2]
+workers: [{ name: a }, { name: b }]
+script:
+  - send: { as: first, via: g1, count: 2 }
+  - send: { as: second, via: g2, count: 3 }
+  - send: { as: default, count: 1 }
+  - send: { as: direct, to: a, count: 4 }
+expect:
+  - answers: { of: first, status: 200 }
+  - answers: { of: second, status: 200 }
+  - answers: { of: default, status: 200 }
+  - answers: { of: direct, status: 200 }
+",
+    )
+    .unwrap();
+    let sent = sent_by_gateway(&cell);
+    assert_eq!(sent.get("g1"), Some(&3));
+    assert_eq!(sent.get("g2"), Some(&3));
+
+    // `g1` booked worker `a`, `g2` booked worker `b`; both answered their own sends.
+    let read = AtRest {
+        booked: vec![
+            series(BOOKED, "worker", "http://127.0.0.1:1"),
+            series(BOOKED, "worker", "http://127.0.0.1:2"),
+        ],
+        gateways: vec![
+            (
+                "g1".to_string(),
+                vec![
+                    sample(BOOKED, &[("worker", "http://127.0.0.1:1")], 0.0),
+                    sample(HELD, &[("admission", "gate")], 0.0),
+                    sample(ANSWERED, &[("path", CHAT), ("status_code", "200")], 3.0),
+                ],
+            ),
+            (
+                "g2".to_string(),
+                vec![
+                    sample(BOOKED, &[("worker", "http://127.0.0.1:2")], 0.0),
+                    sample(HELD, &[("admission", "gate")], 0.0),
+                    sample(ANSWERED, &[("path", CHAT), ("status_code", "200")], 3.0),
+                ],
+            ),
+        ],
+        controller: Some((
+            "lead".to_string(),
+            vec![sample(HELD, &[("admission", "gate")], 0.0)],
+        )),
+    };
+    let holds = [series(HELD, "admission", "gate")];
+    assert_eq!(
+        rules_at_rest(&read, &holds, &[], &sent),
+        Vec::<String>::new()
+    );
+
+    // A count short on `g2` and a held ticket on `lead` each produce a finding named by program.
+    let mut broken = read;
+    broken.gateways[1].1[2].value = 2.0;
+    broken.controller.as_mut().unwrap().1[0].value = 1.0;
+    let findings = rules_at_rest(&broken, &holds, &[], &sent);
+    assert_eq!(findings.len(), 2, "{findings:?}");
+    assert!(
+        findings[0].starts_with("`g2`: metrics add up:"),
+        "{findings:?}"
+    );
+    assert!(
+        findings[1].starts_with("`lead`: nothing held at rest:"),
+        "{findings:?}"
+    );
+
+    // A missing series on `lead` uses neutral wording rather than naming a gateway.
+    broken.gateways[1].1[2].value = 3.0;
+    broken.controller.as_mut().unwrap().1.clear();
+    assert_eq!(
+        rules_at_rest(&broken, &holds, &[], &sent),
+        ["`lead`: nothing held at rest: the page shows no `smg_policy_admission_held` of admission `gate`"]
+    );
 }
 
 #[test]
@@ -331,25 +420,29 @@ fn controller_holds_and_credits_nonzero_at_rest_are_findings() {
     let holds = [series(HELD, "admission", "gate")];
     let read = AtRest {
         booked: vec![series(BOOKED, "worker", "http://127.0.0.1:1")],
-        gateway: vec![
-            sample(BOOKED, &[("worker", "http://127.0.0.1:1")], 0.0),
-            sample(HELD, &[("admission", "gate")], 0.0),
-            sample(ANSWERED, &[("path", CHAT), ("status_code", "200")], 1.0),
-        ],
-        controller: Some(vec![
-            sample(HELD, &[("admission", "gate")], 1.0),
-            sample(LOAD_LIMIT_USE, &credit_labels, 0.5),
-            sample(LOAD_LIMIT_WORKERS, &credit_labels, 1.0),
-        ]),
+        gateways: vec![(
+            "gateway".to_string(),
+            vec![
+                sample(BOOKED, &[("worker", "http://127.0.0.1:1")], 0.0),
+                sample(HELD, &[("admission", "gate")], 0.0),
+                sample(ANSWERED, &[("path", CHAT), ("status_code", "200")], 1.0),
+            ],
+        )],
+        controller: Some((
+            "lead".to_string(),
+            vec![
+                sample(HELD, &[("admission", "gate")], 1.0),
+                sample(LOAD_LIMIT_USE, &credit_labels, 0.5),
+                sample(LOAD_LIMIT_WORKERS, &credit_labels, 1.0),
+            ],
+        )),
     };
-    let findings = rules_at_rest(&read, &holds, &credits, 1);
+    let sent = BTreeMap::from([("gateway".to_string(), 1)]);
+    let findings = rules_at_rest(&read, &holds, &credits, &sent);
     assert_eq!(findings.len(), 2, "{findings:?}");
-    assert!(
-        findings[0].starts_with("controller: nothing held at rest: `smg_policy_admission_held`")
-    );
-    assert!(findings[1].starts_with(
-        "controller: nothing held at rest: `smg_policy_admission_load_limit_use_ratio`"
-    ));
+    assert!(findings[0].starts_with("`lead`: nothing held at rest: `smg_policy_admission_held`"));
+    assert!(findings[1]
+        .starts_with("`lead`: nothing held at rest: `smg_policy_admission_load_limit_use_ratio`"));
 }
 
 fn rate_cell(extra_gateway: &str, script: &str, expect: &str) -> Cell {
@@ -412,7 +505,7 @@ fn policy_rate_limit_metric_over_window_and_missing_series_are_findings() {
         &cell,
         &spec,
         &seen,
-        &ok_page,
+        &[("gateway", &ok_page)],
         window,
         rate_limit::ControllerPage::None,
         &fill
@@ -432,7 +525,7 @@ fn policy_rate_limit_metric_over_window_and_missing_series_are_findings() {
         &cell,
         &spec,
         &seen,
-        &over_page,
+        &[("gateway", &over_page)],
         window,
         rate_limit::ControllerPage::None,
         &fill,
@@ -445,7 +538,7 @@ fn policy_rate_limit_metric_over_window_and_missing_series_are_findings() {
         &cell,
         &spec,
         &seen,
-        &[],
+        &[("gateway", &[])],
         window,
         rate_limit::ControllerPage::None,
         &fill,
@@ -458,7 +551,7 @@ fn policy_rate_limit_metric_over_window_and_missing_series_are_findings() {
         &cell,
         &spec,
         &seen,
-        &[],
+        &[("gateway", &[])],
         window,
         rate_limit::ControllerPage::Failed,
         &fill
@@ -488,9 +581,9 @@ fn policy_rate_limit_metric_over_window_and_missing_series_are_findings() {
         &cell,
         &spec,
         &seen,
-        &gw_zero,
+        &[("gateway", &gw_zero)],
         window,
-        rate_limit::ControllerPage::Read(&ctl_ok, window),
+        rate_limit::ControllerPage::Read("lead", &ctl_ok, window),
         &fill
     )
     .is_empty());
@@ -507,14 +600,14 @@ fn policy_rate_limit_metric_over_window_and_missing_series_are_findings() {
         &cell,
         &spec,
         &seen,
-        &gw_zero,
+        &[("gateway", &gw_zero)],
         window,
-        rate_limit::ControllerPage::Read(&ctl_over, window),
+        rate_limit::ControllerPage::Read("lead", &ctl_over, window),
         &fill,
     );
     assert_eq!(findings.len(), 1, "{findings:?}");
     assert!(
-        findings[0].starts_with("controller: rate limit:"),
+        findings[0].starts_with("`lead`: rate limit:"),
         "{findings:?}"
     );
 
@@ -569,7 +662,7 @@ fn policy_rate_limit_burst_inside_long_run_trips_sliding_window() {
         &cell,
         &spec,
         &over_burst,
-        &page,
+        &[("gateway", &page)],
         Duration::from_secs(5),
         rate_limit::ControllerPage::None,
         &fill,
@@ -599,7 +692,7 @@ fn policy_rate_limit_burst_inside_long_run_trips_sliding_window() {
         &cell,
         &spec,
         &ok_burst,
-        &page,
+        &[("gateway", &page)],
         Duration::from_secs(5),
         rate_limit::ControllerPage::None,
         &fill
@@ -666,7 +759,7 @@ fn per_tenant_rate_limit_sliding_window_isolates_tenants_and_respects_uncounted(
         &trusted,
         &spec,
         &ok,
-        &page,
+        &[("gateway", &page)],
         window,
         rate_limit::ControllerPage::None,
         &fill
@@ -678,7 +771,7 @@ fn per_tenant_rate_limit_sliding_window_isolates_tenants_and_respects_uncounted(
         &untrusted,
         &spec,
         &ok,
-        &page,
+        &[("gateway", &page)],
         window,
         rate_limit::ControllerPage::None,
         &fill,
@@ -705,7 +798,7 @@ fn per_tenant_rate_limit_sliding_window_isolates_tenants_and_respects_uncounted(
         &trusted,
         &spec,
         &red_over,
-        &page,
+        &[("gateway", &page)],
         window,
         rate_limit::ControllerPage::None,
         &fill,
@@ -738,7 +831,7 @@ fn per_tenant_rate_limit_sliding_window_isolates_tenants_and_respects_uncounted(
         &trusted,
         &spec,
         &red_over,
-        &uncounted_page,
+        &[("gateway", &uncounted_page)],
         window,
         rate_limit::ControllerPage::None,
         &fill
@@ -778,7 +871,7 @@ fn gateway_token_rate_limit_metric_and_sliding_window_catch_excess() {
         &cell,
         &spec,
         &seen,
-        &ok_metric,
+        &[("gateway", &ok_metric)],
         Duration::from_secs(4),
         rate_limit::ControllerPage::None,
         &fill,
@@ -795,7 +888,7 @@ fn gateway_token_rate_limit_metric_and_sliding_window_catch_excess() {
         &cell,
         &spec,
         &Seen::default(),
-        &ok_metric,
+        &[("gateway", &ok_metric)],
         Duration::from_millis(200),
         rate_limit::ControllerPage::None,
         &fill,
@@ -811,7 +904,7 @@ fn gateway_token_rate_limit_metric_and_sliding_window_catch_excess() {
             received: BTreeMap::from([("a".to_string(), 1)]),
             ..Seen::default()
         },
-        &[],
+        &[("gateway", &[])],
         Duration::from_millis(200),
         rate_limit::ControllerPage::None,
         &fill,
@@ -827,9 +920,7 @@ fn gateway_token_rate_limit_metric_and_sliding_window_catch_excess() {
 async fn check_reads_controller_metrics_for_rate_limit_and_at_rest_rules() {
     use std::path::PathBuf;
 
-    use crate::bed::tests::{
-        bed_of, controller_metrics_of, metrics_of, serving, with_admin, writing,
-    };
+    use crate::bed::tests::{bed_of, metrics_of, serving, with_admin, with_controller, writing};
 
     let http_page = |body: &'static str| {
         writing(move |_| {
@@ -851,7 +942,12 @@ async fn check_reads_controller_metrics_for_rate_limit_and_at_rest_rules() {
     );
     let ctl_body = "smg_policy_admission_rate_limit_requests_total{admission=\"two\",rate_limit=\"0\",result=\"passed\"} 3\n";
     *metrics_of(&mut bed) = format!("{}/metrics", http_page(gw_body));
-    *controller_metrics_of(&mut bed) = Some(format!("{}/metrics", http_page(ctl_body)));
+    with_controller(
+        &mut bed,
+        "lead",
+        "127.0.0.1:1",
+        &format!("{}/metrics", http_page(ctl_body)),
+    );
 
     let cell = Loaded {
         name: "rate/controller".to_string(),
@@ -889,7 +985,7 @@ bindings:
     let findings = check(&cell, &seen, &bed, &client).await;
     assert_eq!(findings.len(), 1, "{findings:?}");
     assert!(
-        findings[0].starts_with("controller: rate limit:") && findings[0].contains("passed 3"),
+        findings[0].starts_with("`lead`: rate limit:") && findings[0].contains("passed 3"),
         "{findings:?}"
     );
 }
@@ -946,7 +1042,7 @@ fn non_finite_rate_limit_samples_are_findings() {
             &policy_cell,
             &policy_spec,
             &Seen::default(),
-            &page,
+            &[("gateway", &page)],
             window,
             rate_limit::ControllerPage::None,
             &fill,
@@ -968,7 +1064,7 @@ fn non_finite_rate_limit_samples_are_findings() {
             &gw_cell,
             &gw_spec,
             &Seen::default(),
-            &gw_page,
+            &[("gateway", &gw_page)],
             window,
             rate_limit::ControllerPage::None,
             &fill,
@@ -985,9 +1081,7 @@ fn non_finite_rate_limit_samples_are_findings() {
 async fn at_rest_controller_scrape_error_names_the_controller() {
     use std::path::PathBuf;
 
-    use crate::bed::tests::{
-        bed_of, controller_metrics_of, metrics_of, serving, with_admin, writing,
-    };
+    use crate::bed::tests::{bed_of, metrics_of, serving, with_admin, with_controller, writing};
 
     let http_answer = |status: &'static str, body: &'static str| {
         writing(move |_| {
@@ -1006,10 +1100,15 @@ async fn at_rest_controller_scrape_error_names_the_controller() {
         "smg_http_responses_total{path=\"/v1/chat/completions\",status_code=\"200\"} 1\n",
     );
     *metrics_of(&mut bed) = format!("{}/metrics", http_answer("200 OK", gw_body));
-    *controller_metrics_of(&mut bed) = Some(format!(
-        "{}/metrics",
-        http_answer("500 Internal Server Error", "down")
-    ));
+    with_controller(
+        &mut bed,
+        "lead",
+        "127.0.0.1:1",
+        &format!(
+            "{}/metrics",
+            http_answer("500 Internal Server Error", "down")
+        ),
+    );
 
     let cell = Loaded {
         name: "rest/controller-error".to_string(),
@@ -1038,8 +1137,176 @@ bindings:
     let findings = check(&cell, &seen, &bed, &client).await;
     assert_eq!(findings.len(), 1, "{findings:?}");
     assert!(
-        findings[0].contains("the controller's metrics page")
+        findings[0].contains("controller `lead`'s metrics page")
             && !findings[0].contains("the gateway"),
+        "{findings:?}"
+    );
+}
+
+#[test]
+fn two_gateways_rate_limits_and_rest_rules_check_each_gateway() {
+    let policy_spec = json!({
+        "admissions": {
+            "ten": {
+                "share": 0.5,
+                "rate_limits": [
+                    { "shared": true, "requests_per_minute": 4, "mode": "enforce" },
+                ],
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "default", "admission": "ten" }],
+    });
+    let two_gw_cell = rate_cell(
+        "gateways: [g1, g2]\ngateway: { args: [--max-concurrent-requests, \"2\", --rate-limit-tokens-per-second, \"1\"] }",
+        "  - send: { as: first, via: g1, count: 2 }\n  - send: { as: second, via: g2, count: 3 }",
+        "  - answers: { of: first, status: 200 }\n  - answers: { of: second, status: 200 }",
+    );
+    let fill = |text: &str, _: u32| text.to_string();
+    let window = Duration::from_millis(200);
+    let rl_sample = |v: f64| {
+        sample(
+            "smg_policy_admission_rate_limit_requests_total",
+            &[
+                ("admission", "ten"),
+                ("rate_limit", "0"),
+                ("result", "passed"),
+            ],
+            v,
+        )
+    };
+    let gw_sample = |v: f64| sample("smg_http_rate_limit_total", &[("result", "allowed")], v);
+
+    // Without a controller, each gateway gets its own share (2): 2 on g1 + 2 on g2 pass.
+    let ok_seen = Seen {
+        answers: BTreeMap::from([
+            (
+                "first".to_string(),
+                vec![
+                    timed_answer(Some("a"), 0, 10),
+                    timed_answer(Some("a"), 10, 20),
+                ],
+            ),
+            (
+                "second".to_string(),
+                vec![
+                    timed_answer(Some("a"), 0, 10),
+                    timed_answer(Some("a"), 10, 20),
+                    timed_answer(None, 20, 30),
+                ],
+            ),
+        ]),
+        ..Seen::default()
+    };
+    let g1_ok = [rl_sample(2.0), gw_sample(2.0)];
+    let g2_ok = [rl_sample(2.0), gw_sample(2.0)];
+    assert!(rate_limit::check(
+        &two_gw_cell,
+        &policy_spec,
+        &ok_seen,
+        &[("g1", &g1_ok), ("g2", &g2_ok)],
+        window,
+        rate_limit::ControllerPage::None,
+        &fill
+    )
+    .is_empty());
+
+    // Excess on `g2` alone is caught and prefixed with `` `g2`: ``.
+    let g2_over = [rl_sample(3.0), gw_sample(f64::NAN)];
+    let g2_burst = Seen {
+        answers: BTreeMap::from([
+            (
+                "first".to_string(),
+                vec![
+                    timed_answer(Some("a"), 0, 10),
+                    timed_answer(Some("a"), 10, 20),
+                ],
+            ),
+            (
+                "second".to_string(),
+                vec![
+                    timed_answer(Some("a"), 0, 10),
+                    timed_answer(Some("a"), 10, 20),
+                    timed_answer(Some("a"), 20, 30),
+                ],
+            ),
+        ]),
+        ..Seen::default()
+    };
+    let findings = rate_limit::check(
+        &two_gw_cell,
+        &policy_spec,
+        &g2_burst,
+        &[("g1", &g1_ok), ("g2", &g2_over)],
+        window,
+        rate_limit::ControllerPage::None,
+        &fill,
+    );
+    assert_eq!(findings.len(), 4, "{findings:?}");
+    assert!(
+        findings.iter().all(|f| f.starts_with("`g2`: rate limit:")),
+        "{findings:?}"
+    );
+
+    // Under a controller (budget 4 across both gateways), 2 via g1 + 3 via g2 = 5 trips the shared window.
+    let g1_ctl = [rl_sample(0.0), gw_sample(2.0)];
+    let g2_ctl = [rl_sample(0.0), gw_sample(2.0)];
+    let ctl_page = [rl_sample(4.0)];
+    let findings = rate_limit::check(
+        &two_gw_cell,
+        &policy_spec,
+        &g2_burst,
+        &[("g1", &g1_ctl), ("g2", &g2_ctl)],
+        Duration::from_secs(5),
+        rate_limit::ControllerPage::Read("lead", &ctl_page, Duration::from_secs(5)),
+        &fill,
+    );
+    assert!(
+        findings.iter().any(|f| {
+            f.starts_with("rate limit: admission `ten`") && f.contains("routed 5 requests")
+        }),
+        "{findings:?}"
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.starts_with("`g2`: rate limit: gateway routed 3 requests")),
+        "{findings:?}"
+    );
+
+    // At rest, a non-zero booking or dispatch credit on `g2` is prefixed with `` `g2`: ``.
+    let credit_labels = [
+        ("admission", "gate"),
+        ("model", "m"),
+        ("role", "single"),
+        ("load_limit", "0"),
+    ];
+    let credits = [CreditLimit {
+        admission: "gate".to_string(),
+        role: "single".to_string(),
+        load_limit: "0".to_string(),
+    }];
+    let read = AtRest {
+        booked: vec![],
+        gateways: vec![
+            ("g1".to_string(), vec![]),
+            (
+                "g2".to_string(),
+                vec![
+                    sample("smg_admission_inflight", &[], 1.0),
+                    sample(LOAD_LIMIT_USE, &credit_labels, 0.5),
+                    sample(LOAD_LIMIT_WORKERS, &credit_labels, 1.0),
+                ],
+            ),
+        ],
+        controller: None,
+    };
+    let sent = BTreeMap::from([("g1".to_string(), 0), ("g2".to_string(), 0)]);
+    let findings = rules_at_rest(&read, &[], &credits, &sent);
+    assert_eq!(findings.len(), 2, "{findings:?}");
+    assert!(
+        findings
+            .iter()
+            .all(|f| f.starts_with("`g2`: nothing held at rest:")),
         "{findings:?}"
     );
 }

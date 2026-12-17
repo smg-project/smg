@@ -27,8 +27,14 @@ type Span = (Duration, Duration);
 #[derive(Clone, Copy)]
 pub(crate) enum ControllerPage<'a> {
     None,
-    Read(&'a [Sample], Duration),
+    Read(&'a str, &'a [Sample], Duration),
     Failed,
+}
+
+#[derive(Default)]
+struct Routed {
+    all: Vec<Span>,
+    by_tenant: BTreeMap<String, Vec<Span>>,
 }
 
 #[derive(Clone, Copy)]
@@ -100,7 +106,7 @@ pub(crate) fn check(
     cell: &Cell,
     spec: &Value,
     seen: &Seen,
-    gateway_page: &[Sample],
+    gateways: &[(&str, &[Sample])],
     gateway_window: Duration,
     controller: ControllerPage<'_>,
     fill: &dyn Fn(&str, u32) -> String,
@@ -112,28 +118,41 @@ pub(crate) fn check(
         return findings;
     }
     let tenant_hdr = trusted_tenant_header(&cell.gateway.args);
-    let (all_routed, by_tenant) = routed_intervals(cell, seen, tenant_hdr, fill);
+    let (combined, by_gateway) = routed_intervals(cell, seen, tenant_hdr, fill);
     for limit in &policy_limits {
         check_policy_limit(
             limit,
-            gateway_page,
+            gateways,
             gateway_window,
             controller,
-            &all_routed,
-            &by_tenant,
+            &combined,
+            &by_gateway,
             &mut findings,
         );
     }
     if let Some(gw) = gw_limit {
+        let many = gateways.len() > 1;
         let any_placed = seen.received.values().any(|&count| count > 0);
-        check_gateway_limit(
-            gw,
-            gateway_page,
-            gateway_window,
-            any_placed,
-            &all_routed,
-            &mut findings,
-        );
+        for &(gw_name, gw_page) in gateways {
+            let prefix = if many {
+                format!("`{gw_name}`: ")
+            } else {
+                String::new()
+            };
+            let routed = by_gateway
+                .get(gw_name)
+                .map_or(&[][..], |entry| entry.all.as_slice());
+            let placed_here = !routed.is_empty() || (!many && any_placed);
+            check_gateway_limit(
+                gw,
+                gw_page,
+                gateway_window,
+                placed_here,
+                routed,
+                &prefix,
+                &mut findings,
+            );
+        }
     }
     findings
 }
@@ -233,60 +252,95 @@ fn worst_window(intervals: &[Span], allowed: impl Fn(f64) -> u64) -> Option<Wind
 
 fn check_policy_limit(
     limit: &PolicyRateLimit,
-    gateway_page: &[Sample],
+    gateways: &[(&str, &[Sample])],
     gateway_window: Duration,
     controller: ControllerPage<'_>,
-    all_routed: &[Span],
-    by_tenant: &BTreeMap<String, Vec<Span>>,
+    combined: &Routed,
+    by_gateway: &BTreeMap<String, Routed>,
     findings: &mut Vec<String>,
 ) {
-    let gw_share = limit.share.resolve(gateway_page);
-    let gw_passed = rate_limit_metric(gateway_page, &limit.admission, limit.index, "passed");
-    let (deciding_page, deciding_share, single_decider) = match controller {
-        ControllerPage::Failed => return,
-        ControllerPage::Read(ctl_page, ctl_window) => {
+    let many = gateways.len() > 1;
+    let gw_prefix = |name: &str| {
+        if many {
+            format!("`{name}`: ")
+        } else {
+            String::new()
+        }
+    };
+    match controller {
+        ControllerPage::Failed => {}
+        ControllerPage::Read(ctl_name, ctl_page, ctl_window) => {
+            let ctl_prefix = format!("`{ctl_name}`: ");
             check_policy_metric(
                 limit,
                 ctl_page,
                 1.0,
                 ctl_window,
                 true,
-                "controller: ",
+                &ctl_prefix,
                 findings,
             );
-            check_policy_metric(
-                limit,
-                gateway_page,
-                gw_share,
-                gateway_window,
-                false,
-                "",
-                findings,
-            );
-            (ctl_page, 1.0, gw_passed.unwrap_or(0.0) == 0.0)
+            let mut single_decider = true;
+            for &(gw_name, gw_page) in gateways {
+                let gw_share = limit.share.resolve(gw_page);
+                let prefix = gw_prefix(gw_name);
+                check_policy_metric(
+                    limit,
+                    gw_page,
+                    gw_share,
+                    gateway_window,
+                    false,
+                    &prefix,
+                    findings,
+                );
+                if rate_limit_metric(gw_page, &limit.admission, limit.index, "passed")
+                    .unwrap_or(0.0)
+                    != 0.0
+                {
+                    single_decider = false;
+                }
+            }
+            if limit.all_bindings && single_decider {
+                check_policy_windows(limit, ctl_page, 1.0, combined, "", findings);
+            }
         }
         ControllerPage::None => {
-            check_policy_metric(
-                limit,
-                gateway_page,
-                gw_share,
-                gateway_window,
-                true,
-                "",
-                findings,
-            );
-            (gateway_page, gw_share, true)
+            let empty = Routed::default();
+            for &(gw_name, gw_page) in gateways {
+                let gw_share = limit.share.resolve(gw_page);
+                let prefix = gw_prefix(gw_name);
+                check_policy_metric(
+                    limit,
+                    gw_page,
+                    gw_share,
+                    gateway_window,
+                    true,
+                    &prefix,
+                    findings,
+                );
+                if limit.all_bindings {
+                    let routed = by_gateway.get(gw_name).unwrap_or(&empty);
+                    check_policy_windows(limit, gw_page, gw_share, routed, &prefix, findings);
+                }
+            }
         }
-    };
-    if !limit.all_bindings || !single_decider {
-        return;
     }
+}
+
+fn check_policy_windows(
+    limit: &PolicyRateLimit,
+    deciding_page: &[Sample],
+    deciding_share: f64,
+    routed: &Routed,
+    prefix: &str,
+    findings: &mut Vec<String>,
+) {
     let bound = |dt: f64| max_admitted(limit.rpm, deciding_share, limit.burst_s, dt);
     if limit.shared {
-        if let Some(excess) = worst_window(all_routed, bound) {
+        if let Some(excess) = worst_window(&routed.all, bound) {
             findings.push(format!(
-                "rate limit: admission `{}` rate_limit `{}` routed {} requests in {:.3} s, above \
-                 the window limit of {}",
+                "{prefix}rate limit: admission `{}` rate_limit `{}` routed {} requests in {:.3} s, \
+                 above the window limit of {}",
                 limit.admission,
                 limit.index,
                 excess.count,
@@ -302,10 +356,10 @@ fn check_policy_limit(
     if uncounted {
         return;
     }
-    for (tenant, intervals) in by_tenant {
+    for (tenant, intervals) in &routed.by_tenant {
         if let Some(excess) = worst_window(intervals, bound) {
             findings.push(format!(
-                "rate limit: admission `{}` rate_limit `{}` routed {} requests for tenant \
+                "{prefix}rate limit: admission `{}` rate_limit `{}` routed {} requests for tenant \
                  `{tenant}` in {:.3} s, above the window limit of {}",
                 limit.admission,
                 limit.index,
@@ -364,14 +418,16 @@ fn check_gateway_limit(
     gateway_page: &[Sample],
     gateway_window: Duration,
     any_placed: bool,
-    all_routed: &[Span],
+    routed: &[Span],
+    prefix: &str,
     findings: &mut Vec<String>,
 ) {
     let labels = BTreeMap::from([("result".to_string(), "allowed".to_string())]);
     match metrics::sum(gateway_page, HTTP_RATE_LIMIT, &labels) {
         Some(allowed_count) if !allowed_count.is_finite() => {
             findings.push(format!(
-                "rate limit: `{HTTP_RATE_LIMIT}` allowed {allowed_count}, which is not finite"
+                "{prefix}rate limit: `{HTTP_RATE_LIMIT}` allowed {allowed_count}, which is not \
+                 finite"
             ));
         }
         Some(allowed_count) => {
@@ -379,24 +435,25 @@ fn check_gateway_limit(
                 max_admitted_gateway(gw.capacity, gw.rate_per_sec, gateway_window.as_secs_f64());
             if allowed_count > max as f64 {
                 findings.push(format!(
-                    "rate limit: `{HTTP_RATE_LIMIT}` allowed {allowed_count} over {:.3} s, above \
-                     the gateway limit's {max}",
+                    "{prefix}rate limit: `{HTTP_RATE_LIMIT}` allowed {allowed_count} over {:.3} s, \
+                     above the gateway limit's {max}",
                     gateway_window.as_secs_f64()
                 ));
             }
         }
         None if !gw.priority_scheduler && any_placed => {
             findings.push(format!(
-                "rate limit: the page shows no `{HTTP_RATE_LIMIT}` allowed row"
+                "{prefix}rate limit: the page shows no `{HTTP_RATE_LIMIT}` allowed row"
             ));
         }
         None => {}
     }
-    if let Some(excess) = worst_window(all_routed, |dt| {
+    if let Some(excess) = worst_window(routed, |dt| {
         max_admitted_gateway(gw.capacity, gw.rate_per_sec, dt)
     }) {
         findings.push(format!(
-            "rate limit: gateway routed {} requests in {:.3} s, above the window limit of {}",
+            "{prefix}rate limit: gateway routed {} requests in {:.3} s, above the window limit of \
+             {}",
             excess.count,
             excess.window.as_secs_f64(),
             excess.allowed
@@ -418,9 +475,11 @@ fn routed_intervals(
     seen: &Seen,
     tenant_hdr: Option<&str>,
     fill: &dyn Fn(&str, u32) -> String,
-) -> (Vec<Span>, BTreeMap<String, Vec<Span>>) {
-    let mut all = Vec::new();
-    let mut by_tenant: BTreeMap<String, Vec<Span>> = BTreeMap::new();
+) -> (Routed, BTreeMap<String, Routed>) {
+    let gateways = cell.gateway_names();
+    let default = gateways.first().map(String::as_str);
+    let mut combined = Routed::default();
+    let mut by_gateway: BTreeMap<String, Routed> = BTreeMap::new();
     for step in &cell.script {
         let Step::Send(send) = step else { continue };
         if send.to.is_some() || send.open {
@@ -429,17 +488,27 @@ fn routed_intervals(
         let Some(answers) = seen.answers.get(&send.name) else {
             continue;
         };
+        let via = send.via.as_ref().and_then(Option::as_deref).or(default);
         for (number, answer) in answers.iter().enumerate() {
             if answer.worker.is_none() {
                 continue;
             }
             let span = (answer.sent_at, answer.ended_at);
-            all.push(span);
             let tenant = request_tenant(send, number as u32, tenant_hdr, fill);
-            by_tenant.entry(tenant).or_default().push(span);
+            combined.all.push(span);
+            combined
+                .by_tenant
+                .entry(tenant.clone())
+                .or_default()
+                .push(span);
+            if let Some(via) = via {
+                let entry = by_gateway.entry(via.to_string()).or_default();
+                entry.all.push(span);
+                entry.by_tenant.entry(tenant).or_default().push(span);
+            }
         }
     }
-    (all, by_tenant)
+    (combined, by_gateway)
 }
 
 fn request_tenant(

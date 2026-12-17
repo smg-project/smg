@@ -24,7 +24,9 @@ Once every request has ended, the gateway and controller hold no booking, ticket
 | `smg_pd_prefill_admission_inflight`, `smg_pd_prefill_admission_queued` | Disaggregated prefill admission slots and waiters. | Every row shown must read 0. |
 | `smg_policy_admission_load_limit_use_ratio` | Dispatch-credit load limits whose metrics are all `sent.*`. | Every row shown whose matching `smg_policy_admission_load_limit_workers` reads above 0 must read 0, on the gateway and controller. Limits with `sent_report_delay_ms` on a bound profile are skipped unless every metric is `sent.in_flight`. |
 
-A worker counts a request only after the gateway booked it, so its row is on the page read next.
+A worker counts a request only after a gateway booked it, so its row is on that gateway's page read next.
+With more than one gateway, each worker that counted a request of the gateways appears on at least one gateway's page, and every gateway's bookings and holds read 0.
+Under a controller, the leader's holds read 0 as well.
 A send that names a worker raises its count too, by as many of the send's requests as it counted.
 Its row is due once its count passes those, so a request it refused hides no row.
 Every row of the gauges above reads 0.
@@ -52,7 +54,7 @@ Its `path` is the route the request matched, such as `/v1/responses/{response_id
 So the rule sums the rows of every route and status, apart from the routes the harness reads itself.
 Those are `/workers` and `/readiness`, and a send on one of them is not counted either.
 A send that names a worker goes past the gateway and is not counted.
-The rows sum to the requests the script sent the gateway.
+The rows of each gateway sum to the requests the script sent that gateway.
 A placed request, one held then placed, one refused and one shed each count once.
 The unit tests `answers_that_sum_to_one_less_than_the_sends_are_one_finding`, `an_answer_where_the_script_sent_nothing_is_a_finding` and `a_send_is_counted_under_whatever_label_its_route_takes` trip it.
 
