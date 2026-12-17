@@ -7,6 +7,14 @@ use serde::{de, Deserialize, Deserializer};
 
 use crate::written::{each_key_once, key_written, Written};
 
+/// The `metric.of` word that reads every gateway's metrics page alone.
+pub const EACH_GATEWAY: &str = "each";
+
+/// The refusal of a `metric.of` written as `null`.
+pub(crate) fn null_of() -> String {
+    format!("`metric.of` is null: name a program or `{EACH_GATEWAY}`, or leave the key out")
+}
+
 /// An expectation on a sum of matching samples or a difference of sums from one scrape.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -82,7 +90,6 @@ impl Metric {
     /// The first word of the series that the harness does not run.
     pub(crate) fn unsupported(&self) -> Option<&'static str> {
         [
-            (self.of.is_some(), "`metric.of`"),
             (self.since.is_some(), "`metric.since`"),
             (self.until.is_some(), "`metric.until`"),
             (self.rose.is_some(), "`metric.rose`"),
@@ -92,7 +99,15 @@ impl Metric {
     }
 
     /// The series held against the cell's names.
-    pub(crate) fn check(&self, filled: &impl Fn(&str, bool) -> Result<()>) -> Result<()> {
+    pub(crate) fn check(
+        &self,
+        filled: &impl Fn(&str, bool) -> Result<()>,
+        known_page: &impl Fn(&str) -> Result<()>,
+    ) -> Result<()> {
+        ensure!(self.of != Some(None), "{}", null_of());
+        if let Some(of) = self.of.as_ref().and_then(Option::as_deref) {
+            known_page(of)?;
+        }
         let name = &self.name;
         ensure!(
             self.is.is_some() || self.min.is_some() || self.max.is_some(),
@@ -202,6 +217,9 @@ fn matching_sum(samples: &[Sample], name: &str, labels: &Labels) -> Option<f64> 
 pub fn series(want: &Metric, page: &[Sample], fill: &dyn Fn(&str) -> String) -> Option<String> {
     if let Some(word) = want.unsupported() {
         return Some(format!("{word} is not supported yet"));
+    }
+    if want.of == Some(None) {
+        return Some(null_of());
     }
     let labels: BTreeMap<String, String> = want
         .labels
