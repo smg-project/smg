@@ -2725,24 +2725,49 @@ async fn classify_rpc_error_distinguishes_transport_policy_and_server_statuses()
     );
     reset_peer.abort();
 
-    // 6. Real HTTP/2 `GOAWAY(NO_ERROR)` is a connection-level TransportFailure.
+    // 6. Real HTTP/2 `GOAWAY(NO_ERROR)` failing a stream above `last_stream_id`
+    //    produces `tonic::Code::Internal` backed by `h2::Error::is_go_away()`
+    //    and classifies as connection-level TransportFailure (not a socket close).
     let goaway_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let goaway_url = format!("grpc://{}", goaway_listener.local_addr().expect("addr"));
-    let goaway_peer = tokio::spawn(async move {
-        let (stream, _) = goaway_listener.accept().await.expect("accept");
-        let mut conn = h2::server::handshake(stream).await.expect("h2 handshake");
-        if let Some(Ok((_req, _respond))) = conn.accept().await {
-            conn.abrupt_shutdown(h2::Reason::NO_ERROR);
-            let _ = poll_fn(|cx| conn.poll_closed(cx)).await;
-        }
-    });
-    let goaway_client = TokenSpeedSchedulerClient::connect(&goaway_url)
+    let goaway_url = format!("http://{}", goaway_listener.local_addr().expect("addr"));
+    let goaway_connections = Arc::new(AtomicUsize::new(0));
+    let goaway_peer = tokio::spawn(serve_goaway_on_the_second_stream(
+        goaway_listener,
+        Arc::clone(&goaway_connections),
+    ));
+    let mut goaway_chan = super::connect_channel(&goaway_url)
         .await
         .expect("connect goaway peer");
-    let goaway_err = goaway_client
-        .get_loads(vec![])
+    let mut goaway_other = goaway_chan.clone();
+    let empty_body =
+        || tonic::body::Body::new(OneFrame(Some(Bytes::from_static(&[0, 0, 0, 0, 0]))));
+    let first_goaway = call(
+        &mut goaway_chan,
+        request("/smg.test.GoAway/First", empty_body()),
+    );
+    let second_goaway = async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        call(
+            &mut goaway_other,
+            request("/smg.test.GoAway/Second", empty_body()),
+        )
         .await
-        .expect_err("GOAWAY must fail RPC");
+    };
+    let (first_res, second_res) = tokio::time::timeout(
+        Duration::from_secs(10),
+        futures::future::join(first_goaway, second_goaway),
+    )
+    .await
+    .expect("both GOAWAY calls finish");
+    assert!(first_res.is_ok(), "stream below last_stream_id completes");
+    let goaway_err =
+        tonic::Status::from_error(second_res.expect_err("stream above last_stream_id fails"));
+    assert_eq!(goaway_err.code(), tonic::Code::Internal, "{goaway_err:?}");
+    assert!(
+        super::sources(&goaway_err)
+            .any(|err| err.downcast_ref::<h2::Error>().is_some_and(h2::Error::is_go_away)),
+        "GOAWAY test must observe a real h2::Error::is_go_away() frame, not a socket close: {goaway_err:?}"
+    );
     assert!(is_transport_failure(&goaway_err), "{goaway_err:?}");
     assert_eq!(
         classify_rpc_error(&goaway_err),
@@ -2821,8 +2846,10 @@ async fn classify_rpc_error_distinguishes_transport_policy_and_server_statuses()
             PrimaryStatusKind::ServerReply
         );
         assert_eq!(
-            classify_primary_status(&tonic::Status::unavailable("proxy 503")),
-            PrimaryStatusKind::TransportFailure
+            classify_primary_status(&tonic::Status::unavailable(
+                "KV page geometry is unavailable"
+            )),
+            PrimaryStatusKind::Inconclusive
         );
         assert_eq!(
             classify_primary_status(&tonic::Status::internal("engine internal")),

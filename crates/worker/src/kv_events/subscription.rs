@@ -23,6 +23,7 @@ use crate::{
     load::monitor::WorkerMonitor,
     metrics::writers::Metrics,
     registry::Generation,
+    runtime::StallReason,
 };
 
 /// What a worker's stream is for.
@@ -184,9 +185,11 @@ enum Round {
     /// Sleep the reconnect backoff first (woken early by primary contact), then grow it.
     Backoff,
     /// Sleep the full reconnect backoff ignoring primary contact wakes, then grow it.
-    /// Used when an isolated KV-event sibling failure leaves the primary inference
-    /// connection working, so streaming tokens on the primary cannot pin sibling
-    /// retries at the 100 ms floor.
+    /// Used after an isolated KV-event transport failure when no primary outage or
+    /// unreachable veto needs wake-on-contact recovery (either the primary answered
+    /// `get_loads()`, or it returned an inconclusive status with no transport
+    /// failure pending and no `Unreachable` veto), so streaming tokens on the
+    /// primary cannot pin sibling retries at the 100 ms floor.
     BackoffQuiet,
     /// The worker is leaving: end the task.
     Shutdown,
@@ -199,10 +202,15 @@ enum Round {
 enum KvTransportOutcome {
     /// Worker is shutting down while confirming primary reachability.
     Shutdown,
-    /// Primary inference channel was confirmed reachable by `get_loads()` (not
-    /// necessarily healthy): failure is isolated to the sibling KV-event socket.
-    SiblingOnly,
-    /// Worker-wide liveness was notified or primary reachability was inconclusive.
+    /// Back off without primary contact wakes (`Round::BackoffQuiet`): either
+    /// `get_loads()` confirmed the primary is reachable, or it returned an
+    /// inconclusive status while the worker has no transport failure pending
+    /// and is not `Unreachable`.
+    Quiet,
+    /// Back off with primary contact wakes (`Round::Backoff`): worker-wide
+    /// liveness was notified, primary confirmation timed out, or primary
+    /// confirmation was inconclusive while a transport failure is pending or
+    /// the worker is `Unreachable`.
     Other,
 }
 
@@ -564,7 +572,7 @@ impl Rounds {
                 .await
                 {
                     KvTransportOutcome::Shutdown => return Round::Shutdown,
-                    KvTransportOutcome::SiblingOnly => Round::BackoffQuiet,
+                    KvTransportOutcome::Quiet => Round::BackoffQuiet,
                     KvTransportOutcome::Other => Round::Backoff,
                 };
                 warn!(
@@ -672,7 +680,7 @@ impl Rounds {
                 .await
                 {
                     KvTransportOutcome::Shutdown => return Round::Shutdown,
-                    KvTransportOutcome::SiblingOnly => Round::BackoffQuiet,
+                    KvTransportOutcome::Quiet => Round::BackoffQuiet,
                     KvTransportOutcome::Other => Round::Backoff,
                 };
                 warn!(
@@ -743,7 +751,7 @@ impl Rounds {
                 .await
                 {
                     KvTransportOutcome::Shutdown => return Round::Shutdown,
-                    KvTransportOutcome::SiblingOnly => Round::BackoffQuiet,
+                    KvTransportOutcome::Quiet => Round::BackoffQuiet,
                     KvTransportOutcome::Other => Round::Backoff,
                 };
                 warn!(
@@ -803,22 +811,24 @@ impl Rounds {
     ///   is reachable: record contact via `on_contact` (clearing any stale
     ///   unreachable veto and signalling `WorkerSignal::Connected` for demoted
     ///   workers so the health manager schedules an immediate probe) and return
-    ///   `SiblingOnly` so reconnect uses `BackoffQuiet` without blocking on the
+    ///   `Quiet` so reconnect uses `BackoffQuiet` without blocking on the
     ///   stall window.
     /// - `PrimaryStatusKind::TransportFailure` (connect/dial failure,
-    ///   keep-alive timeout, connection-level HTTP/2 fault such as GOAWAY, or a
-    ///   sourceless wire connection-code status such as an L7 proxy's
-    ///   `Unavailable`) confirms the primary is down too: call
+    ///   keep-alive timeout, or connection-level HTTP/2 fault such as GOAWAY or
+    ///   socket I/O close) confirms the primary is down too: call
     ///   `on_contact_failed` at once so liveness vetoes on its normal stall
     ///   threshold, and return `Other` so renewed contact shortens retry.
     /// - `PrimaryStatusKind::Inconclusive` (such as a single-stream
-    ///   `RST_STREAM(ENHANCE_YOUR_CALM)` pushback, an application-level
+    ///   `RST_STREAM(ENHANCE_YOUR_CALM)` pushback, a sourceless application
+    ///   error like TokenSpeed's missing load-page geometry `Unavailable` or
     ///   `Internal`, a local send-policy refusal, or a decode failure) leaves
-    ///   worker liveness unchanged, returning `SiblingOnly` (quiet exponential
-    ///   backoff) when no transport failure is pending so streaming inference
-    ///   tokens do not defeat backoff, and `Other` while a transport failure is
-    ///   already pending. A timeout leaves liveness unchanged and returns
-    ///   `Other`.
+    ///   worker liveness unchanged, returning `Quiet` (quiet exponential
+    ///   backoff) when no transport failure is pending and the worker is not
+    ///   `Unreachable` so streaming inference tokens do not defeat backoff, and
+    ///   `Other` while a transport failure is pending or the worker is
+    ///   `Unreachable` (including after a stale-record veto) so renewed contact
+    ///   still wakes recovery promptly. A timeout leaves liveness unchanged and
+    ///   returns `Other`.
     async fn maybe_report_kv_transport_failure(
         worker: &Arc<dyn Worker>,
         backend_client: &dyn EngineConnection,
@@ -840,12 +850,12 @@ impl Rounds {
         match probe {
             Ok(Ok(_)) => {
                 liveness::on_contact(worker);
-                KvTransportOutcome::SiblingOnly
+                KvTransportOutcome::Quiet
             }
             Ok(Err(status)) => match backend_client.classify_primary_error(&status) {
                 PrimaryStatusKind::ServerReply => {
                     liveness::on_contact(worker);
-                    KvTransportOutcome::SiblingOnly
+                    KvTransportOutcome::Quiet
                 }
                 PrimaryStatusKind::TransportFailure => {
                     liveness::on_contact_failed(worker, what);
@@ -861,10 +871,10 @@ impl Rounds {
                     let pending_failure = worker
                         .runtime_state()
                         .is_some_and(|state| state.transport_failure_pending());
-                    if pending_failure {
+                    if pending_failure || worker.stall_reason() == Some(StallReason::Unreachable) {
                         KvTransportOutcome::Other
                     } else {
-                        KvTransportOutcome::SiblingOnly
+                        KvTransportOutcome::Quiet
                     }
                 }
             },
@@ -3050,6 +3060,40 @@ mod tests {
                 "inconclusive primary reply must not taint a healthy worker"
             );
         }
+
+        // After a stale-record veto (`StallReason::Unreachable` with
+        // `transport_failure_pending() == false`), an inconclusive primary
+        // reply must still return `Round::Backoff` (NOT `BackoffQuiet`) so
+        // renewed contact wakes recovery immediately instead of waiting up to
+        // 5 s.
+        worker
+            .runtime_state()
+            .expect("runtime state")
+            .set_stall(Some(StallReason::Unreachable));
+        assert!(
+            !worker
+                .runtime_state()
+                .expect("runtime state")
+                .transport_failure_pending(),
+            "stale-record veto has no transport_failure_pending flag"
+        );
+        for wake_mode in [PrimaryMode::AppInternal, PrimaryMode::StreamPushback] {
+            mode.store(wake_mode as u8, Ordering::Relaxed);
+            let round = Rounds::subscription_round(&sub, &mut backoff, &mut rx).await;
+            assert!(
+                matches!(round, Round::Backoff),
+                "stale-record Unreachable worker must keep wake-on-contact Backoff on inconclusive reply"
+            );
+            assert_eq!(
+                worker.stall_reason(),
+                Some(StallReason::Unreachable),
+                "inconclusive reply must leave stale-record Unreachable veto intact"
+            );
+        }
+        worker
+            .runtime_state()
+            .expect("runtime state")
+            .set_stall(None);
 
         // Also confirm Unimplemented on a fresh Ready worker returns BackoffQuiet
         // and leaves a wake permit that subscribe_with_deadline drains.

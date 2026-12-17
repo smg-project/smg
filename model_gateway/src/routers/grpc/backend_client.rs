@@ -2256,19 +2256,20 @@ mod tests {
                 before + 2,
                 "prepare_kv_events_channel({runtime:?}) must open a second TCP connection before subscribing"
             );
-            // Primary error classification combines the gRPC error source chain
-            // with liveness connection codes: server Unimplemented is a
-            // ServerReply; sourceless wire Unavailable (e.g. L7 proxy / crashed
-            // engine) and connection-level transport faults (keep-alive
-            // timeout, GOAWAY) are TransportFailure; sourceless application
-            // Internal (e.g. TokenSpeed) is Inconclusive.
+            // Primary error classification inspects the gRPC error source chain:
+            // server Unimplemented is a ServerReply; connection-level transport
+            // faults (keep-alive timeout, GOAWAY) are TransportFailure;
+            // sourceless application statuses (such as TokenSpeed's Unavailable
+            // for missing load-page geometry or Internal) stay Inconclusive.
             assert_eq!(
                 conn.classify_primary_error(&tonic::Status::unimplemented("no GetLoads")),
                 PrimaryStatusKind::ServerReply
             );
             assert_eq!(
-                conn.classify_primary_error(&tonic::Status::unavailable("proxy upstream closed")),
-                PrimaryStatusKind::TransportFailure
+                conn.classify_primary_error(&tonic::Status::unavailable(
+                    "KV page geometry is unavailable"
+                )),
+                PrimaryStatusKind::Inconclusive
             );
             assert_eq!(
                 conn.classify_primary_error(&tonic::Status::internal("application error")),

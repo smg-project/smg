@@ -232,7 +232,11 @@ pub async fn connect_channel_with(
 /// The gateway's liveness asks a different question of the ends of its
 /// polls and streams, whether the peer is reachable for work, and answers
 /// it from the code alone (`worker::health::liveness::is_connection_code` in the
-/// gateway crate); the two are not interchangeable.
+/// gateway crate); the two are not interchangeable. The one exception is
+/// isolated-KV primary confirmation (`PrimaryStatusKind::from_status`), which
+/// relies on [`classify_rpc_error`] and leaves sourceless wire `Unavailable`
+/// inconclusive so engine application errors do not veto a working primary
+/// inference connection.
 pub fn is_transport_failure(status: &tonic::Status) -> bool {
     sources(status).any(|error| error.is::<h2::Error>())
 }

@@ -728,7 +728,13 @@ pub fn ms_at(at: Instant) -> u64 {
 /// code cannot tell those apart. The two are not interchangeable: an
 /// `Unavailable` the worker answered with is a connection code here and no
 /// transport failure there; an `Internal` made of a protocol fault is a
-/// transport failure there and no connection code here.
+/// transport failure there and no connection code here. The one exception is
+/// isolated-KV primary confirmation
+/// ([`crate::connection::engine::PrimaryStatusKind::from_status`]), which
+/// leaves sourceless wire `Unavailable` inconclusive so an engine application
+/// error (such as missing load-page geometry) does not veto a working primary
+/// inference connection, while still vetoing on connection-level transport
+/// faults.
 pub fn is_connection_code(code: tonic::Code) -> bool {
     matches!(
         code,

@@ -27,7 +27,6 @@ use tokio::sync::OnceCell;
 use crate::{
     common_proto::KvEventBatch,
     connection::{backend_tls::PoolTlsPolicyGuard, http_client::STALE_POOL_TLS_POLICY},
-    health::liveness,
     worker::{
         EngineDial, GrpcSendPolicy, ProfileOptions, RuntimeType, WorkerLoadResponse, WorkerType,
     },
@@ -164,29 +163,32 @@ pub enum PrimaryStatusKind {
     /// client-side transport error source).
     ServerReply,
     /// The primary path itself is unreachable (connect/dial failure, keep-alive
-    /// timeout, connection-level HTTP/2 fault such as GOAWAY or I/O close, or a
-    /// sourceless wire connection-code status such as an L7 proxy's
-    /// `Unavailable`).
+    /// timeout, or connection-level HTTP/2 fault such as GOAWAY or I/O close).
     TransportFailure,
-    /// Neither a proven `Unimplemented` server reply nor a primary outage (for
-    /// example a single-stream `RST_STREAM` pushback, an engine application
-    /// `Internal` error, a local send-policy refusal, or a protobuf decode
-    /// failure); leave worker liveness unchanged.
+    /// Neither a proven `Unimplemented` server reply nor a primary transport
+    /// outage (for example a single-stream `RST_STREAM` pushback, a sourceless
+    /// engine application status such as TokenSpeed's `Unavailable` for missing
+    /// load-page geometry or `Internal`, a local send-policy refusal, or a
+    /// protobuf decode failure); leave worker liveness unchanged.
     Inconclusive,
 }
 
 impl PrimaryStatusKind {
     /// Map a failed primary `get_loads` status and its transport-layer
     /// provenance into a single liveness verdict.
+    ///
+    /// Unlike [`crate::health::liveness::is_connection_code`], isolated-KV
+    /// primary confirmation treats sourceless wire statuses other than
+    /// `Unimplemented` as `Inconclusive` so an engine application `Unavailable`
+    /// (such as TokenSpeed's missing load-page geometry) cannot veto a working
+    /// inference connection; connection-level transport faults still classify
+    /// as `TransportFailure`.
     pub fn from_status(status: &tonic::Status, origin: PrimaryErrorOrigin) -> Self {
         match origin {
             PrimaryErrorOrigin::TransportFailure => Self::TransportFailure,
             PrimaryErrorOrigin::Inconclusive => Self::Inconclusive,
             PrimaryErrorOrigin::WireStatus if status.code() == tonic::Code::Unimplemented => {
                 Self::ServerReply
-            }
-            PrimaryErrorOrigin::WireStatus if liveness::is_connection_code(status.code()) => {
-                Self::TransportFailure
             }
             PrimaryErrorOrigin::WireStatus => Self::Inconclusive,
         }
