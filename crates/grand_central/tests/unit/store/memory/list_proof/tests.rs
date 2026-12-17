@@ -53,7 +53,7 @@ fn a_store_that_took_no_lead_holds_no_watch_and_its_first_take_still_starts_the_
     assert_eq!(read(&store, now), [false; 3]);
     store.lead_opened(now);
     assert_eq!(read(&store, now), [false; 3]);
-    store.lead_taken();
+    store.lead_taken(1, true);
     assert!(store.list_unproven(now));
 }
 
@@ -62,7 +62,7 @@ fn a_store_that_took_no_lead_holds_no_watch_and_its_first_take_still_starts_the_
 fn a_first_take_over_no_row_starts_the_list_unproven_until_the_bound_from_its_opening() {
     let store = MemoryStore::new();
     let taken = Instant::now();
-    store.lead_taken();
+    store.lead_taken(1, true);
     let opened = taken + 10 * SECOND;
     store.lead_opened(opened);
     let last = opened + UNPROVEN_FOR - MICRO;
@@ -78,7 +78,7 @@ fn a_first_take_over_no_row_starts_the_list_unproven_until_the_bound_from_its_op
 fn a_take_whose_lead_has_not_opened_bears_the_word_with_no_bound() {
     let store = MemoryStore::new();
     let taken = Instant::now();
-    store.lead_taken();
+    store.lead_taken(1, true);
     let far = taken + 1_000 * UNPROVEN_FOR;
     assert_eq!(read(&store, far), [true, false, true]);
     assert_eq!(read(&store, far), [true; 3]);
@@ -88,7 +88,7 @@ fn a_take_whose_lead_has_not_opened_bears_the_word_with_no_bound() {
     assert_eq!(read(&store, opened + UNPROVEN_FOR), [false; 3]);
 
     let proven = MemoryStore::new();
-    proven.lead_taken();
+    proven.lead_taken(1, true);
     assert!(proven.list_owes_a_look());
     proven.list_proven();
     proven.lead_opened(taken);
@@ -104,7 +104,7 @@ fn a_take_over_a_row_leaves_the_list_proven() {
     let row = standby.row(id).expect("the row the case registered");
     assert_eq!(row.status, WorkerStatus::Pending);
     let taken = Instant::now();
-    standby.lead_taken();
+    standby.lead_taken(1, true);
     assert_eq!(read(&standby, taken), [false; 3]);
     standby.lead_opened(taken);
     assert_eq!(read(&standby, taken), [false; 3]);
@@ -115,19 +115,19 @@ fn a_take_over_a_row_leaves_the_list_proven() {
 fn a_later_take_and_a_later_opening_keep_the_word_and_its_first_bound() {
     let store = MemoryStore::new();
     let opened = Instant::now();
-    store.lead_taken();
+    store.lead_taken(1, true);
     store.lead_opened(opened);
     assert!(store.holds_watch(opened));
-    store.lead_taken();
+    store.lead_taken(1, true);
     store.lead_opened(opened + SECOND);
     assert_eq!(read(&store, opened + SECOND), [true; 3]);
     store.upsert(member("http://w0:8000"));
-    store.lead_taken();
+    store.lead_taken(1, true);
     store.lead_opened(opened + 2 * SECOND);
     assert_eq!(read(&store, opened + UNPROVEN_FOR - MICRO), [true; 3]);
     assert_eq!(read(&store, opened + UNPROVEN_FOR), [false; 3]);
     store.list_proven();
-    store.lead_taken();
+    store.lead_taken(1, true);
     store.lead_opened(opened + 3 * SECOND);
     assert_eq!(read(&store, opened + 3 * SECOND), [false; 3]);
 }
@@ -138,7 +138,7 @@ fn an_unproven_word_owes_a_look_until_one_turns_it_and_past_its_bound_too() {
     let store = MemoryStore::new();
     assert!(!store.list_owes_a_look(), "no take yet");
     let opened = Instant::now();
-    store.lead_taken();
+    store.lead_taken(1, true);
     assert!(store.list_owes_a_look(), "ahead of the opening");
     store.lead_opened(opened);
     assert!(store.list_owes_a_look());
@@ -148,7 +148,7 @@ fn an_unproven_word_owes_a_look_until_one_turns_it_and_past_its_bound_too() {
     assert!(!store.list_owes_a_look());
     let standby = MemoryStore::new();
     standby.upsert(member("http://w0:8000"));
-    standby.lead_taken();
+    standby.lead_taken(1, true);
     assert!(!standby.list_owes_a_look());
 }
 
@@ -158,7 +158,7 @@ fn an_unproven_word_owes_a_look_until_one_turns_it_and_past_its_bound_too() {
 fn the_first_held_watch_turns_the_word_and_the_leader_decides_nothing_until_it_is_proven() {
     let store = MemoryStore::new();
     let opened = Instant::now();
-    store.lead_taken();
+    store.lead_taken(1, true);
     store.lead_opened(opened);
     assert!(!store.decides_nothing(opened));
     assert!(store.holds_watch(opened + SECOND));
@@ -190,4 +190,31 @@ fn the_rows_read_proven_where_one_stands_and_none_is_pending() {
     store.upsert(member("http://w2:8000"));
     assert_eq!(store.list_proof(), None);
     assert!(store.epoch() > turned);
+}
+
+#[test]
+fn an_unsynced_take_leaves_existing_rows_unproven_and_unprovable_before_opening() {
+    let standby = MemoryStore::new();
+    let id = standby.upsert(member("http://w0:8000")).id();
+    told(&standby, id, WorkerStatus::Ready);
+    let taken = Instant::now();
+    standby.lead_taken(2, false);
+    assert_eq!(standby.list_proof(), None, "unopened lead cannot prove");
+    assert_eq!(read(&standby, taken), [true, false, true]);
+    let opened = taken + 5 * SECOND;
+    standby.lead_opened(opened);
+    assert_eq!(standby.list_proof(), Some(standby.epoch()));
+    assert_eq!(read(&standby, opened + UNPROVEN_FOR - MICRO), [true; 3]);
+    assert_eq!(read(&standby, opened + UNPROVEN_FOR), [false; 3]);
+
+    // An unsynced takeover after a proven lead turns the list unproven again.
+    standby.list_proven();
+    assert_eq!(read(&standby, opened), [false; 3]);
+    standby.lead_taken(4, false);
+    assert_eq!(standby.list_proof(), None);
+    assert_eq!(read(&standby, opened), [true, false, true]);
+    let reopened = opened + 10 * SECOND;
+    standby.lead_opened(reopened);
+    assert_eq!(read(&standby, reopened + UNPROVEN_FOR - MICRO), [true; 3]);
+    assert_eq!(read(&standby, reopened + UNPROVEN_FOR), [false; 3]);
 }

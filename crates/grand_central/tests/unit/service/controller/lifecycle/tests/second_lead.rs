@@ -31,7 +31,7 @@ fn replica() -> (Arc<MemoryStore>, Arc<Objects<Members>>) {
 
 /// Takes the lead under `term` through the election's take.
 fn leads(store: &MemoryStore, term: u64) {
-    assert!(taken(store, term), "the log follows no term yet");
+    assert!(taken(store, term, true), "the log follows no term yet");
 }
 
 /// Whether the breaker of `worker`'s object lets a request pass.

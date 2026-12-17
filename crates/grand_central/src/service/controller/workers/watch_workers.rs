@@ -283,11 +283,20 @@ impl Feed {
                     if seen.replace(epoch) != Some(epoch) {
                         timer.reset();
                     }
+                } else {
+                    seen = None;
+                    looks = Looks::default();
                 }
                 tokio::select! {
                     biased;
                     _ = timer.tick(), if unproven => looks.look(&store, now()),
-                    word = role.changed(), if told => told = word.is_ok(),
+                    word = role.changed(), if told => {
+                        told = word.is_ok();
+                        if told && role.borrow().is_none() {
+                            seen = None;
+                            looks = Looks::default();
+                        }
+                    }
                     () = landed.notified() => {
                         moved.send_replace(());
                     }

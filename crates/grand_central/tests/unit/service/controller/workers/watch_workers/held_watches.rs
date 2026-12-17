@@ -321,7 +321,7 @@ async fn a_standby_that_takes_the_lead_over_its_leaders_rows_holds_no_watch() {
     );
     // The election's report tells the store a take ahead of its term.
     let taken = clock();
-    standby.store.lead_taken();
+    standby.store.lead_taken(2, true);
     standby.store.set_term(2);
     standby.lag.forget();
     standby.role.send_replace(Some(2));
@@ -353,6 +353,54 @@ async fn a_standby_that_takes_the_lead_over_its_leaders_rows_holds_no_watch() {
         "{word:?}"
     );
     assert!(!standby.store.list_unproven(taken) && !standby.store.decides_nothing(taken));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unsynced_standby_holds_a_resumed_watch_over_its_rows_until_settled() {
+    let leader = leader();
+    let id = leader.register(0, 1, "model-a");
+    stand(&leader.objects, &leader.store, id, WorkerStatus::Ready);
+    let mut standby = standby();
+    standby.follows(&leader);
+    assert_eq!(
+        standby.elector.tick(Instant::now()).expect("a tick"),
+        TickOutcome::Acquired { term: 2 }
+    );
+    standby.store.lead_taken(2, false);
+    standby.store.set_term(2);
+    standby.store.lead_opened(clock());
+    standby.lag.forget();
+    standby.role.send_replace(Some(2));
+    let source = Source {
+        store: Arc::clone(&standby.store),
+        objects: Arc::clone(&standby.objects),
+        feed: standby.feed.clone(),
+        fence: standby.elector.fence(),
+        role: standby.role.subscribe(),
+        term: Some(2),
+        follows: Arc::clone(&standby.sync),
+    };
+    let lost = Position {
+        seq: standby.feed.log.head().seq + 5,
+        term: 2,
+    };
+    let mut stream = open(
+        source,
+        &standby.readers,
+        &told("gateway-a"),
+        Start::After(lost),
+        Vec::new(),
+    )
+    .expect("a seat for the watch");
+    parks(&mut stream, Waker::noop());
+    assert!(standby.store.decides_nothing(clock()));
+    time::sleep(SETTLE + LOOK + QUARTER).await;
+    let word = next(&mut stream).await;
+    assert!(
+        matches!(word.event, Some(Event::SnapshotRequired(_))),
+        "{word:?}"
+    );
+    assert!(!standby.store.decides_nothing(clock()));
 }
 
 /// A membership or status change resets the settle time, as does a look without proof.

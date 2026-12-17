@@ -158,6 +158,7 @@ This table says what each section of this page means for such a gateway:
   [What to alert on](watch-it.md#what-to-alert-on) covers a standby that stays at 0.
 - [Run more than one controller](run-as-a-service.md#6-run-more-than-one-controller) has the setup.
 - Such a standby keeps the worker list and each worker's status: its list counts as proven at once, and a worker that a `RegisterWorker` call registered stays.
+- A standby that was not synced at its take starts with an unproven list, as an empty one does.
 - When both replicas support rate-limit copies, the standby keeps the spending it last received for each limit.
   A charge or refund after that sample can be lost.
 - A standby that copied nothing takes over with no worker, as a restarted controller does.

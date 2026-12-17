@@ -163,7 +163,7 @@ async fn a_pair_whose_decode_is_still_to_register_is_answered_busy_under_an_unpr
     // Take leadership with no rows so the worker list starts unproven.
     let prefill_alone = || {
         let journaled = journaled_at(&LeasePlace::Process, 0, 1);
-        journaled.0.lead_taken();
+        journaled.0.lead_taken(1, true);
         journaled.0.lead_opened(Instant::now());
         let spec = pair_plan(&StageRegistry::builtin(), "random");
         let bed = bed_over(journaled, Some(spec), true, (1, 8), []);

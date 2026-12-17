@@ -10,11 +10,14 @@ use std::{
 
 use super::{
     lag::{standby_reading_stream, take},
-    stream::{heartbeat, nobody, resync, standing_by, worded, Bed, FIVE},
+    stream::{heartbeat, nobody, resync, standing_by, standing_by_over, worded, Bed, FIVE},
     takes::take_of,
     *,
 };
-use crate::service::{controller::replication::MESSAGE_BYTES, elector::MemoryLease};
+use crate::service::{
+    controller::replication::{election::taken, MESSAGE_BYTES},
+    elector::MemoryLease,
+};
 
 #[derive(Clone, Copy, Debug)]
 enum End {
@@ -627,6 +630,80 @@ async fn a_standby_inside_a_restore_waits_two_renew_periods_more_for_a_silent_le
     };
     let (ended, ()) = tokio::join!(standby.stream(&named, &applied), script);
     assert_eq!(ended.next, Next::Wait);
+}
+
+/// Taking over synced over a leader's row proves the list; halting on an unread event leaves it unproven.
+#[tokio::test]
+async fn a_standby_halted_on_an_unread_event_takes_the_lead_with_an_unproven_list() {
+    for unread in [false, true] {
+        let mut bed = Bed::new().await;
+        let (_elector, standing, standby, (store, _log)) = standing_by_over(&bed, 3 * FIVE);
+        let lag = standby.lag.lag();
+        let leader = led();
+        let id = leader.0.upsert(facts("http://w0:8000", 1)).id();
+        follow(&standby.follower, &leader.1, lag.origin);
+        assert!(store.snapshot().lists(id));
+        let place = standby.follower.place();
+
+        let lease = MemoryLease::new();
+        let holds = bed.holds("leader-1", 1);
+        let settings = ElectionSettings::default();
+        let mut a =
+            Elector::new(Box::new(lease.clone()), &holds.holder, settings).expect("valid settings");
+        let (mut b, saw) = standby_reading_stream(&lease, lag);
+        a.lead_at(saw);
+        standing.send_replace(holds);
+        let named = standby.shared.leader_elsewhere();
+        let (term, held) = take_of(&lease);
+        lag.tell(Some((&held, term)));
+        let applied = AtomicBool::new(false);
+        let script = async {
+            let mut opened = bed.opened().await;
+            assert!(matches!(opened.frame().await, Some(Frame::Hello(_))));
+            let mut turns = lag.turns();
+            let frame = proto::ReplicationBatch {
+                acquired_by: held.holder,
+                acquired_at_micros: held.stamp,
+                acquired_term: term,
+                ..heartbeat(place)
+            };
+            opened.says(frame.clone()).await;
+            timeout(FIVE, turns.changed())
+                .await
+                .expect("heartbeat")
+                .expect("live lag");
+            assert!(lag.synced(lag.origin));
+            let tick = b.tick(saw).expect("a look");
+            assert!(matches!(tick, TickOutcome::Following { term: 1, .. }));
+            if unread {
+                opened
+                    .says(proto::ReplicationBatch {
+                        events: vec![proto::ReplicationEvent::default()],
+                        ..frame
+                    })
+                    .await;
+                timeout(FIVE, turns.changed())
+                    .await
+                    .expect("the unread event ends sync")
+                    .expect("live lag");
+            }
+            let wait = if unread {
+                settings.duration + 2 * settings.renew_period
+            } else {
+                settings.duration
+            };
+            let took = b
+                .tick_taking(saw + wait, |term, synced| taken(&store, term, synced))
+                .expect("the take");
+            assert_eq!(took, TickOutcome::Acquired { term: 2 });
+            let at = Instant::now();
+            assert_eq!(store.list_unproven(at), unread, "unread: {unread}");
+            assert_eq!(store.holds_watch(at), unread, "unread: {unread}");
+            assert_eq!(store.decides_nothing(at), unread, "unread: {unread}");
+        };
+        let (ended, ()) = tokio::join!(standby.stream(&named, &applied), script);
+        assert_eq!(ended.next, Next::Wait);
+    }
 }
 
 #[test]

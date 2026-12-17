@@ -648,7 +648,8 @@ fn run_loop(
         // Schedule renewals from the step's start to preserve the fence margin.
         // A step that takes a full period or more leaves no scheduled delay.
         let began = Instant::now();
-        let ticked = elector.tick_with_readiness(began, ready, |term| taken(store, term));
+        let ticked =
+            elector.tick_with_readiness(began, ready, |term, synced| taken(store, term, synced));
         // Before naming a holder, count our own term and every record read, even
         // if the step later failed. A restored file or replaced Lease can lose history.
         seen.term = seen.term.max(elector.highest_term());
@@ -855,8 +856,8 @@ enum Streak {
 /// rise too, so no ticket asked under the new term is let go; a decision of an older term
 /// files none after it.
 /// Return false if the log already followed this term or higher.
-pub(crate) fn taken(store: &MemoryStore, term: u64) -> bool {
-    store.lead_taken();
+pub(crate) fn taken(store: &MemoryStore, term: u64, synced: bool) -> bool {
+    store.lead_taken(term, synced);
     store.with_snapshot(|world| world.front().lead_taken(term << LeaseId::MINTED_UNDER));
     store.set_term(term);
     store.followed().is_none()

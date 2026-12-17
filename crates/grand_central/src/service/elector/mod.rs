@@ -823,17 +823,18 @@ impl Elector {
     /// but the fence expires independently. A failed lease read withdraws standby
     /// sync until the take can be confirmed again.
     pub fn tick(&mut self, now: Instant) -> Result<TickOutcome, ElectError> {
-        self.tick_taking(now, |_| true)
+        self.tick_taking(now, |_, _| true)
     }
 
-    /// Like [`Elector::tick`]. After a take lands, `taken` must report whether the store
-    /// log started the term. The fence publishes the term only after `taken` returns.
-    /// On false the lease stays held but neither acquisition nor renewal opens a window,
-    /// and the `at_take` step is skipped.
+    /// Like [`Elector::tick`]. After a take lands, `taken` receives the term and whether
+    /// this replica's standby was synced (true when not taking over from another replica),
+    /// and must report whether the store log started the term. The fence publishes the term
+    /// only after `taken` returns. On false the lease stays held but neither acquisition nor
+    /// renewal opens a window, and the `at_take` step is skipped.
     pub(crate) fn tick_taking(
         &mut self,
         now: Instant,
-        taken: impl FnOnce(u64) -> bool,
+        taken: impl FnOnce(u64, bool) -> bool,
     ) -> Result<TickOutcome, ElectError> {
         self.tick_with_readiness(now, true, taken)
     }
@@ -842,7 +843,7 @@ impl Elector {
         &mut self,
         now: Instant,
         ready: bool,
-        taken: impl FnOnce(u64) -> bool,
+        taken: impl FnOnce(u64, bool) -> bool,
     ) -> Result<TickOutcome, ElectError> {
         self.clock_wait = None;
         self.step_at(now);
@@ -1298,7 +1299,7 @@ impl Elector {
         now: Instant,
         seen: Instant,
         ready: bool,
-        taken: impl FnOnce(u64) -> bool,
+        taken: impl FnOnce(u64, bool) -> bool,
     ) -> Result<TickOutcome, ElectError> {
         self.waits_out_of_sync = false;
         let landed = self.observed.as_ref().is_some_and(|seen| seen.pending);
@@ -1472,7 +1473,7 @@ impl Elector {
                 // Record ownership first so we can release if `taken` unwinds.
                 let take = record.take();
                 self.held = Some(record);
-                self.started = taken(term);
+                self.started = taken(term, self.took_over != Some(false));
                 if self.started {
                     self.stamp(term, take, now);
                     if let Some(step) = &self.at_take {

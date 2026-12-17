@@ -21,7 +21,7 @@ fn taken() -> (Elector, TickOutcome) {
 /// The report of `taker`'s `tick` over `store`, as the loop makes it.
 fn reported(taker: &Elector, tick: &TickOutcome, store: &MemoryStore) {
     if let TickOutcome::Acquired { term } = tick {
-        super::super::taken(store, *term);
+        super::super::taken(store, *term, taker.took_over() != Some(false));
     }
     super::super::report(
         taker,
@@ -85,7 +85,9 @@ fn a_list_is_unproven_for_its_whole_bound_from_where_the_lead_opens() {
     let bound = MemoryStore::UNPROVEN_FOR;
     let took = Instant::now();
     let tick = taker
-        .tick_taking(took, |term| super::super::taken(&store, term))
+        .tick_taking(took, |term, synced| {
+            super::super::taken(&store, term, synced)
+        })
         .expect("the take");
     assert_eq!(tick, TickOutcome::Acquired { term: 1 });
     super::super::report(
@@ -172,7 +174,9 @@ fn a_take_that_opens_no_lead_keeps_the_list_unproven_with_no_bound() {
             .checked_sub(slow)
             .expect("the clock is past its first second");
         let tick = taker
-            .tick_taking(began, |term| super::super::taken(&store, term))
+            .tick_taking(began, |term, synced| {
+                super::super::taken(&store, term, synced)
+            })
             .expect("a step");
         let made = if step == 0 {
             TickOutcome::Acquired { term: 2 }
@@ -217,4 +221,58 @@ fn a_take_that_opens_no_lead_keeps_the_list_unproven_with_no_bound() {
     assert!(leading && taker.fence().leader_term(after).is_some());
     assert!(store.list_unproven(before + bound - MICRO));
     assert!(!store.list_unproven(after + bound));
+}
+
+#[test]
+fn an_unsynced_standby_starts_unproven_over_a_row_and_a_synced_one_starts_proven() {
+    let settings = ElectionSettings::default();
+    let t0 = Instant::now() + Duration::from_secs(3_600);
+    for (unsynced, expected_unproven) in [(Some(false), false), (Some(true), true), (None, true)] {
+        let lease = MemoryLease::new();
+        let mut leader =
+            Elector::new(Box::new(lease.clone()), "a@127.0.0.1:1", settings).expect("settings");
+        assert_eq!(
+            leader.tick(t0).expect("leader takes"),
+            TickOutcome::Acquired { term: 1 }
+        );
+        let opened = t0 + settings.renew_deadline;
+        assert_eq!(
+            leader.tick(opened).expect("leader opens"),
+            TickOutcome::Renewed { term: 1 }
+        );
+        assert!(leader.release().expect("leader releases"));
+        let mut standby =
+            Elector::new(Box::new(lease.clone()), "b@127.0.0.1:2", settings).expect("settings");
+        standby.unsynced_at(move |_| unsynced);
+        let store = MemoryStore::new();
+        store.upsert(WorkerFacts {
+            key: "http://w0:8000".to_owned(),
+            engine: "http://w0:8000".to_owned(),
+            incarnation: 1,
+            models: vec!["model-a".to_owned()],
+            dp_size: 1,
+            ..WorkerFacts::default()
+        });
+        let saw = opened + settings.renew_period;
+        let first = standby
+            .tick_taking(saw, |term, synced| {
+                super::super::taken(&store, term, synced)
+            })
+            .expect("first look");
+        let tick = if matches!(first, TickOutcome::Acquired { .. }) {
+            first
+        } else {
+            standby
+                .tick_taking(saw + 2 * settings.renew_period, |term, synced| {
+                    super::super::taken(&store, term, synced)
+                })
+                .expect("standby takes")
+        };
+        assert_eq!(tick, TickOutcome::Acquired { term: 2 });
+        assert_eq!(
+            store.list_unproven(Instant::now()),
+            expected_unproven,
+            "unsynced: {unsynced:?}"
+        );
+    }
 }

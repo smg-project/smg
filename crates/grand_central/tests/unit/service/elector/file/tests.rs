@@ -92,7 +92,7 @@ fn a_take_requires_directory_sync_until_its_term_is_durable() -> Result<(), Elec
         candidate.step_down(Some(159), now)?;
         let fail = || Err(io::Error::other("directory sync failed after rename"));
         AT_SYNC.set(Some((fail_at, Box::new(fail))));
-        let failed = candidate.tick_taking(now, |_| panic!("the store started before sync"));
+        let failed = candidate.tick_taking(now, |_, _| panic!("the store started before sync"));
         assert!(matches!(failed, Err(ElectError::Io { .. })), "{failed:?}");
         assert_eq!(candidate.fence().term(), 0);
         assert!(!candidate.is_holder());
@@ -245,7 +245,7 @@ fn a_conflicting_record_during_either_write_cannot_open_the_fence() -> Result<()
         let newer = serde_json::to_vec(&LeaseRecord::term_only(42)).expect("a term");
         AT_SYNC.set(Some((at, Box::new(move || fs::write(path, newer)))));
         let now = start + 4 * S;
-        let step = candidate.tick_taking(now, |_| panic!("the store started after a conflict"));
+        let step = candidate.tick_taking(now, |_, _| panic!("the store started after a conflict"));
         assert!(!dir.path().join("lease.tmp").exists(), "{other} at {at}");
         assert!(!candidate.is_holder());
         assert_eq!(candidate.fence().leader_term(now), None);
@@ -317,7 +317,8 @@ fn a_conflicting_save_always_waits_out_the_previous_leader() -> Result<(), Elect
             }
             epoch + Duration::from_secs(100)
         })?;
-        let failed = candidate.tick_taking(now, |_| panic!("a conflicting take started the log"));
+        let failed =
+            candidate.tick_taking(now, |_, _| panic!("a conflicting take started the log"));
         assert!(matches!(failed, Err(ElectError::Io { .. })), "{failed:?}");
         let retry = now + settings.renew_period;
         assert_eq!(
@@ -380,7 +381,8 @@ fn a_local_term_file_error_cannot_keep_a_standby_from_taking_over() -> Result<()
             } else {
                 fs::create_dir(&fault).expect("block access for one replica");
             }
-            let failed = faulty.tick_taking(now, |_| panic!("an unverified take started the log"));
+            let failed =
+                faulty.tick_taking(now, |_, _| panic!("an unverified take started the log"));
             if blocked != "directory sync" {
                 fs::remove_dir(&fault).expect("restore access for the standby");
             }

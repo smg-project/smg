@@ -78,12 +78,12 @@ fn a_followed_list_is_proven_at_the_take_whatever_an_earlier_lead_held() {
     for (how, word) in table {
         for opened in [true, false] {
             let standby = MemoryStore::new();
-            standby.lead_taken();
+            standby.lead_taken(1, true);
             if opened {
                 standby.lead_opened(first);
             }
             follows(&standby, how);
-            standby.lead_taken();
+            standby.lead_taken(2, true);
             standby.lead_opened(taken);
             found.push((how, opened, read(&standby, taken)));
             expected.push((how, opened, word));
@@ -234,7 +234,7 @@ fn a_followed_event_proves_the_list_only_where_the_replica_then_stands_in_its_le
         });
         let standby = Arc::new(MemoryStore::journaled(Arc::clone(&journal) as _));
         let take = |term| {
-            standby.lead_taken();
+            standby.lead_taken(term, true);
             standby.set_term(term);
         };
         take(1);
@@ -277,4 +277,41 @@ fn a_followed_event_proves_the_list_only_where_the_replica_then_stands_in_its_le
         expected.push((steps, word));
     }
     assert_eq!(found, expected);
+}
+
+#[test]
+fn an_overtaken_follow_cannot_prove_an_unsynced_takeover_while_a_later_leader_can() {
+    let leader = MemoryStore::new();
+    let change = leader.upsert(member("http://w0:8000"));
+    let (epoch, row) = (MemoryStore::epoch(&leader), leader.row(change.id()));
+    let log = Arc::new(Log::new(16));
+    let standby = MemoryStore::journaled(Arc::clone(&log) as _);
+    let start = Position { seq: 1, term: 2 };
+    let _place = log.adopt(start).expect("first position");
+    standby.follow_term(start);
+    let next = Position { seq: 2, term: 2 };
+    let _held = log.adopt(next).expect("second position");
+
+    // Take term 3 unsynced while a term-2 registration is in flight.
+    standby.lead_taken(3, false);
+    standby.set_term(3);
+    standby.follow(next, epoch, change, row);
+    let at = Instant::now();
+    assert!(
+        standby.list_unproven(at),
+        "stale term-2 follow proved term 3"
+    );
+
+    // Following a later leader (term 4 > 3) proves the list again.
+    let later = Position {
+        seq: log.head().seq + 1,
+        term: 4,
+    };
+    let _later_place = log.adopt(later).expect("later term start");
+    standby.follow_term(later);
+    assert!(!standby.list_unproven(at));
+
+    // A regressed unsynced take at or below the followed term leaves the proof intact.
+    standby.lead_taken(4, false);
+    assert!(!standby.list_unproven(at));
 }

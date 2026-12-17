@@ -171,7 +171,7 @@ fn a_promoted_standby_refuses_the_tenant_and_admission_its_leader_exhausted() {
     assert_eq!(follower.place(), leader.log.head());
     follower.at_head(&writer, leader.term, now);
     assert!(!lag.unsynced_at(now));
-    assert!(election::taken(&store, leader.term + 1));
+    assert!(election::taken(&store, leader.term + 1, true));
     assert!(!passes(&store, 7, 0, now));
     assert!(!passes(&store, 8, 1, now));
     assert!(passes(&store, 8, 0, now));
@@ -572,7 +572,7 @@ fn the_snapshot_and_the_next_policy_each_carry_their_own_spending() {
         .apply(&next, leader.at)
         .expect("replay after the cut");
     assert_eq!(follower.place(), leader.log.head());
-    assert!(election::taken(&store, leader.term + 1));
+    assert!(election::taken(&store, leader.term + 1, true));
     assert!(!passes(&store, 7, 0, leader.at));
     assert!(!passes(&store, 8, 1, leader.at));
 }
@@ -638,7 +638,7 @@ fn a_full_tenant_table_fits_a_live_frame_and_two_separate_snapshot_pages() {
     assert!(follower
         .restore(cut, policy.as_ref(), spending)
         .expect("the full table"));
-    assert!(election::taken(&store, leader.term + 1));
+    assert!(election::taken(&store, leader.term + 1, true));
     for key in [keys[0], keys[TENANTS - 1]] {
         assert!(!passes(&store, key, 0, leader.at));
     }
@@ -831,7 +831,7 @@ fn a_skipped_copy_keeps_the_standby_unsynced_until_its_replacement_lands() {
     follower.at_head(&writer, leader.term, leader.at);
     assert!(!lag.unsynced_at(leader.at));
     assert!(!passes(&store, 7, 0, leader.at));
-    assert!(election::taken(&store, leader.term + 1));
+    assert!(election::taken(&store, leader.term + 1, true));
     assert!(passes(&store, 8, 0, leader.at));
     assert!(matches!(
         follower.apply(&last, leader.at),
@@ -1142,7 +1142,7 @@ async fn copies_of_the_same_document_require_the_same_effective_budget() {
             if leader_half == standby_half {
                 assert_eq!(result, Ok(true));
                 assert_eq!(follower.place(), leader.log.head());
-                assert!(election::taken(&store, leader.term + 1));
+                assert!(election::taken(&store, leader.term + 1, true));
                 assert!(!passes(&store, 7, 0, stream_now()));
             } else {
                 let Err(Halt::Unread(refused)) = result else {

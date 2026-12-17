@@ -140,7 +140,7 @@ async fn a_decode_call_over_no_decode_is_shed_under_an_unproven_list_too() {
     let journaled = journaled_at(&LeasePlace::Process, 0, 1);
     // Take and open the lead on an empty store before registering the fleet to
     // leave the list unproven.
-    journaled.0.lead_taken();
+    journaled.0.lead_taken(1, true);
     journaled.0.lead_opened(Instant::now());
     let mut bed = bed_over(journaled, Some(later_spec(1, &told)), true, (1, 8), []);
     let (store, objects) = (&bed.store, &bed.reads.objects);

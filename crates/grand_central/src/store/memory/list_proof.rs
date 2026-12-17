@@ -8,8 +8,9 @@
 //! - **Unproven**, from that take ([`MemoryStore::lead_taken`]), and for [`UNPROVEN_FOR`] at most
 //!   from where the replica's lead first opens ([`MemoryStore::lead_opened`]): no row is written
 //!   ahead of that opening, so the word bears no bound until then. A first take over a row that a
-//!   leader before it registered leaves the list proven: a standby holds its leader's rows and
-//!   their statuses. A later take or opening turns nothing: a lead given up and taken again keeps
+//!   leader before it registered leaves the list proven only when the standby was synced at its
+//!   take; an unsynced takeover leaves the list unproven even over existing rows or an earlier
+//!   proof. A later own take or opening turns nothing: a lead given up and taken again keeps
 //!   the word and its first bound. While the word stands, a request that finds no worker to judge
 //!   is answered `Busy` in place of a shed ([`MemoryStore::list_unproven`]): the worker it needs
 //!   may still register.
@@ -55,24 +56,29 @@ const HOLDING: u64 = 1;
 const UNDATED: u64 = u64::MAX >> 1;
 
 impl MemoryStore {
-    /// This replica takes the lead: the elector's word, said ahead of the term's rise
-    /// ([`Self::set_term`]).
+    /// This replica takes the lead under `term`, ahead of the term's rise ([`Self::set_term`]).
     ///
-    /// The replica's first take bears the word, by the rows its store holds then. Over no row the
-    /// list is unproven, and the word bears no bound until the lead opens
-    /// ([`Self::lead_opened`]). No row is written under a term ahead of its rise, so a row that
-    /// stands at the first take is one a leader before this one registered, and the store holds it
-    /// by that leader's log: the list is proven.
-    ///
-    /// A later take turns nothing. A leader gives its lead up and takes it again where a gateway
-    /// states a term floor above its term, and where a renewal came late: that proves no row. The
-    /// word stays unproven under its first bound, and a row that stands at such a take may be this
-    /// replica's own, of a fleet half registered. A leader followed in between proves the list
-    /// ([`Self::leader_followed`]).
-    pub(crate) fn lead_taken(&self) {
+    /// An unsynced takeover (`!synced`) leaves the list unproven with no bound until the lead
+    /// opens, even over existing rows or an earlier proof, unless the journal already followed
+    /// `term` or higher. Otherwise the first take proves a non-empty list and later takes keep
+    /// the word and its first bound.
+    pub(crate) fn lead_taken(&self, term: u64, synced: bool) {
         // Locked until the word is born: a leader's rows laid meanwhile are read here, or their
         // lay reads the word born here.
-        let workers = self.workers.lock();
+        let mut workers = self.workers.lock();
+        if !synced {
+            if self
+                .journal
+                .as_ref()
+                .and_then(|journal| journal.followed())
+                .is_some_and(|followed| followed >= term)
+            {
+                return;
+            }
+            workers.unsynced_term = workers.unsynced_term.max(term);
+            self.list_word.store(UNDATED << 1, Relaxed);
+            return;
+        }
         let empty = workers.rows.is_empty();
         let born = if empty { UNDATED << 1 } else { PROVEN };
         let _ = self
@@ -133,10 +139,13 @@ impl MemoryStore {
         word > PROVEN && word & HOLDING != 0 && self.micros(now) < word >> 1
     }
 
-    /// An empty list may still be waiting for registrations. Once a row stands and none is
-    /// pending, only membership and status changes restart the wait. Load alone says nothing about
-    /// list stability.
+    /// An empty list may still be waiting for registrations, and an unopened lead has not started
+    /// reconciling stale rows. Once open with a row standing and none pending, only membership and
+    /// status changes restart the wait. Load alone says nothing about list stability.
     pub(crate) fn list_proof(&self) -> Option<u64> {
+        if self.list_word.load(Relaxed) >> 1 == UNDATED {
+            return None;
+        }
         let workers = self.workers.lock();
         let mut rows = workers.rows.values();
         let proven =
@@ -151,8 +160,8 @@ impl MemoryStore {
     /// The store followed a leader's event of `term`: a restore, a followed membership change that
     /// landed, or a followed term start that raised the term. It holds that leader's rows and
     /// their statuses, so a row that stands proves the list, as at a first take. Not where a write
-    /// of the store's own stands at its journal's head below `term`: it took the event's place or
-    /// landed after it, and a row may be that write's. One load where the word is not unproven.
+    /// of the store's own stands at its journal's head below `term`, or where an unsynced takeover
+    /// already started at or above `term`. One load where the word is not unproven.
     pub(super) fn leader_followed(&self, term: u64) {
         if self.list_word.load(Relaxed) <= PROVEN {
             return;
@@ -160,6 +169,9 @@ impl MemoryStore {
         // Under the membership lock, which every row's write holds while its journal places it:
         // such a write stands at the head, under no term or a lower one.
         let workers = self.workers.lock();
+        if workers.unsynced_term != 0 && term <= workers.unsynced_term {
+            return;
+        }
         let head = self.journal.as_ref().map(|journal| journal.head());
         if head.is_none_or(|head| head.term >= term) && !workers.rows.is_empty() {
             self.list_proven();
