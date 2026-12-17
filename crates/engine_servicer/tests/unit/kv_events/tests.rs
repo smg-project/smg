@@ -1,5 +1,5 @@
 use std::{
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -10,7 +10,11 @@ use tokio::time::timeout;
 use zeromq::{PubSocket, RouterSocket, SocketEvent};
 
 use super::{golden, *};
-use crate::{kv_state::CHUNK_BLOCKS, kv_wire::WireBatch};
+use crate::{
+    kv_state::CHUNK_BLOCKS,
+    kv_wire::WireBatch,
+    testing::{self, captured_logs},
+};
 
 /// A state the relay reads loads from: one rank's fixed record and a
 /// fresh engine link (nothing reported yet).
@@ -131,6 +135,7 @@ fn relay_dialling(endpoint: &str) -> Arc<KvEventRelay> {
         history_batches: 100,
         history_bytes: 64 << 20,
         replay_timeout: Duration::from_secs(2),
+        replay_idle: Duration::from_millis(250),
         load_tick: DEFAULT_LOAD_TICK,
         heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
         heartbeat_backoff: DEFAULT_HEARTBEAT_BACKOFF,
@@ -406,6 +411,17 @@ struct Lab {
 
 /// A local publisher (and replay ROUTER when asked) with a started relay.
 async fn start_lab(history_batches: usize, with_replay: bool) -> Lab {
+    let mut lab = start_lab_unanswered(history_batches, with_replay).await;
+    if with_replay {
+        // The relay asks the replay socket for the publisher's start
+        // before anything else; this publisher has nothing yet.
+        lab.answer_replay(0, &[]).await;
+    }
+    lab
+}
+
+/// [`start_lab`] leaving the relay's start replay request unanswered.
+async fn start_lab_unanswered(history_batches: usize, with_replay: bool) -> Lab {
     let mut publisher = PubSocket::new();
     let endpoint = publisher
         .bind("tcp://127.0.0.1:0")
@@ -434,22 +450,17 @@ async fn start_lab(history_batches: usize, with_replay: bool) -> Lab {
         history_batches,
         history_bytes: 64 << 20,
         replay_timeout: Duration::from_secs(2),
+        replay_idle: Duration::from_millis(250),
         load_tick: DEFAULT_LOAD_TICK,
         heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
         heartbeat_backoff: DEFAULT_HEARTBEAT_BACKOFF,
     });
     relay.start();
-    let mut lab = Lab {
+    Lab {
         publisher,
         router,
         relay,
-    };
-    if with_replay {
-        // The relay asks the replay socket for the publisher's start
-        // before anything else; this publisher has nothing yet.
-        lab.answer_replay(0, &[]).await;
     }
-    lab
 }
 
 /// A load source the tests steer: the record the relay attaches, and how
@@ -559,6 +570,7 @@ async fn start_lab_with_loads_at(
         history_batches: 100,
         history_bytes: 64 << 20,
         replay_timeout: Duration::from_secs(2),
+        replay_idle: Duration::from_millis(250),
         load_tick: tick,
         heartbeat_interval: heartbeat,
         heartbeat_backoff: backoff,
@@ -888,6 +900,7 @@ async fn start_lab_without_replay_socket_yet() -> (Lab, String) {
         history_batches: 100,
         history_bytes: 64 << 20,
         replay_timeout: Duration::from_secs(2),
+        replay_idle: Duration::from_millis(250),
         load_tick: DEFAULT_LOAD_TICK,
         heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
         heartbeat_backoff: DEFAULT_HEARTBEAT_BACKOFF,
@@ -993,6 +1006,31 @@ impl Lab {
             }
         }
         panic!("the relay never asked the replay socket");
+    }
+
+    /// The next replay request, which must ask from `start`; its frames.
+    async fn replay_requested(&mut self, start: u64) -> Vec<Vec<u8>> {
+        let router = self.router.as_mut().expect("a replay socket");
+        let request = timeout(Duration::from_secs(5), router.recv())
+            .await
+            .expect("a replay request in time")
+            .expect("request");
+        replay_request_frames(&request, start)
+    }
+
+    /// Reply to the request `frames` with `replies` and no end marker, as
+    /// vLLM's ROUTER does once its send high-water mark drops the rest of
+    /// its burst.
+    async fn send_truncated_replay(&mut self, frames: &[Vec<u8>], replies: &[(u64, Vec<u8>)]) {
+        let router = self.router.as_mut().expect("a replay socket");
+        for (sequence, payload) in replies {
+            let mut reply = ZmqMessage::from(frames[0].clone());
+            reply.push_back(Vec::new().into());
+            reply.push_back(b"kv".to_vec().into());
+            reply.push_back(sequence.to_be_bytes().to_vec().into());
+            reply.push_back(payload.clone().into());
+            router.send(reply).await.expect("reply");
+        }
     }
 
     /// Reply to the request `frames` with `replies` and the end marker.
@@ -1194,17 +1232,19 @@ async fn a_publisher_gap_is_filled_from_the_engines_replay() {
     lab.publish(5, &batch2).await;
     assert_eq!(read(&mut stream).await.sequence_number, 5);
     let counts = lab.relay.counts();
+    // The replay stops at the gap's end: the batch that revealed the gap
+    // comes live, not from the replay.
     assert_eq!(
         (
             counts.publisher_gaps,
             counts.gap_batches_recovered,
             counts.gap_batches_lost
         ),
-        (1, 3, 0)
+        (1, 2, 0)
     );
     assert_eq!(
         counts.relayed, 6,
-        "the replay's copy of 4 was relayed, the live one skipped"
+        "the replay gave 2 and 3, and 4 came live"
     );
     // The window is complete: a cursor inside it is served across the
     // recovered stretch.
@@ -1347,6 +1387,7 @@ fn restart_rules_read_the_same_on_every_wire() {
         started_at: Some(0),
         unknown_before: 0,
         cleared: false,
+        replayed_ahead: None,
     };
     let restart = |reason| Admission::Restart { reason, last: 500 };
     assert_eq!(record.admit(501, false), Admission::Accept);
@@ -1398,6 +1439,97 @@ fn restart_rules_read_the_same_on_every_wire() {
         record.admit(7, true),
         Admission::Accept,
         "no cursor yet: anything goes"
+    );
+    // A replay relayed 495..=500 past the last live batch (499 did not
+    // decode): a live batch with the payload its sequence was replayed with
+    // is that batch's copy; another payload is a publisher that restarted
+    // since.
+    let payload = |seq: u64| format!("batch {seq} at {}", seq as f64 / 100.0).into_bytes();
+    let garbage = |seq: u64| vec![0xc1, seq as u8];
+    let digests = |seqs: RangeInclusive<u64>| ReplayedAhead {
+        digests: seqs
+            .map(|seq| {
+                let bytes = if seq == 499 {
+                    garbage(seq)
+                } else {
+                    payload(seq)
+                };
+                (seq, PayloadDigest::of(&bytes))
+            })
+            .collect(),
+        ..ReplayedAhead::default()
+    };
+    record.cursor = Some(500);
+    record.replayed_ahead = Some(digests(495..=500));
+    assert_eq!(
+        record.admit_live(497, false, &payload(497)),
+        Admission::Duplicate
+    );
+    assert_eq!(
+        record.admit_live(500, true, &payload(500)),
+        Admission::Duplicate
+    );
+    assert_eq!(
+        record.admit_live(499, false, &garbage(499)),
+        Admission::Duplicate
+    );
+    assert_eq!(
+        record.admit_live(499, false, &garbage(7)),
+        restart(RestartReason::SequenceRegression),
+        "another undecodable payload is no copy"
+    );
+    assert_eq!(
+        record.admit_live(497, false, &garbage(497)),
+        restart(RestartReason::SequenceRegression)
+    );
+    assert_eq!(
+        record.admit_live(497, false, &payload(496)),
+        restart(RestartReason::SequenceRegression),
+        "another sequence's payload is no copy either"
+    );
+    assert_eq!(
+        record.admit_live(494, false, &payload(494)),
+        restart(RestartReason::SequenceRegression)
+    );
+    assert_eq!(
+        record.admit_live(501, false, &payload(501)),
+        Admission::Accept
+    );
+    // The cursor's own sequence, which the sequence alone reads as a
+    // duplicate: the replay's payload is the copy, another is a restart.
+    assert_eq!(
+        record.admit_live(500, false, &payload(500)),
+        Admission::Duplicate
+    );
+    assert_eq!(
+        record.admit_live(500, false, &payload(499)),
+        restart(RestartReason::ReplayedPayloadChanged)
+    );
+    // With no replay to compare, a repeat of the cursor stays a duplicate.
+    let replayed = record.replayed_ahead.take();
+    assert_eq!(
+        record.admit_live(500, false, &payload(499)),
+        Admission::Duplicate
+    );
+    record.replayed_ahead = replayed;
+    // A replay from the publisher's first batch: the live copy of 0 or 1 is
+    // a duplicate by its payload; another payload is the restart.
+    record.replayed_ahead = Some(digests(0..=500));
+    assert_eq!(
+        record.admit_live(0, true, &payload(0)),
+        Admission::Duplicate
+    );
+    assert_eq!(
+        record.admit_live(1, false, &payload(1)),
+        Admission::Duplicate
+    );
+    assert_eq!(
+        record.admit_live(1, false, b"batch 1 of a new incarnation"),
+        restart(RestartReason::CounterRestarted)
+    );
+    assert_eq!(
+        record.admit_live(0, false, &garbage(0)),
+        restart(RestartReason::CounterRestarted)
     );
 }
 
@@ -1487,6 +1619,8 @@ async fn a_publisher_already_counting_when_the_relay_joins_is_replayed_from_its_
     .await;
     wait_relayed(&lab.relay, 4).await;
     let counts = lab.relay.counts();
+    // The replay stops at the gap's end: the batch that revealed the gap
+    // comes live, not from the replay.
     assert_eq!(
         (
             counts.gap_batches_recovered,
@@ -1494,7 +1628,7 @@ async fn a_publisher_already_counting_when_the_relay_joins_is_replayed_from_its_
             counts.unknown_before_start,
             counts.publisher_gaps,
         ),
-        (4, 0, 0, 0),
+        (3, 0, 0, 0),
         "{counts:?}"
     );
     let mut stream = lab.subscribe(0).expect("the whole history");
@@ -1507,6 +1641,157 @@ async fn a_publisher_already_counting_when_the_relay_joins_is_replayed_from_its_
     assert_eq!(
         (counts.served_from_history, counts.served_snapshots),
         (1, 0)
+    );
+}
+
+/// vLLM's replay ROUTER sends its whole buffer in one burst and drops
+/// what its send high-water mark (1,000 messages) does not hold, end
+/// marker included: a page that goes quiet without an end marker is asked
+/// again from after its last batch, so a join replays the whole buffer.
+#[tokio::test]
+async fn a_replay_cut_at_the_engines_send_mark_is_asked_again_from_where_it_stopped() {
+    let mut lab = start_lab(100, true).await;
+    let batch2 = golden::bytes(golden::BATCH2);
+    let request = lab.publish_until_replay_requested(4, &batch2, 0).await;
+    lab.send_truncated_replay(&request, &[(0, batch2.clone()), (1, batch2.clone())])
+        .await;
+    let request = lab.replay_requested(2).await;
+    lab.send_truncated_replay(&request, &[(2, batch2.clone())])
+        .await;
+    let request = lab.replay_requested(3).await;
+    lab.send_replay(&request, &[(3, batch2.clone()), (4, batch2.clone())])
+        .await;
+    wait_relayed(&lab.relay, 5).await;
+    let counts = lab.relay.counts();
+    // The replay stops at the gap's end: the batch that revealed the gap
+    // comes live, not from the replay.
+    assert_eq!(
+        (
+            counts.gap_batches_recovered,
+            counts.gap_batches_lost,
+            counts.unknown_before_start,
+        ),
+        (4, 0, 0),
+        "{counts:?}"
+    );
+    let mut stream = lab.subscribe(0).expect("the whole history");
+    for expected in 0..=4 {
+        assert_eq!(read(&mut stream).await.sequence_number, expected);
+    }
+}
+
+/// An end marker on a page that reached the engine's send mark may have
+/// got in after the mark dropped the batches before it: the next page
+/// confirms it, and an end marker on a page under the mark is the end.
+#[tokio::test]
+async fn an_end_marker_at_the_send_mark_is_confirmed_by_another_page() {
+    let mut lab = start_lab(100, true).await;
+    let batch2 = golden::bytes(golden::BATCH2);
+    let request = lab.publish_until_replay_requested(1_001, &batch2, 0).await;
+    let burst: Vec<(u64, Vec<u8>)> = (0..1_000)
+        .map(|sequence| (sequence, batch2.clone()))
+        .collect();
+    lab.send_replay(&request, &burst).await;
+    let request = lab.replay_requested(1_000).await;
+    lab.send_replay(
+        &request,
+        &[(1_000, batch2.clone()), (1_001, batch2.clone())],
+    )
+    .await;
+    wait_relayed(&lab.relay, 1_002).await;
+    let counts = lab.relay.counts();
+    // The replay stops at the gap's end: the batch that revealed the gap
+    // comes live, not from the replay.
+    assert_eq!(
+        (
+            counts.gap_batches_recovered,
+            counts.gap_batches_lost,
+            counts.unknown_before_start,
+        ),
+        (1_001, 0, 0),
+        "{counts:?}"
+    );
+}
+
+/// The engine's buffer rolled past a page's next sequence before it was
+/// asked: the next page starts later, and what lies between is lost.
+#[tokio::test]
+async fn a_buffer_that_rolls_between_pages_loses_what_it_dropped() {
+    let mut lab = start_lab(100, true).await;
+    let batch2 = golden::bytes(golden::BATCH2);
+    let request = lab.publish_until_replay_requested(5, &batch2, 0).await;
+    lab.send_truncated_replay(&request, &[(0, batch2.clone()), (1, batch2.clone())])
+        .await;
+    let request = lab.replay_requested(2).await;
+    lab.send_replay(&request, &[(4, batch2.clone()), (5, batch2.clone())])
+        .await;
+    wait_relayed(&lab.relay, 4).await;
+    let counts = lab.relay.counts();
+    // The replay stops at the gap's end: the batch that revealed the gap
+    // comes live, not from the replay.
+    assert_eq!(
+        (counts.gap_batches_recovered, counts.gap_batches_lost),
+        (3, 2),
+        "{counts:?}"
+    );
+}
+
+/// A gap whose replay buffer already rolled past the gap's end (the
+/// publisher's send mark dropped more than the engine still buffers): the
+/// gap is lost, and nothing past its end is relayed ahead of the live
+/// socket, which would read every live batch after it as a regression.
+#[tokio::test]
+async fn a_gap_the_replay_buffer_rolled_past_is_lost_not_relayed_ahead() {
+    let mut lab = start_lab(100, true).await;
+    lab.prime().await;
+    let batch2 = golden::bytes(golden::BATCH2);
+    lab.publish(1, &batch2).await;
+    wait_relayed(&lab.relay, 2).await;
+    lab.publish(5, &batch2).await;
+    let request = lab.replay_requested(2).await;
+    lab.send_replay(&request, &[(8, batch2.clone()), (9, batch2.clone())])
+        .await;
+    wait_relayed(&lab.relay, 3).await;
+    lab.publish(6, &batch2).await;
+    wait_relayed(&lab.relay, 4).await;
+    let counts = lab.relay.counts();
+    assert_eq!(
+        (
+            counts.relayed,
+            counts.gap_batches_recovered,
+            counts.gap_batches_lost,
+            counts.publisher_restarts,
+        ),
+        (4, 0, 3, 0),
+        "{counts:?}"
+    );
+}
+
+/// A page whose burst skips ahead lost the middle of it at the mark: the
+/// page ends before the skip, and the next asks from the first missing.
+#[tokio::test]
+async fn a_replay_page_that_skips_ahead_is_asked_again_from_the_skip() {
+    let mut lab = start_lab(100, true).await;
+    lab.prime().await;
+    let batch2 = golden::bytes(golden::BATCH2);
+    lab.publish(1, &batch2).await;
+    wait_relayed(&lab.relay, 2).await;
+    let mut stream = lab.subscribe(1).expect("caught up");
+    lab.publish(5, &batch2).await;
+    let request = lab.replay_requested(2).await;
+    lab.send_truncated_replay(&request, &[(2, batch2.clone()), (4, batch2.clone())])
+        .await;
+    let request = lab.replay_requested(3).await;
+    lab.send_replay(&request, &[(3, batch2.clone()), (4, batch2.clone())])
+        .await;
+    for expected in 2..=5 {
+        assert_eq!(read(&mut stream).await.sequence_number, expected);
+    }
+    let counts = lab.relay.counts();
+    assert_eq!(
+        (counts.gap_batches_recovered, counts.gap_batches_lost),
+        (3, 0),
+        "{counts:?}"
     );
 }
 
@@ -1531,13 +1816,15 @@ async fn a_replay_that_starts_past_zero_leaves_the_earlier_sequences_unknown() {
     .await;
     wait_relayed(&lab.relay, 3).await;
     let counts = lab.relay.counts();
+    // The replay stops at the gap's end: the batch that revealed the gap
+    // comes live, not from the replay.
     assert_eq!(
         (
             counts.gap_batches_recovered,
             counts.gap_batches_lost,
             counts.unknown_before_start,
         ),
-        (3, 5, 5),
+        (2, 5, 5),
         "{counts:?}"
     );
     let mut fresh = lab.subscribe(0).expect("a snapshot");
@@ -1897,6 +2184,7 @@ async fn rank_lab(
         history_batches,
         history_bytes: 64 << 20,
         replay_timeout: Duration::from_secs(2),
+        replay_idle: Duration::from_millis(250),
         load_tick,
         heartbeat_interval,
         heartbeat_backoff,
@@ -1928,6 +2216,18 @@ impl RankLab {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         panic!("the relay never saw every rank's sequence 0");
+    }
+
+    /// [`Self::prime`], then `batches` recorded after every rank's sequence
+    /// 0 once the priming's repeats (duplicates of 0 so far, a restart past
+    /// it) have drained.
+    async fn prime_then_preload(
+        &mut self,
+        batches: impl IntoIterator<Item = common::KvEventBatch>,
+    ) {
+        self.prime().await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        self.relay.preload(batches);
     }
 
     fn subscribe(&self, cursor: u64) -> Result<BoxStream<common::KvEventBatch>, Status> {
@@ -2562,6 +2862,542 @@ async fn a_676k_block_snapshot_is_cut_atomically_and_does_not_stall_the_live_str
     }
 }
 
+/// `batches` synthetic batches per rank (sequences `1..=batches`) of
+/// `per_batch` blocks each, for [`KvEventRelay::preload`].
+fn ranked_batches(
+    ranks: i32,
+    batches: u64,
+    per_batch: i64,
+) -> impl Iterator<Item = common::KvEventBatch> {
+    (1..=batches).flat_map(move |seq| {
+        (0..ranks).map(move |rank| common::KvEventBatch {
+            dp_rank: Some(rank),
+            ..synthetic_batch(seq, per_batch)
+        })
+    })
+}
+
+/// A snapshot subscription's chunks, then the next `live` batches as
+/// `(rank, sequence)`: the cut per rank (its last chunk's stamp), the
+/// blocks every chunk claims, and the batches after the chunks.
+async fn snapshot_then_live(
+    stream: &mut BoxStream<common::KvEventBatch>,
+    live: usize,
+) -> (BTreeMap<Option<i32>, u64>, u64, Vec<(Option<i32>, u64)>) {
+    let mut cut = BTreeMap::new();
+    let mut blocks = None;
+    let first_live = loop {
+        let batch = read(stream).await;
+        let Some(marker) = batch.snapshot else {
+            break batch;
+        };
+        assert_eq!(*blocks.get_or_insert(marker.blocks), marker.blocks);
+        cut.insert(batch.dp_rank, batch.sequence_number);
+        if marker.index + 1 == marker.count {
+            break read(stream).await;
+        }
+    };
+    let mut after = vec![(first_live.dp_rank, first_live.sequence_number)];
+    after.extend(tagged(stream, live - 1).await);
+    after.sort_unstable();
+    assert!(
+        timeout(Duration::from_millis(200), stream.next())
+            .await
+            .is_err(),
+        "nothing more than the live batches"
+    );
+    (cut, blocks.unwrap_or_default(), after)
+}
+
+/// A gateway fleet rolling out (four replicas, one subscription per rank
+/// worker: sixteen from zero at once) against a large DP4 state: one
+/// snapshot is cut and built for all of them, the subscribe calls return
+/// at once and the runtime's workers keep ticking while it builds (the
+/// copy runs on the blocking pool in short holds of the lock), every
+/// subscriber gets the same cut, and the live batches after it reach each
+/// exactly once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[expect(
+    clippy::print_stderr,
+    reason = "the measured stalls are this test's report; read them with --nocapture"
+)]
+async fn concurrent_subscribers_from_zero_share_one_snapshot_built_off_the_runtime() {
+    const RANKS: i32 = 4;
+    const BATCHES: u64 = 1_000;
+    const PER_BATCH: i64 = 64;
+    const SUBSCRIBERS: usize = 16;
+    let mut lab = start_rank_lab(RANKS, 50).await;
+    lab.prime_then_preload(ranked_batches(RANKS, BATCHES, PER_BATCH))
+        .await;
+    let per_rank = 1 + BATCHES * PER_BATCH as u64;
+
+    // Another task's tick latency on the same runtime while the fleet subscribes.
+    let stop = Arc::new(AtomicBool::new(false));
+    let worst_tick = Arc::new(AtomicU64::new(0));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the probe is stopped and awaited below"
+    )]
+    let probe = tokio::spawn({
+        let (stop, worst_tick) = (Arc::clone(&stop), Arc::clone(&worst_tick));
+        async move {
+            while !stop.load(Ordering::Relaxed) {
+                let started = Instant::now();
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                worst_tick.fetch_max(micros, Ordering::Relaxed);
+            }
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let calls: Vec<_> = (0..SUBSCRIBERS)
+        .map(|_| {
+            let relay = Arc::clone(&lab.relay);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "each subscribe call runs on a runtime worker as the RPC does; awaited below"
+            )]
+            tokio::spawn(async move {
+                let started = Instant::now();
+                let stream = relay.subscribe(common::SubscribeKvEventsRequest {
+                    start_sequence_number: 0,
+                    load_records_before_first_batch: false,
+                    loads_only: false,
+                });
+                (stream.expect("a snapshot"), started.elapsed())
+            })
+        })
+        .collect();
+    let mut streams = Vec::new();
+    let mut slowest_call = Duration::ZERO;
+    for call in calls {
+        let (stream, took) = call.await.expect("the subscribe call ran");
+        slowest_call = slowest_call.max(took);
+        streams.push(stream);
+    }
+    // The first chunk of each is the build done.
+    let mut firsts = Vec::new();
+    for stream in &mut streams {
+        firsts.push(read(stream).await);
+    }
+    stop.store(true, Ordering::Relaxed);
+    probe.await.expect("the probe ran");
+    let worst_tick = Duration::from_micros(worst_tick.load(Ordering::Relaxed));
+    eprintln!(
+        "{SUBSCRIBERS} subscribers over {} blocks: slowest subscribe call {slowest_call:?}, \
+         worst runtime tick {worst_tick:?}",
+        per_rank * RANKS as u64
+    );
+    let counts = lab.relay.counts();
+    assert_eq!(
+        (counts.served_snapshots, counts.snapshots_built),
+        (SUBSCRIBERS as u64, 1),
+        "{counts:?}"
+    );
+    assert!(
+        slowest_call < Duration::from_millis(250),
+        "{slowest_call:?}"
+    );
+    assert!(worst_tick < Duration::from_millis(250), "{worst_tick:?}");
+
+    for seq in BATCHES + 1..=BATCHES + 20 {
+        lab.publish(0, seq, &store_payload(seq as f64, &[-(seq as i64)], None))
+            .await;
+    }
+    for seq in BATCHES + 1..=BATCHES + 5 {
+        lab.publish(1, seq, &store_payload(seq as f64, &[-(seq as i64)], None))
+            .await;
+    }
+    let mut expected: Vec<_> = (BATCHES + 1..=BATCHES + 20)
+        .map(|seq| (Some(0), seq))
+        .chain((BATCHES + 1..=BATCHES + 5).map(|seq| (Some(1), seq)))
+        .collect();
+    expected.sort_unstable();
+    let cut: BTreeMap<_, _> = (0..RANKS).map(|rank| (Some(rank), BATCHES)).collect();
+    for (stream, first) in streams.iter_mut().zip(firsts) {
+        assert_eq!(first.snapshot.as_ref().map(|marker| marker.index), Some(0));
+        let (mut seen, blocks, after) = snapshot_then_live(stream, expected.len()).await;
+        seen.entry(first.dp_rank).or_insert(first.sequence_number);
+        assert_eq!(seen, cut);
+        assert_eq!(blocks, per_rank * RANKS as u64);
+        assert_eq!(after, expected, "every live batch after the cut, once");
+    }
+}
+
+/// A subscriber from zero that comes after the shared snapshot was cut
+/// joins it while another still holds it: the same chunks, then the
+/// batches each rank relayed since the cut from the windows, then live,
+/// each once. Once a window no longer reaches back to the cut, the next
+/// subscriber gets a snapshot of its own.
+#[tokio::test]
+async fn a_late_subscriber_joins_the_snapshot_and_gets_the_windows_since_its_cut() {
+    let mut lab = start_rank_lab(2, 50).await;
+    lab.prime_then_preload(ranked_batches(2, 100, 4)).await;
+    let mut first = lab.subscribe(0).expect("a snapshot");
+    for seq in 101..=105 {
+        lab.publish(0, seq, &store_payload(seq as f64, &[-(seq as i64)], None))
+            .await;
+    }
+    lab.publish(1, 101, &store_payload(101.0, &[-101], None))
+        .await;
+    wait_relayed(&lab.relay, 2 + 200 + 6).await;
+    let mut late = lab.subscribe(0).expect("the same snapshot");
+    // Never read: it holds the build past the rollover below.
+    let held = lab.subscribe(0).expect("the same snapshot");
+    let counts = lab.relay.counts();
+    assert_eq!((counts.served_snapshots, counts.snapshots_built), (3, 1));
+
+    let since: Vec<_> = (101..=105)
+        .map(|seq| (Some(0), seq))
+        .chain([(Some(1), 101)])
+        .collect();
+    let cut = BTreeMap::from([(Some(0), 100), (Some(1), 100)]);
+    for stream in [&mut first, &mut late] {
+        let (seen, blocks, after) = snapshot_then_live(stream, since.len()).await;
+        assert_eq!(seen, cut);
+        assert_eq!(blocks, 2 * (1 + 100 * 4));
+        assert_eq!(after, since);
+    }
+    lab.publish(0, 106, &store_payload(106.0, &[-106], None))
+        .await;
+    for stream in [&mut first, &mut late] {
+        assert_eq!(tagged(stream, 1).await, vec![(Some(0), 106)]);
+    }
+
+    // Rank 0's window rolls past the cut: a third subscriber cannot join.
+    for seq in 107..=170 {
+        lab.publish(0, seq, &store_payload(seq as f64, &[-(seq as i64)], None))
+            .await;
+    }
+    wait_relayed(&lab.relay, 2 + 200 + 7 + 64).await;
+    assert!(
+        lock(&lab.relay.shared).snapshot_build.strong_count() > 0,
+        "the build is still held, so only the window keeps the third out"
+    );
+    let mut third = lab.subscribe(0).expect("a fresh snapshot");
+    assert_eq!(lab.relay.counts().snapshots_built, 2);
+    drop(held);
+    let first_chunk = read(&mut third).await;
+    assert_eq!(
+        (first_chunk.dp_rank, first_chunk.sequence_number),
+        (Some(0), 170)
+    );
+}
+
+/// A subscriber that goes away before its snapshot is ready leaves no work
+/// behind: the build stops (at its next step, or once its copy completes if
+/// it got that far first), the state keeps nothing for it, and the next
+/// subscriber gets a whole snapshot of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_snapshot_nobody_waits_for_any_more_is_dropped() {
+    let mut lab = start_rank_lab(2, 50).await;
+    lab.prime_then_preload(ranked_batches(2, 4_000, 64)).await;
+    drop(lab.subscribe(0).expect("a snapshot"));
+    let mut released = false;
+    for _ in 0..250 {
+        released = {
+            let shared = lock(&lab.relay.shared);
+            shared.state.copies_in_flight() == 0 && shared.snapshot_build.strong_count() == 0
+        };
+        if released {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(released, "the build was never released");
+    let counts = lab.relay.counts();
+    assert_eq!(
+        (counts.snapshots_built, counts.snapshots_failed),
+        (1, 0),
+        "{counts:?}"
+    );
+    assert_eq!(counts.snapshots_abandoned, 1, "{counts:?}");
+
+    let mut stream = lab.subscribe(0).expect("a snapshot");
+    lab.publish(0, 4_001, &store_payload(1.0, &[-1], None))
+        .await;
+    let (cut, blocks, after) = snapshot_then_live(&mut stream, 1).await;
+    assert_eq!(cut, BTreeMap::from([(Some(0), 4_000), (Some(1), 4_000)]));
+    assert_eq!(blocks, 2 * (1 + 4_000 * 64));
+    assert_eq!(after, vec![(Some(0), 4_001)]);
+    assert_eq!(lab.relay.counts().snapshots_built, 2);
+}
+
+/// A build whose every subscriber left before its first step stops there:
+/// nothing copied, nothing kept, and it counts as abandoned.
+#[tokio::test]
+async fn a_build_nobody_waits_for_stops_before_its_first_step() {
+    let lab = start_rank_lab(2, 50).await;
+    lab.relay.preload(ranked_batches(2, 100, 4));
+    let pending = {
+        let mut shared = lock(&lab.relay.shared);
+        let (done, built) = watch::channel(None);
+        let build = Arc::new(SnapshotBuild {
+            cuts: BTreeMap::new(),
+            generation: shared.generation,
+            timestamp: 0.0,
+            built,
+        });
+        PendingCopy {
+            shared: Arc::clone(&lab.relay.shared),
+            copy: Some(shared.state.begin_snapshot()),
+            build: Arc::downgrade(&build),
+            done,
+            endpoint: "test".to_string(),
+            oldest: None,
+            holes: 0,
+            unknown_before: 0,
+        }
+    };
+    pending.run();
+    assert_eq!(lab.relay.counts().snapshots_abandoned, 1);
+    assert_eq!(lock(&lab.relay.shared).state.copies_in_flight(), 0);
+}
+
+/// A build whose every subscriber left as its copy completed counts as abandoned too.
+#[tokio::test]
+async fn a_build_whose_subscribers_leave_as_its_copy_completes_counts_as_abandoned() {
+    let lab = start_rank_lab(2, 50).await;
+    lab.relay.preload(ranked_batches(2, 100, 4));
+    let (build, pending) = {
+        let mut shared = lock(&lab.relay.shared);
+        let (done, built) = watch::channel(None);
+        let build = Arc::new(SnapshotBuild {
+            cuts: BTreeMap::new(),
+            generation: shared.generation,
+            timestamp: 0.0,
+            built,
+        });
+        let pending = PendingCopy {
+            shared: Arc::clone(&lab.relay.shared),
+            copy: Some(shared.state.begin_snapshot()),
+            build: Arc::downgrade(&build),
+            done,
+            endpoint: "test".to_string(),
+            oldest: None,
+            holes: 0,
+            unknown_before: 0,
+        };
+        (build, pending)
+    };
+    SNAPSHOT_COPIED_FOR_TEST
+        .with(|copied| *copied.borrow_mut() = Some(Box::new(move || drop(build))));
+    pending.run();
+    let counts = lab.relay.counts();
+    assert_eq!(counts.snapshots_abandoned, 1, "{counts:?}");
+    assert_eq!(lock(&lab.relay.shared).state.copies_in_flight(), 0);
+}
+
+/// A snapshot build that panics ends the subscriber waiting for it with
+/// INTERNAL naming the panic, keeps nothing in the state and counts as
+/// failed; it is not joined, so the next subscriber from zero gets its own.
+#[tokio::test]
+async fn a_snapshot_build_that_panics_ends_its_subscribers_and_is_not_joined() {
+    let lab = start_rank_lab(2, 50).await;
+    lab.relay.preload(ranked_batches(2, 100, 4));
+    let (build, pending) = {
+        let mut shared = lock(&lab.relay.shared);
+        let (done, built) = watch::channel(None);
+        let cut = RankCut {
+            through: 100,
+            unknown_before: 0,
+        };
+        let build = Arc::new(SnapshotBuild {
+            cuts: BTreeMap::from([(Some(0), cut), (Some(1), cut)]),
+            generation: shared.generation,
+            timestamp: 0.0,
+            built,
+        });
+        shared.snapshot_build = Arc::downgrade(&build);
+        let pending = PendingCopy {
+            shared: Arc::clone(&lab.relay.shared),
+            copy: Some(shared.state.begin_snapshot()),
+            build: Arc::downgrade(&build),
+            done,
+            endpoint: "test".to_string(),
+            oldest: None,
+            holes: 0,
+            unknown_before: 0,
+        };
+        (build, pending)
+    };
+    let mut joined = lab.subscribe(0).expect("joins the build in flight");
+    // Never polled: it keeps the failed build alive, so the next subscriber finds it.
+    let held = lab.subscribe(0).expect("joins the build in flight");
+    assert_eq!(lab.relay.counts().snapshots_built, 0);
+    drop(build);
+    SNAPSHOT_BUILD_PANIC_FOR_TEST.with(|reason| reason.set(Some("an injected panic")));
+    pending.run();
+    SNAPSHOT_BUILD_PANIC_FOR_TEST.with(|reason| reason.set(None));
+    let status = timeout(Duration::from_secs(5), joined.next())
+        .await
+        .expect("the build's outcome in time")
+        .expect("stream open")
+        .expect_err("the build failed");
+    assert_eq!(status.code(), tonic::Code::Internal);
+    assert!(status.message().contains("an injected panic"), "{status}");
+    assert!(joined.next().await.is_none(), "the stream ends");
+    assert_eq!(lab.relay.counts().snapshots_failed, 1);
+    assert_eq!(lock(&lab.relay.shared).state.copies_in_flight(), 0);
+
+    let mut next = lab.subscribe(0).expect("a snapshot of its own");
+    assert_eq!(lab.relay.counts().snapshots_built, 1);
+    let mut cut = BTreeMap::new();
+    loop {
+        let chunk = read(&mut next).await;
+        let marker = chunk.snapshot.expect("a chunk");
+        cut.insert(chunk.dp_rank, chunk.sequence_number);
+        if marker.index + 1 == marker.count {
+            break;
+        }
+    }
+    assert_eq!(cut, BTreeMap::from([(Some(0), 100), (Some(1), 100)]));
+    drop(held);
+}
+
+/// A rank whose unknown count settled since the cut (a start replay was
+/// still relaying at it) leaves the build unjoinable: a joiner would be told
+/// the count of the cut.
+#[tokio::test]
+async fn a_rank_whose_unknown_count_settled_since_the_cut_starts_a_new_snapshot() {
+    let mut lab = start_rank_lab(2, 50).await;
+    lab.prime_then_preload(ranked_batches(2, 100, 4)).await;
+    // Never read: it holds the build.
+    let held = lab.subscribe(0).expect("a snapshot");
+    {
+        let mut shared = lock(&lab.relay.shared);
+        shared.ranks[0].unknown_before = 7;
+        shared.ranks[0].cleared = false;
+    }
+    let _fresh = lab.subscribe(0).expect("a snapshot of its own");
+    assert_eq!(lab.relay.counts().snapshots_built, 2);
+    drop(held);
+}
+
+/// A rank that restarted since the cut leaves the build in flight
+/// unjoinable even once its new incarnation passes the old cut: the next
+/// subscriber from zero gets a snapshot of its own, cut at the new cursor.
+#[tokio::test]
+async fn a_restart_since_the_cut_starts_a_new_snapshot() {
+    let lab = start_rank_lab(2, 50).await;
+    lab.relay.preload(ranked_batches(2, 100, 4));
+    let _first = lab.subscribe(0).expect("a snapshot");
+    lock(&lab.relay.shared).restart_rank(1, Some(1));
+    lab.relay.preload((0..=110).map(|seq| common::KvEventBatch {
+        dp_rank: Some(1),
+        ..synthetic_batch(seq, 1)
+    }));
+    let mut second = lab.subscribe(0).expect("a snapshot");
+    assert_eq!(lab.relay.counts().snapshots_built, 2);
+    let mut cut = BTreeMap::new();
+    loop {
+        let chunk = read(&mut second).await;
+        let marker = chunk.snapshot.expect("a chunk");
+        cut.insert(chunk.dp_rank, chunk.sequence_number);
+        if marker.index + 1 == marker.count {
+            break;
+        }
+    }
+    assert_eq!(cut, BTreeMap::from([(Some(0), 100), (Some(1), 110)]));
+}
+
+/// A snapshot subscriber that falls behind the live channel is refilled
+/// from each rank's window after the cut its snapshot carried, each batch
+/// once.
+#[tokio::test]
+async fn a_snapshot_subscriber_that_falls_behind_is_refilled_from_its_cut() {
+    LIVE_CHANNEL_FOR_TEST.with(|capacity| capacity.set(4));
+    let lab = start_rank_lab(2, 50).await;
+    LIVE_CHANNEL_FOR_TEST.with(|capacity| capacity.set(LIVE_CHANNEL));
+    lab.relay.preload(ranked_batches(2, 100, 4));
+    let mut stream = lab.subscribe(0).expect("a snapshot");
+    for batch in ranked_batches(2, 110, 1).skip(200) {
+        lab.relay.preload([batch.clone()]);
+        let receivers = lab.relay.live.receiver_count();
+        let _ = lab
+            .relay
+            .live
+            .send(Live::Batch(Arc::new(LiveBatch::new(batch, receivers))));
+    }
+    let mut expected: Vec<_> = (101..=110)
+        .flat_map(|seq| [(Some(0), seq), (Some(1), seq)])
+        .collect();
+    expected.sort_unstable();
+    let (cut, _, after) = snapshot_then_live(&mut stream, expected.len()).await;
+    assert_eq!(cut, BTreeMap::from([(Some(0), 100), (Some(1), 100)]));
+    assert_eq!(after, expected);
+    assert_eq!(lab.relay.counts().subscribers_lagged, 1);
+}
+
+/// While a 2M-block snapshot is copied, another taker of the relay's lock (a
+/// publisher task admitting a batch, a joining subscribe call) waits about
+/// one copy step for it, not the whole copy: the copy holds the lock one
+/// step at a time (a single hold waits 61-100 ms). It does not pin the fair
+/// handoff between steps: parking_lot's eventual fairness bounds the wait
+/// without it. Of three builds, the median's worst wait stays under 25 ms
+/// (50 in a debug build), so one descheduled prober on a loaded runner does
+/// not fail it. Linux only, where its bounds were measured.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[expect(
+    clippy::print_stderr,
+    reason = "the measured wait is this test's report; read it with --nocapture"
+)]
+async fn a_snapshot_copy_holds_the_relay_lock_one_step_at_a_time() {
+    const RANKS: i32 = 4;
+    const BATCHES: u64 = 8_000;
+    const PER_BATCH: i64 = 64;
+    const BUILDS: usize = 3;
+    let lab = start_rank_lab(RANKS, 50).await;
+    lab.relay.preload(ranked_batches(RANKS, BATCHES, PER_BATCH));
+    let stop = Arc::new(AtomicBool::new(false));
+    let worst_us = Arc::new(AtomicU64::new(0));
+    let prober = std::thread::spawn({
+        let (shared, stop, worst_us) = (
+            Arc::clone(&lab.relay.shared),
+            Arc::clone(&stop),
+            Arc::clone(&worst_us),
+        );
+        move || {
+            let mut taken = 0u32;
+            while !stop.load(Ordering::Relaxed) {
+                let started = Instant::now();
+                drop(lock(&shared));
+                let waited = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                worst_us.fetch_max(waited, Ordering::Relaxed);
+                taken += 1;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            taken
+        }
+    });
+    let mut worst = Vec::with_capacity(BUILDS);
+    for _ in 0..BUILDS {
+        worst_us.store(0, Ordering::Relaxed);
+        let started = Instant::now();
+        let mut stream = lab.subscribe(0).expect("a snapshot");
+        let first = timeout(Duration::from_secs(60), stream.next())
+            .await
+            .expect("the snapshot in time")
+            .expect("stream open")
+            .expect("a chunk");
+        assert_eq!(first.snapshot.map(|marker| marker.index), Some(0));
+        let waited = Duration::from_micros(worst_us.load(Ordering::Relaxed));
+        eprintln!(
+            "{} blocks built in {:?}: worst wait for the relay lock {waited:?}",
+            RANKS as u64 * BATCHES * PER_BATCH as u64,
+            started.elapsed()
+        );
+        worst.push(waited);
+    }
+    stop.store(true, Ordering::Relaxed);
+    let taken = prober.join().expect("the prober ran");
+    assert_eq!(lab.relay.counts().snapshots_built, BUILDS as u64);
+    worst.sort_unstable();
+    let bound = Duration::from_millis(if cfg!(debug_assertions) { 50 } else { 25 });
+    assert!(worst[BUILDS / 2] < bound, "{worst:?} over {taken} takes");
+}
+
 /// The normalizer's counters ride on the relay: readable after every
 /// relayed batch and logged with the relay's own counts, so a live run
 /// shows what was forwarded, dropped by reason and, with the engine-hash
@@ -2724,6 +3560,768 @@ fn request_and_resident_token_counts_alone_change_the_load_record() {
         assert!(load_changed(&changed, &idle));
         assert!(!load_changed(&changed, &changed));
     }
+}
+
+/// A replay ROUTER bound on a free port, and its endpoint.
+async fn bare_replay_router() -> (RouterSocket, String) {
+    let mut router = RouterSocket::new();
+    let endpoint = router
+        .bind("tcp://127.0.0.1:0")
+        .await
+        .expect("router binds")
+        .to_string();
+    (router, endpoint)
+}
+
+/// One replay reply to the requester `identity`, as vLLM frames it.
+fn replay_reply(identity: &[u8], sequence: u64) -> ZmqMessage {
+    let mut reply = ZmqMessage::from(identity.to_vec());
+    reply.push_back(Vec::new().into());
+    reply.push_back(b"kv".to_vec().into());
+    reply.push_back(sequence.to_be_bytes().to_vec().into());
+    reply.push_back(vec![0u8; 4].into());
+    reply
+}
+
+fn sequences(page: &[(u64, Vec<u8>)]) -> Vec<u64> {
+    page.iter().map(|(sequence, _)| *sequence).collect()
+}
+
+#[tokio::test]
+async fn a_gap_fills_page_stops_at_the_gaps_end_and_asks_no_more() {
+    let (mut router, endpoint) = bare_replay_router().await;
+    let engine = async {
+        let request = router.recv().await.expect("request");
+        let frames = replay_request_frames(&request, 5);
+        // The buffer runs far past the gap, with no end marker in sight;
+        // sends after the pager hung up may fail.
+        for sequence in 5..=900 {
+            let _ = router.send(replay_reply(&frames[0], sequence)).await;
+        }
+        timeout(Duration::from_millis(600), router.recv())
+            .await
+            .is_err()
+    };
+    let mut replay = Replay::new(
+        &endpoint,
+        5,
+        Some(7),
+        Duration::from_secs(2),
+        Duration::from_millis(200),
+    );
+    let relay = async {
+        let page = replay.next_page().await.expect("a page").expect("batches");
+        let stopped = replay.next_page().await.expect("no error").is_none();
+        (sequences(&page), stopped)
+    };
+    let (asked_no_more, (page, stopped)) = tokio::join!(engine, relay);
+    assert_eq!(page, vec![5, 6, 7]);
+    assert!(stopped);
+    assert!(!replay.complete());
+    assert!(asked_no_more, "no second page was asked");
+}
+
+#[tokio::test]
+async fn the_time_budget_bounds_a_page_that_never_goes_quiet() {
+    let (mut router, endpoint) = bare_replay_router().await;
+    let engine = async {
+        let request = router.recv().await.expect("request");
+        let frames = replay_request_frames(&request, 0);
+        // A batch every 20 ms, under the idle silence, for far longer than the
+        // budget.
+        for sequence in 0..500u64 {
+            if router
+                .send(replay_reply(&frames[0], sequence))
+                .await
+                .is_err()
+            {
+                // The pager hung up (a stall ended its page): stay up, as
+                // the engine does, while it asks again.
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        std::future::pending::<()>().await;
+    };
+    let started = Instant::now();
+    // A 100 ms timeout: a 400 ms budget over every page.
+    let mut replay = Replay::new(
+        &endpoint,
+        0,
+        None,
+        Duration::from_millis(100),
+        Duration::from_millis(80),
+    );
+    let relay = async {
+        let mut received = 0;
+        while let Some(page) = replay.next_page().await.expect("no error") {
+            received += page.len();
+        }
+        received
+    };
+    let received = tokio::select! {
+        received = relay => received,
+        () = engine => unreachable!("the engine never returns"),
+    };
+    let took = started.elapsed();
+    assert!(took < Duration::from_millis(1_500), "{took:?}");
+    assert!(received > 0 && received < 100, "{received}");
+    assert!(!replay.complete());
+}
+
+/// The start replay pages on to the engine's newest batch while the live
+/// socket is not read: the live copies of what it relayed, queued on the
+/// socket meanwhile, are duplicates, not a publisher restart, the counter's
+/// first batches 0 and 1 included.
+#[tokio::test]
+async fn live_batches_queued_while_the_start_replay_pages_are_not_a_restart() {
+    let mut lab = start_lab_unanswered(100, true).await;
+    let batch2 = golden::bytes(golden::BATCH2);
+    // The SUB joined before the start replay asked.
+    let request = lab.replay_requested(0).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    lab.send_truncated_replay(&request, &[(0, batch2.clone()), (1, batch2.clone())])
+        .await;
+    let request = lab.replay_requested(1).await;
+    // The engine publishes while page two is pending: the live copies queue.
+    for sequence in 0..=4 {
+        lab.publish(sequence, &batch2).await;
+    }
+    lab.send_replay(
+        &request,
+        &[
+            (1, batch2.clone()),
+            (2, batch2.clone()),
+            (3, batch2.clone()),
+            (4, batch2.clone()),
+        ],
+    )
+    .await;
+    wait_relayed(&lab.relay, 5).await;
+    lab.publish(5, &batch2).await;
+    wait_relayed(&lab.relay, 6).await;
+    let counts = lab.relay.counts();
+    assert_eq!(
+        (
+            counts.relayed,
+            counts.primed_batches,
+            counts.publisher_restarts,
+            counts.publisher_gaps,
+        ),
+        (6, 5, 0, 0),
+        "{counts:?}"
+    );
+    assert_eq!(
+        counts.live_duplicates, 5,
+        "every queued live copy is read and dropped: {counts:?}"
+    );
+}
+
+/// The engine's buffer rolls between two start replay pages while the live
+/// socket queues what it publishes: page two starts past where page one
+/// stopped. The start replay stops before the roll rather than mark the
+/// skipped sequences lost, so their queued live batches carry on from page
+/// one's end instead of reading as a regression under a cursor past them.
+#[tokio::test]
+async fn a_buffer_that_rolls_between_start_replay_pages_ends_the_start_replay_before_the_roll() {
+    let logs = captured_logs();
+    let mut lab = start_lab_unanswered(100, true).await;
+    let batch2 = golden::bytes(golden::BATCH2);
+    let request = lab.replay_requested(0).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    lab.send_truncated_replay(&request, &[(0, batch2.clone()), (1, batch2.clone())])
+        .await;
+    let request = lab.replay_requested(1).await;
+    for sequence in 2..=5 {
+        lab.publish(sequence, &batch2).await;
+    }
+    lab.send_replay(&request, &[(4, batch2.clone()), (5, batch2.clone())])
+        .await;
+    wait_relayed(&lab.relay, 6).await;
+    let counts = lab.relay.counts();
+    assert_eq!(
+        (
+            counts.relayed,
+            counts.primed_batches,
+            counts.publisher_restarts,
+            counts.publisher_gaps,
+            counts.gap_batches_lost,
+            counts.live_duplicates,
+        ),
+        (6, 2, 0, 0, 0, 0),
+        "{counts:?}"
+    );
+    let endpoint = &lab.relay.sources()[0].endpoint;
+    let rolled: Vec<String> = logs
+        .lines_containing(endpoint)
+        .into_iter()
+        .filter(|line| line.contains("rolled between start replay pages"))
+        .collect();
+    assert_eq!(rolled.len(), 1, "the roll is warned once: {rolled:?}");
+}
+
+/// The same roll between start replay pages with nothing queued live: the
+/// next live batch fills what the start replay left as its gap, and loses
+/// what the engine's buffer no longer holds.
+#[tokio::test]
+async fn a_start_replay_ended_at_a_roll_is_filled_at_the_next_live_batch() {
+    let mut lab = start_lab_unanswered(100, true).await;
+    let batch2 = golden::bytes(golden::BATCH2);
+    let request = lab.replay_requested(0).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    lab.send_truncated_replay(&request, &[(0, batch2.clone()), (1, batch2.clone())])
+        .await;
+    let request = lab.replay_requested(1).await;
+    lab.send_replay(&request, &[(4, batch2.clone()), (5, batch2.clone())])
+        .await;
+    lab.publish(6, &batch2).await;
+    let request = lab.replay_requested(2).await;
+    lab.send_replay(&request, &[(4, batch2.clone()), (5, batch2.clone())])
+        .await;
+    wait_relayed(&lab.relay, 5).await;
+    let counts = lab.relay.counts();
+    assert_eq!(
+        (
+            counts.relayed,
+            counts.primed_batches,
+            counts.gap_batches_recovered,
+            counts.gap_batches_lost,
+            counts.publisher_restarts,
+        ),
+        (5, 2, 2, 2, 0),
+        "{counts:?}"
+    );
+}
+
+/// A start replay that ends at the publisher's batch 1, and a live batch 1
+/// with another payload: the sequence alone reads as a repeat of the
+/// cursor's, but the payload is not the one the replay gave, so it is a
+/// publisher that restarted and counted up to 1 again (its live 0 missed).
+#[tokio::test]
+async fn the_replay_tips_sequence_live_with_another_payload_is_a_restart() {
+    let mut lab = start_lab_unanswered(100, true).await;
+    let old = store_payload(1.0, &[-1], None);
+    let new = store_payload(100.0, &[-10], None);
+    let request = lab.replay_requested(0).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    lab.send_replay(&request, &[(0, old.clone()), (1, old.clone())])
+        .await;
+    wait_relayed(&lab.relay, 2).await;
+    lab.publish(1, &new).await;
+    wait_relayed(&lab.relay, 3).await;
+    let counts = lab.relay.counts();
+    assert_eq!(
+        (
+            counts.relayed,
+            counts.publisher_restarts,
+            counts.live_duplicates,
+        ),
+        (3, 1, 0),
+        "{counts:?}"
+    );
+}
+
+/// The live copies of what the start replay relayed, queued while it paged,
+/// are the engine's progress: each tells the load source once, a repeat of
+/// one does not, and a new live batch does as usual.
+#[tokio::test]
+async fn the_live_copies_of_replayed_batches_are_the_engines_progress_once() {
+    let loads = StubLoads::new(1, 0);
+    let mut lab = start_lab_unanswered(100, true).await;
+    lab.relay.set_load_source(Arc::<StubLoads>::clone(&loads));
+    let batch2 = golden::bytes(golden::BATCH2);
+    let request = lab.replay_requested(0).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    lab.send_truncated_replay(&request, &[(0, batch2.clone()), (1, batch2.clone())])
+        .await;
+    let request = lab.replay_requested(1).await;
+    for sequence in 0..=4 {
+        lab.publish(sequence, &batch2).await;
+    }
+    lab.send_replay(
+        &request,
+        &[
+            (1, batch2.clone()),
+            (2, batch2.clone()),
+            (3, batch2.clone()),
+            (4, batch2.clone()),
+        ],
+    )
+    .await;
+    wait_progress(&loads, 5).await;
+    lab.publish(4, &batch2).await;
+    lab.publish(5, &batch2).await;
+    wait_relayed(&lab.relay, 6).await;
+    wait_progress(&loads, 6).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let counts = lab.relay.counts();
+    assert_eq!(
+        (
+            loads.progress(),
+            counts.live_duplicates,
+            counts.publisher_restarts
+        ),
+        (6, 6, 0),
+        "five copies and one new batch, not the repeat: {counts:?}"
+    );
+}
+
+/// A start replay whose page after the first fails still settles the
+/// start (the next page may come from a restarted engine, so it is not
+/// asked from where the pages stopped): the next live batch fills the rest
+/// as its gap.
+#[tokio::test]
+async fn a_start_replay_cut_short_is_filled_at_the_next_live_batch() {
+    let mut lab = start_lab_unanswered(100, true).await;
+    let batch2 = golden::bytes(golden::BATCH2);
+    let request = lab.replay_requested(0).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    lab.send_truncated_replay(&request, &[(0, batch2.clone()), (1, batch2.clone())])
+        .await;
+    let request = lab.replay_requested(1).await;
+    // A reply the pager cannot read: page two fails.
+    let mut malformed = ZmqMessage::from(request[0].clone());
+    malformed.push_back(Vec::new().into());
+    lab.router
+        .as_mut()
+        .expect("a replay socket")
+        .send(malformed)
+        .await
+        .expect("reply");
+    wait_relayed(&lab.relay, 2).await;
+    lab.publish(5, &batch2).await;
+    let request = lab.replay_requested(2).await;
+    lab.send_replay(
+        &request,
+        &[
+            (2, batch2.clone()),
+            (3, batch2.clone()),
+            (4, batch2.clone()),
+        ],
+    )
+    .await;
+    wait_relayed(&lab.relay, 6).await;
+    let counts = lab.relay.counts();
+    assert_eq!(
+        (
+            counts.relayed,
+            counts.primed_batches,
+            counts.gap_batches_recovered,
+            counts.gap_batches_lost,
+            counts.publisher_restarts,
+        ),
+        (6, 2, 3, 0, 0),
+        "{counts:?}"
+    );
+}
+
+/// The engine restarts between two start replay pages: page two is the new
+/// engine's. Its live batches 0 and 1, queued meanwhile, carry other payloads
+/// than the old engine's replayed 0 and 1, so they restart the rank rather
+/// than pass for their echo.
+#[tokio::test]
+async fn a_restart_between_start_replay_pages_is_a_restart() {
+    let mut lab = start_lab_unanswered(100, true).await;
+    let old = store_payload(1.0, &[-1], None);
+    let new = |seq: u64| store_payload(100.0 + seq as f64, &[-(seq as i64) - 10], None);
+    let request = lab.replay_requested(0).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    lab.send_truncated_replay(&request, &[(0, old.clone()), (1, old.clone())])
+        .await;
+    let request = lab.replay_requested(1).await;
+    for sequence in 0..=4 {
+        lab.publish(sequence, &new(sequence)).await;
+    }
+    lab.send_replay(
+        &request,
+        &[(1, new(1)), (2, new(2)), (3, new(3)), (4, new(4))],
+    )
+    .await;
+    // Page two's anchor at sequence 1 has a different payload digest from page
+    // one's tail, so the relay restarts the rank immediately without combining
+    // the two incarnations and then relays the five queued live batches.
+    wait_relayed(&lab.relay, 7).await;
+    let counts = lab.relay.counts();
+    assert_eq!(
+        (
+            counts.relayed,
+            counts.primed_batches,
+            counts.publisher_restarts,
+            counts.live_duplicates,
+        ),
+        (7, 0, 1, 0),
+        "{counts:?}"
+    );
+}
+
+/// The engine restarts between two start replay pages and SUB misses the new
+/// publisher's batches 0 and 1: page two asks from the overlapping anchor (1),
+/// sees a different payload digest, discards the old prefix immediately without
+/// combining incarnations, and re-primes cleanly from 0.
+#[tokio::test]
+async fn a_restart_between_start_replay_pages_without_live_prefix_is_detected() {
+    let mut lab = start_lab_unanswered(100, true).await;
+    let old = store_payload(1.0, &[-1], None);
+    let new = |seq: u64| store_payload(100.0 + seq as f64, &[-(seq as i64) - 10], None);
+    let request = lab.replay_requested(0).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    lab.send_truncated_replay(&request, &[(0, old.clone()), (1, old.clone())])
+        .await;
+    // Page two overlaps sequence 1; the restarted publisher returns new(1..=4)
+    // and SUB delivers nothing for 0..=1.
+    let request = lab.replay_requested(1).await;
+    lab.send_replay(
+        &request,
+        &[(1, new(1)), (2, new(2)), (3, new(3)), (4, new(4))],
+    )
+    .await;
+    // The digest mismatch restarts the rank and re-primes from 0.
+    let retry = lab.replay_requested(0).await;
+    lab.send_replay(
+        &retry,
+        &[
+            (0, new(0)),
+            (1, new(1)),
+            (2, new(2)),
+            (3, new(3)),
+            (4, new(4)),
+        ],
+    )
+    .await;
+    wait_relayed(&lab.relay, 7).await;
+    let counts = lab.relay.counts();
+    assert_eq!(
+        (
+            counts.relayed,
+            counts.primed_batches,
+            counts.publisher_restarts,
+            counts.live_duplicates,
+        ),
+        (7, 5, 1, 0),
+        "{counts:?}"
+    );
+    // History from 0 must contain only the new incarnation's five batches
+    // (none from old -1).
+    let mut fresh = lab.subscribe(0).expect("resynced history");
+    let mut hashes = Vec::new();
+    for _ in 0..5 {
+        let batch = read(&mut fresh).await;
+        hashes.extend(stored_hashes(&batch).into_iter().flat_map(|(_, hs)| hs));
+    }
+    assert!(
+        !hashes.contains(&-1),
+        "stale old block survived: {hashes:?}"
+    );
+    for seq in 0..=4 {
+        assert!(
+            hashes.contains(&(-(seq as i64) - 10)),
+            "missing new block for seq {seq}: {hashes:?}"
+        );
+    }
+}
+
+/// Startup replay installs sequence 0=A, then a restarted vLLM publisher sends
+/// a non-clearing live batch 0=B: comparing the outstanding replayed-ahead
+/// digest must classify 0=B as a restart rather than a sequence-only duplicate.
+#[tokio::test]
+async fn a_restarted_vllm_batch_at_same_sequence_zero_is_a_restart() {
+    let mut lab = start_lab_unanswered(100, true).await;
+    let old_zero = store_payload(1.0, &[-11], None);
+    let new_zero = store_payload(200.0, &[-22], None);
+    let request = lab.replay_requested(0).await;
+    lab.send_replay(&request, &[(0, old_zero)]).await;
+    wait_relayed(&lab.relay, 1).await;
+
+    // Restarted publisher emits a non-clearing batch at sequence 0 with a
+    // different payload.
+    lab.publish(0, &new_zero).await;
+    wait_relayed(&lab.relay, 2).await;
+
+    let counts = lab.relay.counts();
+    assert_eq!(
+        (
+            counts.relayed,
+            counts.primed_batches,
+            counts.publisher_restarts,
+            counts.live_duplicates,
+        ),
+        (2, 1, 1, 0),
+        "{counts:?}"
+    );
+    let mut fresh = lab.subscribe(0).expect("resynced history");
+    let chunk = read(&mut fresh).await;
+    let hashes: Vec<i64> = stored_hashes(&chunk)
+        .into_iter()
+        .flat_map(|(_, hs)| hs)
+        .collect();
+    assert_eq!(hashes, vec![-22], "stale 0=A must be replaced by 0=B");
+}
+
+/// A start replay ended at a roll whose last page closed on the engine's end
+/// marker: the page was not taken, so the start is not reported complete,
+/// whether the replay reached back to the publisher's start (the summary at
+/// INFO) or not (at WARN).
+#[tokio::test]
+async fn a_start_replay_ended_at_a_roll_is_not_reported_complete() {
+    for (first, level) in [(0, "INFO"), (5, "WARN")] {
+        let line = primed_line_after_a_roll(first).await;
+        assert!(line.contains(level), "{line}");
+        assert!(line.contains("complete=false"), "{line}");
+    }
+}
+
+/// [`testing::thread_logs`] keeps a line that another thread, with no
+/// subscriber, reached first. Runs in a process of its own: a parallel test's
+/// live dispatcher (the process-wide capture's included) would stand in for
+/// the helper's second one and hide its loss.
+#[test]
+fn a_thread_logs_line_is_kept_though_another_thread_with_no_subscriber_met_it_first() {
+    const NAME: &str = "kv_events::tests::\
+                        a_thread_logs_line_is_kept_though_another_thread_with_no_subscriber_met_it_first";
+    const ALONE: &str = "SMG_ENGINE_SERVICER_THREAD_LOGS_ALONE";
+    const LINE: &str = "a line another thread met first";
+    fn say() {
+        tracing::info!("{LINE}");
+    }
+
+    if std::env::var_os(ALONE).is_none() {
+        let this = std::env::current_exe().expect("this executable");
+        let child = std::process::Command::new(this)
+            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+            .env(ALONE, "1")
+            .output()
+            .expect("the case's own process");
+        let mut said = String::from_utf8_lossy(&child.stdout).into_owned();
+        said.push_str(&String::from_utf8_lossy(&child.stderr));
+        assert!(
+            child.status.success() && said.contains("1 passed"),
+            "{said}"
+        );
+        return;
+    }
+
+    let (logs, _subscribed) = testing::thread_logs(tracing::Level::INFO);
+    std::thread::spawn(say)
+        .join()
+        .expect("the other thread ends");
+    say();
+    assert_eq!(logs.lines_containing(LINE).len(), 1);
+}
+
+/// The start replay's primed summary when page one brings `first` and
+/// `first + 1`, and page two, under the end marker, starts two past where
+/// page one stopped. Read at INFO on this thread, so the summary's level does not
+/// decide whether the line is seen.
+async fn primed_line_after_a_roll(first: u64) -> String {
+    let (logs, _subscribed) = testing::thread_logs(tracing::Level::INFO);
+    let mut lab = start_lab_unanswered(100, true).await;
+    let batch2 = golden::bytes(golden::BATCH2);
+    let request = lab.replay_requested(0).await;
+    lab.send_truncated_replay(
+        &request,
+        &[(first, batch2.clone()), (first + 1, batch2.clone())],
+    )
+    .await;
+    let request = lab.replay_requested(first + 1).await;
+    lab.send_replay(
+        &request,
+        &[(first + 4, batch2.clone()), (first + 5, batch2.clone())],
+    )
+    .await;
+    let endpoint = lab.relay.sources()[0].endpoint.clone();
+    let primed = || -> Vec<String> {
+        logs.lines_containing(&endpoint)
+            .into_iter()
+            .filter(|line| line.contains("primed from the publisher's replay"))
+            .collect()
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while primed().is_empty() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let lines = primed();
+    assert_eq!(lines.len(), 1, "one primed line: {lines:?}");
+    assert_eq!(lab.relay.counts().primed_batches, 2);
+    lines[0].clone()
+}
+
+/// A snapshot taken while the start replay waits for its next page reads
+/// the stretch the replay no longer reaches as unknown, already.
+#[tokio::test]
+async fn a_snapshot_between_start_replay_pages_knows_what_the_replay_lacks() {
+    let mut lab = start_lab(100, true).await;
+    let batch2 = golden::bytes(golden::BATCH2);
+    let request = lab.publish_until_replay_requested(9, &batch2, 0).await;
+    lab.send_truncated_replay(&request, &[(5, batch2.clone()), (6, batch2.clone())])
+        .await;
+    let request = lab.replay_requested(7).await;
+    // Page one is relayed; page two is not answered yet.
+    let mut fresh = lab.subscribe(0).expect("a snapshot");
+    let chunk = read(&mut fresh).await;
+    assert_eq!(
+        chunk.snapshot.as_ref().map(|chunk| chunk.unknown_before),
+        Some(5),
+        "{chunk:?}"
+    );
+    lab.send_replay(&request, &[(7, batch2.clone()), (8, batch2.clone())])
+        .await;
+    wait_relayed(&lab.relay, 5).await;
+    assert_eq!(lab.relay.counts().unknown_before_start, 5);
+}
+
+/// A gap's page that skips past the gap's end mid-burst lost the rest of the
+/// gap at the mark, not to a buffer that rolled: the next page asks from the
+/// first missing sequence.
+#[tokio::test]
+async fn a_gap_page_that_skips_past_the_gaps_end_mid_burst_is_asked_again() {
+    // A skip within the gap, then past its end; and a skip straight past
+    // its end from the gap's first batch.
+    assert_eq!(
+        gap_pages_after_a_skip(2, 9, &[2, 3, 20], 4).await,
+        vec![vec![2, 3], (4..=9).collect::<Vec<u64>>()]
+    );
+    assert_eq!(
+        gap_pages_after_a_skip(2, 4, &[2, 5], 3).await,
+        vec![vec![2], vec![3, 4]]
+    );
+}
+
+/// The pages of a gap `from..=until`'s replay whose first page answers
+/// `first` and whose second, which must ask from `again`, answers the rest
+/// of the gap.
+async fn gap_pages_after_a_skip(from: u64, until: u64, first: &[u64], again: u64) -> Vec<Vec<u64>> {
+    let (mut router, endpoint) = bare_replay_router().await;
+    let engine = async {
+        let request = router.recv().await.expect("request");
+        let frames = replay_request_frames(&request, from);
+        for &sequence in first {
+            router
+                .send(replay_reply(&frames[0], sequence))
+                .await
+                .expect("reply");
+        }
+        let request = router.recv().await.expect("second request");
+        let frames = replay_request_frames(&request, again);
+        for sequence in again..=until {
+            router
+                .send(replay_reply(&frames[0], sequence))
+                .await
+                .expect("reply");
+        }
+        std::future::pending::<()>().await;
+    };
+    let mut replay = Replay::new(
+        &endpoint,
+        from,
+        Some(until),
+        Duration::from_secs(2),
+        Duration::from_millis(100),
+    );
+    let relay = async {
+        let mut pages = Vec::new();
+        while let Some(page) = replay.next_page().await.expect("an answer") {
+            pages.push(sequences(&page));
+        }
+        pages
+    };
+    tokio::select! {
+        pages = relay => pages,
+        () = engine => unreachable!("the engine never returns"),
+    }
+}
+
+/// A gap's replay whose buffer already rolled past the whole gap answers at
+/// once with a batch past the gap's end: the replay ends without a batch,
+/// but the engine answered, so no early-end warning blames its silence.
+#[tokio::test]
+async fn a_gap_the_buffer_rolled_past_ends_the_replay_without_a_silence_warning() {
+    let logs = captured_logs();
+    let (mut router, endpoint) = bare_replay_router().await;
+    let engine = async {
+        let request = router.recv().await.expect("request");
+        let frames = replay_request_frames(&request, 2);
+        for sequence in 8..=9 {
+            router
+                .send(replay_reply(&frames[0], sequence))
+                .await
+                .expect("reply");
+        }
+        std::future::pending::<()>().await;
+    };
+    let mut replay = Replay::new(
+        &endpoint,
+        2,
+        Some(3),
+        Duration::from_secs(2),
+        Duration::from_millis(100),
+    );
+    let relay = async {
+        let mut pages = Vec::new();
+        while let Some(page) = replay.next_page().await.expect("an answer") {
+            pages.push(sequences(&page));
+        }
+        pages
+    };
+    let pages = tokio::select! {
+        pages = relay => pages,
+        () = engine => unreachable!("the engine never returns"),
+    };
+    assert_eq!(pages, vec![Vec::<u64>::new()]);
+    assert!(!replay.complete());
+    let lines = logs.lines_containing(&endpoint);
+    assert!(lines.is_empty(), "no warning: {lines:?}");
+}
+
+#[tokio::test]
+async fn a_page_that_fails_after_the_first_keeps_what_the_first_brought() {
+    let logs = captured_logs();
+    let (mut router, endpoint) = bare_replay_router().await;
+    let engine = async {
+        let request = router.recv().await.expect("request");
+        let frames = replay_request_frames(&request, 0);
+        for sequence in 0..=1 {
+            router
+                .send(replay_reply(&frames[0], sequence))
+                .await
+                .expect("reply");
+        }
+        // Silence: the page ends at the mark it never reached, so the pager
+        // asks again, and gets a reply it cannot read.
+        let request = router.recv().await.expect("second request");
+        let frames = replay_request_frames(&request, 2);
+        let mut malformed = ZmqMessage::from(frames[0].clone());
+        malformed.push_back(Vec::new().into());
+        router.send(malformed).await.expect("reply");
+        std::future::pending::<()>().await;
+    };
+    let mut replay = Replay::new(
+        &endpoint,
+        0,
+        None,
+        Duration::from_secs(2),
+        Duration::from_millis(100),
+    );
+    let relay = async {
+        let mut pages = Vec::new();
+        while let Some(page) = replay.next_page().await.expect("only a first page errs") {
+            pages.push(sequences(&page));
+        }
+        pages
+    };
+    let pages = tokio::select! {
+        pages = relay => pages,
+        () = engine => unreachable!("the engine never returns"),
+    };
+    assert_eq!(pages, vec![vec![0, 1]]);
+    assert!(!replay.complete());
+    // One warning, carrying both the stop and the page's error.
+    let lines = logs.lines_containing(&endpoint);
+    assert_eq!(lines.len(), 1, "one warning line: {lines:?}");
+    assert!(
+        lines[0].contains("page failure") && lines[0].contains("malformed replay reply"),
+        "{}",
+        lines[0]
+    );
 }
 
 /// Handshake-reported per-rank `kv_events_config` entries preserve distinct
