@@ -4,7 +4,7 @@
 //! reader keeps the buffer it holds them in and adds to it (a fresh copy per delta would be
 //! quadratic). A tag that ends at an angle holds its name up to the quote and its tail up to the
 //! angle; a long tail must allocate in the same proportion: the name is handed on where its tag
-//! ends (a copy per delta of the tail would cost its length times the tail's deltas). A separate
+//! ends (a copy of the name per delta would cost its length times the tail's deltas). A separate
 //! executable, so it can declare the counting allocator the pin needs.
 
 #![expect(
@@ -194,7 +194,7 @@ fn a_hold_that_lasts_many_deltas_allocates_in_proportion_to_the_bytes_fed() {
 }
 
 /// The scanner hands a call's bytes piece by piece, each marker a piece, so one delta repeating the
-/// opening marker feeds the header it is held in as often inside that delta.
+/// opening marker is as many pieces as it holds markers, and the header is fed once per piece.
 #[test]
 fn a_delta_that_repeats_the_opening_marker_allocates_in_proportion_to_its_bytes() {
     for (table, opener) in TABLES {
@@ -218,7 +218,7 @@ fn a_delta_that_repeats_the_opening_marker_allocates_in_proportion_to_its_bytes(
 }
 
 /// A tag's tail is held behind its name, which the tag's end hands on. The name is as long as the
-/// tail here, so a copy per delta would allocate two thousand times the bytes fed.
+/// tail here, so a copy of the name per delta would allocate two thousand times the bytes fed.
 #[test]
 fn a_tag_tail_that_lasts_many_deltas_allocates_in_proportion_to_the_bytes_fed() {
     let name = "n".repeat(PIECE * PIECES);

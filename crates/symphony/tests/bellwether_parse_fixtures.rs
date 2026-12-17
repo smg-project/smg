@@ -10,7 +10,7 @@
 //!   table's source does, agrees with the whole replay and ends with the engine finish the
 //!   reference implies. A streamed replay's content deltas carry the whole answer's content and
 //!   nothing else: spacing before a call is not content to a client of the stream.
-//! - Every Qwen checkpoint in [`MODELS`], through its table after the registry's turn opener and
+//! - Every checkpoint in [`MODELS`], through its table after the registry's turn opener and
 //!   the prompt tail, one thread per CPU, each model's report written in table order. A slug
 //!   bellwether has not recorded is skipped with a notice; a group member replays its group's sets
 //!   under its own id ([`sets_of`]).
@@ -912,10 +912,10 @@ impl Recorded for Table {
     }
 
     /// Whether the template writes a string between double quotes without escaping a quote inside
-    /// it (Llama 4's `"%s"`, LFM2.5-VL-450M's): the parser reads such a value back only when the
-    /// quotes inside pair up with nothing between a pair that would end or reopen the value, and a
-    /// differing case whose reference holds one is counted apart from the differences
-    /// (`docs/tables.md`).
+    /// it (Llama 4's `"%s"` of every value, LFM2.5-VL-450M's of a string): the parser reads such a
+    /// value back only when the quotes inside pair up with nothing between a pair that would end or
+    /// reopen the value, and a differing case whose reference holds one is counted apart from the
+    /// differences (`docs/tables.md`).
     fn quotes_values(self) -> bool {
         matches!(self, Self::Llama4 | Self::Lfm2_5Quoted)
     }
@@ -1168,9 +1168,9 @@ fn every_recorded_model_is_in_the_registry() {
 }
 
 /// The turn opener a recorded model's own template writes where it is not its table's, measured on
-/// rendered prompts: K-EXAONE writes Qwen3's markers, Granite 4.1 Qwen2.5's, the rest their table's
-/// opener or `<|im_start|>assistant`. Independent of the registry's groups, so a typo there fails
-/// here.
+/// rendered prompts: K-EXAONE writes Qwen3's markers under its own template, Granite 4.1 Qwen2.5's,
+/// the rest their table's opener or `<|im_start|>assistant`. Independent of the registry's groups,
+/// so a typo there fails here.
 const MEASURED_OPENERS: &[(&str, &str)] = &[
     ("k-exaone-236b-a23b", "<|assistant|>"),
     (
@@ -1303,9 +1303,9 @@ fn every_measured_opener_and_text_after_the_close_is_the_registrys() {
 /// `tools-call-arguments-object` or, where that turn carries no thought, its recorded
 /// `call-single-thinking-on`, is the registry's: the table's layout or the group's `after`. Not
 /// read: a model the tree has not recorded, a table without a thought layout or a close, dots3 (its
-/// template writes the call's own lead before every block). Skipped without the tree; a tree under
-/// which nothing is read fails, as does a measured group ([`MEASURED_AFTER`]) it records but this
-/// test cannot read.
+/// template writes the call's own lead before every block), a turn whose template wrote text of the
+/// message there. Skipped without the tree; a tree under which nothing is read fails, as does a
+/// measured group ([`MEASURED_AFTER`]) it records but this test cannot read.
 #[test]
 #[expect(
     clippy::print_stderr,
@@ -1551,7 +1551,7 @@ fn every_recorded_models_text_between_two_calls_is_one_its_tag_takes() {
         });
         let between = between_two_calls_of(recorded.as_deref(), rendered.as_deref(), open, close);
         let Some((source, between)) = between else {
-            // As above: a measured group the tree records must be read.
+            // A measured group the tree records must be read, or its text goes unchecked.
             if MEASURED_AFTER.iter().any(|(measured, _)| measured == slug) {
                 wrong.push(format!(
                     "{slug}: no two calls between {open:?} and {close:?} in the recorded \
@@ -1920,9 +1920,8 @@ const CONTENT_OR_CALLS: &[&str] = &[
 ];
 
 /// A class of difference the recorded sets have, allowed by what the fixture shows, not by id, and
-/// only when the run opts in. Each is a case bellwether refuses at record time, or will once the
-/// issue named on it lands; the sets that hold them predate the rule, and the classes go when they
-/// are recorded again.
+/// only when the run opts in. Each is a case bellwether refuses at record time; the sets that hold
+/// them predate the rule, and the classes go when they are recorded again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Allowance {
     /// A boolean, number or null reference argument for a parameter the tool declares `string`: the
@@ -4486,10 +4485,10 @@ fn the_corpus_replay_reads_a_v3_2_set_recorded_in_chat_mode_without_the_reasonin
 /// The witness rule's second exception, which the sampled corpus run does not reach (the set
 /// [`LIBRARY_DEFECTS`] records lies outside the pinned sample): a one-case set under the recorded
 /// slug, id and library witness, replayed twice. With the library reading the call's parameter
-/// under another name the case stays bitwise against the reference and the report carries the
-/// recorded reason beside the library's reading; with the library reading it as the parser does the
-/// run fails naming the stale entry. The prompt is stated as opening the thought when asked, so the
-/// family's expected list holds no probe.
+/// under another name the case stays bitwise against the reference, nothing fails, and the report
+/// carries the recorded reason beside the library's reading; with the library reading it as the
+/// parser does the run fails naming the stale entry. The prompt is stated as opening the thought
+/// when asked, so the family's expected list holds no probe.
 #[test]
 fn a_recorded_library_defect_is_reported_and_fails_once_the_library_reads_as_the_parser() {
     // The test drives a V4.1 DSML call through a `deepseek-recipe` witness, so it needs that
