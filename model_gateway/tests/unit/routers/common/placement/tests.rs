@@ -23,7 +23,10 @@ use smg_grand_central::{
 };
 use smg_worker::{
     connection::engine::EngineConnection,
-    health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
+    health::{
+        circuit_breaker::{CircuitBreakerConfig, CircuitState},
+        resilience::ResolvedResilience,
+    },
     identity::{
         basic::{BasicWorker, WorkerMetadata, WorkerType},
         error::WorkerResult,
@@ -3908,7 +3911,7 @@ fn a_session_key_still_leaves_an_owner_vetoed_for_another_reason() {
         match veto {
             "not ready" => owner.set_status(WorkerStatus::NotReady),
             "circuit open" => {
-                for _ in 0..5 {
+                for _ in 0..CircuitBreakerConfig::DEFAULT.failure_threshold {
                     owner.record_circuit_breaker_outcome(false);
                 }
                 assert!(!owner.circuit_breaker_can_execute());
@@ -9481,4 +9484,82 @@ fn a_wire_pinned_retry_reads_the_snapshots_list() {
         ["grpc://a:1", "grpc://c:1"],
         "the pool's part on the wire"
     );
+}
+
+/// `with_pair_request` forwards `EncodeColumns::prepared_input` into `EncodeLists::prepared_input`.
+#[test]
+fn with_pair_request_forwards_the_snapshots_prepared_input_bit() {
+    use smg_grand_central::{
+        engine::WorkerLists,
+        store::{EncodeHandoff, EncodeOffer},
+    };
+
+    for prepared in [false, true] {
+        let registry = WorkerRegistry::new();
+        let encoder = BasicWorkerBuilder::new("grpc://e:1")
+            .worker_type(WorkerType::Encode)
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(no_health_check())
+            .model(ModelCard::new(MODEL))
+            .build();
+        registry.register(Arc::new(encoder)).unwrap();
+        registry
+            .register(Arc::new(pd_worker(
+                "grpc://p:1",
+                WorkerType::Prefill,
+                Some("NixlConnector"),
+            )))
+            .unwrap();
+        registry
+            .register(Arc::new(pd_worker(
+                "grpc://d:1",
+                WorkerType::Decode,
+                Some("NixlConnector"),
+            )))
+            .unwrap();
+        let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        let mut document =
+            PolicySpec::epd_presets("round_robin", "round_robin", "round_robin").unwrap();
+        document.generation = 1;
+        engine_on(&policies, AppliedSpec::validate(&document).unwrap());
+        let engine = policies.engine().expect("the engine is on");
+        let snap = registry.get_routing_snapshot(MODEL);
+        let pairs = pairs_of(&registry, &policies);
+        let columns = snap.encode_columns(false, false, |_| {
+            let mut of = EncodeOffer::default();
+            of.handoff = if prepared {
+                EncodeHandoff::PreparedInput
+            } else {
+                EncodeHandoff::Rendezvous
+            };
+            of
+        });
+        let encode = EncodeAsk {
+            generation: &snap,
+            columns,
+            items: EncodeItems::default(),
+            media: MediaCounts::default(),
+            references: References::None,
+            kept: None,
+        };
+        let seen = with_pair_request(
+            engine,
+            &registry,
+            &policies,
+            MODEL,
+            &pairs,
+            None,
+            None,
+            None,
+            PlacementInputs::default(),
+            Stated::nothing(),
+            Some(encode),
+            |request| match request.lists {
+                WorkerLists::Encode(lists) => lists.prepared_input,
+                _ => panic!("expected encode lists"),
+            },
+            no_id,
+        );
+        assert_eq!(seen, prepared, "prepared={prepared}");
+    }
 }

@@ -215,6 +215,123 @@ async fn the_leader_serves_the_snapshot_of_its_rows_and_its_spec() {
     assert!(status.workers.is_empty() && status.spec.is_some());
 }
 
+#[tokio::test]
+async fn a_snapshot_keeps_data_parallel_engine_hosts_ports_and_ranks() {
+    use prost::Message as _;
+    use proto::snapshot_request::Slice;
+
+    let (_dir, _elector, _standing, control) = stored(true);
+    for url in [
+        "grpc://engine-0:50051",
+        "grpc://operator-name:s3cret-word@engine-1:50051",
+    ] {
+        let request = proto::RegisterWorkerRequest {
+            spec: Some(proto::WorkerSpec {
+                url: url.to_owned(),
+                wire: proto::WireMode::Grpc as i32,
+                role: proto::Role::Single as i32,
+                models: vec!["model-a".to_owned()],
+                dp_size: 4,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        control
+            .register_worker(from("operator-a", request))
+            .await
+            .expect("registered");
+    }
+
+    let answer = control
+        .get_snapshot(snapshot(&[Slice::Workers]))
+        .await
+        .expect("a snapshot")
+        .into_inner();
+    let shown: Vec<(&str, &str, &str, u32, u32)> = answer
+        .workers
+        .iter()
+        .map(|row| {
+            (
+                row.url.as_str(),
+                row.registration_key.as_str(),
+                row.engine.as_str(),
+                row.dp_rank,
+                row.dp_size,
+            )
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        vec![
+            (
+                "grpc://engine-0:50051@0",
+                "grpc://engine-0:50051@0",
+                "grpc://engine-0:50051",
+                0,
+                4,
+            ),
+            (
+                "grpc://engine-0:50051@1",
+                "grpc://engine-0:50051@1",
+                "grpc://engine-0:50051",
+                1,
+                4,
+            ),
+            (
+                "grpc://engine-0:50051@2",
+                "grpc://engine-0:50051@2",
+                "grpc://engine-0:50051",
+                2,
+                4,
+            ),
+            (
+                "grpc://engine-0:50051@3",
+                "grpc://engine-0:50051@3",
+                "grpc://engine-0:50051",
+                3,
+                4,
+            ),
+            (
+                "grpc://engine-1:50051@0",
+                "grpc://engine-1:50051@0",
+                "grpc://engine-1:50051",
+                0,
+                4,
+            ),
+            (
+                "grpc://engine-1:50051@1",
+                "grpc://engine-1:50051@1",
+                "grpc://engine-1:50051",
+                1,
+                4,
+            ),
+            (
+                "grpc://engine-1:50051@2",
+                "grpc://engine-1:50051@2",
+                "grpc://engine-1:50051",
+                2,
+                4,
+            ),
+            (
+                "grpc://engine-1:50051@3",
+                "grpc://engine-1:50051@3",
+                "grpc://engine-1:50051",
+                3,
+                4,
+            ),
+        ]
+    );
+    let bytes = answer.encode_to_vec();
+    for secret in ["s3cret-word", "operator-name"] {
+        assert!(
+            !bytes
+                .windows(secret.len())
+                .any(|window| window == secret.as_bytes()),
+            "the snapshot tells {secret}"
+        );
+    }
+}
+
 /// An unsynced nonleader returns the watch refusal before inspecting snapshot fields.
 #[tokio::test]
 async fn a_replica_that_is_not_synced_serves_no_snapshot() {

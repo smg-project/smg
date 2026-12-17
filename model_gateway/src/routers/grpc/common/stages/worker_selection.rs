@@ -12285,6 +12285,7 @@ mod tests {
         let prefills = snapshot.pool(RoutingPool::GrpcPrefill);
         assert_eq!((encoders.len(), prefills.len()), (12, 12));
         assert!(!columns.pushes);
+        assert!(columns.prepared_input);
         let mut handed = 0;
         for (encoder, of) in encoders.iter().zip(&columns.facts) {
             assert_eq!(of.handoff, store::EncodeHandoff::PreparedInput);
@@ -14569,6 +14570,7 @@ mod tests {
         assert_eq!(columns.facts.len(), 5);
         assert_eq!(columns.prefill_classes.len(), 5);
         assert!(columns.pushes);
+        assert!(columns.prepared_input);
         // Whether an encoder's form, as the engine's facts state it, is a push.
         let pushes = |form: store::EncodeHandoff| form == store::EncodeHandoff::Push;
 
@@ -14608,6 +14610,7 @@ mod tests {
         assert!(hinted.facts.iter().all(|of| *of == Default::default()));
         assert_eq!(hinted.prefill_classes[..], [0; 5]);
         assert!(!hinted.pushes);
+        assert!(!hinted.prepared_input);
         let hinted_again = snapshot.encode_columns(true, false, asked_once);
         assert!(std::ptr::eq(hinted, hinted_again));
 
@@ -14636,6 +14639,7 @@ mod tests {
         assert_eq!(sglang_detailed.class, 0);
         assert_eq!(detailed.prefill_classes[..], [0; 5]);
         assert!(!detailed.pushes);
+        assert!(detailed.prepared_input);
         let detailed_again = snapshot.encode_columns(false, true, asked_once);
         assert!(std::ptr::eq(detailed, detailed_again));
 
@@ -14652,6 +14656,7 @@ mod tests {
             .all(|of| *of == Default::default()));
         assert_eq!(hinted_and_detailed.prefill_classes[..], [0; 5]);
         assert!(!hinted_and_detailed.pushes);
+        assert!(!hinted_and_detailed.prepared_input);
         let hinted_and_detailed_again = snapshot.encode_columns(true, true, asked_once);
         assert!(std::ptr::eq(hinted_and_detailed, hinted_and_detailed_again));
     }
