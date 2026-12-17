@@ -248,10 +248,18 @@ impl Mark {
     }
 
     /// The first byte of the request's answer goes: whether it may go, as
-    /// a listed request reads it ([`List::first_byte`]).
+    /// a listed request reads it ([`List::first_byte`]). A byte behind the
+    /// end of the wait commits too.
     #[cfg(feature = "follower")]
     pub(crate) fn first_byte(&self) -> bool {
-        self.take(COMMITTED) || !self.was_put_out()
+        self.take(COMMITTED) || self.turn(ENDED, COMMITTED) || !self.was_put_out()
+    }
+
+    /// Whether the first byte of the request's answer went
+    /// ([`Self::first_byte`]).
+    #[cfg(feature = "follower")]
+    pub(crate) fn first_byte_went(&self) -> bool {
+        self.word.load(Acquire) == COMMITTED
     }
 
     /// The host's wait is let go: whether the request stands put out, as a

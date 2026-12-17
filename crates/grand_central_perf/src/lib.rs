@@ -20,7 +20,7 @@
 //! change is worse than its threshold and every head repeat is worse than every base repeat.
 //!
 //! Exit codes for `run` and `report` are 0 on success, 2 on error or a cell warning, and
-//! 1 for a missed bar or a gated ID that regresses or is missing on the head.
+//! 1 for a missed bar, a failed growth bound or a gated ID that regresses or is missing on the head.
 //! `--fail-on` limits which gates can cause exit 1. Other verdicts still appear.
 //! Each named metric must have a gate comparing it against a base.
 
