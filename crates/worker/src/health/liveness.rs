@@ -775,25 +775,6 @@ pub fn on_contact(worker: &Arc<dyn Worker>) {
     }
 }
 
-/// Remaining time until `worker`'s last contact reaches the liveness stall
-/// threshold, or `None` when a transport failure is already pending or contact
-/// has already stalled. Used by isolated auxiliary-channel failure handling so
-/// a busy worker can prove primary liveness via post-failure activity while a
-/// dead engine still falls through to confirmation at the stall threshold.
-pub(crate) fn contact_freshness_remaining(worker: &Arc<dyn Worker>) -> Option<Duration> {
-    let (stall, _, _) = thresholds();
-    let state = worker.runtime_state()?;
-    if state.transport_failure_pending() {
-        return None;
-    }
-    let age = state.contact_age();
-    if stalled(age, stall) {
-        None
-    } else {
-        Some(stall.saturating_sub(age))
-    }
-}
-
 /// A health probe passed: contact, and the end of an unreachable veto, but
 /// no promotion. The health state machine promotes on its success threshold
 /// (a pending worker's reads an interval apart, a demoted worker's a probe
