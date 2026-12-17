@@ -302,9 +302,11 @@ impl PixtralProcessor {
     /// Writes a same-size batch directly into a pooled `[B, 3, H, W]` wire
     /// buffer in `bfloat16` or `float32` without allocating or zero-filling an
     /// intermediate planar byte buffer. Returns `None` for `uint8`, `float16`,
-    /// mixed-size batches, and multi-image batches where a trailing image needs
-    /// RGB conversion or resizing (`batch_tail_allocates`); all of these fall
-    /// back to [`VisionPreProcessor::preprocess`].
+    /// mixed-size batches, and representable multi-image batches where a
+    /// trailing image needs RGB conversion or resizing (`batch_tail_allocates`);
+    /// all of these fall back to [`VisionPreProcessor::preprocess`]. Empty
+    /// inputs and overflowing/unrepresentable same-size wires are refused
+    /// directly ahead of the tail guard.
     fn preprocess_into_wire(
         &self,
         images: &[&DynamicImage],
@@ -323,9 +325,9 @@ impl PixtralProcessor {
         {
             return None;
         }
-        // Refuse empty inputs ahead of the batch guard and any storage
-        // reservation, delegating to `self.resized` so the error matches
-        // `preprocess`.
+        // Refuse empty inputs ahead of layout validation, the batch guard, and
+        // any storage reservation, delegating to `self.resized` so the error
+        // matches `preprocess`.
         if let Some(empty) = images
             .iter()
             .find(|image| image.width() == 0 || image.height() == 0)
@@ -334,6 +336,14 @@ impl PixtralProcessor {
                 return Some(Err(err));
             }
         }
+        // Validate the wire's byte length and allocation layout once ahead of
+        // the batch tail guard and `images[0]` resize so overflowing or
+        // unrepresentable batches return `ReserveRefused` instead of falling
+        // back to `preprocess`'s infallible allocation.
+        let wire_layout = match validated_wire_layout(images.len(), max_height, max_width, dtype) {
+            Ok(layout) => layout,
+            Err(err) => return Some(Err(err)),
+        };
         // On a multi-image batch, `write_same_size_wire` holds the whole batch
         // wire live while walking `images[1..]`. Decline to the two-pass road
         // whenever any trailing image needs RGB conversion or resizing so zero
@@ -342,37 +352,18 @@ impl PixtralProcessor {
         if batch_tail_allocates(images, max_height, max_width) {
             return None;
         }
-        Some(self.write_same_size_wire(images, (max_height, max_width), dtype))
+        Some(self.write_same_size_wire(images, (max_height, max_width), wire_layout, dtype))
     }
 
     fn write_same_size_wire(
         &self,
         images: &[&DynamicImage],
         (height, width): (usize, usize),
+        (plane, image_bytes, total): (usize, usize, usize),
         dtype: EncoderDtype,
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
         let batch_size = images.len();
-        let plane = height.checked_mul(width).ok_or_else(|| {
-            TransformError::ReserveRefused("pixtral wire plane overflow".to_string())
-        })?;
         let elem = dtype.element_size();
-        let image_bytes = plane
-            .checked_mul(3)
-            .and_then(|bytes| bytes.checked_mul(elem))
-            .ok_or_else(|| {
-                TransformError::ReserveRefused("pixtral wire image size overflow".to_string())
-            })?;
-        let total = batch_size.checked_mul(image_bytes).ok_or_else(|| {
-            TransformError::ReserveRefused("pixtral wire length overflow".to_string())
-        })?;
-        // Validate the wire layout ahead of resizing `images[0]` so an
-        // unrepresentable wire returns `ReserveRefused` instead of aborting
-        // inside an infallible resize allocation.
-        if Layout::array::<u8>(total).is_err() {
-            return Err(TransformError::ReserveRefused(format!(
-                "pixtral wire layout overflow ({total} bytes)"
-            )));
-        }
         let norm = PixelNorm {
             channel_block: plane,
             ..self.norm
@@ -580,6 +571,35 @@ impl PixtralProcessor {
                 .into_raw(),
         ))
     }
+}
+
+/// Validates the byte arithmetic and allocation layout of a
+/// `[batch_size, 3, height, width]` wire buffer, returning
+/// `(plane, image_bytes, total)` or `TransformError::ReserveRefused`.
+fn validated_wire_layout(
+    batch_size: usize,
+    height: usize,
+    width: usize,
+    dtype: EncoderDtype,
+) -> Result<(usize, usize, usize), TransformError> {
+    let plane = height
+        .checked_mul(width)
+        .ok_or_else(|| TransformError::ReserveRefused("pixtral wire plane overflow".to_string()))?;
+    let image_bytes = plane
+        .checked_mul(3)
+        .and_then(|bytes| bytes.checked_mul(dtype.element_size()))
+        .ok_or_else(|| {
+            TransformError::ReserveRefused("pixtral wire image size overflow".to_string())
+        })?;
+    let total = batch_size.checked_mul(image_bytes).ok_or_else(|| {
+        TransformError::ReserveRefused("pixtral wire length overflow".to_string())
+    })?;
+    if Layout::array::<u8>(total).is_err() {
+        return Err(TransformError::ReserveRefused(format!(
+            "pixtral wire layout overflow ({total} bytes)"
+        )));
+    }
+    Ok((plane, image_bytes, total))
 }
 
 /// Returns `true` when `images.len() >= 2` and any trailing image
