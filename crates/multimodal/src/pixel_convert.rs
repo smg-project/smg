@@ -34,6 +34,11 @@
 //! leaves it through a `bytemuck` cast of an exact-size byte array.
 #![cfg_attr(target_arch = "aarch64", allow(unsafe_code))]
 
+#[cfg(all(
+    target_arch = "x86_64",
+    not(all(target_feature = "avx2", target_feature = "f16c"))
+))]
+pub(crate) use formula::F16Formula;
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 use formula::{Bf16Formula, F32Formula};
 
@@ -534,71 +539,53 @@ impl WireWriter {
     }
 }
 
-/// Affine `float16` strip writer (`byte * slope + intercept`) via AVX2+F16C.
-#[cfg(target_arch = "x86_64")]
-#[derive(Debug, Clone)]
-pub(crate) struct F16Formula {
-    slope: [f32; 3],
-    intercept: [f32; 3],
+/// Strip writer converting a contiguous channel run of pixel bytes into wire bytes.
+pub(crate) trait StripWriter: Sync {
+    fn element_size(&self) -> usize;
+    fn write_run(&self, dst: &mut [u8], src: &[u8], channel: usize);
 }
 
-/// Placeholder on non-x86-64 targets where F16C is unavailable.
-#[cfg(not(target_arch = "x86_64"))]
+impl StripWriter for WireWriter {
+    #[inline(always)]
+    fn element_size(&self) -> usize {
+        WireWriter::element_size(self)
+    }
+
+    #[inline(always)]
+    fn write_run(&self, dst: &mut [u8], src: &[u8], channel: usize) {
+        WireWriter::write_run(self, dst, src, channel);
+    }
+}
+
+impl StripWriter for F16Formula {
+    #[inline(always)]
+    fn element_size(&self) -> usize {
+        2
+    }
+
+    #[inline(always)]
+    fn write_run(&self, dst: &mut [u8], src: &[u8], channel: usize) {
+        F16Formula::write_run(self, dst, src, channel);
+    }
+}
+
+/// Placeholder when the runtime AVX2+F16C `float16` strip writer is disabled.
+#[cfg(not(all(
+    target_arch = "x86_64",
+    not(all(target_feature = "avx2", target_feature = "f16c"))
+)))]
 #[derive(Debug, Clone)]
 pub(crate) enum F16Formula {}
 
+#[cfg(not(all(
+    target_arch = "x86_64",
+    not(all(target_feature = "avx2", target_feature = "f16c"))
+)))]
 impl F16Formula {
-    /// Returns a validated `float16` affine writer for `norm` when the host
-    /// supports AVX2+F16C and the formula reproduces all 768 table words.
-    #[inline(never)]
-    pub(crate) fn for_norm(norm: &PixelNorm) -> Option<Self> {
-        #[cfg(target_arch = "x86_64")]
-        {
-            if !avx2::detected_f16c() {
-                return None;
-            }
-            let tables = norm.table_f32().map(|ch| ch.map(f32_to_f16_bits));
-            Self::reproducing_with(norm, &tables, true)
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            let _ = norm;
-            None
-        }
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    fn reproducing_with(
-        norm: &PixelNorm,
-        tables: &[[u16; 256]; 3],
-        f16c_available: bool,
-    ) -> Option<Self> {
-        if !f16c_available {
-            return None;
-        }
-        let reciprocal = norm.divisor.map(|d| 1.0 / d);
-        let slope = reciprocal.map(|r| norm.scale * r);
-        let intercept = std::array::from_fn(|ch| -norm.offset[ch] * reciprocal[ch]);
-        if !slope.iter().chain(&intercept).all(|v| v.is_finite()) {
-            return None;
-        }
-        let input: [u8; 256] = std::array::from_fn(|v| v as u8);
-        let mut output = [0u8; 512];
-        (0..3)
-            .all(|ch| {
-                avx2::write_f16_affine(&mut output, &input, slope[ch], intercept[ch]);
-                #[cfg(target_endian = "little")]
-                let ok = output.as_slice() == bytemuck::cast_slice::<u16, u8>(&tables[ch]);
-                #[cfg(not(target_endian = "little"))]
-                let ok = output
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .zip(&tables[ch])
-                    .all(|(written, &value)| *written == value.to_le_bytes());
-                ok
-            })
-            .then_some(Self { slope, intercept })
+    /// Always declines when the runtime AVX2+F16C strip kernel is disabled.
+    #[inline]
+    pub(crate) fn for_norm(_norm: &PixelNorm) -> Option<Self> {
+        None
     }
 
     /// Bytes per written `float16` element.
@@ -608,19 +595,11 @@ impl F16Formula {
         2
     }
 
-    /// Writes `src` pixel bytes of `channel` as IEEE-754 `float16` words into `dst`.
+    /// Unreachable on targets where `F16Formula` is uninhabited.
     #[inline(always)]
     pub(crate) fn write_run(&self, dst: &mut [u8], src: &[u8], channel: usize) {
-        debug_assert_eq!(dst.len(), src.len() * 2);
-        #[cfg(all(test, target_arch = "x86_64"))]
-        f16_formula_probe::record();
-        #[cfg(target_arch = "x86_64")]
-        avx2::write_f16_affine(dst, src, self.slope[channel], self.intercept[channel]);
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            let _ = (dst, src, channel);
-            match *self {}
-        }
+        let _ = (dst, src, channel);
+        match *self {}
     }
 }
 
@@ -632,6 +611,7 @@ pub(crate) mod f16_formula_probe {
         static CALLS: Cell<usize> = const { Cell::new(0) };
     }
 
+    #[cfg(not(all(target_feature = "avx2", target_feature = "f16c")))]
     pub(super) fn record() {
         CALLS.with(|c| c.set(c.get() + 1));
     }
@@ -1349,6 +1329,67 @@ mod formula {
         }
     }
 
+    /// Affine `float16` strip writer (`byte * slope + intercept`) via AVX2+F16C.
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(all(target_feature = "avx2", target_feature = "f16c"))
+    ))]
+    #[derive(Debug, Clone)]
+    pub(crate) struct F16Formula {
+        slope: [f32; 3],
+        intercept: [f32; 3],
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(all(target_feature = "avx2", target_feature = "f16c"))
+    ))]
+    impl F16Formula {
+        /// Returns a validated `float16` affine writer for `norm` when the host
+        /// supports AVX2+F16C and the formula reproduces all 768 table words.
+        #[inline(never)]
+        pub(crate) fn for_norm(norm: &PixelNorm) -> Option<Self> {
+            if !vector::detected_f16c() {
+                return None;
+            }
+            let tables = norm.table_f32().map(|ch| ch.map(super::f32_to_f16_bits));
+            Self::reproducing_with(norm, &tables, true)
+        }
+
+        pub(super) fn reproducing_with(
+            norm: &PixelNorm,
+            tables: &[[u16; 256]; 3],
+            f16c_available: bool,
+        ) -> Option<Self> {
+            if !f16c_available {
+                return None;
+            }
+            let reciprocal = norm.divisor.map(|d| 1.0 / d);
+            let slope = reciprocal.map(|r| norm.scale * r);
+            let intercept = std::array::from_fn(|ch| -norm.offset[ch] * reciprocal[ch]);
+            if !slope.iter().chain(&intercept).all(|v| v.is_finite()) {
+                return None;
+            }
+            let input = every_byte();
+            let mut output = [0u8; 512];
+            (0..3)
+                .all(|ch| {
+                    vector::write_f16_affine(&mut output, &input, slope[ch], intercept[ch]);
+                    matches_u16_table(&output, &tables[ch])
+                })
+                .then_some(Self { slope, intercept })
+        }
+
+        /// Writes `src` pixel bytes of `channel` as IEEE-754 `float16` words into `dst`.
+        #[inline(always)]
+        pub(crate) fn write_run(&self, dst: &mut [u8], src: &[u8], channel: usize) {
+            debug_assert_eq!(dst.len(), src.len() * 2);
+            #[cfg(test)]
+            super::f16_formula_probe::record();
+            vector::write_f16_affine(dst, src, self.slope[channel], self.intercept[channel]);
+        }
+    }
+
     /// `(byte * scale - offset) / divisor` in `f32` on the vector unit.
     #[derive(Debug)]
     pub(crate) struct F32Formula {
@@ -1578,9 +1619,11 @@ mod avx2 {
         std::arch::is_x86_feature_detected!("avx2")
     }
 
-    /// Whether this core supports both AVX2 and F16C.
+    /// Whether the runtime AVX2+F16C `float16` strip kernel is enabled here.
     pub(super) fn detected_f16c() -> bool {
-        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("f16c")
+        !cfg!(all(target_feature = "avx2", target_feature = "f16c"))
+            && std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("f16c")
     }
 
     /// Dispatches an affine entry point to AVX2+FMA, AVX2 multiply-add, or
@@ -2262,6 +2305,7 @@ mod avx2 {
     }
 
     /// Converts 16 pixel bytes into 32 IEEE-754 `float16` bytes via F16C.
+    #[cfg(not(all(target_feature = "avx2", target_feature = "f16c")))]
     macro_rules! f16_words {
         ($chunk:expr, $s:expr, $i:expr, $mul_add:ident) => {{
             let raw: __m128i = bytemuck::must_cast($chunk);
@@ -2279,6 +2323,7 @@ mod avx2 {
 
     /// Two-times unrolled 32-byte affine `float16` run loop with 16-byte and
     /// inline 8/16-byte tails.
+    #[cfg(not(all(target_feature = "avx2", target_feature = "f16c")))]
     macro_rules! write_f16_affine_body {
         ($dst:expr, $src:expr, $slope:expr, $intercept:expr, $mul_add:ident) => {{
             let n = $src.len().min($dst.len() / 2);
@@ -2316,74 +2361,52 @@ mod avx2 {
     }
 
     /// Writes `float16` words for `src` into `dst` via `byte * slope + intercept`.
+    #[cfg(not(all(target_feature = "avx2", target_feature = "f16c")))]
     #[cfg_attr(
-        not(any(
-            all(target_feature = "avx2", target_feature = "f16c"),
-            target_feature = "fma"
-        )),
+        not(target_feature = "fma"),
         multiversion(targets("x86_64+avx2+fma+f16c", "x86_64+avx2+f16c"))
     )]
     // A build with FMA on for all of its code takes the FMA arm in every clone,
     // so it keeps only the clone that lists FMA.
-    #[cfg_attr(
-        all(
-            target_feature = "fma",
-            not(all(target_feature = "avx2", target_feature = "f16c"))
-        ),
-        multiversion(targets("x86_64+avx2+fma+f16c"))
-    )]
+    #[cfg_attr(target_feature = "fma", multiversion(targets("x86_64+avx2+fma+f16c")))]
     pub(super) fn write_f16_affine(dst: &mut [u8], src: &[u8], slope: f32, intercept: f32) {
-        #[cfg(all(target_feature = "avx2", target_feature = "f16c"))]
-        {
-            write_f16_affine_scalar(dst, src, slope, intercept);
-        }
-        #[cfg(not(all(target_feature = "avx2", target_feature = "f16c")))]
-        {
-            multiversion::target::match_target! {
-                "x86_64+avx2+fma+f16c" => write_f16_affine_fma_f16c(dst, src, slope, intercept),
-                "x86_64+avx2+f16c" => write_f16_affine_avx2_f16c(dst, src, slope, intercept),
-                _ => write_f16_affine_scalar(dst, src, slope, intercept),
-            }
+        multiversion::target::match_target! {
+            "x86_64+avx2+fma+f16c" => write_f16_affine_fma_f16c(dst, src, slope, intercept),
+            "x86_64+avx2+f16c" => write_f16_affine_avx2_f16c(dst, src, slope, intercept),
+            _ => write_f16_affine_scalar(dst, src, slope, intercept),
         }
     }
 
+    #[cfg(not(all(target_feature = "avx2", target_feature = "f16c")))]
     #[target_feature(enable = "avx2,fma,f16c")]
     fn write_f16_affine_fma_f16c(dst: &mut [u8], src: &[u8], slope: f32, intercept: f32) {
         write_f16_affine_body!(dst, src, slope, intercept, fma_op);
     }
 
+    #[cfg(not(all(target_feature = "avx2", target_feature = "f16c")))]
     #[target_feature(enable = "avx2,f16c")]
     fn write_f16_affine_avx2_f16c(dst: &mut [u8], src: &[u8], slope: f32, intercept: f32) {
         write_f16_affine_body!(dst, src, slope, intercept, mul_add_op);
     }
 
+    #[cfg(not(all(target_feature = "avx2", target_feature = "f16c")))]
     pub(super) fn write_f16_affine_scalar(dst: &mut [u8], src: &[u8], slope: f32, intercept: f32) {
         for (out, &v) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src) {
             *out = super::f32_to_f16_bits(f32::from(v) * slope + intercept).to_le_bytes();
         }
     }
 
-    #[cfg(test)]
-    #[cfg_attr(
-        not(all(target_feature = "avx2", target_feature = "f16c")),
-        multiversion(targets("x86_64+avx2+f16c"))
-    )]
+    #[cfg(all(test, not(all(target_feature = "avx2", target_feature = "f16c"))))]
+    #[multiversion(targets("x86_64+avx2+f16c"))]
     pub(super) fn write_f16_affine_nofma_for_test(
         dst: &mut [u8],
         src: &[u8],
         slope: f32,
         intercept: f32,
     ) {
-        #[cfg(all(target_feature = "avx2", target_feature = "f16c"))]
-        {
-            write_f16_affine_scalar(dst, src, slope, intercept);
-        }
-        #[cfg(not(all(target_feature = "avx2", target_feature = "f16c")))]
-        {
-            multiversion::target::match_target! {
-                "x86_64+avx2+f16c" => write_f16_affine_avx2_f16c(dst, src, slope, intercept),
-                _ => write_f16_affine_scalar(dst, src, slope, intercept),
-            }
+        multiversion::target::match_target! {
+            "x86_64+avx2+f16c" => write_f16_affine_avx2_f16c(dst, src, slope, intercept),
+            _ => write_f16_affine_scalar(dst, src, slope, intercept),
         }
     }
 
@@ -4980,16 +5003,19 @@ mod tests {
                     formula.write_run(&mut got, &all_bytes, ch);
                     assert_eq!(got, want, "{name} ch {ch} write_run");
 
-                    let recip = 1.0_f32 / norm.divisor[ch];
-                    let (slope, intercept) = (norm.scale * recip, -norm.offset[ch] * recip);
-                    let mut nofma = vec![0xA5u8; 512];
-                    vector::write_f16_affine_nofma_for_test(
-                        &mut nofma, &all_bytes, slope, intercept,
-                    );
-                    let mut scalar = vec![0xA5u8; 512];
-                    vector::write_f16_affine_scalar(&mut scalar, &all_bytes, slope, intercept);
-                    assert_eq!(nofma, scalar, "{name} ch {ch} nofma vs scalar");
-                    assert_eq!(nofma, want, "{name} ch {ch} nofma vs table");
+                    #[cfg(not(all(target_feature = "avx2", target_feature = "f16c")))]
+                    {
+                        let recip = 1.0_f32 / norm.divisor[ch];
+                        let (slope, intercept) = (norm.scale * recip, -norm.offset[ch] * recip);
+                        let mut nofma = vec![0xA5u8; 512];
+                        vector::write_f16_affine_nofma_for_test(
+                            &mut nofma, &all_bytes, slope, intercept,
+                        );
+                        let mut scalar = vec![0xA5u8; 512];
+                        vector::write_f16_affine_scalar(&mut scalar, &all_bytes, slope, intercept);
+                        assert_eq!(nofma, scalar, "{name} ch {ch} nofma vs scalar");
+                        assert_eq!(nofma, want, "{name} ch {ch} nofma vs table");
+                    }
                 }
             } else {
                 assert!(formula.is_none());
@@ -5033,18 +5059,21 @@ mod tests {
         };
 
         let clip = three_channel_norm();
-        let clip_tables = clip.table_f32().map(|ch| ch.map(f32_to_f16_bits));
-        assert!(
-            F16Formula::reproducing_with(&clip, &clip_tables, false).is_none(),
-            "missing F16C must decline F16Formula"
-        );
-        for ch in 0..3 {
-            let mut bad = clip_tables;
-            bad[ch][128] ^= 1;
+        #[cfg(not(all(target_feature = "avx2", target_feature = "f16c")))]
+        {
+            let clip_tables = clip.table_f32().map(|ch| ch.map(f32_to_f16_bits));
             assert!(
-                F16Formula::reproducing_with(&clip, &bad, true).is_none(),
-                "1-ULP mismatch on channel {ch} must decline"
+                F16Formula::reproducing_with(&clip, &clip_tables, false).is_none(),
+                "missing F16C must decline F16Formula"
             );
+            for ch in 0..3 {
+                let mut bad = clip_tables;
+                bad[ch][128] ^= 1;
+                assert!(
+                    F16Formula::reproducing_with(&clip, &bad, true).is_none(),
+                    "1-ULP mismatch on channel {ch} must decline"
+                );
+            }
         }
 
         // Finite norm whose affine rounding disagrees at byte 51 on both FMA and mul+add.

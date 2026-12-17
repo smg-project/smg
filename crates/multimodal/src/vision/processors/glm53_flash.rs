@@ -9,7 +9,7 @@ use super::qwen_vl_base::pixel_norm;
 use crate::{
     buffer_pool,
     encoder_inputs::{EncoderDtype, EncoderInput, ModelSpecificValue, PixelNorm},
-    pixel_convert::{F16Formula, WireWriter},
+    pixel_convert::{F16Formula, StripWriter, WireWriter},
     types::{Modality, RgbFrameRef},
     vision::{
         execution,
@@ -767,10 +767,8 @@ fn half_table_only(writer: &WireWriter) -> Option<&[[u16; 256]; 3]> {
 /// [`write_wire_blocks`] so the band split, scratch reserve, shape error, edge
 /// strips, and temporal copies live in one frame while each writer
 /// monomorphizes its own inner strip loop.
-trait RunWriter: Sync {
+trait RunWriter: StripWriter {
     const TWIN_BF16: bool = false;
-    fn element_size(&self) -> usize;
-    fn write_run(&self, dst: &mut [u8], src: &[u8], channel: usize);
     /// Reached only when `Self::TWIN_BF16` is true (`write_wire_blocks`); `TwinBf16`, the sole such writer, overrides it.
     #[inline(always)]
     fn write_run_twin(&self, first: &mut [u8], copies: &mut [u8], src: &[u8], channel: usize) {
@@ -781,29 +779,9 @@ trait RunWriter: Sync {
     }
 }
 
-impl RunWriter for WireWriter {
-    #[inline(always)]
-    fn element_size(&self) -> usize {
-        WireWriter::element_size(self)
-    }
+impl RunWriter for WireWriter {}
 
-    #[inline(always)]
-    fn write_run(&self, dst: &mut [u8], src: &[u8], channel: usize) {
-        WireWriter::write_run(self, dst, src, channel);
-    }
-}
-
-impl RunWriter for F16Formula {
-    #[inline(always)]
-    fn element_size(&self) -> usize {
-        F16Formula::element_size(self)
-    }
-
-    #[inline(always)]
-    fn write_run(&self, dst: &mut [u8], src: &[u8], channel: usize) {
-        F16Formula::write_run(self, dst, src, channel);
-    }
-}
+impl RunWriter for F16Formula {}
 
 /// Out-of-line `float16` formula band writer keeping `WireWriter`'s `bfloat16`
 /// code untouched.
@@ -829,9 +807,7 @@ fn write_image_wire_f16(
 /// without touching [`WireWriter`] or [`HalfTables`].
 struct TwinBf16<'a>(&'a WireWriter);
 
-impl RunWriter for TwinBf16<'_> {
-    const TWIN_BF16: bool = true;
-
+impl StripWriter for TwinBf16<'_> {
     #[inline(always)]
     fn element_size(&self) -> usize {
         2
@@ -841,6 +817,10 @@ impl RunWriter for TwinBf16<'_> {
     fn write_run(&self, dst: &mut [u8], src: &[u8], channel: usize) {
         self.0.write_run(dst, src, channel);
     }
+}
+
+impl RunWriter for TwinBf16<'_> {
+    const TWIN_BF16: bool = true;
 
     #[inline(always)]
     fn write_run_twin(&self, first: &mut [u8], second: &mut [u8], src: &[u8], channel: usize) {
@@ -854,7 +834,7 @@ impl RunWriter for TwinBf16<'_> {
 /// live set.
 struct HalfTables<'a>(&'a [[u16; 256]; 3]);
 
-impl RunWriter for HalfTables<'_> {
+impl StripWriter for HalfTables<'_> {
     #[inline(always)]
     fn element_size(&self) -> usize {
         2
@@ -869,6 +849,8 @@ impl RunWriter for HalfTables<'_> {
         }
     }
 }
+
+impl RunWriter for HalfTables<'_> {}
 
 /// Out-of-line short-row (`splits_short_rows`) band writer specialized for
 /// 16-bit table-only wires (`float16` / non-formula `bfloat16`), keeping the

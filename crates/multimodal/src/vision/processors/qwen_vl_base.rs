@@ -32,7 +32,7 @@ use ndarray::Array3;
 use crate::{
     buffer_pool,
     encoder_inputs::{EncoderDtype, EncoderInput, PixelNorm},
-    pixel_convert::{F16Formula, WireWriter},
+    pixel_convert::{F16Formula, StripWriter, WireWriter},
     types::RgbFrameRef,
     vision::{
         execution::{scope as parallel_scope, task_count},
@@ -1976,27 +1976,9 @@ impl QwenVLProcessorBase {
     }
 
     /// [`patchify_image_rgb_into`](Self::patchify_image_rgb_into) writing
-    /// `writer`'s words instead of the bytes: the same blocks, the same
-    /// order. A sub-patch's source rows are split once into its three
-    /// channel planes (the vector loads of the byte layout), each plane is
-    /// converted in one run into its first temporal copy, and the other
-    /// copies repeat the converted words; nothing is converted per row or
-    /// per temporal copy.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "test helper delegates to generic wire patchifier")
-    )]
-    fn patchify_image_rgb_wire_into(
-        &self,
-        image: &DynamicImage,
-        grid_h: usize,
-        grid_w: usize,
-        output: &mut [u8],
-        writer: &WireWriter,
-    ) -> Result<(), TransformError> {
-        self.patchify_image_rgb_wire_with(image, grid_h, grid_w, output, writer)
-    }
-
+    /// `writer`'s words instead of the bytes in the same block order: each
+    /// sub-patch splits once into three channel planes, converts each plane
+    /// into its first temporal copy, and repeats it for the remaining copies.
     fn patchify_image_rgb_wire_with<W: QwenRunWriter>(
         &self,
         image: &DynamicImage,
@@ -2078,7 +2060,7 @@ impl QwenVLProcessorBase {
     }
 
     /// Out-of-line patch-14 temporal-2 bfloat16 dispatcher, keeping the base
-    /// `patchify_image_rgb_wire_into` codegen untouched for other patch sizes
+    /// `patchify_image_rgb_wire_with` codegen untouched for other patch sizes
     /// and dtypes.
     #[inline(never)]
     #[expect(
@@ -2190,26 +2172,19 @@ impl QwenVLProcessorBase {
 }
 
 /// Strip writer parameterizing Qwen image wire patchification.
-trait QwenRunWriter: Sync {
-    fn element_size(&self) -> usize;
-    fn write_run(&self, dst: &mut [u8], src: &[u8], channel: usize);
+trait QwenRunWriter: StripWriter {
     fn uses_bf16_affine_twin(&self, _patch: usize, _temporal: usize, _wire_bytes: usize) -> bool {
         false
     }
-    fn write_run_twin(&self, _first: &mut [u8], _copies: &mut [u8], _src: &[u8], _ch: usize) {}
+    fn write_run_twin(&self, first: &mut [u8], copies: &mut [u8], src: &[u8], channel: usize) {
+        self.write_run(first, src, channel);
+        for copy in copies.chunks_exact_mut(first.len()) {
+            copy.copy_from_slice(first);
+        }
+    }
 }
 
 impl QwenRunWriter for WireWriter {
-    #[inline(always)]
-    fn element_size(&self) -> usize {
-        WireWriter::element_size(self)
-    }
-
-    #[inline(always)]
-    fn write_run(&self, dst: &mut [u8], src: &[u8], channel: usize) {
-        WireWriter::write_run(self, dst, src, channel);
-    }
-
     #[inline(always)]
     fn uses_bf16_affine_twin(&self, patch: usize, temporal: usize, wire_bytes: usize) -> bool {
         WireWriter::uses_bf16_affine_twin(self, patch, temporal, wire_bytes)
@@ -2221,17 +2196,7 @@ impl QwenRunWriter for WireWriter {
     }
 }
 
-impl QwenRunWriter for F16Formula {
-    #[inline(always)]
-    fn element_size(&self) -> usize {
-        F16Formula::element_size(self)
-    }
-
-    #[inline(always)]
-    fn write_run(&self, dst: &mut [u8], src: &[u8], channel: usize) {
-        F16Formula::write_run(self, dst, src, channel);
-    }
-}
+impl QwenRunWriter for F16Formula {}
 
 impl VisionPreProcessor for QwenVLProcessorBase {
     fn emits_pixel_bytes(&self) -> bool {
@@ -3498,7 +3463,7 @@ mod buffer_pool_tests {
             let mut primed = vec![SENTINEL; len];
             for band in [&mut zeroed, &mut primed] {
                 processor
-                    .patchify_image_rgb_wire_into(&image, plan.grid_h, plan.grid_w, band, &writer)
+                    .patchify_image_rgb_wire_with(&image, plan.grid_h, plan.grid_w, band, &writer)
                     .expect("written");
             }
             assert!(
@@ -3798,7 +3763,7 @@ mod layout_tests {
                     let mut wire = vec![0u8; expected_wire.len()];
                     let write = |wire: &mut [u8]| {
                         processor
-                            .patchify_image_rgb_wire_into(&image, grid_h, grid_w, wire, &writer)
+                            .patchify_image_rgb_wire_with(&image, grid_h, grid_w, wire, &writer)
                             .expect("written");
                     };
                     if caller {
@@ -3858,7 +3823,7 @@ mod layout_tests {
                 .expect("a float writer");
             let mut wire = vec![0u8; expected_wire.len()];
             processor
-                .patchify_image_rgb_wire_into(&image, grid_h, grid_w, &mut wire, &writer)
+                .patchify_image_rgb_wire_with(&image, grid_h, grid_w, &mut wire, &writer)
                 .expect("written");
             let frames = [&rgb[..], &rgb2[..]].map(|data| VideoFrameRgb {
                 width,
@@ -4019,7 +3984,7 @@ mod layout_tests {
                 let writer = WireWriter::new(&processor.transforms.norm, dtype).unwrap();
                 let mut dirty = vec![0xA5u8; want.len()];
                 processor
-                    .patchify_image_rgb_wire_into(&image, grid_h, grid_w, &mut dirty, &writer)
+                    .patchify_image_rgb_wire_with(&image, grid_h, grid_w, &mut dirty, &writer)
                     .unwrap();
                 assert_eq!(
                     dirty, want,
@@ -4114,7 +4079,7 @@ mod layout_tests {
             let (calls, dirty) = on_caller(|| {
                 let before = twin14_probe::count();
                 let mut dirty = vec![0xA5u8; len];
-                p14.patchify_image_rgb_wire_into(&image, grid_h, grid_w, &mut dirty, &writer)
+                p14.patchify_image_rgb_wire_with(&image, grid_h, grid_w, &mut dirty, &writer)
                     .unwrap();
                 (twin14_probe::count() - before, dirty)
             });

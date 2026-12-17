@@ -28,7 +28,7 @@ use ndarray::Array3;
 use crate::{
     buffer_pool,
     encoder_inputs::{EncoderDtype, EncoderInput, ModelSpecificValue, PixelNorm},
-    pixel_convert::{F16Formula, WireWriter},
+    pixel_convert::{F16Formula, StripWriter, WireWriter},
     types::{Modality, RgbFrameRef},
     vision::{
         preprocessor_config::PreProcessorConfig,
@@ -446,42 +446,12 @@ fn encode<F: RgbSource>(
     Ok(layout.num_patches() / (params.pool * params.pool))
 }
 
-/// Strip writer parameterizing [`encode_wire`] for `WireWriter` and `F16Formula`.
-trait WireRun {
-    fn element_size(&self) -> usize;
-    fn write_run(&self, dst: &mut [u8], src: &[u8], channel: usize);
-}
-
-impl WireRun for WireWriter {
-    #[inline(always)]
-    fn element_size(&self) -> usize {
-        WireWriter::element_size(self)
-    }
-
-    #[inline(always)]
-    fn write_run(&self, dst: &mut [u8], src: &[u8], channel: usize) {
-        WireWriter::write_run(self, dst, src, channel);
-    }
-}
-
-impl WireRun for F16Formula {
-    #[inline(always)]
-    fn element_size(&self) -> usize {
-        F16Formula::element_size(self)
-    }
-
-    #[inline(always)]
-    fn write_run(&self, dst: &mut [u8], src: &[u8], channel: usize) {
-        F16Formula::write_run(self, dst, src, channel);
-    }
-}
-
 /// [`encode`] straight into the wire: the patches of one image or frame
 /// written once in `writer`'s dtype into `band` (the padding patches as
 /// zeros after them) and its positions into `positions`; the soft-token
 /// count. The channels share one table ([`Pixels::one_table`]), so each
 /// patch row's interleaved bytes convert as one run.
-fn encode_wire<F: RgbSource, W: WireRun>(
+fn encode_wire<F: RgbSource, W: StripWriter>(
     frame: &F,
     params: Params,
     pixels: &Pixels,
@@ -669,7 +639,7 @@ impl Gemma4Processor {
     /// their zero padding written once in the wire's dtype, the positions
     /// beside them.
     #[inline(never)]
-    fn preprocess_into_wire<W: WireRun>(
+    fn preprocess_into_wire<W: StripWriter>(
         &self,
         images: &[&DynamicImage],
         dtype: EncoderDtype,
