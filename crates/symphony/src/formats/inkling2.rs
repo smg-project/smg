@@ -3,29 +3,28 @@
 //! `<|content_invoke_tool_json|>` a call written as one JSON object) and closed by
 //! `<|end_message|>`, from a template that opens no turn for the model: it writes the message
 //! headers and closes as tokens and no generation opener, so a prompt ends with the last message's
-//! close, whatever the request says, and the model writes `<|message_model|>` itself. The table is
-//! Inkling's rows with the unopened row for that start: a prompt that holds no `<|message_model|>`,
-//! or whose last one is followed by `<|end_message|>` (an assistant message in the history), starts
-//! the output between the messages, from where the opener leads into the header; a prompt that
-//! continues an assistant message replays from its opener as Inkling's does. The opener said
-//! again inside a body is framing, as a kind said again is, and the kind marker after it is the
-//! kind: the answer tag's optional way in admits them after an engine that consumed them.
-//! Recorded as `inkling-2-small` (thinkingmachines/Inkling-2-Small); the MXFP8 build ships the
-//! same template and reads with it.
+//! close, whatever the request says, and the model writes `<|message_model|>` itself.
+//!
+//! The table is Inkling's rows with the unopened row for that start: a prompt that holds no
+//! `<|message_model|>`, or whose last one is followed by `<|end_message|>` (an assistant message in
+//! the history), starts the output between the messages, from where the opener leads into the
+//! header; a prompt that continues an assistant message replays from its opener as Inkling's does.
+//! An opener said again inside a body is framing (see the comment in `inkling2()`). Recorded as
+//! `inkling-2-small` (thinkingmachines/Inkling-2-Small); the MXFP8 build ships the same template
+//! and reads with it.
 //!
 //! Notes on this table, and on what it leaves open: `docs/tables.md`.
 
 use crate::format::Format;
 
-/// The Inkling 2 table: Inkling's rows, and the turn the model opens itself.
 pub fn inkling2() -> Format {
     super::inkling::rows(Format::new("inkling2"))
         .unopened_turn_starts_in("ended", "<|end_message|>")
         // The opener said again inside a body is framing, as a kind said again is, and the kind
-        // marker after it is the kind: the answer tag's optional way in (a start other than the
-        // first token cannot say whether the engine consumed the opener and the kind marker)
-        // admits them after an engine that has them consumed, and Inkling's rows read `message`
-        // out of `ended` alone, so without these rows a second opener was the answer's text.
+        // marker after it is the kind. The answer tag's optional way in admits them after an engine
+        // that consumed them (a start other than the first token cannot say), and Inkling's rows
+        // read `message` out of `ended` alone: without these rows a second opener would be the
+        // answer's text.
         .transition("content", "message", "content")
         .transition("reasoning", "message", "reasoning")
 }
@@ -122,9 +121,7 @@ mod tests {
     #[test]
     fn a_prompt_without_the_opener_or_with_its_last_message_closed_starts_between_the_messages() {
         let whole = said(&run(UNOPENED, &[OUTPUT]));
-        // The user's text alone, with no marker of the table's.
         assert_eq!(said(&run("Weather in Paris?", &[OUTPUT])), whole);
-        // An assistant message in the history, closed, and the user's after it.
         let history = concat!(
             "<|message_model|><|content_text|>Earlier.<|end_message|>",
             "Weather in Paris?<|end_message|>"
@@ -154,9 +151,8 @@ mod tests {
 
     #[test]
     fn a_generation_prompt_keeps_the_end_alone() {
-        // The template ends every generation prompt with the last message's close and writes no
-        // opener: nothing before that close is kept or searched, on a first turn and after an
-        // assistant message alike.
+        // The prompt ends with the last message's close and no opener: nothing before that close is
+        // kept or searched, on a first turn and after an assistant message alike.
         let first = "<|message_user|>What is the capital of France?<|end_message|>";
         let later = concat!(
             "<|message_user|>Hi<|end_message|><|message_model|><|content_text|>Hello.",
@@ -174,9 +170,9 @@ mod tests {
 
     #[test]
     fn what_a_table_or_its_variant_keeps_replays_as_the_whole_prompt() {
-        // A forced call's variant has no unopened row (the row's state is not a thought's) and
-        // walks what was kept, the close alone included: it rests where the whole prompt leaves
-        // it, whichever table kept the text.
+        // A forced call's variant has no unopened row (its state is not a thought's) and walks what
+        // was kept, the close included: it rests where the whole prompt leaves it, whichever table
+        // kept the text.
         let table = inkling2();
         let variants = [
             table.clone(),
@@ -359,13 +355,12 @@ mod tests {
 
     #[test]
     fn the_answer_tags_optional_way_in_reads_as_framing_where_the_engine_consumed_it() {
-        // An engine that gates the answer's grammar on its reasoning parser has consumed the
-        // opener and the kind marker when the tag starts, and the tag's optional way in (the
-        // engine's start cannot say) still admits them: the model may write the opener again from
-        // inside the answer, with or without a thought first, and, outside the tag's constraint,
-        // again inside the thought. The opener said again inside a body is framing and the kind
-        // marker after it the kind, so the answer is the JSON alone, whole and at every cut, with
-        // and without the JSON-answer option.
+        // An engine that gates the answer's grammar on its reasoning parser has consumed the opener
+        // and the kind marker when the tag starts, and the tag's optional way in (the engine's
+        // start cannot say) still admits them: the model may write the opener again from inside the
+        // answer, with or without a thought first, and, outside the tag's constraint, again inside
+        // the thought. The answer is the JSON alone, whole and at every cut, with and without the
+        // JSON-answer option.
         let consumed = "<|end_message|><|message_model|><|content_text|>";
         let answer = "{\"city\":\"Paris\"}";
         let plain = format!("<|message_model|><|content_text|>{answer}<|end_message|>");

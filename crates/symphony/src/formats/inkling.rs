@@ -1,45 +1,41 @@
-//! Inkling: a turn of messages, each opened by `<|message_model|>` and closed by `<|end_message|>`,
-//! and what a message is comes after its opener: `<|content_thinking|>` makes it the thought,
-//! `<|content_text|>` the answer, and a tool's name followed by `<|content_invoke_tool_json|>` a
-//! call, written as one JSON object `{"name": …, "args": {…}}`. The template writes an empty
-//! answer (`<|content_text|><|end_message|>`) before the calls when the turn has none, and every
-//! message of a turn in its own `<|message_model|>`. The generation prompt is `<|message_model|>`
-//! alone, whatever the request says: the template has no thinking switch (a system message carries
-//! the `reasoning_effort`), so the output starts where a message's kind is said, and the model
-//! writes the thought or not. With no prompt to replay, the output may supply the first opener
-//! itself. Everything the markers do not frame is the message's text. A kind
-//! said again inside a message's body is the kind, as the family's own parsers read it (the
-//! blocks are self-describing and may repeat in any order): `<|content_text|>` in the answer
-//! starts the answer's text over and in the thought starts the answer, `<|content_thinking|>` in
-//! the answer or in the thought opens a thought; none is the body's text, and none closes the
-//! message, which `<|end_message|>` closes wherever its kind was said again: the tag derivation
-//! tells a kind said again from a close (`Format::is_kind_switch`), so the answer tag and a
-//! forced call's tag end the thought at the message's close the model writes, and the thought's
-//! text under them still writes no kind marker. An engine that holds a JSON answer's grammar back
-//! until its own reasoning parser has seen the model's `<|content_text|>` lets the model write
-//! both there ([`Format::answer_grammar`]: the tag admits the thought and the marker before the
-//! schema for an engine that starts at the first token, and cannot tell the two starts apart).
-//! Recorded as `inkling` (thinkingmachines/Inkling); Inkling-Small and Inkling-NVFP4 ship the
-//! same template byte for byte and read with it. Inkling 2 writes the same messages from a
-//! template that opens no turn for the model, and reads with `inkling2`, which is these rows,
-//! the unopened row for that start and the opener read as framing inside a body.
+//! Inkling: a turn of messages, each opened by `<|message_model|>` and closed by `<|end_message|>`;
+//! what a message is comes after its opener: `<|content_thinking|>` makes it the thought,
+//! `<|content_text|>` the answer, and a tool's name then `<|content_invoke_tool_json|>` a call,
+//! one JSON object `{"name": …, "args": {…}}`. Everything the markers do not frame is the
+//! message's text. The template writes an empty answer (`<|content_text|><|end_message|>`) before
+//! the calls when the turn has none, and every message of a turn in its own `<|message_model|>`.
 //!
-//! Notes on this table, and on what it leaves open: `docs/tables.md`.
+//! The generation prompt is `<|message_model|>` alone, whatever the request says: the template has
+//! no thinking switch (a system message carries the `reasoning_effort`), so the output starts where
+//! a message's kind is said, and the model writes the thought or not. With no prompt to replay, the
+//! output may supply the first opener itself.
+//!
+//! A kind said again inside a message's body is the kind, as the family's own parsers read it (the
+//! blocks are self-describing and may repeat in any order): `<|content_text|>` in the answer starts
+//! the answer's text over and in the thought starts the answer, `<|content_thinking|>` in the
+//! answer or in the thought opens a thought; none is the body's text, and none closes the message,
+//! which `<|end_message|>` closes wherever its kind was said again. The tag derivation tells a kind
+//! said again from a close (`Format::is_kind_switch`), so the answer tag and a forced call's tag
+//! end the thought at the message's close the model writes, and the thought's text under them still
+//! writes no kind marker. An engine that holds a JSON answer's grammar back until its own reasoning
+//! parser has seen the model's `<|content_text|>` lets the model write both there
+//! ([`Format::answer_grammar`]: the tag admits the thought and the marker before the schema for an
+//! engine that starts at the first token, and cannot tell the two starts apart).
+//!
+//! Recorded as `inkling` (thinkingmachines/Inkling); Inkling-Small and Inkling-NVFP4 ship the same
+//! template byte for byte. Inkling 2 reads with `inkling2`. Notes, open points: `docs/tables.md`.
 
 use crate::format::{CallSyntax, Emits, Format};
 
 /// The marker between a call's name and its object.
 pub const INVOKE_JSON: &str = "<|content_invoke_tool_json|>";
 
-/// The Inkling table.
 pub fn inkling() -> Format {
     rows(Format::new("inkling")).accepts_written_opener("message")
 }
 
-/// The family's rows on `format`: Inkling's terminals, states, transitions, call syntax and turn
-/// opener, which the tables of its two generations share: `inkling`, and `inkling2`, whose
-/// template opens no turn for the model and which adds the unopened row for it and the opener
-/// said again inside a body.
+/// The family's rows on `format`, shared by `inkling` and `inkling2`: Inkling's terminals, states,
+/// transitions, call syntax and turn opener.
 pub(crate) fn rows(format: Format) -> Format {
     format
         .terminal("thinking", "<|content_thinking|>")
@@ -57,10 +53,8 @@ pub(crate) fn rows(format: Format) -> Format {
         .transition("reasoning", "end_message", "ended")
         .transition("content", "end_message", "ended")
         .transition("ended", "message", "header")
-        // The kind said again inside a body: the answer's marker starts its text over or, in the
-        // thought, starts the answer; the thought's opens a thought from either body. Framing, as
-        // from the header; the message closes where it did (the tag derivation reads these rows
-        // as no close: `Format::is_kind_switch`).
+        // The kind said again inside a body is framing, as from the header; the message closes
+        // where it did (the tag derivation reads these rows as no close: `Format::is_kind_switch`).
         .transition("content", "text", "content")
         .transition("content", "thinking", "reasoning")
         .transition("reasoning", "thinking", "reasoning")
@@ -405,9 +399,9 @@ mod tests {
     #[test]
     fn a_text_handed_on_without_its_thought_reads_its_answer_and_calls_as_recorded() {
         // Recorded turns, each read twice with no prompt, as two readers in a row read a whole
-        // text: the first takes the thought and hands on its content, the second reads the
-        // answer and the calls of what it was handed. Inkling's prompt opens the turn; Inkling 2
-        // opens it itself, by the marker its table reads again inside a thought.
+        // text: the first takes the thought and hands on its content, the second reads the answer
+        // and the calls of what it was handed. Inkling 2 opens the turn itself, by the marker its
+        // table reads again inside a thought.
         let call = |name: &str, args: &str| {
             format!(
                 "<|message_model|>{name}<|content_invoke_tool_json|>{{\"name\":\"{name}\",\"args\":{args}}}<|end_message|>"
@@ -519,11 +513,11 @@ mod tests {
     }
 }
 
-/// The JSON answer of a request without tools, from the outputs live cells recorded: what the
-/// table reads back of the answer tag's output ([`Format::answer_grammar`]) on an engine that
-/// starts the grammar at the first token, and on one that starts it after its own reasoning
-/// parser has seen the model's `<|content_text|>`, where the tag's optional thought and marker
-/// are open to the model once more and it writes the kind again.
+/// The JSON answer of a request without tools, from the outputs live cells recorded: what the table
+/// reads back of the answer tag's output ([`Format::answer_grammar`]) on an engine that starts the
+/// grammar at the first token, and on one that starts it after its own reasoning parser has seen
+/// the model's `<|content_text|>`, where the tag's optional thought and marker are open to the
+/// model once more and it writes the kind again.
 #[cfg(test)]
 mod answer_tests {
     use super::*;
@@ -631,9 +625,8 @@ mod answer_tests {
     );
 
     /// A recorded output: the thought's message, then the answer's with the text marker written
-    /// twice. An engine that started the grammar after the model's own marker had it forced by
-    /// the tag's `begin` before the tag left the marker to the engine, and since then may have
-    /// the model write the optional marker again where the grammar starts.
+    /// twice (an engine that started the grammar after the model's own marker may have the model
+    /// write the optional marker again there).
     fn recorded(thought: &str, json: &str) -> String {
         format!(
             "<|content_thinking|>{thought}<|end_message|><|message_model|><|content_text|>\
@@ -707,10 +700,9 @@ mod answer_tests {
 
     #[test]
     fn a_text_marker_written_twice_says_the_answers_kind_again_and_the_answer_reads_bare() {
-        // The second marker stands inside the answer and starts its text over: framing, dropped
-        // as the first is, with no malformed run; the answer is the bare JSON, whole and one
-        // character at a time, with the table and with the variant a request without tools reads
-        // with.
+        // The second marker stands inside the answer and starts its text over: framing, dropped as
+        // the first is, with no malformed run; the answer is the bare JSON, whole and one character
+        // at a time, with the table and with the variant a request without tools reads with.
         for (thought, json) in [(TRIAGE_THOUGHT, TRIAGE_JSON), (CITY_THOUGHT, CITY_JSON)] {
             let output = recorded(thought, json);
             for format in [inkling(), inkling().without_calls()] {
@@ -733,12 +725,12 @@ mod answer_tests {
     #[test]
     fn a_second_thought_written_in_the_answer_is_a_thought_and_the_answer_reads_bare() {
         // The thought's opener inside the answer opens a thought: its text is reasoning after the
-        // first thought's, its close and the next message's opener are framing, and so is the
-        // text marker the tag owes after the thought; the answer is the bare JSON, whole and one
-        // character at a time, with the table and with its no-tools variant. Without that
-        // marker, which the tag no longer admits, the JSON stands in the next message's header:
-        // the no-tools variant, whose header is content, still reads it as the answer; the table
-        // reads a call's name without a call, as the message says no kind.
+        // first thought's, its close and the next message's opener are framing, and so is the text
+        // marker the tag owes after the thought; the answer is the bare JSON, whole and one
+        // character at a time, with the table and with its no-tools variant. Without that marker,
+        // which the tag does not admit, the JSON stands in the next message's header: the no-tools
+        // variant, whose header is content, still reads it as the answer; the table reads a call's
+        // name without a call, as the message says no kind.
         for opener in [true, false] {
             let output = recorded_with_a_second_thought(
                 FIRST_THOUGHT,
@@ -810,10 +802,10 @@ mod answer_tests {
 
     #[test]
     fn a_kind_said_again_after_text_moves_the_body_as_the_familys_parsers_do() {
-        // The kind markers move between the bodies wherever they stand, as the family's own
-        // parsers read them: a thought opened inside the answer's text, a thought's opener
-        // inside a thought, the answer's marker inside a thought; none is the body's text. The
-        // message's opener inside a body has no row and stays out of place, counted as before.
+        // The kind markers move between the bodies wherever they stand, as the family's own parsers
+        // read them: a thought opened inside the answer's text, a thought's opener inside a
+        // thought, the answer's marker inside a thought; none is the body's text. The message's
+        // opener inside a body has no row and stays out of place, counted.
         let output = "<|content_text|>Hi <|content_thinking|>more<|end_message|><|message_model|>\
                       <|content_text|>there<|end_message|>";
         for pieces in chunkings(output) {
@@ -861,8 +853,7 @@ mod answer_tests {
         // thought included: the marker is framing, dropped, the text before it is the thought's,
         // the text after it the answer's, the message closes where it did, and nothing is
         // malformed; whole, one character at a time, and cut in two at every character, with the
-        // table and with its no-tools variant. Before the row, such an answer was the thought's
-        // text, with empty content and no malformed run.
+        // table and with its no-tools variant.
         for (thought, json) in [("plan", "{\"a\":1}"), (TRIAGE_THOUGHT, TRIAGE_JSON)] {
             let output =
                 format!("<|content_thinking|>{thought}<|content_text|>{json}<|end_message|>");
@@ -889,8 +880,8 @@ mod answer_tests {
     fn the_kinds_may_repeat_in_any_order_inside_one_message() {
         // Thought, answer, thought, answer, each kind said where it starts, in one message: the
         // thoughts are one reasoning in two spans, the answers one content, every marker is
-        // framing, the message's close ends it, and nothing is malformed; whole and one
-        // character at a time, with the table and with its no-tools variant.
+        // framing, the message's close ends it, and nothing is malformed; whole, one character at a
+        // time, with the table and with its no-tools variant.
         let output = "<|content_thinking|>one<|content_text|>two<|content_thinking|>three\
                       <|content_text|>four<|end_message|>";
         for format in [inkling(), inkling().without_calls()] {

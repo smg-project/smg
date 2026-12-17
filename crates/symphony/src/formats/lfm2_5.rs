@@ -1,53 +1,48 @@
 //! LFM2.5: reasoning between `<think>` and `</think>`, the turn's calls between
 //! `<|tool_call_start|>` and `<|tool_call_end|>` as a Python list (`[get_weather(city='Paris')]`),
 //! everything else content. The model writes its own `<think>`, and a turn opens with
-//! `<|im_start|>assistant`, so the prompt's replay starts there. Recorded as
-//! `lfm2.5-1.2b-instruct` (LiquidAI/LFM2.5-1.2B-Instruct).
+//! `<|im_start|>assistant`, so the prompt's replay starts there. Recorded as `lfm2.5-1.2b-instruct`
+//! (LiquidAI/LFM2.5-1.2B-Instruct).
 //!
-//! [`lfm2_5_quoted`] is the same table for a template that writes a string argument between
-//! double quotes as it is, with no escape (`[open(path="C:\tmp\")]`), and every other value as
-//! Python writes it: the text between double quotes reads as written and is always a string
-//! (`"None"` is that word, not null), and a value written bare reads as Python's. Recorded as
-//! `lfm2.5-vl-450m` (LiquidAI/LFM2.5-VL-450M).
+//! [`lfm2_5_quoted`] is the same table for a template that writes a string argument between double
+//! quotes as it is, with no escape (`[open(path="C:\tmp\")]`), and every other value as Python
+//! writes it: the text between double quotes reads as written and is always a string (`"None"` is
+//! that word, not null), and a value written bare reads as Python's. Recorded as `lfm2.5-vl-450m`
+//! (LiquidAI/LFM2.5-VL-450M).
 //!
-//! [`lfm2_5_single_quoted`] is that table with the quotes the other way round, for a template
-//! that writes a string argument between single quotes as it is (`[open(path='C:\tmp\')]`).
-//! Recorded as `lfm2.5-230m` (LiquidAI/LFM2.5-230M).
+//! [`lfm2_5_single_quoted`] is that table with the quotes the other way round, for a template that
+//! writes a string argument between single quotes as it is (`[open(path='C:\tmp\')]`). Recorded as
+//! `lfm2.5-230m` (LiquidAI/LFM2.5-230M).
 //!
-//! A JSON answer's whitespace is bounded: held to a schema's JSON after a long thought by an
-//! engine that starts the grammar at the first token, the model drifted into runs of tabs and
-//! newlines inside the object until the budget ended, where its own server, which lets no thought
-//! precede the answer, stopped every time. A run of at most thirty-two characters ends a drift of
-//! thousands and leaves pretty-printing its room: a newline and four-space indentation to a depth
-//! of seven, two-space to fifteen; past that the model writes the next token early, the JSON
-//! still valid. The bound goes with the table to every model that reads with it (the d1 family's
-//! checkpoints too, on which the drift was not measured).
+//! A JSON answer's whitespace is bounded. Held to a schema's JSON after a long thought, with the
+//! grammar starting at the first token, the model drifted into runs of tabs and newlines inside the
+//! object until the budget ended. A run of at most thirty-two characters ends a drift of thousands
+//! and leaves pretty-printing its room: a newline and four-space indentation to a depth of seven,
+//! two-space to fifteen; past that the model writes the next token early, the JSON still valid. The
+//! bound goes with the table to every model that reads with it (the d1 family's checkpoints too, on
+//! which the drift was not measured).
 
 use crate::{
     format::{CallSyntax, Emits, Format},
     pythonic::Dialect,
 };
 
-/// The LFM2.5 table.
 pub fn lfm2_5() -> Format {
     table("lfm2.5", Dialect::LFM2_5)
 }
 
-/// The LFM2.5 table for a template that writes a string argument between double quotes as it
-/// is, with no escape, and every other value as Python writes it: its calls in
-/// `Values::QuotedStrings` with the double quote, where the text between them is always a string.
+/// [`lfm2_5`] for a template that writes a string argument between double quotes as it is, with no
+/// escape: its calls in `Values::QuotedStrings` with the double quote.
 pub fn lfm2_5_quoted() -> Format {
     table("lfm2.5_quoted", Dialect::LFM2_5_QUOTED)
 }
 
-/// The LFM2.5 table for a template that writes a string argument between single quotes as it
-/// is, with no escape, and every other value as Python writes it: its calls in
-/// `Values::QuotedStrings` with the single quote, where the text between them is always a string.
+/// [`lfm2_5`] for a template that writes a string argument between single quotes as it is, with no
+/// escape: its calls in `Values::QuotedStrings` with the single quote.
 pub fn lfm2_5_single_quoted() -> Format {
     table("lfm2.5_single_quoted", Dialect::LFM2_5_SINGLE_QUOTED)
 }
 
-/// The LFM2.5 rows under the table's `name`, its calls in `dialect`.
 fn table(name: &str, dialect: Dialect) -> Format {
     Format::new(name)
         .terminal("think_open", "<think>")
@@ -108,7 +103,7 @@ mod tests {
     #[test]
     fn the_prompt_is_replayed_from_the_turn_opener_the_table_names() {
         // A marker quoted in the user's turn moves nothing: the replay starts at the last
-        // `<|im_start|>assistant` (smg #2843, claude[bot]'s probe).
+        // `<|im_start|>assistant`.
         let prompt = "<|im_start|>user\nWhy did you print <think> there?<|im_end|>\n\
                       <|im_start|>assistant\n";
         let events = run(
@@ -144,8 +139,8 @@ mod tests {
 
     #[test]
     fn two_calls_after_content_are_two_calls_numbered_in_their_order() {
-        // The text before the list is content; the list's two calls are two calls, numbered in
-        // the order the model wrote them, each with its own arguments.
+        // The text before the list is content; the list's two calls are numbered in the order
+        // written, each with its own arguments.
         let prompt = "<|im_start|>user\nWeather in Lima, time in Quito?<|im_end|>\n\
                       <|im_start|>assistant\n";
         let output = "Looking both up.<|tool_call_start|>[get_weather(city='Lima'), \
@@ -185,8 +180,7 @@ mod tests {
     #[test]
     fn a_thought_is_reasoning_ahead_of_its_turns_content_and_calls() {
         // The thought is reasoning, and its close hands the turn to content, from which the calls
-        // open: a thought and a call behind a tool's answer, and behind an earlier turn whose
-        // thought the template kept; a thought, content and two calls; a thought and an answer.
+        // open.
         let kept = "<|im_start|>user\nWeather in Kyiv?<|im_end|>\n<|im_start|>assistant\n\
                     <think>One lookup.</think>Sunny in Kyiv.<|im_end|>\n<|im_start|>user\n\
                     And in Lviv and Odesa?<|im_end|>\n<|im_start|>assistant\n";
@@ -262,8 +256,7 @@ mod tests {
 
     #[test]
     fn the_single_quoted_table_reads_a_string_between_single_quotes_as_written() {
-        // No escape between the quotes: a backslash before the closing quote is the value's last
-        // character, and quotes that pair up inside are the value's own.
+        // No escape between the quotes, as under the double-quoted table.
         let output = concat!(
             r"<|tool_call_start|>[open(path='C:\tmp\', title='the 'draft' copy')]",
             "<|tool_call_end|>",
