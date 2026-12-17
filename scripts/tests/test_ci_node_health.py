@@ -727,7 +727,7 @@ def test_main_dry_run_reports_monitor_blind_when_prometheus_is_down(mod, monkeyp
     monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
     rc = mod.main(["--dry-run", "--repo", "x/y"])
     assert rc == 1
-    assert "monitor_blind" in capsys.readouterr().out
+    assert "[dry-run] create monitor_blind:" in capsys.readouterr().out
 
 
 def test_npd_unknown_does_not_open_issues(mod):
