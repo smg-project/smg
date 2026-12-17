@@ -1,26 +1,22 @@
-//! The recorder (`--record-upstream URL`, with `--record PATH`): a gRPC
-//! worker that stands between a gateway and an engine. Every call that
-//! reaches it, of any service and method, goes to the engine as the messages
-//! it came in and the engine's answer comes back as the messages it sent: the
-//! calls pass as raw messages, so no proto of this crate is applied to what
-//! is handed through. Beside that, each `Generate` exchange of a scheduler
-//! wire is read (vLLM, TokenSpeed, SGLang) and appended to the record file as
-//! lines `--script` reads, one per choice the request asked: the prompt's
-//! ids, the output ids
-//! with the engine's cuts (`chunks`), the finish reason, the matched stop,
-//! the counts, the sampled logprobs, the scores of the token ids a scoring
-//! request asked, a refusal's status with the trailers
-//! that say what kind of failure it is, and under `recorded`
-//! what the request asked beyond its prompt. The gRPC workers of a process
-//! keep the answers of `GetModelInfo` and `GetServerInfo` once each between
-//! them, as the bytes of the message, in `PATH` with its extension replaced
-//! by `info.jsonl` (one file they share, [`info_file`]); of a
-//! server info answer's free-form maps it keeps what the gateway reads
-//! ([`server_info`]). A `GetTokenizer` fetch that ends well goes there as
-//! well, once a path: its chunks one behind the other, each behind its
-//! length. One fetch waits for that at a time, up to the size a gateway
-//! takes of a bundle; one that begins beside it, or grows past that size,
-//! passes through and is not kept.
+//! The recorder (`--record-upstream URL`, with `--record PATH`): a gRPC worker between a
+//! gateway and an engine.
+//!
+//! - Every call, of any service and method, goes to the engine and back as raw messages: no
+//!   proto of this crate is applied to what is passed through.
+//! - Each `Generate` exchange of a scheduler wire (vLLM, TokenSpeed, SGLang) is also appended
+//!   to the record file as lines `--script` reads, one per choice the request asked: prompt
+//!   ids, output ids with the engine's cuts (`chunks`), finish reason, matched stop, counts,
+//!   sampled logprobs, the scores of the token ids a scoring request asked, a refusal's status
+//!   with the trailers that say what kind of failure it is, and under `recorded` what the
+//!   request asked beyond its prompt.
+//! - The gRPC workers of a process keep the `GetModelInfo` and `GetServerInfo` answers once
+//!   each between them, as message bytes, in `PATH` with its extension replaced by
+//!   `info.jsonl` (one shared file, [`info_file`]). Of a server info answer's free-form maps
+//!   only what the gateway reads is kept ([`server_info`]).
+//! - A `GetTokenizer` fetch that ends well goes there too, once a path: its chunks one behind
+//!   the other, each behind its length. One fetch waits for that at a time, up to the size a
+//!   gateway takes of a bundle; one that begins beside it, or grows past that size, passes
+//!   through and is not kept.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -132,8 +128,8 @@ fn kept(path: &str) -> Kept {
     } else if path.starts_with("/sglang.grpc.scheduler.") {
         Wire::Sglang
     } else if path == "/trtllm.TrtllmService/GetTokenizer" {
-        // Of the TensorRT-LLM wire the tokenizer fetch alone is kept: its
-        // chunks are the shared proto's, and a replay of this wire reads it.
+        // Of the TensorRT-LLM wire only the tokenizer fetch is kept: its chunks are the shared
+        // proto's, and a replay of this wire reads it.
         return Kept::Tokenizer;
     } else {
         return Kept::Nothing;
@@ -155,9 +151,8 @@ struct Recorder {
     info: Arc<InfoFile>,
 }
 
-/// An info file as the recorders of this process that write it share it:
-/// the gRPC workers of a process take one ([`info_file`]), so a path is kept
-/// once between them.
+/// An info file shared by the recorders of this process that write it ([`info_file`]), so a
+/// path is kept once between them.
 struct InfoFile {
     /// The file with the paths it holds a line of.
     kept: Mutex<(File, HashSet<String>)>,
@@ -166,14 +161,12 @@ struct InfoFile {
     fetching: AtomicBool,
 }
 
-/// The info files the running recorders of this process write, by the path
-/// their flags state: the workers of a process state one.
+/// The info files the running recorders of this process write, by the path their flags state.
 static INFO_FILES: OnceLock<Mutex<HashMap<PathBuf, Weak<InfoFile>>>> = OnceLock::new();
 
-/// The info file at `path` as the recorders of this process share it: the
-/// one a running recorder writes under that path, else a new one over
-/// `opened`. A recorder that starts once the last of its path has stopped
-/// starts with no path kept, as a new process does.
+/// The info file at `path` shared by the recorders of this process: the one a running
+/// recorder writes under that path, else a new one over `opened`. A recorder that starts after
+/// the last one of its path stopped starts with no path kept, as a new process does.
 fn info_file(path: PathBuf, opened: File) -> Arc<InfoFile> {
     let mut files = INFO_FILES
         .get_or_init(|| Mutex::new(HashMap::new()))
@@ -218,9 +211,9 @@ pub(super) async fn serve(
     }
 }
 
-/// The parts of a recorder as `cfg` states them: the engine's endpoint, the
-/// record file and the info file behind its path. What a process checks once
-/// before any worker starts ([`super::recorder_starts`]).
+/// The parts of a recorder as `cfg` states them: the engine's endpoint, the record file and
+/// the info file behind its path. A process checks them once before any worker starts
+/// ([`super::recorder_starts`]).
 pub(super) fn parts(
     cfg: &Config,
     upstream: &str,
@@ -230,16 +223,15 @@ pub(super) fn parts(
         .record
         .as_ref()
         .ok_or("--record-upstream needs --record PATH")?;
-    // Both files hold what the session carried: the owner's alone, as a
-    // capture file is.
+    // Both files hold what the session carried: owner-only, as a capture file is.
     let append = |path: &std::path::Path| {
         append_owner_only(path).map_err(|e| format!("{}: {e}", path.display()))
     };
     // The address may carry a credential: the error names the flag alone.
     let upstream = Endpoint::from_shared(upstream.replacen("grpc://", "http://", 1))
         .map_err(|e| format!("--record-upstream: {e}"))?;
-    // An address with no scheme parses, as a bare host and port, and then
-    // fails every call with nothing recorded: refused before a file is made.
+    // An address with no scheme parses as a bare host and port, then fails every call with
+    // nothing recorded: refused before a file is made.
     if upstream.uri().scheme().is_none() {
         return Err(
             "--record-upstream needs a scheme: http://HOST:PORT or grpc://HOST:PORT".to_string(),
@@ -290,7 +282,7 @@ struct Call {
 
 type Answered = Pin<Box<dyn Stream<Item = Result<Bytes, Status>> + Send>>;
 
-/// The headers of one hop: the recorder's own transport states them again.
+/// The headers of one hop: the recorder's own transport sets them again.
 const HOP: [&str; 5] = [
     "grpc-encoding",
     "grpc-accept-encoding",
@@ -318,8 +310,8 @@ impl tonic::server::StreamingService<Bytes> for Call {
             for name in HOP {
                 metadata.remove(name);
             }
-            // The status of a request message that did not read: the caller
-            // reads it in place of what the engine says to the cut request.
+            // The status of a request message that did not read: the caller reads it in place
+            // of what the engine says to the cut request.
             let unread = Arc::new(Mutex::new(None::<Status>));
             let asked = Arc::clone(&exchange);
             let failed = Arc::clone(&unread);
@@ -329,10 +321,8 @@ impl tonic::server::StreamingService<Bytes> for Call {
                         asked.asked(&bytes);
                         Some(bytes)
                     }
-                    // The forwarded request ends here: behind a message that
-                    // did not read (one over the size limit) the stream has
-                    // nothing more to hand on, and every later read of it
-                    // fails again.
+                    // The forwarded request ends here: behind a message that did not read (one
+                    // over the size limit) every later read of the stream fails again.
                     Err(status) => {
                         tracing::warn!(
                             "recorder: {}: a request message did not read: {:?}: {}",
@@ -377,8 +367,8 @@ impl tonic::server::StreamingService<Bytes> for Call {
                             return Some((Ok(bytes), Some(answered)));
                         }
                         Ok(None) => None,
-                        // A failure of the transport behind the engine's
-                        // headers reads as one ahead of them.
+                        // A transport failure behind the engine's headers reads as one ahead
+                        // of them.
                         Err(status) => Some(unreached(status)),
                     };
                     if let Some(status) = taken(&unread).or(ended) {
@@ -386,10 +376,8 @@ impl tonic::server::StreamingService<Bytes> for Call {
                         return Some((Err(status), None));
                     }
                     exchange.ended_well();
-                    // The call ended well: the trailers the engine sent with
-                    // its OK go on behind the last message. A status of the
-                    // code OK is written as the trailers of a call that
-                    // ended well, with its metadata.
+                    // The trailers the engine sent with its OK go on behind the last message,
+                    // as a status of code OK with that metadata.
                     let mut trailers = answered.trailers().await.ok().flatten()?;
                     for name in HOP.into_iter().chain(["grpc-status", "grpc-message"]) {
                         trailers.remove(name);
@@ -410,19 +398,15 @@ fn taken(unread: &Mutex<Option<Status>>) -> Option<Status> {
     unread.lock().unwrap_or_else(PoisonError::into_inner).take()
 }
 
-/// A status that ended a call, as the caller reads it. One the client made
-/// of an error of the transport (the engine could not be reached, the
-/// connection failed under the call, or the engine reset the call's stream)
-/// carries that error as its source: it names the recorder's upstream ahead
-/// of its words and keeps its code, the one a caller of the engine itself
-/// reads (`UNAVAILABLE` for a failed connect, the code of its reason for a
-/// reset). Every other status carries no source and passes as it is: one
-/// read off the wire, one the client made of an answer that ended with no
-/// gRPC status, and one it made of an answer it could not read: a message
-/// over the recorder's size limit (`OUT_OF_RANGE`), one cut short or with
-/// a compressed flag it could not follow (`INTERNAL`), an encoding it does
-/// not take (`UNIMPLEMENTED`). The status of the transport stays the source
-/// of the one handed on: that source is how the call knows it writes no line.
+/// A status that ended a call, as the caller reads it. One the client made of a transport
+/// error (engine unreachable, connection failed under the call, stream reset) carries that
+/// error as its source: it names the recorder's upstream ahead of its words and keeps its code
+/// (`UNAVAILABLE` for a failed connect, the code of its reason for a reset). Every other status
+/// has no source and passes as it is: one read off the wire, one the client made of an answer
+/// with no gRPC status, and ones it made of an answer it could not read (over the size limit:
+/// `OUT_OF_RANGE`; cut short or an unfollowable compressed flag: `INTERNAL`; an encoding it
+/// does not take: `UNIMPLEMENTED`). The transport's status stays the source of the one handed
+/// on: that is how the call knows it writes no line.
 fn unreached(status: Status) -> Status {
     match std::error::Error::source(&status) {
         Some(_) => {
@@ -435,12 +419,10 @@ fn unreached(status: Status) -> Status {
     }
 }
 
-/// One call as the recorder saw it: written when the call is over, however
-/// it ended (the engine's completion, a status, or the gateway letting go),
-/// where it holds a request message that reads as a request of its wire:
-/// a call that held none (the engine not reached, the request message not
-/// read) writes no line, nor does one the transport ended with an error
-/// (what the engine would have answered is not known).
+/// One call as the recorder saw it, written when the call is over however it ended (the
+/// engine's completion, a status, or the gateway letting go) if it holds a request message
+/// that reads as a request of its wire. A call that held none (engine not reached, request
+/// message not read) writes no line, nor does one the transport ended with an error.
 struct Exchange {
     kept: Kept,
     path: String,
@@ -453,17 +435,15 @@ struct Tapped {
     request: Option<Bytes>,
     choices: BTreeMap<u32, Choice>,
     status: Option<Refusal>,
-    /// The call ended with an error of the transport (a status with a
-    /// source): what the engine would have answered is not known, and the
-    /// call writes no line.
+    /// The call ended with a transport error (a status with a source): what the engine would
+    /// have answered is not known, so no line is written.
     lost: bool,
-    /// A frame numbered a choice at or past [`CHOICES`]: nothing is kept of
-    /// it but this.
+    /// A frame numbered a choice at or past [`CHOICES`]: nothing else is kept of it.
     strayed: bool,
     /// The chunks of a tokenizer fetch so far, each behind its length.
     fetched: Vec<u8>,
-    /// Whether this tokenizer fetch holds its chunks for the info file,
-    /// settled at its first chunk.
+    /// Whether this tokenizer fetch holds its chunks for the info file, settled at its first
+    /// chunk.
     waits: Option<bool>,
 }
 
@@ -475,8 +455,8 @@ struct Choice {
     ids: Vec<u32>,
     chunks: Vec<usize>,
     logprobs: Vec<f32>,
-    /// The prompt and the cached tokens the last chunk stated: what the line
-    /// states where no completion came.
+    /// The prompt and cached tokens the last chunk stated: what the line states where no
+    /// completion came.
     counted: Option<(u32, u32)>,
     complete: Option<Completed>,
 }
@@ -492,9 +472,9 @@ struct Completed {
     scores: Option<(Vec<u32>, Vec<f32>)>,
 }
 
-/// The scores a completion of the SGLang wire carries for the token ids its
-/// request asked, the ids and their logprobs: the one row of a prefill-only
-/// scoring request. A completion with a row for each output token keeps none.
+/// The scores a SGLang-wire completion carries for the token ids its request asked, the ids
+/// and their logprobs: the one row of a prefill-only scoring request. A completion with a row
+/// for each output token keeps none.
 fn scores(logprobs: Option<&sg::OutputLogProbs>) -> Option<(Vec<u32>, Vec<f32>)> {
     match logprobs?.token_ids_logprobs.as_slice() {
         [row] => Some((row.token_ids.clone(), row.values.clone())),
@@ -507,9 +487,8 @@ fn no_scores<T>(_: Option<&T>) -> Option<(Vec<u32>, Vec<f32>)> {
     None
 }
 
-/// One answer message of a `Generate` stream, read off its wire: the three
-/// protos name these fields alike, and `$scores` reads the scores row of a
-/// completion where the wire has one.
+/// One answer message of a `Generate` stream, read off its wire: the three protos name these
+/// fields alike, and `$scores` reads the scores row of a completion where the wire has one.
 macro_rules! answered {
     ($proto:ident, $bytes:expr, $tapped:expr, $scores:expr) => {{
         use $proto::{generate_complete::MatchedStop, generate_response::Response as Piece};
@@ -552,10 +531,9 @@ macro_rules! answered {
     }};
 }
 
-/// One line of the info file: the path of an answer and its bytes in hex,
-/// as `json!` writes the two. The line is written into one string of its
-/// whole size, for an answer may be a tokenizer of some MiB; hex digits need
-/// no escaping.
+/// One line of the info file: the path of an answer and its bytes in hex, as `json!` writes
+/// the two. Built in one string of its whole size, for an answer may be some MiB; hex digits
+/// need no escaping.
 fn info_line(path: &str, bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     const AHEAD: &str = "{\"path\":";
@@ -590,18 +568,16 @@ impl Exchange {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// A message of the request: the first is the request of a unary or
-    /// server-streaming call.
+    /// A message of the request: the first is the request of a unary or server-streaming call.
     fn asked(&self, bytes: &Bytes) {
         if matches!(self.kept, Kept::Generate(_)) {
             self.tapped().request.get_or_insert_with(|| bytes.clone());
         }
     }
 
-    /// The status a call ended with: its code, its message and the trailers
-    /// by which a worker says what kind of failure it reports (the ones
-    /// named `smg-...`: whose fault a media failure is, a constraint the
-    /// engine refused); the transport's own headers stay out.
+    /// The status a call ended with: its code, its message and the `smg-...` trailers by which
+    /// a worker says what kind of failure it reports (whose fault a media failure is, a
+    /// constraint the engine refused); the transport's own headers stay out.
     fn refused(&self, status: &Status) {
         let trailers = status
             .metadata()
@@ -622,14 +598,11 @@ impl Exchange {
         });
     }
 
-    /// A chunk of a tokenizer fetch: it waits behind its length until the
-    /// call ends. Nothing waits once the info file holds a fetch of the
-    /// path: that file keeps the first. One fetch waits at a time: one that
-    /// begins while another waits passes through whole and is not kept, so
-    /// the chunks held are those of one bundle. They are held up to
-    /// [`MAX_STREAM_BUNDLE_SIZE`], what a gateway takes of a bundle: a fetch
-    /// that grows past it holds nothing more, is not kept, and lets the next
-    /// fetch wait.
+    /// A chunk of a tokenizer fetch: it waits behind its length until the call ends. Nothing
+    /// waits once the info file holds a fetch of the path (the first is kept). One fetch waits
+    /// at a time; one that begins while another waits passes through and is not kept. Chunks
+    /// are held up to [`MAX_STREAM_BUNDLE_SIZE`], what a gateway takes of a bundle: a fetch
+    /// that grows past it holds nothing more, is not kept, and lets the next fetch wait.
     fn fetched(&self, bytes: &Bytes) {
         let settled = self.tapped().waits;
         let waits = settled.unwrap_or_else(|| {
@@ -657,10 +630,9 @@ impl Exchange {
         }
     }
 
-    /// The call ended well. A tokenizer fetch goes to the info file whole,
-    /// as the one answer of its path: its chunks, one behind the other. A
-    /// fetch that a status ended, or that its caller let go, does not come
-    /// here and is not kept.
+    /// The call ended well. A tokenizer fetch goes to the info file whole, as the one answer
+    /// of its path. A fetch a status ended, or its caller let go, does not come here and is
+    /// not kept.
     fn ended_well(&self) {
         if !matches!(self.kept, Kept::Tokenizer) {
             return;
@@ -671,24 +643,23 @@ impl Exchange {
         }
     }
 
-    /// An info answer, the first of its path the info file took: one line of
-    /// that file. A line the file took nothing of is written by the next
-    /// answer of its path; one it took a part of is not written again, so no
-    /// line follows a part of a line.
+    /// An info answer, the first of its path the info file took: one line of that file. A line
+    /// the file took nothing of is written by the next answer of its path; one it took a part
+    /// of is not written again, so no line follows a part of a line.
     fn keep_info(&self, bytes: &[u8]) {
         let held = self.info().1.contains(&self.path);
         if held {
             return;
         }
-        // The line is built with the info file free: an answer may be a
-        // tokenizer of some MiB, and other calls keep theirs meanwhile.
+        // Built with the info file free: an answer may be some MiB, and other calls keep
+        // theirs meanwhile.
         let line = info_line(&self.path, bytes);
         let mut info = self.info();
         if info.1.contains(&self.path) {
             return;
         }
-        // One write call a line, as a record line is written: a recorder
-        // of another process may append through a handle of its own.
+        // One write call a line, as a record line is: a recorder of another process may
+        // append through a handle of its own.
         let mut rest = line.as_bytes();
         while !rest.is_empty() {
             match info.0.write(rest) {
@@ -733,14 +704,12 @@ impl Exchange {
     }
 }
 
-/// A `GetServerInfo` answer as the info file keeps it. An engine hands two
-/// free-form maps there, the arguments it was started with and its
-/// scheduler's state, and a start argument may be a credential: of each map
-/// the recorder keeps the entries the gateway reads as a label
-/// ([`ServerInfo::to_labels`]) and no other, so a replay states the labels
-/// the engine stated and the file holds no argument nobody reads. The vLLM
-/// wire's answer has no such map and is kept as it came. `None` when the
-/// bytes do not read as the wire's answer.
+/// A `GetServerInfo` answer as the info file keeps it. An engine hands two free-form maps
+/// there, the arguments it was started with and its scheduler's state, and a start argument
+/// may be a credential: of each map only the entries the gateway reads as a label
+/// ([`ServerInfo::to_labels`]) are kept, so a replay states the labels the engine stated. The
+/// vLLM wire's answer has no such map and is kept as it came. `None` when the bytes do not
+/// read as the wire's answer.
 fn server_info(wire: Wire, bytes: &Bytes) -> Option<Vec<u8>> {
     macro_rules! read {
         ($proto:ident, $wire:ident) => {{
@@ -783,9 +752,8 @@ fn read_entries<L: PartialEq>(
     Some(map)
 }
 
-/// The prompt's ids of a `Generate` request and what it asks beyond them,
-/// as the wire's own worker reads it at a replay; `None` when the bytes do
-/// not read as the wire's request.
+/// The prompt's ids of a `Generate` request and what it asks beyond them, as the wire's own
+/// worker reads it at a replay; `None` when the bytes do not read as the wire's request.
 fn asked(wire: Wire, bytes: &Bytes) -> Option<(Vec<u32>, Value)> {
     let bytes = bytes.clone();
     Some(match wire {
@@ -816,8 +784,7 @@ fn asked(wire: Wire, bytes: &Bytes) -> Option<(Vec<u32>, Value)> {
 
 impl Drop for Exchange {
     fn drop(&mut self) {
-        // A tokenizer fetch that waited for the info file waits no longer,
-        // kept or not: the next fetch may.
+        // A fetch that waited for the info file stops waiting, kept or not: the next may.
         if matches!(self.kept, Kept::Tokenizer) {
             let tapped = self
                 .tapped
@@ -841,20 +808,18 @@ impl Drop for Exchange {
         let Some((input_ids, asked)) = tapped.request.take().and_then(|b| asked(wire, &b)) else {
             return;
         };
-        // What the request asks beyond its prompt, folded as a replay folds
-        // it: two requests of one prompt that ask alike share their key.
+        // Folded as a replay folds it: two requests of one prompt that ask alike share a key.
         let variant = script::ask_fold(&asked);
-        // A line for each choice the request asked (up to the 128 a gateway
-        // sends), whatever the call lived to deliver: the calls of one key
-        // hold the same count of lines, so a replay hands each call its own.
+        // A line for each choice asked (up to the 128 a gateway sends), whatever the call lived
+        // to deliver: the calls of one key hold the same count of lines, so a replay hands each
+        // call its own.
         let choices = asked.get("n").and_then(Value::as_u64);
         let choices = choices.map_or(1, |n| n.clamp(1, u64::from(CHOICES)));
         for index in 0..u32::try_from(choices).unwrap_or(1) {
             tapped.choices.entry(index).or_default();
         }
-        // A choice the engine numbered past the count asked gets no line: a
-        // line more than its key's other calls hold would hand every later
-        // call of the key its neighbour's answer.
+        // A choice numbered past the count asked gets no line: one more than the key's other
+        // calls hold would hand every later call of the key its neighbour's answer.
         let stray = tapped
             .choices
             .split_off(&u32::try_from(choices).unwrap_or(1));
@@ -867,8 +832,7 @@ impl Drop for Exchange {
         let mut lines = Vec::new();
         for (index, choice) in &tapped.choices {
             let complete = choice.complete.as_ref();
-            // The chunks carried the output where one of them held a token;
-            // else the completion did, were a chunk of no tokens ahead of it.
+            // The output is the chunks' where one of them held a token, else the completion's.
             let chunked = !choice.ids.is_empty();
             let output_ids = match complete {
                 Some(complete) if !chunked => &complete.output_ids,
@@ -885,9 +849,9 @@ impl Drop for Exchange {
             } else {
                 line.insert("output_ids".into(), json!(output_ids));
             }
-            // The cuts of every chunk seen, were it one of no tokens. A
-            // streamed call that carried its output in the completion alone
-            // states that it had none: a replay streams no chunk either.
+            // The cuts of every chunk seen, even one of no tokens. A streamed call that carried
+            // its output in the completion alone states that it had none: a replay streams no
+            // chunk either.
             let alone = asked.get("stream") == Some(&json!(true)) && !output_ids.is_empty();
             if !choice.chunks.is_empty() || alone {
                 line.insert("chunks".into(), json!(choice.chunks));
@@ -909,8 +873,7 @@ impl Drop for Exchange {
                     json!(complete.completion_tokens),
                 );
             } else if let Some((prompt_tokens, cached_tokens)) = choice.counted {
-                // No completion came: the frames of the replay state what
-                // the engine's last chunk stated.
+                // No completion came: the replay's frames state what the last chunk stated.
                 line.insert("prompt_tokens".into(), json!(prompt_tokens));
                 line.insert("cached_tokens".into(), json!(cached_tokens));
             }
@@ -918,8 +881,7 @@ impl Drop for Exchange {
                 let logprobs: Vec<Value> = logprobs.iter().copied().map(f32_json).collect();
                 line.insert("logprobs".into(), json!(logprobs));
             }
-            // The scores of the token ids the request asked, in its order:
-            // what a replay hands a scoring request back.
+            // The scores of the token ids the request asked, in its order.
             if let Some((ids, values)) = complete.and_then(|c| c.scores.as_ref()) {
                 if asked.get("token_ids_logprob") == Some(&json!(ids)) {
                     let values: Vec<Value> = values.iter().copied().map(f32_json).collect();
@@ -998,9 +960,8 @@ mod tests {
             .collect()
     }
 
-    /// The info file keeps of a server info answer the entries the gateway
-    /// reads as labels and no other start argument: a key an engine was
-    /// started with stays out of the file, and the labels read as before.
+    /// The info file keeps of a server info answer the entries the gateway reads as labels and
+    /// no other start argument; the labels read as before.
     #[tokio::test]
     async fn a_start_argument_nobody_reads_stays_out_of_the_info_file() {
         let text = |value: &str| prost_types::Value {
@@ -1064,10 +1025,8 @@ mod tests {
         );
     }
 
-    /// The info file keeps of a TokenSpeed server info the scheduler entries
-    /// the gateway reads as labels (the shared memory namespace and the cache
-    /// trace epochs) and the engine's constrained decoding policy, and no
-    /// scheduler entry nobody reads: the labels read as the engine's.
+    /// A TokenSpeed server info keeps the scheduler entries the gateway reads as labels (shared
+    /// memory namespace, cache trace epochs) and the constrained decoding policy, no other.
     #[tokio::test]
     async fn a_scheduler_entry_the_gateway_reads_stays_in_the_info_file() {
         use prost_types::value::Kind;
@@ -1128,9 +1087,8 @@ mod tests {
         );
     }
 
-    /// A call the transport ended with an error writes no line: what the
-    /// engine would have answered is not known. A status the engine sent
-    /// still writes its line.
+    /// A call the transport ended with an error writes no line (what the engine would have
+    /// answered is not known); a status the engine sent still writes its line.
     #[tokio::test]
     async fn a_call_the_transport_broke_under_writes_no_line() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -1183,9 +1141,8 @@ mod tests {
         assert_eq!(lines[0]["status"]["code"], json!(3));
     }
 
-    /// A stream the engine resets with `NO_ERROR` behind its headers ends as
-    /// an answer with no gRPC status: the client makes that status with no
-    /// source, so the call keeps its line, read with the client's code.
+    /// A stream the engine resets with `NO_ERROR` behind its headers ends as an answer with no
+    /// gRPC status, made with no source: the call keeps its line, read with the client's code.
     #[tokio::test]
     async fn a_no_error_reset_behind_the_headers_keeps_its_line() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1282,10 +1239,8 @@ mod tests {
         assert_eq!(line["status"]["code"], json!(2));
     }
 
-    /// A frame that numbers a choice its request did not ask leaves no line
-    /// (the calls of one key hold the same count of lines, on which the turn
-    /// of a replay stands), and one numbered past the most a request asks
-    /// leaves nothing at all.
+    /// A frame numbering a choice its request did not ask leaves no line (the calls of one key
+    /// hold the same count of lines); one past the most a request asks leaves nothing at all.
     #[tokio::test]
     async fn a_choice_the_request_did_not_ask_gets_no_line() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -1332,8 +1287,8 @@ mod tests {
         assert_eq!(indexes, [0], "one line: the choice the request asked");
     }
 
-    /// An info answer whose line the file took nothing of is written by the
-    /// next answer of its path, and the answers behind that one are not.
+    /// An info answer whose line the file took nothing of is written by the next answer of its
+    /// path; the answers behind that one are not.
     #[tokio::test]
     async fn an_info_answer_the_file_did_not_take_is_written_by_the_next() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -1355,11 +1310,9 @@ mod tests {
         assert_eq!(kept_answer(dir.path()), b"second", "one line, the second");
     }
 
-    /// A line states that its call had no chunk only where the call was
-    /// streamed and its completion alone carried output ids. Where no chunk
-    /// came, a call that asked no stream and a streamed call whose
-    /// completion holds no id write no cuts: a replay frames their answers
-    /// as it frames any other.
+    /// A line says its call had no chunk only if the call streamed and its completion alone
+    /// carried ids. Where no chunk came, a call that asked no stream and a streamed call whose
+    /// completion holds no id write no cuts.
     #[tokio::test]
     async fn a_unary_call_and_a_completion_of_no_ids_write_no_cuts() {
         use ts::generate_response::Response as Piece;
@@ -1379,8 +1332,8 @@ mod tests {
             };
             call.asked(&Bytes::from(request.encode_to_vec()));
             let output_ids: Vec<u32> = (7..7 + tokens).collect();
-            // A finish reason a line cannot read by leaving it out, and one
-            // token more than the ids.
+            // A finish reason a line cannot read by leaving it out, and one token more than the
+            // ids.
             let complete = ts::GenerateResponse {
                 response: Some(Piece::Complete(ts::GenerateComplete {
                     output_ids: output_ids.clone(),
@@ -1405,18 +1358,16 @@ mod tests {
             );
             assert_eq!(answer.output_ids, output_ids);
             assert_eq!(answer.chunk_frames(), answer.token_frames());
-            // The completion that came: one that was lost reads abort and
-            // counts no ids. Its reason is the one it states, and the count
-            // is of its ids, not of the tokens it reports.
+            // The completion came: not abort, not zero ids. The reason is the one it states and
+            // the count is of its ids, not of the tokens it reports.
             assert_eq!(answer.finish_reason, "length");
             assert_eq!(line["recorded"]["complete_ids"], json!(tokens));
         }
     }
 
-    /// A streamed call whose chunks cut no token writes a line the script
-    /// reads: the line keeps the completion's ids, and its cuts hold none of
-    /// them, no cut for a completion alone and one for a chunk of no tokens
-    /// ahead of it.
+    /// A streamed call whose chunks cut no token writes a line the script reads: the
+    /// completion's ids, and cuts holding none of them (none for a completion alone, one for a
+    /// chunk of no tokens ahead of it).
     #[tokio::test]
     async fn a_call_whose_chunks_cut_no_token_writes_a_line_the_script_reads() {
         use ts::generate_response::Response as Piece;
@@ -1469,12 +1420,8 @@ mod tests {
         }
     }
 
-    /// The logprobs of a choice go into its line only where their count
-    /// equals the count of its ids: where an engine sent logprobs with one
-    /// chunk and none with the next, or with each chunk a count that does
-    /// not sum to the count of the ids, the line holds the ids alone and the
-    /// script reads it (a list shorter than the ids is one the script
-    /// refuses).
+    /// A choice's logprobs go into its line only where their count equals its ids' count;
+    /// otherwise the line holds the ids alone (the script refuses a list shorter than the ids).
     #[tokio::test]
     async fn logprobs_that_do_not_cover_the_ids_stay_out_of_the_line() {
         use ts::generate_response::Response as Piece;
@@ -1545,15 +1492,11 @@ mod tests {
         }
     }
 
-    /// A decode request of the prepared-input road comes with its input ids
-    /// cleared and its prompt in the layout its prefill side exported: its
-    /// line holds the prompt ids of that layout, under the key a replaying
-    /// decode worker looks up, also where the request states ids of its own.
-    /// Every other request holds its own ids, as each worker that serves it
-    /// looks it up: one with no control (no worker reads a layout beside
-    /// it), a prefill worker's (a control and no layout), and one a decode
-    /// worker refuses (a layout of another request, bytes that read as none,
-    /// a layout above the byte bound of the road).
+    /// A prepared-input decode request (input ids cleared, prompt in the layout its prefill side
+    /// exported) lines the layout's prompt ids under the key a replaying decode worker looks up,
+    /// even if the request states ids of its own. Every other request keeps its own ids: one
+    /// with no control, a prefill worker's (a control and no layout), and one a decode worker
+    /// refuses (a layout of another request, unreadable bytes, a layout above the road's bound).
     #[tokio::test]
     async fn a_prepared_decode_writes_the_prompt_ids_of_its_layout() {
         use prost::encoding::bytes as bytes_field;
@@ -1670,9 +1613,8 @@ mod tests {
         }
     }
 
-    /// A tokenizer fetch that ended well is one line of the info file on
-    /// every wire: its chunks as the engine sent them. The file keeps the
-    /// first: a later fetch of the path adds nothing.
+    /// A tokenizer fetch that ended well is one line of the info file on every wire, its chunks
+    /// as sent; the file keeps the first, and a later fetch of the path adds nothing.
     #[tokio::test]
     async fn a_tokenizer_fetch_that_ended_well_is_kept_once() {
         use smg_grpc_client::common_proto::GetTokenizerChunk;
@@ -1732,9 +1674,8 @@ mod tests {
         assert_eq!(info.expect("the info file"), "", "no line");
     }
 
-    /// One tokenizer fetch waits for the info file at a time: a second that
-    /// begins while the first is in flight holds no chunk, also behind the
-    /// end of the first, and is not kept; a fetch that begins with none in
+    /// One fetch waits for the info file at a time: a second that begins while the first is in
+    /// flight holds no chunk, even after the first ends, and is not kept; one begun with none in
     /// flight is kept whole.
     #[tokio::test]
     async fn one_tokenizer_fetch_waits_at_a_time() {
@@ -1771,9 +1712,8 @@ mod tests {
         assert_eq!(kept, [b"the third fetch".to_vec()]);
     }
 
-    /// The workers of a recorder share the one waiting slot: a fetch that
-    /// begins on one worker while a fetch of another worker waits holds no
-    /// chunk and is not kept, and the file takes the one that waited, once.
+    /// The workers of a recorder share the one waiting slot: a fetch that begins on one worker
+    /// while another worker's waits is not kept; the file takes the one that waited, once.
     #[tokio::test]
     async fn one_tokenizer_fetch_waits_at_a_time_between_the_workers() {
         use smg_grpc_client::common_proto::GetTokenizerChunk;
@@ -1807,9 +1747,8 @@ mod tests {
         assert_eq!(kept, [b"the fetch of the first worker".to_vec()]);
     }
 
-    /// The recorders that run side by side share one info file; one that
-    /// starts once the last of its path has stopped shares nothing with
-    /// them: it starts with no path kept and writes the fetch once more.
+    /// Recorders running side by side share one info file; one that starts after the last of
+    /// its path stopped starts with no path kept and writes the fetch once more.
     #[tokio::test]
     async fn a_recorder_behind_the_last_of_its_path_starts_with_no_path_kept() {
         use smg_grpc_client::common_proto::GetTokenizerChunk;
@@ -1839,14 +1778,11 @@ mod tests {
         assert_eq!(info.lines().count(), 2, "the fetch once more");
     }
 
-    /// A fetch that grows past what a gateway takes of a bundle is not kept:
-    /// it holds nothing from there on and leaves no line where it ends well,
-    /// and the next fetch waits in its place. The sum under the bound is the
-    /// bytes held, each piece behind its length, and the piece that comes in
-    /// as it is encoded: a piece that fills the bound to the byte is still
-    /// held, and one of a byte more is not. A gateway sums the data of the
-    /// pieces alone: the recorder refuses a little sooner than a gateway
-    /// does, and keeps nothing a gateway refuses.
+    /// A fetch that grows past what a gateway takes of a bundle holds nothing more, leaves no
+    /// line where it ends well, and the next fetch waits in its place. The sum under the bound
+    /// is the bytes held, each piece behind its length, plus the incoming piece as encoded: a
+    /// piece filling the bound to the byte is held, one byte more is not. A gateway sums piece
+    /// data alone, so the recorder refuses a little sooner and keeps nothing a gateway refuses.
     #[tokio::test]
     async fn a_tokenizer_fetch_past_the_bundle_bound_is_not_kept() {
         use smg_grpc_client::common_proto::GetTokenizerChunk;
@@ -1875,9 +1811,8 @@ mod tests {
             held + prost::length_delimiter_len(room) + room,
             "held at the bound, behind its length"
         );
-        // Back to the whole pieces: a piece of one byte more than the room
-        // crosses the bound from under it, where the bytes held alone do
-        // not tell.
+        // Back to whole pieces: a piece one byte over the room crosses the bound from under it,
+        // which the bytes held alone do not tell.
         large.tapped().fetched.truncate(held);
         let over = chunk(vec![7; room + 1 - (piece.len() - (1 << 20))]);
         assert_eq!(over.len(), room + 1, "a piece of one byte past the room");
