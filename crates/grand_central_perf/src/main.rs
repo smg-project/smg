@@ -15,17 +15,52 @@ use std::{
 
 use anyhow::{bail, Result};
 use clap::{builder::PossibleValuesParser, Args, Parser, Subcommand};
-use gateway_perf::stamp;
+use gateway_perf::{gate::Gates, stamp};
 use grand_central_perf::{
-    cells::{finished, run_cells, Settings, CELLS_FILE, RESULT_LINES_FILE},
+    bars::Bars,
+    cells::{finished, run_cells_loaded, Settings, CELLS_FILE, RESULT_LINES_FILE},
     programs::{build_base, build_head, Side},
     report::{self, FailingMetrics, METRICS},
     run::{choose, memory_readable, Counters},
+    scaling::Growth,
     table::{CellSet, Table},
 };
 
 /// The folder the harness keeps its builds and its runs under, in a checkout.
 const HOME: &str = "target/grand-central-perf";
+
+/// The five-size fleet preset (8, 16, 64, 256 and 512 workers).
+const FULL_SIZES: [u32; 5] = [8, 16, 64, 256, 512];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SizeArg {
+    One(u32),
+    Full,
+}
+
+fn parse_size_arg(word: &str) -> std::result::Result<SizeArg, String> {
+    if word == "full" {
+        return Ok(SizeArg::Full);
+    }
+    let size: u32 = word
+        .parse()
+        .map_err(|_| format!("expected a pool size over zero or `full`, got `{word}`"))?;
+    if size == 0 {
+        return Err("pool size must be at least 1".to_string());
+    }
+    Ok(SizeArg::One(size))
+}
+
+fn expand_sizes(given: &[SizeArg]) -> Vec<u32> {
+    let mut out = Vec::new();
+    for &entry in given {
+        match entry {
+            SizeArg::One(size) => out.push(size),
+            SizeArg::Full => out.extend(FULL_SIZES),
+        }
+    }
+    out
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -101,9 +136,9 @@ struct RunCmd {
     /// The cells of one set of the head's table, in the place of `--cells` [pull-request]
     #[arg(long, value_enum, conflicts_with = "cells")]
     set: Option<CellSet>,
-    /// Comma-separated pool sizes [the head's table's]
-    #[arg(long, value_delimiter = ',', value_parser = clap::value_parser!(u32).range(1..))]
-    sizes: Vec<u32>,
+    /// Comma-separated pool sizes, or `full` for 8, 16, 64, 256 and 512 [the head's table's]
+    #[arg(long, value_delimiter = ',', value_parser = parse_size_arg)]
+    sizes: Vec<SizeArg>,
     /// Interleaved repeats per side [the gate file's `repeats`]
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
     repeats: Option<u64>,
@@ -119,6 +154,9 @@ struct RunCmd {
     /// Count instructions in this many repeats a side, the first ones [every repeat]
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
     counted_repeats: Option<u64>,
+    /// Re-count failing instruction or growth cells in the next repeat to confirm
+    #[arg(long)]
+    confirm_counted: bool,
     /// Run this many counted runs at a time beside the plain runs (their counts follow no load; the times do) [each in its turn]
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..=64))]
     counted_jobs: Option<u64>,
@@ -131,6 +169,9 @@ struct RunCmd {
     /// A bars file in the place of the harness's own (bars.toml)
     #[arg(long)]
     bars: Option<PathBuf>,
+    /// A growth file in the place of the harness's own (growth.toml)
+    #[arg(long)]
+    growth: Option<PathBuf>,
     /// Comma-separated metrics whose gates fail the run; the verdicts of the others are reported [every gated metric]
     #[arg(long, value_delimiter = ',', value_parser = metric_keys())]
     fail_on: Vec<String>,
@@ -147,6 +188,9 @@ struct ReportCmd {
     /// The bars file the run was given, where it was given one
     #[arg(long)]
     bars: Option<PathBuf>,
+    /// The growth file the run was given, where it was given one
+    #[arg(long)]
+    growth: Option<PathBuf>,
     /// The `--fail-on` list the run was given, where it was given one
     #[arg(long, value_delimiter = ',', value_parser = metric_keys())]
     fail_on: Vec<String>,
@@ -187,25 +231,26 @@ fn lengths(given: &[u64], switch: &str) -> Result<Option<[u64; 2]>> {
     }
 }
 
-fn run_settings(cmd: &RunCmd) -> Result<Settings> {
+fn prepare_run(cmd: &RunCmd) -> Result<(Settings, Gates)> {
     let repo = absolutize(&cmd.repo);
     let counts = lengths(&cmd.counts, "--counts")?;
     let counted_counts = lengths(&cmd.counted_counts, "--counted-counts")?;
     memory_readable(Path::new("/proc/self/status"))?;
     let (counters, counters_note) = choose(cmd.counters, cmd.cores.as_deref())?;
+    let gates = report::gates_of(cmd.gates.as_deref())?;
     // A run that names no repeats takes its gate file's.
     let repeats = match cmd.repeats {
         Some(repeats) => usize::try_from(repeats).unwrap_or(usize::MAX),
-        None => report::gates_of(cmd.gates.as_deref())?.repeats,
+        None => gates.repeats,
     };
     let head = Side::open("pr", &folder(cmd.head.as_ref(), &repo, "head"))?;
     let cells = head.table.asked(cmd.set, &cmd.cells)?;
-    Ok(Settings {
+    let settings = Settings {
         out: folder(cmd.out.as_ref(), &repo, &stamp()),
         base: Side::open("base", &folder(cmd.base.as_ref(), &repo, "base"))?,
         head,
         cells,
-        sizes: cmd.sizes.clone(),
+        sizes: expand_sizes(&cmd.sizes),
         repeats,
         counters,
         counters_note,
@@ -214,12 +259,19 @@ fn run_settings(cmd: &RunCmd) -> Result<Settings> {
         counted_repeats: cmd
             .counted_repeats
             .map(|repeats| usize::try_from(repeats).unwrap_or(usize::MAX)),
+        confirm_counted: cmd.confirm_counted,
         counted_jobs: cmd
             .counted_jobs
             .map(|jobs| usize::try_from(jobs).unwrap_or(usize::MAX)),
         cores: cmd.cores.clone(),
         failing: FailingMetrics::new(cmd.fail_on.clone()),
-    })
+    };
+    Ok((settings, gates))
+}
+
+#[cfg(test)]
+fn run_settings(cmd: &RunCmd) -> Result<Settings> {
+    prepare_run(cmd).map(|(settings, _)| settings)
 }
 
 /// `report`: a finished run's pages again, by its two files, and its result lines written
@@ -231,6 +283,7 @@ fn run_report(cmd: &ReportCmd) -> Result<i32> {
         &cmd.out,
         cmd.gates.as_deref(),
         cmd.bars.as_deref(),
+        cmd.growth.as_deref(),
         &failing,
     )?;
     // The pages are what `report` is for: a folder it cannot write still gets them.
@@ -292,8 +345,13 @@ fn run(cli: Cli) -> Result<i32> {
             Ok(0)
         }
         Cmd::Run(cmd) => {
-            let settings = run_settings(&cmd)?;
-            run_cells(&settings, cmd.gates.as_deref(), cmd.bars.as_deref())
+            let (settings, gates) = prepare_run(&cmd)?;
+            let bars = cmd.bars.as_deref().map_or_else(Bars::builtin, Bars::load)?;
+            let growth = cmd
+                .growth
+                .as_deref()
+                .map_or_else(Growth::builtin, Growth::load)?;
+            run_cells_loaded(&settings, &gates, &bars, &growth)
         }
         Cmd::Report(cmd) => run_report(&cmd),
         Cmd::Cells(cmd) => run_cells_table(&cmd),

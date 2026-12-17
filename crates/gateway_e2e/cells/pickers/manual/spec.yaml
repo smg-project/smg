@@ -1,10 +1,16 @@
 # A manual profile leaves every placement to its binding's sessions rule.
 # The rule places a request with no pin by its assignment, `min_group`:
 # the worker with the fewest session keys in flight. The filter leaves
-# out a worker over the overload thresholds.
+# out a worker at its load limit of 8 waiting requests.
 apiVersion: smg.policy/v1
 view:
   headers: [x-session-id]
+  max_report_age_ms: 30000
+admissions:
+  worker_load:
+    load_limits:
+      single:
+        - { limit: 8, metrics: [{ name: load.queued }] }
 profiles:
   by-rule:
     filter: [not-overloaded]
@@ -17,3 +23,4 @@ bindings:
   - match: { model: "*" }
     profile: by-rule
     sessions: fewest_keys
+    admission: worker_load
