@@ -624,14 +624,14 @@ fn output_item_done_without_pending_calls_forwards() {
     );
 }
 
-// R6.7c: native passthrough suppression.
+// Native passthrough suppression.
 //
 // Cloud passthrough may stream a hosted tool-call item directly (e.g. `image_generation_call`).
 // `handle_output_item_added` registers only `function_call` / `function_tool_call` types in
-// `pending_calls`, so R6.7b's `belongs_to_pending_call` guard does not catch it. R6.7c records the
-// output_index of an `output_item.added` for a hosted tool-call type in
+// `pending_calls`, so the MCP-dispatch branch's `belongs_to_pending_call` guard does not catch it.
+// The handler records the output_index of an `output_item.added` for a hosted tool-call type in
 // `native_passthrough_tool_call_indices`; the matching `output_item.done` returns
-// `StreamAction::Drop`. The R6.7b MCP-dispatch branch is untouched.
+// `StreamAction::Drop`. The MCP-dispatch branch is untouched.
 
 /// Feeds an `output_item.added` for a hosted tool-call type, so the handler records the index in
 /// `native_passthrough_tool_call_indices`.
@@ -688,9 +688,9 @@ fn assert_native_passthrough_done_drops(item_type: &str) {
 
 #[test]
 fn output_item_done_dropped_for_native_passthrough_image_generation_call() {
-    // Cloud passthrough emits `image_generation_call` directly. R6.7b alone leaked the mis-ordered
-    // umbrella, as the item is not in `pending_calls`; R6.7c drops it on the observed
-    // `output_item.added`.
+    // Cloud passthrough emits `image_generation_call` directly. It is not in `pending_calls`, so
+    // the MCP-dispatch branch does not catch the mis-ordered umbrella; the native-passthrough
+    // branch drops it on the observed `output_item.added`.
     assert_native_passthrough_done_drops(ItemType::IMAGE_GENERATION_CALL);
 }
 
@@ -712,8 +712,8 @@ fn output_item_done_dropped_for_native_passthrough_file_search_call() {
 #[test]
 fn native_passthrough_gate_coexists_with_mcp_dispatch_gate() {
     // Both gate branches must fire in one stream: an MCP-dispatched function_call at one
-    // output_index takes `ExecuteTools` (R6.7b) and a native-passthrough hosted tool call at
-    // another takes `Drop` (R6.7c). Neither re-narrows the other.
+    // output_index takes `ExecuteTools` and a native-passthrough hosted tool call at another
+    // takes `Drop`. Neither re-narrows the other.
     let mut handler = StreamingToolHandler::with_starting_index(0);
 
     // MCP-dispatch path: function_call at output_index 0.
@@ -743,8 +743,8 @@ fn native_passthrough_gate_coexists_with_mcp_dispatch_gate() {
         "native passthrough hosted-tool done must Drop; got {action:?}"
     );
 
-    // Second done — the function_call at output_index 0 takes `ExecuteTools`: R6.7c did not
-    // divert it.
+    // Second done — the function_call at output_index 0 takes `ExecuteTools`: the
+    // native-passthrough branch did not divert it.
     let function_call_done = r#"{
           "type": "response.output_item.done",
           "output_index": 0,
@@ -773,9 +773,9 @@ fn native_passthrough_gate_coexists_with_mcp_dispatch_gate() {
 
 #[test]
 fn native_passthrough_done_drops_even_when_pending_function_call_complete() {
-    // R6.7c must not depend on `pending_calls` being empty: with a complete MCP function_call
-    // pending at index 0, a passthrough done at another output_index still drops, because
-    // `belongs_to_pending_call` is false for its own index.
+    // The native-passthrough branch must not depend on `pending_calls` being empty: with a complete
+    // MCP function_call pending at index 0, a passthrough done at another output_index still
+    // drops, because `belongs_to_pending_call` is false for its own index.
     let mut handler = StreamingToolHandler::with_starting_index(0);
     bootstrap_function_call_added(&mut handler); // complete pending call @ idx 0
     bootstrap_native_hosted_tool_added(&mut handler, ItemType::WEB_SEARCH_CALL, 2, "ws_native");
@@ -801,7 +801,7 @@ fn native_passthrough_done_drops_even_when_pending_function_call_complete() {
 
 #[test]
 fn output_item_added_for_native_passthrough_still_forwards() {
-    // R6.7c records the index but still forwards the `output_item.added` itself; only the
+    // The handler records the index but still forwards the `output_item.added` itself; only the
     // mis-ordered `output_item.done` is dropped.
     let mut handler = StreamingToolHandler::with_starting_index(0);
 
