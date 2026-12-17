@@ -1636,7 +1636,7 @@ dependencies = [
 
 [[package]]
 name = "data-connector"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2075,7 +2075,7 @@ dependencies = [
 
 [[package]]
 name = "engine-servicer"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "axum",
  "blake3",
@@ -2114,7 +2114,7 @@ dependencies = [
 
 [[package]]
 name = "engine-zmq-adapter"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "bytes",
  "engine-zmq-client",
@@ -2139,7 +2139,7 @@ dependencies = [
 
 [[package]]
 name = "engine-zmq-client"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "bytemuck",
  "byteorder",
@@ -3707,7 +3707,7 @@ dependencies = [
 
 [[package]]
 name = "kv-index"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "anyhow",
  "bincode",
@@ -3827,7 +3827,7 @@ checksum = "11d3d7f243d5c5a8b9bb5d6dd2b1602c0cb0b9db1621bafc7ed66e35ff9fe092"
 
 [[package]]
 name = "llm-multimodal"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -3872,7 +3872,7 @@ dependencies = [
 
 [[package]]
 name = "llm-tokenizer"
-version = "4.0.0"
+version = "4.0.1"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -4771,7 +4771,7 @@ checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
 
 [[package]]
 name = "openai-protocol"
-version = "3.0.0"
+version = "4.0.0"
 dependencies = [
  "axum",
  "bytes",
@@ -4793,7 +4793,7 @@ dependencies = [
 
 [[package]]
 name = "openapi-gen"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "openai-protocol",
@@ -7226,7 +7226,7 @@ dependencies = [
 
 [[package]]
 name = "smg"
-version = "1.18.0-dev"
+version = "1.17.1"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -7341,7 +7341,7 @@ dependencies = [
 
 [[package]]
 name = "smg-auth"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "arc-swap",
  "axum",
@@ -7367,7 +7367,7 @@ dependencies = [
 
 [[package]]
 name = "smg-client"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bytes",
  "futures",
@@ -7382,7 +7382,7 @@ dependencies = [
 
 [[package]]
 name = "smg-external-router"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7426,7 +7426,7 @@ dependencies = [
 
 [[package]]
 name = "smg-gateway-api"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arc-swap",
  "blake3",
@@ -7524,7 +7524,7 @@ dependencies = [
 
 [[package]]
 name = "smg-grand-central"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -7584,7 +7584,7 @@ dependencies = [
 
 [[package]]
 name = "smg-grpc-client"
-version = "3.0.0"
+version = "4.0.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -7611,7 +7611,7 @@ dependencies = [
 
 [[package]]
 name = "smg-mcp"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "chrono",
  "dashmap",
@@ -7637,7 +7637,7 @@ dependencies = [
 
 [[package]]
 name = "smg-mesh"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7680,7 +7680,7 @@ dependencies = [
 
 [[package]]
 name = "smg-python"
-version = "1.18.0-dev"
+version = "1.17.1"
 dependencies = [
  "blake3",
  "bytes",
@@ -7713,7 +7713,7 @@ dependencies = [
 
 [[package]]
 name = "smg-response-template"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "openai-protocol",
  "regex-syntax",
@@ -7726,7 +7726,7 @@ dependencies = [
 
 [[package]]
 name = "smg-rl"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -7747,7 +7747,7 @@ dependencies = [
 
 [[package]]
 name = "smg-service-discovery"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -7777,7 +7777,7 @@ dependencies = [
 
 [[package]]
 name = "smg-symphony"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "criterion",
  "memchr",
@@ -7848,7 +7848,7 @@ dependencies = [
 
 [[package]]
 name = "smg-worker"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -9952,7 +9952,7 @@ checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
 
 [[package]]
 name = "wfaas"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "async-trait",
  "chrono",
