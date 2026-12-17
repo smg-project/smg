@@ -36,7 +36,7 @@ fn an_unfinished_walk_keeps_a_proven_cycle() {
         json!({"type": "array", "prefixItems": vec![json!({}); 48],
                "allOf": vec![json!({"contains": {"type": "string"}}); 32]}),
         json!({"type": "object", "minProperties": 1, "properties": fields,
-               "allOf": vec![json!({"additionalProperties": {}}); 32]}),
+               "allOf": vec![json!({"additionalProperties": {"type": "string"}}); 32]}),
     ];
     for other in ["a", "z"] {
         let cases = [
@@ -646,7 +646,7 @@ fn a_cycle_outlasts_a_choice_that_spends_the_work() {
             "a cycle only choices prove, beside a size minimum over many names and rules",
             json!({"type": "object", "required": ["big", "loop"], "properties": {
                        "big": {"type": "object", "minProperties": 1, "properties": strings,
-                               "allOf": vec![json!({"additionalProperties": {}}); 100]},
+                               "allOf": vec![json!({"additionalProperties": {"type": "string"}}); 100]},
                        "loop": {"type": "object",
                                 "anyOf": [{"required": ["l"]}, {"required": ["r"]}],
                                 "properties": {"l": {"$ref": "#/properties/loop"},
@@ -1720,6 +1720,34 @@ fn only_what_the_walk_cannot_read_unsettles_a_declaration() {
         (
             "a conditional that never holds and requires the endless name",
             head(json!({"if": false, "else": {"required": ["head"]}})),
+            Verdict::Endless,
+        ),
+        (
+            "a conditional in a draft that does not define it",
+            json!({"$schema": "http://json-schema.org/draft-06/schema#", "type": "array",
+                   "minItems": 1, "items": {"$ref": "#"}, "if": true, "then": {"maxItems": 0}}),
+            Verdict::Endless,
+        ),
+        (
+            "a constant conditional whose branch holds a choice",
+            head(json!({"if": true, "then": {"anyOf": [false, {"maxProperties": 0}]}})),
+            Verdict::Finite,
+        ),
+        (
+            "a conjunct whose constant conditional evaluates no name",
+            head(json!({"allOf": [{"if": true, "then": {"type": "object"},
+                                   "unevaluatedProperties": false}]})),
+            Verdict::Finite,
+        ),
+        (
+            "a branch whose unevaluated reader asks nothing",
+            head(json!({"anyOf": [{}, {"unevaluatedProperties": {}}]})),
+            Verdict::Endless,
+        ),
+        (
+            "a twice negated assertion that applies no subschema, beside a title",
+            head(json!({"minProperties": 1, "unevaluatedProperties": false,
+                        "allOf": [{"not": {"title": "t", "not": {"minLength": 0}}}]})),
             Verdict::Endless,
         ),
         (

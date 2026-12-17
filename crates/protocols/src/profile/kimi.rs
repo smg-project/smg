@@ -356,7 +356,8 @@ fn holds_a_reference(root: &Value) -> bool {
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Dialect {
     Draft4,
-    Draft6Or7,
+    Draft6,
+    Draft7,
     Draft2019,
     #[default]
     Draft2020,
@@ -367,7 +368,8 @@ impl Dialect {
         let uri = root.get("$schema").and_then(Value::as_str).unwrap_or("");
         match without_empty_fragment(uri).split_once("://json-schema.org/") {
             Some(("http" | "https", "draft-04/schema")) => Self::Draft4,
-            Some(("http" | "https", "draft-06/schema" | "draft-07/schema")) => Self::Draft6Or7,
+            Some(("http" | "https", "draft-06/schema")) => Self::Draft6,
+            Some(("http" | "https", "draft-07/schema")) => Self::Draft7,
             Some(("http" | "https", "draft/2019-09/schema")) => Self::Draft2019,
             _ => Self::Draft2020,
         }
@@ -394,20 +396,22 @@ impl Dialect {
     /// The keywords whose rules apply once a named property is present.
     fn dependency_keywords(self) -> &'static [&'static str] {
         match self {
-            Self::Draft4 | Self::Draft6Or7 => &["dependencies"],
+            Self::Draft4 | Self::Draft6 | Self::Draft7 => &["dependencies"],
             _ => &["dependentRequired", "dependentSchemas"],
         }
     }
 
     fn ignores_ref_siblings(self) -> bool {
-        matches!(self, Self::Draft4 | Self::Draft6Or7)
+        matches!(self, Self::Draft4 | Self::Draft6 | Self::Draft7)
     }
 
-    /// Draft-04 predates these keywords, so there they assert nothing.
+    /// A draft that predates a keyword reads it as asserting nothing.
     fn defines(self, keyword: &str) -> bool {
-        let later = matches!(keyword, "const" | "contains" | "propertyNames")
-            || matches!(keyword, "if" | "then" | "else");
-        self != Self::Draft4 || !later
+        match keyword {
+            "const" | "contains" | "propertyNames" => self != Self::Draft4,
+            "if" | "then" | "else" => !matches!(self, Self::Draft4 | Self::Draft6),
+            _ => true,
+        }
     }
 
     /// The keywords that ask something of a value beyond its type.
@@ -488,7 +492,7 @@ impl Dialect {
         let schema = part.get("contains")?;
         match self {
             Self::Draft4 => None,
-            Self::Draft6Or7 => Some((1, u64::MAX, schema)),
+            Self::Draft6 | Self::Draft7 => Some((1, u64::MAX, schema)),
             _ => Some((
                 limit(part, "minContains", 1),
                 limit(part, "maxContains", u64::MAX),
@@ -557,7 +561,7 @@ fn counted_in_any_order(key: &str) -> bool {
 }
 
 fn reference(key: &str) -> bool {
-    matches!(key, "$ref" | "$dynamicRef" | "$recursiveRef")
+    REFERENCES.contains(&key)
 }
 
 fn reference_or_annotation(key: &str) -> bool {
@@ -596,16 +600,48 @@ fn held_through_negations(part: &Keywords) -> Option<(&Value, bool)> {
 /// applies no subschema: a negation drops only the annotations subschemas make.
 fn twice_negated(negation: &Value) -> Option<&Value> {
     let inner = negated_twice(negation)?;
-    let plain = |key: &String| {
-        (key != "$id" && annotation(key))
-            || matches!(key.as_str(), "type" | "const" | "enum" | "required")
-            || matches!(key.as_str(), "minProperties" | "maxProperties")
-            || matches!(key.as_str(), "minItems" | "maxItems")
-    };
     match inner {
         Value::Bool(_) => Some(inner),
-        _ => inner.as_object()?.keys().all(plain).then_some(inner),
+        _ => inner
+            .as_object()
+            .filter(|schema| !schema.contains_key("$id") && !applies_a_subschema(schema))
+            .map(|_| inner),
     }
+}
+
+/// The keywords that apply a subschema, whose annotations are the only ones
+/// an `unevaluated*` keyword reads.
+const SUBSCHEMA_KEYWORDS: [&str; 23] = [
+    "$ref",
+    "$dynamicRef",
+    "$recursiveRef",
+    "allOf",
+    "anyOf",
+    "oneOf",
+    "not",
+    "if",
+    "then",
+    "else",
+    "dependentSchemas",
+    "dependencies",
+    "properties",
+    "patternProperties",
+    "additionalProperties",
+    "unevaluatedProperties",
+    "propertyNames",
+    "items",
+    "prefixItems",
+    "additionalItems",
+    "unevaluatedItems",
+    "contains",
+    "contentSchema",
+];
+
+/// Looked up by key, so its cost does not grow with the schema.
+fn applies_a_subschema(schema: &Keywords) -> bool {
+    SUBSCHEMA_KEYWORDS
+        .iter()
+        .any(|&key| schema.contains_key(key))
 }
 
 fn reads_annotations(schema: &Keywords) -> bool {
@@ -991,25 +1027,37 @@ fn decided_condition(condition: &Value) -> Option<bool> {
 }
 
 /// The schema a part holds of the names its own `properties` and patterns
-/// leave. Where no subschema of the part applies in place to evaluate more
-/// names, `unevaluatedProperties` is that schema as `additionalProperties` is.
+/// leave, unless it asks nothing. Where no subschema of the part applies in
+/// place to evaluate more names, `unevaluatedProperties` is that schema as
+/// `additionalProperties` is.
 fn additional(part: &Keywords, dialect: Dialect) -> Option<&Value> {
     let unevaluated = || {
-        let in_place = part.keys().any(|key| applies_in_place(key));
-        let read = !dialect.ignores_ref_siblings() && !in_place;
+        let read = !dialect.ignores_ref_siblings() && !evaluates_in_place(part);
         part.get("unevaluatedProperties").filter(|_| read)
     };
     part.get("additionalProperties")
         .or_else(unevaluated)
-        .filter(|v| !matches!(v, Value::Bool(true)))
+        .filter(|schema| !dialect.asks_nothing(schema))
 }
 
-/// A negation is left out: it passes on no annotation.
-fn applies_in_place(key: &str) -> bool {
-    reference(key)
-        || matches!(key, "allOf" | "anyOf" | "oneOf" | "dependentSchemas")
-        || matches!(key, "if" | "then" | "else")
+/// Whether a subschema the part applies in place may evaluate a name. A
+/// conditional's own schemas evaluate one only through a subschema of theirs;
+/// a negation passes on no annotation.
+fn evaluates_in_place(part: &Keywords) -> bool {
+    let joined = ["allOf", "anyOf", "oneOf", "dependentSchemas"];
+    let conditional = ["if", "then", "else"]
+        .iter()
+        .filter_map(|&key| part.get(key));
+    REFERENCES
+        .iter()
+        .chain(&joined)
+        .any(|&key| part.contains_key(key))
+        || conditional
+            .filter_map(Value::as_object)
+            .any(applies_a_subschema)
 }
+
+const REFERENCES: [&str; 3] = ["$ref", "$dynamicRef", "$recursiveRef"];
 
 /// The last slot covers the interchangeable tail.
 #[derive(Clone, Default)]
@@ -1338,13 +1386,20 @@ impl<'a> SchemaGraph<'a> {
                     part.get(word)
                         .is_some_and(|b| !only_raises_a_length(b, dialect))
                 };
-                match decided_condition(condition) {
-                    Some(true) => pending.extend(part.get("then")),
-                    Some(false) => pending.extend(part.get("else")),
-                    None if narrows("then") || narrows("else") => {
-                        self.nodes[index].unsettled_miss = true;
+                let chosen = match decided_condition(condition) {
+                    Some(true) => part.get("then"),
+                    Some(false) => part.get("else"),
+                    None => {
+                        if narrows("then") || narrows("else") {
+                            self.nodes[index].unsettled_miss = true;
+                        }
+                        None
                     }
-                    None => {}
+                };
+                // Reading the branch's bounds indexes the choices it holds.
+                if let Some(branch) = chosen {
+                    self.named_bounds(branch)?;
+                    pending.push(branch);
                 }
             }
             parts.push(part);
