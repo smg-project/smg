@@ -37,6 +37,7 @@ async fn prometheus_handler(State(state): State<MetricsState>) -> impl IntoRespo
     }
     let mut body = state.handle.render();
     worker_series::render_into(&mut body);
+    super::selection_series::render_into(&mut body);
     if let Some((engine, _)) = &state.engine {
         engine.render_series(&mut body);
     }
@@ -107,6 +108,7 @@ pub async fn start_metrics_server(
             tokio::time::sleep(Duration::from_secs(UPKEEP_INTERVAL_SECS)).await;
             upkeep_handle.run_upkeep();
             worker_series::run_upkeep();
+            super::selection_series::run_upkeep();
         }
     });
 

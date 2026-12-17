@@ -12,11 +12,12 @@
 //!   [`super::loaded`], with a decision's read of a list its request lends.
 
 use std::{
+    any::Any,
     cell::Cell,
     num::NonZeroU16,
     ops::Deref,
     rc::Rc,
-    sync::{atomic::Ordering, Arc, OnceLock},
+    sync::{atomic::Ordering, Arc, OnceLock, Weak},
     time::Instant,
 };
 
@@ -1026,6 +1027,18 @@ impl SpecHandle {
     pub(crate) fn under<'a>(&'a self, engine: &'a InProcess) -> Loaded<'a, 'a> {
         engine.under(&self.0)
     }
+
+    /// Labels of the profiles in this document.
+    #[must_use]
+    pub fn profile_labels(&self) -> Vec<&'static str> {
+        self.0.labels.iter().map(|(label, _)| *label).collect()
+    }
+
+    /// Weak witness that stays alive until every thread releases this spec generation.
+    #[must_use]
+    pub fn live_witness(&self) -> Weak<dyn Any + Send + Sync> {
+        Arc::downgrade(&self.0) as Weak<dyn Any + Send + Sync>
+    }
 }
 
 thread_local! {
@@ -1077,6 +1090,12 @@ impl<'d> Loaded<'_, 'd> {
 }
 
 impl InProcess {
+    /// Profile labels that `spec` produces when applied.
+    #[must_use]
+    pub fn labels_of(spec: &AppliedSpec) -> Box<[&'static str]> {
+        labels::of(spec)
+    }
+
     /// Says what an engine says of `spec` where it takes a document: a warning for an estimate of
     /// uncached tokens its view reads at 256 block hashes or fewer, one for a hash ring no request
     /// of its binding can key, one for a pair's binding behind a `single` one, one for a binding

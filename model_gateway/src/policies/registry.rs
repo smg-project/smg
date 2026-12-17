@@ -48,7 +48,7 @@ use crate::{
         DEFAULT_GRAND_CENTRAL_ANSWER_WAIT_MS,
     },
     mesh::adapters::TreeSyncAdapter,
-    observability::{cache_trace, metrics::Metrics},
+    observability::{cache_trace, metrics::Metrics, selection_series::SpecPolicyTracker},
     policies::kv_index::event_monitor::KvEventMonitor,
     routers::common::{
         header_utils::{
@@ -365,6 +365,7 @@ pub struct PolicyRegistry {
     /// ([`Self::set_engine`]). The placement functions ask it then, for
     /// every request.
     engine: Arc<OnceLock<&'static InProcess>>,
+    spec_policies: Arc<SpecPolicyTracker>,
 
     /// The link keeper sets this cell at dial and clears it when the gateway leaves.
     controller: Arc<OnceLock<UnderControllerCell<ModelWorkerSnapshot>>>,
@@ -628,6 +629,7 @@ impl PolicyRegistry {
             mesh_tree_sync: Arc::new(RwLock::new(None)),
             dp_rank_policy: Arc::new(OnceLock::new()),
             engine: Arc::new(OnceLock::new()),
+            spec_policies: Arc::default(),
             controller: Arc::new(OnceLock::new()),
             controller_answer_wait: Duration::from_millis(
                 DEFAULT_GRAND_CENTRAL_ANSWER_WAIT_MS as u64,
@@ -1034,6 +1036,7 @@ impl PolicyRegistry {
             self.refresh_text_needs();
         } else {
             self.read_spec_again(engine);
+            self.spec_policies.sync(engine, &[]);
         }
     }
 
@@ -1164,6 +1167,7 @@ impl PolicyRegistry {
         // meet the new spec without its tenant, which would take the cap
         // of `"*"`. One whose facts were built ahead of this row states
         // what the old spec read.
+        let offered = InProcess::labels_of(&spec);
         self.callers.read_spec_too(&spec);
         if let Err(stale) = engine.apply(spec) {
             super::labels::trees_back(trees, followed);
@@ -1172,6 +1176,7 @@ impl PolicyRegistry {
         }
         workers.publish_again();
         self.read_spec_again(engine);
+        self.spec_policies.sync(engine, &offered);
         let shed = shed.unwrap_or_else(|differs| {
             warn!("Grand Central: the routes steer under the pushed policy spec: {differs}");
             false
