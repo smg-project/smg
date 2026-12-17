@@ -76,8 +76,9 @@ impl Panicked {
     }
 
     /// Records the failure: one increment under the table's `panicked` outcome if a table read
-    /// the response, the outcome and table on the current span, and one ERROR line with the
-    /// request id, the model, the table and the message. Call once per request, where the
+    /// the response, the outcome and table on the current span, which must be the request's (the
+    /// whole response's handler, or the stream's failure sent under it), and one ERROR line with
+    /// the request id, the model, the table and the message. Call once per request, where the
     /// request's answer is decided.
     pub(crate) fn record(&self, request_id: &str, model: &str) {
         if let Some(table) = self.table {
@@ -167,7 +168,8 @@ pub(crate) fn test_trap() -> Option<&'static str> {
     .as_deref()
 }
 
-/// The marker the tests armed the trap with, once per test process; the tests share it.
+/// The marker the tests armed the trap with, once per test process; the tests share it, so it
+/// must be a marker no other test's output carries.
 #[cfg(test)]
 static ARMED: OnceLock<&'static str> = OnceLock::new();
 

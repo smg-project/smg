@@ -211,8 +211,8 @@ fn process_messages_prompt(
         system_messages_after_the_first_as_user_turns(&mut transformed_messages);
     }
 
-    // Unless the renderer parses them itself as written; the inputs of tool uses already arrive
-    // as objects and stay.
+    // Tool call arguments are parsed, unless the renderer parses them itself as written; the
+    // inputs of tool uses already arrive as objects and stay.
     if !capabilities.raw_tool_call_arguments {
         chat_utils::process_tool_call_arguments(&mut transformed_messages);
     }
@@ -250,7 +250,7 @@ fn process_messages_prompt(
     // A trailing assistant message with text is a prefill the response continues. As for chat
     // `continue_final_message`, a renderer that continues it natively keeps it; any other gets it
     // popped and its text appended after the generation prompt. Only the text survives that, so a
-    // message that also has thinking stays a closed turn.
+    // message that also has thinking stays a closed turn there (a native renderer continues it).
     let continues_final_assistant = messages::continues_final_assistant(request.messages);
     let native_continuation = continues_final_assistant
         && tokenizer
@@ -830,10 +830,11 @@ fn user_turn_only_refusal(kind: &str, index: usize, position: usize) -> PromptEr
 
 /// The refusal of a block of the public API's server tools (a web fetch, code execution, bash or
 /// text editor result, a container upload) on an engine route, naming the block and its place. No
-/// engine route runs those tools, so dropping the block would answer a turn whose input was
-/// thrown away (an upload-only user turn would leave no user turn). The older server tool blocks
-/// (`server_tool_use`, `web_search_tool_result`, `tool_search_tool_result`) are still dropped:
-/// refusing them would turn answered requests into 400s.
+/// engine route runs those tools, so the prompt cannot carry the block faithfully, and dropping it
+/// would answer a turn whose input was thrown away (an upload-only user turn would leave no user
+/// turn). The older server tool blocks (`server_tool_use`, `web_search_tool_result`,
+/// `tool_search_tool_result`) are still dropped, since refusing them would turn answered
+/// requests into 400s.
 fn server_tool_block_refusal(
     block: &InputContentBlock,
     index: usize,
