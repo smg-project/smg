@@ -146,17 +146,10 @@ fn a_multi_item_encode_decision_at_rest_reads_the_prepared_bit_not_facts() {
     use crate::engine::records::RECORDS_WRITTEN;
 
     let keys = [Identity::plain("item-a"), Identity::plain("item-b")];
-    let prepared = EncoderFacts {
-        class: 2,
-        handoff: EncodeHandoff::PreparedInput,
-        references: false,
-    };
     for encoders in [2, 64] {
         let host = rested("round_robin", [3, 3, encoders]);
         let prefills = [1; 3];
         let plain = vec![of(1); encoders];
-        let mut with_tail_prepared = plain.clone();
-        with_tail_prepared[encoders - 1] = prepared;
 
         let decide = |facts: &[EncoderFacts], prepared_input: bool| {
             let mut lists = host.lists((facts, &prefills));
@@ -208,14 +201,56 @@ fn a_multi_item_encode_decision_at_rest_reads_the_prepared_bit_not_facts() {
             "encoders={encoders}, plain with prepared_input=false"
         );
         assert_eq!(
-            decide(&with_tail_prepared, false),
-            encoders as u32,
-            "encoders={encoders}, prepared tail with prepared_input=false"
-        );
-        assert_eq!(
             decide(&plain, true),
             6 + encoders as u32,
             "encoders={encoders}, plain with prepared_input=true"
         );
     }
+}
+
+/// Stating `prepared_input = false` while an encoder in `facts` uses `PreparedInput` trips in debug builds.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "a host that states no prepared input lends no prepared-input encoder")]
+fn stating_no_prepared_input_over_a_prepared_encoder_trips_in_debug() {
+    let host = rested("round_robin", [3, 3, 2]);
+    let prefills = [1; 3];
+    let facts = [
+        of(1),
+        EncoderFacts {
+            class: 2,
+            handoff: EncodeHandoff::PreparedInput,
+            references: false,
+        },
+    ];
+    let mut lists = host.lists((&facts, &prefills));
+    lists.prepared_input = false;
+    let keys = [Identity::plain("item-a"), Identity::plain("item-b")];
+    let items = EncodeItems {
+        keys: &keys,
+        ..EncodeItems::default()
+    };
+    let mut request = Request {
+        id: b"encode",
+        facts: RequestFacts {
+            model: "model-a",
+            phase: Phase::Prefill,
+            media: MediaCounts {
+                images: 2,
+                ..MediaCounts::NONE
+            },
+            seed: 1,
+            ..RequestFacts::default()
+        },
+        constraints: Constraints::default(),
+    };
+    let mut placed = EncodePlaced::new();
+    let _ = lists.decide(
+        &host.engine,
+        None,
+        Instant::now(),
+        &mut request,
+        items,
+        &mut placed,
+    );
 }

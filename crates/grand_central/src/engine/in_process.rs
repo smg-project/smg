@@ -274,6 +274,9 @@ pub struct InProcess {
 /// the decode image check. [`InProcess::decide_encode_at`] therefore declines a request for later
 /// decode restricted to image-capable workers by demand or a preference for references alongside
 /// image or video.
+///
+/// `repr(u8)` gives the tag a byte of its own. Left to rustc, the tag could sit in the niche
+/// of [`EncodeLists::prepared_input`], and every match on a single or pair list would decode it.
 #[derive(Clone, Copy, Debug, Default)]
 #[non_exhaustive]
 #[repr(u8)]
