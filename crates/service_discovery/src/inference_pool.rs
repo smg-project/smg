@@ -1,31 +1,25 @@
 //! The Pods a Gateway API `InferencePool` selects, as workers.
 //!
-//! An `InferencePool` names, in its own namespace, a label selector over
-//! model-server Pods, the ports they serve on and one application protocol
-//! for the whole pool. [`InferencePoolTarget`] is that spec, checked once;
-//! [`project_inference_pool_endpoints`] turns a set of targets and the Pods
-//! in view into the endpoints they publish:
+//! [`InferencePoolTarget`] is one pool spec, checked once: a label selector over model-server
+//! Pods in the pool's namespace, the ports they serve on and one application protocol.
+//! [`project_inference_pool_endpoints`] turns targets and the Pods in view into endpoints:
 //!
-//! - a Pod counts only in its pool's own namespace, while Ready, Running and
-//!   not being deleted, with an address that parses;
-//! - it publishes one endpoint per target port, over gRPC when the pool's
-//!   protocol is `kubernetes.io/h2c` and over HTTP otherwise, with an IPv6
-//!   address in brackets. `kubernetes.io/h2c` is read as gRPC on purpose:
-//!   the pool's `appProtocol` distinguishes HTTP model servers from gRPC
-//!   ones. An HTTP/2 (h2c) OpenAI-API server belongs in an `http` pool, where
-//!   the worker's own HTTP probe negotiates HTTP/2 when the gateway runs with
-//!   upstream HTTP/2;
-//! - each endpoint carries its pool's key, which the worker it becomes keeps
-//!   under the `smg.ai/inference-pool` label, beside the Pod's name and UID.
+//! - a Pod counts only in its pool's namespace, while Ready, Running and not being deleted, with
+//!   an address that parses;
+//! - it publishes one endpoint per target port, over gRPC when the protocol is
+//!   `kubernetes.io/h2c` and over HTTP otherwise, with an IPv6 address in brackets. The h2c
+//!   reading is on purpose: the pool's `appProtocol` tells HTTP model servers from gRPC ones, so
+//!   an HTTP/2 (h2c) OpenAI-API server belongs in an `http` pool, where the worker's own HTTP
+//!   probe negotiates HTTP/2 when the gateway runs with upstream HTTP/2;
+//! - each endpoint carries its pool's key, which the worker keeps under the
+//!   `smg.ai/inference-pool` label, beside the Pod's name and UID.
 //!
-//! Pools are projected in key order. When two pools select one Pod on one
-//! port, both endpoints are returned, but they are one backend: the desired
-//! set the reconciler keeps holds one worker an address, and keeps the first,
-//! which is the pool whose key sorts first. [`shadowed_inference_pool_endpoints`]
-//! reports the endpoints that lose this tie-break, so a provider can warn or
-//! set a pool status condition. Each pool's worker is its own instance (its
-//! discovery identity names the pool), so a backend that changes pools is
-//! replaced rather than relabeled in place.
+//! Pools are projected in key order. When two pools select one Pod on one port, both endpoints
+//! are returned, but the reconciler's desired set holds one worker an address and keeps the
+//! first, the pool whose key sorts first. [`shadowed_inference_pool_endpoints`] reports the
+//! endpoints that lose, so a provider can warn or set a pool status condition. Each pool's
+//! worker is its own instance (its discovery identity names the pool), so a backend that
+//! changes pools is replaced rather than relabeled in place.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -106,21 +100,17 @@ pub enum PoolTransport {
     /// Plaintext transport (`http://` for HTTP pools, `grpc://` for h2c pools).
     #[default]
     Plaintext,
-    /// TLS/mTLS transport governed by a `BackendTLSPolicy` whose effective
-    /// configuration hashes to `digest`.
-    ///
-    /// Projects `https://` endpoints for HTTP pools and feeds a short digest
-    /// tag into the worker's discovery fingerprint so CA or client-certificate
-    /// rotation triggers an in-place worker upsert.
+    /// TLS/mTLS governed by a `BackendTLSPolicy` whose effective configuration hashes to `digest`.
+    /// Projects `https://` endpoints for HTTP pools; a short digest tag enters the worker's
+    /// discovery fingerprint, so CA or client-certificate rotation upserts the worker in place.
     Tls {
-        /// Deterministic 32-byte digest of the effective TLS policy material
-        /// (CA certificates, SNI/SANs, and any Gateway client certificate).
+        /// Deterministic digest of the effective TLS policy material (CA certificates,
+        /// SNI/SANs, any Gateway client certificate).
         digest: [u8; 32],
     },
-    /// The pool's TLS policy is invalid, unresolved, or unsupported (for
-    /// example a per-port `sectionName` policy on an `InferencePool`):
-    /// projection fails closed and emits no endpoints so owned workers are
-    /// removed.
+    /// The pool's TLS policy is invalid, unresolved, or unsupported (for example a per-port
+    /// `sectionName` policy): projection fails closed, emitting no endpoints, so owned workers
+    /// are removed.
     Invalid,
 }
 
@@ -187,7 +177,6 @@ impl InferencePoolTarget {
         })
     }
 
-    /// Set the transport policy for endpoints projected from this pool.
     #[must_use]
     pub fn with_transport(mut self, transport: PoolTransport) -> Self {
         self.transport = transport;
@@ -210,7 +199,6 @@ impl InferencePoolTarget {
         self.connection_mode
     }
 
-    /// The transport policy governing endpoints projected from this pool.
     pub fn transport(&self) -> &PoolTransport {
         &self.transport
     }
@@ -320,9 +308,9 @@ pub struct ShadowedInferencePoolEndpoint {
 
 /// The endpoints in `endpoints` (as [`project_inference_pool_endpoints`]
 /// returns them, pools in key order) that a pool listed earlier already
-/// publishes at the same address and port. The reconciler keeps one worker
-/// per address, so these never become workers of their own pool. Empty when
-/// no two pools select the same Pod on the same port.
+/// publishes at the same address and port. The reconciler keeps one worker per address, so
+/// these never become workers of their own pool. Empty when no two pools select the same Pod
+/// on the same port.
 pub fn shadowed_inference_pool_endpoints(
     endpoints: &[InferencePoolEndpoint],
 ) -> Vec<ShadowedInferencePoolEndpoint> {
@@ -374,11 +362,10 @@ fn transport_digest_tag(digest: &[u8; 32]) -> String {
     tag
 }
 
-/// Turn projected endpoints into reconciler [`DiscoveredWorker`] records.
+/// Projected endpoints as reconciler [`DiscoveredWorker`] records.
 ///
-/// Callers that also want [`shadowed_inference_pool_endpoints`] project once
-/// with [`project_inference_pool_endpoints`], pass `&endpoints` to the shadow
-/// check, and move `endpoints` here so both read the same projection.
+/// A caller that also wants [`shadowed_inference_pool_endpoints`] projects once, passes
+/// `&endpoints` to it, then moves `endpoints` here, so both read the same projection.
 pub(crate) fn inference_pool_workers(
     endpoints: Vec<InferencePoolEndpoint>,
 ) -> Vec<DiscoveredWorker> {
@@ -413,12 +400,10 @@ pub(crate) fn inference_pool_workers(
                 pairing_protocol: None,
                 transport_tag,
                 expected_pool_tls_digest,
-                // The pool label rides in `compat_labels`, which do not move
-                // the fingerprint. It stays correct only because the pool is
-                // part of `discovery_id`: a backend that changes pools gets a
-                // new identity and is replaced, never left carrying a stale
-                // label. Keep the pool in the identity, or make it a typed,
-                // fingerprinted field, before simplifying either.
+                // `compat_labels` do not move the fingerprint. The pool label stays correct only
+                // because the pool is part of `discovery_id`: a backend that changes pools is
+                // replaced, never left with a stale label. Keep the pool in the identity, or make
+                // it a typed, fingerprinted field, before simplifying either.
                 compat_labels: BTreeMap::from([
                     (POD_NAME_LABEL.to_string(), endpoint.pod_name),
                     (POD_UID_LABEL.to_string(), endpoint.pod_uid),

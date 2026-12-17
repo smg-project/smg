@@ -216,8 +216,8 @@ impl MemoryStore {
     /// instant come by gateway, then by lease id, a pair's prefill side
     /// first. With `workers`, the sides on those workers alone.
     ///
-    /// One caller: an operator's snapshot that asks the leases slice. It
-    /// takes each file's turn alone, for one pass ([`Kept::pass`]).
+    /// Operator snapshots and the standby's refund check take one turn per file.
+    /// With `(0, None)`, any live side or incomplete pass must still set `left_out`.
     pub(crate) fn longest_on_file(
         &self,
         most: usize,

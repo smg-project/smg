@@ -7,7 +7,9 @@ use reqwest::header::{HeaderName, HeaderValue};
 use serde::{de, Deserialize, Deserializer};
 use serde_json::Value;
 
-use super::{each_text, first_written, kind, not_supported_yet, only_one, Bound};
+use super::{
+    each_text, first_written, kind, not_supported_yet, only_one, spec_change::SpecChange, Bound,
+};
 use crate::{
     metrics::Metric,
     written::{key_written, Written},
@@ -146,6 +148,7 @@ impl TryFrom<StepFile> for Step {
                 kind(join, Step::Join),
                 kind(leave, Step::Leave),
                 kind(restart, Step::Restart),
+                kind(spec, Step::Spec),
             ],
             [
                 ("mark", kind(mark, Step::Mark)),
@@ -154,7 +157,6 @@ impl TryFrom<StepFile> for Step {
                 ("kill", kind(kill, Step::Kill)),
                 ("health", kind(health, Step::Health)),
                 ("reports", kind(reports, Step::Reports)),
-                ("spec", kind(spec, Step::Spec)),
                 ("load", kind(load, Step::Load)),
                 ("load_rate", kind(load_rate, Step::LoadRate)),
                 ("end_load", kind(end_load, Step::EndLoad)),
@@ -613,16 +615,6 @@ pub struct Health {
 pub struct Reports {
     pub worker: String,
     pub muted: bool,
-}
-
-/// The policy spec replaced by another file of the cell's folder.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SpecChange {
-    pub file: String,
-    /// Whether the new spec is to be refused, and the old one kept.
-    #[serde(default)]
-    pub refused: bool,
 }
 
 /// Requests started at a rate, in the background, until an `end_load`.
