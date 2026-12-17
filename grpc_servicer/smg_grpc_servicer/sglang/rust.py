@@ -639,12 +639,15 @@ def read_prefill_step_setting(environ: Mapping[str, str] | None = None) -> str:
         raise ServicerConfigError(str(error)) from None
 
 
-def default_kv_events_json(endpoint: str) -> str:
+def default_kv_events_json(endpoint: str, replay_endpoint: str | None = None) -> str:
     """What a launcher without --kv-events-config gets under the Rust servicer,
     as SGLang's server args carry it (JSON text): the ZMQ publisher at
-    ``endpoint``, with SGLang's own defaults for the rest (the topic; no
-    replay socket)."""
-    return json.dumps({"publisher": "zmq", "endpoint": endpoint})
+    ``endpoint`` and optional replay ROUTER at ``replay_endpoint``, with
+    SGLang's own defaults for the rest (the topic and replay buffer)."""
+    config: dict[str, str] = {"publisher": "zmq", "endpoint": endpoint}
+    if replay_endpoint:
+        config["replay_endpoint"] = replay_endpoint
+    return json.dumps(config)
 
 
 def resolve_servicer_impl(args: Any = None, environ: Mapping[str, str] | None = None) -> str:
@@ -899,6 +902,7 @@ def default_kv_events_config(
         unless=unless,
         exclude=exclude,
         assign=_set_kv_events_config,
+        replay=True,
     )
 
 
@@ -1091,19 +1095,9 @@ def refuse_epd_disaggregation(server_args: Any) -> None:
             "entrypoint runs that role on its own encoder server, not on a servicer"
         )
     if args.language_only:
-        from smg_grpc_servicer.sglang.rust_encode import (
-            SCHEDULER_RECEIVE_BACKENDS,
-            resolve_encoder_transfer_backend,
-        )
+        from smg_grpc_servicer.sglang.rust_encode import refuse_a_frontend_receiver
 
-        backend = resolve_encoder_transfer_backend(server_args)
-        if backend not in SCHEDULER_RECEIVE_BACKENDS:
-            raise ServicerConfigError(
-                f"The Rust servicer does not serve a language-only worker on the "
-                f"{backend!r} encoder transfer backend (the frontend receives and processes "
-                "the embeddings itself there); use one of "
-                f"{', '.join(SCHEDULER_RECEIVE_BACKENDS)}"
-            )
+        refuse_a_frontend_receiver(server_args, "Rust")
     if (
         args.disaggregation_mode == "prefill"
         and args.scheduler_count > 1

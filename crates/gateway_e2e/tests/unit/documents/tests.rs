@@ -308,3 +308,27 @@ esac
     );
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_invocation_retries_while_the_gateway_file_is_open_for_writing() -> Result<()> {
+    let out = tempfile::tempdir()?;
+    let gateway = stand_in(out.path(), "echo 'bad field' >&2\nexit 1")?;
+    let writer = fs::OpenOptions::new().write(true).open(&gateway)?;
+    // On one runtime thread, this task cannot drop the writer until the busy retry yields.
+    let mut releaser = JoinSet::new();
+    releaser.spawn(async move {
+        drop(writer);
+    });
+    let case = Case::Refused {
+        input: "input.yaml",
+        bytes: b"unknown: field".to_vec(),
+        exit: 1,
+        contains: vec!["bad field".to_owned()],
+    };
+    case.check(&gateway, &out.path().join("run")).await?;
+    releaser
+        .join_next()
+        .await
+        .context("writer releaser task missing")??;
+    Ok(())
+}
