@@ -1736,4 +1736,23 @@ mod tests {
             }
         }
     }
+
+    /// Pins exact output capacity on `bandlimited_resample_exact` across rate pairs and lengths.
+    #[test]
+    fn exact_resample_reserves_exact_output_capacity() {
+        for (src_rate, dst_rate, len) in [
+            (48_000, 24_000, 1_003),
+            (44_100, 24_000, 1_000),
+            (16_000, 24_000, 777),
+            (8_000, 24_000, 513),
+        ] {
+            let samples: Vec<f32> = (0..len).map(|i| ((i % 29) as f32 - 14.0) / 14.0).collect();
+            let out = bandlimited_resample_exact(&samples, src_rate, dst_rate).unwrap();
+            assert_eq!(
+                out.capacity(),
+                out.len(),
+                "src={src_rate} dst={dst_rate} len={len}"
+            );
+        }
+    }
 }
