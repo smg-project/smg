@@ -1,46 +1,25 @@
 //! Gemma 4's call syntax: `call:NAME{key:value,…}` between the table's markers, the events of one
 //! call as its bytes arrive.
 //!
-//! Gemma 4 writes a call as
-//!
 //! ```text
 //! <|tool_call>call:get_weather{city:<|"|>Paris<|"|>,days:3}<tool_call|>
 //! ```
 //!
 //! The engine's table owns the markers ([`formats::gemma4`]): it enters this assembler after
 //! `<|tool_call>` and leaves it at `<tool_call|>`, which it hands over as the call's end. Between
-//! them the template writes `call:`, the tool's name and the arguments object in a spelling of its
-//! own: keys bare, before `:`; a string between two `<|"|>` tokens, its text as it is, newlines
-//! and quotes included, nothing escaped; a number, `true`, `false` and `null` bare; a list between
-//! `[` and `]` and an object between `{` and `}`, their members joined by `,` with no space and
-//! keys bare at every depth; the keys in sorted order (the template's `dictsort`), whatever order
-//! the request gave them. FunctionGemma writes the same shape with `<escape>` around a string and
-//! `None` for a null: the table names its [`Spelling`], and the assembler reads by it.
+//! them the template writes `call:`, the tool's name and the arguments in its own spelling: keys
+//! bare, before `:`; a string between two `<|"|>` tokens, its text as it is, nothing escaped; a
+//! number, `true`, `false` and `null` bare; lists and objects with members joined by `,` and no
+//! space, keys bare at every depth and in sorted order (the template's `dictsort`). FunctionGemma
+//! writes `<escape>` around a string and `None` for a null: the table names its [`Spelling`].
 //!
-//! The assembler writes the arguments as JSON while they arrive: each key quoted, `": "` after it
-//! and `", "` between members, as the engines' parsers spell them; a string's text escaped as JSON
-//! requires and streamed as it comes; a bare value as it is. The string token may be cut by a
-//! piece's end, so a trailing start of it is held until the next bytes say. Every byte lands in one
-//! event: the `call:NAME{` header is the start's source, each fragment's bytes its own, the closing
-//! marker the end's. Text after the object closed and before the marker, which the template never
-//! writes, is reported word by word with the model's whitespace between the words, the whitespace
-//! right after the object and before the marker being the template's; a header that is not
-//! `call:NAME{` is reported and no call starts.
-//!
-//! A member is written from its value's first byte: its key and colon are held until a value is
-//! there, since the template writes a member as a key, a colon and a value, never one without a
-//! key or without a value, and a comma between two present members only. A member without a key
-//! (a colon where a key should stand) or without a value (a comma or a close where the value
-//! should start) is reported and not written, every byte of it under the one reason, the comma
-//! after it included, and the object closes whole without it, as the tagged assemblers leave such
-//! a member; a list item missing before a comma the same. A member the call's marker cuts after
-//! its colon is the cut call's: the key held for the value comes back with the end's reason,
-//! nothing is made up for the value that never came, and the object closes whole without the
-//! member; at the stream's end the key opens the member instead, nothing closes, and the call's
-//! bytes stay the call's (`Assembler::finish`). Nesting
-//! past the prefix parser's bound (`DEEPEST`) in what is written is reported from the bracket
-//! that passes it, with the key held for it, so that the fragments stay a prefix that parser
-//! takes, as the JSON syntax keeps them, and the object closes whole without the member.
+//! The assembler writes the arguments as JSON while they arrive: a key quoted, `": "` after it and
+//! `", "` between members, a string's text escaped as JSON requires and streamed as it comes, a
+//! bare value as it is. A trailing start of the string token is held until the next bytes say.
+//! Every byte lands in one event: the `call:NAME{` header is the start's source, the closing
+//! marker the end's. A header that is not `call:NAME{` is reported and no call starts. A member
+//! without a key or a value, which the template never writes, is reported and not written; the
+//! object closes whole without it, as the tagged assemblers leave such a member.
 //!
 //! [`formats::gemma4`]: crate::formats::gemma4()
 
@@ -95,10 +74,9 @@ fn header_name(head: &str) -> Result<&str, MalformedReason> {
     }
 }
 
-/// The nesting the arguments may reach, the arguments object counted: the prefix parser's bound
-/// ([`PartialJson::DEFAULT_MAX_DEPTH`]), which the JSON syntax's judge applies, so that the
-/// fragments of a call stay a prefix that parser takes, whichever syntax wrote them. It counts
-/// what is written: the containers of a member without a key, which is not written, do not count.
+/// Nesting the arguments may reach, the object counted: the prefix parser's bound
+/// ([`PartialJson::DEFAULT_MAX_DEPTH`]), the one the JSON syntax applies, so the fragments stay a
+/// prefix it takes. Containers of a member that is not written do not count.
 const DEEPEST: usize = PartialJson::DEFAULT_MAX_DEPTH;
 
 /// The events of one call, from the bytes after `<|tool_call>`.
@@ -106,35 +84,29 @@ const DEEPEST: usize = PartialJson::DEFAULT_MAX_DEPTH;
 pub(crate) struct Assembler {
     index: u32,
     id: String,
-    /// Bytes read into no event yet: the header before its `{`, a key before its `:`, a key and
-    /// its colon before the value's first byte, a bare value before its end, or a trailing start
-    /// of the string token.
+    /// Bytes read into no event yet: a header before its `{`, a key and colon before the value, a
+    /// bare value before its end, or a trailing start of the string token.
     carried: String,
-    /// The whitespace at the front of what the stage in force reads of the bytes held, as far
-    /// as it was counted: a hold reads each byte once, however many feeds it lasts. Zero again,
-    /// as `searched` is, once a byte is taken or the stage turns.
+    /// Whitespace counted at the front of the held bytes, so a hold reads each byte once; zero
+    /// again, as `searched` is, once a byte is taken or the stage turns.
     blank: usize,
     /// How far behind that whitespace the stage in force has searched for the byte that ends
     /// its hold, and found none.
     searched: usize,
-    /// The length of a member's key and colon at the front of the bytes held, from the colon to
-    /// the value's first byte: a member is written only once a value is there, so one that a
-    /// comma or a close leaves without a value is reported whole and nothing of it written, and
-    /// one the call's end cuts after its colon is reported as the cut it is.
+    /// Length of the key and colon held at the front of the held bytes: a member is written only
+    /// once its value's first byte is there.
     key: Option<usize>,
     stage: Stage,
     /// The open containers, innermost last, each with whether a member has been written in it.
     containers: Vec<Container>,
-    /// The member the template never writes that is being read, while one is: its bytes come
-    /// back as `Malformed` under its reason and nothing of it is written, as the tagged
-    /// assemblers leave one.
+    /// The member the template never writes that is being read: its bytes come back as `Malformed`
+    /// under its reason and nothing of it is written.
     skipping: Option<Skipped>,
     started: bool,
     done: bool,
-    /// Whether text after the arguments object was released as content: the whitespace after it
-    /// is the model's, between two pieces of its text, and leaves with the next piece
-    /// ([`release_between`]); before any, the whitespace after the object is the template's
-    /// spacing before the marker, dropped as it arrives.
+    /// Whether text after the arguments object was released as content: then the whitespace before
+    /// the next word is the model's ([`release_between`]); before any, the template's spacing,
+    /// dropped.
     released: bool,
     /// The template's string token and null word.
     spelling: Spelling,
@@ -152,10 +124,9 @@ enum Stage {
     Text,
     /// Where `,` or the container's close stands.
     AfterValue,
-    /// After a bracket that would open a container past [`DEEPEST`]: the arguments are no longer
-    /// read, every byte from the refused member's key, or from the refused list element, up to
-    /// the call's end is reported, and the containers still open are closed at the end, whole,
-    /// since the member whose value the bracket began was held and nothing of it written.
+    /// After a bracket that would open a container past [`DEEPEST`]: the bytes from the refused
+    /// member's key, or list element, to the call's end are reported; the open containers close at
+    /// the end.
     Refused,
     /// The arguments object closed; only the marker should follow.
     Closed,
@@ -218,14 +189,12 @@ impl Assembler {
                 Stage::Closed => self.after_the_object(rest, out),
             };
             if taken == 0 && self.stage == stage {
-                // What is left is held: a header, key or bare value still arriving, a start of
-                // the string token, or a key whose value has not begun. A reader that moved on
-                // without taking a byte (a key read, held for its value; a member without a
-                // value) has the next one read the same bytes.
+                // What is left is held. A reader that moved on without taking a byte (a key read,
+                // held for its value; a member without a value) has the next one read the same
+                // bytes.
                 if rest.len() == text.len() {
-                    // Nothing was taken: the buffer stays the hold's and the next feed adds to
-                    // it, so a hold that lasts costs each feed its own bytes and no copy of
-                    // the bytes held.
+                    // Nothing was taken: the buffer stays the hold's, so a hold that lasts costs
+                    // each feed its own bytes and no copy of the bytes held.
                     self.carried = text;
                 } else {
                     self.carried.push_str(rest);
@@ -264,35 +233,27 @@ impl Assembler {
         self.done = true;
     }
 
-    /// The stream's end inside the call: a cut by the token limit, an abort, or the model's own
-    /// end of output before the closing marker, which ends a Gemma call as a cut does since its
-    /// braces and tokens are the model's own (the table has no stop row; `engine::CallAssembler::stop`).
-    /// Nothing is closed, so arguments cut short never look complete to a client, and the
-    /// call's bytes stay the call's. A call that started still ends, with no bytes of its own,
-    /// as every assembler ends one, after the one `Malformed { UnterminatedRegion }` event of no
-    /// bytes that says that its arguments are no whole value (`tagged::end_cut_call`); no
-    /// container closes, not even an object the end found between two members, since a closing
-    /// brace the model never wrote would hand the client arguments that read as whole. Before
-    /// the end, what the cut found open leaves as the call's own: a
-    /// string's text so far, the bytes held as a start of its closing token included, as the
-    /// marker reads them; the member whose key came, with its bare value as far as it went
-    /// (`"n": 1`) or the key alone (`"n": `) when no byte of the value came yet
-    /// ([`Self::cut_member`]); a start of the string token held after the key leaves after the
-    /// call's end as the syntax's wrapping. A key cut short and the whitespace held after a
-    /// value leave as wrapping too, since no member can be written for them. An object the model
-    /// closed before the cut is whole: the whitespace held after it is the template's, and the
-    /// call ends with no word. A member the template never writes still comes back under its
-    /// reason, and a header the cut found before its `{` as `Malformed { UnterminatedRegion }`,
-    /// since no call started.
+    /// The stream's end inside the call: a token limit, an abort, or the model's own end before the
+    /// closing marker, which ends a Gemma call as a cut does since its braces and tokens are the
+    /// model's own (the table has no stop row; `engine::CallAssembler::stop`). Nothing is closed,
+    /// not even an object found between two members, so cut arguments never read as whole. A
+    /// started call still ends, with no bytes of its own, after one empty `Malformed {
+    /// UnterminatedRegion }` event (`tagged::end_cut_call`). What the cut found open leaves as the
+    /// call's own: a string's text so far, held start of its closing token included; a member's
+    /// key with its bare value so far, or the key alone ([`Self::cut_member`]). A start of the
+    /// string token held after a key, a key cut short and whitespace held after a value leave as
+    /// wrapping. An object closed before the cut is whole: the call ends with no word. A member
+    /// the template never writes still comes back under its reason; a header cut before its `{`
+    /// is `Malformed { UnterminatedRegion }`.
     pub fn finish(mut self, out: &mut Events) {
         if self.done {
             return;
         }
         self.end_skipped(out);
         if self.stage == Stage::Closed {
-            // The object closed before the cut, or a header that was no call's (its text after
-            // it released as it came): the whitespace held after them is the template's, before
-            // a marker that never came, and a started call is whole and ends with no word.
+            // The object closed before the cut, or a header that was no call's: the whitespace held
+            // after them is the template's, before a marker that never came; a started call ends
+            // with no word.
             self.drop_held(out);
             if self.started {
                 out.push(Event::ToolCallEnd {
@@ -353,20 +314,11 @@ impl Assembler {
         }
     }
 
-    /// The member the end of the stream cut where its value stands ([`Self::finish`]): the key
-    /// held for the value, when one is, opens the member, `"key": `, and a bare value's bytes
-    /// after it follow as the JSON they stand for so far, written as [`push_bare`] writes the
-    /// whole value once the member closes: the digits of a number (its minus sign alone
-    /// included) and the start of `true` or `false` as written, the start of the spelling's
-    /// null word as the start of `null`, and
-    /// any other text (a word that is no literal, Python's `True` or `'abc'`, a JSON quote
-    /// where the template writes its own string token) as the opening of the string it is
-    /// written as, so that the arguments carry the prefix the model wrote, stay a strict prefix
-    /// of a JSON value, and the cut never gives the value a type the closed member would not
-    /// have; in a list the bytes are the next element's, after the separator. The bytes held as
-    /// a start of the string token are no value yet: they are returned, a token the cut left
-    /// short, to leave after the call's end as the syntax's wrapping. Whitespace alone where no
-    /// key is held is wrapping too.
+    /// The member the end of the stream cut where its value stands ([`Self::finish`]): the key held
+    /// for the value opens the member (`"key": `), then the bytes follow as the JSON they stand for
+    /// so far, as [`push_bare`] writes the whole value (other text opens the string it is written
+    /// as), so the arguments stay a strict prefix and keep the type the closed member would have.
+    /// Returns a held start of the string token, which leaves as wrapping.
     fn cut_member(&mut self, out: &mut Events) -> Option<String> {
         let key = self.key.unwrap_or(0);
         let held = self.take_held();
@@ -393,10 +345,9 @@ impl Assembler {
             push_quoted(&mut json, held[..key - 1].trim());
             json.push_str(": ");
         }
-        // As [`push_bare`] writes the value once the member closes: a number or `true` or
-        // `false` as written, the spelling's null word as `null`, every other text as a string.
-        // A lone `-` is the start of a number, as `tr` is the start of a literal: the digits
-        // follow it far more often than a member closes on it.
+        // As [`push_bare`] writes the value once the member closes. A lone `-` is the start of a
+        // number, as `tr` is of a literal: digits follow it far more often than a member closes on
+        // it.
         let number = (value == "-"
             || value
                 .strip_prefix('-')
@@ -467,10 +418,10 @@ impl Assembler {
             return 0;
         };
         if rest[space..colon].trim_end().is_empty() {
-            // The template writes no member without a key: the colon is reported, the value that
-            // follows comes back the same way while nothing of it is written, and the object stays
-            // whole without the member, as the tagged assemblers leave it. Inside a member already
-            // being skipped, the outer member's end is the one that counts.
+            // The template writes no member without a key: the colon and the value that follows
+            // come back as `Malformed`, nothing of it is written, and the object stays whole
+            // without it. Inside a member already being skipped, the outer member's end is the one
+            // that counts.
             out.push(Event::Malformed {
                 text: Text::uncounted(rest[..=colon].to_owned()),
                 why: MalformedReason::EmptyKey,
@@ -486,12 +437,11 @@ impl Assembler {
         0
     }
 
-    /// A value's start: a string's opening token, a container's opening bracket, a list's close,
-    /// or a bare literal up to the byte that ends it, the key held for the value written first. A
-    /// comma or a close where the value should start is a member without a value, which the
-    /// template never writes: the key held for it and the whitespace come back as `Malformed`
-    /// (the comma follows them through [`Self::after_value`]), nothing of the member is written,
-    /// and the container closes whole without it, as for a member without a key.
+    /// A value's start: a string's opening token, a container's opening bracket, a list's close, or
+    /// a bare literal up to the byte that ends it, the key held for the value written first. A
+    /// comma or a close where the value should start is a member without a value: the key held and
+    /// the whitespace come back as `Malformed` (the comma follows through [`Self::after_value`]),
+    /// nothing of it is written, and the container closes whole without it.
     fn value(&mut self, rest: &str, out: &mut Events) -> usize {
         // The key and colon held for the value stand at the front; the value's bytes follow.
         let key = self.key.unwrap_or(0);
@@ -535,15 +485,11 @@ impl Assembler {
         }
         if matches!(first, '{' | '[') && self.skipping.is_none() && self.containers.len() >= DEEPEST
         {
-            // Nesting the prefix parser would refuse: the fragments stop here, where they are
-            // still a prefix it takes, and the bytes from here on are reported, as the JSON
-            // syntax reports the bytes from the bracket it cannot take: a member from its key,
-            // held for this value and not written, so that the object closes whole without it,
-            // as it does without a member that has no value; a list's element from the
-            // whitespace before its bracket. The members written before stay the call's; the end
-            // closes what is open. A member being skipped is not written, so its nesting is not
-            // counted: nothing of it reaches the parser, and the members after it are written as
-            // before.
+            // Nesting the prefix parser would refuse: the fragments stop here, where they are still
+            // a prefix it takes, and the bytes from here on are reported, as the JSON syntax does:
+            // a member from its key (held for this value, not written, so the object closes whole
+            // without it), a list element from the whitespace before its bracket. A member being
+            // skipped is not written, so its nesting is not counted.
             self.key = None;
             self.stage = Stage::Refused;
             return refused(rest, out);
@@ -778,13 +724,12 @@ impl Assembler {
         }
     }
 
-    /// The call's end before its marker: a key or a value cut short is reported, and every open
-    /// container is closed, so the arguments are an object. A member cut after its colon is the
-    /// key held for its value, reported with the value's reason, so the object closed below is
-    /// whole without it: nothing is made up for a value the model never wrote. A string left
-    /// open stays open, with the bytes held as its text sent, and nothing closes after it,
-    /// neither the string nor the containers above it: a `Malformed` event of no bytes, with the
-    /// value's reason, says that the arguments are no whole value.
+    /// The call's end before its marker: a key or value cut short is reported and every open
+    /// container closes, so the arguments are an object. A member cut after its colon is the key
+    /// held for its value, reported with the value's reason, and the object closes whole without
+    /// it. A string left open stays open with its held bytes sent as its text, nothing closes after
+    /// it, and one empty `Malformed` event with the value's reason says the arguments are no whole
+    /// value.
     fn end(&mut self, out: &mut Events) {
         self.end_skipped(out);
         let held = self.take_held();
@@ -838,12 +783,11 @@ impl Assembler {
         self.stage = Stage::Closed;
     }
 
-    /// Text after the arguments closed, before the call's end. Whitespace right after the object
-    /// is the template's spacing and is dropped as it arrives; a word is reported, with the
-    /// whitespace before it once a word was reported already, since that whitespace is the
-    /// model's, between two pieces of its text ([`release_between`]); the whitespace after the
-    /// last word is held, the next word's if one comes and the template's spacing before the
-    /// marker otherwise, which the end drops. The same text however the bytes are cut.
+    /// Text after the arguments closed, before the call's end. Whitespace right after the object is
+    /// the template's spacing and dropped; a word is reported, with the whitespace before it once a
+    /// word was reported already, since that is the model's ([`release_between`]); whitespace after
+    /// the last word is held, the next word's if one comes, else the template's spacing before the
+    /// marker, which the end drops. The same text however the bytes are cut.
     fn after_the_object(&mut self, text: &str, out: &mut Events) -> usize {
         if self.blank(text) == text.len() {
             if self.released {
@@ -1041,13 +985,9 @@ mod tests {
         assert_eq!(whole, in_pieces, "the same events");
     }
 
-    /// A member without a value (`{city:,days:3}`, `{city:}`): the template writes a value after
-    /// every colon, so the key and colon held for the value, the whitespace after them and the
-    /// comma that follows come back as `Malformed` under one reason, nothing of the member is
-    /// written (no empty string made up for it), and the object stays whole without it, its next
-    /// member first; a list item missing before a comma the same. A string the model closed as
-    /// soon as it opened it is an empty string and needs no word. Whole and character by
-    /// character.
+    /// A member without a value (`{city:,days:3}`, `{city:}`) and a list item missing before a
+    /// comma come back as `Malformed` and are not written; a string closed at once is an empty
+    /// string.
     #[test]
     fn a_member_without_a_value_is_reported_and_nothing_of_it_is_written() {
         let reported = |events: &[Event], reason: MalformedReason| -> String {
@@ -1273,11 +1213,8 @@ mod tests {
         )));
     }
 
-    /// A member without a key (`{:1}`): the template writes none, so the colon and the value that
-    /// follows come back as `Malformed`, run by run, and nothing of the member is written, as the
-    /// tagged assemblers leave one; the object stays whole without it, its next member first.
-    /// The same for a string, for a container with members of its own, and for a member the
-    /// marker or the end of the stream cuts, whole and character by character.
+    /// A member without a key (`{:1}`) comes back as `Malformed`, run by run, and is not written;
+    /// the same for a string, a container, and a member the marker or the end of the stream cuts.
     #[test]
     fn a_member_without_a_key_is_reported_and_nothing_of_it_is_written() {
         let skipped = |events: &[Event]| -> String {
@@ -1363,12 +1300,8 @@ mod tests {
         }
     }
 
-    /// A string the closing marker or the end of the stream cuts: the fragments sent stand, no
-    /// closing token and no closing brace are made up, and one `Malformed` event of no bytes
-    /// before the call's end says that the arguments are no whole value, with the value's reason
-    /// at the marker and as the cut region at the end; a string nested in a list the same. Bytes
-    /// held as a possible start of the string token are the string's text at either end. A
-    /// string the model closed needs no word.
+    /// A string the marker or the end of the stream cuts keeps its fragments and is not closed; one
+    /// empty `Malformed` event before the call's end says the arguments are no whole value.
     #[test]
     fn a_string_cut_by_the_calls_end_stays_open_and_nothing_is_made_up() {
         for (output, expected) in [
@@ -1423,13 +1356,9 @@ mod tests {
         assert!(malformed(&whole).is_empty());
     }
 
-    /// A member the call's end cuts between its colon and its value is the cut call's case, not
-    /// a member without a value: the key held for the value comes back as `Malformed` before the
-    /// call's end at the closing marker, with the value's reason, nothing is made up for the
-    /// value, and the object closes whole without the member; at the end of the stream the key
-    /// opens the member, nothing closes, and the one word of no bytes says so. A list closed
-    /// where a value may come is an empty list, and an object closed after a comma is whole: no
-    /// word for those at the marker, and at the stream's end they stay open with the word.
+    /// A member cut between its colon and its value is the cut call's case, not a member without a
+    /// value: at the marker the key comes back as `Malformed`; at the stream's end it opens the
+    /// member.
     #[test]
     fn a_member_cut_before_its_value_is_reported_and_nothing_is_made_up() {
         let closed = run(&["call:get_weather{city:"], false);
@@ -1494,10 +1423,9 @@ mod tests {
         }
     }
 
-    /// A container opened past the prefix parser's depth bound: the fragments stop where the
-    /// parser still takes them, the bytes from that bracket to the call's end are reported as
-    /// invalid arguments, and the marker closes what is open (the stream's end leaves it open),
-    /// whole and in pieces alike. Nesting up to the bound reads as before.
+    /// A container opened past the prefix parser's depth bound: the fragments stop where the parser
+    /// still takes them, the rest to the call's end is reported, and the marker (not the stream's
+    /// end) closes what is open.
     #[test]
     fn nesting_past_the_prefix_parsers_bound_is_reported_from_the_bracket_that_passes_it() {
         let deep = |levels: usize| {
@@ -1674,10 +1602,8 @@ mod tests {
         }
     }
 
-    /// Several words after the object: the space right after the object is the template's and
-    /// is dropped, the words keep the spaces between them (one event per word, the space before
-    /// it in the event), the space before the marker is the template's again; the same text
-    /// however the bytes are cut, and at a stream's end the held space is wrapping, not a cut.
+    /// Words after the object keep the spaces between them (one event per word); the spaces right
+    /// after the object and before the marker are the template's, at a stream's end too.
     #[test]
     fn text_after_the_object_keeps_the_models_whitespace_between_its_words() {
         let text = "call:f{x:1} please note this and that ";
@@ -1768,14 +1694,8 @@ mod tests {
         assert_eq!(arguments(&events), r#"{"mode": "fast", "n": 12}"#);
     }
 
-    /// A call the end of the stream cut inside a bare value, after a key, inside a key, between
-    /// members, inside a nested object or a list, inside a string and right after the opening
-    /// brace: what the model wrote of the member leaves as the call's own fragment, its key and
-    /// its bytes as written; a key cut short, the whitespace after a value and a start of the
-    /// string token after a key leave as wrapping; no container closes; nothing of the call
-    /// reaches a chat client as content; and the one `Malformed` event of no bytes still says
-    /// that the arguments are no whole value before the call's end; whole and one character at
-    /// a time.
+    /// A call the end of the stream cuts inside its arguments leaves what was written as its own fragment,
+    /// closes no container and ends after one empty `Malformed` event; no content reaches a client.
     #[test]
     fn a_member_the_stream_end_cuts_leaves_as_the_calls_own_bytes_and_nothing_closes() {
         let cases: [(&str, &str, &[&str]); 25] = [
@@ -2004,10 +1924,9 @@ mod tests {
             .any(|event| matches!(event, Event::ToolCallStart { .. })));
     }
 
-    /// A hold reads each byte once: after every feed the stage in force has counted or
-    /// searched all it holds behind the key, so the next feed reads the bytes it brings and
-    /// no held byte again. (A start of the string token is the one hold read again, and it is
-    /// shorter than the token.)
+    /// A hold reads each byte once: after every feed the stage has counted or searched all it holds
+    /// behind the key; only a held start of the string token is read again, and it is shorter than
+    /// that.
     #[test]
     fn a_hold_has_read_all_it_holds() {
         for (call, unit) in [
