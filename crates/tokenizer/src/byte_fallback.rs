@@ -514,9 +514,12 @@ impl PieceTable {
     const MAX_SEED_SKIP: usize = 16;
 
     /// Whether this vocabulary is eligible for [`ByteFallbackStream`].
-    /// Vocabularies with a non-special empty piece (`""`) or a special `<0xHH>`
-    /// byte token stay on `Sequence`'s generic window road whole (identical to
-    /// `main` by construction); none of the 16 real model vocabularies has one.
+    /// Vocabularies with a non-special empty piece (`""`), a special `<0xHH>`
+    /// byte token, or a non-special id that `HuggingFaceTokenizer`'s forward
+    /// `<0xHH>` lookup reads as a byte while its own spelling is not one
+    /// (`has_byte_alias`) stay on `Sequence`'s generic window road whole
+    /// (identical to `main` by construction); none of the 16 real model
+    /// vocabularies has one.
     #[inline]
     pub(crate) const fn supports_direct_stream(&self) -> bool {
         !self.has_empty_piece && !self.has_special_byte && !self.has_byte_alias
@@ -642,8 +645,7 @@ impl BfWindow {
 }
 
 /// Per-stream direct decoder for [`PieceTable`]-backed byte-fallback
-/// tokenizers without empty non-special pieces or special byte tokens
-/// ([`PieceTable::supports_direct_stream`]).
+/// tokenizers that pass [`PieceTable::supports_direct_stream`].
 ///
 /// Settled plain tokens stream straight from [`PieceTable::entries`] with zero
 /// per-token heap allocation and no window decode. Slow tokens materialize a
@@ -2491,7 +2493,8 @@ pub(crate) mod tests {
         // reverse lookup: `byte_fallback_values[1]` classifies id 1 as a byte
         // while `PieceTable` sees plain "x". Exercise every character class the
         // `has_byte_alias` scan walks (decimal digits, upper-case hex,
-        // lower-case hex, and leading `+` sign in both valid places).
+        // lower-case hex, and the `+` sign, which `from_str_radix` accepts in
+        // the first place only).
         for (byte_spelling, ascii_strip_world) in [
             ("<0x4A>", true),
             ("<0x4a>", true),
