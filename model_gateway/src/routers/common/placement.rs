@@ -900,7 +900,7 @@ fn count_key_source(read: KeyRead) {
 /// road is built as it stands with no controller in the code.
 ///
 /// Laid by force into the engine's arm over a snapshot, its one caller
-/// ([`single_of_by_engine`]), as is its closure, from a block so that it
+/// ([`single_over_by_engine`]), as is its closure, from a block so that it
 /// bears the attribute: no call between the route's statement and the engine.
 #[inline(always)]
 #[expect(
