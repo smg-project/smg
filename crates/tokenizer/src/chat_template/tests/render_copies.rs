@@ -237,6 +237,36 @@ fn zero_copy_filters_preserve_value_semantics_and_python_edges() {
     assert!(!python_trim_filter(Value::from_safe_string("HELLO".to_owned()), None).is_safe());
 }
 
+/// Each filter's fast path hands back the input's own buffer rather than allocating a copy.
+#[test]
+fn zero_copy_filters_return_the_input_buffer() {
+    // Longer than MiniJinja's 22-byte inline strings, so each sits in a shared `Arc<str>`.
+    let upper = Value::from("ALREADY_UPPER_CASE_TEXT_123");
+    let lower = Value::from("already_lower_case_text_123");
+    let same = |name: &str, input: &Value, out: Value| {
+        assert_eq!(
+            out.as_str().unwrap().as_ptr(),
+            input.as_str().unwrap().as_ptr(),
+            "{name} allocated a copy instead of returning the input buffer"
+        );
+    };
+    same("upper", &upper, python_upper_filter(upper.clone()));
+    same("lower", &lower, python_lower_filter(lower.clone()));
+    same("trim", &lower, python_trim_filter(lower.clone(), None));
+    same(
+        "replace",
+        &lower,
+        python_replace_filter(lower.clone(), "missing".into(), "x".into(), None),
+    );
+    let no_kwargs = Kwargs::from_iter(iter::empty::<(&str, Value)>());
+    let joined = python_join_filter(
+        Value::from(vec![lower.clone()]),
+        Some(",".into()),
+        no_kwargs,
+    );
+    same("join", &lower, joined.unwrap());
+}
+
 /// `strftime_now` reads the clock per render and preserves injected clocks and format errors.
 #[test]
 fn strftime_now_reads_clock_on_call_and_preserves_errors() {
