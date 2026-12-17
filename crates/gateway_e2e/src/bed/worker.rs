@@ -35,7 +35,7 @@ impl Bed {
         let mut started = Vec::with_capacity(places.len());
         for place in places {
             let command = mock_worker(&self.paths.mock_worker, &place.spec, place.ports);
-            self.spawn(place.program(), command, &dir)?;
+            self.spawn(place.program(), command, &dir).await?;
             let (worker_port, admin_port) = place.ports;
             let scheme = scheme(&place.spec);
             started.push(Worker {
