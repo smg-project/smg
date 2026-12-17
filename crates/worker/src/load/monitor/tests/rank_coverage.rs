@@ -352,31 +352,43 @@ async fn rank_width_contradiction_does_not_promote_an_old_push_to_a_poll() {
 /// A fallback replaces the reading while the push still corroborates membership.
 #[tokio::test]
 async fn rank_width_fallback_preserves_an_advertised_remap() {
-    let (monitor, w) = rank_monitor("grpc://fallback-remap:9000");
-    let t = Instant::now();
-    let at = |s| t + Duration::from_secs(s);
-    let record = pushed(1).dp_rank_count(2);
-    for rank in [2, 3, 0] {
-        monitor.apply_pushed_load(&w, rank, &record, t);
-    }
-    monitor.flush_pushed();
-    let mut fallback = poll_response(&[(0, 0), (1, 0)], 2, true);
-    fallback.loads[1].is_placeholder = true;
-    polled_at(&monitor, &w, at(1), fallback);
-    monitor.apply_pushed_load(&w, 1, &record, at(2));
-    monitor.flush_pushed();
-    polled_at(
-        &monitor,
-        &w,
-        at(3),
-        poll_response(&[(0, 0), (1, 0)], 2, false),
-    );
-    assert_eq!(
-        published_report(&monitor, w.url()).verified_dp_rank_count(),
-        Some(2)
-    );
-    for rank in [2, 3] {
-        assert!(!monitor.has_receipt(w.url(), rank));
+    for delayed in [false, true] {
+        let (monitor, w) = rank_monitor("grpc://fallback-remap:9000");
+        let t = Instant::now();
+        let at = |s| t + Duration::from_secs(s);
+        let record = pushed(1).dp_rank_count(2);
+        for rank in [2, 3, 0] {
+            let initial = if delayed && rank == 0 {
+                pushed(0).dp_rank_count(0)
+            } else {
+                record.clone()
+            };
+            monitor.apply_pushed_load(&w, rank, &initial, t);
+        }
+        monitor.flush_pushed();
+        let mut fallback = poll_response(&[(0, 0), (1, 0)], 2, true);
+        fallback.loads[1].is_placeholder = true;
+        polled_at(&monitor, &w, at(1), fallback);
+        if delayed {
+            let mut late = record.clone();
+            late.age = Duration::from_millis(180);
+            monitor.apply_pushed_load(&w, 0, &late, t + Duration::from_millis(1100));
+        }
+        monitor.apply_pushed_load(&w, 1, &record, at(2));
+        monitor.flush_pushed();
+        polled_at(
+            &monitor,
+            &w,
+            at(3),
+            poll_response(&[(0, 0), (1, 0)], 2, false),
+        );
+        assert_eq!(
+            published_report(&monitor, w.url()).verified_dp_rank_count(),
+            Some(2)
+        );
+        for rank in [2, 3] {
+            assert!(!monitor.has_receipt(w.url(), rank));
+        }
     }
 }
 
@@ -1996,27 +2008,91 @@ async fn rank_width_copied_pressure_dates_counts_at_first_publication() {
 
 #[tokio::test]
 async fn rank_width_a_replay_keeps_the_partial_poll_timestamp() {
-    let (monitor, w) = rank_monitor("grpc://partial-replay:9000");
+    for first_full in [false, true] {
+        let (monitor, w) = rank_monitor("grpc://partial-replay:9000");
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        for rank in [0, 1] {
+            monitor.apply_pushed_load(&w, rank, &rank_push(2, 4), at(100));
+        }
+        monitor.flush_pushed();
+        if first_full {
+            polled_at(
+                &monitor,
+                &w,
+                at(1200),
+                poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4),
+            );
+        }
+        let mut partial = poll_with_slots(&[(0, 1000)], 2, 4);
+        partial.loads[0].num_running_reqs = 1;
+        polled_at(&monitor, &w, at(2200), partial);
+        let mut old = rank_push(2, 4);
+        old.age = Duration::from_millis(2200);
+        monitor.apply_pushed_load(&w, 0, &old, at(2300));
+        monitor.flush_pushed();
+        assert_eq!(
+            published_report(&monitor, w.url()).sampled_at,
+            Some(at(2200))
+        );
+    }
+}
+
+#[tokio::test]
+async fn rank_width_rejected_pressure_preserves_polled_slots() {
+    let (monitor, w) = rank_monitor("grpc://polled-slots:9000");
     let t = Instant::now();
     let at = |ms| t + Duration::from_millis(ms);
     for rank in [0, 1] {
-        monitor.apply_pushed_load(&w, rank, &rank_push(2, 4), at(100));
+        monitor.apply_pushed_load(&w, rank, &rank_push(2, 8), at(100));
     }
-    polled_at(
+    monitor.flush_pushed();
+    let mut poll = poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4);
+    poll.loads[1].max_running_requests = 0;
+    polled_at(&monitor, &w, at(1200), poll);
+    let mut late = rank_push(2, 4);
+    late.age = Duration::from_millis(780);
+    monitor.apply_pushed_load(&w, 0, &late, at(1300));
+    monitor.apply_pushed_load(&w, 1, &rank_push(2, 4), at(1400));
+    monitor.flush_pushed();
+    assert_eq!(w.max_running_requests(), Some(8));
+}
+
+#[tokio::test]
+async fn rank_width_a_conflicting_shrink_does_not_retire_the_survivor() {
+    let (monitor, w) = rank_monitor("grpc://provisional-shrink:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    let mut full = poll_with_slots(&[(0, 1000), (1, 1000)], 2, 8);
+    full.dp_rank_count_unverified = true;
+    polled_at(&monitor, &w, t, full);
+    let mut row = pushed(1);
+    row.snapshot.max_running_requests = 4;
+    monitor.apply_pushed_load(&w, 0, &row, at(1010));
+    polled_between(
         &monitor,
         &w,
-        at(1200),
-        poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4),
+        (at(1000), at(1005)),
+        poll_with_slots(&[(0, 0)], 1, 0),
     );
-    let mut partial = poll_with_slots(&[(0, 1000)], 2, 4);
-    partial.loads[0].num_running_reqs = 1;
-    polled_at(&monitor, &w, at(2200), partial);
-    let mut old = rank_push(2, 4);
-    old.age = Duration::from_millis(2200);
-    monitor.apply_pushed_load(&w, 0, &old, at(2300));
+    monitor.apply_pushed_load(&w, 1, &row, at(1100));
     monitor.flush_pushed();
-    assert_eq!(
-        published_report(&monitor, w.url()).sampled_at,
-        Some(at(2200))
-    );
+    assert_eq!(w.max_running_requests(), Some(8));
+}
+
+#[tokio::test]
+async fn rank_width_a_polled_placeholder_supplies_only_handshake_capacity() {
+    let (monitor, w) = rank_monitor("grpc://polled-handshake:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    monitor.apply_pushed_load(&w, 0, &rank_push(1, 4), t);
+    let mut poll = poll_with_slots(&[(0, 1000)], 1, 4);
+    poll.loads[0].is_placeholder = true;
+    polled_at(&monitor, &w, at(500), poll);
+    monitor.apply_pushed_load(&w, 0, &rank_push(1, 4), at(620));
+    monitor.flush_pushed();
+    let report = published_report(&monitor, w.url());
+    let row = &report.loads[0];
+    assert_eq!(row.kept_used_tokens_age_ms, None);
+    assert_eq!(row.kept_total_tokens_age_ms, Some(100));
 }

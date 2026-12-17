@@ -1741,7 +1741,8 @@ async fn rank_width_a_complete_reply_ends_fallback_after_lag_stalls() {
 
 #[tokio::test(start_paused = true)]
 async fn rank_width_a_partial_poll_preserves_a_complete_queued_window() {
-    let (monitor, w) = rank_monitor("grpc://queued-window:9000");
+    let (mut monitor, w) = rank_monitor("grpc://queued-window:9000");
+    Arc::get_mut(&mut monitor).unwrap().default_interval = Duration::from_secs(1);
     let t = Instant::now();
     let at = |ms| t + Duration::from_millis(ms);
     let mut full = poll_with_slots(&[(0, 1000), (1, 1000)], 2, 8);
@@ -1752,9 +1753,10 @@ async fn rank_width_a_partial_poll_preserves_a_complete_queued_window() {
     live.snapshot.max_running_requests = 4;
     monitor.apply_pushed_load(&w, 0, &live, at(1030));
     polled_between(&monitor, &w, (at(1000), at(1040)), partial.clone());
-    for rank in [0, 1] {
-        monitor.apply_pushed_load(&w, rank, &live, at(1995));
-    }
+    monitor.apply_pushed_load(&w, 0, &live, at(1995));
+    let mut lagging = live.clone();
+    lagging.age = Duration::from_millis(980);
+    monitor.apply_pushed_load(&w, 1, &lagging, at(1995));
     assert_eq!(
         monitor.poll_mode_for(&w, at(2000), Duration::from_secs(1)),
         PollMode::Fallback
@@ -2064,4 +2066,49 @@ async fn rank_width_an_expired_peer_cannot_supply_a_queued_limit() {
     };
     assert!(monitor.publish_polled(run, w.model_id(), std::slice::from_ref(&w), vec![answer]));
     assert_eq!(w.max_running_requests(), before);
+}
+
+#[tokio::test(start_paused = true)]
+async fn rank_width_a_narrower_advertisement_cannot_lend_extra_slots() {
+    let (monitor, w) = rank_monitor("grpc://extra-slots:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    let live = rank_push(2, 4);
+    for rank in [0, 1] {
+        monitor.apply_pushed_load(&w, rank, &live, at(100));
+    }
+    monitor.flush_pushed();
+    monitor.apply_pushed_load(&w, 1, &live, at(1900));
+    monitor.flush_pushed();
+    monitor.apply_pushed_load(&w, 0, &rank_push(1, 16), at(1995));
+    polled_between(
+        &monitor,
+        &w,
+        (at(2000), at(2005)),
+        poll_response(&[(0, 0)], 2, true),
+    );
+    assert_eq!(w.max_running_requests(), Some(8));
+}
+
+#[tokio::test(start_paused = true)]
+async fn rank_width_a_returning_rank_cannot_rewind_its_timing_floor() {
+    let (monitor, w) = rank_monitor("grpc://returning-timing:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    monitor.apply_pushed_load(&w, 0, &rank_push(1, 4), at(100));
+    monitor.flush_pushed();
+    polled_at(&monitor, &w, at(3000), poll_with_slots(&[(0, 1000)], 1, 4));
+    let mut late = rank_push(2, 4);
+    late.age = Duration::from_millis(1080);
+    monitor.apply_pushed_load(&w, 0, &late, at(3100));
+    monitor.flush_pushed();
+    polled_at(&monitor, &w, at(4000), poll_response(&[(1, 1000)], 1, true));
+    let mut older = rank_push(1, 4);
+    older.age = Duration::from_millis(3080);
+    monitor.apply_pushed_load(&w, 0, &older, at(4100));
+    monitor.flush_pushed();
+    assert_eq!(
+        monitor.poll_mode_for(&w, at(5000), Duration::from_secs(1)),
+        PollMode::Fallback
+    );
 }

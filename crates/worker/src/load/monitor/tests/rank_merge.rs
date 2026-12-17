@@ -1814,3 +1814,29 @@ async fn rank_width_a_new_policy_cannot_reuse_delayed_progress() {
         PollMode::Fallback
     );
 }
+
+#[tokio::test]
+async fn rank_width_a_stale_shrink_leaves_a_rank_to_confirm() {
+    let generation = Arc::new(AtomicUsize::new(1));
+    let (monitor, w) = counting_monitor(Arc::default(), generation.clone());
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    versioned_poll(
+        &monitor,
+        &w,
+        t,
+        poll_with_slots(&[(0, 1000), (1, 1000)], 2, 8),
+    );
+    for rank in [0, 1] {
+        monitor.apply_pushed_load(&w, rank, &rank_push(2, 8), at(100));
+    }
+    monitor.flush_pushed();
+    generation.store(2, Ordering::Relaxed);
+    versioned_poll(&monitor, &w, at(2000), poll_with_slots(&[(0, 1000)], 1, 4));
+    monitor.apply_pushed_load(&w, 0, &pushed(1), at(2100));
+    monitor.flush_pushed();
+    assert_eq!(
+        monitor.poll_mode_for(&w, at(2200), Duration::from_secs(1)),
+        PollMode::Fallback
+    );
+}
