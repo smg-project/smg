@@ -1886,6 +1886,12 @@ fn prefill_frontier_and_retained_match_pareto_oracle_under_arbitrary_orders_and_
             oracle_ab.as_slice(),
             "trial {trial} RetainedPrefills::merge_sorted"
         );
+        let mut vec_in_place = oracle_a.clone();
+        merge_sorted_into_vec(&mut vec_in_place, pf_b.slice());
+        assert_eq!(
+            vec_in_place, oracle_ab,
+            "trial {trial} merge_sorted_into_vec"
+        );
 
         // Chronological append onto an already-spilled RetainedPrefills.
         let base_s = combined.iter().map(|&(s, _)| s).max().unwrap_or(1_000_000) + 10_000;

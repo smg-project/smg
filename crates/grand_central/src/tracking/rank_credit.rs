@@ -428,6 +428,81 @@ fn record_sorted_vec(entries: &mut Vec<(u64, u32)>, start: u64, raw_dur: u32) {
     }
 }
 
+/// Merge sorted Pareto frontier `extra` into sorted Pareto `vec` in place in
+/// O(|vec| + |extra|) time with zero temporary allocations and zero growth
+/// whenever the final merged frontier fits in `vec.capacity()`.
+fn merge_sorted_into_vec(vec: &mut Vec<(u64, u32)>, extra: &[(u64, u32)]) {
+    if extra.is_empty() {
+        return;
+    }
+    if vec.is_empty() {
+        vec.extend_from_slice(extra);
+        return;
+    }
+    if extra[0].0 >= vec[vec.len() - 1].0 {
+        for &(s, d) in extra {
+            push_monotonic_vec(vec, s, d);
+        }
+        return;
+    }
+    // Step 1: drop every entry in `vec` dominated by any entry in `extra` in
+    // one O(|vec| + |extra|) pass. Because `extra` has strictly ascending
+    // `start` and strictly decreasing `end`, the first `extra[j]` with
+    // `start >= v.0` has the largest `end` among all entries at or after `v.0`.
+    let mut j = 0usize;
+    vec.retain(|&v| {
+        while j < extra.len() && extra[j].0 < v.0 {
+            j += 1;
+        }
+        j == extra.len() || prefill_end(extra[j]) < prefill_end(v)
+    });
+    if vec.is_empty() {
+        vec.extend_from_slice(extra);
+        return;
+    }
+    // Step 2: every remaining entry in `vec` belongs in the final frontier.
+    // Count how many entries in `extra` are not dominated by surviving `vec`
+    // entries so we resize to the exact final length once (never reallocating
+    // when the final merged frontier fits in `vec.capacity()`).
+    let mut extra_surviving = 0usize;
+    let mut vi = 0usize;
+    for &e in extra {
+        while vi < vec.len() && vec[vi].0 < e.0 {
+            vi += 1;
+        }
+        if vi == vec.len() || prefill_end(vec[vi]) < prefill_end(e) {
+            extra_surviving += 1;
+        }
+    }
+    if extra_surviving == 0 {
+        return;
+    }
+    let old_len = vec.len();
+    let new_len = old_len + extra_surviving;
+    vec.resize(new_len, (0, 0));
+    // Step 3: backward two-pointer merge into `vec[..new_len]`. Shifting
+    // surviving `vec` entries with `start > e.0` right first ensures `vec[..i]`
+    // holds untouched surviving `vec` entries with `start <= e.0` while
+    // `vec[w..new_len]` holds the already-merged frontier with `start > e.0`.
+    let mut w = new_len;
+    let mut i = old_len;
+    for &e in extra.iter().rev() {
+        while i > 0 && vec[i - 1].0 > e.0 {
+            i -= 1;
+            w -= 1;
+            vec[w] = vec[i];
+        }
+        let dominated = (i > 0 && vec[i - 1].0 == e.0)
+            || (w < new_len && prefill_end(vec[w]) >= prefill_end(e));
+        if dominated {
+            continue;
+        }
+        w -= 1;
+        vec[w] = e;
+    }
+    debug_assert_eq!(w, i);
+}
+
 /// Linear two-pointer merge of two sorted Pareto frontier slices into a fresh
 /// [`PrefillFrontier`], staying inline (zero heap allocations) whenever the
 /// merged frontier holds at most [`INLINE_FRONTIER_CAP`] entries.
@@ -592,6 +667,10 @@ impl PrefillFrontier {
             *self = Self::from_slice(other);
             return;
         }
+        if let Some(vec) = self.spill.as_mut() {
+            merge_sorted_into_vec(vec, other);
+            return;
+        }
         if self.slice().last().is_some_and(|&(s, _)| other[0].0 >= s) {
             for &(s, d) in other {
                 self.push_monotonic(s, d);
@@ -703,27 +782,7 @@ impl RetainedPrefills {
                     *self = Self::Many(Box::new(merged.into_vec()));
                 }
             }
-            Self::Many(vec) => {
-                if vec.is_empty() {
-                    vec.extend_from_slice(extra);
-                    return;
-                }
-                if extra[0].0 >= vec[vec.len() - 1].0 {
-                    for &(s, d) in extra {
-                        push_monotonic_vec(vec, s, d);
-                    }
-                    return;
-                }
-                if extra.len() <= INLINE_FRONTIER_CAP {
-                    for &(s, d) in extra {
-                        record_sorted_vec(vec, s, d);
-                    }
-                    return;
-                }
-                let merged = merge_sorted_frontiers(vec, extra);
-                vec.clear();
-                vec.extend_from_slice(merged.slice());
-            }
+            Self::Many(vec) => merge_sorted_into_vec(vec, extra),
         }
     }
 }

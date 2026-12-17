@@ -594,6 +594,92 @@ fn a_second_report_release_after_8192_surviving_windows_allocates_nothing() {
     }
 }
 
+/// Merging an out-of-order batch whose first window would transiently exceed a
+/// full retained `Vec`'s capacity before a later window in the same batch pops
+/// the old entries (`[(1010, 120), (1020, 105)]` + `[(1000, 140), (1030, 105)]`)
+/// must compact dominated entries first and neither allocate nor free.
+#[test]
+fn merging_out_of_order_batch_into_full_two_entry_frontier_allocates_nothing() {
+    let engine = engine_of("least_load");
+    let mut view = fleet(2);
+    for row in &mut view {
+        row.health.healthy = true;
+        row.role = smg_grand_central::engine::Role::Single;
+        row.in_flight = 0;
+        row.load = Some({
+            let mut load = LoadRow::default();
+            load.running = 3;
+            load.queued = 0;
+            load.kv_usage_permille = 100;
+            load.live_rate = 2_000;
+            load.report_age_ms = 5;
+            load.source = SignalSource::Events;
+            load
+        });
+        row.load_sampled_at_micros = 990_000;
+    }
+    let cx = Constraints::default();
+    let mut scratch = Scratch::new();
+    let pool = pool(2);
+    assert!(engine
+        .decide(&facts(1), &pool, &view, &cx, &mut scratch)
+        .pick()
+        .is_some());
+
+    let mut target = Target::default();
+    target.position = view[0].position;
+    target.id = view[0].id;
+    target.dp_rank = view[0].dp_rank;
+
+    // Report 1: build an exact-capacity 2-entry retained `Many` Vec:
+    // (1_010_000, 120_000) [4_096 tokens] and (1_020_000, 105_000) [1_024 tokens].
+    for (issued_micros, tokens) in [(1_010_000u64, 4_096u32), (1_020_000, 1_024)] {
+        let mut lease = Lease::default();
+        lease.issued_micros = issued_micros;
+        lease.tokens = tokens;
+        engine.on_dispatched(&lease, &target, Side::Single, 0);
+    }
+    for row in &mut view {
+        row.load_sampled_at_micros = 1_025_000;
+    }
+    let mut first_release = facts(2);
+    first_release.now_micros = 1_026_000;
+    assert!(engine
+        .decide(&first_release, &pool, &view, &cx, &mut scratch)
+        .pick()
+        .is_some());
+
+    // Report 2: merge [(1_000_000, 140_000) (8_192 tokens), (1_030_000, 105_000) (1_024 tokens)].
+    // The first entry alone does not dominate either retained entry, while the
+    // second dominates both; final size is 2, fitting inside existing capacity 2.
+    for (issued_micros, tokens) in [(1_000_000u64, 8_192u32), (1_030_000, 1_024)] {
+        let mut lease = Lease::default();
+        lease.issued_micros = issued_micros;
+        lease.tokens = tokens;
+        engine.on_dispatched(&lease, &target, Side::Single, 0);
+    }
+    for row in &mut view {
+        row.load_sampled_at_micros = 1_035_000;
+    }
+    let mut second_release = facts(3);
+    second_release.now_micros = 1_036_000;
+    let frees_before = frees();
+    let (decision, allocations) =
+        allocations_during(|| engine.decide(&second_release, &pool, &view, &cx, &mut scratch));
+    let freed = frees() - frees_before;
+    let pick = decision.pick().expect("the second release routes");
+    assert_eq!(
+        pick.targets.first().map(|t| t.position),
+        Some(1),
+        "worker 0 must remain penalized by the merged frontier"
+    );
+    assert_eq!(
+        (allocations, freed),
+        (0, 0),
+        "merging out-of-order batch whose final size fits capacity 2 must neither allocate nor free"
+    );
+}
+
 #[test]
 fn a_pair_decision_under_a_table_allocates_nothing_after_the_first() {
     let engine = PolicySpec::pair_presets("least_load", "least_load")
