@@ -50,22 +50,22 @@ pub(crate) fn responses_for_upstream(
     body
 }
 
-/// The profile a body goes out under: the requested model's, or, where that
-/// name selects none, the profile of the model `served` names under it (the
-/// worker registry's resolution, asked only then). An alias that only a worker's model
-/// card declares is not in the profile registry
-/// ([`ProviderProfile::register_model_aliases`]), so `fast` naming
-/// `deepseek-v4-pro` would otherwise reach a DeepSeek upstream under the
-/// generic profile, with its effort aliases unread.
+/// The profile a body goes out under: that of the model the worker registry
+/// says the requested name serves, where that model selects a profile, else
+/// the requested name's own. An alias that only a worker's model card declares
+/// is not in the profile registry ([`ProviderProfile::register_model_aliases`]),
+/// so `fast` or `gpt-4o` naming `deepseek-v4-pro` would otherwise reach a
+/// DeepSeek upstream under another profile, with its effort aliases unread. A
+/// vendor-named alias of a model whose own name selects none keeps the alias's
+/// profile.
 fn upstream_profile(
     requested: &str,
     served: impl FnOnce(&str) -> Option<Arc<str>>,
 ) -> ProviderProfile {
-    let profile = ProviderProfile::for_model(requested);
-    if profile != ProviderProfile::Generic {
-        return profile;
-    }
-    served(requested).map_or(profile, |served| ProviderProfile::for_model(&served))
+    served(requested)
+        .map(|served| ProviderProfile::for_model(&served))
+        .filter(|profile| *profile != ProviderProfile::Generic)
+        .unwrap_or_else(|| ProviderProfile::for_model(requested))
 }
 
 /// Rewrite the `model` field of an outbound request body.

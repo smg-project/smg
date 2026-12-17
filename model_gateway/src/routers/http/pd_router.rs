@@ -6559,10 +6559,12 @@ mod tests {
     }
 
     /// A Responses request under a name that only the workers' model card
-    /// declares reaches both sides with DeepSeek's effort alias read as the
-    /// level its server knows, as under the model's own name.
+    /// declares, whatever vendor the name suggests, reaches both sides under
+    /// the served model with DeepSeek's effort alias read as the level its
+    /// server knows.
     #[tokio::test]
     async fn responses_under_a_card_alias_send_deepseek_effort_levels() {
+        const DEEPSEEK: &str = "deepseek-ai/DeepSeek-V4.1-Flash-1214";
         let (prefill_url, prefill_seen) = spawn_recording_stub("{}").await;
         let (decode_url, decode_seen) = spawn_recording_stub("{}").await;
         let router = create_test_pd_router();
@@ -6572,33 +6574,41 @@ mod tests {
         ] {
             let worker = BasicWorkerBuilder::new(url)
                 .worker_type(worker_type)
-                .model(ModelCard::new("deepseek-ai/DeepSeek-V4.1-Flash-1214").with_alias("fast"))
+                .model(
+                    ModelCard::new(DEEPSEEK)
+                        .with_alias("fast")
+                        .with_alias("gpt-4o"),
+                )
                 .build();
             worker.set_status(openai_protocol::worker::WorkerStatus::Ready);
             router.worker_registry.register(Arc::new(worker)).unwrap();
         }
         let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
 
-        let responses: ResponsesRequest = serde_json::from_value(json!({
-            "model": "fast",
-            "input": "hi",
-            "reasoning": { "effort": "ultra" },
-        }))
-        .expect("valid responses request");
-        let response = router
-            .route_responses(None, &tenant, responses, "fast")
-            .await;
-        assert_eq!(response.status(), StatusCode::OK);
+        for alias in ["fast", "gpt-4o"] {
+            let responses: ResponsesRequest = serde_json::from_value(json!({
+                "model": alias,
+                "input": "hi",
+                "reasoning": { "effort": "ultra" },
+            }))
+            .expect("valid responses request");
+            let response = router
+                .route_responses(None, &tenant, responses, alias)
+                .await;
+            assert_eq!(response.status(), StatusCode::OK, "{alias}");
 
-        for seen in [&prefill_seen, &decode_seen] {
-            let seen = seen
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let [(path, body)] = seen.as_slice() else {
-                panic!("one request per side, got {}", seen.len());
-            };
-            assert_eq!(path, "/v1/responses");
-            assert_eq!(body["reasoning"]["effort"], "max", "{path}");
+            for seen in [&prefill_seen, &decode_seen] {
+                let mut seen = seen
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let [(path, body)] = seen.as_slice() else {
+                    panic!("{alias}: one request per side, got {}", seen.len());
+                };
+                assert_eq!(path, "/v1/responses", "{alias}");
+                assert_eq!(body["model"], DEEPSEEK, "{alias}");
+                assert_eq!(body["reasoning"]["effort"], "max", "{alias}");
+                seen.clear();
+            }
         }
     }
 

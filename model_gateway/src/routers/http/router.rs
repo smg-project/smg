@@ -11886,11 +11886,12 @@ mod tests {
 
     /// DeepSeek's effort aliases go out as the levels its server reads, on the
     /// Chat and Responses routes alike, also under a name that only the
-    /// worker's model card declares: the profile registry knows no such alias,
-    /// so the name is read as the model it serves. Another vendor's model keeps
-    /// the effort as sent.
+    /// worker's model card declares, whatever vendor that name suggests: the
+    /// profile registry knows no such alias, so the name is read as the model
+    /// it serves. Another vendor's model keeps the effort as sent.
     #[tokio::test]
     async fn deepseek_effort_aliases_go_out_as_levels_under_card_aliases() {
+        const DEEPSEEK: &str = "deepseek-ai/DeepSeek-V4.1-Flash-1214";
         let captured = Arc::new(parking_lot::Mutex::new(None::<Value>));
         let respond = |seen: Arc<parking_lot::Mutex<Option<Value>>>| {
             move |Json(payload): Json<Value>| {
@@ -11929,15 +11930,19 @@ mod tests {
             .worker_type(WorkerType::Regular)
             .health_config(no_health_check())
             .models(vec![
-                ModelCard::new("deepseek-ai/DeepSeek-V4.1-Flash-1214").with_alias("fast")
+                ModelCard::new(DEEPSEEK)
+                    .with_alias("fast")
+                    .with_alias("gpt-4o"),
+                ModelCard::new("gpt-5.4"),
             ])
             .build();
         let router = streaming_router(least_load_policy(), 1024 * 1024, vec![worker]);
         let tenant = TenantRequestMeta::new(TenantKey::new("test-effort"));
-        for (model, expected) in [
-            ("deepseek-ai/DeepSeek-V4.1-Flash-1214", "max"),
-            ("fast", "max"),
-            ("gpt-5.4", "ultra"),
+        for (model, served, expected) in [
+            (DEEPSEEK, DEEPSEEK, "max"),
+            ("fast", DEEPSEEK, "max"),
+            ("gpt-4o", DEEPSEEK, "max"),
+            ("gpt-5.4", "gpt-5.4", "ultra"),
         ] {
             let req: ResponsesRequest = serde_json::from_value(serde_json::json!({
                 "model": model,
@@ -11961,11 +11966,10 @@ mod tests {
                 "reasoning_effort": "ultra"
             }))
             .unwrap();
-            let resp = router
-                .route_chat(None, &tenant, Arc::new(req), UNKNOWN_MODEL_ID)
-                .await;
+            let resp = router.route_chat(None, &tenant, Arc::new(req), model).await;
             assert_eq!(resp.status(), StatusCode::OK, "chat {model}");
             let forwarded = captured.lock().take().expect("forwarded chat body");
+            assert_eq!(forwarded["model"], served, "chat {model}");
             assert_eq!(forwarded["reasoning_effort"], expected, "chat {model}");
         }
     }
