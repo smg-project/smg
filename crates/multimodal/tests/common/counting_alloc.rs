@@ -44,22 +44,18 @@ pub fn process_peak_bytes() -> usize {
 }
 
 thread_local! {
-    /// What the calling thread alone has allocated so far: its calls, its bytes and its
-    /// calls of [`LARGE`] bytes or more. The counters above take every thread of the
-    /// process, the test harness and the tests that start and end beside a measured
-    /// one among them; a window that pins an exact count of work done on its own
-    /// thread reads this.
+    /// The calling thread's own calls, bytes and calls of [`LARGE`] bytes or more. The
+    /// process-wide counters above count every thread, so a window pinning an exact count of its
+    /// own work reads this.
     pub static OWN: Cell<[usize; 3]> = const { Cell::new([0; 3]) };
 
-    /// The buffers of [`LARGE`] bytes or more the calling thread holds now, and the most
-    /// it has held at once since a window set the second to the first. A buffer counts
-    /// on the thread that takes it and on the one that lets it go, so a window reads a
-    /// path that runs on its own thread.
+    /// The buffers of [`LARGE`] bytes or more the calling thread holds now, and the most at once
+    /// since a window set the second to the first. Counted on the thread that takes a buffer
+    /// and on the one that lets it go.
     pub static HELD: Cell<[usize; 2]> = const { Cell::new([0; 2]) };
 
-    /// The bytes of the buffers of [`LARGE`] bytes or more the calling thread holds now,
-    /// and the most it has held at once since a window set the second to the first;
-    /// counted as [`HELD`] counts its buffers.
+    /// The bytes of the buffers [`HELD`] counts: held now, and the most at once since a window
+    /// set the second to the first.
     pub static HELD_BYTES: Cell<[usize; 2]> = const { Cell::new([0; 2]) };
 
     /// The one request size the calling thread's allocations are refused at while a
