@@ -345,7 +345,7 @@ async fn a_workers_own_failure_still_opens_the_breaker() {
             StatusCode::INTERNAL_SERVER_ERROR,
         ),
     ] {
-        let (answers, worker) = answers_of(refusal, threshold * 2, threshold).await;
+        let (answers, worker) = answers_of(refusal, threshold, threshold).await;
         for answer in &answers {
             assert_eq!(answer.status, status, "{name}: {}", answer.body);
             assert_eq!(

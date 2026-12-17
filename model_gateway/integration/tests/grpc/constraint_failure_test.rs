@@ -123,9 +123,10 @@ impl Answer {
 }
 
 /// A router with one gRPC worker reporting the constraint failure at
-/// `report_at` and a retry budget of five; `requests` chat requests through
-/// it (streamed or not), in order; the calls the worker saw; the worker as
-/// the router sees it.
+/// `report_at`, a breaker that opens on the worker's first failure (so one
+/// wrong charge shows) and a retry budget of five; `requests` chat requests
+/// through it (streamed or not), in order; the calls the worker saw; the
+/// worker as the router sees it.
 #[expect(
     clippy::unwrap_used,
     clippy::expect_used,
