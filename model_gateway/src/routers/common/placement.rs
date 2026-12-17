@@ -3782,12 +3782,13 @@ fn with_pair_request<'e, R>(
             ring = ModelRing::of(engine, policies, model_id, encode.generation, &sides);
             // Every place of the encoder list is open and none is masked:
             // the engine's own maker says so.
-            let lists = EncodeLists::of(
+            let mut lists = EncodeLists::of(
                 lists,
                 encode.generation.lent(RoutingPool::GrpcEncode),
                 &encode.columns.facts,
                 &encode.columns.prefill_classes,
             );
+            lists.prepared_input = encode.columns.prepared_input;
             let lists = WorkerLists::Encode(lists);
             let mut request = place_request(model_id, lists, &inputs, &tried, wire, stated);
             request.encode = Some(encode.items);
