@@ -76,8 +76,8 @@ pub struct TokenizerRemovalRequest {
 /// `tokenizer_load_failed` without `Retry-After`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TokenizerLoadFailure {
-    /// Neither the worker labels (`tokenizer_path`, `model_path`, `model_id`) nor the router
-    /// flags (`--tokenizer-path`, `--model-path`) supply a nonempty source.
+    /// Neither the worker labels (`tokenizer_path`, `model_path`, `model_id`), the router
+    /// flags (`--tokenizer-path`, `--model-path`), nor a known `model_id` supply a nonempty source.
     NoSource,
     /// The registration workflow failed; its error, for the log.
     Failed(String),
@@ -91,7 +91,7 @@ impl TokenizerLoadFailure {
     pub fn reason(&self) -> &'static str {
         match self {
             Self::NoSource => {
-                "no tokenizer source in the worker's labels (tokenizer_path, model_path, model_id) or the router configuration"
+                "no tokenizer source in the worker's labels (tokenizer_path, model_path, model_id), the worker's model id, or the router configuration"
             }
             Self::Failed(_) => "the load failed; see the gateway log",
             Self::Removed => "the tokenizer was removed; register one again",

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use async_trait::async_trait;
 use llm_tokenizer::TokenizerRegistry;
-use smg_worker::{identity::basic::ConnectionMode, workflow::WorkerKind};
+use smg_worker::{identity::basic::ConnectionMode, workflow::WorkerKind, UNKNOWN_MODEL_ID};
 use tracing::{debug, info, warn};
 use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
 
@@ -90,6 +90,7 @@ pub(crate) async fn submit_tokenizer_job(
     chat_template: Option<String>,
 ) {
     let tokenizer_path: String = if let Some(source) = tokenizer_source(
+        model_id,
         labels,
         app_context.router_config.tokenizer_path.as_deref(),
         app_context.router_config.model_path.as_deref(),
@@ -103,7 +104,7 @@ pub(crate) async fn submit_tokenizer_job(
                 .tokenizer_load_failures
                 .record(model_id, TokenizerLoadFailure::NoSource);
         warn!(
-            "No tokenizer source for model {} (checked the worker's tokenizer_path, model_path and model_id labels and the router config){}",
+            "No tokenizer source for model {} (checked the worker's tokenizer_path, model_path and model_id labels, the router config, and the worker's model id){}",
             model_id,
             if recorded {
                 "; its requests answer 503 tokenizer_load_failed until a tokenizer is registered"
@@ -146,22 +147,26 @@ pub(crate) async fn submit_tokenizer_job(
     }
 }
 
-/// Some workers report only `model_id`. Use it after the worker's path labels and the router's
-/// `--tokenizer-path` and `--model-path`, ignoring empty values. If loading that ID fails,
-/// the gateway may fetch a gRPC worker's bundle. For ZMQ, the gateway must be able to load
-/// the fallback ID itself as a path or Hub ID.
+/// Some workers name their model only by `model_id` (in labels or `spec.models`). Use it after
+/// the worker's path labels and the router's `--tokenizer-path` and `--model-path`, ignoring
+/// empty values and `UNKNOWN_MODEL_ID`. If loading that ID fails, the gateway may fetch a gRPC
+/// worker's bundle. For ZMQ, the gateway must be able to load the fallback ID itself as a path
+/// or Hub ID.
 fn tokenizer_source<'a>(
+    model_id: &'a str,
     labels: &'a HashMap<String, String>,
     router_tokenizer_path: Option<&'a str>,
     router_model_path: Option<&'a str>,
 ) -> Option<&'a str> {
     let usable = |path: &&str| !path.is_empty();
     let label = |key: &str| labels.get(key).map(String::as_str).filter(usable);
+    let named = (!model_id.is_empty() && model_id != UNKNOWN_MODEL_ID).then_some(model_id);
     label("tokenizer_path")
         .or_else(|| label("model_path"))
         .or_else(|| router_tokenizer_path.filter(usable))
         .or_else(|| router_model_path.filter(usable))
         .or_else(|| label("model_id"))
+        .or(named)
 }
 
 #[cfg(test)]

@@ -591,6 +591,14 @@ async fn count_tokens_answers_load_failed_without_retry_after_for_a_worker_witho
         .await
         .expect("the step runs");
 
+    // The worker's model id triggers a fallback load, which fails here because
+    // workflow engines are unset; wait for that outcome before probing.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while ctx.tokenizer_load_failures.get("m").is_none() {
+        assert!(Instant::now() < deadline, "the tokenizer load did not fail");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
     let response = router
         .route_messages_count_tokens(None, &tenant_meta, count_request("m"), "m")
         .await;
