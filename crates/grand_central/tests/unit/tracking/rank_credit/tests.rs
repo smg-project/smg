@@ -55,7 +55,7 @@ impl RankCredit {
     /// Whether every lane's lock is held now: what a dispatch's record
     /// and a release wait for.
     pub(crate) fn lanes_held_for_test(&self) -> bool {
-        self.lanes.iter().all(|lane| lane.dispatches.is_locked())
+        (0..DISPATCH_LANES).all(|at| self.lane_dispatches(at).is_locked())
     }
 }
 
@@ -1738,4 +1738,27 @@ fn dispatches_past_the_folds_most_from_many_threads_leave_the_lanes_their_share(
         let counted = FOLDED + RANK_CREDIT_KEPT;
         assert_eq!(row.words_for_test(), (counted, counted, 0, 0));
     }
+}
+
+/// After the final provisional prefill reservation retires (`active == 0`), a
+/// subsequent membership removal must still reap the departed rank's cached
+/// buffer so repeated reserve/retire/remove cycles do not leak keys.
+#[test]
+fn forget_reaps_provisional_buckets_after_final_retirement() {
+    use crate::tracking::lease::Membership;
+
+    let credits = Credits::default();
+    let w = WorkerId(77);
+    credits.reserve_prefill((w, 0), 1, 1_000_000, 100_000, 200_000, || true);
+    assert_eq!(credits.provisional_key_count_for_test(), 1);
+    credits.retire_prefill((w, 0), 1, 200_000);
+    // Warm empty buffer stays until worker leaves...
+    assert_eq!(credits.provisional_key_count_for_test(), 1);
+    // ...and is reaped on membership removal even though active count is zero.
+    credits.membership(&Membership::Removed(w));
+    assert_eq!(
+        credits.provisional_key_count_for_test(),
+        0,
+        "membership removal must reap cached provisional buffers even when active == 0"
+    );
 }

@@ -1703,4 +1703,67 @@ fn a_prefill_window_retires_provisional_on_release_and_clamps_wire_dispatch_skew
         0,
         "out-of-pick dispatch must immediately retire target 0's provisional prefill"
     );
+
+    // 4. Completing an absent side (`Side::Single` or `Side::Encode`) on a
+    // paired lease must NOT retire the pair's pending prefill reservation;
+    // only `Side::Prefill` retires it.
+    let mut paired = lease(A, 4, t0);
+    paired.lease.generation = 1;
+    paired.lease.issued_micros = now_us;
+    paired.lease.tokens = 8_192;
+    paired.target = w0;
+    let mut pair_targets = Targets::new();
+    pair_targets.push(Target {
+        id: w0,
+        dp_rank: 0,
+        pair: Some(Pair {
+            decode_id: w1,
+            decode_dp_rank: 0,
+            ..Pair::default()
+        }),
+        ..Target::default()
+    });
+    paired.picked = PickRecord::of(&pair_targets);
+    let decode = DecodeSide {
+        target: w1,
+        target_index: 0,
+        picked: PickRecord::of_decodes(&pair_targets),
+        session: Session::NONE,
+        session_verdict: SessionVerdict::None,
+        state: LeaseState::ISSUED,
+        tokens: 8_192,
+        untold: false,
+    };
+    store.issue_pair(paired, decode).expect("paired lease");
+    store.with_snapshot(|world| {
+        world
+            .spec()
+            .engine()
+            .prefill_reserved((w0, 0), 4, now_us, 8_192, 0, || true);
+    });
+    assert!(
+        prefill_done(w0) > now_us,
+        "paired provisional prefill should be visible before absent-side completions"
+    );
+    for absent in [proto::Side::Single, proto::Side::Encode] {
+        let frame = proto::Completed {
+            side: absent.into(),
+            ..a_completed(4, w0)
+        };
+        completed(&store, &hand, &frame).expect("absent-side completion on pair");
+        assert!(
+            prefill_done(w0) > now_us,
+            "absent-side completion ({absent:?}) must not retire paired prefill reservation"
+        );
+    }
+    let prefill_done_frame = proto::Completed {
+        side: proto::Side::Prefill.into(),
+        ..a_completed(4, w0)
+    };
+    completed(&store, &hand, &prefill_done_frame).expect("prefill completion on pair");
+    assert_eq!(
+        prefill_done(w0),
+        0,
+        "Prefill completion on pair must retire its provisional prefill reservation"
+    );
 }

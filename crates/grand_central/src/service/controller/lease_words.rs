@@ -167,8 +167,8 @@ fn tell(world: &StoreSnapshot, found: &Sides, said: Said, listed: &impl Fn(Worke
     let _out = outs.then(|| OutWord(world, found, said));
     let _ends = (booked || trues).then(|| PairEnds(world, found, said));
     let retires_prefill = match said {
-        Said::Dispatched(dispatch, _) => dispatch.side != Side::Decode,
-        Said::Completed(outcome) => outcome.side != Side::Decode,
+        Said::Dispatched(dispatch, _) => dispatch.side == Side::Prefill,
+        Said::Completed(outcome) => outcome.side == Side::Prefill,
         Said::Released(side, _) => matches!(side, None | Some(Side::Prefill)),
     };
     let _retire = (retires_prefill && !found.record.untold)

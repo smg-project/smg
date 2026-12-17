@@ -5,7 +5,7 @@
 use std::{
     cell::Cell,
     collections::VecDeque,
-    sync::atomic::{AtomicI64, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 
 use parking_lot::{Mutex, MutexGuard};
@@ -66,7 +66,8 @@ pub(crate) struct RankCredit {
     folded: AtomicU32,
     /// The row's oldest dispatches past its bound.
     folds: Mutex<Folds>,
-    lanes: [DispatchLane; DISPATCH_LANES],
+    lanes: [DispatchLane; DISPATCH_LANES - 1],
+    last_lane: LastLane,
 }
 
 /// One dispatch's size: the tokens its lease stated or, where it stated none, an estimate. The
@@ -223,10 +224,8 @@ impl Dispatches {
 
 /// One lane of a row's dispatches, on a cache line of its own, so its traffic never invalidates
 /// another lane. The row's head has no word to spare, so the lane's spare 24 bytes (`ended`)
-/// hold: in the first three lanes, the row's ended sends ([`Ended`]), what its far bound let go
-/// ([`RankCredit::gone`]), and its mark (`RankCredit::copied`); in lanes 3..7, cold retained
-/// prefill windows (`PrefillFrontier`) read and written only under `folds` on release, fold,
-/// skewed-clock, and reload-copy paths (never on hot dispatches). A send and an end read the mark
+/// hold, in the first three lanes only: the row's ended sends ([`Ended`]), what its far bound let
+/// go ([`RankCredit::gone`]), and its mark (`RankCredit::copied`). A send and an end read the mark
 /// only where a copy took the row's tally (`Credits::copy_told`).
 #[derive(Debug, Default)]
 #[repr(align(64))]
@@ -236,6 +235,23 @@ struct DispatchLane {
 }
 
 const _: () = assert!(size_of::<DispatchLane>() == 64);
+
+/// Final dispatch lane (index `DISPATCH_LANES - 1`), also on its own 64-byte
+/// cache line. Its spare 24 bytes hold a lazily allocated unbounded
+/// [`PrefillFrontier`] behind its own lock (and a fast-path presence flag) so
+/// cold release/fold/skewed-clock/reload paths preserve every active
+/// non-dominated `(start, raw_dur)` pair without taking [`RankCredit::folds`],
+/// without growing [`Folds`] past 72 bytes or [`RankCredit`] past 640 bytes,
+/// and without allocating on rows that never retain a prefill window.
+#[derive(Debug, Default)]
+#[repr(align(64))]
+struct LastLane {
+    dispatches: Mutex<Dispatches>,
+    retained_prefills: Mutex<Option<Box<PrefillFrontier>>>,
+    has_retained: AtomicBool,
+}
+
+const _: () = assert!(size_of::<LastLane>() == 64);
 
 /// A row's ended sends: the requests and tokens of the sends that ended while the row held them,
 /// and `since`, the instant they count behind (`RankCredit::send_ended`). Only an admission's
@@ -360,27 +376,26 @@ impl Fold {
 ///   without moving its instant: one per entry past the bound, as far as the folds have room.
 /// - So the second fold holds no dispatch dated before the first one's newest, and is never
 ///   dated ahead of it.
-/// Inline Pareto frontier of non-dominated `(start_micros, raw_dur_micros)`
+/// Unbounded Pareto frontier of non-dominated `(start_micros, raw_dur_micros)`
 /// prefill windows whose dispatches already left the lanes (via load-report
 /// release or folding), arrived with a clamped start instant, or were booked
-/// directly in tests. Stored in the unused `lanes[3..7].ended` spare words
-/// under [`RankCredit::folds`] off the hot dispatch path so [`Folds`] stays
-/// 72 bytes, [`RankCredit`] stays 640 bytes, and reload copies evaluate each
-/// send's own `(start, raw_dur)` pair under the destination `sent_ttl_ms`
-/// without hot-path cross-lane cache-line invalidation.
-#[derive(Clone, Copy, Debug, Default)]
+/// directly in tests. Stored behind a lazily allocated `Option<Box<_>>` in
+/// [`LastLane`] off the hot dispatch path so [`Folds`] stays 72 bytes,
+/// [`RankCredit`] stays 640 bytes, non-prefill rows allocate nothing, and
+/// reload copies evaluate every active non-dominated `(start, raw_dur)` pair
+/// under the destination `sent_ttl_ms` without eviction.
+#[derive(Clone, Debug, Default)]
 struct PrefillFrontier {
-    entries: [(u64, u32); 8],
-    len: u8,
+    entries: Vec<(u64, u32)>,
 }
 
 impl PrefillFrontier {
-    const fn is_empty(&self) -> bool {
-        self.len == 0
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
 
     fn slice(&self) -> &[(u64, u32)] {
-        &self.entries[..usize::from(self.len)]
+        &self.entries
     }
 
     fn record(&mut self, start: u64, raw_dur: u32) {
@@ -388,50 +403,21 @@ impl PrefillFrontier {
             return;
         }
         let end = start.saturating_add(u64::from(raw_dur));
-        let n = usize::from(self.len);
-        for &(s, d) in &self.entries[..n] {
-            if s >= start && s.saturating_add(u64::from(d)) >= end {
-                return;
-            }
+        if self
+            .entries
+            .iter()
+            .any(|&(s, d)| s >= start && s.saturating_add(u64::from(d)) >= end)
+        {
+            return;
         }
-        let mut write = 0usize;
-        for i in 0..n {
-            let (s, d) = self.entries[i];
-            if s <= start && s.saturating_add(u64::from(d)) <= end {
-                continue;
-            }
-            self.entries[write] = (s, d);
-            write += 1;
-        }
-        if write < self.entries.len() {
-            self.entries[write] = (start, raw_dur);
-            self.len = (write + 1) as u8;
-        } else {
-            let mut drop_idx = 0usize;
-            let mut min_end = u64::MAX;
-            for (idx, &(s, d)) in self.entries.iter().enumerate() {
-                let e = s.saturating_add(u64::from(d));
-                if e < min_end {
-                    min_end = e;
-                    drop_idx = idx;
-                }
-            }
-            self.entries[drop_idx] = (start, raw_dur);
-            self.len = self.entries.len() as u8;
-        }
+        self.entries
+            .retain(|&(s, d)| !(s <= start && s.saturating_add(u64::from(d)) <= end));
+        self.entries.push((start, raw_dur));
     }
 
     fn prune_expired(&mut self, through_micros: u64) {
-        let n = usize::from(self.len);
-        let mut write = 0usize;
-        for i in 0..n {
-            let (s, d) = self.entries[i];
-            if s.saturating_add(u64::from(d)) > through_micros {
-                self.entries[write] = (s, d);
-                write += 1;
-            }
-        }
-        self.len = write as u8;
+        self.entries
+            .retain(|&(s, d)| s.saturating_add(u64::from(d)) > through_micros);
     }
 }
 
@@ -568,6 +554,7 @@ impl Default for RankCredit {
             folded: AtomicU32::new(0),
             folds: Mutex::default(),
             lanes: Default::default(),
+            last_lane: LastLane::default(),
         }
     }
 }
@@ -585,6 +572,15 @@ struct Unpriced(SendSize);
 struct HeldWord(u64);
 
 impl RankCredit {
+    #[inline(always)]
+    fn lane_dispatches(&self, at: usize) -> &Mutex<Dispatches> {
+        if at < DISPATCH_LANES - 1 {
+            &self.lanes[at].dispatches
+        } else {
+            &self.last_lane.dispatches
+        }
+    }
+
     /// One dispatch as the held word counts it.
     fn weight(tokens: u32) -> u64 {
         u64::from(tokens) << REQUEST_BITS | 1
@@ -689,16 +685,23 @@ impl RankCredit {
         let (lane_raw_dur, skewed_prefill) = match prefill {
             Some((prefill_at, raw_dur, _)) if prefill_at != 0 && raw_dur != 0 => {
                 let clamped = raw_dur.min(MAX_PREFILL_WINDOW_MICROS) as u32;
-                if prefill_at == at_micros {
-                    (clamped, None)
+                let end = prefill_at.saturating_add(u64::from(clamped));
+                if prefill_at <= at_micros && end > at_micros {
+                    // Normal dispatch or mild receipt-ceiling clamp: keep the
+                    // remaining window inline in the lane entry so the hot
+                    // dispatch path takes only its own lane lock.
+                    (end.saturating_sub(at_micros) as u32, None)
                 } else {
+                    // Pathological clock skew (window already ended before
+                    // `at_micros`, e.g. u32::MAX wire skew, or future start):
+                    // retain the exact pair on the cold frontier.
                     (0, Some((prefill_at, clamped)))
                 }
             }
             _ => (0, None),
         };
         let at = lane_of_this_thread();
-        let mut dispatches = self.lanes[at].dispatches.lock();
+        let mut dispatches = self.lane_dispatches(at).lock();
         dispatches.hold(at_micros, size, lane_raw_dur);
         // `SeqCst`, as the read is ([`Self::held_word`]): a load limit reads this word behind its
         // store of its table of senders, and a send reads that table behind this add: one side
@@ -838,11 +841,7 @@ impl RankCredit {
             }
         }
         if !folded_prefills.is_empty() {
-            let mut retained = self.read_retained_prefills(folds);
-            for &(start, raw_dur) in folded_prefills.slice() {
-                retained.record(start, raw_dur);
-            }
-            self.write_retained_prefills(folds, &retained);
+            self.merge_retained_prefills(&folded_prefills, None);
         }
         self.publish_folds(folds);
     }
@@ -987,7 +986,7 @@ impl RankCredit {
     /// one order of every hold of them. A record holds one lane's lock
     /// alone, so it waits on none of them for a second lane.
     fn lock_lanes(&self) -> [MutexGuard<'_, Dispatches>; DISPATCH_LANES] {
-        std::array::from_fn(|i| self.lanes[i].dispatches.lock())
+        std::array::from_fn(|i| self.lane_dispatches(i).lock())
     }
 
     /// The held requests and their tokens, stated or estimated, once the dispatches made at or
@@ -1104,52 +1103,59 @@ impl RankCredit {
         }
     }
 
-    /// Read the cold retained prefill frontier from the spare `lanes[3..7].ended`
-    /// words (2 `(start, raw_dur)` pairs per lane). Callers must hold `self.folds`.
-    fn read_retained_prefills(&self, _folds: &Folds) -> PrefillFrontier {
-        let mut out = PrefillFrontier::default();
-        for slot in 0..4 {
-            let room = &self.lanes[3 + slot].ended;
-            let start_a = room.since.load(Ordering::Relaxed);
-            let start_b = u64::from_ne_bytes(room.sends[0].load(Ordering::Relaxed).to_ne_bytes());
-            let durs = u64::from_ne_bytes(room.sends[1].load(Ordering::Relaxed).to_ne_bytes());
-            let dur_a = durs as u32;
-            let dur_b = (durs >> 32) as u32;
-            if start_a != 0 && dur_a != 0 {
-                out.entries[usize::from(out.len)] = (start_a, dur_a);
-                out.len += 1;
-            }
-            if start_b != 0 && dur_b != 0 {
-                out.entries[usize::from(out.len)] = (start_b, dur_b);
-                out.len += 1;
-            }
+    /// Clone the cold retained prefill frontier from `last_lane`. Lock order:
+    /// always acquired after lane locks and `self.folds` (never before).
+    fn read_retained_prefills(&self) -> PrefillFrontier {
+        if !self.last_lane.has_retained.load(Ordering::Acquire) {
+            return PrefillFrontier::default();
         }
-        out
+        self.last_lane
+            .retained_prefills
+            .lock()
+            .as_deref()
+            .cloned()
+            .unwrap_or_default()
     }
 
-    /// Write the cold retained prefill frontier into the spare `lanes[3..7].ended`
-    /// words. Callers must hold `self.folds`.
-    fn write_retained_prefills(&self, _folds: &mut Folds, frontier: &PrefillFrontier) {
-        let entries = frontier.slice();
-        for slot in 0..4 {
-            let (start_a, dur_a) = entries.get(slot * 2).copied().unwrap_or((0, 0));
-            let (start_b, dur_b) = entries.get(slot * 2 + 1).copied().unwrap_or((0, 0));
-            let durs = u64::from(dur_a) | (u64::from(dur_b) << 32);
-            let room = &self.lanes[3 + slot].ended;
-            room.since.store(start_a, Ordering::Relaxed);
-            room.sends[0].store(i64::from_ne_bytes(start_b.to_ne_bytes()), Ordering::Relaxed);
-            room.sends[1].store(i64::from_ne_bytes(durs.to_ne_bytes()), Ordering::Relaxed);
+    /// Prune expired retained windows (when `prune_through` is `Some`) and
+    /// merge `extra` into `last_lane.retained_prefills`, releasing the boxed
+    /// frontier when empty.
+    #[cold]
+    #[inline(never)]
+    fn merge_retained_prefills(&self, extra: &PrefillFrontier, prune_through: Option<u64>) {
+        if extra.is_empty()
+            && (prune_through.is_none() || !self.last_lane.has_retained.load(Ordering::Acquire))
+        {
+            return;
+        }
+        let mut guard = self.last_lane.retained_prefills.lock();
+        if let Some(through) = prune_through {
+            if let Some(frontier) = guard.as_mut() {
+                frontier.prune_expired(through);
+            }
+        }
+        if !extra.is_empty() {
+            let frontier = guard.get_or_insert_with(Box::default);
+            for &(start, raw_dur) in extra.slice() {
+                frontier.record(start, raw_dur);
+            }
+        }
+        if guard.as_ref().is_some_and(|frontier| frontier.is_empty()) {
+            *guard = None;
+            self.last_lane.has_retained.store(false, Ordering::Release);
+        } else if guard.is_some() {
+            self.last_lane.has_retained.store(true, Ordering::Release);
         }
     }
 
-    /// Record a single cold retained `(start, raw_dur)` pair under `self.folds`.
+    /// Record a single cold retained `(start, raw_dur)` pair.
     #[cold]
     #[inline(never)]
     fn retain_prefill(&self, start: u64, raw_dur: u32) {
-        let mut folds = self.folds.lock();
-        let mut frontier = self.read_retained_prefills(&folds);
+        let mut guard = self.last_lane.retained_prefills.lock();
+        let frontier = guard.get_or_insert_with(Box::default);
         frontier.record(start, raw_dur);
-        self.write_retained_prefills(&mut folds, &frontier);
+        self.last_lane.has_retained.store(true, Ordering::Release);
     }
 
     /// Restore committed prefill state during a spec-reload copy from `held`,
@@ -1185,12 +1191,7 @@ impl RankCredit {
             }
         }
         if merge_retained && !extra.is_empty() {
-            let mut folds = self.folds.lock();
-            let mut retained = self.read_retained_prefills(&folds);
-            for &(start, raw_dur) in extra.slice() {
-                retained.record(start, raw_dur);
-            }
-            self.write_retained_prefills(&mut folds, &retained);
+            self.merge_retained_prefills(&extra, None);
         }
         if max_until != 0 && self.prefill_done.load(Ordering::Relaxed) < max_until {
             self.prefill_done.fetch_max(max_until, Ordering::Relaxed);
@@ -1257,7 +1258,7 @@ impl RankCredit {
         let mut folds = self.folds.lock();
         self.settle_held(&mut held_lanes, &mut folds);
         let lanes = std::array::from_fn(|at| held_lanes[at].0.iter().copied().collect());
-        let retained = self.read_retained_prefills(&folds);
+        let retained = self.read_retained_prefills();
         let words = |of: &Ended| {
             let sends = [0, 1].map(|at| of.sends[at].load(Ordering::SeqCst));
             (sends, of.since.load(Ordering::SeqCst))
@@ -1301,8 +1302,7 @@ impl RankCredit {
     fn hold(&self, (folds, lanes, ended, retained): &HeldSends) {
         self.hold_folds(*folds);
         if !retained.is_empty() {
-            let mut guard = self.folds.lock();
-            self.write_retained_prefills(&mut guard, retained);
+            self.merge_retained_prefills(retained, None);
         }
         for (at, sends) in lanes.iter().enumerate() {
             self.hold_lane(at, sends);
@@ -1524,7 +1524,7 @@ impl RankCredit {
             return;
         };
         let oldest_micros = first.at_micros;
-        let mut dispatches = self.lanes[at].dispatches.lock();
+        let mut dispatches = self.lane_dispatches(at).lock();
         let (mut held, mut unsized_sends, mut estimates) = (0, 0, 0);
         for &entry in sends {
             dispatches.hold(entry.at_micros, entry.size, entry.prefill_raw_dur);
@@ -1651,14 +1651,8 @@ impl RankCredit {
                 }
             }
         }
-        if !retained.is_empty() {
-            let mut folds = self.folds.lock();
-            let mut existing = self.read_retained_prefills(&folds);
-            existing.prune_expired(sampled_at_micros);
-            for &(start, raw_dur) in retained.slice() {
-                existing.record(start, raw_dur);
-            }
-            self.write_retained_prefills(&mut folds, &existing);
+        if !retained.is_empty() || self.last_lane.has_retained.load(Ordering::Acquire) {
+            self.merge_retained_prefills(&retained, Some(sampled_at_micros));
         }
         let fronts = held_lanes.iter().filter_map(|lane| lane.oldest());
         let oldest = fronts.min().unwrap_or(u64::MAX);

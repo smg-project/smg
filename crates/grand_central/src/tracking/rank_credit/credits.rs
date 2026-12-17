@@ -107,6 +107,7 @@ type ProvisionalShard = Mutex<HashMap<RankKey, Vec<(u64, u64, u64)>>>;
 #[derive(Debug, Default)]
 struct ProvisionalPrefills {
     active: AtomicUsize,
+    keys: AtomicUsize,
     shards: [ProvisionalShard; 8],
 }
 
@@ -138,7 +139,11 @@ impl ProvisionalPrefills {
     ) {
         let raw_dur = raw_dur.min(MAX_PREFILL_WINDOW_MICROS);
         let mut map = self.shards[Self::shard(rank)].lock();
+        let was_new = !map.contains_key(&rank);
         let entries = map.entry(rank).or_default();
+        if was_new {
+            self.keys.fetch_add(1, Ordering::Relaxed);
+        }
         let before = entries.len();
         entries.retain(|&(id, start, dur)| {
             id != lease_id && Self::effective_until(start, dur, ttl_micros) > at_micros
@@ -186,15 +191,17 @@ impl ProvisionalPrefills {
     }
 
     fn forget(&self, gone: &impl Fn(&RankKey) -> bool) {
-        if self.active.load(Ordering::Relaxed) == 0 {
+        if self.keys.load(Ordering::Relaxed) == 0 {
             return;
         }
         let mut removed = 0usize;
+        let mut removed_keys = 0usize;
         for shard in &self.shards {
             let mut map = shard.lock();
             map.retain(|rank, entries| {
                 if gone(rank) {
                     removed += entries.len();
+                    removed_keys += 1;
                     false
                 } else {
                     true
@@ -203,6 +210,9 @@ impl ProvisionalPrefills {
         }
         if removed > 0 {
             self.active.fetch_sub(removed, Ordering::Relaxed);
+        }
+        if removed_keys > 0 {
+            self.keys.fetch_sub(removed_keys, Ordering::Relaxed);
         }
     }
 
@@ -218,9 +228,17 @@ impl ProvisionalPrefills {
             }
             let mut dst_map = dst.shards[idx].lock();
             let mut added = 0usize;
+            let mut added_keys = 0usize;
             for (&rank, entries) in src_map.iter() {
+                if entries.is_empty() {
+                    continue;
+                }
                 if let Some(row) = tally.get(&rank) {
+                    let was_new = !dst_map.contains_key(&rank);
                     let dst_entries = dst_map.entry(rank).or_default();
+                    if was_new {
+                        added_keys += 1;
+                    }
                     for &(id, start, raw_dur) in entries {
                         if let Some(existing) =
                             dst_entries.iter_mut().find(|(eid, _, _)| *eid == id)
@@ -248,6 +266,9 @@ impl ProvisionalPrefills {
             }
             if added > 0 {
                 dst.active.fetch_add(added, Ordering::Relaxed);
+            }
+            if added_keys > 0 {
+                dst.keys.fetch_add(added_keys, Ordering::Relaxed);
             }
         }
         copied_any
@@ -598,21 +619,20 @@ impl Credits {
         let next = Arc::new(next);
         #[cfg(any(feature = "controller", test))]
         {
-            let dst = self.provisional.load();
+            let fresh = Arc::new(ProvisionalPrefills::default());
             let mut any = false;
             for credits in &standing {
                 if credits.has_provisional.load(Ordering::Relaxed)
                     && credits
                         .provisional
                         .load()
-                        .copy_into(&dst, dst_ttl_micros, &next)
+                        .copy_into(&fresh, dst_ttl_micros, &next)
                 {
                     any = true;
                 }
             }
-            if any {
-                self.has_provisional.store(true, Ordering::Relaxed);
-            }
+            self.provisional.store(fresh);
+            self.has_provisional.store(any, Ordering::Relaxed);
         }
         self.tally.store(next);
     }
@@ -655,13 +675,15 @@ impl Credits {
             }
         }
         #[cfg(any(feature = "controller", test))]
-        if self.has_provisional.load(Ordering::Relaxed)
-            && self
-                .provisional
-                .load()
-                .copy_into(&copy.provisional.load(), dst_ttl_micros, &laid)
         {
-            copy.has_provisional.store(true, Ordering::Relaxed);
+            let fresh = Arc::new(ProvisionalPrefills::default());
+            let any = self.has_provisional.load(Ordering::Relaxed)
+                && self
+                    .provisional
+                    .load()
+                    .copy_into(&fresh, dst_ttl_micros, &laid);
+            copy.provisional.store(fresh);
+            copy.has_provisional.store(any, Ordering::Relaxed);
         }
     }
 
@@ -754,6 +776,16 @@ impl Credits {
             }
         }
         best
+    }
+
+    #[cfg(test)]
+    pub(crate) fn provisional_key_count_for_test(&self) -> usize {
+        self.provisional
+            .load()
+            .shards
+            .iter()
+            .map(|shard| shard.lock().len())
+            .sum()
     }
 
     #[cfg(test)]

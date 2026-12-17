@@ -1996,3 +1996,116 @@ fn provisional_prefill_steers_before_dispatch_and_retires_per_lease() {
         "retiring final provisional lease must clear phantom prefill penalty: {scores:?}"
     );
 }
+
+#[test]
+fn frontier_preserves_nine_descending_prompts_across_report_release_and_reload() {
+    let settings = SentSettings {
+        ttl_ms: Some(200),
+        ..SentSettings::default()
+    };
+    let src = Arc::new(DispatchCredit::new(settings));
+    let _src_ll = LeastLoad::of_profile(0.0, 1024, 2000.0, Arc::clone(&src));
+    let mut pool = [candidate(0, 3), candidate(1, 3)];
+    for row in &mut pool {
+        row.role = Role::Single;
+        row.load = Some(report(3, 0));
+    }
+    // Dispatch 9 prompts on worker 0 every 10 ms, decreasing from 49,152 to
+    // 16,384 tokens in 4,096-token steps (all 9 pairs are Pareto non-dominated).
+    // Under 200 ms TTL, send #8 (index 7: start=+70ms, 20,480 tokens -> raw_dur=210ms)
+    // caps to +70+200 = +270ms, while send #9 (index 8: start=+80ms, 16,384 tokens ->
+    // raw_dur=180ms) ends at +80+180 = +260ms.
+    for i in 0..9u64 {
+        let tokens = (49_152 - i * 4_096) as u32;
+        let lease = Lease {
+            issued_micros: 1_000_000 + i * 10_000,
+            tokens,
+            ..Lease::default()
+        };
+        src.dispatched(&lease, &target_of(&pool[0]), Side::Single, 0, || true);
+    }
+    // Load report at +90 ms releases all 9 dispatches from the lanes into the
+    // retained prefill frontier.
+    for row in &mut pool {
+        row.load_sampled_at_micros = 1_090_000;
+    }
+    let mut scores = [0.0f32; 2];
+    _src_ll.score(
+        &RequestFacts {
+            now_micros: 1_095_000,
+            ..RequestFacts::default()
+        },
+        &pool,
+        &kept(2),
+        &mut scores,
+    );
+    // Reload with the same 200 ms TTL: send #8 must NOT have been evicted, so
+    // worker 0 must still carry an active prefill window at +265 ms (past +260 ms
+    // from send #9 and before +270 ms from send #8).
+    let dst = Arc::new(DispatchCredit::new(settings));
+    let dst_ll = LeastLoad::of_profile(0.0, 1024, 2000.0, Arc::clone(&dst));
+    dst.copy_fullest(&[src]);
+    dst_ll.score(
+        &RequestFacts {
+            now_micros: 1_265_000,
+            ..RequestFacts::default()
+        },
+        &pool,
+        &kept(2),
+        &mut scores,
+    );
+    assert!(
+        scores[1] > scores[0],
+        "reload after report release must preserve send #8 (+270ms deadline), not evict it to +260ms: {scores:?}"
+    );
+}
+
+#[test]
+fn repeated_copy_fullest_does_not_revive_retired_provisional_reservation() {
+    let src = Arc::new(DispatchCredit::new(SentSettings {
+        ttl_ms: Some(500),
+        ..SentSettings::default()
+    }));
+    let _src_ll = LeastLoad::of_profile(0.0, 1024, 2000.0, Arc::clone(&src));
+    let mut pool = [candidate(0, 3), candidate(1, 3), candidate(2, 3)];
+    for row in &mut pool {
+        row.role = Role::Single;
+        row.load_sampled_at_micros = 1_010_000;
+        row.load = Some(report(3, 0));
+    }
+    let rank_a = (pool[0].id, 0);
+    let rank_b = (pool[1].id, 0);
+    src.reserve_prefill(rank_a, 1, 1_000_000, 8_192, 0, || true);
+    src.reserve_prefill(rank_b, 2, 1_000_000, 8_192, 0, || true);
+
+    let dst = Arc::new(DispatchCredit::new(SentSettings {
+        ttl_ms: Some(250),
+        ..SentSettings::default()
+    }));
+    let dst_ll = LeastLoad::of_profile(0.0, 1024, 2000.0, Arc::clone(&dst));
+    // First copy brings both A and B into dst.
+    dst.copy_fullest(&[Arc::clone(&src)]);
+    // A's reservation retires while B remains active.
+    src.retire_prefill(rank_a, 1);
+    // Second copy (`succeed_again` under load limits) must NOT revive A's
+    // abandoned reservation from the first copy's destination map.
+    dst.copy_fullest(&[src]);
+    let mut scores = [0.0f32; 3];
+    dst_ll.score(
+        &RequestFacts {
+            now_micros: 1_015_000,
+            ..RequestFacts::default()
+        },
+        &pool,
+        &kept(3),
+        &mut scores,
+    );
+    assert!(
+        (scores[0] - scores[2]).abs() < 1e-6,
+        "repeated copy_fullest must not revive rank A's retired provisional reservation: {scores:?}"
+    );
+    assert!(
+        scores[0] > scores[1],
+        "rank B's still-active reservation must remain penalized: {scores:?}"
+    );
+}
