@@ -1,11 +1,11 @@
-//! A watch on one directory for the files a running host reads again when
-//! they change: the file provider's manifest of workers, and files of the
-//! host's own, such as mounted key files. The directory rather than the
-//! file: a writer that renames a new file over the watched one replaces its
-//! inode, and a watch on the old inode never reports it. Kubernetes updates
-//! a mounted ConfigMap or Secret by swapping a `..data` symlink beside the
-//! files, never touching their names, so that swap wakes the watch too. A
-//! burst of events settles into one wake.
+//! A watch on one directory for files a running host rereads when they change: the file
+//! provider's manifest and the host's own files, such as mounted key files.
+//!
+//! - The directory is watched, not the file: a rename over the file replaces its inode, and a
+//!   watch on the old inode never reports it.
+//! - Kubernetes updates a mounted ConfigMap or Secret by swapping a `..data` symlink beside the
+//!   files, never touching their names, so that swap wakes the watch too.
+//! - A burst of events settles into one wake.
 
 use std::{
     ffi::OsString,
@@ -17,20 +17,17 @@ use std::{
     time::Duration,
 };
 
-/// The watcher package. A start answers with its error, so the package is
-/// named here: a host reads that error by this crate's version of it and
-/// pins none of its own.
+/// The watcher crate. [`DirectoryWatch::start`] returns its error type, so a host reads that
+/// error through this re-export and pins no version of its own.
 pub use notify;
 use notify::{event::ModifyKind, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::{sync::mpsc, time};
 
-/// How long a burst of filesystem events is left to settle before the one
-/// reread it causes. A writer's rename, or an editor's several writes, arrive
-/// as a handful of events within a few milliseconds.
+/// How long a burst of filesystem events settles before the one reread it causes. A rename, or
+/// an editor's several writes, arrive as a handful of events within a few milliseconds.
 pub(crate) const SETTLE: Duration = Duration::from_millis(200);
 
-/// The directory a file is watched in: its parent, or the working directory
-/// for a bare name, which has none.
+/// The directory a file is watched in: its parent, or `.` for a bare name.
 pub fn directory_of(path: &Path) -> &Path {
     match path.parent() {
         Some(dir) if !dir.as_os_str().is_empty() => dir,
@@ -38,36 +35,32 @@ pub fn directory_of(path: &Path) -> &Path {
     }
 }
 
-/// A watch on a directory for the named files in it. Dropping it stops the
-/// watch.
+/// A watch on a directory for the named files in it. Dropping it stops the watch.
 pub struct DirectoryWatch {
     _watcher: RecommendedWatcher,
-    /// Set once the watched directory itself is removed or moved away. The
-    /// watch then reports nothing more, not even for a directory recreated at
-    /// the same path, so it has to be started again.
+    /// Set once the watched directory is removed or moved away; the watch then reports
+    /// nothing more, even for a directory recreated at the same path.
     lost: Arc<AtomicBool>,
 }
 
 impl DirectoryWatch {
-    /// The watch for one file: its directory, for its name. The file provider
-    /// is its one caller, so it is built with that provider and for the cases.
+    /// The watch for one file: its directory, for its name. Built only with the file provider
+    /// and tests.
     #[cfg(any(test, feature = "file"))]
     pub(crate) fn of_file(path: &Path, wake: mpsc::Sender<()>) -> notify::Result<Self> {
         let names = path.file_name().map(OsString::from).into_iter().collect();
         Self::start(directory_of(path), names, wake)
     }
 
-    /// Watch `dir` and send on `wake` whenever one of the `names` in it may
-    /// have changed, or the watch stopped working. A send that finds the
-    /// channel full is dropped, because a wake is already pending and the
-    /// reread it causes reads the latest files.
+    /// Watch `dir` and send on `wake` whenever one of the `names` in it may have changed, or
+    /// the watch stopped working. A send that finds the channel full is dropped: a wake is already
+    /// pending and its reread sees the latest files.
     pub fn start(dir: &Path, names: Vec<OsString>, wake: mpsc::Sender<()>) -> notify::Result<Self> {
-        // Watched by its absolute path, which is how inotify names the
-        // directory in an event about the directory itself. FSEvents names it
-        // resolved.
+        // Absolute: inotify names the directory so in an event about itself. FSEvents names it
+        // resolved, hence `dir_names` below.
         let dir = std::path::absolute(dir).map_err(notify::Error::io)?;
-        // Checked before building the watcher, which on Linux starts an
-        // inotify instance and a thread even when the watch then fails.
+        // Checked first: on Linux building the watcher starts an inotify instance and a thread
+        // even when the watch then fails.
         match std::fs::metadata(&dir) {
             Ok(metadata) if metadata.is_dir() => {}
             Ok(_) => return Err(notify::Error::generic("not a directory").add_path(dir)),
@@ -100,15 +93,14 @@ impl DirectoryWatch {
         })
     }
 
-    /// Whether the watched directory was removed or moved away. The watch
-    /// reports nothing more then, so its owner starts a new one.
+    /// Whether the watched directory was removed or moved away. The watch reports nothing
+    /// more then, so its owner starts a new one.
     pub fn is_lost(&self) -> bool {
         self.lost.load(Ordering::Relaxed)
     }
 }
 
-/// Whether an event says the watched directory itself was removed or moved
-/// away, given the names an event may call it by.
+/// Whether an event says the watched directory itself was removed or moved away.
 fn removes_directory(event: &Event, dir_names: &[PathBuf]) -> bool {
     matches!(
         event.kind,
@@ -116,8 +108,7 @@ fn removes_directory(event: &Event, dir_names: &[PathBuf]) -> bool {
     ) && event.paths.iter().any(|path| dir_names.contains(path))
 }
 
-/// Whether an event in the watched directory may have changed one of the
-/// named files.
+/// Whether an event in the watched directory may have changed one of the named files.
 fn concerns(event: &Event, names: &[OsString]) -> bool {
     if event.need_rescan() {
         return true;
@@ -128,8 +119,7 @@ fn concerns(event: &Event, names: &[OsString]) -> bool {
     }
     event.paths.iter().any(|path| {
         path.file_name().is_some_and(|file| {
-            // Kubernetes updates a mounted ConfigMap or Secret by swapping a
-            // `..data` symlink beside the files, never touching their names.
+            // A ConfigMap or Secret mount swaps a `..data` symlink and never touches the names.
             names.iter().any(|name| name.as_os_str() == file)
                 || file.as_encoded_bytes().starts_with(b"..data")
         })

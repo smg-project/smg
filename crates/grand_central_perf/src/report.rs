@@ -25,7 +25,7 @@ use gateway_perf::{
 
 use crate::{
     bars::{self, Bars},
-    scaling::{width, Scaling},
+    scaling::{growth_markdown, width, Growth, GrowthRow, Scaling},
 };
 
 /// The gates this build of the harness carries.
@@ -174,6 +174,11 @@ fn entry(
 /// The Numbers tables of a run's results. `order` is the cells' order in a table: a
 /// cell it does not name stands behind the ones it names.
 pub fn numbers(results: &Results, order: &[&str]) -> String {
+    let paired = paired_for_gate(results);
+    numbers_of(&paired, order)
+}
+
+fn numbers_of(results: &Results, order: &[&str]) -> String {
     let sides = per_side(results);
     let empty = BTreeMap::new();
     let base = sides.get("base").unwrap_or(&empty);
@@ -287,10 +292,50 @@ pub fn gates_of(path: Option<&Path>) -> Result<Gates> {
     Ok(gates)
 }
 
+fn is_instruction_id(id: &str) -> bool {
+    parts(id).is_some_and(|(_, _, metric)| metric.contains("_instructions_"))
+}
+
+/// Keep only repeats present on both sides for each instruction-derived id measured in at
+/// least one shared repeat, so head-only growth confirmation repeats cannot bias
+/// base-vs-head comparisons while sparse non-instruction metrics stay intact.
+fn paired_for_gate(results: &Results) -> Results {
+    let shared = results.base.runs.len().min(results.pr.runs.len());
+    let mut paired_ids: BTreeSet<&str> = BTreeSet::new();
+    for i in 0..shared {
+        for id in results.base.runs[i].keys() {
+            if is_instruction_id(id) && results.pr.runs[i].contains_key(id) {
+                paired_ids.insert(id.as_str());
+            }
+        }
+    }
+    if paired_ids.is_empty() {
+        return results.clone();
+    }
+    let mut out = results.clone();
+    for (i, run) in out.base.runs.iter_mut().enumerate() {
+        let other = results.pr.runs.get(i);
+        run.retain(|id, _| {
+            !paired_ids.contains(id.as_str()) || other.is_some_and(|map| map.contains_key(id))
+        });
+    }
+    for (i, run) in out.pr.runs.iter_mut().enumerate() {
+        let other = results.base.runs.get(i);
+        run.retain(|id, _| {
+            !paired_ids.contains(id.as_str()) || other.is_some_and(|map| map.contains_key(id))
+        });
+    }
+    out
+}
+
+pub(crate) fn compare_paired(results: &Results, gates: &Gates) -> Result<Vec<Row>> {
+    gate::compare(&paired_for_gate(results), gates)
+}
+
 /// The gate's verdicts over a run's results, by the gates of a file or the harness's
 /// own.
 pub fn verdicts(results: &Results, gates: Option<&Path>) -> Result<Vec<Row>> {
-    gate::compare(results, &gates_of(gates)?)
+    compare_paired(results, &gates_of(gates)?)
 }
 
 /// The gate's verdict table over a run's results, by the gates of a file or the
@@ -544,25 +589,62 @@ pub fn summary(order: &[&str], rows: &[Row]) -> String {
     page.join("\n") + "\n"
 }
 
-/// The metrics whose rows hold fewer runs a side than the run's repeats, in a sentence:
-/// the gate's page says its medians are of every repeat.
-fn fewer_runs(results: &Results, rows: &[Row]) -> String {
-    let mut fewer: BTreeMap<&str, usize> = BTreeMap::new();
-    for row in rows {
-        let runs = row.base.len().max(row.pr.len());
-        let short = 0 < runs && runs < results.repeats;
-        if let Some((_, _, metric)) = parts(&row.bench_id).filter(|_| short) {
-            let most = fewer.entry(metric).or_default();
-            *most = (*most).max(runs);
-        }
+#[derive(Default)]
+struct SideCounts {
+    base: Option<(usize, usize)>,
+    pr: Option<(usize, usize)>,
+}
+
+fn range_text((min, max): (usize, usize)) -> String {
+    if min == max {
+        min.to_string()
+    } else {
+        format!("{min}-{max}")
     }
-    if fewer.is_empty() {
+}
+
+/// The metrics whose rows hold fewer runs on either side than the run's repeats, in a
+/// sentence: the gate's page says its medians are of every repeat.
+fn fewer_runs(results: &Results, rows: &[Row]) -> String {
+    let mut counts: BTreeMap<&str, SideCounts> = BTreeMap::new();
+    let add = |slot: &mut Option<(usize, usize)>, len: usize| {
+        if len == 0 {
+            return;
+        }
+        *slot = Some(match *slot {
+            Some((lo, hi)) => (lo.min(len), hi.max(len)),
+            None => (len, len),
+        });
+    };
+    for row in rows {
+        let Some((_, _, metric)) = parts(&row.bench_id) else {
+            continue;
+        };
+        let entry = counts.entry(metric).or_default();
+        add(&mut entry.base, row.base.len());
+        add(&mut entry.pr, row.pr.len());
+    }
+    let named: Vec<String> = counts
+        .into_iter()
+        .filter_map(|(metric, sides)| {
+            let short =
+                |range: Option<(usize, usize)>| range.is_some_and(|(lo, _)| lo < results.repeats);
+            if !short(sides.base) && !short(sides.pr) {
+                return None;
+            }
+            let text = match (sides.base, sides.pr) {
+                (Some(b), Some(p)) if b != p => {
+                    format!("{metric} (base {}, head {})", range_text(b), range_text(p))
+                }
+                (Some(r), _) | (None, Some(r)) => format!("{metric} {}", range_text(r)),
+                (None, None) => return None,
+            };
+            Some(text)
+        })
+        .collect();
+    if named.is_empty() {
         return String::new();
     }
-    let named: Vec<String> = fewer
-        .iter()
-        .map(|(metric, runs)| format!("{metric} {runs}"))
-        .collect();
     format!(
         "\nFewer runs a side than the {} repeats: {}. Their medians and spreads are of those runs, and one run has no spread.\n",
         results.repeats,
@@ -571,8 +653,14 @@ fn fewer_runs(results: &Results, rows: &[Row]) -> String {
 }
 
 /// What fails the run: a line for each row, with the id (its cell, pool size and metric),
-/// the base's middle, the head's, the change and the gate; and a missed speed bar.
-fn failures(rows: &[Row], failing: &FailingMetrics, bar_missed: bool) -> String {
+/// the base's middle, the head's, the change and the gate; any growth bound over its limit;
+/// and a missed speed bar.
+fn failures(
+    rows: &[Row],
+    failing: &FailingMetrics,
+    bar_missed: bool,
+    growth: &[GrowthRow],
+) -> String {
     let lines: Vec<String> = rows
         .iter()
         .filter(|row| failing.fails_the_run(row))
@@ -582,10 +670,15 @@ fn failures(rows: &[Row], failing: &FailingMetrics, bar_missed: bool) -> String 
             format!("- `{}`: {}, {gate}{words}", row.bench_id, row_entry(row))
         })
         .collect();
+    let grown: Vec<String> = growth
+        .iter()
+        .filter(|row| row.fails())
+        .map(GrowthRow::failure_line)
+        .collect();
     let mut page = vec![
         format!(
             "### Grand Central perf: {} over a gate that fails the run",
-            lines.len()
+            lines.len() + grown.len()
         ),
         String::new(),
         failing.sentence(),
@@ -593,6 +686,14 @@ fn failures(rows: &[Row], failing: &FailingMetrics, bar_missed: bool) -> String 
     if !lines.is_empty() {
         page.push(String::new());
         page.extend(lines);
+    }
+    if !grown.is_empty() {
+        page.push(String::new());
+        page.push(format!(
+            "Growth gate ({} over bound; fails the run regardless of --fail-on):",
+            grown.len()
+        ));
+        page.extend(grown);
     }
     if bar_missed {
         page.push(String::new());
@@ -614,7 +715,7 @@ pub struct Pages {
     pub failures: String,
     /// The result lines, for `results.txt`.
     pub results: String,
-    /// 1 where a row fails the run or a bar is missed, else 0.
+    /// 1 where a row fails the run, a growth bound fails or a bar is missed, else 0.
     pub code: i32,
 }
 
@@ -636,26 +737,22 @@ impl Pages {
     }
 }
 
-/// The pages of a run's results: `gates` and `bars` name files in the place of the
-/// harness's own. `differing` names the cells that ran by a different line or program
-/// on the two sides: the Numbers and the gate's page end with them.
-pub fn pages(
+/// The pages of a run's results using already-loaded gates, bars and growth bounds.
+pub fn pages_with(
     results: &Results,
     order: &[&str],
     differing: &[String],
-    gates: Option<&Path>,
-    bars: Option<&Path>,
+    gates: &Gates,
+    bars: &Bars,
+    growth: &Growth,
     failing: &FailingMetrics,
 ) -> Result<Pages> {
-    let rows = verdicts(results, gates)?;
+    let paired = paired_for_gate(results);
+    let rows = gate::compare(&paired, gates)?;
     failing.each_judged_in(&rows)?;
     let gate_code = i32::from(rows.iter().any(|row| failing.fails_the_run(row)));
-    let gate = gate::markdown(results, &rows);
-    let bars = match bars {
-        Some(path) => Bars::load(path)?,
-        None => Bars::builtin()?,
-    };
-    let (bars, bars_code) = bars::report(results, &bars);
+    let gate = gate::markdown(&paired, &rows);
+    let (bars, bars_code) = bars::report(results, bars);
     let turned = if differing.is_empty() {
         String::new()
     } else {
@@ -670,20 +767,51 @@ pub fn pages(
         format!("\nSetup: {}.\n", results.note)
     };
     let scaling = Scaling::of(results);
+    let growth_rows = scaling.judge(growth);
+    let growth_code = i32::from(growth_rows.iter().any(GrowthRow::fails));
+    let scaling_page = if growth.is_enabled() {
+        format!("{}\n{}", scaling.page(), growth_markdown(&growth_rows))
+    } else {
+        scaling.page()
+    };
     Ok(Pages {
         summary: summary(order, &rows) + &setup + &turned,
-        numbers: numbers(results, order) + &turned,
-        scaling: scaling.page(),
+        numbers: numbers_of(&paired, order) + &turned,
+        scaling: scaling_page,
         gate: format!(
             "{gate}{}{turned}\n{}\n",
-            fewer_runs(results, &rows),
+            fewer_runs(&paired, &rows),
             failing.sentence()
         ),
         bars,
-        failures: failures(&rows, failing, bars_code == 1),
+        failures: failures(&rows, failing, bars_code == 1, &growth_rows),
         results: result_lines(results, &scaling),
-        code: gate_code.max(bars_code),
+        code: gate_code.max(bars_code).max(growth_code),
     })
+}
+
+/// The pages of a run's results: `gates`, `bars` and `growth` name files in the place of the
+/// harness's own. `differing` names the cells that ran by a different line or program
+/// on the two sides: the Numbers and the gate's page end with them.
+pub fn pages(
+    results: &Results,
+    order: &[&str],
+    differing: &[String],
+    gates: Option<&Path>,
+    bars: Option<&Path>,
+    growth: Option<&Path>,
+    failing: &FailingMetrics,
+) -> Result<Pages> {
+    let gates = gates_of(gates)?;
+    let bars = match bars {
+        Some(path) => Bars::load(path)?,
+        None => Bars::builtin()?,
+    };
+    let growth = match growth {
+        Some(path) => Growth::load(path)?,
+        None => Growth::builtin()?,
+    };
+    pages_with(results, order, differing, &gates, &bars, &growth, failing)
 }
 
 #[cfg(test)]
