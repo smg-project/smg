@@ -472,7 +472,8 @@ The engine writes them as text at each scrape, with the admissions' families (`I
 - `smg_policy_spec_generation` is the number of the spec in force.
   A gateway alone runs its spec file under the number the file states, and a spec built from a worker's `policy` label under the next number.
 
-- A spec file that states no `generation`, or states 0, runs under 1, so the gauge reads 1.
+- At the start, a spec file that states no `generation`, or states 0, runs under 1, so the gauge reads 1.
+  Each accepted edit of the spec file takes the next number, whatever `generation` line the file writes.
 
 - `smg_policy_hosts` is the count of hosts that the host last stated to its engine, and 0 while it has stated none.
   An admission's `share: auto` divides by it.
