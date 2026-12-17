@@ -1,4 +1,4 @@
-//! A streamed chat can be shed at selection or at dispatch.
+//! A streamed request can be shed at selection or at dispatch.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -298,7 +298,7 @@ async fn a_request_of_no_model_is_shed_where_no_worker_carries_its_models_label(
 }
 
 #[tokio::test]
-async fn a_streamed_chat_shed_by_the_overload_filter_is_decided_once() {
+async fn a_streamed_completion_shed_by_the_overload_filter_is_decided_once() {
     let document = shedding_policy(PolicyConfig::RoundRobin);
     let shedding = document.shed_word().expect("one overload setting");
     let (router, taken) = overloaded_fleet(shedding, &document).await;
@@ -376,9 +376,20 @@ async fn saturation_is_judged_by_the_binding_even_when_the_pool_has_unflagged_wo
     }
 }
 
-fn chat_with_read_notice() -> (Request, oneshot::Receiver<()>) {
+// Chat bodies are buffered for budget validation. Use completions to
+// exercise the layer's decision before it reads a streamable body.
+fn streamed_completion(model: &str) -> Request {
+    let body = json!({"model": model, "prompt": "hello"}).to_string();
+    Request::post("/v1/completions")
+        .header(CONTENT_TYPE, "application/json")
+        .header(CONTENT_LENGTH, body.len())
+        .body(Body::from(body))
+        .unwrap()
+}
+
+fn completion_with_read_notice() -> (Request, oneshot::Receiver<()>) {
     let (read, polled) = oneshot::channel();
-    let request = streamed_chat().map(|body| {
+    let request = streamed_completion("m").map(|body| {
         Body::from_stream(stream::once(async move {
             read.send(()).expect("the test holds the receiver");
             to_bytes(body, 1024 * 1024).await
@@ -389,11 +400,11 @@ fn chat_with_read_notice() -> (Request, oneshot::Receiver<()>) {
 
 async fn assert_selection_shed(router: &Arc<Router>, expected: (StatusCode, &str)) {
     let app = layered(router);
-    let (mut request, mut polled) = chat_with_read_notice();
+    let (mut request, mut polled) = completion_with_read_notice();
     let caller = TenantRequestMeta::new(TenantKey::new("test-tenant"));
     request.extensions_mut().insert(caller);
     let send = cache_trace::scope(true, async {
-        let answer = app.oneshot(request).await.expect("the chat route");
+        let answer = app.oneshot(request).await.expect("the completion route");
         (answer, cache_trace::captured_selections())
     });
     let ((answer, decisions), rows) = with_rows("smg_", send).await;
@@ -424,16 +435,39 @@ async fn assert_selection_shed(router: &Arc<Router>, expected: (StatusCode, &str
         rows_of(&rows, "smg_router_request_body_path_total{"),
         [path]
     );
-    let buffered = buffered_chat(router, streamed_chat()).await;
-    assert_eq!(told(&buffered), expected);
+    let chat = layered(router).oneshot(streamed_chat());
+    let (answer, rows) = with_rows("smg_router_request_body_path_total", chat).await;
+    assert_eq!(told(&answer.unwrap()), expected);
+    assert_eq!(
+        rows_of(&rows, "smg_router_request_body_path_total{"),
+        [r#"smg_router_request_body_path_total{path="buffered",reason="chat_validation"} 1"#]
+    );
 }
 
-/// `router`'s chat route behind the layer that streams a body or hands it back.
+async fn buffered_completion(router: &Router, mut request: Request) -> Response {
+    let tenant = request
+        .extensions_mut()
+        .remove::<TenantRequestMeta>()
+        .expect("a caller");
+    let ValidatedJson(completion) = ValidatedJson::<CompletionRequest>::from_request(request, &())
+        .await
+        .expect("a valid completion");
+    let model = completion.model.clone();
+    router
+        .route_completion(None, &tenant, completion, &model)
+        .await
+}
+
+/// The layer streams a completion or hands it back. A plain chat always buffers.
 fn layered(router: &Arc<Router>) -> axum::Router {
     let state = StreamBodyState::new(router.clone(), create_test_app_context());
     let buffered = Arc::clone(router);
     let chat = post(move |request| async move { buffered_chat(&buffered, request).await });
+    let buffered = Arc::clone(router);
+    let completion =
+        post(move |request| async move { buffered_completion(&buffered, request).await });
     axum::Router::new()
+        .route("/v1/completions", completion)
         .route("/v1/chat/completions", chat)
         .route_layer(state.layer())
 }
@@ -441,7 +475,7 @@ fn layered(router: &Arc<Router>) -> axum::Router {
 /// The spec's overload shed needs no shed flag of the gateway, and the flag makes no overload
 /// shed of a label mismatch.
 #[tokio::test]
-async fn a_streamed_chat_the_spec_sheds_is_answered_without_a_second_decision() {
+async fn a_streamed_completion_the_spec_sheds_is_answered_without_a_second_decision() {
     let unavailable = (StatusCode::SERVICE_UNAVAILABLE, NO_AVAILABLE_WORKERS_CODE);
     let document = shedding_policy(PolicyConfig::RoundRobin);
     for (shedding, spec, expected) in [(false, document, SHED), (true, gold_only(), unavailable)] {
@@ -711,7 +745,7 @@ async fn assert_pool_refusal(router: &Arc<Router>, pool: &str, code: &str) {
         (Entry::CarriedFromAnotherModel, u32::from(!empty)),
     ] {
         let before = sheds();
-        let (mut request, mut polled) = chat_with_read_notice();
+        let (mut request, mut polled) = completion_with_read_notice();
         let caller = TenantRequestMeta::new(TenantKey::new("test-tenant"));
         request
             .extensions_mut()
@@ -724,9 +758,9 @@ async fn assert_pool_refusal(router: &Arc<Router>, pool: &str, code: &str) {
                 layered(router)
                     .oneshot(request)
                     .await
-                    .expect("the chat route")
+                    .expect("the completion route")
             } else {
-                buffered_chat(router, request).await
+                buffered_completion(router, request).await
             };
             (answer, cache_trace::captured_selections())
         });
@@ -760,21 +794,19 @@ async fn assert_pool_refusal(router: &Arc<Router>, pool: &str, code: &str) {
 
 /// An unserved model gets its 404 without another placement or a report for the carried shed.
 #[tokio::test]
-async fn a_streamed_chat_of_another_model_is_not_answered_by_the_shed_of_the_served_one() {
+async fn a_streamed_completion_of_another_model_is_not_answered_by_the_shed_of_the_served_one() {
     let (router, taken) = overloaded_fleet(false, &gold_only()).await;
     let router = Arc::new(router);
     let lines = LinesAtWarnOrAbove::default();
     let _subscriber = test_subscriber(lines.clone());
-    let mut chat = asking("hello", false);
-    chat.model = "unserved".to_owned();
-    let mut request = streamed(&chat);
+    let mut request = streamed_completion("unserved");
     let caller = TenantRequestMeta::new(TenantKey::new("test-tenant"));
     request.extensions_mut().insert(caller);
     let send = cache_trace::scope(true, async {
         let answer = layered(&router)
             .oneshot(request)
             .await
-            .expect("the chat route");
+            .expect("the completion route");
         (answer, cache_trace::captured_selections())
     });
     let ((answer, decisions), rows) = with_rows("smg_", send).await;

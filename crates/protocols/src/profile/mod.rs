@@ -35,9 +35,9 @@ use crate::{
 /// into the request's model id before the response side reads it, so the
 /// served name has to select the profile its vendor-named alias does, or a
 /// request that entered under the vendor name loses the profile half-way; and
-/// a profile's reading of a version from the model name (DeepSeek V4 against
-/// V4.1) goes through the same record ([`served_under`]), so a request under
-/// an opaque alias of a versioned model is read as that model.
+/// a profile's reading of a version from the model name (Kimi K3, the Z.ai
+/// GLM-5.3 series) goes through the same record ([`served_under`]), so a
+/// request under an opaque alias of a versioned model is read as that model.
 enum Registered {
     /// A configured alias: the served model id it resolves to, that model's
     /// profile, recorded so a request under the alias finds it in one step,
@@ -490,9 +490,10 @@ impl ProviderProfile {
         }
     }
 
-    /// Prepare a chat request for an HTTP upstream. The two thinking-budget
-    /// spellings must agree even when the upstream's runtime is unknown.
-    /// DeepSeek also reads the V4.1 template's `medium` effort as `high`.
+    /// Prepare a chat request for an HTTP upstream that renders its own prompt.
+    /// If both thinking budget fields are present, the top-level value wins.
+    /// DeepSeek also maps `minimal`, `medium`, `xhigh` and `ultra` to the upstream
+    /// levels `low`, `high`, `high` and `max`, respectively.
     pub fn normalize_chat_for_upstream(self, req: &mut ChatCompletionRequest) {
         req.normalize_upstream_thinking_budget();
         match self {
@@ -1171,6 +1172,7 @@ mod tests {
         let thinking_on = [
             serde_json::json!({}),
             serde_json::json!({"thinking": {"type": "enabled"}}),
+            serde_json::json!({"thinking": {"type": "adaptive"}}),
             serde_json::json!({"chat_template_kwargs": {"thinking": true}}),
             serde_json::json!({"reasoning_effort": "high"}),
         ];
@@ -1190,17 +1192,6 @@ mod tests {
                 }
             }
         }
-        // The adaptive thinking type is still no DeepSeek V4 setting.
-        let mut req = request(
-            "deepseek-v4.1-flash",
-            named,
-            serde_json::json!({"thinking": {"type": "adaptive"}}),
-        );
-        ProviderProfile::DeepSeek.normalize_chat(&mut req);
-        assert_eq!(
-            code(ProviderProfile::DeepSeek, &req).as_deref(),
-            Some("thinking_type_not_supported")
-        );
     }
 
     /// A tool result no call of the assistant turn right before it issued is

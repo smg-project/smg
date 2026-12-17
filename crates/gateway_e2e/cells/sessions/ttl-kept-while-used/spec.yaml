@@ -1,5 +1,5 @@
-# A least-requests profile; the sessions rule forgets a key idle for a
-# second at its next sweep, one a second. `x-pin` requests go to one
+# A least-requests profile; the sessions rule forgets a key idle for three
+# seconds at its next sweep, one a second. `x-pin` requests go to one
 # worker each and carry no key.
 apiVersion: smg.policy/v1
 view:
@@ -13,7 +13,7 @@ profiles:
 sessions:
   sticky:
     sticky_header: x-session-id
-    ttl_s: 1
+    ttl_s: 3
     sweep_s: 1
 bindings:
   - match: { model: "*", header: { name: x-pin, values: [a] } }

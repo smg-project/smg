@@ -266,3 +266,41 @@ fn the_gate_file_is_checked() {
     let int = parse_gates("[[gate]]\npattern = \"x\"\nthreshold = 0.5\nnote = \"n\"\n").unwrap();
     assert_eq!(int.gates[0].note, "n");
 }
+
+#[test]
+fn exact_threshold_change_tolerates_float_roundoff_while_one_extra_unit_fails() {
+    let gates = parse_gates("[[gate]]\npattern = \"^plain/\"\nthreshold = 0.01\n").unwrap();
+    // 6,000 extra decisions: 18,000,400 -> 18,180,404 is exact +1%, with f64 change 0.010000000000000045.
+    let base = 18_000_400.0_f64 / 6_000.0;
+    let exact_up = 18_180_404.0_f64 / 6_000.0;
+    let one_over = 18_180_405.0_f64 / 6_000.0;
+    let exact_down = 17_820_396.0_f64 / 6_000.0;
+    let one_under = 17_820_395.0_f64 / 6_000.0;
+
+    let res_exact = results_of(
+        &[("plain/64/insns", &[base, base])],
+        &[("plain/64/insns", &[exact_up, exact_up])],
+    );
+    assert_eq!(verdicts(&res_exact, &gates)["plain/64/insns"], "ok");
+
+    let res_over = results_of(
+        &[("plain/64/insns", &[base, base])],
+        &[("plain/64/insns", &[one_over, one_over])],
+    );
+    assert_eq!(verdicts(&res_over, &gates)["plain/64/insns"], "regression");
+
+    let res_exact_down = results_of(
+        &[("plain/64/insns", &[base, base])],
+        &[("plain/64/insns", &[exact_down, exact_down])],
+    );
+    assert_eq!(verdicts(&res_exact_down, &gates)["plain/64/insns"], "ok");
+
+    let res_under = results_of(
+        &[("plain/64/insns", &[base, base])],
+        &[("plain/64/insns", &[one_under, one_under])],
+    );
+    assert_eq!(
+        verdicts(&res_under, &gates)["plain/64/insns"],
+        "improvement"
+    );
+}

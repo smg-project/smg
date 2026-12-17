@@ -388,14 +388,7 @@ impl SplitSubPatch for SplitShortRows {
         patch_size: usize,
         [red, green, blue]: [&mut [u8]; 3],
     ) {
-        splitter.split_rows_short(
-            sub_patch_rows(raw, width, first, patch_size),
-            width,
-            red,
-            green,
-            blue,
-            patch_size,
-        );
+        splitter.split_rows_short(&raw[first * 3..], width, red, green, blue, patch_size);
     }
 }
 
@@ -1594,11 +1587,10 @@ impl QwenVLProcessorBase {
                         let raw = frame.data.as_ref();
                         // The patch's rows lie a frame width apart.
                         let first = (y0 + mh * patch_size) * width + x0 + mw * patch_size;
-                        let end = first + (patch_size - 1) * width + patch_size;
                         let at = tp * patch_size * patch_size;
                         let plane = at..at + patch_size * patch_size;
                         splitter.split_rows_short(
-                            &raw[first * 3..end * 3],
+                            &raw[first * 3..],
                             width,
                             &mut red[plane.clone()],
                             &mut green[plane.clone()],
@@ -2013,10 +2005,29 @@ impl QwenVLProcessorBase {
                 output.len()
             )));
         }
+        // Patch-14 temporal-2 bfloat16 planes (392 B, non-512 B stride) fuse
+        // both temporal copies in one pass up to
+        // `WireWriter::BF16_AFFINE_TWIN_MAX_WIRE_BYTES`; larger wires, other
+        // patch sizes (including 512 B patch-16 planes, where dual writes hit
+        // L1D bank conflicts), and other wire dtypes stay on the base writer.
+        if writer.uses_bf16_affine_twin(patch_size, temporal_patch_size, output.len()) {
+            Self::patchify_image_rgb_wire_twin14(
+                raw,
+                width,
+                merge_size,
+                merged_patch,
+                pc_blocks,
+                n_blocks,
+                block_bytes,
+                output,
+                writer,
+            );
+            return Ok(());
+        }
         with_split!(
             SubPatchSplit::for_image(patch_size),
             S => dispatch_patch_blocks(output, n_blocks, block_bytes, |block_start, band| {
-                Self::patchify_image_rgb_wire_block_band::<S>(
+                Self::patchify_image_rgb_wire_block_band::<S, false>(
                     raw,
                     width,
                     patch_size,
@@ -2033,11 +2044,46 @@ impl QwenVLProcessorBase {
         Ok(())
     }
 
+    /// Out-of-line patch-14 temporal-2 bfloat16 dispatcher, keeping the base
+    /// `patchify_image_rgb_wire_into` codegen untouched for other patch sizes
+    /// and dtypes.
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "dispatches patch-14 temporal-2 wire blocks with the image layout and writer"
+    )]
+    fn patchify_image_rgb_wire_twin14(
+        raw: &[u8],
+        width: usize,
+        merge_size: usize,
+        merged_patch: usize,
+        pc_blocks: usize,
+        n_blocks: usize,
+        block_bytes: usize,
+        output: &mut [u8],
+        writer: &WireWriter,
+    ) {
+        dispatch_patch_blocks(output, n_blocks, block_bytes, |block_start, band| {
+            Self::patchify_image_rgb_wire_block_band::<SplitShortRows, true>(
+                raw,
+                width,
+                14,
+                merge_size,
+                2,
+                merged_patch,
+                pc_blocks,
+                block_start,
+                band,
+                writer,
+            );
+        });
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "RGB image patchifier to the wire: raw bytes + grid dims + output band + the writer"
     )]
-    fn patchify_image_rgb_wire_block_band<S: SplitSubPatch>(
+    fn patchify_image_rgb_wire_block_band<S: SplitSubPatch, const TWIN_BF16: bool>(
         raw: &[u8],
         width: usize,
         patch_size: usize,
@@ -2091,9 +2137,13 @@ impl QwenVLProcessorBase {
                         let start = (base + c * channel) * element_size;
                         let (first, copies) =
                             chunk[start..start + channel * element_size].split_at_mut(plane_bytes);
-                        writer.write_run(first, source, c);
-                        for copy in copies.chunks_mut(plane_bytes) {
-                            copy.copy_from_slice(first);
+                        if TWIN_BF16 {
+                            writer.write_run_twin(first, copies, source, c);
+                        } else {
+                            writer.write_run(first, source, c);
+                            for copy in copies.chunks_mut(plane_bytes) {
+                                copy.copy_from_slice(first);
+                            }
                         }
                     }
                 }
@@ -3761,11 +3811,15 @@ mod layout_tests {
     /// The split each layout takes at every patch side from 1 to 40, where no
     /// byte tells them apart: a call a row under eight pixels (image layouts;
     /// the video layout takes one call there as before), in-place steps from
-    /// eight to fifteen, one step a row at eight and two past it, and one
-    /// call from sixteen. Only this test sees the path: side 8 sent to the
-    /// row loop, side 15 to the whole split, the video layout's short band
-    /// calling `split_rows`, or the short split going back to a call a row
-    /// writes the same bytes, and every byte test passes.
+    /// eight to fifteen — one eight-pixel step a row at eight, one
+    /// sixteen-pixel step a row at fourteen whenever 48 bytes remain (falling
+    /// back to two eight-pixel steps only on each frame's bottom-right last
+    /// row), and two eight-pixel steps a row for the rest — and one call from
+    /// sixteen. Only this test sees the path: side 8 sent to the row loop,
+    /// side 15 to the whole split, the video layout's short band calling
+    /// `split_rows`, a fourteen-pixel caller slicing off the trailing bytes,
+    /// or the short split going back to a call a row writes the same bytes,
+    /// and every byte test passes.
     #[test]
     fn each_patch_side_takes_the_split_of_its_run() {
         use crate::vision::rgb_runs::{split_counts, RgbSplitter, SHORT_RUN, WHOLE_RUN};
@@ -3807,7 +3861,14 @@ mod layout_tests {
             let kernels = cfg!(all(target_arch = "x86_64", not(target_feature = "avx2")))
                 && RgbSplitter::detect().is_vector();
             let steps = if kernels && image == SubPatchSplit::Short {
-                short * patch * if patch > SHORT_RUN { 2 } else { 1 }
+                if patch == 14 {
+                    // Only the final row of each frame's bottom-right sub-patch
+                    // has fewer than 48 bytes left and takes the two 8-pixel steps
+                    // (image bytes: 2 copies, image wire: 1, video: 2 frames = 5).
+                    5 * 2
+                } else {
+                    short * patch * if patch > SHORT_RUN { 2 } else { 1 }
+                }
             } else {
                 // A row of eight to fifteen pixels split a call a row
                 // takes the same steps inside `split`; none here.
@@ -3834,6 +3895,342 @@ mod layout_tests {
                     "patch {patch}: entries of the split of one run"
                 );
             }
+        }
+    }
+
+    /// Patch-14 temporal-2 bfloat16 twin wire matches two-pass float output
+    /// into dirty (`0xA5`) buffers, across boundary patch sizes (`13, 14, 15,
+    /// 16`), temporal counts (`1, 2, 3`), wire dtypes, strip/tiny/mixed
+    /// batches, and zero-row / zero-column refusals.
+    #[test]
+    fn patch14_temporal2_bf16_twin_wire_matches_reference_across_dirty_buffers_and_boundaries() {
+        for (patch, temporal) in [(13, 2), (14, 1), (14, 2), (14, 3), (15, 2), (16, 2)] {
+            let processor = QwenVLProcessorBase::new(QwenVLConfig {
+                patch_size: patch,
+                merge_size: 2,
+                temporal_patch_size: temporal,
+                min_pixels: 1,
+                mean: [0.481_454_66, 0.457_827_5, 0.408_210_73],
+                std: [0.268_629_54, 0.261_302_58, 0.275_777_11],
+                ..create_test_config()
+            });
+            let (grid_h, grid_w) = (2, 4);
+            let (width, height) = (grid_w * patch, grid_h * patch);
+            let image = hashed(width, height);
+            let expected_floats = processor.preprocess(&[&image]).unwrap();
+            for dtype in [
+                EncoderDtype::BFloat16,
+                EncoderDtype::Float16,
+                EncoderDtype::Float32,
+            ] {
+                let want = expected_floats.encoder_input.write_as(dtype);
+                let got = processor
+                    .preprocess_wire(&[&image], dtype)
+                    .unwrap()
+                    .unwrap()
+                    .encoder_input
+                    .into_bytes_as(dtype)
+                    .unwrap();
+                assert_eq!(
+                    got, want,
+                    "patch={patch} temporal={temporal} dtype={dtype:?}"
+                );
+                let writer = WireWriter::new(&processor.transforms.norm, dtype).unwrap();
+                let mut dirty = vec![0xA5u8; want.len()];
+                processor
+                    .patchify_image_rgb_wire_into(&image, grid_h, grid_w, &mut dirty, &writer)
+                    .unwrap();
+                assert_eq!(
+                    dirty, want,
+                    "dirty buffer patch={patch} temporal={temporal} dtype={dtype:?}"
+                );
+            }
+            assert!(processor
+                .preprocess_wire(&[&image], EncoderDtype::Uint8)
+                .is_none());
+        }
+        // Strips (1xN, Nx1, 1x1), mixed-size batch, and zero-sided refusals.
+        let p14 = QwenVLProcessorBase::new(QwenVLConfig {
+            patch_size: 14,
+            merge_size: 2,
+            temporal_patch_size: 2,
+            ..create_test_config()
+        });
+        let imgs = [hashed(1, 1), hashed(1, 45), hashed(45, 1), hashed(29, 43)];
+        let refs: Vec<&DynamicImage> = imgs.iter().collect();
+        let two_pass = p14
+            .preprocess(&refs)
+            .unwrap()
+            .encoder_input
+            .write_as(EncoderDtype::BFloat16);
+        let one_pass = p14
+            .preprocess_wire(&refs, EncoderDtype::BFloat16)
+            .unwrap()
+            .unwrap()
+            .encoder_input
+            .into_bytes_as(EncoderDtype::BFloat16)
+            .unwrap();
+        assert_eq!(one_pass, two_pass, "mixed strip batch");
+        for (w, h) in [(0u32, 0u32), (0, 28), (28, 0)] {
+            let empty = DynamicImage::new_rgb8(w, h);
+            assert!(p14.preprocess(&[&empty]).is_err());
+            assert!(p14
+                .preprocess_wire(&[&empty], EncoderDtype::BFloat16)
+                .unwrap()
+                .is_err());
+        }
+    }
+
+    /// Pins [`WireWriter::BF16_AFFINE_TWIN_MAX_WIRE_BYTES`]: an image strictly
+    /// under the bound (`1344x1036`, `16,708,608 B`) takes the fused twin road,
+    /// while one strictly over it (`1568x896`, `16,859,136 B`) stays on the
+    /// streaming base road; both write bit-identical bytes into dirty (`0xA5`)
+    /// buffers.
+    #[test]
+    fn patch14_temporal2_bf16_twin_wire_respects_size_bound() {
+        use crate::pixel_convert::twin14_probe;
+
+        let p14 = QwenVLProcessorBase::new(QwenVLConfig {
+            patch_size: 14,
+            merge_size: 2,
+            temporal_patch_size: 2,
+            min_pixels: 1,
+            max_pixels: 16_777_216,
+            mean: [0.481_454_66, 0.457_827_5, 0.408_210_73],
+            std: [0.268_629_54, 0.261_302_58, 0.275_777_11],
+            ..create_test_config()
+        });
+        let writer = WireWriter::new(&p14.transforms.norm, EncoderDtype::BFloat16).unwrap();
+        let has_twin = writer.has_bf16_affine_twin();
+        assert_eq!(
+            writer.uses_bf16_affine_twin(14, 2, WireWriter::BF16_AFFINE_TWIN_MAX_WIRE_BYTES),
+            has_twin
+        );
+        assert!(!writer.uses_bf16_affine_twin(
+            14,
+            2,
+            WireWriter::BF16_AFFINE_TWIN_MAX_WIRE_BYTES + 1
+        ));
+
+        for (w, h, expect_twin) in [
+            (1344usize, 1036usize, has_twin),
+            (1568usize, 896usize, false),
+        ] {
+            let image = hashed(w, h);
+            let (grid_h, grid_w) = (h / 14, w / 14);
+            let len = w * h * 12;
+            assert_eq!(
+                len <= WireWriter::BF16_AFFINE_TWIN_MAX_WIRE_BYTES,
+                w == 1344,
+                "{w}x{h} wire={len}"
+            );
+            let want = p14
+                .preprocess(&[&image])
+                .unwrap()
+                .encoder_input
+                .write_as(EncoderDtype::BFloat16);
+            assert_eq!(want.len(), len);
+            let (calls, dirty) = on_caller(|| {
+                let before = twin14_probe::count();
+                let mut dirty = vec![0xA5u8; len];
+                p14.patchify_image_rgb_wire_into(&image, grid_h, grid_w, &mut dirty, &writer)
+                    .unwrap();
+                (twin14_probe::count() - before, dirty)
+            });
+            let expected_calls = if expect_twin { grid_h * grid_w * 3 } else { 0 };
+            assert_eq!(
+                calls, expected_calls,
+                "road mismatch for {w}x{h} (wire={len})"
+            );
+            assert_eq!(dirty, want, "bytes mismatch for {w}x{h}");
+        }
+    }
+
+    /// Derives the largest `qwen_vl` picture at or under the literal 16 MiB
+    /// bound under `smart_resize`'s 200:1 aspect cap (`1,782` merged `28x28`
+    /// blocks = `924x1,512`, `16,765,056 B`, since `1,783` is prime and
+    /// `28x49,924` exceeds 200:1) and the smallest over it (`1,784` blocks =
+    /// `224x6,244`, `16,783,872 B`), pins the constant to `16 << 20`, verifies
+    /// per-picture dispatch on batches, and confirms a `ThreeOp`-only norm
+    /// stays off the twin road across every case.
+    #[test]
+    fn patch14_temporal2_bf16_twin_wire_bound_to_block_and_per_image_batch() {
+        use crate::{
+            pixel_convert::twin14_probe,
+            vision::{processors::Qwen2VLProcessor, PreProcessorConfig},
+        };
+
+        const TWIN_MAX_WIRE_BYTES: usize = 16 << 20;
+        const MAX_ASPECT_RATIO: usize = 200;
+        const CHANNELS_PER_BLOCK: usize = 2 * 2 * 3;
+        assert_eq!(
+            WireWriter::BF16_AFFINE_TWIN_MAX_WIRE_BYTES,
+            TWIN_MAX_WIRE_BYTES
+        );
+
+        let configs = [
+            (
+                "qwen_vl_affine",
+                true,
+                r#"{"processor_class":"Qwen2VLProcessor","image_processor_type":"Qwen2VLImageProcessor","patch_size":14,"merge_size":2,"temporal_patch_size":2,"min_pixels":3136,"max_pixels":12845056,"image_mean":[0.48145466,0.4578275,0.40821073],"image_std":[0.26862954,0.26130258,0.27577711]}"#,
+            ),
+            (
+                "qwen_vl_three_op",
+                false,
+                r#"{"processor_class":"Qwen2VLProcessor","image_processor_type":"Qwen2VLImageProcessor","patch_size":14,"merge_size":2,"temporal_patch_size":2,"min_pixels":3136,"max_pixels":12845056,"image_mean":[0.025,0.025,0.025],"image_std":[0.885,0.885,0.885]}"#,
+            ),
+        ];
+
+        let factor = 14usize * 2;
+        let block_bytes = factor * factor * 3 * 2 * EncoderDtype::BFloat16.element_size();
+        assert_eq!(block_bytes, 9_408);
+        let max_blocks = TWIN_MAX_WIRE_BYTES / block_bytes;
+        let nearest_capped = |start: usize, step: isize| -> (usize, usize, usize) {
+            let mut n = start;
+            loop {
+                let mut bw = (n as f64).sqrt() as usize;
+                while bw >= 1 {
+                    if n.is_multiple_of(bw) {
+                        let bh = n / bw;
+                        if bh <= bw * MAX_ASPECT_RATIO {
+                            return (n, bw * factor, bh * factor);
+                        }
+                        break;
+                    }
+                    bw -= 1;
+                }
+                n = n.checked_add_signed(step).unwrap();
+            }
+        };
+        let (under_blocks, under_w, under_h) = nearest_capped(max_blocks, -1);
+        let (over_blocks, over_w, over_h) = nearest_capped(max_blocks + 1, 1);
+        assert_eq!((under_blocks, under_w, under_h), (1_782, 924, 1_512));
+        assert_eq!((over_blocks, over_w, over_h), (1_784, 224, 6_244));
+
+        let under_img = hashed(under_w, under_h);
+        let over_img = hashed(over_w, over_h);
+        let half_side = 32 * factor;
+        let half_bytes = 32 * 32 * block_bytes;
+        assert!(half_bytes <= TWIN_MAX_WIRE_BYTES);
+        assert!(2 * half_bytes > TWIN_MAX_WIRE_BYTES);
+        let half_a = crate::test_support::lcg_rgb_image(half_side as u32, half_side as u32, 61);
+        let half_b = crate::test_support::lcg_rgb_image(half_side as u32, half_side as u32, 67);
+        let small_a = hashed(2 * factor, 2 * factor);
+        let small_b = hashed(3 * factor, 2 * factor);
+
+        for (name, expect_affine, json) in configs {
+            let cfg = PreProcessorConfig::from_json(json).unwrap();
+            let proc = Qwen2VLProcessor::from_preprocessor_config(&cfg);
+            let writer = WireWriter::new(&proc.transforms.norm, EncoderDtype::BFloat16).unwrap();
+            let has_twin = writer.has_bf16_affine_twin();
+            if !expect_affine {
+                assert!(!has_twin, "{name}: ThreeOp norm must stay off affine twin");
+            }
+            assert_eq!(
+                writer.uses_bf16_affine_twin(14, 2, TWIN_MAX_WIRE_BYTES),
+                has_twin,
+                "{name}"
+            );
+            assert!(
+                !writer.uses_bf16_affine_twin(14, 2, TWIN_MAX_WIRE_BYTES + 1),
+                "{name}"
+            );
+            // Confirm `max_blocks` (`1,783`, prime) cannot pass `smart_resize`.
+            assert!(
+                proc.smart_resize(max_blocks * factor, factor).is_err(),
+                "{name}: 1,783x1 aspect must exceed 200:1"
+            );
+
+            for (kind, img, expect_bytes, expect_twin) in [
+                (
+                    "largest <= 16 MiB",
+                    &under_img,
+                    under_blocks * block_bytes,
+                    usize::from(has_twin) * under_blocks * CHANNELS_PER_BLOCK,
+                ),
+                ("smallest > 16 MiB", &over_img, over_blocks * block_bytes, 0),
+            ] {
+                let want = proc
+                    .preprocess(&[img])
+                    .unwrap()
+                    .encoder_input
+                    .write_as(EncoderDtype::BFloat16);
+                assert_eq!(want.len(), expect_bytes, "{name} {kind}");
+                let (calls, got) = on_caller(|| {
+                    let before = twin14_probe::count();
+                    let wire = proc
+                        .preprocess_wire(&[img], EncoderDtype::BFloat16)
+                        .unwrap()
+                        .unwrap();
+                    (
+                        twin14_probe::count() - before,
+                        wire.encoder_input.write_as(EncoderDtype::BFloat16),
+                    )
+                });
+                assert_eq!(calls, expect_twin, "{name} {kind}: road mismatch");
+                assert_eq!(got, want, "{name} {kind}: bytes mismatch");
+            }
+
+            // Batch 1: two pictures each under 16 MiB (9,633,792 B) whose sum
+            // exceeds 16 MiB (19,267,584 B) -> both take the twin road.
+            let want_all_under = proc
+                .preprocess(&[&half_a, &half_b])
+                .unwrap()
+                .encoder_input
+                .write_as(EncoderDtype::BFloat16);
+            assert_eq!(want_all_under.len(), 2 * half_bytes, "{name}");
+            let (calls_all_under, got_all_under) = on_caller(|| {
+                let before = twin14_probe::count();
+                let wire = proc
+                    .preprocess_wire(&[&half_a, &half_b], EncoderDtype::BFloat16)
+                    .unwrap()
+                    .unwrap();
+                (
+                    twin14_probe::count() - before,
+                    wire.encoder_input.write_as(EncoderDtype::BFloat16),
+                )
+            });
+            assert_eq!(
+                calls_all_under,
+                2 * 32 * 32 * CHANNELS_PER_BLOCK * usize::from(has_twin),
+                "{name}: batch of under-bound pictures must dispatch per picture, not by batch total"
+            );
+            assert_eq!(got_all_under, want_all_under, "{name} batch all-under");
+
+            // Also verify parallel pool execution on the batch matches two-pass bytes.
+            let got_pool = proc
+                .preprocess_wire(&[&half_a, &half_b], EncoderDtype::BFloat16)
+                .unwrap()
+                .unwrap()
+                .encoder_input
+                .write_as(EncoderDtype::BFloat16);
+            assert_eq!(got_pool, want_all_under, "{name} pool batch all-under");
+
+            // Batch 2: one picture over 16 MiB and two small pictures under it ->
+            // only the two under-bound pictures take the twin road.
+            let mixed = [&small_a, &over_img, &small_b];
+            let want_mixed = proc
+                .preprocess(&mixed)
+                .unwrap()
+                .encoder_input
+                .write_as(EncoderDtype::BFloat16);
+            let (calls_mixed, got_mixed) = on_caller(|| {
+                let before = twin14_probe::count();
+                let wire = proc
+                    .preprocess_wire(&mixed, EncoderDtype::BFloat16)
+                    .unwrap()
+                    .unwrap();
+                (
+                    twin14_probe::count() - before,
+                    wire.encoder_input.write_as(EncoderDtype::BFloat16),
+                )
+            });
+            assert_eq!(
+                calls_mixed,
+                (2 * 2 + 3 * 2) * CHANNELS_PER_BLOCK * usize::from(has_twin),
+                "{name}: mixed batch must take twin road only for the two under-bound pictures"
+            );
+            assert_eq!(got_mixed, want_mixed, "{name} mixed batch");
         }
     }
 }

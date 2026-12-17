@@ -6,6 +6,8 @@ use crate::routers::{
     grpc::{client::GrpcClient, test_engine::mock_engine},
 };
 
+mod window_rows;
+
 /// Only multimodal vLLM EPD owns EC state absent from its retained plan.
 /// The plan's kind, its media and the handoff kind each decide it
 /// alone: a text-only plan encoded nothing, a rendezvous handoff keeps

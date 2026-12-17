@@ -515,10 +515,12 @@ impl VllmEngine for MockScheduler {
         &self,
         request: Request<vllm::GetLoadsRequest>,
     ) -> Result<Response<vllm::GetLoadsResponse>, Status> {
+        let wanted = request.into_inner().dp_rank;
         let loads: Vec<vllm::SchedulerLoad> = self
-            .load_rows(request.into_inner().dp_rank)?
+            .load_rows(wanted)?
             .into_iter()
             .map(|(dp_rank, s, fields)| vllm::SchedulerLoad {
+                is_placeholder: false,
                 dp_rank,
                 num_running_reqs: s.num_running_reqs,
                 num_waiting_reqs: s.num_waiting_reqs,
@@ -526,6 +528,7 @@ impl VllmEngine for MockScheduler {
                 num_used_tokens: s.num_used_tokens,
                 max_total_num_tokens: s.max_total_num_tokens,
                 token_usage: s.token_usage,
+                active_token_usage: fields.active_token_usage.flatten(),
                 gen_throughput: s.gen_throughput,
                 prefill_throughput: s.prefill_throughput,
                 cache_hit_rate: s.cache_hit_rate,
@@ -535,11 +538,13 @@ impl VllmEngine for MockScheduler {
                 values: fields.into_values(),
             })
             .collect();
+        let (dp_rank_count, dp_rank_count_verified) = self.load_rank_count(wanted, loads.len());
         Ok(Response::new(vllm::GetLoadsResponse {
             timestamp: String::new(),
             version: "mock".to_string(),
-            dp_rank_count: i32::try_from(loads.len()).unwrap_or(i32::MAX),
+            dp_rank_count,
             loads,
+            dp_rank_count_verified,
         }))
     }
 

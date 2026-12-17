@@ -20,7 +20,10 @@ use smg_worker::{
     worker::{ProfileOptions, RuntimeType, WorkerType},
 };
 use tokio::sync::mpsc;
-use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
+use tokio_stream::{
+    wrappers::{ReceiverStream, TcpListenerStream},
+    StreamExt,
+};
 use tonic::{transport::Server, Code, Request, Response, Status};
 
 /// The health word of an engine that can serve: the message beside a healthy
@@ -405,7 +408,7 @@ async fn an_event_subscription_asks_for_the_load_records_first() {
             let batch = events.message().await.expect("a read").expect("a batch");
             assert_eq!(batch.sequence_number, 7, "{runtime}");
             let mut loads = port.subscribe_load_records().await.expect("the records");
-            loads.message().await.expect("a read").expect("a batch");
+            loads.next().await.expect("a batch").expect("a read");
             let asked = [
                 common::SubscribeKvEventsRequest {
                     start_sequence_number: 7,

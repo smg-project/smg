@@ -4697,6 +4697,53 @@ mod tests {
     }
 
     #[test]
+    fn a_messages_request_routes_on_a_marker_at_the_place_of_each_media_or_file_block() {
+        let message = |blocks: Value| -> CreateMessageRequest {
+            serde_json::from_value(json!({
+                "model": "m",
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": blocks}]
+            }))
+            .unwrap()
+        };
+        let count = |blocks: Value| -> CountMessageTokensRequest {
+            serde_json::from_value(json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": blocks}]
+            }))
+            .unwrap()
+        };
+        let routed = |blocks: Value| message(blocks).routing_inputs().0.unwrap();
+        let text = json!({"type": "text", "text": "what does it show"});
+        let image = |url: &str| json!({"type": "image", "source": {"type": "url", "url": url}});
+        let around = |block: Value| json!([text, block, text]);
+
+        assert_eq!(
+            routed(json!([text, text])),
+            "what does it show what does it show"
+        );
+        let first = routed(around(image("https://example.com/a.png")));
+        let other = routed(around(image("https://example.com/b.png")));
+        assert_eq!(first, routed(around(image("https://example.com/a.png"))));
+        assert_eq!(first[..18], other[..18]);
+        assert_ne!(first[18..34], other[18..34]);
+        assert!(first.starts_with("what does it show ") && first.ends_with(" what does it show"));
+        assert_eq!(first.len(), 18 + 256 + 18);
+        assert_eq!(first[18..274], first[18..34].repeat(16));
+
+        let (count_text, _) = PDRouter::count_tokens_routing_text(
+            count(around(image("https://example.com/a.png"))),
+            true,
+        );
+        assert_eq!(count_text.as_deref(), Some(first.as_str()));
+
+        let with_image = message(around(image("https://example.com/a.png")));
+        let words = message(json!([text, text])).estimated_input_tokens(None);
+        assert_eq!(with_image.estimated_input_tokens(Some(&first)), words);
+        assert_eq!(with_image.estimated_input_tokens(None), words);
+    }
+
+    #[test]
     fn pd_route_facts_per_request_type() {
         fn req<T: serde::de::DeserializeOwned>(v: Value) -> T {
             serde_json::from_value(v).unwrap()
