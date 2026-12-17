@@ -1046,26 +1046,31 @@ pub struct PreparedTools {
 }
 
 impl PreparedTools {
-    /// Per-cache cap on distinct argument sets kept, and byte-budget multiplier
-    /// (times compact JSON length) for added list and shallow-map caches and tool
-    /// option keys; top-level tool texts always keep up to this many sets.
+    /// Per-cache argument-set cap and shared byte-budget multiplier (times compact
+    /// JSON length) capping list/nested texts and all owned option keys; top-level
+    /// tool texts sit outside the byte cap while their owned option keys fit.
     pub const KEPT_TOJSON_TEXTS_PER_TOOL: usize = KEPT_TOJSON_TEXTS_PER_TOOL;
 
-    /// Converts `tools` into prepared sequence and map values. Top-level tools keep
-    /// up to `KEPT_TOJSON_TEXTS_PER_TOOL` `tojson` texts (keys bounded by the shared
-    /// budget); added list and shallow (depth <= 2) map caches admit entries while
-    /// all retained text plus owned option bytes stay within that shared budget.
+    /// Converts `tools` into prepared sequence and map values. One lazily sized
+    /// byte budget (`KEPT_TOJSON_TEXTS_PER_TOOL * compact_json_len`) caps list and
+    /// shallow (depth <= 2) map texts plus every entry's owned option keys; top-level
+    /// tool texts sit outside that cap and keep up to 4 sets while their keys fit.
     pub fn new(tools: Vec<JsonValue>) -> Self {
         let budget = Arc::new(TojsonBudget {
             tools,
             limit: OnceLock::new(),
             used: AtomicUsize::new(0),
-            used_keys: AtomicUsize::new(0),
         });
         let items = budget
             .tools
             .iter()
-            .map(|t| Prep(&budget, MAX_CACHED_MAPS_PER_TOOL).val(t, 0))
+            .map(|tool| {
+                ToolValueBuilder {
+                    budget: &budget,
+                    map_slots: MAX_CACHED_MAPS_PER_TOOL,
+                }
+                .build(tool, 0)
+            })
             .collect();
         let value = Value::from_object(PreparedToolList {
             items,
@@ -1131,24 +1136,46 @@ impl PreparedTools {
 }
 
 /// Shared byte budget for one [`PreparedTools`] set, sized lazily on the first
-/// cold store that checks it so construction pays no serialization pass.
+/// cold store that reserves against it so construction pays no pass.
 struct TojsonBudget {
     tools: Vec<JsonValue>,
+    /// Lazy byte cap: `KEPT_TOJSON_TEXTS_PER_TOOL * compact_json_len(&self.tools)`.
     limit: OnceLock<usize>,
+    /// Capped bytes reserved by list/nested texts and every entry's owned option
+    /// keys (never exceeds `limit`); top-level tool texts sit outside this cap.
     used: AtomicUsize,
-    used_keys: AtomicUsize,
 }
 
+/// Which cache node owns a [`TojsonCache`], deciding what bytes reserve budget.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CacheKind {
+    /// Whole tool list (`tools | tojson`): reserves text plus owned option keys.
     List,
+    /// Top-level tool (`depth == 0`): reserves owned option keys only; text stays
+    /// kept as on `main` (up to `KEPT_TOJSON_TEXTS_PER_TOOL` sets) while keys fit.
     Tool,
+    /// Shallow nested map (`depth 1..=2`): reserves text plus owned option keys.
     Nested,
 }
 
 impl TojsonBudget {
-    fn limit(&self, compact_list_len: Option<usize>) -> usize {
-        *self.limit.get_or_init(|| {
+    fn try_charge(
+        &self,
+        kind: CacheKind,
+        text_bytes: usize,
+        key_bytes: usize,
+        compact_list_len: Option<usize>,
+    ) -> bool {
+        let Some(charge) = (match kind {
+            CacheKind::Tool => Some(key_bytes),
+            CacheKind::List | CacheKind::Nested => text_bytes.checked_add(key_bytes),
+        }) else {
+            return false;
+        };
+        if charge == 0 {
+            return true;
+        }
+        let limit = *self.limit.get_or_init(|| {
             let len = compact_list_len
                 .filter(|_| !self.tools.iter().any(has_float))
                 .unwrap_or_else(|| {
@@ -1157,60 +1184,37 @@ impl TojsonBudget {
                     compact_json_len(&self.tools)
                 });
             len.saturating_mul(KEPT_TOJSON_TEXTS_PER_TOOL)
-        })
-    }
-
-    fn try_charge(
-        &self,
-        kind: CacheKind,
-        text_bytes: usize,
-        key_bytes: usize,
-        compact_list_len: Option<usize>,
-    ) -> bool {
-        let Some(total) = text_bytes.checked_add(key_bytes) else {
-            return false;
-        };
-        if kind == CacheKind::Tool {
-            if key_bytes > 0 && !charge_atomic(&self.used_keys, key_bytes, Some(self.limit(None))) {
-                return false;
+        });
+        let mut cur = self.used.load(Ordering::Relaxed);
+        while let Some(next) = cur.checked_add(charge).filter(|&n| n <= limit) {
+            match self
+                .used
+                .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
             }
-            charge_atomic(&self.used, total, None);
-            return true;
         }
-        charge_atomic(&self.used, total, Some(self.limit(compact_list_len)))
+        false
     }
 }
 
-fn charge_atomic(u: &AtomicUsize, delta: usize, limit: Option<usize>) -> bool {
-    let mut cur = u.load(Ordering::Relaxed);
-    loop {
-        let next = match limit {
-            Some(max) => match cur.checked_add(delta) {
-                Some(n) if n <= max => n,
-                _ => return false,
-            },
-            None => cur.saturating_add(delta),
-        };
-        match u.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => return true,
-            Err(c) => cur = c,
-        }
-    }
-}
-
-fn option_bytes(indent: Option<&[u8]>, sep: &JsonSeparators) -> Option<usize> {
-    let own = |c: &Cow<'_, [u8]>| if let Cow::Owned(v) = c { v.len() } else { 0 };
+fn option_bytes(indent: Option<&[u8]>, separators: &JsonSeparators) -> Option<usize> {
+    let owned_len = |cow: &Cow<'_, [u8]>| match cow {
+        Cow::Owned(bytes) => bytes.len(),
+        Cow::Borrowed(_) => 0,
+    };
     indent
         .map_or(0, <[u8]>::len)
-        .checked_add(own(&sep.item))?
-        .checked_add(own(&sep.key))
+        .checked_add(owned_len(&separators.item))?
+        .checked_add(owned_len(&separators.key))
 }
 
-fn has_float(v: &JsonValue) -> bool {
-    match v {
-        JsonValue::Number(n) => n.is_f64(),
-        JsonValue::Array(a) => a.iter().any(has_float),
-        JsonValue::Object(m) => m.values().any(has_float),
+fn has_float(value: &JsonValue) -> bool {
+    match value {
+        JsonValue::Number(number) => number.is_f64(),
+        JsonValue::Array(items) => items.iter().any(has_float),
+        JsonValue::Object(map) => map.values().any(has_float),
         _ => false,
     }
 }
@@ -1311,33 +1315,32 @@ impl Serialize for PreparedMapInner {
     }
 }
 
-struct Prep<'a>(&'a Arc<TojsonBudget>, usize);
+/// Per-tool conversion state holding the shared budget and remaining shallow cache slots.
+struct ToolValueBuilder<'a> {
+    budget: &'a Arc<TojsonBudget>,
+    map_slots: usize,
+}
 
-impl Prep<'_> {
-    fn val(&mut self, json: &JsonValue, depth: u8) -> Value {
-        let next = depth.saturating_add(1);
+impl ToolValueBuilder<'_> {
+    fn build(&mut self, json: &JsonValue, depth: u8) -> Value {
+        let next_depth = depth.saturating_add(1);
         match json {
-            JsonValue::Null => Value::from(()),
-            JsonValue::Bool(b) => Value::from(*b),
-            JsonValue::Number(n) => n
-                .as_i64()
-                .map(Value::from)
-                .or_else(|| n.as_u64().map(Value::from))
-                .unwrap_or_else(|| Value::from(n.as_f64().unwrap_or(0.0))),
-            JsonValue::String(s) => Value::from(s.as_str()),
-            JsonValue::Array(a) => {
-                Value::from_object(a.iter().map(|v| self.val(v, next)).collect::<Vec<_>>())
-            }
+            JsonValue::Array(items) => Value::from_object(
+                items
+                    .iter()
+                    .map(|item| self.build(item, next_depth))
+                    .collect::<Vec<_>>(),
+            ),
             JsonValue::Object(map) => {
                 // Reserve shallow cache slot before recursing so parents precede siblings.
-                let cache = (depth <= MAX_CACHED_MAP_DEPTH && self.1 > 0).then(|| {
-                    self.1 -= 1;
+                let cache = (depth <= MAX_CACHED_MAP_DEPTH && self.map_slots > 0).then(|| {
+                    self.map_slots -= 1;
                     let kind = if depth == 0 {
                         CacheKind::Tool
                     } else {
                         CacheKind::Nested
                     };
-                    TojsonCache::new(self.0, kind)
+                    TojsonCache::new(self.budget, kind)
                 });
                 let inner = if map.len() > LINEAR_MAP_MAX {
                     let hashed = Value::from_serialize(json);
@@ -1348,12 +1351,13 @@ impl Prep<'_> {
                 } else {
                     PreparedMapInner::Linear(
                         map.iter()
-                            .map(|(k, v)| (k.as_str().into(), self.val(v, next)))
+                            .map(|(key, val)| (key.as_str().into(), self.build(val, next_depth)))
                             .collect(),
                     )
                 };
                 Value::from_object(PreparedMap { inner, cache })
             }
+            other => OwnedMessage::convert(other),
         }
     }
 }
@@ -1382,7 +1386,8 @@ impl TojsonArgs {
 }
 
 /// Per-cache argument-set cap and shared byte-budget multiplier (times compact
-/// JSON length) bounding added list/shallow-map caches and owned option keys.
+/// JSON length) capping list/nested texts and all owned option keys; top-level
+/// tool texts sit outside the byte cap while their owned option keys fit.
 const KEPT_TOJSON_TEXTS_PER_TOOL: usize = 4;
 
 impl TojsonCache {
@@ -1402,11 +1407,11 @@ impl TojsonCache {
         ensure_ascii: bool,
     ) -> std::result::Result<Value, MinijinjaError> {
         let texts = self.texts.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((_, t)) = texts
+        if let Some((_, text)) = texts
             .iter()
-            .find(|(a, _)| a.matches(indent, separators, ensure_ascii))
+            .find(|(args, _)| args.matches(indent, separators, ensure_ascii))
         {
-            return Ok(t.clone());
+            return Ok(text.clone());
         }
         drop(texts);
         self.store(value, indent, separators, ensure_ascii)
@@ -1437,10 +1442,10 @@ impl TojsonCache {
         if texts.len() < KEPT_TOJSON_TEXTS_PER_TOOL
             && !texts
                 .iter()
-                .any(|(a, _)| a.matches(indent, separators, ensure_ascii))
-            && key_bytes.is_some_and(|kb| {
+                .any(|(args, _)| args.matches(indent, separators, ensure_ascii))
+            && key_bytes.is_some_and(|key_bytes| {
                 self.budget
-                    .try_charge(self.kind, text_bytes, kb, compact_list)
+                    .try_charge(self.kind, text_bytes, key_bytes, compact_list)
             })
         {
             texts.push((
@@ -1460,29 +1465,35 @@ impl PreparedMap {
     #[inline]
     fn get_str(&self, key: &str) -> Option<Value> {
         match &self.inner {
-            PreparedMapInner::Linear(es) => {
+            PreparedMapInner::Linear(entries) => {
                 let (len, last) = (key.len(), key.as_bytes().last().copied());
-                es.iter()
-                    .find(|(k, _)| {
-                        k.len() == len && k.as_bytes().last().copied() == last && &**k == key
+                entries
+                    .iter()
+                    .find(|(entry_key, _)| {
+                        entry_key.len() == len
+                            && entry_key.as_bytes().last().copied() == last
+                            && &**entry_key == key
                     })
-                    .map(|(_, v)| v.clone())
+                    .map(|(_, value)| value.clone())
             }
-            PreparedMapInner::Hashed(m) => m.as_object()?.get_value_by_str(key),
+            PreparedMapInner::Hashed(map) => map.as_object()?.get_value_by_str(key),
         }
     }
 
     #[inline]
     fn entries(&self) -> &[(Box<str>, Value)] {
         match &self.inner {
-            PreparedMapInner::Linear(es) => es,
+            PreparedMapInner::Linear(entries) => entries,
             PreparedMapInner::Hashed(_) => &[],
         }
     }
 
-    fn iter_linear(self: &Arc<Self>, f: fn(&(Box<str>, Value)) -> Value) -> Value {
-        Value::make_object_iterable(Arc::clone(self), move |m| {
-            Box::new(m.entries().iter().map(f))
+    fn iter_linear<F: Fn(&(Box<str>, Value)) -> Value + Copy + Send + Sync + 'static>(
+        self: &Arc<Self>,
+        map_entry: F,
+    ) -> Value {
+        Value::make_object_iterable(Arc::clone(self), move |map| {
+            Box::new(map.entries().iter().map(map_entry))
         })
     }
 
@@ -1497,11 +1508,11 @@ impl PreparedMap {
 impl std::fmt::Debug for PreparedMap {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.inner {
-            PreparedMapInner::Linear(es) => f
+            PreparedMapInner::Linear(entries) => f
                 .debug_map()
-                .entries(es.iter().map(|(k, v)| (&**k, v)))
+                .entries(entries.iter().map(|(key, val)| (&**key, val)))
                 .finish(),
-            PreparedMapInner::Hashed(m) => std::fmt::Debug::fmt(m, f),
+            PreparedMapInner::Hashed(map) => std::fmt::Debug::fmt(map, f),
         }
     }
 }
@@ -1518,7 +1529,7 @@ impl Object for PreparedMap {
     fn get_value(self: &Arc<Self>, key: &Value) -> Option<Value> {
         match &self.inner {
             PreparedMapInner::Linear(_) => self.get_str(key.as_str()?),
-            PreparedMapInner::Hashed(m) => m.as_object()?.get_value(key),
+            PreparedMapInner::Hashed(map) => map.as_object()?.get_value(key),
         }
     }
 
@@ -1533,43 +1544,44 @@ impl Object for PreparedMap {
         };
         match name {
             "get" if (args.len() == 1 || args.len() == 2) && !args.iter().any(Value::is_kwargs) => {
-                Ok(match args[0].as_str().and_then(|k| self.get_str(k)) {
-                    Some(v) => v,
+                Ok(match args[0].as_str().and_then(|key| self.get_str(key)) {
+                    Some(value) => value,
                     None => args
                         .get(1)
-                        .filter(|v| !v.is_undefined())
+                        .filter(|value| !value.is_undefined())
                         .cloned()
                         .unwrap_or_else(|| Value::from(())),
                 })
             }
             "items" if args.is_empty() => {
-                Ok(self.iter_linear(|(k, v)| Value::from(vec![Value::from(&**k), v.clone()])))
+                Ok(self
+                    .iter_linear(|(key, val)| Value::from(vec![Value::from(&**key), val.clone()])))
             }
-            "keys" if args.is_empty() => Ok(self.iter_linear(|(k, _)| Value::from(&**k))),
-            "values" if args.is_empty() => Ok(self.iter_linear(|(_, v)| v.clone())),
+            "keys" if args.is_empty() => Ok(self.iter_linear(|(key, _)| Value::from(&**key))),
+            "values" if args.is_empty() => Ok(self.iter_linear(|(_, val)| val.clone())),
             _ => Err(MinijinjaError::from(ErrorKind::UnknownMethod)),
         }
     }
 
     fn enumerate(self: &Arc<Self>) -> Enumerator {
         match &self.inner {
-            PreparedMapInner::Linear(_) => self.mapped_rev_key_value_enumerator(|m| {
+            PreparedMapInner::Linear(_) => self.mapped_rev_key_value_enumerator(|map| {
                 Box::new(
-                    m.entries()
+                    map.entries()
                         .iter()
-                        .map(|(k, v)| (Value::from(&**k), v.clone())),
+                        .map(|(key, val)| (Value::from(&**key), val.clone())),
                 )
             }),
-            PreparedMapInner::Hashed(m) => {
-                m.as_object().map_or(Enumerator::Empty, |o| o.enumerate())
-            }
+            PreparedMapInner::Hashed(map) => map
+                .as_object()
+                .map_or(Enumerator::Empty, |obj| obj.enumerate()),
         }
     }
 
     fn enumerator_len(self: &Arc<Self>) -> Option<usize> {
         match &self.inner {
-            PreparedMapInner::Linear(es) => Some(es.len()),
-            PreparedMapInner::Hashed(m) => m.as_object()?.enumerator_len(),
+            PreparedMapInner::Linear(entries) => Some(entries.len()),
+            PreparedMapInner::Hashed(map) => map.as_object()?.enumerator_len(),
         }
     }
 
