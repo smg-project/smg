@@ -1215,6 +1215,56 @@ async fn a_publisher_gap_is_filled_from_the_engines_replay() {
 }
 
 #[tokio::test]
+async fn overlapping_live_batches_behind_a_replay_are_duplicates_not_a_restart() {
+    let mut lab = start_lab(100, true).await;
+    lab.prime().await;
+    let batch2 = golden::bytes(golden::BATCH2);
+    lab.publish(1, &batch2).await;
+    wait_relayed(&lab.relay, 2).await;
+    let mut stream = lab.subscribe(1).expect("caught up");
+
+    // Live sequence 4 arrives after 1 (gap 2..=3), while 5 and 6 are already
+    // queued on the SUB socket behind 4. The replay runs ahead through 6.
+    lab.publish(4, &batch2).await;
+    lab.publish(5, &batch2).await;
+    lab.publish(6, &batch2).await;
+    lab.answer_replay(
+        2,
+        &[
+            (2, batch2.clone()),
+            (3, batch2.clone()),
+            (4, batch2.clone()),
+            (5, batch2.clone()),
+            (6, batch2.clone()),
+        ],
+    )
+    .await;
+    for expected in 2..=6 {
+        assert_eq!(read(&mut stream).await.sequence_number, expected);
+    }
+    // Live 4, 5, and 6 drain as duplicates; 7 advances live past the replay
+    // window without ending subscribers or triggering a publisher restart.
+    lab.publish(7, &batch2).await;
+    assert_eq!(read(&mut stream).await.sequence_number, 7);
+    let counts = lab.relay.counts();
+    assert_eq!(counts.publisher_restarts, 0);
+    assert_eq!(
+        (
+            counts.publisher_gaps,
+            counts.gap_batches_recovered,
+            counts.gap_batches_lost,
+        ),
+        (1, 5, 0)
+    );
+    assert_eq!(counts.relayed, 8, "0, 1, replayed 2..=6, and live 7");
+    // Once live passed the replay window, a sequence regression is a real restart.
+    lab.publish(4, &batch2).await;
+    let err = stream.next().await.expect("closed").unwrap_err();
+    assert_eq!(err.code(), tonic::Code::DataLoss);
+    assert_eq!(lab.relay.counts().publisher_restarts, 1);
+}
+
+#[tokio::test]
 async fn a_gap_the_engine_cannot_fill_leaves_a_hole_not_a_dead_end() {
     let mut lab = start_lab(100, false).await;
     lab.prime().await;
@@ -1347,6 +1397,7 @@ fn restart_rules_read_the_same_on_every_wire() {
         started_at: Some(0),
         unknown_before: 0,
         cleared: false,
+        replayed: None,
     };
     let restart = |reason| Admission::Restart { reason, last: 500 };
     assert_eq!(record.admit(501, false), Admission::Accept);

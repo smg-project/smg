@@ -725,6 +725,48 @@ def free_kv_events_endpoint(ranks: int = 1, exclude: Iterable[int | None] = ()) 
     )
 
 
+def _free_kv_events_endpoint_pair(
+    ranks: int = 1, exclude: Iterable[int | None] = ()
+) -> tuple[str, str]:
+    """Draw two non-overlapping ``ranks``-wide port blocks for publisher and
+    replay sockets together so narrow port ranges below ``ip_local_port_range``
+    account for both blocks and retry both draws when the first block leaves no
+    room for the second."""
+    ranks = max(int(ranks), 1)
+    needed = ranks * 2
+    low = _ephemeral_low()
+    if low - needed < KV_EVENTS_PORT_FLOOR:
+        _warn_inside_ephemeral_range(low)
+        low = DEFAULT_EPHEMERAL_LOW
+    ceiling = low - ranks
+    if low - needed < KV_EVENTS_PORT_FLOOR:
+        raise ServicerConfigError(
+            f"no room for two blocks of {ranks} consecutive KV event ports between "
+            f"{KV_EVENTS_PORT_FLOOR} and {low}; pass --kv-events-config with an endpoint"
+        )
+    excluded = {port for port in exclude if port}
+    for _ in range(KV_EVENTS_PORT_ATTEMPTS):
+        pub_base = _port_draw.randrange(KV_EVENTS_PORT_FLOOR, ceiling + 1)
+        pub_block = range(pub_base, pub_base + ranks)
+        if not (excluded.isdisjoint(pub_block) and all(_bindable(port) for port in pub_block)):
+            continue
+        used = excluded | set(pub_block)
+        # Try several random draws for the replay block; if the first draw
+        # straddled a narrow range and left no room, redraw both blocks.
+        for _ in range(KV_EVENTS_PORT_ATTEMPTS):
+            rep_base = _port_draw.randrange(KV_EVENTS_PORT_FLOOR, ceiling + 1)
+            rep_block = range(rep_base, rep_base + ranks)
+            if used.isdisjoint(rep_block) and all(_bindable(port) for port in rep_block):
+                return f"tcp://*:{pub_base}", f"tcp://*:{rep_base}"
+    raise ServicerConfigError(
+        f"no pair of {ranks}-port consecutive free blocks for the KV event publishers and replay "
+        f"after {KV_EVENTS_PORT_ATTEMPTS} draws; pass --kv-events-config with an endpoint"
+    )
+
+
+_DEFAULT_FREE_KV_EVENTS_ENDPOINT = free_kv_events_endpoint
+
+
 def kv_events_ports(endpoint: str, ranks: int = 1) -> tuple[int, ...]:
     """The ports a KV event publisher at ``endpoint`` binds, one per rank
     (``port + r``, as the engines' publishers and the relay offset them):
@@ -803,13 +845,17 @@ def apply_kv_events_default(
         return None
     grpc_port = getattr(target, "port", None)
     base_exclude = (grpc_port if isinstance(grpc_port, int) else None, *exclude)
-    endpoint = free_kv_events_endpoint(ranks, exclude=base_exclude)
     if replay:
-        replay_endpoint = free_kv_events_endpoint(
-            ranks, exclude=(*base_exclude, *kv_events_ports(endpoint, ranks))
-        )
+        if free_kv_events_endpoint is _DEFAULT_FREE_KV_EVENTS_ENDPOINT:
+            endpoint, replay_endpoint = _free_kv_events_endpoint_pair(ranks, exclude=base_exclude)
+        else:
+            endpoint = free_kv_events_endpoint(ranks, exclude=base_exclude)
+            replay_endpoint = free_kv_events_endpoint(
+                ranks, exclude=(*base_exclude, *kv_events_ports(endpoint, ranks))
+            )
         config = default(endpoint, replay_endpoint)
     else:
+        endpoint = free_kv_events_endpoint(ranks, exclude=base_exclude)
         config = default(endpoint)
     if assign is None:
         try:

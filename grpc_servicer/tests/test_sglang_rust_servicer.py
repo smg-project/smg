@@ -780,10 +780,13 @@ def test_kv_events_default_agrees_with_native_sglang_server_args(monkeypatch, ca
     assert "kv_events_config cannot be set" not in caplog.text
     assert args.kv_events_config is None
     assert args.resolved_dict()["kv_events_config"] == applied
-    endpoint = json.loads(applied)["endpoint"]
-    assert rust.kv_events_publisher(args) == (endpoint, "", "")
+    decoded = json.loads(applied)
+    endpoint = decoded["endpoint"]
+    replay_endpoint = decoded["replay_endpoint"]
+    assert rust.kv_events_publisher(args) == (endpoint, replay_endpoint, "")
     facts = rust.server_facts(args)
     assert facts["kv_events_endpoint"] == endpoint
+    assert facts["kv_events_replay_endpoint"] == replay_endpoint
     assert json.loads(facts["server_args_json"])["kv_events_config"] == applied
     assert rust.default_kv_events_config(args, environ={}) is None
     unpickled = pickle.loads(pickle.dumps(args))

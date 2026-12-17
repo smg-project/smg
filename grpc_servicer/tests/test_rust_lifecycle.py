@@ -1176,6 +1176,29 @@ def test_apply_kv_events_default_with_replay_draws_non_overlapping_blocks(monkey
     assert calls[1][0] == 4 and {30000, 29100, 20000, 20001, 20002, 20003} <= calls[1][1]
 
 
+def test_apply_kv_events_default_with_replay_retries_both_blocks_in_narrow_range(monkeypatch):
+    """In a 4-port window for 2 ranks (10000..10004), drawing 10001-10002 first
+    leaves no room for the replay block; redrawing both blocks finds 10000-10001
+    and 10002-10003."""
+    monkeypatch.setattr(rust_lifecycle, "_ephemeral_low", lambda: 10004)
+    monkeypatch.setattr(rust_lifecycle, "_bindable", lambda port: True)
+    monkeypatch.setattr(rust_lifecycle, "KV_EVENTS_PORT_ATTEMPTS", 4)
+    # First outer draw picks 10001 (leaves no 2-port room); all 4 inner draws
+    # fail, then second outer draw picks 10000 and inner draw picks 10002.
+    draws = iter([10001, 10000, 10001, 10002, 10000, 10000, 10002])
+    monkeypatch.setattr(rust_lifecycle._port_draw, "randrange", lambda low, high: next(draws))
+    target = types.SimpleNamespace(kv_events_config=None, port=30000)
+    applied = rust_lifecycle.apply_kv_events_default(
+        target,
+        lambda ep, rep: {"endpoint": ep, "replay_endpoint": rep},
+        env_name="X",
+        environ={},
+        ranks=2,
+        replay=True,
+    )
+    assert applied == {"endpoint": "tcp://*:10000", "replay_endpoint": "tcp://*:10002"}
+
+
 def test_engine_endpoints_excludes_kv_events_replay_ports(monkeypatch):
     """The handshake port draw keeps clear of both the publisher and replay
     rank blocks."""

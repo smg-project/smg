@@ -1014,6 +1014,10 @@ struct RankRecord {
     /// `AllBlocksCleared`: nothing from before it is live, so the sequences
     /// before the record no longer matter to a snapshot.
     cleared: bool,
+    /// Inclusive sequence interval already forwarded by a replay whose
+    /// overlapping live deliveries may still be queued on the ZMQ SUB socket.
+    /// Cleared once a live batch advances past the interval's high end.
+    replayed: Option<(u64, u64)>,
 }
 
 /// The state the publisher tasks and the subscribers share.
@@ -1079,6 +1083,7 @@ impl RankRecord {
             started_at: None,
             unknown_before: 0,
             cleared: false,
+            replayed: None,
         }
     }
 
@@ -1108,6 +1113,9 @@ impl RankRecord {
                 to: seq - 1,
             };
         }
+        if self.replayed.is_some_and(|(lo, hi)| seq >= lo && seq <= hi) {
+            return Admission::Duplicate;
+        }
         let restart = |reason| Admission::Restart { reason, last };
         if seq <= 1 && last >= 2 {
             return restart(RestartReason::CounterRestarted);
@@ -1133,6 +1141,7 @@ impl Shared {
         record.started_at = None;
         record.unknown_before = 0;
         record.cleared = false;
+        record.replayed = None;
         self.state.clear_rank(dp_rank);
         self.counts.publisher_restarts += 1;
         self.generation
@@ -2241,13 +2250,17 @@ impl Relaying<'_> {
         if let Some(source) = self.progress.get() {
             source.note_engine_progress();
         }
-        self.relay(sequence, decoded);
+        self.relay_with(sequence, decoded, true);
     }
 
     /// Normalize, remember and broadcast one batch under `sequence`, stamped
     /// with this source's rank (the socket's rank wins over the payload's,
     /// as in the Python relay: it is what the gateway keys its cursors by).
     fn relay(&mut self, sequence: u64, decoded: Decoded) {
+        self.relay_with(sequence, decoded, false);
+    }
+
+    fn relay_with(&mut self, sequence: u64, decoded: Decoded, from_live: bool) {
         let (batch, undecodable) = match decoded {
             Decoded::Batch(mut batch) => {
                 batch.dp_rank = Some(self.source.rank);
@@ -2285,6 +2298,9 @@ impl Relaying<'_> {
                 record.started_at = Some(sequence);
             }
             record.cursor = Some(sequence);
+            if from_live && record.replayed.is_some_and(|(_, hi)| sequence > hi) {
+                record.replayed = None;
+            }
             if clears_rank(&batch) {
                 // The engine's cache is empty: nothing the batches before
                 // the record stored is live, so the snapshots cover the
@@ -2438,7 +2454,9 @@ impl Relaying<'_> {
         }
         let counts = {
             let mut shared = lock(self.shared);
-            shared.ranks[self.index].unknown_before = unknown_before;
+            let record = &mut shared.ranks[self.index];
+            record.unknown_before = unknown_before;
+            record.replayed = Some((first, last));
             shared.counts.unknown_before_start += unknown_before;
             shared.counts.primed_batches += taken;
             shared.counts.clone()
@@ -2516,7 +2534,13 @@ impl Relaying<'_> {
             self.lose(expected, to);
         }
         filled.unknown_before = first_known.map_or(to + 1 - from, |first| first - from);
-        lock(self.shared).counts.gap_batches_recovered += filled.recovered;
+        {
+            let mut shared = lock(self.shared);
+            if let Some(first) = first_known {
+                shared.ranks[self.index].replayed = Some((first, expected - 1));
+            }
+            shared.counts.gap_batches_recovered += filled.recovered;
+        }
         filled
     }
 
