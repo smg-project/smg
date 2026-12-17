@@ -20,12 +20,11 @@
 //! as one of its values; a number as the JSON its schema accepts; a boolean as `true`, `false`,
 //! `True` or `False`; an object with properties as nested elements, one per property, as deep as
 //! the schema goes; an array with items as `<item>` elements, each a value of the items' type;
-//! `null` as nothing at all, since the template leaves
-//! out an argument whose value is None and writes an item that is None as an empty element. A
-//! property that pins no type, an object without properties or an array without items takes any
-//! text that holds neither its closing tag nor a marker that ends the call, separators and nested
-//! tags included, which the assembler reads as it infers; a schema without properties takes the
-//! same for the whole invoke.
+//! `null` as nothing at all, since the template leaves out an argument whose value is None and
+//! writes an item that is None as an empty element. A property that pins no type, an object
+//! without properties or an array without items takes any text that holds neither its closing tag
+//! nor a marker that ends the call, separators and nested tags included, which the assembler
+//! reads as it infers; a schema without properties takes the same for the whole invoke.
 //!
 //! One invoke writes at most [`NODES`] elements, and its leaves spell at most [`LEAF_BYTES`]
 //! bytes; past either, values are any text (or text as it is), so a wide fan-out stays bounded.
@@ -53,11 +52,12 @@ const ITEM: &str = "item";
 const DEPTH: usize = 16;
 /// How many elements one invoke's grammar may hold; past that, the values still to write are any
 /// text. An acyclic schema unfolds as k^d elements for k properties over d levels, which the depth
-/// cap alone does not bound. The budget is each invoke's own: a tag for many tools holds up to
-/// this many elements per tool. It counts elements, not bytes ([`LEAF_BYTES`] counts a value's own
-/// spelling). A value past the budget is any text up to its own closing tag, as one past the depth
-/// cap is, so it cannot hold a descendant whose tag spells the same close (the separator stands
-/// before inner tags too).
+/// cap alone does not bound; ordinary tool schemas stay far below this. The budget is each
+/// invoke's own: a tag for many tools holds up to this many elements per tool. It counts elements,
+/// not bytes ([`LEAF_BYTES`] counts a value's own spelling). A value past the budget is any text
+/// up to its own closing tag, as one past the depth cap is, so it cannot hold a descendant whose
+/// tag spells the same close (the separator stands before inner tags too); the budget makes that
+/// fallback reachable at any depth, not only past [`DEPTH`].
 const NODES: usize = 1024;
 /// How many bytes the leaves of one invoke may spell: an enum's words, a number's schema with the
 /// definitions its pointers reach. Past that, a string with an enum is text as it is and a number

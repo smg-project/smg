@@ -27,8 +27,8 @@
 //! no more bytes come. `feed` returns how many of a piece's bytes the value took, all of them
 //! before its end and up to it in the piece that carries it, so the caller routes what follows
 //! (a trailer, a closing marker, text that belongs to no value) itself. The call's start and end
-//! are the caller's too: a forced function starts its call at the value's first byte, a format at
-//! its header.
+//! are the caller's too, since it knows the name and where the call closes: a forced function
+//! starts its call at the value's first byte, a format at its header.
 
 use std::borrow::Cow;
 
@@ -69,6 +69,7 @@ pub struct Arguments {
     index: u32,
     /// The value's bytes so far, from its first one.
     value: String,
+    /// Whether the value's first byte has arrived.
     started: bool,
     /// Bytes of `value` sent as fragments.
     emitted: usize,
@@ -76,9 +77,11 @@ pub struct Arguments {
     prefix: Prefix,
     /// Where the value stopped being a JSON prefix, if it did.
     invalid_from: Option<usize>,
+    /// Where the value ended, once it is whole.
     whole: Option<usize>,
     /// Whether the value ends where its bytes stop being a JSON prefix: the bytes from there on
-    /// are the caller's ([`Self::refused_tail`]), not the call's fragments.
+    /// are the caller's ([`Self::refused_tail`]), for a shaped call's trailer to read, not the
+    /// call's fragments.
     ends_where_refused: bool,
     /// The last character of the whitespace before the value, if any came: what stands before a
     /// value refused at its first byte ([`Self::refused_tail`]).

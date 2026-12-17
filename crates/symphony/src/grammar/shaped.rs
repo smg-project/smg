@@ -7,8 +7,8 @@
 //! requires it, each written as the layout writes a parameter (its tag with the key, the value,
 //! the end), with the layout's text before the first, between two and after the last; then the
 //! trailer and the terminal that closes the call. Past the node bound of the `schema` module,
-//! where an end closes the tag, the same parameters as alternatives, any number of them, take
-//! fewer nodes and are written instead. What follows a parameter whether another follows or not
+//! where an end closes the tag and the same parameters as alternatives, any number of them, take
+//! fewer nodes, those are written instead. What follows a parameter whether another follows or not
 //! (the text `between` and `after` begin with alike, as the newline a template writes after each)
 //! is the parameter's own, so a call that writes no parameter has the header, the text before
 //! the first and the rest of the text after the last. The terminal triggers the tag, so free

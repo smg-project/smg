@@ -6,12 +6,12 @@
 /// ([`TokenSpan::partitions`]). `end` is exclusive. Boundaries fall on character boundaries,
 /// because the decoder only releases whole characters.
 ///
-/// Each engine token is listed once in `token_ids`, in the delta that produced it, and has
-/// exactly one span with `continued == false` there: count that one. It is zero-width in two
-/// cases: a special token the decoder hid (`skip_special_tokens`; marker-matching parsers
+/// Each engine token is listed exactly once in `token_ids`, in the delta the engine produced it
+/// in, and has exactly one span with `continued == false` there: count that one. It is zero-width
+/// in two cases: a special token the decoder hid (`skip_special_tokens`; marker-matching parsers
 /// still see it), or a token whose bytes the decoder holds (incomplete UTF-8 or possible stop
 /// string). Bytes released in a later delta get a span with `continued == true` and the same
-/// `token_id`, never counted; a character completed by a later token belongs to that token.
+/// `token_id`, never counted; a character completed by a later token belongs to that later token.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TokenSpan {
     /// The engine's token id.

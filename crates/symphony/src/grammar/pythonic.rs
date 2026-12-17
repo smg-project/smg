@@ -271,8 +271,8 @@ fn value(schema: &Value, definitions: Definitions<'_>, values: Values) -> Gramma
 /// A value as the dialect writes one: a string `enum` as one of its values quoted the dialect's
 /// way, a string, a boolean and `null` in the dialect's spelling, the rest as the JSON the schema
 /// accepts; none where the schema pins nothing. The `enum` is read through the property's `$ref`,
-/// as [`shape`] reads every keyword, so a definition holding one (Pydantic's `Enum` field) is
-/// quoted as the template quotes it, not written bare.
+/// as [`shape`] reads every keyword, so a reference to a definition holding one (Pydantic's
+/// `Enum` field) is quoted as the template quotes it, not written bare.
 fn pinned(schema: &Value, definitions: Definitions<'_>, values: Values) -> Option<Grammar> {
     let target = definitions.target_of(schema);
     if let Some(options) = keyword(schema, target, "enum").and_then(Value::as_array) {
@@ -938,7 +938,8 @@ mod tests {
     }
 
     /// The single-quoted spelling is the double-quoted rule the other way round: between single
-    /// quotes the text as it stands, and an option holding a single quote only as a Python string.
+    /// quotes the text as it stands, and an option holding a single quote only as a Python string
+    /// between double quotes.
     #[test]
     fn the_single_quoted_spelling_writes_strings_as_its_reader_reads_them() {
         let root = value!({});

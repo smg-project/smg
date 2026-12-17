@@ -174,7 +174,8 @@ impl Assembler {
             // A long delta goes in a piece at a time, each at most as long as the larger of
             // `FIRST_PIECE` and what the object holds, until the object closes: what stands
             // behind the close is the caller's, and the copy runs past the close by less than
-            // one such piece.
+            // one such piece. Appending the whole delta would copy the rest of it once for every
+            // object of a run.
             fed = 0;
             while fed < bytes.len() && self.scanner.found().close.is_none() {
                 let end = bytes.floor_char_boundary(fed + self.text.len().max(FIRST_PIECE));
