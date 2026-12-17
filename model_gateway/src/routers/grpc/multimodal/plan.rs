@@ -17,42 +17,30 @@ use super::{
     RegistryTokenizer,
 };
 
-/// Ordered media extracted from an API request.
+/// Ordered media extracted from an API request: the single hand-off between protocol-specific
+/// parsing and the shared multimodal pipeline. Text stays in the message representation the chat
+/// template uses; media is kept here in authored order for fetching and count validation.
 ///
-/// This is the single hand-off between protocol-specific parsing and the shared
-/// multimodal pipeline. Text remains in the message representation used by the
-/// chat template; media is kept here in authored order for fetching and count
-/// validation.
+/// `request_video_frames` and `request_long_sides` hold sixteen bits each so the plan stays
+/// small: a larger plan is moved by a block copy call on every request.
 #[derive(Debug, Clone)]
 pub(crate) struct MediaPlan {
     parts: Vec<MediaContentPart>,
     modalities: Vec<Modality>,
     counts: HashMap<Modality, usize>,
-    /// The rate the request states for sampling its video clips: the default
-    /// of this plan's clips in the gateway's own pipeline, ahead of the
-    /// model's. It is no part's own rate, so it decides nothing about where
-    /// the media is processed. Any finite rate above zero is held; the two
-    /// readers say which placement takes one outside a part's range.
+    /// Rate the request states for sampling its video clips: the default for this plan's clips
+    /// in the gateway's own pipeline, ahead of the model's. No part's own, so it never decides
+    /// placement.
     request_video_fps: Option<f64>,
-    /// The count of frames the request states for sampling its video clips:
-    /// in the gateway's own pipeline it lowers the frame budget in force for
-    /// this plan's clips (the engine start's, else the family's own) under
-    /// [`llm_multimodal::FrameSampling::UpTo`], and changes nothing where it
-    /// is at or above that budget or under another placement. Like the rate
-    /// it is no part's own word; sixteen bits hold it, so the plan is no
-    /// larger with it.
+    /// Frames the request states for sampling its video clips: in the gateway's own pipeline it
+    /// lowers the frame budget in force under [`llm_multimodal::FrameSampling::UpTo`]; no effect
+    /// at or above that budget.
     request_video_frames: Option<NonZeroU16>,
-    /// The long-side caps the request states for its image and video parts
-    /// that name none (the image cap, then the clip cap), for the gateway's
-    /// own pipeline. They are no part's own cap, so they decide nothing about
-    /// where the media is processed either. A cap is a few thousand pixels at
-    /// most, so sixteen bits hold each and the plan is no larger than without
-    /// them: a larger plan is moved by a block copy call on every request.
+    /// Long-side caps (image, then clip) the request states for parts that name none, for the
+    /// gateway's own pipeline. No part's own, so they never decide placement.
     request_long_sides: (Option<NonZeroU16>, Option<NonZeroU16>),
-    /// Whether the model's language model computes token positions from the
-    /// grid tensors (`ModelProcessorSpec::language_model_reads_grids`),
-    /// recorded when the plan is kept as media references for worker-side
-    /// processing. `true` until the model's spec says otherwise.
+    /// The spec's `language_model_reads_grids`, recorded when the plan is kept as media references
+    /// for worker-side processing; `true` until the spec says otherwise.
     language_model_reads_grids: bool,
 }
 
@@ -103,13 +91,10 @@ impl MediaPlan {
         plan
     }
 
-    /// Carry what the request states for the gateway's own pipeline: `clips`,
-    /// the rate and then the count of frames for sampling its video clips,
-    /// read only for a plan that holds a video part, and `caps`, the
-    /// long-side caps for its image and video parts that name none (the image
-    /// cap, then the clip cap), read only for a plan that holds an image or a
-    /// video part. One pass over the plan's modalities answers both; a cap
-    /// that sixteen bits do not hold is none.
+    /// Carries what the request states for the gateway's own pipeline: `clips` (the video sampling
+    /// rate, then frame count), called only for a plan with a video part, and `caps` (the long-side
+    /// caps for image and video parts that name none: image cap, then clip cap), called only for a
+    /// plan with an image or video part. A cap that sixteen bits do not hold is none.
     pub(crate) fn with_request_words(
         mut self,
         clips: impl FnOnce() -> (Option<f64>, Option<NonZeroU16>),
@@ -185,11 +170,9 @@ impl MediaPlan {
         counts
     }
 
-    /// The source class of the plan's media, read over every modality:
-    /// `none` for a plan without media, `inline` when every item is a
-    /// `data:` URL or carried bytes, `remote` when every item is a fetched
-    /// URL, `hybrid` for a mix. The class is the request's, not one
-    /// modality's: inline images beside a fetched clip are `hybrid`.
+    /// The source class of the plan's media across all modalities: `none` without media, `inline`
+    /// when every item is a `data:` URL or carried bytes, `remote` when every item is a fetched
+    /// URL, `hybrid` for a mix (inline images beside a fetched clip are `hybrid`).
     pub(crate) fn source_class(&self) -> &'static str {
         let (mut inline, mut remote) = (0, 0);
         for &modality in self.modalities() {
@@ -218,17 +201,14 @@ impl MediaPlan {
         self.counts.get(&modality).copied().unwrap_or_default()
     }
 
-    /// The plan's parts for the gateway's own pipeline. Where the model
-    /// family sizes a part by a long-side cap (`sized_by_cap`), a part that
-    /// names neither `max_long_side_pixel` nor a non-default `detail` (`low` /
-    /// `high`) takes the cap the request states for its modality: an image
-    /// given by a URL or as base64 text takes the image cap, and a video given
-    /// by a URL takes the clip cap. Explicit `"auto"` / `"default"` is treated
-    /// as unset so clients that always send `"detail": "auto"` still inherit
-    /// request-level `mm_processor_kwargs`. Precedence is
+    /// The plan's parts for the gateway's own pipeline. Where the model family sizes a part by a
+    /// long-side cap (`sized_by_cap`), a part that names neither `max_long_side_pixel` nor a
+    /// non-default `detail` (`low` / `high`) takes the request's cap for its modality: the image
+    /// cap for an image given by URL or as base64 text, the clip cap for a video given by URL.
+    /// Explicit `"auto"` / `"default"` counts as unset, so clients that always send
+    /// `"detail": "auto"` still inherit request-level `mm_processor_kwargs`. Precedence:
     /// `part.max_long_side_pixel > part.detail (low/high) > request_long_sides > default`.
-    /// Every other part holds no cap and passes as it is: text, an image or a
-    /// video given as bytes, image embeddings and audio.
+    /// Every other part (text, a byte-given image or video, image embeddings, audio) passes as is.
     pub(crate) fn into_parts(mut self, sized_by_cap: bool) -> Vec<MediaContentPart> {
         let wide = |cap: Option<NonZeroU16>| cap.map(|cap| u32::from(cap.get()));
         let (image, video) = (
@@ -276,12 +256,10 @@ impl MediaPlan {
         &self.parts
     }
 
-    /// Clear per-item `detail` overrides on every image and video part.
-    ///
-    /// Used when forwarding to a model whose spec ignores `detail` or to a
-    /// worker-only / audio-carrying model whose fleet cannot apply
-    /// `MediaRef.detail` and the router cannot preprocess the request either,
-    /// so the wire omits `detail` instead of triggering a worker refusal.
+    /// Clear per-item `detail` overrides on every image and video part, when forwarding to a model
+    /// whose spec ignores `detail` or to a worker-only / audio-carrying model whose fleet cannot
+    /// apply `MediaRef.detail` and the router cannot preprocess the request either: the wire omits
+    /// `detail` instead of triggering a worker refusal.
     pub(crate) fn clear_detail(&mut self) {
         for part in &mut self.parts {
             match part {
@@ -332,12 +310,10 @@ impl MediaPlan {
     }
 }
 
-/// Model-specific structural anchor strings keyed by modality.
-///
-/// String-format templates need the actual anchor string, while OpenAI-format
-/// templates receive canonical `image` / `audio` / `video` parts. Keeping the
-/// mapping typed prevents the former `image_placeholder` argument from being
-/// accidentally reused for every modality.
+/// Model-specific structural anchor strings keyed by modality. String-format templates need the
+/// actual anchor string, while OpenAI-format templates receive canonical `image` / `audio` /
+/// `video` parts; the typed mapping keeps one image placeholder from being reused for every
+/// modality.
 #[derive(Debug, Clone)]
 pub(crate) struct PlaceholderTokens {
     tokens: HashMap<Modality, String>,
@@ -345,21 +321,15 @@ pub(crate) struct PlaceholderTokens {
     worker_expandable: HashMap<Modality, bool>,
     /// Multi-token text the template writes in place of an anchor, with that anchor.
     rendered_markers: Vec<(String, String)>,
-    /// The model matched no registry spec: the router knows no anchors and
-    /// no limits for it, so it writes and checks none; its media can only go
-    /// to a worker that processes media itself, whose engine owns the
-    /// placeholders, their expansion and the per-prompt limits, as on the
-    /// engine's own server.
+    /// No registry spec matched: the router writes and checks no anchors or limits, so the media
+    /// goes only to a worker that processes media itself, whose engine owns the placeholders,
+    /// their expansion and the per-prompt limits.
     worker_only: bool,
-    /// The spec's answer to whether the model's language model computes
-    /// token positions from the grid tensors
-    /// (`ModelProcessorSpec::language_model_reads_grids`); `true` for a
-    /// model without a spec.
+    /// The spec's `language_model_reads_grids`; `true` for a model without a spec.
     language_model_reads_grids: bool,
-    /// The spec's answer to whether the model's multimodal pipeline resizes
-    /// source media and applies per-item `detail` tiers
-    /// (`ModelProcessorSpec::resizes_source_images`); `false` for a model
-    /// without a spec or a family whose pipeline ignores `detail`.
+    /// Whether the spec's pipeline resizes source media and applies per-item `detail` tiers
+    /// (`ModelProcessorSpec::resizes_source_images`); `false` without a spec or if it ignores
+    /// `detail`.
     resizes_source_images: bool,
 }
 
@@ -419,8 +389,7 @@ impl PlaceholderTokens {
         self.language_model_reads_grids
     }
 
-    /// Record whether the model's spec resizes source media and applies
-    /// per-item `detail` tiers (`ModelProcessorSpec::resizes_source_images`).
+    /// Record the spec's answer (see [`Self::resizes_source_images`]).
     pub(crate) fn set_resizes_source_images(&mut self, resizes: bool) {
         self.resizes_source_images = resizes;
     }
@@ -445,20 +414,18 @@ impl PlaceholderTokens {
     }
 }
 
-/// Validate a multimodal request against the model spec and resolve the
-/// structural anchors for its active modalities in one config/spec lookup.
+/// Validate a multimodal request against the model spec and resolve the structural anchors for
+/// its active modalities in one config/spec lookup.
 ///
-/// `engine_limits` are the per-request media limits the model's workers
-/// advertise for their engine ([`super::engine_item_limits`]): the request is
-/// held to them here, before any fetch, as the engine's own front end would
-/// (it never sees the precomputed inputs the router sends).
+/// `engine_limits` are the per-request media limits the model's workers advertise for their
+/// engine ([`super::engine_item_limits`]); the request is held to them here, before any fetch,
+/// as the engine's own front end would (it never sees the precomputed inputs the router sends).
 ///
-/// A model without a spec is refused only where the router would process
-/// the media itself (`--mm-processing router`); otherwise its request is
-/// marked worker-only and goes on to a worker that processes media itself
-/// (see [`PlaceholderTokens::worker_only`]). A spec whose encoder input
-/// format the engines that would receive the request do not read
-/// (`reads_format` false) counts as no spec.
+/// A model without a spec is refused only where the router would process the media itself
+/// (`--mm-processing router`); otherwise it is marked worker-only (see
+/// [`PlaceholderTokens::worker_only`]) and goes on to a worker that processes media itself. A
+/// spec whose encoder input format the receiving engines do not read (`reads_format` false)
+/// counts as no spec.
 #[expect(
     clippy::too_many_arguments,
     reason = "each argument is an independent input of the one lookup"
@@ -487,13 +454,11 @@ pub(crate) async fn prepare_placeholder_tokens(
     .await
 }
 
-/// A failure of the placeholder preparation that the request itself causes
-/// and its client can fix: more items than a limit takes, a modality or an
-/// image override the model's spec does not take, media for a model with no
-/// media spec on the router. The stage that finds it in a failure's chain
-/// writes one WARN and marks its answer; every other failure of the
-/// preparation keeps the stage's ERROR line, the ones a site marks as the
-/// deployment's own ([`DeploymentFault`]) among them.
+/// A failure of the placeholder preparation that the request itself causes and its client can
+/// fix: more items than a limit takes, a modality or image override the spec does not take,
+/// media for a model with no media spec on the router. The stage that finds it in a failure's
+/// chain writes one WARN and marks its answer; every other preparation failure keeps the stage's
+/// ERROR line, including those a site marks as [`DeploymentFault`].
 #[derive(Debug)]
 pub(crate) struct RequestRefusal(String);
 
@@ -529,16 +494,13 @@ impl fmt::Display for RequestRefusal {
 
 impl std::error::Error for RequestRefusal {}
 
-/// A failure of the placeholder preparation that its site knows as the
-/// deployment's own, whatever the request holds: a `config.json` this
-/// gateway holds and cannot read or parse, a spec's media limits or its
-/// placeholder token that the model's files do not resolve, a vocabulary
-/// without the token. The stage that finds it in a failure answers in the
-/// server's class ([`super::preparation_fault_response`]). A failure with
-/// neither this mark nor [`RequestRefusal`] keeps the 400 it had. That
-/// includes unclassified failures while resolving the model's configuration
-/// directory, such as an absent or inaccessible configuration and local
-/// client or cache setup failures.
+/// A failure of the placeholder preparation that its site knows as the deployment's own,
+/// whatever the request holds: a `config.json` this gateway holds and cannot read or parse, a
+/// spec's media limits or placeholder token that the model's files do not resolve, a vocabulary
+/// without the token. The stage that finds it answers in the server's class
+/// ([`super::preparation_fault_response`]). A failure with neither this mark nor
+/// [`RequestRefusal`] keeps its 400, including unclassified failures resolving the model's
+/// configuration directory (an absent or inaccessible configuration, local client or cache setup).
 #[derive(Debug)]
 pub(crate) struct DeploymentFault(pub(crate) String);
 
@@ -728,12 +690,9 @@ pub(crate) fn anchor_rendered_markers(
     }
 }
 
-/// Verify a rendered/tokenized multimodal prompt contains exactly one
-/// structural anchor for every planned media item before any media is fetched
-/// or preprocessed.
-///
-/// This catches stale/custom templates, adapter omissions, and literal internal
-/// anchors in user text at the cheapest point in the pipeline.
+/// Verify a rendered/tokenized multimodal prompt contains exactly one structural anchor for
+/// every planned media item, before any media is fetched or preprocessed. Catches stale/custom
+/// templates, adapter omissions, and literal internal anchors in user text.
 pub(crate) fn validate_rendered_media_anchors(
     plan: &MediaPlan,
     placeholders: &PlaceholderTokens,
@@ -767,9 +726,8 @@ pub(crate) fn validate_rendered_media_anchors(
     Ok(())
 }
 
-/// The source index of a URL part in [`MediaPlan::source_counts`], read as
-/// the tracker reads the URL at the fetch: a `data:` URL is 1, any other URL
-/// 0.
+/// The source index of a URL part in [`MediaPlan::source_counts`], as the tracker reads the URL
+/// at the fetch: 1 for a `data:` URL, 0 for any other.
 fn url_source(url: &str) -> usize {
     usize::from(FetchSourceKind::of_url(url) == FetchSourceKind::DataUrl)
 }
