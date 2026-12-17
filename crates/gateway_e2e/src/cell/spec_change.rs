@@ -4,9 +4,10 @@ use std::{collections::BTreeMap, ffi::OsStr, path::Path};
 
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
+use serde_json::{Map, Value};
 
-use super::{Cell, Step, CELL_FILE, SPEC_FILE};
-use crate::{coverage, files};
+use super::{read_spec, Cell, Step, CELL_FILE, SPEC_FILE};
+use crate::files;
 
 /// The policy spec replaced by another file of the cell's folder.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -96,36 +97,72 @@ pub(super) fn check_loaded(
     Ok(())
 }
 
+/// Optional top-level spec sections whose empty map `{}` serializes identically
+/// to omitting the section in Grand Central's canonical digest.
+const EMPTY_DEFAULT_SECTIONS: &[&str] = &[
+    "view",
+    "index",
+    "signals",
+    "plugins",
+    "sessions",
+    "admissions",
+    "tenants",
+    "plans",
+    "explain",
+];
+
 /// Whether `candidate` matches `standing` closely enough that the gateway treats
 /// it as unchanged: identical bytes, or valid YAML values equal once comments,
-/// key order and a valid `generation` integer are ignored. Malformed fixtures
-/// fall back to byte equality so `refused: true` tests stay allowed.
+/// key order, valid `generation` integers, empty optional top-level sections,
+/// and the `view.engines` alias for `view.runtimes` are normalized. Malformed
+/// fixtures (including locally tagged keys or values and invalid `generation`
+/// types) fall back to byte equality so `refused: true` tests stay allowed.
 fn same_spec(candidate: &[u8], standing: &[u8]) -> bool {
     if candidate == standing {
         return true;
     }
-    let (Ok(mut left), Ok(mut right)) = (
-        coverage::read_spec(candidate),
-        coverage::read_spec(standing),
-    ) else {
+    let (Ok(mut left), Ok(mut right)) = (read_spec(candidate), read_spec(standing)) else {
         return false;
     };
-    if !strip_valid_generation(&mut left) || !strip_valid_generation(&mut right) {
+    if !normalize_for_compare(&mut left) || !normalize_for_compare(&mut right) {
         return false;
     }
     left == right
 }
 
-fn strip_valid_generation(value: &mut serde_json::Value) -> bool {
+fn normalize_for_compare(value: &mut Value) -> bool {
     let Some(map) = value.as_object_mut() else {
         return true;
     };
     match map.get("generation") {
-        None => true,
+        None => {}
         Some(v) if v.as_u64().is_some() => {
             map.remove("generation");
-            true
         }
-        Some(_) => false,
+        Some(_) => return false,
     }
+    if let Some(view) = map.get_mut("view").and_then(Value::as_object_mut) {
+        if !view.contains_key("runtimes") {
+            if let Some(engines) = view.remove("engines") {
+                view.insert("runtimes".to_owned(), engines);
+            }
+        }
+    }
+    for key in EMPTY_DEFAULT_SECTIONS {
+        if map
+            .get(*key)
+            .and_then(Value::as_object)
+            .is_some_and(Map::is_empty)
+        {
+            map.remove(*key);
+        }
+    }
+    if map
+        .get("bindings")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty)
+    {
+        map.remove("bindings");
+    }
+    true
 }

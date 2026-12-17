@@ -24,6 +24,7 @@ mod axes;
 mod bound;
 mod expectations;
 mod spec_change;
+mod spec_yaml;
 mod step;
 mod topology;
 mod worker;
@@ -41,7 +42,6 @@ use reqwest::header::HeaderName;
 use serde::Deserialize;
 use serde_json::Value;
 
-pub(crate) use self::worker::is_plain_name;
 pub use self::{
     axes::{AxisValues, Mode, NotUnder},
     bound::{Bound, Statuses},
@@ -57,6 +57,7 @@ pub use self::{
     topology::{Controller, Gateway},
     worker::{Joins, Provider, Role, Wire, Worker},
 };
+pub(crate) use self::{spec_yaml::read_spec, worker::is_plain_name};
 use crate::{
     files,
     metrics::{COUNTED_AT_DECISION, EACH_GATEWAY},

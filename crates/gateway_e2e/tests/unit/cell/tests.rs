@@ -2023,3 +2023,124 @@ fn load_refuses_canonical_noop_spec_edits_and_allows_malformed_refusals() {
         load(root.path(), &dir).unwrap_or_else(|e| panic!("{file} should load: {e:#}"));
     }
 }
+
+#[test]
+fn load_normalizes_view_runtimes_alias_and_empty_optional_sections() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("spec/alias");
+    fs::create_dir_all(&dir).unwrap();
+    let write_cell = |file: &str, refused: bool| {
+        let cell_yaml = format!(
+            "shows: Canonical alias and default sections.\nworkers: [{{ name: a }}]\nscript:\n\
+             \x20 - send: {{ as: one }}\n  - spec: {{ file: {file}, refused: {refused} }}\n\
+             expect: [{{ answers: {{ of: one, status: 200 }} }}]\n"
+        );
+        fs::write(dir.join(CELL_FILE), cell_yaml).unwrap();
+    };
+
+    fs::write(
+        dir.join(SPEC_FILE),
+        b"apiVersion: smg.policy/v1\nview:\n  engines: [sglang]\nprofiles: { rr: { pick: round-robin } }\n",
+    )
+    .unwrap();
+    for (file, body) in [
+        (
+            "runtimes.yaml",
+            "apiVersion: smg.policy/v1\nview:\n  runtimes: [sglang]\nprofiles: { rr: { pick: round-robin } }\n",
+        ),
+        (
+            "empty-sections.yaml",
+            "apiVersion: smg.policy/v1\nview:\n  engines: [sglang]\nadmissions: {}\nbindings: []\nprofiles: { rr: { pick: round-robin } }\n",
+        ),
+    ] {
+        fs::write(dir.join(file), body).unwrap();
+        write_cell(file, false);
+        let error = format!("{:#}", load(root.path(), &dir).unwrap_err());
+        assert!(
+            error.contains("the cell spec/alias")
+                && error.contains("step 2")
+                && error.contains(file)
+                && error.contains("spec in force"),
+            "{file}: {error}"
+        );
+    }
+
+    // Specifying both `engines` and `runtimes` is a refusal fixture, not a no-op.
+    fs::write(
+        dir.join("both-keys.yaml"),
+        "apiVersion: smg.policy/v1\nview:\n  engines: [sglang]\n  runtimes: [sglang]\nprofiles: { rr: { pick: round-robin } }\n",
+    )
+    .unwrap();
+    write_cell("both-keys.yaml", true);
+    load(root.path(), &dir).unwrap_or_else(|e| panic!("both-keys.yaml should load: {e:#}"));
+
+    // An empty `view: {}` matches an omitted `view`, while an empty `profiles: {}` is refused.
+    fs::write(
+        dir.join(SPEC_FILE),
+        b"apiVersion: smg.policy/v1\nprofiles: { rr: { pick: round-robin } }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("empty-view.yaml"),
+        "apiVersion: smg.policy/v1\nview: {}\nprofiles: { rr: { pick: round-robin } }\n",
+    )
+    .unwrap();
+    write_cell("empty-view.yaml", false);
+    let error = format!("{:#}", load(root.path(), &dir).unwrap_err());
+    assert!(
+        error.contains("empty-view.yaml") && error.contains("spec in force"),
+        "empty-view.yaml: {error}"
+    );
+
+    fs::write(
+        dir.join("empty-profiles.yaml"),
+        "apiVersion: smg.policy/v1\nprofiles: {}\n",
+    )
+    .unwrap();
+    write_cell("empty-profiles.yaml", true);
+    load(root.path(), &dir).unwrap_or_else(|e| panic!("empty-profiles.yaml should load: {e:#}"));
+}
+
+#[test]
+fn load_allows_locally_tagged_key_and_value_refusal_fixtures() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("spec/tagged");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join(SPEC_FILE),
+        b"apiVersion: smg.policy/v1\nprofiles: { rr: { pick: round-robin } }\n",
+    )
+    .unwrap();
+    let write_cell = |file: &str| {
+        let cell_yaml = format!(
+            "shows: Tagged YAML refusal fixture.\nworkers: [{{ name: a }}]\nscript:\n\
+             \x20 - send: {{ as: one }}\n  - spec: {{ file: {file}, refused: true }}\n\
+             expect: [{{ answers: {{ of: one, status: 200 }} }}]\n"
+        );
+        fs::write(dir.join(CELL_FILE), cell_yaml).unwrap();
+    };
+
+    for (file, body) in [
+        (
+            "tagged-key.yaml",
+            "apiVersion: smg.policy/v1\nprofiles: { rr: { !mine pick: round-robin } }\n",
+        ),
+        (
+            "tagged-root-key.yaml",
+            "apiVersion: smg.policy/v1\n!mine generation: 1\nprofiles: { rr: { pick: round-robin } }\n",
+        ),
+        (
+            "tagged-value.yaml",
+            "apiVersion: smg.policy/v1\nprofiles: { rr: { pick: !mine round-robin } }\n",
+        ),
+    ] {
+        let err = format!("{:#}", read_spec(body.as_bytes()).unwrap_err());
+        assert!(
+            err.contains("the tag `!mine` is none JSON writes"),
+            "{file}: {err}"
+        );
+        fs::write(dir.join(file), body).unwrap();
+        write_cell(file);
+        load(root.path(), &dir).unwrap_or_else(|e| panic!("{file} should load: {e:#}"));
+    }
+}
