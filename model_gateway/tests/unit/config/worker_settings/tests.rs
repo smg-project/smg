@@ -1,14 +1,14 @@
 use std::sync::Arc;
 
 use openai_protocol::worker::HttpPoolConfig;
-use smg_grand_central::document::{OverloadSpec, PolicySpec};
+use smg_grand_central::document::PolicySpec;
 use smg_worker::{
     connection::http_client::WorkerHttpClientCache,
     health::overload::{DEFAULT_TOKEN_USAGE_CEILING, DEFAULT_WAITING_REQUESTS},
 };
 
 use super::*;
-use crate::routers::grpc::backend_client::BasicWorkerBuilder;
+use crate::{config::PolicyConfig, routers::grpc::backend_client::BasicWorkerBuilder};
 
 #[test]
 fn the_registration_settings_carry_what_the_creation_reads() {
@@ -99,12 +99,12 @@ fn protection_is_on_by_default_on_both_signals() {
     let thresholds = RouterConfig::default().worker_overload_thresholds();
     assert_eq!(
         thresholds,
-        OverloadThresholds {
+        Some(OverloadThresholds {
             waiting_requests: Some(DEFAULT_WAITING_REQUESTS),
             token_usage: Some(DEFAULT_TOKEN_USAGE_CEILING),
-        }
+        })
     );
-    assert!(thresholds.is_enabled());
+    assert!(thresholds.is_some_and(|thresholds| thresholds.is_enabled()));
     assert!(!RouterConfig::default().worker_overload_shed);
 }
 
@@ -112,11 +112,12 @@ fn protection_is_on_by_default_on_both_signals() {
 /// both signals off whatever the thresholds say.
 #[test]
 fn explicit_thresholds_replace_the_defaults_and_disabling_wins() {
-    let explicit = gateway_config(true, Some(64), Some(0.5)).worker_overload_thresholds();
+    let thresholds = |config: RouterConfig| config.worker_overload_thresholds().unwrap_or_default();
+    let explicit = thresholds(gateway_config(true, Some(64), Some(0.5)));
     assert_eq!(explicit.token_usage, Some(0.5));
     assert_eq!(explicit.waiting_requests, Some(64));
 
-    let one_signal = gateway_config(true, None, Some(0.5)).worker_overload_thresholds();
+    let one_signal = thresholds(gateway_config(true, None, Some(0.5)));
     assert_eq!(
         one_signal,
         OverloadThresholds {
@@ -126,42 +127,41 @@ fn explicit_thresholds_replace_the_defaults_and_disabling_wins() {
     );
 
     let off = gateway_config(false, Some(8), Some(0.8)).worker_overload_thresholds();
-    assert!(!off.is_enabled());
+    assert_eq!(off, Some(OverloadThresholds::default()));
 }
 
-/// Where Grand Central runs a supplied document, the document's
-/// switch decides the default thresholds. Bindings that switch the
-/// overload block off leave the worker objects no default threshold
-/// whatever the two threshold settings say, as disabling protection
-/// does with no document, and a block that is on leaves the two
-/// settings standing. With the option off the document is not read.
+/// Where Grand Central decides, the gateway builds its workers with no
+/// threshold, with a supplied document or with the flags' own: the
+/// document's load limits judge overload. With the option off the workers
+/// carry the flags' thresholds.
 #[test]
-fn a_supplied_documents_switch_decides_the_default_thresholds() {
-    let under = |enabled: bool, grand_central: bool| {
-        let mut document = PolicySpec::preset("round_robin").expect("a stock policy");
-        let mut overload = OverloadSpec::default();
-        overload.enabled = enabled;
-        document.bindings[0].overload = Some(overload);
-        RouterConfig {
-            grand_central,
-            policy_spec: Some(document),
-            ..gateway_config(true, Some(32), Some(0.9))
-        }
+fn under_grand_central_the_workers_carry_no_threshold() {
+    let under = |grand_central: bool, supplied: bool| RouterConfig {
+        grand_central,
+        policy_spec: supplied.then(|| PolicySpec::preset("round_robin").expect("a stock policy")),
+        policy: PolicyConfig::RoundRobin,
+        ..gateway_config(true, Some(32), Some(0.9))
     };
-    let stated = OverloadThresholds {
+    for supplied in [true, false] {
+        assert_eq!(under(true, supplied).worker_overload_thresholds(), None);
+        assert_eq!(
+            under(true, supplied)
+                .registration_settings()
+                .overload_defaults,
+            None
+        );
+    }
+    let stated = Some(OverloadThresholds {
         waiting_requests: Some(32),
         token_usage: Some(0.9),
-    };
-    assert_eq!(under(true, true).worker_overload_thresholds(), stated);
+    });
+    assert_eq!(under(false, true).worker_overload_thresholds(), stated);
     assert_eq!(
-        under(false, true).worker_overload_thresholds(),
-        OverloadThresholds::default()
+        under(false, false)
+            .registration_settings()
+            .overload_defaults,
+        stated
     );
-    assert_eq!(
-        under(false, true).registration_settings().overload_defaults,
-        OverloadThresholds::default()
-    );
-    assert_eq!(under(false, false).worker_overload_thresholds(), stated);
 }
 
 /// Each liveness budget comes from its own field.

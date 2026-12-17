@@ -1,23 +1,21 @@
-//! The identity of a multimodal batch without its pixels, for the side of a
-//! disaggregated request that did not run the preprocessing: a decode side
-//! reads it off the prefill side's, an encoder-cache prefill side off the
-//! producer's completion. One rule for the gateway and the servicers, over
-//! each wire's batch message through its [`Batch`] view: the vLLM message
-//! has one here, the SGLang message has one beside the wire's check in
-//! [`sglang`]. The TokenSpeed wire carries no identity: its decode side takes
-//! the gateway's clone of every item's metadata whole, the encoder input
-//! alone gone.
+//! The identity of a multimodal batch without its pixels, for the side of a disaggregated request
+//! that did not run the preprocessing: a decode side reads it off the prefill side's, an
+//! encoder-cache prefill side off the producer's completion.
+//!
+//! One rule for the gateway and the servicers, over each wire's batch message through its
+//! [`Batch`] view: the vLLM message has one here, the SGLang message beside the wire's check in
+//! [`sglang`]. The TokenSpeed wire carries no identity: its decode side takes the gateway's clone
+//! of every item's metadata whole, the encoder input alone gone.
 
 use std::collections::{HashMap, HashSet};
 
 pub mod sglang;
 mod vllm;
 
-/// Per-item grid metadata the engine reads to compute M-RoPE positions
-/// (`_get_mrope_input_positions`); a few ints per item. The video timing has
-/// two spellings: `second_per_grid_ts` from the Qwen-VL processors,
-/// `video_second_per_grid` from the Qwen-Omni family and the gateway's own
-/// processors. The Python servicer's `GRID_KEYS` mirrors this list.
+/// Per-item grid metadata the engine reads for M-RoPE positions (`_get_mrope_input_positions`).
+/// Video timing has two spellings: `second_per_grid_ts` (Qwen-VL processors) and
+/// `video_second_per_grid` (Qwen-Omni and the gateway's processors). The Python servicer's
+/// `GRID_KEYS` mirrors this list.
 pub const GRID_KEYS: [&str; 4] = [
     "image_grid_thw",
     "video_grid_thw",
@@ -28,8 +26,7 @@ pub const GRID_KEYS: [&str; 4] = [
 /// One wire's batch message as the rule reads it, and as the rule writes the
 /// identity back in the same message.
 pub trait Batch: Sized {
-    /// Whether the batch carries the hashes an identity is keyed by; one
-    /// without them has no identity worth keeping.
+    /// Whether the batch carries the hashes an identity is keyed by.
     fn hashed(&self) -> bool;
 
     /// Whether the tensor under `key` is there with a payload a side without
