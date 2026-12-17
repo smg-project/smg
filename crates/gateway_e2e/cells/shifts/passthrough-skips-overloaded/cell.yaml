@@ -1,0 +1,57 @@
+shows: Under passthrough behind not-overloaded the requests leave an overloaded worker for the next one on the list, and come back once its load clears.
+
+workers:
+  - name: a
+  - name: b
+
+# The gateway's list orders the workers by its own rule, so each worker is
+# made overloaded in its turn: one of the two turns moves the first worker.
+script:
+  - send: { as: before, count: 10 }
+  # Eight waiting requests reach the gateway's default overload threshold.
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  - until:
+      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 1 }
+  - send: { as: a-over, count: 10 }
+  # Overload `b` before clearing `a` so the gauge moves 1 -> 2 -> 1.
+  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  - until:
+      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 2 }
+  - state_load: { worker: a, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }
+  - until:
+      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 1 }
+  - send: { as: b-over, count: 10 }
+  - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }
+  - until:
+      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 0 }
+  - send: { as: after, count: 10 }
+
+expect:
+  - answers: { of: before, status: 200, one_worker: true }
+  - answers: { of: a-over, status: 200, worker: { b: 10 } }
+  - answers: { of: b-over, status: 200, worker: { a: 10 } }
+  - answers: { of: after, status: 200, one_worker: true }
+  # No decision found both workers vetoed: `a` takes `b-over` because its
+  # veto lifted, not through the all-vetoed fallback.
+  - metric:
+      name: smg_worker_overload_fallback_total
+      labels: { stage: selection }
+      is: 0
+  # The shadow always names the list's first worker: only the one phase
+  # where that worker is overloaded disagrees, so `after` must return to it.
+  - metric:
+      name: smg_policy_shadow_decisions_total
+      labels: { binding: "0", side: single, kind: agreed }
+      is: 30
+  - metric:
+      name: smg_policy_shadow_decisions_total
+      labels: { binding: "0", side: single, kind: other-target }
+      is: 10
+  - metric:
+      name: smg_policy_shadow_decisions_total
+      labels: { binding: "0", side: single, kind: other-outcome }
+      is: 0
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: first }
+      is: 40
