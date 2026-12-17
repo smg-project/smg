@@ -38,7 +38,7 @@ use super::{
 #[cfg(doc)]
 use super::{PairTable, Picker, Scorer};
 #[cfg(doc)]
-use crate::{document::spec::Needs, tracking::lease::Lease};
+use crate::{document::spec::Needs, engine::decision::Target, tracking::lease::Lease};
 #[cfg(feature = "in-process")]
 use crate::{engine::view::Phase, Draw};
 use crate::{
@@ -1277,9 +1277,12 @@ impl Engine {
     /// constraints state: it is looked for before they are read. A shed
     /// made once the decode profile resolves names that profile. `pool`
     /// holds the facts of the decode pool, where the profile places. The
-    /// decodes are held to the places `decode_cx` states. The held
-    /// prefill is found at its position when that slot carries its id,
-    /// else by its id, in or outside any places. Partners that
+    /// decodes are held to the places `decode_cx` states. `prefill` is the
+    /// held prefill's id and its row in `pools.prefills` as the pair's
+    /// first decision read it ([`Target::position`]). That position is a
+    /// hint: a host with no row may pass any value and the prefill is found
+    /// by id, in or outside any places; where two rows carry the id, a
+    /// matching position selects that row over the first. Partners that
     /// are all over their thresholds, or doubted, are put to the binding's
     /// all-vetoed rule, both its tiers: the rule picks afresh among them,
     /// whatever decode the first decision named. Over partners all over

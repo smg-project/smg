@@ -1318,8 +1318,15 @@ impl PoolRecords {
         self.places.of_id(id)
     }
 
-    pub(crate) fn has_places(&self) -> bool {
-        !self.places.is_empty()
+    /// The row of a held worker in this list: `position` while that slot carries `id`,
+    /// else the first row carrying `id`, in O(1) via the list's id map. Returns `None`
+    /// only when no row of the list carries `id`.
+    #[inline]
+    pub(crate) fn held_place(&self, id: WorkerId, position: u32) -> Option<u32> {
+        if self.ids.get(position as usize) == Some(&id) {
+            return Some(position);
+        }
+        self.places.first_of_id(id)
     }
 
     /// The list's ids in rising order, each with the place

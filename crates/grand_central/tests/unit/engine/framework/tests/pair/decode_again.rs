@@ -773,6 +773,33 @@ fn a_decode_decided_again_reads_the_prefill_at_its_position() {
         (first.id, first.position, first.dp_rank),
         (prefills[2].id, 2, 7)
     );
+
+    // With duplicate IDs and a stale position, the scan takes the first matching row.
+    let mut dup_stale = classed_rows(&[1, 3, 2, 3]);
+    dup_stale[0].id = dup_stale[2].id;
+    dup_stale[0].dp_rank = 3;
+    dup_stale[2].dp_rank = 9;
+    let pools = PairPools::of(&dup_stale, &decodes);
+    let decision = engine.decide_decode(
+        &request(7),
+        &PoolFacts::default(),
+        pools,
+        (dup_stale[0].id, 3),
+        None,
+        &Constraints::default(),
+        &mut Scratch::new(),
+    );
+    let first = decision
+        .pick()
+        .expect("row 0's partner")
+        .targets
+        .first()
+        .expect("a target");
+    assert_eq!(decodes_of(&decision), [0]);
+    assert_eq!(
+        (first.id, first.position, first.dp_rank),
+        (dup_stale[0].id, 0, 3)
+    );
 }
 
 /// A stale position from an earlier list generation must never index another worker.

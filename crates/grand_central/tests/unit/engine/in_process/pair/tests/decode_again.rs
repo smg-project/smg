@@ -143,22 +143,22 @@ fn the_decode_asked_again_by_a_target_alone_finds_a_prefill_registered_again() {
     assert_eq!(host.picked(&picked).0, 0);
 }
 
-#[test]
-fn the_decode_asked_again_asks_the_limit_of_its_held_prefill_alone() {
-    #[derive(Debug, Default)]
-    struct Asked(RefCell<Vec<usize>>);
+#[derive(Debug, Default)]
+struct Asked(RefCell<Vec<usize>>);
 
-    impl PairAdmission for Asked {
-        fn has_capacity(&self, prefill: usize) -> bool {
-            self.0.borrow_mut().push(prefill);
-            true
-        }
-
-        fn has_room(&self, _: usize) -> bool {
-            true
-        }
+impl PairAdmission for Asked {
+    fn has_capacity(&self, prefill: usize) -> bool {
+        self.0.borrow_mut().push(prefill);
+        true
     }
 
+    fn has_room(&self, _: usize) -> bool {
+        true
+    }
+}
+
+#[test]
+fn the_decode_asked_again_asks_the_limit_of_its_held_prefill_alone() {
     let (host, asked) = (Host::of(3, 2), Asked::default());
     let held = worker_id(host.prefills[1].as_ref());
     let again = host.decide(&asked, 4, Some(held));
@@ -173,8 +173,7 @@ fn the_decode_asked_again_asks_the_limit_of_its_held_prefill_alone() {
     assert_eq!(written, 0);
 }
 
-/// With a duplicate prefill ID at row 0 and the held prefill at row 2, the decode call
-/// must read row 2's partners instead of scanning from row 0.
+/// With a duplicate prefill ID at row 0 and the held prefill at row 2, read only row 2.
 #[test]
 fn the_decode_asked_again_reads_the_held_prefill_at_its_position() {
     let url = "grpc://prefill-dup:9000".to_owned();
@@ -194,8 +193,9 @@ fn the_decode_asked_again_reads_the_held_prefill_at_its_position() {
         id: worker_id(host.prefills[2].as_ref()),
         ..Target::default()
     };
+    let asked = Asked::default();
     let mut request = host.asks(&classes, true);
-    let lists = PairLists::of(host.lists[0].lent(), host.lists[1].lent(), &classes, &OPEN);
+    let lists = PairLists::of(host.lists[0].lent(), host.lists[1].lent(), &classes, &asked);
     let again = lists.decide(
         &host.engine,
         None,
@@ -204,25 +204,67 @@ fn the_decode_asked_again_reads_the_held_prefill_at_its_position() {
         Some(&held),
     );
     assert_eq!(host.picked(&again), (2, 1));
+    assert_eq!(asked.0.take(), [2]);
+    assert_eq!(BUFFERS.with(|b| b.borrow().rows[0].rows().len()), 1);
+}
+
+/// Duplicate IDs with a missed position resolve the first matching row or absence without a full write.
+#[test]
+fn the_decode_asked_again_handles_duplicate_ids_without_a_full_write() {
+    let url = "grpc://prefill-dup:9000".to_owned();
+    let prefills: Arc<[Arc<dyn Worker>]> = Arc::from([
+        worker(url.clone(), WorkerType::Prefill),
+        worker("grpc://prefill-mid:9000".to_owned(), WorkerType::Prefill),
+        worker(url, WorkerType::Prefill),
+        worker("grpc://prefill-tail:9000".to_owned(), WorkerType::Prefill),
+    ]);
+    let decodes: Arc<[Arc<dyn Worker>]> = Arc::from([
+        worker("grpc://decode-0:9000".to_owned(), WorkerType::Decode),
+        worker("grpc://decode-1:9000".to_owned(), WorkerType::Decode),
+    ]);
+    let host = Host::over(hearing(), prefills, decodes);
+    let classes = PartnerClasses::number(2, [&[0u32][..], &[1u32][..], &[1u32][..], &[1u32][..]]);
+    let dup_id = worker_id(host.prefills[0].as_ref());
+    let stale = Target {
+        position: 3,
+        id: dup_id,
+        ..Target::default()
+    };
+    let asked = Asked::default();
+    let mut request = host.asks(&classes, true);
+    let lists = PairLists::of(host.lists[0].lent(), host.lists[1].lent(), &classes, &asked);
+    let again = lists.decide(
+        &host.engine,
+        None,
+        Instant::now(),
+        &mut request.0,
+        Some(&stale),
+    );
+    assert_eq!(host.picked(&again), (0, 0));
+    assert_eq!(asked.0.take(), [0]);
+    assert_eq!(BUFFERS.with(|b| b.borrow().rows[0].rows().len()), 1);
+
+    let missing = Target {
+        position: 3,
+        id: WorkerId(dup_id.0 ^ 1),
+        ..Target::default()
+    };
+    let mut request = host.asks(&classes, true);
+    let gone = lists.decide(
+        &host.engine,
+        None,
+        Instant::now(),
+        &mut request.0,
+        Some(&missing),
+    );
+    assert_eq!(shed_for(&gone), (ShedReason::NoEndpoints, "prefill-gone"));
+    assert_eq!(asked.0.take(), Vec::<usize>::new());
+    assert_eq!(BUFFERS.with(|b| b.borrow().rows[0].rows().len()), 0);
 }
 
 /// Stale prefill positions from an earlier list generation fall back via the pool's id map.
 #[test]
 fn the_decode_asked_again_handles_a_stale_prefill_position() {
-    #[derive(Debug, Default)]
-    struct Asked(RefCell<Vec<usize>>);
-
-    impl PairAdmission for Asked {
-        fn has_capacity(&self, prefill: usize) -> bool {
-            self.0.borrow_mut().push(prefill);
-            true
-        }
-
-        fn has_room(&self, _: usize) -> bool {
-            true
-        }
-    }
-
     let p0 = worker("grpc://prefill-0:9000".to_owned(), WorkerType::Prefill);
     let p1 = worker("grpc://prefill-1:9000".to_owned(), WorkerType::Prefill);
     let p2 = worker("grpc://prefill-2:9000".to_owned(), WorkerType::Prefill);

@@ -1009,6 +1009,18 @@ fn decode_later_rows(count: usize, role: Role, first: u64) -> Vec<Candidate> {
 fn run_decode_later(run: &Run) {
     assert!(
         run.entry == "decide_at"
+            && run.admission.is_none()
+            && run.limit.is_none()
+            && run.limit_mode == super::admitted::Mode::Counted
+            && run.limit_tokens
+            && !run.limit_kinds
+            && !run.limit_elsewhere
+            && run.line == super::admitted::Term::Requests
+            && run.hosts == 0
+            && run.tenants == 0
+            && run.publish_ms == 0
+            && run.engines == 1
+            && run.priority_header.is_none()
             && run.refused == Refused::No
             && run.no_room == NoRoom::Last(0)
             && run.classes == 1
@@ -1019,7 +1031,8 @@ fn run_decode_later(run: &Run) {
             && run.canary == 0
             && run.shadow == Shadowed::No
             && !run.overloaded,
-        "pair_decode_later runs plain decide_decode over `--workers` prefills and 8 decodes"
+        "pair_decode_later runs plain decide_decode over `--workers` prefills and 8 decodes \
+         without --admission, --limit, or --publish-ms"
     );
     let document = (run.cell.document)();
     let spec = super::admitted::validator(run, (run.cell.catalog)())(&document);

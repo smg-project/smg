@@ -1251,8 +1251,8 @@ pub(super) fn tried_engines(
     PoolRecords::tried_engines(records, tried, || single::TRIED.take())
 }
 
-/// Read just the held prefill if possible. Reading another worker can move its breaker from
-/// open to half-open at timeout. Fall back to a full write only when duplicate IDs hide the map.
+/// Read only the held prefill in O(1) via [`PoolRecords::held_place`]. Reading another
+/// worker can move its breaker from open to half-open at timeout.
 #[inline(never)]
 fn held_prefill<'a, 'f>(
     records: &'f PoolRecords,
@@ -1261,24 +1261,14 @@ fn held_prefill<'a, 'f>(
     held: &Target,
     rows: &'a mut Vec<Candidate>,
 ) -> (&'a mut [Candidate], PoolFacts<'f>) {
-    let place = Some(held.position)
-        .filter(|&place| records.ids().get(place as usize) == Some(&held.id))
-        .or_else(|| records.place_of(held.id));
-    match place {
-        Some(place) => match records.read(workers, live, place) {
-            Some(row) => {
-                rows.clear();
-                rows.push(row);
-                (rows.as_mut_slice(), PoolFacts::default())
-            }
-            None => records.write(workers, live, rows),
-        },
-        None if records.has_places() => {
-            rows.clear();
-            (rows.as_mut_slice(), PoolFacts::default())
-        }
-        None => records.write(workers, live, rows),
+    rows.clear();
+    if let Some(row) = records
+        .held_place(held.id, held.position)
+        .and_then(|place| records.read(workers, live, place))
+    {
+        rows.push(row);
     }
+    (rows.as_mut_slice(), PoolFacts::default())
 }
 
 /// Thread-local storage shared by pair and encode decisions, prefill first.

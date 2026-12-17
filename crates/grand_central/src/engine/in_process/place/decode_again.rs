@@ -138,11 +138,12 @@ impl InProcess {
         hold::decode_stands_again(self.under(&document), key);
     }
 
-    /// Match the engine's id lookup, taking the first row when duplicates prevent an indexed
-    /// lookup. Reading the records may build them, so stay inside the engine's catch.
-    /// Let the engine handle a moved object or absent id. A different object under that id
-    /// gets the controller's prefill-side `prefill-gone` treatment under the current spec.
-    /// Run no stage and issue no side, so the pair keeps its original decode.
+    /// Match the engine's held-prefill lookup (`PoolRecords::held_place`): the held position
+    /// while it carries the id, else the first row carrying the id. Reading the records may
+    /// build them, so stay inside the engine's catch. Let the engine handle a moved object
+    /// or absent id. A different object under that id gets the controller's prefill-side
+    /// `prefill-gone` treatment under the current spec. Run no stage and issue no side, so
+    /// the pair keeps its original decode.
     #[cold]
     #[inline(never)]
     fn prefill_replaced(
@@ -156,9 +157,8 @@ impl InProcess {
         let own = self.under(&document);
         self.caught(|| {
             let records = own.members_of(list).records(&own.document.spec, &own.clock);
-            let named = records.place_of(first.id).map(|place| place as usize);
-            let place = named.or_else(|| records.ids().iter().position(|&id| id == first.id));
-            let lent = place.and_then(|place| list.workers.get(place));
+            let place = records.held_place(first.id, first.position);
+            let lent = place.and_then(|place| list.workers.get(place as usize));
             if lent.is_none_or(|lent| Arc::ptr_eq(lent, sent)) {
                 return Ok(None);
             }

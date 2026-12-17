@@ -686,7 +686,7 @@ fn a_decode_call_behind_a_prefill_that_left_its_list_names_it_gone() {
     assert!(prefill_gone(answer), "{answer:?}");
 }
 
-/// If the prefill leaves its slot, the decision and identity check use the first matching ID.
+/// Identity checks match the engine's held-prefill order: the held slot first, then the first ID match.
 #[test]
 fn a_decode_call_over_a_list_that_holds_an_id_twice_reads_the_row_its_decision_reads() {
     let (engine, _) = asked_again();
@@ -700,7 +700,7 @@ fn a_decode_call_over_a_list_that_holds_an_id_twice_reads_the_row_its_decision_r
 
     let other = prefill_at("grpc://prefill-other:9000");
     let again = prefill_at(lists.prefills[0].url());
-    // Duplicating an unrelated ID disables indexed lookup for the whole list.
+    // Duplicating an unrelated ID disables unique-ID indexing for the whole list.
     let doubled = relisted(&lists, vec![again, Arc::clone(&other), Arc::clone(&other)]);
     let all = doubled.every();
     let call = later(doubled.under(&all, &Open));
@@ -713,6 +713,39 @@ fn a_decode_call_over_a_list_that_holds_an_id_twice_reads_the_row_its_decision_r
     let call = later(moved.under(&all, &Open));
     assert_eq!(placement.decode_again(&call), Ok(()));
     assert_eq!(lists.places(&placement), (0, 1));
+}
+
+/// If a replacement with the same ID takes the held slot while the original moves, shed instead of using the replacement's partners.
+#[test]
+fn a_decode_call_sheds_when_a_replacement_takes_the_held_prefills_slot_while_the_original_moves() {
+    let (engine, _) = asked_again();
+    let lists = Lists::of(2, 3);
+    let initial = PartnerClasses::number(3, [&[][..], &[0u32, 1][..]]);
+    let request = later(lists.under(&initial, &Open));
+    let mut placement = engine.place(&request).expect("a placement");
+    assert_eq!(lists.places(&placement), (1, 0));
+    placement.sent(Side::Prefill);
+
+    let original = Arc::clone(&lists.prefills[1]);
+    let replacement = prefill_at(original.url());
+    assert!(!Arc::ptr_eq(&original, &replacement));
+    // `[P0, P0']` puts `P0` at slot 0 and its replacement at held slot 1 with disjoint partners.
+    let shifted = relisted(
+        &lists,
+        vec![Arc::clone(&original), Arc::clone(&replacement)],
+    );
+    let disjoint = PartnerClasses::number(3, [&[0u32][..], &[2u32][..]]);
+    let call = later(shifted.under(&disjoint, &Open));
+    let answer = untaken(&lists, &mut placement, &call);
+    assert!(prefill_gone(answer), "{answer:?}");
+
+    // Mirror case: `[P0', P0]` leaves `P0` at held slot 1, so decode uses `P0`'s partners.
+    lists.decodes[0].set_status(WorkerStatus::NotReady);
+    let ahead = relisted(&lists, vec![replacement, original]);
+    let mirror = PartnerClasses::number(3, [&[2u32][..], &[0u32, 1][..]]);
+    let call = later(ahead.under(&mirror, &Open));
+    assert_eq!(placement.decode_again(&call), Ok(()));
+    assert_eq!(lists.places(&placement), (1, 1));
 }
 
 /// The turn check precedes the prefill identity check, even on a list with a replacement.
