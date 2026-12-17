@@ -74,19 +74,24 @@ async fn decode_audio_mono_f32_for_backend(
     backend: Option<&str>,
 ) -> Result<DecodedAudio, MediaConnectorError> {
     match backend {
-        Some("symphonia") => decode_audio_with_symphonia_blocking(bytes, false).await,
+        Some("symphonia") => {
+            decode_audio_in_process_blocking(bytes, decode_audio_mono_f32_symphonia).await
+        }
         Some("ffmpeg") => decode_audio_with_ffmpeg(bytes).await,
         Some(backend) => Err(MediaConnectorError::decoder_unavailable(format!(
             "unsupported SMG_AUDIO_DECODE_BACKEND={backend}; expected auto, symphonia, or ffmpeg"
         ))),
-        None => match decode_audio_with_symphonia_blocking(bytes.clone(), true).await {
-            Ok(decoded) => Ok(decoded),
-            Err(symphonia_error) => {
-                debug!(
-                    error = %symphonia_error,
-                    "smg_mm_timing audio_decode_auto_symphonia_fallback"
-                );
-                decode_audio_with_ffmpeg(bytes).await.map_err(|ffmpeg_error| {
+        None => {
+            match decode_audio_in_process_blocking(bytes.clone(), decode_audio_mono_f32_in_process)
+                .await
+            {
+                Ok(decoded) => Ok(decoded),
+                Err(symphonia_error) => {
+                    debug!(
+                        error = %symphonia_error,
+                        "smg_mm_timing audio_decode_auto_symphonia_fallback"
+                    );
+                    decode_audio_with_ffmpeg(bytes).await.map_err(|ffmpeg_error| {
                     let message = format!(
                         "Symphonia audio decode failed: {symphonia_error}; ffmpeg fallback failed: {ffmpeg_error}"
                     );
@@ -97,25 +102,23 @@ async fn decode_audio_mono_f32_for_backend(
                         MediaConnectorError::AudioDecode,
                     )
                 })
+                }
             }
-        },
+        }
     }
 }
 
-async fn decode_audio_with_symphonia_blocking(
+async fn decode_audio_in_process_blocking<F>(
     bytes: Bytes,
-    allow_direct_wav: bool,
-) -> Result<DecodedAudio, MediaConnectorError> {
-    task::spawn_blocking(move || {
-        if allow_direct_wav {
-            decode_audio_mono_f32_in_process(bytes)
-        } else {
-            decode_audio_mono_f32_symphonia(bytes)
-        }
-    })
-    .await
-    .map_err(MediaConnectorError::Blocking)?
-    .map_err(audio_decode)
+    decode: F,
+) -> Result<DecodedAudio, MediaConnectorError>
+where
+    F: FnOnce(Bytes) -> Result<DecodedAudio, TransformError> + Send + 'static,
+{
+    task::spawn_blocking(move || decode(bytes))
+        .await
+        .map_err(MediaConnectorError::Blocking)?
+        .map_err(audio_decode)
 }
 
 /// What a decoder said about the clip: the media's fault; a clip over the decoded-size cap is the
