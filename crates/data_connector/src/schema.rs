@@ -1,6 +1,4 @@
-//! Schema configuration for storage backends.
-//!
-//! Provides YAML-driven customization of table names and column names.
+//! YAML-driven table and column names for the storage backends.
 
 use std::collections::{HashMap, HashSet};
 
@@ -9,14 +7,9 @@ use serde_json::Value;
 
 use crate::common::RESPONSE_COLUMNS;
 
-// ────────────────────────────────────────────────────────────────────────────
-// Types
-// ────────────────────────────────────────────────────────────────────────────
-
-/// Top-level schema configuration. Drives all SQL generation and key naming.
+/// Top-level schema configuration; drives SQL generation and key naming.
 ///
-/// Every field defaults to its logical name, so omitting the entire `schema:`
-/// section in YAML uses the default table and column names.
+/// Omitting the `schema:` section in YAML uses the default table and column names.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct SchemaConfig {
@@ -25,17 +18,14 @@ pub struct SchemaConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
 
-    /// Starting schema version. Set this when your database already has
-    /// migrations applied (e.g. `version: 3` skips migrations 1–3).
-    /// `None` means start from 0 (apply all migrations).
+    /// Schema version the database is already at (`3` skips migrations 1–3).
+    /// `None` starts from 0 and applies all migrations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<u32>,
 
-    /// Whether to run schema migrations automatically on startup.
-    /// Defaults to `false` (safe by default). When `false` and pending
-    /// migrations are detected, startup fails with the exact SQL statements
-    /// needed so you can review and apply them manually.
-    /// Set to `true` to opt in to automatic migration.
+    /// Run pending migrations at startup. When `false` and some are pending, startup fails and
+    /// lists the SQL to apply by hand. Default `false`, or `true` when env `DB_AUTO_MIGRATE` is
+    /// `true` (any case) or `1`; an `auto_migrate` set in the YAML wins over the env var.
     #[serde(default = "default_auto_migrate")]
     pub auto_migrate: bool,
 
@@ -57,17 +47,13 @@ pub struct TableConfig {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub columns: HashMap<String, String>,
 
-    /// Extra columns to include in DDL, INSERT, and SELECT statements.
-    /// Populated by hooks at runtime; schema config declares the column
-    /// definitions so backends know the SQL type and default value.
+    /// Extra columns added to DDL, INSERT and SELECT. Hooks fill them at runtime; the definition
+    /// gives the SQL type and default.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub extra_columns: HashMap<String, ColumnDef>,
 
-    /// Logical column names to omit from DDL, INSERT, and SELECT.
-    /// Use when the physical schema lacks a standard column
-    /// (e.g. a team's RESPONSES table has no `safety_identifier`).
-    /// The links table takes none: its statements name all three of its
-    /// columns, so a skip there is refused at start-up.
+    /// Logical columns omitted from DDL, INSERT and SELECT (the physical table lacks them).
+    /// A primary-key column, or any column of the links table, is refused at start-up.
     #[serde(default, skip_serializing_if = "HashSet::is_empty")]
     pub skip_columns: HashSet<String>,
 }
@@ -78,15 +64,10 @@ pub struct ColumnDef {
     /// SQL type string, e.g. `"VARCHAR2(256)"` or `"TEXT"`.
     pub sql_type: String,
 
-    /// Default value used on INSERT when no hook provides a value.
-    /// `None` means NULL.
+    /// Value used on INSERT when no hook provides one; `None` means NULL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_value: Option<Value>,
 }
-
-// ────────────────────────────────────────────────────────────────────────────
-// Defaults
-// ────────────────────────────────────────────────────────────────────────────
 
 fn default_auto_migrate() -> bool {
     std::env::var("DB_AUTO_MIGRATE")
@@ -109,12 +90,7 @@ impl Default for SchemaConfig {
     }
 }
 
-// ────────────────────────────────────────────────────────────────────────────
-// TableConfig methods
-// ────────────────────────────────────────────────────────────────────────────
-
 impl TableConfig {
-    /// Create a `TableConfig` with the given table name and no column overrides.
     pub fn with_table(name: &str) -> Self {
         Self {
             table: name.to_string(),
@@ -122,27 +98,17 @@ impl TableConfig {
         }
     }
 
-    /// Resolve a column name.
-    ///
-    /// Returns the remapped name if an override is configured, or the
-    /// logical field name unchanged otherwise.
+    /// The override for `field`, or `field` itself.
     pub fn col<'a>(&'a self, field: &'a str) -> &'a str {
         self.columns.get(field).map(String::as_str).unwrap_or(field)
     }
 
-    /// Returns `true` if `field` is in the `skip_columns` set.
-    ///
-    /// Skipped columns are omitted from DDL, INSERT, and SELECT statements.
     pub fn is_skipped(&self, field: &str) -> bool {
         self.skip_columns.contains(field)
     }
 
-    /// Fully qualified table name, e.g. `ADMIN."MY_TABLE"` with an owner
-    /// or just `my_table` without.
-    ///
-    /// The table name is quoted to preserve case. For Oracle, call
-    /// `SchemaConfig::uppercase_for_oracle()` first so the quoted names match
-    /// Oracle's uppercase catalog entries.
+    /// `OWNER."table"` with an owner, the bare table name without. With an owner the name is
+    /// quoted to preserve case, so for Oracle call `SchemaConfig::uppercase_for_oracle()` first.
     pub fn qualified_table(&self, owner: Option<&str>) -> String {
         match owner {
             Some(o) => format!("{o}.\"{}\"", self.table),
@@ -151,18 +117,11 @@ impl TableConfig {
     }
 }
 
-// ────────────────────────────────────────────────────────────────────────────
-// Validation
-// ────────────────────────────────────────────────────────────────────────────
-
 impl SchemaConfig {
-    /// Uppercase all table names and column override values in-place.
+    /// Uppercases table names, column override values and `extra_columns` keys in place.
     ///
-    /// Oracle folds unquoted identifiers to uppercase, so existing tables and
-    /// columns are stored as `CONVERSATIONS`, `CONV_ID`, etc.
-    /// `qualified_table()` quotes identifiers (`OWNER."table"`), making them
-    /// case-sensitive.  Calling this in `OracleStore::new()` ensures the
-    /// quoted names match the actual uppercase catalog entries Oracle created.
+    /// Oracle stores unquoted identifiers uppercase, and `qualified_table()` quotes them, which
+    /// makes them case-sensitive. Call this in `OracleStore::new()` so the quoted names match.
     pub fn uppercase_for_oracle(&mut self) {
         for tc in [
             &mut self.conversations,
@@ -174,29 +133,24 @@ impl SchemaConfig {
             for val in tc.columns.values_mut() {
                 val.make_ascii_uppercase();
             }
-            // Uppercase extra column keys (the physical column names in Oracle).
-            // We must collect keys first to avoid borrowing conflicts.
+            // Collect the keys first: the map is re-keyed while iterating.
             let keys: Vec<String> = tc.extra_columns.keys().cloned().collect();
             for key in keys {
                 if let Some(def) = tc.extra_columns.remove(&key) {
                     tc.extra_columns.insert(key.to_ascii_uppercase(), def);
                 }
             }
-            // NOTE: skip_columns are NOT uppercased. They are logical field
-            // names used in is_skipped() checks throughout the backends, and
-            // callers always pass lowercase literals (e.g. "safety_identifier").
-            // Uppercasing them would break the case-sensitive HashSet lookup.
+            // `skip_columns` stay as they are: they are logical names looked up case-sensitively by
+            // `is_skipped()`, and callers pass lowercase literals.
         }
     }
 
-    /// Validate the entire schema config at startup. Rejects invalid identifiers.
+    /// Validates the owner and every table config at startup; returns the first violation.
     pub fn validate(&self) -> Result<(), String> {
-        // Validate owner
         if let Some(ref owner) = self.owner {
             validate_identifier(owner).map_err(|e| format!("owner: {e}"))?;
         }
 
-        // Validate each table config
         Self::validate_table("conversations", &self.conversations)?;
         Self::validate_table("responses", &self.responses)?;
         Self::validate_table("conversation_items", &self.conversation_items)?;
@@ -233,8 +187,7 @@ impl SchemaConfig {
                 .map_err(|e| format!("{label}.extra_columns['{name}'].sql_type: {e}"))?;
         }
 
-        // Reject extra_columns that shadow core column names (case-insensitive,
-        // since Oracle normalizes to uppercase)
+        // Case-insensitive, since Oracle normalizes to uppercase.
         let core = core_columns_for(label);
         for name in tc.extra_columns.keys() {
             let upper = name.to_ascii_uppercase();
@@ -245,8 +198,7 @@ impl SchemaConfig {
             }
         }
 
-        // Detect case-insensitive collisions between extra_columns keys
-        // (e.g. "tenant_id" and "TENANT_ID" would collide after uppercase_for_oracle)
+        // "tenant_id" and "TENANT_ID" would collide after `uppercase_for_oracle`.
         let mut folded: HashSet<String> = HashSet::new();
         for name in tc.extra_columns.keys() {
             let upper = name.to_ascii_uppercase();
@@ -271,9 +223,8 @@ impl SchemaConfig {
                      (known: {core:?})"
                 ));
             }
-            // The links table's statements name all three of its columns
-            // unconditionally (the DDL, the insert, the index and the listing
-            // order), so a skip there would pass validation and change nothing.
+            // The links table's statements name all three columns unconditionally, so a skip
+            // there would pass validation and change nothing.
             if label == "conversation_item_links" {
                 return Err(format!(
                     "{label}.skip_columns: cannot skip '{name}' — the links table \
@@ -286,9 +237,7 @@ impl SchemaConfig {
     }
 }
 
-/// The primary key of each table, by logical column name: the columns a
-/// configuration may not skip. The links table has no `id`; its key is the
-/// pair that names the link.
+/// Primary-key columns of each table, by logical name; a configuration may not skip them.
 fn primary_key_columns_for(label: &str) -> &'static [&'static str] {
     match label {
         "conversations" | "responses" | "conversation_items" => &["id"],
@@ -297,8 +246,8 @@ fn primary_key_columns_for(label: &str) -> &'static [&'static str] {
     }
 }
 
-/// Core logical column names for each table, used by validation to reject
-/// `extra_columns` that would shadow built-in fields.
+/// Core logical columns of each table: `extra_columns` may not shadow them and `skip_columns`
+/// must name one of them.
 fn core_columns_for(label: &str) -> &'static [&'static str] {
     match label {
         "conversations" => &["id", "created_at", "metadata", "tenant"],
@@ -318,8 +267,7 @@ fn core_columns_for(label: &str) -> &'static [&'static str] {
     }
 }
 
-/// Maximum identifier length. Oracle caps at 30 (pre-12.2) or 128,
-/// Postgres at 63. We use 128 as a generous upper bound.
+/// Upper bound on identifier length; Oracle caps at 30 (before 12.2) or 128, Postgres at 63.
 const MAX_IDENTIFIER_LEN: usize = 128;
 
 /// Reject identifiers that are empty, too long, or contain characters outside `[a-zA-Z0-9_]`.
@@ -340,14 +288,10 @@ fn validate_identifier(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Maximum length for a `sql_type` string in a `ColumnDef`.
 const MAX_SQL_TYPE_LEN: usize = 64;
 
-/// Validate a `sql_type` string for use in DDL.
-///
-/// Accepts only characters needed for standard SQL type declarations:
-/// alphanumeric, underscore, space, parentheses, comma, period.
-/// Examples: `VARCHAR(128)`, `TIMESTAMP WITH TIME ZONE`, `NUMBER(10,2)`.
+/// Accepts only the characters standard SQL type declarations need: alphanumeric, underscore,
+/// space, parentheses, comma, period (e.g. `NUMBER(10,2)`).
 fn validate_sql_type(sql_type: &str) -> Result<(), String> {
     if sql_type.trim().is_empty() {
         return Err("sql_type must not be whitespace-only".to_string());
@@ -368,10 +312,6 @@ fn validate_sql_type(sql_type: &str) -> Result<(), String> {
     }
     Ok(())
 }
-
-// ────────────────────────────────────────────────────────────────────────────
-// Tests
-// ────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 #[path = "../tests/unit/schema/tests.rs"]

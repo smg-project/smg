@@ -217,6 +217,7 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
         spec.kv_connector = None;
         spec.kv_role = None;
         spec.kv_engine_id = None;
+        let (overrides, defaults) = settings.overload_for(&spec);
 
         // The engines of a ZMQ group dial one socket set, whichever worker
         // binds it: the group's rank workers share one connection.
@@ -241,7 +242,8 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
                     // The request bound of the HTTP worker client, for the
                     // ZMQ link: a stream the engine leaves silent ends at it.
                     .zmq_request_timeout(zmq_request_timeout(&spec, settings.request_timeout_secs))
-                    .overload_defaults(settings.overload_defaults)
+                    .overload(overrides)
+                    .overload_defaults(defaults)
                     .labels(labels_for_rank(&labels, dp, &config.labels))
                     // Keep a copy of the report in this rank's space. A later
                     // refresh leaves every label in the spec as the operator set it.
