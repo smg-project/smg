@@ -2931,9 +2931,8 @@ impl Relaying<'_> {
     /// and a subscriber from zero is served that prefix from the history
     /// without the tail; one that did not leaves holes before its start, and
     /// the subscriber's snapshot marks those as unknown, but not the tail.
-    /// The engine's next batch fills the
-    /// tail as a gap (live subscribers get it in order). A restart in that
-    /// time is read as usual.
+    /// The engine's next batch fills the tail as a gap (live subscribers get
+    /// it in order). A restart in that time is read as usual.
     async fn prime_from_replay(&mut self) -> bool {
         let Some(endpoint) = self.source.replay_endpoint.clone() else {
             return true;

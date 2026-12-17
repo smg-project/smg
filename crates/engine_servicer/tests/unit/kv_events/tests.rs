@@ -1506,12 +1506,11 @@ fn restart_rules_read_the_same_on_every_wire() {
         restart(RestartReason::ReplayedPayloadChanged)
     );
     // With no replay to compare, a repeat of the cursor stays a duplicate.
-    let replayed = record.replayed_ahead.take();
+    record.replayed_ahead = None;
     assert_eq!(
         record.admit_live(500, false, &payload(499)),
         Admission::Duplicate
     );
-    record.replayed_ahead = replayed;
     // A replay from the publisher's first batch: the live copy of 0 or 1 is
     // a duplicate by its payload; another payload is the restart.
     record.replayed_ahead = Some(digests(0..=500));
@@ -3907,6 +3906,9 @@ async fn the_live_copies_of_replayed_batches_are_the_engines_progress_once() {
     lab.send_truncated_replay(&request, &[(0, batch2.clone()), (1, batch2.clone())])
         .await;
     let request = lab.replay_requested(1).await;
+    // Page one is relayed and no live copy is published yet: the replay
+    // itself is not progress.
+    assert_eq!(loads.progress(), 0);
     for sequence in 0..=4 {
         lab.publish(sequence, &batch2).await;
     }
