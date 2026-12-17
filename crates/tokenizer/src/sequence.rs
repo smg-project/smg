@@ -9,14 +9,6 @@ use crate::{
     traits::{DecodeStep, IncrementalDecoder, TokenIdType, Tokenizer as TokenizerTrait},
 };
 
-/// Active per-stream decoder backing a [`Sequence`].
-///
-/// Packing the generic `Window` (`None`) and [`ByteFallbackStream`] (`Some`)
-/// inside the second variant lets `rustc` niche-pack the discriminant into the
-/// fat pointer's non-null vtable word, keeping `size_of::<DecoderSlot>() == 16`
-/// (identical to `Option<Box<dyn IncrementalDecoder>>` and keeping `Sequence`
-/// at its original 104 bytes with zero extra fields or drop checks for other
-/// model families).
 /// Wrapper around `Option<Box<ByteFallbackStream>>` whose `Drop` delegates
 /// `Some` to a cold out-of-line helper so `drop_in_place::<DecoderSlot>` stays
 /// small enough to inline into `Sequence` for all other model families.
@@ -37,6 +29,14 @@ impl Drop for ColdByteFallback {
     }
 }
 
+/// Active per-stream decoder backing a [`Sequence`].
+///
+/// Packing the generic `Window` (`None`) and [`ByteFallbackStream`] (`Some`)
+/// inside the second variant lets `rustc` niche-pack the discriminant into the
+/// fat pointer's non-null vtable word, keeping `size_of::<DecoderSlot>() == 16`
+/// (identical to `Option<Box<dyn IncrementalDecoder>>` and keeping `Sequence`
+/// at its original 104 bytes with zero extra fields or drop checks for other
+/// model families).
 enum DecoderSlot {
     Incremental(Box<dyn IncrementalDecoder>),
     Other(ColdByteFallback),
