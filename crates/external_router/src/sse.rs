@@ -526,9 +526,10 @@ fn parse_frame(frame: &str) -> Option<SseFrame<'_>> {
     })
 }
 
-/// Capacity of SSE response-body channels. Deliberately bounded: a slow client makes `send`
-/// await (backpressure to the backend read loop) instead of letting the gateway buffer the whole
-/// response and run out of memory. Mirrors `STREAM_RELAY_BUFFER` in the gateway's HTTP router.
+/// Capacity of SSE and streaming HTTP response-body channels. Deliberately bounded: a slow client
+/// makes `send` await (backpressure to the backend read loop) instead of letting the gateway
+/// buffer the whole response and run out of memory. Mirrors `STREAM_RELAY_BUFFER` in the
+/// gateway's HTTP router.
 pub const SSE_CHANNEL_BUFFER: usize = 32;
 
 /// Sender half of the bounded SSE body channel (see [`SSE_CHANNEL_BUFFER`]); `send` awaits when

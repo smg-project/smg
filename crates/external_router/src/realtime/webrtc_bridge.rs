@@ -24,8 +24,9 @@ use tracing::{debug, info, trace, warn};
 use super::registry::{ConnectionState, RealtimeRegistry};
 use crate::upstream_body;
 
-/// Tear down a bridge with no peer traffic for this long: the backstop for a peer that vanished
-/// without `Event::Closed`, else the relay task, sockets, registry entry and load guard leak.
+/// Tear down a bridge with no peer traffic for this long. A live call carries constant RTP and
+/// ICE/DTLS keepalives, so this much silence means the peer vanished without `Event::Closed`;
+/// without the backstop the relay task, sockets, registry entry and load guard leak.
 const BRIDGE_MAX_IDLE: Duration = Duration::from_secs(60);
 
 /// Absolute cap on a single bridged call: a final backstop against any leak, long enough for a
@@ -504,9 +505,9 @@ impl WebRtcBridge {
 
 impl WebRtcBridge {
     /// Feed a received datagram into the peer's `Rtc`. Returns `true` only when str0m accepted a
-    /// valid datagram, which the caller counts as liveness; a recv error or a datagram
-    /// `Rtc::accepts` turns down or `handle_input` rejects must not refresh the idle timeout, or
-    /// junk traffic could keep a peer "alive".
+    /// valid datagram, which the caller counts as liveness; a recv error, or a datagram that
+    /// `Receive::new` cannot parse, `Rtc::accepts` turns down or `handle_input` rejects, must not
+    /// refresh the idle timeout, or junk traffic could keep a peer "alive".
     fn handle_udp_recv(
         &mut self,
         result: std::io::Result<(usize, SocketAddr)>,
@@ -783,7 +784,8 @@ impl WebRtcBridge {
     }
 }
 
-/// Log a data channel message at a verbosity chosen by its event type.
+/// Log a data channel message at a verbosity chosen by its event type. The levels mirror the
+/// WebSocket proxy's (`forward_client_to_upstream` and `relayed_text` in `proxy.rs`).
 fn log_data_channel(call_id: &str, data: &ChannelData, direction: &str) {
     if data.binary {
         trace!(call_id, bytes = data.data.len(), "{direction} binary");
@@ -967,10 +969,12 @@ fn find_audio_mid(rtc: &Rtc) -> Option<Mid> {
 /// (public) address. Returns `None` on timeout or parse failure; callers should then proceed with
 /// host-only candidates.
 async fn stun_gather_srflx(socket: &UdpSocket, stun_server: SocketAddr) -> Option<SocketAddr> {
-    // The STUN transaction ID is 12 bytes (RFC 5389): the 16-byte UUID, truncated.
+    // 20-byte header with no attributes, so the length field (bytes 2..4) stays 0.
     let mut req = [0u8; 20];
     req[0..2].copy_from_slice(&0x0001u16.to_be_bytes()); // Binding Request
     req[4..8].copy_from_slice(&0x2112_A442u32.to_be_bytes()); // Magic Cookie
+
+    // The STUN transaction ID is 12 bytes (RFC 5389): the 16-byte UUID, truncated.
     let txn = uuid::Uuid::now_v7();
     req[8..20].copy_from_slice(&txn.as_bytes()[..12]);
 
