@@ -4088,22 +4088,28 @@ impl HuggingFaceTokenizer {
         params: ChatTemplateParams,
         assistant_prefix: Option<&str>,
     ) -> Result<ChatTemplateOutput> {
-        // The native encoders read neither flag, as the engines' own encoders
-        // do, and the flags report what the renderer wrote: a continuation by
-        // the V4.1 encoder alone, on a trailing assistant message, when the
-        // request asks (`wo_eos`; V4 closes it with EOS); the header read from
-        // the marked render for V4 and V4.1 (their encoders' final transition,
-        // after their own preprocessing), and from the final message's role
-        // for V3.2, which writes the header inside every user, developer and
-        // tool-result render, before any trailing system text.
+        // The flags report what the renderer wrote. The DeepSeek encoders read
+        // neither flag, as the engines' own encoders do, except that V4.1's
+        // reads `add_generation_prompt` for the headers it writes as
+        // DeepSeek's API does. A continuation is the V4.1 encoder's alone, on
+        // a trailing assistant message, when the request asks or the message
+        // carries `wo_eos` itself (V4 closes it with EOS). The header is read
+        // from the marked render for V4 and V4.1 (their encoders' final
+        // transition, after their own preprocessing), except where the render
+        // continues a message, since an empty one ends on its own header. For
+        // V3.2 it is read from the final message's role: that encoder writes
+        // the header inside every user, developer and tool-result render,
+        // before any trailing system text.
         let generation_prompt_unless_continued = params.generation_prompt_unless_continued();
         let continued_by_encoder = matches!(self.renderer, Renderer::DeepseekV41(_))
-            && continues_final_assistant_message(messages, &params);
+            && v41_leaves_final_message_open(messages, &params);
         let (mut marked, continued_by_template) = self.render_marked(messages, params)?;
         let continued_final_message = continued_by_encoder || continued_by_template;
         let generation_prompt = match self.renderer {
             Renderer::DeepseekV32 => !final_message_is_assistant(messages),
-            Renderer::DeepseekV4 | Renderer::DeepseekV41(_) => ends_with_generation_header(&marked),
+            Renderer::DeepseekV4 | Renderer::DeepseekV41(_) => {
+                !continued_final_message && ends_with_generation_header(&marked)
+            }
             // The template's header is the flag it rendered under.
             Renderer::Jinja => generation_prompt_unless_continued && !continued_final_message,
             // No marked prompt: `render_marked` refused above.
@@ -4823,9 +4829,9 @@ fn explicit_thinking_v41(params: &ChatTemplateParams) -> Result<Option<bool>> {
     }
 }
 
-/// Whether the conversation ends on an assistant message: the one shape the
-/// native encoders write no generation header for (closed with EOS, or
-/// continued).
+/// Whether the conversation ends on an assistant message: the shape after
+/// which the V3.2 encoder writes no generation header (it closes the message
+/// with EOS), and the only one the V4.1 encoder continues.
 fn final_message_is_assistant(messages: &[serde_json::Value]) -> bool {
     messages
         .last()
@@ -4844,6 +4850,38 @@ fn continues_final_assistant_message(
     params.continue_final_message && final_message_is_assistant(messages)
 }
 
+/// Whether the V4.1 encoder leaves the final message open: an assistant
+/// message that `continue_final_message` asks it to continue (the shim then
+/// sets `wo_eos` on it), or one that carries `wo_eos` itself, with no end
+/// token and no generation header after it. A message that names a task is
+/// never left open: the encoder writes the task's token after it, the action
+/// task's behind an assistant header, whatever `wo_eos` says. The encoder
+/// reads the message with the marks stripped from its keys and values (the
+/// last of two keys that strip alike wins); the fields read here are read
+/// the same way, and the message's content is not scanned.
+fn v41_leaves_final_message_open(
+    messages: &[serde_json::Value],
+    params: &ChatTemplateParams,
+) -> bool {
+    let Some(serde_json::Value::Object(last)) = messages.last() else {
+        return false;
+    };
+    let field = |name: &str| {
+        last.iter()
+            .rev()
+            .find(|(key, _)| marks::strip(key) == name)
+            .map(|(_, value)| value)
+    };
+    if field("task").is_some_and(|task| !task.is_null()) {
+        return false;
+    }
+    continues_final_assistant_message(messages, params)
+        || (field("role")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|role| marks::strip(role) == "assistant")
+            && field("wo_eos").and_then(serde_json::Value::as_bool) == Some(true))
+}
+
 /// DeepSeek V4.1 chat-template shim. Order: resolve `reasoning_effort` ->
 /// resolve the thinking mode -> `drop_thinking` -> stamp `wo_eos` on a
 /// trailing assistant message when `continue_final_message` asks -> encode,
@@ -4857,8 +4895,11 @@ fn continues_final_assistant_message(
 /// `renderer_capabilities().native_assistant_continuation` is declared, and
 /// does not arm the reasoning parser for that shape: the message is rendered
 /// past its `</think>`, so the completion starts in content mode.
-/// `add_generation_prompt` is not read: the engine's own encoder reads neither
-/// flag and writes the generation header whatever the request asked, so the
+/// `add_generation_prompt` reaches the encoder: the encoder ends every
+/// prompt it does not continue with the generation header, as DeepSeek's
+/// API does, and `false` keeps the engine encoder's ending instead, which
+/// reads neither flag and writes the header after a final user-like turn
+/// whatever the request asked (see `deepseek_v41::render_messages`). The
 /// render reports the header it wrote (`ChatTemplateOutput::generation_prompt`)
 /// and the gateway's reasoning decisions follow that rather than the request.
 ///
@@ -4953,11 +4994,12 @@ fn apply_deepseek_v41(
     let drop_thinking = boolean_kwarg_v41(params, "drop_thinking")?.unwrap_or(true);
 
     // `continue_final_message` with a trailing assistant message reaches the
-    // encoder as `wo_eos` on that message: no EOS, no generation header. That
-    // is the only shape wired; `add_generation_prompt` alone is not read, as
-    // the engine's own encoder reads neither flag: with any other shape the
-    // generation header is written where the conversation takes one (V3.2/V4
-    // read neither flag either).
+    // encoder as `wo_eos` on that message: no EOS, no generation header (a
+    // message that carries `wo_eos` itself is continued alike). Otherwise the
+    // generation header ends the prompt after a final user-like turn whatever
+    // the request asked, and after any other ending only when
+    // `add_generation_prompt` asks for it; a task's token ends a task's prompt
+    // instead (see the function's doc).
     let continues_final_assistant_message = continues_final_assistant_message(&msgs, params);
     if continues_final_assistant_message {
         if let Some(obj) = msgs.last_mut().and_then(serde_json::Value::as_object_mut) {
@@ -4977,6 +5019,7 @@ fn apply_deepseek_v41(
         response_format,
         thinking_mode,
         &encode_params,
+        params.add_generation_prompt,
     )
     .map_err(|e| Error::msg(format!("DeepSeek V4.1 encode failed: {e}")))
 }

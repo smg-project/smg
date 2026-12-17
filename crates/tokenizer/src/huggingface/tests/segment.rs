@@ -156,11 +156,11 @@ fn chat_params() -> ChatTemplateParams<'static> {
     }
 }
 
-/// The native renderers write the generation header whatever the request
-/// asked, as the engines' own encoders do, and report it: a prompt
-/// rendered under `add_generation_prompt: false` still ends in the header
-/// and the open think block, so the gateway keeps its reasoning parser
-/// armed for it.
+/// After a final user turn the native renderers write the generation
+/// header whatever the request asked, as the engines' own encoders do, and
+/// report it: a prompt rendered under `add_generation_prompt: false` still
+/// ends in the header and the open think block, so the gateway keeps its
+/// reasoning parser armed for it.
 #[test]
 fn the_native_renderers_report_the_header_they_write_whatever_the_request_asked() {
     let messages = [json!({"role": "user", "content": "hi"})];
@@ -185,8 +185,9 @@ fn the_native_renderers_report_the_header_they_write_whatever_the_request_asked(
 
 /// V4.1 continues a trailing assistant message when `continue_final_message`
 /// asks (no EOS, no header: the prompt is not rendered for generation);
-/// `add_generation_prompt: false` alone is not read, and the message is
-/// closed as the renderer's reference closes it, with no header after it.
+/// `add_generation_prompt: false` alone continues nothing: the message is
+/// closed as the renderer's reference closes it, and the flag keeps the
+/// reference's ending, with no header after it.
 #[test]
 fn v41_continues_the_final_message_only_when_asked() {
     let tok = v41_like(&ADDED);
@@ -264,12 +265,12 @@ fn the_native_renderers_report_a_continuation_only_where_they_continue() {
     assert!(rendered.generation_prompt);
 }
 
-/// The report follows the text where the encoders differ on a trailing
-/// system message: V4 writes the header after one that ends the
-/// conversation (a lone one included), as the serving engine's copy of
-/// its encoder does; V4.1 writes it after a system message that is not
-/// the conversation's first and none after a lone one or one left alone
-/// by its thinking-drop.
+/// The report follows the text after a trailing system message: V4 writes
+/// the header after one that ends the conversation (a lone one included),
+/// as the serving engine's copy of its encoder does; V4.1 writes it after
+/// one that is not the conversation's first, and the generation header
+/// after a lone one or one left alone by its thinking-drop, as DeepSeek's
+/// API does.
 #[test]
 fn the_native_renderers_report_the_header_after_a_trailing_system_message_as_written() {
     let params = || ChatTemplateParams {
@@ -316,13 +317,17 @@ fn the_native_renderers_report_the_header_after_a_trailing_system_message_as_wri
     let rendered = v41_like(&ADDED)
         .apply_chat_template_with_encoding(&system_alone, params(), None)
         .expect("the renderer renders the conversation");
-    assert!(rendered.text.ends_with("Be brief."), "{}", rendered.text);
-    assert!(!rendered.generation_prompt);
+    assert!(
+        rendered.text.ends_with("Be brief.<｜Assistant｜><think>"),
+        "{}",
+        rendered.text
+    );
+    assert!(rendered.generation_prompt);
     // A developer message before a system message that ends the
     // conversation goes with the thinking-drop (that system message is the
     // last user-like turn under this encoder's rule), and the one system
-    // message left is the conversation's first: bare text, no header; the
-    // report reads the render, not the request's message list.
+    // message left is the conversation's first: its text, then the
+    // generation header.
     let developer_then_system = [
         json!({"role": "developer", "content": "Be terse."}),
         json!({"role": "system", "content": "Answer in French."}),
@@ -331,11 +336,196 @@ fn the_native_renderers_report_the_header_after_a_trailing_system_message_as_wri
         .apply_chat_template_with_encoding(&developer_then_system, params(), None)
         .expect("the renderer renders the conversation");
     assert!(
-        rendered.text.ends_with("\n\nAnswer in French.") && !rendered.text.contains("Be terse."),
+        rendered
+            .text
+            .ends_with("\n\nAnswer in French.<｜Assistant｜><think>")
+            && !rendered.text.contains("Be terse."),
         "{}",
         rendered.text
     );
+    assert!(rendered.generation_prompt);
+}
+
+/// V4.1's report agrees with its render on every shape whose ending or
+/// assistant headers follow DeepSeek's API: asked for the generation
+/// prompt, the header ends the prompt and is reported, opening the think
+/// block in thinking mode as `think_in_prefill` says; not asked, the
+/// prompt ends as the checkpoint's script ends it and no header is
+/// reported. A continued message reports no header, even an empty one
+/// whose own header ends the prompt.
+#[test]
+fn v41_reports_the_generation_header_for_every_shape_the_header_rule_moves() {
+    let tok = v41_like(&ADDED);
+    assert!(tok.think_in_prefill());
+    let user = json!({"role": "user", "content": "q"});
+    let system = json!({"role": "system", "content": "S"});
+    let assistant = json!({"role": "assistant", "content": "A"});
+    for (shape, messages) in [
+        (
+            "a final assistant message",
+            vec![user.clone(), assistant.clone()],
+        ),
+        ("a lone system message", vec![system.clone()]),
+        ("no message", vec![]),
+        (
+            "an assistant message after another",
+            vec![user, assistant.clone(), assistant.clone()],
+        ),
+        ("an opening assistant message", vec![assistant.clone()]),
+        (
+            "an assistant message after a leading system message",
+            vec![system.clone(), assistant],
+        ),
+    ] {
+        for thinking in [true, false] {
+            let header = if thinking {
+                "<｜Assistant｜><think>"
+            } else {
+                "<｜Assistant｜></think>"
+            };
+            for add_generation_prompt in [true, false] {
+                let params = ChatTemplateParams {
+                    add_generation_prompt,
+                    thinking: Some(thinking),
+                    ..Default::default()
+                };
+                let rendered = tok
+                    .apply_chat_template_with_encoding(&messages, params, None)
+                    .expect("the renderer renders the conversation");
+                let case = format!(
+                    "{shape}, thinking {thinking}, add_generation_prompt \
+                     {add_generation_prompt}: {}",
+                    rendered.text
+                );
+                assert_eq!(
+                    rendered.text.ends_with(header),
+                    add_generation_prompt,
+                    "{case}"
+                );
+                assert_eq!(rendered.generation_prompt, add_generation_prompt, "{case}");
+                assert!(!rendered.continued_final_message, "{case}");
+            }
+        }
+    }
+    let empty_and_continued = [system, json!({"role": "assistant", "content": ""})];
+    let params = ChatTemplateParams {
+        continue_final_message: true,
+        thinking: Some(false),
+        ..Default::default()
+    };
+    let rendered = tok
+        .apply_chat_template_with_encoding(&empty_and_continued, params, None)
+        .expect("the renderer renders the conversation");
+    assert!(
+        rendered.text.ends_with("S<｜Assistant｜></think>"),
+        "{}",
+        rendered.text
+    );
+    assert!(rendered.continued_final_message);
     assert!(!rendered.generation_prompt);
+}
+
+/// A final assistant message that carries `wo_eos` itself is left open as
+/// one `continue_final_message` asks to continue, without the request asking:
+/// the render reports a continuation and no generation header, even for an
+/// empty message whose own header ends the prompt, and the key is read as
+/// the encoder reads it, marks stripped.
+#[test]
+fn v41_reports_a_final_message_its_own_wo_eos_leaves_open_as_continued() {
+    let tok = v41_like(&ADDED);
+    let system = json!({"role": "system", "content": "S"});
+    for (last, ending) in [
+        (
+            json!({"role": "assistant", "content": "", "wo_eos": true}),
+            "S<｜Assistant｜></think>",
+        ),
+        (
+            json!({"role": "assistant", "content": "Sure,", "wo_eos": true}),
+            "S<｜Assistant｜></think>Sure,",
+        ),
+        (
+            json!({"role": "assistant", "content": "", "wo\u{FDD0}_eos": true}),
+            "S<｜Assistant｜></think>",
+        ),
+    ] {
+        let messages = [system.clone(), last];
+        for add_generation_prompt in [false, true] {
+            let params = ChatTemplateParams {
+                add_generation_prompt,
+                thinking: Some(false),
+                ..Default::default()
+            };
+            let rendered = tok
+                .apply_chat_template_with_encoding(&messages, params, None)
+                .expect("the renderer renders the conversation");
+            let case = format!(
+                "{}, add_generation_prompt {add_generation_prompt}: {}",
+                messages[1], rendered.text
+            );
+            assert!(rendered.text.ends_with(ending), "{case}");
+            assert!(rendered.continued_final_message, "{case}");
+            assert!(!rendered.generation_prompt, "{case}");
+        }
+    }
+}
+
+/// A final message that names a task ends on the task's token, the action
+/// task's behind an assistant header, even when it carries `wo_eos` or the
+/// request asks to continue it: the render reports that header and no
+/// continuation, the task read as the encoder reads it, marks stripped. A
+/// message that only carries `wo_eos` stays open, with no header reported.
+#[test]
+fn v41_reports_a_final_task_messages_header_even_when_it_carries_wo_eos() {
+    let tok = v41_like(&ADDED);
+    let user = json!({"role": "user", "content": "q"});
+    let action = "A<｜Assistant｜><think><｜action｜>";
+    for (last, continue_final_message, ending, generation_prompt, continued) in [
+        (
+            json!({"role": "assistant", "content": "A", "wo_eos": true, "task": "action"}),
+            false,
+            action,
+            true,
+            false,
+        ),
+        (
+            json!({"role": "assistant", "content": "A", "wo_eos": true, "ta\u{FDD0}sk": "action"}),
+            false,
+            action,
+            true,
+            false,
+        ),
+        (
+            json!({"role": "assistant", "content": "A", "task": "action"}),
+            true,
+            action,
+            true,
+            false,
+        ),
+        (
+            json!({"role": "assistant", "content": "A", "wo_eos": true}),
+            false,
+            "<｜Assistant｜><think></think>A",
+            false,
+            true,
+        ),
+    ] {
+        let messages = [user.clone(), last];
+        let params = ChatTemplateParams {
+            continue_final_message,
+            thinking: Some(true),
+            ..Default::default()
+        };
+        let rendered = tok
+            .apply_chat_template_with_encoding(&messages, params, None)
+            .expect("the renderer renders the conversation");
+        let case = format!(
+            "{}, continue_final_message {continue_final_message}: {}",
+            messages[1], rendered.text
+        );
+        assert!(rendered.text.ends_with(ending), "{case}");
+        assert_eq!(rendered.generation_prompt, generation_prompt, "{case}");
+        assert_eq!(rendered.continued_final_message, continued, "{case}");
+    }
 }
 
 fn render(tok: &HuggingFaceTokenizer, messages: &[Value]) -> ChatTemplateOutput {
@@ -813,8 +1003,13 @@ fn the_recorded_prompts_of_the_real_vocabulary_encode_the_same_by_segments() {
         if let Some(effort) = &case.reasoning_effort {
             kwargs.insert("reasoning_effort".to_string(), effort.clone());
         }
+        // The recordings are the checkpoint script's prompts, whose ending
+        // the renderer keeps when the request asks for no generation prompt:
+        // after a final assistant message it would otherwise write the header
+        // DeepSeek's API writes there, which the recordings lack (the encoder
+        // and render tests pin both).
         let params = ChatTemplateParams {
-            add_generation_prompt: !case.continue_final_message,
+            add_generation_prompt: false,
             continue_final_message: case.continue_final_message,
             tools: case.tools.as_deref(),
             template_kwargs: Some(&kwargs),
