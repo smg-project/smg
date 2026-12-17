@@ -1,0 +1,10 @@
+apiVersion: smg.policy/v1
+profiles:
+  a: { filter: [healthy], pick: round-robin }
+  b: { filter: [healthy], pick: round-robin }
+bindings:
+  - match: { model: "*", uncached_tokens: { min: 1024 } }
+    profile: a
+    override: allowed
+  - match: { model: "*" }
+    profile: b

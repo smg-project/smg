@@ -1,0 +1,7 @@
+kind: refused
+command: smg-grand-central --spec-file
+spec: spec.yaml
+exit: 1
+contains:
+  - "bindings[0].canary.profile"
+  - "a canary profile that reads a hash ring by a place of its own"
