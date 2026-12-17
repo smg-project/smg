@@ -36,17 +36,13 @@ use crate::{
     RetryConfig,
 };
 
-/// Shared context passed to chat routing functions.
 pub(super) struct ChatRouterContext<'a> {
     pub workers: &'a Arc<dyn WorkerSource>,
     pub provider_registry: &'a ProviderRegistry,
     pub retry_config: &'a RetryConfig,
 }
 
-/// One attempt against the worker: the payload posted with the caller's auth
-/// and the provider's headers, as an event stream when the request streams.
-/// A failure comes back without the request URL the client's text ends with:
-/// the route's answers carry that text to the caller.
+/// A send failure is returned without the request URL: callers see the error text.
 async fn send_attempt(
     client: &reqwest::Client,
     url: &str,
@@ -64,11 +60,8 @@ async fn send_attempt(
     req.send().await.map_err(reqwest::Error::without_url)
 }
 
-/// The upstream's success stream relayed to the client frame by frame; an
-/// error on it aborts the client's stream (the error's text is not
-/// delivered). The content type is the upstream's, else `text/event-stream`.
-/// A refusal never comes here: [`upstream_body::answer_error`] answers it
-/// whole.
+/// Relay successful responses with the upstream content type or `text/event-stream`.
+/// A stream error aborts the body without sending the error text as data.
 fn relayed_body(resp: reqwest::Response, status: StatusCode) -> Response {
     let content_type = resp.headers().get(CONTENT_TYPE).cloned();
     let stream = resp.bytes_stream();
@@ -102,14 +95,10 @@ fn relayed_body(resp: reqwest::Response, status: StatusCode) -> Response {
     response
 }
 
-/// The upstream's success body read whole under its status and content type;
-/// a read failure is a 500, the request's own timeout running out mid-body
-/// its final 504 (see [`request_timeout_response`]). A refusal never comes
-/// here: [`upstream_body::answer_error`] answers it.
+/// A read failure on a successful response gives 500 unless the request itself times out
+/// mid-body, which gives a final 504 (see [`request_timeout_response`]).
 async fn buffered_body(resp: reqwest::Response, status: StatusCode) -> Response {
     let content_type = resp.headers().get(CONTENT_TYPE).cloned();
-    // The client's text ends with the request URL; both failure answers
-    // carry the text to the caller.
     match resp.bytes().await.map_err(reqwest::Error::without_url) {
         Ok(body) => {
             let mut response = Response::new(Body::from(body));
@@ -126,21 +115,14 @@ async fn buffered_body(resp: reqwest::Response, status: StatusCode) -> Response 
     }
 }
 
-/// The chat request as the upstream reads it: this router forwards the typed
-/// request to a server that renders the prompt itself, so a field the
-/// vendor's API reads through an alias (DeepSeek's `minimal`, `medium`,
-/// `xhigh` and `ultra` efforts) goes out as the level it reads, because an
-/// upstream that renders with the model's own encoder knows only the levels;
-/// a chat-template kwarg goes out as sent. This is applied once, where the
-/// request is committed to the upstream, as the gateway's HTTP routers do.
-/// The profile is the one request validation selected, from the model the
-/// client asked for.
+/// Normalize once before forwarding, using the requested model's validation profile as in
+/// the HTTP routers. Upstreams that render prompts with the model's encoder need the
+/// levels behind DeepSeek's effort aliases. Leave chat-template kwargs as sent.
 fn chat_for_upstream(mut body: ChatCompletionRequest) -> ChatCompletionRequest {
     ProviderProfile::for_model(&body.model).normalize_chat_for_upstream(&mut body);
     body
 }
 
-/// Route a chat completion request to the appropriate upstream worker.
 pub(super) async fn route_chat(
     deps: &ChatRouterContext<'_>,
     headers: Option<&HeaderMap>,
@@ -206,7 +188,6 @@ pub(super) async fn route_chat(
         }
     };
 
-    // Patch the serialized payload to use the effective model consistently.
     payload["model"] = serde_json::Value::String(model.to_owned());
 
     let provider = resolve_provider(deps.provider_registry, worker.as_ref(), model);
@@ -238,9 +219,7 @@ pub(super) async fn route_chat(
 
     let url = format!("{}/v1/chat/completions", worker.url());
 
-    // The attempts share the one serialized payload through an Arc, and it
-    // moves in: nothing on this route reads it back from the context, so it
-    // is not stored there to be copied out again.
+    // Retries share the payload directly because this route never reads it from the context.
     let payload_json = Arc::new(payload);
     let headers_cloned = Arc::new(ctx.headers().cloned());
     let worker_api_key = Arc::new(worker.api_key().cloned());
@@ -250,8 +229,7 @@ pub(super) async fn route_chat(
     let response = RetryExecutor::execute_response_with_retry(
         deps.retry_config,
         |_attempt| {
-            // Re-fetch on each retry attempt so TLS rotations that land during
-            // retry backoff take effect on subsequent attempts.
+            // Pick up TLS rotations during retry backoff.
             let client = worker.http_client();
             let url = url.clone();
             let payload = Arc::clone(&payload_json);
@@ -272,8 +250,7 @@ pub(super) async fn route_chat(
                 .await;
                 let resp = match sent {
                     Ok(r) => r,
-                    // The request's own timeout is its end, not a worker
-                    // fault to route around (see `request_timeout_response`).
+                    // The request's own timeout is terminal, even for a retryable status.
                     Err(e) if is_request_timeout(&e) => {
                         worker.record_outcome(504);
                         return request_timeout_response(format!(
@@ -291,17 +268,13 @@ pub(super) async fn route_chat(
 
                 let status = resp.status();
 
-                // Record CB outcome based on HTTP status.
-                // For streaming: status is known upfront (200 = success).
-                // For non-streaming: we record here too — body read errors
-                // are connection issues, not worker health issues.
+                // Use the HTTP status for circuit breaking in both modes. Body read errors
+                // reflect the connection, not worker health.
                 worker.record_outcome(status.as_u16());
 
                 if !status.is_success() {
-                    // A refusal is answered whole and sanitized whether or
-                    // not the request streams: the provider's account
-                    // identifiers in its message are the operator's, not
-                    // the caller's (as the Responses paths answer theirs).
+                    // Sanitize refusals in full even for streams. Provider messages may
+                    // identify the operator's account, as on the Responses routes.
                     upstream_body::answer_error(resp, &model_name).await
                 } else if is_streaming {
                     relayed_body(resp, status)

@@ -83,6 +83,7 @@ fn marks(entries: &[Entry]) -> Vec<u32> {
             Event::Generation { generation } => {
                 GENERATION + u32::try_from(*generation).expect("a test's generation")
             }
+            Event::RateLimits { limit, .. } => 3_000_000 + u32::try_from(*limit).expect("a limit"),
         })
         .collect()
 }
@@ -138,6 +139,9 @@ fn applies(follower: &Log, led: &[Entry]) {
             Event::Term => follower.term_followed(entry.at),
             Event::Generation { generation } => {
                 follower.generation(Some(entry.at), *generation);
+            }
+            Event::RateLimits { generation, limit } => {
+                assert!(adopting.rate_limits(*generation, *limit, || true));
             }
             Event::Member {
                 epoch,
@@ -232,6 +236,29 @@ fn one_count_of_positions_runs_through_the_log_and_a_term_starts_with_its_own() 
         [TERM, 11, MEMBER + 1, 12],
         "the writes in the log's order"
     );
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn a_former_leader_can_finish_only_its_own_old_term() {
+    let log = Log::new(16);
+    log.term_rose(3);
+    log.restart(at(5, 4)).expect("the successor");
+    for (led, allowed) in [(2, false), (3, true), (4, false)] {
+        let mut called = false;
+        let finished = log.finish_before_take(led, || {
+            called = true;
+            assert!(
+                log.ring.try_lock().is_some(),
+                "no journal lock during cleanup"
+            );
+            assert!(log.promotion.try_write().is_none(), "no intervening take");
+            true
+        });
+        assert_eq!((called, finished), (allowed, allowed));
+    }
+    log.term_rose(5);
+    assert!(!log.finish_before_take(3, || panic!("the new term has its own leases")));
 }
 
 #[test]
@@ -542,6 +569,54 @@ fn a_read_that_stops_short_of_the_logs_end_sets_no_stamp() {
     assert_eq!(reader.reads(&log, 8), Ok(vec![TERM, MEMBER + 6]));
     // The log's end: the stamp is set.
     assert_eq!(reader.reads_beside_the_lock(&log), Some(Ok(vec![])));
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn a_limited_policy_and_its_replacement_count_even_if_no_sample_reached_the_log() {
+    for (policy, sampled, boundary) in [
+        (Some(false), false, None),
+        (None, true, Some(4)),
+        (Some(true), false, Some(2)),
+        (Some(true), true, Some(4)),
+    ] {
+        let log = Log::new(1);
+        if let Some(limited) = policy {
+            log.track_limits(move |number| limited && number == 1);
+        }
+        log.term_rose(1);
+        log.generation(None, 1);
+        assert_eq!(log.spending_through(), (policy == Some(true)).then_some(2));
+        if sampled {
+            assert_eq!(log.publish_limits(1, 1, &[0, 1], || true), Some(3));
+        }
+        status(&log, 1);
+        status(&log, 2);
+        assert_eq!(log.spending_through(), boundary, "the entry left the ring");
+        log.generation(None, 2);
+        let replaced = boundary.map(|_| log.head().seq);
+        status(&log, 3);
+        assert_eq!(log.spending_through(), replaced);
+        log.generation(None, 3);
+        assert_eq!(
+            log.spending_through(),
+            replaced.map(|_| log.head().seq),
+            "only the latest policy carries the removal's document"
+        );
+        log.restart(at(1, 2)).expect("a new history");
+        assert_eq!(
+            log.spending_through(),
+            Some(1),
+            "limits may stand before a cut"
+        );
+        log.term_rose(3);
+        log.generation(None, 1);
+        assert_eq!(
+            log.spending_through(),
+            Some(3),
+            "a policy after a cut counts"
+        );
+    }
 }
 
 /// A search from the head answers, for every place of rings of every
@@ -1630,6 +1705,28 @@ fn a_write_under_a_term_lands_only_while_the_log_leads_that_term() {
         assert_eq!(log.head(), at(5, 0));
         assert_eq!(marks(&all(&log)), [TERM, mark + 1, TERM, 3, 4]);
     }
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn a_copy_is_journaled_under_its_leading_term_and_never_installed_after_a_take() {
+    let leader = Log::new(8);
+    leader.term_rose(3);
+    assert_eq!(leader.publish_limits(3, 7, &[1, 4], || true), Some(2));
+    assert_eq!(marks(&all(&leader)), [TERM, 3_000_001, 3_000_004]);
+    assert_eq!(leader.publish_limits(3, 7, &[2], || false), None);
+    assert_eq!(marks(&all(&leader)), [TERM, 3_000_001, 3_000_004]);
+    let standby = Log::new(8);
+    applies(&standby, &all(&leader));
+    assert_eq!(all(&standby), all(&leader));
+    assert_eq!(standby.publish_limits(3, 7, &[2], || true), None);
+    let cut = standby.head();
+    let late = standby.adopt(at(4, 3)).expect("the next copy");
+    standby.term_rose(4);
+    assert!(!late.rate_limits(7, 1, || panic!("the take won")));
+    assert!(!standby.restore_limits(cut, || panic!("the cut is old")));
+    assert_eq!(standby.publish_limits(3, 7, &[2], || true), None);
+    assert_eq!(standby.head(), at(4, 4));
 }
 
 #[cfg(feature = "controller")]

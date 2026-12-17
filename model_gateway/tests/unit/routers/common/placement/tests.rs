@@ -1452,7 +1452,7 @@ fn a_supplied_documents_strict_pairing_forms_no_pair_of_an_unknown_transport() {
     assert!(!can_pair(smg_grand_central::document::Pairing::Strict));
 }
 
-fn registry_with(workers: &[(&str, ConnectionMode, RuntimeType)]) -> WorkerRegistry {
+pub(super) fn registry_with(workers: &[(&str, ConnectionMode, RuntimeType)]) -> WorkerRegistry {
     let typed: Vec<_> = workers
         .iter()
         .map(|(url, connection, runtime)| (*url, WorkerType::Regular, *connection, *runtime))
@@ -6117,6 +6117,12 @@ fn prefix_policies_of(
 fn hosted_ring_policies(
     settings: &crate::config::RouterConfig,
 ) -> (PolicyRegistry, PolicyRegistry) {
+    // The classic ring reads no load report, and no worker reports one
+    // here: no load limit stands.
+    let settings = &crate::config::RouterConfig {
+        worker_overload_protection: false,
+        ..settings.clone()
+    };
     let engine = PolicyRegistry::for_engine(
         settings.policy.clone(),
         settings.routing_key_override.clone(),
@@ -6922,6 +6928,7 @@ fn overridden_prefix_policies() -> (PolicyRegistry, PolicyRegistry) {
             enabled: true,
             ..Default::default()
         },
+        worker_overload_protection: false,
         ..Default::default()
     };
     let engine = PolicyRegistry::for_engine(

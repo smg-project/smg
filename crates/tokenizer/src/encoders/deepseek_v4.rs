@@ -23,7 +23,7 @@
 // count 9 tokens and `[user, assistant, assistant, user]` 18, where the
 // script's prompts count 7, 7 and 16. See `opens_a_turn`.
 
-use std::fmt::Write as _;
+use std::{borrow::Cow, fmt::Write as _};
 
 use serde_json::Value;
 
@@ -484,7 +484,7 @@ pub fn encode_messages(
     thinking_mode: ThinkingMode,
     params: &EncodeParams,
 ) -> Result<String, DsEncodingError> {
-    render_messages(messages, thinking_mode, params, true)
+    render_messages(Cow::Borrowed(messages), thinking_mode, params, true)
         .map(|marked| marks::strip(&marked).into_owned())
 }
 
@@ -501,10 +501,10 @@ pub fn encode_messages(
 /// either way, as the engines' encoders write it whatever the request asks.
 #[expect(
     clippy::trivially_copy_pass_by_ref,
-    reason = "takes its params by reference, as `encode_messages` does"
+    reason = "borrows `params` as `encode_messages` does"
 )]
 pub(crate) fn render_messages(
-    messages: &[Value],
+    messages: Cow<'_, [Value]>,
     thinking_mode: ThinkingMode,
     params: &EncodeParams,
     add_generation_prompt: bool,
@@ -514,9 +514,15 @@ pub(crate) fn render_messages(
     // to its template path, which this encoder never takes), so the vendor
     // encoding's own rules apply: dropped before the last user turn with the
     // thinking, a user turn otherwise.
-    let messages = marks::without_marks(messages);
+    // A conversation the caller already copied (the shim's, with the tools
+    // and the response format on its leading system message) is moved, not
+    // copied again.
+    let messages = match messages {
+        Cow::Owned(messages) => marks::into_without_marks(messages),
+        Cow::Borrowed(messages) => marks::without_marks(messages).into_owned(),
+    };
     // Preprocess: merge tool messages and sort tool results.
-    let merged = merge_tool_messages(messages.into_owned(), IncomingBlocks::Rebuilt);
+    let merged = merge_tool_messages(messages, IncomingBlocks::Rebuilt);
     let mut full_messages = sort_tool_results_by_call_order(merged);
     let mut prompt = if params.add_default_bos_token {
         BOS.to_string()
@@ -905,7 +911,8 @@ mod tests {
     /// The render the shim makes for a request that sets
     /// `add_generation_prompt: false`.
     fn render_closed(messages: &[Value], mode: ThinkingMode, params: EncodeParams) -> String {
-        marks::strip(&render_messages(messages, mode, &params, false).unwrap()).into_owned()
+        marks::strip(&render_messages(Cow::Borrowed(messages), mode, &params, false).unwrap())
+            .into_owned()
     }
 
     /// Every assistant message opens with the assistant header, as DeepSeek's

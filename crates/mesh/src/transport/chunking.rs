@@ -1,15 +1,5 @@
-//! Stream chunking and batching primitives.
-//!
-//! [`chunk_value`] splits an oversized value into a sequence of
-//! `StreamEntry`s; [`build_stream_batches`] packs them into
-//! `StreamBatch` messages respecting per-batch count and byte caps.
-//! [`next_generation`] hands out monotonic tags so the receiver's
-//! [`ChunkAssembler`](crate::transport::chunk_assembler::ChunkAssembler)
-//! can group chunks of the same value.
-//!
-//! These are pure data-shape functions: no `MeshKV` state, no peer
-//! routing, no envelope construction. Higher-level composition lives
-//! in [`crate::transport::sync_stream`].
+//! Split stream values and pack batches independently of routing and message envelopes.
+//! `sync_stream` composes these operations for each peer.
 
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -20,12 +10,8 @@ use bytes::Bytes;
 
 use crate::service::gossip::{StreamBatch, StreamEntry};
 
-/// Monotonic generation counter for stream-batch values. Seeded from
-/// wall-clock nanos on first use so a process restart starts at a
-/// value that almost certainly exceeds any generation emitted before
-/// the restart (receivers holding stale assembler state won't accept
-/// a smaller tag). Subsequent calls are pure atomic increments, so
-/// NTP steps or clock drift mid-process can't rewind the counter.
+/// A wall-clock seed in nanoseconds will usually exceed pre-restart tags. Receivers with
+/// stale partials reject smaller tags. Atomic increments ignore later clock adjustments.
 static STREAM_GENERATION: LazyLock<AtomicU64> = LazyLock::new(|| {
     let seed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -34,22 +20,16 @@ static STREAM_GENERATION: LazyLock<AtomicU64> = LazyLock::new(|| {
     AtomicU64::new(seed)
 });
 
-/// Returns the next monotonic generation tag for a stream-batch value.
-/// Call this once per published value — every chunk of that value
-/// shares the tag so the receiver's assembler can group them, and
-/// concurrent publishes to the same key get distinct tags so stale
-/// fragments don't mix into a fresh value.
+/// Call once per published value and share its monotonic tag across all chunks. Distinct
+/// tags keep concurrent publishes to the same key from mixing fragments.
 pub fn next_generation() -> u64 {
     STREAM_GENERATION.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Split a stream value into one or more `StreamEntry`s.
-///
-/// Values with `value.len() <= max_chunk_bytes` produce a single entry
-/// with `total_chunks = 1`. Larger values split into
-/// `ceil(len / max_chunk_bytes)` chunks of at most `max_chunk_bytes`
-/// bytes each. Chunks are emitted in index order 0..N. `generation` is
-/// a per-publish monotonic tag chosen by the caller.
+/// Supply a monotonic tag per publish (see [`next_generation`]) and a positive `max_chunk_bytes`.
+/// Values up to that limit, including empty ones, yield one entry. Larger values yield
+/// `ceil(len / max_chunk_bytes)` bounded chunks in zero-based index order.
+/// Tree repair pages must fit both `max_tree_repair_page_bytes` and a single chunk.
 pub fn chunk_value(
     key: String,
     generation: u64,
@@ -90,13 +70,9 @@ pub fn chunk_value(
     entries
 }
 
-/// Pack `StreamEntry`s into one or more `StreamBatch`es, flushing
-/// the current batch whenever adding the next entry would exceed
-/// either `max_chunks_per_batch` (count) or `max_bytes_per_batch`
-/// (total payload bytes). An entry that on its own exceeds the byte
-/// cap still goes out as a single-entry batch — dropping would
-/// strand downstream chunks undeliverable (at-most-once; buffer is
-/// already drained so the sender has nothing to retry with).
+/// Use positive caps on chunk count and total payload bytes per batch. A chunk over the byte
+/// cap goes alone. Dropping it would strand the other chunks because the drained buffer
+/// cannot supply a retry.
 pub fn build_stream_batches(
     entries: Vec<StreamEntry>,
     max_chunks_per_batch: usize,
