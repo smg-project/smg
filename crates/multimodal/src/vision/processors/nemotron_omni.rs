@@ -646,6 +646,249 @@ fn write_kept_bf16_patches(
     Ok(())
 }
 
+#[cfg(all(test, target_arch = "x86_64"))]
+thread_local! {
+    /// Entries of `write_resized_bf16_patches` on this thread: one for every
+    /// resized `bfloat16` image the direct strip road writes.
+    static RESIZED_BF16_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// `RESIZED_BF16_ENTRIES` on this thread; 0 off x86-64, where the resized
+/// `bfloat16` road does not exist.
+#[cfg(test)]
+fn resized_bf16_entries() -> usize {
+    #[cfg(target_arch = "x86_64")]
+    {
+        RESIZED_BF16_ENTRIES.get()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        0
+    }
+}
+
+/// Resizes `raw` on `weights` and writes its `PATCH_SIZE x PATCH_SIZE`
+/// normalized `bfloat16` patches straight into `runs`, without an intermediate
+/// float patch buffer: one AVX2 strip call per `PATCH_SIZE` output rows
+/// deinterleaves RGB floats, applies `(x / 255 - mean) / std` in exact `f32`
+/// order, rounds to `bfloat16` (ties to even), and stores each channel row as
+/// one 32-byte vector directly into the wire.
+///
+/// `#[inline(never)]`: keeps the resized `bfloat16` path out of
+/// [`NemotronOmniProcessor::preprocess_into_wire`], leaving `float32`,
+/// kept-grid, reference-layout, and non-AVX2 callers on the base code.
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+fn write_resized_bf16_patches(
+    raw: &[u8],
+    weights: &TorchAaBicubicWeights,
+    cols: usize,
+    runs: &mut std::slice::ChunksExactMut<'_, u8>,
+    planned_values: usize,
+) -> Result<(), TransformError> {
+    #[cfg(test)]
+    RESIZED_BF16_ENTRIES.set(RESIZED_BF16_ENTRIES.get() + 1);
+    let mut short = false;
+    weights.resize_strips(raw, PATCH_SIZE, |strip: &[f32]| {
+        if !avx2::write_resized_bf16_strip(strip, cols, runs) {
+            short = true;
+        }
+    })?;
+    if short {
+        return Err(TransformError::ShapeError(format!(
+            "more Nemotron-H Omni patch values than the {planned_values} planned"
+        )));
+    }
+    Ok(())
+}
+
+/// Portable fallback for `avx2::write_resized_bf16_strip`: writes one
+/// `PATCH_SIZE`-row resized strip into `runs` as normalized `bfloat16` patch
+/// planes. Returns `false` if `strip` holds fewer than
+/// `PATCH_SIZE * cols * PATCH_SIZE` pixels, if `runs` runs out before `cols`
+/// patches, or if a run is shorter than one patch (`3 * PATCH_SIZE^2 * 2`
+/// bytes); `write_resized_bf16_patches` turns all three into a `ShapeError`.
+#[cfg(target_arch = "x86_64")]
+fn write_resized_bf16_strip_scalar(
+    strip: &[f32],
+    cols: usize,
+    runs: &mut std::slice::ChunksExactMut<'_, u8>,
+) -> bool {
+    const PLANE_BYTES: usize = PATCH_SIZE * PATCH_SIZE * 2;
+    const ROW_BYTES: usize = PATCH_SIZE * 2;
+    let out_w = cols * PATCH_SIZE;
+    let (pixels, _) = strip.as_chunks::<3>();
+    if pixels.len() < PATCH_SIZE * out_w {
+        return false;
+    }
+    let mean = CLIP_MEAN.map(|m| m as f32);
+    let std = CLIP_STD.map(|s| s as f32);
+    for j in 0..cols {
+        let Some(run) = runs.next() else {
+            return false;
+        };
+        let Some((planes, _)) = run
+            .get_mut(..3 * PLANE_BYTES)
+            .map(|r| r.as_chunks_mut::<PLANE_BYTES>())
+        else {
+            return false;
+        };
+        for (c, plane) in planes.iter_mut().enumerate() {
+            for (dy, dst_row) in plane.as_chunks_mut::<ROW_BYTES>().0.iter_mut().enumerate() {
+                let row = &pixels[dy * out_w + j * PATCH_SIZE..][..PATCH_SIZE];
+                let block = normalized_block(row, c, mean[c], std[c]);
+                for (dst, &v) in dst_row.as_chunks_mut::<2>().0.iter_mut().zip(&block) {
+                    *dst = f32_to_bf16_bits(v).to_le_bytes();
+                }
+            }
+        }
+    }
+    true
+}
+
+#[cfg(target_arch = "x86_64")]
+#[cfg_attr(
+    target_feature = "avx2",
+    expect(
+        dead_code,
+        reason = "a build with AVX2 enabled globally runs the plain path via kernel_or_plain!"
+    )
+)]
+mod avx2 {
+    use core::arch::x86_64::{
+        __m256, __m256i, _mm256_add_epi32, _mm256_and_si256, _mm256_castps_si256, _mm256_div_ps,
+        _mm256_packus_epi32, _mm256_permute2f128_ps, _mm256_permute4x64_epi64, _mm256_set1_epi32,
+        _mm256_set1_ps, _mm256_shuffle_ps, _mm256_srli_epi32, _mm256_sub_ps,
+    };
+
+    use super::{CLIP_MEAN, CLIP_STD, PATCH_SIZE};
+
+    /// Dispatches one `PATCH_SIZE`-row resized strip to the AVX2 direct-to-wire
+    /// writer, or to the portable writer when compiled without runtime AVX2
+    /// dispatch.
+    #[multiversion::multiversion(targets("x86_64+avx2"))]
+    pub(super) fn write_resized_bf16_strip(
+        strip: &[f32],
+        cols: usize,
+        runs: &mut std::slice::ChunksExactMut<'_, u8>,
+    ) -> bool {
+        crate::vision::rgb_runs::avx2::kernel_or_plain!(
+            write_resized_bf16_strip_avx2(strip, cols, runs),
+            super::write_resized_bf16_strip_scalar(strip, cols, runs)
+        )
+    }
+
+    /// Deinterleaves eight consecutive `[f32; 3]` RGB pixels into three
+    /// 8-lane channel vectors `[R, G, B]`.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn deinterleave_8_rgb_avx2(half: &[[f32; 3]; 8]) -> [__m256; 3] {
+        let [v0, v1, v2]: [__m256; 3] = bytemuck::must_cast(*half);
+        let p0 = _mm256_permute2f128_ps::<0x30>(v0, v1);
+        let p1 = _mm256_permute2f128_ps::<0x21>(v0, v2);
+        let p2 = _mm256_permute2f128_ps::<0x30>(v1, v2);
+        let t0 = _mm256_shuffle_ps::<0b10_01_11_10>(p1, p2);
+        let t1 = _mm256_shuffle_ps::<0b01_00_10_01>(p0, p1);
+        [
+            _mm256_shuffle_ps::<0b10_00_11_00>(p0, t0),
+            _mm256_shuffle_ps::<0b11_01_10_00>(t1, t0),
+            _mm256_shuffle_ps::<0b11_00_11_01>(t1, p2),
+        ]
+    }
+
+    /// Normalizes `[R, G, B]` in exact `(x / 255 - mean) / std` `f32` order,
+    /// rounds ties-to-even to `bfloat16`, and logically shifts right by 16 so
+    /// every signed `i32` lane lies in `0..=0xFFFF`; that guarantees the
+    /// downstream `_mm256_packus_epi32` is lossless (an arithmetic shift would
+    /// produce negative lanes for values below `255 * mean`, which `packus`
+    /// would saturate to `0x0000`).
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn norm_to_bf16_u32_avx2(chans: [__m256; 3]) -> [__m256i; 3] {
+        let inv_scale = _mm256_set1_ps(255.0);
+        let c7fff = _mm256_set1_epi32(0x7fff);
+        let ones = _mm256_set1_epi32(1);
+        let mean = CLIP_MEAN.map(|m| _mm256_set1_ps(m as f32));
+        let std = CLIP_STD.map(|s| _mm256_set1_ps(s as f32));
+        let s0 = _mm256_div_ps(chans[0], inv_scale);
+        let s1 = _mm256_div_ps(chans[1], inv_scale);
+        let s2 = _mm256_div_ps(chans[2], inv_scale);
+        let n0 = _mm256_div_ps(_mm256_sub_ps(s0, mean[0]), std[0]);
+        let n1 = _mm256_div_ps(_mm256_sub_ps(s1, mean[1]), std[1]);
+        let n2 = _mm256_div_ps(_mm256_sub_ps(s2, mean[2]), std[2]);
+        [n0, n1, n2].map(|n| {
+            let bits = _mm256_castps_si256(n);
+            let bias =
+                _mm256_add_epi32(c7fff, _mm256_and_si256(_mm256_srli_epi32::<16>(bits), ones));
+            _mm256_srli_epi32::<16>(_mm256_add_epi32(bits, bias))
+        })
+    }
+
+    /// AVX2 direct-to-wire writer for one `PATCH_SIZE`-row resized strip:
+    /// packs each channel row's two 8-lane `0..=0xFFFF` vectors losslessly
+    /// with `_mm256_packus_epi32` (guaranteed non-negative by the logical
+    /// shift in [`norm_to_bf16_u32_avx2`]) and `_mm256_permute4x64_epi64`.
+    /// Returns `false` if `strip` has fewer than
+    /// `PATCH_SIZE * cols * PATCH_SIZE` pixels, if `runs` runs out before
+    /// `cols` patches, or if a run is shorter than one patch.
+    #[target_feature(enable = "avx2")]
+    fn write_resized_bf16_strip_avx2(
+        strip: &[f32],
+        cols: usize,
+        runs: &mut std::slice::ChunksExactMut<'_, u8>,
+    ) -> bool {
+        const PLANE_BYTES: usize = PATCH_SIZE * PATCH_SIZE * 2;
+        const ROW_BYTES: usize = PATCH_SIZE * 2;
+        let out_w = cols * PATCH_SIZE;
+        let (pixels, _) = strip.as_chunks::<3>();
+        let Some(pixels) = pixels.get(..PATCH_SIZE * out_w) else {
+            return false;
+        };
+
+        for j in 0..cols {
+            let Some(run) = runs.next() else {
+                return false;
+            };
+            let Some([p_r, p_g, p_b]) = run
+                .get_mut(..3 * PLANE_BYTES)
+                .and_then(|r| r.as_chunks_mut::<PLANE_BYTES>().0.first_chunk_mut::<3>())
+            else {
+                return false;
+            };
+            let (r_rows, _) = p_r.as_chunks_mut::<ROW_BYTES>();
+            let (g_rows, _) = p_g.as_chunks_mut::<ROW_BYTES>();
+            let (b_rows, _) = p_b.as_chunks_mut::<ROW_BYTES>();
+            let col_off = j * PATCH_SIZE;
+            for (dy, ((dst_r, dst_g), dst_b)) in r_rows
+                .iter_mut()
+                .zip(g_rows.iter_mut())
+                .zip(b_rows.iter_mut())
+                .enumerate()
+            {
+                let row_start = dy * out_w + col_off;
+                let Some([h0, h1]) = pixels
+                    .get(row_start..row_start + PATCH_SIZE)
+                    .and_then(|r| r.as_chunks::<8>().0.first_chunk::<2>())
+                else {
+                    return false;
+                };
+                let lo = norm_to_bf16_u32_avx2(deinterleave_8_rgb_avx2(h0));
+                let hi = norm_to_bf16_u32_avx2(deinterleave_8_rgb_avx2(h1));
+                *dst_r = bytemuck::must_cast(_mm256_permute4x64_epi64::<0xD8>(
+                    _mm256_packus_epi32(lo[0], hi[0]),
+                ));
+                *dst_g = bytemuck::must_cast(_mm256_permute4x64_epi64::<0xD8>(
+                    _mm256_packus_epi32(lo[1], hi[1]),
+                ));
+                *dst_b = bytemuck::must_cast(_mm256_permute4x64_epi64::<0xD8>(
+                    _mm256_packus_epi32(lo[2], hi[2]),
+                ));
+            }
+        }
+        true
+    }
+}
+
 /// C-RADIO image and video preprocessor for the Nemotron VL / Omni family.
 #[derive(Debug, Clone)]
 pub struct NemotronOmniProcessor {
@@ -1483,11 +1726,14 @@ impl NemotronOmniProcessor {
     /// (`bfloat16` or `float32`) into a pooled wire: a kept-grid image in
     /// `bfloat16` writes its patches straight from pixel bytes through
     /// [`write_kept_bf16_patches`] where the processor holds an exact wire
-    /// writer; resized images and `float32` requests send each patch's
-    /// normalized floats through [`write_floats`], so every word is the one the
-    /// float tensor written in `dtype` holds, and no float tensor is made. The
-    /// batch is planned as [`preprocess`](VisionPreProcessor::preprocess) plans
-    /// it, with no token budget.
+    /// writer; a resized image in `bfloat16` on an x86-64 host with AVX2
+    /// writes its resized strips straight into the wire through
+    /// `write_resized_bf16_patches`; other resized images and `float32`
+    /// requests send each patch's normalized floats through [`write_floats`],
+    /// so every word is the one the float tensor written in `dtype` holds, and
+    /// no float tensor is made. The batch is planned as
+    /// [`preprocess`](VisionPreProcessor::preprocess) plans it, with no token
+    /// budget.
     fn preprocess_into_wire(
         &self,
         images: &[&DynamicImage],
@@ -1538,6 +1784,11 @@ impl NemotronOmniProcessor {
                 None
             } else {
                 resize = Self::patch_weights(size.0, size.1, rows, cols)?;
+                #[cfg(target_arch = "x86_64")]
+                if dtype == EncoderDtype::BFloat16 && std::arch::is_x86_feature_detected!("avx2") {
+                    write_resized_bf16_patches(&raw, &resize, cols, &mut sink.runs, values)?;
+                    continue;
+                }
                 Some(&resize)
             };
             let sink = &mut sink;
@@ -2961,11 +3212,14 @@ mod tests {
     }
 
     /// Through `preprocess_wire`, kept-grid `bfloat16` images take the direct
-    /// split-and-write road (one `split_rows` call a patch), while `float32`
-    /// and resized images keep the float normalization walk (`whole == 0`),
-    /// including mixed batches and calls reusing a larger pooled buffer.
+    /// split-and-write road (one `split_rows` call a patch), resized `bfloat16`
+    /// images take the direct strip writer on x86-64 hosts with AVX2
+    /// (`write_resized_bf16_patches`), and `float32` (plus non-AVX2 resized
+    /// images) keep the float normalization walk (`whole == 0`,
+    /// `resized == 0`), including mixed batches and calls reusing a larger
+    /// pooled buffer.
     #[test]
-    fn a_kept_grid_bfloat16_wire_takes_the_direct_road_and_resized_or_float32_keep_floats() {
+    fn bfloat16_wire_takes_direct_kept_and_resized_roads_while_float32_keeps_floats() {
         use crate::{test_support::lcg_rgb_image, vision::rgb_runs::split_counts};
 
         let processor = NemotronOmniProcessor::new();
@@ -3025,37 +3279,51 @@ mod tests {
             assert!(reused == expected, "reused 512x512 wire bytes");
         });
 
-        let cases: &[(&str, Vec<&DynamicImage>, usize)] = &[
-            ("kept 512x512", vec![&kept_512], 32 * 32),
-            ("kept 640x480", vec![&kept_640], 30 * 40),
-            ("kept 480x640", vec![&kept_tall], 40 * 30),
-            ("resized 511x512", vec![&off_w_lo], 0),
-            ("resized 512x511", vec![&off_h_lo], 0),
-            ("resized 513x512", vec![&off_w_hi], 0),
-            ("resized 512x513", vec![&off_h_hi], 0),
-            ("resized 256x256", vec![&resized_256], 0),
-            ("resized 16x16", vec![&resized_small], 0),
+        #[cfg(target_arch = "x86_64")]
+        let has_avx2 = std::arch::is_x86_feature_detected!("avx2");
+        #[cfg(not(target_arch = "x86_64"))]
+        let has_avx2 = false;
+
+        let cases: &[(&str, Vec<&DynamicImage>, usize, usize)] = &[
+            ("kept 512x512", vec![&kept_512], 32 * 32, 0),
+            ("kept 640x480", vec![&kept_640], 30 * 40, 0),
+            ("kept 480x640", vec![&kept_tall], 40 * 30, 0),
+            ("resized 511x512", vec![&off_w_lo], 0, 1),
+            ("resized 512x511", vec![&off_h_lo], 0, 1),
+            ("resized 513x512", vec![&off_w_hi], 0, 1),
+            ("resized 512x513", vec![&off_h_hi], 0, 1),
+            ("resized 256x256", vec![&resized_256], 0, 1),
+            ("resized 16x16", vec![&resized_small], 0, 1),
             (
                 "mixed kept-resized-kept",
                 vec![&kept_512, &resized_256, &kept_640],
                 32 * 32 + 30 * 40,
+                1,
             ),
             (
                 "mixed resized-kept-resized",
                 vec![&off_h_lo, &kept_512, &resized_small],
                 32 * 32,
+                2,
             ),
         ];
-        for (label, batch, expected_bf16_splits) in cases {
+        for (label, batch, expected_bf16_splits, expected_bf16_resized) in cases {
             for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float32] {
                 let before = split_counts();
+                let before_resized = resized_bf16_entries();
                 let one_pass = processor
                     .preprocess_wire(batch, dtype)
                     .expect("packed layout serves bf16 and f32")
                     .unwrap();
                 let after = split_counts();
+                let after_resized = resized_bf16_entries();
                 let expected_splits = if dtype == EncoderDtype::BFloat16 {
                     *expected_bf16_splits
+                } else {
+                    0
+                };
+                let expected_resized = if dtype == EncoderDtype::BFloat16 && has_avx2 {
+                    *expected_bf16_resized
                 } else {
                     0
                 };
@@ -3063,6 +3331,11 @@ mod tests {
                     after.whole - before.whole,
                     expected_splits,
                     "{label} {dtype}: whole-row split calls"
+                );
+                assert_eq!(
+                    after_resized - before_resized,
+                    expected_resized,
+                    "{label} {dtype}: resized direct bf16 calls"
                 );
                 let two_pass = processor.preprocess(batch).unwrap();
                 let expected = two_pass.encoder_input.into_bytes_as(dtype).unwrap();
@@ -3350,5 +3623,209 @@ mod tests {
                 h.join().expect("worker thread");
             }
         });
+    }
+
+    /// Pins direct resized `bfloat16` strip writing (both AVX2 and portable)
+    /// against `(x / 255 - mean) / std` with exact even- and odd-LSB
+    /// tie-to-even midpoints into `0xA5` dirty buffers, isolated dirty-pool
+    /// pointer reuse, dispatch entry counts, dtypes, and zero-sided refusals.
+    #[test]
+    fn resized_bf16_direct_wire_matches_float_path_across_edges_and_dirty_buffers() {
+        use crate::test_support::{assert_same_bytes, lcg_rgb_image};
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            let patch_bytes = PATCH_VALUES * 2;
+            let cols = 3usize;
+            let out_w = cols * PATCH_SIZE;
+            let mut strip: Vec<f32> = (0..PATCH_SIZE * out_w * 3)
+                .map(|i| {
+                    let base = ((i * 73 + 17) % 256) as f32;
+                    if i % 5 == 0 {
+                        base + 0.5
+                    } else {
+                        base + ((i % 7) as f32) * 0.125
+                    }
+                })
+                .collect();
+            let mean = CLIP_MEAN.map(|m| m as f32);
+            let std = CLIP_STD.map(|s| s as f32);
+            // Exact bfloat16 midpoints (normalized low 16 bits == 0x8000):
+            // even-LSB ties separate tie-to-even from half-up (+0x8000);
+            // odd-LSB ties separate tie-to-even from dropping the lsb term (+0x7fff).
+            let midpoints: [(usize, f32, u32, u16); 6] = [
+                (0, 19_530.0 / 4096.0, 0xbfdc_8000, 0xbfdc),
+                (1, 72_002.0 / 4096.0, 0xbfbe_8000, 0xbfbe),
+                (2, 11_180.0 / 4096.0, 0xbfb8_8000, 0xbfb8),
+                (0, 21_722.0 / 4096.0, 0xbfdb_8000, 0xbfdc),
+                (1, 99_721.0 / 4096.0, 0xbfb1_8000, 0xbfb2),
+                (2, 103_444.0 / 4096.0, 0xbf8f_8000, 0xbf90),
+            ];
+            for (idx, &(c, x, want_bits, want_bf16)) in midpoints.iter().enumerate() {
+                let norm = (x / 255.0 - mean[c]) / std[c];
+                assert_eq!(norm.to_bits(), want_bits, "midpoint ch={c} x={x}");
+                assert_eq!(norm.to_bits() & 0xffff, 0x8000, "exact tie ch={c} x={x}");
+                assert_eq!(f32_to_bf16_bits(norm), want_bf16, "to-even ch={c} x={x}");
+                // Place every midpoint in both the low and high 8-pixel halves of a row.
+                let row = idx / 3;
+                let lo_px = row * out_w + (idx % 3);
+                let hi_px = row * out_w + 8 + (idx % 3);
+                strip[lo_px * 3 + c] = x;
+                strip[hi_px * 3 + c] = x;
+            }
+            let (pixels, _) = strip.as_chunks::<3>();
+            let mut expected = Vec::with_capacity(cols * patch_bytes);
+            for col in 0..cols {
+                for c in 0..3 {
+                    for dy in 0..PATCH_SIZE {
+                        let row = &pixels[dy * out_w + col * PATCH_SIZE..][..PATCH_SIZE];
+                        for v in normalized_block(row, c, mean[c], std[c]) {
+                            expected.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
+                        }
+                    }
+                }
+            }
+
+            let mut dirty_avx = vec![0xA5u8; cols * patch_bytes + 13];
+            assert!(avx2::write_resized_bf16_strip(
+                &strip,
+                cols,
+                &mut dirty_avx[..cols * patch_bytes].chunks_exact_mut(patch_bytes),
+            ));
+            assert_same_bytes(
+                &dirty_avx[..cols * patch_bytes],
+                &expected,
+                "avx2 strip with midpoints",
+            );
+            assert!(dirty_avx[cols * patch_bytes..].iter().all(|&b| b == 0xA5));
+
+            let mut dirty_scalar = vec![0xA5u8; cols * patch_bytes + 13];
+            assert!(write_resized_bf16_strip_scalar(
+                &strip,
+                cols,
+                &mut dirty_scalar[..cols * patch_bytes].chunks_exact_mut(patch_bytes),
+            ));
+            assert_same_bytes(
+                &dirty_scalar[..cols * patch_bytes],
+                &expected,
+                "scalar strip with midpoints",
+            );
+            assert!(dirty_scalar[cols * patch_bytes..]
+                .iter()
+                .all(|&b| b == 0xA5));
+
+            let mut short_runs = vec![0xA5u8; (cols - 1) * patch_bytes];
+            assert!(!avx2::write_resized_bf16_strip(
+                &strip,
+                cols,
+                &mut short_runs.chunks_exact_mut(patch_bytes),
+            ));
+            assert!(!write_resized_bf16_strip_scalar(
+                &strip,
+                cols,
+                &mut short_runs.chunks_exact_mut(patch_bytes),
+            ));
+            assert!(!avx2::write_resized_bf16_strip(
+                &strip[..strip.len() - 3],
+                cols,
+                &mut vec![0u8; cols * patch_bytes].chunks_exact_mut(patch_bytes),
+            ));
+            assert!(!write_resized_bf16_strip_scalar(
+                &strip[..strip.len() - 3],
+                cols,
+                &mut vec![0u8; cols * patch_bytes].chunks_exact_mut(patch_bytes),
+            ));
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        let expect_direct = std::arch::is_x86_feature_detected!("avx2");
+        #[cfg(not(target_arch = "x86_64"))]
+        let expect_direct = false;
+
+        let proc = NemotronOmniProcessor::new();
+        static RESIZED_DIRTY_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
+        for (w, h) in [
+            (1u32, 1u32),
+            (1, 17),
+            (17, 1),
+            (15, 15),
+            (16, 16),
+            (17, 17),
+            (65, 15),
+            (256, 256),
+            (640, 479),
+        ] {
+            let img = lcg_rgb_image(w, h, w * 41 + h);
+            let floats = proc.preprocess(&[&img]).unwrap().encoder_input;
+            let want = floats.write_as(EncoderDtype::BFloat16);
+            buffer_pool::with_pool(&RESIZED_DIRTY_POOL, || {
+                let mut dirty = buffer_pool::take(want.len());
+                dirty.fill(0xA5);
+                let dirty_ptr = dirty.as_ptr();
+                let dirty_cap = dirty.capacity();
+                buffer_pool::recycle(dirty);
+                assert_eq!(
+                    RESIZED_DIRTY_POOL.held(),
+                    dirty_cap,
+                    "pool holds dirty {w}x{h}"
+                );
+                let before_entries = resized_bf16_entries();
+                let got = proc
+                    .preprocess_wire(&[&img], EncoderDtype::BFloat16)
+                    .unwrap()
+                    .unwrap()
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::BFloat16)
+                    .unwrap();
+                assert_eq!(
+                    resized_bf16_entries() - before_entries,
+                    usize::from(expect_direct),
+                    "resized bf16 entry {w}x{h}"
+                );
+                assert_eq!(
+                    RESIZED_DIRTY_POOL.held(),
+                    0,
+                    "resized bf16 wire took pooled buffer {w}x{h}"
+                );
+                assert_eq!(
+                    got.as_ptr(),
+                    dirty_ptr,
+                    "resized bf16 wire reused dirty allocation {w}x{h}"
+                );
+                assert_same_bytes(&got, &want, &format!("dirty pool resized bf16 {w}x{h}"));
+            });
+            let before_f32 = resized_bf16_entries();
+            assert_same_bytes(
+                &proc
+                    .preprocess_wire(&[&img], EncoderDtype::Float32)
+                    .unwrap()
+                    .unwrap()
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::Float32)
+                    .unwrap(),
+                &floats.write_as(EncoderDtype::Float32),
+                &format!("resized f32 {w}x{h}"),
+            );
+            assert_eq!(
+                resized_bf16_entries(),
+                before_f32,
+                "float32 stays off resized bf16 road {w}x{h}"
+            );
+            assert!(proc
+                .preprocess_wire(&[&img], EncoderDtype::Float16)
+                .is_none());
+            assert!(proc.preprocess_wire(&[&img], EncoderDtype::Uint8).is_none());
+        }
+
+        for (w, h) in [(0u32, 0u32), (0, 16), (16, 0)] {
+            let empty = DynamicImage::new_rgb8(w, h);
+            let want_err = proc.preprocess(&[&empty]).unwrap_err().to_string();
+            let got_err = proc
+                .preprocess_wire(&[&empty], EncoderDtype::BFloat16)
+                .unwrap()
+                .unwrap_err()
+                .to_string();
+            assert_eq!(got_err, want_err, "zero {w}x{h}");
+        }
     }
 }
