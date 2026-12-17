@@ -1,7 +1,8 @@
 //! Watchdog for request bodies the handlers buffer at extraction.
 //!
 //! A typed-JSON handler collects its body after admission granted a permit. A client that
-//! stopped sending, or trickled, would hold its connection, in-flight entry and permit.
+//! stopped sending, or trickled, would hold its connection, in-flight entry and permit for as
+//! long as it liked.
 //!
 //! - [`RequestBodyTimeouts::layer`] wraps the body so the read fails once a single wait on the
 //!   client lasts the stream-body stall timeout, or once the body is still incomplete at the
@@ -92,8 +93,9 @@ impl RequestBodyTimeouts {
     }
 
     /// The stall clock alone, with no bound on the read overall: for a body that may be long
-    /// and still live (an upload), where only a client that stops sending is ended. A body over
-    /// the payload limit keeps the handler's own answer to it.
+    /// and still live (an upload), where only a client that stops sending is ended. A total no
+    /// instant can hold is a deadline that never comes ([`deadline_from_now`]). A body over the
+    /// payload limit keeps the handler's own answer to it.
     pub(crate) fn stall_only(self) -> Self {
         Self {
             total: Duration::MAX,

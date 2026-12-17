@@ -146,10 +146,10 @@ impl BodyDuties {
 /// The word of a streamed body's producer that the body told the client of a failure: the
 /// error event a stream the worker failed ends with, before its `[DONE]`. Such a body ends
 /// with its own last frame, so its frames alone say it went out in full. The word lives in
-/// the response's one cell: the producer puts the cell on the response
-/// ([`carry`](Self::carry)) and tells the word from the body; the edge reads it once the body
-/// has ended, and the response counts as its head's status with [`BODY_FAILED_CODE`]. A body
-/// with no word is counted by its frames alone.
+/// the response's one cell, with no allocation of its own: the producer puts the cell on the
+/// response ([`carry`](Self::carry)) and tells the word from the body; the edge reads it once
+/// the body has ended, and the response counts as its head's status with [`BODY_FAILED_CODE`].
+/// A body with no word is counted by its frames alone.
 ///
 /// [`BODY_FAILED_CODE`]: super::metrics::BODY_FAILED_CODE
 #[derive(Clone, Default)]

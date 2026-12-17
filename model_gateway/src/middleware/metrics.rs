@@ -13,8 +13,8 @@
 //! - the head's status with the `error_code` [`BODY_FAILED_CODE`] (unless the head carried a
 //!   gateway error code) when the body failed after the head went out (the relay's upstream
 //!   stream broke mid-body), or when its producer told the client of a failure in the body and
-//!   then ended it as planned (the error event, then `[DONE]`), whatever the cause. That word
-//!   reaches the edge as `BodyFailure`; the event's own type names the cause to the client;
+//!   then ended it as planned (the error event, then `[DONE]`), whatever the cause. The producer's
+//!   word reaches the edge as `BodyFailure`; the event's own type names the cause to the client;
 //! - [`CLIENT_CLOSED_REQUEST_STATUS`] (499, nginx's spelling) when the client closed the
 //!   connection first, before the response was produced or while its body was still streaming.
 //!
