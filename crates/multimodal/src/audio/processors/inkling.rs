@@ -874,9 +874,8 @@ mod tests {
         })
     }
 
-    /// Clips of the lengths that exercise the frame geometry: a hop, a frame,
-    /// the chunk boundary (32 frames of 800 samples), either side of it, and
-    /// a thirty-second clip; quiet (raised to the floor), ordinary and loud.
+    /// Clips covering a hop, a frame, multiples of `FRAMES_PER_CHUNK` (either
+    /// side of an edge), and 30 s; quiet, ordinary, and loud.
     fn waveform_corpus() -> Vec<(String, DecodedAudio)> {
         test_support::waveform_corpus(&[
             1, 799, 800, 801, 1600, 16_000, 24_800, 25_600, 25_601, 26_400, 480_000,
