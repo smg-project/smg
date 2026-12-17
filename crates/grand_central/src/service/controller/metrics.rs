@@ -318,7 +318,7 @@ impl HeldLoads {
             for model in &models {
                 *overloaded.entry(model.clone()).or_default() += flagged;
             }
-            let Some(report) = loads.report_or_kept_for(&worker) else {
+            let Some((report, _)) = loads.report_or_kept_for(&worker) else {
                 continue;
             };
             let mut ranks = BTreeMap::<_, (f64, f64)>::new();

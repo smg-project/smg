@@ -490,8 +490,8 @@ impl<'a> Live<'a> {
     /// record read from its worker's state is [`Self::write_counted`]'s.
     /// Out of line, so a caller's frame holds only what its own rows need.
     #[inline(never)]
-    fn write<const REST: bool>(&self, worker: &dyn Worker, row: &mut Candidate) -> bool {
-        self.object_as::<REST>(None, worker, row);
+    fn write<const REST: bool>(&self, worker: &Arc<dyn Worker>, row: &mut Candidate) -> bool {
+        self.object_as::<REST>(None, worker.as_ref(), row);
         self.report_and_age(worker, row)
     }
 
@@ -502,10 +502,10 @@ impl<'a> Live<'a> {
     fn write_counted(
         &self,
         state: &WorkerRuntime,
-        worker: &dyn Worker,
+        worker: &Arc<dyn Worker>,
         row: &mut Candidate,
     ) -> bool {
-        self.object_as::<false>(Some(state), worker, row);
+        self.object_as::<false>(Some(state), worker.as_ref(), row);
         self.report_and_age(worker, row)
     }
 
@@ -516,7 +516,7 @@ impl<'a> Live<'a> {
     /// snapshot only until one decision converts its list's reports, and
     /// the question cost two or three instructions a record.
     #[inline(always)]
-    fn report_and_age(&self, worker: &dyn Worker, row: &mut Candidate) -> bool {
+    fn report_and_age(&self, worker: &Arc<dyn Worker>, row: &mut Candidate) -> bool {
         let reported = self
             .loads
             .is_some_and(|loads| report_into(worker, loads, self.clock, row));
@@ -704,16 +704,16 @@ pub(crate) fn object_stated(worker: &dyn Worker) -> (Health, u32) {
 
 /// Writes `worker`'s report into `row` and returns whether it found one.
 /// One lookup takes the current report or the last one kept after a failed
-/// fetch ([`LoadSnapshot::report_or_kept`]). The decision sets its age
+/// fetch ([`LoadSnapshot::report_or_kept_for`]). The decision sets its age
 /// ([`Live::age`]).
 #[inline]
 fn report_into(
-    worker: &dyn Worker,
+    worker: &Arc<dyn Worker>,
     loads: &LoadSnapshot,
     clock: &DecisionClock,
     row: &mut Candidate,
 ) -> bool {
-    let Some((report, sampled_at)) = loads.report_or_kept(worker.url()) else {
+    let Some((report, sampled_at)) = loads.report_or_kept_for(worker) else {
         return false;
     };
     let (load, sampled_at_micros) = stated_report(report, sampled_at, row.role, clock);
@@ -1830,8 +1830,8 @@ impl PoolRecords {
                                 .and_then(|states| states.get(fixed.position as usize))
                                 .map(|state| state.as_ref());
                             all &= match state {
-                                Some(state) => live.write_counted(state, worker.as_ref(), &mut row),
-                                None => live.write::<REST>(worker.as_ref(), &mut row),
+                                Some(state) => live.write_counted(state, worker, &mut row),
+                                None => live.write::<REST>(worker, &mut row),
                             };
                             row
                         }));
@@ -2113,7 +2113,7 @@ impl PoolRecords {
             .zip(workers)
             .map(|(fixed, worker)| {
                 let mut row = *fixed;
-                all &= report_into(worker.as_ref(), loads, live.clock, &mut row);
+                all &= report_into(worker, loads, live.clock, &mut row);
                 row
             })
             .collect();
@@ -2204,7 +2204,7 @@ impl PoolRecords {
     ) {
         cells.blank(self.fixed.len(), self.signals.len());
         for (fixed, worker) in self.fixed.iter().zip(workers) {
-            let Some((report, sampled_at)) = loads.report_or_kept(worker.url()) else {
+            let Some((report, sampled_at)) = loads.report_or_kept_for(worker) else {
                 continue;
             };
             let ranks = || stated_ranks(&worker.metadata().spec);
@@ -2506,8 +2506,8 @@ impl<'a> Singly<'a> {
                 *row = *fixed;
                 self.looked_up.set(self.looked_up.get() + 1);
                 match state {
-                    Some(state) => self.live.write_counted(state, worker.as_ref(), row),
-                    None => self.live.write::<REST>(worker.as_ref(), row),
+                    Some(state) => self.live.write_counted(state, worker, row),
+                    None => self.live.write::<REST>(worker, row),
                 };
             }
         }

@@ -309,15 +309,22 @@ impl LoadSnapshot {
             .then_some((sample.load.as_ref(), sample.sampled_at))
     }
 
-    /// The live or retained report only if `worker` produced it. The registry
-    /// can replace a worker at the same URL before its report is evicted.
-    pub fn report_or_kept_for(&self, worker: &Arc<dyn Worker>) -> Option<&WorkerLoadResponse> {
+    /// The live or retained report with its sample instant, only if `worker`
+    /// produced it. The registry can replace a worker at the same URL before
+    /// its report is evicted.
+    #[inline]
+    pub fn report_or_kept_for(
+        &self,
+        worker: &Arc<dyn Worker>,
+    ) -> Option<(&WorkerLoadResponse, Instant)> {
         let entry = self
             .entries
             .get(worker.url())
-            .filter(|e| e.came_from(worker))?;
+            .filter(|e| e.matches_worker(worker))?;
         let sample = entry.sample.as_ref()?;
-        sample.scored().then_some(sample.load.as_ref())
+        sample
+            .scored()
+            .then_some((sample.load.as_ref(), sample.sampled_at))
     }
 
     /// [`Self::report_for`] with the report's publication number and whether
@@ -1437,11 +1444,16 @@ mod tests {
         let after = state.snapshot();
         assert_eq!(waiting_of(&after, "http://w1:8080"), Some(2));
         for (snapshot, source, other) in [(before, &old, &new), (after, &new, &old)] {
-            assert!(snapshot.report_or_kept_for(source).is_some());
+            let expected = snapshot.report_or_kept(source.url()).map(|(_, at)| at);
+            assert!(expected.is_some());
+            assert_eq!(
+                snapshot.report_or_kept_for(source).map(|(_, at)| at),
+                expected
+            );
             assert!(snapshot.report_or_kept_for(other).is_none());
             assert_eq!(
                 snapshot.sample_for(source).map(|sample| sample.sampled_at),
-                snapshot.report_or_kept(source.url()).map(|(_, at)| at)
+                expected
             );
             assert!(snapshot.sample_for(other).is_none());
         }
