@@ -279,7 +279,8 @@ fn batch_lag(published_at: f64) -> Option<f64> {
 /// Blocks on the disk and external tiers are counted and skipped, as is a store of blocks
 /// narrower than the worker's block of record ([`WorkerIndexState::sub_block`]). Content hashes
 /// use the event's LoRA name and cache salt, so a salted block matches only a request hashed under
-/// the same namespace. A worker with a group view learns the blocks' names there too.
+/// the same namespace. A worker with a group view learns the blocks' names there too, as the index
+/// placed them.
 fn apply_stored<I: BlockIndex>(
     stored: &KvBlocksStored,
     worker_id: u32,
@@ -500,9 +501,9 @@ fn apply_removed<I: BlockIndex>(
 ///   of the group gave it one before, created late and incomplete): its names go, its
 ///   memberships and the signal's own blocks, every one of them the signal group's, wait under
 ///   the worker's hashes for the main group's names ([`WorkerGroups::restarted`],
-///   [`WorkerGroups::waiting`]), and it is complete from here;
-/// - two signal groups leave whose block is whose unknown, and the view incomplete, the overlap
-///   standing until a clear, counted and logged as a late view is;
+///   [`WorkerGroups::waiting`]), and it is complete from here; with two signal groups, whose
+///   block is whose stays unknown and the view incomplete, the overlap standing until a clear,
+///   counted and logged as a late view is;
 /// - the signal's groups move to the view, whose events they publish from here on.
 fn main_group_shown<I: BlockIndex>(
     worker_id: u32,
@@ -616,7 +617,8 @@ pub fn store_width(stored: &KvBlocksStored) -> Option<u32> {
 }
 
 /// Cache-group kinds whose blocks hold the main attention KV, which the prefix index is built
-/// from; every other kind goes to the worker's group view ([`WorkerGroups::cap`]).
+/// from; every other kind goes to the worker's group view, where the sliding-window and state
+/// kinds bound a hit the way the engine does ([`WorkerGroups::cap`]).
 const MAIN_ATTENTION_KINDS: [&str; 3] = ["full_attention", "mla_attention", "sink_full_attention"];
 
 /// A store or removal a residency agent (`kvcr`) owns: skipped by

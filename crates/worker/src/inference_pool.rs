@@ -35,7 +35,7 @@ pub const INFERENCE_POOL_LABEL: &str = "smg.ai/inference-pool";
 ///
 /// Checked alongside [`INFERENCE_POOL_LABEL`], so hand-labelled admin, classic Kubernetes or
 /// mesh-imported workers cannot join an `InferencePool` selection scope or pick up pool backend
-/// TLS policies. Must agree with `smg_service_discovery::DiscoveryKind::InferencePool::as_label()`.
+/// TLS policies. `smg_service_discovery::DiscoveryKind::InferencePool::as_label()` returns it.
 pub const INFERENCE_POOL_DISCOVERY_PROVIDER: &str = "inference-pool";
 
 /// Whether `spec` describes a discovery-owned `InferencePool` worker
@@ -203,8 +203,9 @@ impl<'de> Deserialize<'de> for InferencePoolKey {
 
 /// The `InferencePool` a worker's spec labels place it in.
 ///
-/// `None` for a worker outside every pool or with a malformed [`INFERENCE_POOL_LABEL`] value;
-/// nothing rejects a malformed value at write time.
+/// `None` for a worker outside every pool or with a malformed [`INFERENCE_POOL_LABEL`] value.
+/// The admin API's `validate_labels` does not reject a malformed value; registration refuses one
+/// only for a discovery-owned `InferencePool` worker.
 #[cfg(feature = "runtime")]
 pub fn inference_pool_key_of(worker: &dyn Worker) -> Option<InferencePoolKey> {
     worker
