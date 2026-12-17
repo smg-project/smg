@@ -1,14 +1,11 @@
-//! End-to-end tests for the CRDT-over-gossip path (d-3a).
+//! End-to-end tests for the CRDT-over-gossip path, without gRPC.
 //!
-//! These exercise the full producer→consumer round trip without gRPC: the
-//! sender's op-log snapshot is encoded with
+//! The sender's op-log snapshot is encoded with
 //! [`build_crdt_batch`](crate::transport::crdt_batch::build_crdt_batch) and fed
 //! into the receiver's
 //! [`dispatch_crdt_batch`](crate::transport::crdt_batch::dispatch_crdt_batch),
-//! which decodes, merges into the receiver's store, and fires subscribers. In
-//! production the batch serialises through the `Gossip::sync_stream` RPC; here
-//! we bypass prost and route the ops directly, matching the chunking
-//! integration tests.
+//! which decodes, merges and fires subscribers. The ops bypass prost, as in the
+//! chunking integration tests.
 
 use std::sync::Arc;
 
@@ -28,8 +25,7 @@ use crate::{
     MergeStrategy,
 };
 
-/// Simulate one gossip round of CRDT delivery: snapshot the sender's op-log,
-/// encode it into size-bounded batches, and dispatch each into the receiver.
+/// One gossip round: snapshot the sender's op-log, encode size-bounded batches, dispatch each.
 fn deliver_crdt(sender: &MeshKV, receiver: &MeshKV) {
     let ops = sender.collect_round_batch().crdt_ops;
     for batch in build_crdt_batches(ops.operations(), MAX_STREAM_CHUNK_BYTES) {
@@ -37,8 +33,7 @@ fn deliver_crdt(sender: &MeshKV, receiver: &MeshKV) {
     }
 }
 
-/// Snapshot the ops the sender would send this round: the op-log filtered by
-/// the per-key send watermark. Mirrors the live sender's filter step.
+/// The op-log filtered by the per-key send watermark. Mirrors the live sender's filter step.
 fn pending_ops(sender: &MeshKV, acked: &CrdtWatermark) -> Vec<Operation> {
     sender
         .collect_round_batch()
@@ -50,10 +45,8 @@ fn pending_ops(sender: &MeshKV, acked: &CrdtWatermark) -> Vec<Operation> {
         .collect()
 }
 
-/// One watermark-filtered round: send only ops the peer has not acked, then
-/// advance `acked` from the per-key versions the receiver acks back. Mirrors
-/// the live sender/receiver loop (filter → dispatch → ack → merge_max) without
-/// gossip tasks.
+/// One round that sends only ops the peer has not acked, then advances `acked` from the
+/// receiver's per-key acks. Mirrors the live loop (filter, dispatch, ack, `merge_max`).
 fn deliver_crdt_watermarked(sender: &MeshKV, receiver: &MeshKV, acked: &mut CrdtWatermark) {
     let ops = pending_ops(sender, acked);
     for batch in build_crdt_batches(&ops, MAX_STREAM_CHUNK_BYTES) {
@@ -118,8 +111,8 @@ async fn redelivering_same_batch_fires_no_new_event() {
     deliver_crdt(&sender, &receiver);
     let _ = sub.receiver.recv().await.expect("first delivery fires");
 
-    // Merge is idempotent by op-id: re-delivering the same batch changes no
-    // live value, so no subscriber event fires.
+    // Merge is idempotent by op-id: a re-delivered batch changes no live value, so no subscriber
+    // event fires.
     deliver_crdt(&sender, &receiver);
     assert!(
         matches!(sub.receiver.try_recv(), Err(TryRecvError::Empty)),
@@ -129,10 +122,8 @@ async fn redelivering_same_batch_fires_no_new_event() {
 
 #[tokio::test]
 async fn rl_remote_merge_subscriber_sees_canonical_shard() {
-    // The sender writes the raw 16-byte (epoch, count) payload; the engine
-    // normalises it into a shard. The remote-merge subscriber must see the
-    // canonical shard shape (matching `get`), not the raw input — migration
-    // step 7's value-shape alignment.
+    // The sender writes the raw 16-byte (epoch, count) payload; the remote-merge subscriber
+    // must see the canonical shard shape (as `get` returns), not the raw input.
     let sender = MeshKV::new("sender".to_string());
     let s_ns = sender.configure_crdt_prefix("rl:", MergeStrategy::EpochMaxWins);
     s_ns.put("rl:global:node-a", encode_epoch_count(7, 42).to_vec());
@@ -183,8 +174,7 @@ async fn remote_tombstone_after_insert_notifies_none() {
     let (_, payload) = sub.receiver.recv().await.expect("insert fires");
     assert!(payload.is_some());
 
-    // Delete on the sender; the tombstone propagates and the receiver fires a
-    // `None` event as worker:a transitions live -> tombstoned.
+    // The tombstone propagates; the receiver fires a `None` event for worker:a.
     s_ns.delete("worker:a");
     deliver_crdt(&sender, &receiver);
 
@@ -196,8 +186,7 @@ async fn remote_tombstone_after_insert_notifies_none() {
 
 #[test]
 fn round_batch_snapshot_is_shared_until_write() {
-    // Idle rounds must not deep-clone the op log: the same Arc is served
-    // until some engine's log mutates.
+    // Idle rounds must not deep-clone the op log: the same Arc is served until a log mutates.
     let mesh = MeshKV::new("node-a".to_string());
     let ns = mesh.configure_crdt_prefix("worker:", MergeStrategy::LastWriterWins);
     ns.put("worker:a", b"v1".to_vec());
@@ -220,9 +209,8 @@ fn round_batch_snapshot_is_shared_until_write() {
 
 #[test]
 fn relayed_rl_merge_invalidates_round_batch_snapshot() {
-    // A relay node with no local writes must still re-gossip remotely merged
-    // rl ops: the remote merge bumps op_generation, invalidating the cached
-    // snapshot so the next round's batch carries the learned ops.
+    // A relay with no local writes must still re-gossip remotely merged rl ops: the merge
+    // bumps op_generation, which invalidates the cached snapshot.
     let sender = MeshKV::new("sender".to_string());
     let s_ns = sender.configure_crdt_prefix("rl:", MergeStrategy::EpochMaxWins);
 
@@ -249,9 +237,7 @@ fn relayed_rl_merge_invalidates_round_batch_snapshot() {
 
 #[test]
 fn op_log_stays_bounded_by_live_keys() {
-    // 500 updates to one key previously accumulated 500 ops (full values)
-    // until the flat 10k threshold; the adaptive trigger folds the log so
-    // resident size tracks live keys, not write count.
+    // The adaptive trigger folds the log, so its size tracks live keys, not write count.
     let mesh = MeshKV::new("node-a".to_string());
     let ns = mesh.configure_crdt_prefix("worker:", MergeStrategy::LastWriterWins);
     for i in 0..500u32 {
@@ -272,9 +258,7 @@ fn op_log_stays_bounded_by_live_keys() {
 
 #[test]
 fn gc_tombstones_respects_grace_through_mesh_kv() {
-    // The controller drives this periodically; a fresh tombstone must
-    // survive the grace period (engine-level reclamation is covered by
-    // the crdt_kv tests).
+    // A fresh tombstone must survive the grace period (the crdt_kv tests cover reclamation).
     let mesh = MeshKV::new("node-a".into());
     let ns = mesh.configure_crdt_prefix("worker:", MergeStrategy::LastWriterWins);
     ns.put("worker:a", b"v".to_vec());
@@ -338,8 +322,7 @@ fn lost_ack_resends_key_until_acked() {
     let receiver = MeshKV::new("receiver".to_string());
     let r_ns = receiver.configure_crdt_prefix("worker:", MergeStrategy::LastWriterWins);
 
-    // Round 1: the batch is delivered and merged, but the ack is lost — the
-    // sender does NOT advance its watermark.
+    // Round 1: the batch is merged but the ack is lost, so the watermark does not advance.
     let mut acked = CrdtWatermark::new();
     for batch in build_crdt_batches(&pending_ops(&sender, &acked), MAX_STREAM_CHUNK_BYTES) {
         let _lost_ack = dispatch_crdt_batch(&receiver, batch);
@@ -350,13 +333,11 @@ fn lost_ack_resends_key_until_acked() {
         "the batch merged even though its ack was lost"
     );
 
-    // Round 2: with no ack, the key is still pending and gets resent.
     assert!(
         !pending_ops(&sender, &acked).is_empty(),
         "a lost ack leaves the key pending, so it is resent"
     );
 
-    // Once an ack lands, the watermark advances and the key is suppressed.
     deliver_crdt_watermarked(&sender, &receiver, &mut acked);
     assert!(
         pending_ops(&sender, &acked).is_empty(),
@@ -366,9 +347,8 @@ fn lost_ack_resends_key_until_acked() {
 
 #[test]
 fn dropping_one_keys_batch_does_not_strand_it() {
-    // The per-key regression: with a per-replica watermark, acking one key
-    // could advance past a lower-versioned op of the same author on a DIFFERENT
-    // key and strand it forever. Per-key tracking resends only the dropped key.
+    // A per-replica watermark could advance past a lower-versioned op of the same author on a
+    // different key and strand it. Per-key tracking resends only the dropped key.
     let sender = MeshKV::new("sender".to_string());
     let s_ns = sender.configure_crdt_prefix("worker:", MergeStrategy::LastWriterWins);
     s_ns.put("worker:a", vec![0u8; 200]);
@@ -385,7 +365,7 @@ fn dropping_one_keys_batch_does_not_strand_it() {
         "two large keys must split into separate batches"
     );
 
-    // Deliver + ack only the first batch; the rest are "dropped on backpressure".
+    // Deliver and ack only the first batch; the rest are dropped, as on backpressure.
     let ack = dispatch_crdt_batch(&receiver, batches[0].clone());
     acked.merge_max(&ack);
     let delivered = [r_ns.get("worker:a"), r_ns.get("worker:b")]
@@ -397,8 +377,7 @@ fn dropping_one_keys_batch_does_not_strand_it() {
         "exactly one key delivered; the other was dropped"
     );
 
-    // The dropped key was never acked, so the next round resends it (and the
-    // delivered key, now acked, is suppressed). Both converge.
+    // The dropped key was never acked, so the next round resends it. Both converge.
     deliver_crdt_watermarked(&sender, &receiver, &mut acked);
     assert_eq!(r_ns.get("worker:a"), Some(vec![0u8; 200]));
     assert_eq!(r_ns.get("worker:b"), Some(vec![1u8; 200]));
@@ -416,7 +395,7 @@ fn filter_is_per_key_selective() {
     let mut acked = CrdtWatermark::new();
     deliver_crdt_watermarked(&sender, &receiver, &mut acked);
 
-    // A new key is added after worker:a is acked; only the new key is sent.
+    // worker:b is added after worker:a is acked.
     s_ns.put("worker:b", b"b".to_vec());
     let pending = pending_ops(&sender, &acked);
     assert_eq!(pending.len(), 1, "only the unacked key is sent");
