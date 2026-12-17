@@ -4849,11 +4849,16 @@ async fn a_failed_poll_clears_engine_gauges_once_a_kept_report_expires() {
     .with_requests(4, 2)
     .token_usage(0.25);
 
-    // Recent busy report: a failed poll keeps it for scoring and keeps its gauges.
+    // Push near the end of KEPT_REPORT_LIFE so the first failed poll keeps the
+    // report in KeptForScoring and holds its gauges, then the same kept row
+    // ages out across the boundary and clears to `-1` on the next failed poll.
+    let head_start = Duration::from_millis(150);
     let recent = render_with_recorder(|| {
-        let now = Instant::now();
-        monitor.apply_pushed_load(&worker, 0, &busy, now);
-        monitor.apply_pushed_load(&worker, 3, &pushed(1), now);
+        let near_expiry = Instant::now()
+            .checked_sub(KEPT_REPORT_LIFE - PUSHED_ONE_WAY_MARGIN - head_start)
+            .expect("clock is older than KEPT_REPORT_LIFE");
+        monitor.apply_pushed_load(&worker, 0, &busy, near_expiry);
+        monitor.apply_pushed_load(&worker, 3, &pushed(1), near_expiry);
         monitor.flush_pushed();
         failed_poll(&monitor, &worker);
     });
@@ -4876,14 +4881,9 @@ async fn a_failed_poll_clears_engine_gauges_once_a_kept_report_expires() {
     );
     assert!(running_series_of(&recent, 3).ends_with(" 1"), "{recent}");
 
-    // Aged busy report: a failed poll expires it while still Ready and writes `-1`.
+    // Let the kept report age past KEPT_REPORT_LIFE without pushing a new row.
+    std::thread::sleep(head_start + Duration::from_millis(20));
     let expired = render_with_recorder(|| {
-        let aged = Instant::now()
-            .checked_sub(KEPT_REPORT_LIFE)
-            .expect("clock is older than KEPT_REPORT_LIFE");
-        monitor.apply_pushed_load(&worker, 0, &busy, aged);
-        monitor.apply_pushed_load(&worker, 3, &pushed(1), aged);
-        monitor.flush_pushed();
         failed_poll(&monitor, &worker);
     });
     assert_eq!(worker.status(), WorkerStatus::Ready);
@@ -4906,12 +4906,16 @@ async fn a_failed_poll_clears_engine_gauges_once_a_kept_report_expires() {
     );
     assert!(running_series_of(&expired, 3).ends_with(" -1"), "{expired}");
 
-    // A fresh report after expiry restores live gauge values.
+    // A partial push after expiry restores gauges for every rank it republishes.
     let recovered = render_with_recorder(|| {
         monitor.apply_pushed_load(&worker, 0, &pushed(6), Instant::now());
         monitor.flush_pushed();
     });
     assert!(running_series(&recovered).ends_with(" 6"), "{recovered}");
+    assert!(
+        running_series_of(&recovered, 3).ends_with(" 1"),
+        "{recovered}"
+    );
 }
 
 /// A failed poll on an idle report drops it from scoring immediately and
@@ -4968,4 +4972,98 @@ async fn an_empty_poll_clears_a_ready_workers_engine_gauges() {
             .is_none());
     });
     assert!(running_series(&rendered).ends_with(" -1"), "{rendered}");
+}
+
+/// A replaced pusher's leftover file is not a live writer and must not shield
+/// its successor's expired gauges before the predecessor's eviction runs.
+#[tokio::test]
+async fn a_replaced_pushers_file_does_not_shield_its_successors_expired_gauges() {
+    let (registry, monitor) = build_monitor();
+    let old = ready_worker("http://w:1", "m");
+    let id = registry.register(Arc::clone(&old)).unwrap();
+    monitor.apply_pushed_load(&old, 0, &pushed(4), Instant::now());
+    monitor.flush_pushed();
+
+    let next = ready_worker("http://w:1", "m");
+    assert!(registry.replace(&id, Arc::clone(&next)));
+
+    let rendered = render_with_recorder(|| {
+        let idle = WorkerLoadResponse {
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 0,
+                num_running_reqs: 0,
+                num_waiting_reqs: 0,
+                token_usage: 0.4,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        polled(&monitor, &next, idle);
+        failed_poll(&monitor, &next);
+    });
+    assert!(running_series(&rendered).ends_with(" -1"), "{rendered}");
+    assert!(
+        series_with(&rendered, "smg_engine_token_usage", "model=\"m\"").ends_with(" -1"),
+        "{rendered}"
+    );
+}
+
+/// A rank-pinned worker's sentinel writes only its own rank and any ranks
+/// carried by its ended report, never creating phantom `-1` series for peer ranks.
+#[tokio::test]
+async fn a_pinned_workers_sentinel_writes_only_its_own_rank() {
+    let pinned: Arc<dyn Worker> = {
+        let w = BasicWorkerBuilder::new("http://w:1")
+            .model(ModelCard::new("m"))
+            .dp_config(1, 4)
+            .build();
+        w.set_status(WorkerStatus::Ready);
+        Arc::new(w)
+    };
+    let ended = WorkerLoadResponse {
+        loads: vec![
+            SchedulerLoadSnapshot {
+                dp_rank: 1,
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 5,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let asked = std::cell::RefCell::new(std::collections::BTreeSet::new());
+    write_sentinel(&pinned, Some(&ended), |_, rank, _| {
+        asked.borrow_mut().insert(rank);
+        true
+    });
+    assert_eq!(asked.into_inner(), [1, 5].into_iter().collect());
+
+    let rendered = render_with_recorder(|| {
+        let (registry, monitor) = build_monitor();
+        registry.register(Arc::clone(&pinned)).unwrap();
+        let idle = WorkerLoadResponse {
+            loads: vec![SchedulerLoadSnapshot {
+                dp_rank: 1,
+                num_running_reqs: 0,
+                num_waiting_reqs: 0,
+                token_usage: 0.3,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        polled(&monitor, &pinned, idle);
+        failed_poll(&monitor, &pinned);
+    });
+    assert!(
+        running_series_of(&rendered, 1).ends_with(" -1"),
+        "{rendered}"
+    );
+    for peer in [0, 2, 3] {
+        assert!(
+            !rendered.contains(&format!("dp_rank=\"{peer}\"")),
+            "unexpected phantom peer rank {peer} in:\n{rendered}"
+        );
+    }
 }

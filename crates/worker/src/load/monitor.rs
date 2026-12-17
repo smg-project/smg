@@ -557,7 +557,8 @@ struct PushedFile {
     coverage: RankCoverage,
     /// The term, generation and token count times travel with each rank.
     samples: Vec<RankSample>,
-    /// Hold a non-Ready worker's series until its first publication.
+    /// Rewrite every rank's series on the next publication: a non-Ready
+    /// worker's pushes held back, or a file whose series were cleared.
     series_held: bool,
     /// One queue entry per pusher, even across multiple ranks.
     queued: bool,
@@ -992,10 +993,11 @@ fn ranks_past(report: &WorkerLoadResponse, width: usize) -> impl Iterator<Item =
         .filter(move |rank| usize::try_from(*rank).is_ok_and(|rank| rank >= width))
 }
 
-/// Set `worker`'s `smg_engine_*` series to the sentinel, rank by rank, for
-/// its own width and each rank `ended` holds past it: a rank's load series
-/// under each of the worker's models, and its pair series, which carry no
-/// model. `ended` is the report or the row that ends with the worker's
+/// Set `worker`'s `smg_engine_*` series to the sentinel, rank by rank: for a
+/// rank-pinned worker, its own rank and each rank `ended` holds; otherwise,
+/// its own width and each rank `ended` holds past it. Covers each rank's load
+/// series under each of the worker's models, and its pair series, which carry
+/// no model. `ended` is the report or the row that ends with the worker's
 /// feed, where there is one. A series a live writer writes is left: the
 /// writer asks `live` whether a live writer holds an entry of the rank
 /// that passes the series' test, under a model's label or, given none,
@@ -1008,20 +1010,31 @@ fn write_sentinel(
     live: impl Fn(Option<&str>, i32, &LoadTest<'_>) -> bool,
 ) {
     let url = worker.url();
-    let mut width = worker.dp_size().unwrap_or(1).max(1);
-    if *worker.connection_mode() == ConnectionMode::Http && worker.dp_rank().is_none() {
-        // A grouped HTTP engine reports its full width for routing. Its load
-        // series only cover the ranks that an unpinned report can publish.
-        width = width.min(value_bounds::MAX_RANKS);
-    }
-    let mut ranks: Vec<i32> = (0..width)
-        .filter_map(|rank| i32::try_from(rank).ok())
-        .chain(
-            ended
-                .into_iter()
-                .flat_map(|report| ranks_past(report, width)),
-        )
-        .collect();
+    let mut ranks: Vec<i32> = if let Some(pinned) = worker.dp_rank() {
+        i32::try_from(pinned)
+            .into_iter()
+            .chain(
+                ended
+                    .into_iter()
+                    .flat_map(|report| report.loads.iter().map(|load| load.dp_rank)),
+            )
+            .collect()
+    } else {
+        let mut width = worker.dp_size().unwrap_or(1).max(1);
+        if *worker.connection_mode() == ConnectionMode::Http {
+            // A grouped HTTP engine reports its full width for routing. Its load
+            // series only cover the ranks that an unpinned report can publish.
+            width = width.min(value_bounds::MAX_RANKS);
+        }
+        (0..width)
+            .filter_map(|rank| i32::try_from(rank).ok())
+            .chain(
+                ended
+                    .into_iter()
+                    .flat_map(|report| ranks_past(report, width)),
+            )
+            .collect()
+    };
     // An ended row can name a far rank more than once: one pass a rank.
     ranks.sort_unstable();
     ranks.dedup();
@@ -1945,7 +1958,7 @@ impl<G: Generation> WorkerMonitor<G> {
             outcomes.len()
         );
         if !outcomes.is_empty() {
-            self.clear_replaced(&reports, self.load_state.publish(outcomes));
+            self.clear_replaced(&mut reports, self.load_state.publish(outcomes));
         }
         drop(reports);
         if !group_loads.is_empty() {
@@ -1959,10 +1972,18 @@ impl<G: Generation> WorkerMonitor<G> {
     /// A successor can displace a row ahead of its eviction, and a failed or
     /// empty poll can retire a `Ready` worker's own row out of scoring. End the
     /// displaced or expired series here under the reports lock, except those
-    /// another live writer writes ([`Self::clear_ended_series`]).
-    fn clear_replaced(&self, reports: &FxHashMap<String, PushedFile>, replaced: Vec<Replaced>) {
+    /// another live writer writes ([`Self::clear_ended_series`]), and mark the
+    /// worker's own pushed file so its next live publication restores every
+    /// rank it republishes.
+    fn clear_replaced(&self, reports: &mut FxHashMap<String, PushedFile>, replaced: Vec<Replaced>) {
         for (worker, row) in replaced {
             self.clear_ended_series(reports, &worker, Some(&row));
+            if let Some(file) = reports
+                .get_mut(worker.url())
+                .filter(|file| file.pushed_by(&worker))
+            {
+                file.series_held = true;
+            }
         }
     }
 
@@ -2144,6 +2165,9 @@ impl<G: Generation> WorkerMonitor<G> {
         worker: &Arc<dyn Worker>,
         timestamp: &mut Option<String>,
     ) -> Option<LoadOutcome> {
+        if !self.load_state.is_current_incarnation(worker) {
+            return None;
+        }
         let file = reports
             .get_mut(worker.url())
             .filter(|f| f.queued && f.pushed_by(worker))?;
@@ -2168,7 +2192,7 @@ impl<G: Generation> WorkerMonitor<G> {
         } else {
             self.load_state.publish(starts)
         };
-        self.clear_replaced(&reports, replaced);
+        self.clear_replaced(&mut reports, replaced);
     }
 
     /// Keep a held report queued until its worker is Ready. A poll may
@@ -2198,7 +2222,7 @@ impl<G: Generation> WorkerMonitor<G> {
         });
         drop(pending);
         if !fresh.is_empty() {
-            self.clear_replaced(&reports, self.load_state.publish(fresh));
+            self.clear_replaced(&mut reports, self.load_state.publish(fresh));
         }
     }
 
@@ -2653,29 +2677,8 @@ impl<G: Generation> WorkerMonitor<G> {
         }
     }
 
-    /// Set a worker's `smg_engine_*` series to the sentinel, one by one,
-    /// unless a live writer writes the series. The worker itself is one,
-    /// where it is the registry's `Ready` worker again: none is set.
-    /// Another `Ready` worker whose row stands at the URL is one for what
-    /// the row's load carries, under each of its models: a poll writes a
-    /// worker's series with the row it publishes. Another worker whose
-    /// report stands at the URL with no record held is one for what that
-    /// report carries, under its own model. A series is a live writer's
-    /// where an entry of the rank in its load carries the series' figure,
-    /// and a load can name a rank more than once: every entry is asked.
-    /// The pair series carry the engine's role and no model: one is a live
-    /// writer's under the role such an entry reports, whatever its model.
-    /// A load series carries its model's label, and two models share one
-    /// past the label cap: a writer's model is matched by that label.
-    /// A report with a held record is no live writer: its worker was not
-    /// `Ready` at that record, and the flush that finds it `Ready` writes
-    /// its series. `reports` is the locked map of the pushed reports, and
-    /// every series is written under that lock, so a sentinel and a live
-    /// write do not cross. `ended` is what ends with the worker's feed,
-    /// where there is one: the report an eviction or a successor's first
-    /// record took off the file, or the load of the row the batch removed
-    /// or a publish took away. The sentinel covers the worker's own width
-    /// and each rank it held past that.
+    /// End a departed worker's `smg_engine_*` series ([`Self::clear_ended_series`]),
+    /// returning early if `worker` is the registry's `Ready` worker again.
     fn clear_series(
         &self,
         reports: &FxHashMap<String, PushedFile>,
@@ -2688,6 +2691,29 @@ impl<G: Generation> WorkerMonitor<G> {
         self.clear_ended_series(reports, worker, ended);
     }
 
+    /// Set a worker's `smg_engine_*` series to the sentinel, one by one,
+    /// unless another live writer writes the series. Another `Ready` worker
+    /// whose row stands at the URL is one for what the row's load carries,
+    /// under each of its models: a poll writes a worker's series with the row
+    /// it publishes. Another `Ready` worker whose report stands at the URL
+    /// with no record held is one for what that report carries, under its own
+    /// model. A series is a live writer's where an entry of the rank in its
+    /// load carries the series' figure, and a load can name a rank more than
+    /// once: every entry is asked. The pair series carry the engine's role and
+    /// no model: one is a live writer's under the role such an entry reports,
+    /// whatever its model. A load series carries its model's label, and two
+    /// models share one past the label cap: a writer's model is matched by
+    /// that label. A report with a held record is no live writer: its worker
+    /// was not `Ready` at that record (or its series were cleared), and the
+    /// next publication that finds it `Ready` rewrites its series. `reports`
+    /// is the locked map of the pushed reports, and every series is written
+    /// under that lock, so a sentinel and a live write do not cross. `ended`
+    /// is what ends with the worker's feed, where there is one: the report an
+    /// eviction or a successor's first record took off the file, or the load
+    /// of a row the batch removed, a publish displaced or withdrew, or a
+    /// failed poll retired from scoring. For a rank-pinned worker the sentinel
+    /// covers its own rank and any rank `ended` holds; otherwise it covers the
+    /// worker's own width and each rank `ended` holds past that.
     fn clear_ended_series(
         &self,
         reports: &FxHashMap<String, PushedFile>,
@@ -2720,7 +2746,11 @@ impl<G: Generation> WorkerMonitor<G> {
         });
         let other = reports
             .get(worker.url())
-            .filter(|other| !other.pushed_by(worker) && !other.series_held)
+            .filter(|other| {
+                !other.pushed_by(worker)
+                    && !other.series_held
+                    && self.load_state.is_current_incarnation(&other.pusher)
+            })
             .map(|other| {
                 (
                     intern_model_label(other.pusher.model_id()),

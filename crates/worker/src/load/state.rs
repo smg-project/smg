@@ -114,6 +114,8 @@ pub(super) struct Reading {
     local_at_sample: Option<usize>,
     state: SampleState,
     busy: bool,
+    /// True while this sample's `smg_engine_*` series have not yet been cleared.
+    series_live: bool,
 }
 
 impl Reading {
@@ -130,6 +132,7 @@ impl Reading {
             local_at_sample: None,
             state,
             busy,
+            series_live: state != SampleState::Starting,
         }
     }
 
@@ -549,7 +552,8 @@ impl<G: Generation> LoadState<G> {
 
     /// Only the current Ready registration may change a URL's load. Check
     /// every outcome under the writer lock, including a poll with no row.
-    /// Return displaced rows so the monitor can end their engine series.
+    /// Return displaced, withdrawn, and retired rows so the monitor can end
+    /// their engine series.
     #[must_use = "a returned row's series end only where the caller ends them"]
     pub(super) fn publish(
         &self,
@@ -587,7 +591,7 @@ impl<G: Generation> LoadState<G> {
                 continue;
             }
             let url = worker.url();
-            let sample = match outcome {
+            let mut sample = match outcome {
                 LoadOutcome::Start => {
                     if snapshot.update_for(&worker).is_some() {
                         continue;
@@ -620,11 +624,11 @@ impl<G: Generation> LoadState<G> {
                     };
                     if old.came_from(&worker) {
                         if let Some(sample) = old.sample.as_mut() {
-                            if sample.retain(Some(now)) {
+                            changed |= sample.retain(Some(now));
+                            if !sample.scored() && sample.series_live {
+                                sample.series_live = false;
                                 changed = true;
-                                if !sample.scored() {
-                                    replaced.push((worker, Arc::clone(&sample.load)));
-                                }
+                                replaced.push((worker, Arc::clone(&sample.load)));
                             }
                         }
                     } else {
@@ -638,7 +642,12 @@ impl<G: Generation> LoadState<G> {
             let withdrawn = sample.is_none();
             let retired_unscored = sample
                 .as_ref()
-                .is_some_and(|s| s.state == SampleState::AdmissionOnly);
+                .is_some_and(|s| s.state == SampleState::AdmissionOnly && s.series_live);
+            if retired_unscored {
+                if let Some(sample) = sample.as_mut() {
+                    sample.series_live = false;
+                }
+            }
             let entry = LoadEntry {
                 source: Arc::downgrade(&worker),
                 publication,
@@ -651,7 +660,7 @@ impl<G: Generation> LoadState<G> {
             if let Some(old) = old.filter(|old| {
                 withdrawn
                     || !old.came_from(&worker)
-                    || (retired_unscored && old.sample.as_ref().is_some_and(Reading::scored))
+                    || (retired_unscored && old.sample.as_ref().is_some_and(|s| s.series_live))
             }) {
                 replaced.extend(old.engine_row());
             }
@@ -1925,9 +1934,69 @@ mod tests {
         retired_idle.loads[0].num_running_reqs = 0;
         let expired = state.publish(vec![(
             Arc::clone(&worker),
-            LoadOutcome::report(Arc::new(retired_idle)).retired(),
+            LoadOutcome::report(Arc::new(retired_idle.clone())).retired(),
         )]);
         assert!(expired.len() == 1 && Arc::ptr_eq(&expired[0].0, &worker));
         assert!(state.snapshot().report_or_kept(worker.url()).is_none());
+
+        // Retiring an idle report over a still-Live row also returns the old row
+        // so ranks past the worker's width do not stay stale.
+        let mut wide_live = one_rank_load_reqs_only(2, 0.25, 10.0);
+        wide_live.loads.push(SchedulerLoadSnapshot {
+            dp_rank: 3,
+            num_running_reqs: 1,
+            ..Default::default()
+        });
+        assert!(state
+            .publish(vec![(
+                Arc::clone(&worker),
+                LoadOutcome::report(Arc::new(wide_live)),
+            )])
+            .is_empty());
+        let expired = state.publish(vec![(
+            Arc::clone(&worker),
+            LoadOutcome::report(Arc::new(retired_idle)).retired(),
+        )]);
+        assert_eq!(expired.len(), 2);
+        assert!(expired
+            .iter()
+            .any(|(_, load)| load.loads.iter().any(|r| r.dp_rank == 3)));
+    }
+
+    #[test]
+    fn a_failed_poll_after_recovery_still_hands_back_the_unscored_report() {
+        for pre_fail in [false, true] {
+            let (registry, state) = setup();
+            let worker = ready_worker("http://w1:8080", "m");
+            registry.register(Arc::clone(&worker)).expect("registered");
+
+            let busy = one_rank_load_reqs_only(4, 0.5, 10.0);
+            assert!(state
+                .publish(vec![(
+                    Arc::clone(&worker),
+                    LoadOutcome::report(Arc::new(busy)),
+                )])
+                .is_empty());
+            if pre_fail {
+                assert!(state
+                    .publish(vec![(Arc::clone(&worker), Failed)])
+                    .is_empty());
+            }
+            assert!(
+                state.recover(vec![]).is_empty(),
+                "rebuild keeps healthy gauges from blipping"
+            );
+            let expired = state.publish(vec![(Arc::clone(&worker), Failed)]);
+            assert!(
+                expired.len() == 1 && Arc::ptr_eq(&expired[0].0, &worker),
+                "pre_fail={pre_fail}: first failure after rebuild hands the row back"
+            );
+            assert!(
+                state
+                    .publish(vec![(Arc::clone(&worker), Failed)])
+                    .is_empty(),
+                "pre_fail={pre_fail}: already cleared; later failures hand nothing back"
+            );
+        }
     }
 }

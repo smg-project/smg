@@ -618,7 +618,20 @@ async fn a_failure_retires_the_last_answer_in_either_delivery_order() {
             if running == Some(7) {
                 load.loads[0].num_waiting_reqs = 8;
             }
-            deliver_both(&monitor, &worker, [Some(load), None], reversed);
+            let rendered = render_with_recorder(|| {
+                deliver_both(&monitor, &worker, [Some(load), None], reversed);
+            });
+            if let Some(n) = running {
+                let expected = if n == 7 { " 7" } else { " -1" };
+                for model in ["a", "b"] {
+                    let needle = format!("model=\"{model}\"");
+                    assert!(
+                        series_with(&rendered, "smg_engine_running_requests", &needle)
+                            .ends_with(expected),
+                        "reversed={reversed}, running={n}, model={model}:\n{rendered}"
+                    );
+                }
+            }
             let snapshot = monitor.load_snapshot();
             let update = snapshot
                 .update_for(&worker)
