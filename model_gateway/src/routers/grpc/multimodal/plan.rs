@@ -34,7 +34,7 @@ pub(crate) struct MediaPlan {
     request_video_fps: Option<f64>,
     /// Frames the request states for sampling its video clips: in the gateway's own pipeline it
     /// lowers the frame budget in force under [`llm_multimodal::FrameSampling::UpTo`]; no effect
-    /// at or above that budget.
+    /// at or above that budget. No part's own, so it never decides placement.
     request_video_frames: Option<NonZeroU16>,
     /// Long-side caps (image, then clip) the request states for parts that name none, for the
     /// gateway's own pipeline. No part's own, so they never decide placement.

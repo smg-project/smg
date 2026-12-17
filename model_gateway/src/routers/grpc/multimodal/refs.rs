@@ -315,8 +315,8 @@ fn ref_target_workers<'a>(
 
 /// Whether the model's workers that process media references all run the gateway's own pipeline
 /// (and there is at least one): then a family without the engine-side opt-in forwards to them.
-/// Uses [`ref_target_workers`], as [`fleet_applies_media_hints`] and
-/// [`ensure_selection_supports_media_refs`] do, so EPD pools judge the encode workers.
+/// Uses [`ref_target_workers`] so EPD pools judge the encode workers references reach, matching
+/// [`fleet_applies_media_hints`] and [`ensure_selection_supports_media_refs`].
 fn fleet_runs_gateway_pipeline(
     components: &MultimodalComponents,
     registry: &WorkerRegistry,

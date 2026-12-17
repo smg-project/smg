@@ -184,9 +184,10 @@ pub(crate) fn media_verdict(error: &anyhow::Error) -> Option<&MediaConnectorErro
 ///   `multimodal_processing_failed`.
 ///
 /// Three failures are 400s of their own: [`encoder_budget::ItemOverEncoderBudget`] under its
-/// own code; [`process::VideoDecoderUnavailable`] (known at start-up) and
-/// [`process::ImageSizeRefused`] under `invalid_multimodal_request`. A configuration file the
-/// model's hub failed to serve is [`config_unavailable_response`]'s.
+/// own code, so a client can tell an item's size from a fetch or decode that failed;
+/// [`process::VideoDecoderUnavailable`] (known at start-up) and [`process::ImageSizeRefused`]
+/// under `invalid_multimodal_request`. A configuration file the model's hub failed to serve is
+/// [`config_unavailable_response`]'s.
 pub(crate) fn processing_failed_response(error: &anyhow::Error) -> Response {
     let message = processing_failed_message(error);
     if encoder_budget::ItemOverEncoderBudget::is(error) {
