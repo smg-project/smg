@@ -1,6 +1,5 @@
-//! A pair's lease: its record of two sides, a chosen decode side and the
-//! later call that issues it, the dispatch deadline over a pair's sides,
-//! and what one side books, how it is dispatched, ended and told.
+//! A pair's sides share a record. A chosen decode has no booking or deadline of its own.
+//! A decode call can issue it while prefill is dispatched and held.
 
 use super::*;
 
@@ -34,13 +33,7 @@ fn a_pairs_record_stands_until_its_decode_side_completes() {
     assert!(leases.get(gateway, LeaseId(5)).is_none());
 }
 
-/// A pair's record keeps the word of a request kept from its profile as
-/// its caller wrote it: the record's own for the prefill side, and the
-/// decode side's with that side. The door that files a pair writes the
-/// pair's mark and clears neither word, in any of their four states. A
-/// single's record keeps the word as it was filed. The pick the file lends
-/// with a word of the decode side states both: its own for the prefill
-/// side, and its pair's for the decode side.
+/// Filing a pair must preserve each side's `untold` flag for the pick in a decode notification.
 #[test]
 fn the_door_that_files_a_pair_keeps_each_sides_word_of_a_kept_request() {
     let store = hosted(MemoryStore::new());
@@ -80,7 +73,6 @@ fn the_door_that_files_a_pair_keeps_each_sides_word_of_a_kept_request() {
     }
 }
 
-/// Where each side of the pair's lease under `id` stands.
 fn sides(store: &MemoryStore, id: u64) -> Option<(LeaseState, LeaseState)> {
     let found = MemoryStore::sides(store, GatewayId(1), LeaseId(id))?;
     Some((found.record.state, found.decode?.state))
@@ -139,8 +131,7 @@ fn a_call_issues_the_chosen_side_afresh_and_books_it_once() {
     assert_eq!(booked(&store, &[p, d0, d1]), [1, 0, 1]);
     assert!(leases.released(gateway, id, None, ReleaseReason::ClientGone));
 
-    // An id of an older term in block one names the second file: the id
-    // states term 0, and the store leads term 1.
+    // Here term 0 has no retained table, so block 1 maps to file 1 by block number.
     let id = LeaseId(1 << 20 | 2);
     assert_eq!(store.file_of(id), 1);
     issue_pair(leases, chosen_pair(id.0, p, &[d0], now)).expect("the key is free");
@@ -172,11 +163,7 @@ fn a_call_issues_the_chosen_side_afresh_and_books_it_once() {
     );
 }
 
-/// A pair's decode side keeps its own session verdict on file, beside the
-/// prefill side's on the record's lease, and the side's lease states the
-/// side's own. A dispatch that moves the side to another target leaves the
-/// verdict as it was: a claim names the worker claimed at the issue. A
-/// call's issue files the call's verdict with its side.
+/// A claim names the worker at issue, even if dispatch later moves the booking.
 #[test]
 fn a_decode_side_keeps_its_own_session_verdict_on_file() {
     let store = hosted(MemoryStore::new());
@@ -185,8 +172,6 @@ fn a_decode_side_keeps_its_own_session_verdict_on_file() {
     let (gateway, now) = (GatewayId(1), Instant::now());
     leases.set_term(1);
     let claimed = |id| Some(SessionVerdict::Claimed(id));
-    // What the file holds of the lease `id`: the side's verdict, then the
-    // one each side's lease states.
     let verdicts = |id: u64| {
         let filed = leases.sides(gateway, LeaseId(id)).expect("on file");
         let stated = |side| filed.side(side).map(|(lease, _)| lease.session_verdict);
@@ -345,7 +330,6 @@ fn a_dispatch_on_a_chosen_side_books_it_once_as_it_lands() {
         );
         assert_eq!(booked(&store, &[p, d0, d1]), counts);
         assert_eq!(store.queued(), 0);
-        // A second word, on the pick's other target, moves nothing.
         assert!(leases.dispatched(gateway, id, on(Side::Decode, 1 - index), now));
         assert_eq!(leases.sides(gateway, id), Some(filed));
         assert_eq!(booked(&store, &[p, d0, d1]), counts);
@@ -354,13 +338,7 @@ fn a_dispatch_on_a_chosen_side_books_it_once_as_it_lands() {
     }
 }
 
-/// A dispatch at an index the pick holds no target at names no worker. A
-/// chosen side takes nothing of it: the side stays chosen on its pick's
-/// first decode and books none, and the door still answers that the lease
-/// is on file. Behind the word a call issues the side, a dispatch that
-/// names a target books that target, and the side's release frees no
-/// count. The pick is as wide as a record keeps one, four targets, so the
-/// first index past it is the first that no record holds.
+/// For a chosen decode, `dispatched` can report a lease on file even if the index names no worker.
 #[test]
 fn a_dispatch_at_an_index_its_pick_holds_no_target_at_leaves_a_chosen_side_as_it_stood() {
     let store = hosted(MemoryStore::new());
@@ -371,9 +349,7 @@ fn a_dispatch_at_an_index_its_pick_holds_no_target_at_leaves_a_chosen_side_as_it
     let (gateway, now) = (GatewayId(1), Instant::now());
     leases.set_term(1);
     let at = now + Duration::from_secs(8);
-    // A pair of four targets with its prefill sent, and the word said past
-    // them: at the first index the pick does not hold, and at a byte's
-    // last.
+    // A record holds at most four targets, so index 4 is always out of range.
     let past_its_pick = |id: u64| {
         let id = LeaseId(id);
         let (record, decode) = chosen_pair(id.0, p, &[d0, d1, d2, d3], now);
@@ -389,16 +365,12 @@ fn a_dispatch_at_an_index_its_pick_holds_no_target_at_leaves_a_chosen_side_as_it
         id
     };
 
-    // A call behind the word issues the side, on its own pick's first
-    // decode.
     let id = past_its_pick(1);
     let (_, called) = pair(id.0, p, &[d1, d0], now);
     assert_eq!(leases.issue_decode(gateway, id, called, now), Ok(()));
     assert_eq!(booked(&store, &workers), [1, 0, 1, 0, 0]);
     assert!(leases.released(gateway, id, None, ReleaseReason::ClientGone));
 
-    // A dispatch behind it that names a target books that target: here
-    // the pick's last.
     let id = past_its_pick(2);
     assert!(leases.dispatched(gateway, id, on(Side::Decode, 3), at));
     let sent = (
@@ -409,7 +381,6 @@ fn a_dispatch_at_an_index_its_pick_holds_no_target_at_leaves_a_chosen_side_as_it
     assert_eq!(booked(&store, &workers), [1, 0, 0, 0, 1]);
     assert!(leases.released(gateway, id, None, ReleaseReason::ClientGone));
 
-    // A release of the side behind it ends the side and frees no count.
     let id = past_its_pick(3);
     assert!(leases.released(gateway, id, Some(Side::Decode), ReleaseReason::ClientGone));
     let gone = LeaseState::Released(ReleaseReason::ClientGone);
@@ -429,8 +400,6 @@ fn a_chosen_side_ends_with_its_prefill() {
     leases.set_term(1);
     issue_pair(leases, chosen_pair(1, p, &[d], now)).expect("the key is free");
     assert!(leases.dispatched(gateway, id, on(Side::Prefill, 0), now));
-    // The gateway gives the chosen side up: its end stands and no call
-    // issues it.
     assert!(leases.released(gateway, id, Some(Side::Decode), ReleaseReason::ClientGone));
     let gone = LeaseState::Released(ReleaseReason::ClientGone);
     assert_eq!(
@@ -464,8 +433,7 @@ fn a_chosen_side_dispatched_by_a_handed_frame_is_told_once() {
     store.hand(&hand, id, sent(Side::Prefill));
     store.hand(&hand, id, sent(Side::Decode));
     store.hand(&hand, id, sent(Side::Decode));
-    // Each side's dispatch is told once, with the lease as its frame found
-    // it: the decode side stood chosen.
+    // Each notification carries the state before its frame, so both see a chosen decode.
     let told: Vec<_> = told_sides()
         .into_iter()
         .map(|(found, said)| (found.decode.map(|side| side.state), said))
@@ -577,8 +545,6 @@ fn a_pair_with_both_sides_waiting_takes_one_place_of_the_queue() {
     assert_eq!(store.queued(), 1);
 }
 
-/// A pair filed with a side that ended books the side that lives, and
-/// no count for the one that ended.
 #[test]
 fn a_pair_filed_with_an_ended_side_books_the_side_that_lives() {
     let store = hosted(MemoryStore::new());
@@ -601,9 +567,7 @@ fn a_pair_filed_with_an_ended_side_books_the_side_that_lives() {
     assert_eq!(leases.live(gateway), 2);
 }
 
-/// The store tells of a lease with the worker its record books. A single's
-/// lease and a pair's prefill side name the record's target, a decode side
-/// its own, and the lease on file names none.
+/// The lease for a notification names the side's booked worker even if the filed lease names none.
 #[test]
 fn a_side_s_lease_names_the_worker_its_record_books() {
     let now = Instant::now();
@@ -617,7 +581,6 @@ fn a_side_s_lease_names_the_worker_its_record_books() {
     };
     assert_eq!(record.lease.booked, WorkerId(0), "filed with no word");
     assert_eq!(told(&single, Side::Single), Some(record.target));
-    // A single's end is lent off its record, under the same worker.
     let whole = Said::Released(None, ReleaseReason::ClientGone);
     let lent = single.with_held_single(whole, |held| held.lease.booked);
     assert_eq!(lent, Some(record.target));
@@ -628,8 +591,7 @@ fn a_side_s_lease_names_the_worker_its_record_books() {
     };
     assert_eq!(told(&both, Side::Prefill), Some(p));
     assert_eq!(told(&both, Side::Decode), Some(d));
-    // A release of both sides is lent once, as it is said: the lease
-    // names the prefill, and the target's pair the decode.
+    // This whole release reports both workers once, with the decode in the target's pair.
     let mut ended = Vec::new();
     both.with_held_pair(whole, |held, said| {
         let decode = held.target.pair.map(|pair| pair.decode_id);
@@ -646,32 +608,26 @@ fn a_pairs_sides_are_dispatched_and_ended_each_by_its_own_frame() {
     let (gateway, key, now) = (GatewayId(1), LeaseId(1), Instant::now());
     leases.set_term(1);
     issue_pair(leases, pair(1, p, &[d], now)).expect("the key is free");
-    // One record, and each side books its own worker.
     assert_eq!(booked(&store, &[p, d]), [1, 1]);
     assert_eq!(leases.live(gateway), 1);
-    // A side is dispatched by the frame that names it, and no other is.
     let at = now + Duration::from_millis(3);
     let dispatched = LeaseState::Dispatched { at };
     assert!(leases.dispatched(gateway, key, on(Side::Decode, 0), at));
     assert_eq!(sides(&store, 1), Some((LeaseState::ISSUED, dispatched)));
     assert!(leases.dispatched(gateway, key, on(Side::Prefill, 0), at));
     assert_eq!(sides(&store, 1), Some((dispatched, dispatched)));
-    // A frame on a side the pair does not hold changes nothing.
     assert!(leases.dispatched(gateway, key, on(Side::Single, 0), now));
     assert!(leases.completed(gateway, key, &done(Side::Encode)));
     let gone = ReleaseReason::ClientGone;
     assert!(leases.released(gateway, key, Some(Side::Single), gone));
     assert_eq!(sides(&store, 1), Some((dispatched, dispatched)));
     assert_eq!(booked(&store, &[p, d]), [1, 1]);
-    // The prefill's completion frees its worker's count, and the decode's
-    // stands; a second completion of that side changes nothing.
     for _ in 0..2 {
         assert!(leases.completed(gateway, key, &done(Side::Prefill)));
         assert_eq!(booked(&store, &[p, d]), [0, 1]);
         assert_eq!(sides(&store, 1), Some((LeaseState::Completed, dispatched)));
         assert_eq!(leases.live(gateway), 1);
     }
-    // The record leaves the file at its last side's end.
     assert!(leases.completed(gateway, key, &done(Side::Decode)));
     assert_eq!(booked(&store, &[p, d]), [0, 0]);
     assert_eq!(leases.get(gateway, key), None);
@@ -687,8 +643,7 @@ fn a_decodes_dispatch_on_an_alternate_moves_the_decodes_booking_alone() {
     leases.set_term(1);
     issue_pair(leases, pair(1, p, &[d0, d1], now)).expect("the key is free");
     assert_eq!(booked(&store, &[p, d0, d1]), [1, 1, 0]);
-    // Every target of a pair's pick names the one prefill: its dispatch on
-    // the alternate's index moves no booking.
+    // All targets of a pair share one prefill, so changing its index moves no booking.
     assert!(leases.dispatched(gateway, key, on(Side::Prefill, 1), now));
     assert_eq!(booked(&store, &[p, d0, d1]), [1, 1, 0]);
     assert!(leases.dispatched(gateway, key, on(Side::Decode, 1), now));
@@ -699,7 +654,6 @@ fn a_decodes_dispatch_on_an_alternate_moves_the_decodes_booking_alone() {
     let decode = filed.decode.expect("a pair's lease");
     assert_eq!((decode.target, decode.target_index), (d1, 1));
     assert_eq!(filed.target_of(Side::Decode, 1), Some((d1, 0)));
-    // The decode's end frees the count of the worker it moved to.
     assert!(leases.completed(gateway, key, &done(Side::Decode)));
     assert_eq!(booked(&store, &[p, d0, d1]), [1, 0, 0]);
 }
@@ -712,16 +666,13 @@ fn a_release_ends_the_side_it_names_and_with_no_side_every_side() {
     let (gateway, now, gone) = (GatewayId(1), Instant::now(), ReleaseReason::ClientGone);
     leases.set_term(1);
     issue_pair(leases, pair(1, p, &[d], now)).expect("the key is free");
-    // One side given up: its count is free and the other side stands.
     assert!(leases.released(gateway, LeaseId(1), Some(Side::Decode), gone));
     assert_eq!(booked(&store, &[p, d]), [1, 0]);
     let released = LeaseState::Released(gone);
     assert_eq!(sides(&store, 1), Some((LeaseState::ISSUED, released)));
-    // The last side's release takes the record off the file.
     assert!(leases.released(gateway, LeaseId(1), Some(Side::Prefill), gone));
     assert_eq!(leases.get(gateway, LeaseId(1)), None);
     assert_eq!(booked(&store, &[p, d]), [0, 0]);
-    // A release that names no side ends every side at once.
     issue_pair(leases, pair(2, p, &[d], now)).expect("the key is free");
     assert_eq!(booked(&store, &[p, d]), [1, 1]);
     assert!(leases.released(gateway, LeaseId(2), None, gone));
@@ -730,9 +681,7 @@ fn a_release_ends_the_side_it_names_and_with_no_side_every_side() {
     assert_eq!(leases.live(gateway), 0);
 }
 
-/// A pair filed with its prefill part dispatched and its decode side
-/// waiting is asked at its deadline all the same: the side stands behind
-/// its prefill, and the lease's deadline is written one span on.
+/// Filing with prefill already dispatched still leaves a deadline to renew for the waiting decode.
 #[test]
 fn a_pair_filed_with_its_decode_side_alone_waiting_is_asked_at_its_deadline() {
     let store = hosted(MemoryStore::new());
@@ -745,7 +694,6 @@ fn a_pair_filed_with_its_decode_side_alone_waiting_is_asked_at_its_deadline() {
     record.state = dispatched;
     issue_pair(leases, (record, decode)).expect("the key is free");
     assert_eq!(booked(&store, &[p, d]), [1, 1]);
-    // An issue past the deadline asks the lease and ends nothing of it.
     let later = now + Duration::from_secs(2);
     store
         .issue_decided(booking(gateway, 0, p, later), |_| ())
@@ -756,8 +704,7 @@ fn a_pair_filed_with_its_decode_side_alone_waiting_is_asked_at_its_deadline() {
     assert_eq!(filed.dispatch_deadline, later + DISPATCH_TTL);
 }
 
-/// A place let go is the next one laid: a file's list of places is as
-/// long as the most pairs that stood at once.
+/// The next pair in the same file reuses the place just freed.
 #[test]
 fn the_list_of_places_is_as_long_as_the_most_pairs_that_stood_at_once() {
     let store = hosted(MemoryStore::new());
@@ -769,7 +716,6 @@ fn the_list_of_places_is_as_long_as_the_most_pairs_that_stood_at_once() {
         issue_pair(leases, pair(id, p, &[d], now)).expect("the key is free");
     }
     assert_eq!(store.places(), 3);
-    // Each pair that ends leaves its place to the next one filed.
     for id in 4..=9 {
         assert!(leases.released(gateway, LeaseId(id - 3), None, ReleaseReason::ClientGone));
         issue_pair(leases, pair(id, p, &[d], now)).expect("the key is free");
@@ -784,14 +730,12 @@ fn the_dispatch_deadline_ends_each_side_that_waits_and_a_dispatched_side_stands(
     let leases: &MemoryStore = &store;
     let (gateway, now) = (GatewayId(1), Instant::now());
     leases.set_term(1);
-    // Two pairs: the first's decode is dispatched, the second waits whole.
     for id in [1, 2] {
         issue_pair(leases, pair(id, p, &[d], now)).expect("the key is free");
     }
     assert!(leases.dispatched(gateway, LeaseId(1), on(Side::Decode, 0), now));
     assert_eq!(booked(&store, &[p, d]), [2, 2]);
-    // An issue past the deadline ends what waits and tells of each side
-    // it ended, the prefill's first.
+    // When both sides expire together, the store must report prefill first.
     let later = now + Duration::from_secs(2);
     store.tell_through(heard);
     drop(told_sides());
@@ -802,8 +746,7 @@ fn the_dispatch_deadline_ends_each_side_that_waits_and_a_dispatched_side_stands(
         let Said::Released(side, ReleaseReason::Abandoned) = said else {
             panic!("this issue tells the deadline's ends alone: {said:?}");
         };
-        // The word is lent off the lease as the end found it: once, of
-        // the side it names, which waited.
+        // Each report covers just the named side as the deadline found it.
         let mut lent = Vec::new();
         found.with_held_pair(said, |_, said| lent.push(said));
         assert_eq!(lent, [said]);
@@ -819,16 +762,12 @@ fn the_dispatch_deadline_ends_each_side_that_waits_and_a_dispatched_side_stands(
     );
     let abandoned = LeaseState::Released(ReleaseReason::Abandoned);
     let dispatched = LeaseState::Dispatched { at: now };
-    // The dispatched side stands with its count; the pair that waited
-    // whole left the file.
     assert_eq!(sides(&store, 1), Some((abandoned, dispatched)));
     assert_eq!(leases.get(gateway, LeaseId(2)), None);
     assert_eq!(booked(&store, &[p, d]), [1, 1]);
-    // The side that stands ends by its own frame.
     assert!(leases.completed(gateway, LeaseId(1), &done(Side::Decode)));
     assert_eq!(leases.get(gateway, LeaseId(1)), None);
     assert_eq!(booked(&store, &[p, d]), [1, 0]);
-    // The store's own sweep returns both sides as it left them.
     issue_pair(leases, pair(3, p, &[d], later)).expect("the key is free");
     assert!(leases.dispatched(gateway, LeaseId(3), on(Side::Decode, 0), later));
     let swept = leases.expire(later + Duration::from_secs(9));
@@ -839,11 +778,7 @@ fn the_dispatch_deadline_ends_each_side_that_waits_and_a_dispatched_side_stands(
     assert_eq!(sides(&store, 3), Some((abandoned, at)));
 }
 
-/// A pair's sides are dispatched one by one. A decode side that was issued
-/// with its prefill stands at the dispatch deadline while that prefill is
-/// dispatched, at a later issue and at the store's own sweep: no end is
-/// told of it, it keeps its count, and its own dispatch finds it booked
-/// however long the prefill ran.
+/// While prefill runs, deadlines cannot free a waiting decode issued with it.
 #[test]
 fn the_dispatch_deadline_ends_no_decode_side_that_waits_behind_its_dispatched_prefill() {
     let store = hosted(MemoryStore::new());
@@ -851,8 +786,6 @@ fn the_dispatch_deadline_ends_no_decode_side_that_waits_behind_its_dispatched_pr
     let leases: &MemoryStore = &store;
     let (gateway, now) = (GatewayId(1), Instant::now());
     leases.set_term(1);
-    // The first pair's sides are dispatched one by one, the second's
-    // prefill alone.
     for id in [1, 2] {
         issue_pair(leases, pair(id, p, &[d], now)).expect("the key is free");
     }
@@ -862,8 +795,6 @@ fn the_dispatch_deadline_ends_no_decode_side_that_waits_behind_its_dispatched_pr
     assert!(leases.dispatched(gateway, LeaseId(1), on(Side::Decode, 0), now));
     assert_eq!(sides(&store, 1), Some((dispatched, dispatched)));
     assert!(leases.dispatched(gateway, LeaseId(2), on(Side::Prefill, 0), now));
-    // An issue past the deadline ends nothing and tells nothing: the
-    // decode side that waits stands behind its prefill, with its count.
     let later = now + Duration::from_secs(2);
     store.tell_through(heard);
     drop(told_sides());
@@ -874,22 +805,18 @@ fn the_dispatch_deadline_ends_no_decode_side_that_waits_behind_its_dispatched_pr
     assert_eq!(sides(&store, 1), Some((dispatched, dispatched)));
     assert_eq!(sides(&store, 2), Some((dispatched, LeaseState::ISSUED)));
     assert_eq!(booked(&store, &[p, d]), [3, 2]);
-    // The lease keeps one place of the queue, a span behind that pass.
     let deadline = |id| {
         leases
             .get(gateway, LeaseId(id))
             .map(|filed| filed.dispatch_deadline)
     };
     assert_eq!(deadline(2), Some(later + DISPATCH_TTL));
-    // The store's own sweep asks it at that deadline and holds it too:
-    // of the three leases that wait, it ends the single's alone.
     let swept = leases.expire(later + DISPATCH_TTL);
     let ended: Vec<_> = swept.iter().map(|found| found.record.target).collect();
     assert_eq!(ended, [p], "the single's lease, issued at the first pass");
     assert_eq!(sides(&store, 2), Some((dispatched, LeaseState::ISSUED)));
     assert_eq!(deadline(2), Some(later + DISPATCH_TTL * 2));
     assert_eq!(booked(&store, &[p, d]), [2, 2]);
-    // The decode is named a minute behind the pair's issue: it is booked.
     let sent = now + Duration::from_secs(60);
     assert!(leases.dispatched(gateway, LeaseId(2), on(Side::Decode, 0), sent));
     let decode_sent = LeaseState::Dispatched { at: sent };
@@ -898,12 +825,7 @@ fn the_dispatch_deadline_ends_no_decode_side_that_waits_behind_its_dispatched_pr
     assert!(leases.expire(sent + DISPATCH_TTL).is_empty());
 }
 
-/// A decode side that was issued with its prefill has a whole deadline
-/// behind that prefill's end. A deadline that falls due between the
-/// prefill's end and the decode's dispatch a moment later ends nothing:
-/// that pass starts the side's own deadline, and the dispatch finds the
-/// side booked. A side that still waits at the end of its own deadline is
-/// released as abandoned.
+/// A waiting decode issued with prefill gets one full TTL at the first due pass after prefill ends.
 #[test]
 fn a_decode_side_has_a_whole_deadline_behind_its_prefills_end() {
     let store = hosted(MemoryStore::new());
@@ -911,8 +833,6 @@ fn a_decode_side_has_a_whole_deadline_behind_its_prefills_end() {
     let leases: &MemoryStore = &store;
     let (gateway, now) = (GatewayId(1), Instant::now());
     leases.set_term(1);
-    // Two pairs sent prefill first: each prefill is dispatched and has
-    // answered inside the lease's first deadline, a second from the issue.
     for id in [1, 2] {
         issue_pair(leases, pair(id, p, &[d], now)).expect("the key is free");
         assert!(leases.dispatched(gateway, LeaseId(id), on(Side::Prefill, 0), now));
@@ -921,8 +841,6 @@ fn a_decode_side_has_a_whole_deadline_behind_its_prefills_end() {
     let waiting = Some((LeaseState::Completed, LeaseState::ISSUED));
     assert_eq!((sides(&store, 1), sides(&store, 2)), (waiting, waiting));
     assert_eq!(booked(&store, &[p, d]), [0, 2]);
-    // The first deadline falls due behind the prefills' ends: the pass
-    // ends nothing, tells nothing and starts each side a whole deadline.
     let first = now + Duration::from_secs(1);
     store.tell_through(heard);
     drop(told_sides());
@@ -936,17 +854,12 @@ fn a_decode_side_has_a_whole_deadline_behind_its_prefills_end() {
     };
     assert_eq!(deadline(1), Some(first + DISPATCH_TTL));
     assert_eq!(deadline(2), Some(first + DISPATCH_TTL));
-    // The first pair's decode is named a moment behind that pass: the
-    // side is booked on its worker, and no later deadline ends it.
     let sent = first + Duration::from_millis(1);
     assert!(leases.dispatched(gateway, LeaseId(1), on(Side::Decode, 0), sent));
     let decode_sent = LeaseState::Dispatched { at: sent };
     assert_eq!(sides(&store, 1), Some((LeaseState::Completed, decode_sent)));
     assert_eq!(booked(&store, &[p, d]), [0, 2]);
     drop(told_sides());
-    // The second pair's decode has that one deadline and no second: a
-    // moment inside it the side waits, and at its end the side is
-    // released as abandoned and told so, and its lease leaves the file.
     let own = first + DISPATCH_TTL;
     assert!(leases.expire(own - Duration::from_millis(1)).is_empty());
     assert_eq!(sides(&store, 2), waiting);
@@ -968,14 +881,7 @@ fn a_decode_side_has_a_whole_deadline_behind_its_prefills_end() {
     assert_eq!(booked(&store, &[p, d]), [0, 1]);
 }
 
-/// A pair whose request's encode was said to be out stands at its dispatch
-/// deadline while its prefill waits, whatever its decode's state: with the
-/// decode issued beside the prefill, and with the decode chosen. It stands
-/// at a later issue and at the store's own sweep, a minute behind the word
-/// and ten: no end is told of it, and each side keeps its count. A pair
-/// that says no such word ends at its deadline, as it did. The prefill's
-/// dispatch finds its lease booked however long the encode ran, and a
-/// decode issued with it then stands behind it as behind any prefill.
+/// While prefill waits, a reported encode defers expiry regardless of the decode's state.
 #[test]
 fn the_dispatch_deadline_ends_no_pair_whose_requests_encode_is_out() {
     let store = hosted(MemoryStore::new());
@@ -983,9 +889,7 @@ fn the_dispatch_deadline_ends_no_pair_whose_requests_encode_is_out() {
     let leases: &MemoryStore = &store;
     let (gateway, now) = (GatewayId(1), Instant::now());
     leases.set_term(1);
-    // The first pair's decode is issued beside its prefill, and the
-    // second's stands chosen: each says its encode out. The third pair
-    // says nothing. Each has a second to its dispatch.
+    // Pair 3 has the same one-second deadline but no encode dispatch.
     issue_pair(leases, pair(1, p, &[d], now)).expect("the key is free");
     let (mut second, decode) = chosen_pair(2, p, &[d], now);
     second.dispatch_deadline = now + Duration::from_secs(1);
@@ -994,15 +898,11 @@ fn the_dispatch_deadline_ends_no_pair_whose_requests_encode_is_out() {
     for id in [1, 2] {
         assert!(leases.dispatched(gateway, LeaseId(id), on(Side::Encode, 0), now));
     }
-    // The word moves no side and no count.
     let waiting = Some((LeaseState::ISSUED, LeaseState::ISSUED));
     let chosen = Some((LeaseState::ISSUED, LeaseState::Chosen));
     assert_eq!((sides(&store, 1), sides(&store, 2)), (waiting, chosen));
     assert_eq!(booked(&store, &[p, d]), [3, 2]);
 
-    // An issue past the deadline ends the pair that said nothing, and no
-    // other: the two that wait behind their encode stand, with their
-    // counts, a span behind that pass.
     let later = now + Duration::from_secs(2);
     store.tell_through(heard);
     drop(told_sides());
@@ -1023,9 +923,6 @@ fn the_dispatch_deadline_ends_no_pair_whose_requests_encode_is_out() {
     };
     let next = Some(later + DISPATCH_TTL);
     assert_eq!((deadline(1), deadline(2)), (next, next));
-    // The store's own sweep asks both at that deadline and holds them too:
-    // it ends the single's lease alone. So it does a minute behind the
-    // word, and ten.
     let swept = leases.expire(later + DISPATCH_TTL);
     let ended: Vec<_> = swept.iter().map(|found| found.record.target).collect();
     assert_eq!(ended, [p], "the single's lease, issued at the first pass");
@@ -1038,10 +935,7 @@ fn the_dispatch_deadline_ends_no_pair_whose_requests_encode_is_out() {
     }
     assert_eq!(booked(&store, &[p, d]), [2, 1]);
 
-    // Each pair is sent ten minutes behind its issue: the prefill's
-    // dispatch finds its lease booked. The first pair's decode, issued
-    // beside its prefill, stands behind it as behind any dispatched
-    // prefill, and the second's stands chosen under no deadline.
+    // After prefill dispatch, only the decode issued alongside it has a deadline.
     let sent = now + Duration::from_secs(601);
     for id in [1, 2] {
         assert!(leases.dispatched(gateway, LeaseId(id), on(Side::Prefill, 0), sent));
@@ -1053,15 +947,7 @@ fn the_dispatch_deadline_ends_no_pair_whose_requests_encode_is_out() {
     assert_eq!(booked(&store, &[p, d]), [2, 1]);
 }
 
-/// The hold of a pair whose encode is out ends with the pair's own words
-/// and no other. A release takes the lease off the file with both counts,
-/// as it takes any pair that waits, and so does the end of its gateway.
-/// The word said behind the prefill's dispatch holds nothing: a decode
-/// issued with that prefill has its one deadline behind the prefill's end
-/// and is then released, as it was. So it is in the order a client says
-/// the words in: the word, then the prefill's dispatch and its end. The
-/// word holds no decode behind the prefill's dispatch. A single's lease
-/// reads no side, so the word dispatches it, as it did.
+/// Encode cannot hold a decode issued with prefill once prefill dispatches, in either frame order.
 #[test]
 fn the_hold_of_a_pair_whose_encode_is_out_ends_with_the_pairs_own_words() {
     let store = hosted(MemoryStore::new());
@@ -1087,7 +973,6 @@ fn the_hold_of_a_pair_whose_encode_is_out_ends_with_the_pairs_own_words() {
     assert_eq!(booked(&store, &[p, d]), [0, 0]);
     assert!(leases.expire(later + DISPATCH_TTL).is_empty());
 
-    // Behind the prefill's dispatch the word holds nothing.
     let again = later + Duration::from_secs(60);
     issue_pair(leases, pair(3, p, &[d], again)).expect("the key is free");
     assert!(leases.dispatched(gateway, LeaseId(3), on(Side::Prefill, 0), again));
@@ -1100,11 +985,7 @@ fn the_hold_of_a_pair_whose_encode_is_out_ends_with_the_pairs_own_words() {
     assert_eq!(leases.get(gateway, LeaseId(3)), None);
     assert_eq!(booked(&store, &[p, d]), [0, 0]);
 
-    // The order a client says them in, to the lease's end: the word
-    // while the prefill waits, then the prefill's dispatch and its end.
-    // The decode issued beside it is never sent. The deadline the hold
-    // wrote last stands first; the pass that finds it due gives the
-    // decode its one whole deadline, and the word holds it no longer.
+    // In client order, the last deadline renewed during encode comes due before decode's own TTL.
     let ordered = again + Duration::from_secs(60);
     issue_pair(leases, pair(5, p, &[d], ordered)).expect("the key is free");
     assert!(leases.dispatched(gateway, LeaseId(5), on(Side::Encode, 0), ordered));
@@ -1128,16 +1009,7 @@ fn the_hold_of_a_pair_whose_encode_is_out_ends_with_the_pairs_own_words() {
     assert_eq!(filed, Some(LeaseState::Dispatched { at: again }));
 }
 
-/// The pair a decode call reads ahead of its decision is the lease's own:
-/// its prefill's worker, then the worker and the rank of the decode its
-/// first decision chose for the target the prefill's dispatch took, the
-/// pick's first or the one that dispatch named. A side a call issued and a
-/// take-back put back names the first decision's decode again. The read is
-/// refused under the name its issue is refused under, it gives the file's
-/// turn back with its answer, and it moves nothing.
-///
-/// Last in the answer comes the instant the record's own lease states it
-/// was issued at.
+/// With no frames queued, `held_pair` runs the issue check and releases the turn without changes.
 #[cfg(feature = "controller")]
 #[test]
 fn the_held_pair_names_the_prefill_and_the_decode_of_the_target_its_dispatch_took() {
@@ -1148,8 +1020,7 @@ fn the_held_pair_names_the_prefill_and_the_decode_of_the_target_its_dispatch_too
     let [p, d0, d1, d2] = keys.map(|key| ready(&store, key));
     let (gateway, now) = (GatewayId(1), Instant::now());
     store.set_term(1);
-    // A pick of three targets on the one prefill, each decode at a rank of
-    // its own: the pair filed with its decode side chosen where `later`.
+    // Distinct ranks identify which original decode the prefill dispatch selected.
     let filed = |id: u64, later: bool| {
         let (mut record, mut decode) = pair(id, p, &[d0, d1, d2], now);
         let mut targets = Targets::new();
@@ -1192,22 +1063,16 @@ fn the_held_pair_names_the_prefill_and_the_decode_of_the_target_its_dispatch_too
         assert_eq!(file(), before, "the read moves nothing");
         held.map(|held| (held.prefill, held.decode, held.issued_micros))
     };
-    // No prefill was sent yet.
     assert_eq!(held(gateway, 1), Err(PrefillNotHeld));
-    // The prefill's dispatch names the pick's first target, then another.
     assert!(store.dispatched(gateway, LeaseId(1), on(Side::Prefill, 0), now));
     assert!(store.dispatched(gateway, LeaseId(2), on(Side::Prefill, 2), now));
     assert!(store.dispatched(gateway, LeaseId(4), on(Side::Prefill, 0), now));
     assert_eq!(held(gateway, 1), Ok((p, Some((d0, 2)), 1_000)));
     assert_eq!(held(gateway, 2), Ok((p, Some((d2, 5)), 2_000)));
-    // Each refusal by its name: another gateway's id, a prefill not sent,
-    // a pair filed whole and a single's lease.
     assert_eq!(held(GatewayId(2), 1), Err(NoLease));
     assert_eq!(held(gateway, 3), Err(PrefillNotHeld));
     assert_eq!(held(gateway, 4), Err(NotChosen));
     assert_eq!(held(gateway, 5), Err(NotChosen));
-    // A call issues the side on another decode: the side stands, and the
-    // read is refused as the next issue is.
     let moved = DecodeSide {
         picked: PickRecord::default(),
         ..decode_side(d1)
@@ -1218,23 +1083,12 @@ fn the_held_pair_names_the_prefill_and_the_decode_of_the_target_its_dispatch_too
         store.issue_decode(gateway, LeaseId(2), moved, now),
         Err(DecodeStands)
     );
-    // Taken back, the side names the first decision's decode again, at the
-    // target the prefill's dispatch took.
+    // Taking the call back restores the original decode and rank at the dispatched index.
     assert!(store.take_back_decode(gateway, LeaseId(2), ReleaseReason::Abandoned));
     assert_eq!(held(gateway, 2), Ok((p, Some((d2, 5)), 2_000)));
 }
 
-/// Last in the pair a decode call reads comes whether the binding's canary
-/// decided the pair, as the door of the pair's decision filed it: a pair
-/// its canary took says so, and one it left says none. The word is the
-/// first decision's and stands for the lease's life. A call that issues
-/// the side on another decode leaves it, and so does the take-back that
-/// puts the side back: the call behind it follows the pair as the first
-/// did. A pair filed whole, by a door that holds no decision, says none.
-///
-/// Behind it comes that decision's word of its prefill's row, which the
-/// door filed with the canary's and the file keeps as it keeps that one:
-/// through the issue and its take-back, and `0` for a pair filed whole.
+/// The first decision sets the canary flag and prefill row. Without one they use `(false, 0)`.
 #[cfg(feature = "controller")]
 #[test]
 fn the_held_pair_says_its_decisions_word_of_the_canary_through_an_issue_and_its_take_back() {
@@ -1243,7 +1097,6 @@ fn the_held_pair_says_its_decisions_word_of_the_canary_through_an_issue_and_its_
     let [p, d0, d1] = keys.map(|key| ready(&store, key));
     let (gateway, now) = (GatewayId(1), Instant::now());
     store.set_term(1);
-    // Two pairs of a decision, the first its canary's, and one filed whole.
     let decided = |said: (bool, u64)| {
         let (record, decode) = chosen_pair(0, p, &[d0, d1], now);
         let lease = store.issue_decided_pair(record, decode, said, |_| ());
@@ -1262,7 +1115,6 @@ fn the_held_pair_says_its_decisions_word_of_the_canary_through_an_issue_and_its_
         [says(taken), says(left), says(whole)],
         [Ok((true, 7)), Ok((false, 9)), Ok((false, 0))]
     );
-    // A call issues the canary's pair on another decode, and is taken back.
     let moved = DecodeSide {
         picked: PickRecord::default(),
         ..decode_side(d1)
@@ -1273,12 +1125,7 @@ fn the_held_pair_says_its_decisions_word_of_the_canary_through_an_issue_and_its_
     assert_eq!(says(taken), Ok((true, 7)));
 }
 
-/// The test a decode call's issuer runs again where its pick is no member
-/// of the store is an issue's own, with nothing issued: refused under the
-/// name an issue is refused under, and `None` where the lease takes a
-/// decode. Its call takes the turn of the lease's file and applies what
-/// waits there first: a release handed ahead of the call, while the thread
-/// works at the file, has ended the lease by the read.
+/// For a pick outside the store, check without issuing. `None` means the lease accepts a decode.
 #[cfg(feature = "controller")]
 #[test]
 fn a_decodes_refusal_is_read_behind_what_was_handed_at_its_leases_file() {
@@ -1294,8 +1141,7 @@ fn a_decodes_refusal_is_read_behind_what_was_handed_at_its_leases_file() {
     assert_eq!(store.decode_refused(gateway, id), None);
     let decode = sides(&store, 1).map(|(_, decode)| decode);
     assert_eq!(decode, Some(LeaseState::Chosen), "the read issued nothing");
-    // A release of the whole lease, handed while this thread works at the
-    // file: it waits in the ring, and the prefill's booking stands.
+    // The read must apply this queued release under the lease file's turn before checking.
     let hand = Hand::new(gateway);
     let at_work = store.at_work();
     store.hand(&hand, id, GONE);
@@ -1305,9 +1151,7 @@ fn a_decodes_refusal_is_read_behind_what_was_handed_at_its_leases_file() {
     drop(at_work);
 }
 
-/// That test is read at the file the lease's id names, whichever file the
-/// calling thread acts at: a pair on the second file of two takes a decode
-/// there, where the first file holds no lease under its id.
+/// The refusal check follows the lease ID even when the caller acts at another file.
 #[cfg(feature = "controller")]
 #[test]
 fn a_decodes_refusal_is_read_at_the_file_its_leases_id_names() {
@@ -1315,8 +1159,6 @@ fn a_decodes_refusal_is_read_at_the_file_its_leases_id_names() {
     let (p, d) = (ready(&store, "http://p:1"), ready(&store, "http://d:1"));
     let (gateway, now) = (GatewayId(1), Instant::now());
     store.set_term(1);
-    // An id of an older term in block one names the second file: the id
-    // states term 0, and the store leads term 1.
     let id = LeaseId(1 << 20 | 2);
     assert_eq!(store.file_of(id), 1);
     issue_pair(&store, chosen_pair(id.0, p, &[d], now)).expect("the key is free");
@@ -1324,14 +1166,7 @@ fn a_decodes_refusal_is_read_at_the_file_its_leases_id_names() {
     assert_eq!(store.decode_refused(gateway, id), None);
 }
 
-/// An undo takes back its own issue of a decode side and no other. Where a
-/// take-back ended that issue, and where a later call issued the side
-/// since, the first issue's undo moves nothing and frees nothing: the place
-/// counts the side's issues, and an undo names its own. The undo of the
-/// issue that stands puts the side back as that issue found it and frees
-/// its booking. Behind the prefill's end it takes the lease off the file:
-/// the side would stand chosen beside a prefill that ended, and no later
-/// event ends a side that is not live.
+/// The place counts decode issues so a stale undo cannot free a later booking.
 #[cfg(feature = "controller")]
 #[test]
 fn an_undo_takes_back_its_own_issue_of_a_decode_side_and_no_other() {
@@ -1347,7 +1182,6 @@ fn an_undo_takes_back_its_own_issue_of_a_decode_side_and_no_other() {
     };
     let chosen = file();
     assert_eq!(chosen.1, [1, 0, 0]);
-    // One call's issue of the side on the second decode.
     let call = || {
         let issued = store.issue_decided_decode(gateway, id, decode_side(d1), now, |_| ());
         issued.expect("the prefill holds the chosen side").1
@@ -1373,7 +1207,7 @@ fn an_undo_takes_back_its_own_issue_of_a_decode_side_and_no_other() {
     assert!(!undo(second), "undone once");
     let told: Vec<_> = told_sides().into_iter().map(|(_, said)| said).collect();
     assert_eq!(told, [Said::Released(Some(Side::Decode), late)]);
-    // Behind the prefill's end.
+    // Undoing the current issue after prefill ends removes the pair or the choice would linger.
     let third = call();
     let gone = ReleaseReason::ClientGone;
     assert!(store.released(gateway, id, Some(Side::Prefill), gone));

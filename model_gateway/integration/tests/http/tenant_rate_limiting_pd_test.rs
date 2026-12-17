@@ -1,10 +1,6 @@
-//! Integration tests for tenant rate limiting on the disaggregated HTTP
-//! router (`routers/http/pd_router.rs`'s `execute_dual_dispatch`), against
-//! a prefill and a decode mock HTTP worker. The router reserves once per
-//! logical request before its first dispatch and resolves the reservation
-//! once on the answer its dispatch paths converge on, the way the regular
-//! HTTP router's typed route does (`tenant_rate_limiting_http_test.rs`,
-//! whose worker, limiter and request helpers these tests share).
+//! For requests subject to tenant limits, `execute_dual_dispatch` follows the regular HTTP rules
+//! in `tenant_rate_limiting_http_test`. Both sides share the reservation across attempts.
+//! The final answer resolves it once. Buffered successes settle readable decode usage.
 
 #![expect(
     clippy::unwrap_used,
@@ -48,8 +44,7 @@ fn port_of(url: &str) -> u16 {
     url.rsplit(':').next().unwrap().parse().unwrap()
 }
 
-/// The disaggregated router over a prefill and a decode mock worker, routing
-/// at random (see [`limited_pair_context_with_policy`]).
+/// Uses random routing on both sides by default.
 async fn pd_router(
     limiter: Limiter,
     prefill: &MockWorker,
@@ -59,7 +54,6 @@ async fn pd_router(
     pd_router_with_policy(limiter, prefill, decode, retries, PolicyConfig::Random).await
 }
 
-/// [`pd_router`] routing by `policy`.
 async fn pd_router_with_policy(
     limiter: Limiter,
     prefill: &MockWorker,
@@ -94,20 +88,12 @@ async fn pd_router_with_policy(
     (PDRouter::new(&ctx).await.unwrap(), dir)
 }
 
-/// A refusal as the client reads it: its status, every header, its bytes.
 pub(super) async fn refusal(response: Response) -> (StatusCode, HeaderMap, Vec<u8>) {
     let (parts, body) = response.into_parts();
     let bytes = to_bytes(body, 1 << 20).await.unwrap();
     (parts.status, parts.headers, bytes.to_vec())
 }
 
-// ---------------------------------------------------------------------------
-// Admission.
-// ---------------------------------------------------------------------------
-
-/// A denial the tenant can wait out carries `Retry-After`, and reaches
-/// neither side. The first request reserves 3 of 6 and settles the decode
-/// side's 1 + 4, leaving 1, short of the second request's 3.
 #[tokio::test]
 async fn a_denial_the_tenant_can_wait_out_carries_retry_after() {
     let (prefill, decode) = (mock_worker().await, mock_worker().await);
@@ -131,8 +117,6 @@ async fn a_denial_the_tenant_can_wait_out_carries_retry_after() {
     );
 }
 
-/// A request whose estimate exceeds the tenant's whole budget is denied
-/// without `Retry-After`, whichever path dispatch takes.
 #[tokio::test]
 async fn an_impossible_request_is_denied_without_retry_after() {
     for retries in [false, true] {
@@ -157,9 +141,7 @@ async fn an_impossible_request_is_denied_without_retry_after() {
     }
 }
 
-/// The disaggregated router's refusal is the regular router's, byte for
-/// byte: the same status, headers and body for the same tenant in the same
-/// state.
+/// For the same tenant in the same state, status, headers and body bytes must match.
 #[tokio::test]
 async fn the_refusal_is_the_regular_routers_answer() {
     let worker = mock_worker().await;
@@ -184,9 +166,7 @@ async fn the_refusal_is_the_regular_routers_answer() {
     assert_eq!(refused, expected);
 }
 
-/// The estimate reads the whole request, whatever the routing policy reads:
-/// a text-reading policy routes a completions batch on its first prompt
-/// alone, and the tenant is charged for every prompt.
+/// This policy routes the completions batch on its first prompt alone. Both count for admission.
 #[tokio::test]
 async fn a_completions_batch_reserves_every_prompt_under_a_text_reading_policy() {
     let (prefill, decode) = (mock_worker().await, mock_worker().await);
@@ -211,13 +191,6 @@ async fn a_completions_batch_reserves_every_prompt_under_a_text_reading_policy()
     assert_eq!(backend.estimates(), vec![6]);
 }
 
-// ---------------------------------------------------------------------------
-// Settlement.
-// ---------------------------------------------------------------------------
-
-/// A buffered success settles the counts the decode side's body reports,
-/// once, over the request's one reservation of its estimate; the client
-/// receives the decode side's body unchanged. On both dispatch paths.
 #[tokio::test]
 async fn a_buffered_success_settles_the_usage_its_body_reports() {
     for retries in [false, true] {
@@ -254,9 +227,7 @@ async fn a_buffered_success_settles_the_usage_its_body_reports() {
     }
 }
 
-/// A streamed answer is relayed as the decode side sent it and never
-/// parsed: it settles nothing, and its reservation resolves when the body
-/// drops, keeping its estimate.
+/// The router relays decode SSE unparsed and keeps the estimate when the body drops.
 #[tokio::test]
 async fn a_streamed_answer_resolves_when_its_body_drops() {
     for endpoint in ENDPOINTS {
@@ -291,13 +262,6 @@ async fn a_streamed_answer_resolves_when_its_body_drops() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Retries and failures.
-// ---------------------------------------------------------------------------
-
-/// A request the router retries past a side's refusal reserves once,
-/// before its first attempt, and its final answer settles that one
-/// reservation.
 #[tokio::test]
 async fn a_retried_request_reserves_once_and_settles_its_final_answer() {
     let (prefill, decode) = (mock_worker().await, mock_worker().await);
@@ -316,8 +280,6 @@ async fn a_retried_request_reserves_once_and_settles_its_final_answer() {
     assert_eq!((backend.closes(), backend.abandons()), (0, 0));
 }
 
-/// A request whose every attempt fails closes its one reservation at the
-/// estimate, on both dispatch paths.
 #[tokio::test]
 async fn a_failed_request_closes_its_reservation_at_the_estimate() {
     for retries in [false, true] {
@@ -353,12 +315,6 @@ async fn a_failed_request_closes_its_reservation_at_the_estimate() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Scope.
-// ---------------------------------------------------------------------------
-
-/// Without a tenant policy every request is served as before, streamed or
-/// not.
 #[tokio::test]
 async fn without_a_tenant_policy_requests_are_served_as_before() {
     let (prefill, decode) = (mock_worker().await, mock_worker().await);

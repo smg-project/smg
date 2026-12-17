@@ -49,7 +49,17 @@ fn a_joined_sides_pick_names_no_best_row_and_its_shed_names_them() {
         // The run writes the room it is lent, whatever the room held.
         let mut decision = undecided();
         if joined {
-            run_profile_joined(profile, 0, &facts, &said, set, &cx, &mut buf, &mut decision);
+            run_profile_joined(
+                profile,
+                0,
+                &facts,
+                &said,
+                set,
+                &cx,
+                &mut buf,
+                false,
+                &mut decision,
+            );
         } else {
             run_profile(profile, 0, &facts, &said, set, &cx, &mut buf, &mut decision);
         }
@@ -132,6 +142,7 @@ fn a_joined_sides_pick_under_the_fronts_word_names_no_best_row_either() {
                 set,
                 &cx,
                 &mut buf,
+                false,
                 &mut decision,
             );
         } else {
@@ -143,6 +154,7 @@ fn a_joined_sides_pick_under_the_fronts_word_names_no_best_row_either() {
                 set,
                 &cx,
                 &mut buf,
+                false,
                 &mut decision,
             );
         }

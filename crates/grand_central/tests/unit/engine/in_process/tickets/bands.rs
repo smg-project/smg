@@ -103,6 +103,7 @@ fn a_band_at_its_own_cap_is_refused_while_another_band_takes_a_ticket() {
         Admitted::Full {
             retry_after_secs: 4,
             band_alone: true,
+            returned: false,
         }
     );
 
@@ -112,6 +113,7 @@ fn a_band_at_its_own_cap_is_refused_while_another_band_takes_a_ticket() {
     let admissions = Admitted::Full {
         retry_after_secs: 2,
         band_alone: false,
+        returned: false,
     };
     assert_eq!(over, admissions, "the admission's three");
     assert_eq!(stands(&tickets, first), None, "no ticket was put out");
@@ -365,7 +367,15 @@ fn a_lower_band_waits_at_its_bands_ceiling_while_the_reserve_takes_a_higher_band
     };
     let spec = Spec::default().with(ADMISSION, MODEL, pool);
     let (tickets, now) = (Tickets::default(), Instant::now());
-    let books = |admitted: Admitted| matches!(admitted, Admitted::Arrived { booked: Some(_) });
+    let books = |admitted: Admitted| {
+        matches!(
+            admitted,
+            Admitted::Arrived {
+                booked: Some(_),
+                ..
+            }
+        )
+    };
     // The bands under the entry fill half the room, and no more.
     assert!(books(tickets.admit(
         &asked(-100, 1),

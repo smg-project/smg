@@ -1706,6 +1706,7 @@ impl sg::sglang_scheduler_server::SglangScheduler for EncoderService {
                 ..Default::default()
             }),
             loads: vec![load],
+            dp_rank_count_verified: true,
             ..Default::default()
         }))
     }

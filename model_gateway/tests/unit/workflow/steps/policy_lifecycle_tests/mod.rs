@@ -562,6 +562,7 @@ async fn dial_pooled_encode_connection(
     use std::time::Duration;
 
     use smg_grpc_client::tokenspeed_encoder::tokenspeed_encoder_proto::EncodeRequest;
+    use smg_worker::worker::EngineDial;
 
     use crate::routers::{
         common::placement::CountAtSend, grpc::backend_client::send_tokenspeed_encode_rpc,
@@ -570,7 +571,8 @@ async fn dial_pooled_encode_connection(
     let send = tokio::time::timeout(
         Duration::from_millis(200),
         send_tokenspeed_encode_rpc(
-            url.to_string(),
+            url,
+            EngineDial::default(),
             EncodeRequest::default(),
             CountAtSend::default(),
         ),
@@ -581,6 +583,16 @@ async fn dial_pooled_encode_connection(
         .expect("the client dials inside its bound")
         .expect("the dialled connection");
     pooled
+}
+
+fn ranked_encoder(url: &str) -> Arc<dyn Worker> {
+    Arc::new(
+        BasicWorkerBuilder::new(url)
+            .model(ModelCard::new("vision"))
+            .connection_mode(ConnectionMode::Grpc)
+            .dp_config(1, 2)
+            .build(),
+    )
 }
 
 #[tokio::test]
@@ -594,7 +606,7 @@ async fn a_removal_closes_the_encode_connection_pooled_to_its_worker() {
         .expect("a loopback listener");
     let url = format!("grpc://{}", listener.local_addr().expect("its address"));
     let app_context = app_context();
-    let encoder = worker(&url, "vision");
+    let encoder = ranked_encoder(&url);
     register(&app_context, Arc::clone(&encoder), "random").await;
     let mut pooled = dial_pooled_encode_connection(&listener, &url).await;
     // Open before the removal (past the client preface), so the close below
@@ -689,15 +701,16 @@ async fn a_mesh_removal_closes_the_pooled_encode_connection(tokenizer_autoload_o
         .build_unchecked();
     let app_context = app_context_for_tests(config, Arc::new(WorkerRegistry::new()));
     spawn_worker_event_reactions(&app_context);
+    let encoder = ranked_encoder(&url);
     app_context
         .worker_registry
         .on_remote_worker_state(&RemoteWorkerState {
             worker_id: "peer-encoder".to_string(),
             model_id: "vision".to_string(),
-            url: url.clone(),
+            url: encoder.url().to_owned(),
             health: true,
             version: 1,
-            spec: vec![],
+            spec: serde_json::to_vec(&encoder.metadata().spec).expect("the ranked worker"),
         });
     let mut pooled = dial_pooled_encode_connection(&listener, &url).await;
     let mut preface = Vec::new();

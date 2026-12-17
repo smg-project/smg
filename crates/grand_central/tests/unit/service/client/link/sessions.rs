@@ -1,11 +1,9 @@
-//! The link's sessions: one that fails to open, one whose stream is gone, and
-//! the next one's turn.
+//! The link keeps waiting reports in order across failed opens and resets after welcome.
+//! With no count, an ended session's reader may wait a grace period for the next welcome.
 
 use super::*;
 
-/// A session whose open fails, or whose dial is dropped, takes no
-/// report with it and holds no wait: the line stands for the session
-/// after.
+/// Dropping a dial after it reaches a leader but before welcome must unblock `closed`.
 #[tokio::test]
 async fn a_session_that_fails_to_open_takes_no_report_from_the_line() {
     let mut peer = Peer::patient(1);
@@ -14,7 +12,6 @@ async fn a_session_that_fails_to_open_takes_no_report_from_the_line() {
     peer.end_session().await;
     link.queue_frame(gone(7));
 
-    // The dial reached a leader, and it is dropped ahead of a welcome.
     let failed = seated(&link);
     assert!(!link.stands());
     assert!(poll(pin!(link.closed())).is_pending());
@@ -32,11 +29,7 @@ async fn a_session_that_fails_to_open_takes_no_report_from_the_line() {
     assert_eq!(link.frames_dropped(), 0);
 }
 
-/// A session can start with its frame stream gone: the call was reset
-/// behind its welcome. Its queue refuses the waiting reports, and they
-/// keep their place in the line for the session after. Its readers end
-/// where that session is welcomed: the link holds no count, and the reader
-/// of an ended session stays a grace period for no welcome that came.
+/// A reset after welcome can leave the report queue without a reader at startup.
 #[tokio::test]
 async fn a_session_whose_stream_is_gone_at_its_start_leaves_the_line_standing() {
     let mut peer = Peer::patient(1);
@@ -46,7 +39,6 @@ async fn a_session_whose_stream_is_gone_at_its_start_leaves_the_line_standing() 
     link.queue_frame(gone(7));
     link.queue_frame(gone(3));
 
-    // The welcome comes for a session whose report queue has no reader.
     let seat = seated(&link);
     let (controller, session) = mpsc::unbounded_channel();
     let (decide, decisions) = mpsc::unbounded_channel();
@@ -62,7 +54,6 @@ async fn a_session_whose_stream_is_gone_at_its_start_leaves_the_line_standing() 
         .expect("the seated session starts");
     drop(seat);
     assert!(link.stands());
-    // A report made on that session waits behind them.
     link.queue_frame(gone(9));
 
     drop(peer.redial(1));
@@ -76,9 +67,7 @@ async fn a_session_whose_stream_is_gone_at_its_start_leaves_the_line_standing() 
     assert_eq!(link.frames_dropped(), 0);
 }
 
-/// A redial over a session that stands lets it go, as the controller
-/// does at the next hello: its waiters end, and its streams send no
-/// more.
+/// Seating the new session retires the old one, as the controller does at the next hello.
 #[tokio::test]
 async fn a_session_that_stands_is_let_go_by_the_next_one() {
     let mut peer = Peer::patient(1);
@@ -97,8 +86,7 @@ async fn a_session_that_stands_is_let_go_by_the_next_one() {
         Err(DecisionUnavailable::Ended)
     ));
     assert!(link.stands() && link.ended().is_none());
-    // The ask and the report sat in the first session's queues: its
-    // streams end ahead of them.
+    // The old streams end without sending their queued request and report.
     assert_eq!(within(first.reports.next()).await, None);
     assert_eq!(within(first.requests.next()).await, None);
     Peer::readers_end(first.readers).await;
@@ -107,8 +95,7 @@ async fn a_session_that_stands_is_let_go_by_the_next_one() {
     let said = within(peer.reports.next()).await.expect("a report");
     assert_eq!((said.seq, said.frame), (2, Some(gone(9))));
 
-    // Until the next welcome the link says why the session ended, and
-    // its floor does not fall to the dialed leader's.
+    // Redial stays visible as the cause until welcome. The dialed leader cannot lower the floor.
     let next = seated(&link);
     assert!(matches!(link.ended().as_deref(), Some(Error::Redialed)));
     assert_eq!(link.term_floor(), WELCOME_TERM);
@@ -116,10 +103,7 @@ async fn a_session_that_stands_is_let_go_by_the_next_one() {
     assert!(!link.stands());
 }
 
-/// An asker and a reader of a session can outlast it. What they do
-/// then reaches nothing of the session after: not an ask under the
-/// same id, not its credit, not its floor, not its end. That ask says
-/// one thing of the session before it: it is sent again.
+/// An unanswered ID can carry `again`. Old readers and askers cannot affect the next session.
 #[tokio::test]
 async fn what_an_ended_session_left_behind_reaches_nothing_of_the_next() {
     let mut peer = Peer::patient(1);
@@ -134,7 +118,6 @@ async fn what_an_ended_session_left_behind_reaches_nothing_of_the_next() {
     assert!(poll(asked.as_mut()).is_pending());
     assert_eq!(within(peer.requests.next()).await, Some(again(1)));
 
-    // The first session's asker leaves, and its readers read on.
     drop(stale);
     let late = |answer| DecideAnswer {
         request_id: vec![1],
@@ -165,9 +148,7 @@ async fn what_an_ended_session_left_behind_reaches_nothing_of_the_next() {
     assert_eq!(own.leases[0].id, 8);
 }
 
-/// Two dials at once open their sessions one after the other. A later
-/// dial's hello then leaves after the earlier one's welcome, and the
-/// controller keeps the session the link keeps.
+/// Waiting for the first welcome before the next hello keeps both peers on the same session.
 #[tokio::test(start_paused = true)]
 async fn two_dials_at_once_take_their_turns() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -182,8 +163,7 @@ async fn two_dials_at_once_take_their_turns() {
         link.redial(endpoint.clone(), GATEWAY),
         link.redial(endpoint, GATEWAY)
     );
-    // Each dial waits out its own answer bound: side by side they
-    // would end together.
+    // Concurrent timeouts would cost only one answer interval.
     assert!(matches!(first, Err(Error::NoAnswer { .. })), "{first:?}");
     assert!(matches!(second, Err(Error::NoAnswer { .. })), "{second:?}");
     assert_eq!(started.elapsed(), 2 * ANSWER_WAIT);

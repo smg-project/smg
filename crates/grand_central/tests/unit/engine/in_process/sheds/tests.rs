@@ -1,8 +1,5 @@
-//! The cases of the sheds the engine counts: the table's own rows, and what
-//! the doors of a gateway's own process count on the engine's page. The
-//! family's text stands with its writer
-//! (tests/unit/engine/framework/series), a controller's count with its
-//! service, and the count of a host's own ticket with that ticket's cases.
+//! Local placement counts the shed it returns, including a refusal of stray encode items.
+//! A whole decision from `decide_at` counts its shed on handoff to the host.
 
 use std::{sync::Arc, thread, time::Instant};
 
@@ -25,7 +22,6 @@ use crate::{
     stages::registry::StageRegistry,
 };
 
-/// What `sheds` tells: each count above zero, in the table's order.
 fn told(sheds: &Sheds) -> Vec<(ShedReason, &'static str, u64)> {
     let mut rows = Vec::new();
     sheds.told(|reason, name, count| rows.push((reason, name, count)));
@@ -37,9 +33,7 @@ fn named(name: String) -> &'static str {
     Box::leak(name.into_boxed_str())
 }
 
-/// A shed counts under its reason and its name. The table tells the names
-/// in the order their first shed came, a name's counts in the reasons'
-/// order, and no count of zero.
+/// Show nonzero counts by name in first-shed order (`other` last), then by reason within each name.
 #[test]
 fn a_shed_counts_under_its_reason_and_its_name() {
     let sheds = Sheds::new();
@@ -58,7 +52,6 @@ fn a_shed_counts_under_its_reason_and_its_name() {
     );
 }
 
-/// A name is read by its text: two addresses of one name hold one row.
 #[test]
 fn one_name_holds_one_row_whatever_its_address() {
     let sheds = Sheds::new();
@@ -67,8 +60,6 @@ fn one_name_holds_one_row_whatever_its_address() {
     assert_eq!(told(&sheds), [(ShedReason::NoEndpoints, "healthy", 2)]);
 }
 
-/// The table keeps 64 names. A shed under a later name counts as `other`,
-/// whatever its name, and a name the table keeps counts on in its own row.
 #[test]
 fn a_name_behind_the_sixty_fourth_counts_as_other() {
     let sheds = Sheds::new();
@@ -87,8 +78,7 @@ fn a_name_behind_the_sixty_fourth_counts_as_other() {
     assert_eq!(rows[NAMES], (ShedReason::Saturated, OTHER, 6));
 }
 
-/// A stage that bears the name `other` counts in the last row, and takes
-/// none of the 64 places: the page holds one row of that name.
+/// A literal `other` shares the overflow row without using a name slot.
 #[test]
 fn a_stage_named_other_counts_in_the_last_row() {
     let sheds = Sheds::new();
@@ -101,8 +91,6 @@ fn a_stage_named_other_counts_in_the_last_row() {
     assert_eq!(rows[NAMES], (ShedReason::FlowLimit, OTHER, 2));
 }
 
-/// Threads that count the first sheds of two names at once share each
-/// name's row: no count is lost and no name holds two rows.
 #[test]
 fn threads_that_count_a_new_name_at_once_share_its_row() {
     let sheds = Sheds::new();
@@ -127,10 +115,6 @@ fn threads_that_count_a_new_name_at_once_share_its_row() {
     );
 }
 
-/// A shed taken back counts one less under its reason and its name, and the
-/// name is read by its text. A take-back at zero stays at zero: under
-/// another reason of the name, and under a name the table never counted,
-/// which takes no place among the names.
 #[test]
 fn a_shed_taken_back_counts_one_less() {
     let sheds = Sheds::new();
@@ -141,8 +125,7 @@ fn a_shed_taken_back_counts_one_less() {
     sheds.take_back(ShedReason::NoEndpoints, "has-capacity");
     assert_eq!(told(&sheds), [(ShedReason::NoEndpoints, "healthy", 1)]);
 
-    // The name that was taken back at zero took no place: a name counted
-    // behind it is told ahead of it.
+    // Taking back an unseen name must not reserve its place in the order.
     sheds.count(ShedReason::Deadline, "later");
     sheds.count(ShedReason::NoEndpoints, "has-capacity");
     assert_eq!(
@@ -155,9 +138,7 @@ fn a_shed_taken_back_counts_one_less() {
     );
 }
 
-/// A take-back at zero stays at zero, and leaves nothing owed: the name's
-/// next shed counts one. A table whose every shed was taken back tells no
-/// row.
+/// An extra take-back leaves no debt against the next shed.
 #[test]
 fn a_take_back_at_zero_stays_at_zero() {
     let sheds = Sheds::new();
@@ -169,8 +150,6 @@ fn a_take_back_at_zero_stays_at_zero() {
     assert_eq!(told(&sheds), [(ShedReason::Deadline, "healthy", 1)]);
 }
 
-/// A shed under a name behind the sixty-fourth counted as `other`, and is
-/// taken back there. So is one of a stage that bears that very name.
 #[test]
 fn a_shed_counted_as_other_is_taken_back_there() {
     let sheds = Sheds::new();
@@ -188,10 +167,7 @@ fn a_shed_counted_as_other_is_taken_back_there() {
     assert_eq!(rows[NAMES], (ShedReason::Saturated, OTHER, 1));
 }
 
-/// A scrape is told no lower count than a scrape was told before. One that
-/// reads between a shed's count and its take-back is told the shed, and the
-/// scrape behind it is told the same number. The name's next shed is that
-/// number too, and the one behind it counts on.
+/// A scrape before a take-back sets a floor until the actual count catches up.
 #[test]
 fn a_scrape_behind_a_take_back_is_told_no_lower_count() {
     let sheds = Sheds::new();
@@ -207,7 +183,6 @@ fn a_scrape_behind_a_take_back_is_told_no_lower_count() {
     assert_eq!(told(&sheds), healthy(3));
 }
 
-/// The engine of the stock round-robin document, as its host holds it.
 fn engine() -> &'static InProcess {
     let document = PolicySpec::preset("round_robin").expect("a built-in preset");
     let applied = AppliedSpec::validate_in(&document, &StageRegistry::builtin(), &[]);
@@ -216,39 +191,27 @@ fn engine() -> &'static InProcess {
     )))
 }
 
-/// The page of the series that `engine` keeps, less the hosts' one and the
-/// spec's two, which stand under every document: under the stock document,
-/// the sheds alone.
+/// In these cases only sheds contribute to `render_admissions`.
 fn page(engine: &InProcess) -> String {
     let mut page = String::new();
     engine.render_admissions(&mut page);
     page
 }
 
-/// The two head lines of the family, as a page holds them ahead of its
-/// rows.
 const HEAD: &str = "# HELP smg_policy_sheds_total Sheds answered, by reason and by the stage or \
                     check that stopped the decision.\n# TYPE smg_policy_sheds_total counter\n";
 
-/// The family's row for `reason` under `name`, at `count`.
 fn row(reason: &str, name: &str, count: u64) -> String {
     format!("smg_policy_sheds_total{{reason=\"{reason}\",name=\"{name}\"}} {count}\n")
 }
 
-/// The family's rows on `engine`'s page, each less its line feed: what a
-/// case of another entry reads its count by.
 pub(in crate::engine::in_process) fn rows(engine: &InProcess) -> Vec<String> {
     let family = |row: &&str| row.starts_with("smg_policy_sheds_total{");
     let page = page(engine);
     page.lines().filter(family).map(str::to_owned).collect()
 }
 
-/// A placing call counts the shed it answers, by its reason and its name,
-/// and a request that is placed counts nothing: the page holds no line of
-/// the family until the first shed. The call's own decline of stray items
-/// counts as a decision's shed does. A request that names a profile is
-/// counted once: where the name is empty the call is the plain one, and
-/// where the request's binding takes no name the call decides it itself.
+/// An empty override delegates to `place`. Here a nonempty name leaves the locked binding in force.
 #[test]
 fn a_placing_call_counts_the_shed_it_answers_and_no_placement() {
     let engine = engine();
@@ -296,9 +259,7 @@ fn a_placing_call_counts_the_shed_it_answers_and_no_placement() {
     drop(placed);
 }
 
-/// A host takes back the shed of a placing call that is not its request's
-/// answer, at either door: the host asks once more, and its own call counts
-/// the answer of that ask alone. Any other miss takes nothing back.
+/// On retry the host takes back the discarded shed at either entry. Other misses undo no shed.
 #[test]
 fn a_host_takes_back_a_shed_that_is_not_its_answer() {
     let engine = engine();
@@ -321,7 +282,6 @@ fn a_host_takes_back_a_shed_that_is_not_its_answer() {
     assert_eq!(page(engine), once, "the named shed, and no other miss");
 }
 
-/// A single request stated ahead, over the lists its host hands for it.
 struct Hands<'a>(Request<'a>, WorkerLists<'a>);
 
 impl RequestMaker for Hands<'_> {
@@ -344,8 +304,6 @@ impl LendsLists for Hands<'_> {
     }
 }
 
-/// A whole decision that a host asks for counts its shed where it is
-/// handed over, and a place counts nothing.
 #[test]
 fn a_whole_decision_counts_its_shed_and_a_place_counts_nothing() {
     let engine = engine();

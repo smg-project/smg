@@ -216,10 +216,10 @@ run *inside* the image, so it is not enough for it to be CUDA-capable:
 
 | requirement | needed by |
 | --- | --- |
-| `bash`, `pip`, `pytest` | all four GPU jobs |
-| `python3` | `go-bindings-benchmark` |
-| a usable `docker` client with daemon access | `benchmarks`, `go-bindings-benchmark` |
-| CUDA runtime matching the engine under test | all four |
+| `bash`, `pip`, `pytest` | both GPU jobs |
+| `python3` | the e2e job (`e2e-gpu-job.yml`) |
+| a usable `docker` client with daemon access | `benchmarks` |
+| CUDA runtime matching the engine under test | both |
 
 A slim CUDA base image will fail during setup rather than at test time. Pin the
 image **by digest** (`repo/image@sha256:...`) rather than by tag: the value is
@@ -232,12 +232,18 @@ The `benchmark-*` workflows are gated so a fork does not silently burn its
 runners on them:
 
 ```yaml
-if: github.repository == 'smg-project/smg' || vars.SMG_RUN_BENCHMARKS == 'true'
+github.repository == 'smg-project/smg' || vars.SMG_RUN_BENCHMARKS == 'true'
 ```
 
 They stay off in a fork until you set `SMG_RUN_BENCHMARKS` to `true`. Only
 `benchmark-radix-tree` runs on the self-hosted CPU pool, so it also needs
-`SMG_RUNNER_CPU`; the other four are on `ubuntu-latest` and need nothing else.
+`SMG_RUNNER_CPU`; the others are on `ubuntu-latest` and need nothing else.
+
+They skip a pull request that edits nothing but comments in Rust sources
+(`.github/workflows/_comment-only.yml`), since it builds the program its base
+built. The label `ci:full` runs them all the same, from the next push or reopen:
+the verdict reads the labels its event carried, so a re-run after adding the
+label skips again.
 
 The model benchmarks never start by themselves: no push, pull request, label or
 schedule runs them. In `PR Test (SMG)` (`.github/workflows/pr-test-rust.yml`)

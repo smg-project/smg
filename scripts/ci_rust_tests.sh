@@ -64,7 +64,7 @@ packages_of() {
     case "$1" in
         gateway-unit) echo smg ;;
         gateway-integration) echo smg smg-gateway-tests smg-test-harness ;;
-        bindings)   echo smg-python smg-golang ;;
+        bindings)   echo smg-python ;;
         tokenizer)  echo llm-tokenizer ;;
         multimodal) echo llm-multimodal ;;
         symphony)   echo smg-symphony smg-response-template ;;
@@ -122,7 +122,7 @@ commands_of() {
             # Enabling `test-util` matches the feature set unified above so rustdoc reuses that rlib.
             echo "-p smg --doc --features smg/test-util" ;;
         bindings)
-            echo "-p smg-python -p smg-golang" ;;
+            echo "-p smg-python" ;;
         tokenizer)
             echo "-p llm-tokenizer"
             echo "-p llm-tokenizer --features tokenizers-v1" ;;
@@ -157,7 +157,7 @@ commands_of() {
             # The Grand Central crate's library once more, under `discovery`: no package of the shard asks for
             # that feature, so nothing else would run the cases behind it. The line above stays as it
             # is: it runs the case of a build without the feature.
-            echo "-p smg-grand-central --lib --features smg-grand-central/discovery"
+            echo "-p smg-grand-central --lib --features smg-grand-central/discovery,smg-grand-central/follower"
             # The Grand Central crate's case for a host that builds the `operator` feature alone. The shard's
             # first line turns the controller on, so that case would never run as such a host builds it.
             echo "-p smg-grand-central --no-default-features --features operator --test operator_door"
@@ -250,8 +250,7 @@ lint() {
             # The Grand Central crate's `operator` feature is what a host calls in its own process. It
             # builds with no controller behind it, and nothing of it is left unused there.
             (set -x; cargo clippy -p smg-grand-central --no-default-features --features operator --all-targets -- -D warnings)
-            (set -x; cargo check --manifest-path bindings/python/Cargo.toml)
-            (set -x; cargo check --manifest-path bindings/golang/Cargo.toml) ;;
+            (set -x; cargo check --manifest-path bindings/python/Cargo.toml) ;;
         *) echo "ci_rust_tests.sh: unknown lint leg '$1' (all-features, self-hosted, anthropic-only, default-build)" >&2; exit 2 ;;
     esac
 }

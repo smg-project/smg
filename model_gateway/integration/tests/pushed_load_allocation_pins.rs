@@ -1,10 +1,9 @@
-//! What one load record pushed on a worker's KV-event stream costs the
-//! worker monitor in allocation calls, pinned at today's count, so the next
-//! change that builds a report, a key, a label or a map per record fails a
-//! test rather than moving the gateway's idle allocation rate inside its
-//! noise: the records arrive per scheduler step from every engine, request
-//! or no request. A separate executable, so it can declare the counting
-//! allocator the pin needs and install the gateway's own metrics recorder.
+//! Per-record allocations can hide in idle noise. KV streams carry load at scheduler steps and
+//! when idle. This binary isolates the counting allocator and gateway recorder.
+//! Here the monitor updates existing ranks in place, copies the report once per publish window
+//! for the shared snapshot and skips the DP-rank token cache.
+//! Run `cost_per_pushed_record` under `perf stat -e instructions:u` at two `PUSHED_RECORDS` counts
+//! (default 200,000). Divide the instruction delta by the count delta to exclude startup.
 
 #![expect(
     clippy::print_stderr,
@@ -75,19 +74,13 @@ fn allocations_during<T>(work: impl FnOnce() -> T) -> (T, usize) {
     (out, CALLS.with(Cell::get) - before)
 }
 
-/// The gateway's Prometheus recorder, installed once per process as the
-/// gateway installs it (the recorder alone: its HTTP server is a task of
-/// its own and binds nothing here), so the records keep their handles as
-/// they do in the gateway.
+/// Install the recorder without its HTTP server so metrics retain handles as in the gateway.
 fn install_recorder() {
     static RECORDER: OnceLock<PrometheusHandle> = OnceLock::new();
     RECORDER.get_or_init(|| start_prometheus(PrometheusConfig::default()));
 }
 
-/// A monitor with nothing spawned, as the gateway holds it before the event
-/// loop starts, and its registry; the pin drives `apply_pushed_load`
-/// directly, as the KV-event subscription does for every record its stream
-/// carries.
+/// Drive `apply_pushed_load` directly as the KV-event subscription does, without the event loop.
 fn monitor() -> (Arc<WorkerRegistry>, Arc<WorkerMonitor>) {
     let registry = Arc::new(WorkerRegistry::new());
     let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
@@ -101,8 +94,7 @@ fn monitor() -> (Arc<WorkerRegistry>, Arc<WorkerMonitor>) {
     (registry, monitor)
 }
 
-/// A `Ready` worker `registry` holds, as the worker of a stream is: a record
-/// of any other starts no report.
+/// A new report needs the current registry handle. `Ready` lets the record update gauges at once.
 fn worker(registry: &WorkerRegistry, url: &str) -> Arc<dyn Worker> {
     let worker: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new(url)
@@ -122,8 +114,7 @@ fn worker(registry: &WorkerRegistry, url: &str) -> Arc<dyn Worker> {
     worker
 }
 
-/// A heartbeat-shaped record: the core figures with the telemetry an engine
-/// reports beside them, so the report carries absolute token counts.
+/// Include heartbeat telemetry so this report carries absolute token counts.
 fn record(running: u32, sample: u64) -> EngineLoad {
     EngineLoad {
         running_requests: running,
@@ -139,15 +130,7 @@ fn record(running: u32, sample: u64) -> EngineLoad {
     }
 }
 
-/// A record for a rank already on file, the steady state of every stream
-/// (each record after a rank's first), allocates nothing. Nothing for the
-/// report (the rank's entry is replaced in place; the poll-shaped copy the
-/// shared snapshot takes is built once per publish window), nothing for the
-/// `smg_engine_*` gauges, which the record sets through handles kept per
-/// worker and rank, for its own rank alone, so a worker's other ranks on
-/// file add nothing to a record's cost, and nothing for the DP-rank token
-/// cache, which a record does not feed. The handles are kept once the
-/// gateway's Prometheus recorder is installed, so the pin installs it.
+/// Each push here sets only its rank's `smg_engine_*` gauges via handles kept per worker and rank.
 #[tokio::test(flavor = "current_thread")]
 async fn a_record_for_a_rank_on_file_allocates_nothing() {
     install_recorder();
@@ -155,8 +138,7 @@ async fn a_record_for_a_rank_on_file_allocates_nothing() {
     let t0 = Instant::now();
 
     let single = worker(&registry, "http://engine-a:8000");
-    // The worker's first record makes its entries, builds its rank's gauge
-    // handles and starts the publisher.
+    // The first record creates entries and gauge handles and starts the publisher.
     let ((), first) = allocations_during(|| {
         monitor.apply_pushed_load(&single, 0, &record(2, 1), t0);
     });
@@ -188,10 +170,7 @@ async fn a_record_for_a_rank_on_file_allocates_nothing() {
     );
 }
 
-/// The records of a batch the index applied (its blocks, its age, its
-/// disposition, the worker's index-blocks gauge and the apply time) go
-/// through handles kept per worker: after a worker's first batch they build
-/// no key and allocate nothing.
+/// After this worker's first applied batch, its retained metric handles avoid rebuilding keys.
 #[test]
 fn a_batchs_records_for_a_worker_on_file_allocate_nothing() {
     const WORKER: &str = "grpc://engine-a:9000";
@@ -212,13 +191,7 @@ fn a_batchs_records_for_a_worker_on_file_allocate_nothing() {
     );
 }
 
-/// The cost of one pushed record for a rank on file, for the Numbers table:
-/// `PUSHED_RECORDS` records (200,000 by default) through `apply_pushed_load`
-/// with the gateway's recorder installed, the allocation calls and the time
-/// per record printed; run with `--ignored --nocapture`, and under
-/// `perf stat -e instructions:u` at two record counts for the instructions
-/// per record (the difference of the two runs over the difference of the
-/// counts leaves the process's start-up out).
+/// Run with `--ignored --nocapture` for allocations and time per record on an existing rank.
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "a timing, not a check"]
 async fn cost_per_pushed_record() {

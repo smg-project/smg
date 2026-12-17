@@ -1,28 +1,12 @@
-//! The PD path's time to first token splits into phases the gateway bounds
-//! itself, checked against mock prefill and decode workers whose delays are
-//! known.
+//! On sequential PD requests, prefill, gateway relay and decode must sum to `smg_pd_ttft_seconds`.
+//! Each worker's delay belongs to its own phase. Parallel dispatch sends both sides together,
+//! so decode covers the whole TTFT and there are no separate prefill or relay observations.
 //!
-//! Sequential dispatch (the gateway relays the sides): the prefill, relay and
-//! decode phases add up to `smg_pd_ttft_seconds` exactly and each phase carries
-//! the delay its own worker added, whether the decode worker returns its
-//! response headers at once or holds them until its first token. Parallel
-//! dispatch (both sides sent together): the decode phase is the whole TTFT.
+//! Route TTFT and generation start at prefill dispatch. A stamped request records one wait from
+//! entry to that dispatch, with the route's TTFT labels for a stream or generation labels for a
+//! collected answer, which has no first token to time.
 //!
-//! Every streaming route (chat, Messages, completions) anchors its own time to
-//! first token and generation duration at the prefill dispatch as well: on the
-//! sequential pair they carry both workers' delays, not the decode worker's
-//! alone. A collected answer, with no first token to time, anchors its one
-//! generation record there too.
-//!
-//! The request's wait ahead of the prefill dispatch
-//! (`smg_router_dispatch_wait_seconds`) is recorded once per answer, counted
-//! from the entry stamp the request's handler runs under: with a streamed
-//! route's time to first token and under its labels, and alone for a
-//! collected answer, which has no first token. The body is read outside the
-//! stamp, as the connection reads it.
-//!
-//! Each case runs on a current-thread runtime under a thread-local Prometheus
-//! recorder, so the request path's emissions land in the rendered text.
+//! `render_after` keeps the request on the thread with the local Prometheus recorder.
 
 use std::{sync::Arc, time::Duration};
 
@@ -46,32 +30,23 @@ use smg_worker::identity::basic::{RuntimeType, WorkerType};
 const MODEL: &str = "pd-ttft-phases-test-model";
 /// Tokens every mock answers with; ids 1..=3 are in the mock tokenizer's vocabulary.
 const OUTPUT_TOKENS: u32 = 3;
-/// Delay the prefill worker adds before it answers.
 const PREFILL_DELAY: Duration = Duration::from_millis(200);
-/// Delay the decode worker adds before its first token.
 const DECODE_DELAY: Duration = Duration::from_millis(400);
-/// Scheduling slack for a loaded machine. Below either delay, so a phase that
-/// absorbed the other worker's delay fails its upper bound.
+/// Allow for scheduling delays under load, but keep the slack below the decode delay so the
+/// relay phase cannot absorb that delay unnoticed.
 const SLACK: Duration = Duration::from_millis(250);
 
-/// How long before its handler runs a stamped request entered at the edge:
-/// the dispatch wait must reach it, so a wait counted from anywhere at or
-/// after the dispatch fails its lower bound.
+/// Backdate entry so a wait measured from dispatch would miss the lower bound.
 const ENTRY_LEAD: Duration = Duration::from_millis(100);
 const DISPATCH_WAIT: &str = "smg_router_dispatch_wait_seconds";
 
-/// Serve a sequential-dispatch mock engine in-process; returns its port. The
-/// engine answers every generate call with `OUTPUT_TOKENS` chunks and a
-/// completion after its delay: `HeldHeadersEngine::holding` waits it out
-/// before the call returns the stream, `HeldHeadersEngine::eager` returns the
-/// stream at once and the delay runs inside it.
+/// `holding` waits before returning the stream. `eager` returns it at once and waits inside it.
+/// Both delays belong to the worker's phase.
 async fn start_mock_engine(engine: HeldHeadersEngine) -> u16 {
     serve_engine(engine.into_server()).await
 }
 
-/// Serve the mock-worker crate's canned worker in-process (a parallel-dispatch
-/// runtime once registered as one): one up-front `delay`, then `OUTPUT_TOKENS`
-/// tokens; returns its port.
+/// The canned worker waits once before sending its tokens.
 async fn start_mock_grpc_worker(delay: Duration) -> u16 {
     serve_canned_worker(Canned {
         model: MODEL,
@@ -81,8 +56,7 @@ async fn start_mock_grpc_worker(delay: Duration) -> u16 {
     .await
 }
 
-/// A PD gRPC router over one prefill and one decode worker registered as
-/// `runtime`, which picks the dispatch shape.
+/// The registered runtime selects sequential or parallel dispatch.
 async fn build_pd_router(
     prefill_port: u16,
     decode_port: u16,
@@ -103,8 +77,6 @@ fn tenant() -> TenantRequestMeta {
     TenantRequestMeta::new(TenantKey::new("pd-ttft-phases-test-tenant"))
 }
 
-/// A streaming route of the router, with the endpoint label its stream
-/// metrics carry.
 #[derive(Clone, Copy)]
 enum Route {
     Chat,
@@ -122,8 +94,6 @@ impl Route {
     }
 }
 
-/// The answer of one streaming request on `route` through `router`: what the
-/// route's handler returns, its body unread.
 #[expect(
     clippy::unwrap_used,
     reason = "test helper - panicking on failure is intentional"
@@ -170,15 +140,11 @@ async fn route_streaming(router: &dyn RouterTrait, route: Route) -> axum::respon
     }
 }
 
-/// One streaming request on `route` through `router`, read to its end.
 async fn one_streaming_request(router: &dyn RouterTrait, route: Route) -> String {
     streaming_request(router, route, None).await
 }
 
-/// One streaming request on `route` through `router`, read to its end. With
-/// `entered` the route's handler runs under that entry stamp, as the edge
-/// runs every request; the body is read outside it either way, as the
-/// connection reads it.
+/// As at the edge, scope any entry stamp to the handler. The connection reads the body outside it.
 #[expect(
     clippy::expect_used,
     reason = "test helper - panicking on failure is intentional"
@@ -207,8 +173,7 @@ async fn streaming_request(
     body
 }
 
-/// A chat stream's content deltas and the completion count of its usage
-/// chunk: every `data:` line but the terminator is one chunk.
+/// Each `data:` line except the terminator must contain one JSON chunk.
 #[expect(
     clippy::expect_used,
     reason = "test helper - a chunk that is not JSON fails the test"
@@ -234,12 +199,10 @@ fn chat_stream_counts(body: &str) -> (u32, Option<u64>) {
     (deltas, completion_tokens)
 }
 
-/// One streaming chat through `router`, read to its `[DONE]`: the body.
 async fn one_streaming_chat(router: &dyn RouterTrait) -> String {
     one_streaming_request(router, Route::Chat).await
 }
 
-/// The `_sum` or `_count` sample of `family` for `runtime`, if it was emitted.
 fn sample(rendered: &str, family: &str, field: &str, runtime: &str) -> Option<f64> {
     let runtime = format!("runtime=\"{runtime}\"");
     metrics_capture::sample(rendered, family, field, &[runtime.as_str()])
@@ -289,12 +252,10 @@ fn within(value: f64, at_least: Duration, slack: Duration) -> bool {
     value >= at_least.as_secs_f64() && value < (at_least + slack).as_secs_f64()
 }
 
-/// The entry stamp of a request that came in at the edge `ENTRY_LEAD` ago.
 fn entered_a_lead_ago() -> RequestStarted {
     RequestStarted::at(std::time::Instant::now() - ENTRY_LEAD)
 }
 
-/// The label set of `family`'s `_count` series on `endpoint`.
 fn count_labels<'a>(rendered: &'a str, family: &str, endpoint: &str) -> Option<&'a str> {
     let prefix = format!("{family}_count{{");
     let endpoint = format!("endpoint=\"{endpoint}\"");
@@ -305,10 +266,7 @@ fn count_labels<'a>(rendered: &'a str, family: &str, endpoint: &str) -> Option<&
         .and_then(|rest| rest.split('}').next())
 }
 
-/// The dispatch wait of the one stamped request on `endpoint`, in seconds:
-/// recorded once, as its route's TTFT is, and under the TTFT's labels. It
-/// reaches the stamp's lead (a wait counted from the dispatch reads zero) and
-/// stays within the slack of it.
+/// Returns the stamped request's dispatch wait in seconds.
 #[expect(
     clippy::panic,
     reason = "test helper - panicking on failure is intentional"
@@ -337,8 +295,6 @@ fn assert_dispatch_wait(rendered: &str, endpoint: &str) -> f64 {
     wait
 }
 
-/// Print one case's phases: the measured values are the evidence this suite
-/// produces, next to its pass/fail.
 #[expect(
     clippy::print_stderr,
     reason = "the measured phases are the evidence this suite produces"
@@ -355,11 +311,6 @@ fn report(label: &str, phases: &Phases) {
     );
 }
 
-/// Sequential dispatch with a worker that returns its stream at once: the
-/// prefill phase carries the prefill worker's delay, the relay phase is the
-/// gateway's own work, the decode phase carries the decode worker's delay,
-/// and the three add up to the TTFT exactly. The stream carries one content
-/// delta per scripted token and the decode's completion count in its usage.
 #[test]
 fn sequential_dispatch_phases_add_up_to_the_pd_ttft() {
     let rendered = render_after(|| async {
@@ -398,8 +349,6 @@ fn sequential_dispatch_phases_add_up_to_the_pd_ttft() {
     );
 }
 
-/// A decode worker that holds its response headers until its first token puts
-/// that wait in the decode phase, not in the relay phase.
 #[test]
 fn a_held_header_decode_side_stays_in_the_decode_phase() {
     let rendered = render_after(|| async {
@@ -427,8 +376,7 @@ fn a_held_header_decode_side_stays_in_the_decode_phase() {
         (ttft - (prefill + relay + decode)).abs() < 1e-6,
         "ttft {ttft} != prefill {prefill} + relay {relay} + decode {decode}"
     );
-    // This request ran outside an entry stamp, so its route's TTFT is
-    // recorded alone: the dispatch wait has no start to count from.
+    // Without an entry stamp, the route has a TTFT but no starting point for dispatch wait.
     let labels = ["endpoint=\"chat\""];
     assert_eq!(
         metrics_capture::sample(&rendered, "smg_router_ttft_seconds", "count", &labels),
@@ -442,11 +390,6 @@ fn a_held_header_decode_side_stays_in_the_decode_phase() {
     );
 }
 
-/// Parallel dispatch sends both sides together: the decode phase is the TTFT
-/// itself, and the prefill and relay phases of the sequential shape are not
-/// recorded. The request's handler runs under an entry stamp taken
-/// `ENTRY_LEAD` ago, and its wait ahead of that one dispatch is recorded once,
-/// with the route's TTFT and under its labels.
 #[test]
 fn parallel_dispatch_reports_the_decode_phase_as_the_whole_ttft() {
     let rendered = render_after(|| async {
@@ -472,15 +415,7 @@ fn parallel_dispatch_reports_the_decode_phase_as_the_whole_ttft() {
     assert_dispatch_wait(&rendered, Route::Chat.endpoint());
 }
 
-/// A streaming route anchors its own time to first token and generation
-/// duration at the prefill dispatch: on the sequential pair the route's TTFT
-/// carries the prefill worker's delay and the decode worker's, and the PD
-/// first-token pair is recorded once. A stream clocked from its own start
-/// would read the time to the decode side's first buffered chunk alone. With
-/// `decode_holds` the decode worker holds its response headers through its
-/// delay, so the hold sits inside the RPC await and not inside the stream.
-/// The request's handler runs under an entry stamp taken `ENTRY_LEAD` ago, and
-/// its wait ahead of the prefill dispatch is recorded with the route's TTFT.
+/// Starting at the stream would miss prefill and, with held decode headers, the RPC wait too.
 #[expect(
     clippy::panic,
     reason = "test helper - panicking on failure is intentional"
@@ -586,19 +521,8 @@ fn the_completions_route_anchors_at_the_prefill_dispatch_under_held_headers() {
     route_anchors_at_the_prefill_dispatch(Route::Completions, true);
 }
 
-/// A collected (non-streaming) chat answer on the sequential pair: its
-/// generation duration is anchored at the prefill dispatch, so it carries
-/// both workers' delays. A clock read where the anchor is derived would carry
-/// the decode worker's delay alone, since the sequential pair drains the
-/// prefill stream before the answer path reads its anchor; the case then
-/// falls short of its floor by the prefill delay.
-///
-/// The request's handler runs under an entry stamp taken `ENTRY_LEAD` ago,
-/// and the answer records its dispatch wait once, with no first token: from
-/// that stamp to the prefill dispatch, where the generation clock starts. So
-/// the wait and the generation duration fit in the request's own time since
-/// its entry; a wait that ran to the decode dispatch would count the prefill
-/// delay twice and pass it.
+/// The sequential path drains prefill before reading the generation anchor. Starting the clock
+/// there would lose prefill, while extending dispatch wait to decode would count prefill twice.
 #[test]
 fn a_collected_chat_answer_anchors_its_generation_at_the_prefill_dispatch() {
     let mut since_entry = Duration::ZERO;
@@ -656,8 +580,6 @@ fn a_collected_chat_answer_anchors_its_generation_at_the_prefill_dispatch() {
         generation >= floor,
         "chat: generation duration {generation} s carries both workers' delays ({floor} s)"
     );
-    // A collected answer records no time to first token. Its dispatch wait
-    // needs none: one observation, under the generation record's labels.
     assert_eq!(
         metrics_capture::sample(&rendered, "smg_router_ttft_seconds", "count", &labels),
         None,

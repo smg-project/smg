@@ -7,7 +7,9 @@ use reqwest::header::{HeaderName, HeaderValue};
 use serde::{de, Deserialize, Deserializer};
 use serde_json::Value;
 
-use super::{each_text, first_written, kind, not_supported_yet, only_one, Bound};
+use super::{
+    each_text, first_written, kind, not_supported_yet, only_one, spec_change::SpecChange, Bound,
+};
 use crate::{
     metrics::Metric,
     written::{key_written, Written},
@@ -143,18 +145,18 @@ impl TryFrom<StepFile> for Step {
                 kind(wait, Step::Wait),
                 kind(until, Step::Until),
                 kind(state_load, Step::StateLoad),
+                kind(join, Step::Join),
+                kind(leave, Step::Leave),
+                kind(restart, Step::Restart),
+                kind(spec, Step::Spec),
             ],
             [
                 ("mark", kind(mark, Step::Mark)),
-                ("join", kind(join, Step::Join)),
-                ("leave", kind(leave, Step::Leave)),
-                ("restart", kind(restart, Step::Restart)),
                 ("pause", kind(pause, Step::Pause)),
                 ("resume", kind(resume, Step::Resume)),
                 ("kill", kind(kill, Step::Kill)),
                 ("health", kind(health, Step::Health)),
                 ("reports", kind(reports, Step::Reports)),
-                ("spec", kind(spec, Step::Spec)),
                 ("load", kind(load, Step::Load)),
                 ("load_rate", kind(load_rate, Step::LoadRate)),
                 ("end_load", kind(end_load, Step::EndLoad)),
@@ -176,6 +178,7 @@ pub struct SendStep {
     pub name: String,
     /// Where the requests go: unwritten, to the gateway. A worker's name
     /// sends them to that worker itself, past the gateway.
+    #[serde(default, deserialize_with = "non_null_to")]
     pub to: Option<String>,
     /// How many requests.
     #[serde(default = "one")]
@@ -272,6 +275,13 @@ fn written<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Value>, D::Error
     Value::deserialize(from).map(Some)
 }
 
+/// Rejects an explicit `null` on `send.to` so it cannot silently combine with `via`.
+fn non_null_to<'de, D: Deserializer<'de>>(from: D) -> Result<Option<String>, D::Error> {
+    Option::<String>::deserialize(from)?
+        .ok_or_else(|| de::Error::custom("`send.to` is null: name a worker, or leave the key out"))
+        .map(Some)
+}
+
 /// A pause of the script.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -353,7 +363,7 @@ pub enum Condition {
     Answered(UntilCount),
     /// How many requests of an open send have ended by themselves.
     Ended(UntilCount),
-    /// A series of the gateway's metrics page.
+    /// A series of a program's metrics page.
     Metric(Metric),
 }
 
@@ -485,7 +495,6 @@ impl SendStep {
         filled: &impl Fn(&str, bool) -> Result<()>,
     ) -> Result<()> {
         let unsupported = first_written([
-            (self.via.is_some(), "`send.via`"),
             (self.cancel.is_some(), "`send.cancel`"),
             (self.ends.is_some(), "`send.ends`"),
             (
@@ -496,6 +505,14 @@ impl SendStep {
         if let Some(word) = unsupported {
             return Err(not_supported_yet(word));
         }
+        ensure!(
+            self.via != Some(None),
+            "`send.via` is null: name a gateway, or leave the key out"
+        );
+        ensure!(
+            self.to.is_none() || self.via.is_none(),
+            "a send states `to` or `via`, not both"
+        );
         ensure!(self.count >= 1, "a send of no request");
         if let Some(worker) = &self.to {
             known(worker)?;
@@ -598,16 +615,6 @@ pub struct Health {
 pub struct Reports {
     pub worker: String,
     pub muted: bool,
-}
-
-/// The policy spec replaced by another file of the cell's folder.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SpecChange {
-    pub file: String,
-    /// Whether the new spec is to be refused, and the old one kept.
-    #[serde(default)]
-    pub refused: bool,
 }
 
 /// Requests started at a rate, in the background, until an `end_load`.

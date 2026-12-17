@@ -57,76 +57,78 @@ impl<H: WorkflowHost> StepExecutor<WorkerRemovalWorkflowData<H>> for RemoveFromW
         // below, so that step touches nothing of it.
         let mut removed: Vec<Arc<dyn Worker>> = Vec::with_capacity(worker_urls.len());
         let mut standing: Vec<&str> = Vec::new();
-        for worker_url in &worker_urls {
-            let outcome = match &pins {
-                // An unguarded removal takes whatever stands under the URL.
-                None => registry.remove_by_url(worker_url),
-                Some(pins) => {
-                    let Some(worker_id) = registry.get_id_by_url(worker_url) else {
-                        continue;
-                    };
-                    match pins.get(worker_id.as_str()) {
-                        // A registration under the URL since the selection.
-                        None => {
-                            debug!(
-                                "Worker {} was registered under the URL after the removal's selection, left alone",
-                                Endpoint::redacted_str(worker_url)
-                            );
-                            standing.push(worker_url);
-                            None
-                        }
-                        // The `DELETE`'s pin: the id as it stands.
-                        Some(None) => registry.remove(&worker_id),
-                        // The incarnation selected: at its pinned revision, or
-                        // a rebuild of it that still reads `Draining`. That
-                        // state is a removal's own mark, this job's drain's or
-                        // an earlier removal's that never completed; a rebuild
-                        // inherits it and only a registration of the URL starts
-                        // without it, so a
-                        // worker still reading it is the drained worker
-                        // continued, and this removal's to take. A worker the
-                        // drain never marked (it was not `Ready`) that was
-                        // replaced since, and a registration's replacement,
-                        // read neither the revision nor the mark: they stand
-                        // on their own and keep their place. So does one a
-                        // later removal drains: a mark entered above the pin
-                        // is that removal's, and its window still runs.
-                        Some(Some(pinned)) => {
-                            let pinned = *pinned;
-                            let removed = registry.remove_if(&worker_id, |worker| {
-                                worker.revision() == pinned
-                                    || (worker.status() == WorkerStatus::Draining
-                                        && worker
-                                            .as_any()
-                                            .downcast_ref::<BasicWorker>()
-                                            .is_none_or(|basic| basic.drained_at() <= pinned))
-                            });
-                            if removed.is_none() && registry.get(&worker_id).is_some() {
+        registry.batch_membership(worker_urls.len(), || {
+            for worker_url in &worker_urls {
+                let outcome = match &pins {
+                    // An unguarded removal takes whatever stands under the URL.
+                    None => registry.remove_by_url(worker_url),
+                    Some(pins) => {
+                        let Some(worker_id) = registry.get_id_by_url(worker_url) else {
+                            continue;
+                        };
+                        match pins.get(worker_id.as_str()) {
+                            // A registration under the URL since the selection.
+                            None => {
                                 debug!(
-                                    worker_url = %Endpoint::redacted_str(worker_url),
-                                    pinned_revision = pinned,
-                                    "Worker was replaced after the removal's selection and stands on its own, left alone"
+                                    "Worker {} was registered under the URL after the removal's selection, left alone",
+                                    Endpoint::redacted_str(worker_url)
                                 );
                                 standing.push(worker_url);
+                                None
                             }
-                            removed
+                            // The `DELETE`'s pin: the id as it stands.
+                            Some(None) => registry.remove(&worker_id),
+                            // The incarnation selected: at its pinned revision, or
+                            // a rebuild of it that still reads `Draining`. That
+                            // state is a removal's own mark, this job's drain's or
+                            // an earlier removal's that never completed; a rebuild
+                            // inherits it and only a registration of the URL starts
+                            // without it, so a
+                            // worker still reading it is the drained worker
+                            // continued, and this removal's to take. A worker the
+                            // drain never marked (it was not `Ready`) that was
+                            // replaced since, and a registration's replacement,
+                            // read neither the revision nor the mark: they stand
+                            // on their own and keep their place. So does one a
+                            // later removal drains: a mark entered above the pin
+                            // is that removal's, and its window still runs.
+                            Some(Some(pinned)) => {
+                                let pinned = *pinned;
+                                let removed = registry.remove_if(&worker_id, |worker| {
+                                    worker.revision() == pinned
+                                        || (worker.status() == WorkerStatus::Draining
+                                            && worker
+                                                .as_any()
+                                                .downcast_ref::<BasicWorker>()
+                                                .is_none_or(|basic| basic.drained_at() <= pinned))
+                                });
+                                if removed.is_none() && registry.get(&worker_id).is_some() {
+                                    debug!(
+                                        worker_url = %Endpoint::redacted_str(worker_url),
+                                        pinned_revision = pinned,
+                                        "Worker was replaced after the removal's selection and stands on its own, left alone"
+                                    );
+                                    standing.push(worker_url);
+                                }
+                                removed
+                            }
                         }
                     }
+                };
+                // A pinned removal that took nothing: a worker standing under the
+                // URL now (the pinned id gone and a registration under the URL
+                // since, inside the window between the lookup above and the
+                // removal) is not this job's, and the URL leaves the job with it.
+                if outcome.is_none()
+                    && pins.is_some()
+                    && standing.last().copied() != Some(worker_url.as_str())
+                    && registry.get_by_url(worker_url).is_some()
+                {
+                    standing.push(worker_url);
                 }
-            };
-            // A pinned removal that took nothing: a worker standing under the
-            // URL now (the pinned id gone and a registration under the URL
-            // since, inside the window between the lookup above and the
-            // removal) is not this job's, and the URL leaves the job with it.
-            if outcome.is_none()
-                && pins.is_some()
-                && standing.last().copied() != Some(worker_url.as_str())
-                && registry.get_by_url(worker_url).is_some()
-            {
-                standing.push(worker_url);
+                removed.extend(outcome);
             }
-            removed.extend(outcome);
-        }
+        });
         let removed_count = removed.len();
         let expected = worker_urls.len() - standing.len();
 

@@ -368,8 +368,9 @@ Each refusal that prints "is not in this build" has an item here.
   A controller does not hash a foreign host's text yet.
   It answers such a request `Busy`, as before.
 
-- Cache events from an engine that asks for a key.
-  A worker object's engine connection carries no key, so an engine that asks for a key gives the stock controller no stream.
+- A new gRPC worker that needs an API key.
+  Discovery refuses to share it because following gateways receive no key.
+  A worker registered through `RegisterWorker` gets no key, so an engine requiring one sends no cache events.
   Every replica of the stock controller opens a cache-event stream to each gRPC worker whose row asks for events and names a model.
   A row that a `RegisterWorker` call registered keeps its stream while the active document reads no index.
   A row the controller's discovery made states its word again behind each document applied later, and once more one check interval behind that.
@@ -384,16 +385,16 @@ Each refusal that prints "is not in this build" has an item here.
   Its row turns ready by its registration's connect signal, which a row whose policy turns probes off gets; with its probes on, nothing readies it yet.
   No field of a registration or of a worker object names a gateway yet, so the controller's doors refuse a worker of that wire.
 
-- A probe with a key, but for an HTTP worker the controller's discovery found: its probe carries the worker key of the controller's start.
-  The probe of any other worker carries no API key.
-  An HTTP worker's URL userinfo goes out as Basic authentication, as the HTTP client sends it for every call.
-  A gRPC worker's channel cuts the userinfo, so its probe carries no credential.
+- Only discovered workers receive the controller's key on probes over HTTP or explicit `grpc://`.
+  Replicas check the original discovery address before applying their keys.
+  HTTP sends URL userinfo as Basic authentication on every call.
+  The gRPC channel strips userinfo.
 
 - A worker's count of failed probes kept across a change of leader.
   A new leader counts from nothing, and no word on a standby's stream carries the count yet.
 
-- A rate limit's counts kept across a change of leader.
-  A new leader does not have the old leader's counts.
+- An exact rate limit across a change of leader.
+  A standby keeps the sampled spending and can miss charges made since the last sample.
 
 - A spec store with more than one controller.
   A standby gets its documents from a file only.

@@ -8,10 +8,16 @@
 //! the exact float32 patch bytes before the bfloat16 cast and of the bfloat16
 //! bits the engine receives. This test reproduces every one of them.
 
-use llm_multimodal::vision::{
-    processor::ModelSpecificValue, processors::DeepseekV41Processor, VisionPreProcessor,
+use llm_multimodal::{
+    registry::{ModelMetadata, ModelRegistry, Tokenizer},
+    types::Modality,
+    vision::{
+        preprocessor_config::PreProcessorConfig, processor::ModelSpecificValue,
+        processors::DeepseekV41Processor, VisionPreProcessor,
+    },
 };
 use serde::Deserialize;
+use serde_json::json;
 
 use super::{fnv1a, make_seeded_image};
 
@@ -77,6 +83,57 @@ fn int_tensor<'a>(
 
 #[test]
 fn preprocess_matches_the_reference_fingerprints() {
+    assert_reproduces_the_golden(&DeepseekV41Processor::new());
+}
+
+/// A tokenizer that knows no token: the DeepSeek-V4.1 spec reads its ids from
+/// the config.
+struct NoVocabulary;
+
+impl Tokenizer for NoVocabulary {
+    fn token_to_id(&self, _token: &str) -> Option<u32> {
+        None
+    }
+
+    fn id_to_token(&self, _id: u32) -> Option<String> {
+        None
+    }
+
+    fn encode_text(&self, _text: &str) -> Option<Vec<u32>> {
+        None
+    }
+}
+
+/// The 1214 checkpoint's processor differs from the golden's reference only in
+/// how `prepare_vl_inputs` tokenizes the prompt, and its config is the same
+/// file, so the processor the registry picks for it reproduces the golden.
+#[test]
+fn the_processor_picked_for_v41_flash_1214_matches_the_reference_fingerprints() {
+    let config = json!({
+        "model_type": "deepseek_v41",
+        "architectures": ["DeepseekV41ForCausalLM"],
+        "image_token_id": 129264,
+    });
+    let metadata = ModelMetadata {
+        model_id: "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        tokenizer: &NoVocabulary,
+        config: &config,
+    };
+    let registry = ModelRegistry::new();
+    let spec = registry.lookup(&metadata).expect("a spec for 1214");
+    assert_eq!(spec.name(), "deepseek_v41");
+    let processor = spec
+        .vision_processor(&config, &PreProcessorConfig::default(), Modality::Image)
+        .expect("an image processor");
+    assert_reproduces_the_golden(processor.as_ref());
+}
+
+#[expect(
+    clippy::expect_used,
+    clippy::panic,
+    reason = "test helper — a bad fixture or a failed preprocess is a test failure"
+)]
+fn assert_reproduces_the_golden(processor: &dyn VisionPreProcessor) {
     let document: GoldenDocument =
         serde_json::from_str(GOLDEN).expect("golden document must match the schema");
     assert!(
@@ -90,7 +147,6 @@ fn preprocess_matches_the_reference_fingerprints() {
     );
     assert!(document.cases.len() >= 12, "expected the recorded case set");
 
-    let processor = DeepseekV41Processor::new();
     for case in &document.cases {
         let image = match &case.source {
             Source::Seed { seed } => make_seeded_image(case.width, case.height, *seed),

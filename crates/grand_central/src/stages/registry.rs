@@ -436,6 +436,13 @@ pub struct StageRegistry {
     /// Whether the host answers a refused request by the `refusal` block
     /// of the place that refused it (`Self::answering_refusal_blocks`).
     answers_refusal_blocks: bool,
+    /// Whether the host tracks every in-flight request on the worker object
+    /// (`Worker::load`), via `WorkerLoadGuard` (`Self::counting_worker_load`,
+    /// under `in-process`).
+    counts_worker_load: bool,
+    /// Whether the host forwards decisions to a standalone controller
+    /// (`Self::asking_controller`, under `in-process`).
+    asks_controller: bool,
     /// Whether the host hands a pair's decode decided again the pair's
     /// first decision ([`Self::following_first_decisions`]).
     follows_first_decisions: bool,
@@ -536,6 +543,8 @@ impl StageRegistry {
             holds_labels: false,
             holds_requests: false,
             answers_refusal_blocks: false,
+            counts_worker_load: false,
+            asks_controller: false,
             follows_first_decisions: false,
             reads_holders_by_profile: false,
             states_deciding_places: false,
@@ -856,6 +865,64 @@ impl StageRegistry {
         self.answers_refusal_blocks
     }
 
+    /// The registry of a host that tracks each in-flight request on its
+    /// worker object (`Worker::load`, via `WorkerLoadGuard`), from dispatch
+    /// until completion, for every route sharing the worker pool.
+    ///
+    /// Over it the validator takes `sent.in_flight` in an admission load
+    /// limit of the `single` role. Elsewhere the worker object's load would
+    /// stay zero across requests that hold no load guard, so the validator
+    /// refuses `sent.in_flight` on an admission that a binding names. This
+    /// covers requests the host's own engine decides: the standalone
+    /// controller has no in-process worker load guards and refuses
+    /// `sent.in_flight` whatever registry it is handed.
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub fn counting_worker_load(mut self) -> Self {
+        self.counts_worker_load = true;
+        self
+    }
+
+    /// The catalog less that word, whatever it was handed: the standalone
+    /// controller's and a controller-backed gateway's
+    /// ([`Self::counting_worker_load`]).
+    #[cfg(any(feature = "in-process", feature = "controller"))]
+    #[must_use]
+    pub fn counting_no_worker_load(mut self) -> Self {
+        self.counts_worker_load = false;
+        self
+    }
+
+    /// Whether the host counts every in-flight request on its worker object.
+    pub(crate) fn counts_worker_load(&self) -> bool {
+        self.counts_worker_load
+    }
+
+    /// The catalog of a host that forwards decisions to a standalone
+    /// controller. A load-limited spec on such a host keeps its priority table
+    /// so wire frames carry the resolved band even without a local queue.
+    #[cfg(feature = "in-process")]
+    #[must_use]
+    pub fn asking_controller(mut self) -> Self {
+        self.asks_controller = true;
+        self
+    }
+
+    /// The catalog less [`Self::asking_controller`], whatever it was handed:
+    /// a local gateway's and the standalone controller's.
+    #[cfg(any(feature = "in-process", feature = "controller"))]
+    #[must_use]
+    pub fn asking_no_controller(mut self) -> Self {
+        self.asks_controller = false;
+        self
+    }
+
+    /// Whether the host forwards decisions to a standalone controller.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn asks_controller(&self) -> bool {
+        self.asks_controller
+    }
+
     /// The registry of a host that asks the engine only by the placing calls (`InProcess::place`,
     /// `place_by`, `place_overriding`, `place_asked`, `place_asked_overriding`, and what their
     /// answers hand on, such as `Placement::decode_again`) and makes no request by a maker of its
@@ -962,6 +1029,7 @@ impl StageRegistry {
         self.states_places_by_frames = true;
         self.states_deciding_places = false;
         self.estimates_uncached_tokens = true;
+        self.counts_worker_load = false;
         self
     }
 
@@ -1321,6 +1389,8 @@ impl fmt::Debug for StageRegistry {
             .field("holds_labels", &self.holds_labels)
             .field("holds_requests", &self.holds_requests)
             .field("answers_refusal_blocks", &self.answers_refusal_blocks)
+            .field("counts_worker_load", &self.counts_worker_load)
+            .field("asks_controller", &self.asks_controller)
             .field("follows_first_decisions", &self.follows_first_decisions)
             .field("reads_holders_by_profile", &self.reads_holders_by_profile)
             .field("states_deciding_places", &self.states_deciding_places)

@@ -1,11 +1,8 @@
-//! The stock profile reads named rows, a pair side reads its own column,
-//! and a profile named no row receives the whole column.
+//! The stock profile reads named rows. An affinity reader without named rows gets a full column.
 
 use super::*;
 
-/// The stock profile's whole decision over the rows named: a request goes
-/// to the worker that holds its prefix by the index, whatever the seed
-/// draws, and with no index to the worker its prefix was sent to before.
+/// Across seeds the stock profile follows the indexed holder or, without an index, the first pick.
 #[test]
 fn the_engine_decides_by_the_rows_named() {
     const WORKERS: usize = 32;
@@ -62,16 +59,8 @@ fn the_engine_decides_by_the_rows_named() {
     }
 }
 
-/// A pair side's column is read by its own profile's word of the record,
-/// which its list's table reads from the document, and the write behind its
-/// pick by the word of its read. Two documents decide over one list, one
-/// record and one index, each through a table of its own, as a list's value
-/// stands under each applied document. A side whose profile reads sent
-/// prefixes alone is handed what was sent to a worker the index holds a
-/// block for, and its pick of such a worker is written. A side whose
-/// profile reads cache events too is handed none of it over the same list,
-/// and its pick of such a worker writes nothing, as before: the reader that
-/// reads alone knows no send the other placed there.
+/// A side's write follows the reader its profile chose for the column. For a worker with index
+/// blocks here, only the side reading sent prefixes alone records and sees the send.
 #[test]
 fn a_sides_column_is_read_by_its_readers_word_of_the_record() {
     let pair = PolicySpec::pair_presets("cache_aware", "cache_aware");
@@ -84,8 +73,7 @@ fn a_sides_column_is_read_by_its_readers_word_of_the_record() {
     store(&index, 0, &other);
     store(&index, 1, &other);
     let prefills = Bed::new(affinity, paired(), 3);
-    // The same list under the document whose sides read alone, through a
-    // table of its own.
+    // Each spec needs its own table even though the list, record and index are shared.
     let alone_pool = PoolAffinity::default();
     let asked = prompt(1_000, 4);
     let facts = request(&asked, 7, NOW);
@@ -115,18 +103,14 @@ fn a_sides_column_is_read_by_its_readers_word_of_the_record() {
     let holds = |alone: bool| held(&side(alone).0);
     let nobody = [(0, 0); 3];
 
-    // The second prefill picked behind the read of the side that reads cache
-    // events: the index speaks for it to that reader, so nothing is written.
     assert_eq!(holds(false), nobody);
     record(side(false));
     assert_eq!(holds(true), nobody, "a pick read by the index's word");
 
-    // The same pick behind the read of the side that reads alone is written.
     record(side(true));
     assert_eq!(holds(true), [(0, 0), (0, 4), (0, 0)]);
     assert_eq!(holds(false), nobody, "the index speaks to that reader");
 
-    // Each table read both its words from its own document.
     let words = |pool: &PoolAffinity| {
         let standing = pool.table.load();
         let table = standing.as_deref().expect("the list's table");
@@ -137,9 +121,7 @@ fn a_sides_column_is_read_by_its_readers_word_of_the_record() {
     assert_eq!(prefills.affinity.left_out(), 0);
 }
 
-/// A profile that reads affinity and is named no row is handed the column
-/// whole: here its two warm-up stages rule by different windows, so no one
-/// ruling names its warming rows.
+/// Different warm-up windows in `handed_whole` prevent a single choice of warming rows.
 #[test]
 fn a_profile_named_no_row_is_handed_the_column() {
     let spec = handed_whole();
@@ -171,9 +153,6 @@ fn a_profile_named_no_row_is_handed_the_column() {
     assert_eq!(seen, [(0, 0), (0, 0), (4, 0), (0, 0)]);
 }
 
-/// A profile that is named no row and reads sent prefixes is handed what
-/// its own picks sent: a request's pick writes its prefix for its worker,
-/// and the column of the repeat holds it.
 #[test]
 fn a_profile_named_no_row_is_handed_the_prefix_its_pick_sent() {
     let asked = prompt(1_000, 4);
@@ -199,14 +178,8 @@ fn a_profile_named_no_row_is_handed_the_prefix_its_pick_sent() {
     assert_eq!(seen.expect("a decision"), [(0, 0), (0, 4), (0, 0), (0, 0)]);
 }
 
-/// A profile that is named no row is handed a text's prefix for a worker
-/// the index holds blocks for: its pick of that worker is written, and the
-/// column of the repeat holds it. A request hashed by its text asks no
-/// index, as under the classic router
-/// (`select_worker_scanned` and `select_worker_with_text`,
-/// `model_gateway/src/policies/cache_aware.rs`).
-/// A request hashed by token blocks answers as before beside it: its pick
-/// of that worker writes nothing, and its column holds the index's blocks.
+/// For this worker with indexed blocks, only the text pick records a prefix. Text hashes
+/// bypass the event index.
 #[test]
 fn a_profile_named_no_row_is_handed_a_text_sent_to_a_worker_the_index_holds_blocks_for() {
     let (affinity, _, index) = hosted(true);
@@ -245,12 +218,8 @@ fn a_profile_named_no_row_is_handed_a_text_sent_to_a_worker_the_index_holds_bloc
     assert_eq!(handed(&tokens), by_index);
 }
 
-/// A profile that is named no row and reads sent prefixes alone is handed
-/// the prefix its pick sent to a worker the index holds blocks for: the
-/// worker's entry of the column then holds both counts. Under the same
-/// profile with a prefix stage that reads cache events too, the pick of that
-/// worker writes nothing and its entry holds the index's blocks alone, as
-/// before: ahead of the other profile's send and behind it.
+/// A column can carry both counts even when the prefix stage reads only sent prefixes.
+/// Here the event reader neither records sends to that worker nor sees the other profile's write.
 #[test]
 fn a_profile_named_no_row_reads_the_record_alone_for_a_worker_the_index_holds_blocks_for() {
     let (affinity, _, index) = hosted(true);
@@ -291,7 +260,6 @@ fn a_profile_named_no_row_reads_the_record_alone_for_a_worker_the_index_holds_bl
     assert!(alone.decide(&request(&asked, 7, NOW), Some(1)).is_none());
     assert_eq!(handed(&alone), [(0, 0), (2, 4), (0, 0), (0, 0)]);
 
-    // The first profile is handed none of that send.
     let merged = Bed {
         pool: PoolAffinity::default(),
         spec: handed_whole(),

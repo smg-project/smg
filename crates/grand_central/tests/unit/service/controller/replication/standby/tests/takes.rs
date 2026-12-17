@@ -605,3 +605,31 @@ fn when_a_standby_takes_by_what_its_lag_holds_and_how_the_record_changed() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+#[test]
+fn a_replica_that_runs_no_standby_takes_over_unsynced_when_an_elector_with_no_sync_would() {
+    let took = [true, false].map(|reads_lag| {
+        let p = Duration::from_secs(1);
+        let lease = MemoryLease::new();
+        let settings = ElectionSettings::default();
+        let mut a = Elector::new(Box::new(lease.clone()), "a@host:1", settings).expect("valid");
+        let t0 = Instant::now() + Duration::from_secs(3_600);
+        a.lead_at(t0);
+        let (_, lag) = Lag::new(synced_within(Duration::from_secs(10)));
+        let mut b = if reads_lag {
+            standby_reading(&lease, &lag)
+        } else {
+            Elector::new(Box::new(lease.clone()), "b@host:2", settings).expect("valid")
+        };
+        assert!(matches!(
+            b.tick(t0).expect("a look"),
+            TickOutcome::Following { .. }
+        ));
+        let at = (1..60)
+            .map(|k| t0 + p * k)
+            .find(|&at| matches!(b.tick(at).expect("a step"), TickOutcome::Acquired { .. }));
+        (at.expect("a take within a minute") - t0, b.took_over())
+    });
+    assert_eq!(took[1].1, Some(false));
+    assert_eq!(took[0], took[1]);
+}

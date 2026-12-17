@@ -1,0 +1,16 @@
+# Requests go to the workers in turn, among the workers the filter
+# `not-overloaded` keeps: those under the load limit of 8 waiting requests.
+apiVersion: smg.policy/v1
+admissions:
+  worker_load:
+    load_limits:
+      single:
+        - { limit: 8, metrics: [{ name: load.queued }] }
+profiles:
+  default:
+    filter: [healthy, not-overloaded]
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: worker_load

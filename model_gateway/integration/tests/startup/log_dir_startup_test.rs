@@ -1,9 +1,5 @@
-//! The gateway refuses to start on a `--log-dir` it cannot use as a log
-//! directory (an existing file, a path under a file): the configuration
-//! error names the field and the path, the process exits non-zero without a
-//! panic, and its port is never bound. A missing directory is still created.
-//! The gateway runs as a process on purpose: the check belongs before the
-//! runtime, the log appender and the listener exist.
+//! Run the binary because `--log-dir` validation must precede the runtime, log appender
+//! and listener. For a missing path, the nearest existing ancestor must be a writable directory.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::allow_attributes)]
 
 use std::{
@@ -18,28 +14,17 @@ use std::{
 use crate::gateway_launch::{free_ports, serial};
 
 const IP: Ipv4Addr = Ipv4Addr::LOCALHOST;
-/// How long the gateway gets to refuse or to serve; one that serves is
-/// killed as soon as it logs its bind and its port answers, one that hangs
-/// at this deadline.
 const EXIT_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// What became of a gateway launched with the configuration under test.
 struct Launch {
-    /// The exit status; `None` when the gateway had to be killed.
+    /// `None` if the harness tried to kill the child after it served or timed out.
     status: Option<ExitStatus>,
-    /// Whether the gateway served: its log says it bound its port and the
-    /// port accepted a connection.
     listened: bool,
-    /// Its stdout and stderr.
     log: String,
 }
 
-/// Runs the gateway with `args` on fresh ports, its output in `log_path`,
-/// until it exits, serves or `EXIT_TIMEOUT` passes.
 fn launch(args: &[&str], log_path: &Path) -> Launch {
-    // The binary's launches run one at a time: the ports picked here are
-    // for this gateway to bind, and another test's pick or listener must
-    // not take one meanwhile.
+    // Hold `serial` across the bind so another test in this binary cannot take a picked port.
     let _serial = serial();
     let [port, metrics_port] = free_ports();
     let ip = IP.to_string();
@@ -48,8 +33,7 @@ fn launch(args: &[&str], log_path: &Path) -> Launch {
         .args(["--enable-igw", "--host", &ip, "--port", &port.to_string()])
         .args(["--prometheus-host", &ip])
         .args(["--prometheus-port", &metrics_port.to_string()])
-        // The verdict reads an info line of the gateway's: its filter is the
-        // test's to set, not the shell's (`RUST_LOG` outranks `--log-level`).
+        // `RUST_LOG` overrides `--log-level` and could hide the info line that proves the bind.
         .args(["--log-level", "info"])
         .env_remove("RUST_LOG")
         .args(args)
@@ -60,12 +44,8 @@ fn launch(args: &[&str], log_path: &Path) -> Launch {
         .expect("spawn the gateway");
     let deadline = Instant::now() + EXIT_TIMEOUT;
     let address = SocketAddr::from((IP, port));
-    // Where `free_ports` cannot keep the probe ports (anywhere but Linux),
-    // another process on the host can take one before the gateway binds it:
-    // a connection the port accepts is the gateway's only with its own word,
-    // the line it logs once its bind succeeded. Without the line the loop
-    // goes on, to the exit status of a gateway that refused with its port in
-    // a stranger's hands.
+    // Outside Linux, `free_ports` releases ports before bind. Another process may answer,
+    // so a connection counts only with the gateway's own bind message.
     let bound = format!("Starting server on {address}");
     let mut listened = false;
     let status = loop {
@@ -90,8 +70,6 @@ fn launch(args: &[&str], log_path: &Path) -> Launch {
     }
 }
 
-/// An existing file and a path under a file: both are refused before
-/// anything listens, with the field and the path in the error, no panic.
 #[test]
 fn an_unusable_log_dir_refuses_to_start() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -128,8 +106,6 @@ fn an_unusable_log_dir_refuses_to_start() {
     assert!(!under_a_file.exists(), "nothing was created under the file");
 }
 
-/// A directory that does not exist yet is created and written to, as it
-/// always was: the gateway serves.
 #[test]
 fn a_missing_log_dir_is_created_and_the_gateway_serves() {
     let dir = tempfile::tempdir().expect("a temp dir");

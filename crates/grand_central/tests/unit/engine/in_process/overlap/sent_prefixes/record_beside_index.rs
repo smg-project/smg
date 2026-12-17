@@ -1,49 +1,28 @@
-//! The record beside an index of cache events: which of the two speaks for
-//! a request of token ids, for one of text and for a worker the index
-//! holds no block for, while the index holds a block and while it holds
-//! none, under a profile that reads sent prefixes alone, cache events too,
-//! or each in a stage of its own.
+//! For single requests hashed by token IDs here, one prefix stage reading events suffices to
+//! skip record reads and writes once the table sees a nonempty index, even for workers with
+//! no blocks. In hash mode the record covers every worker for text hashes or a profile reading
+//! only sent prefixes. The writing thread can see its own pending write in either case.
 
 use super::*;
 
-/// A single request of token ids under a model whose index holds a block
-/// is decided by the index alone, where its profile is handed the column
-/// whole too: the record of sent prefixes is neither read nor written for
-/// it. A worker the record holds the request for is read no more once the
-/// index holds a block, and a pick beside the index leaves no entry. A
-/// request of text reads no index, and the record speaks for it as before.
-///
-/// The classic policy takes its event path wherever the model's index
-/// holds a block and the request holds token ids, and reads no tree there
-/// (`event_index_for` and `select_worker_scanned` in
-/// `model_gateway/src/policies/cache_aware.rs`).
 #[test]
 fn the_index_decides_a_single_request_of_token_ids_alone() {
     let (affinity, _, index) = hosted(true);
     let index = index.expect("the index");
     let asked = prompt(1_000, 4);
     let bed = Bed::new(affinity, handed_whole(), 4);
-    // The index holds no block yet, so its host hands none: the record
-    // takes the request's prefix for the fourth worker.
+    // This host withholds the empty index.
     bed.decide(&request(&asked, 7, NOW), Some(3));
     assert_eq!(bed.holding(&asked, NOW), [(3, 0, 4)]);
-    // A column filled beside no index keeps what it read of the record.
     let (filled_before, before) = bed.column(&request(&asked, 7, NOW), Phase::Single);
     let before = before.expect("the record speaks while the index holds no block");
-    // The index holds two of the request's blocks for the first worker, and
-    // decides alone from the table's next read.
     store(&index, 0, &hashes_of(&asked)[..2]);
     assert_eq!(bed.holding(&asked, NOW + SECOND), [(0, 2, 0)]);
-    // The list's column reads no record either: the fourth worker's entry
-    // holds no prefix.
     let later = request(&asked, 7, NOW + SECOND);
     let (column, read) = bed.column(&later, Phase::Single);
     assert_eq!(held(&column), [(2, 0), (0, 0), (0, 0), (0, 0)]);
     assert!(read.is_none(), "the fill reads no record");
-    // A pick of a third worker writes nothing, and neither does a write
-    // behind the column filled before the index held a block: the table
-    // that stands is asked at the write. The record holds the first pick's
-    // four blocks and no more.
+    // Even for an earlier column, the write must check the current table and skip the record here.
     bed.decide(&later, Some(2));
     let (list, id) = (&bed.pool, bed.ids[1]);
     record_by_column(list, Phase::Single, &later, before, &filled_before, id);
@@ -54,24 +33,11 @@ fn the_index_decides_a_single_request_of_token_ids_alone() {
         let record = table.record.as_ref().expect("the model's record");
         assert_eq!(record.predictor.read().len(), 4, "one pick's blocks");
     }
-    // The same windows as text: the record takes the pick's write.
     let words = worded(&text(1_000, 4));
     bed.decide(&request(&words, 7, NOW + SECOND), Some(2));
     assert_eq!(bed.holding(&words, NOW + SECOND), [(2, 0, 4)]);
 }
 
-/// A request hashed by its text asks no index, so the record of sent
-/// prefixes speaks for every worker of its list's column. The pick of a
-/// worker the index holds blocks for writes the text's prefix for it, and
-/// the column of the repeat holds it. So does a write that met a held
-/// record and waits with its thread. Among its cache-aware roads the
-/// classic router sends a request with no token ids to its tree of sent
-/// texts, whatever its index of cache events holds (`select_worker_scanned`
-/// and `select_worker_with_text` in
-/// `model_gateway/src/policies/cache_aware.rs`).
-///
-/// A request hashed by token blocks answers as before beside it: its pick of
-/// that worker writes no entry, and the index alone speaks for the worker.
 #[test]
 fn a_request_of_text_is_recorded_for_a_worker_the_index_holds_blocks_for() {
     let (affinity, _, index) = hosted(true);
@@ -106,7 +72,6 @@ fn a_request_of_text_is_recorded_for_a_worker_the_index_holds_blocks_for() {
         "a token request's pick of the worker writes nothing"
     );
 
-    // Another text's write meets a held record: its thread reads it kept.
     let waiting = text(5_000, 4);
     let waiting = worded(&waiting);
     {
@@ -118,31 +83,8 @@ fn a_request_of_text_is_recorded_for_a_worker_the_index_holds_blocks_for() {
     assert_eq!(bed.affinity.left_out(), 0);
 }
 
-/// A profile whose prefix stage reads sent prefixes alone
-/// (`source: predictor`) is named the worker a request with token ids was
-/// sent to, though the index holds a block for that worker, and its pick of
-/// such a worker is written. No stage of it reads what the index holds, so
-/// the record speaks to it for every worker of its list. So does a write
-/// that met a held record and waits with its thread. Before, the record was
-/// neither read nor written for such a worker, and the request was never
-/// named one.
-///
-/// The gateway's own cache-aware selection reads its approximate token tree
-/// alone where the model has no index of cache events that holds a block
-/// (`select_worker_scanned` and `event_index_for`,
-/// `model_gateway/src/policies/cache_aware.rs`). There one walk of the tree
-/// matches a request with token ids against every worker a prefix was sent
-/// to and stores it for the worker chosen (`select_worker_with_tokens`). It
-/// has no setting that reads the tree alone beside an index that holds
-/// blocks, and it keeps one policy a model
-/// (`model_gateway/src/policies/registry.rs:242`): the reading beside an
-/// index is the engine's own.
-///
-/// The preset, whose prefix stage reads cache events too, answers as before
-/// over the same list: its pick of such a worker writes nothing. So the
-/// profile that reads alone knows no send the preset placed there. Once the
-/// index holds the request for the worker the record names, the two stand as
-/// one holder with both counts.
+/// Classic keeps one policy per model. Without event blocks its token-tree path matches and
+/// stores in one walk. It has no tree-only setting beside a nonempty index.
 #[test]
 fn a_profile_that_reads_sent_prefixes_alone_is_named_a_worker_the_index_holds_blocks_for() {
     let (affinity, _, index) = hosted(true);
@@ -183,7 +125,6 @@ fn a_profile_that_reads_sent_prefixes_alone_is_named_a_worker_the_index_holds_bl
     };
     assert_eq!(record.predictor.read().len(), 4, "one placement a block");
 
-    // Another prompt's write meets a held record: its thread reads it kept.
     let waiting = prompt(5_000, 4);
     {
         let _reader = record.predictor.read();
@@ -192,19 +133,13 @@ fn a_profile_that_reads_sent_prefixes_alone_is_named_a_worker_the_index_holds_bl
     assert_eq!(record.predictor.read().len(), 4, "the write waits");
     assert_eq!(alone.holders(&waiting, NOW), [(0, 0, 4)]);
 
-    // The table read a second on finds the request's blocks in the index.
     store(&index, 1, &hashes_of(&asked));
     assert_eq!(alone.holders(&asked, NOW + SECOND), [(1, 4, 4)]);
     assert_eq!(alone.affinity.left_out(), 0);
 }
 
-/// Under a hash index and a profile that reads sent prefixes alone, a
-/// worker the record and the index both name stands once in a naming, with
-/// both counts. The
-/// record's holders are named first and the index is asked in the room they
-/// leave. Such a worker has taken two of the sample's places before the two
-/// are made one, so the naming can stand short of the sample, by an entry
-/// of the index's own.
+/// In hash mode with a predictor-only prefix source, a worker drawn by both sources takes two
+/// slots before merging into one row with both counts. The sample may end up short.
 #[test]
 fn a_worker_the_record_and_the_index_both_name_stands_once_in_a_naming() {
     let (affinity, _, index) = hosted(true);
@@ -219,7 +154,6 @@ fn a_worker_the_record_and_the_index_both_name_stands_once_in_a_naming() {
     for seed in 0..32 {
         let named = bed.decide(&request(&asked, seed, NOW), None);
         match named.expect("rows").holders[..] {
-            // The index's one place went to the worker the record named.
             [(1, 4, 4)] => short += 1,
             [(0, 4, 0), (1, 0, 4)] | [(1, 0, 4), (2, 4, 0)] => {}
             ref other => panic!("seed {seed}: {other:?}"),
@@ -231,15 +165,8 @@ fn a_worker_the_record_and_the_index_both_name_stands_once_in_a_naming() {
     );
 }
 
-/// A profile that reads cache events too is named no send to a worker the
-/// index holds a block for, beside a profile that reads sent prefixes alone
-/// over the same list and record. The second sent a whole prompt to such a
-/// worker, and keeps another such write with its thread where it met a held
-/// record. A pair's decode side under the first reads past both: it still
-/// holds the shorter prefix it sent itself to a worker with no block, for
-/// that worker alone, in its list's column and in the holders a decode
-/// asked alone is named. A single request under the first is named no send
-/// at all: the index decides it alone.
+/// For this event reader, both the decode column and a standalone decode must skip deeper sends
+/// to indexed workers, including pending writes, to find the shorter prefix sent to worker 2.
 #[test]
 fn a_profile_that_reads_cache_events_is_named_no_send_to_a_worker_the_index_holds_blocks_for() {
     let (affinity, _, index) = hosted(true);
@@ -247,8 +174,7 @@ fn a_profile_that_reads_cache_events_is_named_no_send_to_a_worker_the_index_hold
     let other = hashes_of(&prompt(9_000, 1));
     store(&index, 0, &other);
     store(&index, 1, &other);
-    // The index holds no block for the third worker: the decode side's
-    // sends to it are written, two blocks of each prompt.
+    // Worker 2 has no indexed block, so the decode side records both prefixes for it.
     let side = Bed::new(affinity, paired_as(keyed_by_block), 3);
     let (written, waiting) = (prompt(1_000, 4), prompt(5_000, 4));
     for first in [1_000, 5_000] {
@@ -259,8 +185,6 @@ fn a_profile_that_reads_cache_events_is_named_no_send_to_a_worker_the_index_hold
         let (list, id) = (&side.pool, side.ids[2]);
         record_by_column(list, Phase::Decode, &facts, read, &column_of, id);
     }
-    // What the side holds of each whole prompt: its list's column, and the
-    // holders a decode asked alone is named.
     let holds = |side: &Bed| {
         [&written, &waiting].map(|prompt| {
             let facts = request(prompt, 7, NOW);
@@ -276,8 +200,7 @@ fn a_profile_that_reads_cache_events_is_named_no_send_to_a_worker_the_index_hold
     let short = (vec![(0, 0), (0, 0), (0, 2)], vec![(2, 0, 2)]);
     assert_eq!(holds(&side), [short.clone(), short.clone()]);
 
-    // The profile that reads alone sends each whole prompt to a worker with
-    // a block: one write stands in the record, the other waits.
+    // The other profile writes one full prompt and keeps the second write pending on its thread.
     let alone = Bed {
         pool: PoolAffinity::default(),
         spec: alone_sampled_as(2, keyed_by_block),
@@ -298,15 +221,12 @@ fn a_profile_that_reads_cache_events_is_named_no_send_to_a_worker_the_index_hold
     assert_eq!(alone.holders(&written, NOW), [(1, 0, 4)]);
     assert_eq!(alone.holders(&waiting, NOW), [(0, 0, 4)]);
 
-    // The side holds no more: the second worker was sent the first prompt's
-    // two blocks too, and neither its entry nor a naming holds them.
     let side = Bed {
         pool: PoolAffinity::default(),
         spec: paired_as(keyed_by_block),
         ..alone
     };
     assert_eq!(holds(&side), [short.clone(), short]);
-    // A single request under the preset is named neither profile's send.
     let merged = Bed {
         pool: PoolAffinity::default(),
         spec: recorded("cache_aware"),
@@ -317,15 +237,6 @@ fn a_profile_that_reads_cache_events_is_named_no_send_to_a_worker_the_index_hold
     assert_eq!(merged.affinity.left_out(), 0);
 }
 
-/// A column whose every worker the index holds a block for still reads the
-/// record for a request hashed by its text, and writes its pick there: such
-/// a request asks the index nothing. The classic router reads its tree of
-/// sent texts for a request with no token ids, however many workers its
-/// index of cache events names
-/// (`select_worker_scanned` and `select_worker_with_text`,
-/// `model_gateway/src/policies/cache_aware.rs`). A
-/// request hashed by token blocks reads no record over the same list and
-/// writes none, as before.
 #[test]
 fn a_pool_whose_workers_are_all_heard_reads_the_record_for_a_request_of_text() {
     let (affinity, _, index) = hosted(true);
@@ -373,12 +284,8 @@ fn a_pool_whose_workers_are_all_heard_reads_the_record_for_a_request_of_text() {
     assert_eq!(reads(&tokens), (false, 0), "a token request reads none");
 }
 
-/// A single request of token ids under an index that holds a block reads
-/// no record and writes none, whoever of the list the index speaks for: a
-/// naming folds no key and a pick leaves no entry. Once the index holds no
-/// block it says so, the next decision reads the table again, and under a
-/// hash index, as here, the record is read and written from that decision
-/// on: the table's second is not waited for.
+/// The table holds the index, so it detects the last block leaving. The next hash-mode decision
+/// here reads and writes the record without waiting for the one-second refresh.
 #[test]
 fn a_list_under_an_index_that_holds_a_block_reads_no_record() {
     let (affinity, _, index) = hosted(true);
@@ -387,8 +294,7 @@ fn a_list_under_an_index_that_holds_a_block_reads_no_record() {
     let asked = prompt(1_000, 4);
     let other = hashes_of(&prompt(9_000, 1))[0];
 
-    // Each worker holds one block of another prompt. Its block map is kept
-    // for its clear.
+    // Keep each worker's block map for the matching clear.
     let mut stored = [0, 1].map(|at| {
         let number = index.intern_worker(&address(at)).expect("a worker number");
         let mut map = ChainBlockMap::new();
@@ -424,32 +330,22 @@ fn a_list_under_an_index_that_holds_a_block_reads_no_record() {
     };
 
     check(NOW, false);
-    // The first worker's block leaves: the index speaks for the second
-    // alone, and still decides alone.
     let (number, map) = &mut stored[0];
     index.apply_cleared(*number, map);
     check(NOW + SECOND, false);
-    // The last block leaves. The table that stands holds the index, which
-    // says it holds none: the next decision reads the table again inside
-    // its second, and that one is handed no index.
     let (number, map) = &mut stored[1];
     index.apply_cleared(*number, map);
     check(NOW + SECOND + 1, true);
 }
 
-/// A worker the index numbers and holds no block for is the record's to
-/// speak for, where the record is asked for a request of token ids: here
-/// for a side of a pair, which keeps the record beside an index. An empty
-/// write of the worker's events leaves its entry of the side's column
-/// holding the prefix it was sent. Once the index holds a block for it the
-/// index speaks for it, and the record names it no more.
+/// For this prefill reader, a worker number alone leaves predictions visible. On refresh even
+/// a block of another prompt makes the index authoritative for that worker.
 #[test]
 fn an_empty_index_write_keeps_the_predicted_worker_named() {
     let (affinity, _, index) = hosted(true);
     let index = index.expect("the index");
     let prefills = Bed::new(affinity, paired(), 2);
-    // The index holds a block throughout, the second worker's, as an
-    // index its host lends does.
+    // Worker 1 keeps the model's event index nonempty throughout.
     let other = prompt(9_000, 1);
     store(&index, 1, &hashes_of(&other));
     let asked = prompt(1_000, 4);
@@ -480,9 +376,6 @@ fn an_empty_index_write_keeps_the_predicted_worker_named() {
     );
 }
 
-/// A worker the record names until the index holds blocks for it is named
-/// by the index alone from the next read of the table: its entry in the
-/// record names no second row.
 #[test]
 fn a_stale_prediction_cannot_name_a_worker_the_index_already_names() {
     let (affinity, _, index) = hosted(true);
@@ -502,14 +395,11 @@ fn a_stale_prediction_cannot_name_a_worker_the_index_already_names() {
     );
 }
 
-/// The cache-aware preset with a second prefix stage, which reads the
-/// record alone, under a pick of the best of one: a profile one stage of
-/// which reads cache events and another does not.
+/// One prefix stage reads events and the other reads only sent prefixes.
 fn mixed() -> AppliedSpec {
     mixed_as(|document| document)
 }
 
-/// [`mixed`], its document as `change` leaves it.
 fn mixed_as(change: impl FnOnce(PolicySpec) -> PolicySpec) -> AppliedSpec {
     use crate::document::spec::{AffinitySource, BestParams, PickStage, PrefixAffinityParams};
 
@@ -532,11 +422,6 @@ fn mixed_as(change: impl FnOnce(PolicySpec) -> PolicySpec) -> AppliedSpec {
     spec
 }
 
-/// One prefix stage that reads cache events has the index decide a single
-/// request of token ids alone, whatever another reads. Beside a stage
-/// that reads the record alone, the record is neither read nor written:
-/// the worker the index names keeps a sample of one after the request
-/// went to another worker, whose column entry holds no prefix.
 #[test]
 fn a_stage_that_reads_cache_events_keeps_the_index_holders_first() {
     let (affinity, _, index) = hosted(true);
@@ -558,12 +443,8 @@ fn a_stage_that_reads_cache_events_keeps_the_index_holders_first() {
     assert_eq!(warm.holders, [(1, 4, 0)], "row 1 keeps the only slot");
 }
 
-/// Nor does the index decide alone while it holds no block: its host hands
-/// no index then, and the record takes a request of token ids as it does
-/// under a profile whose every prefix stage reads cache events.
-///
-/// The classic policy reads its token tree while its index is empty
-/// (`event_index_for` in `model_gateway/src/policies/cache_aware.rs`).
+/// This host withholds an empty index. The mixed profile uses the hash record where classic
+/// tree mode would use the token tree for token IDs past the KV pressure check.
 #[test]
 fn a_mixed_profiles_request_under_an_empty_index_reads_and_writes_the_record() {
     let (affinity, _, _) = hosted(true);
@@ -579,11 +460,8 @@ fn a_mixed_profiles_request_under_an_empty_index_reads_and_writes_the_record() {
     assert_eq!(warm.holders, [(0, 0, 4)]);
 }
 
-/// Under a hash index a model's cache events are followed wherever they
-/// hold a block, however many workers were sent a request's head. Before
-/// the model's first cache event the record names the workers the head was
-/// sent to. From it on the index decides alone: sixteen more picks of the
-/// head, the preset's whole sample, write nothing and hide nothing.
+/// Once the table sees event blocks, even a full sample of head sends adds no record entries
+/// and cannot hide the indexed holder of the turn.
 #[test]
 fn a_hash_index_follows_the_cache_events_however_many_workers_were_sent_a_head() {
     use crate::document::spec::{IndexKind, IndexSpec};
@@ -608,8 +486,6 @@ fn a_hash_index_follows_the_cache_events_however_many_workers_were_sent_a_head()
         bed.holders(&turn, NOW),
         [(0, 0, 4), (1, 0, 4), (2, 0, 4), (3, 0, 4)]
     );
-    // From the table's next read the index holds the turn's six blocks for
-    // the last worker of the list.
     store(&index, 19, &hashes_of(&turn));
     for w in 0..16 {
         bed.decide(&request(&head, 7, NOW + SECOND), Some(w));

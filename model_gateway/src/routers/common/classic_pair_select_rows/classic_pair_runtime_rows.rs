@@ -1,21 +1,11 @@
-//! The recorder of the gateway's pair placement on the wire that carries
-//! one runtime's request, where the workers of one known runtime stand
-//! beside workers of another or of none: rows of the pair placement
-//! recorder's own shape ([`super`]), on a sheet of their own. Nothing in
-//! them draws, and recording them draws no row of the pair placement sheet
-//! again.
+//! On gRPC, `PdWire::mismatch` separates different known runtimes. An unknown runtime
+//! can pair with any runtime, subject to transport compatibility.
 //!
-//! The pair index keeps two known runtimes apart on that wire and pairs a
-//! worker of no known runtime with any (`PdWire::mismatch`). The placement
-//! then decides one order (`pair_pass` in `placement.rs`). A prefill of a
-//! known runtime with an open partner on that runtime is a candidate ahead
-//! of every other prefill, the prefill admission's bound is asked of those
-//! candidates alone, and the pick's decode is one of its partners on its
-//! runtime. Where no prefill has such a partner open, every prefill with an
-//! open partner stands, with any of them. The least-loaded default reads no
-//! such order.
-//!
-//! To record this sheet again:
+//! If any eligible prefill has an open partner on its own known runtime, `pair_pass`
+//! considers only such prefills, with no preference between known runtimes. Only those
+//! prefills face any admission bound, and the decode must share the pick's runtime.
+//! Otherwise each eligible prefill can use any of its open partners.
+//! The least-loaded default ignores this preference.
 //!
 //! ```text
 //! CLASSIC_ROWS_OUT=<dir> CLASSIC_ROWS_COMMIT=<commit> \
@@ -24,14 +14,10 @@
 
 use super::{member, write, Cell, Member, Row, State};
 
-/// The fewest requests in flight decides: no draw, no state.
 const BY_COUNT: &str = "power_of_two:least_requests";
 
-/// The most requests the bound row's prefill admission lets one prefill
-/// hold.
 const BOUND: u32 = 4;
 
-/// A row on the wire that carries one runtime's request.
 fn cell(name: &'static str, shed: bool, prefills: Vec<Member>, decodes: Vec<Member>) -> Cell {
     Cell {
         name,
@@ -45,9 +31,7 @@ fn cell(name: &'static str, shed: bool, prefills: Vec<Member>, decodes: Vec<Memb
     }
 }
 
-/// Two prefills and two decodes that name no transport. Place 0 of each
-/// side is on no known runtime and place 1 on the sheet's own, so each
-/// prefill pairs with both decodes.
+/// Both prefills can pair with both decodes. Only index 1 on each side has a known runtime.
 fn mixed(
     name: &'static str,
     shed: bool,
@@ -66,12 +50,9 @@ fn mixed(
 
 fn rows() -> Vec<Row> {
     use State::{Down, Free, Over};
-    // The workers on the known runtime hold more requests than the others.
     let busier = [(0, Free), (3, Free)];
     let over = [(0, Over), (3, Over)];
     vec![
-        // The pair on the known runtime is placed, past two workers that
-        // hold fewer requests.
         mixed(
             "runtime-a-pair-on-one-known-runtime-goes-first",
             false,
@@ -79,8 +60,7 @@ fn rows() -> Vec<Row> {
             busier,
         )
         .sequence(2),
-        // At its bound the prefill with a partner on its runtime keeps the
-        // request: it waits, beside a prefill with room.
+        // The route waits for the known pair even though the other prefill has room.
         mixed(
             "runtime-the-known-prefill-at-its-bound-keeps-the-request",
             false,
@@ -89,8 +69,6 @@ fn rows() -> Vec<Row> {
         )
         .bound(BOUND)
         .sequence(2),
-        // Not ready, or over its thresholds, that prefill keeps no request:
-        // every prefill with an open partner stands, with any of them.
         mixed(
             "runtime-the-known-prefill-not-ready-leaves-every-pair",
             false,
@@ -105,8 +83,6 @@ fn rows() -> Vec<Row> {
             busier,
         )
         .sequence(2),
-        // Its partner on its runtime is not ready: it pairs with its
-        // partner of no known runtime.
         mixed(
             "runtime-the-known-decode-not-ready-pairs-with-any-partner",
             false,
@@ -114,8 +90,7 @@ fn rows() -> Vec<Row> {
             [(0, Free), (0, Down)],
         )
         .sequence(2),
-        // A decode pool over its thresholds whole is open by load: the pair
-        // on the known runtime still goes first, its decode the busier one.
+        // With all decodes overloaded, runtime outranks load unless shedding blocks the pool.
         mixed(
             "runtime-every-decode-over-keeps-the-known-pair",
             false,
@@ -123,7 +98,6 @@ fn rows() -> Vec<Row> {
             over,
         )
         .sequence(2),
-        // Under shedding that pool opens nobody.
         mixed(
             "runtime-every-decode-over-under-shedding",
             true,
@@ -131,8 +105,6 @@ fn rows() -> Vec<Row> {
             over,
         )
         .sequence(2),
-        // A prefill pool over its thresholds whole pairs by the least-loaded
-        // default, which reads every partner of a prefill alike.
         mixed(
             "runtime-every-prefill-over-pairs-by-load-with-any-partner",
             false,
@@ -140,8 +112,6 @@ fn rows() -> Vec<Row> {
             busier,
         )
         .sequence(2),
-        // Two known runtimes pair apart, and neither goes ahead of the
-        // other.
         cell(
             "runtime-two-known-runtimes-pair-apart",
             false,
@@ -149,8 +119,6 @@ fn rows() -> Vec<Row> {
             vec![member(0, Free, None), member(0, Free, None).on("other")],
         )
         .sequence(2),
-        // A prefill of a known runtime with no partner on it stands behind
-        // the pair on one runtime, though it holds fewer requests.
         cell(
             "runtime-a-known-prefill-with-no-partner-on-its-runtime-stands-behind",
             false,

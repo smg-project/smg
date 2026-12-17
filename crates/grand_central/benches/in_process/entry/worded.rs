@@ -1,16 +1,7 @@
-//! `--entry place_text`: the one call ([`super::place`]) asked with the
-//! request's prompt stated as text, with no token id. What a request of
-//! text costs over one of token ids is this entry's count less the `place`
-//! entry's: under a document a stage of which reads a request's size, the
-//! pass that counts the text's characters is in it.
-//!
-//! Each request states the text's entry in a tree its host lends
-//! ([`Prompt::entry`]): the text itself in a string tree, as a host that
-//! holds a request's text names it. Under a cell whose host holds no text
-//! ([`names_windows`]) it states an entry in the host's token tree too, a
-//! page a window. A cell whose host lends neither tree never has it asked.
-//!
-//! [`Prompt::entry`]: smg_grand_central::engine::Prompt::entry
+//! Compare `--entry place_text` with `place` for the cost of text without token IDs.
+//! This includes counting characters when a stage reads request size. A host that keeps
+//! text supplies a string-tree key. A host that keeps no text also supplies token-tree
+//! windows. Without either tree the engine never asks for the entry.
 
 use std::{
     borrow::Cow,
@@ -24,42 +15,29 @@ use smg_grand_central::{
 
 use super::{place, Host, Run, MODEL};
 
-/// The word of `--entry` that asks the one call with a prompt of text.
 pub(super) const ENTRY: &str = "place_text";
 
-/// The prompt such a request states: 4,096 one-byte characters, the plain
-/// request's 1,024 tokens at four bytes a token.
+/// Match the plain prompt's 1,024 tokens at four one-byte characters per token.
 static TEXT: &str = match std::str::from_utf8(&[b't'; 4_096]) {
     Ok(text) => text,
     Err(_) => panic!("the bytes are text"),
 };
 
-/// Whether this run's requests state their prompt as text: what the result
-/// line's word says.
 static STATED: AtomicBool = AtomicBool::new(false);
 
-/// The page of a token tree whose host names a text by windows: two ids a
-/// window, as the crate's controller names a served request by the halves
-/// of each window's hash.
+/// Match the controller's two IDs per page, one for each half of a window hash.
 pub(super) const PAGE: usize = 2;
 
-/// The text's entry in such a tree: its 64 windows of 64 bytes, a page
-/// each.
+/// One page represents a 64-byte window, or 16 tokens.
 static WINDOWS: [u32; 64 * PAGE] = [0; 64 * PAGE];
 
-/// Whether the cell's host names a text in its token tree
-/// ([`names_windows`]).
 static WINDOWED: AtomicBool = AtomicBool::new(false);
 
-/// The cell's host holds no text: it names a request stated as text in its
-/// token tree, by windows. Said once, behind the cell's engine.
+/// Call once after engine setup for a host that keeps no text.
 pub(super) fn names_windows() {
     WINDOWED.store(true, Ordering::Relaxed);
 }
 
-/// The text's entry in the tree its host lends for it: the text itself in
-/// a string tree, and under a host that holds no text its windows in the
-/// token tree, a page standing for a window's 16 tokens.
 struct Said;
 
 impl PromptEntry for Said {
@@ -77,17 +55,12 @@ impl PromptEntry for Said {
     }
 }
 
-/// Whether `run` asks the one call with a prompt of text.
 pub(super) fn stated(run: &Run) -> bool {
     let stated = run.entry == ENTRY;
     STATED.store(stated, Ordering::Relaxed);
     stated
 }
 
-/// One request by the one call with its prompt stated as text, and the
-/// dispatch and the end said of a placement that owes them, as the `place`
-/// entry says them ([`place::one`]). It lends `ring` as that entry does
-/// ([`place::lent`]).
 pub(super) fn one(host: &Host, ring: Option<&'static dyn LentRing>) -> Option<u32> {
     let request = {
         let mut request = PlaceRequest::of(MODEL, WorkerLists::Single(host.list.lent()));
@@ -104,7 +77,6 @@ pub(super) fn one(host: &Host, ring: Option<&'static dyn LentRing>) -> Option<u3
     Some(0)
 }
 
-/// The result line's word for a run that states its prompt as text.
 pub(super) fn word() -> Option<&'static str> {
     STATED
         .load(Ordering::Relaxed)

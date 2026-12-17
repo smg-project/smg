@@ -1,67 +1,22 @@
-//! `--seconds S`: a cell's callers by the clock, for a run of many callers
-//! in wall-clock time.
+//! `--seconds S` replaces `--decisions` per caller with two stretches. Each has a common
+//! start and a deadline S seconds later so fast callers keep competing with slow ones.
+//! [`fits`] requires the standard single-request loop and excludes options the line cannot report.
 //!
-//! Under the switch every caller asks its turns until one deadline, `S`
-//! seconds behind the callers' common start, where any other run has each
-//! make `--decisions` of them. So all callers stand in each other's way to
-//! the end, however slow one is. The run makes two such stretches. The
-//! first reads no clock inside a turn: the line says the decisions a
-//! second, each caller's own added up, and the time of one decision. The
-//! second reads the clock once a decision and counts each span by size
-//! ([`Spans`]): the line says the middle and the 99th percentile of one
-//! decision's time, and `clock_ns`, the middle of the same read around a
-//! turn that does nothing, which stands inside every span. A cell whose
-//! callers make turns of their own refuses the switch, and so does a run
-//! under a switch that adds a word of its own to a counted run's line
-//! ([`fits`]).
+//! - The first stretch skips per-turn timing. It reports the sum of callers' decision rates,
+//!   mean time per decision and, for `enforced-mix` and `enforced-queue`, counts by outcome.
+//! - The second measures p50 and p99 per decision, including the clock read. `clock_ns` is
+//!   the median cost of the same read around an empty turn.
+//! - Both ticket workloads also report p50 and p99 by engine call kind ([`Kinds`]).
+//!   Parking for a ticket affects throughput and decision latency but none of those five
+//!   timings. Wake-up time can dominate the decision. `turned_per_s` scales the decision
+//!   rate by ticket placements divided by total turns. The full rate includes passes too.
 //!
-//! `--tenants N` spreads plain `place` requests under a tenant limit
-//! among `N` tenants in both clock and counted runs. The default is
-//! 1,024. With one tenant every caller charges the same counter.
+//! For plain `place` requests under a tenant limit, `--tenants` defaults to 1,024 in both
+//! timed and counted runs. With one tenant all callers charge the same counter.
 //!
-//! `--admission enforced-mix`: the callers take the tickets of one load
-//! limit ([`Mixed`]; the bench's `admitted` file says the admission). The
-//! line counts the requests that passed, the tickets issued, the tickets
-//! given up, the turns taken up and the tickets whose wait ran out. It
-//! says the turns taken up a second on their own (`turned_per_s`): the
-//! decisions a second count each pass too, and no reader takes the one
-//! for the other. Under the second stretch it says the middle and the
-//! 99th percentile of each call of the engine by its kind: a request
-//! placed at once (`pass`), one that takes a ticket (`issue`), the end of
-//! a request (`end`), a ticket given up, which wakes the order (`leave`),
-//! and a request placed with its ticket (`turn`). A caller waits for its
-//! ticket's turn as a host does, parked ([`InProcess::turn`]). That wait
-//! is no call of the engine and stands in none of those five. It stands
-//! in the run's decisions a second and in the time of one decision, which
-//! then say how fast a parked thread is woken and little of the engine.
-//!
-//! `--admission enforced-queue`: every request of the callers takes a
-//! ticket. Each turn asks its request while the caller's last stands, and
-//! the load limit holds fewer requests than the callers, or a lone caller's
-//! one (`--room`, one by default; the line says `room`). So the turns taken
-//! up a second are what the order hands on with every caller in it. Under
-//! `--room 1` they pass one behind another, each behind the wake of the one
-//! parked caller whose turn came. With room for more, as many turns are
-//! under way at once, and the callers stand in each other's way at the
-//! order. A caller that stops asking, at the start and behind the deadline,
-//! ends its request and wakes the order: no ticket waits behind a request
-//! that never ends. The first requests of a stretch fill the load limit and
-//! pass, and so may the last ones, where other callers have stopped.
-//!
-//! `--sizes K` and `--tenants K` have the requests of such a queue differ:
-//! each turn's request states one of `K` prompts and one of `K` tenants by
-//! the turn's seed, and states them again where it is placed with its
-//! ticket. The bench's `admitted` file says the prompts, and the load limit
-//! that then counts their tokens. The line says `sizes` and `tenants`.
-//!
-//! What no such line can say. A time needs a quiet machine: on a busy one a
-//! caller loses its core for a while, and the 99th percentile shows that
-//! first. The callers ask back to back, with none of a host's work between
-//! two requests, so they stand in each other's way more than a host's
-//! requests do. No caller is held to a core. Read each line beside the
-//! same run with no admission and no limit, made in the same minute.
-//!
-//! [`InProcess::turn`]: smg_grand_central::engine::InProcess::turn
+//! Use a quiet machine. Callers are unpinned, so scheduling delays show up first in p99.
+//! Back-to-back calls omit host work and increase contention. Compare with the same run
+//! without admission or limits in the same minute.
 
 use std::{
     future::{pending, poll_fn, Future},
@@ -91,7 +46,6 @@ use super::{
 /// The turns a caller makes between two looks at the deadline.
 const LOOK: u64 = 32;
 
-/// The turns of the read that says what the clock itself takes.
 const CLOCK_TURNS: u64 = 1_000_000;
 
 pub(super) fn start(run: &Run, engine: &'static InProcess) -> Option<Runtime> {
@@ -151,22 +105,17 @@ pub(super) fn fits(run: &Run) {
     );
 }
 
-/// One request of a run of `enforced-mix` or `enforced-queue` placed and
-/// ended at once: the list's first requests, which keep nothing.
+/// The initial requests of both ticket workloads must leave no placement outstanding.
 pub(super) fn passed(host: &Host) -> Option<u32> {
     drop(admitted::asked(host, None).ok()?);
     Some(0)
 }
 
-/// What one caller keeps between its turns.
 trait Own {
-    /// Forgets what the caller counted of its first turns, ahead of the
-    /// start: the line's counts and spans by kind hold the stretch alone,
-    /// as its decisions do.
+    /// Discard warm-up counts and spans before the common start.
     fn warmed(&mut self);
 
-    /// Ends what the caller still keeps, behind its last turn, and says its
-    /// turns by kind where it counted them.
+    /// End outstanding requests after the last turn and return counts by kind if collected.
     fn rest(self) -> Option<Kinds>;
 }
 
@@ -178,17 +127,14 @@ impl Own for () {
     }
 }
 
-/// The turns of `enforced-mix` and `enforced-queue` by the engine's answer,
-/// and the spans of its calls by kind under a stretch that reads the clock.
+/// An immediate placement is a `pass`, a ticket is an `issue`, and placement with it is
+/// a `turn`. A wake request can also pass or take a ticket. Only giving up that second
+/// ticket counts as `leave`. Releasing the held placement counts as `end`.
 #[derive(Default)]
 struct Kinds {
-    /// Requests placed at once.
     passed: u64,
-    /// Requests that took a ticket.
     issued: u64,
-    /// Tickets given up, each to wake the order.
     left: u64,
-    /// Tickets whose turn came, each placed with it.
     turned: u64,
     /// Tickets whose wait ran out, or whose turn was gone when asked.
     waited: u64,
@@ -200,7 +146,6 @@ struct Kinds {
 }
 
 impl Kinds {
-    /// Adds what another caller's turns were.
     fn add(&mut self, other: &Self) {
         self.passed += other.passed;
         self.issued += other.issued;
@@ -215,26 +160,22 @@ impl Kinds {
     }
 }
 
-/// What a caller of `enforced-mix` or `enforced-queue` keeps between its
-/// turns: its last request, which stands on the load limit until the
-/// caller ends it, and the runtime on which it waits for a ticket's turn.
+/// Callers share one load limit. A held placement counts against it until released.
+/// In `enforced-queue`, `--room` defaults to one. It must be one for a lone caller and
+/// below the caller count otherwise. With fixed sizes, one slot serializes handoffs
+/// through parked callers. More slots let callers compete for turns concurrently.
+/// With `--sizes`, the token budget holds `--room` copies of the largest prompt.
 struct Mixed<'h> {
     host: &'h Host,
     last: Option<Placement<'h>>,
-    /// Whether every turn asks its request while the last one stands
-    /// (`enforced-queue`): under `enforced-mix` every second turn does.
     queues: bool,
-    /// Whether this turn asks its request while the last one stands.
     asks_first: bool,
-    /// The prompts and the number of tenants that the requests of a queue
-    /// take turns among (`--sizes`, `--tenants`), and the
-    /// priorities they state among (`--queues`): no prompt and 0 where the
-    /// run states none of them, and every request is the plain one.
+    /// Prompt cuts, tenant count and priorities. Only `enforced-queue` allows `--sizes` and
+    /// `--tenants` here. Both workloads can vary priority with `--queues`.
     among: (&'static [admitted::Cut], (u64, &'static [i32])),
     /// The prompt, tenant and priority of this turn's request.
     stated: (Option<&'static admitted::Cut>, u64, i32),
     waits: Runtime,
-    /// Whether the caller reads the clock around each call of the engine.
     timed: bool,
     kinds: Kinds,
 }
@@ -260,7 +201,6 @@ impl<'h> Mixed<'h> {
         }
     }
 
-    /// The clock where the caller reads it around a call.
     fn read(&self) -> Option<Instant> {
         self.timed.then(Instant::now)
     }
@@ -270,15 +210,11 @@ impl<'h> Mixed<'h> {
         read.map(|read| read.elapsed().as_nanos() as u64)
     }
 
-    /// Whether every request is the plain one: the run states no sizes,
-    /// no tenants and no queues.
+    /// Without sizes, tenants or queues, use the plain prompt, no tenant and priority zero.
     const fn plain(&self) -> bool {
         self.among.0.is_empty() && self.among.1 .0 == 0 && self.among.1 .1.is_empty()
     }
 
-    /// This turn's request by the one call, with the ticket it waited on:
-    /// the plain one, or the one of the prompt, the tenant and the
-    /// priority that the turn states.
     fn asked(&self, ticket: Option<Ticket>) -> Result<Placement<'h>, Unplaced> {
         if self.plain() {
             admitted::asked(self.host, ticket)
@@ -287,16 +223,10 @@ impl<'h> Mixed<'h> {
         }
     }
 
-    /// One turn. Under `enforced-mix` every second turn ends the last
-    /// request first, so its request is placed where no ticket waits.
-    /// Every other turn, and each one under `enforced-queue`, asks its
-    /// request while the last stands: where each caller keeps one, or the
-    /// load limit holds fewer than the callers, the request takes a
-    /// ticket. The caller then ends its last request and wakes the order
-    /// ([`Self::wake`]), waits for its own ticket's turn and is placed
-    /// again with it. Where the run states sizes, tenants or queues, the
-    /// turn's request states the prompt, the tenant and the priority that
-    /// `seed` names, each time it is asked.
+    /// `enforced-mix` releases first on alternate turns so a request can pass if no ticket waits.
+    /// Otherwise, and on every `enforced-queue` turn, ask before releasing any held placement.
+    /// A full limit forces a ticket. Initial requests can pass while filling the limit and
+    /// late ones may pass once others stop. Reuse the seed's prompt, tenant and priority on retry.
     fn turn(&mut self, seed: u64) {
         let host = self.host;
         if !self.plain() {
@@ -324,8 +254,6 @@ impl<'h> Mixed<'h> {
                     self.kinds.issue.count(span);
                 }
                 self.hand_on();
-                // The wait is the host's: no call of the engine, and in no
-                // span of a kind.
                 match self.waits.block_on(host.engine.turn(ticket)) {
                     Turn::Now => self.taken_up(ticket),
                     _ => self.kinds.waited += 1,
@@ -335,14 +263,10 @@ impl<'h> Mixed<'h> {
         }
     }
 
-    /// Wakes the order behind an end, by the engine's own event. An end
-    /// turns no ticket: a turn comes at a load report, at the upkeep's pass
-    /// or where a ticket leaves. So a second request takes a ticket behind
-    /// the caller's own, and the caller gives that one up, as a host does
-    /// whose client left. Where the caller's own ticket has its turn by
-    /// then, the second request may be placed: it ends at once.
-    /// The second states the lowest priority (`--queues`), so it passes
-    /// no waiting ticket.
+    /// Releasing a placement alone gives no ticket its turn. A load report, upkeep pass or
+    /// departing ticket can do that. Ask at the lowest priority to avoid passing waiting
+    /// tickets, then give up the second ticket to wake the queue. If our turn has already
+    /// come, the second request may pass instead. End it immediately.
     fn wake(&mut self) {
         let host = self.host;
         // Read ahead of the clock, as a turn reads its `stated`.
@@ -379,9 +303,7 @@ impl<'h> Mixed<'h> {
         }
     }
 
-    /// The request placed again with `ticket`, whose turn came. A ticket
-    /// that is on file no more makes it a new arrival, which may take a
-    /// ticket of its own: the caller gives that one up.
+    /// If the ticket disappeared, the retry is a new arrival and may get a new ticket to give up.
     fn taken_up(&mut self, ticket: Ticket) {
         let host = self.host;
         let read = self.read();
@@ -403,8 +325,7 @@ impl<'h> Mixed<'h> {
         }
     }
 
-    /// Ends the caller's last request ahead of its send, which frees its
-    /// part of the load limit and wakes no order.
+    /// Dropping before dispatch frees capacity without waking the queue.
     fn end(&mut self) {
         let Some(last) = self.last.take() else {
             return;
@@ -416,8 +337,6 @@ impl<'h> Mixed<'h> {
         }
     }
 
-    /// Ends the caller's last request and wakes the order: the room it
-    /// frees goes to a ticket that waits.
     fn hand_on(&mut self) {
         self.end();
         self.wake();
@@ -426,9 +345,7 @@ impl<'h> Mixed<'h> {
 
 impl Own for Mixed<'_> {
     fn warmed(&mut self) {
-        // A caller of `enforced-queue` stands at the start with no request:
-        // one kept there would keep the other callers' tickets from their
-        // turns, to the end of their wait.
+        // A queue caller holding a slot at the barrier could block others until tickets expire.
         if self.queues {
             self.hand_on();
         }
@@ -436,8 +353,7 @@ impl Own for Mixed<'_> {
     }
 
     fn rest(mut self) -> Option<Kinds> {
-        // Behind the stretch: the last end is in no span, and under
-        // `enforced-queue` the wake behind it is in no count.
+        // Exclude cleanup from timings and counts. Queue callers must still wake waiting tickets.
         self.timed = false;
         let kinds = std::mem::take(&mut self.kinds);
         if self.queues {
@@ -449,25 +365,20 @@ impl Own for Mixed<'_> {
     }
 }
 
-/// What a stretch's callers say of it, added up.
 #[derive(Default)]
 struct Told {
-    /// The turns made behind the start.
     turns: u64,
-    /// How many of them a worker took.
     placed: u64,
     /// The callers' own stretches, in nanoseconds.
     nanos: u64,
     allocations: u64,
     /// Each caller's turns a second of its own stretch.
     per_second: f64,
-    /// The span of each turn, where the stretch read the clock.
     spans: Spans,
     kinds: Option<Kinds>,
 }
 
 impl Told {
-    /// Adds what another caller says.
     fn add(&mut self, other: &Self) {
         self.turns += other.turns;
         self.placed += other.placed;
@@ -481,10 +392,7 @@ impl Told {
     }
 }
 
-/// One caller's turns by `turn`: its first untimed and uncounted, then,
-/// behind the start every caller waits at, its turns until the deadline.
-/// Under `EACH` it reads the clock behind every turn and counts the span
-/// since its last read.
+/// With `EACH`, a span runs from the previous clock read through the end of the turn.
 fn one<const EACH: bool, O: Own>(
     caller: u64,
     (start, done): (&Barrier, &AtomicBool),
@@ -526,9 +434,7 @@ fn one<const EACH: bool, O: Own>(
     }
 }
 
-/// One stretch of the run: every caller's turns by `turn`, from one start
-/// to one deadline, `run.seconds` behind it. Each caller makes what it
-/// keeps between its turns by `own`, on its own thread.
+/// Build each caller's state on its own thread before the shared start.
 fn stretch<const EACH: bool, O: Own>(
     run: &Run,
     own: &(impl Fn() -> O + Sync),
@@ -553,8 +459,7 @@ fn stretch<const EACH: bool, O: Own>(
     })
 }
 
-/// The middle of what the clock's read takes: the span between two reads
-/// around a turn that does nothing, on the run's first thread.
+/// Calibrate in nanoseconds on the run's first thread.
 fn clock_span() -> u64 {
     let mut spans = Spans::new();
     let mut last = Instant::now();
@@ -567,8 +472,7 @@ fn clock_span() -> u64 {
     spans.at(0.5)
 }
 
-/// The run's two stretches by the clock and its one line. A caller's turn
-/// is `decide`, or under `enforced-mix` and `enforced-queue` the mix's own.
+/// Ticket mixes and queues supply their own turn in place of `decide`.
 pub(super) fn measured<'h>(
     run: &Run,
     host: &'h Host,
@@ -576,15 +480,12 @@ pub(super) fn measured<'h>(
 ) {
     let clock = clock_span();
     let (rate, times) = if run.ticketed.by_many() {
-        // A turn of the mix counts whatever its end: the line says by kind
-        // how many were placed, and how many tickets ran out of their wait.
+        // Count every turn as a decision, even a failed wait. See `Kinds::waited`.
         let turn = |own: &mut Mixed<'h>, seed: u64| {
             own.turn(seed);
             Some(0)
         };
         let queues = run.ticketed == Ticketed::Queue;
-        // What the requests of a queue take turns among. A run of the mix
-        // states no sizes and no tenants: its switch checks refuse both.
         let among = (
             admitted::cuts(run),
             (run.tenants, admitted::priorities(run)),
@@ -617,15 +518,11 @@ pub(super) fn measured<'h>(
         times.spans.at(0.99),
         clock,
     );
-    // The mix says its turns by kind, of the stretch that read no clock,
-    // and the spans of the engine's calls by kind, of the one that did.
     if let (Some(counted), Some(timed)) = (&rate.kinds, &times.kinds) {
         print!(
             " passed={} issued={} left={} turned={} waited={}",
             counted.passed, counted.issued, counted.left, counted.turned, counted.waited
         );
-        // The turns taken up a second, apart from the decisions' rate, which
-        // counts each pass too: the turned share of that rate.
         print!(
             " turned_per_s={:.0}",
             counted.turned as f64 * rate.per_second / rate.turns as f64

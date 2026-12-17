@@ -1,8 +1,11 @@
-//! The cases of a document's named signals over worker lists: each decides
-//! through the engine's own entry, over worker objects and a load snapshot
-//! as a load monitor publishes one, and holds what a stage of the document
-//! read to what the snapshot's reports state. No case hands a cell: where a
-//! request carries cells, they are a caller's that the engine must not read.
+//! Check what stages read from the decision's load snapshot. Signal cells use positions
+//! in the full worker list, even after a draw or filter. The caller's cells use its
+//! own positions, so the engine must ignore them even without a snapshot.
+//!
+//! A report listing fewer ranks than it counts gives no signal value. Otherwise a single
+//! row represents the whole worker regardless of width. For multiple rows, the row count
+//! must match the number of ranks the worker represents. A registration for one specific
+//! rank or with no width represents one rank. A zero report count can mean it was omitted.
 
 use std::{
     mem,
@@ -52,17 +55,12 @@ use crate::{
 mod pair;
 
 const MODEL: &str = "model-a";
-/// A model the two-profile document binds to the profile that reads no
-/// signal.
 const PLAIN_MODEL: &str = "model-b";
 
-/// What a stage read of the signal `held`: each row it was asked about, by
-/// the row's place in the list, with the value read there.
+/// List position and optional `held` value for each row scored.
 type Read = Arc<Mutex<Vec<(u32, Option<f64>)>>>;
 
-/// A scorer of a host's own build that reads the signal `held` of every row
-/// it is asked about, and keeps what it read. It answers row by row, so a
-/// picker that draws first hands it the rows drawn and no other.
+/// Scoring row by row lets a picker that draws first pass only the drawn rows.
 #[derive(Debug)]
 struct ReadsHeld {
     held: SignalColumn,
@@ -102,8 +100,6 @@ impl Scorer for ReadsHeld {
     }
 }
 
-/// A scorer of a host's own build that reads no signal, and keeps whether
-/// the facts of each decision it scored carried signal cells.
 #[derive(Debug)]
 struct SeesCells(Arc<Mutex<Vec<bool>>>);
 
@@ -127,8 +123,6 @@ impl Scorer for SeesCells {
     }
 }
 
-/// A scorer of a host's own build that reads no signal and hears the issue
-/// of each lease: it keeps the instant each lease was issued at.
 #[derive(Debug)]
 struct HearsIssue(Arc<Mutex<Vec<u64>>>);
 
@@ -153,8 +147,6 @@ impl Scorer for HearsIssue {
     }
 }
 
-/// An engine with the three scorers above among its stages, and what each
-/// kept.
 struct Built {
     engine: InProcess,
     read: Read,
@@ -162,7 +154,6 @@ struct Built {
     issued: Arc<Mutex<Vec<u64>>>,
 }
 
-/// The engine of `document`, a policy document as JSON.
 fn built(document: &str) -> Built {
     let document: PolicySpec = serde_json::from_str(document).expect("a well-formed document");
     built_of(&document)
@@ -196,9 +187,6 @@ fn built_of(document: &PolicySpec) -> Built {
     }
 }
 
-/// A document of one signal, `held`, in tokens, read by its one profile's
-/// scorer. `signal` states the signal beyond its unit, and `pick` names the
-/// profile's picker.
 fn reads(signal: &str, pick: &str) -> String {
     format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
@@ -207,9 +195,7 @@ fn reads(signal: &str, pick: &str) -> String {
     )
 }
 
-/// The rule of the two token counts a report offers by name: a worker has
-/// room where what it uses, with the request's own tokens, is within its
-/// capacity.
+/// A request fits when used tokens plus prompt tokens do not exceed capacity.
 const ROOM: &str = r#"{"has-room":{
     "used":{"signal.kv_tokens_used":1,"request.prompt_tokens":1},
     "capacity_per_worker":"signal.kv_tokens_capacity"}}"#;
@@ -224,7 +210,6 @@ fn pool(workers: usize) -> Arc<[Arc<dyn Worker>]> {
         .collect()
 }
 
-/// One value a report states by name, with no age of its own.
 fn stated(name: &str, unit: &str, value: f64) -> NamedValue {
     NamedValue {
         name: name.into(),
@@ -234,13 +219,10 @@ fn stated(name: &str, unit: &str, value: f64) -> NamedValue {
     }
 }
 
-/// The signal `held` stated in tokens.
 fn held(value: f64) -> Vec<NamedValue> {
     vec![stated("held", "tokens", value)]
 }
 
-/// A report of as many ranks as `ranks` holds lists, each rank stating its
-/// list by name.
 fn ranks(ranks: Vec<Vec<NamedValue>>) -> WorkerLoadResponse {
     WorkerLoadResponse {
         dp_rank_count: ranks.len() as i32,
@@ -256,13 +238,11 @@ fn ranks(ranks: Vec<Vec<NamedValue>>) -> WorkerLoadResponse {
     }
 }
 
-/// A report of one rank that states `values` by name.
 fn report(values: Vec<NamedValue>) -> WorkerLoadResponse {
     ranks(vec![values])
 }
 
-/// A report of one rank that uses `used` of `capacity` tokens: the two
-/// counts a report offers by name, with no list of named values.
+/// The fixed token counts are available by name even with an empty named-value list.
 fn holds(used: i32, capacity: i32) -> WorkerLoadResponse {
     let mut report = report(vec![]);
     for rank in &mut report.loads {
@@ -272,32 +252,23 @@ fn holds(used: i32, capacity: i32) -> WorkerLoadResponse {
     report
 }
 
-/// A load snapshot as a load monitor publishes one: each report of
-/// `reports` under the address of the worker at its place in the list.
 fn snapshot(reports: impl IntoIterator<Item = (usize, WorkerLoadResponse)>) -> Arc<LoadSnapshot> {
     let reports = reports.into_iter().map(|(at, report)| (url(at), report));
     LoadSnapshot::from_loads_for_test(reports.collect())
 }
 
-/// A snapshot of `workers` workers, each stating `held` at `base` more than
-/// its place in the list.
 fn stepped(workers: u32, base: f64) -> Arc<LoadSnapshot> {
     snapshot((0..workers).map(|at| (at as usize, report(held(base + f64::from(at))))))
 }
 
-/// What a stage reads of `held` under [`stepped`], over four workers.
 fn stepped_values(base: f64) -> [(u32, Option<f64>); 4] {
     [0, 1, 2, 3].map(|at| (at, Some(base + f64::from(at))))
 }
 
-/// A snapshot of `workers` workers in which the worker at `fits` alone
-/// has room for a request.
 fn room_at(workers: usize, fits: usize) -> Arc<LoadSnapshot> {
     snapshot((0..workers).map(|at| (at, holds(if at == fits { 100 } else { 2_000 }, 1_000))))
 }
 
-/// The worker object of one rank of a data-parallel worker of two ranks: a
-/// row of its own in a list, under the worker's address and its rank.
 fn rank_row(rank: usize) -> Arc<dyn Worker> {
     let worker = <BasicWorkerBuilder>::new("http://ranked:8000")
         .worker_type(WorkerType::Regular)
@@ -310,8 +281,7 @@ fn rank_row(rank: usize) -> Arc<dyn Worker> {
     Arc::new(worker)
 }
 
-/// A ready worker object at `url` that stands for `ranks` ranks: its
-/// registration states that width and no rank of its own.
+/// One worker represents all `ranks` without registering a particular rank.
 fn wide_at(url: &str, ranks: usize) -> Arc<dyn Worker> {
     let mut spec = WorkerSpec::new(url);
     spec.dp_size = Some(ranks);
@@ -325,14 +295,11 @@ fn wide_at(url: &str, ranks: usize) -> Arc<dyn Worker> {
     Arc::new(worker)
 }
 
-/// [`wide_at`] the address of the list's place `at`.
 fn wide(at: usize, ranks: usize) -> Arc<dyn Worker> {
     wide_at(&url(at), ranks)
 }
 
-/// A polled engine at an address of its own, served for as long as the
-/// set that comes with the address is held: its load route answers
-/// `answer`, and it serves no other route.
+/// Keep the returned task set alive while polling the load route.
 async fn polled_engine(answer: &'static str) -> (String, JoinSet<std::io::Result<()>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
     let url = format!("http://{}", listener.local_addr().expect("its address"));
@@ -343,8 +310,7 @@ async fn polled_engine(answer: &'static str) -> (String, JoinSet<std::io::Result
     (url, served)
 }
 
-/// The readers of a case's load monitor: the case's decisions, which read
-/// the snapshot it publishes and book nothing through it.
+/// These decisions read snapshots without booking through the monitor.
 struct Readers;
 
 impl LoadConsumer for Readers {
@@ -355,10 +321,7 @@ impl LoadConsumer for Readers {
     fn reconcile_in_flight(&self, _: &dyn Worker) {}
 }
 
-/// The worker crate's own load monitor over `workers`, each registered
-/// with it, and the channel it publishes its snapshots on. The cases that
-/// push records hand them to this monitor, so their reports are the ones
-/// the worker crate makes of pushed records, and no report built here.
+/// Use the worker monitor so pushed records go through its own report conversion.
 fn monitor_over(workers: &[Arc<dyn Worker>]) -> (Arc<WorkerMonitor<Members>>, LoadReceiver) {
     let registry = Arc::new(WorkerRegistry::new());
     for worker in workers {
@@ -376,8 +339,6 @@ fn monitor_over(workers: &[Arc<dyn Worker>]) -> (Arc<WorkerMonitor<Members>>, Lo
     (monitor, published)
 }
 
-/// A record a worker pushes for one of its ranks: it states `held` in
-/// tokens, with no age of its own.
 fn pushes(value: f64) -> common_proto::EngineLoad {
     let held = common_proto::NamedValue {
         name: "held".into(),
@@ -391,14 +352,11 @@ fn pushes(value: f64) -> common_proto::EngineLoad {
     }
 }
 
-/// The snapshot `monitor` publishes of the records pushed so far.
 fn published(monitor: &Arc<WorkerMonitor<Members>>, channel: &LoadReceiver) -> Arc<LoadSnapshot> {
     monitor.flush_pushed_for_test();
     Arc::clone(&channel.borrow())
 }
 
-/// A request stated ahead over one list, with the snapshot its host gives
-/// it, where it gives one.
 struct Asks<'a> {
     request: Request<'a>,
     members: &'a PublishedList,
@@ -425,7 +383,6 @@ impl LendsLists for Asks<'_> {
     }
 }
 
-/// A request of `seed` over `members` that gives `loads`.
 fn asks<'a>(seed: u64, members: &'a PublishedList, loads: Option<&Arc<LoadSnapshot>>) -> Asks<'a> {
     Asks {
         request: Request {
@@ -442,21 +399,17 @@ fn asks<'a>(seed: u64, members: &'a PublishedList, loads: Option<&Arc<LoadSnapsh
     }
 }
 
-/// The whole decision of `asks`' request at `now`.
 fn decided_at(engine: &InProcess, asks: &Asks<'_>, now: Instant) -> Decision {
     let decided = engine.decide_under(GatewayId::LOCAL, asks, now);
     let whole = decided.expect("an answer").whole();
     whole.expect("a whole decision").0.decision
 }
 
-/// The place in its list of the worker a decision names first.
 fn first_of(decision: &Decision) -> u32 {
     let pick = decision.pick().expect("a pick");
     pick.targets.first().expect("a target").position
 }
 
-/// What the stage read of `held` at the one decision of `asks`' request at
-/// `now`, in the list's order.
 fn read_at(built: &Built, asks: &Asks<'_>, now: Instant) -> Vec<(u32, Option<f64>)> {
     built.read.lock().clear();
     let _ = decided_at(&built.engine, asks, now);
@@ -479,10 +432,6 @@ fn served(worker: WorkerId) -> Outcome {
     }
 }
 
-/// Each worker's value is the one its own report states, read at the
-/// worker's place in the list. A worker whose report leaves the name out
-/// reads no value, and so does a worker the snapshot holds no report of.
-/// The host hands the snapshot and no cell.
 #[test]
 fn each_workers_stated_value_is_read_at_its_place_in_the_list() {
     let built = built(&reads("", "best"));
@@ -504,11 +453,6 @@ fn each_workers_stated_value_is_read_at_its_place_in_the_list() {
     );
 }
 
-/// Cells a caller put on its request are not read: they are by the
-/// caller's own positions, and the engine reads the snapshot its decision
-/// holds. Here the caller's cells hold a value at every place. The stage
-/// reads the one value the snapshot states, and under no snapshot it reads
-/// no value at all.
 #[test]
 fn cells_a_caller_put_on_the_request_are_not_read() {
     let built = built(&reads("", "best"));
@@ -529,9 +473,7 @@ fn cells_a_caller_put_on_the_request_are_not_read() {
     assert_eq!(read, [(0, None), (1, None), (2, None), (3, None)]);
 }
 
-/// A value is read where a decision may read it: stated under the unit the
-/// document declares, byte for byte, finite, and of magnitude at most
-/// 1e15. Any other statement reads as no value.
+/// The unit must match byte for byte. Values must be finite with magnitude at most 1e15.
 #[test]
 fn a_value_under_another_unit_or_out_of_range_is_not_read() {
     let built = built(&reads("", "best"));
@@ -566,10 +508,7 @@ fn a_value_under_another_unit_or_out_of_range_is_not_read() {
     );
 }
 
-/// A value ends by its signal's maximum age, counted from its own sample:
-/// the report's sample instant, less the age the report states for the
-/// value. At exactly that age it is read, and a millisecond past it, it is
-/// not.
+/// Here the inclusive age limit runs from the report's sample minus the value's stated age.
 #[test]
 fn a_value_ends_by_its_signals_maximum_age_from_its_own_sample() {
     let built = built(&reads(r#","max_age_ms":500"#, "best"));
@@ -580,7 +519,6 @@ fn a_value_ends_by_its_signals_maximum_age_from_its_own_sample() {
         sampled_at: Some(sampled),
         ..report(values)
     };
-    // The second worker's value was 200 ms old when its report was made.
     let aged = NamedValue {
         age_ms: Some(200),
         ..stated("held", "tokens", 20.0)
@@ -602,17 +540,7 @@ fn a_value_ends_by_its_signals_maximum_age_from_its_own_sample() {
     }
 }
 
-/// A report that lists every rank it counts gives one value, made of its
-/// ranks' values as the signal declares across ranks, however the report
-/// was made. A report short of ranks gives none. Here the first three
-/// workers' objects each stand for two ranks. The first worker's
-/// report lists two ranks, as a polled answer does. The second's is the
-/// report a poll publishes while both its ranks push: the poll's own
-/// version, both ranks' entries. It counts no rank, as an answer that
-/// leaves its count out does, and lists two: it is not short. The third's
-/// lists one rank and counts two, as a partial answer does: the rank it
-/// leaves out states nothing, and no value is made. The fourth's is one
-/// rank's whole.
+/// The merged report models a poll with both pushed ranks present but no explicit rank count.
 #[test]
 fn a_whole_report_of_several_ranks_gives_one_value_and_a_short_one_none() {
     let made = [
@@ -658,18 +586,7 @@ fn a_whole_report_of_several_ranks_gives_one_value_and_a_short_one_none() {
     }
 }
 
-/// A report of several ranks is read where it lists as many ranks as its
-/// worker object stands for: the width the object's registration states,
-/// with no rank of its own. A pushed report counts the rows it holds, so
-/// its own count does not say that a rank is still to report, and every
-/// report here lists each rank it counts. The first worker's object stands
-/// for two ranks and its report lists two: one value, their sum. The
-/// second's states no width and the third's registers a rank of two: each
-/// stands for one rank, and a report of two is not read. The fourth's
-/// stands for two and its report lists three. The fifth's stands for three
-/// and its report lists two. Neither is read. The sixth's stands for two
-/// and its report lists one rank: a report of one row is read as the
-/// worker's whole, whatever its object stands for.
+/// Counting the listed rows alone cannot detect a missing rank in a multi-row report.
 #[test]
 fn a_report_of_several_ranks_is_read_of_the_object_that_stands_for_as_many() {
     let built = built(&reads(r#","across_ranks":"sum""#, "best"));
@@ -693,23 +610,12 @@ fn a_report_of_several_ranks_is_read_of_the_object_that_stands_for_as_many() {
     assert_eq!(read, (0..).zip(whole).collect::<Vec<_>>());
 }
 
-/// What a polled engine of three ranks answers on its load route: each
-/// rank states `held` in tokens.
 const THREE_RANKS: &str = r#"{"dp_rank_count":3,"loads":[
     {"dp_rank":0,"values":[{"name":"held","unit":"tokens","value":5.0}]},
     {"dp_rank":1,"values":[{"name":"held","unit":"tokens","value":7.0}]},
     {"dp_rank":2,"values":[{"name":"held","unit":"tokens","value":9.0}]}]}"#;
 
-/// A worker object that stands for three ranks, two of which push their
-/// load, through the worker crate's own monitor. The monitor's file of
-/// pushed records floors `dp_rank_count` at the worker's known three-rank
-/// width, and no value is made of the two rows: the object stands for
-/// three. Then the two ranks go quiet and the monitor polls the engine,
-/// whose answer lists all three ranks: the poll's report reads one value,
-/// their sum. The poll adds no rank to the file, so the worker's next
-/// pushed record publishes two rows under the three-rank width again, and
-/// again no value is read. Read by the report's count alone without
-/// expecting three, those two rows would stand for the whole worker.
+/// Here the monitor keeps the pushed rank count at least three. A full poll adds no pushed rank.
 #[tokio::test]
 async fn a_pushed_report_short_of_its_objects_ranks_gives_no_value_behind_a_whole_poll() {
     const INTERVAL: Duration = Duration::from_secs(10);
@@ -726,8 +632,7 @@ async fn a_pushed_report_short_of_its_objects_ranks_gives_no_value_behind_a_whol
         let read = read_at(&built, &asks(7, &members, Some(loads)), now);
         read.first().expect("the one worker").1
     };
-    // The two ranks' records are an interval old at the tick, so the tick
-    // polls the worker.
+    // Both pushes are one interval old so the HTTP worker is polled at this tick.
     let tick = Instant::now();
     let pushed_at = tick.checked_sub(INTERVAL).expect("an older clock");
     monitor.apply_pushed_load(&list[0], 0, &pushes(50.0), pushed_at);
@@ -757,10 +662,6 @@ async fn a_pushed_report_short_of_its_objects_ranks_gives_no_value_behind_a_whol
     assert_eq!(read(&pushed, next), None, "two rows of three ranks again");
 }
 
-/// The two token counts a report offers by name are read with no list of
-/// named values in the report: a rule of the two keeps the workers whose
-/// report says the request fits, and no worker the snapshot holds no
-/// report of. The entry that issues no lease keeps the same workers.
 #[test]
 fn a_rule_of_the_two_token_counts_keeps_the_workers_the_request_fits() {
     let built = built(&format!(
@@ -772,8 +673,7 @@ fn a_rule_of_the_two_token_counts_keeps_the_workers_the_request_fits() {
     ));
     let list = pool(4);
     let members = PublishedList::new(Arc::clone(&list));
-    // A request of 200 tokens fits the second worker alone, and then the
-    // third alone. The fourth has no report.
+    // The fourth worker lacks a report, so the filter excludes it when another worker fits.
     for (fits, used) in [(1, [900, 100, 950]), (2, [801, 900, 800])] {
         let reports = used.into_iter().enumerate();
         let loads = snapshot(reports.map(|(at, used)| (at, holds(used, 1_000))));
@@ -789,10 +689,7 @@ fn a_rule_of_the_two_token_counts_keeps_the_workers_the_request_fits() {
     }
 }
 
-/// A list's cells are made where its reports are converted: once a
-/// snapshot, by the first decision under it, and the decisions behind it
-/// read what it left. Another snapshot converts again, and its values are
-/// the ones read.
+/// Within one spec, later decisions reuse the list's conversion for the same snapshot.
 #[test]
 fn a_lists_cells_are_made_once_a_snapshot() {
     let built = built(&reads("", "best"));
@@ -813,10 +710,7 @@ fn a_lists_cells_are_made_once_a_snapshot() {
     }
 }
 
-/// The count of a list's conversions is one document's. An engine that
-/// made no value of a list counts none where another engine, made before
-/// it, converted the list's reports under its own document. The count
-/// makes no value: a list no engine decided over keeps an empty cell.
+/// Reading the conversion count must leave an unused list's cell empty.
 #[test]
 fn a_lists_conversions_are_counted_under_the_asking_engines_document() {
     let (older, newer) = (built(&reads("", "best")), built(&reads("", "best")));
@@ -834,9 +728,6 @@ fn a_lists_conversions_are_counted_under_the_asking_engines_document() {
     assert_eq!(counts(), [1, 1], "each under its own document");
 }
 
-/// A decision that draws first reads the drawn workers' own values: the
-/// cells are the whole list's, by each worker's place, whichever rows the
-/// draw asks about.
 #[test]
 fn a_draw_reads_the_drawn_workers_own_values() {
     let built = built(&reads("", "power-of-two"));
@@ -872,10 +763,7 @@ fn a_draw_reads_the_drawn_workers_own_values() {
     );
 }
 
-/// A session's pin is followed where its worker's signal says the request
-/// fits, by the read of the pin's row alone: the list's cells are in the
-/// decision's facts ahead of that read. Where the signal says the worker
-/// is full, the pin is not followed.
+/// The pin check needs cells up front to follow the pin by its row alone when the request fits.
 #[test]
 fn a_pins_worker_is_asked_its_signal_ahead_of_the_pass_over_the_list() {
     let mut document = PolicySpec::preset("manual").expect("a built-in preset");
@@ -895,8 +783,7 @@ fn a_pins_worker_is_asked_its_signal_ahead_of_the_pass_over_the_list() {
     let list = pool(4);
     let members = PublishedList::new(Arc::clone(&list));
 
-    // The third worker alone has room: the key's first request is placed
-    // there, and its dispatch pins the key.
+    // Dispatch pins the key to the only worker with room.
     let mut keyed = asks(51, &members, Some(&room_at(4, 2)));
     keyed.request.facts.session_key = Identity::hashed(51);
     let now = Instant::now();
@@ -908,7 +795,6 @@ fn a_pins_worker_is_asked_its_signal_ahead_of_the_pass_over_the_list() {
     first.completed(&served(pinned.id), now);
     drop(first);
 
-    // Every worker has room: the pin is followed, with no pass over the list.
     keyed.loads = Some(snapshot((0..4).map(|at| (at, holds(100, 1_000)))));
     for _ in 0..3 {
         let followed = decided_at(&engine, &keyed, Instant::now());
@@ -917,19 +803,12 @@ fn a_pins_worker_is_asked_its_signal_ahead_of_the_pass_over_the_list() {
         assert_eq!(first_of(&followed), 2);
         assert!(pick.trace.drew_first(), "the pin's row alone was read");
     }
-    // The pin's worker is full by its signal, and the first has room.
     keyed.loads = Some(room_at(4, 0));
     let moved = decided_at(&engine, &keyed, Instant::now());
     assert_eq!(first_of(&moved), 0);
 }
 
-/// A profile that reads no signal is lent no cells under a document
-/// another profile of which reads one: its request is decided as its maker
-/// made it. Its decision still converts its list's reports, and the cells
-/// that conversion made are the ones a decision of the profile that reads
-/// the signal is lent behind it. One list here serves both models: the
-/// list's own word is of its first request's model, and the other model is
-/// answered by the document, whichever of the two comes first.
+/// The plain request still converts the list for reuse by the other model but gets no cells here.
 #[test]
 fn a_profile_that_reads_no_signal_is_lent_no_cells() {
     let built = built(&format!(
@@ -962,9 +841,7 @@ fn a_profile_that_reads_no_signal_is_lent_no_cells() {
         "the cells the first decision left"
     );
 
-    // In the other order over another value of the list, the list's word
-    // is of the model that reads the signal: the other model's request is
-    // still lent no cells.
+    // The list caches the first model's needs. The other model consults the spec in either order.
     let members = PublishedList::new(Arc::clone(&list));
     let read = read_at(&built, &asks(7, &members, Some(&loads)), Instant::now());
     assert_eq!(read, stepped_values(10.0));
@@ -977,9 +854,6 @@ fn a_profile_that_reads_no_signal_is_lent_no_cells() {
     assert_eq!(*built.seen.lock(), [false; 2], "no cells in its facts");
 }
 
-/// The stock scorer of costs reads a named signal as one of its terms
-/// (`signal.<name>`): the worker whose report states the least is named
-/// first, wherever it stands in the list.
 #[test]
 fn a_cost_term_of_a_named_signal_names_the_worker_that_states_the_least() {
     let built = built(
@@ -1002,9 +876,7 @@ fn a_cost_term_of_a_named_signal_names_the_worker_that_states_the_least() {
     }
 }
 
-/// The entry that issues no lease is lent the list's cells as the leasing
-/// entry is: the cells are lent where a made single request is decided,
-/// and both entries decide there.
+/// Both entries lend cells when deciding this single request because its profile reads a signal.
 #[test]
 fn the_entry_that_issues_no_lease_is_lent_the_cells_too() {
     let built = built(&reads("", "best"));
@@ -1019,10 +891,7 @@ fn the_entry_that_issues_no_lease_is_lent_the_cells_too() {
     assert_eq!(read, stepped_values(10.0));
 }
 
-/// A binding's shadow profile decides over the facts its live decision was
-/// lent. Here the live profile reads no signal and its shadow reads one:
-/// the shadow's stage reads each worker's value, and the shadow's decision
-/// is counted behind the issue as under any other document.
+/// Here the shadow alone needs cells in the shared facts. Count it after issuing the live decision.
 #[test]
 fn a_shadow_profile_reads_the_cells_its_live_decision_was_lent() {
     let document = r#"{"apiVersion":"smg.policy/v1","generation":1,
@@ -1042,10 +911,7 @@ fn a_shadow_profile_reads_the_cells_its_live_decision_was_lent() {
     assert_eq!(counted.iter().sum::<u64>(), 1, "{counted:?}");
 }
 
-/// A lease is issued at its decision's instant whether the decision was
-/// lent cells or not. A request that is lent cells is decided as a copy
-/// that carries them, and its entry issues by the request itself: what the
-/// decision wrote, its instant, is handed back to the request.
+/// The copy carrying cells must return the decision time to the original request for lease issue.
 #[test]
 fn a_lease_is_issued_at_its_decisions_instant_where_cells_were_lent() {
     let built = built(&format!(
@@ -1072,13 +938,7 @@ fn a_lease_is_issued_at_its_decisions_instant_where_cells_were_lent() {
     assert_eq!(*built.issued.lock(), plain, "the same instant");
 }
 
-/// Each rank of a data-parallel worker that is a row of its own reads its
-/// own values, each ended by its own sample. The two rows here are the two
-/// ranks of one worker, and each pushes its records through the worker
-/// crate's own monitor, whose report of a row holds that rank alone. Both
-/// state a value. Then the second rank stops reporting: two seconds on,
-/// under a maximum age of one, the first rank's new value is read and the
-/// second's has ended.
+/// With a maximum age and a row per rank, each pushed value expires relative to its own sample.
 #[tokio::test]
 async fn each_rank_that_is_a_row_reads_its_own_pushed_values() {
     let built = built(&reads(r#","max_age_ms":1000"#, "best"));
@@ -1102,14 +962,7 @@ async fn each_rank_that_is_a_row_reads_its_own_pushed_values() {
     assert_eq!(read, [(0, Some(6.0)), (1, None)]);
 }
 
-/// A worker that pushes its load is read its two token counts between the
-/// records that state them. A record of an event batch states neither: the
-/// worker crate's monitor keeps both as they were last stated, and its
-/// report offers each by name as old as that statement. So the rule of
-/// the two counts still keeps the worker a request fits behind such a
-/// record. Each count ends by its signal's maximum age, counted from the
-/// record that stated it: past it no worker reads a value, none has room,
-/// and the rule, which is soft, lets every worker stand.
+/// Here a push omitting both fixed token counts preserves their last values and sample times.
 #[tokio::test]
 async fn a_pushing_workers_token_counts_are_read_behind_a_record_that_leaves_them_out() {
     let built = built(&format!(
@@ -1123,7 +976,6 @@ async fn a_pushing_workers_token_counts_are_read_behind_a_record_that_leaves_the
     let members = PublishedList::new(Arc::clone(&list));
     let (monitor, channel) = monitor_over(&list);
     let start = Instant::now();
-    // A request of 200 tokens fits the second worker alone.
     for (worker, used) in list.iter().zip([900, 100]) {
         let states = common_proto::EngineLoad {
             num_used_tokens: Some(used),
@@ -1132,7 +984,6 @@ async fn a_pushing_workers_token_counts_are_read_behind_a_record_that_leaves_the
         };
         monitor.apply_pushed_load(worker, 0, &states, start);
     }
-    // 200 ms on each sends a record that is the core alone.
     let core = common_proto::EngineLoad::default();
     for worker in list.iter() {
         monitor.apply_pushed_load(worker, 0, &core, start + Duration::from_millis(200));
@@ -1150,27 +1001,15 @@ async fn a_pushing_workers_token_counts_are_read_behind_a_record_that_leaves_the
         let now = sampled + Duration::from_millis(after);
         first_of(&decided_at(&built.engine, &asks, now))
     };
-    // The counts are 200 ms old at the record's sample, and end 500 ms
-    // behind the record that stated them. Read, they leave the second
-    // worker alone with room. Ended, no worker has room, every worker
-    // stands, and the first is picked too.
+    // At 300 ms after the second push the counts are exactly 500 ms old. A millisecond
+    // later neither worker shows room, so the soft filter keeps both.
     for seed in 0..16 {
         assert_eq!(picked(seed, 300), 1, "seed {seed}");
     }
     assert!((0..16).any(|seed| picked(seed, 301) == 0));
 }
 
-/// A worker object that stands for several ranks and pushes its load gives
-/// one value of its ranks', each rank read at its own sample. Its report
-/// lists each rank at that rank's latest record, and each entry states its
-/// own sample instant. The first worker here stands for two ranks and
-/// pushes over both, and the second pushes over its one, through the
-/// worker crate's own monitor, whose report
-/// is the one read: the first reads the larger of its two ranks' values.
-/// Then the first worker's second rank stops reporting. Two seconds on,
-/// under a maximum age of one second, that rank's last value has ended and
-/// the worker's value with it. Read under the report's one instant, the
-/// newest record's, the stopped rank's value would stand as new.
+/// The maximum expires with the oldest rank sample. Dating both by the newest push would hide that.
 #[tokio::test]
 async fn a_worker_that_pushes_over_several_ranks_gives_one_value_until_a_rank_stops() {
     let built = built(&reads(r#","max_age_ms":1000,"across_ranks":"max""#, "best"));
@@ -1196,9 +1035,6 @@ async fn a_worker_that_pushes_over_several_ranks_gives_one_value_until_a_rank_st
     assert_eq!(read, [(0, None), (1, Some(9.5))]);
 }
 
-/// A request for runtime 7 gets a pick.
-/// The scorer reads 11 tokens from the second worker and 13 from the fourth.
-/// It reads no other worker.
 #[test]
 fn rows_a_demand_leaves_read_their_own_signal_values() {
     use crate::engine::{DemandFacts, FixedFacts};
@@ -1224,10 +1060,6 @@ fn rows_a_demand_leaves_read_their_own_signal_values() {
     assert_eq!(read, [(1, Some(11.0)), (3, Some(13.0))]);
 }
 
-/// A request whose binding holds its workers to labels (`labels`),
-/// under a profile that reads a named signal, is decided with its list's
-/// cells among the workers that carry the labels. The stage is asked about
-/// those rows and no other, and reads each one's own value.
 #[test]
 fn a_labelled_bindings_request_reads_its_signal_of_the_workers_that_carry_the_labels() {
     let document = r#"{"apiVersion":"smg.policy/v1","generation":1,
@@ -1255,11 +1087,7 @@ fn a_labelled_bindings_request_reads_its_signal_of_the_workers_that_carry_the_la
     assert_eq!(read, [(1, Some(11.0)), (3, Some(13.0))]);
 }
 
-/// Such a request beside a request field is decided under its own binding.
-/// The labels' road finds it, and the copy the signals' road decides over
-/// is lent it on. The first binding asks a prompt of eight tokens or more,
-/// so the request is the next one's, which holds its workers to
-/// `tier=gold`.
+/// The copy with cells must keep the binding chosen by the label logic for this short prompt.
 #[test]
 fn a_labelled_request_that_reads_a_signal_beside_a_request_field_takes_its_own_binding() {
     let document = r#"{"apiVersion":"smg.policy/v1","generation":1,

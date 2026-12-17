@@ -178,22 +178,27 @@ pub fn apply_events<I: BlockIndex>(
         apply_event(event, worker_id, indexer, worker_blocks);
     }
 }
-/// Apply a batch a worker's index takes and account for it: the blocks it
-/// stored (under `stored_op`) and removed, the stores the index did not
-/// take as is, the batch's age, and the batch itself under `disposition`.
-/// The series are the worker's, under `worker_url`. Returns how long the
-/// apply took: a live stream publishes it as its pace, a snapshot chunk
-/// does not. The worker's index-blocks gauge is its host's to set, since
-/// each host reads that count where its index keeps it.
-pub fn apply_counted<I: BlockIndex>(
+/// Outcome counts of one applied batch returned by [`apply_batch_measured`]
+/// so callers that also publish apply latency and index blocks can emit every
+/// per-batch metric through a single handle lookup.
+#[derive(Debug, Clone, Copy)]
+pub struct AppliedBatchStats {
+    pub took: Duration,
+    pub stored_blocks: usize,
+    pub removed_blocks: usize,
+    pub lag: Option<f64>,
+}
+
+/// Apply a batch's events, record any non-indexed store anomalies, and return
+/// the timing and block counts so the caller can publish all per-batch series
+/// in one metric lookup. Snapshot chunks report no delivery lag.
+pub fn apply_batch_measured<I: BlockIndex>(
     batch: &KvEventBatch,
     worker_url: &str,
     worker_id: u32,
     indexer: &I,
     worker_blocks: &mut WorkerIndexState<I::Held>,
-    stored_op: &'static str,
-    disposition: &'static str,
-) -> Duration {
+) -> AppliedBatchStats {
     let started = Instant::now();
     let counters_before = worker_blocks.counters;
     let (mut stored_blocks, mut removed_blocks) = (0usize, 0usize);
@@ -209,15 +214,45 @@ pub fn apply_counted<I: BlockIndex>(
     apply_events(&batch.events, worker_id, indexer, worker_blocks);
     let took = started.elapsed();
     record_not_indexed(worker_url, &worker_blocks.counters, &counters_before);
+    let lag = if batch.snapshot.is_some() {
+        None
+    } else {
+        batch_lag(batch.timestamp)
+    };
+    AppliedBatchStats {
+        took,
+        stored_blocks,
+        removed_blocks,
+        lag,
+    }
+}
+
+/// Apply a batch a worker's index takes and account for it: the blocks it
+/// stored (under `stored_op`) and removed, the stores the index did not
+/// take as is, the batch's age (none for a snapshot chunk), and the batch
+/// itself under `disposition`. The series are the worker's, under `worker_url`.
+/// Returns how long the apply took: a live stream publishes it as its pace, a
+/// snapshot chunk does not. The worker's index-blocks gauge is its host's to
+/// set, since each host reads that count where its index keeps it.
+pub fn apply_counted<I: BlockIndex>(
+    batch: &KvEventBatch,
+    worker_url: &str,
+    worker_id: u32,
+    indexer: &I,
+    worker_blocks: &mut WorkerIndexState<I::Held>,
+    stored_op: &'static str,
+    disposition: &'static str,
+) -> Duration {
+    let stats = apply_batch_measured(batch, worker_url, worker_id, indexer, worker_blocks);
     Metrics::record_kv_event_applied(
         worker_url,
         stored_op,
-        stored_blocks,
-        removed_blocks,
-        batch_lag(batch.timestamp),
+        stats.stored_blocks,
+        stats.removed_blocks,
+        stats.lag,
         disposition,
     );
-    took
+    stats.took
 }
 
 /// Publish the stores a batch placed without their parent, the sub-block
@@ -281,11 +316,14 @@ fn apply_stored<I: BlockIndex>(
     }
 
     let seed = namespace_seed(stored.lora_name.as_deref(), stored.cache_salt.as_deref());
-    let blocks: Vec<StoredBlock> = stored
-        .blocks
-        .iter()
-        .map(|block| convert_kv_block(block, seed))
-        .collect();
+    let mut blocks = std::mem::take(&mut worker_blocks.scratch_stored);
+    blocks.clear();
+    blocks.extend(
+        stored
+            .blocks
+            .iter()
+            .map(|block| convert_kv_block(block, seed)),
+    );
     worker_blocks.note_stored(&blocks, tier);
 
     let parent_seq_hash = stored.parent_block_hash.map(SequenceHash::from);
@@ -335,6 +373,11 @@ fn apply_stored<I: BlockIndex>(
         worker_blocks.counters.group_blocks += view.main_stored(parent, &named) as u64;
         worker_blocks.counters.group_unnamed = view.unnamed_blocks();
     }
+    if blocks.capacity() > SCRATCH_CAP {
+        blocks.clear();
+        blocks.shrink_to(SCRATCH_CAP);
+    }
+    worker_blocks.scratch_stored = blocks;
 }
 
 /// A store the index declined at an arena cap (a run's fan-out or length) from its
@@ -450,19 +493,23 @@ fn apply_removed<I: BlockIndex>(
     };
 
     let hashes = removed.block_hashes.iter().map(|&h| SequenceHash::from(h));
-    let seq_hashes: Vec<SequenceHash> =
-        if tier == IndexedTier::Device && worker_blocks.copies.is_empty() {
-            hashes.collect()
-        } else {
-            hashes
-                .filter(|&seq_hash| worker_blocks.release(seq_hash, tier))
-                .collect()
-        };
+    let mut seq_hashes = std::mem::take(&mut worker_blocks.scratch_removed);
+    seq_hashes.clear();
+    if tier == IndexedTier::Device && worker_blocks.copies.is_empty() {
+        seq_hashes.extend(hashes);
+    } else {
+        seq_hashes.extend(hashes.filter(|&seq_hash| worker_blocks.release(seq_hash, tier)));
+    }
 
     indexer.apply_removed(worker_id, &seq_hashes, &mut worker_blocks.blocks);
     if let Some(view) = &worker_blocks.groups {
         view.main_removed(&seq_hashes);
     }
+    if seq_hashes.capacity() > SCRATCH_CAP {
+        seq_hashes.clear();
+        seq_hashes.shrink_to(SCRATCH_CAP);
+    }
+    worker_blocks.scratch_removed = seq_hashes;
 }
 
 /// A main-attention store, or a plain worker's, in the batch: the worker
@@ -1057,7 +1104,15 @@ pub struct WorkerIndexState<H: HeldBlocks> {
     record_before_clear: i32,
     /// What happened to the worker's events as the index applied them.
     pub counters: WorkerIndexCounters,
+    /// Reusable per-event scratch buffers (capped at [`SCRATCH_CAP`] elements)
+    /// so steady-state batches avoid per-event heap allocations.
+    scratch_stored: Vec<StoredBlock>,
+    scratch_removed: Vec<SequenceHash>,
 }
+
+/// Maximum capacity retained in per-worker event scratch buffers after a large
+/// snapshot chunk, keeping per-worker idle RSS bounded.
+const SCRATCH_CAP: usize = 1024;
 
 impl<H: HeldBlocks> WorkerIndexState<H> {
     /// The index dropped every block of the worker: at a clear of its

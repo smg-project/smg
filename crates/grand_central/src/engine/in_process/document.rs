@@ -479,6 +479,24 @@ impl InForce {
         );
     }
 
+    /// Warns of each binding an earlier one hides
+    /// ([`Engine::hidden_bindings`](crate::engine::Engine::hidden_bindings)), by place from zero.
+    fn warn_of_hidden_bindings(spec: &AppliedSpec) {
+        let hidden = spec.engine().hidden_bindings();
+        if hidden.is_empty() {
+            return;
+        }
+        let places: Vec<String> = hidden
+            .iter()
+            .map(|(binding, first)| format!("{binding} behind {first}"))
+            .collect();
+        warn!(
+            generation = spec.generation(),
+            bindings = %places.join(", "),
+            "a binding stands behind one of its plan that asks nothing of a request and matches every model it matches: that one takes each of its requests, so write it first or remove it"
+        );
+    }
+
     /// What the engine holds of `spec`, under the next number of the
     /// process.
     pub(super) fn of(mut spec: AppliedSpec) -> Self {
@@ -1061,7 +1079,8 @@ impl<'d> Loaded<'_, 'd> {
 impl InProcess {
     /// Says what an engine says of `spec` where it takes a document: a warning for an estimate of
     /// uncached tokens its view reads at 256 block hashes or fewer, one for a hash ring no request
-    /// of its binding can key, one for a pair's binding behind a `single` one, one for the values
+    /// of its binding can key, one for a pair's binding behind a `single` one, one for a binding
+    /// an earlier one hides, one for the values
     /// of its priority table no request can claim, and one where a queue permits eviction with
     /// `preemptible` but no higher queue sets `can_preempt: true`.
     /// It then logs an admission's `share` of `auto` at info level if no host count is stated.
@@ -1075,6 +1094,7 @@ impl InProcess {
         InForce::warn_of_estimate_depth(spec);
         InForce::warn_of_keyless_rings(spec);
         InForce::warn_of_pairs_behind_singles(spec);
+        InForce::warn_of_hidden_bindings(spec);
         InForce::warn_of_unclaimed_priorities(spec);
         InForce::warn_of_unreached_preemptible(spec);
         InForce::say_of_one_host_alone(spec);
@@ -1091,7 +1111,7 @@ impl InProcess {
     /// too, starts empty and hears no word of a lease issued under the standing document; a plugin
     /// hears on through its stage built anew ([`say`]). A list keeps its value under each document
     /// until it falls ([`LentList`]). While the task ([`Self::run`]) tells a snapshot, a call reads
-    /// the one before; a list first asked then reads that in its load limits till another is told.
+    /// the one before. A joining list reads each worker's latest publication, including withdrawals.
     /// # Invariants
     /// - On return, on this thread, the stages built new have heard every worker standing in the
     ///   registry the program handed ([`Self::set_registry`]): the first decision finds them told.
@@ -1131,6 +1151,14 @@ impl InProcess {
         spec.share_sessions(Arc::clone(&self.sessions));
         spec.keep_from(&standing.spec);
         let next = Arc::new(InForce::of(spec).behind(Some(&*standing)));
+        if let Some(admitted) = next.spec.engine().admitted() {
+            if admitted.reads_in_flight() {
+                admitted.share_in_flight_wake(
+                    self.in_flight_wake_id(),
+                    Arc::clone(&self.in_flight_wake.0),
+                );
+            }
+        }
         Self::warn_of_start(&next.spec);
         // The stages built new hear the standing workers before a decision reads them, each as
         // joined, then the list. A count built new takes over between the two: a join told here
@@ -1198,6 +1226,14 @@ impl InProcess {
         {
             *digest = next.spec.digest();
         }
+        let reads_in_flight = next
+            .spec
+            .engine()
+            .admitted()
+            .is_some_and(|admitted| admitted.reads_in_flight());
+        if reads_in_flight {
+            self.reads_in_flight.store(true, Ordering::Release);
+        }
         self.document.store(next);
         // A case's step runs here, behind the store.
         #[cfg(test)]
@@ -1210,6 +1246,8 @@ impl InProcess {
         if !number_first {
             self.applied.store(number, Ordering::Release);
         }
+        self.reads_in_flight
+            .store(reads_in_flight, Ordering::Release);
         // The words a host reads by one load, behind the number: an
         // entry made behind a read of the next word finds the next
         // document.

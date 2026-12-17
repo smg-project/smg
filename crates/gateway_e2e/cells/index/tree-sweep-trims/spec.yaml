@@ -1,0 +1,20 @@
+# Mock workers send no cache events, so the index is the gateway's own
+# record of where it sent each prefix. Each request names its token ids
+# in the x-smg-routing-tokens header, so the gateway hashes those ids.
+# A sweep, each second, trims the tree to 32 tokens: one prompt of two blocks.
+apiVersion: smg.policy/v1
+index:
+  mock-model: { kind: tree, max_size: 32, sweep_s: 1 }
+profiles:
+  cache:
+    filter: [healthy]
+    score:
+      # No source: the default, merged, reads the record of the prefixes
+      # sent to a worker whose cache events hold no block, as here.
+      # Weighed four times least-load, as the cache_aware preset weighs it.
+      - prefix-affinity: { weight: 4 }
+      - least-load
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: cache

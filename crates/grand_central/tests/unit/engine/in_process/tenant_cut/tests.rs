@@ -1,11 +1,6 @@
-//! The cases of a request's band cut to its tenant's highest by the engine
-//! over worker lists: what a binding's match and an admission read of a
-//! request that the placing call takes, of one that names its profile and
-//! of one that its host makes, and which requests the engine counts.
-//! The table's own cases stand with it
-//! (tests/unit/engine/framework/request_match/tenant_bands.rs), a pair's
-//! and an encode request's with their admission steps, and a controller's
-//! frame with its service.
+//! Tenant caps can only lower priority. Binding and admission use the resulting band.
+//! Count a reduction on the first decision, even if held. Retries and requests returning a
+//! local ticket still take the cap without another count.
 
 use std::{sync::Arc, time::Instant};
 
@@ -29,12 +24,9 @@ use crate::{
     store::GatewayId,
 };
 
-/// The family's name on a page.
 const FAMILY: &str = "smg_policy_tenant_priority_cut_total";
 
-/// The section of the cases: `acme` is held to the band -100 and `free` to
-/// the band 100, `listed` writes nothing, and every other request is held
-/// to the band 5.
+/// `*` also covers tenants without an explicit cap and requests without a tenant.
 fn bounds() -> Value {
     json!({
         "acme": { "max_priority": -100 },
@@ -44,13 +36,8 @@ fn bounds() -> Value {
     })
 }
 
-/// The document of the cases under the generation `number`, with the
-/// section `tenants`. Its first binding takes the bands from 6 up, its
-/// second the bands under zero, and its last every other request, which
-/// may name its profile. The second names the admission `batch`: on under
-/// `mode`, holding every band under zero by one load limit, one send a worker.
-/// Every decision is kept as a sample. Its host states each request's
-/// tenant, holds requests and hands a profile's name.
+/// Only the fallback allows overrides. `batch` sets a limit of one send per worker for negative
+/// bands under the selected mode. The spec samples every decision.
 fn applied(number: u64, mode: &str, tenants: Value) -> AppliedSpec {
     let turns = json!({ "filter": ["healthy"], "pick": "round-robin" });
     let batch = json!({
@@ -87,8 +74,7 @@ fn applied(number: u64, mode: &str, tenants: Value) -> AppliedSpec {
     applied.expect("the document validates")
 }
 
-/// The engine of that document with the cases' section, as its host holds
-/// it: for the life of the process.
+/// Leak the engine to match the host's process lifetime.
 fn hosted(mode: &str) -> &'static InProcess {
     Box::leak(Box::new(InProcess::new(applied(1, mode, bounds()))))
 }
@@ -98,14 +84,12 @@ fn pool(workers: usize) -> Arc<[Arc<dyn Worker>]> {
     urls.map(|url| ready_worker(&url, MODEL)).collect()
 }
 
-/// The page of the series that `engine` keeps.
 fn page(engine: &InProcess) -> String {
     let mut page = String::new();
     engine.render_series(&mut page);
     page
 }
 
-/// How many requests `engine` counted as cut, off its page.
 fn cut(engine: &InProcess) -> u64 {
     let page = page(engine);
     let row = page
@@ -115,15 +99,7 @@ fn cut(engine: &InProcess) -> u64 {
     count.parse().expect("a count")
 }
 
-/// A request that the placing call takes is matched in its band as cut to
-/// its tenant's highest, and never raised to it: by its tenant's name, and
-/// by the fingerprint alone. A request that states no band asks the
-/// table's default, and is cut as any other. A tenant whose entry writes no
-/// cap reads that of `"*"`, as every other request does, one of no tenant
-/// too. The admission counts a request in the band it was cut to. The
-/// engine counts each first decision whose band it lowered, and a retry
-/// counts nothing. The page shows the count from the first scrape, at
-/// zero.
+/// With these tenant entries, an unstated priority uses the table default before the cut.
 #[test]
 fn a_placed_request_is_matched_and_admitted_in_its_band_as_cut() {
     let engine = hosted("count-only");
@@ -166,12 +142,8 @@ fn a_placed_request_is_matched_and_admitted_in_its_band_as_cut() {
     assert_eq!(cut(engine), 5, "and counts nothing");
 }
 
-/// A request's priority header is read through the document's table where
-/// the placing call takes the request: its value is the band the request
-/// asks, ahead of the number its host states, and the band is cut to its
-/// tenant's cap. A value that the table lacks states nothing. The cases'
-/// document writes no table, so the header is `x-smg-priority` and its
-/// values are the four built in.
+/// With no custom table, the four built-in `x-smg-priority` values override the host's number
+/// before the cut. An unknown value supplies no priority.
 #[test]
 fn a_placed_requests_header_is_read_through_the_table_and_cut() {
     let engine = hosted("count-only");
@@ -203,13 +175,7 @@ fn a_placed_requests_header_is_read_through_the_table_and_cut() {
     }
 }
 
-/// The band that a placing call makes stands in the request for the
-/// length of the call alone. The caller's request states no band behind
-/// the call, and keeps the number its host stated. So a second call of
-/// the same request makes its band anew: it is placed as the first was,
-/// and a first attempt is counted at each call. A header's value is
-/// trimmed of the blanks of ASCII, the vertical tab among them, and read
-/// with no regard to case.
+/// Priority values ignore ASCII case and trim ASCII whitespace, including vertical tabs.
 #[test]
 fn a_call_takes_the_made_band_back_out_of_its_request() {
     let engine = hosted("count-only");
@@ -228,11 +194,6 @@ fn a_call_takes_the_made_band_back_out_of_its_request() {
     }
 }
 
-/// A request that names its profile is cut as any other, ahead of the
-/// lookup of the binding whose word counts for the name. One that the
-/// last binding takes by its cut band is decided by the profile it names.
-/// One that a locked binding takes by its cut band keeps that binding's
-/// profile. Each is counted once.
 #[test]
 fn a_request_that_names_its_profile_is_cut_ahead_of_its_bindings_word() {
     let engine = hosted("count-only");
@@ -253,13 +214,9 @@ fn a_request_that_names_its_profile_is_cut_ahead_of_its_bindings_word() {
     assert_eq!(cut(engine), 2);
 }
 
-/// A request that its admission holds is counted at that first decision,
-/// in the band it was cut to. Placed later with its ticket it is cut
-/// again, and counts nothing.
 #[tokio::test]
 async fn a_request_that_states_a_ticket_is_counted_no_second_time() {
     let engine = hosted("enforce");
-    // One worker of one send: the load limit's ceiling is one.
     let members = PublishedList::new(pool(1));
     let place = |ticket: Option<Ticket>| {
         let request = PlaceRequest {
@@ -284,7 +241,6 @@ async fn a_request_that_states_a_ticket_is_counted_no_second_time() {
     assert_eq!((placed.profile, cut(engine)), ("low", 2));
 }
 
-/// A single request stated ahead, with the one list its host hands for it.
 struct Hands<'a>(Request<'a>, LentList<'a>);
 
 impl RequestMaker for Hands<'_> {
@@ -308,10 +264,7 @@ impl LendsLists for Hands<'_> {
     }
 }
 
-/// A request that its host makes states the band as its caller did, and
-/// the engine cuts it where the request is made: the kept decision names
-/// the binding that the cut band resolved to. The engine counts a first
-/// attempt, and a retry counts nothing.
+/// The host supplies the original band. The recorded binding reflects the cut.
 #[test]
 fn a_request_its_host_makes_is_cut_where_it_is_made() {
     let engine = hosted("count-only");
@@ -335,11 +288,7 @@ fn a_request_its_host_makes_is_cut_where_it_is_made() {
     assert_eq!(cut(engine), 1, "and counts nothing");
 }
 
-/// A host's own maker is not taken at its word that its request is plain
-/// under a document that states a tenant's highest band: the request is
-/// made, its band is cut and the cut is counted. Under a document that
-/// writes no entry of `tenants`, one pick answers the same request with
-/// none made.
+/// With a tenant cap, the engine must make the host's plain request to check its priority.
 #[test]
 fn a_hosts_plain_request_is_made_under_the_section() {
     let turning = |tenants: Value| {
@@ -366,10 +315,7 @@ fn a_hosts_plain_request_is_made_under_the_section() {
     assert_eq!(cut(&bounded), 1, "cut from zero to the star's band");
 }
 
-/// A controller's frame is cut where its request is made, at the entry
-/// that its deciding thread calls: the decision is made under the profile
-/// that the cut band resolves to. A frame that hands back a ticket is no
-/// first decision: it is cut too, and it counts nothing.
+/// A ticket supplied by `Asker` suppresses the count but leaves the cap in force.
 #[test]
 fn a_controllers_frame_is_cut_at_its_entry_and_a_tickets_counts_nothing() {
     let engine = hosted("count-only");
@@ -395,7 +341,6 @@ fn a_controllers_frame_is_cut_at_its_entry_and_a_tickets_counts_nothing() {
         let decided = front.decide_without_lease_beside(&maker, Some(&asker), now, None);
         decided.expect("a decision").0.trace().made_under()
     };
-    // A band under its tenant's cap stands: the bands under zero.
     let low = under("free", -50, None);
     assert_eq!(cut(engine), 0, "a band that no bound cuts");
     assert_ne!(under("free", 9, None), low, "the bands from 6 up");
@@ -409,11 +354,8 @@ fn a_controllers_frame_is_cut_at_its_entry_and_a_tickets_counts_nothing() {
     assert_eq!(cut(engine), 1, "and counts nothing");
 }
 
-/// The count is the engine's own, for its life. A later document that
-/// writes no `tenants` and still matches by priority holds every request
-/// at the table's default, and counts the cut. Under one that neither
-/// states a priority nor reads one no band is cut and the page shows no
-/// such family. Under one that writes the section again the count goes on.
+/// Without tenant entries, priority matches still cap at the table default. A spec that neither
+/// sets nor reads priority skips cuts and hides the counter without resetting it.
 #[test]
 fn the_count_goes_on_across_documents_and_shows_where_a_priority_is_read() {
     let engine = hosted("count-only");

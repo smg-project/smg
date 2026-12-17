@@ -41,6 +41,7 @@ mod pair_sessions;
 mod pairs;
 mod profile_run;
 mod ranks;
+mod session_bounds;
 mod sessions;
 mod shadow_decisions;
 mod shadow_reads;

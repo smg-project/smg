@@ -49,8 +49,9 @@ With only reports or signals, omit `scheduler`.
 
 For example, a `single` limit of 3 on `load.queued` steers requests away from workers with three queued requests.
 Set `view.max_report_age_ms` to bound the age of the report.
-If the next poll fails, the last sample counts until it exceeds that age.
-A worker with no fresh sample fails the limit.
+A failed HTTP poll keeps the last sample.
+If that sample exceeds the age bound, the worker fails the limit.
+A withdrawn sample adds no queue capacity, and no limit that reads a report vetoes the worker until it reports again.
 
 **A binding's `admission` takes a name of that section, and an admission that a binding names is on.**
 One that no binding names is checked for its shape and does nothing: no series, no judging and no cost.
@@ -75,7 +76,7 @@ It also refuses these:
 | `admissions.NAME.rate_limits[N].shared` | A per-tenant limit in an active admission on a host that cannot state tenants. |
 | `admissions.NAME.scheduler.queues[N].order` | `tenant-fair` in an admission that is on, under a host that states no tenant. |
 | `admissions.NAME.rate_limits[N].mode` | `enforce` in an admission that is on, where an amount times a `share` written as a number is under 1. |
-| `view.max_report_age_ms`, `signals.NAME.max_age_ms` | Left unset while a load limit reads a `load.` name, or that signal. |
+| `signals.NAME.max_age_ms` | Left unset while a load limit reads that signal. |
 | `bindings[N].admission` | A name that the spec does not list. |
 | `bindings[N].admission` | A load limit's role that the binding's plan does not have. |
 | `admissions.NAME.load_limits.ROLE[N].metrics` | A `sent.` metric in a load limit of the `encode` role, in an admission that is on: no tally takes an encoder's send. |

@@ -1,5 +1,5 @@
 //! The model gateway: the library behind the `smg` binary (`main.rs`), its
-//! Python and Go bindings, and its integration tests.
+//! Python bindings, and its integration tests.
 //!
 //! The crate root lists concerns, one module each. Where things live:
 //!

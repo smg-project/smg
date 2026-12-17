@@ -1,22 +1,7 @@
-//! `td:` stream adapter: gateway ↔ mesh bridge for the distributed
-//! prefix tree.
-//!
-//! - Outbound: `on_local_insert` buffers per-model `TreeDelta`s;
-//!   the drain callback batches each model into one
-//!   `td:{model_id}` stream entry per gossip round.
-//! - Inbound: a spawned task subscribes to `td:`, decodes each
-//!   batch, and hands every delta to [`TreeHandle`] which either
-//!   applies it (the matched prefix is already known locally and
-//!   the worker becomes a tenant of that node) or returns false.
-//!   On false, the adapter publishes a `tree:req:` repair request
-//!   targeted at a random ALIVE peer; the response (`tree:page:`)
-//!   is consumed in a later slice.
-//!
-//! The adapter holds no tree-membership state. The tree owner
-//! (`CacheAwarePolicy` in production) implements [`TreeHandle`];
-//! dependency direction is adapter → policy. Membership lookups
-//! likewise go through a [`PeerList`] trait so the adapter doesn't
-//! reach into the gossip controller directly.
+//! Each gossip round drains pending inserts into at most one `td:{model_id}` entry per model.
+//! The policy owns prefix tree membership. Through [`TreeHandle`] it adds a remote worker
+//! as a tenant when it recognizes the prefix hash. A miss can trigger a repair request
+//! to a random ALIVE peer from [`PeerList`].
 
 use std::{
     collections::BTreeMap,
@@ -44,102 +29,57 @@ pub(crate) const REPAIR_REQUEST_PREFIX: &str = "tree:req:";
 pub(crate) const REPAIR_PAGE_PREFIX: &str = "tree:page:";
 pub(crate) const TENANT_DELTA_PREFIX: &str = PREFIX;
 
-/// Duration a repair session may sit without progress before
-/// the periodic retry scan reissues it. Spec §15 default: 5 s.
-//
-// TODO(d-3): read from `MeshConfig.tree_repair_retry_timeout`
-// once `server.rs` wires the adapter.
+/// Default idle time before a repair becomes eligible for retry.
 const TREE_REPAIR_RETRY_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// How often the retry scan runs. Smaller than the timeout so
-/// stale sessions are caught within a tick of becoming stale.
+/// Scan more often than the timeout to catch stale sessions within one tick.
 const TREE_REPAIR_RETRY_SCAN_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Maximum retry attempts for a single (model_id, tree_kind)
-/// repair session before giving up. The next unknown-hash
-/// delta restarts a fresh session.
+/// Once an idle repair exhausts its retries and is removed, the next unknown hash for
+/// that model and tree kind can start a fresh repair.
 const TREE_REPAIR_MAX_RETRIES: u32 = 3;
 
-/// Soft cap on the bincode-serialized size of a single
-/// [`TreeRepairPage`]. Spec default (mesh-v2 §3.1,
-/// `max_tree_repair_page_bytes`). The responder fills entries
-/// until the next would push the page over this budget.
-//
-// TODO(d-3): read from the live `MeshConfig.max_tree_repair_page_bytes`
-// once `server.rs` wires the adapter, instead of using a const.
+/// Default soft cap in bincode bytes per [`TreeRepairPage`] (`max_tree_repair_page_bytes`).
 pub const TREE_REPAIR_PAGE_BYTE_CAP: usize = 2 * 1024 * 1024;
 
-/// Reserved budget for the [`TreeRepairPage`] header (everything
-/// other than `entries`). Subtracted from the byte cap so the
-/// assembled page stays under the cap once header bytes are
-/// added back. UUID + model_id + tree_kind + counters comfortably
-/// fit; 256 is conservative for realistic model-id lengths
-/// (typical ~30 chars, max ~100). A pathological multi-hundred-
-/// char model_id could theoretically push the actual header
-/// past this budget, but SMG does not produce such ids.
+/// Reserve header bytes outside the entry budget. This covers typical model IDs,
+/// but an ID hundreds of characters long could exceed the reserve.
 const TREE_REPAIR_PAGE_HEADER_OVERHEAD: usize = 256;
 
-/// Hard ceiling on the bincode-serialized size of a single
-/// [`TreeRepairPage`]. Above this, the mesh layer's chunking path
-/// fires a `debug_assert!` for `tree:page:*` (spec forbids
-/// multi-chunk reassembly for tree repair) and would split the
-/// value across multiple wire frames in release. The ceiling
-/// already accounts for gossip envelope overhead via
-/// `STREAM_CHUNK_OVERHEAD_MARGIN`.
+/// Repair pages must fit one chunk. Larger pages trip a debug assertion and split in release.
+/// `MAX_STREAM_CHUNK_BYTES` already allows for gossip envelope overhead.
 const TREE_REPAIR_PAGE_HARD_CEILING: usize = MAX_STREAM_CHUNK_BYTES;
 
-/// Hard ceiling on a single [`RepairEntry`]'s serialized size:
-/// the wire ceiling minus the page header reserve. Entries
-/// exceeding this cannot be shipped at all without triggering
-/// the multi-chunk path.
 const REPAIR_ENTRY_HARD_CEILING: usize =
     TREE_REPAIR_PAGE_HARD_CEILING - TREE_REPAIR_PAGE_HEADER_OVERHEAD;
 
-/// Live-membership view consumed by the adapter when picking a
-/// peer to send a repair request to. Defined here (not in the
-/// mesh crate) so adapter tests can supply a mock without spinning
-/// up gossip; the production impl wraps the gossip controller's
-/// alive-peer list and lands with the slice that wires the
-/// adapter into `server.rs`.
+/// Supplies repair targets without requiring a gossip controller in adapter tests.
 pub trait PeerList: Send + Sync + std::fmt::Debug {
-    /// Currently-ALIVE peer names, excluding the local node.
-    /// Order is implementation-defined; the adapter picks one at
-    /// random.
+    /// Currently ALIVE peers in any order, excluding the local node.
     fn alive_peers(&self) -> Vec<String>;
 }
 
-/// One prefix-tree change observed on a producing node. `node_hash`
-/// is the blake3 8-byte id scoped by `(model_id, tree_kind, path)`;
-/// `model_id` lives in the stream key, `tree_kind` is inside this
-/// struct. Receivers resolve the hash via `TreeHandle`.
+/// `node_hash` identifies a path by its eight-byte BLAKE3 hash within a model and tree kind.
+/// The stream key carries the model ID.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TreeDelta {
     pub tree_kind: TreeKind,
     pub node_hash: u64,
     /// Worker URL that cached the prefix.
     pub worker_url: String,
-    /// Reserved on-wire slot for a future intra-batch ordering
-    /// value. The current receiver does not consult it — it appears
-    /// only in `trace!`/`debug!` log lines — so producers may set
-    /// `0` until a consumer that orders by epoch lands. Kept on
-    /// `TreeDelta` (rather than added later) so a newer receiver
-    /// paired with an older producer just sees zeros instead of a
-    /// deserialization mismatch.
+    /// Reserved for intra-batch ordering. Keep this slot for wire compatibility.
+    /// Producers may send zero while receivers only log the epoch.
     pub epoch: u64,
 }
 
-/// Why a node is asking for repair. Carried on the wire so the
-/// responder can log/diagnose; doesn't change the response shape.
+/// Diagnostic only. The reason does not affect the response format.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RepairReason {
-    /// Inbound `TreeDelta` referenced a hash this node didn't know.
+    /// Unknown hash from an inbound delta. Retries use zero as a placeholder.
     UnknownHash(u64),
 }
 
-/// Wire format for a `tree:req:{session_id}` message. Targeted at
-/// one peer; the responder generates `tree:page:{session_id}:N`
-/// fragments back to `requester_peer_id`. Slice 5d implements the
-/// responder + page handler; slice 5c only emits these.
+/// `tree:req:{session_id}` targets one peer, which replies to `requester_peer_id`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TreeRepairRequest {
     pub session_id: Uuid,
@@ -147,17 +87,13 @@ pub struct TreeRepairRequest {
     pub target_peer_id: String,
     pub model_id: String,
     pub tree_kind: TreeKind,
-    /// Resumable pagination cursor. `None` means "from the
-    /// beginning"; slice 5d will set this on retry after a
-    /// timeout to skip already-applied pages.
+    /// Best-effort count of entries to skip (bincode `u64`). `None` starts at the beginning.
     pub cursor: Option<Vec<u8>>,
     pub reason: RepairReason,
 }
 
-/// One reconstructable tree entry on the repair-page wire. The
-/// variant matches the requested [`TreeKind`]; receivers may
-/// validate the variant against the page's `tree_kind` and drop
-/// mismatched entries as malformed.
+/// The variant matches the requested [`TreeKind`]. Receivers may drop entries that
+/// disagree with the page's `tree_kind`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RepairEntry {
     String {
@@ -170,11 +106,8 @@ pub enum RepairEntry {
     },
 }
 
-/// One page of tree-repair payload, targeted at the requester
-/// keyed `tree:page:{session_id}:{page_index}`. `next_cursor`
-/// is `None` iff `is_last`; resumed requests echo the cursor
-/// back in [`TreeRepairRequest::cursor`] so the responder skips
-/// already-shipped entries.
+/// `tree:page:{session_id}:{page_index}` carries `next_cursor` exactly on nonfinal pages.
+/// A resumed request echoes the cursor in [`TreeRepairRequest::cursor`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TreeRepairPage {
     pub session_id: Uuid,
@@ -186,27 +119,16 @@ pub struct TreeRepairPage {
     pub is_last: bool,
 }
 
-/// Iterator that chunks a stream of [`RepairEntry`] into
-/// byte-capped [`TreeRepairPage`]s. Emits at least one page (even
-/// on an empty stream — the empty page acts as an ACK for the
-/// requester and gives d-2c a clean session-cleanup signal),
-/// unless its walk was replaced inside the skip of its start
-/// cursor.
+/// A failed ownership check during the initial skip suppresses all pages. Otherwise the
+/// iterator yields at least one page, even an empty one to acknowledge a missing or empty tree.
 struct PagingIter {
     stream: Box<dyn Iterator<Item = RepairEntry> + Send>,
-    /// Entry pulled from the stream that didn't fit in the
-    /// previous page's budget; consumed first on the next call.
     deferred: Option<RepairEntry>,
     session_id: Uuid,
     model_id: String,
     tree_kind: TreeKind,
-    /// Per-page budget for entry bytes (cap minus reserved header
-    /// overhead). At least one entry always fits per page even
-    /// if the entry alone exceeds the budget.
     entry_budget: usize,
-    /// Total entries already consumed across all pages, including
-    /// any entries skipped via the start cursor. Used as the
-    /// `next_cursor` value for the page being built.
+    /// The next cursor counts the initial skip and dropped entries as well as packed ones.
     cumulative_consumed: u64,
     page_index: u32,
     finished: bool,
@@ -223,12 +145,8 @@ impl PagingIter {
         holds_key: &impl Fn() -> bool,
     ) -> Self {
         let entry_budget = byte_cap.saturating_sub(TREE_REPAIR_PAGE_HEADER_OVERHEAD);
-        // Best-effort cursor: skip entries the requester already
-        // has. If the tree shrunk between rounds we end early —
-        // the final page just has fewer entries. `holds_key` is
-        // read each time the skipped entries fill a page budget,
-        // as the walk reads it once a page: a walk replaced inside
-        // its skip ends there and emits no page.
+        // The tree may have shrunk, so the stream can end before the requested offset.
+        // Check ownership whenever skipped bytes reach a page budget to bound wasted work.
         let mut replaced = false;
         let mut skipped_bytes = 0;
         for _ in 0..start_skip {
@@ -259,19 +177,8 @@ impl PagingIter {
 }
 
 impl PagingIter {
-    /// Classify and try to pack a single entry into the current
-    /// page being built. Returns `Some(entry)` if the entry didn't
-    /// fit and must be deferred to the next page; otherwise `None`
-    /// (entry was either packed, or dropped above the wire ceiling).
-    ///
-    /// Four cases:
-    ///   - size > `REPAIR_ENTRY_HARD_CEILING`: drop with `error!`
-    ///     (multi-chunk path is forbidden for `tree:page:*`).
-    ///   - page non-empty AND would overflow `entry_budget`:
-    ///     defer to next page.
-    ///   - page empty AND size > `entry_budget`: emit anyway as
-    ///     sole-entry page with `warn!` flagged as spec debt.
-    ///   - otherwise: pack normally.
+    /// Return an entry to defer it to the next page. An entry above the soft budget
+    /// gets a page to itself unless it exceeds `REPAIR_ENTRY_HARD_CEILING` and is dropped.
     fn try_pack_entry(
         &mut self,
         entries: &mut Vec<RepairEntry>,
@@ -291,7 +198,6 @@ impl PagingIter {
                  direct traffic populates it. See d-2c follow-up for \
                  entry fragmentation."
             );
-            // TODO(d-2c): emit a `router_mesh_tree_repair_drops_total{reason=\"oversized_entry\"}` counter.
             self.cumulative_consumed += 1;
             return None;
         }
@@ -333,10 +239,7 @@ impl Iterator for PagingIter {
         let mut size: usize = 0;
         let mut hit_budget = false;
 
-        // Pull deferred entry first, then fall through to the
-        // stream. Both sources share one classification path.
-        // Pull-then-process avoids holding a `&mut self.stream`
-        // borrow across the `&mut self` call to `try_pack_entry`.
+        // Release the stream borrow before `try_pack_entry` borrows all of `self`.
         loop {
             let entry = if let Some(entry) = self.deferred.take() {
                 entry
@@ -356,9 +259,7 @@ impl Iterator for PagingIter {
         let next_cursor = if is_last {
             None
         } else {
-            // u64 always bincode-serializes; if it ever didn't,
-            // an empty cursor decodes back to 0 ("start over") —
-            // safe best-effort fallback rather than a panic.
+            // A `u64` should always encode. An empty cursor safely restarts the walk.
             Some(bincode::serialize(&self.cumulative_consumed).unwrap_or_default())
         };
 
@@ -380,45 +281,28 @@ impl Iterator for PagingIter {
     }
 }
 
-/// The serialized size of `entry`: the measure of a page budget.
 fn repair_entry_size(entry: &RepairEntry) -> usize {
     bincode::serialized_size(entry).unwrap_or(REPAIR_ENTRY_HARD_CEILING as u64) as usize
 }
 
-/// Decode a [`TreeRepairRequest::cursor`] (bincode-encoded `u64`
-/// skip count). Treats `None` and decode errors as "start from
-/// the beginning" — a malformed cursor is best handled by re-
-/// shipping the whole tree rather than refusing to respond.
+/// Restart on a malformed cursor so a bad offset need not prevent a response.
 fn decode_cursor(cursor: Option<&[u8]>) -> u64 {
     cursor
         .and_then(|bytes| bincode::deserialize::<u64>(bytes).ok())
         .unwrap_or(0)
 }
 
-/// Per-session bookkeeping for an in-flight repair request.
-/// Stored in `outstanding_repairs[(model_id, tree_kind)]` —
-/// at most one session per (model_id, tree_kind) at a time
-/// (subsequent unknown-hash triggers coalesce into the active
-/// session).
 struct RepairProgress {
     session_id: Uuid,
     target_peer_id: String,
     /// Time the *current* request was issued. Reset on retry.
     started_at: Instant,
-    /// Time the current session last made receiver-side progress.
-    /// Refreshed on every accepted repair page so long-running
-    /// transfers do not retry while actively advancing.
+    /// Each accepted page postpones retry so an advancing transfer can outlast the timeout.
     last_activity_at: Instant,
-    /// Number of times this (model_id, tree_kind) session has
-    /// been retried. New session_id is generated on each retry.
     retry_count: u32,
-    /// Pages received and applied, with their `next_cursor`.
-    /// BTreeMap so iteration order = page-index order — used
-    /// to compute the contiguous-prefix cursor for retry.
+    /// Page order matters for `contiguous_cursor` even when delivery is out of order.
     applied: BTreeMap<u32, Option<Vec<u8>>>,
-    /// Page index of the terminal page once observed. The repair
-    /// is complete only when every page through this index has
-    /// been applied.
+    /// Every page through this index must be applied, even if the last page arrives first.
     terminal_page_index: Option<u32>,
 }
 
@@ -435,8 +319,7 @@ impl RepairProgress {
         }
     }
 
-    /// Cursor at the end of the highest contiguous applied
-    /// prefix. `None` if no pages applied or page 0 is missing.
+    /// Resume after the contiguous prefix. A missing page zero means starting over.
     fn contiguous_cursor(&self) -> Option<Vec<u8>> {
         let mut cursor: Option<Vec<u8>> = None;
         for (expected, (&idx, c)) in (0u32..).zip(&self.applied) {
@@ -456,43 +339,21 @@ impl RepairProgress {
     }
 }
 
-/// Bridges the `td:` broadcast stream namespace to per-model
-/// tenant buffers, querying a [`TreeHandle`] for inbound hash
-/// resolution and a [`PeerList`] for repair-request targeting.
 pub struct TreeSyncAdapter {
     tenant_deltas: Arc<StreamNamespace>,
-    /// Targeted namespace for `tree:req:*` repair requests.
-    /// The adapter both publishes (5c, when a local node hits an
-    /// unknown hash) and subscribes (d-2b, when a peer asks us
-    /// for our tree).
     tree_repair_requests: Arc<StreamNamespace>,
-    /// Targeted namespace for `tree:page:*` repair pages.
-    /// The adapter publishes pages here in response to
-    /// `tree:req:` messages; the receiver side lands in d-2c.
     tree_repair_pages: Arc<StreamNamespace>,
     pending_deltas: DashMap<String, Vec<TreeDelta>>,
-    /// Hash-membership handle provided by the tree owner.
     tree: Arc<dyn TreeHandle>,
-    /// Live-peer source for repair-request targeting.
     peers: Arc<dyn PeerList>,
-    /// Outstanding repair sessions, keyed by (model_id, kind).
-    /// At most one session per (model_id, kind) at a time:
-    /// subsequent unknown-hash triggers coalesce into the
-    /// active session.  Each [`RepairProgress`] tracks the
-    /// session_id, target peer, applied pages with cursors,
-    /// retry count, and completion. Cleared on terminal page
-    /// or after `TREE_REPAIR_MAX_RETRIES` failed retries.
+    /// At most one session per `(model_id, tree_kind)`. Further unknown hashes coalesce
+    /// while it is active because the initial request asks for the whole tree.
     outstanding_repairs: DashMap<(String, TreeKind), RepairProgress>,
-    /// The repair walk this node serves last for each (requester,
-    /// model_id, kind). A newer ask replaces the walk in flight: the
-    /// requester drops the pages of an older session, so the older
-    /// walk ends before its next page (`ServingRepair`).
+    /// Current walk per `(requester, model_id, tree_kind)`. See `ServingRepair`.
     serving_repairs: DashMap<(String, String, TreeKind), u64>,
-    /// Source of the walk ids in `serving_repairs`.
     repair_walks: AtomicU64,
     node_name: String,
-    /// Keeps the drain registration alive; dropping it unregisters
-    /// from the mesh. `OnceLock` guards against a second `start`.
+    /// Dropping the handle unregisters the drain.
     drain_handle: OnceLock<DrainHandle>,
 }
 
@@ -508,9 +369,7 @@ impl std::fmt::Debug for TreeSyncAdapter {
     }
 }
 
-/// The fragments of one stream event reassembled into one buffer and
-/// decoded as a `T`; a payload that does not decode goes to `on_error` (the
-/// caller's one warning) and is dropped.
+/// Decode one event's fragments. The caller warns once on failure.
 fn decode<T: DeserializeOwned>(
     fragments: &[Bytes],
     on_error: impl FnOnce(&bincode::Error),
@@ -529,8 +388,7 @@ fn decode<T: DeserializeOwned>(
     }
 }
 
-/// A value encoded for one stream event; a value that does not encode goes
-/// to `on_error` (the caller's one warning) and is not sent.
+/// The caller warns once and skips the event on failure.
 fn encode<T: Serialize>(value: &T, on_error: impl FnOnce(&bincode::Error)) -> Option<Bytes> {
     match bincode::serialize(value) {
         Ok(bytes) => Some(Bytes::from(bytes)),
@@ -542,12 +400,8 @@ fn encode<T: Serialize>(value: &T, on_error: impl FnOnce(&bincode::Error)) -> Op
 }
 
 impl TreeSyncAdapter {
-    /// Build an adapter wrapping the `td:` broadcast namespace
-    /// (tenant deltas), the `tree:req:` targeted namespace
-    /// (repair requests), the local tree handle, peer list, and
-    /// the local node name. Panics if either namespace prefix is
-    /// wrong so a mis-wired caller fails loudly at startup instead
-    /// of fanning entries into the wrong stream.
+    /// Use broadcast `td:` for deltas and targeted `tree:req:` and `tree:page:` for repairs.
+    /// Panics on a mismatched prefix or empty `node_name` to catch misrouting at startup.
     pub fn new(
         tenant_deltas: Arc<StreamNamespace>,
         tree_repair_requests: Arc<StreamNamespace>,
@@ -590,15 +444,10 @@ impl TreeSyncAdapter {
         })
     }
 
-    /// Register the drain callback and start the inbound task. Call
-    /// once per adapter — a second call panics via the mesh's
-    /// one-drain-per-prefix invariant.
+    /// Call once to start sync and retries. A second call panics because the mesh allows
+    /// one drain per prefix.
     pub fn start(self: &Arc<Self>) {
-        // `Weak` avoids the `TreeSyncAdapter → DrainHandle →
-        // DrainRegistry → drain closure → TreeSyncAdapter` strong
-        // cycle that would leak the drain registration past adapter
-        // drop. If upgrade fails, return an empty batch; the mesh
-        // tears down the `DrainHandle` on its own `Drop`.
+        // A strong capture would keep the adapter and its drain registered through a cycle.
         let drain_owner = Arc::downgrade(self);
         let handle = self.tenant_deltas.register_drain(Box::new(move || {
             drain_owner
@@ -619,10 +468,6 @@ impl TreeSyncAdapter {
             |this, model_id, fragments| this.handle_incoming_batch(model_id, fragments),
         );
 
-        // Responder side of the repair protocol: subscribe to
-        // `tree:req:`, dispatch each request to a bounded per-
-        // session task that pages the local tree out via
-        // `tree:page:` to the requester.
         self.subscribe(
             &self.tree_repair_requests,
             REPAIR_REQUEST_PREFIX,
@@ -631,10 +476,6 @@ impl TreeSyncAdapter {
             |this, _, fragments| this.handle_incoming_repair_request(fragments),
         );
 
-        // Receiver side of the repair protocol: subscribe to
-        // `tree:page:`, decode each page, dedupe + apply via
-        // `TreeHandle::apply_repair_page`, and clean up the
-        // outstanding session on the terminal page.
         self.subscribe(
             &self.tree_repair_pages,
             REPAIR_PAGE_PREFIX,
@@ -643,12 +484,6 @@ impl TreeSyncAdapter {
             |this, _, fragments| this.handle_incoming_repair_page(fragments),
         );
 
-        // Periodic retry/timeout scan: reissues stale repair
-        // sessions with a fresh session_id and the
-        // last-contiguous-applied cursor. Sessions exceeding
-        // `TREE_REPAIR_MAX_RETRIES` are dropped from
-        // `outstanding_repairs` so the next unknown-hash delta
-        // can restart from scratch.
         let retry_owner = Arc::downgrade(self);
         #[expect(
             clippy::disallowed_methods,
@@ -656,8 +491,7 @@ impl TreeSyncAdapter {
         )]
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(TREE_REPAIR_RETRY_SCAN_INTERVAL);
-            // Skip the immediate first tick — no progress to scan
-            // for in the first millisecond after start().
+            // A scan on the immediate tick would normally find no stale repairs.
             interval.tick().await;
             loop {
                 interval.tick().await;
@@ -674,15 +508,9 @@ impl TreeSyncAdapter {
         });
     }
 
-    /// One namespace's subscription loop, spawned once per namespace.
-    /// Each event's key is read by `key_rest` (what follows the namespace
-    /// prefix; `None` for a key of an unexpected shape, which is logged and
-    /// skipped); a value goes to `handle` with that rest; a tombstone is
-    /// logged (no namespace emits one today, the subscription API is shared
-    /// with the CRDTs). `label` names the subscription in its lifecycle
-    /// lines. The task holds the adapter weakly, so a late channel close
-    /// cannot strand the adapter alive: it ends on the first failed upgrade
-    /// or when the mesh KV drops and closes the channel.
+    /// `key_rest` returns the suffix or `None` to reject a malformed key. The shared CRDT
+    /// API can represent tombstones even though these streams do not emit them.
+    /// A weak reference lets the adapter drop even if the subscription closes late.
     fn subscribe(
         self: &Arc<Self>,
         namespace: &StreamNamespace,
@@ -718,16 +546,12 @@ impl TreeSyncAdapter {
         });
     }
 
-    /// Buffer a local tree insert for the next gossip round. Hot
-    /// path — keep it cheap; the drain does the serialisation. The
-    /// model's buffer exists on every insert after its first of a
-    /// round, so the lookup borrows the id and the owned key is
-    /// built only when the buffer is missing: the model's first
-    /// insert since the last drain (a hit holds the shard through
-    /// the push, so a drain cannot take the buffer out under it).
-    /// `delta.node_hash` must be non-zero: 0 is
-    /// [`kv_index::GLOBAL_EVICTION_HASH`] (producers remap 0→1 to
-    /// keep the space disjoint).
+    /// Buffer an insert for the next gossip round. Pass a nonempty `model_id` and a nonzero
+    /// `node_hash`. Producers remap zero to one because [`kv_index::GLOBAL_EVICTION_HASH`]
+    /// reserves zero.
+    ///
+    /// Leave serialization to the drain. Allocate a model key only on a miss and hold the
+    /// shard through a hit's push so the drain cannot remove the buffer underneath it.
     pub fn on_local_insert(&self, model_id: &str, delta: TreeDelta) {
         debug_assert!(
             !model_id.is_empty(),
@@ -747,9 +571,7 @@ impl TreeSyncAdapter {
             .push(delta);
     }
 
-    /// Test-only view onto the outbound buffer so integration tests
-    /// outside this file can assert that a producer hook fired without
-    /// having to wait a full gossip tick for drain.
+    /// Lets tests observe a producer hook without waiting for a gossip tick.
     #[cfg(test)]
     pub(crate) fn pending_delta_count_for_test(&self, model_id: &str) -> usize {
         self.pending_deltas
@@ -758,9 +580,7 @@ impl TreeSyncAdapter {
             .unwrap_or(0)
     }
 
-    /// Collect each model's buffer into one `td:{model_id}` stream
-    /// entry. Called once per gossip round. Iterate→collect→remove
-    /// avoids the deadlock DashMap hits on iterate-and-mutate.
+    /// Collect keys before removing buffers. Mutating a DashMap during iteration can deadlock.
     fn drain_pending_deltas(&self) -> Vec<(String, Bytes)> {
         let model_ids: Vec<String> = self
             .pending_deltas
@@ -782,8 +602,7 @@ impl TreeSyncAdapter {
                     entries.push((format!("{PREFIX}{model_id}"), Bytes::from(bytes)));
                 }
                 Err(err) => {
-                    // Should be unreachable for this schema; drop
-                    // the batch rather than re-enter next round.
+                    // This schema should serialize. Drop a failed batch without retrying.
                     warn!(model_id, %err, "failed to serialize tenant deltas");
                 }
             }
@@ -831,11 +650,7 @@ impl TreeSyncAdapter {
         }
     }
 
-    /// Decode an incoming `tree:req:` payload and dispatch a
-    /// per-session paging task, which replaces the walk in flight
-    /// for the same requester and tree. Mismatched `target_peer_id`
-    /// is dropped silently — targeted routing should already filter,
-    /// but defense-in-depth against future routing changes.
+    /// Check the target even though targeted routing should already filter these requests.
     fn handle_incoming_repair_request(self: &Arc<Self>, fragments: &[Bytes]) {
         let Some(request) = decode::<TreeRepairRequest>(fragments, |err| {
             warn!(%err, "failed to decode TreeRepairRequest");
@@ -852,11 +667,8 @@ impl TreeSyncAdapter {
             return;
         }
 
-        // CPU-bound: tree walk + bincode-serialize multi-MB
-        // pages. Park it on the blocking pool so a busy responder
-        // doesn't starve tokio worker threads. Bounded by stream
-        // length; loss on shutdown is fine (the requester retries
-        // or times out via d-2c session cleanup).
+        // Keep the tree walk and multi-MB serialization off Tokio workers.
+        // The requester can retry or time out if shutdown interrupts the response.
         let serving = ServingRepair::admit(self, &request);
         tokio::task::spawn_blocking(move || {
             serving
@@ -865,16 +677,8 @@ impl TreeSyncAdapter {
         });
     }
 
-    /// Walk the local tree for the requested model+kind, chunk
-    /// it into byte-capped pages, and publish each page to the
-    /// requester. Emits at least one page (an empty `is_last=true`
-    /// page if the tree is missing or empty) so the requester sees
-    /// an ACK and d-2c session-cleanup has a clean signal, unless
-    /// a newer ask of the same requester for the same tree replaced
-    /// this walk: `holds_key` is read before the tree is opened,
-    /// inside the skip of the start cursor and before each page,
-    /// and where it reads false the walk ends, since the requester
-    /// drops the pages of an older session.
+    /// Requesters drop stale pages. Stop if `holds_key` fails before opening the tree,
+    /// during `PagingIter`'s initial skip or before building any page.
     fn respond_to_repair_request(&self, request: TreeRepairRequest, holds_key: impl Fn() -> bool) {
         if !holds_key() {
             debug!(
@@ -948,13 +752,6 @@ impl TreeSyncAdapter {
         );
     }
 
-    /// Issue a `tree:req:{session_id}` repair request for an
-    /// unknown hash, targeted at a random ALIVE peer. Coalesces
-    /// duplicates: while a session is already in flight for the
-    /// same `(model_id, tree_kind)`, subsequent unknown-hash
-    /// callbacks are dropped — the in-flight request asks for the
-    /// whole tree (`cursor=None`), so it'll cover the new hash
-    /// when the response lands (slice 5d).
     fn request_repair_for_unknown_hash(&self, model_id: &str, tree_kind: TreeKind, node_hash: u64) {
         let key = (model_id.to_string(), tree_kind);
         if self.outstanding_repairs.contains_key(&key) {
@@ -988,7 +785,6 @@ impl TreeSyncAdapter {
             reason: RepairReason::UnknownHash(node_hash),
         };
 
-        // Schema is fixed-shape — should be unreachable.
         let Some(bytes) = encode(&request, |err| {
             warn!(model_id, %err, "failed to serialize tree repair request");
         }) else {
@@ -999,9 +795,7 @@ impl TreeSyncAdapter {
         self.tree_repair_requests
             .publish_to(target, &stream_key, bytes);
 
-        // Record the in-flight session AFTER publish so a publish
-        // that panics on a programming error doesn't leave a
-        // ghost entry blocking future requests.
+        // Publish first so a panic in `publish_to` leaves no session blocking later requests.
         self.outstanding_repairs.insert(
             key,
             RepairProgress::new(request.session_id, target.clone(), Instant::now()),
@@ -1017,16 +811,8 @@ impl TreeSyncAdapter {
         );
     }
 
-    /// Decode an incoming `tree:page:` payload, validate it
-    /// against the in-flight session, dedupe by `page_index`,
-    /// apply via [`TreeHandle::apply_repair_page`], and clean up
-    /// on terminal page. Stale pages (no matching session, or
-    /// session_id / target peer mismatch) are dropped at debug
-    /// level — the wire layer does not provide authenticated
-    /// sender identity, so the (session_id, target_peer_id) tuple
-    /// stored at request time is the strongest defense available
-    /// against a delayed retry response from a different peer
-    /// stomping on a fresh session.
+    /// The subscription supplies no authenticated sender. Check the live session ID for
+    /// this model and tree kind to reject delayed pages from an earlier attempt.
     fn handle_incoming_repair_page(&self, fragments: &[Bytes]) {
         let Some(page) = decode::<TreeRepairPage>(fragments, |err| {
             warn!(%err, "failed to decode TreeRepairPage");
@@ -1092,8 +878,7 @@ impl TreeSyncAdapter {
             "applied tree:page:",
         );
 
-        // Drop the entry guard before mutating the map, otherwise
-        // `remove()` would deadlock on the held shard write lock.
+        // Release the shard write lock before `remove_if` takes it again.
         drop(entry);
 
         if is_complete {
@@ -1119,19 +904,10 @@ impl TreeSyncAdapter {
         }
     }
 
-    /// Scan `outstanding_repairs` for sessions older than
-    /// `retry_timeout` and reissue them (up to `max_retries`).
-    /// Reissued requests get a fresh `session_id` and carry the
-    /// last contiguous-applied cursor. Sessions exceeding the
-    /// retry budget are removed from `outstanding_repairs` with
-    /// an `error!` log; the next unknown-hash delta restarts
-    /// from scratch.
-    ///
-    /// Called periodically by the spawned retry task; tests
-    /// invoke it directly with synthetic timestamps.
+    /// Each retry uses a fresh session ID and requests a best-effort resume after the
+    /// contiguous prefix of applied pages.
     fn scan_for_retries(&self, now: Instant, retry_timeout: Duration, max_retries: u32) {
-        // Snapshot keys that look stale to avoid holding shard
-        // locks across publish_to / new RepairProgress creation.
+        // Snapshot candidates so shard locks do not span publication.
         let stale_keys: Vec<(String, TreeKind)> = self
             .outstanding_repairs
             .iter()
@@ -1182,8 +958,7 @@ impl TreeSyncAdapter {
                 continue;
             }
 
-            // Prefer a different peer on retry; fall back to the
-            // full alive set if `prev_target` was the only peer.
+            // Prefer a different peer, but allow the previous one if there is no alternative.
             let mut alive = self.peers.alive_peers();
             alive.retain(|p| p != &prev_target);
             if alive.is_empty() {
@@ -1214,12 +989,8 @@ impl TreeSyncAdapter {
             }) else {
                 continue;
             };
-            // Replace progress only if the same stale session is
-            // still current, and publish the retry only where the
-            // replace took. If a page made progress or completion
-            // won the race after our snapshot, no retry goes out:
-            // a retry to the peer serving the live session would
-            // replace the walk that session reads.
+            // Publish only after replacing the same still-stale session. If progress or
+            // completion won the race, a retry to the same peer could displace a live walk.
             let replaced = self
                 .outstanding_repairs
                 .get_mut(&key)
@@ -1267,9 +1038,8 @@ impl TreeSyncAdapter {
     }
 }
 
-/// The walk a repair ask admits: it takes the key of its requester and
-/// tree in the `serving_repairs` map of the adapter, replacing the walk
-/// in flight, and gives the key up when it ends, fails or never runs.
+/// A new walk replaces the one holding its `serving_repairs` key. Drop releases only
+/// this walk's claim, even on failure or if the task never runs.
 struct ServingRepair {
     adapter: Arc<TreeSyncAdapter>,
     key: (String, String, TreeKind),
@@ -1300,8 +1070,6 @@ impl ServingRepair {
         }
     }
 
-    /// Whether this walk still holds its key: no newer ask of its
-    /// requester for its tree replaced it.
     fn holds_key(&self) -> bool {
         self.adapter
             .serving_repairs

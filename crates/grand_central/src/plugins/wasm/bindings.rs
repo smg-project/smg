@@ -1,8 +1,5 @@
-//! The host side of the committed `smg:policy` package, generated from
-//! `contracts/smg-policy.wit` at compile time: the record world and the
-//! packed world share one `types` interface and one `host` interface, so a
-//! guest value has one Rust type whichever world its module targets. The
-//! borrowing form lowers the host's slices and strings without a copy.
+//! Both `smg:policy` worlds share `types` and `host` so each guest value has one Rust type.
+//! Borrowing lets the host lower slices and strings without copying them first.
 
 use std::{sync::Arc, time::Instant};
 
@@ -11,7 +8,6 @@ use wasmtime::StoreLimits;
 use super::config::LogLimit;
 use crate::{plugins::shared::Counters, Draw};
 
-/// The record world, `smg:policy/policy`.
 pub(crate) mod record {
     wasmtime::component::bindgen!({
         path: "contracts/smg-policy.wit",
@@ -21,8 +17,6 @@ pub(crate) mod record {
     });
 }
 
-/// The packed world, `smg:policy/policy-packed`, over the record world's
-/// `types` and `host`.
 pub(crate) mod packed {
     wasmtime::component::bindgen!({
         path: "contracts/smg-policy.wit",
@@ -38,54 +32,36 @@ pub(crate) mod packed {
 
 pub(crate) use record::smg::policy::types as wit;
 
-/// What a store carries beside the instance: the memory limiter and the
-/// state the four host imports read.
 pub(crate) struct HostState {
     pub(crate) limits: StoreLimits,
-    /// The plugin's name, for its log lines.
     pub(crate) name: &'static str,
-    /// The decision's clock inside the stages (fixed for the whole decision,
-    /// so a replay reads the same instant); `None` outside a decision, when
-    /// `now-micros` reads the live clock.
+    /// `now-micros` stays fixed for replay across a decision's stages. Outside a decision,
+    /// `None` selects the live clock.
     pub(crate) decision_micros: Option<u64>,
-    /// The draw sequence of the decision's seed.
+    /// Stages draw from the decision's seed. `observe` uses the instance's own sequence.
     pub(crate) draw: Draw,
     /// The counters the spec declared for the plugin, by id.
     pub(crate) counters: Counters,
     pub(crate) log: LogGate,
-    /// The host's clock, for `now-micros` outside a decision.
     pub(crate) clock: Arc<dyn Fn() -> u64 + Send + Sync>,
-    /// What the ticks keep of the call in flight.
     pub(crate) watch: Watch,
 }
 
-/// What the ticks keep of the guest call in flight on a store. A plugin's
-/// bound is measured on the clock the plugin can spend: a guest of these
-/// worlds cannot wait by itself (it has no WASI; of its four imports the
-/// counter and the draw return at once, and the clock and a log line
-/// return when the host's code does, a wait the host serves), so the time
-/// its call is off the CPU is the host's, and its bound is the CPU its
-/// thread had since a reading of the thread's clock.
+/// A watched call counts thread CPU microseconds. Time off the CPU belongs to the host
+/// because guests cannot wait on their own. They have no WASI, counters and draws return
+/// immediately, and only the host can wait in clock or log imports.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Watch {
-    /// The call's bound, in microseconds of its thread's CPU.
     pub(crate) bound_micros: u64,
-    /// Whether the bound counts the CPU; `false` where nothing is watched
-    /// (`init`; a host with no thread clock) and the call ends at its
-    /// deadline on the wall clock.
+    /// False for `init` and on hosts without a thread clock. The wall deadline applies then.
     pub(crate) watched: bool,
-    /// The thread's CPU clock at the call's start, in microseconds: read
-    /// only on a thread that is armed, and the one reading that says what
-    /// the call's thread had.
+    /// Thread CPU microseconds at entry. Only an armed thread takes this reading.
     pub(crate) start: Option<u64>,
-    /// The thread's CPU clock at the first tick that found the call in
-    /// flight, where there is no reading of its start: the bound counts
-    /// from here, and the time before it is unread.
+    /// For a watched call without an entry reading, CPU time before the first tick is unknown.
+    /// The bound counts from that tick.
     pub(crate) first_tick: Option<u64>,
 }
 
-/// The per-plugin log gate: a level cap and a token bucket refilled once a
-/// second.
 pub(crate) struct LogGate {
     limit: LogLimit,
     tokens: u32,
@@ -101,7 +77,6 @@ impl LogGate {
         }
     }
 
-    /// Takes one token, refilling the bucket when a second has passed.
     fn admit(&mut self, now: Instant) -> bool {
         if now.duration_since(self.refilled_at).as_secs() >= 1 {
             self.tokens = self.limit.per_second;
@@ -115,8 +90,6 @@ impl LogGate {
     }
 }
 
-/// The guest's log levels: 0 error, 1 warn, 2 info, 3 debug, 4 and above
-/// trace. A level below the plugin's cap is raised to the cap.
 fn capped_level(level: u8, cap: u8) -> u8 {
     level.max(cap)
 }

@@ -218,20 +218,23 @@ fn write_batch(
     )?;
 
     let mut worker_ids = Vec::with_capacity(workers.len());
-    for worker in workers {
-        let worker_id = register_worker(registry, Arc::clone(worker), registration_mode)?;
-        debug!(
-            "Registered worker {} (model: {}) with ID {:?}",
-            worker.redacted_url(),
-            worker.model_id(),
-            worker_id
-        );
-        // A decode worker's running window is the PD admission bound; one
-        // that reports none leaves the gate off for it, which is said here
-        // rather than inferred later from absent series.
-        pd_admission::announce_decode_window(worker.as_ref());
-        worker_ids.push(worker_id);
-    }
+    registry.batch_membership(workers.len(), || -> WorkflowResult<()> {
+        for worker in workers {
+            let worker_id = register_worker(registry, Arc::clone(worker), registration_mode)?;
+            debug!(
+                "Registered worker {} (model: {}) with ID {:?}",
+                worker.redacted_url(),
+                worker.model_id(),
+                worker_id
+            );
+            // A decode worker's running window is the PD admission bound; one
+            // that reports none leaves the gate off for it, which is said here
+            // rather than inferred later from absent series.
+            pd_admission::announce_decode_window(worker.as_ref());
+            worker_ids.push(worker_id);
+        }
+        Ok(())
+    })?;
 
     after_write(workers, symphony_table);
 

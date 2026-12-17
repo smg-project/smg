@@ -1,5 +1,4 @@
-//! Round robin's rotation: its turns behind refused rows, one rotation a
-//! request under `delegate`, and one of its own for a new epoch and a list.
+//! Round robin keeps separate rotations for different models, lists and membership epochs.
 
 use super::*;
 
@@ -21,8 +20,6 @@ fn round_robin_turns_the_pool_and_shares_the_refused_rows_turns() {
         );
         positions(&decision)
     };
-    // No row refused: a turn of the pool visits every row once, in the
-    // host's order, and the rows behind the pick are its alternates.
     let ready = pool_of(32, |_| false);
     let start = turn(&ready, "a")[0];
     for step in 1..=32u32 {
@@ -30,13 +27,10 @@ fn round_robin_turns_the_pool_and_shares_the_refused_rows_turns() {
         let want: Vec<u32> = (0..4).map(|k| (start + step + k) % 32).collect();
         assert_eq!(rows, want, "step {step}");
     }
-    // Another model's pool turns its own rotation: its decisions take
-    // no turn of the first.
     let other = turn(&ready, "b")[0];
     assert_eq!(turn(&ready, "a")[0], (start + 33) % 32);
     assert_eq!(turn(&ready, "b")[0], (other + 1) % 32);
-    // Three rows refused, twenty turns of the pool: a kept row takes its
-    // own twenty turns and an even share of the refused rows' sixty.
+    // Each survivor gets 20 turns plus its share of 60 refused turns among 29 survivors.
     let pool = pool_of(32, |i| [3, 7, 11].contains(&i));
     let mut picks = [0u32; 32];
     for _ in 0..32 * 20 {
@@ -51,31 +45,7 @@ fn round_robin_turns_the_pool_and_shares_the_refused_rows_turns() {
     }
 }
 
-/// Under a sessions rule that leaves a new session to the profile
-/// (`delegate`), round robin turns one rotation for every request it
-/// places. A request with no session value, a new session and a session
-/// at its cap take the pool's rows one after the other: under the
-/// draw's floor, at it and above it, and under a profile whose plain
-/// request is not the draw's, since its scorer reads the rows together.
-/// A session's pass counted its survivors, and a turn that lands on a
-/// refused row is left to the stages. So is a request its host holds to
-/// places, as its plain request draws nothing. Where a soft filter
-/// refuses every row and steps aside, the draw keeps nobody for either
-/// kind of request, and both take the survivors' rotation. On a fresh
-/// engine each, a new session is decided as a request with no session
-/// value is: by the draw where the turn's row is kept, its trace the
-/// draw's with the pass's count, and by the stages where a filter, a
-/// host's filter or the host's veto refuses that row. A row the pass
-/// refused is not taken at the turn, whatever its filter says of it
-/// there. A host's picker that takes turns and orders nothing of its
-/// draw is the stages' too.
-/// `random` takes no turn: the stages alone place its new session.
-///
-/// The classic router asks one function for all three kinds of request,
-/// and so steps the same counters
-/// (`model_gateway/src/policies/round_robin.rs:142-167`): for a request
-/// with no session value at `model_gateway/src/policies/registry.rs:471`,
-/// for a new session at `:581` and for a session over its cap at `:552`.
+/// The classic router also shares counters for unkeyed, new and capped requests under `delegate`.
 #[test]
 fn round_robin_under_delegate_turns_one_rotation_for_every_request() {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -90,7 +60,6 @@ fn round_robin_under_delegate_turns_one_rotation_for_every_request() {
     assert!(draws_first(&round_robin_profile()) && !draws_first(&scored()));
     let sizes = [DRAW_FROM - 1, DRAW_FROM, 64].map(|rows| (rows, false));
     for profile in [round_robin_profile as fn() -> Profile, scored] {
-        // The last pool is held to its every place.
         for (rows, held) in sizes.into_iter().chain([(DRAW_FROM, true)]) {
             let engine = session_engine_of(profile(), SESSIONS);
             let pool = pool_of(rows as u32, |_| false);
@@ -123,7 +92,6 @@ fn round_robin_under_delegate_turns_one_rotation_for_every_request() {
             let first = turn(&pool, None);
             let pinned = turn(&pool, Some(1));
             let mut places = vec![first, pinned, turn(&pool, None)];
-            // The session's worker carries the rule's cap of its requests.
             let mut capped = pool.clone();
             capped[pinned].session_in_flight = SESSIONS.inflight_cap;
             places.push(turn(&capped, Some(1)));
@@ -131,8 +99,7 @@ fn round_robin_under_delegate_turns_one_rotation_for_every_request() {
             places.push(turn(&pool, Some(2)));
             let in_turn: Vec<usize> = (0..6).map(|step| (first + step) % rows).collect();
             assert_eq!(places, in_turn, "{rows} rows, held {held}");
-            // A turn that lands on a refused row is left to the stages,
-            // and every other turn of the pool is taken where it is asked.
+            // Even a places constraint admitting every row leaves placement to the stages.
             let ailing = pool_of(rows as u32, |row| row == 3);
             let keys = 10..10 + rows as u64;
             let lands: Vec<usize> = keys.map(|key| turn(&ailing, Some(key))).collect();
@@ -144,10 +111,8 @@ fn round_robin_under_delegate_turns_one_rotation_for_every_request() {
             assert!(lands.iter().enumerate().all(taken), "{rows}: {lands:?}");
         }
     }
-    // A soft filter that refuses every row steps aside, and the pass
-    // keeps them all. A request with no session value is refused at its
-    // draw there, which asks every filter of the row it lands on, and
-    // falls to the survivors' rotation. A new session falls to it too.
+    // The draw tests the turn's row even when the soft filter refuses every row. On the full
+    // pass that filter steps aside, so both request kinds use the survivors' rotation.
     let roomless = || Profile {
         filters: vec![Box::new(Healthy), Box::new(HasRoom)],
         ..round_robin_profile()
@@ -170,14 +135,8 @@ fn round_robin_under_delegate_turns_one_rotation_for_every_request() {
     let places: Vec<usize> = (1..6).map(|step| turn(keyed(step))).collect();
     let in_turn: Vec<usize> = (1..6).map(|step| (first + step) % DRAW_FROM).collect();
     assert_eq!(places, in_turn, "a soft filter refuses every row");
-    // A fresh engine's request with no session value and a fresh
-    // engine's new session are decided alike. Where the turn's row is
-    // kept, the session's targets are that request's draw, and its
-    // trace is the draw's with the count of the session's own pass.
-    // Where the turn's row is refused, the stages place both on the same
-    // rows: by a filter of the fold, by a host's filter, by the host's
-    // veto, with every row by a soft filter of the fold or of a host,
-    // and with every row under the host's veto, which the rule lifts.
+    // On fresh engines a kept turn gives a new session the plain request's draw with the
+    // pass's survivor count. If the turn is refused, the stages place both requests.
     let hosted = || Profile {
         filters: vec![Box::new(Hosted(Box::new(Healthy)))],
         ..round_robin_profile()
@@ -190,9 +149,7 @@ fn round_robin_under_delegate_turns_one_rotation_for_every_request() {
         ..round_robin_profile()
     };
     assert!(draws_first(&hosted()) && draws_first(&hosted_roomless()));
-    // A host's filter whose answer moves between two asks of one row, as
-    // a filter that reads what another decision moves can: it refuses
-    // `row` the first time it is asked of it, and keeps it after.
+    // A filter may read state another decision changes between calls.
     #[derive(Debug)]
     struct Flips {
         row: u32,
@@ -228,7 +185,6 @@ fn round_robin_under_delegate_turns_one_rotation_for_every_request() {
     for rows in [DRAW_FROM as u32, 64] {
         let full = pool_of(rows, |_| false);
         let turn = decide(round_robin_profile(), &full, &free, false).0[0];
-        // The turn's row kept, by the fold's test and by a host's filter.
         let apart = pool_of(rows, |row| row == (turn + 8) % rows);
         for profile in [round_robin_profile as fn() -> Profile, hosted] {
             let (plain, drew) = decide(profile(), &apart, &free, false);
@@ -255,7 +211,6 @@ fn round_robin_under_delegate_turns_one_rotation_for_every_request() {
             stalled: &every,
             ..Constraints::default()
         };
-        // A profile, its pool and what the host holds the request to.
         type State<'a> = (fn() -> Profile, &'a [Candidate], &'a Constraints<'a>);
         let refused: [State<'_>; 6] = [
             (round_robin_profile, &ailing, &free),
@@ -271,8 +226,6 @@ fn round_robin_under_delegate_turns_one_rotation_for_every_request() {
             assert!(!whole.drew_first(), "{rows} rows, state {state}");
             assert!(!plain.is_empty(), "{rows} rows, state {state}: a pick");
             assert_eq!(keyed, plain, "{rows} rows, state {state}");
-            // The stages place both requests, by one trace: it says the
-            // lift where every row is under the host's veto.
             let lifted = if state == 5 {
                 LiftedVeto::Liveness
             } else {
@@ -281,8 +234,7 @@ fn round_robin_under_delegate_turns_one_rotation_for_every_request() {
             assert_eq!(whole.lifted, lifted, "{rows} rows, state {state}");
             assert_eq!(session, whole, "{rows} rows, state {state}");
         }
-        // The row a filter refused at the pass is no survivor, whatever
-        // the filter says of it at the turn: the turn does not take it.
+        // A later acceptance at the turn cannot restore a row the pass refused.
         let flips = Profile {
             filters: vec![Box::new(Flips {
                 row: turn,
@@ -294,9 +246,7 @@ fn round_robin_under_delegate_turns_one_rotation_for_every_request() {
         assert!(!keyed.contains(&turn), "{rows} rows: {keyed:?}");
         assert_eq!(counted.survivors.get(), Some(rows - 1), "{rows} rows");
     }
-    // A host's picker that takes turns and hands out nothing of the
-    // row it drew: the stages place its new session, as they place its
-    // request with no session value.
+    // If the picker orders no drawn targets, the stages place both kinds of request.
     #[derive(Debug)]
     struct Mute;
     impl Lifecycle for Mute {}
@@ -365,10 +315,8 @@ fn round_robin_under_delegate_turns_one_rotation_for_every_request() {
     let last = vec![DRAW_FROM as u32 - 1];
     assert_eq!(decide(mute(), &full, &free, false).0, last);
     assert_eq!(decide(mute(), &full, &free, true).0, last);
-    // `random` takes no turn. Over a pool with a row refused its draw and
-    // its pick over the survivors name other rows for one seed, and its
-    // new session lands where the stages alone put it: on the picker's
-    // own pick over the survivors, by the request's seed.
+    // `random` takes no turn. A refusal can make its draw differ from its pick over survivors,
+    // which is the one a new session must use.
     let random = || Profile {
         picker: Box::new(Random),
         ..round_robin_profile()
@@ -388,11 +336,7 @@ fn round_robin_under_delegate_turns_one_rotation_for_every_request() {
     }
 }
 
-/// A binding of the single plan decides a request of any phase, and
-/// its round robin turns one rotation for both kinds of request at
-/// each: a request with no session value draws the pool's turn whatever
-/// its phase says, so a new session takes that turn too. A set narrowed
-/// to a side of a pair alone takes none.
+/// The `single` plan covers every phase. A set narrowed to one side of a pair takes no turn.
 #[test]
 fn round_robin_under_delegate_turns_one_rotation_at_every_phase_of_the_single_plan() {
     let rows = DRAW_FROM + 4;
@@ -420,8 +364,7 @@ fn round_robin_under_delegate_turns_one_rotation_at_every_phase_of_the_single_pl
 
 #[test]
 fn a_pick_that_stands_keeps_its_turn_behind_a_run_of_refused_rows() {
-    // Row 4 is kept and the twelve rows behind it are not: the walk for
-    // alternates meets the bound, and the pick stands with none.
+    // Twelve consecutive refusals exhaust the search for alternates without displacing row 4.
     let pool = pool_of(32, |i| (5..17).contains(&i));
     let engine = preset("round_robin");
     let mut scratch = Scratch::new();
@@ -443,7 +386,6 @@ fn a_pick_that_stands_keeps_its_turn_behind_a_run_of_refused_rows() {
         }
     }
     assert_eq!(alone, 10, "row 4's own turns, one a turn of the pool");
-    // Twelve refused turns a turn of the pool, shared by twenty rows.
     for (row, &n) in picks.iter().enumerate() {
         if (5..17).contains(&row) {
             assert_eq!(n, 0);
@@ -471,23 +413,17 @@ fn a_pool_under_a_new_membership_epoch_turns_its_own_rotation() {
     for step in 1..=5 {
         assert_eq!(turn(1), (old + step) % 32, "step {step}");
     }
-    // A membership write moves the epoch: another list of rows stands
-    // behind the pool's key, and it turns a rotation of its own.
+    // A membership write can put a different list behind the same pool key.
     let new = turn(2);
     for step in 1..=3 {
         assert_eq!(turn(2), (new + step) % 32, "step {step}");
     }
-    // The old epoch's rotation stands where its last decision left it.
     assert_eq!(turn(1), (old + 6) % 32);
 }
 
 #[test]
 fn two_lists_of_one_pool_each_turn_their_own_rotation() {
-    // Two lists behind one model and phase, asked through one engine,
-    // each pair apart by one word of the key: two callers' lists of one
-    // pool that the host names apart, as where a pool holds host-local
-    // rows; two lists of two sizes; a pool's list before a membership
-    // write and after it.
+    // Each pair differs in one key component. Hosts may distinguish local lists of the same size.
     let engine = preset("round_robin");
     let mut scratch = Scratch::new();
     for (sizes, reaches, epochs) in [
@@ -508,8 +444,7 @@ fn two_lists_of_one_pool_each_turn_their_own_rotation() {
             assert!(decision.trace().drew_first());
             drawn[list][positions(&decision)[0] as usize] += 1;
         };
-        // Their asks reach one engine in turn: one rotation turned by
-        // both would draw every other row of each list.
+        // Sharing a rotation would skip every other row on each list.
         for turn in 0..64 {
             ask(turn % 2, &mut drawn);
         }
@@ -519,8 +454,6 @@ fn two_lists_of_one_pool_each_turn_their_own_rotation() {
                 "{sizes:?}: {drawn:?}"
             );
         }
-        // And as a coin falls: each list's turn is still its own, so no
-        // two of its rows are more than one decision apart.
         let mut coin = Draw::new(11);
         for _ in 0..320 {
             ask((coin.next_u64() & 1) as usize, &mut drawn);

@@ -197,10 +197,12 @@ async fn a_linked_encode_request_declined_for_its_later_decode_keeps_the_name() 
 }
 
 /// The answer of a controller that read a decode call: the decode's lease alone, and two targets
-/// that name the held prefill, each with a decode the first answer did not name.
+/// that name the held prefill, each with a decode the first answer did not name. The call tests
+/// the lease's deadline on the real clock, so it is due an hour on: no run reaches it.
 fn decode_alone() -> proto::Decision {
     let mut told = paired();
     told.leases.remove(0);
+    told.leases[0].dispatch_ttl_ms = 3_600_000;
     let Some(proto::decision::Outcome::Pick(pick)) = &mut told.outcome else {
         panic!("a pick");
     };

@@ -58,6 +58,8 @@ mod loopback_alias;
 mod net;
 #[path = "../common/pair.rs"]
 mod pair;
+#[path = "failover/rate_limits.rs"]
+mod rate_limits;
 #[expect(
     dead_code,
     reason = "this binary starts a pair over a lease file and kills its leader; the election's record and the other starts are the replicas cases'"

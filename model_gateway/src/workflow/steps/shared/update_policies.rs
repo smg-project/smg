@@ -24,7 +24,7 @@ use crate::{
 /// into the model's index under a policy that reads the index
 /// (`needs_kv_events`), its load records alone otherwise, when the worker
 /// monitor wants loads at all (always by default; see
-/// `WorkerMonitor::loads_wanted`). Only gRPC workers stream. A registration
+/// `WorkerMonitor::loads_wanted`). gRPC streams events; direct ZMQ streams load records only. A registration
 /// and an update that rebuilt the worker both come through here, so the two
 /// cannot choose differently. A worker that streams nothing tells the
 /// monitor as well: it ends the stream a former object has under the URL,
@@ -37,13 +37,13 @@ pub(crate) async fn start_kv_stream(
     worker: &Arc<dyn Worker>,
     needs_kv_events: bool,
 ) {
-    if *worker.connection_mode() != ConnectionMode::Grpc {
+    if *worker.connection_mode() == ConnectionMode::Http {
         return;
     }
     let Some(monitor) = app_context.kv_event_monitor.as_ref() else {
         return;
     };
-    let kind = if needs_kv_events {
+    let kind = if needs_kv_events && *worker.connection_mode() == ConnectionMode::Grpc {
         Some(SubscriptionKind::Events)
     } else {
         app_context

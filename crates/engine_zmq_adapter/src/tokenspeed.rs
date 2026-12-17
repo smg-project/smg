@@ -64,6 +64,7 @@ pub struct TokenSpeedGenerateStream {
     inner: TokenSpeedStream,
     session: Option<session_cache::SessionUse>,
     state: StreamState,
+    requested_ranks: usize,
     /// Choice index stamped on every chunk/complete (0 for n=1; the fan-out
     /// position for n>1) — the proto field the pipeline demuxes choices by.
     index: u32,
@@ -79,14 +80,16 @@ pub struct TokenSpeedGenerateStream {
 impl TokenSpeedGenerateStream {
     pub(crate) fn new(
         inner: TokenSpeedStream,
-        index: u32,
+        index: usize,
+        requested_ranks: i32,
         session: Option<session_cache::SessionUse>,
     ) -> Self {
         Self {
             inner,
             session,
             state: StreamState::default(),
-            index,
+            requested_ranks: usize::try_from(requested_ranks).unwrap_or(0),
+            index: index as u32,
             pending: None,
             input_logprobs_emitted: false,
         }
@@ -241,7 +244,7 @@ impl MappedGenerateStream for TokenSpeedGenerateStream {
         Ok(map_slim_output(
             &mut self.state,
             self.index,
-            slim_record(output),
+            slim_record(output, self.requested_ranks),
             finish,
             &mut self.pending,
             &mut self.input_logprobs_emitted,
@@ -252,8 +255,8 @@ impl MappedGenerateStream for TokenSpeedGenerateStream {
 /// A TokenSpeed output as the slim record the wires share: the same per
 /// request columns, a prompt position without alternatives (the first)
 /// reading as an empty candidate list.
-fn slim_record(output: TokenSpeedOutput) -> SglangOutput {
-    SglangOutput {
+fn slim_record(output: TokenSpeedOutput, requested_ranks: usize) -> SglangOutput {
+    let mut record = SglangOutput {
         request_id: output.request_id,
         output_ids: output.output_ids,
         finish_reason: output.finish_reason,
@@ -279,7 +282,35 @@ fn slim_record(output: TokenSpeedOutput) -> SglangOutput {
             .map(Option::unwrap_or_default)
             .collect(),
         ..SglangOutput::default()
+    };
+    // Remove scheduler padding before a chunk and its cumulative completion
+    // share the row. A row whose ids and scores differ in width pairs nothing.
+    let outputs = record
+        .output_top_logprobs_idx
+        .iter_mut()
+        .zip(&mut record.output_top_logprobs_val);
+    let inputs = record
+        .input_top_logprobs_idx
+        .iter_mut()
+        .zip(&mut record.input_top_logprobs_val);
+    let mut unpaired = 0;
+    for (ids, values) in outputs.chain(inputs) {
+        let width = if ids.len() == values.len() {
+            requested_ranks
+        } else {
+            unpaired += 1;
+            0
+        };
+        ids.truncate(width);
+        values.truncate(width);
     }
+    if unpaired > 0 {
+        warn!(
+            request_id = %record.request_id,
+            unpaired, "Dropped ranked logprob rows whose ids and values differ in width"
+        );
+    }
+    record
 }
 
 impl Stream for TokenSpeedGenerateStream {
@@ -538,17 +569,25 @@ pub(crate) fn translate_request_tokenspeed_for(
     // the output budget, so the window is judged here as on every wire. An
     // unset `max_new_tokens` stays unset: the scheduler caps it at the
     // remaining context itself.
-    admit_prompt(input_ids.len(), max_model_len)?;
-    // Beside the sampled token's logprob, TokenSpeed reports top-k candidates
-    // (`top_logprobs_num > 1`) and prompt logprobs (`logprob_start_len >=
-    // 0`) where its handshake declares their columns; an engine that does not
-    // gets neither, and no engine reports selected-token logprobs
-    // (`token_ids_logprob`). What cannot be answered is refused rather than
-    // returned short. A bare `logprobs: true` (count 0/1) is the plain
-    // sampled-token logprob, wired end-to-end via `return_logprob`.
-    if req.top_logprobs_num > 1 && !logprobs.top {
-        return Err("top_logprobs are not supported over the TokenSpeed ZMQ backend".to_string());
-    }
+    let room = admit_prompt(input_ids.len(), max_model_len)?;
+    // The smallest ranked row has two entries. Declared columns can be
+    // prefill-only, so asking for that row on a decode step can abort generation.
+    let budget = req
+        .sampling_params
+        .as_ref()
+        .and_then(|sp| sp.max_new_tokens)
+        .map_or(room, |limit| limit.min(room));
+    let prefill_only = !ranks.is_decode() && budget == 1;
+    let top_logprobs_num = match req.top_logprobs_num {
+        1 if req.return_logprob && !req.stream && logprobs.top && prefill_only => 2,
+        ..=1 => 0,
+        count if logprobs.top => count.unsigned_abs(),
+        _ => {
+            return Err(
+                "top_logprobs are not supported over the TokenSpeed ZMQ backend".to_string(),
+            );
+        }
+    };
     let logprob_start_len = req.logprob_start_len.unwrap_or(-1);
     if logprob_start_len >= 0 && !logprobs.prompt {
         return Err(
@@ -575,11 +614,7 @@ pub(crate) fn translate_request_tokenspeed_for(
             }),
         return_logprob: req.return_logprob,
         logprob_start_len,
-        top_logprobs_num: if req.top_logprobs_num > 1 {
-            req.top_logprobs_num.unsigned_abs()
-        } else {
-            0
-        },
+        top_logprobs_num,
         stream: req.stream,
         input_ids_unpadded,
         multimodal_inputs,
@@ -1335,6 +1370,8 @@ mod tests {
     use super::*;
     use crate::test_support::{connected_pair, two_logprob_chunks_then_the_complete};
 
+    mod logprobs;
+
     fn cache_ready() -> EngineCoreReadyResponse {
         let mut ready = default_ready_response();
         let fields = "rid http_worker_ipc input_text input_ids sampling_params return_logprob logprob_start_len top_logprobs_num token_ids_logprob stream input_embeds session_params custom_logit_processor return_hidden_states created_time bootstrap_host bootstrap_port bootstrap_room input_multi_ids input_extra_infos input_ids_unpadded multimodal_inputs validation_error data_parallel_rank cache_session_id";
@@ -1887,45 +1924,6 @@ mod tests {
             req.top_logprobs_num = count;
             assert!(translate_for(req, GridTensors::Positions).is_ok());
         }
-    }
-
-    /// An engine that declares the prompt-logprob and top-k columns takes
-    /// requests for them, which ride on the wire's own fields; a count of
-    /// 0/1 stays the plain sampled-token logprob.
-    #[test]
-    fn an_engine_declaring_the_columns_takes_top_and_prompt_logprobs() {
-        let columns = LogprobColumns {
-            prompt: true,
-            top: true,
-        };
-        let translate = |req| {
-            translate_request_tokenspeed_for(
-                req,
-                &TokenSpeedConnection {
-                    grid_tensors: GridTensors::Positions,
-                    max_model_len: default_ready_response().max_model_len,
-                    ranks: &RankIndices::new(vec![0]),
-                    logprobs: columns,
-                    yields: &PinYieldNote::default(),
-                },
-            )
-        };
-        let mut req = ts_tokenized_req(tokenspeed_proto::SamplingParams::default());
-        req.return_logprob = true;
-        req.top_logprobs_num = 5;
-        req.logprob_start_len = Some(0);
-        let wire = translate(req).expect("both columns declared");
-        assert_eq!((wire.top_logprobs_num, wire.logprob_start_len), (5, 0));
-
-        let mut req = ts_tokenized_req(tokenspeed_proto::SamplingParams::default());
-        req.return_logprob = true;
-        req.top_logprobs_num = 1;
-        let wire = translate(req).expect("plain logprobs");
-        assert_eq!((wire.top_logprobs_num, wire.logprob_start_len), (0, -1));
-
-        let mut req = ts_tokenized_req(tokenspeed_proto::SamplingParams::default());
-        req.token_ids_logprob = vec![1, 2];
-        assert!(translate(req).is_err());
     }
 
     /// A TokenSpeed engine's prompt logprobs and top-k candidates, read by

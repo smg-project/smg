@@ -1,7 +1,5 @@
-//! The logprob shapes every wire's response is read through: an output's
-//! sampled tokens and their ranked candidates, and the prompt's input
-//! logprobs, each read in place on the engine message. Moved out of
-//! `proto_wrapper.rs`.
+//! Prompt and output logprobs stay in the engine's layout without copying until client conversion.
+//! TRT-LLM uses an empty list for absent logprobs where other wires omit the field.
 
 use std::borrow::Cow;
 
@@ -10,11 +8,32 @@ use smg_grpc_client::{
     trtllm_proto as trtllm, vllm_proto as vllm,
 };
 
-/// An output's logprobs as the engine message holds them, read in place: the
-/// sampled token's id and logprob per position and the position's ranked
-/// candidates, on every wire's layout. Nothing is copied before the
-/// conversion to the client's shape; a chunk's or a completion's positions
-/// are walked once by [`Self::positions`].
+use super::ProtoStream;
+
+impl ProtoStream {
+    pub(crate) fn has_unverified_vllm_ranks(&self) -> bool {
+        match self {
+            Self::Vllm(stream) => !stream.has_ranked_output_logprobs(),
+            Self::Reported(stream) => stream.inner.has_unverified_vllm_ranks(),
+            Self::Tracked(stream) => stream.inner.has_unverified_vllm_ranks(),
+            Self::DecodeSide(stream) => stream.inner.has_unverified_vllm_ranks(),
+            Self::Ahead(stream) => stream.inner.has_unverified_vllm_ranks(),
+            Self::Watched(stream) => stream
+                .inner
+                .as_ref()
+                .is_some_and(Self::has_unverified_vllm_ranks),
+            Self::Sglang(_)
+            | Self::Trtllm(_)
+            | Self::Mlx(_)
+            | Self::TokenSpeed(_)
+            | Self::Zmq(_)
+            | Self::Fanout(_) => false,
+        }
+    }
+}
+
+/// [`Self::positions`] visits each scored position of a chunk or completion once, in order,
+/// pairing the sampled token and its logprob with that position's ranked candidates.
 #[derive(Clone, Copy, Debug)]
 pub enum ProtoOutputLogProbs<'a> {
     Sglang(&'a sglang::OutputLogProbs),
@@ -25,7 +44,6 @@ pub enum ProtoOutputLogProbs<'a> {
     Trtllm(&'a [trtllm::TokenLogprob]),
 }
 
-/// One scored position of an output: the sampled token and its candidates.
 #[derive(Clone, Copy, Debug)]
 pub struct LogProbPosition<'a> {
     pub token_id: u32,
@@ -33,7 +51,6 @@ pub struct LogProbPosition<'a> {
     pub top_logprobs: TopLogProbsRef<'a>,
 }
 
-/// A position's ranked candidates as the engine message holds them.
 #[derive(Clone, Copy, Debug)]
 pub enum TopLogProbsRef<'a> {
     /// Two columns, read as far as both reach.
@@ -46,7 +63,6 @@ pub enum TopLogProbsRef<'a> {
 }
 
 impl<'a> TopLogProbsRef<'a> {
-    /// No candidates.
     const NONE: Self = Self::Columns {
         values: &[],
         token_ids: &[],
@@ -63,7 +79,6 @@ impl<'a> TopLogProbsRef<'a> {
         }
     }
 
-    /// How many candidates [`Self::iter`] yields.
     pub fn len(&self) -> usize {
         match *self {
             Self::Columns { values, token_ids } => values.len().min(token_ids.len()),
@@ -76,7 +91,6 @@ impl<'a> TopLogProbsRef<'a> {
     }
 }
 
-/// The candidates of a [`TopLogProbsRef`], `(token id, logprob)`.
 pub enum TopLogProbsIter<'a> {
     Columns {
         values: std::slice::Iter<'a, f32>,
@@ -104,8 +118,6 @@ impl Iterator for TopLogProbsIter<'_> {
     }
 }
 
-/// The four wires whose `OutputLogProbs` are three columns: the sampled
-/// logprobs, the sampled ids and one ranked row per position.
 macro_rules! columns {
     ($lp:expr, $index:expr) => {{
         let lp = $lp;
@@ -125,15 +137,12 @@ macro_rules! columns {
 }
 
 impl<'a> ProtoOutputLogProbs<'a> {
-    /// The TRT-LLM wire's output logprobs. That wire says "none" with an
-    /// empty list where the others leave the field absent, so an empty list
-    /// reads as `None` for a stream chunk and a complete answer alike.
+    /// An empty list yields `None` for both stream chunks and complete answers.
     pub fn trtllm(records: &'a [trtllm::TokenLogprob]) -> Option<Self> {
         (!records.is_empty()).then_some(Self::Trtllm(records))
     }
 
-    /// The scored positions: as far as the sampled columns reach, or the
-    /// records.
+    /// Counts records or stops at the shorter of the sampled ID and logprob columns.
     pub fn len(&self) -> usize {
         match *self {
             Self::Sglang(lp) => lp.token_logprobs.len().min(lp.token_ids.len()),
@@ -148,8 +157,7 @@ impl<'a> ProtoOutputLogProbs<'a> {
         self.len() == 0
     }
 
-    /// The `index`th position, `None` past the end. A position without a
-    /// ranked row has no candidates.
+    /// Returns `None` past the end. A missing ranked row means no candidates.
     pub fn position(&self, index: usize) -> Option<LogProbPosition<'a>> {
         match *self {
             Self::Sglang(lp) => columns!(lp, index),
@@ -164,17 +172,13 @@ impl<'a> ProtoOutputLogProbs<'a> {
         }
     }
 
-    /// The positions in order.
     pub fn positions(&self) -> impl Iterator<Item = LogProbPosition<'a>> + 'a {
         let this = *self;
         (0..this.len()).filter_map(move |index| this.position(index))
     }
 }
 
-/// The prompt's logprobs as the engine message holds them: borrowed from a
-/// complete answer that is read in place, or moved out of one whole where
-/// they outlive it. Nothing is copied before the conversion to the client's
-/// shape.
+/// Borrow prompt logprobs from a complete answer or move them out if they must outlive it.
 #[derive(Clone, Debug)]
 pub enum ProtoInputLogProbs<'a> {
     Sglang(Cow<'a, sglang::InputLogProbs>),
@@ -184,8 +188,7 @@ pub enum ProtoInputLogProbs<'a> {
 }
 
 impl<'a> ProtoInputLogProbs<'a> {
-    /// The TRT-LLM wire's prompt logprobs. That wire says "none" with an
-    /// empty list where the others leave the field absent.
+    /// An empty prompt logprob list yields `None`.
     pub fn trtllm(records: Cow<'a, [trtllm::TokenLogprob]>) -> Option<Self> {
         (!records.is_empty()).then_some(Self::Trtllm(records))
     }

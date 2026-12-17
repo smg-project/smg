@@ -32,6 +32,7 @@ pub mod documents;
 pub mod expect;
 mod files;
 pub mod http;
+pub mod invariants;
 pub mod metrics;
 pub mod script;
 pub mod suite;

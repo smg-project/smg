@@ -1,0 +1,26 @@
+shows: A key whose first request is refused by a rate limit pins nothing, so the session table holds no key for it.
+
+# One worker, so its count reads every request the gateway let through.
+workers:
+  - name: a
+
+script:
+  # No key: it spends the minute's one request.
+  - send: { as: spend }
+  - send: { as: refused, headers: { x-session-id: talk-1 } }
+
+expect:
+  - answers: { of: spend, status: 200 }
+  - answers:
+      of: refused
+      status: 429
+      code: policy_rate_limit_exceeded
+  # The refused request reached no worker: only the unkeyed one did.
+  - received: { a: 1 }
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: minute, result: refused, amount: requests }
+      is: 1
+  - metric:
+      name: smg_manual_policy_cache_entries
+      is: 0

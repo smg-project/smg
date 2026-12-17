@@ -17,7 +17,7 @@ use std::{
 
 use bytes::Bytes;
 use futures::channel::mpsc::Receiver as SocketEvents;
-use tokio::sync::mpsc;
+use tokio::{sync::mpsc, time::Instant};
 use tracing::{debug, error, info, trace, warn};
 use zeromq::{
     prelude::{Socket, SocketRecv, SocketSend},
@@ -155,6 +155,9 @@ thread_local! {
     /// The startup states of engines this thread read: the work a unit test
     /// counts, with the harness running each test on a thread of its own.
     static STARTUP_STATES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Pause the next send on a current-thread test runtime until the test releases it.
+    pub(crate) static SEND_GATE: std::cell::Cell<Option<std::sync::Arc<tokio::sync::Barrier>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// The startup states this thread read so far.
@@ -562,6 +565,11 @@ pub async fn send_message(
         frame_count = message.len(),
         "sending ZMQ message"
     );
+    #[cfg(test)]
+    if let Some(gate) = SEND_GATE.take() {
+        gate.wait().await;
+        gate.wait().await;
+    }
     input_send.send(message).await?;
     Ok(())
 }
@@ -571,19 +579,50 @@ pub async fn send_message(
 /// `ENGINE_CORE_DEAD` sentinel, a transport error, or when the receiver is
 /// dropped. Decode errors are forwarded but do not stop the loop.
 pub async fn run_output_loop<P: EngineProtocol>(
-    mut output_socket: PullSocket,
+    output_socket: PullSocket,
     tx: mpsc::Sender<Result<EngineBatch<P::Output>>>,
     layout: P::Layout,
 ) {
+    run_output_loop_with::<P, _>(output_socket, layout, |_, item| {
+        let tx = tx.clone();
+        async move { tx.send(item).await.is_ok() }
+    })
+    .await;
+}
+
+/// Same as [`run_output_loop`], stamping each received batch with the instant
+/// it was read from zeromq so the dispatcher can tell whether an idle snapshot
+/// arrived before or after a local abort was admitted by the input writer.
+pub(crate) async fn run_output_loop_stamped<P: EngineProtocol>(
+    output_socket: PullSocket,
+    tx: mpsc::Sender<(Instant, Result<EngineBatch<P::Output>>)>,
+    layout: P::Layout,
+) {
+    run_output_loop_with::<P, _>(output_socket, layout, |received_at, item| {
+        let tx = tx.clone();
+        async move { tx.send((received_at, item)).await.is_ok() }
+    })
+    .await;
+}
+
+async fn run_output_loop_with<P, F>(
+    mut output_socket: PullSocket,
+    layout: P::Layout,
+    mut forward: impl FnMut(Instant, Result<EngineBatch<P::Output>>) -> F,
+) where
+    P: EngineProtocol,
+    F: std::future::Future<Output = bool>,
+{
     loop {
         let message = match output_socket.recv().await {
             Ok(message) => message,
             Err(error) => {
                 error!(%error, "failed to receive output message");
-                let _ = tx.send(Err(Error::Transport(error))).await;
+                let _ = forward(Instant::now(), Err(Error::Transport(error))).await;
                 return;
             }
         };
+        let received_at = Instant::now();
 
         let frames = message.into_vec();
         let Some(frame) = frames.first() else {
@@ -592,7 +631,7 @@ pub async fn run_output_loop<P: EngineProtocol>(
         };
         if frame.as_ref() == ENGINE_CORE_DEAD_SENTINEL {
             warn!("received ENGINE_CORE_DEAD sentinel from engine");
-            let _ = tx.send(Err(Error::EngineCoreDead)).await;
+            let _ = forward(received_at, Err(Error::EngineCoreDead)).await;
             return;
         }
 
@@ -606,7 +645,7 @@ pub async fn run_output_loop<P: EngineProtocol>(
             }
         };
 
-        if tx.send(decoded).await.is_err() {
+        if !forward(received_at, decoded).await {
             warn!("output loop receiver dropped; shutting down output loop");
             return;
         }

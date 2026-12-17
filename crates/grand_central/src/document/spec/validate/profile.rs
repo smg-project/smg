@@ -31,7 +31,7 @@ use crate::{
     },
     stages::{
         cost_terms::signal_named,
-        filters::{has_room_rule, HasRoomRule, HasRoomSignals},
+        filters::{has_room_rule, HasCapacity, HasRoomRule, HasRoomSignals},
         pickers::{BestWithTemperature, SampledBest},
         registry::{
             profile_sent, FilterFactory, Found, PickerFactory, SentSlot, StageBuild, StageKind,
@@ -791,6 +791,7 @@ fn filter_of(
         FilterStage::HasRoom(p) => {
             has_room_of(p, from.signals, sent, from.reports.max_age_ms(), at)
         }
+        FilterStage::HasCapacity(_) => Ok(Box::new(HasCapacity)),
     }
 }
 

@@ -39,6 +39,7 @@ htmlcov/
 .cache
 nosetests.xml
 coverage.xml
+/ci-tooling-results.xml
 *.cover
 *.py,cover
 .hypothesis/

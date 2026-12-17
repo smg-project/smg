@@ -1,14 +1,13 @@
 //! The Kubernetes label selector, matched in full: `matchLabels` and every
 //! `matchExpressions` operator (`In`, `NotIn`, `Exists`, `DoesNotExist`).
 //!
-//! The selectors the Kubernetes provider reads from its own settings are
-//! plain label maps ([`super::kubernetes::matches_selector`]). A selector an
-//! API object carries, an `InferencePool`'s `spec.selector` for one, is a
-//! `LabelSelector` and may say more: a `LeaderWorkerSet` pool selects its
-//! leaders alone with `leaderworkerset.sigs.k8s.io/worker-index: "0"`, and a
-//! pool may exclude a rollout with `NotIn`. [`LabelSelectorMatcher`] checks
-//! such a selector once, the way the API server validates it, and then
-//! matches label sets with the API server's semantics:
+//! The provider's own selector settings are plain label maps
+//! ([`super::kubernetes::matches_selector`]). A selector an API object carries (an
+//! `InferencePool`'s `spec.selector`) is a `LabelSelector` and may say more: a
+//! `LeaderWorkerSet` pool selects its leaders with
+//! `leaderworkerset.sigs.k8s.io/worker-index: "0"`, and may exclude a rollout with `NotIn`.
+//! [`LabelSelectorMatcher`] checks such a selector once, as the API server validates it,
+//! then matches label sets with the API server's semantics:
 //!
 //! - every `matchLabels` pair and every expression must hold (they AND);
 //! - `In` holds when the key is present with one of the values;
@@ -101,9 +100,8 @@ impl std::error::Error for LabelSelectorError {}
 
 /// A checked `LabelSelector`, ready to match label sets.
 ///
-/// Renders (`Display`) in the API's query syntax, `a=b,k in (x,y),!gone`, for
-/// a watch that filters on the server: pairs in key order, then expressions
-/// in the order the selector lists them.
+/// Renders (`Display`) in the API's query syntax, `a=b,k in (x,y),!gone`, for a server-side watch
+/// filter: pairs in key order, then expressions in the order the selector lists them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LabelSelectorMatcher {
     requirements: Vec<Requirement>,
@@ -124,12 +122,10 @@ impl LabelSelectorMatcher {
         Ok(Self { requirements })
     }
 
-    /// A selector of `matchLabels` alone, validated with the same Kubernetes
-    /// label key and value rules as [`Self::new`].
+    /// A selector of `matchLabels` alone, validated as [`Self::new`] does.
     ///
-    /// An empty `labels` yields a selector that matches every label set, unlike
-    /// [`crate::matches_selector`], which matches nothing on an empty map;
-    /// check [`Self::is_empty`] before using it to choose Pods.
+    /// An empty `labels` matches every label set, unlike [`crate::matches_selector`], which
+    /// matches nothing on an empty map; check [`Self::is_empty`] before using it to choose Pods.
     pub fn from_match_labels<K, V>(
         labels: impl IntoIterator<Item = (K, V)>,
     ) -> Result<Self, LabelSelectorError>
@@ -163,8 +159,7 @@ impl LabelSelectorMatcher {
         self.matches_optional(Some(labels))
     }
 
-    /// Whether an object's labels satisfy every requirement, with an object
-    /// that carries no labels read as one with an empty set.
+    /// Whether an object's labels satisfy every requirement; no labels reads as an empty set.
     pub fn matches_optional(&self, labels: Option<&BTreeMap<String, String>>) -> bool {
         self.requirements
             .iter()
@@ -212,9 +207,8 @@ fn validate_value(key: &str, value: &str) -> Result<(), LabelSelectorError> {
     Ok(())
 }
 
-/// Kubernetes `validation.IsQualifiedName`: optional DNS1123 subdomain prefix
-/// (<= 253 chars) followed by `/` and a 1..=63 char name matching
-/// `[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?`.
+/// Kubernetes `validation.IsQualifiedName`: optional DNS1123 subdomain prefix (<= 253 chars)
+/// and `/`, then a 1..=63 char name matching `[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?`.
 fn is_qualified_name(value: &str) -> bool {
     match value.split_once('/') {
         None => is_label_segment(value),

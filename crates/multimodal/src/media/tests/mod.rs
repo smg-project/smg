@@ -1,7 +1,9 @@
+mod base64_decoder;
 mod client_file_input;
 mod cut_jpeg;
 mod decode_limit;
 mod exif_orientation;
+mod gif_indices;
 mod hop_budget;
 mod ico_png_entry;
 mod jpeg_coefficients;

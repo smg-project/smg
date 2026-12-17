@@ -1,27 +1,14 @@
-//! A pair under its controller's answer is asked once. A gateway that runs
-//! its own engine asks it once more for a pair it shed for want of a
-//! worker, where a worker that the request may use stands available on
-//! each side. A route that holds a controller's refusal or its pick for
-//! the pair asks nothing again: a refusal is the request's answer, and a
-//! pick was charged by its controller, also one that the gateway gives up.
+//! For a local pair shed for lack of workers, `pair_came_free` allows one more ask if
+//! each side has an eligible worker available. A controller refusal is final. Even a
+//! discarded pick was charged by the controller. A fresh local ask could charge the
+//! gateway's token limits again at completion.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::*;
 
-/// A pair that its controller shed is not asked of the gateway's own
-/// engine. The controller holds a pair's spec and no worker of the model,
-/// so it sheds every pair for want of a worker. The gateway holds a prefill
-/// and a decode its controller was never told, both ready: a worker stands
-/// available on each side, and its own engine places the pair where it is
-/// asked. Placed by the controller's answer, the pair is refused by the
-/// controller's shed, and no second ask places it.
-///
-/// An answer that comes behind the route's wait is no refusal: the case
-/// asks again until the controller's shed is the answer it holds. The
-/// controller's list is proven from its first lead
-/// ([`proven_from_its_first_lead`]): under an unproven list it would
-/// answer `Busy`, and shed nothing for want of a worker.
+/// Only the gateway knows the pair. An unproven list would yield `Busy`. A late answer
+/// does not count as a refusal.
 #[tokio::test]
 async fn a_pair_its_controller_shed_is_not_asked_of_the_gateways_own_engine() {
     let document = PolicySpec::pair_presets("round_robin", "round_robin");
@@ -52,7 +39,6 @@ async fn a_pair_its_controller_shed_is_not_asked_of_the_gateways_own_engine() {
                 if asked.refused() {
                     break router.select_pd_pair(MODEL, inputs, None, stated, Some(asked));
                 }
-                // The answer came behind the wait, and is let go.
                 drop(asked);
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -66,8 +52,6 @@ async fn a_pair_its_controller_shed_is_not_asked_of_the_gateways_own_engine() {
         let shed = matches!(failure.verdict, PlacementFailure::ShedUnder(..));
         assert!(shed, "the controller's shed: {:?}", failure.verdict);
 
-        // The gateway's own engine, asked by itself, places the same pair:
-        // a second ask behind the controller's shed would have placed it.
         let own = router.select_pd_pair(MODEL, inputs, None, stated, None);
         assert!(own.is_ok(), "the gateway's own engine places the pair");
 
@@ -77,24 +61,7 @@ async fn a_pair_its_controller_shed_is_not_asked_of_the_gateways_own_engine() {
     served.expect("the controller stops clean");
 }
 
-/// A pair whose controller's pick the gateway gives up is asked once. The
-/// controller holds the pair's spec, a prefill and a decode, and picks the
-/// two. At the gateway that prefill is not ready where the answer is
-/// placed, so no target of the pick holds: the pick is given up, and the
-/// gateway's own engine decides the pair as a request that its controller
-/// passed and charged. The route's rule takes every worker, and its second
-/// call of that prefill inside the placing call makes the prefill ready: a
-/// veto that lifts behind the engine's decision, where the gateway reads
-/// its workers again. The engine sheds the pair for want of a worker, and
-/// the gateway's read behind the miss finds a prefill and a decode
-/// available. Nothing is asked again: an ask made once more would
-/// state the request as the gateway's own, and its end would charge the
-/// gateway's limits of tokens for a request its controller charged. The
-/// pair is refused, and the gateway's own engine, asked with no answer,
-/// places the same pair.
-///
-/// An answer that is no pick is let go: the case asks again until the
-/// controller, whose lists hold the pair by then, picks.
+/// Discarding the pick leaves the local engine to decide with the controller's charge intact.
 #[tokio::test]
 async fn a_pair_whose_pick_the_gateway_gave_up_is_asked_once() {
     let document = PolicySpec::pair_presets("round_robin", "round_robin");
@@ -117,10 +84,8 @@ async fn a_pair_whose_pick_the_gateway_gave_up_is_asked_once() {
         let told = router.worker_registry.get_by_url(&prefill);
         let told = told.expect("the gateway follows the prefill");
 
-        // The route's rule takes every worker. Inside one placing call it
-        // is asked of the prefill twice: by the engine's pass over its
-        // lists, ahead of its decision, and by the gateway's read behind
-        // the miss. The second call makes the prefill ready.
+        // The prefill must stay unavailable through the engine's decision. The second call
+        // restores it for the gateway's check after the miss, within the same placement.
         let asked_of_it = AtomicU32::new(0);
         let lifts = |worker: &dyn Worker| {
             let its = worker.url() == told.url();
@@ -145,7 +110,6 @@ async fn a_pair_whose_pick_the_gateway_gave_up_is_asked_once() {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                     continue;
                 }
-                // The pick's prefill is not ready where the pick is placed.
                 told.set_status(WorkerStatus::NotReady);
                 asked_of_it.store(0, Ordering::Relaxed);
                 break router.select_pd_pair(MODEL, inputs, None, stated, Some(asked));
@@ -164,8 +128,6 @@ async fn a_pair_whose_pick_the_gateway_gave_up_is_asked_once() {
             failure.verdict
         );
 
-        // The gateway's own engine, asked with no answer, places the same
-        // pair: a second ask behind the pick would have placed it.
         let own = router.select_pd_pair(MODEL, inputs, None, stated, None);
         assert!(own.is_ok(), "the gateway's own engine places the pair");
         assert!(stands(&app), "the session stood throughout");

@@ -1,8 +1,4 @@
-//! Workflow execution engine
-//!
-//! Supports DAG-based parallel execution of workflow steps.
-//! Steps with no dependencies run in parallel, steps with dependencies
-//! wait for all dependencies to complete successfully.
+//! Runs ready DAG steps in parallel under the dependency rules in [`StepDefinition`].
 
 use std::{
     any::Any,
@@ -46,33 +42,26 @@ struct StepTracker {
     first_failed: Option<StepId>,
     skipped: HashSet<StepId>,
     running: HashSet<StepId>,
-    /// Steps waiting for delay/scheduled_at: maps step INDEX to ready time
-    /// Using index instead of StepId for O(w) iteration in the main loop
+    /// Step indices let the scheduler scan just the waiting map for expired waits.
     waiting_until: HashMap<usize, std::time::Instant>,
 }
 
-/// What the scheduler reads off the tracker at the top of an iteration.
+/// One tracker read covers both readiness and the counts used to detect a blocked run.
 struct ReadyScan {
-    /// Steps whose wait is over.
     wait_ready: Vec<usize>,
-    /// Steps whose dependencies are satisfied, from the pending checks.
     deps_ready: Vec<usize>,
     total_processed: usize,
     running: usize,
     waiting: usize,
 }
 
-/// Phase 1: the steps ready to run or wait, and the counts the blocked verdict
-/// reads, under one read of the tracker.
 fn scan_ready<D: WorkflowData>(
     t: &StepTracker,
     definition: &WorkflowDefinition<D>,
     pending_check: &mut VecDeque<usize>,
 ) -> ReadyScan {
-    // O(w) iteration over waiting_until keys instead of O(n) over all steps
     let wait_ready: Vec<usize> = t.get_ready_waiting_indices();
 
-    // Check pending_check for dependency-satisfied steps
     let deps_ready: Vec<usize> = pending_check
         .drain(..)
         .filter(|&idx| {
@@ -94,8 +83,7 @@ fn scan_ready<D: WorkflowData>(
     }
 }
 
-/// Take every completion the channel holds and put up for a check what each
-/// one unblocks. Whether anything came.
+/// Returns true if any completion arrived, even if it queued no dependents.
 fn drain_completions<D: WorkflowData>(
     rx: &mut mpsc::Receiver<(StepId, StepResult)>,
     definition: &WorkflowDefinition<D>,
@@ -116,9 +104,6 @@ fn drain_completions<D: WorkflowData>(
     drained
 }
 
-/// A step that succeeded or was skipped puts its dependents up for a check; a
-/// failed one leaves them where they are. The one rule for a completion,
-/// whichever way it arrived.
 fn enqueue_dependents<D: WorkflowData>(
     definition: &WorkflowDefinition<D>,
     step_id: &StepId,
@@ -132,8 +117,7 @@ fn enqueue_dependents<D: WorkflowData>(
     }
 }
 
-/// How long until the soonest waiting step is ready; a short tick when every
-/// wait is already over.
+/// Use a short tick if no wait has a future deadline.
 fn time_to_next_wait(t: &StepTracker) -> Duration {
     let now = std::time::Instant::now();
     t.waiting_until
@@ -162,7 +146,6 @@ impl StepTracker {
             && !self.waiting_until.contains_key(&step_idx)
     }
 
-    /// Get indices of waiting steps that are now ready to run - O(w) where w = waiting count
     fn get_ready_waiting_indices(&self) -> Vec<usize> {
         let now = std::time::Instant::now();
         self.waiting_until
@@ -172,25 +155,20 @@ impl StepTracker {
             .collect()
     }
 
-    /// Mark a step as waiting until a specific time (by index)
     fn set_waiting(&mut self, step_idx: usize, ready_at: std::time::Instant) {
         self.waiting_until.insert(step_idx, ready_at);
     }
 
-    /// Clear waiting status for a step (it's now ready to run)
     fn clear_waiting(&mut self, step_idx: usize) {
         self.waiting_until.remove(&step_idx);
     }
 
-    /// Check if ALL dependencies are satisfied (completed or skipped)
     fn are_dependencies_satisfied(&self, depends_on: &[StepId]) -> bool {
         depends_on
             .iter()
             .all(|dep| self.completed.contains(dep) || self.skipped.contains(dep))
     }
 
-    /// Check if ANY dependency is satisfied (completed or skipped)
-    /// Returns true if the list is empty (no "any" dependencies)
     fn is_any_dependency_satisfied(&self, depends_on_any: &[StepId]) -> bool {
         depends_on_any.is_empty()
             || depends_on_any
@@ -198,60 +176,47 @@ impl StepTracker {
                 .any(|dep| self.completed.contains(dep) || self.skipped.contains(dep))
     }
 
-    /// Check if ANY dependency has failed (for depends_on - blocks if any fail)
     fn has_failed_dependency(&self, depends_on: &[StepId]) -> bool {
         depends_on.iter().any(|dep| self.failed.contains(dep))
     }
 
-    /// Check if ALL dependencies have failed (for depends_on_any - blocks only if all fail)
     fn have_all_any_deps_failed(&self, depends_on_any: &[StepId]) -> bool {
         !depends_on_any.is_empty() && depends_on_any.iter().all(|dep| self.failed.contains(dep))
     }
 }
 
-/// The verdict of a step's `run_if` condition, read before the step runs.
+/// A context read error bypasses the failure action. A `run_if` panic follows it
+/// and uses the same fixed error as a panic in `execute`.
 enum Gate {
-    /// No condition, or the condition held.
     Run,
-    /// The condition did not hold.
     Skip,
-    /// The context the condition reads could not be loaded; the step fails
-    /// with this text rather than proceeding blindly.
     Fail(String),
-    /// The condition panicked, with the same fixed failure text used when a
-    /// step's `execute` panics. The step fails by its failure action.
     Panic(String),
 }
 
-/// How a finished step reports itself: the signal its dependents get (which
-/// names the tracker set it lands in), and the step state to store before
-/// they are told, on the paths that owe one: a step the gate skipped or
-/// failed before it ran, and a `ContinueNextStep` failure, whose `Failed`
-/// state is overwritten as `Skipped`.
+/// The signal selects the tracker set. Record any outstanding state before
+/// signalling so readers of a finished workflow can see the step's status and error.
 struct Completion {
     signal: StepResult,
     state: Option<(StepStatus, Option<String>)>,
 }
 
 impl Completion {
-    /// The step's own result folded with its failure action: a failure under
-    /// `ContinueNextStep` signals as a skip so the dependents get scheduled,
-    /// and is recorded as skipped.
+    /// `ContinueNextStep` replaces a failed attempt's `Failed` status with `Skipped`
+    /// and signals a skip to dependents. Cancellation bypasses the failure action.
     fn of(result: WorkflowResult<StepResult>, on_failure: FailureAction) -> Self {
         match result {
             Ok(StepResult::Success) => Self {
                 signal: StepResult::Success,
                 state: None,
             },
-            // A skip in the attempt is recorded as a gate's skip is: the attempt
-            // began the step as running, and nothing else writes its end.
+            // An attempt that skips would otherwise still appear to be running.
             Ok(StepResult::Skip) => Self {
                 signal: StepResult::Skip,
                 state: Some((StepStatus::Skipped, None)),
             },
-            // Cancelled between attempts: the step's record says so, where
-            // its last attempt left it running or retrying. A waiter reading
-            // the cancelled workflow sees no step still on its task then.
+            // Clear Running or Retrying between attempts so cancellation waiters
+            // can see that the step has stopped.
             Err(WorkflowError::Cancelled(_)) => Self {
                 signal: StepResult::Failure,
                 state: Some((StepStatus::Cancelled, None)),
@@ -269,7 +234,6 @@ impl Completion {
         }
     }
 
-    /// A step its `run_if` condition skipped before it ran.
     fn skipped() -> Self {
         Self {
             signal: StepResult::Skip,
@@ -277,7 +241,6 @@ impl Completion {
         }
     }
 
-    /// A step that failed before it ran, with the reason for its state.
     fn failed(error: String) -> Self {
         Self {
             signal: StepResult::Failure,
@@ -285,9 +248,7 @@ impl Completion {
         }
     }
 
-    /// A step whose condition panicked, folded with its failure action: under
-    /// `ContinueNextStep` it signals as a skip and is recorded as skipped,
-    /// with the failure text kept.
+    /// A condition panic keeps its error even when `ContinueNextStep` turns it into a skip.
     fn panicked(error: String, on_failure: FailureAction) -> Self {
         match on_failure {
             FailureAction::FailWorkflow | FailureAction::RetryIndefinitely => Self::failed(error),
@@ -299,35 +260,27 @@ impl Completion {
     }
 }
 
-/// One run of a step's executor: what came of it, the context it ran on
-/// (the hooks read it), and how long it took.
+/// The end hooks read the context from this attempt.
 struct Attempt<D: WorkflowData> {
     outcome: Outcome,
     context: WorkflowContext<D>,
     duration: Duration,
 }
 
-/// What one attempt came to, in the terms the retry rule reads.
 enum Outcome {
     Success,
     Skip,
-    /// The error text for the step's state and events, and whether another
-    /// attempt is allowed: the executor's word for its own errors, always
-    /// for a timeout, never for a plain `Failure` result or a panic.
+    /// Timeouts are retryable. The executor decides for its own errors.
+    /// A plain `Failure` or a panic in `execute` or `is_retryable` rules out retries.
     Failed {
         error: String,
         retryable: bool,
     },
 }
 
-/// A future of a step author's code that ends with its panic, when it panics,
-/// where it would unwind its task. Its caller says what the panic means: a
-/// failed attempt for `execute`, a logged line for an end hook. Left to
-/// unwind, the step would read as running for ever and its run would never
-/// end, so every wait on that run would last its whole timeout.
-///
-/// The guarded future makes the author's call itself, so a method that
-/// panics before it returns its future is caught too.
+/// An uncaught panic can leave a step marked running and waiters stuck until timeout.
+/// Call the step method inside the guarded future to catch panics even before
+/// the method returns its future.
 struct CatchPanic<F>(F);
 
 impl<F: Future + Unpin> Future for CatchPanic<F> {
@@ -343,7 +296,6 @@ impl<F: Future + Unpin> Future for CatchPanic<F> {
     }
 }
 
-/// The words a panic carried, when it carried words.
 fn panic_words(panic: &(dyn Any + Send)) -> &str {
     panic
         .downcast_ref::<&str>()
@@ -352,8 +304,7 @@ fn panic_words(panic: &(dyn Any + Send)) -> &str {
         .unwrap_or("no message")
 }
 
-/// Logs how a step's hook ended when it failed or panicked. Neither changes
-/// what the step came to.
+/// Hook errors and panics are logged without changing the step outcome.
 fn log_hook_end<E: std::fmt::Debug>(
     step_id: &StepId,
     hook: &'static str,
@@ -370,7 +321,6 @@ fn log_hook_end<E: std::fmt::Debug>(
     }
 }
 
-/// Fixed backoff that returns the same delay every time
 struct FixedBackoff(Duration);
 
 impl FixedBackoff {
@@ -379,7 +329,6 @@ impl FixedBackoff {
     }
 }
 
-/// Linear backoff that increases delay by a fixed amount each retry
 struct LinearBackoff {
     current: Duration,
     increment: Duration,
@@ -402,9 +351,8 @@ impl LinearBackoff {
     }
 }
 
-/// Exponential backoff with jitter: each delay is the current interval
-/// spread by half of it either way, and the interval grows by half after
-/// each delay until it reaches `max`. There is no limit on the elapsed time.
+/// Each delay varies by ±50% of the current interval. After each draw the interval
+/// grows by half up to `max`. There is no elapsed time limit.
 struct ExponentialBackoff {
     current: Duration,
     max: Duration,
@@ -425,10 +373,8 @@ impl ExponentialBackoff {
         self.next_delay(rand::random::<f64>())
     }
 
-    /// The next delay for `random` drawn from `[0, 1)`: a point of
-    /// `[current - delta, current + delta + 1]` in nanoseconds, with `delta`
-    /// half the current interval (the `+ 1` lets the top whole nanosecond be
-    /// drawn).
+    /// For `random` in `[0, 1)`, adding one nanosecond to the range lets the
+    /// draw reach the upper whole nanosecond after truncation.
     fn next_delay(&mut self, random: f64) -> Duration {
         let current = duration_to_nanos(self.current);
         let delta = Self::RANDOMIZATION_FACTOR * current;
@@ -471,16 +417,7 @@ impl BackoffImpl {
     }
 }
 
-/// Main workflow execution engine
-///
-/// # Type Parameters
-///
-/// * `D` - The workflow data type that implements `WorkflowData`
-/// * `S` - The state store implementation (defaults to `InMemoryStore<D>`)
-///
-/// # Graceful Shutdown
-///
-/// The engine supports graceful shutdown via [`shutdown()`](Self::shutdown):
+/// This shutdown example assumes a task from [`Self::start_cleanup_task`] is listening.
 ///
 /// ```ignore
 /// // Trigger shutdown - stops accepting new workflows
@@ -496,10 +433,7 @@ pub struct WorkflowEngine<D: WorkflowData, S: StateStore<D> = InMemoryStore<D>> 
     definitions: Arc<RwLock<HashMap<WorkflowId, Arc<WorkflowDefinition<D>>>>>,
     state_store: S,
     event_bus: Arc<EventBus>,
-    /// Shutdown signal sender - when true, engine is shutting down.
-    /// Also used to derive receivers via `subscribe()` and check state via `borrow()`.
     shutdown_tx: Arc<watch::Sender<bool>>,
-    /// Count of active workflow executions
     active_workflows: Arc<AtomicUsize>,
 }
 
@@ -510,7 +444,6 @@ impl<D: WorkflowData> WorkflowEngine<D, InMemoryStore<D>> {
 }
 
 impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
-    /// Create a new workflow engine with a custom state store
     pub fn with_store(state_store: S) -> Self {
         let (shutdown_tx, _) = watch::channel(false);
         Self {
@@ -522,30 +455,20 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
         }
     }
 
-    /// Check if the engine is shutting down
     pub fn is_shutting_down(&self) -> bool {
         *self.shutdown_tx.borrow()
     }
 
-    /// Initiate graceful shutdown
-    ///
-    /// This will:
-    /// - Stop accepting new workflows (start_workflow will return an error)
-    /// - Stop the cleanup task
-    /// - Allow running workflows to complete
-    ///
-    /// Use [`wait_for_shutdown`](Self::wait_for_shutdown) to wait for completion.
+    /// With a cleanup task subscribed, the signal stops cleanup and blocks new workflows.
+    /// Without a receiver the channel discards the signal. Running workflows can finish.
+    /// Use [`Self::wait_for_shutdown`] to wait for them.
     pub fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
         tracing::info!("Workflow engine shutdown initiated");
     }
 
-    /// Wait for all active workflows to complete
-    ///
-    /// Returns `true` if all workflows completed within the timeout,
-    /// `false` if the timeout was reached with workflows still running.
-    ///
-    /// Uses simple polling - appropriate for shutdown which happens once per process.
+    /// Polls the active count during shutdown. Returns true on seeing zero,
+    /// or false on reaching the timeout with workflows still active.
     pub async fn wait_for_shutdown(&self, timeout_duration: Duration) -> bool {
         let start = tokio::time::Instant::now();
 
@@ -573,11 +496,8 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
         }
     }
 
-    /// Force cancel all running workflows
-    ///
-    /// This should be called after `wait_for_shutdown` times out if you need
-    /// to ensure all workflows are stopped. Note that this cancels workflows
-    /// at the state level; running steps may still complete.
+    /// After [`Self::wait_for_shutdown`] times out, try to cancel active workflows
+    /// in the store. Running steps may still finish.
     pub async fn force_cancel_all(&self) -> usize {
         let active_states = match self.state_store.list_active().await {
             Ok(states) => states,
@@ -604,27 +524,21 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
         cancelled
     }
 
-    /// Get the number of currently active workflow executions
     pub fn active_workflow_count(&self) -> usize {
         self.active_workflows.load(Ordering::Acquire)
     }
 
-    /// Decrement active workflow count
     fn workflow_finished(&self) {
         self.active_workflows.fetch_sub(1, Ordering::Release);
     }
 
-    /// Calculate how long a step needs to wait based on delay and/or scheduled_at.
-    /// Returns None if no waiting is needed.
     fn calculate_wait_duration(step: &StepDefinition<D>) -> Option<Duration> {
         let now = Utc::now();
 
-        // Calculate wait time for scheduled_at
         let schedule_wait = step.scheduled_at.and_then(|scheduled_time| {
             if now < scheduled_time {
                 (scheduled_time - now).to_std().ok()
             } else {
-                // Scheduled time is in the past
                 tracing::debug!(
                     step_id = %step.id,
                     scheduled_time = %scheduled_time,
@@ -634,7 +548,6 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
             }
         });
 
-        // Combine delay and schedule_wait (both apply if both are set)
         match (step.delay, schedule_wait) {
             (Some(delay), Some(schedule)) => Some(delay + schedule),
             (Some(delay), None) => Some(delay),
@@ -643,37 +556,23 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
         }
     }
 
-    /// Create a guard that decrements active_workflows on drop.
-    /// This ensures the count is decremented even if a task panics.
     fn active_workflow_guard(&self) -> ActiveWorkflowGuard {
         ActiveWorkflowGuard {
             active_workflows: Arc::clone(&self.active_workflows),
         }
     }
 
-    /// Start a background task to periodically clean up old workflow states
-    ///
-    /// This prevents unbounded memory growth by removing completed/failed workflows
-    /// that are older than the specified TTL.
-    ///
-    /// The task will automatically stop when [`shutdown()`](Self::shutdown) is called.
-    ///
-    /// # Arguments
-    ///
-    /// * `ttl` - Time-to-live for terminal workflows (default: 1 hour)
-    /// * `interval` - How often to run cleanup (default: 5 minutes)
-    ///
-    /// # Returns
-    ///
-    /// A join handle for the cleanup task that can be used to stop it.
+    /// Limits memory growth by removing terminal workflows past their TTL.
+    /// The default TTL is one hour and the default cleanup interval is five minutes.
+    /// [`Self::shutdown`] stops the task. The returned handle can also abort it.
     pub fn start_cleanup_task(
         &self,
         ttl: Option<Duration>,
         interval: Option<Duration>,
     ) -> tokio::task::JoinHandle<()> {
         let state_store = self.state_store.clone();
-        let ttl = ttl.unwrap_or(Duration::from_secs(3600)); // 1 hour default
-        let interval = interval.unwrap_or(Duration::from_secs(300)); // 5 minutes default
+        let ttl = ttl.unwrap_or(Duration::from_secs(3600));
+        let interval = interval.unwrap_or(Duration::from_secs(300));
         let mut shutdown_rx = self.shutdown_tx.subscribe();
 
         #[expect(
@@ -698,13 +597,12 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
         })
     }
 
-    /// Register a workflow definition
+    /// Validates and indexes dependencies once at registration.
     #[must_use = "registration result should be checked"]
     pub fn register_workflow(
         &self,
         mut definition: WorkflowDefinition<D>,
     ) -> Result<(), super::definition::ValidationError> {
-        // Validate DAG and build dependency graph once at registration
         definition.validate()?;
 
         let id = definition.id.clone();
@@ -712,18 +610,14 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
         Ok(())
     }
 
-    /// Get the event bus for subscribing to workflow events
     pub fn event_bus(&self) -> Arc<EventBus> {
         Arc::clone(&self.event_bus)
     }
 
-    /// Get the state store
     pub fn state_store(&self) -> &S {
         &self.state_store
     }
 
-    /// Start a new workflow instance
-    ///
     /// Returns `Err(WorkflowError::ShuttingDown)` if the engine is shutting down.
     #[must_use = "workflow instance ID should be stored or awaited"]
     pub async fn start_workflow(
@@ -731,8 +625,6 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
         definition_id: WorkflowId,
         data: D,
     ) -> WorkflowResult<WorkflowInstanceId> {
-        // Guard increments counter and decrements on drop unless committed.
-        // This handles all error paths automatically.
         let guard = StartGuard::new(self);
 
         if self.is_shutting_down() {
@@ -766,7 +658,6 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
             })
             .await;
 
-        // Commit the guard - from here the spawned task takes ownership of the count
         guard.commit();
 
         let engine = self.clone_for_execution();
@@ -786,10 +677,8 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
         Ok(instance_id)
     }
 
-    /// Execute a workflow with DAG-based parallel execution
-    ///
-    /// Uses event-driven readiness: instead of scanning all steps each iteration,
-    /// we only check steps whose dependencies just completed.
+    /// After the initial scan, only a success or skip queues dependents for
+    /// another check. Delays and schedules have their own waiting map.
     async fn execute_workflow(
         &self,
         instance_id: WorkflowInstanceId,
@@ -801,7 +690,6 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
         let tracker: Arc<RwLock<StepTracker>> = Arc::new(RwLock::new(StepTracker::default()));
         let (tx, mut rx) = mpsc::channel::<(StepId, StepResult)>(step_count.max(1));
 
-        // Initialize with steps that have no dependencies (O(1) lookup)
         let mut pending_check: VecDeque<usize> = definition
             .get_initial_step_indices()
             .iter()
@@ -816,12 +704,9 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
                 return Ok(());
             }
 
-            // Phase 0: Drain any pending completion signals to ensure dependents are added
             drain_completions(&mut rx, &definition, &mut pending_check, "startup drain");
 
-            // Phase 1: Check waiting steps + deps-ready steps + blocked detection
             let scan = scan_ready(&tracker.read(), &definition, &mut pending_check);
-            // Phase 2: Process waiting and deps-ready steps, update waiting_until
             let (ready_to_launch, steps_added_to_waiting) =
                 Self::schedule_ready(&mut tracker.write(), &definition, &scan);
             let (total_processed, current_running, current_waiting) =
@@ -831,21 +716,16 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
                 break;
             }
 
-            // Handle blocked workflow (no ready steps, none running/waiting, but work remains).
-            // current_waiting is from Phase 1, so add the steps Phase 2 just put into waiting.
+            // The scan predates any waits added by `schedule_ready`.
             let effective_waiting = current_waiting + steps_added_to_waiting;
             if ready_to_launch.is_empty()
                 && current_running == 0
                 && effective_waiting == 0
                 && pending_check.is_empty()
             {
-                // A step can finish in the gap between Phase 0's drain and Phase 1's
-                // tracker read: it removes itself from `running` and sends its
-                // completion in one lock scope, so Phase 1 sees running == 0 while
-                // the message is still queued in `rx` and its dependents were never
-                // added to `pending_check`. Re-drain before declaring deadlock;
-                // instant-completing steps (e.g. ZMQ connection detection) hit this
-                // window routinely.
+                // A fast step can finish between the drain and the tracker read.
+                // Even with zero running steps, its completion may still be queued.
+                // Drain again before declaring deadlock (see `settle`).
                 if drain_completions(
                     &mut rx,
                     &definition,
@@ -901,8 +781,6 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
                     enqueue_dependents(&definition, &completed_step_id, result, &mut pending_check);
                 }
             } else if has_waiting {
-                // No running tasks, but some steps are waiting for their delay/schedule
-                // Calculate how long to sleep based on the soonest waiting step
                 let sleep_duration = time_to_next_wait(&tracker.read());
 
                 // Sleep until the next step is ready (with a cap to allow cancellation checks)
@@ -914,9 +792,8 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
         self.finish(instance_id, &tracker, start_time).await
     }
 
-    /// The blocked verdict: no step ready, none running or waiting, work left.
-    /// The first step to fail is the cause when there is one, a deadlock
-    /// otherwise.
+    /// Work remains but nothing is ready, running or waiting. Treat this as
+    /// deadlock only if the tracker recorded no failed step.
     async fn fail_blocked(
         &self,
         instance_id: WorkflowInstanceId,
@@ -950,8 +827,6 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
         Ok(())
     }
 
-    /// One launched step, on its own task: the `run_if` gate, the step with
-    /// its retries, and the completion into the tracker and the channel.
     async fn run_step(
         self,
         def: Arc<WorkflowDefinition<D>>,
@@ -976,8 +851,6 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
             Gate::Panic(error) => Completion::panicked(error, step.on_failure),
         };
 
-        // The step's end is stored before its dependents are told, so a
-        // reader of the ended run finds the step's status and its error.
         if let Some((status, last_error)) = completion.state {
             engine
                 .record_step_status(instance_id, &step_id, status, last_error)
@@ -987,17 +860,11 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
         Self::settle(&tracker, &tx, &step_id, completion.signal);
     }
 
-    /// The `run_if` verdict: a step without a condition runs; one whose
-    /// condition does not hold is skipped; one whose context cannot be read
-    /// fails rather than proceeding blindly; one whose condition panics fails
-    /// by its failure action.
     async fn run_if_gate(&self, instance_id: WorkflowInstanceId, step: &StepDefinition<D>) -> Gate {
         let Some(condition) = step.run_if.as_ref() else {
             return Gate::Run;
         };
         match self.state_store.get_context(instance_id).await {
-            // The condition is the step author's code: its panic fails the
-            // step as a panic in `execute` does.
             Ok(ctx) => match catch_unwind(AssertUnwindSafe(|| condition(&ctx))) {
                 Ok(true) => Gate::Run,
                 Ok(false) => {
@@ -1028,9 +895,8 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
         }
     }
 
-    /// The step leaves `running` for the set its signal names and its
-    /// dependents are told, in one lock scope: the deadlock re-drain never
-    /// sees running == 0 with the completion still unsent.
+    /// Hold the tracker lock through `try_send` so the deadlock check cannot see
+    /// `running` empty before the last step attempts to send its completion.
     fn settle(
         tracker: &RwLock<StepTracker>,
         tx: &mpsc::Sender<(StepId, StepResult)>,
@@ -1067,8 +933,6 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
         }
     }
 
-    /// The step state a completion owes: the status, and the error text when
-    /// the step failed before it ran. Such a step is the run's failing step.
     async fn record_step_status(
         &self,
         instance_id: WorkflowInstanceId,
@@ -1079,8 +943,7 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
         if let Err(e) = self
             .state_store
             .update(instance_id, |s| {
-                // A step that failed before an attempt is the run's failing
-                // step: no attempt named it as the current one.
+                // No attempt set `current_step` for a failure at the gate.
                 if status == StepStatus::Failed {
                     s.current_step = Some(step_id.clone());
                 }
@@ -1101,9 +964,6 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
         }
     }
 
-    /// Phase 2: the steps that launch now, and how many went to wait for their
-    /// delay or schedule instead; a `depends_on_any` step appears once however
-    /// many of its dependencies were satisfied.
     fn schedule_ready(
         t: &mut StepTracker,
         definition: &WorkflowDefinition<D>,
@@ -1112,13 +972,11 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
         let now = std::time::Instant::now();
         let mut added_to_waiting = 0usize;
 
-        // Clear waiting status for ready steps
         for &idx in &scan.wait_ready {
             t.clear_waiting(idx);
         }
 
-        // Deduplicate: a depends_on_any step can appear once per satisfied
-        // dependency but must only launch once.
+        // Each satisfied `depends_on_any` entry can queue the same step. Launch it at most once.
         let mut seen = HashSet::new();
         let mut ready: Vec<usize> = Vec::new();
         for &idx in &scan.wait_ready {
@@ -1133,7 +991,6 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
 
             if let Some(duration) = wait_duration {
                 if duration > Duration::ZERO {
-                    // Step needs to wait - add to waiting_until
                     let ready_at = now + duration;
                     tracing::debug!(
                         step_id = %step.id,
@@ -1153,8 +1010,6 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
         (ready, added_to_waiting)
     }
 
-    /// The end of the workflow: failed when a step failed, completed otherwise,
-    /// each with its event. A failed run is named by the first step to fail.
     async fn finish(
         &self,
         instance_id: WorkflowInstanceId,
@@ -1197,9 +1052,6 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
         Ok(())
     }
 
-    /// Execute a step with retry logic: each attempt is begun (state and
-    /// event), run under the step timeout with its context written back, and
-    /// ends the step or waits out the backoff for the next attempt.
     async fn execute_step_with_retry(
         &self,
         instance_id: WorkflowInstanceId,
@@ -1252,19 +1104,15 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
         }
     }
 
-    /// The attempt's start: the step state (running, or retrying from the
-    /// second attempt on) and the started event. A workflow cancelled by
-    /// then starts no attempt.
     async fn begin_attempt(
         &self,
         instance_id: WorkflowInstanceId,
         step: &StepDefinition<D>,
         attempt: u32,
     ) -> WorkflowResult<()> {
-        // The cancel read and the attempt's start are one store update: a
-        // step never moves to running once the cancel is written, so a
-        // waiter's snapshot after the cancel sees every step on its task
-        // (the `is_cancelled` read before this is the fast path).
+        // Check cancellation and start the attempt in one update. The earlier
+        // `is_cancelled` check alone could let a step start after cancellation,
+        // outside the waiter's snapshot of running and retrying steps.
         let mut cancelled = false;
         self.state_store
             .update(instance_id, |s| {
@@ -1298,15 +1146,9 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
         Ok(())
     }
 
-    /// One attempt: the executor runs on a copy of the shared context under
-    /// the step timeout, and the copy is written back — but not for a Skip.
-    /// A Skip is a pre-mutation early return (the step ran no logic), so
-    /// `context` is just the stale full-copy read at step start; writing it
-    /// back would clobber a concurrent parallel-branch step under
-    /// last-writer-wins. Concretely: an instantly-skipping external branch
-    /// step would erase the `connection_mode` a just-finished local branch
-    /// step committed, because the whole context is snapshotted and rewritten
-    /// wholesale rather than field-merged.
+    /// The executor runs on a copy under the step timeout. Each attempt writes back
+    /// the whole context except on `Skip`, which assumes no mutation. Writing that stale
+    /// copy could erase another branch's changes.
     async fn run_once(
         &self,
         instance_id: WorkflowInstanceId,
@@ -1331,7 +1173,6 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
             },
             Ok(Ok(Err(e))) => Outcome::Failed {
                 error: format!("{e}"),
-                // The executor's word, and no further attempt when it panics.
                 retryable: catch_unwind(AssertUnwindSafe(|| step.executor.is_retryable(&e)))
                     .unwrap_or_else(|panic| {
                         tracing::warn!(
@@ -1342,7 +1183,6 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
                         false
                     }),
             },
-            // A panic fails the attempt, and no further attempt is made.
             Ok(Err(panic)) => {
                 tracing::error!(
                     instance_id = %instance_id,
@@ -1357,7 +1197,6 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
             }
             Err(_) => Outcome::Failed {
                 error: format!("Step timeout after {step_timeout:?}"),
-                // Timeouts are retryable
                 retryable: true,
             },
         };
@@ -1377,8 +1216,6 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
         })
     }
 
-    /// A successful attempt: the step state, the succeeded event and the
-    /// executor's `on_success` hook (its failure is logged, not propagated).
     async fn succeed(
         &self,
         instance_id: WorkflowInstanceId,
@@ -1408,8 +1245,6 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
         Ok(())
     }
 
-    /// A failed attempt: the step state (retrying, or failed with its
-    /// completion time) and the failed event.
     async fn record_failure(
         &self,
         instance_id: WorkflowInstanceId,
@@ -1444,9 +1279,6 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
         Ok(())
     }
 
-    /// Between attempts: the backoff's next delay (a second when it has none
-    /// left), the retrying event, and the wait, which ends early when the
-    /// workflow is cancelled.
     async fn wait_before_retry(
         &self,
         instance_id: WorkflowInstanceId,
@@ -1465,11 +1297,8 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
             })
             .await;
 
-        // The cancellation is read between slices of the sleep: a step that
-        // polls a starting engine sleeps minutes between attempts, and the
-        // read before the next attempt would otherwise come after the whole
-        // sleep. A state the store no longer holds ends the wait as well; the
-        // next attempt's read reports it.
+        // Backoff can last minutes. End the wait early on cancellation or a read
+        // error so the next attempt's check can report cancellation or missing state.
         let deadline = tokio::time::Instant::now() + delay;
         loop {
             let now = tokio::time::Instant::now();
@@ -1488,8 +1317,6 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
         }
     }
 
-    /// The last failure: the executor's `on_failure` hook with the step's
-    /// error (its own failure is logged, not propagated).
     async fn give_up(&self, step: &StepDefinition<D>, context: &WorkflowContext<D>, error: String) {
         let hook_error = WorkflowError::StepFailed {
             step_id: step.id.clone(),
@@ -1511,9 +1338,8 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
         }
     }
 
-    /// Honor an explicit cancellation, including a workflow that settled
-    /// after the caller selected it. Deadline cancellation should use
-    /// [`Self::cancel_workflow_if_active`] instead.
+    /// Explicit cancellation can override a result that settled after selection.
+    /// For deadlines use [`Self::cancel_workflow_if_active`].
     pub async fn cancel_workflow(&self, instance_id: WorkflowInstanceId) -> WorkflowResult<()> {
         self.state_store
             .update(instance_id, |state| {
@@ -1569,7 +1395,6 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
         Ok(changed)
     }
 
-    /// Get workflow status
     pub async fn get_status(
         &self,
         instance_id: WorkflowInstanceId,
@@ -1577,10 +1402,8 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
         self.state_store.load(instance_id).await
     }
 
-    /// Wait for a workflow to complete with adaptive polling
-    ///
-    /// Returns Ok with success message on completion, Err on failure/timeout/cancellation.
-    /// Automatically cleans up terminal workflow states.
+    /// Uses [`Self::wait_for_terminal_state`] for polling and cleanup. Returns a success
+    /// message on completion and an error on failure, timeout or cancellation.
     pub async fn wait_for_completion(
         &self,
         instance_id: WorkflowInstanceId,
@@ -1593,14 +1416,12 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
         completion_outcome(&state, label)
     }
 
-    /// Waits for the workflow to reach a terminal status and returns that
-    /// state, its step states included, read before the terminal cleanup. A
-    /// cancellation is written at once while a step past its cancel read is
-    /// still on its task, so a cancelled workflow is terminal here only once
-    /// no step reads running or retrying: that step's own end is in the
-    /// state (succeeded or failed), and a step cancelled before its next
-    /// attempt reads cancelled. The timeout is an error and leaves a
-    /// still-running workflow to the periodic cleanup.
+    /// Polls adaptively and returns the workflow and step states read before cleanup.
+    /// Returns a cancelled state only when no step is `Running` or `Retrying`.
+    /// Cancellation is recorded immediately, but a step past its check may still succeed
+    /// or fail. A step cancelled between attempts records `Cancelled`.
+    /// On timeout, returns an error and requests cleanup only of terminal state.
+    /// A still-running workflow stays readable for periodic cleanup after it terminates.
     pub async fn wait_for_terminal_state(
         &self,
         instance_id: WorkflowInstanceId,
@@ -1629,12 +1450,8 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
                 }
                 WorkflowStatus::Pending | WorkflowStatus::Paused | WorkflowStatus::Running => {}
             }
-            // The status is read before the bound: a run that ended during
-            // the last sleep is answered with its end, not as a timeout.
+            // Check status first so a run that ended during the last sleep beats the timeout.
             if start.elapsed() > timeout_duration {
-                // Only removes already-terminal state; a still-running
-                // workflow stays readable and is reclaimed by the periodic
-                // cleanup task once it terminates.
                 self.state_store.cleanup_if_terminal(instance_id).await;
                 return Err(format!(
                     "Workflow timeout after {}s for {}",
@@ -1647,7 +1464,6 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
         }
     }
 
-    /// Clone engine for async execution
     fn clone_for_execution(&self) -> Self {
         Self {
             definitions: Arc::clone(&self.definitions),
@@ -1659,8 +1475,7 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> WorkflowEngine<D, S> {
     }
 }
 
-/// RAII guard that decrements active_workflows count on drop.
-/// Ensures proper cleanup even if a workflow task panics.
+/// Releases the active count even if the workflow task panics.
 struct ActiveWorkflowGuard {
     active_workflows: Arc<AtomicUsize>,
 }
@@ -1671,8 +1486,7 @@ impl Drop for ActiveWorkflowGuard {
     }
 }
 
-/// RAII guard for start_workflow that increments on creation and decrements on drop
-/// unless commit() is called. Handles all error paths automatically.
+/// Drop undoes the initial increment unless `commit` hands it off to `ActiveWorkflowGuard`.
 struct StartGuard<'a, D: WorkflowData, S: StateStore<D> + 'static> {
     engine: &'a WorkflowEngine<D, S>,
     committed: bool,
@@ -1721,8 +1535,7 @@ impl<D: WorkflowData, S: StateStore<D> + 'static> std::fmt::Debug for WorkflowEn
     }
 }
 
-/// The outcome a terminal state reads as: the completion line, the
-/// failing step's error, or the cancellation.
+/// Reports completion, the failing step's error or cancellation for a terminal state.
 pub fn completion_outcome<D: WorkflowData>(
     state: &WorkflowState<D>,
     label: &str,

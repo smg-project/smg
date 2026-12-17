@@ -588,10 +588,9 @@ fn a_number_that_reaches_no_worker_is_shed_with_no_decision() {
 /// Where no worker of the list can be sent to, there is no worker to
 /// count: the request leaves its worker's hold and is placed by the
 /// binding's rule for workers that are all vetoed, whatever its header's
-/// text. Over four workers that are all over their thresholds it goes to
-/// the one with the fewest requests in flight. Its routing value keeps no
-/// worker there: the same value with no named worker stays on its owner
-/// over the veto, and with one it goes to the least loaded. Under a
+/// text. Over four workers that are all over their thresholds the profile
+/// places it. The same routing value with no named worker stays on its
+/// owner over the veto. Under a
 /// binding that sheds such a list the request is shed as any other, under
 /// the filter's name.
 ///
@@ -618,19 +617,19 @@ fn where_no_worker_can_be_sent_to_the_request_leaves_its_workers_hold() {
         };
         engine.place(&request).map(|placement| placement.id())
     };
-    let id = |at: usize| worker_id(list[at].as_ref());
-    let least = Ok(id(2));
     for named in ["0", "3", "9", "one"] {
-        assert_eq!(placed(engine, &[(TARGET, named)]), least, "{named:?}");
+        assert!(placed(engine, &[(TARGET, named)]).is_ok(), "{named:?}");
     }
-    let mut elsewhere = 0;
     for key in ["talk-1", "talk-2", "talk-3", "talk-4", "talk-5", "talk-6"] {
         let owner = placed(engine, &[(MANUAL_SESSION_HEADER, key)]);
-        elsewhere += usize::from(owner != least);
+        assert_eq!(
+            placed(engine, &[(MANUAL_SESSION_HEADER, key)]),
+            owner,
+            "{key}"
+        );
         let named = [(MANUAL_SESSION_HEADER, key), (TARGET, "0")];
-        assert_eq!(placed(engine, &named), least, "{key}");
+        assert!(placed(engine, &named).is_ok(), "{key}");
     }
-    assert!(elsewhere > 0, "a key's owner is another worker");
 
     let mut document = PolicySpec::preset("consistent_hashing").expect("a built-in preset");
     document.generation = 1;

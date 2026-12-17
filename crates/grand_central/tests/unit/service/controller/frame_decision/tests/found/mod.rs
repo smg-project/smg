@@ -1,8 +1,7 @@
-//! The cases of a frame decided over workers a provider found. Such a
-//! worker's row holds the facts the provider's reading states of its
-//! worker object ([`worker_host::facts`]), its context window, whether it
-//! takes images and how it processes media by reference among them, and
-//! is written through the holder as any row is.
+//! `worker_host::facts` derives demand facts from discovered worker objects. In these tests,
+//! registering the same worker in place refreshes vision and reference support from its labels.
+//! In `next_life` and `registered_again`, the store must lead term 1 to match `file`.
+//! Both replacements inherit the address's running request count and circuit breaker.
 
 use std::{sync::Arc, time::Instant};
 
@@ -34,25 +33,19 @@ use crate::{
 mod next_life;
 mod registered_again;
 
-/// The shed of a frame no worker's window holds.
 const WINDOW: Shed = Some((ShedReason::NoEndpoints, "context-window"));
 
-/// The shed of a frame that demands vision where no worker takes images.
 const VISION: Shed = Some((ShedReason::NoEndpoints, "vision"));
 
-/// The shed of a frame whose media by reference no worker processes.
 const REFERENCES: Shed = Some((ShedReason::NoEndpoints, "references"));
 
-/// The shed of a frame whose media by reference the workers process by
-/// another pipeline than the one it demands.
+/// The workers process references, but none uses the requested pipeline.
 const PIPELINE: Shed = Some((ShedReason::NoEndpoints, "pipeline"));
 
-/// A store under the `random` preset, and the holder of its objects.
 fn bed() -> (Arc<MemoryStore>, Arc<Objects<Members>>) {
     bed_under("random")
 }
 
-/// A store under the preset `policy`, and the holder of its objects.
 fn bed_under(policy: &str) -> (Arc<MemoryStore>, Arc<Objects<Members>>) {
     let store = Arc::new(MemoryStore::new());
     let objects = holder(&store);
@@ -62,13 +55,11 @@ fn bed_under(policy: &str) -> (Arc<MemoryStore>, Arc<Objects<Members>>) {
     (store, objects)
 }
 
-/// The address of the worker found at `name`.
 fn address(name: &str) -> String {
     format!("grpc://{name}:9000")
 }
 
-/// A worker object of `kind` at `name`, dialed over gRPC with its checks
-/// off, that serves `model` by a card of `window` tokens.
+/// `window` is the model card's context length in tokens.
 fn built((name, kind): (&str, WorkerType), model: &str, window: u32) -> Arc<dyn Worker> {
     let object = <BasicWorkerBuilder>::new(address(name))
         .worker_type(kind)
@@ -82,10 +73,6 @@ fn built((name, kind): (&str, WorkerType), model: &str, window: u32) -> Arc<dyn 
     Arc::new(object)
 }
 
-/// The ready row of a worker a provider found, and the context window
-/// its facts state: a worker object of `kind` at `name` ([`built`]) that
-/// serves `model` by a card of `window` tokens. The row's facts are the
-/// provider's reading of that object.
 fn found(
     store: &MemoryStore,
     objects: &Objects<Members>,
@@ -100,9 +87,6 @@ fn found(
     (written_ready(store, objects, facts), stated)
 }
 
-/// A regular worker at `name`, dialed over gRPC with its checks off, that
-/// serves [`MODEL`] under the `supports_vision` label `says`, or under no
-/// such label.
 fn seeing(name: &str, says: Option<&str>) -> Arc<dyn Worker> {
     let object = <BasicWorkerBuilder>::new(address(name))
         .connection_mode(ConnectionMode::Grpc)
@@ -118,10 +102,8 @@ fn seeing(name: &str, says: Option<&str>) -> Arc<dyn Worker> {
     Arc::new(object.build())
 }
 
-/// The classic media rows' worker that runs its registering host's
-/// pipeline ([`processing`]), found at `name`: of the runtime and on the
-/// wire its row records, with its checks off. It serves [`MODEL`] under
-/// its `mm_processor` label where `labelled`, else under no such label.
+/// For this runtime and wire, `mm_processor` enables references via the registering host's
+/// pipeline. The worker crate applies the same rule for gateway selection.
 fn processing_at(name: &str, labelled: bool) -> Arc<dyn Worker> {
     let object = processing()
         .at(&address(name), labelled.then_some(MM_PROCESSOR_LABEL))
@@ -133,16 +115,12 @@ fn processing_at(name: &str, labelled: bool) -> Arc<dyn Worker> {
     Arc::new(object.build())
 }
 
-/// The facts the provider's reading states of `object`, in the first life
-/// of its URL.
 fn read(object: &dyn Worker) -> WorkerFacts {
     let mut facts = worker_host::facts(object, None);
     facts.incarnation = 1;
     facts
 }
 
-/// The ready row of a regular worker a provider found ([`seeing`]), and
-/// whether its facts state that it takes images.
 fn labelled(
     store: &MemoryStore,
     objects: &Objects<Members>,
@@ -154,10 +132,7 @@ fn labelled(
     (written_ready(store, objects, facts), takes)
 }
 
-/// The workers each answer of a run named, the same in every answer, or
-/// the one shed each of them was ([`together`]). Two answers that name
-/// other workers fail the case, and so does one that names none beside
-/// one that names a worker.
+/// All answers must name the same workers in order or agree on one shed.
 fn named(answers: impl Iterator<Item = Decision>) -> Result<Vec<WorkerId>, Shed> {
     let picks: Vec<Vec<WorkerId>> = together(answers.map(|answer| match answer.pick() {
         Some(pick) => Ok(pick.targets.iter().map(|target| target.id).collect()),
@@ -168,14 +143,6 @@ fn named(answers: impl Iterator<Item = Decision>) -> Result<Vec<WorkerId>, Shed>
     Ok(first)
 }
 
-/// A worker a provider found on the gRPC wire is held to the window its
-/// card states: 2,048 tokens here, which its row states. A frame that
-/// states an input window of 2,048 tokens is answered the worker, and so
-/// is one that states an output window of as many. A frame that states
-/// an input window of 2,049 is shed with no endpoint, under
-/// `context-window`, and so is one that states an output window of
-/// 2,049. A frame that states no demand is answered the worker: one
-/// with no block of demands, and one whose block states none.
 #[test]
 fn a_found_worker_is_held_to_the_window_of_its_card() {
     let (store, objects) = bed();
@@ -203,29 +170,15 @@ fn a_found_worker_is_held_to_the_window_of_its_card() {
         })
     };
     let worker = Ok(vec![id]);
-    // No block of demands, and a block that states none.
     assert_eq!(answered(None), worker);
     assert_eq!(answered(Some(none)), worker);
-    // What the row states, beside the answer to a frame one token past it.
     assert_eq!((stated, answered(input(2_049))), (2_048, Err(WINDOW)));
     assert_eq!(answered(output(2_049)), Err(WINDOW));
     assert_eq!(answered(input(2_048)), worker);
     assert_eq!(answered(output(2_048)), worker);
 }
 
-/// A worker a provider found takes a frame that demands vision as a
-/// gateway's own selection reads its `supports_vision` label. A worker
-/// under no such label takes the frame, and so does one whose label says
-/// `true`, or any value that is not `false` as written: `False` with a
-/// capital is such a value. One whose label says `false` takes none: the
-/// frame is shed with no endpoint, under `vision`. Each is answered a
-/// frame that demands no vision. Beside a worker under no label, the one
-/// whose label says `false` is left out, and the frame is answered the
-/// other.
-///
-/// A worker written again where it stands, under a label that moves its
-/// word, keeps its id, and the frames behind that write are answered by
-/// the new word.
+/// As at the gateway, only the exact value `false` for `supports_vision` disables vision here.
 #[test]
 fn a_found_worker_takes_images_unless_its_label_says_it_takes_none() {
     let now = Instant::now();
@@ -252,7 +205,6 @@ fn a_found_worker_takes_images_unless_its_label_says_it_takes_none() {
         let (id, stated) = labelled(&store, &objects, "f0", says);
         let asked = answered(&store, &objects, vision);
         let worker = Ok(vec![id]);
-        // What the row states, beside the answer to the frame.
         let held = if takes { worker.clone() } else { Err(VISION) };
         assert_eq!((stated, asked), (takes, held), "under {says:?}");
         assert_eq!(answered(&store, &objects, none), worker, "{says:?}");
@@ -276,20 +228,6 @@ fn a_found_worker_takes_images_unless_its_label_says_it_takes_none() {
     }
 }
 
-/// A worker a provider found takes a frame whose media goes to a worker
-/// by reference as a gateway's own selection reads the worker: by the
-/// worker crate's rule over its runtime, its wire and its `mm_processor`
-/// label. The classic media rows' worker that runs its registering
-/// host's pipeline takes a frame that demands any worker for its
-/// references, and one that demands that pipeline. A frame that demands
-/// a pipeline of the worker's own is shed with no endpoint, under
-/// `pipeline`. Under no such label the same worker takes none of the
-/// three: each is shed with no endpoint, under `references`. Either is
-/// answered a frame that demands none.
-///
-/// A worker written again where it stands, under a label that moves its
-/// words, keeps its id, and the frames behind that write are answered by
-/// the new words.
 #[test]
 fn a_found_worker_takes_media_by_reference_as_its_label_says() {
     use proto::demands::References::{Any, Caller, Worker as Own};
@@ -301,8 +239,6 @@ fn a_found_worker_takes_media_by_reference_as_its_label_says() {
         }))
     };
     let none = proto::Demands::default();
-    // The worker of `id` is asked the three demands and none, and
-    // answers as its label says.
     let holds = |store: &MemoryStore, objects: &Objects<Members>, id, labelled: bool| {
         let worker = Ok(vec![id]);
         let asked = [Any, Caller, Own].map(|references| {
@@ -342,14 +278,8 @@ fn a_found_worker_takes_media_by_reference_as_its_label_says() {
     }
 }
 
-/// A patch of labels behind a worker's registration moves no word of
-/// whether the worker takes images: it writes the label and keeps the
-/// row's word. So over a found worker under no label, a patch that brings
-/// a label of `false` leaves a frame that demands vision answered that
-/// worker, where a gateway's own selection refuses such a request. The
-/// worker's next registration states the label's word in place, and the
-/// frame is shed with no endpoint, under `vision`. An update in place
-/// that brings the label states its word as well, with no patch between.
+/// A label patch leaves the vision flag unchanged. Patching this worker's absent `supports_vision`
+/// label to `false` excludes it from vision requests at the gateway but leaves it eligible here.
 #[test]
 fn a_patch_that_brings_a_label_leaves_the_rows_word_on_images() {
     let now = Instant::now();
@@ -363,10 +293,8 @@ fn a_patch_that_brings_a_label_leaves_the_rows_word_on_images() {
             served(store, objects, frame, GATEWAY, (now, now), None)
         }))
     };
-    // The worker as it registered, and as a later write states it.
     let bare = seeing("f0", None);
     let blind = seeing("f0", Some("false"));
-    // What the row states of images: its label, and its own word.
     let states = |objects: &Objects<Members>, id| {
         let row = objects.read_row(id).expect("the worker's row");
         let label = row.facts.labels.get(SUPPORTS_VISION_LABEL).cloned();
@@ -390,14 +318,11 @@ fn a_patch_that_brings_a_label_leaves_the_rows_word_on_images() {
             };
             let wrote = objects.patch(&store, id, patch, row.revision);
             assert_eq!(wrote, Some(MembershipChange::Relabelled { id }));
-            // The label landed, the row's word stands, and the frame is
-            // answered the worker.
             assert_eq!(states(&objects, id), (says_false.clone(), true));
             assert_eq!(answered(&store, &objects), Ok(vec![id]));
         }
 
-        // The worker's next registration states the label's word: an
-        // upsert behind the patch, and an update in place with no patch.
+        // Both upsert after a patch and direct update refresh the vision flag in place.
         let verb = (!patched).then_some(Over::Updated(&bare));
         let again = door.found_built(&Registrant::Control, Precondition::Any, &blind, verb);
         assert_eq!(again, Ok(MembershipWriteOutcome::InPlace(id)));
@@ -406,16 +331,7 @@ fn a_patch_that_brings_a_label_leaves_the_rows_word_on_images() {
     }
 }
 
-/// A found prefill worker is held to the input alone, and a found decode
-/// worker to every part, by frames that stand alone at a side's phase.
-/// Each serves the model by a card of 2,048 tokens.
-///
-/// A prefill frame that states an input window of 2,048 tokens is
-/// answered the prefill worker, beside an output window of 8,192 too.
-/// One that states an input window of 2,049 is shed with no endpoint,
-/// under `context-window`. A decode frame is shed so where either window
-/// it states is past the worker's, and is answered the decode worker
-/// where both are 2,048.
+/// For standalone phases, prefill checks only the input window. Decode checks both windows.
 #[test]
 fn a_found_prefill_worker_is_held_to_the_input_alone() {
     let (store, objects) = bed();

@@ -6,7 +6,9 @@ use std::{
 use async_trait::async_trait;
 use smg_worker::{
     common_proto::KvEventBatch,
-    connection::engine::{AdminAnswer, EngineConnection, EngineConnector, HealthAnswer, ZmqLink},
+    connection::engine::{
+        AdminAnswer, EngineConnection, EngineConnector, HealthAnswer, LoadRecordStream, ZmqLink,
+    },
     health::overload::OverloadThresholds,
     load::monitor::poll_group_once_for_test,
     worker::{
@@ -151,9 +153,7 @@ impl EngineConnection for Engine {
         not_scripted()
     }
 
-    async fn subscribe_load_records(
-        &self,
-    ) -> Result<tonic::Streaming<KvEventBatch>, tonic::Status> {
+    async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
         not_scripted()
     }
 }

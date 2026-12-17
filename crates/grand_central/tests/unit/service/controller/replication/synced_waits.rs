@@ -290,3 +290,69 @@ fn a_stream_ends_with_no_name_where_the_election_left_no_lease_at_the_word() {
     let status = end_of(&mut feed, past).expect("the stream's end");
     assert_eq!(successor(&status).as_deref(), Some(STANDBY));
 }
+
+/// A late renewal ends a named leave's recheck before a failed sample's retry.
+#[test]
+fn a_look_after_a_late_renewal_waits_for_the_failed_samples_retry() {
+    let mut leader = Leader::leading();
+    let mut feed = restores::unsampled_from(&leader, leader.log.head());
+    let past = past_the_fence(&leader);
+    let failed = past - BEAT / 2;
+    feed.beat = failed;
+    assert!(matches!(feed.look(failed), Step::Idle));
+    let retry = failed + BEAT;
+    assert_eq!(feed.next_look, retry);
+    let _left = leave_named(&feed.source, leader.term, STANDBY).expect("the name's word is said");
+    assert!(matches!(feed.look(past), Step::Idle));
+    assert_eq!(feed.next_look, past + RECHECK);
+    let renewed = past + RECHECK;
+    let renewal = leader.elector.tick(renewed);
+    assert!(
+        matches!(renewal, Ok(TickOutcome::Renewed { .. })),
+        "{renewal:?}"
+    );
+    assert!(matches!(feed.look(renewed), Step::Idle));
+    assert_eq!(feed.next_look, retry, "not the recheck, which is spent");
+}
+
+/// The limits leave before any sample, and two return before the removal is sent.
+#[test]
+fn a_hand_off_behind_a_replaced_policy_waits_for_each_copy_that_replaces_it() {
+    use super::rate_limits::{follows_from, policies, PLAIN, POLICY};
+    use crate::service::controller::policy::generations::Format;
+
+    let leader = Leader::leading();
+    let documents = policies(&leader.store);
+    let source = leader.replication().telling(Arc::clone(&documents));
+    let mut feed = follows_from(&source, &leader, leader.log.head(), true);
+    feed.backlog = 1;
+    let apply = |policy: &str| {
+        documents
+            .apply(policy.into(), Format::Yaml)
+            .expect("a policy");
+        leader.log.head().seq
+    };
+    let send = |feed: &mut Feed| {
+        let sent = batch(feed.look(leader.at));
+        assert_eq!(sent.events.len(), 1);
+        feed.ack(sent.first_seq);
+        sent.first_seq
+    };
+    let limited = apply(POLICY);
+    let removed = apply(PLAIN);
+    assert_eq!(send(&mut feed), limited);
+    let again = apply(POLICY);
+    assert_eq!(send(&mut feed), removed);
+    assert_eq!(send(&mut feed), again);
+    let (first, second) = (again + 1, again + 2);
+    assert_eq!(leader.log.head().seq, second, "a copy for each limit");
+    assert_eq!(send(&mut feed), first);
+    let said = |seq| source.standing.said(leader.term, STANDBY, seq);
+    assert_eq!(
+        said(limited),
+        Some(false),
+        "the second limit's copy is owed"
+    );
+    assert_eq!(send(&mut feed), second);
+    assert_eq!(said(second), Some(true));
+}

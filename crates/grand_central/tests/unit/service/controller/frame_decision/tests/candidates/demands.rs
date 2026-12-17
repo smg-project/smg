@@ -1,8 +1,5 @@
-//! The cases of a frame that states its request's hard demands
-//! (`DecideRequest.demands`) and names no worker. They are a pair's frame,
-//! a decode call and a frame that stands alone at a side's phase, each
-//! asked as a deciding thread asks it. A frame that names its worker has
-//! its cases beside the other named ones.
+//! Hard demands on frames without a named worker. See `super::named` for explicit targets.
+//! Demands also apply to alternates. A demand that empties a list here sheds under its own stage.
 
 use std::{
     collections::BTreeSet,
@@ -28,22 +25,16 @@ use crate::{
     tracking::lease::LeaseId,
 };
 
-/// The workers a frame's answers named, or the one shed each of them was.
 type Named<T> = Result<BTreeSet<T>, Shed>;
 
-/// The shed of a frame whose demand leaves a list nobody: with no
-/// endpoint, under the demand's own stage.
 const fn unmet(stage: &'static str) -> (ShedReason, &'static str) {
     (ShedReason::NoEndpoints, stage)
 }
 
-/// The workers a run of answers named together, or the one shed each of
-/// them was ([`together`]).
 fn named<T: Ord>(answers: impl Iterator<Item = Result<Vec<T>, Shed>>) -> Named<T> {
     together(answers).map(|picks| picks.into_iter().flatten().collect())
 }
 
-/// Every pair of one of `prefills` with one of `decodes`.
 fn every(prefills: &[WorkerId], decodes: &[WorkerId]) -> BTreeSet<(WorkerId, WorkerId)> {
     let pairs = prefills
         .iter()
@@ -51,16 +42,7 @@ fn every(prefills: &[WorkerId], decodes: &[WorkerId]) -> BTreeSet<(WorkerId, Wor
     pairs.collect()
 }
 
-/// A pair's frame that states a hard demand is answered workers that meet
-/// it, each side by what its role is held to. Two of three workers a side
-/// state the runtime 2, and one decode alone states a way to decide a
-/// constraint.
-///
-/// A frame that stays on the runtime 2 is answered those two a side. The
-/// way holds the decodes and no prefill: its frame is answered any prefill
-/// beside the one decode. A way no decode states sheds the frame with no
-/// endpoint, under `decoding`. A frame that states no demand is answered
-/// every pair.
+/// Runtime applies to both sides. Only decodes need to support the requested constraint.
 #[test]
 fn a_pairs_frame_that_states_a_demand_is_answered_workers_that_meet_it_on_each_side() {
     let store = Arc::new(MemoryStore::new());
@@ -114,14 +96,7 @@ fn a_pairs_frame_that_states_a_demand_is_answered_workers_that_meet_it_on_each_s
     assert_eq!(answered(other), Err(Some(unmet("decoding"))));
 }
 
-/// A pair's frame that demands vision is answered workers that take
-/// images, on each side. A fleet holds two prefills and two decodes, and
-/// at most one worker a side takes images.
-///
-/// Where one prefill and one decode take images, a frame that demands
-/// vision is answered that prefill beside that decode. Where a side holds
-/// none that does, the frame is shed with no endpoint, under `vision`. A
-/// frame that demands none is answered every pair of each fleet.
+/// `vision` requires both sides to take images. `prefill_vision` alone applies only to prefills.
 #[test]
 fn a_pairs_frame_that_demands_vision_is_answered_workers_that_take_images_on_each_side() {
     let (prefill, decode) = (Role::Prefill, Role::Decode);
@@ -131,7 +106,6 @@ fn a_pairs_frame_that_demands_vision_is_answered_workers_that_take_images_on_eac
         vision: true,
         ..none
     };
-    // Whether a fleet's second prefill takes images, and its second decode.
     for (ahead, behind) in [(true, true), (true, false), (false, true)] {
         let store = Arc::new(MemoryStore::new());
         let objects = holder(&store);
@@ -141,9 +115,6 @@ fn a_pairs_frame_that_demands_vision_is_answered_workers_that_take_images_on_eac
         let seeing = |name: &str, role, takes| seeing_member(&store, &objects, name, role, takes);
         let prefills = [seeing("p0", prefill, false), seeing("p1", prefill, ahead)];
         let decodes = [seeing("d0", decode, false), seeing("d1", decode, behind)];
-        // Every frame is answered the same way: a pair, or the one shed. A
-        // pair named ahead of a shed is not dropped: frames that part fail
-        // the case.
         let answered = |demands: proto::Demands| -> Named<(WorkerId, WorkerId)> {
             named((1..=64).map(|n| {
                 let frame = demanding(at_prefill(n, WireModes::NONE, None), demands);
@@ -179,15 +150,7 @@ fn a_pairs_frame_that_demands_vision_is_answered_workers_that_take_images_on_eac
     }
 }
 
-/// A decode call that states a hard demand is answered a decode that meets
-/// it, whole. It judges no prefill: the held one ran already, and here it
-/// states the runtime 1.
-///
-/// A call that stays on the runtime 2 is answered the two decodes that
-/// state it, behind that prefill. A call that states a way to decide is
-/// answered the one decode that states it. A way no decode states sheds
-/// the call with no endpoint, under `decoding`. A call that states no
-/// demand is answered any decode.
+/// The held prefill already ran. The call checks only the demands that apply to decodes.
 #[test]
 fn a_decode_call_that_states_a_demand_is_answered_a_decode_that_meets_it() {
     use proto::demands::References;
@@ -256,20 +219,7 @@ fn a_decode_call_that_states_a_demand_is_answered_a_decode_that_meets_it() {
     assert_eq!(answered(partition), Err(Some(unmet("cache-partition"))));
 }
 
-/// A frame that stands alone at a side's phase and states a hard demand is
-/// held as that side's role is. Under a plan of one profile, two workers a
-/// side state a window of 4,096 tokens and the third a window of 16. Two
-/// decodes state a way to decide a constraint: a wide one and the narrow
-/// one.
-///
-/// A prefill holds the input alone. A prefill frame whose input takes
-/// 1,024 tokens is answered the two wide prefills, whatever completion and
-/// way it states beside. One that states a completion alone is answered
-/// any prefill.
-///
-/// A decode holds every part. A decode frame is answered the one decode
-/// that is wide and states the way. One whose completion no decode's
-/// window holds is shed with no endpoint, under `context-window`.
+/// Here prefill checks only the input window. Decode also checks the output window and constraint.
 #[test]
 fn a_frame_that_stands_alone_and_states_a_demand_is_held_as_its_phases_role_is() {
     let store = Arc::new(MemoryStore::new());
@@ -296,8 +246,6 @@ fn a_frame_that_stands_alone_and_states_a_demand_is_held_as_its_phases_role_is()
         stating("d2", Role::Decode, 16, 3),
     ];
     let now = Instant::now();
-    // What sixty-four answers name first, then every target they name: a
-    // demand holds the ones behind the first too.
     let answered = |phase: proto::Phase,
                     demands: proto::Demands|
      -> Result<(BTreeSet<WorkerId>, BTreeSet<WorkerId>), Shed> {
@@ -316,7 +264,6 @@ fn a_frame_that_stands_alone_and_states_a_demand_is_held_as_its_phases_role_is()
         let first = first.collect();
         Ok((first, picks.into_iter().flatten().collect()))
     };
-    // The workers a run names first are the ones it names at all.
     let both = |workers: BTreeSet<WorkerId>| Ok((workers.clone(), workers));
     let (ahead, behind) = (proto::Phase::Prefill, proto::Phase::Decode);
     let none = proto::Demands::default();
@@ -348,19 +295,7 @@ fn a_frame_that_stands_alone_and_states_a_demand_is_held_as_its_phases_role_is()
     );
 }
 
-/// A gateway's veto holds its worker back from a frame that worker alone
-/// can take, to the veto's own end. Two decodes serve the model, and one
-/// alone states the way a frame demands. With no veto the frame is
-/// answered that decode. While the gateway's veto stands on it, the frame
-/// is shed with no endpoint under `healthy`: the demand holds the frame to
-/// that decode, and the filter that reads the veto takes it. A frame that
-/// states no demand is answered the other decode. At the veto's end the
-/// frame is answered the decode again.
-///
-/// The veto ends by its length alone, and a controller reads no breaker of
-/// its gateway. So a gateway whose breaker lets a request through ahead of
-/// its veto's end is answered the shed until then, where its own engine
-/// would place the request on the worker.
+/// `healthy` applies the veto after the demand leaves one decode. See `vetoes` for breaker timing.
 #[test]
 fn a_veto_sheds_the_frame_its_worker_alone_can_take_until_the_veto_ends() {
     let store = Arc::new(MemoryStore::new());
@@ -378,7 +313,6 @@ fn a_veto_sheds_the_frame_its_worker_alone_can_take_until_the_veto_ends() {
     let (alone, beside) = (stating("d0", 3), stating("d1", 0));
     let now = Instant::now();
     let end = now + Duration::from_secs(60);
-    // The decodes that sixteen answers at `at` name, or the shed each was.
     let answered = |decoding: u32, at: Instant| -> Named<WorkerId> {
         named((1..=16).map(|n| {
             let demands = proto::Demands {

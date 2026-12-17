@@ -1,13 +1,12 @@
-//! The cases of a stage whose order of two workers turns on a figure it
-//! takes over every row it is handed
-//! ([`Scorer::orders_by_its_rows`](crate::engine::Scorer::orders_by_its_rows)),
-//! for a single request that states a route's rule. Each of the first
-//! five asks one state twice: under a rule that refuses one worker of the
-//! list, and over a list of the workers the rule takes alone. A router
-//! that narrows its candidates by the rule ahead of its policy answers
-//! the second. The last three hold which stock scorers say the word, what
-//! a model answers for its hold, and what the call asks its rule of under
-//! a scorer that says the word.
+//! In these single-request cases, applying a route rule must match filtering the list
+//! before scoring. A scorer that [orders by its rows](crate::engine::Scorer::orders_by_its_rows)
+//! can change the order of two workers when a third is removed.
+//! Here `ruled` excludes the third worker. Otherwise the list contains just the first two.
+//! `loads` counts requests in flight at placement.
+//!
+//! In both `cache_aware` cases the spill gate uses the admitted workers' mean load.
+//! Counting the excluded worker would raise the first mean enough to prevent a spill
+//! and lower the second enough to cause one.
 
 use kv_index::ChainIndex;
 
@@ -24,12 +23,7 @@ use crate::{
     policies::power_of_two::PowerOfTwoMetric,
 };
 
-/// The place, in a list of three workers under the `cache_aware` preset,
-/// that the second request of one prompt is sent to. The first worker
-/// holds the prompt whole: the first request's rule takes it alone.
-/// `loads` are the three workers' requests in flight at the second
-/// request. Where `ruled`, that request's rule refuses the third worker.
-/// Else its list holds the first two workers alone.
+/// The first request leaves its entire prompt on worker 0 for the second request.
 fn second_sent_to(loads: [u32; 3], ruled: bool) -> usize {
     let (engine, tree) = lent("cache_aware", Also::Nothing);
     let engine = hosted(engine);
@@ -65,21 +59,7 @@ fn second_sent_to(loads: [u32; 3], ruled: bool) -> usize {
     at.expect("a worker of the list")
 }
 
-/// Under `cache_aware` a holder keeps a request of its prompt while it
-/// stands under the spill gate, and the gate reads the mean of the
-/// requests in flight. For a request whose route's rule refuses a worker,
-/// that mean is the one over the workers the rule takes: the request goes
-/// where it goes over a list of those workers alone.
-///
-/// The holder at 40, the second worker idle, the refused one at 200. Over
-/// the rule's two the mean is 20 and the holder is over the gate: the
-/// request goes to the second. Counted in, the refused worker lifts the
-/// mean to 80, and the holder keeps the request.
-///
-/// The holder at 30, the second at 28, the refused one idle. Over the
-/// rule's two the mean is 29 and the holder keeps the request. Counted in,
-/// the refused worker lowers the mean to under 20, and the holder is over
-/// the gate.
+/// The holder keeps the prompt's next request while under the spill gate.
 #[test]
 fn a_holder_is_held_to_the_spill_gate_over_the_workers_a_routes_rule_takes() {
     let mut read = Vec::new();
@@ -92,16 +72,10 @@ fn a_holder_is_held_to_the_spill_gate_over_the_workers_a_routes_rule_takes() {
     assert_eq!(read, expected, "(loads, alone, ruled)");
 }
 
-/// The place, in a list of three workers under `cache_aware`, that a
-/// prompt nobody holds is sent to. The host hands its index of cache
-/// events, and the events of the second and of the third worker store
-/// another prompt whole: the first worker's index is thin beside theirs,
-/// so it warms. The warm-up stage rules by four blocks, so that the one
-/// stored prompt makes a level. `loads` are the three workers' requests in
-/// flight. Where `ruled`, the request's rule refuses the third worker.
-/// Else its list holds the first two workers alone.
+/// With cache events and no borrowed tree, the stored prompt on workers 1 and 2
+/// meets the four-block threshold. Worker 0 warms because its index is thin by
+/// comparison. None holds the requested prompt.
 fn miss_sent_to(loads: [u32; 3], ruled: bool) -> usize {
-    /// A host that hands its index of cache events and lends no tree.
     struct Hands(Arc<ChainIndex>);
     impl CacheIndexes for Hands {
         fn index(&self, _: &str) -> Option<Arc<dyn CacheIndex>> {
@@ -155,21 +129,7 @@ fn miss_sent_to(loads: [u32; 3], ruled: bool) -> usize {
     at.expect("a worker of the list")
 }
 
-/// Under `cache_aware` a miss goes to the least loaded warming worker
-/// while that worker stands under the spill gate, and the gate reads the
-/// mean of the requests in flight. For a request whose route's rule
-/// refuses a worker, that mean is the one over the workers the rule takes:
-/// the request goes where it goes over a list of those workers alone.
-///
-/// The warming worker at 20, the second worker idle, the refused one at
-/// 200. Over the rule's two the mean is 10 and the warming worker is over
-/// the gate: the miss goes to the second. Counted in, the refused worker
-/// lifts the mean to over 73, and the warming worker takes the miss.
-///
-/// The warming worker at 30, the second at 28, the refused one idle. Over
-/// the rule's two the mean is 29 and the warming worker takes the miss.
-/// Counted in, the refused worker lowers the mean to under 20, and the
-/// warming worker is over the gate.
+/// For this miss, the least loaded warming worker gets the request if under the spill gate.
 #[test]
 fn a_warming_worker_is_held_to_the_spill_gate_over_the_workers_a_routes_rule_takes() {
     let mut read = Vec::new();
@@ -182,12 +142,10 @@ fn a_warming_worker_is_held_to_the_spill_gate_over_the_workers_a_routes_rule_tak
     assert_eq!(read, expected, "(loads, alone, ruled)");
 }
 
-/// The place, in a list of three workers under `engine`, that a request is
-/// sent to. `first` and `third` are what the first and the third worker
-/// report: the tokens of their queues, and the resident tokens they count,
-/// where they count them. The second worker reports nothing and holds
-/// `held` requests. Where `ruled`, the request's rule refuses the third
-/// worker. Else its list holds the first two workers alone.
+/// `first` and `third` give queued and optional resident token counts. Worker 1 has
+/// `held` requests in flight and no report. In each case its cost starts at the best
+/// admitted report for the metric, plus its own in-flight charge. Including worker 2's
+/// zero would put worker 1 ahead of worker 0.
 async fn silent_sent_to(
     engine: &'static InProcess,
     first: (i32, Option<i64>),
@@ -239,18 +197,6 @@ async fn silent_sent_to(
     at.expect("a worker of the list")
 }
 
-/// Under `least_load` a worker with no report costs the least cost among
-/// the workers that report, and its own requests in flight on top. For a
-/// request whose route's rule refuses a worker, that least cost is the one
-/// among the workers the rule takes: the request goes where it goes over a
-/// list of those workers alone.
-///
-/// The first worker reports a long queue, the second nothing with four
-/// requests in flight, and the refused third an empty queue. Over the
-/// rule's two the silent worker costs the first worker's long wait and its
-/// own four requests more, and the first worker takes the request. Counted
-/// in, the refused worker's empty queue is the least cost: the silent
-/// worker costs its four requests alone, and leads the first.
 #[tokio::test(start_paused = true)]
 async fn a_silent_worker_is_costed_over_the_workers_a_routes_rule_takes() {
     let sent = |ruled| {
@@ -261,18 +207,7 @@ async fn a_silent_worker_is_costed_over_the_workers_a_routes_rule_takes() {
     assert_eq!((alone, ruled), (0, 0), "(alone, ruled)");
 }
 
-/// Under the resident form of `power_of_two` a worker whose report counts
-/// no resident tokens costs the best worker that counts them, and its own
-/// requests in flight on top. For a request whose route's rule refuses a
-/// worker, that best worker is one the rule takes: the request goes where
-/// it goes over a list of those workers alone.
-///
-/// The first worker counts 90,000 resident tokens, the second reports
-/// nothing with one request in flight, and the refused third counts none
-/// resident. Over the rule's two the silent worker costs the first one's
-/// tokens and its own request more, and the first worker takes the
-/// request. Counted in, the refused worker is the best: the silent worker
-/// costs its one request alone, and leads the first.
+/// A missing resident count incurs the fallback cost. A reported zero can set the minimum.
 #[tokio::test(start_paused = true)]
 async fn an_uncounted_worker_is_costed_over_the_workers_a_routes_rule_takes() {
     let sent = |ruled| {
@@ -285,20 +220,7 @@ async fn an_uncounted_worker_is_costed_over_the_workers_a_routes_rule_takes() {
     assert_eq!((alone, ruled), (0, 0), "(alone, ruled)");
 }
 
-/// Under a `least-cost` stage that prices a worker with no report over
-/// the least cost, that least cost is the one among the workers that
-/// report, and the worker's own requests in flight come on top. For a
-/// request whose route's rule refuses a worker, it is the least among the
-/// workers the rule takes: the request goes where it goes over a list of
-/// those workers alone.
-///
-/// The stage costs a worker by its queued tokens. The first worker
-/// reports a long queue, the second nothing with four requests in flight,
-/// and the refused third an empty queue. Over the rule's two the silent
-/// worker costs the first worker's queue and its own four requests more,
-/// and the first worker takes the request. Counted in, the refused
-/// worker's empty queue is the least cost: the silent worker costs its
-/// four requests alone, and leads the first.
+/// Here a missing report costs the least admitted queue plus one token per request in flight.
 #[tokio::test(start_paused = true)]
 async fn an_unreported_worker_is_priced_over_the_workers_a_routes_rule_takes() {
     let sent = |ruled| {
@@ -320,10 +242,9 @@ async fn an_unreported_worker_is_priced_over_the_workers_a_routes_rule_takes() {
     assert_eq!((alone, ruled), (0, 0), "(alone, ruled)");
 }
 
-/// What the build reads of `document` for a single request of the model:
-/// whether one that states a route's rule is held to the rule's workers
-/// ahead of its first decision, and whether by the crate's own rotation
-/// ([`Engine::turns_for`](crate::engine::framework::Engine::turns_for)).
+/// For a single request with a route rule, `Some` means filter before the first decision.
+/// The flag identifies the built-in rotation. See
+/// [turns_for](crate::engine::framework::Engine::turns_for).
 fn held(document: &PolicySpec) -> Option<bool> {
     let spec = AppliedSpec::validate(document).expect("the document validates");
     match spec.engine().turns_for(MODEL, Phase::Single) {
@@ -332,7 +253,6 @@ fn held(document: &PolicySpec) -> Option<bool> {
     }
 }
 
-/// The `least_load` preset with `score` in its scorers' place.
 fn scored(score: serde_json::Value) -> PolicySpec {
     let mut document = PolicySpec::preset("least_load").expect("a built-in preset");
     document.generation = 1;
@@ -342,17 +262,7 @@ fn scored(score: serde_json::Value) -> PolicySpec {
     document
 }
 
-/// Every stock scorer says whether it orders by its rows, and under a
-/// picker that keeps no order the build holds a single request that
-/// states a route's rule by that word. `prefix-affinity`, `warmup-slice`,
-/// `least-load` and `resident-work` say yes. So does `least-cost` where it
-/// prices a worker with no report over the least cost, or ties the
-/// workers within a margin of it, and `consistent-hash` under a
-/// bounded-load rule, which holds a key's owner against the mean of the
-/// requests in flight. So the presets `cache_aware`, `least_load`,
-/// `power_of_two` and `prefix_hash` hold such a request. Every other stock
-/// scorer says no: `bucket` orders a prefill alone, and the ring with no
-/// such rule reads each worker by its place.
+/// For unordered pickers, check row dependence for single requests. `bucket` orders only prefills.
 #[test]
 fn a_stock_scorer_that_orders_by_its_rows_holds_a_ruled_request() {
     use serde_json::json;
@@ -389,7 +299,6 @@ fn a_stock_scorer_that_orders_by_its_rows_holds_a_ruled_request() {
     for (name, score, holds) in scorers {
         assert_eq!(held(&scored(score)), holds.then_some(false), "{name}");
     }
-    // The stages of `cache_aware`, each as the preset's one scorer.
     let stages = [
         ("warmup-slice", true),
         ("prefix-affinity", true),
@@ -420,7 +329,6 @@ fn a_stock_scorer_that_orders_by_its_rows_holds_a_ruled_request() {
         document.generation = 1;
         assert_eq!(held(&document), holds.then_some(false), "{name}");
     }
-    // The ring's own preset, its stage under a bounded-load rule.
     let mut bounded = PolicySpec::preset("consistent_hashing").expect("a built-in preset");
     bounded.generation = 1;
     for profile in bounded.profiles.values_mut() {
@@ -437,16 +345,7 @@ fn a_stock_scorer_that_orders_by_its_rows_holds_a_ruled_request() {
     assert!(held(&turns).is_some(), "round_robin");
 }
 
-/// A model answers for the hold of its ruled requests in three ways
-/// ([`Engine::turns_for`](crate::engine::framework::Engine::turns_for)).
-/// Here the first binding asks the requests of the model `sized` their
-/// prompt's size, and the second takes every other request. A model the
-/// second binding alone takes answers for itself, whatever the document
-/// asks of `sized`: yes, with the rotation's word, under a picker that
-/// takes turns, and no under one that draws. `sized` has no one profile:
-/// it answers that its request says, whichever of its two profiles holds
-/// one. Under a document none of whose profiles holds a request it
-/// answers no, by the build's mark.
+/// Only `sized` depends on prompt length. If neither profile holds, the build can rule out a hold.
 #[test]
 fn a_model_answers_for_its_hold_or_leaves_it_to_its_request() {
     let turns = r#"{"filter":["healthy","not-tried"],"pick":"round-robin"}"#;
@@ -470,11 +369,7 @@ fn a_model_answers_for_its_hold_or_leaves_it_to_its_request() {
     assert_eq!(asked(draws, draws, "sized"), HeldAhead::No);
 }
 
-/// Under a scorer that orders by its rows a single request's rule is
-/// asked of every worker of its list ahead of the decision, in the list's
-/// order, and of the decision's pick behind that. A rule that takes no
-/// worker sheds the request under its name with no decision made: it is
-/// asked of the list alone.
+/// Check the list in order before scoring. Recheck the pick. Rejecting all skips the decision.
 #[test]
 fn a_rule_is_asked_of_the_whole_list_ahead_under_a_scorer_that_orders_by_its_rows() {
     let engine = hosted(preset("least_load"));

@@ -1,10 +1,5 @@
-//! Integration tests for tenant rate limiting on the external routers'
-//! gateway side (`routers/external.rs`'s `ExternalRouterAdapter`), against
-//! a mock HTTP worker registered as the provider. The adapter reserves once
-//! per logical request before the provider router dispatches and resolves
-//! the reservation once on the router's answer, the way the regular HTTP
-//! router's typed route does (`tenant_rate_limiting_http_test.rs`, whose
-//! worker, limiter and request helpers these tests share).
+//! Like the regular HTTP router's typed route, `ExternalRouterAdapter` reserves once per charged
+//! request before dispatch. Retries share that reservation, resolved once on the final response.
 
 #![expect(
     clippy::unwrap_used,
@@ -32,8 +27,6 @@ use super::{
 };
 use crate::common;
 
-/// The router `spec` describes, over `worker` registered as its provider
-/// (see [`limited_context`]).
 async fn external_router(
     spec: ExternalRouterSpec,
     limiter: Limiter,
@@ -45,11 +38,9 @@ async fn external_router(
     (ExternalRouterAdapter::mount(spec, &ctx).await.unwrap(), dir)
 }
 
-/// An alias of [`MODEL`] on the provider's model card.
 const ALIAS: &str = "the-model-by-another-name";
 
-/// [`external_router`] with the worker's model carrying [`ALIAS`], retries
-/// off.
+/// Retries are disabled for alias tests.
 async fn aliased_external_router(
     spec: ExternalRouterSpec,
     limiter: Limiter,
@@ -60,7 +51,6 @@ async fn aliased_external_router(
     (ExternalRouterAdapter::mount(spec, &ctx).await.unwrap(), dir)
 }
 
-/// A buffered chat request naming `model`.
 async fn chat_as(router: &dyn RouterTrait, model: &str) -> axum::response::Response {
     let body = request::<ChatCompletionRequest>(json!({
         "model": model,
@@ -71,13 +61,9 @@ async fn chat_as(router: &dyn RouterTrait, model: &str) -> axum::response::Respo
         .await
 }
 
-// ---------------------------------------------------------------------------
 // Admission.
-// ---------------------------------------------------------------------------
 
-/// A denial the tenant can wait out carries `Retry-After`, and never
-/// reaches the provider. The first request reserves 3 of 6 and settles the
-/// provider's 1 + 4, leaving 1, short of the second request's 3.
+/// The first request reserves 3 of 6 tokens and settles 1 + 4, leaving 1 for a request needing 3.
 #[tokio::test]
 async fn a_denial_the_tenant_can_wait_out_carries_retry_after() {
     let worker = mock_worker().await;
@@ -96,10 +82,7 @@ async fn a_denial_the_tenant_can_wait_out_carries_retry_after() {
     assert_eq!(worker.requests(), 1, "a denied request is not dispatched");
 }
 
-/// A request whose estimate exceeds the tenant's whole budget is denied
-/// without `Retry-After` on every provider route that charges a tenant:
-/// chat and Responses on the OpenAI-compatible router, Messages on the
-/// Anthropic router, Interactions on the Gemini router.
+/// On routes that charge a tenant, waiting cannot help if the estimate exceeds the whole budget.
 #[tokio::test]
 async fn an_impossible_request_is_denied_on_every_provider_route() {
     let tenant = tenant();
@@ -151,8 +134,7 @@ async fn an_impossible_request_is_denied_on_every_provider_route() {
     }
 }
 
-/// The external router's refusal is the regular router's, byte for byte:
-/// the same status, headers and body for the same tenant in the same state.
+/// For the same tenant in the same state, refusal status, headers and body bytes must match.
 #[tokio::test]
 async fn the_refusal_is_the_regular_routers_answer() {
     let worker = mock_worker().await;
@@ -177,13 +159,8 @@ async fn the_refusal_is_the_regular_routers_answer() {
     assert_eq!(refused, expected);
 }
 
-// ---------------------------------------------------------------------------
 // Settlement.
-// ---------------------------------------------------------------------------
 
-/// A buffered success settles the counts the provider's body reports,
-/// once, over the request's one reservation of its estimate; the client
-/// receives the provider's body unchanged. On both dispatch paths.
 #[tokio::test]
 async fn a_buffered_success_settles_the_usage_its_body_reports() {
     for retries in [false, true] {
@@ -213,9 +190,7 @@ async fn a_buffered_success_settles_the_usage_its_body_reports() {
     }
 }
 
-/// A streamed answer is relayed as the provider sent it and never parsed:
-/// it settles nothing, and its reservation resolves when the body drops,
-/// keeping its estimate.
+/// The adapter relays successful streams unparsed. Dropping the body retains the estimate.
 #[tokio::test]
 async fn a_streamed_answer_resolves_when_its_body_drops() {
     let worker = mock_worker().await;
@@ -248,12 +223,8 @@ async fn a_streamed_answer_resolves_when_its_body_drops() {
     assert_eq!(backend.closes(), 0);
 }
 
-// ---------------------------------------------------------------------------
 // Retries and failures.
-// ---------------------------------------------------------------------------
 
-/// A request the provider router retries reserves once, before its first
-/// attempt, and its final answer settles that one reservation.
 #[tokio::test]
 async fn a_retried_request_reserves_once_and_settles_its_final_answer() {
     let worker = mock_worker().await;
@@ -276,8 +247,6 @@ async fn a_retried_request_reserves_once_and_settles_its_final_answer() {
     assert_eq!((backend.closes(), backend.abandons()), (0, 0));
 }
 
-/// A request whose every attempt fails closes its one reservation at the
-/// estimate, on both dispatch paths.
 #[tokio::test]
 async fn a_failed_request_closes_its_reservation_at_the_estimate() {
     for retries in [false, true] {
@@ -313,12 +282,8 @@ async fn a_failed_request_closes_its_reservation_at_the_estimate() {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Scope.
-// ---------------------------------------------------------------------------
 
-/// Without a tenant policy every request is served as before, streamed or
-/// not.
 #[tokio::test]
 async fn without_a_tenant_policy_requests_are_served_as_before() {
     let worker = mock_worker().await;
@@ -334,10 +299,8 @@ async fn without_a_tenant_policy_requests_are_served_as_before() {
     }
 }
 
-/// A request naming an alias of the provider's model is charged under the
-/// model's own name, as the regular router charges its aliases: the
-/// reservation carries the canonical name, so the limiter's rule for that
-/// model holds the alias too, and the refusal is counted under it.
+/// As on the regular router, reservations and rules use the canonical model. The external router
+/// counts refusals under the requested alias here.
 #[tokio::test]
 async fn an_alias_request_is_charged_under_its_canonical_model() {
     let backend = Arc::new(RecordingBackend::default());

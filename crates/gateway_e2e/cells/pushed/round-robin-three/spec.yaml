@@ -1,0 +1,8 @@
+# Every request goes to the next worker in turn.
+apiVersion: smg.policy/v1
+profiles:
+  rr:
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    profile: rr

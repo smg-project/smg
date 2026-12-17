@@ -1,42 +1,18 @@
-//! A placed request that an arrival puts out, over the gateway's own
-//! engine. The spec's queue of the band -100 holds the right
-//! (`can_preempt`), and the bands under it are its victims. A route's work
-//! runs under its handler's watch ([`watched`]), which takes the wait that
-//! a placing call leaves.
+//! An `OVER` arrival may preempt an `UNDER` request. `watched` lends a cell only if
+//! the gateway has an engine and its spec grants a band `can_preempt`. Outside a watch
+//! nobody would hear the preemption, so the placement is never listed.
 //!
-//! Put out ahead of its answer's head, a request reads the 503 of its own
-//! code, with the header that tells a preemption from an overload and the
-//! engine's hint of one second. A pair is put out whole and reads the
-//! same. Put out behind its head, a stream ends with no frame, and its head
-//! stays as it left. A stream whose first frame went is not put out. In
-//! each case the arrival takes a ticket and is placed at its turn.
+//! A watch can list only the first successful placement. An unsuccessful attempt
+//! leaves the watch available for that placement, including at a ticket's turn.
+//! A retry after placement cannot replace the first wait in the cell.
 //!
-//! Two cases stand on the put-out's own wake. The worker is silent: no byte
-//! and no frame of it wakes the watch or the body, and no keep-alive is
-//! handed. The case polls the watch, or the body, once under a waker that
-//! notes its wake, and polls it again only behind that wake.
+//! Preemption before the response head goes out yields a 503, even if the head is ready.
+//! If the head goes out first, the edge body takes the wait. Preemption then leaves
+//! the head intact and ends the body even if the first data frame is ready. Even under
+//! `QueuePreemptible::Always`, the edge commits the stream before sending that frame.
 //!
-//! Three cases are of a race that the put-out wins. A head that stands
-//! ready beside it goes nowhere: the watch answers the 503. So it does
-//! where the work places its request again in the poll that hears of the
-//! put-out: the first call's wait stays in its cell. A first frame that
-//! stands ready behind it is not sent: the body ends with no frame.
-//!
-//! Two cases are of the one placing call that a watch lists, the request's
-//! first that places. A call that placed nothing leaves the watch open: a
-//! request placed at its ticket's turn is listed, and is put out. A second
-//! call behind one that placed is the plain call: nobody puts its placement
-//! out.
-//!
-//! Three cases are of work that no later ask of the client takes back
-//! ([`committed`]). A request that came to it is put out no more. One that
-//! an arrival put out ahead of it runs none of it, as a tool loop runs no
-//! tool. A route that says so ahead of its first placing call is never
-//! listed, as a background response is.
-//!
-//! Two more are of what is not listed. Under a spec that gives no band the
-//! right, and in a gateway with no engine, a watch lends no cell. A request
-//! placed outside a watch is never put out: nobody would hear it.
+//! Call `committed` before work a client retry cannot undo. Success rules out later
+//! preemption. If preemption won, the caller must skip that work.
 
 use std::{
     convert::Infallible,
@@ -55,18 +31,12 @@ use tokio_stream::{wrappers::ReceiverStream, StreamExt};
 use super::*;
 use crate::middleware::edge_body::at_the_edge;
 
-/// The band of the cases' victim: it lies under the queue that holds the
-/// right.
 const UNDER: i32 = -200;
 
-/// The band of the cases' arrival: its queue holds the right.
 const OVER: i32 = -100;
 
-/// The series of the requests that an arrival put out, up to its labels.
 const PUT_OUT_ROWS: &str = "smg_policy_admission_preempted_total{";
 
-/// A gateway's one regular worker, under a spec whose queue of the band
-/// -100 may put a placed request of a lower band out.
 fn with_the_right() -> (Arc<WorkerRegistry>, PolicyRegistry) {
     banded(serde_json::json!({ "can_preempt": true }))
 }
@@ -79,7 +49,6 @@ fn under_always() -> (Arc<WorkerRegistry>, PolicyRegistry) {
     single_under(&spec)
 }
 
-/// A waker that notes its wake.
 #[derive(Default)]
 struct Noted(AtomicBool);
 
@@ -90,15 +59,13 @@ impl Wake for Noted {
 }
 
 impl Noted {
-    /// Whether the waker was woken.
     fn woken(&self) -> bool {
         self.0.load(Ordering::Acquire)
     }
 }
 
-/// One poll of `parked` under a waker of its own, which notes its wake.
-/// Nothing else polls `parked`, so a wake of that waker is the wake that
-/// the parked future asked for.
+/// To isolate the preemption wake, keep the worker silent and omit the keep-alive timer.
+/// Poll the parked future again only when its own waker fires.
 fn poll_noting<F: Future>(parked: Pin<&mut F>) -> (Poll<F::Output>, Arc<Noted>) {
     let noted = Arc::new(Noted::default());
     let waker = Waker::from(Arc::clone(&noted));
@@ -106,9 +73,7 @@ fn poll_noting<F: Future>(parked: Pin<&mut F>) -> (Poll<F::Output>, Arc<Noted>) 
     (polled, noted)
 }
 
-/// The arrival: a request of the band that holds the right asks while the
-/// worker's one send is taken. It is not placed: it takes a ticket, as any
-/// held request does, and its wait is handed back.
+/// The worker's only send must be occupied. Even an arrival that preempts waits for its turn.
 fn arrival(registry: &WorkerRegistry, policies: &PolicyRegistry) -> Turning {
     let hold = RequestHold::default();
     let asked = ask_as(registry, policies, ("", OVER), &hold);
@@ -117,7 +82,6 @@ fn arrival(registry: &WorkerRegistry, policies: &PolicyRegistry) -> Turning {
     turn(hold, policies).expect("the arrival waits")
 }
 
-/// The arrival's turn comes, and it is placed with its ticket.
 async fn placed_at_its_turn(
     turning: Turning,
     registry: &WorkerRegistry,
@@ -128,7 +92,6 @@ async fn placed_at_its_turn(
     assert!(placed.is_ok(), "the arrival is placed at its turn");
 }
 
-/// The rows of the engine's page of series that count requests put out.
 fn put_out_rows(policies: &PolicyRegistry) -> Vec<String> {
     let mut page = String::new();
     let engine = policies.engine().expect("the gateway's engine");
@@ -137,9 +100,7 @@ fn put_out_rows(policies: &PolicyRegistry) -> Vec<String> {
     rows.map(str::to_owned).collect()
 }
 
-/// The answer of a request that was put out: the 503 under its own code,
-/// with the engine's hint of one second and the header that tells a
-/// preemption from an overload.
+/// `X-SMG-Preempted` distinguishes this 503 from overload. `Retry-After` is in seconds.
 fn assert_put_out(refusal: &Response) {
     let unavailable = StatusCode::SERVICE_UNAVAILABLE;
     assert_eq!(read(refusal), (unavailable, PREEMPTED_CODE, Some("1")));
@@ -148,15 +109,6 @@ fn assert_put_out(refusal: &Response) {
     assert_eq!(marked, Some("true"));
 }
 
-/// A request that an arrival puts out ahead of its answer's head reads the
-/// 503 of its own code, and its worker need send nothing for that. The
-/// victim's work places its request and then hears no byte of its worker,
-/// for ever. The arrival finds the load limit full, puts the victim out and
-/// takes a ticket. The put-out's own wake wakes the watch: nothing else
-/// polls it. The watch answers 503 under `policy_preempted`, with
-/// `Retry-After: 1` and `X-SMG-Preempted: true`, inside a second of the
-/// case's clock. The engine's page counts the one request, by its band's
-/// label and by the arrival's band, and the arrival is placed at its turn.
 #[tokio::test(start_paused = true)]
 async fn a_request_put_out_ahead_of_its_head_reads_503_under_its_own_code() {
     let (registry, policies) = with_the_right();
@@ -189,12 +141,7 @@ async fn a_request_put_out_ahead_of_its_head_reads_503_under_its_own_code() {
     placed_at_its_turn(turning, &registry, &policies).await;
 }
 
-/// A pair is put out whole, and reads the same answer. The spec holds a
-/// pair behind the one send of its prefill worker, and its queue of the
-/// band -100 holds the right. A pair of a lower band is placed under a
-/// watch and hears nothing of its workers. A pair of the band -100 puts it
-/// out and takes a ticket. The watch answers the 503 of the code
-/// `policy_preempted`, and the arrival's pair is placed at its turn.
+/// The single-send limit applies to the prefill, but preemption covers the whole pair.
 #[tokio::test(start_paused = true)]
 async fn a_pair_put_out_ahead_of_its_head_reads_the_same_503() {
     let right = serde_json::to_value(banded_spec(serde_json::json!({ "can_preempt": true })));
@@ -231,12 +178,6 @@ async fn a_pair_put_out_ahead_of_its_head_reads_the_same_503() {
     assert!(ask(OVER, &hold).is_ok(), "the arrival's pair is placed");
 }
 
-/// A request that is put out while its answer's head stands ready reads
-/// the 503 all the same: no byte of that answer went. The victim's work
-/// places its request and waits for its worker's head. The arrival puts the
-/// request out, and the worker's head comes before the watch runs again.
-/// The watch lets that head go with the work, and answers the 503 of the
-/// code `policy_preempted`. The arrival is placed at its turn.
 #[tokio::test(start_paused = true)]
 async fn a_request_put_out_beside_its_ready_head_reads_the_503() {
     use tokio::sync::oneshot;
@@ -263,14 +204,7 @@ async fn a_request_put_out_beside_its_ready_head_reads_the_503() {
     placed_at_its_turn(turning, &registry, &policies).await;
 }
 
-/// A request that is put out reads the 503 also where its work places it
-/// again in the poll that hears of the put-out. The victim's work places
-/// its request and waits for a signal. The arrival puts the request out.
-/// The signal comes ahead of the watch's next poll: the work lets its
-/// placement go and asks again, as a retry on another worker does, before
-/// the watch looks at its wait. The first call's wait stays in its cell:
-/// the watch answers the 503 of the code `policy_preempted`, the work goes
-/// with what its second call left, and the arrival is placed at its turn.
+/// Work runs before the watch checks its wait, so a retry can occur in that same poll.
 #[tokio::test(start_paused = true)]
 async fn a_request_put_out_reads_the_503_where_its_work_asks_again_in_that_poll() {
     use tokio::sync::oneshot;
@@ -301,14 +235,6 @@ async fn a_request_put_out_reads_the_503_where_its_work_asks_again_in_that_poll(
     placed_at_its_turn(turning, &registry, &policies).await;
 }
 
-/// A call that placed nothing leaves the watch open: a request that is
-/// placed at its ticket's turn is listed, and an arrival puts it out. A
-/// request with no watch about it holds the worker's one send. The victim's
-/// work asks under its watch, finds the load limit full, takes a ticket and
-/// waits for its turn. The first request ends, the victim's turn comes, and
-/// its second placing call places it: the first of its watch that places.
-/// The arrival then puts it out, and the watch answers the 503 of the code
-/// `policy_preempted`. The arrival is placed at its turn.
 #[tokio::test(start_paused = true)]
 async fn a_request_placed_at_its_tickets_turn_is_listed_and_is_put_out() {
     let (registry, policies) = with_the_right();
@@ -342,14 +268,6 @@ async fn a_request_placed_at_its_tickets_turn_is_listed_and_is_put_out() {
     placed_at_its_turn(turning, &registry, &policies).await;
 }
 
-/// A watch lists one placing call, the request's first that places: a
-/// second call behind it is the plain call, and nobody puts its placement
-/// out. The work places its request, lets that placement go and places
-/// again, as a retry on another worker does. The arrival finds the load
-/// limit full and nobody to put out: it takes a ticket and waits, nothing
-/// wakes the watch, and the engine's page counts no request put out. The
-/// work then answers its own head, and the arrival is placed once the
-/// second placement ends.
 #[tokio::test(start_paused = true)]
 async fn a_second_placing_call_behind_one_that_placed_is_not_listed_and_is_not_put_out() {
     use tokio::sync::oneshot;
@@ -381,12 +299,6 @@ async fn a_second_placing_call_behind_one_that_placed_is_not_listed_and_is_not_p
     placed_at_its_turn(turning, &registry, &policies).await;
 }
 
-/// A request that came to work no later ask takes back is put out no more.
-/// The work calls [`committed`] as a tool loop does ahead of its first tool.
-/// The arrival finds the load limit full and nobody to put out: it
-/// takes a ticket and waits, nothing wakes the watch, and the engine's page
-/// counts no request put out. The work then answers its own head, and the
-/// arrival is placed once the placement ends.
 #[tokio::test(start_paused = true)]
 async fn a_request_that_committed_is_put_out_no_more() {
     use tokio::sync::oneshot;
@@ -416,13 +328,8 @@ async fn a_request_that_committed_is_put_out_no_more() {
     placed_at_its_turn(turning, &registry, &policies).await;
 }
 
-/// A request that an arrival put out ahead of such work runs none of it.
-/// The victim's work places its request and waits for its worker. The
-/// arrival puts the request out, and the worker's answer comes ahead of the
-/// watch's next poll, as a tool loop's first model call may. The work lets
-/// its placement go and asks before its next act ([`committed`]): it reads
-/// that it was put out, and runs no tool. The watch answers the 503 of the
-/// code `policy_preempted`, and the arrival is placed at its turn.
+/// A tool loop's first model call may finish before the watch polls again.
+/// Even after dropping the placement, the loop must check `committed` before its first tool.
 #[tokio::test(start_paused = true)]
 async fn a_request_put_out_ahead_of_its_tools_runs_none() {
     use tokio::sync::oneshot;
@@ -453,12 +360,7 @@ async fn a_request_put_out_ahead_of_its_tools_runs_none() {
     placed_at_its_turn(turning, &registry, &policies).await;
 }
 
-/// A route that says so ahead of its first placing call is never listed,
-/// as a background response is: its work runs on behind its answer. The
-/// work says it ([`committed`]) and then places its request. The arrival
-/// finds nobody to put out: it takes a ticket and waits, and the engine's
-/// page counts no request put out. The arrival is placed once the
-/// placement ends.
+/// A background response commits before placement because its work outlives the response.
 #[tokio::test(start_paused = true)]
 async fn a_route_that_committed_ahead_of_its_placing_call_is_not_listed() {
     use tokio::sync::oneshot;
@@ -488,15 +390,12 @@ async fn a_route_that_committed_ahead_of_its_placing_call_is_not_listed() {
     placed_at_its_turn(turning, &registry, &policies).await;
 }
 
-/// The head of an answer with no body, under `status`.
 fn head(status: StatusCode) -> Response {
     let mut head = Response::new(Body::empty());
     *head.status_mut() = status;
     head
 }
 
-/// Whether a route's work under the watch of `policies` finds the cell
-/// that a placing call leaves its wait in.
 async fn lends_a_cell(policies: &PolicyRegistry) -> bool {
     let work = async {
         let lent = PUT_OUT.try_with(|_| ()).is_ok();
@@ -509,10 +408,6 @@ async fn lends_a_cell(policies: &PolicyRegistry) -> bool {
     watched(policies, work).await.status() == StatusCode::OK
 }
 
-/// A watch lends its cell under a spec that gives a band the right, and
-/// under no other. Under the cases' spec with the right the work finds the
-/// cell. Under the same spec without the word it finds none, and so does
-/// the work of a gateway that started no engine: each runs alone.
 #[tokio::test]
 async fn a_watch_lends_its_cell_under_a_spec_with_the_right_alone() {
     let (_registry, policies) = with_the_right();
@@ -523,12 +418,6 @@ async fn a_watch_lends_its_cell_under_a_spec_with_the_right_alone() {
     assert!(!lends_a_cell(&policies).await, "no engine, no cell");
 }
 
-/// A request placed outside a watch is never put out: nobody would hear
-/// it. The spec gives the band -100 the right, and a request of a lower
-/// band takes the worker's one send with no watch about it. The arrival
-/// takes a ticket and waits on: the placed request keeps its send, and the
-/// engine's page counts no request put out. The arrival is placed once
-/// that request ends.
 #[tokio::test(start_paused = true)]
 async fn a_request_placed_outside_a_watch_is_not_put_out() {
     let (registry, policies) = with_the_right();
@@ -544,9 +433,7 @@ async fn a_request_placed_outside_a_watch_is_not_put_out() {
     placed_at_its_turn(turning, &registry, &policies).await;
 }
 
-/// The frames that a case's worker sends, and the answer's head over
-/// them: a 200 whose body reads those frames and keeps `placed`, as a
-/// route's stream keeps its placement until it ends.
+/// The response defaults to 200. Its body captures `placed` for the stream's lifetime.
 fn stream_over(placed: Placed) -> (mpsc::Sender<Result<Bytes, Infallible>>, Response) {
     let (worker, frames) = mpsc::channel(1);
     let frames = ReceiverStream::new(frames).map(move |frame| {
@@ -556,14 +443,6 @@ fn stream_over(placed: Placed) -> (mpsc::Sender<Result<Bytes, Infallible>>, Resp
     (worker, Response::new(Body::from_stream(frames)))
 }
 
-/// A stream that an arrival puts out behind its head ends with no frame,
-/// and its worker need send nothing for that. The victim's work places
-/// its request and answers a 200 head over a body whose first frame never
-/// comes: no keep-alive is handed. The watch leaves the request's wait to
-/// the edge's body wrapper. The arrival puts the request out and takes a
-/// ticket. The put-out's own wake wakes the body: nothing else polls it.
-/// The body then ends with no frame, the head stays 200, and the arrival
-/// is placed at its turn.
 #[tokio::test(start_paused = true)]
 async fn a_stream_put_out_behind_its_head_ends_with_no_frame() {
     let (registry, policies) = with_the_right();
@@ -598,12 +477,6 @@ async fn a_stream_put_out_behind_its_head_ends_with_no_frame() {
     placed_at_its_turn(turning, &registry, &policies).await;
 }
 
-/// A stream that an arrival puts out sends no frame, also where its
-/// worker's first frame stands ready. The victim's work answers a 200 head
-/// over a body, and nobody reads the body yet. The arrival puts the request
-/// out and takes a ticket. The worker's first frame then comes, and the
-/// body's first read finds it: the frame is not sent, the body ends with no
-/// frame, and the arrival is placed at its turn.
 #[tokio::test(start_paused = true)]
 async fn a_stream_put_out_ahead_of_a_ready_first_frame_sends_no_frame() {
     let (registry, policies) = under_always();
@@ -626,11 +499,6 @@ async fn a_stream_put_out_ahead_of_a_ready_first_frame_sends_no_frame() {
     placed_at_its_turn(turning, &registry, &policies).await;
 }
 
-/// A stream whose first frame went is not put out. The victim's work
-/// answers a 200 head over a body, and the body's first frame goes out.
-/// The arrival then finds nobody to put out: it takes a ticket and waits,
-/// the stream's next frame goes out too, and the engine's page counts no
-/// request put out. The arrival is placed once the stream ends.
 #[tokio::test(start_paused = true)]
 async fn a_stream_whose_first_frame_went_is_not_put_out() {
     let (registry, policies) = under_always();
@@ -652,7 +520,6 @@ async fn a_stream_whose_first_frame_went_is_not_put_out() {
         .expect("the body reads");
     let read = body.frame().await.expect("a frame").expect("no error");
     assert_eq!(read.into_data().ok(), Some(first));
-    // The first frame is out: the arrival finds nobody to put out.
     let mut turning = arrival(&registry, &policies);
     tokio::time::sleep(Duration::from_secs(1)).await;
     let waits = futures::poll!(&mut turning).is_pending();

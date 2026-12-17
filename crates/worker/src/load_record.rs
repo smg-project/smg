@@ -66,6 +66,7 @@ impl From<&common::EngineLoad> for SchedulerLoadSnapshot {
         let signed = |value: u32| i32::try_from(value).unwrap_or(i32::MAX);
         let disagg = record.disaggregation.as_ref();
         Self {
+            is_placeholder: record.dp_rank_count == Some(0),
             active_token_usage: record.active_token_usage,
             num_resident_tokens: record
                 .num_resident_tokens
@@ -83,6 +84,8 @@ impl From<&common::EngineLoad> for SchedulerLoadSnapshot {
             token_usage: record.token_usage,
             gen_throughput: record.gen_throughput,
             prefill_throughput: record.prefill_throughput,
+            estimated_running_prefill_tokens: record.estimated_running_prefill_tokens,
+            estimated_prefill_token_rate: record.estimated_prefill_token_rate,
             cache_hit_rate: record.cache_hit_rate.unwrap_or(0.0),
             utilization: record.token_usage,
             max_running_requests: signed(record.max_running_requests),
@@ -172,6 +175,11 @@ impl LoadRecord for common::EngineLoad {
     #[inline]
     fn prefill_pending(&self) -> Option<u64> {
         self.prefill_pending_tokens.map(u64::from)
+    }
+
+    #[inline]
+    fn dp_rank_count(&self) -> Option<u32> {
+        self.dp_rank_count
     }
 }
 

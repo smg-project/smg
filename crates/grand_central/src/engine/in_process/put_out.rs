@@ -36,9 +36,11 @@
 #[cfg(feature = "controller")]
 use std::task::{Wake, Waker};
 use std::{
+    any::Any,
     cell::{Cell, RefCell},
     fmt,
     future::poll_fn,
+    ptr,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -48,6 +50,7 @@ use std::{
 
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
+use smg_worker::identity::basic::GuardKept;
 
 #[cfg(feature = "controller")]
 use super::Loaded;
@@ -70,10 +73,11 @@ use crate::{
         decision::{ShedReason, Target, ADMISSION_PREEMPTED},
         decision_engine::{DecideOutcome, HeldDecision},
         framework::admission::{
-            put_out::{Carried, List, Listed},
-            Admitted, LoadLimits, Part,
+            put_out::{Carried, Handoff, List, Listed},
+            suppress_in_flight_decrement, Admitted, LoadLimits, Part,
         },
         lease_events,
+        view::WorkerId,
     },
     tracking::{
         lease::{Said, Side, TransportClass},
@@ -244,6 +248,38 @@ impl Listings {
             self.kept.fetch_sub(1, Ordering::Relaxed);
         }
         taken
+    }
+
+    /// Marks the listing of `lease`, where one stands, as dispatched on `side`
+    /// ahead of recording its dispatch credit.
+    pub(super) fn mark_sent(&self, lease: u64, side: Side) {
+        if self.kept.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let Some(shard) = self.of(lease) else {
+            return;
+        };
+        if let Some(listing) = shard.lock().get(&lease) {
+            listing.listed.mark_sent(side);
+        }
+    }
+
+    /// Records a live `WorkerLoadGuard` on the listed single request of
+    /// `lease` when its room reads `sent.in_flight`, returning the listing and
+    /// room so the guard can decrement the count ahead of load release and
+    /// restate or hand off on drop.
+    pub(super) fn guard_added(&self, lease: u64) -> Option<(Arc<LoadLimits>, Arc<Listed>)> {
+        if self.kept.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        let shard = self.of(lease)?;
+        let shard = shard.lock();
+        let listing = shard.get(&lease)?;
+        if !listing.room.reads_in_flight() {
+            return None;
+        }
+        listing.listed.guard_added();
+        Some((Arc::clone(&listing.room), Arc::clone(&listing.listed)))
     }
 
     /// The listing of `lease`, where one stands, was sent on `side`: `tokens` states the
@@ -491,12 +527,17 @@ impl Loaded<'_, '_> {
                 // The request's own workers are restated first: their loads
                 // then read its ended sends no more.
                 let now = Instant::now();
-                admitted.restated_of(&went(), &self.object.clock, now);
+                let reopened = admitted.restated_of(&went(), &self.object.clock, now);
                 let order = (list.model(), listed.pools());
-                if !tickets.handed(&room, order, self.document, now) {
+                let (taken, deferred) = tickets.handed(&room, order, self.document, now);
+                if !taken {
                     // No ticket took the room in this call: the upkeep
                     // hands it on.
                     list.owe();
+                }
+                tickets.seek_deferred(deferred, now);
+                if reopened {
+                    tickets.reported(self.document, now);
                 }
             }
         }
@@ -1003,25 +1044,247 @@ impl InProcess {
             return false;
         };
         let listed = &listing.listed;
-        let hands = if listing.owes {
-            list.take_owed()
-        } else {
-            list.ended(listed)
+        if listing.owes {
+            // Pair's second side end: re-offer only if the owed turn still stands.
+            return self.hand_evicted_room(&listing.room, listed, went, true);
+        }
+        if !list.ended(listed) {
+            return false;
+        }
+        self.hand_evicted_room(&listing.room, listed, went, listed.live_guards() == 0)
+    }
+
+    /// Hands an evicted listing's room at most once across its placement end
+    /// and any live `WorkerLoadGuard` drops.
+    ///
+    /// When `owe_if_unhanded` is `false` (another guard of this listing is
+    /// still live), restates the worker and wakes a waiting ticket if the room
+    /// already fits without recording an owed turn prematurely. When
+    /// `owe_if_unhanded` is `true`, records at most one owed turn on `room`'s
+    /// list if no ticket takes the room and `room` is still in force.
+    fn hand_evicted_room(
+        &self,
+        room: &Arc<LoadLimits>,
+        listed: &Listed,
+        went: Option<&Target>,
+        owe_if_unhanded: bool,
+    ) -> bool {
+        let Some(list) = room.put_out_list() else {
+            return false;
         };
-        if !hands {
-            return false;
-        }
-        let order = (list.model(), listed.pools());
         let (rooms, now) = (self.in_force(), Instant::now());
-        // The worker's stated load includes the send until it is restated.
-        if let (Some(went), Some(admitted)) = (went, rooms.spec.engine().admitted()) {
-            admitted.restated_of(went, &self.clock, now);
+        // Every guard drop and end restates the worker, whatever became of
+        // the room's one turn: the worker's stated load includes the send
+        // until it is restated, and a later drop may reopen another order, or
+        // another admission sharing the worker, after the turn was handed. A
+        // restate that reopens the worker for waiting tickets wakes them
+        // behind the handoff, outside the handoff's lock.
+        let reopened = match (went, rooms.spec.engine().admitted()) {
+            (Some(went), Some(admitted)) => admitted.restated_of(went, &self.clock, now),
+            _ => false,
+        };
+        let (owes, deferred) = {
+            let mut state = listed.lock_handoff();
+            'hand: {
+                match *state {
+                    Handoff::Done => break 'hand (false, None),
+                    Handoff::Owed => {
+                        // Upkeep or another path may already have consumed or
+                        // forgiven the owed turn. Only re-offer if the owed turn
+                        // still stands.
+                        if !list.take_owed() {
+                            *state = Handoff::Done;
+                            break 'hand (false, None);
+                        }
+                    }
+                    Handoff::Pending => {}
+                }
+                let order = (list.model(), listed.pools());
+                let Some(current) = Rooms::room(&*rooms, room.name(), order.0, order.1) else {
+                    *state = Handoff::Done;
+                    break 'hand (false, None);
+                };
+                let same_room = current.number() == room.number();
+                let (taken, deferred) = self.tickets.handed(&current, order, &*rooms, now);
+                if taken {
+                    *state = Handoff::Done;
+                    break 'hand (false, deferred);
+                }
+                if !owe_if_unhanded || !same_room {
+                    // Either another guard still holds part of the room, or a
+                    // reload replaced `room` (do not record debt on the dead
+                    // room's list, and allow any remaining guard drop to retry
+                    // against the current room).
+                    *state = Handoff::Pending;
+                    break 'hand (false, deferred);
+                }
+                list.owe();
+                *state = Handoff::Owed;
+                (true, deferred)
+            }
+        };
+        // Run any deferred eviction only after releasing `listed.lock_handoff()`
+        // so a victim's synchronous waker dropping another guard of this batch
+        // cannot deadlock on the same handoff mutex.
+        self.tickets.seek_deferred(deferred, now);
+        if reopened {
+            self.tickets.reported(&*rooms, now);
         }
-        if self.tickets.handed(&listing.room, order, &*rooms, now) {
-            return false;
+        owes
+    }
+}
+
+/// What a guard the engine keeps on a worker's load tells it as the guard
+/// goes. The guard knows this and not the engine.
+pub(crate) trait LoadReleased: Sync {
+    /// An unlisted guard of `(worker, rank)` dropped.
+    fn in_flight_dropped(&'static self, worker: WorkerId, rank: u16);
+
+    /// A listed `sent.in_flight` guard of `went` dropped, on `listed` of
+    /// `room`. An evicted listing hands its room. Otherwise the worker is
+    /// restated so `Restated` stays in sync with `Listed::live_guards` for
+    /// subsequent preemption lookahead, and waiting tickets wake if this drop
+    /// reopened the worker.
+    fn listed_guard_dropped(&self, room: &Arc<LoadLimits>, listed: &Listed, went: &Target);
+
+    /// The id of the engine's `sent.in_flight` wake, held off while a listed
+    /// guard's load falls.
+    fn in_flight_wake_id(&self) -> usize;
+}
+
+impl LoadReleased for InProcess {
+    fn in_flight_dropped(&'static self, worker: WorkerId, rank: u16) {
+        Self::in_flight_guard_dropped(self, worker, rank);
+    }
+
+    fn listed_guard_dropped(&self, room: &Arc<LoadLimits>, listed: &Listed, went: &Target) {
+        if listed.was_put_out() {
+            self.hand_evicted_room(room, listed, Some(went), listed.live_guards() == 0);
+            return;
         }
-        list.owe();
-        true
+        let (rooms, now) = (self.in_force(), Instant::now());
+        if let Some(admitted) = rooms.spec.engine().admitted() {
+            if admitted.restated_of(went, &self.clock, now) {
+                self.tickets.reported(&*rooms, now);
+            }
+        }
+    }
+
+    fn in_flight_wake_id(&self) -> usize {
+        Self::in_flight_wake_id(self)
+    }
+}
+
+/// Drop-side release hook for an unlisted `WorkerLoadGuard` whose lifetime is
+/// tracked independently of its placement's end (standalone `Placement::guard`
+/// / `Placement::guard_ahead` guards, unpaired `Placed::ahead` guards, and
+/// extra guards 2..N on an unlisted placement): rejudges the worker's live
+/// `sent.in_flight` members and wakes owed tickets behind
+/// `worker.decrement_load()`. Where the placement's end also runs, the second
+/// rejudge is an idempotent no-op.
+pub(crate) struct InFlightDrop {
+    door: &'static dyn LoadReleased,
+    worker: WorkerId,
+    rank: u16,
+}
+
+impl InFlightDrop {
+    pub(crate) fn new(door: &'static dyn LoadReleased, worker: WorkerId, rank: u16) -> Self {
+        Self { door, worker, rank }
+    }
+
+    pub(crate) fn matches(&self, door: &dyn LoadReleased, worker: WorkerId, rank: u16) -> bool {
+        ptr::addr_eq(self.door, door) && self.worker == worker && self.rank == rank
+    }
+}
+
+impl GuardKept for InFlightDrop {
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+}
+
+impl Drop for InFlightDrop {
+    fn drop(&mut self) {
+        self.door.in_flight_dropped(self.worker, self.rank);
+    }
+}
+
+/// Handle kept on every `WorkerLoadGuard` of a listed preemptible single
+/// request under `sent.in_flight` so `Listed::live_guards` decrements ahead of
+/// `worker.decrement_load()` and dropping an evicted request restates the
+/// worker and hands its room once to the current in-force room.
+pub(crate) struct GuardHold {
+    door: &'static dyn LoadReleased,
+    room: Arc<LoadLimits>,
+    listed: Arc<Listed>,
+    target: Target,
+    lease: u64,
+    released: bool,
+}
+
+impl GuardHold {
+    pub(super) fn new(
+        door: &'static dyn LoadReleased,
+        room: Arc<LoadLimits>,
+        listed: Arc<Listed>,
+        worker: WorkerId,
+        dp_rank: u16,
+        lease: u64,
+    ) -> Self {
+        Self {
+            door,
+            room,
+            listed,
+            target: Target {
+                id: worker,
+                dp_rank,
+                ..Target::default()
+            },
+            lease,
+            released: false,
+        }
+    }
+
+    /// The lease id this guard hold tracks.
+    pub(crate) const fn lease(&self) -> u64 {
+        self.lease
+    }
+
+    /// Decrements `Listed::live_guards` immediately before `WorkerLoadGuard`
+    /// decrements `worker.load()`, preserving `live_guards <= worker.load()`.
+    pub(crate) fn before_release(&mut self) {
+        if !self.released {
+            self.released = true;
+            self.listed.guard_removed();
+        }
+    }
+}
+
+impl GuardKept for GuardHold {
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+
+    fn before_release(&mut self) {
+        Self::before_release(self);
+    }
+
+    fn release_with(&mut self, decrement: &mut dyn FnMut()) {
+        self.before_release();
+        // Suppress `WorkerRuntime`'s load-decrement observer for this engine
+        // while `worker.decrement_load()` runs so `GuardHold::drop` executes
+        // eviction handoff or restate cleanly without double-handing a slot.
+        let _suppress = suppress_in_flight_decrement(self.door.in_flight_wake_id());
+        decrement();
+    }
+}
+
+impl Drop for GuardHold {
+    fn drop(&mut self) {
+        self.before_release();
+        self.door
+            .listed_guard_dropped(&self.room, &self.listed, &self.target);
     }
 }
 

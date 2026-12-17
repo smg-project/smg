@@ -755,8 +755,8 @@ impl BoundPlugin for PluginBinding {
 
     /// The picker's answer over the survivors: `scores[i]` belongs to
     /// `kept[i]`; the guest sees one score per candidate, `-1.0` on a row
-    /// the filters dropped, and names a surviving position or declines (a
-    /// `none` is the pick's decline).
+    /// the filters dropped and at least zero on a kept one, and names a
+    /// surviving position or declines (a `none` is the pick's decline).
     fn pick(
         &self,
         facts: &RequestFacts<'_>,
@@ -774,7 +774,7 @@ impl BoundPlugin for PluginBinding {
         scores_in.resize(count as usize, -1.0);
         for (&i, &s) in kept.iter().zip(scores) {
             if let Some(slot) = scores_in.get_mut(i as usize) {
-                *slot = s;
+                *slot = s.max(0.0);
             }
         }
         let asked = self.ask(&mut open, |inst, resource| {

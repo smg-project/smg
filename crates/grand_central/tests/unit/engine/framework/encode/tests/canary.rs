@@ -1,13 +1,9 @@
-//! The cases of an encode request under an `epd` binding whose canary names
-//! a profile for the encode side: which profile the pass runs the items
-//! under, what the canary is asked by, and what the engine says a decision
-//! of the binding reads.
+//! An `epd` canary can replace just the encode profile. Its choice must agree with the pair's.
 
 use super::{by_request::place_of, *};
 use crate::{engine::view::Header, stages::StageRegistry};
 
-/// A hard filter of a host's own. It refuses the first encoder of a bed,
-/// and it says that it reads the request's text.
+/// This hard filter declares a text requirement even though it checks only the encoder ID.
 #[derive(Debug)]
 pub(super) struct RefusesFirst;
 
@@ -28,10 +24,7 @@ impl framework::Filter for RefusesFirst {
     }
 }
 
-/// The document of [`engine`] whose binding names a canary for the encode
-/// side alone: `next-encode`, a copy of the binding's own encode profile,
-/// with [`RefusesFirst`] where `refuses` is set. The canary decides the
-/// requests `by` names, and its header stands first in the view's list.
+/// `by` selects requests for `next-encode`. Header index 0 must match `CARRIED`.
 fn canaried(by: &str, refuses: bool) -> PolicySpec {
     let mut spec = document();
     let mut next = spec.profiles["encode"].clone();
@@ -46,8 +39,7 @@ fn canaried(by: &str, refuses: bool) -> PolicySpec {
     spec
 }
 
-/// The engine of `spec` in a host that hands a later decode its pair's
-/// first decision, over a catalog that holds [`RefusesFirst`].
+/// The host passes the pair's first decision to a later decode.
 fn built(spec: &PolicySpec) -> Engine {
     let mut catalog = StageRegistry::builtin().following_first_decisions();
     let added = catalog.filter("refuses-first", || Box::new(RefusesFirst));
@@ -62,8 +54,7 @@ pub(super) const CARRIED: [Header<'static>; 1] = [Header {
     value: "on",
 }];
 
-/// What a pick shows of the canary: whether its pair says that the canary
-/// took it, and the row of its one item's encoder.
+/// Whether the pair took the canary and which encoder got the single item.
 fn shown(decision: &Decision, placed: &EncodePlaced) -> (bool, u32) {
     let pick = decision.pick().expect("a pair");
     let pair = pick.targets.first().and_then(|target| target.pair);
@@ -74,9 +65,7 @@ fn shown(decision: &Decision, placed: &EncodePlaced) -> (bool, u32) {
     (taken, encoder.position)
 }
 
-/// A bed of two encoders of one class. The first holds no request and the
-/// second three: the binding's own encode profile takes the first, and
-/// the canary's, which refuses the first, the second.
+/// Refusing the idle encoder makes the canary's choice visible in the pick.
 fn two_encoders() -> Bed {
     let mut bed = Bed::new();
     bed.encoders = vec![row(0, Role::Encode, 0, 0), row(1, Role::Encode, 0, 3)];
@@ -84,14 +73,7 @@ fn two_encoders() -> Bed {
     bed
 }
 
-/// A canary is asked of the request's own facts, the ones its pair's
-/// decision asks it by: the request's key where it carries one, and its
-/// seed where it carries none. An item's own key, and the seed its run
-/// draws by, are the encode side's: they name no side of the canary. So
-/// over requests of one item, each request's item is placed by the
-/// canary's encode profile exactly where its pair says that the canary
-/// took it. About half of the seeds fall to a share of fifty, and about
-/// half of the keys.
+/// The share uses the request key or, if absent, its seed. Item keys and seeds play no part.
 #[test]
 fn an_item_is_its_canarys_where_its_pair_is_by_the_requests_own_facts() {
     let engine = built(&canaried(r#""percent":50"#, true));
@@ -117,13 +99,7 @@ fn an_item_is_its_canarys_where_its_pair_is_by_the_requests_own_facts() {
     }
 }
 
-/// The pass reads the encode profile ahead of the pair: a prefill whose
-/// class holds no open encoder is no candidate of the pair. So a class
-/// opens by the profile that decides the request's items. Here the
-/// canary's encode profile refuses the one encoder of the first class. A
-/// request the canary takes pairs under the prefill of the second class,
-/// though the first holds fewer requests, and its item goes to the second
-/// class's encoder. A request the canary leaves takes the first of each.
+/// With items, the selected encode profile must open a prefill's class before it can pair.
 #[test]
 fn a_class_opens_by_the_encode_profile_that_decides() {
     let engine = built(&canaried(r#""header":{"name":"x-canary"}"#, true));
@@ -141,10 +117,6 @@ fn a_class_opens_by_the_encode_profile_that_decides() {
     }
 }
 
-/// A shed of the encode side is made under the profile that decides the
-/// request's items, and its trace names that profile: the canary's encode
-/// profile for a request the canary takes, and the binding's own for
-/// every other. Here no encoder is ready.
 #[test]
 fn a_shed_of_the_encode_side_names_the_profile_that_decides() {
     let spec = canaried(r#""header":{"name":"x-canary"}"#, false);
@@ -162,11 +134,7 @@ fn a_shed_of_the_encode_side_names_the_profile_that_decides() {
     }
 }
 
-/// What the engine says an encode decision of the binding reads holds the
-/// canary's encode profile: that profile's needs, in the decision's reads,
-/// in the encode phase's needs and in the model's encode row, and its word
-/// of a stage that may refuse by a late report. A copy of the binding's
-/// own encode profile adds nothing to them.
+/// Copying the base encode profile adds no new requirements to the decision, phase or model row.
 #[test]
 fn an_encode_decision_reads_its_canarys_encode_profile() {
     let reads = |refuses: bool| {

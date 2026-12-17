@@ -1,23 +1,15 @@
-//! The recorder of the classic least-load outcomes by the policy's tally of
-//! sends: what the policy weighs of the requests it sent a worker since that
-//! worker's last report. Each row is a pool of workers, the reports the
-//! policy has of them, one request size and the worker the policy picked for
-//! each request. Two rows give one worker more sends since its last report
-//! than the tally keeps one by one. The Grand Central crate replays the rows
-//! through its own decision (`crates/grand_central/tests/classic_rows.rs`).
+//! Record how least load weighs sends since each worker's last report for Grand Central
+//! replay (`crates/grand_central/tests/classic_rows.rs`). In two rows one worker gets
+//! more sends since its last sample than the tally tracks individually. Picks must agree
+//! across 20 fresh policies per row.
 //!
-//! A child of the power-of-two recorder: a row's workers and reports have
-//! that recorder's forms, and that recorder's test filter runs this one too.
-//! To record this sheet alone:
+//! The power-of-two recorder's test filter also runs this module, which shares its worker
+//! and report formats. The following command records just this sheet.
 //!
 //! ```text
 //! CLASSIC_ROWS_OUT=<dir> CLASSIC_ROWS_COMMIT=<commit> \
 //!   cargo test -p smg --lib classic_rows::classic_least_load_rows -- --ignored --nocapture
 //! ```
-//!
-//! Every row is a sequence row: it is recorded twenty times from a fresh
-//! policy and must come out the same each time. So a recording made now is
-//! the checked-in sheet byte for byte, and a case here holds it to that.
 
 use std::{fs, path::PathBuf, sync::Arc, time::Instant};
 
@@ -30,14 +22,11 @@ use crate::policies::{
     test_support::make_worker, LeastLoadPolicy, LoadBalancingPolicy, SelectWorkerInfo,
 };
 
-/// One step of a row.
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Step {
-    /// So many decisions, one behind another.
     Picks(u32),
-    /// A new report of every worker (`None`: no report of it), sampled
-    /// after the picks before it.
+    /// One sample per worker after preceding picks. `None` means no report for that worker.
     Report(Vec<Option<Report>>),
 }
 
@@ -45,15 +34,11 @@ enum Step {
 struct Row {
     name: &'static str,
     workers: Vec<WorkerState>,
-    /// The size of each request.
     prompt_tokens: u32,
-    /// Whether a picked request is still on its worker at the next pick.
-    /// Where it is not, it ended before that pick: the router holds no more
-    /// requests on a worker than at the row's start, and of what the policy
-    /// scores by, its tally alone still counts the send.
+    /// When false, each request ends before the next pick. In-flight counts return to
+    /// their initial values and only the policy's tally still counts the send.
     held: bool,
     steps: Vec<Step>,
-    /// The worker each pick chose, in order: a sequence.
     outcome: Outcome,
 }
 
@@ -64,15 +49,13 @@ struct Sheet {
     rows: Vec<Row>,
 }
 
-/// Waits until the clock has moved past the instant of the call. A report
-/// published before the call is then sampled strictly before every later
-/// dispatch, so it reflects none of them on a clock of any grain.
+/// Publish before calling. The monotonic sample time includes preceding dispatches.
+/// Wait for the clock to advance so it excludes later dispatches even on coarse clocks.
 fn past_this_instant() {
     let at = Instant::now();
     while Instant::now() <= at {}
 }
 
-/// A fresh policy over a fresh pool in the row's starting state.
 struct Bed {
     policy: LeastLoadPolicy,
     feed: TestFeed,
@@ -106,8 +89,6 @@ impl Bed {
         }
     }
 
-    /// One decision and its dispatch: the picked worker holds one more
-    /// request, which ends here where the row's requests are not held.
     fn pick(&self, prompt: &[u32], held: bool) -> usize {
         let info = SelectWorkerInfo {
             tokens: Some(prompt),
@@ -126,8 +107,7 @@ impl Bed {
 }
 
 fn sequence(workers: &[WorkerState], prompt_tokens: u32, held: bool, steps: &[Step]) -> Vec<usize> {
-    // The policy credits a request of no tokens at none, and the crate's
-    // tally reads a size of zero as a size nobody stated: no row holds one.
+    // Exclude zero tokens. The policy credits zero but Grand Central treats zero as unstated.
     assert!(prompt_tokens > 0, "a row's requests have a size");
     let prompt = vec![0u32; prompt_tokens as usize];
     let run = || {
@@ -138,8 +118,6 @@ fn sequence(workers: &[WorkerState], prompt_tokens: u32, held: bool, steps: &[St
                 Step::Picks(n) => picked.extend((0..*n).map(|_| bed.pick(&prompt, held))),
                 Step::Report(reports) => {
                     assert_eq!(reports.len(), workers.len(), "a report of every worker");
-                    // Sampled now, on a monotonic clock: at or after every
-                    // dispatch before it, so it reflects them all.
                     bed.feed.publish(&loads_of(reports.iter().copied()));
                     past_this_instant();
                 }
@@ -172,9 +150,7 @@ fn row(
     }
 }
 
-/// The parent's queueing worker, which runs one request and drains 100
-/// tokens a second with a tenth of its KV cache in use, with its report
-/// changed by `change`.
+/// Before `change`, the worker runs one request, drains 100 tokens/s and uses 10% of KV cache.
 fn queueing_but(waiting_tokens: u32, change: impl FnOnce(&mut Report)) -> WorkerState {
     let mut worker = queueing(1, waiting_tokens);
     if let Some(report) = worker.report.as_mut() {
@@ -189,19 +165,14 @@ fn again(workers: &[WorkerState]) -> Step {
 }
 
 fn rows() -> Vec<Row> {
-    // `SIZE` is a request's tokens. A queue of `NEAR` weighs as much as 20
-    // and a half such requests, and one of `PAST` as much as 8,200 and a
-    // half. No two workers of a row ever weigh alike, so no row draws.
+    // Half-request offsets keep weights unequal so picks do not depend on draws.
     const SIZE: u32 = 16;
     const NEAR: u32 = 20 * SIZE + SIZE / 2;
     const PAST: u32 = 8_200 * SIZE + SIZE / 2;
-    // Two workers that each run one request: the first with no queue, the
-    // second with one.
     let beside = |queue: u32| vec![queueing(1, 0), queueing(1, queue)];
     let pair = || beside(NEAR);
     let far = || beside(PAST);
-    // What a worker of the pair reports once its sends stand in its queue:
-    // of the pair's first 30 the first worker took 25 and the second 5.
+    // For the queued report, the first worker took 25 of the pair's first 30 sends and the other 5.
     let queued = |sends: u32, before: u32| {
         queueing_but(before + sends * SIZE, |report| report.queued = sends).report
     };
@@ -261,9 +232,8 @@ fn rows() -> Vec<Row> {
             true,
             vec![Step::Picks(24)],
         ),
-        // The second worker drains twice as fast, so its work weighs half.
-        // Its queue holds a running request's price more, which evens its
-        // own running request, and `NEAR` beyond that.
+        // At twice the drain rate, work weighs half. An extra running request's price in
+        // the queue offsets the difference in running work, leaving `NEAR` beyond it.
         row(
             "a-worker-that-drains-twice-as-fast-weighs-its-work-at-half",
             vec![
@@ -291,9 +261,7 @@ fn rows() -> Vec<Row> {
     ]
 }
 
-/// The sheet's text: the pretty form every recorder writes, with each
-/// row's picks on one line. The pretty form gives a pick a line, and a row
-/// past the bound holds thousands.
+/// Keep each sequence on one line because rows beyond the tally limit have thousands of picks.
 fn text_of(sheet: &Sheet) -> String {
     let pretty = serde_json::to_string_pretty(sheet).expect("the sheet serializes");
     let mut text = String::with_capacity(pretty.len());
@@ -324,7 +292,6 @@ fn text_of(sheet: &Sheet) -> String {
     text
 }
 
-/// The sheet as the policy picks its rows now, under the name of `commit`.
 fn sheet_under(commit: String) -> (usize, String) {
     let sheet = Sheet {
         recorded_from: commit,
@@ -334,10 +301,7 @@ fn sheet_under(commit: String) -> (usize, String) {
     (sheet.rows.len(), text_of(&sheet))
 }
 
-/// The sheet the Grand Central crate replays is the one this recorder
-/// writes: recorded now under the sheet's own commit, it is the file's text
-/// byte for byte. A change of the policy's pick in a row, or of how a row
-/// is recorded, turns this red until the sheet is recorded again.
+/// Use the sheet's own commit so byte equality tests both picks and recording format.
 #[test]
 fn the_recorder_writes_the_sheet_the_crate_replays() {
     let kept = fs::read_to_string(concat!(

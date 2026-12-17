@@ -1,22 +1,17 @@
-//! These cases cover four warnings at the start of a document, for a
-//! hash ring that no request of its binding can key
-//! ([`InForce::warn_of_keyless_rings`]), for an estimate of a request's
-//! uncached tokens that its view reads at 256 block hashes or fewer
-//! ([`InForce::warn_of_estimate_depth`]), for a pair's binding that
-//! stands behind a binding of the `single` plan
-//! ([`InForce::warn_of_pairs_behind_singles`]), and for the values of its
-//! priority table that no request can claim
-//! ([`InForce::warn_of_unclaimed_priorities`]). The engine says each where
-//! it takes the document, and a document that is checked and not taken
-//! says none. The rule of the second has its rows beside the load limit
-//! that reads the estimate. The warning for a queue's `preemptible` that
-//! no higher queue acts on is tested in `hold::tests::put_out`.
+//! The engine emits each applicable warning once when it takes a spec, including through
+//! the store. Validation alone is silent. Hosts that start no engine can explicitly call
+//! `InProcess::warn_of_start`.
+//! The ring warning lists binding positions, including rings used only by a pair side,
+//! shadow or canary. The depth warning requires a match or load limit that uses the
+//! uncached-token estimate and a depth of at most 256 block hashes. The load limit tests
+//! cover the boundary. See `hold::tests::put_out` for `preemptible` queues with no higher
+//! queue acting on them.
 
 use std::{collections::BTreeMap, fmt};
 
 use super::*;
 use crate::{
-    document::spec::{Bounds, CanarySpec, ConsistentHashParams, ScoreStage, ShadowSpec},
+    document::spec::{Bounds, CanarySpec, ConsistentHashParams, Match, ScoreStage, ShadowSpec},
     engine::{
         framework::admission::edges::tests::logged,
         in_process::policy_labels::{PolicyLabelHost, PolicyLabels},
@@ -25,9 +20,7 @@ use crate::{
     store::MemoryStore,
 };
 
-/// A document under the generation `number` that gets both warnings: its
-/// view names no source of a key for its ring, and its binding matches by a
-/// request's estimated uncached tokens under a view of the default depth.
+/// The keyless ring and the uncached-token match at default depth trigger both warnings.
 fn both(number: u64) -> PolicySpec {
     let mut document = PolicySpec::preset("consistent_hashing").expect("a built-in preset");
     document.generation = number;
@@ -39,14 +32,11 @@ fn both(number: u64) -> PolicySpec {
     document
 }
 
-/// The catalog of a host whose placing calls take a request's estimate:
-/// under it a binding may match by that estimate.
+/// Placing calls supply the estimate, so bindings may match on it.
 fn estimating() -> StageRegistry {
     StageRegistry::builtin().asking_by_placing_calls()
 }
 
-/// How many lines of `said` hold each warning: the ring's, then the
-/// estimate's.
 fn each_warned(said: &str) -> [usize; 2] {
     let lines = |words: &str| said.lines().filter(|line| line.contains(words)).count();
     [
@@ -55,21 +45,8 @@ fn each_warned(said: &str) -> [usize; 2] {
     ]
 }
 
-/// A document is warned of once at its start where a binding's requests have no
-/// source of a routing key and a profile it names scores by a
-/// `consistent-hash` stage with no `prefix_tokens`: no request of that
-/// binding carries a key, and the stage scores every worker 0 for a request
-/// with none. The warning names each such binding by its place. A document
-/// put in force is warned of as the first is, and so is one a store
-/// applies: a store's engine takes it by the same call.
-///
-/// The warning includes a pair's side and a ring named only by a shadow or canary.
-///
-/// Other documents get none. The presets name their sources as they
-/// stand, a pair of them too. A ring with `prefix_tokens` keys a request
-/// with no key by its prefix. And the ring on the encode side of an `epd`
-/// binding places an item by the item's content, whatever keys the
-/// request.
+/// A ring with neither a routing key source nor `prefix_tokens` scores every worker zero.
+/// An `epd` encoder keys by item content instead and gets no warning.
 #[test]
 fn a_ring_whose_requests_have_no_key_source_is_warned_of_at_its_start() {
     let warned = |said: &str| {
@@ -116,7 +93,6 @@ fn a_ring_whose_requests_have_no_key_source_is_warned_of_at_its_start() {
     sided.view.routing_key = None;
     assert_eq!(warned(&started(sided)), 1, "a pair's prefill side");
 
-    // A ring that a shadow or a canary alone names.
     let ringed = |mut document: PolicySpec| {
         let ring = preset("consistent_hashing").profiles.into_values().next();
         let ring = ring.expect("the preset's profile");
@@ -157,16 +133,11 @@ fn a_ring_whose_requests_have_no_key_source_is_warned_of_at_its_start() {
     assert_eq!(warned(&started(encode_side)), 0, "an encode side's ring");
 }
 
-/// The document of both warnings as a host checks it, under the generation
-/// `number`.
 fn checked(number: u64) -> AppliedSpec {
     let applied = AppliedSpec::validate_in(&both(number), &estimating(), &[]);
     applied.expect("the document validates")
 }
 
-/// A host's start says each warning of its document once. The document's
-/// check says none: the engine says both where it takes the checked
-/// document. A document put in force says each once the same way.
 #[test]
 fn a_start_says_each_warning_of_its_document_once() {
     let mut taken = None;
@@ -186,19 +157,13 @@ fn a_start_says_each_warning_of_its_document_once() {
     assert_eq!(each_warned(&said), [1, 1], "put in force: {said}");
 }
 
-/// The rows of `said` that hold one of the two warnings, each behind its
-/// clock.
 fn warning_rows(said: &str) -> Vec<&str> {
     let ours = said.lines().filter(|line| each_warned(line) != [0, 0]);
     ours.map(|line| line.split_once(" WARN ").map_or(line, |(_, row)| row))
         .collect()
 }
 
-/// The engine's own door says each warning for a host that checks a
-/// document and starts no engine, once where the document earns it
-/// ([`InProcess::warn_of_start`]). It reads a checked document as a start
-/// reads the one it takes: for each stock preset and for the documents of
-/// these cases, the door's rows are the start's, word for word.
+/// After stripping timestamps, the ring and estimate warnings must match startup verbatim.
 #[test]
 fn the_engines_door_says_of_a_checked_document_what_a_start_says() {
     let earned = checked(1);
@@ -224,11 +189,7 @@ fn the_engines_door_says_of_a_checked_document_what_a_start_says() {
     assert_eq!(rows, 3, "the keyless ring's row and the two of both");
 }
 
-/// A spec that a controller pushes says no warning at its pass. A
-/// controller pushes its standing spec at every session: the pass finds the
-/// document that the engine runs, nothing is put in force, and the log holds
-/// neither warning. The pass of a spec that differs says none either: the
-/// engine says each once where it takes that spec.
+/// The controller resends its current spec each session. Checking a push emits neither warning.
 #[cfg(feature = "follower")]
 #[test]
 fn a_pushed_spec_says_no_warning_at_its_pass() {
@@ -257,8 +218,6 @@ fn a_pushed_spec_says_no_warning_at_its_pass() {
     assert_eq!(each_warned(&said), [1, 1], "where it is taken: {said}");
 }
 
-/// A host of policy labels whose every build is the document of both
-/// warnings, under the number asked.
 struct Unchanged;
 
 impl PolicyLabelHost for Unchanged {
@@ -280,9 +239,6 @@ impl PolicyLabelHost for Unchanged {
     fn stale(&self, _: Option<PolicySpec>, _: &dyn fmt::Display) {}
 }
 
-/// A spec built for a worker's policy label that says what the standing
-/// one says is checked by its host and dropped: nothing is put in force,
-/// and the log holds neither warning.
 #[test]
 fn a_labels_spec_that_says_what_stands_says_no_warning() {
     let engine = InProcess::new(checked(1));
@@ -294,7 +250,7 @@ fn a_labels_spec_that_says_what_stands_says_no_warning() {
     assert_eq!(each_warned(&said), [0, 0], "a spec that stands: {said}");
 }
 
-/// The warning names each pair's binding with the first `single` one ahead that shares a model.
+/// The warning names the first earlier `single` that can decline a pair for a shared model.
 #[test]
 fn a_pairs_binding_behind_a_single_one_is_warned_of_at_its_start() {
     let warned = |said: &str| {
@@ -305,9 +261,6 @@ fn a_pairs_binding_behind_a_single_one_is_warned_of_at_its_start() {
         let checked = AppliedSpec::validate(document).expect("the document validates");
         logged(|| _ = InProcess::new(checked))
     };
-    // The binding of `sided`, a preset of several sides, for the models
-    // under `pd/`, and a binding of the `random` preset for `model`: the
-    // single one stands ahead of the other where `ahead` says so.
     let ordered = |mut sided: PolicySpec, model: &str, ahead: bool| {
         let one = PolicySpec::preset("random").expect("a built-in preset");
         sided.profiles.extend(one.profiles);
@@ -332,8 +285,6 @@ fn a_pairs_binding_behind_a_single_one_is_warned_of_at_its_start() {
     let said = started(&ordered(epd(), "pd/small", true));
     assert_eq!(warned(&said), 1, "an epd binding, one model shared: {said}");
 
-    // Each such binding is named with the first single binding ahead of
-    // it that shares a model with it.
     let mut two = ordered(pair(), "chat-*", true);
     let mut every = two.bindings[0].clone();
     "*".clone_into(&mut every.matcher.model);
@@ -352,43 +303,40 @@ fn a_pairs_binding_behind_a_single_one_is_warned_of_at_its_start() {
     assert_eq!(warned(&started(&pair())), 0, "a pair's binding alone");
 }
 
-/// A `single` binding that a binding ahead shields from the pairs behind is not named.
+const PAIR: bool = true;
+const SINGLE: bool = false;
+
+/// A `pd-pair` binding where `order` says `PAIR`, else a `single` one, each of its model.
+fn ordered(order: &[(bool, &str)]) -> PolicySpec {
+    let mut document = PolicySpec::pair_presets("round_robin", "round_robin").expect("two presets");
+    let one = PolicySpec::preset("random").expect("a built-in preset");
+    document.profiles.extend(one.profiles);
+    let pair = document.bindings.remove(0);
+    let single = one.bindings.into_iter().next().expect("its binding");
+    for &(sided, model) in order {
+        let mut binding = if sided { pair.clone() } else { single.clone() };
+        model.clone_into(&mut binding.matcher.model);
+        document.bindings.push(binding);
+    }
+    document
+}
+
+/// The one row the engine says at its start of the warning whose line holds `words`.
+fn row_of(document: &PolicySpec, words: &str) -> String {
+    let checked = AppliedSpec::validate(document).expect("the document validates");
+    let said = logged(|| _ = InProcess::new(checked));
+    let rows: Vec<&str> = said.lines().filter(|line| line.contains(words)).collect();
+    assert!(rows.len() <= 1, "one row at the most: {said}");
+    rows.concat()
+}
+
 #[test]
 fn a_single_binding_that_no_pair_reaches_first_is_not_warned_of() {
-    const PAIR: bool = true;
-    const SINGLE: bool = false;
-    // The warning's row of a document's start: empty where none is said.
-    let row = |document: &PolicySpec| {
-        let checked = AppliedSpec::validate(document).expect("the document validates");
-        let said = logged(|| _ = InProcess::new(checked));
-        let of_order = |line: &&str| line.contains("stands behind a binding of the single plan");
-        let rows: Vec<&str> = said.lines().filter(of_order).collect();
-        assert!(rows.len() <= 1, "one row at the most: {said}");
-        rows.concat()
-    };
-    // A document of bindings in the order given, each for the models it
-    // names: a pair's binding of the presets (`true`), or a single one.
-    let ordered = |order: &[(bool, &str)]| {
-        let mut document =
-            PolicySpec::pair_presets("round_robin", "round_robin").expect("two presets");
-        let one = PolicySpec::preset("random").expect("a built-in preset");
-        document.profiles.extend(one.profiles);
-        let pair = document.bindings.remove(0);
-        let single = one.bindings.into_iter().next().expect("its binding");
-        for &(sided, model) in order {
-            let mut binding = if sided { pair.clone() } else { single.clone() };
-            model.clone_into(&mut binding.matcher.model);
-            document.bindings.push(binding);
-        }
-        document
-    };
+    let row =
+        |document: &PolicySpec| row_of(document, "stands behind a binding of the single plan");
 
-    // The first binding takes every pair of `m`, and the last every other
-    // model's: the single binding declines none.
     let said = row(&ordered(&[(PAIR, "m"), (SINGLE, "m"), (PAIR, "*")]));
     assert_eq!(said, "", "every pair of the shared model is taken ahead");
-    // Every model of the pair's binding behind is taken ahead of the
-    // single binding, which names more.
     let said = row(&ordered(&[
         (PAIR, "pd/*"),
         (SINGLE, "*"),
@@ -396,25 +344,19 @@ fn a_single_binding_that_no_pair_reaches_first_is_not_warned_of() {
     ]));
     assert_eq!(said, "", "every pair of the binding behind is taken ahead");
 
-    // No pair's binding stands behind a single one.
     let said = row(&ordered(&[(SINGLE, "a"), (SINGLE, "*")]));
     assert_eq!(said, "", "single bindings alone");
     let said = row(&ordered(&[(PAIR, "m"), (SINGLE, "m"), (SINGLE, "*")]));
     assert_eq!(said, "", "every pair's binding first");
 
-    // Nothing stands ahead of the single binding.
     let said = row(&ordered(&[(SINGLE, "m"), (PAIR, "m")]));
     assert!(said.contains("bindings=1 behind 0"), "{said}");
-    // The binding ahead names fewer models than the two share: a pair of
-    // a model outside `a*` meets the single binding first.
+    // Models outside `a*` still reach the single binding first.
     let said = row(&ordered(&[(PAIR, "a*"), (SINGLE, "*"), (PAIR, "*")]));
     assert!(said.contains("bindings=2 behind 1"), "{said}");
-    // A single binding that an earlier one keeps every request from is
-    // not the one named: the first that can decline the pair is.
     let said = row(&ordered(&[(SINGLE, "*"), (SINGLE, "m"), (PAIR, "m")]));
     assert!(said.contains("bindings=2 behind 0"), "{said}");
-    // The single binding stands behind the taker of the third binding and
-    // is the taker of the fourth: the fourth alone is named.
+    // `ab*` shields `abc` but leaves `ax` exposed to the single binding.
     let said = row(&ordered(&[
         (PAIR, "ab*"),
         (SINGLE, "a*"),
@@ -422,9 +364,6 @@ fn a_single_binding_that_no_pair_reaches_first_is_not_warned_of() {
         (PAIR, "ax"),
     ]));
     assert!(said.contains("bindings=3 behind 1"), "{said}");
-    // Each single binding stands behind a pair's binding of its own
-    // models, which shields it from the pairs' bindings of other patterns
-    // behind.
     let said = row(&ordered(&[
         (PAIR, "*-a"),
         (PAIR, "*-b"),
@@ -435,8 +374,7 @@ fn a_single_binding_that_no_pair_reaches_first_is_not_warned_of() {
     ]));
     assert_eq!(said, "", "each single binding is shielded");
 
-    // A pair's binding that asks a fact of the request takes not every
-    // pair of `m`: the check refuses the single binding behind it.
+    // Matching on a request fact leaves some pairs of `m` uncovered, so validation fails here.
     let mut asking = ordered(&[(PAIR, "m"), (SINGLE, "m"), (PAIR, "*")]);
     asking.bindings[0].matcher.prompt_tokens = Some(Bounds {
         min: Some(4_096),
@@ -449,11 +387,68 @@ fn a_single_binding_that_no_pair_reaches_first_is_not_warned_of() {
     );
 }
 
-/// A document is warned of once at its start where values of its priority
-/// table stand above every cap that it holds: no request can claim them.
-/// The warning names each such value with its number, and no other. A
-/// document whose caps reach every value gets none. Neither does one that
-/// neither states a priority nor reads one: its engine holds no table.
+/// The warning names the first binding of the plan ahead that asks nothing of a request and names
+/// every model of the binding behind.
+#[test]
+fn a_binding_an_earlier_one_hides_is_warned_of_at_its_start() {
+    let row = |document: &PolicySpec| row_of(document, "stands behind one of its plan");
+
+    let said = row(&ordered(&[(SINGLE, "*"), (SINGLE, "m")]));
+    let cure = "write it first or remove it";
+    for stated in ["WARN", "generation=1", "bindings=1 behind 0", cure] {
+        assert!(said.contains(stated), "{stated}: {said}");
+    }
+    let said = row(&ordered(&[
+        (SINGLE, "*-b"),
+        (SINGLE, "a*"),
+        (SINGLE, "*"),
+        (SINGLE, "abc"),
+        (SINGLE, "x-b"),
+    ]));
+    assert!(said.contains("bindings=3 behind 1, 4 behind 0"), "{said}");
+    let said = row(&ordered(&[
+        (SINGLE, "m"),
+        (PAIR, "pd/*"),
+        (PAIR, "pd/small"),
+    ]));
+    assert!(
+        said.contains("bindings=2 behind 1"),
+        "a pair's binding: {said}"
+    );
+    let mut every = ordered(&[(SINGLE, "m"), (SINGLE, "a*")]);
+    let mut empty = every.bindings[0].clone();
+    empty.matcher = Match::default();
+    every.bindings.insert(0, empty);
+    let said = row(&every);
+    assert!(
+        said.contains("bindings=1 behind 0, 2 behind 0"),
+        "behind `match: {{}}`: {said}"
+    );
+
+    let said = row(&ordered(&[
+        (SINGLE, "m"),
+        (SINGLE, "ab*"),
+        (SINGLE, "a*"),
+        (SINGLE, "*-b"),
+        (SINGLE, "*"),
+    ]));
+    assert_eq!(said, "", "each takes a model no binding ahead names");
+    let said = row(&ordered(&[(PAIR, "*"), (SINGLE, "*")]));
+    assert_eq!(said, "", "a single request passes over a pair's binding");
+    let mut asking = ordered(&[(SINGLE, "*"), (SINGLE, "m")]);
+    asking.bindings[0].matcher.prompt_tokens = Some(Bounds {
+        min: Some(4_096),
+        max: None,
+    });
+    assert_eq!(
+        row(&asking),
+        "",
+        "the smaller prompts of `m` reach the binding behind"
+    );
+}
+
+/// The warning lists only priorities above every cap. A spec that neither sets nor reads
+/// priorities has no priority table.
 #[test]
 fn the_values_above_every_cap_are_warned_of_at_the_start() {
     let warned = |said: &str| {
@@ -483,11 +478,9 @@ fn the_values_above_every_cap_are_warned_of_at_the_start() {
         !said.contains("team (5)") && !said.contains("base (4)"),
         "{said}"
     );
-    // One cap that reaches the highest value: each value can be claimed.
     let reached = r#","tenants":{"acme":{"max_priority":7}}"#;
     assert_eq!(warned(&started(&format!("{table}{reached}"))), 0);
-    // The unwritten table: a cap of 100 leaves `system` to nobody, and a
-    // section that states a priority and no cap leaves `interactive` too.
+    // On the default table, a priority without a cap leaves `interactive` unreachable too.
     let said = started(r#","tenants":{"acme":{"max_priority":100}}"#);
     assert!(said.contains("values=system (200)"), "{said}");
     let said = started(r#","tenants":{"acme":{"priority":-5}}"#);
@@ -495,8 +488,6 @@ fn the_values_above_every_cap_are_warned_of_at_the_start() {
         said.contains("values=interactive (100), system (200)"),
         "{said}"
     );
-    // A document that neither states a priority nor reads one: its
-    // section only lists a tenant, or it writes none.
     assert_eq!(warned(&started(r#","tenants":{"acme":{}}"#)), 0);
     assert_eq!(warned(&started("")), 0);
 }

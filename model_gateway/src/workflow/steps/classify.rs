@@ -82,7 +82,11 @@ fn stated_kind(config: &WorkerSpec) -> Option<WorkerKind> {
     }
     if is_inference_pool_spec(config)
         || config.check_key().is_err()
-        || (config.api_key.is_some() && ConnectionMode::from_url(&config.url).is_none())
+        || (config.api_key.is_some()
+            && matches!(
+                ConnectionMode::from_url(&config.url),
+                None | Some(ConnectionMode::Grpc)
+            ))
     {
         return Some(WorkerKind::Local);
     }

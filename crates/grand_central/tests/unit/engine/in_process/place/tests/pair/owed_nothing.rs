@@ -1,17 +1,10 @@
-//! The cases of a pair of which the engine is owed nothing, through the
-//! one call. The stock pair document takes no word of a lease, counts no
-//! send and keeps no table of sessions: a pair it places holds no lease.
-//!
-//! The classic router keeps of a pair it picked the two workers' handles,
-//! each with one empty word
-//! (`model_gateway/src/routers/common/placement.rs:436-447` on main
-//! `7ffb232e4`).
+//! The stock round-robin pair here has no lease, send counts or session table.
+//! The engine receives no events on send, end or drop.
+//! The classic router keeps both worker handles with one empty word each.
 
 use super::*;
 use crate::tracking::lease::TransportClass;
 
-/// An engine that lives as long as the process, built under the stock
-/// pair document over round robin on both sides.
 fn stock() -> &'static InProcess {
     let document = PolicySpec::pair_presets("round_robin", "round_robin");
     let mut document = document.expect("the pair presets");
@@ -19,17 +12,11 @@ fn stock() -> &'static InProcess {
     hosted(engine_of(&document))
 }
 
-/// How many lease ids `engine` took so far.
 fn ids(engine: &InProcess) -> u64 {
     engine.leases.0.load(atomic::Ordering::Relaxed)
 }
 
-/// A pair the stock document places holds no lease. Its placement names
-/// its two workers and owes the engine nothing: no lease id is taken, and
-/// its sends, its ends and its drop tell nobody. Where the route's rule
-/// refuses the prefill every target of the first decision names, that
-/// decision is passed over with nothing given up, and the call's second
-/// decision names the other prefill. Before, every pair held a lease.
+/// Rejecting the prefill common to all targets lets the call retry here without releasing a lease.
 #[test]
 fn a_pair_the_stock_document_places_holds_no_lease() {
     let engine = stock();
@@ -67,13 +54,7 @@ fn a_pair_the_stock_document_places_holds_no_lease() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// A pair placed under a document that takes no word holds no lease, so a
-/// count of sends that a later document puts in force does not take its
-/// dispatch: the send said behind the apply reaches no count. A single
-/// request placed under such a document reads so too. A pair placed under
-/// the counting document is leased and counted. Before, the earlier pair
-/// held a lease, and the count in force took its send as the send of a
-/// lease an earlier document issued.
+/// As for a single request, a later spec cannot count sends the original placement never owed.
 #[test]
 fn a_pair_sent_behind_an_apply_is_not_counted_where_it_holds_no_lease() {
     let engine = stock();
@@ -84,14 +65,12 @@ fn a_pair_sent_behind_an_apply_is_not_counted_where_it_holds_no_lease() {
     let mut earlier = engine.place(&request).expect("a pair of the lists");
     assert!(!earlier.owes_events());
 
-    // The stock pair document whose sides count their sends.
     let counting = PolicySpec::pair_presets("least_load", "least_load");
     let mut counting = counting.expect("the pair presets");
     counting.generation = 2;
     let counting = AppliedSpec::validate(&counting).expect("the document validates");
     let applied = engine.apply(counting);
     applied.expect("a number above the standing one");
-    // The prefill's sends, as each count in force reads them.
     let counted = || -> Vec<u32> {
         let row = Candidate {
             id: lists.prefill_id(0),
@@ -117,12 +96,7 @@ fn a_pair_sent_behind_an_apply_is_not_counted_where_it_holds_no_lease() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// A route's rule that panics where the walk asks it of a pair that holds
-/// no lease passes its panic to the call's caller with nothing between.
-/// No lease was issued, so none is given up: no id is taken, nobody is
-/// told, and the same lists place the next request. A leased pair's walk
-/// gives its lease up by name as the panic passes
-/// (`a_rule_that_panics_loses_no_lease`).
+/// For release by name during unwinding on a leased pair, see `a_rule_that_panics_loses_no_lease`.
 #[test]
 fn a_rule_that_panics_over_a_pair_that_holds_no_lease_owes_nothing() {
     let failing = |_: &dyn Worker| -> bool { panic!("the route's rule failed") };

@@ -66,11 +66,19 @@ pub(crate) fn routable_but_for_veto(worker: &dyn Worker) -> bool {
 /// exactly the worker-type / connection-mode filter selection used. Unhealthy
 /// or circuit-blocked workers must not suppress the verdict on the ready pool.
 pub fn all_overloaded(candidates: &[Arc<dyn Worker>]) -> bool {
+    selection_overloaded(candidates, false)
+}
+
+/// A binding may restrict the pool or replace worker flags with a load limit.
+pub(crate) fn selection_overloaded(
+    candidates: &[Arc<dyn Worker>],
+    saturated_by_policy: bool,
+) -> bool {
     let mut ready = candidates
         .iter()
         .filter(|w| routable_but_for_veto(w.as_ref()))
         .peekable();
-    ready.peek().is_some() && ready.all(|w| w.is_overloaded())
+    ready.peek().is_some() && (saturated_by_policy || ready.all(|w| w.is_overloaded()))
 }
 
 /// Shed when every worker selection could have used is flagged overloaded
@@ -85,15 +93,16 @@ pub fn shed_if_all_overloaded(
     model_id: &str,
     shedding: bool,
 ) -> Option<Response> {
-    if !shedding || !all_overloaded(candidates) {
-        return None;
-    }
-    Some(shed(
+    (shedding && all_overloaded(candidates)).then(|| selection_shed(model_id))
+}
+
+pub(crate) fn selection_shed(model_id: &str) -> Response {
+    shed(
         BRANCH_ALL_OVERLOADED_SHED,
         STAGE_SELECTION,
         "none",
         format!("All workers for model '{model_id}' are overloaded"),
-    ))
+    )
 }
 
 /// Whether every otherwise-routable worker in a non-empty pool is vetoed, by
@@ -180,12 +189,11 @@ pub fn fallback_if_all_vetoed(
     Some(Arc::clone(worker))
 }
 
-/// Dispatch-time re-check under `--worker-overload-shed` (`shedding`): one atomic
-/// read on the already-chosen worker, covering the selection→dispatch window.
-/// Deliberately sheds rather than re-selecting — the flag moves at the poll
-/// interval, so the window is rare — and reports only what it knows: this
-/// worker went over, not the fleet. Without shedding the dispatch stands: the
-/// worker was the right choice when it was made.
+/// With shedding on, check the chosen worker's flag once for a change since
+/// selection. Only that worker is known to be overloaded, so refuse its
+/// dispatch without claiming the whole pool is full. Otherwise the pick stands.
+/// Under Grand Central local registration drops worker thresholds. Dispatch
+/// never evaluates the role's load limits a second time.
 pub fn shed_if_worker_overloaded(
     worker: &dyn Worker,
     model_id: &str,

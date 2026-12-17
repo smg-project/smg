@@ -675,8 +675,11 @@ async fn running_requests(client: &TokenSpeedSchedulerClient) -> i32 {
 
 #[tokio::test]
 async fn the_engine_is_aborted_at_the_local_stop_over_grpc() {
-    const STEP_MS: f64 = 2.0;
+    const STEP_MS: f64 = 50.0;
     const MAX_TOKENS: u32 = 1000;
+    // Each wait below takes a quarter of the generation's 50 s tail: one that
+    // ends inside it was the stop's, at any load that keeps a step near 50 ms.
+    let tail = Duration::from_millis((STEP_MS * f64::from(MAX_TOKENS)) as u64);
     let (url, server) = mock_engine_worker(STEP_MS).await;
     let client = TokenSpeedSchedulerClient::connect(&url)
         .await
@@ -705,9 +708,8 @@ async fn the_engine_is_aborted_at_the_local_stop_over_grpc() {
         .await
         .expect("generation");
     let (tx, rx) = sse_channel();
-    let started = Instant::now();
     let result = timeout(
-        Duration::from_secs(30),
+        tail / 4,
         processor().process_streaming_chunks(
             ProtoStream::TokenSpeed(stream),
             dispatch(),
@@ -719,18 +721,14 @@ async fn the_engine_is_aborted_at_the_local_stop_over_grpc() {
         ),
     )
     .await
-    .expect("the stream ends at the stop");
-    let client_done = started.elapsed();
-    // The engine's batch empties once the abort reaches it: long before the
-    // tail of the generation would have ended it (the exact latency is a
-    // loaded runner's scheduler's, so the bound is the tail's, not a step's).
+    .expect("the stream ends at the stop, not at the tail");
+    // The engine's batch empties once the abort reaches it.
     let idle_after = Instant::now();
     let mut running = running_requests(&client).await;
-    while running > 0 && idle_after.elapsed() < Duration::from_secs(5) {
+    while running > 0 && idle_after.elapsed() < tail / 4 {
         tokio::time::sleep(Duration::from_millis(1)).await;
         running = running_requests(&client).await;
     }
-    let idle_after = idle_after.elapsed();
     drop(tx);
     let events = collect_events(rx).await;
     server.abort();
@@ -746,16 +744,6 @@ async fn the_engine_is_aborted_at_the_local_stop_over_grpc() {
     assert_eq!(usage["prompt_tokens"], 4);
     assert_eq!(usage["completion_tokens"], 3, "{usage}");
     assert_eq!(running, 0, "the engine still holds the request");
-    let tail = Duration::from_millis((STEP_MS * f64::from(MAX_TOKENS)) as u64);
-    assert!(
-        client_done < tail / 4,
-        "the client's stream took {client_done:?}: the engine's {MAX_TOKENS} steps, not the stop"
-    );
-    assert!(
-        idle_after < tail / 2,
-        "the engine kept the request {idle_after:?} after the client's finish (its tail would \
-         have run {tail:?})"
-    );
 }
 
 /// One engine step's output: `token_ids` for `request_id`, not finished.

@@ -21,8 +21,7 @@ fn generated_ids_use_endpoint_prefixes() {
     }
 }
 
-/// A generator that hands out its words in turn, then zeros, and counts the
-/// words taken.
+/// Word draws count even after the sequence runs out and yields zeros.
 struct Words {
     words: Vec<u64>,
     taken: usize,
@@ -56,7 +55,6 @@ fn draw_of(slices: &[u64]) -> u64 {
 
 #[test]
 fn a_draw_picks_from_its_low_slices_up_and_passes_over_62_and_63() {
-    // The edges of the alphabet and the two values past it, then 'B'.
     let draw = draw_of(&[61, 62, 63, 0, 1, 1, 1, 1, 1, 1]);
 
     let mut id = String::from("req-");
@@ -78,8 +76,7 @@ fn a_fresh_id_takes_three_draws_and_samples_only_the_places_they_leave() {
         "a full id takes three draws and no range sample"
     );
 
-    // Draws whose slices all fall past the alphabet leave every place to a
-    // range sample, and a zero word samples 'A'.
+    // Every slice misses the alphabet, so each position needs a range sample. Zero picks 'A'.
     let mut words = Words {
         words: vec![u64::MAX; SLICE_DRAWS],
         taken: 0,
@@ -112,16 +109,10 @@ fn the_inbound_id_bound_is_one_to_128_visible_ascii_characters() {
     }
 }
 
-/// The id the handler found in the request extensions, the first
-/// `x-request-id` header value it received (`-` when absent) and how many
-/// values of that header it received come back as the body,
-/// `extension|header|count`; the layer echoes the id it chose in
-/// `x-request-id`.
 fn app() -> Router {
     app_with(vec!["x-request-id".into(), "x-correlation-id".into()])
 }
 
-/// [`app`] with its own list of configured request-id headers.
 fn app_with(names: Vec<String>) -> Router {
     Router::new()
         .route("/v1/chat/completions", get(ids_seen))
@@ -130,7 +121,6 @@ fn app_with(names: Vec<String>) -> Router {
         .layer(RequestIdLayer::new(names))
 }
 
-/// The handler of [`app_with`]'s routes.
 async fn ids_seen(request: Request) -> String {
     let extension = request
         .extensions()
@@ -146,9 +136,8 @@ async fn ids_seen(request: Request) -> String {
     format!("{extension}|{header}|{count}")
 }
 
-/// (the echoed `x-request-id`, the id the handler saw in the extensions,
-/// the first `x-request-id` header value the handler received, how many
-/// values it received) for a request carrying `headers`.
+/// Returns the echoed `x-request-id`, the ID from the handler's extensions, the first
+/// `x-request-id` it received (`-` if absent) and the number of values for that header.
 async fn ids_for(headers: &[(&str, &str)]) -> (String, String, String, usize) {
     let mut request = Request::builder().uri("/v1/chat/completions");
     for (name, value) in headers {
@@ -220,8 +209,7 @@ async fn an_inbound_id_over_the_bound_is_replaced_by_a_fresh_one() {
         header, echoed,
         "the request header carries the fresh id, so a worker reading or forwarding it sees the gateway's id"
     );
-    // The first configured header that is present decides; a second one
-    // is not promoted in its place.
+    // The first configured header present decides even when its value is rejected.
     let (echoed, _, _, _) =
         ids_for(&[("x-request-id", &long), ("x-correlation-id", "corr-1")]).await;
     assert!(is_fresh_chat_id(&echoed), "a fresh id, got {echoed:?}");
@@ -243,9 +231,7 @@ async fn an_inbound_id_that_is_not_visible_ascii_is_replaced() {
     }
 }
 
-/// A repeated request-id header forwards every value; after the layer
-/// the request carries exactly one, the honoured first value or the
-/// fresh id, and an unchecked second value goes no further.
+/// Forwarding all values would let an unchecked second ID reach the worker.
 #[tokio::test]
 async fn a_repeated_request_id_header_keeps_only_the_chosen_id() {
     let long = "R".repeat(129);
@@ -270,11 +256,8 @@ async fn a_repeated_request_id_header_keeps_only_the_chosen_id() {
     );
 }
 
-/// A request in the Messages API's shape (a Messages route, or any route
-/// under the `anthropic-version` header the Anthropic SDKs send on every
-/// call) is answered with the id as `request-id` as well: the header those
-/// SDKs read for `_request_id` and for an error's `request_id`. Every other
-/// response carries `x-request-id` alone, as before.
+/// Anthropic SDKs send `anthropic-version` on every call and read `request-id` for
+/// `_request_id` on success and `request_id` on error.
 #[tokio::test]
 async fn a_messages_api_request_is_echoed_its_id_as_request_id_too() {
     for (path, version, as_request_id) in [
@@ -305,7 +288,6 @@ async fn a_messages_api_request_is_echoed_its_id_as_request_id_too() {
         );
     }
 
-    // A fresh id is echoed under both names too, the same value.
     let response = app()
         .oneshot(
             Request::builder()
@@ -320,9 +302,7 @@ async fn a_messages_api_request_is_echoed_its_id_as_request_id_too() {
     assert_eq!(&response.headers()["request-id"], echoed);
 }
 
-/// A response that already carries a `request-id` (a proxying route
-/// relaying its upstream's) keeps it; `x-request-id` still names the id
-/// the gateway chose.
+/// A proxy may relay an upstream `request-id` alongside the gateway's `x-request-id`.
 #[tokio::test]
 async fn a_request_id_already_on_the_response_is_kept() {
     let app = Router::new()
@@ -345,8 +325,6 @@ async fn a_request_id_already_on_the_response_is_kept() {
     assert_eq!(response.headers()["x-request-id"], "req_client_1");
 }
 
-/// A configured name that does not parse could never match a request;
-/// it is skipped and the next configured header is consulted.
 #[tokio::test]
 async fn a_configured_name_that_does_not_parse_is_skipped() {
     let app = app_with(vec!["bad name".into(), "x-request-id".into()]);
@@ -363,16 +341,11 @@ async fn a_configured_name_that_does_not_parse_is_skipped() {
     assert_eq!(response.headers()["x-request-id"], "ok-1");
 }
 
-/// What stands on `headers` under [`OWN_REQUEST_ID`]: the first value
-/// under the name, where it is text. The engine's reader of a header
-/// map takes the same first value, as its bytes.
+/// The engine reads the same first `OWN_REQUEST_ID` value as bytes. Here it must parse as text.
 fn restated(headers: &http::HeaderMap) -> Option<&str> {
     headers.get(&OWN_REQUEST_ID)?.to_str().ok()
 }
 
-/// The handler of [`own_for`]'s route: every value it received under
-/// [`OWN_REQUEST_ID`], joined by `,`, and what [`restated`] reads of
-/// the request's headers (`-` for none), as `values|read`.
 async fn own_seen(request: Request) -> String {
     let values: Vec<_> = request
         .headers()
@@ -384,10 +357,8 @@ async fn own_seen(request: Request) -> String {
     format!("{}|{read}", values.join(","))
 }
 
-/// (the echoed `x-request-id`, what [`own_seen`] answered) for a request
-/// carrying `headers`, behind the layer. Where `restating`, the write
-/// stands between the layer and the route as a layer of its own, as the
-/// server installs it under a policy spec that keeps a sample.
+/// Returns the echoed `x-request-id` and `own_seen`'s `values|read` for `OWN_REQUEST_ID`.
+/// When `restating`, run `restate` between ID selection and the route as for decision sampling.
 async fn own_for(restating: bool, headers: &[(&str, &str)]) -> (String, String) {
     let route = Router::new().route("/v1/models", get(own_seen));
     let route = if restating {
@@ -417,8 +388,6 @@ async fn own_for(restating: bool, headers: &[(&str, &str)]) -> (String, String) 
     (echoed, String::from_utf8(body.to_vec()).expect("utf-8"))
 }
 
-/// Behind the layer the write restates the id the layer chose on the
-/// request, once: the id it made, and a client's own.
 #[tokio::test]
 async fn the_write_states_the_chosen_id_on_the_request() {
     let (echoed, seen) = own_for(true, &[]).await;
@@ -430,8 +399,6 @@ async fn the_write_states_the_chosen_id_on_the_request() {
     assert_eq!(seen, "req_client_1|req_client_1");
 }
 
-/// The write replaces whatever a client sent under the private name:
-/// one value or several, with an id header of the client's or without.
 #[tokio::test]
 async fn the_write_replaces_what_a_client_sent_under_its_name() {
     let own = OWN_REQUEST_ID.as_str();
@@ -449,10 +416,8 @@ async fn the_write_replaces_what_a_client_sent_under_its_name() {
     assert_eq!(seen, "ok|ok", "one value, the chosen id");
 }
 
-/// The layer alone writes no such header and leaves a client's value of
-/// that name as it came. So it is in a gateway that places with its
-/// classic policies, and under a policy spec that keeps no sample:
-/// nothing reads the value there.
+/// Classic policies skip `restate`. See `restate` for sampling and session ID rules.
+/// With only `x-request-id` configured here, the layer leaves `OWN_REQUEST_ID` untouched.
 #[tokio::test]
 async fn the_layer_alone_writes_no_header_of_its_own() {
     let (_, seen) = own_for(false, &[]).await;
@@ -462,9 +427,6 @@ async fn the_layer_alone_writes_no_header_of_its_own() {
     assert_eq!(seen, "a-clients|a-clients");
 }
 
-/// A request that holds no chosen id keeps no value under the private
-/// name behind the write: what a client sent there is removed, every
-/// value of it, and not left for the reader.
 #[test]
 fn the_write_removes_a_clients_value_where_the_request_holds_no_id() {
     let own = OWN_REQUEST_ID.as_str();
@@ -479,10 +441,8 @@ fn the_write_removes_a_clients_value_where_the_request_holds_no_id() {
     assert_eq!(request.headers().get_all(&OWN_REQUEST_ID).iter().count(), 0);
 }
 
-/// No route sends the private header to a worker: the routers' one
-/// allow-list of request headers refuses its name. The list passes the
-/// request-id headers by name and by a prefix, which this name is not
-/// under.
+/// The routers' worker allow-list accepts the `x-request-id-` prefix, so the private name must
+/// avoid both that prefix and the listed names.
 #[test]
 fn the_private_header_is_not_on_the_allow_list_of_request_headers() {
     use crate::routers::common::header_utils::should_forward_request_header;

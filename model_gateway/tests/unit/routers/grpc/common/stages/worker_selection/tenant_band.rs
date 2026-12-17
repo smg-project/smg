@@ -1,18 +1,12 @@
-//! A tenant's highest band under a controller, over the gRPC stage. The
-//! controller's spec states `tenants`. The engine reads the priority
-//! header for its ask, and the controller cuts the requested band to the
-//! highest of the request's tenant where it decides the request. The
-//! binding of the cut band takes the request, and the controller counts
-//! the cut.
+//! Here the gateway sends band 100 for the `interactive` priority header. Both engines use
+//! the same spec and can cut that band to the tenant's maximum. A 501 alone cannot tell
+//! which engine decided the request, so check the controller's cut counter.
 
 use super::*;
 
-/// The tenant that the case's spec holds to the band zero.
 const BOUND: &str = "auth:acme";
 
-/// [`binding_the_bands_over_default`] for a single request, whose
-/// `tenants` holds [`BOUND`] to the band zero: no binding takes a request
-/// of that tenant, whatever its priority header asks.
+/// Only bands above `default` match, so no priority header can give `BOUND` a binding.
 fn binding_the_bands_over_a_bound_tenant() -> PolicySpec {
     let mut spec = binding_the_bands_over_default(false);
     spec.tenants
@@ -22,15 +16,11 @@ fn binding_the_bands_over_a_bound_tenant() -> PolicySpec {
     spec
 }
 
-/// The cuts that `page` tells, a read of a controller's admin page
-/// ([`Served::page`]): the requests whose band the controller's engine cut
-/// to the highest of their tenant.
 fn cuts_in(page: &str) -> u64 {
     counted_in(page, "smg_policy_tenant_priority_cut_total ", &[])
 }
 
-/// One turn of `stage` for a generate request of [`MODEL`] of the tenant
-/// `tenant`, under the priority header `class`. Its answer is [`turned`]'s.
+/// `Ok(true)` means the controller placed the request. A refusal leaves it without a worker.
 async fn turn_of(
     stage: &WorkerSelectionStage,
     app: &AppContext,
@@ -43,23 +33,6 @@ async fn turn_of(
     turned(stage, ctx).await
 }
 
-/// Under a controller a gRPC request is bound by the highest band of its
-/// tenant. The controller's spec binds the bands over `default` alone, and
-/// its `tenants` holds one tenant to the band zero
-/// ([`binding_the_bands_over_a_bound_tenant`]). The gateway takes that
-/// spec. Its engine reads `interactive` from the request's priority header
-/// and sends the band 100 with its ask.
-///
-/// Another tenant's request of that class keeps its band. The case asks it
-/// until the controller's own answer places one, and the controller's page
-/// counts no cut.
-///
-/// The bound tenant's request of that class is cut to the band zero, which
-/// no binding takes. The stage answers it the 501 of a model with no plan
-/// bound, and the request takes no worker, whoever decides it: the
-/// gateway's own engine runs the same spec. The case asks it until the
-/// controller's page counts a cut, so the controller cut a frame that it
-/// decided. Another tenant's request is still placed behind it.
 #[tokio::test]
 async fn a_grpc_request_under_a_controller_is_bound_by_its_tenants_highest_band() {
     const OTHER: &str = "auth:other";

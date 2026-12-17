@@ -1,16 +1,13 @@
-//! The cases of a rate limit's `refusal` block at the engine over worker
-//! lists: the placing call writes the block of the limit that refused in
-//! the cell its request lends ([`PlaceRequest::refusal_block_kept`]), and
-//! the request's host reads it beside the call's refusal
-//! ([`PlaceRequest::refusal_block`]).
+//! For a local rate-limit refusal, the host can read the limit's block alongside the refusal
+//! via [`PlaceRequest::refusal_block`]. Lend an empty [`PlaceRequest::refusal_block_kept`]
+//! cell per call. A refusal with no answering block leaves the cell untouched, as with the
+//! amount cell.
 
 use http::StatusCode;
 
 use super::*;
 use crate::engine::RefusalBlock;
 
-/// The engine of `document` under a host that states each request's
-/// tenant, and answers by a written block.
 fn answering(document: &PolicySpec) -> &'static InProcess {
     let catalog = StageRegistry::builtin()
         .stating_tenants()
@@ -19,12 +16,10 @@ fn answering(document: &PolicySpec) -> &'static InProcess {
     hosted_as(applied.expect("the document validates"))
 }
 
-/// The status of `block`, as a number.
 fn status(block: &RefusalBlock) -> u16 {
     block.status().as_u16()
 }
 
-/// The headers of `block`, each a name and its text.
 fn headers(block: &RefusalBlock) -> Vec<(&str, &str)> {
     let named = block.headers().iter();
     named
@@ -32,15 +27,8 @@ fn headers(block: &RefusalBlock) -> Vec<(&str, &str)> {
         .collect()
 }
 
-/// A request that a limit refuses reads the block of the limit whose
-/// amount had no room: the status and the headers that limit writes, and
-/// the place's own status, 429 with no header, under a limit that writes
-/// none. A request that is placed reads no block, and neither does a
-/// request that lends no cell.
 #[test]
 fn a_refused_request_reads_the_block_of_the_limit_that_refused() {
-    // Four tokens a tenant under a written block, and two requests a
-    // minute for the admission under none.
     let written = json!({ "status": 529, "headers": { "x-busy": "tokens", "x-site": "east" } });
     let limits = json!([
         { "by": "tenant", "tokens_per_minute": 4, "mode": "enforce", "refusal": written },
@@ -59,7 +47,6 @@ fn a_refused_request_reads_the_block_of_the_limit_that_refused() {
     assert_eq!(placed.refusal_block(), None, "a request as it is made");
     drop(engine.place(&placed).expect("a placement"));
     assert_eq!(placed.refusal_block(), None, "no limit refused it");
-    // The tenant's four tokens are spent: the tokens' limit refuses.
     let over = request("a", 1);
     assert!(engine.place(&over).is_err());
     let block = over.refusal_block().expect("the limit's block");
@@ -67,23 +54,18 @@ fn a_refused_request_reads_the_block_of_the_limit_that_refused() {
     assert_eq!(headers(&block), [("x-busy", "tokens"), ("x-site", "east")]);
     assert_eq!(block.status(), StatusCode::from_u16(529).expect("a status"));
     assert_eq!(over.refusal_block(), Some(block), "read twice, one block");
-    // Another tenant takes the admission's second request, and a third
-    // tenant's request lacks a request: the limit that writes no block.
+    // A fresh tenant isolates the admission limit, which has no custom block.
     drop(engine.place(&bare("b")).expect("a placement"));
     let third = request("c", 2);
     assert!(engine.place(&third).is_err());
     let own = third.refusal_block().expect("the place's own answer");
     assert_eq!((status(&own), headers(&own)), (429, Vec::new()));
-    // A request that lends no cell is refused alike and reads none.
     let unlent = bare("c");
     assert!(engine.place(&unlent).is_err());
     assert_eq!(unlent.refusal_block(), None, "no cell");
 }
 
-/// A limit in `count-only` refuses nobody, so its block answers nothing:
-/// a request that the limit in `enforce` beside it refuses reads that
-/// limit's block, though the counted limit stands first and states the
-/// same amount.
+/// A `count-only` limit cannot supply the block even if it comes first with the same budget.
 #[test]
 fn a_counted_limits_block_answers_no_refusal() {
     let limits = json!([
@@ -105,9 +87,8 @@ fn a_counted_limits_block_answers_no_refusal() {
     assert_eq!(status(&block), 529);
 }
 
-/// A document that writes no block answers a limit's refusal by the
-/// place's own status under any host: the block is the one made where
-/// the document was applied, and two refusals read the same one.
+/// For a limit with no custom block, the spec supplies a shared 429 with no headers at apply
+/// time, even on a host without custom block support.
 #[test]
 fn a_document_with_no_block_answers_a_limits_refusal_by_its_own_status() {
     let limits = json!([{ "by": "admission", "requests_per_minute": 1, "mode": "enforce" }]);
@@ -128,13 +109,7 @@ fn a_document_with_no_block_answers_a_limits_refusal_by_its_own_status() {
     assert_eq!(third.refusal_block(), Some(block));
 }
 
-/// A refusal that no block answers writes nothing in the request's cell,
-/// and clears nothing there, as the cell of a refusal's amount is left. A
-/// limit refuses a tenant's request, which reads the limit's block. A call
-/// of another tenant over a list of no worker is refused by no place of
-/// the spec. It reads no block in a cell that holds none, and the cell
-/// that the earlier call wrote in keeps that block: a host lends each
-/// call a cell that holds none.
+/// An empty list can prevent placement without triggering a refusal block.
 #[test]
 fn a_refusal_that_no_block_answers_leaves_the_cell_as_it_was_lent() {
     let written = json!({ "status": 529 });
@@ -168,11 +143,8 @@ fn a_refusal_that_no_block_answers_leaves_the_cell_as_it_was_lent() {
     );
 }
 
-/// A pair's request that a limit refuses ahead of its two sides reads the
-/// limit's block as a single request does.
 #[test]
 fn a_refused_pair_reads_the_block_of_the_limit_that_refused() {
-    // Three tokens a tenant: less than the cases' body.
     let written = json!({ "status": 529, "headers": { "x-busy": "tokens" } });
     let limits = json!([
         { "by": "tenant", "tokens_per_minute": 3, "mode": "enforce", "refusal": written },

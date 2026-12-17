@@ -21,7 +21,9 @@ use std::{collections::HashMap, io, sync::Arc, time::Duration};
 use async_trait::async_trait;
 use smg_worker::{
     common_proto::KvEventBatch,
-    connection::engine::{AdminAnswer, EngineConnection, EngineConnector, HealthAnswer, ZmqLink},
+    connection::engine::{
+        AdminAnswer, EngineConnection, EngineConnector, HealthAnswer, LoadRecordStream, ZmqLink,
+    },
     worker::{ProfileOptions, RuntimeType, SchedulerLoadSnapshot, WorkerLoadResponse},
 };
 use tokio::{
@@ -183,7 +185,7 @@ impl EngineConnection for Line {
         Err(no_word_for("KV cache events"))
     }
 
-    async fn subscribe_load_records(&self) -> Result<Streaming<KvEventBatch>, Status> {
+    async fn subscribe_load_records(&self) -> Result<LoadRecordStream, Status> {
         Err(no_word_for("load records"))
     }
 }

@@ -1,7 +1,5 @@
-//! The cases of the keyed decision over rows read one at a time: each of
-//! its answers held to the whole decision's over the same rows, the rows it
-//! reads counted, and the session table left as the whole decision leaves
-//! it.
+//! Compare keyed picks with whole decisions, including trace scores and session state.
+//! Count row reads separately from lookups by worker ID.
 
 use std::{
     cell::{Cell, RefCell},
@@ -36,8 +34,6 @@ use crate::{
     Draw,
 };
 
-/// A pool as a host keeps it for a keyed decision: the rows a whole
-/// decision is handed, read one at a time and counted.
 struct Listed<'a> {
     rows: &'a [Candidate],
     read: Cell<u32>,
@@ -77,9 +73,8 @@ impl PoolRows for Listed<'_> {
     }
 }
 
-/// A pool of `count` rows in an order of its host's own: ids that rise and
-/// fall along it, each row's stable key its id's low half. One row in
-/// `down` is not ready and one in `over` is over its thresholds, by `shape`.
+/// Host order need not follow worker IDs. Nonzero `down` and `over` give one-in-N
+/// chances of being unready and overloaded, respectively.
 fn pool(count: u32, shape: u64, down: usize, over: usize) -> Vec<Candidate> {
     let mut draw = Draw::new(shape);
     (0..count)
@@ -103,9 +98,7 @@ fn pool(count: u32, shape: u64, down: usize, over: usize) -> Vec<Candidate> {
         .collect()
 }
 
-/// `rows` as a caller's own list holds them, the row at place `n`
-/// registered at `w<n>` and its id that address's, and the caller's ring of
-/// them, in an order of its own by `shape`.
+/// The caller's ring order can differ from the order of the address-derived IDs in `rows`.
 fn ringed(rows: &mut [Candidate], shape: u64) -> InOrder {
     let mut order: Vec<String> = rows
         .iter_mut()
@@ -128,8 +121,7 @@ fn stock(name: &str) -> AppliedSpec {
     AppliedSpec::validate(&document).expect("a preset validates")
 }
 
-/// The stock ring document under a binding that sheds a pool the overload
-/// veto empties: a key then keeps no worker over the veto.
+/// A shedding binding prevents a key from bypassing the overload veto.
 fn shedding_ring() -> AppliedSpec {
     let mut document = PolicySpec::preset("consistent_hashing").expect("a preset");
     document.bindings[0].overload = Some(OverloadSpec {
@@ -139,8 +131,6 @@ fn shedding_ring() -> AppliedSpec {
     AppliedSpec::validate(&document).expect("the document validates")
 }
 
-/// A filter of a host's own, which the engine folds into no test of its
-/// own: a row is kept where it is ready.
 #[derive(Debug)]
 struct Ready;
 
@@ -158,8 +148,7 @@ impl Filter for Ready {
     }
 }
 
-/// The plain ring under `best` behind a host's own filter, built by hand
-/// at `weight`: no mark of a kept key, and no folded test.
+/// `Ready` does not fold. This hand-built profile has no mark to keep a key.
 fn hand_built_ring(weight: f32) -> Engine {
     let profile = Profile {
         name: "ring".into(),
@@ -173,7 +162,6 @@ fn hand_built_ring(weight: f32) -> Engine {
     Engine::new(vec![profile], vec![single(None)], 1, Needs::default())
 }
 
-/// A binding of every model to profile 0 under the single plan.
 fn single(sessions: Option<SessionRule>) -> Binding {
     Binding {
         model: "*".into(),
@@ -194,9 +182,6 @@ fn facts_of(pool: &[Candidate]) -> PoolFacts<'static> {
     }
 }
 
-/// What two decisions must agree on: the targets in their order, what the
-/// decision did with its key, the veto its trace says was lifted, the
-/// profile that decided and the holding the pick states.
 type Answer = (Vec<(u32, WorkerId)>, SessionVerdict, u8, u16, Overlap);
 
 fn answer(decision: &Decision) -> Option<Answer> {
@@ -215,7 +200,6 @@ fn answer(decision: &Decision) -> Option<Answer> {
     ))
 }
 
-/// The rows a decision's trace names best, each with its score to the bit.
 fn best(decision: &Decision) -> Vec<(WorkerId, u32)> {
     let trace = decision.trace();
     trace.top[..usize::from(trace.top_len)]
@@ -224,20 +208,8 @@ fn best(decision: &Decision) -> Vec<(WorkerId, u32)> {
         .collect()
 }
 
-/// A ring's keyed request over rows read one at a time is the whole
-/// decision's answer on the ring its caller lent: the same targets in the
-/// same order, the same mark of a lifted veto and the same best rows in the
-/// trace at the same scores, by the stock document, by one whose binding
-/// sheds and by an engine built by hand at a weight whose share of itself
-/// is not one, for a session's key and a client's, over pools with rows
-/// down, over their thresholds, tried, excluded and masked. A decision made
-/// here reads no more rows than its walk met. A kept key whose every row
-/// the walk met is over its
-/// thresholds is the whole decision's, which alone says whether the veto
-/// left the pool nobody: in the pool where every row is over, an answer
-/// given here would lack the mark of the lifted veto. A request that is
-/// lent no ring is the whole decision's, and so is one its host holds to
-/// places of the pool: no row is read for either.
+/// Weight 41 gives a normalized share different from one. The trace scores must still
+/// match bit for bit. A successful walk here reads no more rows than it visits.
 #[test]
 fn a_rings_walk_over_rows_read_one_at_a_time_is_the_whole_decisions_answer() {
     let (stock_ring, shedding) = (stock("consistent_hashing"), shedding_ring());
@@ -266,8 +238,7 @@ fn a_rings_walk_over_rows_read_one_at_a_time_is_the_whole_decisions_answer() {
             let mut scratch = Scratch::new();
             for turn in 0..400_u64 {
                 let key = draw.next_u64() | 1;
-                // A retry names the workers it tried, the host one it just
-                // failed to reach and a row a standing veto of its masks.
+                // Model a retry, a host exclusion after a failed contact and a masked row.
                 let tried: Vec<WorkerId> = (0..turn % 3)
                     .map(|_| rows[draw.below(rows.len())].id)
                     .collect();
@@ -316,8 +287,7 @@ fn a_rings_walk_over_rows_read_one_at_a_time_is_the_whole_decisions_answer() {
                 };
                 assert!(engine.decide_keyed(&unlent, &listed, &cx).is_none());
                 assert_eq!(listed.read(), 0, "{name}: a row read with no ring lent");
-                // A request held to places of the pool is the whole
-                // decision's, which opens its set with them.
+                // Only the whole decision initializes its candidate set from the host's places.
                 let places = [(turn % u64::from(count)) as u32];
                 let held = Constraints {
                     places: Some(&places),
@@ -327,7 +297,6 @@ fn a_rings_walk_over_rows_read_one_at_a_time_is_the_whole_decisions_answer() {
                 assert_eq!(listed.read(), 0, "{name}: a row read by its place");
             }
         }
-        // Most keyed requests are decided by the rows their walk met.
         assert!(
             decided * 2 > asked,
             "{name}: {decided} of {asked} decided by the walk"
@@ -335,18 +304,8 @@ fn a_rings_walk_over_rows_read_one_at_a_time_is_the_whole_decisions_answer() {
     }
 }
 
-/// A walk for a caller that reads the first target of its decision and no
-/// other hands out that target alone: the first target of the whole
-/// decision over the same rows, with the same mark of a lifted veto and
-/// the same best row in the trace. It reads one row where the ring's first
-/// worker is kept and no veto is read as lifted. It reads no more rows
-/// than the walk of four reads, and decides wherever that walk decides,
-/// but for a kept key whose worker is over its thresholds: the veto's word
-/// is then read of the places beside that worker, a place the walk refused
-/// among them, and neighbours that say nothing leave the request to the
-/// whole decision.
-/// A host's own entry ([`Engine::decide_keyed`]) hands out the whole
-/// decision's targets, up to four.
+/// When the four-target walk decides, the one-target walk must decide in at most as many
+/// reads unless a kept key's overloaded worker requires a separate veto check.
 #[test]
 fn a_walk_for_a_caller_that_reads_one_target_hands_out_the_first_alone() {
     let (stock_ring, shedding) = (stock("consistent_hashing"), shedding_ring());
@@ -396,7 +355,6 @@ fn a_walk_for_a_caller_that_reads_one_target_hands_out_the_first_alone() {
                     assert_eq!(answer(four), answer(&whole), "{said}: four");
                     by_four += usize::from(four.pick().is_some_and(|pick| pick.targets.len() > 1));
                     let owner = &rows[places_of(four)[0] as usize];
-                    // A kept key whose worker is over its thresholds.
                     let beside = name == "stock" && owner.health.overloaded;
                     assert!(
                         first.is_some() || beside,
@@ -422,7 +380,6 @@ fn a_walk_for_a_caller_that_reads_one_target_hands_out_the_first_alone() {
     }
 }
 
-/// [`Listed`] with a count of the workers a walk asked the place of.
 struct Found<'a> {
     listed: Listed<'a>,
     found: Cell<u32>,
@@ -461,8 +418,7 @@ impl PoolRows for Found<'_> {
     }
 }
 
-/// `count` rows of a caller's list, each registered at `w<place>` and
-/// ready, and a ring that names the workers at `places` in that order.
+/// All rows start ready. `places` sets ring order independently of list order.
 fn named(count: u32, places: &[u32]) -> (Vec<Candidate>, InOrder) {
     let mut rows = pool(count, 71, 0, 0);
     for row in &mut rows {
@@ -472,7 +428,6 @@ fn named(count: u32, places: &[u32]) -> (Vec<Candidate>, InOrder) {
     (rows, ring)
 }
 
-/// A keyed request of the session `9` on `ring`, at the ring's first place.
 fn at_first(ring: &InOrder) -> RequestFacts<'_> {
     RequestFacts {
         model: "m",
@@ -483,16 +438,11 @@ fn at_first(ring: &InOrder) -> RequestFacts<'_> {
     }
 }
 
-/// The places of a decision's targets, in their order.
 fn places_of(decision: &Decision) -> Vec<u32> {
     let pick = decision.pick().expect("a pick");
     pick.targets.iter().map(|target| target.position).collect()
 }
 
-/// A walk for a caller that reads one target asks the stock ring for one
-/// worker where that worker is kept: one place is found and one row read.
-/// The walk of four finds four places and reads four rows, for the same
-/// first target.
 #[test]
 fn a_walk_for_one_target_finds_one_place_where_the_rings_first_worker_is_kept() {
     let (rows, ring) = named(16, &(0..16).collect::<Vec<u32>>());
@@ -514,13 +464,8 @@ fn a_walk_for_one_target_finds_one_place_where_the_rings_first_worker_is_kept() 
     }
 }
 
-/// Rows the filters refuse behind the first row kept end no walk for a
-/// caller that reads one target: nobody asks the filters about them. The
-/// ring's first worker is kept and the eight behind it are down. The walk
-/// for one target hands out the first by its one row read, the whole
-/// decision's first target. The walk of four reads the eight, which say
-/// nothing of the rows behind them, and leaves the request to the whole
-/// decision.
+/// Eight later refusals exhaust the four-target walk's bound without ruling out more
+/// eligible rows. A caller needing only the first kept row here never tests them.
 #[test]
 fn rows_refused_behind_the_first_row_kept_end_no_walk_for_one_target() {
     let (mut rows, ring) = named(16, &(0..16).collect::<Vec<u32>>());
@@ -550,12 +495,7 @@ fn rows_refused_behind_the_first_row_kept_end_no_walk_for_one_target() {
     }
 }
 
-/// A ring that runs out behind its first row kept, short of four, over a
-/// list that holds workers it does not name: two of eight here. The walk
-/// for one target decides by the first row it keeps, the whole decision's
-/// first target, with no survivor counted: the whole decision counts all
-/// eight. The walk of four names no third row and leaves the request to
-/// the whole decision, which says what stands behind the ring's two.
+/// The ring names only two of eight workers. Filling four slots requires the whole decision.
 #[test]
 fn a_walk_for_one_target_decides_on_a_ring_that_runs_out_behind_its_first_row() {
     let (rows, ring) = named(8, &[3, 5]);
@@ -584,17 +524,8 @@ fn a_walk_for_one_target_decides_on_a_ring_that_runs_out_behind_its_first_row() 
     }
 }
 
-/// A kept key's walk for one target ends at a first row that stands under
-/// the overload veto as it is. Where the lifted veto alone kept that row,
-/// the veto's word is read of the places beside it, and the ring is asked
-/// no second time. The ring's first worker is down and its second is over
-/// its thresholds: the key keeps that second worker, as the whole decision
-/// says, and the row at the next place, which stands under the veto, says
-/// the pool was not emptied. The ring is asked for the places of two
-/// workers and three rows are read, each once. Where every row behind is
-/// over its thresholds too, three places beside the worker's are read, the
-/// most the read takes, and the request is left to the whole decision,
-/// which alone marks the lifted veto.
+/// If only a lift keeps the stock ring's first target, probe host places without a second
+/// walk. Defer unless a neighbour passes all filters with the original veto.
 #[test]
 fn a_kept_keys_walk_for_one_target_reads_the_places_beside_its_worker_for_the_veto() {
     let (mut rows, ring) = named(16, &(0..16).collect::<Vec<u32>>());
@@ -625,7 +556,6 @@ fn a_kept_keys_walk_for_one_target_reads_the_places_beside_its_worker_for_the_ve
     assert_eq!(found.asked(), (2, 2 + 3), "places found, rows read");
 }
 
-/// [`Listed`] with the places read, in the order they were asked for.
 struct Traced<'a> {
     listed: Listed<'a>,
     places: RefCell<Vec<u32>>,
@@ -639,7 +569,6 @@ impl<'a> Traced<'a> {
         }
     }
 
-    /// The places read since the last call, in their order.
     fn read(&self) -> Vec<u32> {
         self.places.take()
     }
@@ -664,14 +593,8 @@ impl PoolRows for Traced<'_> {
     }
 }
 
-/// The read beside a kept key's worker reads each place once and never
-/// the worker's own again: the lesser of three and the rest of the list,
-/// from the place behind the worker's and round the list's end. In
-/// pools of one, two, three and five rows whose every worker is over its
-/// thresholds, the walk reads its one row and those places, and the
-/// request is the whole decision's: in the pool of one row no place is
-/// read beside it. Where the last place read stands under the veto, the
-/// walk decides by the same reads, with no mark.
+/// Probe up to three neighbours in host order, wrapping at the end. Stop on a row that
+/// passes with the veto in force or before revisiting the chosen worker.
 #[test]
 fn the_read_beside_a_kept_keys_worker_reads_each_place_once_round_the_lists_end() {
     let document = stock("consistent_hashing");
@@ -708,18 +631,8 @@ fn the_read_beside_a_kept_keys_worker_reads_each_place_once_round_the_lists_end(
     }
 }
 
-/// A place the walk refused ahead of the row it handed out may be one of
-/// the places beside that row: it is asked there as any other, and counts
-/// among the three. The ring names the worker at place 3, which is down,
-/// and then the key's worker at place 2: the places beside it are 3, 4
-/// and 5, and each is read once there. The answer is the one the three
-/// give: nothing where none stands, and the key's worker with no mark
-/// where the last of them does.
-///
-/// Such a walk may read more rows than the walk of four. In a pool of
-/// four whose ring names two workers that are down ahead of the key's, it
-/// reads those two a second time beside the key's worker, six rows in
-/// all, and the walk of four reads the ring's four rows once.
+/// A refused place counts toward the three if probed again as a neighbour.
+/// Such rereads can make one target cost more reads than four.
 #[test]
 fn a_place_the_walk_refused_counts_among_the_places_beside_a_kept_keys_worker() {
     let (mut rows, ring) = named(8, &[3, 2]);
@@ -762,10 +675,7 @@ fn a_place_the_walk_refused_counts_among_the_places_beside_a_kept_keys_worker() 
     assert_eq!(traced.read(), [1, 2, 0, 3], "each row once");
 }
 
-/// The key's worker at place 2 over its thresholds, in a list of eight
-/// whose three next places are in trouble too, the first down and two over
-/// their thresholds, and whose place 6 stands under the veto. The ring
-/// names that standing worker next behind the key's.
+/// Place 6 passes the veto next on the ring but lies beyond the three list neighbours.
 fn neighbours_in_trouble() -> (Vec<Candidate>, InOrder) {
     let (mut rows, ring) = named(8, &[2, 6, 7, 0, 1, 3, 4, 5]);
     rows[3].health.healthy = false;
@@ -775,9 +685,7 @@ fn neighbours_in_trouble() -> (Vec<Candidate>, InOrder) {
     (rows, ring)
 }
 
-/// The key's worker at place 2 over its thresholds, in a list of eight
-/// whose next place stands under the veto. The ring names three workers
-/// behind the key's that are all over their thresholds.
+/// The next list neighbour passes the veto while the next three ring members are overloaded.
 fn ring_in_trouble() -> (Vec<Candidate>, InOrder) {
     let (mut rows, ring) = named(8, &[2, 5, 6, 7, 3, 4, 0, 1]);
     for place in [2, 5, 6, 7] {
@@ -786,14 +694,6 @@ fn ring_in_trouble() -> (Vec<Candidate>, InOrder) {
     (rows, ring)
 }
 
-/// The limit of the read beside a kept key's worker: its places are that
-/// worker's neighbours in the host's list. Where they are down or over
-/// their thresholds too, the request is left to the whole decision, though
-/// a worker further along the list stands under the veto. The whole
-/// decision keeps the key on its worker with no mark, and counts its
-/// survivors. The ring's own next worker stands: a walk that read the
-/// ring's rows for the word decided here, by the same first target and
-/// with no mark, and counted no survivor.
 #[test]
 fn three_neighbours_in_trouble_leave_a_kept_key_to_the_whole_decision() {
     let (rows, ring) = neighbours_in_trouble();
@@ -818,12 +718,6 @@ fn three_neighbours_in_trouble_leave_a_kept_key_to_the_whole_decision() {
     assert_eq!(traced.read(), [2, 3, 4, 5], "the worker and its neighbours");
 }
 
-/// A worker under its thresholds among the places beside a kept key's
-/// worker decides the request by the walk, with no mark and no survivor
-/// counted, though the ring's own next workers are all over theirs: a walk
-/// that read those for the word left the request to the whole decision,
-/// which counts its survivors. The first target and the mark of a lifted
-/// veto are the same on both roads.
 #[test]
 fn a_neighbour_under_its_thresholds_decides_a_kept_key_by_the_walk() {
     let (rows, ring) = ring_in_trouble();
@@ -849,12 +743,8 @@ fn a_neighbour_under_its_thresholds_decides_a_kept_key_by_the_walk() {
     assert_eq!(first.trace().survivors.get(), None, "no survivor counted");
 }
 
-/// A caller that reads every target, and so a host's own entry
-/// ([`Engine::decide_keyed`]), reads no place beside a kept key's worker:
-/// the rows its walk hands out say the veto's word. Over the two pools
-/// above it reads the ring's four rows and no other. It decides where one
-/// of them stands, by the whole decision's answer, and leaves the request
-/// to the whole decision where none does.
+/// `Engine::decide_keyed` uses up to four targets. If none passes with the veto in force
+/// for a kept key, only the whole decision can establish whether to mark a lift.
 #[test]
 fn a_caller_of_every_target_reads_no_place_beside_a_kept_keys_worker() {
     let document = stock("consistent_hashing");
@@ -882,9 +772,7 @@ fn a_caller_of_every_target_reads_no_place_beside_a_kept_keys_worker() {
     assert_eq!(traced.read(), [2, 5, 6, 7], "the ring's rows alone");
 }
 
-/// A host's scorer that writes the walk with no bound
-/// ([`Scorer::own_by_place`]) and not the one held to its most: it names
-/// the list's first four places, and counts what it asked.
+/// Exercise the default bounded walk, which delegates to `own_by_place`.
 #[derive(Debug, Default)]
 struct FirstFour {
     asked: Arc<AtomicU32>,
@@ -929,12 +817,8 @@ impl Scorer for FirstFour {
     }
 }
 
-/// A scorer that writes the walk with no bound alone is walked as it was,
-/// under either word of the caller: the engine reaches it through the
-/// walk held to its most, which is that walk as provided. It asks about
-/// its four places both times. A caller that reads one target is handed
-/// the first by one row read, and the three behind it are counted, unread.
-/// A caller that reads four is handed the four.
+/// With `FirstFour`, the bounded walk still asks about four places for one target.
+/// Here the last three count without row reads.
 #[test]
 fn a_scorer_that_writes_the_walk_with_no_bound_alone_is_walked_as_it_was() {
     let (rows, ring) = named(16, &(0..16).collect::<Vec<u32>>());
@@ -959,20 +843,9 @@ fn a_scorer_that_writes_the_walk_with_no_bound_alone_is_walked_as_it_was() {
     assert_eq!(counts, (4, 4), "four targets");
 }
 
-/// A sessions rule's request over rows read one at a time: two engines of
-/// one document are sent the same requests, one decides each by its whole
-/// pass and the other by the key's pin where the pin stands, and by its
-/// whole pass where it does not. Every answer is the same, each commit moves
-/// the pins alike, and at the end the two session tables hold every key
-/// alike: its pins and the instant it is forgotten. Rows go down and come
-/// back, a whole pool goes down for a while, and the clock runs past the
-/// rule's idle time. A pin is followed by reading one row or two.
-///
-/// A key asked while every filter refuses its pool is renewed by the pin's
-/// read alone
-/// ([`a_pinned_keys_idle_time_starts_over_where_every_filter_refuses_its_pool`]):
-/// the two tables then part in the instant that key is forgotten, until it
-/// is asked again. Every key is, behind the outage.
+/// Compare the same requests and dispatches, falling back to the whole decision when
+/// a pin cannot be followed. A keyed lookup can renew a pin even during a total outage.
+/// Every key is requested again, so final pins and expiry times must agree.
 fn pins_followed(whole: &Engine, keyed: &Engine, capped: bool) -> (u32, u32) {
     let mut rows = pool(16, 31, 0, 0);
     let mut draw = Draw::new(33);
@@ -981,13 +854,12 @@ fn pins_followed(whole: &Engine, keyed: &Engine, capped: bool) -> (u32, u32) {
     let (mut followed, mut asked) = (0, 0);
     let mut now = 1_000_000;
     for turn in 0..3_000_u64 {
-        // The clock: seconds mostly, and now and then past four hours.
+        // Advance by seconds, occasionally jumping more than four hours to exercise expiry.
         now += if turn % 211 == 210 {
             15_000_000_000
         } else {
             1_000_000 * draw.below(90) as u64
         };
-        // A row changes its health, and for one stretch every row is down.
         let flipped = draw.below(rows.len());
         rows[flipped].health.healthy = draw.below(4) != 0;
         rows[flipped].health.overloaded = draw.below(5) == 0;
@@ -1032,7 +904,6 @@ fn pins_followed(whole: &Engine, keyed: &Engine, capped: bool) -> (u32, u32) {
             None => keyed.decide(&request, &pool_facts, &seen, &cx, &mut keyed_scratch),
         };
         assert_eq!(answer(&by_key), answer(&by_pass), "turn {turn}");
-        // The commit: on the first target, or on its alternate now and then.
         if let Some(pick) = by_pass.pick() {
             let at = usize::from(turn % 9 == 8).min(pick.targets.len() - 1);
             let target = pick.targets.as_slice()[at];
@@ -1072,9 +943,6 @@ fn a_sessions_pin_is_followed_as_the_whole_decision_follows_it() {
     );
 }
 
-/// The stock document's rule with an in-flight cap of two, its key's
-/// requests counted on each row: a pin at its cap is the whole decision's
-/// to hand on, and a pin under it is followed here.
 #[test]
 fn a_pin_at_its_rules_cap_is_the_whole_decisions_to_hand_on() {
     let capped = || {
@@ -1091,11 +959,8 @@ fn a_pin_at_its_rules_cap_is_the_whole_decisions_to_hand_on() {
     );
 }
 
-/// The stock ring under a sessions rule that leaves a key no pin takes to
-/// the ring: such a request keeps its key's worker over the overload veto.
-/// Its pin is read with the veto as it stands, and a pin over its
-/// thresholds yields to the placement with the veto lifted, which the whole
-/// decision makes. A pin that stands is followed here as there.
+/// Pins face the original veto. Under this rule, if no pin survives, the whole decision
+/// delegates to the stock ring with the veto lifted to keep the key's worker.
 #[test]
 fn a_kept_keys_pin_is_followed_with_the_veto_as_it_stands() {
     let kept = || {
@@ -1115,10 +980,6 @@ fn a_kept_keys_pin_is_followed_with_the_veto_as_it_stands() {
     );
 }
 
-/// What is not decided here is left to the whole decision, and nothing is
-/// read or written for it: a key with no pin, a request with no key, a
-/// request that carries an affinity column, a document none of whose
-/// bindings pins a key or walks a ring.
 #[test]
 fn a_request_the_key_does_not_decide_is_left_whole_to_the_whole_decision() {
     let rows = pool(16, 41, 0, 0);
@@ -1130,15 +991,11 @@ fn a_request_the_key_does_not_decide_is_left_whole_to_the_whole_decision() {
         now_micros: 5,
         ..RequestFacts::default()
     };
-    // A key the table holds no pin of: the rule's whole decision places
-    // and claims it, and nothing is written for it here.
     let manual = stock("manual");
     let engine = manual.engine();
     assert!(engine.decide_keyed(&keyed, &listed, &cx).is_none());
     assert!(engine.sessions().is_empty(), "no key was written");
-    // Its commit makes the pin, and the key's next request follows it
-    // here. The same request with no key, or with an affinity column, is
-    // left, and no row is read for it.
+    // Dispatch commits the pin that the next keyed request follows.
     let placed = engine.decide(&keyed, &facts_of(&rows), &rows, &cx, &mut Scratch::new());
     let pick = placed.pick().expect("a pick");
     let lease = Lease {
@@ -1164,11 +1021,8 @@ fn a_request_the_key_does_not_decide_is_left_whole_to_the_whole_decision() {
         assert!(engine.decide_keyed(&left, &listed, &cx).is_none());
         assert_eq!(listed.read(), 0, "no row is read for it");
     }
-    // A document that pins no key and walks no ring is one test: no phase
-    // of it is answered here. The plain ring's phases are, and its request
-    // that is lent no ring is left with no row read. The stock prefix
-    // document ranks its ring beside a second scorer, over the whole pool:
-    // it is one test too.
+    // The stock prefix profile combines the ring with another scorer over the whole pool.
+    // The plain ring qualifies for a walk but still needs a ring from its caller.
     for (name, answered) in [
         ("round_robin", false),
         ("least_load", false),
@@ -1183,11 +1037,8 @@ fn a_request_the_key_does_not_decide_is_left_whole_to_the_whole_decision() {
         assert!(engine.decide_keyed(&keyed, &listed, &cx).is_none());
         assert_eq!(listed.read(), 0, "{name}");
     }
-    // A ring at a weight that orders nothing places no request by itself:
-    // its whole pass scores every row alike and the picker draws. Nor
-    // does one at a weight too small to invert: its share of the sum is
-    // not finite, and the whole pass has no score to order by. A weight
-    // under the least normal one still places where it inverts.
+    // At zero weight the picker breaks a tie. A subnormal weight can still order rows
+    // if its reciprocal is finite. Otherwise its share gives the whole pass no ordering.
     for (weight, answered) in [
         (1.0, true),
         (0.0, false),
@@ -1201,9 +1052,6 @@ fn a_request_the_key_does_not_decide_is_left_whole_to_the_whole_decision() {
     assert!((1.0f32 / 1e-39).is_infinite() && (1.0f32 / 4e-39).is_finite());
 }
 
-/// A scorer that scores every row alike. Where it is told to, it states
-/// what its pick holds of the request, it places a keyed request by
-/// itself, on the list's first row, and it holds a scope.
 #[derive(Debug)]
 struct Alike {
     states: bool,
@@ -1258,7 +1106,6 @@ impl Scorer for Alike {
     }
 }
 
-/// A profile of one scorer under `best`, behind a host's own filter.
 fn profile_of(name: &str, scorer: Box<dyn Scorer>) -> Profile {
     Profile {
         name: name.into(),
@@ -1271,11 +1118,7 @@ fn profile_of(name: &str, scorer: Box<dyn Scorer>) -> Profile {
     }
 }
 
-/// A session's pin is followed by one row whatever the profile's scorers
-/// are: under a scorer that states what its pick holds of the request, and
-/// under one that states nothing. The whole decision takes a standing pin
-/// behind its filters and asks no scorer, and the pick made here is its
-/// answer, with no holding stated.
+/// After filtering, a standing pin bypasses scoring and states no overlap.
 #[test]
 fn a_pin_is_followed_under_a_scorer_that_states_its_picks_holding() {
     let rows = pool(16, 61, 0, 0);
@@ -1304,9 +1147,6 @@ fn a_pin_is_followed_under_a_scorer_that_states_its_picks_holding() {
             now_micros: 1_000,
             ..RequestFacts::default()
         };
-        // The key's first request: no pin stands, and nothing is decided
-        // here. The whole decision places and claims it, and its commit
-        // makes the pin.
         assert!(engine.decide_keyed(&request, &listed, &cx).is_none());
         let placed = engine.decide(&request, &facts_of(&rows), &rows, &cx, &mut Scratch::new());
         let pick = placed.pick().expect("a pick");
@@ -1329,10 +1169,7 @@ fn a_pin_is_followed_under_a_scorer_that_states_its_picks_holding() {
     }
 }
 
-/// A scorer that could state what its pick holds of the request walks like
-/// any other: no entry of the engine asks that word now, so the whole
-/// decision would read no row more for it. A keyed request no rule pins is
-/// placed here by the one row it reads, whether its scorer states or not.
+/// The engine does not query overlap here, so a scorer that can state it costs no extra read.
 #[test]
 fn a_walk_under_a_scorer_that_states_its_picks_holding_reads_its_one_row() {
     let mut rows = pool(16, 61, 0, 0);
@@ -1364,9 +1201,7 @@ fn a_walk_under_a_scorer_that_states_its_picks_holding_reads_its_one_row() {
     }
 }
 
-/// A scorer that places a keyed request by itself and counts a row its
-/// caller did not keep: it says one row handed out, whatever `keep`
-/// answered of the list's first.
+/// Deliberately report one target even when `keep` rejects it.
 #[derive(Debug)]
 struct Miscounts;
 
@@ -1405,9 +1240,7 @@ impl Scorer for Miscounts {
     }
 }
 
-/// A walk that counts a row and kept none hands out no pick of no target:
-/// the request is left to the whole decision, for a caller that reads the
-/// first target alone as for one that reads four.
+/// Neither the one-target nor the four-target walk may return an empty pick.
 #[test]
 fn a_walk_that_counts_a_row_it_did_not_keep_is_left_to_the_whole_decision() {
     let mut rows = pool(16, 61, 0, 0);
@@ -1431,9 +1264,6 @@ fn a_walk_that_counts_a_row_it_did_not_keep_is_left_to_the_whole_decision() {
     }
 }
 
-/// A scorer that places a keyed request by itself, on the list's first
-/// row, and answers row by row. It weighs every holder where it is told to
-/// ([`Scorer::weighs_every_holder`]).
 #[derive(Debug)]
 struct OwnsAndWeighs(bool);
 
@@ -1479,8 +1309,6 @@ impl Scorer for OwnsAndWeighs {
     }
 }
 
-/// A host's picker that takes the best scores of every row, as `best`
-/// does, and says that it draws first and that the rows named join it.
 #[derive(Debug)]
 struct BestJoined;
 
@@ -1516,11 +1344,8 @@ impl Picker for BestJoined {
     }
 }
 
-/// A profile that may draw is the whole decision's, and no row is read for
-/// it here: under a picker that draws first and the rows named join,
-/// whether its scorer weighs every holder or not. Either way the profile
-/// draws for some of its requests, by tests the whole decision makes.
-/// Under `best`, which draws nothing, the same scorer's request is walked.
+/// The whole decision determines whether `BestJoined` draws on this request.
+/// With `best` there is no initial draw, so the same scorer can walk.
 #[test]
 fn a_profile_that_may_draw_is_not_walked_whatever_its_scorer_says_of_every_holder() {
     let mut rows = pool(16, 61, 0, 0);
@@ -1561,12 +1386,8 @@ fn a_profile_that_may_draw_is_not_walked_whatever_its_scorer_says_of_every_holde
     }
 }
 
-/// A session key under a sessions rule is the rule's on a ring too. With no
-/// pin that stands nothing is decided here, though the request's caller
-/// lent a ring and says where the key stands on it, and no row is read: the
-/// whole decision places the request and claims its key. The same request
-/// with no session key is no rule's, and the ring's walk decides it as the
-/// whole decision does.
+/// Only the whole decision can claim the unpinned session key. A client key alone
+/// bypasses the session rule and can use the supplied ring.
 #[test]
 fn a_sessions_rules_key_with_no_pin_is_not_walked_on_a_lent_ring() {
     let mut rows = pool(16, 71, 0, 0);
@@ -1613,9 +1434,6 @@ fn a_sessions_rules_key_with_no_pin_is_not_walked_on_a_lent_ring() {
     assert_eq!(listed.read(), MAX_TARGETS as u32, "the walk's rows alone");
 }
 
-/// A standing pin is the whole decision's under a profile one of whose
-/// stages opens a scope, and under a binding with a shadow: no row is read
-/// here for it. Under neither, the same pin is followed by its one row.
 #[test]
 fn a_pin_under_a_scope_or_a_shadow_is_left_to_the_whole_decision() {
     let rows = pool(16, 61, 0, 0);
@@ -1663,9 +1481,8 @@ fn a_pin_under_a_scope_or_a_shadow_is_left_to_the_whole_decision() {
     }
 }
 
-/// A key that holds a pin is renewed by the one read that follows it, also
-/// where every filter refuses its pool: no pin is followed then, and the
-/// whole decision the request is left to writes nothing more.
+/// The keyed lookup renews an unexpired pin even if every row fails the filters.
+/// In that case the whole decision makes no further change to that key.
 #[test]
 fn a_pinned_keys_idle_time_starts_over_where_every_filter_refuses_its_pool() {
     let rows = pool(16, 41, 0, 0);

@@ -1,0 +1,17 @@
+# The key is the x-conv header, with its turn and retry suffixes taken
+# off: conv_t2_r1 and conv_t3 key as conv.
+apiVersion: smg.policy/v1
+view:
+  routing_key:
+    sources: [{ header: x-conv }]
+    strip_lineage: true
+profiles:
+  rr:
+    pick: round-robin
+sessions:
+  # The key comes from view.routing_key, so the rule names no header.
+  pin: {}
+bindings:
+  - match: { model: "*" }
+    profile: rr
+    sessions: pin

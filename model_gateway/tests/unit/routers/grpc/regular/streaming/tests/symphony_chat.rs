@@ -932,6 +932,7 @@ pub(super) fn assigned_message(
             span: Span::none(),
             marked: None,
         },
+        stop_rest: None,
     }
 }
 

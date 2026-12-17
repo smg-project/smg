@@ -1,11 +1,7 @@
-//! The cases of a controller's load limit that reads the tokens left to
-//! prefill (`sent.uncached_tokens`), on the `single` side. The standalone
-//! service takes the name through its own catalog
-//! ([`Controller::served_catalog`]). A request's part is its estimate: its
-//! prompt's tokens less what the deepest holder holds of them, by the
-//! controller's own index of cache events. The part stands booked from its
-//! filing, counts as a send from its gateway's `Dispatched` frame at the
-//! same tokens, and leaves the load limit where its lease ends.
+//! For `single`, `sent.uncached_tokens` charges the prompt length less the longest prefix
+//! held according to the cache-event index. Filing books that estimate. Dispatch converts
+//! the booking to a send. Dispatch and completion must use the same count from the lease
+//! record. After dispatch, the limit reflects completion on the next sweep.
 
 use smg_worker::kv_events::port::BatchOutcome;
 
@@ -17,7 +13,6 @@ use crate::{
     worker_host::tests::stored_chain,
 };
 
-/// A store and the holder of its worker objects.
 type Bed = (Arc<MemoryStore>, Arc<Objects<Members>>);
 
 /// The tokens of one block of a case's prompt.
@@ -26,28 +21,21 @@ const BLOCK: u32 = 16;
 /// The blocks that the cases' one worker holds, from the root.
 const HEAD: u64 = 256;
 
-/// The blocks of a case's prompt: twice the worker's.
+/// Prompt length in blocks.
 const PROMPT: u64 = 2 * HEAD;
 
-/// The tokens that a prompt leaves to prefill where its worker holds its
-/// first half.
+/// Uncached tokens for a half-cached prompt.
 const LEFT: f64 = 4_096.0;
 
-/// The tokens of a whole prompt.
+/// Tokens per prompt.
 const WHOLE: f64 = 8_192.0;
 
-/// A document of one profile that reads who holds a prompt, with an
-/// admission that holds every band under zero ([`holding_with`]). Its one
-/// load limit, of the `single` side, reads the tokens left to prefill:
-/// `capacity` of them a worker. It is validated over the catalog that the
-/// standalone service serves under.
+/// `holding_with` queues negative priorities. Here `capacity` is uncached tokens per worker.
 fn sizing(capacity: u32) -> AppliedSpec {
     limited_by("sent.uncached_tokens", false, capacity)
 }
 
-/// [`sizing`]'s document, whose one load limit reads the metric `used`, and
-/// whose profile credits a send to a holder with the tokens left where
-/// `credit` (`spill.uncached_credit`).
+/// With `credit`, the profile counts a send to a holder by the tokens left to prefill.
 fn limited_by(used: &str, credit: bool, capacity: u32) -> AppliedSpec {
     let document = format!(
         r#"{{
@@ -71,22 +59,16 @@ fn limited_by(used: &str, credit: bool, capacity: u32) -> AppliedSpec {
     holding_with(document, load_limits, served)
 }
 
-/// [`holding_a_chain`] of [`HEAD`] blocks, which the cases' prompts name by
-/// their numbers.
 fn holding_a_head(capacity: u32) -> (Bed, WorkerId) {
     let head: Vec<u64> = (1..=HEAD).collect();
     holding_a_chain(capacity, &head)
 }
 
-/// [`holding_under`] of [`sizing`]'s document.
 fn holding_a_chain(capacity: u32, chain: &[u64]) -> (Bed, WorkerId) {
     holding_under(sizing(capacity), chain)
 }
 
-/// A store under `document` with one worker that reports cache events. The
-/// store is lent its holder's indexes, as a controller's build lends them,
-/// and that index says that the worker stored the chain of blocks `chain`,
-/// from the root.
+/// The store shares the holder's cache indexes. `chain` starts at the root.
 fn holding_under(document: AppliedSpec, chain: &[u64]) -> (Bed, WorkerId) {
     let store = Arc::new(MemoryStore::new());
     let workers = WorkerObjects::new(Arc::clone(&store));
@@ -116,9 +98,7 @@ fn holding_under(document: AppliedSpec, chain: &[u64]) -> (Bed, WorkerId) {
     ((store, objects), worker)
 }
 
-/// The block hashes of `tokens` cut at `size` tokens a block, as a host
-/// hashes a prompt of token ids under the cases' document: the hashing a
-/// frame's maker runs, by the size its host knows for the model.
+/// Use the gateway's prompt hashing with `size` tokens per block for this model.
 fn cut_at(tokens: &[u32], size: u32) -> Vec<u64> {
     let spec = sizing(1);
     let hashes =
@@ -128,8 +108,6 @@ fn cut_at(tokens: &[u32], size: u32) -> Vec<u64> {
     facts.block_hashes.to_vec()
 }
 
-/// The frame of request `id` in the band -100, from a host that holds
-/// requests: the prompt `tokens`, cut at `size` tokens a block.
 fn cut_frame(id: u8, tokens: &[u32], size: u32) -> proto::DecideRequest {
     let mut frame = frame_of(id, None);
     let facts = frame.facts.as_mut().expect("the frame's facts");
@@ -141,9 +119,8 @@ fn cut_frame(id: u8, tokens: &[u32], size: u32) -> proto::DecideRequest {
     frame
 }
 
-/// The frame of request `id` in the band -100, from a host that holds
-/// requests, which states `ticket`. Its prompt is [`PROMPT`] blocks hashed
-/// by token: the stored chain's where `held`, then blocks of its own.
+/// Like `cut_frame`, this inherits priority -100 and hold support from `frame_of`.
+/// With `held`, the prompt starts with the stored chain and ends with request-specific hashes.
 fn prompt_of(id: u8, held: bool, ticket: Option<u64>) -> proto::DecideRequest {
     let own = 1_000 * u64::from(id);
     let head = if held { 1..=HEAD } else { own + 1..=own + HEAD };
@@ -155,8 +132,7 @@ fn prompt_of(id: u8, held: bool, ticket: Option<u64>) -> proto::DecideRequest {
     frame
 }
 
-/// The lease of `frame`'s pick, decided and filed under term 1 as a
-/// deciding thread does behind [`decide`].
+/// Requires a pick that can be filed under term 1.
 fn leased((store, objects): &Bed, frame: proto::DecideRequest) -> Lease {
     let request = Checked::new(frame).expect("a frame the record holds");
     let now = Instant::now();
@@ -171,8 +147,7 @@ fn leased((store, objects): &Bed, frame: proto::DecideRequest) -> Lease {
     filed.expect("the store files the lease").expect("a pick")
 }
 
-/// [`leased`], then dispatched by its gateway's frame on its pick's first
-/// target: a request in flight.
+/// Dispatch targets the first worker in the pick.
 fn in_flight(bed: &Bed, hand: &Hand, frame: proto::DecideRequest) -> Lease {
     let lease = leased(bed, frame);
     let word = a_dispatched(lease.id.0);
@@ -180,20 +155,12 @@ fn in_flight(bed: &Bed, hand: &Hand, frame: proto::DecideRequest) -> Lease {
     lease
 }
 
-/// What the load limit reads behind the engine's upkeep, which a
-/// controller's tick runs: it restates each worker's part.
+/// The controller's tick refreshes each worker's contribution to the limit.
 fn swept(store: &MemoryStore) -> (Vec<f64>, usize) {
     store.with_snapshot(|world| world.applied().sweep(Instant::now()));
     booked_on(store)
 }
 
-/// A request's part stands at its estimate from its filing to its lease's
-/// end. The controller's index says that the one worker holds the first
-/// half of the prompt: the part books the half left, and not the whole
-/// prompt. The gateway's `Dispatched` frame counts the send at the same
-/// tokens, by what the lease's record keeps of its pick. A prompt that
-/// nobody holds books whole. The `Completed` frame restates nothing, and
-/// the upkeep behind it reads the load limit less that send.
 #[test]
 fn a_part_stands_at_the_tokens_left_from_its_filing_to_its_leases_end() {
     let (bed, worker) = holding_a_head(16_384);
@@ -216,8 +183,6 @@ fn a_part_stands_at_the_tokens_left_from_its_filing_to_its_leases_end() {
     assert_eq!(swept(store), (vec![0.0], 0), "the upkeep reads the end");
 }
 
-/// A single's send counts at the tokens left and ends its booking under any side its frame
-/// names, and its end gives that back: the counts take it as a single's.
 #[test]
 fn a_singles_send_counts_the_tokens_left_under_any_side_its_frame_names() {
     let sides = [
@@ -251,11 +216,7 @@ fn a_singles_send_counts_the_tokens_left_under_any_side_its_frame_names() {
     }
 }
 
-/// A held request passes where a part of tokens left ends. The load limit
-/// has room for one whole prompt. Two requests whose head the worker holds
-/// fit by their estimates alone, and are sent. A third takes a ticket,
-/// which waits on behind an upkeep. The first lease's `Completed` frame
-/// and one upkeep later, the same ticket is answered a pick.
+/// Two half-cached prompts fill the limit until the sweep after the first completion.
 #[test]
 fn a_held_request_passes_where_a_part_of_tokens_left_ends() {
     let (bed, _) = holding_a_head(8_192);
@@ -275,13 +236,8 @@ fn a_held_request_passes_where_a_part_of_tokens_left_ends() {
     assert!(turned.pick().is_some(), "its turn came: {turned:?}");
 }
 
-/// A frame whose blocks are cut at another size than the index's counts
-/// whole. The worker stored the first half of a prompt in blocks of 32
-/// tokens. A frame that hashes the prompt by 16 tokens, as a gateway that
-/// learned no size of the model's does, states blocks that the index does
-/// not hold. Its part books whole, and its `Dispatched` frame counts the
-/// send whole: the store's record holds no send of that prefix. The same
-/// prompt cut at 32 tokens books the half left.
+/// Without a known model block size, the gateway uses the spec's default of 16 tokens here.
+/// Those hashes miss the stored 32-token blocks, so the store records no send of that prefix.
 #[test]
 fn a_frame_cut_at_another_block_size_counts_whole() {
     let tokens: Vec<u32> = (0..4_096).collect();
@@ -304,14 +260,7 @@ fn a_frame_cut_at_another_block_size_counts_whole() {
     assert_eq!(booked_on(store), (vec![2_048.0], 1), "its half is held");
 }
 
-/// The end of a send gives back what the send put in. The worker holds the
-/// first half of two prompts, and both requests are in flight: the load
-/// limit reads the half left of each. The first lease's `Completed` frame
-/// restates nothing, and the upkeep behind it reads the second request's
-/// half. The file lends the end what its record keeps of the pick's
-/// statement, as it lends the dispatch. An end that read no holding took
-/// the whole prompt out, and the load limit then read nothing of the
-/// request in flight.
+/// Subtracting the full prompt would also erase the other request's half.
 #[test]
 fn the_end_of_a_send_to_a_holder_gives_back_the_tokens_left() {
     let (bed, _) = holding_a_head(16_384);
@@ -326,19 +275,15 @@ fn the_end_of_a_send_to_a_holder_gives_back_the_tokens_left() {
     assert_eq!(booked_on(store), unmoved, "an end restates nothing");
     assert_eq!(swept(store), (vec![LEFT], 0), "the second's half stands");
 
-    // An end that no dispatch came ahead of ends no send: no count took it,
-    // and it takes nothing of the request in flight.
+    // Completion without dispatch ends a booking but must not subtract a send.
     let unsent = leased(&bed, prompt_of(3, true, None));
     assert_eq!(booked_on(store), (vec![2.0 * LEFT], 1), "a send and a part");
     completed(store, &hand, &a_completed(unsent.id.0, unsent.booked)).expect("the frame reads");
     assert_eq!(swept(store), (vec![LEFT], 0), "the second's half counts on");
 }
 
-/// A release that finds its lease dispatched gives back the same. No
-/// `Completed` frame follows a gateway's `Released` frame behind its own
-/// `Dispatched`, so that release ends the send, by the tokens the dispatch
-/// counted. Three requests whose head the worker holds are in flight. One
-/// is released and one completes: the load limit reads the third's half.
+/// No `Completed` follows a gateway's release after dispatch, so `Released` must subtract
+/// the same token count as the send.
 #[test]
 fn a_release_behind_its_dispatch_gives_back_the_tokens_left() {
     let (bed, _) = holding_a_head(16_384);
@@ -355,11 +300,7 @@ fn a_release_behind_its_dispatch_gives_back_the_tokens_left() {
     assert_eq!(swept(store), (vec![LEFT], 0), "the third's half stands");
 }
 
-/// A load limit of whole sends reads each end whole under a profile that
-/// credits. The profile writes `spill.uncached_credit: true`, and the load
-/// limit reads `sent.tokens`: its count takes each send whole, whatever
-/// the profile's own count credits. Two requests whose head the worker
-/// holds count two whole prompts, and the first's end leaves one.
+/// The `sent.tokens` limit counts whole prompts even when the profile credits cached tokens.
 #[test]
 fn a_load_limit_of_whole_sends_reads_whole_under_a_profile_that_credits() {
     let head: Vec<u64> = (1..=HEAD).collect();

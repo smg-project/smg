@@ -30,7 +30,10 @@ use engine_servicer::{
     VllmServicerConfig, VllmServicerServer,
 };
 use engine_zmq_client::{
-    mock_engine::{connect_to_frontend, default_ready_response, EngineInbound, MockEngine},
+    mock_engine::{
+        connect_to_frontend, default_ready_response, sglang_ready_response, EngineInbound,
+        MockEngine,
+    },
     protocol::{
         handshake::EngineCoreReadyResponse,
         vllm::output::{
@@ -120,7 +123,7 @@ impl Bed {
             media_processor: None,
         })
         .expect("the servicer starts");
-        let engines = handshaken_mocks(&handshake, ranks).await;
+        let engines = handshaken_mocks(&handshake, ranks, default_ready_response()).await;
         while !server.engine_ready() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -313,16 +316,28 @@ fn servicer_config(dir: &std::path::Path, handshake: &str, ranks: u32) -> Servic
     }
 }
 
-/// `ranks` mock engines handshaken at `handshake`, each its own
+/// `ranks` mock engines handshaken at `handshake` with `ready`, each its own
 /// data-parallel rank.
-async fn handshaken_mocks(handshake: &str, ranks: u32) -> Vec<MockEngine> {
+async fn handshaken_mocks(
+    handshake: &str,
+    ranks: u32,
+    ready: EngineCoreReadyResponse,
+) -> Vec<MockEngine> {
     join_all((0..ranks).map(|index| {
         connect_to_frontend(
             handshake,
             EngineId::from_engine_index(index),
             EngineCoreReadyResponse {
                 data_parallel_rank: index,
-                ..default_ready_response()
+                // A release before the stop-id cap: the shell's
+                // `VLLM_MAX_STOP_TOKEN_IDS` is not read. A handshake that
+                // names its own release (the SGLang plugin) keeps it.
+                vllm_version: if ready.vllm_version == default_ready_response().vllm_version {
+                    "0.33.0".to_string()
+                } else {
+                    ready.vllm_version.clone()
+                },
+                ..ready.clone()
             },
         )
     }))
@@ -375,7 +390,7 @@ fn an_idle_loads_only_subscription_on_the_sglang_wire_allocates_this_much_per_se
                 media_processor: None,
             })
             .expect("the servicer starts");
-            let _engines = handshaken_mocks(&handshake, ranks).await;
+            let _engines = handshaken_mocks(&handshake, ranks, sglang_ready_response()).await;
             while !server.engine_ready() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -437,7 +452,7 @@ fn an_idle_loads_only_subscription_on_the_tokenspeed_wire_allocates_this_much_pe
                 },
             })
             .expect("the servicer starts");
-            let _engines = handshaken_mocks(&handshake, ranks).await;
+            let _engines = handshaken_mocks(&handshake, ranks, default_ready_response()).await;
             while !server.engine_ready() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }

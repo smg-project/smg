@@ -1,13 +1,9 @@
-//! `fewest-sessions` behind a draw. The scorer reads a row's own count of
-//! session keys, so a profile that names it draws where its picker draws.
-//! The cases here hold such a draw against the whole pass, which read
-//! every row for each such request before the scorer said so.
+//! `fewest-sessions` reads each row's own key count, so it permits the picker's draws.
+//! See `draws` for the shared seed and uniformity checks.
 
 use super::*;
 use crate::stages::scorers::FewestSessions;
 
-/// A profile of the healthy rows scored by `fewest-sessions` alone, under
-/// `picker`.
 fn by_sessions(picker: Box<dyn Picker>) -> Profile {
     Profile {
         name: "by-sessions".into(),
@@ -20,19 +16,15 @@ fn by_sessions(picker: Box<dyn Picker>) -> Profile {
     }
 }
 
-/// The engine of one profile, bound to every model.
+/// `single_binding` matches every model.
 fn engine_of(profile: Profile) -> Engine {
     Engine::new(vec![profile], vec![single_binding()], 1, Needs::default())
 }
 
-/// A pick of two over `fewest-sessions`, as a document of an operator's own
-/// writes it.
 fn two_by_sessions() -> Engine {
     engine_of(by_sessions(Box::new(PowerOfTwo)))
 }
 
-/// [`pool_of`] with each row's count of session keys by `keys` of its
-/// place.
 fn keyed(rows: u32, refused: fn(u32) -> bool, keys: fn(u16) -> u16) -> Vec<Candidate> {
     (0u16..)
         .zip(pool_of(rows, refused))
@@ -43,20 +35,12 @@ fn keyed(rows: u32, refused: fn(u32) -> bool, keys: fn(u16) -> u16) -> Vec<Candi
         .collect()
 }
 
-/// Under a pick of two the whole pass hands its scorers the two rows its
-/// picker's narrowing draws. So with every row kept the draw hands out the
-/// pass's two rows, at each size a draw is asked from, and the row that
-/// holds fewer session keys leads on both roads. Two rows that tie are
-/// ordered by a value of the seed's stream on each road, a later one under
-/// the draw: either may lead. The draw writes no count of survivors.
 #[test]
 fn a_pick_of_two_over_fewest_sessions_draws_the_whole_passs_two_rows() {
     let engine = two_by_sessions();
     assert!(draws_first(&engine.profiles[0]));
     let mut tied = 0u32;
     for rows in [DRAW_FROM as u32, 64, 512] {
-        // Two rows a count: half of the drawn pairs that are neighbours
-        // tie.
         let pool = keyed(rows, |_| false, |at| at / 2);
         for seed in 0..64u64 {
             let facts = request(seed ^ u64::from(rows) << 32);
@@ -80,13 +64,6 @@ fn a_pick_of_two_over_fewest_sessions_draws_the_whole_passs_two_rows() {
     assert!(tied > 0, "no two drawn rows tied");
 }
 
-/// Behind refused rows the two roads keep the picker's law and not one
-/// pair of a seed. The whole pass draws its two rows among the rows it
-/// keeps. The draw draws among every row, and again past a refused one.
-/// Over 16 rows of which three are refused, each kept row leads alike on
-/// both roads and no refused row is handed out: every count is equal here,
-/// so the two rows drawn tie. Of 256 seeds some name another pair on the
-/// draw than on the pass, and both rows of each pair are kept rows.
 #[test]
 fn behind_refused_rows_a_pick_of_two_over_fewest_sessions_keeps_its_law_and_no_seeds_pair() {
     type Road = fn(&Engine, &RequestFacts<'_>, &[Candidate]) -> Decision;
@@ -105,7 +82,6 @@ fn behind_refused_rows_a_pick_of_two_over_fewest_sessions_keeps_its_law_and_no_s
             assert_eq!(decision.trace().drew_first(), draws, "{road}");
             first[positions(&decision)[0] as usize] += 1;
         }
-        // 2,000 a row expected, a standard deviation of 43: five of them.
         for (row, &led) in (0u32..).zip(&first) {
             if NOT_READY.contains(&row) {
                 assert_eq!(led, 0, "{road}: a refused row handed out");
@@ -134,11 +110,7 @@ fn behind_refused_rows_a_pick_of_two_over_fewest_sessions_keeps_its_law_and_no_s
     assert!(moved > 0, "no seed named another pair behind refused rows");
 }
 
-/// Under 16 rows such a pick is asked by its draw where a host writes its
-/// rows as the draw asks about them, from the first size a pick of two is.
-/// A draw that asks about no refused row writes its two rows alone, and no
-/// other row's count of session keys is read. One that lands on a refused
-/// row ends there, and the whole pass answers: its own pick of the seed.
+/// In `WRITTEN_PAIR_FROM..DRAW_FROM`, a successful on-demand draw reads only two session counts.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_small_pools_pick_of_two_over_fewest_sessions_writes_the_two_rows_it_draws() {
@@ -146,13 +118,10 @@ fn a_small_pools_pick_of_two_over_fewest_sessions_writes_the_two_rows_it_draws()
     let (shared, cx) = (PoolFacts::default(), Constraints::default());
     let (mut stood, mut gave_up) = (0u32, 0u32);
     for rows in WRITTEN_PAIR_FROM..DRAW_FROM {
-        // One row in five is not ready, and no two rows hold one count.
         let pool = keyed(rows as u32, |at| at % 5 == 2, |at| at);
         for seed in 0..64u64 {
             let facts = request(seed ^ (rows as u64) << 32);
             let at = format!("{rows} rows, seed {seed}");
-            // Under the draw's size a decision over rows handed written
-            // is the whole pass's.
             let want = drawn(&engine, &facts, &pool);
             assert!(!want.trace().drew_first(), "{at}: the whole pass");
             let draw = engine.drawn_for(&facts, &shared, pool.len());
@@ -190,12 +159,6 @@ fn a_small_pools_pick_of_two_over_fewest_sessions_writes_the_two_rows_it_draws()
     assert!(stood > 0 && gave_up > 0, "{stood} stood, {gave_up} gave up");
 }
 
-/// A picker that reads no score draws beside `fewest-sessions` as it draws
-/// with no scorer. Over a pool whose every row is kept, `passthrough` and
-/// `random` hand out the whole pass's rows for a seed, row for row: the
-/// draw reads the values of the seed's stream that the pass reads, in the
-/// pass's order. `round-robin` takes turns on both roads: over as many
-/// turns as the pool holds rows, each row leads once.
 #[test]
 fn a_picker_that_reads_no_score_draws_beside_fewest_sessions_as_the_pass_picks() {
     type Road = fn(&Engine, &RequestFacts<'_>, &[Candidate]) -> Decision;
@@ -220,7 +183,6 @@ fn a_picker_that_reads_no_score_draws_beside_fewest_sessions_as_the_pass_picks()
                 assert_eq!(positions(&got), positions(&want), "{at}: row for row");
             }
         }
-        // Each road turns a rotation of its own engine's.
         let roads: [(&str, Road); 2] = [("the draw", drawn), ("the whole pass", whole_pass)];
         for (road, decide) in roads {
             let engine = beside(Box::<RoundRobin>::default());
@@ -234,22 +196,12 @@ fn a_picker_that_reads_no_score_draws_beside_fewest_sessions_as_the_pass_picks()
     }
 }
 
-/// Beside rows a host named, `best` with a sample draws under
-/// `fewest-sessions` as it draws under the other stages that read a row
-/// alone: the rows drawn and named are scored among themselves, and the
-/// fewest keys of them lead. Over a pool of more than twice the sample that
-/// is another worker than the whole pass names, which reads every row: the
-/// sample's own trade. A request no row is named for is decided over the
-/// pool whole. So is every request where a host asks the engine how many
-/// rows to name: no stage of this profile reads the column, and the answer
-/// is none.
+/// No stage reads the affinity column. A host following the cap names no rows and gets a full pass.
 #[test]
 fn a_sampled_best_draws_under_the_fewest_sessions_stage() {
     let engine = engine_of(by_sessions(Box::new(pickers::SampledBest::new(4))));
     assert_eq!(engine.sample_for("m", Phase::Single), 4);
     assert_eq!(engine.affinity_rows_cap("m", Phase::Single), 0);
-    // Fewer keys the further a row's place: no two rows hold the same
-    // count, and the last row holds the fewest of the pool.
     let pool = keyed(64, |_| false, |at| 64 - at);
     let holders = [holding(20, 8)];
     let mut led = 0;
@@ -276,15 +228,7 @@ fn a_sampled_best_draws_under_the_fewest_sessions_stage() {
     assert_eq!(positions(&whole).first(), Some(&63));
 }
 
-/// Beside `prefix-affinity` or `warmup-slice`, under the `cache_aware`
-/// preset's `best` over a sample of sixteen, a profile that names
-/// `fewest-sessions` keeps its sample. Its host names it a sample of rows
-/// at the most in each list, and a request that names a holder is decided
-/// over the rows drawn and the rows named: of two workers that hold the
-/// same blocks, the one with fewer session keys leads behind every draw.
-/// With `session-affinity` in that scorer's place the profile takes no
-/// sample, as it took none under `fewest-sessions` before the scorer said
-/// its word: its lists are named whole, and every request reads the pool.
+/// Here `session-affinity` disables sampling and uncaps both the holder and warming lists.
 #[test]
 fn beside_a_prefix_stage_a_sampled_best_draws_under_fewest_sessions() {
     const AFFINITY: &str = r#"{"prefix-affinity":{"weight":4}}"#;
@@ -298,7 +242,6 @@ fn beside_a_prefix_stage_a_sampled_best_draws_under_fewest_sessions() {
         ];
         document.validate().expect("the document validates")
     };
-    // The profile's sample, and the cap of each list its host names it.
     let named = |engine: &Engine| {
         let sample = engine.sample_for("m", Phase::Single);
         (sample, engine.affinity_rows_cap("m", Phase::Single))

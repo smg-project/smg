@@ -1,26 +1,23 @@
 //! L1 Cache: Special-token boundary prefix cache
 //!
 //! Caches tokenization results at selected special token boundaries.
-//! Special tokens (like `<|im_start|>`, `<|im_end|>`) are atomic in BPE tokenizers (special: true, normalized: false),
-//! making them the ONLY safe split points that guarantee correctness. A tokenizer extracts its added tokens in two
-//! passes: the `normalized: false` ones from the raw text, then the `normalized: true` ones from the pieces that pass
-//! leaves, after normalization. The cache lives in the first pass: its boundaries are raw-pass special tokens and the
-//! tokens it matches so that no boundary falls inside them are raw-pass added tokens; a token of the second pass can
-//! neither displace a raw-pass token nor be a boundary of a raw-text matcher.
+//! Special tokens (like `<|im_start|>`, `<|im_end|>`) are atomic in BPE tokenizers (special: true,
+//! normalized: false), making them the ONLY safe split points that guarantee correctness. A
+//! tokenizer extracts its added tokens in two passes: the `normalized: false` ones from the raw
+//! text, then the `normalized: true` ones from the pieces that pass leaves, after normalization.
+//! The cache lives in the first pass: its boundaries are raw-pass special tokens and the tokens it
+//! matches so that no boundary falls inside them are raw-pass added tokens; a token of the second
+//! pass can neither displace a raw-pass token nor be a boundary of a raw-text matcher.
 //!
 //! **Design**: Select checkpoints from special token boundaries.
 //! - Cold fills: Geometrically spaced token lengths plus the deepest boundary.
 //! - Hits: Learn the next boundary after a match and the deepest boundary.
 //! - Admission: Nonblocking and subject to the retained-memory budget.
 //!
-//! Example:
-//!
-//! Template: "<|im_start|>system\nYou are helpful.<|im_end|><|im_start|>user\n{query}<|im_end|>"
-//!
-//! Request 1: "<|im_start|>system\nYou are helpful.<|im_end|><|im_start|>user\nWhat is 2+2?<|im_end|>"
-//! Request 2: "<|im_start|>system\nYou are helpful.<|im_end|><|im_start|>user\nHello!<|im_end|>"
-//!
-//! Candidate split points: After atomic special tokens such as "<|im_end|>".
+//! Example, for the template
+//! "<|im_start|>system\nYou are helpful.<|im_end|><|im_start|>user\n{query}<|im_end|>":
+//! requests that differ only in `{query}` share the prefix up to a candidate split point: the end
+//! of an atomic special token such as "<|im_end|>".
 //! Result: tokenize(prefix) + tokenize(suffix) == tokenize(prefix + suffix)
 
 use std::{
@@ -43,7 +40,6 @@ use crate::{
     traits::{Encoder, Encoding, TokenIdType},
 };
 
-/// Hash type for cache keys
 type Blake3Hash = [u8; 32];
 
 /// The key of a shard map: a boundary digest. The keyed hasher of the map
@@ -109,48 +105,31 @@ impl Deeper {
     }
 }
 
-/// Outcome of [`L1Cache::lookup_with_seeds`].
+/// Outcome of [`L1Cache::lookup_with_seeds`]. A hit returns the tokens as `Arc<[TokenIdType]>`, so
+/// it does not copy the (large) cached prefix: the caller splices the suffix into an exact-capacity
+/// buffer.
 pub(super) enum PrefixLookup {
-    /// Longest cached prefix: the shared token allocation plus the boundary
-    /// it ends at (its byte length and the special token there). The tokens
-    /// are returned as `Arc<[TokenIdType]>` so a hit does not copy the (large)
-    /// cached prefix; the caller splices the suffix into an exact-capacity
-    /// buffer. The last field names the boundaries deeper than the match that
-    /// the caller caches on its way to the tail: the next one and the input's
-    /// deepest one (see [`Deeper`]).
+    /// Longest cached prefix: its tokens, the boundary it ends at, and the deeper boundaries the
+    /// caller caches on its way to the tail ([`Deeper`]).
     Hit(Arc<[TokenIdType]>, Seed, Deeper),
-    /// No cached prefix. Carries the seeds the failed search computed (empty
-    /// when the input has no special-token boundaries) so the miss path can
-    /// seed entries without recomputing them.
+    /// No cached prefix. Carries the seeds the failed search computed (empty when the input has no
+    /// special-token boundaries) so the miss path need not recompute them.
     Miss(PrefixSeeds),
 }
 
-/// Number of shards for concurrent access
 const NUM_SHARDS: usize = 16;
 
-/// The special tokens a cache may split at, as one leftmost-longest automaton
-/// over the distinct strings: one pass over an input finds every boundary,
-/// however many special tokens the vocabulary has (a few for ChatML, hundreds
-/// where a vocabulary reserves them).
+/// The special tokens a cache may split at, as one leftmost-longest automaton over the distinct
+/// strings, so one pass over an input finds every boundary.
 ///
-/// **ONLY special tokens** are split points: they are atomic (special: true,
-/// normalized: false) in BPE vocabularies, which guarantees
-/// `tokenize(prefix) + tokenize(suffix) == tokenize(prefix + suffix)` after
-/// one. No fallback to whitespace or punctuation: better not to cache than to
-/// risk corruption. Leftmost-longest is how the tokenizer's own added-token
-/// extraction decides between overlapping candidates, so a special token that
-/// ends inside a longer one is not a boundary.
-///
-/// Common special tokens:
-/// - ChatML: `<|im_start|>`, `<|im_end|>`
-/// - Llama 3: `<|begin_of_text|>`, `<|end_of_text|>`, `<|eot_id|>`
-/// - GPT: `<|endoftext|>`
-/// - Custom: `<|reserved_special_token_N|>`
+/// Only special tokens are split points: they are atomic (special: true, normalized: false) in BPE
+/// vocabularies, so `tokenize(prefix) + tokenize(suffix) == tokenize(prefix + suffix)` after one.
+/// There is no fallback to whitespace or punctuation: better not to cache than risk corruption.
+/// Leftmost-longest is how the tokenizer's added-token extraction picks among overlapping
+/// candidates, so a special token that ends inside a longer one is not a boundary.
 pub(super) struct SpecialTokenBoundaries {
-    /// `None` without special tokens: nothing is cacheable then. Its patterns
-    /// are the special tokens first, then the other added tokens: a match of
-    /// one of those consumes text (the tokenizer extracts it whole, so no
-    /// special token inside it is a boundary) and is no boundary itself.
+    /// `None` without special tokens. Its patterns are the special tokens, then other added tokens;
+    /// a match of one of those consumes text (extracted whole) and is no boundary.
     automaton: Option<AhoCorasick>,
     /// The special tokens, in the automaton's pattern order.
     strings: Vec<String>,
@@ -159,10 +138,8 @@ pub(super) struct SpecialTokenBoundaries {
     ids: Vec<TokenIdType>,
 }
 
-/// Texts a special token is probed between at construction: letters, a
-/// space-led word, digits, a non-ASCII character. A pre-tokenizer or an
-/// added-token flag that treats the text after the token differently when
-/// the token is not at the start of the input shows up on one of them.
+/// Probe texts: letters, a space-led word, digits, non-ASCII. A pre-tokenizer or added-token flag
+/// that treats text after the token differently off the input start shows up on one.
 const SPLICE_PROBES: [&str; 4] = ["ab", " x", "1 2", "\u{e9}t\u{e9}"];
 
 impl SpecialTokenBoundaries {
@@ -184,19 +161,16 @@ impl SpecialTokenBoundaries {
         distinct
     }
 
-    /// The matcher over the special tokens of `encoder` at which a splice is
-    /// exact: a token keeps its place when it encodes to one id on its own and
-    /// the encoder tokenizes `text + token + more` as `text + token` followed
-    /// by `more` encoded after the token ([`Self::encode_segment_into`]) on every
-    /// probe of [`SPLICE_PROBES`]. A token that fails (one the tokenizer
-    /// extracts only as a whole word, one it normalizes, one it does not
-    /// extract at all) is no boundary, so the cache never splits at it; the
-    /// tokens that are left are logged at debug level with the ones dropped.
-    /// `other_added_tokens` are the tokenizer's added tokens that are not
-    /// special and are extracted in the same raw pass as the specials:
-    /// matched so that no boundary falls inside one, never boundaries
-    /// themselves (a token extracted after normalization is not among them:
-    /// it cannot take a raw-pass token's place).
+    /// The matcher over the special tokens of `encoder` at which a splice is exact: a token stays
+    /// when it encodes to one id on its own and, on every probe of [`SPLICE_PROBES`], the encoder
+    /// tokenizes `text + token + more` as `text + token` followed by `more` encoded after the token
+    /// ([`Self::encode_segment_into`]). A token that fails (one the tokenizer extracts only as a
+    /// whole word, one it normalizes, one it does not extract at all) is no boundary; when some are
+    /// dropped, the number kept and the dropped tokens are logged at debug level.
+    /// `other_added_tokens` are the tokenizer's non-special added tokens extracted in the same raw
+    /// pass as the specials: matched so that no boundary falls inside one, never boundaries
+    /// themselves. A token extracted after normalization is not among them: it cannot take a
+    /// raw-pass token's place.
     pub(super) fn for_encoder<S: AsRef<str>, T: AsRef<str>, E: Encoder + ?Sized>(
         special_tokens: &[S],
         other_added_tokens: &[T],
@@ -222,13 +196,12 @@ impl SpecialTokenBoundaries {
                 "special tokens the prefix cache does not split at: their splice is not the whole encode"
             );
         }
-        // The tokens that can hide a boundary, the specials dropped above
-        // among them: matched so that no boundary falls where the tokenizer
-        // extracts a longer token whole. A token joins when it can take the
-        // place of a token already in the matcher (a kept special, or one
-        // that joined before it) in a leftmost-longest match, until nothing
-        // joins: the rest can neither displace nor cut into a match of the
-        // matcher's tokens and stay out, which keeps the automaton small.
+        // The tokens that can hide a boundary, the specials dropped above among them: matched so
+        // that no boundary falls where the tokenizer extracts a longer token whole. A token joins
+        // when it can take the place of a token already in the matcher (a kept special, or one that
+        // joined before it) in a leftmost-longest match, until none joins: the rest can neither
+        // displace nor cut into a match of the matcher's tokens and stay out, which keeps the
+        // automaton small.
         let mut pending: Vec<String> = Self::distinct(other_added_tokens)
             .into_iter()
             .chain(dropped)
@@ -451,9 +424,8 @@ impl SpecialTokenBoundaries {
     }
 }
 
-/// The access timestamp of an entry nothing has matched yet: below every
-/// timestamp the counter issues, so the eviction sampler takes such an entry
-/// before any other it sees.
+/// The access timestamp of an entry nothing has matched yet: below every issued timestamp, so the
+/// eviction sampler takes it before any other it sees.
 const STALE: u64 = 0;
 
 /// How an inserted prefix enters the LRU order.
@@ -465,8 +437,7 @@ enum Recency {
     Stale,
 }
 
-/// A cached prefix entry
-/// Uses Arc<[TokenIdType]> for zero-copy access to tokens
+/// A cached prefix entry; `Arc<[TokenIdType]>` gives zero-copy access to the tokens.
 #[derive(Debug)]
 struct CachedPrefix {
     /// The pre-computed token IDs for this prefix (Arc for zero-copy cloning)
@@ -479,9 +450,8 @@ struct CachedPrefix {
     size_bytes: usize,
 }
 
-/// What an entry keeps beside the ids of its prefix: its key in its shard and
-/// in the admission index, the entry itself and the two counts in front of the
-/// shared ids. The slack of the shard tables and of the index is left out.
+/// What an entry keeps beside its ids: its key in the shard and in the admission index, the entry,
+/// and the two counts before the shared ids. Table and index slack is left out.
 const ENTRY_OVERHEAD: usize =
     2 * size_of::<Blake3Hash>() + size_of::<CachedPrefix>() + 2 * size_of::<usize>();
 
@@ -526,35 +496,28 @@ impl SpecialTokenFrame {
         frame
     }
 
-    /// The ids the flag puts in front of the text's own.
     pub(super) fn prepended(&self) -> &[TokenIdType] {
         &self.prepended
     }
 
-    /// The ids the flag puts after the text's own.
     pub(super) fn appended(&self) -> &[TokenIdType] {
         &self.appended
     }
 }
 
-/// L1 cache implementation with special-token-boundary prefix matching
 pub struct L1Cache {
-    /// Sharded maps for concurrent access
-    /// Key: the chained blake3 key of a boundary (see `Self::boundary_seeds`)
-    /// Value: Cached token IDs for that prefix
+    /// Sharded maps. Key: the chained blake3 key of a boundary (see `Self::boundary_seeds`); value:
+    /// the cached token ids of that prefix.
     shards: Vec<Arc<DashMap<MapKey, CachedPrefix>>>,
     /// The key of every entry, for uniform eviction sampling. Also the lock
     /// that serializes admission, eviction and clear; busy writers skip caching.
     admission: Mutex<Vec<Blake3Hash>>,
-    /// Maximum charge of the retained entries: for each entry the bytes of
-    /// its ids and [`ENTRY_OVERHEAD`]. Excludes the slack of the containers
-    /// and evicted ids still held by readers.
+    /// Maximum charge of the retained entries: each entry's id bytes plus [`ENTRY_OVERHEAD`];
+    /// excludes container slack and evicted ids still held by readers.
     max_memory: usize,
     /// Current memory usage estimate
     current_memory: AtomicU64,
-    /// Cache hit counter
     hits: AtomicU64,
-    /// Cache miss counter
     misses: AtomicU64,
     /// Lookups served by the plain encode after all: the boundary's special
     /// token did not come back as itself in front of a segment.
@@ -566,7 +529,7 @@ pub struct L1Cache {
 }
 
 impl L1Cache {
-    /// Create a new L1 cache with the specified memory limit
+    /// A cache that charges at most `max_memory` bytes.
     pub fn new(max_memory: usize) -> Self {
         let shards = (0..NUM_SHARDS).map(|_| Arc::new(DashMap::new())).collect();
 
@@ -583,21 +546,13 @@ impl L1Cache {
         }
     }
 
-    /// Compute the seed list for `input`: a key at every special token
-    /// boundary, in one O(N) pass. The text between two boundaries is hashed
-    /// once: the key of a boundary is the keyed blake3 digest of its own
-    /// segment under the key before it; the first key is the digest of
-    /// `add_special_tokens`. So a key names the flag and every segment up to
-    /// its boundary: two inputs share a key where they share that prefix and
-    /// its boundaries (every chunk and every parent node of the segment's
-    /// digest starts from the key before, the plain digest from a constant).
-    /// One running digest ended at every boundary names the same prefix, and
-    /// each end merges the tree hashed so far: its cost grows with the
-    /// logarithm of that length.
-    ///
-    /// The two values of `add_special_tokens` seed distinct keys; the entries
-    /// hold the text's own ids either way (the frame the flag adds is applied
-    /// around a result, never stored).
+    /// The seed list for `input`: a key at every special-token boundary, in one O(N) pass. A
+    /// boundary's key is the keyed blake3 digest of its own segment under the key before it, the
+    /// first key the digest of `add_special_tokens`: a key names the flag and every segment up to
+    /// its boundary. One running digest ended at each boundary names the same prefix, but each end
+    /// merges the tree hashed so far (cost grows with the log of that length). Entries hold the
+    /// text's own ids under either flag; the frame the flag adds goes around a result, never into
+    /// an entry.
     fn boundary_seeds(
         input: &str,
         special_tokens: &SpecialTokenBoundaries,
@@ -632,14 +587,12 @@ impl L1Cache {
         seeds
     }
 
-    /// The matcher of an entry point that encodes, with the seeds it stores
-    /// under. The matcher splits where the encoder splices exactly
-    /// ([`SpecialTokenBoundaries::for_encoder`]), while
-    /// [`Self::longest_prefix_match`] has no encoder and walks every special
-    /// token. A key names every boundary before its own, so where the encoder
-    /// drops a token the keys are chained over the boundaries the lookup
-    /// walks, and a seed stays at each one the encoder splices at: the lookup
-    /// finds what these entry points stored.
+    /// The matcher of an entry point that encodes, with the seeds it stores under. It splits where
+    /// the encoder splices exactly ([`SpecialTokenBoundaries::for_encoder`]); the lookup
+    /// ([`Self::longest_prefix_match`]) has no encoder and walks every special token. A key names
+    /// every boundary before its own, so where the encoder drops a token the keys are chained over
+    /// the boundaries the lookup walks and a seed stays at each splice: the lookup finds what is
+    /// stored.
     fn seeds_for_encoder<E: Encoder + ?Sized>(
         input: &str,
         tokenizer: &E,
@@ -675,16 +628,13 @@ impl L1Cache {
         (splices, seeds)
     }
 
-    /// Try to find the longest prefix match at special token boundaries
-    /// Returns (cached_tokens, byte_offset) if found
+    /// Looks for the longest cached prefix at a special-token boundary and returns its shared
+    /// `Arc<[TokenIdType]>` (the caller splices suffix tokens into an exact-capacity buffer instead
+    /// of cloning it) and its byte offset.
     ///
-    /// Uses pre-computed tokens cached during insertion.
-    /// Returns the shared `Arc<[TokenIdType]>` directly — the caller splices suffix
-    /// tokens into an exact-capacity buffer instead of cloning the cached prefix.
-    ///
-    /// A key names the boundaries before its own: a prefix is found under the
-    /// `special_tokens` it was stored with, and under another list only where
-    /// both give the same boundaries up to its end.
+    /// A key names the boundaries before its own: a prefix is found under the `special_tokens` it
+    /// was stored with, and under another list only where both give the same boundaries up to its
+    /// end.
     pub fn longest_prefix_match(
         &self,
         input: &str,
@@ -698,11 +648,10 @@ impl L1Cache {
         }
     }
 
-    /// Like [`Self::longest_prefix_match`], but on a miss hands back the
-    /// seeds computed during the failed search so the caller can
-    /// seed entries via [`Self::populate_with_seeds`] without re-scanning the input
-    /// for boundaries or re-hashing the prefixes. Takes the matcher the caller
-    /// built once, so the request path builds nothing per call.
+    /// Like [`Self::longest_prefix_match`], but a miss returns the seeds the failed search
+    /// computed, so the caller can seed entries via [`Self::populate_with_seeds`] without
+    /// re-scanning for boundaries or re-hashing prefixes. Takes the matcher the caller built once,
+    /// so the request path builds nothing per call.
     pub(super) fn lookup_with_seeds(
         &self,
         input: &str,
@@ -722,7 +671,6 @@ impl L1Cache {
             let shard_idx = Self::shard_of(&seed.digest);
 
             if let Some(entry) = self.shards[shard_idx].get(&MapKey(seed.digest)) {
-                // Update last accessed timestamp for LRU
                 entry
                     .last_accessed
                     .store(self.next_timestamp(), Ordering::Relaxed);
@@ -835,13 +783,9 @@ impl L1Cache {
         Ok(Encoding::Plain(running))
     }
 
-    /// Shared core of the insert and fused-miss paths: walk the precomputed
-    /// `seeds`, encoding each segment once without the flag (the first as the
-    /// start of the input, each later one after the special token that ends
-    /// the boundary before it), cache geometrically spaced cumulative prefixes
-    /// plus the deepest boundary, and return the running token vector
-    /// (covering `input[0..last boundary]`)
-    /// behind `frame`'s leading ids when there is a frame; the entries never
+    /// Core of the insert and fused-miss paths: encode each segment of `seeds` once without the
+    /// flag, cache geometrically spaced cumulative prefixes plus the deepest boundary, and return
+    /// the running ids (`input[0..last boundary]`) behind `frame`'s leading ids; the entries never
     /// hold the frame. Nothing is stored before every segment came back exact.
     fn populate_boundaries<E: Encoder + ?Sized>(
         &self,
@@ -871,21 +815,18 @@ impl L1Cache {
                     }
                 }
             };
-        // Each segment is encoded by itself, so the order they are encoded in
-        // changes no id: where the plain encoder would take the pool for the
-        // text (its rule: the size, and a pool of more than one thread) the
-        // segments are encoded on the pool and joined in order. One after
-        // the other a miss encodes a long conversation on one thread,
-        // whatever the pool.
+        // Each segment is encoded by itself, so the order they are encoded in changes no id: where
+        // the plain encoder would take the pool for the text (its rule: the size, and a pool of
+        // more than one thread) the segments are encoded on the pool and joined in order. One after
+        // the other, a miss encodes a long conversation on one thread, whatever the pool.
         let on_pool = seeds.len() > 1
             && seeds
                 .last()
                 .is_some_and(|last| NativeEncoder::worth_the_pool(&input[..last.end]));
         if on_pool {
-            // Gathered in order first, so that the first segment that fails
-            // is the error returned, as in the loop. Every segment is encoded
-            // before an error is looked at: unlike the loop, a failure saves
-            // none of the work on the segments behind it.
+            // Gathered in order first, so the first segment that fails is the error returned, as in
+            // the loop. Unlike the loop, every segment is encoded before an error is looked at: a
+            // failure saves none of the work on the segments behind it.
             let segments = seeds
                 .par_iter()
                 .enumerate()
@@ -908,11 +849,10 @@ impl L1Cache {
             }
         }
 
-        // Wait for exact segment splicing before admitting any prefix. Copying
-        // every cumulative prefix is quadratic for many-turn conversations.
-        // Doubling the token length bounds geometric copies by twice the final
-        // prefix length; always retaining the deepest adds at most one more.
-        // Advance the selection even when admission fails (budget/contention).
+        // Wait for exact segment splicing before admitting any prefix. Copying every cumulative
+        // prefix is quadratic for many-turn conversations; doubling the token length bounds
+        // geometric copies by twice the final prefix length, and always retaining the deepest adds
+        // at most one more. The selection advances even when admission fails (budget/contention).
         let mut previous = None;
         for (at, (seed, end)) in seeds.iter().zip(prefix_lengths).enumerate() {
             let length = end - head;
@@ -1002,22 +942,11 @@ impl L1Cache {
             .fetch_add(size_bytes as u64, Ordering::Relaxed);
     }
 
-    /// Evict least recently used entries using approximate LRU via uniform sampling
-    ///
-    /// This uses an approximate LRU strategy that's much faster than true LRU:
-    /// - Draws K positions of the key index uniformly (K=32), so every entry is a
-    ///   candidate at every round; every entry when the cache holds no more than K
-    /// - Evicts the oldest entry among the samples
-    /// - Repeats until enough space is freed
-    ///
-    /// This provides O(samples) complexity instead of O(total_entries * log(total_entries)),
-    /// avoiding latency spikes when eviction is triggered on large caches, and a round
-    /// allocates nothing: K reads of the shards and one removal.
-    ///
-    /// The approximation is excellent in practice - sampling 32 entries from a large cache
-    /// gives high probability of finding very old entries.
-    /// Caller holds admission (`index` is its key list), so removals and accounting cannot
-    /// race writers or clear.
+    /// Evicts approximately least recently used entries until `space_needed` bytes are freed or the
+    /// cache is empty. A round draws K = 32 positions of the key index uniformly (every entry when
+    /// the cache holds no more than K) and removes the oldest of them; a round costs O(K) and
+    /// allocates nothing, avoiding latency spikes on large caches. The caller holds admission
+    /// (`index` is its key list), so removals and accounting cannot race writers or clear.
     fn evict_lru(&self, index: &mut Vec<Blake3Hash>, space_needed: usize) {
         const SAMPLE_SIZE: usize = 32; // Number of entries to sample per eviction round
         let mut freed = 0usize;
@@ -1034,7 +963,6 @@ impl L1Cache {
                 break;
             };
 
-            // Remove it
             let victim = index.swap_remove(position);
             if let Some((_, removed)) = self.shards[Self::shard_of(&victim)].remove(&MapKey(victim))
             {
@@ -1046,17 +974,14 @@ impl L1Cache {
         }
     }
 
-    /// Get the number of entries in the cache
     pub fn len(&self) -> usize {
         self.shards.iter().map(|s| s.len()).sum()
     }
 
-    /// Check if the cache is empty
     pub fn is_empty(&self) -> bool {
         self.shards.iter().all(|s| s.is_empty())
     }
 
-    /// Get cache statistics
     pub fn stats(&self) -> L1CacheStats {
         let hits = self.hits.load(Ordering::Relaxed);
         let misses = self.misses.load(Ordering::Relaxed);
@@ -1097,15 +1022,12 @@ impl L1Cache {
 pub struct L1CacheStats {
     pub hits: u64,
     pub misses: u64,
-    /// Lookups the plain encode served after all (a boundary's special token
-    /// did not come back as itself in front of a segment); counted among the
-    /// hits or misses they started as.
+    /// Lookups the plain encode served after all (a boundary's special token did not come back as
+    /// itself in front of a segment); counted among the hits or misses they started as.
     pub fallbacks: u64,
     pub entries: usize,
-    /// What the retained entries are charged, bounded by the configured
-    /// limit: the bytes of each entry's ids and a fixed per-entry overhead.
-    /// It leaves out the slack of the containers and evicted ids a reader
-    /// still holds.
+    /// What the retained entries are charged, bounded by the configured limit: id bytes plus a
+    /// fixed per-entry overhead; leaves out container slack and evicted ids a reader holds.
     pub memory_bytes: usize,
     pub hit_rate: f64,
 }
@@ -1162,12 +1084,11 @@ mod tests {
 
     #[test]
     fn eviction_takes_old_entries_wherever_they_sit_in_their_shards() {
-        // Sixteen entries per shard, inserted in order, so the first ones are
-        // the oldest; then sixty-four more, each needing the room of one. The
-        // sampler draws its candidates from every entry, so the newest quarter
-        // of the first ones stays and most of the oldest quarter goes. A
-        // sampler that reads each shard's first entry takes whatever sits
-        // there, and an old entry behind it is never a candidate.
+        // Sixteen entries per shard, inserted in order, so the first ones are the oldest; then
+        // sixty-four more, each needing the room of one. The sampler draws its candidates from
+        // every entry, so the newest quarter of the first ones stays and most of the oldest quarter
+        // goes. A sampler that reads each shard's first entry takes whatever sits there; an old
+        // entry behind it is never a candidate.
         let tokens = [7u32; 100];
         let size = size_of_val(&tokens) + ENTRY_OVERHEAD;
         let cache = L1Cache::new(256 * size);
@@ -1326,9 +1247,8 @@ mod tests {
         assert_eq!(&*held, &[1; 8]);
     }
 
-    /// The special tokens of the test encoders below: atomic (one id each),
-    /// extracted leftmost-longest as a BPE tokenizer's added vocabulary does
-    /// it; `<|a|>` is a prefix of `<|a|>b|>` on purpose.
+    /// Special tokens of the test encoders: atomic (one id each), extracted leftmost-longest like a
+    /// BPE added vocabulary; `<|a|>` is a prefix of `<|a|>b|>` on purpose.
     const SPECIALS: [&str; 5] = [
         "<|im_start|>",
         "<|im_end|>",
@@ -1357,22 +1277,17 @@ mod tests {
         let special_tokens = &["<|im_start|>", "<|im_end|>"];
         let tokenizer = bos_tokenizer();
 
-        // Realistic ChatML template with special tokens
         let input1 = "<|im_start|>system\nYou are a helpful assistant that provides clear and detailed responses.<|im_end|><|im_start|>user\nHello there! How are you doing today?<|im_end|>";
 
-        // Insert at special token boundaries (re-tokenizes prefixes)
         cache
             .insert_at_boundaries(input1, &tokenizer, special_tokens, false)
             .unwrap();
 
-        // Should have cached at special token boundaries
         assert!(!cache.is_empty());
 
-        // Search with same prefix but different user query
         let input2 = "<|im_start|>system\nYou are a helpful assistant that provides clear and detailed responses.<|im_end|><|im_start|>user\nWhat is 2+2?<|im_end|>";
         let result = cache.longest_prefix_match(input2, special_tokens, false);
 
-        // Should find a match at the special token boundary (after system message)
         assert!(result.is_some());
         let (tokens, offset) = result.unwrap();
         assert!(offset > 0);
@@ -1385,17 +1300,14 @@ mod tests {
         let special_tokens = &["<|im_start|>", "<|im_end|>"];
         let tokenizer = bos_tokenizer();
 
-        // Short input with special tokens
         let input = "<|im_start|>user\nHi<|im_end|>";
 
         cache
             .insert_at_boundaries(input, &tokenizer, special_tokens, false)
             .unwrap();
 
-        // Should cache at <|im_start|> boundary (has suffix left)
         assert!(!cache.is_empty());
 
-        // Should find a match
         let result = cache.longest_prefix_match(input, special_tokens, false);
         assert!(result.is_some());
     }
@@ -1406,21 +1318,17 @@ mod tests {
         let special_tokens = &["<|im_start|>", "<|im_end|>"];
         let tokenizer = bos_tokenizer();
 
-        // Create multi-turn conversation with multiple special token boundaries (~400 bytes)
         let input = "<|im_start|>system\nYou are a helpful AI assistant that provides detailed and accurate responses.<|im_end|><|im_start|>user\nHello there! How are you today? Can you help me understand how tokenization works in language models?<|im_end|><|im_start|>assistant\nI'm doing well, thank you! I'd be happy to explain tokenization. Tokenization is the process of breaking text into smaller units called tokens.<|im_end|>";
 
         cache
             .insert_at_boundaries(input, &tokenizer, special_tokens, false)
             .unwrap();
 
-        // Should have multiple entries at special token boundaries
         assert!(cache.len() >= 2); // At least 2 boundaries
 
-        // Search with partial conversation - should match at a special token boundary
         let partial_input = "<|im_start|>system\nYou are a helpful AI assistant that provides detailed and accurate responses.<|im_end|><|im_start|>user\nHello there! How are you today? Can you help me understand how tokenization works in language models?<|im_end|>";
         let result = cache.longest_prefix_match(partial_input, special_tokens, false);
 
-        // Should find a match at a special token boundary
         assert!(result.is_some());
         let (_, offset) = result.unwrap();
         assert!(offset > 0);
@@ -1433,18 +1341,15 @@ mod tests {
         let special_tokens = &["<|im_start|>", "<|im_end|>"];
         let tokenizer = bos_tokenizer();
 
-        // ChatML input with special tokens
         let input = "<|im_start|>system\nYou are a helpful assistant that provides detailed answers.<|im_end|><|im_start|>user\nHello there! How are you today?<|im_end|>";
 
         cache
             .insert_at_boundaries(input, &tokenizer, special_tokens, false)
             .unwrap();
 
-        // Try to find match
         let _ = cache.longest_prefix_match(input, special_tokens, false);
 
         let stats = cache.stats();
-        // Should have at least one hit (the longest special token boundary should match)
         assert!(stats.hits >= 1);
         assert_eq!(stats.hit_rate, 1.0);
     }
@@ -1455,7 +1360,6 @@ mod tests {
         let special_tokens = &["<|im_start|>", "<|im_end|>"];
         let tokenizer = bos_tokenizer();
 
-        // ChatML input with special tokens
         let input = "<|im_start|>system\nYou are a helpful assistant that provides clear and detailed responses.<|im_end|><|im_start|>user\nHello there!<|im_end|>";
 
         cache
@@ -1478,37 +1382,30 @@ mod tests {
         let special_tokens = &["<|im_start|>", "<|im_end|>", "<|eot_id|>"];
         let tokenizer = bos_tokenizer();
 
-        // Insert first conversation
         let input1 = "<|im_start|>system\nYou are a helpful assistant specialized in mathematics.<|im_end|><|im_start|>user\nCan you explain calculus to me?<|im_end|><|im_start|>assistant\nCertainly! Calculus is a branch of mathematics that studies continuous change.<|im_end|><|eot_id|>";
         cache
             .insert_at_boundaries(input1, &tokenizer, special_tokens, false)
             .unwrap();
 
-        // Access the first entry to update its timestamp
         let result = cache.longest_prefix_match(input1, special_tokens, false);
         assert!(result.is_some());
 
-        // Insert second conversation
         let input2 = "<|im_start|>system\nYou are a helpful assistant specialized in physics.<|im_end|><|im_start|>user\nWhat is quantum mechanics?<|im_end|><|im_start|>assistant\nQuantum mechanics is the fundamental theory describing nature at atomic and subatomic scales.<|im_end|><|eot_id|>";
         cache
             .insert_at_boundaries(input2, &tokenizer, special_tokens, false)
             .unwrap();
 
-        // Access the second entry to make it more recent
         let result = cache.longest_prefix_match(input2, special_tokens, false);
         assert!(result.is_some());
 
-        // Insert third conversation (should trigger eviction of oldest)
         let input3 = "<|im_start|>system\nYou are a helpful assistant specialized in chemistry.<|im_end|><|im_start|>user\nExplain the periodic table to me please.<|im_end|><|im_start|>assistant\nThe periodic table is a tabular arrangement of chemical elements organized by atomic number and electron configuration.<|im_end|><|eot_id|>";
         cache
             .insert_at_boundaries(input3, &tokenizer, special_tokens, false)
             .unwrap();
 
-        // Verify cache didn't exceed max memory
         let stats = cache.stats();
         assert!(stats.memory_bytes <= 5 * 1024);
 
-        // The most recently accessed entries should still be present
         let result = cache.longest_prefix_match(input3, special_tokens, false);
         assert!(result.is_some());
     }
@@ -1524,8 +1421,8 @@ mod tests {
 
         let mut handles = vec![];
 
-        // Spawn 10 threads that each insert different special-token-bounded strings
-        // and query for prefix matches concurrently.
+        // Ten threads each insert distinct special-token-bounded strings and query for prefix
+        // matches.
         for i in 0..10 {
             let cache_clone = cache.clone();
             let st_clone = special_tokens_arc.clone();
@@ -1533,18 +1430,15 @@ mod tests {
                 let tokenizer = bos_tokenizer();
                 let special_tokens: Vec<&str> = st_clone.iter().map(|s| s.as_str()).collect();
 
-                // Each thread uses a unique user message to avoid hash collisions
                 let input = format!(
                     "<|im_start|>system\nYou are assistant number {i}.<|im_end|>\
                      <|im_start|>user\nThread {i} says hello world test token.<|im_end|>"
                 );
 
-                // Insert prefix entries at boundaries
                 cache_clone
                     .insert_at_boundaries(&input, &tokenizer, &special_tokens, false)
                     .unwrap();
 
-                // Query for the same input - should find a prefix match
                 let result = cache_clone.longest_prefix_match(&input, &special_tokens, false);
                 assert!(
                     result.is_some(),
@@ -1565,15 +1459,12 @@ mod tests {
             }));
         }
 
-        // Wait for all threads to complete (no panics)
         for handle in handles {
             handle.join().unwrap();
         }
 
-        // Cache should contain entries from the concurrent inserts
         assert!(!cache.is_empty());
 
-        // Memory tracking should be consistent (non-zero after inserts)
         let stats = cache.stats();
         assert!(
             stats.memory_bytes > 0,
@@ -1583,7 +1474,6 @@ mod tests {
             stats.entries > 0,
             "Expected non-zero cache entries after concurrent inserts"
         );
-        // Total hits should be at least 10 (one per thread)
         assert!(
             stats.hits >= 10,
             "Expected at least 10 cache hits, got {}",
@@ -1600,9 +1490,8 @@ mod tests {
             .collect()
     }
 
-    /// The key of a boundary is the keyed digest of its own segment under
-    /// the key before it, the first from the digest of the flag: a boundary
-    /// hashes its own segment and never the prefix again.
+    /// A boundary's key is the keyed digest of its own segment under the key before it (the first
+    /// from the digest of the flag): a boundary hashes its own segment and never the prefix again.
     #[test]
     fn a_boundary_key_is_the_digest_of_its_segment_keyed_by_the_key_before() {
         let input = "<|im_start|>system\nhi<|im_end|><|im_start|>user\nq<|im_end|>tail";
@@ -1622,9 +1511,8 @@ mod tests {
         }
     }
 
-    /// A key names every segment up to its boundary, not its own segment
-    /// alone: behind two heads that differ, a segment both inputs hold
-    /// gets two keys, and so do two segments in the other order.
+    /// A key names every segment up to its boundary, not its own alone: behind two heads that
+    /// differ, a segment both inputs hold gets two keys, and so do two segments in the other order.
     #[test]
     fn a_key_names_the_whole_prefix_of_its_boundary() {
         let same = "<|im_start|>same<|im_end|>";
@@ -1662,7 +1550,6 @@ mod tests {
         let tokenizer = bos_tokenizer();
         let input = "<|im_start|>system\nhi<|im_end|><|im_start|>user\nq<|im_end|>";
 
-        // Insert the same input under both flags.
         cache
             .insert_at_boundaries(input, &tokenizer, special_tokens, true)
             .unwrap();
@@ -1691,7 +1578,6 @@ mod tests {
         let tokenizer = bos_tokenizer();
         let input = "<|im_start|>system\nhi<|im_end|><|im_start|>user\nq<|im_end|>";
 
-        // Only the `true` flag is populated.
         cache
             .insert_at_boundaries(input, &tokenizer, special_tokens, true)
             .unwrap();
@@ -1703,8 +1589,7 @@ mod tests {
             .is_none());
     }
 
-    /// The boundary scan before the one-pass matcher: every special string
-    /// searched on its own over the whole text.
+    /// Reference scan: every special string searched on its own over the whole text.
     fn boundaries_per_string(text: &str, special_tokens: &[&str]) -> Vec<usize> {
         let mut boundaries = Vec::new();
         for &token in special_tokens {
@@ -1774,7 +1659,7 @@ mod tests {
             boundaries_per_string("<|a|>b|>zzz", special_tokens),
             vec![5, 8]
         );
-        // On its own the short token is a boundary as before.
+        // On its own the short token is a boundary.
         assert_eq!(ends(matcher.find("<|a|>zzz")), vec![5]);
         // The end of the text is never a boundary; duplicates and empty strings
         // in the list change nothing.
@@ -1901,12 +1786,10 @@ mod tests {
         assert_eq!(ends(matcher.find("a</think>b /think c")), vec![17]);
     }
 
-    /// The entry points that encode split where the encoder splices exactly;
-    /// the lookup has no encoder and walks every special token. A key names
-    /// every boundary before its own, so a prefix stored behind a token the
-    /// encoder dropped is found only where both sides chain over the same
-    /// boundaries: behind `<w>`, which is plain text to the encoder's matcher,
-    /// and behind `</think>`, which it matches to hide the `/think` inside.
+    /// Entry points that encode split where the encoder splices exactly, the lookup at every
+    /// special token: a prefix behind a dropped token is found only where the chains agree, behind
+    /// `<w>` (plain text to the encoder's matcher) and `</think>` (matched to hide the `/think`
+    /// inside).
     #[test]
     fn a_lookup_finds_a_prefix_stored_behind_a_token_the_encoder_dropped() {
         let rows: [(&dyn Encoder, &[&str], &str, usize); 2] = [
@@ -1963,9 +1846,8 @@ mod tests {
             .is_none());
     }
 
-    /// A key names the boundaries before its own, so it names the special
-    /// tokens that made them: a lookup that lists one more token finds a
-    /// stored prefix up to the first place that token occurs, not behind it.
+    /// A key names the boundaries before its own, so a lookup that lists one more special token
+    /// finds a stored prefix up to the first place that token occurs, not behind it.
     #[test]
     fn a_lookup_listing_another_special_token_matches_up_to_its_first_occurrence() {
         let cache = L1Cache::new(1 << 20);
@@ -2219,11 +2101,8 @@ mod tests {
         }
     }
 
-    /// Tight budgets reject large checkpoints without replacing a useful small one.
-    /// The tight budget is the charge of the two smallest entries (the one id
-    /// before the first boundary, stored once per flag). The next checkpoint,
-    /// one whole turn of 34 ids, is charged more than the whole budget, so it
-    /// is refused and evicts neither of them.
+    /// Tight budgets reject large checkpoints without replacing a useful small one: a budget equal
+    /// to the charge of the two smallest entries (one id, once per flag) refuses a 34-id turn.
     #[test]
     fn cold_admission_tight_budget_keeps_shared_prefix() {
         let tokenizer = bos_tokenizer();

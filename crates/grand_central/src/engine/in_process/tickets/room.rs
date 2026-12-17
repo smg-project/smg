@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use super::{put_out, Carried, Measure, Part, Room, Terms};
+use super::{put_out, Carried, Measure, Part, PutOut, Room, Terms};
 use crate::engine::framework::admission::{booked::Under, BandEntries, LoadLimits, TicketEnd};
 
 impl Room for LoadLimits {
@@ -49,6 +49,22 @@ impl Room for LoadLimits {
         Self::unbook(self, pools);
     }
 
+    fn begin_unbook_hold(&self) -> bool {
+        Self::begin_unbook_hold(self)
+    }
+
+    fn end_unbook_hold(&self) {
+        Self::end_unbook_hold(self);
+    }
+
+    fn mark_unobservable_stale(&self) {
+        Self::mark_unobservable_stale(self);
+    }
+
+    fn unbooking_closed(&self) -> bool {
+        Self::unbooking_closed(self)
+    }
+
     fn unstaffed(&self) -> bool {
         Self::unstaffed(self)
     }
@@ -85,6 +101,11 @@ impl Room for LoadLimits {
     fn put_out(&self, part: Part, pools: u8, band: i32) -> bool {
         let arrival = self.entries().sizes(band).then_some((part, pools));
         Self::put_out(self, band, arrival).is_some()
+    }
+
+    fn put_out_checked(&self, part: Part, pools: u8, band: i32) -> PutOut {
+        let arrival = self.entries().sizes(band).then_some((part, pools));
+        Self::put_out_checked(self, band, arrival)
     }
 
     fn sought(&self, band: i32) -> (bool, bool) {

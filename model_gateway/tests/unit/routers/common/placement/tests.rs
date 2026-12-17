@@ -23,7 +23,10 @@ use smg_grand_central::{
 };
 use smg_worker::{
     connection::engine::EngineConnection,
-    health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
+    health::{
+        circuit_breaker::{CircuitBreakerConfig, CircuitState},
+        resilience::ResolvedResilience,
+    },
     identity::{
         basic::{BasicWorker, WorkerMetadata, WorkerType},
         error::WorkerResult,
@@ -1452,7 +1455,7 @@ fn a_supplied_documents_strict_pairing_forms_no_pair_of_an_unknown_transport() {
     assert!(!can_pair(smg_grand_central::document::Pairing::Strict));
 }
 
-fn registry_with(workers: &[(&str, ConnectionMode, RuntimeType)]) -> WorkerRegistry {
+pub(super) fn registry_with(workers: &[(&str, ConnectionMode, RuntimeType)]) -> WorkerRegistry {
     let typed: Vec<_> = workers
         .iter()
         .map(|(url, connection, runtime)| (*url, WorkerType::Regular, *connection, *runtime))
@@ -2229,7 +2232,7 @@ fn cache_aware_policy() -> PolicyConfig {
     PolicyConfig::cache_aware(0.5, 32, 1.1, 0, 4096)
 }
 
-fn http_registry(urls: &[&str]) -> WorkerRegistry {
+pub(crate) fn http_registry(urls: &[&str]) -> WorkerRegistry {
     let typed: Vec<_> = urls
         .iter()
         .map(|url| (*url, ConnectionMode::Http, RuntimeType::Sglang))
@@ -3908,7 +3911,7 @@ fn a_session_key_still_leaves_an_owner_vetoed_for_another_reason() {
         match veto {
             "not ready" => owner.set_status(WorkerStatus::NotReady),
             "circuit open" => {
-                for _ in 0..5 {
+                for _ in 0..CircuitBreakerConfig::DEFAULT.failure_threshold {
                     owner.record_circuit_breaker_outcome(false);
                 }
                 assert!(!owner.circuit_breaker_can_execute());
@@ -4649,15 +4652,14 @@ fn a_miss_holds_what_a_route_answers_by_of_the_engines_answer() {
     assert_eq!(shed(ShedReason::PolicyDeclined, "a-picker"), named);
     let target = SingleMiss::Shed(TARGET_WORKER);
     assert_eq!(shed(ShedReason::NoEndpoints, TARGET_WORKER), target);
-    assert_eq!(
-        shed(ShedReason::NoEndpoints, "health"),
-        SingleMiss::Shed("health")
-    );
+    let health = SingleMiss::Shed("health");
+    assert_eq!(shed(ShedReason::NoEndpoints, "health"), health);
     // A shed under `binding` for another reason is no unbound plan.
-    assert_eq!(
-        shed(ShedReason::NoEndpoints, BINDING),
-        SingleMiss::Shed(BINDING)
-    );
+    let other = SingleMiss::Shed(BINDING);
+    assert_eq!(shed(ShedReason::NoEndpoints, BINDING), other);
+    // A shed as saturated is named by the overload filter, whichever stage the engine named.
+    let saturated = SingleMiss::Shed("not-overloaded");
+    assert_eq!(shed(ShedReason::Saturated, "has-capacity"), saturated);
     assert_eq!(SingleMiss::of(&Unplaced::NoWorkers), SingleMiss::UNSAID);
     assert_eq!(SingleMiss::of(&Unplaced::Queued), SingleMiss::UNSAID);
     let refused = Unplaced::Refused(DecisionRefused::PairSide);
@@ -4667,97 +4669,83 @@ fn a_miss_holds_what_a_route_answers_by_of_the_engines_answer() {
     );
 }
 
-/// The one function's order for a single route. A pool nobody is in
-/// keeps its answer under every miss, as the gateway's own selection
-/// answers a model nobody serves (`failure_from`, in
-/// `model_gateway/src/routers/common/placement.rs`). Then
-/// the engine's own verdict, judged from no pool: no plan bound, or a
-/// decision it refused. The gateway's own selection has no like case
-/// for either: it reads no spec, and it has no engine to refuse. Then
-/// the pool's state, where a miss that says nothing answers what
-/// `failure_from` answers, and a shed's name stands on the verdict of a
-/// pool that is neither empty nor shed whole for overload. A pool shed
-/// whole for overload keeps its shed, whatever the engine named. The
-/// engine's own verdict stands ahead of each state: over an open pool,
-/// over one that is down and over one shed whole for overload.
+/// Empty pools win, then the engine's verdict. Only an unnamed miss depends on worker flags.
 #[test]
 fn a_single_miss_is_judged_behind_an_empty_pool_and_ahead_of_the_pools_state() {
-    let registry = http_registry(&["http://h:1", "http://h:2"]);
-    let pool = candidates(&registry, MODEL, RoutingPool::HttpRegular, None);
+    use PlacementFailure::{
+        AllOverloaded, DecisionFailed, NoCandidates, NoPlanBound, ShedUnder, Unavailable,
+    };
+
+    let registry = registry_with(&[("grpc://g:1", ConnectionMode::Grpc, RuntimeType::Sglang)]);
+    let pool = candidates(&registry, MODEL, RoutingPool::GrpcPipelineRegular, None);
     let pool = pool.as_slice();
     let unbound = || SingleMiss::unnamed(Unnamed::Unbound);
     let refused = || SingleMiss::unnamed(Unnamed::Refused);
     let shed = SingleMiss::Shed("a-filter");
-    for miss in [SingleMiss::UNSAID, unbound(), refused(), shed.clone()] {
-        let verdict = miss_failure(miss.clone(), &[], MODEL, false);
-        assert!(
-            matches!(verdict, PlacementFailure::NoCandidates),
-            "{miss:?}: {verdict:?}"
-        );
+    let saturated = SingleMiss::of(&Unplaced::Shed {
+        reason: ShedReason::Saturated,
+        emptied_by: "controller",
+        retry_after_secs: 1,
+        side: None,
+    });
+    for miss in [
+        SingleMiss::UNSAID,
+        unbound(),
+        refused(),
+        shed.clone(),
+        saturated.clone(),
+    ] {
+        let verdict = miss_failure(miss.clone(), &[], MODEL, true);
+        assert!(matches!(verdict, NoCandidates), "{miss:?}: {verdict:?}");
     }
-    let verdict = miss_failure(SingleMiss::UNSAID, pool, MODEL, false);
-    assert!(
-        matches!(verdict, PlacementFailure::Unavailable),
-        "{verdict:?}"
-    );
-    let verdict = miss_failure(shed.clone(), pool, MODEL, false);
-    assert!(
-        matches!(verdict, PlacementFailure::ShedUnder("a-filter")),
-        "{verdict:?}"
-    );
-    let refusal = match miss_failure(unbound(), pool, MODEL, false) {
-        PlacementFailure::NoPlanBound(refusal) => refusal,
-        other => panic!("{other:?}"),
-    };
-    assert_eq!(refusal.status(), StatusCode::NOT_IMPLEMENTED);
-    assert_eq!(
-        refusal_reason(&refusal),
-        Some("the policy spec in force binds no single-request plan for model 'm'")
-    );
-    let verdict = miss_failure(refused(), pool, MODEL, false);
-    assert!(
-        matches!(verdict, PlacementFailure::DecisionFailed(_)),
-        "{verdict:?}"
-    );
-    // The engine's own verdict, whatever the pool's state and the shed's
-    // switch.
-    let engines_own = |state: &str, shedding: bool| {
-        let verdict = miss_failure(unbound(), pool, MODEL, shedding);
-        assert!(
-            matches!(verdict, PlacementFailure::NoPlanBound(_)),
-            "{state}: {verdict:?}"
+    for (status, flagged, shedding, classic_sheds, policy_sheds) in [
+        (WorkerStatus::Ready, false, true, false, true),
+        (WorkerStatus::Ready, true, true, true, true),
+        (WorkerStatus::Ready, true, false, false, true),
+        (WorkerStatus::Ready, false, false, false, true),
+        (WorkerStatus::NotReady, false, true, false, false),
+        (WorkerStatus::NotReady, true, true, false, false),
+    ] {
+        let worker = &pool[0];
+        worker.set_status(status);
+        registry.set_worker_overloaded(worker, flagged);
+        let judge = |miss| miss_failure(miss, pool, MODEL, shedding);
+        let refusal = match judge(unbound()) {
+            NoPlanBound(refusal) => refusal,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(refusal.status(), StatusCode::NOT_IMPLEMENTED);
+        assert!(matches!(judge(refused()), DecisionFailed(_)));
+        assert_eq!(
+            refusal_reason(&refusal),
+            Some("the policy spec in force binds no single-request plan for model 'm'")
         );
-        let verdict = miss_failure(refused(), pool, MODEL, shedding);
-        assert!(
-            matches!(verdict, PlacementFailure::DecisionFailed(_)),
-            "{state}: {verdict:?}"
-        );
-    };
-    for worker in registry.get_all() {
-        worker.set_status(WorkerStatus::NotReady);
-    }
-    engines_own("a pool that is down", false);
-    let verdict = miss_failure(SingleMiss::UNSAID, pool, MODEL, false);
-    assert!(
-        matches!(verdict, PlacementFailure::Unavailable),
-        "{verdict:?}"
-    );
-    let verdict = miss_failure(shed.clone(), pool, MODEL, false);
-    assert!(
-        matches!(verdict, PlacementFailure::ShedUnder("a-filter")),
-        "{verdict:?}"
-    );
-    for worker in registry.get_all() {
-        worker.set_status(WorkerStatus::Ready);
-        registry.set_worker_overloaded(&worker, true);
-    }
-    engines_own("a pool overloaded whole", true);
-    for miss in [SingleMiss::UNSAID, shed] {
-        let verdict = miss_failure(miss.clone(), pool, MODEL, true);
-        assert!(
-            matches!(verdict, PlacementFailure::AllOverloaded(_)),
-            "{miss:?}: {verdict:?}"
-        );
+        assert!(matches!(judge(shed.clone()), ShedUnder("a-filter")));
+        for (miss, expected) in [
+            (SingleMiss::UNSAID, classic_sheds),
+            (saturated.clone(), policy_sheds),
+        ] {
+            let verdict = judge(miss.clone());
+            assert_eq!(
+                matches!(verdict, AllOverloaded(_)),
+                expected,
+                "{miss:?} on {status:?}, flagged={flagged}, shedding={shedding}: {verdict:?}"
+            );
+            match (miss, verdict) {
+                (_, AllOverloaded(response)) => {
+                    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                    assert_eq!(
+                        error::extract_error_code_from_response(&response),
+                        overload::WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE
+                    );
+                    assert!(response.headers().contains_key(RETRY_AFTER));
+                    assert!(!is_retryable_response(&response));
+                }
+                (SingleMiss::Unnamed(None), Unavailable)
+                | (SingleMiss::Shed(_), ShedUnder("not-overloaded")) => {}
+                other => panic!("{other:?}"),
+            }
+        }
     }
     assert_eq!(
         shed_under("a-filter", None),
@@ -6132,6 +6120,12 @@ fn prefix_policies_of(
 fn hosted_ring_policies(
     settings: &crate::config::RouterConfig,
 ) -> (PolicyRegistry, PolicyRegistry) {
+    // The classic ring reads no load report, and no worker reports one
+    // here: no load limit stands.
+    let settings = &crate::config::RouterConfig {
+        worker_overload_protection: false,
+        ..settings.clone()
+    };
     let engine = PolicyRegistry::for_engine(
         settings.policy.clone(),
         settings.routing_key_override.clone(),
@@ -6937,6 +6931,7 @@ fn overridden_prefix_policies() -> (PolicyRegistry, PolicyRegistry) {
             enabled: true,
             ..Default::default()
         },
+        worker_overload_protection: false,
         ..Default::default()
     };
     let engine = PolicyRegistry::for_engine(
@@ -7264,11 +7259,11 @@ fn a_request_the_engine_places_observes_its_match_ratio() {
         let (went_back, cache_aware) = observed(cache_aware, inputs);
         assert!(went_back, "the prompt's next request goes to its worker");
         for series in [
-            "smg_cache_aware_match_ratio_bucket{le=\"0\"} 1",
-            "smg_cache_aware_match_ratio_bucket{le=\"0.9\"} 1",
-            "smg_cache_aware_match_ratio_bucket{le=\"1\"} 2",
-            "smg_cache_aware_match_ratio_sum 1",
-            "smg_cache_aware_match_ratio_count 2",
+            "smg_cache_aware_match_ratio_bucket{selection=\"engine\",le=\"0\"} 1",
+            "smg_cache_aware_match_ratio_bucket{selection=\"engine\",le=\"0.9\"} 1",
+            "smg_cache_aware_match_ratio_bucket{selection=\"engine\",le=\"1\"} 2",
+            "smg_cache_aware_match_ratio_sum{selection=\"engine\"} 1",
+            "smg_cache_aware_match_ratio_count{selection=\"engine\"} 2",
         ] {
             assert!(
                 cache_aware.iter().any(|line| line == series),
@@ -7350,11 +7345,11 @@ fn a_pair_the_engine_places_observes_its_prefills_match_ratio_once() {
     let (went_back, both) = observed("cache_aware", "cache_aware");
     assert!(went_back, "the prompt's next pair goes to its prefill");
     for series in [
-        "smg_cache_aware_match_ratio_bucket{le=\"0\"} 1",
-        "smg_cache_aware_match_ratio_bucket{le=\"0.9\"} 1",
-        "smg_cache_aware_match_ratio_bucket{le=\"1\"} 2",
-        "smg_cache_aware_match_ratio_sum 1",
-        "smg_cache_aware_match_ratio_count 2",
+        "smg_cache_aware_match_ratio_bucket{selection=\"engine\",le=\"0\"} 1",
+        "smg_cache_aware_match_ratio_bucket{selection=\"engine\",le=\"0.9\"} 1",
+        "smg_cache_aware_match_ratio_bucket{selection=\"engine\",le=\"1\"} 2",
+        "smg_cache_aware_match_ratio_sum{selection=\"engine\"} 1",
+        "smg_cache_aware_match_ratio_count{selection=\"engine\"} 2",
     ] {
         assert!(
             both.iter().any(|line| line == series),
@@ -9461,5 +9456,110 @@ fn a_gateway_says_a_pairs_issued_session_id_on_the_decodes_answer() {
         let back = placed(&talking(Some("req-2"), Some(&id)));
         assert_eq!(back.decode.issued_session(), None, "turn {turn}");
         assert_eq!(sent(back), owners, "turn {turn}");
+    }
+}
+
+#[test]
+fn a_wire_pinned_retry_reads_the_snapshots_list() {
+    let registry = registry_with(&[
+        ("grpc://a:1", ConnectionMode::Grpc, RuntimeType::Sglang),
+        ("grpc://b:1", ConnectionMode::Grpc, RuntimeType::Vllm),
+        ("grpc://c:1", ConnectionMode::Grpc, RuntimeType::Sglang),
+    ]);
+    let wire = Some(WireConstraint {
+        runtime: RuntimeType::Sglang,
+        connection: ConnectionMode::Grpc,
+        requires_media_refs: false,
+        pipeline: PipelinePin::Any,
+        hints: false,
+        detail: false,
+    });
+    let read = || candidates(&registry, MODEL, RoutingPool::GrpcPipelineRegular, wire);
+    let (first, second) = (read(), read());
+    let first = first.shared().expect("the snapshot's own list");
+    assert!(Arc::ptr_eq(first, second.shared().expect("the same list")));
+    let urls: Vec<_> = first.iter().map(|worker| worker.url()).collect();
+    assert_eq!(
+        urls,
+        ["grpc://a:1", "grpc://c:1"],
+        "the pool's part on the wire"
+    );
+}
+
+/// `with_pair_request` forwards `EncodeColumns::prepared_input` into `EncodeLists::prepared_input`.
+#[test]
+fn with_pair_request_forwards_the_snapshots_prepared_input_bit() {
+    use smg_grand_central::{
+        engine::WorkerLists,
+        store::{EncodeHandoff, EncodeOffer},
+    };
+
+    for prepared in [false, true] {
+        let registry = WorkerRegistry::new();
+        let encoder = BasicWorkerBuilder::new("grpc://e:1")
+            .worker_type(WorkerType::Encode)
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(no_health_check())
+            .model(ModelCard::new(MODEL))
+            .build();
+        registry.register(Arc::new(encoder)).unwrap();
+        registry
+            .register(Arc::new(pd_worker(
+                "grpc://p:1",
+                WorkerType::Prefill,
+                Some("NixlConnector"),
+            )))
+            .unwrap();
+        registry
+            .register(Arc::new(pd_worker(
+                "grpc://d:1",
+                WorkerType::Decode,
+                Some("NixlConnector"),
+            )))
+            .unwrap();
+        let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        let mut document =
+            PolicySpec::epd_presets("round_robin", "round_robin", "round_robin").unwrap();
+        document.generation = 1;
+        engine_on(&policies, AppliedSpec::validate(&document).unwrap());
+        let engine = policies.engine().expect("the engine is on");
+        let snap = registry.get_routing_snapshot(MODEL);
+        let pairs = pairs_of(&registry, &policies);
+        let columns = snap.encode_columns(false, false, |_| {
+            let mut of = EncodeOffer::default();
+            of.handoff = if prepared {
+                EncodeHandoff::PreparedInput
+            } else {
+                EncodeHandoff::Rendezvous
+            };
+            of
+        });
+        let encode = EncodeAsk {
+            generation: &snap,
+            columns,
+            items: EncodeItems::default(),
+            media: MediaCounts::default(),
+            references: References::None,
+            kept: None,
+        };
+        let seen = with_pair_request(
+            engine,
+            &registry,
+            &policies,
+            MODEL,
+            &pairs,
+            None,
+            None,
+            None,
+            PlacementInputs::default(),
+            Stated::nothing(),
+            Some(encode),
+            |request| match request.lists {
+                WorkerLists::Encode(lists) => lists.prepared_input,
+                _ => panic!("expected encode lists"),
+            },
+            no_id,
+        );
+        assert_eq!(seen, prepared, "prepared={prepared}");
     }
 }

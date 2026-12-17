@@ -22,8 +22,7 @@ use crate::{
 };
 
 impl InProcess {
-    /// How many values of a list the engine made so far, for a case that
-    /// counts the fills of a cell.
+    /// Each new pool value advances the epoch, so tests can count cell fills.
     pub(super) fn values_made(&self) -> u64 {
         self.epochs.load(Ordering::Relaxed)
     }
@@ -47,8 +46,6 @@ fn pool(workers: usize) -> Arc<[Arc<dyn Worker>]> {
         .collect()
 }
 
-/// The profile of the model's single placements, which the engine picks
-/// alone.
 fn alone(engine: &InProcess) -> AloneProfile {
     match engine.spec().place_for(MODEL, Phase::Single) {
         Place::Alone(profile) => profile,
@@ -56,7 +53,6 @@ fn alone(engine: &InProcess) -> AloneProfile {
     }
 }
 
-/// Round robin's preset with `filter` added to its profile's filters.
 fn round_robin_with(filter: &str) -> InProcess {
     let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
     let profile = document
@@ -67,11 +63,7 @@ fn round_robin_with(filter: &str) -> InProcess {
     engine_of(&document)
 }
 
-/// What a host says of its workers when it hands their list is in the
-/// list's records, each worker's at its place: the worker it named
-/// takes images and no other does. The host is asked once a worker, in
-/// the list's order, at the call. A list handed with nothing said says
-/// of no worker that it takes images.
+/// The host supplies facts once per worker in list order at construction. Vision defaults to false.
 #[test]
 fn a_lists_records_take_the_image_bit_its_host_says() {
     let engine = preset("round_robin");
@@ -96,9 +88,7 @@ fn a_lists_records_take_the_image_bit_its_host_says() {
     assert_eq!(sees(&engine.pool_members(&list)), [false; 4]);
 }
 
-/// The value made of a pool holds the shared list itself, and making it
-/// reads no worker: a pool of workers that are not ready is made as any
-/// other, and each pool made draws a start of its own.
+/// `pool_members` reads no worker state, even for an unready pool.
 #[test]
 fn the_members_hold_the_shared_list() {
     let engine = preset("round_robin");
@@ -117,11 +107,8 @@ fn the_members_hold_the_shared_list() {
     );
 }
 
-/// A place is found by the document's bindings, a model and a phase. A
-/// profile's name finds nothing: a document that names its profile
-/// anything is answered as the preset is. A model no binding names is
-/// unbound, and so is a policy that serves every model (the empty id)
-/// under a document that binds some models only.
+/// Bindings match by model and phase regardless of profile name. The empty ID means all models,
+/// so a spec that binds only some models leaves it unbound.
 #[test]
 fn a_place_is_found_by_its_model_and_phase() {
     let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
@@ -142,7 +129,6 @@ fn a_place_is_found_by_its_model_and_phase() {
         Place::Unbound
     );
     assert_eq!(engine.spec().place_for("", Phase::Single), Place::Unbound);
-    // The preset binds every model, the empty id among them.
     let every = preset("round_robin");
     assert_eq!(
         every.spec().place_for("", Phase::Single),
@@ -154,12 +140,8 @@ fn a_place_is_found_by_its_model_and_phase() {
     ));
 }
 
-/// The places one pick decides: the picker places by itself, no stage
-/// orders the rows, and the filters are the two tests of a worker's health.
-/// Round robin's preset is one, random's and passthrough's. So is
-/// `bucket`'s: its scorer orders a prefill's rows alone, and its picker
-/// draws among rows that tie. No other preset is one, and each names its
-/// own profile and the stage of it that asks more.
+/// These single picks need both health checks and no row ordering. The `bucket` scorer orders
+/// only prefill rows, leaving its picker to draw among ties here.
 #[test]
 fn a_place_is_picked_alone_where_its_picker_decides_by_itself() {
     for name in ["round_robin", "random", "passthrough", "bucket"] {
@@ -204,11 +186,8 @@ fn a_place_is_picked_alone_where_its_picker_decides_by_itself() {
     ));
 }
 
-/// A side of a pair holds one test beyond a worker's health: the prefill
-/// side its window's slot, the decode side its room. A gateway's pass
-/// holds each at its own side's place and at no other. So each side's
-/// profile is picked alone at its own place, and the same filter stands
-/// in the way at every other place.
+/// The gateway pass checks window slots only at prefill and room only at decode. Elsewhere the
+/// corresponding filter prevents the picker from deciding alone.
 #[test]
 fn a_pairs_side_is_picked_alone_at_its_own_place_only() {
     let mut document =
@@ -223,7 +202,6 @@ fn a_pairs_side_is_picked_alone_at_its_own_place_only() {
         engine.spec().place_for(MODEL, Phase::Decode),
         Place::Alone(_)
     ));
-    // Single and encode requests pass over the pair binding.
     assert_eq!(
         engine.spec().place_for(MODEL, Phase::Single),
         Place::Unbound
@@ -256,14 +234,7 @@ fn a_pairs_side_is_picked_alone_at_its_own_place_only() {
     }
 }
 
-/// Every request of a document is decided whole where each of its
-/// places is picked alone or its stages read nothing the host does not
-/// feed. Round robin asks nothing of a host. Random and passthrough
-/// read a worker's record and no more. Least load reads the workers'
-/// reports, and the default policy who holds the prompt beside them.
-/// A host that feeds less than a profile declares, a profile that
-/// reads a hash ring, one under a sessions rule and a pair's plan are
-/// not decided so.
+/// For `single_and_fed`, round robin needs no feed. `random` and `passthrough` need only records.
 #[test]
 fn a_document_is_decided_whole_where_each_place_is_picked_alone_or_fed() {
     let whole = |engine: &InProcess, fed: Needs| engine.spec().engine().single_and_fed(fed);
@@ -291,8 +262,7 @@ fn a_document_is_decided_whole_where_each_place_is_picked_alone_or_fed() {
         ..declared
     };
     assert!(!whole(&default, unfed), "its load stages read reports");
-    // A ring is no part of what the default policy's host feeds, and a
-    // sessions rule is decided by no whole pass here yet.
+    // The default feed lacks a ring. `single_and_fed` also excludes sessions and pairs.
     for name in ["consistent_hashing", "prefix_hash", "manual"] {
         assert!(!whole(&preset(name), declared), "{name}");
     }
@@ -302,9 +272,7 @@ fn a_document_is_decided_whole_where_each_place_is_picked_alone_or_fed() {
     assert!(!whole(&engine_of(&pair), declared));
 }
 
-/// A pick tests a worker's health whole, as the pass does. A profile
-/// that leaves one of the two health tests out would gain it by the
-/// pick, so it is not picked alone, and the answer names the test.
+/// Picking alone would silently restore either omitted health check.
 #[test]
 fn a_profile_without_a_health_test_is_not_picked_alone() {
     for (at, left_out) in [(0, "healthy"), (1, "not-overloaded")] {
@@ -327,8 +295,6 @@ fn a_profile_without_a_health_test_is_not_picked_alone() {
     }
 }
 
-/// With every worker ready a pick is the pool's own turn: one strict
-/// rotation at every pool size, from the position the pool drew.
 #[test]
 fn a_pick_turns_the_pools_own_rotation() {
     for workers in [1, 2, 3, 8, 16, 64] {
@@ -355,11 +321,7 @@ fn a_pick_turns_the_pools_own_rotation() {
     }
 }
 
-/// A pick over a pool no worker of which passes keeps the turn it took:
-/// its caller holds its own rule for such a pool, and no whole decision of
-/// the engine draws the pool's turn behind it. So the pool's word moves
-/// by that one turn, and the pick behind it lands one worker further than
-/// the turn that kept nobody.
+/// The caller handles an empty result. No whole decision follows `pick` to take another turn.
 #[test]
 fn a_pick_that_keeps_nobody_keeps_its_turn() {
     let engine = preset("round_robin");
@@ -377,11 +339,6 @@ fn a_pick_that_keeps_nobody_keeps_its_turn() {
     assert_eq!(pick(RoutingState::eligible), Some((first + 2) % 4));
 }
 
-/// The `random` preset's pick is one draw of its picker over the pool:
-/// every ready worker takes a near even share and a worker that is not
-/// ready takes none, by the pool's own draws and by a pass over a list
-/// alike. A pool whose draws miss is passed over, and the pass names
-/// its ready worker.
 #[test]
 fn a_random_pick_is_one_draw_over_the_ready_workers() {
     let engine = preset("random");
@@ -407,8 +364,7 @@ fn a_random_pick_is_one_draw_over_the_ready_workers() {
         );
     }
 
-    // One ready worker of 64: eight draws miss it nearly nine times in
-    // ten, and the pass over the pool then names it.
+    // With one ready worker in 64, eight draws miss nearly nine times in ten and force a pass.
     let wide = pool(64);
     for worker in wide.iter().skip(1) {
         worker.set_status(WorkerStatus::NotReady);
@@ -420,9 +376,7 @@ fn a_random_pick_is_one_draw_over_the_ready_workers() {
     }
 }
 
-/// A pick runs under the handle its profile was asked of, whatever
-/// document the engine holds in force by then: a rotation's profile
-/// keeps turning its pool while a document that draws is in force.
+/// Keep the profile's original spec handle across a reload.
 #[test]
 fn a_pick_runs_under_the_handle_its_profile_was_asked_of() {
     let engine = preset("round_robin");
@@ -441,17 +395,13 @@ fn a_pick_runs_under_the_handle_its_profile_was_asked_of() {
     }
 }
 
-/// A profile asked of one document and picked under another: where that
-/// document holds no profile at the position, a pick names no worker, by
-/// the pool's own turn and by a pass over a list alike.
 #[test]
 fn a_pick_under_a_document_with_no_profile_at_its_position_names_no_worker() {
     let mut wide = PolicySpec::preset("round_robin").expect("a built-in preset");
     let spare = wide.profiles["round_robin"].clone();
     wide.profiles.insert("a_spare".to_owned(), spare);
     let wide = engine_of(&wide);
-    // The spare stands first in the document's order: the model's profile
-    // is the second of two.
+    // `a_spare` sorts first, putting the bound profile beyond the smaller spec's last slot.
     let profile = alone(&wide);
     assert_eq!(profile, AloneProfile(1));
     let list = pool(4);
@@ -467,8 +417,6 @@ fn a_pick_under_a_document_with_no_profile_at_its_position_names_no_worker() {
     assert_eq!(pass, None);
 }
 
-/// The rotation is the pool's own word: two pools of one engine turn a
-/// rotation each, and a turn of one moves no turn of the other.
 #[test]
 fn each_pool_turns_its_own_word() {
     let engine = preset("round_robin");
@@ -506,15 +454,8 @@ fn each_pool_turns_its_own_word() {
     }
 }
 
-/// Workers that are not ready take no request, and the ready ones take
-/// exact shares. At every size a turn on such a worker goes to the
-/// pass, and the ready workers' own rotation places the request, as
-/// the classic router's turn does
-/// (`model_gateway/src/policies/round_robin.rs:151-153`, `:164-167`):
-/// the turn is not handed to the list's next worker. Its own case of
-/// four workers holds the shares
-/// (`a_refused_row_falls_to_the_admitted_set_and_the_spread_stays_even` in
-/// `model_gateway/tests/unit/policies/round_robin/tests.rs`).
+/// Match the classic router at every pool size. When a turn lands on an unready worker, the ready
+/// set's rotation takes that turn so the next worker gets no extra share.
 #[test]
 fn a_pick_keeps_exact_shares_past_workers_not_ready() {
     let engine = preset("round_robin");
@@ -541,8 +482,6 @@ fn a_pick_keeps_exact_shares_past_workers_not_ready() {
         }
     };
 
-    // Eight workers, one not ready: seven turns of eight place by the
-    // pool's turn and one by the seven ready workers' own rotation.
     let list = pool(8);
     leave(&list, &|at| at != 5);
     let members = PublishedList::new(Arc::clone(&list));
@@ -551,10 +490,7 @@ fn a_pick_keeps_exact_shares_past_workers_not_ready() {
         assert_eq!(times, if at == 5 { 0 } else { 24 }, "worker {at} of 8");
     }
 
-    // Sixty-four workers, one in four not ready, none beside another.
-    // Over three turns of the pool each ready worker takes three by
-    // the pool's turn, and the 48 turns on a worker not ready go once
-    // round the ready workers' own rotation.
+    // Three cycles give 48 misses, exactly one rotation through the 48 ready workers.
     let list = pool(64);
     leave(&list, &|at| at % 4 != 1);
     let members = PublishedList::new(Arc::clone(&list));
@@ -563,9 +499,7 @@ fn a_pick_keeps_exact_shares_past_workers_not_ready() {
         assert_eq!(times, if at % 4 == 1 { 0 } else { 4 }, "worker {at} of 64");
     }
 
-    // Sixty-four workers, sixteen in a row not ready, from the pool's
-    // turn on the first of the run: the same shares. The worker behind
-    // the run takes no more than its peers.
+    // Start on the gap to expose any bias toward its immediate successor.
     let list = pool(64);
     leave(&list, &|at| !(20..36).contains(&at));
     let members = PublishedList::new(Arc::clone(&list));
@@ -578,10 +512,7 @@ fn a_pick_keeps_exact_shares_past_workers_not_ready() {
     }
 }
 
-/// A worker over its overload thresholds takes a request only where the
-/// caller lifted that veto, and a worker that is not ready, doubted or
-/// behind an open breaker under neither word. A pool no worker of which
-/// passes names nobody: its caller decides such a pool.
+/// Ignoring overload still excludes unready or stalled workers and those with open breakers.
 #[test]
 fn a_pick_tests_a_worker_as_the_worker_tests_itself() {
     let engine = preset("round_robin");
@@ -636,7 +567,6 @@ fn a_pick_tests_a_worker_as_the_worker_tests_itself() {
             RoutingState::eligible_ignoring_overload
         )
         .is_some());
-    // A pool that holds no worker.
     let empty = PublishedList::new(pool(0));
     assert_eq!(
         engine.pick(
@@ -653,10 +583,7 @@ fn a_pick_tests_a_worker_as_the_worker_tests_itself() {
     );
 }
 
-/// A pick that asked every worker of a pool and kept none has the pool's
-/// answer: a scan reads each worker once and no pass reads them again.
-/// A rotation's one turn stops short of the pool, which is then passed
-/// over.
+/// Here a missed round-robin turn needs a pass. Passthrough has already checked every worker.
 #[test]
 fn a_pick_that_asked_every_worker_is_not_followed_by_a_pass() {
     for workers in [1, 2, 8, 64] {
@@ -683,16 +610,12 @@ fn a_pick_that_asked_every_worker_is_not_followed_by_a_pass() {
     }
 }
 
-/// A list the engine keeps nothing of is passed over once, and the
-/// workers that pass take turns by their set's own rotation: exact
-/// shares, named by their place in the list handed.
+/// `pick_among` scans once. Any returned position indexes the caller's narrowed list.
 #[test]
 fn a_pick_among_a_list_turns_the_rotation_of_the_workers_that_pass() {
     let engine = preset("round_robin");
     let profile = alone(&engine);
     let list = pool(9);
-    // A part of the pool, as a caller narrows it: every third worker
-    // left out, and one of the others not ready.
     let part: Vec<Arc<dyn Worker>> = (0..9)
         .filter(|at| at % 3 != 0)
         .map(|at| Arc::clone(&list[at]))
@@ -707,9 +630,6 @@ fn a_pick_among_a_list_turns_the_rotation_of_the_workers_that_pass() {
     assert_eq!(times, [7, 7, 0, 7, 7, 7]);
 }
 
-/// What a [`NamesSets`] picker was handed: the word each pass named its
-/// set by, and the key of the rows each whole decision kept, as the
-/// crate's own rotation makes it ([`RoundRobin::set_key`]).
 #[derive(Debug, Default)]
 struct Names {
     passes: Mutex<Vec<u64>>,
@@ -717,7 +637,6 @@ struct Names {
 }
 
 impl Names {
-    /// The one word of `heard`, which is left empty.
     fn one(heard: &Mutex<Vec<u64>>) -> u64 {
         let mut heard = heard.lock();
         assert_eq!(heard.len(), 1, "one set was named");
@@ -725,10 +644,7 @@ impl Names {
     }
 }
 
-/// A host's picker that picks alone and keeps nobody at its own pick, so
-/// each pick asked of it is a pass's, and that keeps the name of every set
-/// it is handed ([`Names`]). Of the workers that passed it takes the
-/// first, and its pick over rows is the `random` picker's.
+/// The default `pick_alone` returns `None`, forcing a pass to compare with `RoundRobin::set_key`.
 #[derive(Debug)]
 struct NamesSets(Arc<Names>);
 
@@ -768,8 +684,6 @@ impl Picker for NamesSets {
     }
 }
 
-/// Round robin's preset with a [`NamesSets`] picker in its pick's place,
-/// and what that picker is handed.
 fn naming_sets() -> (InProcess, Arc<Names>) {
     let names = Arc::new(Names::default());
     let kept = Arc::clone(&names);
@@ -785,10 +699,7 @@ fn naming_sets() -> (InProcess, Arc<Names>) {
     (engine, names)
 }
 
-/// The two names of one set of `members`: the word the one pick's pass
-/// hands its picker, and the key of the rows a retry's whole decision over
-/// the same list keeps. The retry tried a worker that stands in the list
-/// no more, so it is decided whole and keeps every worker that passes.
+/// Listing an absent worker as tried forces a whole decision without excluding a member.
 fn named_on_both_roads(engine: &InProcess, names: &Names, members: &PublishedList) -> (u64, u64) {
     use super::single::tests::{request, Asks};
 
@@ -815,14 +726,8 @@ fn named_on_both_roads(engine: &InProcess, names: &Names, members: &PublishedLis
     (pass, Names::one(&names.decisions))
 }
 
-/// A pass names a set as a whole decision names the rows it kept: by each
-/// row's id and DP rank, as the list's records hold them. So one set of
-/// workers turns one rotation, whichever road reaches it. Three workers,
-/// the second not ready. Over a list whose host states nothing, the one
-/// pick's pass and a retry's whole decision hand the picker one word.
-/// Over the same workers under ids their program states they hand it one
-/// word again, and another than before: the stated ids name the set, and
-/// not the workers' addresses.
+/// For the same set, a pass and a whole decision must share a rotation. Both keys use recorded
+/// IDs and DP ranks. Host-supplied IDs take precedence over worker addresses.
 #[test]
 fn a_pass_names_a_set_as_a_whole_decision_names_the_rows_it_kept() {
     let (engine, names) = naming_sets();
@@ -844,11 +749,7 @@ fn a_pass_names_a_set_as_a_whole_decision_names_the_rows_it_kept() {
     assert_ne!(own_pass, pass, "the stated ids name the set");
 }
 
-/// Two ranks of one data-parallel engine stand at one address, so their
-/// rows carry one id, and the rank tells them apart in a set's name. Two
-/// ranks of an engine and a worker that stands alone: with the first rank
-/// not ready, and then with the second, the pass and the whole decision
-/// hand the picker one word each time, and the two sets' words differ.
+/// These ranks share an address and a default ID, so their rank distinguishes their rows.
 #[test]
 fn a_pass_names_a_rank_of_an_engine_as_a_whole_decision_names_its_row() {
     let (engine, names) = naming_sets();
@@ -872,14 +773,8 @@ fn a_pass_names_a_rank_of_an_engine_as_a_whole_decision_names_its_row() {
     assert_ne!(named_less(0), named_less(1), "the rank is in the name");
 }
 
-/// A caller's own list keeps a rotation of its own: the engine keeps no
-/// record of it, so its set is named by its workers' handles
-/// ([`InProcess::pick_among`]). Three workers, each ready. A pass over
-/// them as a caller's own list hands the picker one word, call after
-/// call, and another than a pass over the engine's list of the same
-/// workers hands it. New worker objects at the same addresses are other
-/// handles and the same rows: the caller's own list takes a new word, and
-/// the engine's list keeps its own.
+/// `pick_among` keeps no list records, so its key uses worker handles. Replacing workers at the
+/// same addresses here changes only that key because the published rows retain their IDs and ranks.
 #[test]
 fn a_callers_own_list_keeps_a_rotation_of_its_own() {
     let (engine, names) = naming_sets();
@@ -904,12 +799,8 @@ fn a_callers_own_list_keeps_a_rotation_of_its_own() {
     assert_eq!(lent(&again), lent(&first), "the same rows");
 }
 
-/// A pass makes no records. A list made with none is the crate's own, for
-/// a decision's inner functions ([`InProcess::pool_members`]): a pick
-/// over it that leaves the pool open keeps nobody and names no set, where
-/// a worker of the list passes. The whole decision behind such a pick
-/// makes the list's records first. From then on the pass names the set by
-/// them, as that decision names the rows it keeps: one rotation.
+/// A pass cannot name a set without records, even if workers qualify. For a bare internal pool,
+/// the following whole decision creates them.
 #[test]
 fn a_list_made_with_no_records_is_not_passed_over() {
     let (engine, names) = naming_sets();
@@ -927,8 +818,6 @@ fn a_list_made_with_no_records_is_not_passed_over() {
     assert_eq!(word, RoundRobin::set_key(rows, &[0, 2]));
 }
 
-/// The maker receives the document that governs the single request.
-/// The pick records the generation the maker reads.
 #[test]
 fn a_request_is_made_from_the_document_its_decision_is_made_under() {
     use super::single::tests::{request, Asks};

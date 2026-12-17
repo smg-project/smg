@@ -1,6 +1,6 @@
 [package]
 name = "llm-multimodal"
-version = "1.17.0"
+version = "2.0.1"
 edition = "2021"
 description = "Multimodal processing for vision and other modalities"
 license = "Apache-2.0"
@@ -42,6 +42,14 @@ fast_image_resize = { version = "6.0.0", features = ["image"] }
 # HDR and farbfeld, which the reference image loader does not read: such a
 # file is refused the same way.
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "bmp", "ico", "tiff", "webp", "dds", "pnm", "qoi"] }
+# The GIF decoder `image` builds on. The crate names it itself because a GIF
+# is decoded here by its palette indices, which `image`'s decoder does not
+# offer, and that decode must read with the same `gif` package `image` reads
+# with: the requirement is one `image`'s own (`^0.14`) resolves to, with the
+# features `image` builds it with. The test
+# `the_gif_requirement_resolves_to_the_one_gif_of_the_lock`
+# (src/media/tests/gif_indices.rs) fails where the lock holds a second `gif`.
+gif = "0.14.2"
 libloading = "0.8"
 ndarray = "0.17"
 once_cell = "1.21.4"

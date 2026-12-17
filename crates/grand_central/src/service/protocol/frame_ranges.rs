@@ -1,11 +1,10 @@
-//! The ranges of a `Decide` frame's fields and the bounds a frame is held
-//! to. A controller checks a frame it receives here, and a link whose
-//! callers share one stream checks a frame here before it sends it. Both
-//! read one rule, so a frame a link sends is a frame its controller takes.
+//! The controller checks incoming `Decide` frames here. A link sharing one stream must
+//! apply the same ranges before sending, since an out-of-range frame ends the stream.
+//! The tests live with `service::controller::wire`.
 //!
-//! The cases of these items are a controller build's: they stand with the
-//! cases of `service::controller::wire`, the file that reads every item
-//! here for a frame received.
+//! Stream windows and decider queues count frames. Budget the received bytes (at most
+//! [`MAX_FRAME`]) plus a record per decoded header (at most [`MAX_HEADERS`] records).
+//! The spec's [`MAX_BLOCK_HASHES`](crate::document::MAX_BLOCK_HASHES) must fit in one frame.
 
 use crate::{
     document::spec::MAX_HEADERS,
@@ -16,66 +15,39 @@ use crate::{
     service::proto::{self, identity::Form},
 };
 
-/// Why a frame is refused before any decision: the field, by its path in
-/// the contract. A frame's size is the transport's to refuse
-/// ([`MAX_FRAME`]).
+/// Identify the offending field by its contract path before any decision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum Refusal {
-    /// The field holds a number its record has no place for.
     #[error("{0} is out of its range in this protocol version")]
     OutOfRange(&'static str),
 }
 
-/// The longest `request_id` a frame carries, in bytes; the shortest is one.
-/// The id is its request's key and rides back on every answer, so its
-/// length is a range of the contract.
+/// The request key echoed in every answer must be one to `MAX_REQUEST_ID` bytes.
 pub(crate) const MAX_REQUEST_ID: usize = 256;
 
-/// The largest `DecideRequest`, in bytes as received: the transport refuses
-/// a longer one on the `Decide` call at its length, before it reads it, so
-/// a field this build does not know counts too. A stream's window and a
-/// decider's queue hold frames by the place, so the frame's size is what
-/// bounds their bytes: as read, a frame holds no more than it was received
-/// as and one record for each of its headers, [`MAX_HEADERS`] of them at
-/// most. A frame over the bound is refused whole, whatever its lists hold:
-/// a sender cuts its hashes at the tail until its frame fits, and the
-/// spec's range for their cap ends at what one frame carries
-/// ([`MAX_BLOCK_HASHES`](crate::document::spec::MAX_BLOCK_HASHES)).
+/// The transport rejects oversized `DecideRequest` frames whole by byte length before
+/// decoding, including unknown fields. Senders trim trailing block hashes to fit.
 pub(crate) const MAX_FRAME: usize = 64 * 1024;
 
-/// How many vetoes one gateway holds at most, over all its workers: what a
-/// `Hello` lists whole. A frame is held to it, so every state a session
-/// reaches is one its next `Hello` can carry.
+/// Cap vetoes across all workers per gateway so the next `Hello` can list them all.
 pub(crate) const VETOES_MAX: usize = 4_096;
 
-/// How many leases a `Hello` counts for its pages at most. A controller
-/// refuses a `Hello` that counts more, so a link that holds more lists
-/// none.
+/// On sessions supporting pages, the controller rejects a `Hello` declaring more leases.
+/// A link over the limit lists no leases.
 pub(crate) const HELLO_LEASES: u32 = 65_536;
 
-/// The most keys an encode request's items hold (`EncodeItems.keys`): a
-/// longer list is out of the field's range. The engine states no bound of
-/// its own, so the contract does.
+/// The protocol bounds `EncodeItems.keys` because the engine sets no limit.
 pub(crate) const MAX_ITEMS: usize = 256;
 
-/// The most places a frame states of its request on its host's hash ring
-/// (`RequestFacts.ring_positions`): a longer list is out of the field's
-/// range. A stage reads the list from its first place, and a host whose
-/// request stands at more places states the first of them: the engine
-/// states no bound of its own, so the contract does.
+/// Stages read from the start, so send only the first positions up to this wire limit.
+/// The engine sets none. Eight bytes per position would let a frame hold far more.
 pub(crate) const MAX_RING_POSITIONS: usize = 64;
 
-/// The longest name a frame states for the profile its request names
-/// (`DecideRequest.named_profile`), in bytes: a longer one is out of the
-/// field's range. A document bounds no profile's name, so the contract
-/// does. The engine's read of the name a host's header states is held to
-/// the same bound, and the one number stands with it.
+/// The spec leaves profile names unbounded. The wire and the host's header reader
+/// must enforce the same byte limit.
 pub(crate) use crate::engine::in_process::MAX_NAMED_PROFILE;
 
-/// The lease a frame asks the decode side of (`DecideRequest.decode_of`),
-/// `0` where it asks none. An id of 0 is no lease's and out of the field's
-/// range. The check of a frame received reads the field here, and so does
-/// a sender whose callers share one stream, as both read [`ranges`].
+/// Only an absent `decode_of` maps to zero. Zero cannot identify a lease.
 #[inline(always)]
 pub(crate) fn asked_decode(decode_of: Option<u64>) -> Result<u64, Refusal> {
     match decode_of {
@@ -84,13 +56,8 @@ pub(crate) fn asked_decode(decode_of: Option<u64>) -> Result<u64, Refusal> {
     }
 }
 
-/// The ticket a frame's request holds (`DecideRequest.ticket`), `0` where
-/// it holds none. A number of 0 is no ticket's and out of the field's
-/// range. So is a ticket on a frame that asks a lease's decode side
-/// (`decode_of`, as [`asked_decode`] read it): that frame is no request's
-/// first decision, and no admission holds it. The check of a frame
-/// received reads the field here, and so does a sender whose callers share
-/// one stream.
+/// Only an absent ticket maps to zero. Pass `decode_of` from [`asked_decode`].
+/// A lease's decode is past its first decision, so admission cannot hold it on a ticket.
 #[inline(always)]
 pub(crate) fn asked_ticket(ticket: Option<u64>, decode_of: u64) -> Result<u64, Refusal> {
     match ticket {
@@ -100,13 +67,8 @@ pub(crate) fn asked_ticket(ticket: Option<u64>, decode_of: u64) -> Result<u64, R
     }
 }
 
-/// What the ranges of a frame's facts read as: its phase, the kind of its
-/// block hashes and its session key's fingerprint (`0` for a key carried
-/// plain, and for none). Refuses by the first field the record cannot
-/// hold. The check of a frame received reads its facts here
-/// (`Checked::new`), and so does a sender whose callers share one
-/// stream: a frame out of its ranges ends the stream it is sent on.
-/// Inline in both, so the check of a frame received pays no call for it.
+/// Return the phase, block hash kind and session key fingerprint, or refuse the first
+/// out-of-range field. Plain and absent session keys return zero.
 #[inline(always)]
 pub(crate) fn ranges(facts: &proto::RequestFacts) -> Result<(Phase, HashKind, u64), Refusal> {
     let phase = match proto::Phase::try_from(facts.phase) {
@@ -118,20 +80,16 @@ pub(crate) fn ranges(facts: &proto::RequestFacts) -> Result<(Phase, HashKind, u6
     };
     let hash_kind = match proto::HashKind::try_from(facts.hash_kind) {
         Ok(proto::HashKind::Unspecified | proto::HashKind::Token) => HashKind::Token,
-        // A text request states its window: the window is its host's
-        // choice, and the view's block size is in tokens. One that carries
-        // hashes and states none cannot be priced. One with no hash prices
-        // nothing and is taken.
+        // The host chooses the text window. The view's block size is in tokens, so text
+        // hashes need an explicit size for pricing. Without hashes the size may be omitted.
         Ok(proto::HashKind::Text) if facts.block_size == 0 && !facts.block_hashes.is_empty() => {
             return Err(Refusal::OutOfRange("facts.block_size"));
         }
         Ok(proto::HashKind::Text) => HashKind::Text,
         Err(_) => return Err(Refusal::OutOfRange("facts.hash_kind")),
     };
-    // The headers by their count first: an empty one is two bytes as
-    // encoded and a record of its own as read, so the frame's size
-    // does not bound them, and a list longer than a view's names
-    // repeats one.
+    // Even an empty header costs two bytes on the wire but a whole record in memory.
+    // More headers than the view has names would also repeat a name.
     if facts.headers.len() > MAX_HEADERS {
         return Err(Refusal::OutOfRange("facts.headers"));
     }
@@ -142,14 +100,11 @@ pub(crate) fn ranges(facts: &proto::RequestFacts) -> Result<(Phase, HashKind, u6
     {
         return Err(Refusal::OutOfRange("facts.headers.name"));
     }
-    // The places by their count: eight bytes each, so the frame's size
-    // bounds them only far past what any stage reads.
     if facts.ring_positions.len() > MAX_RING_POSITIONS {
         return Err(Refusal::OutOfRange("facts.ring_positions"));
     }
-    // A session key's hash form is the session's value: the key's
-    // fingerprint is read back from it within the request's model and
-    // phase. A value of zero is no session.
+    // A zero hash means no session. For a nonzero session value, recover the key's
+    // fingerprint within the request's model and phase.
     let session = facts.session_key.as_ref();
     let session_key = match session.and_then(|key| key.form.as_ref()) {
         Some(Form::Hash(value @ 1..)) => {
@@ -164,18 +119,9 @@ pub(crate) fn ranges(facts: &proto::RequestFacts) -> Result<(Phase, HashKind, u6
     Ok((phase, hash_kind, session_key))
 }
 
-/// The range of the items a frame states (`DecideRequest.encode`). `phase`
-/// is the phase the frame is read at ahead of its items and `decode_of`
-/// the lease whose decode side it asks ([`asked_decode`]). A sender hands
-/// the phase its facts state ([`ranges`]). The check of a frame received
-/// hands that phase too, or the decode phase where the frame asks a
-/// lease's decode side (`Checked::new`): the answer is the same, since
-/// such a frame is refused here by its lease. Items are read on a frame
-/// of the encode phase, [`MAX_ITEMS`] keys at most. A frame of another
-/// phase that states them is out of range, and one that asks a lease's
-/// decode side is such a frame, whatever its facts say. The check of a
-/// frame received reads the field here, and so does a sender whose
-/// callers share one stream, as both read [`ranges`].
+/// Only encode frames may state items, up to [`MAX_ITEMS`] keys. Pass [`asked_decode`]'s
+/// result and the phase from [`ranges`]. For a lease's decode, the receiver can substitute
+/// the decode phase because `decode_of` rules out items whatever the facts say.
 #[inline(always)]
 pub(crate) fn stated_items(
     encode: Option<&proto::EncodeItems>,
@@ -189,11 +135,7 @@ pub(crate) fn stated_items(
     }
 }
 
-/// The range of the profile a frame's request names
-/// (`DecideRequest.named_profile`): [`MAX_NAMED_PROFILE`] bytes at most. An
-/// empty field names none, on any frame. The check of a frame received
-/// reads the field here (`Checked::new`), and so does a sender whose
-/// callers share one stream, as both read [`ranges`].
+/// An empty `named_profile` names no profile on any frame.
 #[inline(always)]
 pub(crate) fn named_profile(named: &[u8]) -> Result<(), Refusal> {
     if named.len() > MAX_NAMED_PROFILE {
@@ -202,21 +144,12 @@ pub(crate) fn named_profile(named: &[u8]) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// The hard demands a frame states (`DecideRequest.demands`), or the field
-/// that puts them out of range. A message with no part demands nothing, on
-/// any frame. A stated demand is read on every frame: a part out of its
-/// own range is refused by its name, and no demand is refused for the kind
-/// of its frame.
-///
-/// The check of a frame received reads the field here (`Checked::new`).
-/// A sender whose callers share one stream reads it here too.
-///
-/// Out of line: a frame that states no message reads none of it.
+/// An empty message demands nothing. Validate stated demands on every frame by field
+/// path. The frame kind alone never disqualifies a demand.
 #[cold]
 #[inline(never)]
 pub(crate) fn stated_demands(stated: &proto::Demands) -> Result<Demands, Refusal> {
-    // Every field by its name: one the contract gains stops the build here,
-    // so no demand passes unread.
+    // Destructure exhaustively so adding a demand forces a read here.
     let proto::Demands {
         runtime,
         vision,

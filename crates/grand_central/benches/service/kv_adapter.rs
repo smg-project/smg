@@ -1,21 +1,11 @@
-//! A batch of cache events through the worker host's adapter
-//! (`worker_host::KvAdapter`), as a worker's event stream hands it over. A
-//! turn's blocks are stored after a prefix every worker holds and then
-//! evicted: two batches, the steady state of a cache at its capacity. Each
-//! shape runs through the adapter and, beside it, on a chain index with
-//! nothing around it (the floor: the same two writes by the index's own
-//! entries, the blocks hashed ahead of the clock). The adapter's share of a
-//! batch is the difference of two rows of one binary: it finds the row's
-//! state and its lane, takes the lane's lock, runs the header through the
-//! cursor and the events through the worker crate's apply rules, which hash
-//! each block's tokens.
+//! Model a full cache with two batches. Store a writer's blocks after the prefix held by
+//! all workers, then evict those blocks. For the same workload in one binary, subtract
+//! the bare chain index time (hashes computed before timing) from the adapter time.
+//! The difference includes row and lane lookup, locking the lane,
+//! checking the header against the cursor and applying worker rules including token hashing.
 //!
-//! Ids: `policy_kv_adapter/<floor|adapter>/<blocks>/<workers>`: 4 and 256
-//! blocks a turn, of 16 tokens each, beside 64 and 512 workers that publish
-//! events and hold the prefix.
-//!
-//! A bench target of its own, under the `worker-host` feature. No gate
-//! reads it.
+//! `policy_kv_adapter/<floor|adapter>/<blocks>/<workers>` requires `worker-host`.
+//! No gate reads this benchmark.
 #![expect(
     clippy::expect_used,
     reason = "a bench's setup has no caller to answer"
@@ -48,8 +38,7 @@ const BLOCK: u32 = 16;
 const PREFIX: usize = 32;
 const TURNS: [usize; 2] = [4, 256];
 const WORKERS: [usize; 2] = [64, 512];
-/// The most workers a model's index holds in the worker host's KV tables:
-/// the floor's index is sized alike.
+/// Match the worker host's per-model KV index capacity for the floor.
 const INDEX_WORKERS: usize = 1024;
 
 /// SplitMix64's output step: distinct words from distinct words.
@@ -60,8 +49,6 @@ fn mix(word: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// The block `word` names as a worker's event states it: the worker's own
-/// hash of the block, and the block's tokens.
 fn block(word: u64) -> KvBlock {
     let own = mix(word);
     KvBlock {
@@ -74,18 +61,15 @@ fn block(word: u64) -> KvBlock {
     }
 }
 
-/// The prefix every worker of a cell holds.
 fn prefix() -> Vec<KvBlock> {
     (0..PREFIX as u64).map(block).collect()
 }
 
-/// The turn of writer `writer`: `blocks` blocks of its own.
 fn turn_of(writer: usize, blocks: usize) -> Vec<KvBlock> {
     let own = (writer as u64 + 1) << 40;
     (0..blocks as u64).map(|at| block(own | at)).collect()
 }
 
-/// One batch of the one event `data`.
 fn batch(data: Data) -> KvEventBatch {
     KvEventBatch {
         events: vec![KvCacheEvent {
@@ -105,7 +89,6 @@ fn stored(blocks: &[KvBlock], parent: Option<i64>) -> KvEventBatch {
     }))
 }
 
-/// The batch that evicts `blocks`.
 fn evicted(blocks: &[KvBlock]) -> KvEventBatch {
     batch(Data::Removed(KvBlocksRemoved {
         block_hashes: blocks.iter().map(|block| block.block_hash).collect(),
@@ -120,8 +103,7 @@ fn facts(sequence: u64) -> BatchFacts {
     }
 }
 
-/// `blocks` as the index's own entries: what the apply rules make of a
-/// store that names no adapter and no salt.
+/// Match the apply rules for a store with neither adapter nor salt.
 fn entries(blocks: &[KvBlock]) -> Vec<StoredBlock> {
     blocks
         .iter()
@@ -132,9 +114,6 @@ fn entries(blocks: &[KvBlock]) -> Vec<StoredBlock> {
         .collect()
 }
 
-/// A chain index of `workers` workers that each hold `prefix`, sized as
-/// the tables size a model's: the floor's index. Each worker's map, by its
-/// number.
 fn bare(workers: usize, prefix: &[StoredBlock]) -> (ChainIndex, Vec<ChainBlockMap>) {
     let index = ChainIndex::with_max_workers(INDEX_WORKERS);
     let maps = (0..workers)
@@ -153,8 +132,6 @@ fn bare(workers: usize, prefix: &[StoredBlock]) -> (ChainIndex, Vec<ChainBlockMa
     (index, maps)
 }
 
-/// One worker's turn on the floor: its blocks stored after the prefix,
-/// then evicted, by the index's own entries.
 struct FloorTurn {
     worker: u32,
     map: ChainBlockMap,
@@ -188,9 +165,7 @@ impl FloorTurn {
     }
 }
 
-/// A cell's workers behind the adapter: a host over a holder of worker
-/// objects that was handed the tables, each worker's feed open and the
-/// prefix stored by its first batch.
+/// Each open feed starts with the shared prefix in batch one.
 struct Hosted {
     tables: Arc<KvTables>,
     sink: Arc<KvAdapter>,
@@ -246,9 +221,7 @@ impl Hosted {
     }
 }
 
-/// The same turn as the adapter takes it: the batch that stores the blocks
-/// and the batch that evicts them, at the worker's next two sequence
-/// numbers.
+/// Store and eviction must use the worker's next two sequence numbers.
 struct AdapterTurn {
     row: WorkerId,
     stored: KvEventBatch,
@@ -257,8 +230,6 @@ struct AdapterTurn {
 }
 
 impl AdapterTurn {
-    /// The turn of `writer`, proved once: the tables hold the turn's blocks
-    /// after the first batch and the prefix alone after the second.
     fn new(hosted: &Hosted, writer: usize, parent: i64, blocks: usize) -> Self {
         let turn = turn_of(writer, blocks);
         let row = hosted.rows[writer];
@@ -292,8 +263,7 @@ impl AdapterTurn {
         )
     }
 
-    /// Every timed batch was applied: the cursor stands at the last one
-    /// with no gap behind it, and the prefix alone is held.
+    /// A gap-free cursor at the last batch and only the prefix left verify the timed turns.
     fn check(&self, tables: &KvTables) {
         let cursor = tables.cursor(self.row, 0).expect("heard");
         assert_eq!((cursor.applied, cursor.degraded), (self.sequence, false));

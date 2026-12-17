@@ -1,13 +1,9 @@
-//! The cases of a plain request that states a route's rule, under a
-//! document that draws each single place: over a list of sixteen workers
-//! or more its place is drawn among the workers the rule takes
-//! (`drawn_under_rule`), and the rule is asked of the workers the draws
-//! land on and of no other. That the place is the draw's own pick with the
-//! refused workers left out, at one seed; that each worker the rule takes
-//! keeps its share; which requests are asked their rule of the list as
-//! before; that a list whose draws run out is asked whole for its next
-//! ruled requests; and that a list stands wary of a rule that takes few
-//! workers, asks two workers ahead of a draw, and forgets the rule.
+//! Under `stock`, a plain ruled request without a budget can draw from 16 workers up.
+//! A refused row ends a draw on shorter lists. On longer ones the draw can retry after
+//! a rule or filter rejects a row. If it runs out, the full decision applies the same rule.
+//! Both distribution tests count these fallbacks and subsequent whole-list decisions.
+//! A rule panic reaches the caller with its payload, just as on the whole list. A stage
+//! panic counts as an engine fault instead.
 
 use std::{
     cell::Cell,
@@ -17,30 +13,21 @@ use std::{
 use super::*;
 use crate::engine::{decision::ADMITS, framework::DRAW_BOUND, records, view::Constraints};
 
-/// The place of the worker `placement` names in `list`.
 fn place_of(list: &[Arc<dyn Worker>], placement: &Placement<'_>) -> usize {
     let taken = |worker: &Arc<dyn Worker>| Arc::ptr_eq(worker, &placement.worker);
     list.iter().position(taken).expect("a worker of the list")
 }
 
-/// Whether `count` of `requests` fair draws stands within six standard
-/// deviations of `share`, the count its worker takes of them on average.
-/// The deviation of such a count is the root of
-/// `share * (requests - share) / requests`. No draw of these cases is
-/// seeded, so a count crosses a closer bound by chance: in the normal
-/// limit a fair draw stands outside six deviations twice in a thousand
-/// million counts.
+/// `share` is the expected count in `requests` trials. The count's variance is
+/// `share * (requests - share) / requests`. These tests use no fixed seed. In the normal
+/// limit, a fair count falls outside six standard deviations about twice per billion.
 fn within_six_deviations(count: u32, share: u32, requests: u32) -> bool {
     let apart = u64::from(count.abs_diff(share));
     let (share, requests) = (u64::from(share), u64::from(requests));
     apart * apart * requests <= 36 * share * (requests - share)
 }
 
-/// Over sixteen workers and over 64, a plain request's rule is asked of
-/// the workers its two draws land on, and of no other: of two workers
-/// where it takes every worker, and of one more for each draw that lands
-/// on the one worker it refuses. The place is a worker the rule takes,
-/// under the profile's name, with the send owed and no lease issued.
+/// On these lists, a successful draw calls the rule twice plus once per rejection.
 #[test]
 fn a_plain_request_with_a_rule_is_drawn_among_the_workers_its_rule_takes() {
     let engine = hosted(engine_of(&stock()));
@@ -86,16 +73,8 @@ fn a_plain_request_with_a_rule_is_drawn_among_the_workers_its_rule_takes() {
     assert_eq!(ids(), before, "no lease takes an id");
 }
 
-/// The place drawn under a rule is the draw's own pick with the workers
-/// the rule refuses left out. At one seed and instant it is the first
-/// target of the decision the same bare facts are given with those
-/// workers excluded, wherever that decision is its draw's: a row the rule
-/// refuses is drawn past as a row the `not-tried` filter refuses is, so
-/// both read the seed's stream alike. Where the rule's draws hold no two
-/// rows before their bound, no place is named, and that decision is no
-/// draw's either. Under a rule that refuses the first worker, that takes
-/// every second and that takes every fourth, with requests in flight on
-/// two workers in three, one worker not ready and one over its threshold.
+/// Rejecting a worker must consume the same seed stream as `not-tried` at the same instant.
+/// Compare first targets only when the decision drew first. Both draws must give up together.
 #[test]
 fn the_place_drawn_under_a_rule_is_the_draws_pick_with_the_refused_workers_excluded() {
     let engine = hosted(engine_of(&stock()));
@@ -103,16 +82,13 @@ fn the_place_drawn_under_a_rule_is_the_draws_pick_with_the_refused_workers_exclu
     let spec = &loaded.document.spec;
     for (size, takes_one_in) in [(16, 1), (64, 1), (64, 2), (64, 4)] {
         let list = pool(size);
-        // A few requests in flight, by a worker's place: of the two rows a
-        // draw compares one is the lighter, or the seed orders their tie.
+        // Vary the load to exercise both seeded ties and unequal pairs.
         for (at, worker) in list.iter().enumerate() {
             for _ in 0..at % 3 {
                 worker.increment_load();
             }
         }
-        // Two workers a test of the profile refuses, each one the rule
-        // takes under every rule here: a draw passes them as it passes a
-        // worker the rule refuses.
+        // Every rule here accepts these two workers, so only the profile filters reject them.
         list[5].set_status(WorkerStatus::NotReady);
         list[9].set_overloaded(true);
         let members = PublishedList::new(Arc::clone(&list));
@@ -122,8 +98,6 @@ fn the_place_drawn_under_a_rule_is_the_draws_pick_with_the_refused_workers_exclu
         let call = Call::default();
         let made = Made::asked(loaded, &request, &call);
         let plain = made.plain().expect("a plain request");
-        // One in so many workers is taken, from the second on: the first
-        // worker is refused under each rule.
         let takes = |at: usize| at > 0 && (at - 1).is_multiple_of(takes_one_in);
         let refused: Vec<WorkerId> = (0..size)
             .filter(|&at| !takes(at))
@@ -157,8 +131,7 @@ fn the_place_drawn_under_a_rule_is_the_draws_pick_with_the_refused_workers_exclu
                 passed += 1;
             }
         }
-        // A rule that refuses one worker runs no draw's bound out here.
-        // One that takes a worker in four does at about four seeds in ten.
+        // With one worker in four admitted, about four seeds in ten exhaust the bound.
         match takes_one_in {
             1 => assert_eq!((drawn, passed), (256, 0), "{size} workers"),
             2 => assert!(drawn > 224 && passed > 0, "{drawn} drawn, {passed} passed"),
@@ -167,18 +140,8 @@ fn the_place_drawn_under_a_rule_is_the_draws_pick_with_the_refused_workers_exclu
     }
 }
 
-/// The draw among a rule's workers keeps the picker's rule: every worker
-/// the rule takes keeps its share, and none it refuses is placed. Over
-/// 16,000 requests under a rule that takes every second worker of 64,
-/// with no request sent, each of its 32 workers is placed within six
-/// standard deviations of the even share of 500, which is 132 requests
-/// there. The chi-square of the 32 counts against that share stays under
-/// 102, at 31 degrees of freedom: the first whole number a fair draw
-/// crosses more rarely than one count stands six deviations off in the
-/// normal limit. The requests no draw answers are decided among the same
-/// workers by the whole decision, and are counted with the rest: about
-/// one in fifty, whose draws ran their bound out, and the next request
-/// behind two such draws in a row.
+/// Without sends, the expected share is 500 per worker, with six deviations allowing 132
+/// either way. Two consecutive exhausted draws also send the next request to the full list.
 #[test]
 fn a_draw_among_a_rules_workers_places_each_of_them_evenly() {
     const REQUESTS: u32 = 16_000;
@@ -221,29 +184,15 @@ fn a_draw_among_a_rules_workers_places_each_of_them_evenly() {
         }
     }
     assert!(chi_square < 102.0, "a chi-square of {chi_square:.1}");
-    // Four draws a request where one row in two is refused, and the list
-    // of 64 for one request in fifty: far under a call a worker.
+    // At 31 degrees of freedom, 102 is the first integer with a smaller upper tail than
+    // the two-sided six-deviation normal bound. Expect about four draws per request
+    // and a full list about once per 50 requests.
     let calls = asked.get();
     assert!(calls < REQUESTS * 8, "the rule was asked {calls} times");
 }
 
-/// The draw among a rule's workers keeps the picker's rule under load:
-/// of the two workers drawn the better takes the request, here the one
-/// with fewer requests in flight. Under a rule that takes eight workers
-/// of 32, with none to seven requests in flight on them, the worker with
-/// `i` in flight is the lighter of `7 - i` of the 28 pairs. So it takes
-/// that share of the requests: over 224,000 of them each of the eight is
-/// placed within six standard deviations of its share, the heaviest
-/// never, and no worker the rule refuses, idle as each is. That bound is
-/// 1,229 requests about the largest share of 56,000 and 526 about the
-/// smallest of 8,000. The count of requests follows from the smallest
-/// share: at 8,000 requests a pair a tenth of it is nine deviations of
-/// its count. So six deviations hold every share inside a tenth, and a
-/// share a tenth wrong crosses them at 998 plays in a thousand. The
-/// requests no draw answers are decided among the same workers by the
-/// whole decision, by the same rule, and are counted with the rest: the
-/// ones whose draws ran their bound out, about three draws in ten, and
-/// the ones the list is asked whole for behind them.
+/// An admitted worker with `i` requests in flight wins `7 - i` of 28 pairs. Idle workers
+/// outside the rule cannot win. About three draws in ten run out.
 #[test]
 fn a_draw_among_a_rules_workers_gives_each_its_share_by_its_load() {
     const REQUESTS: u32 = 224_000;
@@ -251,7 +200,8 @@ fn a_draw_among_a_rules_workers_gives_each_its_share_by_its_load() {
     let engine = hosted(engine_of(&stock()));
     assert_eq!(first_under(engine), SingleFirst::Drawn);
     let list = pool(32);
-    // The rule's eight workers stand four places apart, from the second.
+    // At 8,000 requests per pair, even the smallest nonzero share puts a 10% error about
+    // nine deviations out. The six-deviation test detects it in about 998 runs per 1,000.
     let taken: Vec<usize> = (0..8).map(|i| 1 + 4 * i).collect();
     for (in_flight, &at) in taken.iter().enumerate() {
         for _ in 0..in_flight {
@@ -287,16 +237,8 @@ fn a_draw_among_a_rules_workers_gives_each_its_share_by_its_load() {
     assert_eq!(among, REQUESTS, "no worker the rule refuses is placed");
 }
 
-/// A list of which a worker does not stand is drawn among the rule's
-/// workers all the same: from sixteen workers on a draw is made again
-/// behind a row a test refuses, as behind one the rule refuses. No worker
-/// that is not ready is placed, none over its threshold beside the ones
-/// that stand, and not the worker the rule refuses. A draw that answers
-/// asks the rule of ten workers at the most. One that meets eight refused
-/// rows first has its request asked of the list, and the next request
-/// with it: with three rows of 32 refused that is one draw in eighteen
-/// million, so the 256 requests hold one such draw at the most. A second
-/// comes at one play in ten thousand million.
+/// A successful draw here needs at most ten rule calls. Eight rejections before finding
+/// a pair send this request and the next to the full list.
 #[test]
 fn a_draw_among_a_rules_workers_passes_a_worker_that_does_not_stand() {
     let engine = hosted(engine_of(&stock()));
@@ -311,9 +253,8 @@ fn a_draw_among_a_rules_workers_passes_a_worker_that_does_not_stand() {
         asked.set(asked.get() + 1);
         worker_id(worker) != first
     };
-    // The requests whose rule was asked of the list: one whose draw ran
-    // its bound out, and the request behind it. Each asks the rule of
-    // every worker of the list.
+    // With three of 32 excluded, about one draw in 18 million runs out. Allow one pair of
+    // full lists here. Two exhaustions in 256 requests occur about once in ten billion runs.
     let size = u32::try_from(list.len()).expect("a list of 32 workers");
     let mut listed = 0_u32;
     for turn in 0..256 {
@@ -335,13 +276,8 @@ fn a_draw_among_a_rules_workers_passes_a_worker_that_does_not_stand() {
     assert!(listed <= 2, "{listed} requests were asked of the list");
 }
 
-/// Under sixteen workers a ruled request is asked its rule of the list
-/// ahead of its decision: a refused row ends a draw there, so no draw is
-/// made among a rule's workers. Over a longer list a request that is not
-/// plain is asked so too, here a retry. And one whose rule takes a single
-/// worker of 64 is placed on it: its draws run their bound out, the rule
-/// is asked of the list, and the decision among the rule's workers
-/// answers.
+/// A nonplain request such as a retry checks the whole list even at 64 workers.
+/// With only one eligible worker, a draw cannot fill a pair.
 #[test]
 fn a_ruled_request_no_draw_answers_is_asked_its_rule_of_the_list() {
     let engine = hosted(engine_of(&stock()));
@@ -386,13 +322,7 @@ fn a_ruled_request_no_draw_answers_is_asked_its_rule_of_the_list() {
     }
 }
 
-/// A request that states a budget is not drawn: its rule is asked of the
-/// list, and the time the rule takes is counted in the budget, as under
-/// any document. Over 64 workers a rule that takes every worker is asked
-/// of each of them for such a request, where the same request with no
-/// budget asks it of the two rows drawn. And a rule that outlasts the
-/// budget at each call sheds its request under `budget` over 16 workers:
-/// a draw keeps no count of the budget, and would place the request.
+/// Rule time counts against the request budget. A draw would ignore it and place the slow case.
 #[test]
 fn a_ruled_request_that_states_a_budget_is_asked_its_rule_of_the_list() {
     let engine = hosted(engine_of(&stock()));
@@ -439,24 +369,14 @@ fn a_ruled_request_that_states_a_budget_is_asked_its_rule_of_the_list() {
     assert_eq!(engine.place(&request).err(), Some(shed));
 }
 
-/// A list whose ruled draw ran out under a rule that takes few workers
-/// is wary: its next ruled requests ask their rule of two workers ahead
-/// of a draw, and try none where both refuse. Under a rule that takes no
-/// worker of 16 the first request's draw runs out, and asks eight workers
-/// beside the list. The next request is asked whole. Each request behind
-/// it that is not asked whole asks two workers beside the list, and no
-/// draw is made again. Such a request counts as a draw that named no
-/// place, one lower: behind the second in a row the next request is
-/// asked whole, then three, then seven, and seven behind each one from
-/// then on. A longer list waits later and less: one of 64 workers from
-/// the third such request in a row, for one request and then three, and
-/// one of 256 from the fourth, for one. Every request is shed under the
-/// rule's name, as before.
+/// When the rule takes few workers, exhaustion makes the list wary. Two initial refusals
+/// skip the draw and reduce the wait exponent by one here.
 #[test]
 fn a_list_whose_ruled_draw_ran_out_asks_two_workers_first_and_waits() {
     let engine = hosted(engine_of(&stock()));
     assert_eq!(first_under(engine), SingleFirst::Drawn);
-    // The turns that ask two workers first, behind the draw of turn 0.
+    // Each full pass checks every worker once. After turn 0 only these turns add two
+    // checks first. Longer lists start waiting later and skip fewer draws.
     let turns: [(usize, &[usize]); 3] = [
         (16, &[2, 4, 8, 16, 24, 32, 40]),
         (64, &[1, 2, 4, 8, 12, 16, 20]),
@@ -471,7 +391,6 @@ fn a_list_whose_ruled_draw_ran_out_asks_two_workers_first_and_waits() {
             false
         };
         let last = two_first.last().expect("a turn");
-        // What each turn asks beside the list, which asks each worker once.
         let mut beside = Vec::new();
         for turn in 0..=*last {
             asked.set(0);
@@ -505,15 +424,8 @@ fn a_list_whose_ruled_draw_ran_out_asks_two_workers_first_and_waits() {
     }
 }
 
-/// A draw that answers ends a list's wait, whatever rule a request
-/// states, and the list stays wary. Under a rule that takes no worker of
-/// 16 the first request's draw runs out, the second is asked whole, and
-/// the third asks two workers first. The list is then asked whole for one
-/// ruled request, here under a rule that takes every worker. The next
-/// such request asks its two workers, draws and is answered. So every
-/// request behind it is drawn: of four workers under that rule, two asked
-/// first and two drawn. Under the first rule again a request asks two
-/// workers and the list at once, and no draw is made for it.
+/// The wait belongs to the list across rules. A successful draw clears it but can leave
+/// the list wary, so two checks still precede the two draws.
 #[test]
 fn a_ruled_draw_that_answers_ends_the_lists_wait() {
     let engine = hosted(engine_of(&stock()));
@@ -529,7 +441,6 @@ fn a_ruled_draw_that_answers_ends_the_lists_wait() {
         asked.set(asked.get() + 1);
         true
     };
-    // The calls of one request's rule, and whether the request was placed.
     let asks_under = |rule: &dyn Fn(&dyn Worker) -> bool| {
         asked.set(0);
         let request = PlaceRequest {
@@ -539,27 +450,16 @@ fn a_ruled_draw_that_answers_ends_the_lists_wait() {
         let placed = engine.place(&request).is_ok();
         (asked.get(), placed)
     };
-    // A draw that runs out, a request asked whole, and one that asks two
-    // workers first: each beside the list's sixteen.
     let few: Vec<(u32, bool)> = (0..3).map(|_| asks_under(&none)).collect();
     assert_eq!(few, [(16 + DRAW_BOUND, false), (16, false), (18, false)]);
-    // One request asked whole, then a draw that answers, then draws.
     let all: Vec<(u32, bool)> = (0..4).map(|_| asks_under(&every)).collect();
     assert!(all[0].0 >= 16 && all[0].1, "{all:?}");
     assert_eq!(all[1..], [(4, true), (4, true), (4, true)], "{all:?}");
     assert_eq!(asks_under(&none), (18, false), "two workers and the list");
 }
 
-/// On a list of two rules the one that takes few workers pays no draw at
-/// each of its requests. Over 16 workers one rule refuses the first
-/// worker and the other takes one worker. That rule's first request
-/// draws and runs out, and its second is asked whole. From then on three
-/// requests in four state the first rule. Each request of the second
-/// asks two or three workers beside the list and tries no draw, but for
-/// the one in ninety whose workers pass it. The first rule's requests
-/// ask two or three workers ahead of their draw, and nearly all are
-/// drawn, with no ask of the list. Every request is placed among its own
-/// rule's workers.
+/// The initial narrow rule makes the list wary for both rules. If two checks disagree,
+/// a third breaks the tie. Only about one narrow request in 90 passes these checks.
 #[test]
 fn a_rule_that_takes_few_workers_asks_two_first_on_a_list_of_two_rules() {
     const ROUNDS: usize = 100;
@@ -578,7 +478,6 @@ fn a_rule_that_takes_few_workers_asks_two_first_on_a_list_of_two_rules() {
         asked.set(asked.get() + 1);
         worker_id(worker) == only
     };
-    // The calls of one request's rule, and the worker the request took.
     let asks_under = |rule: &dyn Fn(&dyn Worker) -> bool| {
         asked.set(0);
         let request = PlaceRequest {
@@ -618,12 +517,8 @@ fn a_rule_that_takes_few_workers_asks_two_first_on_a_list_of_two_rules() {
     assert!(drawn_wide >= ROUNDS * 3 * 9 / 10, "{drawn_wide} drawn");
 }
 
-/// A rule that takes more than few workers leaves its list unwary: its
-/// draws run out by chance, and none of its requests asks workers ahead
-/// of a draw. Under a rule that takes three workers of 16, each request
-/// is drawn with no ask of the list, or is asked whole behind a draw that
-/// ran out, or runs its own draw out: the list is then asked beside
-/// eight workers or more, and never beside two or three.
+/// With three of 16 workers admitted, exhaustion can trigger a wait without making the
+/// list wary. Two or three extra calls before a full list would reveal a preliminary check.
 #[test]
 fn a_rule_that_takes_more_than_few_workers_leaves_its_list_unwary() {
     let engine = hosted(engine_of(&stock()));
@@ -650,8 +545,7 @@ fn a_rule_that_takes_more_than_few_workers_leaves_its_list_unwary() {
         assert!(taken.contains(&placement.id()), "turn {turn}");
         calls.push(asked.get());
     }
-    // A draw that answers asks nine workers at the most, and the list
-    // asks sixteen.
+    // A successful draw asks at most nine times here, fewer than the list's sixteen.
     let listed = calls.iter().copied().filter(|&asks| asks >= 16);
     let whole = listed.clone().min().expect("a request asked of the list");
     let bound = DRAW_BOUND as usize;
@@ -667,13 +561,8 @@ fn a_rule_that_takes_more_than_few_workers_leaves_its_list_unwary() {
     assert!(waited > 0 && ran_out > 0, "{waited} whole, {ran_out} out");
 }
 
-/// A wary list forgets a rule that comes no more: one answered draw in
-/// 256 counts its wariness one down, from fifteen. Behind a request whose
-/// rule takes no worker, the next 200 draws of a rule that takes every
-/// worker each ask two workers first: four calls. Behind 20,000 more the
-/// list is wary no longer. A request of that rule asks the two workers it
-/// draws, and one whose rule takes no worker draws again: it asks eight
-/// workers beside the list.
+/// A rule taking few workers can set wariness to 15. Roughly one answered draw in
+/// 256 reduces it by one, depending on the seed.
 #[test]
 fn a_wary_list_forgets_a_rule_that_comes_no_more() {
     let engine = hosted(engine_of(&stock()));
@@ -711,9 +600,6 @@ fn a_wary_list_forgets_a_rule_that_comes_no_more() {
     assert_eq!(asks_under(&none), (16 + DRAW_BOUND, false), "a draw again");
 }
 
-/// A rule that panics in the draw passes its panic to the caller with its
-/// payload, as one that panics where it is asked of the list does, and no
-/// fault of the engine is counted. The engine places the next request.
 #[test]
 fn a_rule_that_panics_in_the_draw_passes_its_panic_to_the_caller() {
     let engine = hosted(engine_of(&stock()));
@@ -736,10 +622,7 @@ fn a_rule_that_panics_in_the_draw_passes_its_panic_to_the_caller() {
     assert!(engine.place(&plain).is_ok(), "the next request is placed");
 }
 
-/// A rule that panics where a wary list asks it of two workers ahead of a
-/// draw passes its panic to the caller too, with its payload, and no
-/// fault of the engine is counted. A request whose rule takes no worker
-/// of 64 made the list wary, and such a list waits behind no first draw.
+/// Refusing all 64 workers makes the list wary on the first exhaustion, without a wait.
 #[test]
 fn a_rule_that_panics_ahead_of_a_draw_passes_its_panic_to_the_caller() {
     let engine = hosted(engine_of(&stock()));
@@ -771,10 +654,7 @@ fn a_rule_that_panics_ahead_of_a_draw_passes_its_panic_to_the_caller() {
     assert_eq!(engine.faults(), 0, "no fault of the engine");
 }
 
-/// A stage that panics in the draw among a rule's workers costs its
-/// request alone, as in any draw: the fault is the engine's and is
-/// counted once. The rule had answered of the two workers drawn, so the
-/// panic is not taken for its own and does not reach the caller.
+/// The rule has returned by the time the stage panics, so the caller must see no rule panic.
 #[test]
 fn a_stage_that_panics_in_a_ruled_draw_costs_its_request_alone() {
     let engine = hosted(beside(true));

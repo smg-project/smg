@@ -1,15 +1,21 @@
-//! The picks a sessions rule keeps from their profile: the admissions' own
-//! count takes their sends and their ends, across a push too, for a single
-//! request and for each side of a pair.
+//! The profile places the first request for an `x-talk` key. Later requests follow
+//! the pin on each side. The sessions rule keeps those picks from the profile.
+//!
+//! Where a load limit reads sends, admissions record kept picks separately by role
+//! at dispatch. Without a time limit, the limit subtracts ended sends from both
+//! the profile's count and the admissions' own count.
+//!
+//! With unchanged settings, the admissions' own count shares rows from the first
+//! takeover and retains the record of ended sends. It also keeps the earliest
+//! lease generation whose ends it accepts. When the report delay changes here,
+//! the final takeover replaces the first copy with a fresh one.
+//!
+//! Without a time limit, a fresh or copied count of kept sends treats held sends
+//! as ended. It accepts ends only for leases issued in the new generation or later.
 
 use super::*;
 use crate::engine::in_process::task::tests::publish_reports;
 
-/// The document of the two cases of a pick kept from its profile: the
-/// stock `round_robin` whose binding's sessions rule keeps the picks it
-/// places from the profile, with one load limit of this host's sends alone.
-/// A key's first request is its profile's, and each later one follows
-/// the pin: the rule places it alone.
 fn keeping() -> PolicySpec {
     let mut document = admitting(stock("round_robin"), 1, sends_alone(100));
     document.view.headers = vec!["x-talk".to_owned()];
@@ -18,7 +24,6 @@ fn keeping() -> PolicySpec {
     document
 }
 
-/// One request of the key `talk-1` over `members`, placed and sent.
 fn talked<'a>(engine: &'static InProcess, members: &'a PublishedList) -> Placement<'a> {
     let request = PlaceRequest {
         headers: &[("x-talk", "talk-1")],
@@ -29,11 +34,7 @@ fn talked<'a>(engine: &'static InProcess, members: &'a PublishedList) -> Placeme
     placement
 }
 
-/// The end of a pick that its sessions rule keeps from the profile is
-/// told to the admissions' own count, which took its send: the send
-/// leaves its load limit there. The side's count never took it: its ended
-/// sends do not move, and the send of the key's first request counts on
-/// beside it.
+/// The profile never saw the kept send, so its end must leave the profile's ended sends alone.
 #[test]
 fn an_end_of_a_pick_kept_from_its_profile_leaves_its_load_limit_by_the_own_count() {
     let engine = hosted(&keeping());
@@ -60,10 +61,6 @@ fn an_end_of_a_pick_kept_from_its_profile_leaves_its_load_limit_by_the_own_count
     );
 }
 
-/// A load limit reads the admissions' own count less its ended sends, as it
-/// reads a side's count. Past a row's far bound the count holds fewer
-/// sends than it took, and the load limit still reads the kept sends in
-/// flight.
 #[test]
 fn a_load_limit_reads_the_kept_sends_in_flight_past_a_rows_far_bound() {
     let engine = hosted(&keeping());
@@ -91,10 +88,7 @@ fn a_load_limit_reads_the_kept_sends_in_flight_past_a_rows_far_bound() {
     drop(first);
 }
 
-/// The document of [`counting`] under the generation `number` and the
-/// report delay given, whose binding's sessions rule keeps the picks it
-/// places from the profile, as [`keeping`]'s does: a stage of its
-/// profile reads the count of sends, so the profile states a delay.
+/// A stage in [`counting`] reads sends, so the profile can specify a report delay.
 fn keeping_under(number: u64, delay_ms: Option<u32>) -> PolicySpec {
     let mut document = counting(number, None, delay_ms);
     document.view.headers = vec!["x-talk".to_owned()];
@@ -103,8 +97,7 @@ fn keeping_under(number: u64, delay_ms: Option<u32>) -> PolicySpec {
     document
 }
 
-/// What the admissions' own count of `spec`'s first pool holds of sends
-/// to the worker at `url(at)`.
+/// Sends the admissions' own count holds for `url(at)` in the first pool, including ended sends.
 fn own_at(spec: &AppliedSpec, at: usize) -> u32 {
     let row = Candidate {
         id: WorkerId::from_address(&url(at)),
@@ -114,12 +107,8 @@ fn own_at(spec: &AppliedSpec, at: usize) -> u32 {
     admitted.expect("an admission is on").untold_sent(0, &row)
 }
 
-/// One push with picks kept from the profile, to a document under the
-/// report delay given. A key's first request is its profile's. The next
-/// engine takes over, and the engine that still stands is then told the
-/// worker's first pick that the rule places alone. The answer is what
-/// the next document's own count holds of that pick: behind the first
-/// take-over, and behind the push's last step.
+/// The old engine receives the worker's first kept send between the two takeovers.
+/// Return the new engine's own count just before and just after `succeed_again`.
 fn told_while_a_push_works(delay_ms: Option<u32>) -> (u32, u32) {
     let engine = hosted(&keeping_under(1, None));
     let list = pool(1);
@@ -139,31 +128,16 @@ fn told_while_a_push_works(delay_ms: Option<u32>) -> (u32, u32) {
     (between, held)
 }
 
-/// A push under another report delay, with picks kept from the profile.
-/// The admissions' own count is built new and takes a copy where the
-/// next engine takes over, and once more as the push's last step, as a
-/// count of sends does. A pick that the standing engine is told between
-/// the two is in no copy until the second holds it.
 #[test]
 fn a_kept_pick_told_while_a_push_does_its_work_is_in_the_next_copy() {
     assert_eq!(told_while_a_push_works(Some(60_000)), (0, 1));
 }
 
-/// A push under the standing settings. The admissions' own count
-/// follows the standing one from the first take-over on: a row that a
-/// worker's first kept pick lays behind it stands in the one set of
-/// entries. The next count reads the pick at once, and once behind
-/// the push's last step.
 #[test]
 fn a_workers_first_kept_pick_told_while_a_push_does_its_work_is_in_the_next_count() {
     assert_eq!(told_while_a_push_works(None), (1, 1));
 }
 
-/// A pick told ahead of a push's first take-over is counted once behind
-/// its last step. Under another report delay the second copy is made
-/// anew from the standing count and stands in the place of the first.
-/// Under the standing count's settings the own count follows the
-/// standing one, and the second run finds it so.
 #[test]
 fn a_pick_told_ahead_of_a_pushs_first_take_over_is_counted_once_behind_its_last_step() {
     for delay_ms in [Some(60_000), None] {
@@ -184,10 +158,8 @@ fn a_pick_told_ahead_of_a_pushs_first_take_over_is_counted_once_behind_its_last_
     }
 }
 
-/// The second copy brings back a row that the standing own count holds
-/// under an id that stands no more: a worker left the registry between
-/// a kept pick's decision and its send. The list told behind that copy
-/// drops the row again, as it drops such a row of a count of sends.
+/// A worker can leave between decision and dispatch. The final membership check
+/// must follow the second copy because that copy can restore the departed worker's row.
 #[test]
 fn an_own_counts_row_under_an_id_that_stands_no_more_is_dropped_at_a_pushs_last_step() {
     let engine = hosted(&keeping_under(1, None));
@@ -218,9 +190,6 @@ fn an_own_counts_row_under_an_id_that_stands_no_more_is_dropped_at_a_pushs_last_
     drop(first);
 }
 
-/// `document` whose first binding's sessions rule keeps the picks it
-/// places from the profile, by the header `x-talk`, as [`keeping`]'s
-/// does.
 fn kept_by(mut document: PolicySpec) -> PolicySpec {
     document.view.headers = vec!["x-talk".to_owned()];
     let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
@@ -228,16 +197,11 @@ fn kept_by(mut document: PolicySpec) -> PolicySpec {
     document
 }
 
-/// The stock `round_robin` under the generation `number`, whose rule
-/// keeps its picks from the profile ([`kept_by`]), with the admission's
-/// load limits `load_limits`.
 fn keeping_with(number: u64, load_limits: Value) -> PolicySpec {
     kept_by(admitting(stock("round_robin"), number, load_limits))
 }
 
-/// Under a time limit the admissions' own count takes no end, as a
-/// side's count takes none there: a kept pick counts on its load limit past
-/// its request's end, to that limit.
+/// Under a time limit both counts ignore request ends. Between reports, sends count to expiry.
 #[test]
 fn a_kept_pick_under_a_time_limit_counts_to_its_limit() {
     let engine = hosted(&kept_by(counting(1, Some(60_000), None)));
@@ -254,10 +218,6 @@ fn a_kept_pick_under_a_time_limit_counts_to_its_limit() {
     drop(first);
 }
 
-/// A push under the standing settings: the admissions' own count goes on
-/// with the standing count's entries and their ended sends, and takes
-/// ends on as that count did. A kept pick in flight at the push counts
-/// on, and its end under the next document takes it out.
 #[test]
 fn a_kept_pick_in_flight_at_a_push_under_the_standing_settings_ends_behind_it() {
     let engine = hosted(&keeping_under(1, None));
@@ -286,10 +246,6 @@ fn a_kept_pick_in_flight_at_a_push_under_the_standing_settings_ends_behind_it() 
     assert_eq!(load_limits_of(engine), [(0.0, 100.0, 1)]);
 }
 
-/// A push under another report delay: the admissions' own count is a
-/// copy, and takes ends from the next document's leases on. It reads
-/// each kept pick it holds as ended, so a pick in flight at the push
-/// leaves the load limit there, and its end takes nothing of a later pick.
 #[test]
 fn a_push_under_another_report_delay_reads_a_kept_pick_in_flight_as_ended() {
     let engine = hosted(&keeping_under(1, None));
@@ -326,13 +282,8 @@ fn a_push_under_another_report_delay_reads_a_kept_pick_in_flight_as_ended() {
     drop(first);
 }
 
-/// A push that sets a time limit: the admissions' own count under the
-/// limit is a copy of the kept sends that stand, and takes no end. The
-/// load limit reads a kept pick in flight at the push, and reads it on past
-/// its end, to its time limit. It reads again a kept pick that ended ahead
-/// of the push: the standing count holds an ended send until its
-/// worker's next report, and a count under a time limit reads no send
-/// as ended.
+/// The old count retains the ended send until the worker's next report. The copy
+/// counts it again because the new time limit makes request ends irrelevant.
 #[test]
 fn a_push_that_sets_a_time_limit_leaves_the_kept_sends_as_they_stand() {
     let engine = hosted(&keeping_under(1, None));
@@ -365,11 +316,7 @@ fn a_push_that_sets_a_time_limit_leaves_the_kept_sends_as_they_stand() {
     drop(first);
 }
 
-/// A kept pick sent under a spec with no admission ends behind the push
-/// that states the first load limit: no count of the admissions' own stood,
-/// and no row took its send. The next spec's own count takes ends from
-/// its own leases on, so that end takes nothing of the row a later kept
-/// pick lays for its worker.
+/// Without admission, no row recorded the kept send. Its end cannot remove a later kept send.
 #[test]
 fn a_kept_pick_sent_under_a_spec_with_no_admission_takes_nothing_at_its_end() {
     let mut plain = kept_by(stock("round_robin"));
@@ -400,18 +347,14 @@ fn a_kept_pick_sent_under_a_spec_with_no_admission_takes_nothing_at_its_end() {
     drop(first);
 }
 
-/// A kept pick told to the engine before a push, behind the push's last
-/// step and as its worker's first, counts under the next engine too. The
-/// next engine's own count follows the standing one under the same two
-/// settings: the two read one set of entries.
+/// With matching settings, both engines see a new row even after the final takeover.
 #[test]
 fn a_kept_pick_told_to_the_engine_before_a_push_counts_under_the_next_one() {
     let engine = hosted(&keeping_with(1, sends_alone(100)));
     let list = pool(1);
     let members = PublishedList::new(Arc::clone(&list));
-    // The key's first request is its profile's: no own count takes it.
     let first = talked(engine, &members);
-    // The push as an apply runs it, with the first engine left in force.
+    // Leave the first engine active to receive the worker's first kept send after both steps.
     let standing = engine.document.load_full();
     let mut next = applied(&keeping_with(2, sends_alone(100)));
     next.keep_from(&standing.spec);
@@ -432,12 +375,8 @@ fn a_kept_pick_told_to_the_engine_before_a_push_counts_under_the_next_one() {
     drop(first);
 }
 
-/// The document of the cases of a pair whose sides a sessions rule keeps
-/// from their profiles: the stock pair of `round_robin` under the
-/// generation `number`, with one load limit per role. The prefills' load
-/// limit reads this host's sends. The decodes' reads them too, or the
-/// workers' reports alone: no metric of that role reads a send then, and the
-/// admissions keep no count of their own for it.
+/// The prefill limit counts local sends. With `decode_sends` off, the decode limit reads
+/// only worker reports, so admissions keep no separate count for kept decode sends.
 fn keeping_pairs(number: u64, decode_sends: bool) -> PolicySpec {
     let decode = if decode_sends {
         "sent.requests"
@@ -457,8 +396,6 @@ fn keeping_pairs(number: u64, decode_sends: bool) -> PolicySpec {
 /// The two lists of a pair's bed, the prefills' first.
 type Sides = [Arc<[Arc<dyn Worker>]>; 2];
 
-/// One worker a side, and the two lists as their host publishes them:
-/// every send of a side is one member's.
 fn one_a_side() -> (Sides, [PublishedList; 2]) {
     let sides = [
         side("prefill", WorkerType::Prefill, 1),
@@ -476,9 +413,7 @@ fn with_decode_report(engine: &InProcess) -> (Sides, [PublishedList; 2]) {
     (sides, published)
 }
 
-/// One pair of the key `talk-1` over `published`, placed and not sent.
-/// The key's first pair is its profiles', and each later one follows the
-/// pin on both sides: the rule places it alone.
+/// Places both sides of `talk-1` without dispatching either.
 fn talk_paired<'a>(
     engine: &'static InProcess,
     published: &'a [PublishedList; 2],
@@ -491,7 +426,6 @@ fn talk_paired<'a>(
     engine.place(&request).expect("a placement")
 }
 
-/// [`talk_paired`], sent on both sides.
 fn talked_pair<'a>(
     engine: &'static InProcess,
     published: &'a [PublishedList; 2],
@@ -503,8 +437,7 @@ fn talked_pair<'a>(
     pair
 }
 
-/// What the admissions' own counts of the engine's document hold of the
-/// one worker of each side: the prefills' pool first.
+/// Kept sends held for the first worker on each side, in [`Sides`] order.
 fn own_of_sides(engine: &InProcess, sides: &Sides) -> [u32; 2] {
     let document = engine.document.load_full();
     let admitted = document.spec.engine().admitted();
@@ -518,16 +451,11 @@ fn own_of_sides(engine: &InProcess, sides: &Sides) -> [u32; 2] {
     })
 }
 
-/// What the decodes' load limit of the engine's document reads, behind the
-/// upkeep's pass.
 fn decodes_use(engine: &InProcess) -> f64 {
     swept(engine);
     load_limits_of(engine)[1].0
 }
 
-/// A pair's side that its sessions rule keeps from the profile leaves
-/// its own role's load limit at its own end. The admissions' own count
-/// for that role takes the end, and the other role's does not move.
 #[test]
 fn a_kept_side_of_a_pair_leaves_its_own_pools_load_limit_at_its_own_end() {
     let engine = hosted(&keeping_pairs(1, true));
@@ -561,10 +489,8 @@ fn a_kept_side_of_a_pair_leaves_its_own_pools_load_limit_at_its_own_end() {
     drop(first);
 }
 
-/// A host may list one worker on both sides of a pair. The admissions
-/// keep a count of their own a pool, and an end is told to the counts
-/// of its own side's pool alone, as its send was. So that worker's kept
-/// prefill counts on behind the end of its kept decode.
+/// A host may list one worker on both sides. Each kept send and end updates
+/// only the admission count for its role.
 #[test]
 fn a_kept_decodes_end_leaves_the_prefills_count_of_a_worker_on_both_sides() {
     let engine = hosted(&keeping_pairs(1, true));
@@ -572,8 +498,6 @@ fn a_kept_decodes_end_leaves_the_prefills_count_of_a_worker_on_both_sides() {
     let published = [&both, &both].map(|list| PublishedList::new(Arc::clone(list)));
     let classes = PartnerClasses::number(1, [&[0_u32][..]]);
     let ended = Outcome::reported(200, TransportClass::Ok);
-    // The key's first pair is its profiles': it ends, and the load limits
-    // read the kept pair alone.
     let mut first = talked_pair(engine, &published, &classes);
     first.ended(Side::Prefill, ended);
     first.ended(Side::Decode, ended);
@@ -595,10 +519,7 @@ fn a_kept_decodes_end_leaves_the_prefills_count_of_a_worker_on_both_sides() {
     drop(first);
 }
 
-/// A kept decode that was issued with its prefill and never sent is
-/// released in the place of its send. No count took it: the admissions'
-/// own count takes a kept side at its dispatch. So the release ends
-/// nothing there, and a later kept decode of that worker counts whole.
+/// Issuing a kept decode with its prefill records no decode send until dispatch.
 #[test]
 fn a_kept_decode_released_in_the_place_of_its_send_ends_nothing() {
     let engine = hosted(&keeping_pairs(1, true));
@@ -624,13 +545,8 @@ fn a_kept_decode_released_in_the_place_of_its_send_ends_nothing() {
     drop(first);
 }
 
-/// The first load limit that reads the decodes' sends, behind a document
-/// whose decodes' load limit read reports alone: no count of the admissions'
-/// own stood for that pool. The next document's takes ends from its own
-/// leases on. A kept decode decided under the document before and sent
-/// behind the push is born ended there: the load limit reads nothing of it,
-/// ahead of its end and behind it. It reads the decode of the key's
-/// first pair, which its stages heard of, and the late pair's.
+/// A kept decode decided before the limit starts reading sends but dispatched afterward
+/// enters the new count as ended. The first pair's decode still counts through its profile.
 #[test]
 fn a_kept_decode_decided_ahead_of_its_pools_first_load_limit_of_sends_reads_as_nothing() {
     let engine = hosted(&keeping_pairs(1, false));
@@ -656,12 +572,6 @@ fn a_kept_decode_decided_ahead_of_its_pools_first_load_limit_of_sends_reads_as_n
     drop(first);
 }
 
-/// A kept decode that is born ended under one document stays ended
-/// under the next: a push under the standing settings carries the
-/// generation the own count takes ends from, as it carries a side's
-/// count's. So the decode's end takes nothing of the count that goes on
-/// from the first: the load limit reads on the decode of the key's first
-/// pair, which its stages heard of, and the late pair's.
 #[test]
 fn a_kept_decode_born_ended_stays_ended_across_the_next_push() {
     let engine = hosted(&keeping_pairs(1, false));
@@ -694,12 +604,8 @@ fn a_kept_decode_born_ended_stays_ended_across_the_next_push() {
     drop(first);
 }
 
-/// A kept decode sent under a document that kept no count of the
-/// admissions' own for its role ends behind the push that states the
-/// role's first load limit of sends: no row took its send. Its end takes
-/// nothing of the row a later kept decode lays for its worker: the load limit
-/// reads on that decode, and the one of the key's first pair, which its
-/// stages heard of.
+/// When the decode limit reads only reports, no admission row records the kept send.
+/// Its end cannot remove a later kept send from the same worker's new row.
 #[test]
 fn a_kept_decode_sent_ahead_of_its_pools_first_load_limit_of_sends_takes_nothing_at_its_end() {
     let engine = hosted(&keeping_pairs(1, false));

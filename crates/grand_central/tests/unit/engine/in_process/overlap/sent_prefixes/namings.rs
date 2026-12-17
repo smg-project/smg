@@ -1,14 +1,9 @@
-//! The holders a decision is named: a worker whose events hold no block,
-//! the record's holders ahead of the index's and the cap they fill, every
-//! holder under a temperature or a decay, a naming that stands whole where
-//! each is refused, a list past one word of workers, a deeper holder of
-//! another list, and a holder lowered to what its groups serve.
+//! In these hash tests with a predictor-only prefix source, the record gets first claim on the
+//! sample. Ask the index only for spare places. Do not read the record again to fill any gap.
 
 use super::*;
 
-/// Three workers publish no blocks on their cache event streams.
-/// The lightest worker takes the cold prompt. All 39 repeats stay there
-/// after it becomes the heaviest worker.
+/// With no event blocks, the cold pick stays preferred here even after it becomes the busiest.
 #[test]
 fn a_worker_that_asks_for_events_and_publishes_none_keeps_its_prompt() {
     use crate::engine::view::LoadRow;
@@ -63,11 +58,7 @@ fn a_worker_that_asks_for_events_and_publishes_none_keeps_its_prompt() {
     }
 }
 
-/// Under a source that reads the record alone the record's holders are
-/// named first, and where they fill the profile's sample the index is not
-/// asked. The decision is named the worker the prefix was sent to, though
-/// the index holds the whole request for another, and it still goes to
-/// that other worker where the filters refuse the named one.
+/// If filters reject the only named holder, the decision can still pick the other worker.
 #[test]
 fn a_cap_the_records_holders_fill_is_not_read_past() {
     use crate::document::spec::{AffinitySource, BestParams, PickStage, ScoreSpec};
@@ -135,19 +126,12 @@ fn a_cap_the_records_holders_fill_is_not_read_past() {
     let pick = decision.pick().expect("a healthy worker");
     assert_eq!(pick.targets.first().expect("a target").id, bed.ids[0]);
 
-    // The index was not asked again: a lookup empties its answer first,
-    // even under a cap of zero, and the first decision's answer stands.
+    // Even a zero-cap lookup would clear the first answer.
     with_buffers(|buffers| {
         assert_eq!(buffers.kept.len(), 1, "the first index answer survives");
     });
 }
 
-/// Under a hash index and a source that reads the record alone, the
-/// record's holders are named ahead of the index's, and the index is asked
-/// in the room they leave. Where the record names fewer holders than the
-/// profile's sample and the index holds the request for another worker,
-/// each holder stands in the naming once: the record is not read again
-/// behind the index.
 #[test]
 fn a_record_named_ahead_is_not_named_again_behind_the_index() {
     use crate::document::spec::{AffinitySource, BestParams, PickStage, ScoreSpec};
@@ -173,21 +157,13 @@ fn a_record_named_ahead_is_not_named_again_behind_the_index() {
     let asked = prompt(1_000, 4);
     store(&index, 0, &hashes_of(&asked));
     let bed = Bed::new(affinity, spec, 3);
-    // The pick writes the record: the prefix was sent to the second worker.
     let first = bed.decide(&request(&asked, 0, NOW), Some(1)).expect("rows");
     assert_eq!(first.holders, [(0, 4, 0)]);
-    // One holder of the record and one of the index, under a sample of
-    // three: the room left is not filled by the record a second time.
     assert_eq!(bed.holders(&asked, NOW), [(0, 4, 0), (1, 0, 4)]);
 }
 
-/// Under a temperature the prefix stage weighs every holder of the request,
-/// and under a decay it decays every one, as the classic policy reads each
-/// holder under a selection temperature and under a decay. The stage says
-/// so, and its profile keeps the preset's sample with no cap on the rows
-/// named: over a pool with more holders than sixteen the index names every
-/// one of them, the shallower ones too. With neither the sample caps the
-/// rows named, and the sixteen deepest are named.
+/// Temperature and decay each need every holder, even shallow ones, as in the classic policy.
+/// Either removes the row cap here while preserving the preset's sample.
 #[test]
 fn under_a_temperature_or_a_decay_every_holder_is_named_past_the_presets_sample() {
     use crate::document::spec::ScoreSpec;
@@ -208,7 +184,6 @@ fn under_a_temperature_or_a_decay_every_holder_is_named_past_the_presets_sample(
     };
     let asked = prompt(1_000, 8);
     let hashes = hashes_of(&asked);
-    // Twenty workers hold the whole prompt and twenty its first half.
     let named = |spec: AppliedSpec| {
         let (affinity, _, index) = hosted(true);
         let index = index.expect("the index");
@@ -241,10 +216,7 @@ fn under_a_temperature_or_a_decay_every_holder_is_named_past_the_presets_sample(
     }
 }
 
-/// A naming is made once a decision, ahead of its filters. The holders the
-/// record names under a hash index stand in it by row, each with its depth,
-/// and they stand whole where the filters refuse every worker. The model
-/// has no index here, so the record alone names.
+/// Without an event index, the hash record names holders once per decision before filtering.
 #[test]
 fn a_naming_the_record_fills_stands_whole_where_every_holder_is_refused() {
     use crate::document::spec::{BestParams, PickStage};
@@ -316,9 +288,8 @@ fn a_naming_the_record_fills_stands_whole_where_every_holder_is_refused() {
     assert_eq!(named_when(false), first);
 }
 
-/// A list of more workers than one word of a mask holds is read whole.
-/// Under no sample each of seventy workers is named by the record, and by
-/// the index alone once its events arrived and the table is read again.
+/// Without sampling, both sources must cover every mask word. These events take effect only
+/// when the table refreshes.
 #[test]
 fn a_pool_past_one_word_of_workers_is_read_whole() {
     const WORKERS: usize = 70;
@@ -360,9 +331,7 @@ fn a_pool_past_one_word_of_workers_is_read_whole() {
     assert_eq!(bed.holders(&asked, NOW + SECOND), indexed);
 }
 
-/// A list is named the deepest holder among its own workers: a worker of
-/// another list that was sent more of the request hides no shorter prefix
-/// a worker of this list was sent.
+/// Both lists share the model's record, but depth is ranked within the current list.
 #[test]
 fn a_worker_outside_the_list_hides_no_shorter_prefix_inside_it() {
     let (affinity, _, _) = hosted(false);
@@ -373,8 +342,6 @@ fn a_worker_outside_the_list_hides_no_shorter_prefix_inside_it() {
     both.decide(&request(&three, 7, NOW), Some(1));
     assert_eq!(both.holders(&four, NOW), [(0, 0, 4)], "the deeper holder");
 
-    // The second worker alone, as another list of the model: the model's
-    // one record holds what both workers were sent.
     let alone = Bed {
         workers: both.workers[1..].to_vec(),
         ids: both.ids[1..].to_vec(),
@@ -388,9 +355,6 @@ fn a_worker_outside_the_list_hides_no_shorter_prefix_inside_it() {
     );
 }
 
-/// A profile whose prefix stage reads the record alone is named the
-/// record's holders ahead of the index's: at a sample of one the worker
-/// the prefix was sent to, and at two the index's holder beside it.
 #[test]
 fn a_source_that_reads_the_record_alone_names_its_holders_first() {
     use crate::document::spec::{AffinitySource, BestParams, PickStage, ScoreSpec};
@@ -434,33 +398,27 @@ fn a_source_that_reads_the_record_alone_names_its_holders_first() {
     assert_eq!(named.holders, [(0, 4, 0), (1, 0, 4)]);
 }
 
-/// Where a worker keeps cache groups, each holder is lowered to what its
-/// groups can serve, by the index crate's own rule, before the deepest are
-/// kept. A holder lowered below another loses its place to it, and a holder
-/// lowered to nothing leaves.
+/// Apply the index crate's group limits before ranking. Drop zero depths and exclude workers
+/// outside the mask.
 #[test]
 fn a_holder_is_lowered_to_what_its_groups_serve_before_the_deepest_are_kept() {
     let index = ChainIndex::new();
     let request = [1u64, 2, 3];
-    // Workers 0, 1 and 2 hold the three blocks and worker 3 holds two.
     for (at, depth) in [3usize, 3, 3, 2].into_iter().enumerate() {
         store(&index, at, &request[..depth]);
     }
     let all = numbers(&index, 4);
     let groups = GroupViews::new();
-    // Worker 1's state group keeps the request's first block alone.
     let first = groups.get_or_create(all[1]);
     first.learn(1, Some(GroupKind::State), 0);
     first.main_stored(None, &named(&request));
     first.group_stored(1, &[named(&request)[0].0]);
-    // Worker 2's keeps a block of another prompt and none of the request.
     let other = groups.get_or_create(all[2]);
     other.learn(1, Some(GroupKind::State), 0);
     other.main_stored(None, &named(&request));
     other.main_stored(None, &named(&[9]));
     other.group_stored(1, &[named(&[9])[0].0]);
 
-    // What the index crate's rule says each worker serves of its depth.
     let contents: Vec<ContentHash> = request.iter().map(|&hash| ContentHash(hash)).collect();
     let prefixes = request_prefix_hashes(&contents);
     let served = |at: usize, depth: u32| {
@@ -482,13 +440,9 @@ fn a_holder_is_lowered_to_what_its_groups_serve_before_the_deepest_are_kept() {
         kept.sort_unstable();
         kept
     };
-    // Every holder its groups leave a block, at the depth they serve.
     assert_eq!(lookup(16), [(all[0], 3), (all[1], 1), (all[3], 2)]);
-    // The deepest two behind the lowering: worker 1 is as deep as worker 0
-    // in the index, and worker 3 takes its place.
     assert_eq!(lookup(2), [(all[0], 3), (all[3], 2)]);
     assert_eq!(lookup(1), [(all[0], 3)]);
-    // A worker the mask does not name is no holder.
     let mut kept = Vec::new();
     let mut below = |_: u32| 0u32;
     deepest_within_groups(
@@ -520,11 +474,8 @@ fn a_holder_is_lowered_to_what_its_groups_serve_before_the_deepest_are_kept() {
     scored.sort_unstable();
     assert_eq!(scored, lookup(2));
 
-    // The chain a thread keeps is made anew for each request, and a deeper
-    // holder extends the chain a shallower one made: a second request, whose
-    // first block differs, held two blocks deep and three, the shallower
-    // holder handed first. Each holder's state group keeps its last block
-    // alone, so it is served its depth only under that request's own chain.
+    // Rebuild the thread's prefix chain per request and extend it for deeper holders. Each group
+    // keeps just its last block, so reusing the earlier request's chain would lose both matches.
     let second = [7u64, 2, 3];
     store(&index, 4, &second);
     store(&index, 5, &second[..2]);
@@ -553,8 +504,7 @@ fn a_holder_is_lowered_to_what_its_groups_serve_before_the_deepest_are_kept() {
     wanted.sort_unstable();
     assert_eq!(kept, wanted);
 
-    // Of the depth the cap cuts, the draw says who stays. Workers 0 and 3
-    // serve both of the request's first two blocks, and the cap leaves one.
+    // The draw breaks ties at the cutoff after group limits apply.
     let cut = |drawn: u32| {
         let mut kept = Vec::new();
         let mut below = |_: u32| drawn;

@@ -1,8 +1,6 @@
-//! The test harness starts Grand Central the way a served gateway does.
-//! Where a test's configuration runs Grand Central, a context the
-//! harness builds starts the engine over the document in force and the table
-//! of stages the test lent it. With Grand Central off the harness
-//! starts no engine.
+//! Like a served gateway, the harness starts Grand Central with the active policy document and
+//! the supplied stage registry when enabled. Otherwise the classic policy handles the request.
+//! `SMG_TEST_GRAND_CENTRAL=on` overrides the configuration in these tests.
 
 use std::{
     sync::{Arc, Mutex},
@@ -35,10 +33,8 @@ use smg_worker::identity::basic::{RuntimeType, WorkerType};
 use tower::ServiceExt;
 
 const MODEL: &str = "harness-policy-stages-model";
-/// The test's own stage, as its table and its document name it.
 const STAGE: &str = "hears";
 
-/// What the test's stage did and was told, in order.
 type Heard = Arc<Mutex<Vec<&'static str>>>;
 
 #[expect(clippy::expect_used, reason = "test helper: failures should panic")]
@@ -46,8 +42,7 @@ fn note(heard: &Heard, word: &'static str) {
     heard.lock().expect("the stage heard").push(word);
 }
 
-/// A scorer of the test's own. It ranks every worker alike and takes every
-/// word of a lease, so the engine leases each request it places under it.
+/// Subscribing to all lease events makes the engine lease each request placed with this scorer.
 #[derive(Debug)]
 struct Hears(Heard);
 
@@ -81,8 +76,6 @@ impl Scorer for Hears {
     }
 }
 
-/// An engine of the harness on a port of its own, which answers every
-/// request.
 async fn engine() -> u16 {
     serve_canned_worker(Canned {
         model: MODEL,
@@ -103,14 +96,8 @@ fn completion() -> CompletionRequest {
     .expect("a completion request")
 }
 
-/// One completion over the gRPC route of a gateway of two workers, built by
-/// the harness with the test's table lent. The configuration supplies a
-/// document whose one profile ranks by the test's stage, and
-/// `grand_central` says whether the gateway runs it. The answer is what
-/// the stage did and was told from the gateway's start on: `built` each time
-/// the table built it, `scored` each time the engine asked it, `dispatched`
-/// and `ended` for each dispatch and each end it heard, `released` for a
-/// lease given up with neither.
+/// Records stage events in order from gateway startup. `released` means the host gave up the
+/// lease before completion.
 #[expect(clippy::expect_used, reason = "test helper: failures should panic")]
 async fn one_request(grand_central: bool) -> Vec<&'static str> {
     let heard = Heard::default();
@@ -122,8 +109,7 @@ async fn one_request(grand_central: bool) -> Vec<&'static str> {
             Box::new(Hears(Arc::clone(&kept)))
         })
         .expect("a free name");
-    // The table built the stage once as it took it, to read its name: what
-    // is kept from here on is the gateway's doing.
+    // Registration builds the scorer once to read its name. Exclude that build.
     heard.lock().expect("the stage heard").clear();
     let document: PolicySpec = serde_json::from_value(json!({
         "apiVersion": "smg.policy/v1",
@@ -158,25 +144,13 @@ async fn one_request(grand_central: bool) -> Vec<&'static str> {
     said
 }
 
-/// What the stage says of one request the engine placed under it: the start
-/// built it for the engine, the engine asked it for the request's scores, and
-/// it heard the request's dispatch and its end.
 const PLACED: [&str; 4] = ["built", "scored", "dispatched", "ended"];
 
-/// A test lends a table that holds a scorer of its own, and its configuration
-/// runs Grand Central under a document that names the scorer. The
-/// gateway the harness builds places a gRPC request by that scorer, which
-/// hears the request's dispatch and its end.
 #[tokio::test]
 async fn a_scorer_the_test_lent_places_a_grpc_request_and_hears_its_dispatch_and_end() {
     assert_eq!(one_request(true).await, PLACED);
 }
 
-/// With Grand Central off the harness starts no engine, though the
-/// test lends a table and supplies a document: the scorer is never built, and
-/// the request is answered by the classic policy. The run's own value
-/// ([`common::GRAND_CENTRAL_ENV`]) turns the controller on for this
-/// context as for every other, and the same request is then the engine's.
 #[tokio::test]
 async fn a_configuration_that_leaves_grand_central_off_starts_no_engine() {
     let heard = one_request(false).await;
@@ -187,10 +161,8 @@ async fn a_configuration_that_leaves_grand_central_off_starts_no_engine() {
     }
 }
 
-/// Serves one request on a gateway of `config` whose `workers` went through
-/// the gateway's registration steps, and answers what the gateway's registry
-/// counted: the classic policy objects it made, and the requests that
-/// reached a classic policy's place under Grand Central.
+/// Count classic policies created from startup through registration and one request, plus
+/// calls to the classic policy's stand-in for placement under Grand Central.
 #[expect(clippy::expect_used, reason = "test helper: failures should panic")]
 async fn made_by_a_gateway(config: RouterConfig, workers: Vec<MockWorkerConfig>) -> usize {
     let gateway = AppTestContext::new_with_config(config, workers).await;
@@ -210,11 +182,6 @@ async fn made_by_a_gateway(config: RouterConfig, workers: Vec<MockWorkerConfig>)
     made
 }
 
-/// What the registries of two gateways counted, each started by the harness
-/// with Grand Central as `grand_central` says. The first
-/// registered a regular worker and served a request. The second registered a
-/// prefill and a decode worker under the two port names and served a pair's
-/// request.
 async fn counted_by_two_gateways(grand_central: bool, [prefill, decode]: [u16; 2]) -> [usize; 2] {
     let mut single = TestRouterConfig::round_robin(0);
     single.grand_central = grand_central;
@@ -243,10 +210,6 @@ async fn counted_by_two_gateways(grand_central: bool, [prefill, decode]: [u16; 2
     [single, Box::pin(made_by_a_gateway(pair, workers)).await]
 }
 
-/// Where Grand Central runs, a gateway makes no classic policy
-/// object and hands no request to one: not at its start, not when a regular,
-/// a prefill or a decode worker registers, and not to serve a request or a
-/// pair's request.
 #[tokio::test]
 async fn a_gateway_that_runs_grand_central_makes_and_asks_no_classic_policy() {
     assert_eq!(
@@ -255,8 +218,7 @@ async fn a_gateway_that_runs_grand_central_makes_and_asks_no_classic_policy() {
     );
 }
 
-/// The same steps with Grand Central off make the configured
-/// policies: the default policy, and for a pair each side's own beside it.
+/// With Grand Central off, each gateway creates a default policy and a pair adds one per side.
 #[tokio::test]
 async fn a_gateway_that_leaves_grand_central_off_makes_its_classic_policies() {
     let made = if common::grand_central_forced() {

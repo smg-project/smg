@@ -264,7 +264,6 @@ class ShardTableTests(unittest.TestCase):
         filters = path_filters()
         for path in (
             "bindings/python/src/lib.rs",
-            "bindings/golang/src/lib.rs",
             "clients/rust/src/lib.rs",
             "examples/wasm/wasm-guest-storage-hook-passthrough/src/lib.rs",
             "deploy/helm/smg/templates/grafana-dashboard.yaml",

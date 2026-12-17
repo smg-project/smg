@@ -7,7 +7,7 @@
 //! the wire's module.
 
 use engine_zmq_client::ConnectedEngine;
-use openai_protocol::worker::SchedulerLoadSnapshot;
+use openai_protocol::worker::{SchedulerLoadSnapshot, WorkerLoadResponse};
 
 use crate::servicer::Shared;
 
@@ -191,25 +191,66 @@ pub(crate) fn rank_entries<L>(
     )
 }
 
-/// One rank's entry of [`rank_entries`], read alone: the rank `dp_rank`
-/// names (`None`: rank 0) as `load` reports it now, built by `reported`
-/// from its snapshot and its figures; a connected rank (below `ranks`)
-/// without a report as `unreported` builds it, zero-filled; a rank past the
-/// connected ones gets none. The relay's per-rank record reads this, so it
-/// stays the rank's entry of the full answer by construction.
-pub(crate) fn rank_entry<L>(
+/// Like [`rank_entries`], returning `(entries, aggregate, verified)` where
+/// `verified` is `true` only when every returned row came from a real engine
+/// snapshot (no zero-filled placeholder) and, for an unpinned query, the
+/// reported snapshots covered all `ranks` managed ranks.
+pub(crate) fn rank_entries_verified<L>(
+    reported: WorkerLoadResponse,
+    kv_capacity_tokens: i32,
+    ranks: usize,
+    dp_rank: Option<i32>,
+    reported_fn: impl FnMut(&SchedulerLoadSnapshot, &RankFigures) -> L,
+    mut unreported_fn: impl FnMut(i32) -> L,
+) -> (Vec<L>, Aggregate, bool) {
+    let reported_unverified = reported.dp_rank_count_unverified;
+    let reported_count = reported.loads.len();
+    let mut any_placeholder = false;
+    let (loads, aggregate) = rank_entries(
+        reported.loads,
+        kv_capacity_tokens,
+        ranks,
+        dp_rank,
+        reported_fn,
+        |rank| {
+            any_placeholder = true;
+            unreported_fn(rank)
+        },
+    );
+    let verified = !loads.is_empty()
+        && !any_placeholder
+        && match dp_rank {
+            None => {
+                ranks > 0 && !reported_unverified && reported_count == ranks && loads.len() == ranks
+            }
+            Some(_) => loads.len() == 1,
+        };
+    (loads, aggregate, verified)
+}
+
+/// One rank's entry of [`rank_entries`], read alone with its publication
+/// status: returns `Some((entry, true))` when the rank's snapshot came from
+/// the engine, `Some((entry, false))` when it is a zero-filled placeholder for
+/// a connected rank below `ranks`, and `None` for a rank past the connected
+/// ones. Both the entry and the status come from the single `load(index)` call.
+pub(crate) fn rank_entry_with_status<L>(
     load: impl FnOnce(u32) -> Option<SchedulerLoadSnapshot>,
     kv_capacity_tokens: i32,
     ranks: usize,
     dp_rank: Option<i32>,
     reported: impl FnOnce(&SchedulerLoadSnapshot, &RankFigures) -> L,
     unreported: impl FnOnce(i32) -> L,
-) -> Option<L> {
+) -> Option<(L, bool)> {
     let rank = dp_rank.unwrap_or(0);
     let index = u32::try_from(rank).ok()?;
     match load(index) {
-        Some(load) => Some(reported(&load, &RankFigures::of(&load, kv_capacity_tokens))),
-        None if usize::try_from(index).is_ok_and(|index| index < ranks) => Some(unreported(rank)),
+        Some(load) => Some((
+            reported(&load, &RankFigures::of(&load, kv_capacity_tokens)),
+            true,
+        )),
+        None if usize::try_from(index).is_ok_and(|index| index < ranks) => {
+            Some((unreported(rank), false))
+        }
         None => None,
     }
 }

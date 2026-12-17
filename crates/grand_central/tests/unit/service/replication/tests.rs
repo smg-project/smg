@@ -123,7 +123,10 @@ fn status(entry: &Entry) -> (MembershipChange, &[String], u64) {
 fn left(entry: &Entry) -> Option<&WorkerRow> {
     match &entry.event {
         Event::Member { left, .. } => left.as_deref(),
-        Event::Status { .. } | Event::Term | Event::Generation { .. } => None,
+        Event::Status { .. }
+        | Event::Term
+        | Event::Generation { .. }
+        | Event::RateLimits { .. } => None,
     }
 }
 
@@ -503,7 +506,7 @@ impl Twin {
                 row.status = *to;
                 row.overloaded = *overloaded;
             }
-            Event::Term | Event::Generation { .. } => {}
+            Event::Term | Event::Generation { .. } | Event::RateLimits { .. } => {}
         }
     }
 }
@@ -703,7 +706,7 @@ fn applies(standby: &MemoryStore, entry: &Entry) {
             standby.follow(entry.at, *epoch, change, None);
         }
         Event::Term => standby.follow_term(entry.at),
-        Event::Generation { generation } => {
+        Event::Generation { generation } | Event::RateLimits { generation, .. } => {
             standby.follow_generation_place(entry.at, *generation);
         }
     }

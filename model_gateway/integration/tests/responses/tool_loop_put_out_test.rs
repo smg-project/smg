@@ -1,9 +1,6 @@
-//! A non-streamed Responses tool loop on a gateway whose policy spec lets a
-//! queue put a placed request out, through the gateway's own app, so that
-//! the handler's watch runs. A loop put out while its first model call runs
-//! reads the 503 under `policy_preempted`, and no tool of it runs. A loop
-//! whose first tool has run is put out no more: an arrival that finds no
-//! room waits for the loop's end.
+//! Use the full app so the handler watches for preemption of non-streamed Responses loops.
+//! Here the bulk loop may be preempted during its first model call. After its first tool runs,
+//! the higher-priority request must wait if the loop still holds the only slot.
 
 use std::{sync::Arc, time::Duration};
 
@@ -32,17 +29,14 @@ use tower::ServiceExt;
 
 const MODEL: &str = "responses-tool-loop-put-out-model";
 
-/// What the model says until the loop has answered its call.
 const TOOL_CALL: &str = r#"<tool_call>{"name":"brave_web_search","arguments":{"query":"Rust release notes"}}</tool_call>"#;
 
-/// How long the worker holds the first token of each generation: a model
-/// call is in flight for that long.
+/// Holding the first token keeps each model call in flight.
 const HELD: Duration = Duration::from_millis(700);
 
 /// The longest a case waits for a state that another task reaches.
 const BOUND: Duration = Duration::from_secs(20);
 
-/// A gateway that runs Grand Central over one gRPC worker and a hosted tool.
 struct Gateway {
     app: Router,
     worker: Arc<dyn Worker>,
@@ -56,10 +50,8 @@ impl Drop for Gateway {
     }
 }
 
-/// The gateway of the cases. Its spec gives the worker one place: a load
-/// limit of one sent request. A request of band 0 or above that finds no
-/// room may put a placed request of a lower band out (`can_preempt`). The
-/// model calls the hosted tool once and then answers.
+/// With the sole `sent.requests` slot full, priorities 0 through 200 may preempt a lower queue's
+/// preemptible request. The scripted model calls the hosted tool once before answering.
 #[expect(
     clippy::unwrap_used,
     clippy::disallowed_methods,
@@ -126,8 +118,7 @@ async fn gateway() -> Gateway {
     }
 }
 
-/// One `POST` of `body` to `uri`, of the priority class `class`: `bulk` is
-/// band -100, and a request of no class band 0.
+/// `bulk` maps to priority -100. Omitting the header gives priority 0.
 #[expect(clippy::unwrap_used, reason = "test helper: failures should panic")]
 fn post(uri: &str, class: Option<&str>, body: &Value) -> Request<Body> {
     let request = Request::builder()
@@ -141,8 +132,6 @@ fn post(uri: &str, class: Option<&str>, body: &Value) -> Request<Body> {
     request.body(Body::from(body.to_string())).unwrap()
 }
 
-/// A non-streamed Responses request that offers the hosted tool: its
-/// route runs a tool loop.
 fn tool_loop(class: Option<&str>) -> Request<Body> {
     let body = json!({
         "model": MODEL, "stream": false, "store": false, "max_output_tokens": 16,
@@ -158,17 +147,13 @@ fn tool_loop(class: Option<&str>) -> Request<Body> {
     post("/v1/responses", class, &body)
 }
 
-/// A completion of no class. It renders no chat template. The scripted
-/// tokenizer keeps one word for all its requests, what the last rendered
-/// prompt held of tool results: a second loop's first prompt would turn
-/// that word under a model call of the first.
+/// A completion skips the chat template. A second loop's first prompt would overwrite the scripted
+/// tokenizer's shared tool-result count during the first loop's model call.
 fn completion() -> Request<Body> {
     let body = json!({ "model": MODEL, "prompt": "What is new in Rust?", "max_tokens": 16 });
     post("/v1/completions", None, &body)
 }
 
-/// An answer's status, its `X-SMG-Preempted` and `Retry-After` headers, and
-/// its body.
 #[expect(clippy::unwrap_used, reason = "test helper: failures should panic")]
 async fn read(answer: Response) -> (StatusCode, Option<String>, Option<String>, Value) {
     let status = answer.status();
@@ -182,12 +167,6 @@ async fn read(answer: Response) -> (StatusCode, Option<String>, Option<String>, 
     (status, preempted, retry, body)
 }
 
-/// A loop of a low band is placed, and its first model call is in flight.
-/// A request of a band that holds the right finds no room and puts it out:
-/// the loop reads the 503 under `policy_preempted`, with its two headers.
-/// The arrival takes its place and runs its own loop. So the one call the
-/// tool server took by the end is the arrival's: the loop that was put out
-/// ran no tool.
 #[tokio::test]
 #[expect(
     clippy::disallowed_methods,
@@ -212,10 +191,6 @@ async fn a_tool_loop_put_out_ahead_of_its_first_tool_runs_no_tool() {
     assert_eq!(calls, 1, "the arrival's loop alone ran a tool");
 }
 
-/// A loop of a low band has run its first tool, and its second model call
-/// holds the worker's one place. A request of a band that holds the right
-/// finds no room and nobody to put out: it waits for the loop's end. The
-/// loop reads its own answer, and the arrival is answered behind it.
 #[tokio::test]
 #[expect(
     clippy::disallowed_methods,

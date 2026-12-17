@@ -1,6 +1,5 @@
-//! The cases of the models an id left: what the stages are told where a
-//! worker held under an id names a model no more, by a replacement, a
-//! removal or another id, while another worker may stand under that id.
+//! Model losses belong to an id. A worker can lose a model while another under that id
+//! still names it. If the id itself leaves, its leave covers all models.
 
 use std::sync::Arc;
 
@@ -31,25 +30,17 @@ use crate::{
     },
 };
 
-/// Replaces the worker at `url(at)` under its id by a registration of
-/// `model` alone.
 fn serves(registry: &Registry, at: usize, model: &str) {
     let standing = object(registry, at);
     assert!(registry.replace(&standing, ready_worker(&url(at), model)));
 }
 
-/// A worker at `url(at)` that lists a card of each of `models`.
 fn of_models(at: usize, models: &[&str]) -> Arc<dyn Worker> {
     let cards: Vec<ModelCard> = models.iter().copied().map(ModelCard::new).collect();
     let built = <BasicWorkerBuilder>::new(url(at)).models(cards);
     Arc::new(built.health_config(no_health_check()).build())
 }
 
-/// Two workers stand under one stated id, the second registered as the
-/// id's next life, and one of them is replaced by a registration of
-/// another model. The id serves the model while the other names it: the
-/// stages are told no model left. The other is replaced the same way, and
-/// the word comes. Either of the two may lose the model first.
 #[test]
 fn a_model_is_told_left_once_no_worker_held_under_its_id_names_it() {
     for (first, second) in [(0, 1), (1, 0)] {
@@ -77,12 +68,7 @@ fn a_model_is_told_left_once_no_worker_held_under_its_id_names_it() {
     }
 }
 
-/// A worker the follow keeps no models of names none, as behind a panic of
-/// its code at the ask: the other worker under its id is replaced by a
-/// registration of another model, and the stages are told the model left
-/// at once. A silence there would stand for good: no later word tells a
-/// model the id names no more. No worker of these cases panics, so the
-/// case writes that state itself.
+/// `None` simulates a panic reading models. No later event will recover this loss.
 #[test]
 fn a_worker_the_follow_keeps_no_models_of_keeps_no_model_for_its_id() {
     let registry = registry(2);
@@ -99,17 +85,7 @@ fn a_worker_the_follow_keeps_no_models_of_keeps_no_model_for_its_id() {
     assert_eq!(told(&heard), [("left a model", WorkerId(7))]);
 }
 
-/// What each id left, by the follow's own answer. Three workers stand
-/// under one id, of the cases' model, of `model-b` and of `model-c`, and a
-/// fourth stands alone under its own. Of four models lost under the shared
-/// id, the id left the one that none of the three names: the worker that
-/// lost them is asked like the others. The id of one worker asks that
-/// worker's record alone. A loss whose worker stands under another id asks
-/// the id's own workers. An id the follow holds no worker under is
-/// answered nothing. A worker the follow keeps no models of names none: no
-/// worker of these cases panics, so the case writes that state itself. Two
-/// workers' losses under one id are one answer that names a model once,
-/// though another id's loss stands between them.
+/// Group losses by id. Include the losing worker in the check only if still held under that id.
 #[test]
 fn an_id_left_the_models_no_worker_held_under_it_names() {
     let registry = registry(1);
@@ -126,7 +102,6 @@ fn an_id_left_the_models_no_worker_held_under_it_names() {
     let (shared, own, unheld) = (WorkerId(7), WorkerId(8), WorkerId(9));
     let named = |models: &[&str]| models.iter().copied().map(String::from).collect::<Vec<_>>();
     let lost = || named(&[MODEL, "model-b", "model-c", "model-d"]);
-    // The follow's answer to one worker's loss.
     let left = |follow: &mut Follow, id, by: Option<&ObjectId>, lost| {
         follow.lost.push((id, by.cloned(), lost));
         follow.left()
@@ -166,12 +141,7 @@ fn an_id_left_the_models_no_worker_held_under_it_names() {
     assert!(follow.lost.is_empty(), "the answer empties the list");
 }
 
-/// A registry can say a registration at an address ahead of the removal it
-/// follows, and the new worker can be replaced by one of another model
-/// ahead of that removal too. The id serves the first model while the
-/// earlier worker is held: the replacement tells no model left. The
-/// earlier worker's removal takes the model from the id, and the stages
-/// are told it left.
+/// Both registration and replacement can reach the follow before the prior removal.
 #[test]
 fn the_removal_of_one_of_an_ids_two_workers_tells_the_models_it_alone_named() {
     let registry = registry(0);
@@ -190,13 +160,7 @@ fn the_removal_of_one_of_an_ids_two_workers_tells_the_models_it_alone_named() {
     assert_eq!(told(&heard), [("left a model", id(0))]);
 }
 
-/// Two workers stand under one stated id. One is replaced by a
-/// registration of another model, and the host gives the other, which
-/// serves the model still, another id: it leaves the id they shared and
-/// takes the model from it. The stages are told the model left once, at
-/// the second of the two words, whichever comes first: behind the new id's
-/// join where the worker's leave is the second. A whole read that finds
-/// both changes tells the same two words.
+/// The second change triggers the loss, after the join if the id changes second.
 #[test]
 fn a_worker_given_another_id_takes_the_models_it_alone_named_from_the_id_it_leaves() {
     for way in ["the model first", "the id first", "a whole read"] {
@@ -206,9 +170,7 @@ fn a_worker_given_another_id_takes_the_models_it_alone_named_from_the_id_it_leav
         host.state(1, 7);
         let (engine, heard, mut follow) = following(&host);
         let _ = told(&heard);
-        // The worker at `url(0)` registers another model.
         let another_model = || serves(&registry, 0, "model-b");
-        // The host gives the worker at `url(1)` another id.
         let another_id = || {
             host.state(1, 8);
             serves(&registry, 1, MODEL);
@@ -243,10 +205,7 @@ fn a_worker_given_another_id_takes_the_models_it_alone_named_from_the_id_it_leav
     }
 }
 
-/// A replacement the channel dropped that takes a model is told by the
-/// whole read that finds its object, a worker replaced under the id held
-/// with its state kept: the stages hear the model the id left, ahead of
-/// the ids that stand.
+/// With state inherited under the same id, a whole read reports losses before standing ids.
 #[test]
 fn a_whole_read_tells_the_models_a_replacement_it_finds_took() {
     let registry = registry(2);
@@ -262,9 +221,6 @@ fn a_whole_read_tells_the_models_a_replacement_it_finds_took() {
     assert_eq!(words[0].1, id(0));
 }
 
-/// A worker of three models replaced inside dropped events by a
-/// registration of the last of them: the whole read that finds its object
-/// tells one word that names both models the id left.
 #[test]
 fn a_whole_read_tells_two_models_a_replacement_took_in_one_word() {
     let registry = registry(0);
@@ -278,20 +234,14 @@ fn a_whole_read_tells_two_models_a_replacement_took_in_one_word() {
     flood(&registry, 1);
     drain(&engine, &mut follow);
     let words = std::mem::take(&mut *heard.lock());
-    // The first two of the recorder's bits: the cases' model and `model-b`.
     assert_eq!(words[0], ("left models", id(0), 0b011));
     assert_eq!(words.len(), 3, "one word, then the two ids that stand");
 }
 
-/// A worker replaced inside dropped events that keeps no state is its
-/// id's next life: a registration builds its state anew, so the whole read
-/// finds another object under the registry id the follow holds and knows
-/// no worker by it. It tells a leave and a join of the id and no model
-/// left, though the object found serves another model. The host here says
-/// no word and hands the read the workers the case sets.
+/// Fresh state under the same registry id starts a new life, even if the event was lost.
 #[test]
 fn a_whole_read_tells_a_next_life_of_another_model_a_leave_and_a_join_alone() {
-    /// A host whose registry says no word and hands the workers it is set.
+    /// Only whole reads expose changes to `standing`.
     struct Handing {
         words: Sender<WorkerEvent>,
         standing: Mutex<Vec<(ObjectId, Arc<dyn Worker>)>>,
@@ -318,12 +268,7 @@ fn a_whole_read_tells_a_next_life_of_another_model_a_leave_and_a_join_alone() {
     assert_eq!(told(&heard), [("left", id(0)), ("joined", id(0))]);
 }
 
-/// A replacement told judges by the models the old object names at the
-/// word; one a whole read finds judges by the models the worker named
-/// where the follow took it, a limit of the read. A model the worker's
-/// cards gained in place since, which the new object serves no more, is
-/// told left by the word and not by the read. A model its cards dropped in
-/// place is told by the read and not by the word.
+/// For the old object, an event uses its cards when handled. A whole read uses the saved cards.
 #[test]
 fn a_whole_read_judges_a_replacement_by_the_models_named_where_the_worker_was_taken() {
     let cards = |both: bool| {
@@ -341,8 +286,7 @@ fn a_whole_read_judges_a_replacement_by_the_models_named_where_the_worker_was_ta
         let (engine, heard, mut follow) = following(&registry);
         let _ = told(&heard);
 
-        // In place the cards gain `model-b`, or drop it; the new object
-        // serves the cases' model alone.
+        // Only the event reports `model-b` lost after a gain. Only the read does after a drop.
         assert!(registry.refresh_models(&worker, cards(gained)));
         serves(&registry, 0, MODEL);
         if found {
@@ -354,17 +298,12 @@ fn a_whole_read_judges_a_replacement_by_the_models_named_where_the_worker_was_ta
             .iter()
             .filter(|(word, ..)| *word != "standing")
             .collect();
-        // The recorder's second bit: `model-b`.
         let told_left = [&("left models", id(0), 0b010)];
         let expected: &[_] = if gained == found { &[] } else { &told_left };
         assert_eq!(left, expected, "gained in place: {gained}; found: {found}");
     }
 }
 
-/// Two workers stand under one stated id. One loses the model by a
-/// replacement that is heard: no model left, the other names it. The other
-/// loses it by a replacement the channel dropped: the whole read that
-/// finds its object tells the model left.
 #[test]
 fn a_whole_read_tells_a_model_left_once_no_worker_held_under_its_id_names_it() {
     let registry = registry(2);
@@ -384,15 +323,7 @@ fn a_whole_read_tells_a_model_left_once_no_worker_held_under_its_id_names_it() {
     assert_eq!(told(&heard), [("left a model", WorkerId(7))]);
 }
 
-/// A whole read judges the workers of an id against the records as it
-/// leaves them, in whatever order it visits them. Two workers stand under
-/// one stated id, the first of the cases' model, and both change inside
-/// dropped events. The first is gone and the second, of `model-b`, is
-/// replaced by one that names both models: no word. The first is gone and
-/// the second, of both models, is replaced by one of `model-b` alone: one
-/// word of the model, though two workers lost it. Both are gone: the id's
-/// leave alone. The two are replaced with their models exchanged: no word.
-/// A third worker stands apart, for the events that fill the channel.
+/// Visit order must not affect losses when workers exchange models or both lose one.
 #[test]
 fn a_whole_read_judges_an_ids_workers_as_the_read_leaves_them() {
     let (left, gone) = (("left a model", WorkerId(7)), ("left", WorkerId(7)));
@@ -443,14 +374,7 @@ fn a_whole_read_judges_an_ids_workers_as_the_read_leaves_them() {
     }
 }
 
-/// The follow keeps the models a worker lost until a word or a whole read
-/// ends, so a loss that a read found ahead of a panic of the host's code is
-/// told behind the next word or read. No host of these cases panics inside
-/// a read that has turned a record, so the case writes the kept loss
-/// itself: a worker replaced by a registration of another model, its
-/// record turned and its word not told. The next word tells the model left
-/// behind its own join, and a whole read tells it ahead of the ids that
-/// stand.
+/// A host panic can interrupt a read after a record changes but before stages hear the loss.
 #[test]
 fn a_loss_the_follow_kept_is_told_behind_the_next_word_or_read() {
     for read in [false, true] {
@@ -476,15 +400,7 @@ fn a_loss_the_follow_kept_is_told_behind_the_next_word_or_read() {
     }
 }
 
-/// A loss the follow kept is judged by the records as they stand where it
-/// is told, its own worker's among them. A whole read finds a worker
-/// replaced by a registration of another model and does not end, behind a
-/// panic of the host's code: no host of these cases panics there, so the
-/// case writes that kept loss itself. Where the next read finds the worker
-/// with the model again, no stage is told the model left. Where the read
-/// had turned the worker's record and a word of the registry gives the
-/// worker the model back, that word tells the model it took, and not the
-/// kept one.
+/// Recheck pending losses against the records at notification time.
 #[test]
 fn a_loss_the_follow_kept_is_told_no_more_once_its_worker_names_the_model_again() {
     let registry = registry(2);
@@ -506,18 +422,10 @@ fn a_loss_the_follow_kept_is_told_no_more_once_its_worker_names_the_model_again(
     serves(&registry, 0, MODEL);
     drain(&engine, &mut follow);
     let words = std::mem::take(&mut *heard.lock());
-    // The recorder's second bit: `model-b`, which this word took.
     assert_eq!(words, [("left models", id(0), 0b010)]);
 }
 
-/// Two workers stand under each of eight ids: the host states, of the
-/// worker at each of eight more addresses, the id of one the lists name.
-/// The second worker of each id is replaced by a registration of another
-/// model. The first names the model still, and no stage is told it left,
-/// but the records of sent prefixes are kept by id: what the id was sent
-/// may be the worker's that left, so the records forget the id. A
-/// replacement the channel dropped is judged the same way by the whole
-/// read that finds its object.
+/// Prefixes are keyed by id and may have gone to the worker that stopped serving the model.
 #[test]
 fn the_records_forget_an_id_where_one_of_its_two_workers_left_a_model() {
     let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
@@ -549,7 +457,6 @@ fn the_records_forget_an_id_where_one_of_its_two_workers_left_a_model() {
             .map(|prompt| sent(prompt, seeds + u64::from(prompt)))
             .collect()
     };
-    // The second worker of each id registers `model`.
     let serve = |model: &str| {
         for at in 8..16 {
             serves(&registry, at, model);
@@ -562,7 +469,6 @@ fn the_records_forget_an_id_where_one_of_its_two_workers_left_a_model() {
     drain(&engine, &mut follow);
     assert_ne!(places(200), first, "what the id was sent may be its");
 
-    // The same of a replacement the channel dropped, found by a whole read.
     serve(MODEL);
     drain(&engine, &mut follow);
     let second = places(300);

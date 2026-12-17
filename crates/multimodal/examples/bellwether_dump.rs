@@ -1,49 +1,23 @@
-//! SMG's media pipeline over a list of image files, one JSON line per image, for comparison with
-//! bellwether's recorded multimodal fixtures.
+//! Compare SMG image outputs with smg-project/bellwether fixtures by file name (`name`).
+//! Use the same images and processor family. Flags override the variables listed by `--help`.
+//! Give `--list` one path per line and `--config` the family's `preprocessor_config.json`.
+//! Transparency defaults to `keep_alpha`. Use `composite_over_white` for vLLM reference lines.
+//! Set `SMG_MM_THREADS=1` when splitting the list across processes.
 //!
-//! bellwether (smg-project/bellwether) records, per processor family, what the reference
-//! implementation's own image path gives for each image of its corpus: the decoded RGB bytes,
-//! the u8 patches, the bf16 and the f32 pixel tensors, each as a SHA-256. This example gives the
-//! same for SMG: each listed file decoded the way the gateway decodes inline image bytes (EXIF
-//! orientation applied, no size cap, the transparency policy given), the family's processor built from its
-//! `preprocessor_config.json`, the pixel tensor written as the gateway writes it on the wire, in
-//! bf16 and in f32, and the digests of all four, so that a recorded line and SMG's line for an
-//! image compare field by field. Comparing a whole fixture set is a test's business; by hand,
-//! `diff` two dumps, or a dump and the recorded lines of the same images.
+//! In `hash` mode (default), diff the JSON Lines in `--out` against the recorded lines.
+//! Each successful image has SHA-256 digests of decoded RGB, unnormalized u8 patches (null
+//! for float output) and the gateway's bf16 and f32 wire bytes. The grid is t, h, w or empty
+//! if absent. Dimensions describe decoded pixels. Alpha refers to the input file.
 //!
-//! Settings come from flags, or from environment variables of the same meaning, so a runner can
-//! set them without a command line (a flag wins over its variable):
+//! In `raw` mode, inspect the first differing element in the files under `--out`.
+//! `meta.json` records the processor and replaces digests with each successful image's
+//! `artifact` stem (see `artifact_stems`). Suffixes are `.rgb.raw`, `.bf16.raw`, `.f32.raw`
+//! and, for u8 patches, `.u8.raw`.
 //!
-//! | flag | variable | meaning |
-//! |---|---|---|
-//! | `--list <file>` | `SMG_DUMP_LIST` | the image files, one path per line |
-//! | `--out <path>` | `SMG_DUMP_OUT` | in `hash` mode the JSON Lines file written; in `raw` mode the directory the artifacts go to |
-//! | `--processor <name>` | `SMG_DUMP_PROCESSOR` | `qwen2_vl`, `qwen3_vl`, `minimax_m3` or `muse_spark`: the processor family |
-//! | `--config <file>` | `SMG_DUMP_CONFIG` | the family's `preprocessor_config.json` |
-//! | `--mode <hash\|raw>` | `SMG_DUMP_MODE` | `hash` unless given |
-//! | `--transparency <policy>` | `SMG_DUMP_TRANSPARENCY` | what the decode does with an alpha channel: `keep_alpha` unless given, `composite_over_white` (the policy of the vLLM reference lines) or `drop_alpha` |
-//!
-//! `hash` writes one JSON object per image: `name` (the file name, the key a recorded line and a
-//! dump line share), `path` (as listed), `w` and `h` (the decoded size), `alpha` (whether the
-//! file carried transparency), `grid` (the image grid the processor reports, as `t, h, w`,
-//! empty where it reports none), `shape` (the pixel tensor's shape), `rgb_sha256` (the
-//! decoded RGB bytes), `u8_sha256` (the un-normalized u8 patches; `null` when the processor
-//! produces floats), `bf16_sha256` and `f32_sha256` (the wire bytes). An image that cannot
-//! be decoded or processed gets `name`, `path` and `error` instead, and the run goes on.
-//! `raw` writes the artifacts themselves under the image's name, `<name>.rgb.raw`,
-//! `<name>.u8.raw` (when there are u8 patches), `<name>.bf16.raw` and `<name>.f32.raw`; where
-//! any two listed files share a name, every file is written under
-//! `<position in the list>-<name>` instead, which keeps the files of one list apart whatever
-//! the names. `meta.json` carries the processor's name and the per-image lines without the
-//! digests, each with the stem its files were written under as `artifact`, for the first
-//! differing element.
-//!
-//! The exit status is 0 once every listed image has its line, errors included, and the last
-//! line on standard error is then `DUMP_DONE mode=<mode> processor=<name> ok=<n> err=<n>`. A
-//! fault in the setup (an unreadable list or config, an unknown processor, an output that
-//! cannot be written) ends the run with status 1 and the fault, as written, on standard error.
-//! The crate's preprocessing pool is sized by `SMG_MM_THREADS` as everywhere else; a runner
-//! that shards a list across processes sets it to 1.
+//! Per-image errors, including caught processing panics and raw artifact write failures,
+//! yield `name`, `path` and `error` and processing continues. A completed dump exits 0.
+//! Its last stderr line is `DUMP_DONE mode=<mode> processor=<name> ok=<n> err=<n>`.
+//! Setup failures and errors writing JSON Lines or `meta.json` exit 1 with a stderr diagnostic.
 //!
 //! ```text
 //! cargo run --release -p llm-multimodal --example bellwether_dump -- \
@@ -76,7 +50,6 @@ use llm_multimodal::{
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-/// A fault in the run's setup, reported on standard error with a non-zero exit status.
 type Fault = Box<dyn Error>;
 
 const PROCESSORS: &str = "qwen2_vl, qwen3_vl, minimax_m3, muse_spark";
@@ -92,7 +65,6 @@ const USAGE: &str = "bellwether_dump: SMG's media pipeline over a list of image 
     \x20 --transparency <p>   SMG_DUMP_TRANSPARENCY  keep_alpha unless given, composite_over_white or drop_alpha\n\
     \x20 --help               this text";
 
-/// What the run writes: digests per image to one file, or the artifacts into a directory.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Hash,
@@ -116,7 +88,6 @@ impl Mode {
     }
 }
 
-/// The run's settings, from the flags over the environment variables.
 struct Options {
     list: PathBuf,
     out: PathBuf,
@@ -180,7 +151,6 @@ impl Options {
     }
 }
 
-/// The transparency policy spelled as its configuration name.
 fn transparency_policy(name: &str) -> Result<TransparencyPolicy, Fault> {
     [
         TransparencyPolicy::KeepAlpha,
@@ -200,7 +170,6 @@ fn usage() {
     println!("{USAGE}");
 }
 
-/// The family's processor, built from its preprocessor config as the gateway builds it.
 fn build_processor(
     name: &str,
     config: &PreProcessorConfig,
@@ -209,7 +178,7 @@ fn build_processor(
         "qwen2_vl" => Box::new(Qwen2VLProcessor::from_preprocessor_config(config)),
         "qwen3_vl" => Box::new(Qwen3VLProcessor::from_preprocessor_config(config)),
         "minimax_m3" => Box::new(MiniMaxM3VisionProcessor::from_preprocessor_config(config)?),
-        // Reads its settings from the config at every call.
+        // Muse Spark uses its default config here.
         "muse_spark" => Box::new(MuseSparkVisionProcessor::new()),
         other => return Err(format!("unknown processor {other:?}: one of {PROCESSORS}").into()),
     })
@@ -226,11 +195,8 @@ fn sha256(bytes: &[u8]) -> String {
         })
 }
 
-/// The decoded pixels of encoded image bytes, as the gateway decodes an inline image: the
-/// header gives the frame its size, the frame decodes on first use with EXIF orientation
-/// applied, no size cap and `transparency` applied to an alpha channel. Beside the pixels,
-/// whether the file carried an alpha channel, read from the header before the policy
-/// applies (the policy may drop it).
+/// Match inline gateway decoding on first access, with EXIF orientation and no long-side cap.
+/// Read alpha from the header before applying the transparency policy, which may drop it.
 fn decode(
     bytes: Vec<u8>,
     transparency: TransparencyPolicy,
@@ -257,7 +223,6 @@ fn decode(
     Ok((image, alpha))
 }
 
-/// Everything the pipeline gives for one image.
 struct Artifacts {
     width: u32,
     height: u32,
@@ -271,7 +236,6 @@ struct Artifacts {
 }
 
 impl Artifacts {
-    /// The per-image line without the digests: what `raw` mode's `meta.json` carries.
     fn describe(&self, name: &str, path: &str) -> Value {
         json!({
             "name": name,
@@ -284,7 +248,6 @@ impl Artifacts {
         })
     }
 
-    /// The `hash` line: the description and the four digests.
     fn line(&self, name: &str, path: &str) -> Value {
         let mut line = self.describe(name, path);
         line["rgb_sha256"] = json!(sha256(&self.rgb));
@@ -294,7 +257,6 @@ impl Artifacts {
         line
     }
 
-    /// The artifacts as files under `dir`.
     fn write(&self, dir: &Path, name: &str) -> Result<(), String> {
         let mut files = vec![
             (format!("{name}.rgb.raw"), &self.rgb),
@@ -312,7 +274,6 @@ impl Artifacts {
     }
 }
 
-/// The image grid the processor reports, whichever integer tensor it uses for it.
 fn grid(value: Option<&ModelSpecificValue>) -> Vec<i64> {
     match value {
         Some(ModelSpecificValue::IntTensor { data, .. }) => data.clone(),
@@ -323,7 +284,6 @@ fn grid(value: Option<&ModelSpecificValue>) -> Vec<i64> {
     }
 }
 
-/// Decode and preprocess one image.
 fn process(
     processor: &dyn VisionPreProcessor,
     bytes: Vec<u8>,
@@ -337,8 +297,7 @@ fn process(
         EncoderInput::U8 { patches, .. } => {
             Some(patches.as_standard_layout().iter().copied().collect())
         }
-        // A wire input holds the same patch layout, already in the destination's
-        // dtype: the bytes are the pixel values themselves only for a u8 wire.
+        // Wires keep patch layout, but only u8 wires store the patch values as pixel bytes.
         EncoderInput::Wire {
             bytes,
             dtype: EncoderDtype::Uint8,
@@ -364,7 +323,6 @@ fn process(
     })
 }
 
-/// One image through the pipeline, with a panic in it reported as that image's error.
 fn one(
     processor: &dyn VisionPreProcessor,
     path: &Path,
@@ -384,7 +342,6 @@ fn one(
     }
 }
 
-/// The listed paths with their names.
 fn listed(list: &Path) -> Result<Vec<(String, PathBuf)>, Fault> {
     let text = fs::read_to_string(list).map_err(|e| format!("{}: {e}", list.display()))?;
     Ok(text
@@ -402,10 +359,8 @@ fn listed(list: &Path) -> Result<Vec<(String, PathBuf)>, Fault> {
         .collect())
 }
 
-/// The stem each listed file's artifacts are written under in `raw` mode: its name, or, where any
-/// two listed files share a name, its position in the list and its name, for every file. The
-/// positions are distinct, so the stems are too, whatever the names (a file named like a prefixed
-/// stem included).
+/// Raw stems default to file names. If any repeat, prefix every name with its one-based
+/// position so even a name like `1-x.png` cannot collide with a prefixed stem.
 fn artifact_stems(names: &[String]) -> Vec<String> {
     let distinct: HashSet<&str> = names.iter().map(String::as_str).collect();
     if distinct.len() == names.len() {
@@ -418,7 +373,6 @@ fn artifact_stems(names: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// Where the lines go: a file in `hash` mode, the directory's `meta.json` in `raw` mode.
 enum Sink {
     File(BufWriter<File>),
     Meta(Vec<Value>),
@@ -546,7 +500,6 @@ mod tests {
             artifact_stems(&names(&["x.png", "y.png", "x.png"])),
             ["1-x.png", "2-y.png", "3-x.png"]
         );
-        // A file named like a prefixed stem cannot take another file's stem: positions are distinct.
         let stems = artifact_stems(&names(&["x.png", "1-x.png", "x.png"]));
         assert_eq!(stems, ["1-x.png", "2-1-x.png", "3-x.png"]);
         assert_eq!(stems.iter().collect::<HashSet<_>>().len(), stems.len());

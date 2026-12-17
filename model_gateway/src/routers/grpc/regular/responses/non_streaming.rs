@@ -1,10 +1,3 @@
-//! Non-streaming execution for Regular Responses API
-//!
-//! This module handles non-streaming request execution:
-//! - `route_responses_internal` - Core execution orchestration
-//! - `execute_tool_loop` - MCP tool loop execution
-//! - `execute_without_mcp` - Simple pipeline execution without MCP
-
 use std::{borrow::Cow, collections::HashSet, sync::Arc};
 
 use axum::response::Response;
@@ -45,27 +38,17 @@ use crate::{
     tenant::storage_tenant,
 };
 
-/// Internal implementation for non-streaming responses
-///
-/// This is the core execution path that:
-/// 1. Loads conversation history / response chain
-/// 2. Checks for MCP tools
-/// 3. Executes with or without MCP tool loop
-/// 4. Persists to storage
-///
-/// The handler returns the issued session ID from the chat completion alongside
-/// the Responses body.
+/// Return the chat completion's session header, if issued, alongside the body.
+/// A foreground response with `store` true or unset must be stored before success.
+/// Chat pipeline errors already carry the HTTP status to return.
 pub(super) async fn route_responses_internal(
     ctx: &ResponsesContext,
     request: Arc<ResponsesRequest>,
     params: ResponsesCallContext,
 ) -> Result<(ResponsesResponse, Option<IssuedHeader>), Response> {
-    // 1. Load conversation history (as the caller's tenant may see it) and
-    //    build modified request
     let tenant = storage_tenant(&params.tenant_request_meta);
     let modified_request = load_history(ctx.history_stores(), &request, tenant.as_deref()).await?;
 
-    // 2. Check MCP connection and get whether MCP tools are present
     let (has_mcp_tools, mcp_servers) = ensure_mcp_connection(
         &ctx.mcp_orchestrator,
         &ctx.mcp_format_registry,
@@ -76,15 +59,11 @@ pub(super) async fn route_responses_internal(
     let (responses_response, issued) = if has_mcp_tools {
         debug!("MCP tools detected, using tool loop");
 
-        // Execute with MCP tool loop
         execute_tool_loop(ctx, modified_request, &request, &params, mcp_servers).await?
     } else {
-        // No MCP tools - execute without MCP (may have function tools or no tools)
         execute_without_mcp(ctx, &modified_request, &request, params).await?
     };
 
-    // 5. Persist response to storage if store=true; a foreground response the
-    // client expects stored is answered as stored or not at all.
     persist_response_if_needed(
         ctx.conversation_storage.clone(),
         ctx.conversation_item_storage.clone(),
@@ -100,14 +79,13 @@ pub(super) async fn route_responses_internal(
     Ok((responses_response, issued))
 }
 
-/// Execute request without MCP tool loop (simple pipeline execution)
+/// A request without MCP may still use client functions.
 async fn execute_without_mcp(
     ctx: &ResponsesContext,
     modified_request: &ResponsesRequest,
     original_request: &ResponsesRequest,
     params: ResponsesCallContext,
 ) -> Result<(ResponsesResponse, Option<IssuedHeader>), Response> {
-    // Convert ResponsesRequest → ChatCompletionRequest
     let chat_request = conversions::responses_to_chat(modified_request).map_err(|e| {
         warn!(
             function = "execute_without_mcp",
@@ -117,7 +95,6 @@ async fn execute_without_mcp(
         utils::reported(error::bad_request(e.code(), e.to_string()))
     })?;
 
-    // Execute chat pipeline (errors already have proper HTTP status codes)
     let (chat_response, issued) = ctx
         .pipeline
         .execute_chat_for_responses(
@@ -127,9 +104,8 @@ async fn execute_without_mcp(
             ctx.components.clone(),
             Some(params.tenant_request_meta),
         )
-        .await?; // Preserve the Response error as-is
+        .await?;
 
-    // Convert ChatCompletionResponse → ResponsesResponse
     conversions::chat_to_responses(
         &chat_response,
         original_request,
@@ -150,20 +126,13 @@ async fn execute_without_mcp(
     })
 }
 
-/// Execute the MCP tool calling loop
-///
-/// This wraps pipeline.execute_chat_for_responses() in a loop that:
-/// 1. Executes the chat pipeline
-/// 2. Checks if response has tool calls
-/// 3. If yes, executes MCP tools and builds resume request
-/// 4. Repeats until no more tool calls or limit reached
-///
-/// The answer carries the session ID issued for the turn that produced it.
-///
-/// Every turn's generation records its dispatch wait (see
-/// `context::dispatch_wait`): the first turn's under the request's entry
-/// stamp, a later turn's under one taken where that turn starts, as the
-/// streamed loop's.
+/// Return the session header, if any, from the turn that produced the answer.
+/// Both MCP loops start with the request after `load_history`. Use that tool list for both
+/// approval and server connections, including MCP tools declared in input items.
+/// Keep stored calls and outputs ahead of new ones (`build_next_request`). On later turns
+/// `FoldedInput` folds only appended items. See `ToolLoopState` for reasoning placement.
+/// A truncated or failed generation or an unfinished server call blocks dispatch of the
+/// whole batch, even complete calls. Hide and skip server calls proposed on `final_turn`.
 pub(super) async fn execute_tool_loop(
     ctx: &ResponsesContext,
     mut current_request: ResponsesRequest,
@@ -171,11 +140,8 @@ pub(super) async fn execute_tool_loop(
     params: &ResponsesCallContext,
     mcp_servers: Vec<McpServerBinding>,
 ) -> Result<(ResponsesResponse, Option<IssuedHeader>), Response> {
-    // The loop is rebuilt on the loaded request: a stored turn's tool calls
-    // and outputs stay in front of the calls this loop executes.
     let mut state = ToolLoopState::default();
 
-    // Configuration: max iterations as safety limit
     let max_tool_calls = original_request.max_tool_calls.map(|n| n as usize);
 
     trace!(
@@ -184,37 +150,28 @@ pub(super) async fn execute_tool_loop(
         DEFAULT_MAX_ITERATIONS
     );
 
-    // Create session once — bundles orchestrator, request_ctx, server_keys, mcp_tools
     let session_request_id = params
         .response_id
         .clone()
         .unwrap_or_else(|| format!("resp_{}", uuid::Uuid::now_v7()));
 
     let mut session = McpToolSession::new(&ctx.mcp_orchestrator, mcp_servers, session_request_id);
-    // The loaded request's tools, the list the servers were connected from: it
-    // also holds an `mcp` entry that an input item declared.
     if let Some(tools) = current_request.tools.as_deref() {
         openai_bridge::configure_response_tools_approval(&mut session, tools);
     }
     let user_function_names = collect_user_function_names(&current_request);
 
-    // Get MCP tools and convert to chat format (do this once before loop)
     let mcp_chat_tools = convert_mcp_tools_to_chat_tools(&session);
     trace!(
         "Converted {} MCP tools to chat format",
         mcp_chat_tools.len()
     );
 
-    // The stamp a later turn's generation is dispatched under; the first
-    // turn's runs under the request's own.
     let mut turn_entered: Option<RequestStarted> = None;
 
-    // What the turns so far folded of the request: a turn folds the items the
-    // last one appended, not the whole input again.
     let mut folded = conversions::FoldedInput::default();
 
     loop {
-        // Convert to chat request, the MCP tools in its tool list
         let mut chat_request = conversions::responses_to_chat_in_tool_loop(
             &current_request,
             &mcp_chat_tools,
@@ -230,12 +187,10 @@ pub(super) async fn execute_tool_loop(
             utils::reported(error::bad_request(e.code(), e.to_string()))
         })?;
 
-        // Prepare tool_choice for this iteration
         prepare_tool_choice(&mut chat_request, &state, |name| {
             session.has_exposed_tool(name)
         });
 
-        // Execute chat pipeline (errors already have proper HTTP status codes)
         let chat_request = Arc::new(chat_request);
         let generation = ctx.pipeline.execute_chat_for_responses(
             Arc::clone(&chat_request),
@@ -252,8 +207,6 @@ pub(super) async fn execute_tool_loop(
 
         state.record_usage(chat_response.usage.as_ref());
 
-        // The turn's thought rides ahead of the first call recorded below,
-        // where the model's table names a key for it.
         let thought = chat_response
             .choices
             .first()
@@ -262,7 +215,6 @@ pub(super) async fn execute_tool_loop(
             thought_key_beside_calls(&ctx.components, params, &current_request.model)
         });
 
-        // Check for function calls (extract all for parallel execution)
         let tool_calls = extract_all_tool_calls_from_chat(&chat_response);
         // Classify before conversion splits namespaced client tool identities.
         let mcp_call_ids: HashSet<_> = tool_calls
@@ -271,26 +223,19 @@ pub(super) async fn execute_tool_loop(
             .map(|call| call.call_id.clone())
             .collect();
 
-        // A truncated or failed generation must never dispatch tools, even if a complete
-        // call was parsed before the engine stopped, and neither must a server call the
-        // generation did not finish. Match the streaming loop.
         let generation_interrupted = chat_response
             .choices
             .first()
             .and_then(|choice| choice.finish_reason.as_deref())
             .is_some_and(|reason| matches!(reason, "length" | "failed" | "error"))
             || has_unfinished_mcp_call(&tool_calls, &session);
-        // The final turn's answer ends the loop whatever it holds: a server
-        // call made anyway is hidden below and does not run.
         if tool_calls.is_empty() || generation_interrupted || state.final_turn {
-            // No more tool calls, we're done
             trace!(
                 "Tool loop completed: {} iterations, {} total calls",
                 state.iteration,
                 state.total_calls
             );
 
-            // Convert final chat response to responses format
             let mut responses_response = conversions::chat_to_responses(
                 &chat_response,
                 original_request,
@@ -311,15 +256,14 @@ pub(super) async fn execute_tool_loop(
                 )
             })?;
 
-            // Server-side calls belong only in executed MCP results. Do not
-            // hand an unfinished server call to the client as a function.
+            // Expose server calls only as executed MCP results, including earlier results
+            // when this generation fails. Keep client functions on either return path.
             responses_response.output.retain(|item| {
                 !matches!(item,
                     ResponseOutputItem::FunctionToolCall { call_id, .. }
                         if mcp_call_ids.contains(call_id)
                 )
             });
-            // Include results from earlier iterations even when this one fails.
             openai_bridge::inject_client_visible_mcp_output_items(
                 &session,
                 &mut responses_response.output,
@@ -338,16 +282,13 @@ pub(super) async fn execute_tool_loop(
         } else {
             state.iteration += 1;
 
-            // Record tool loop iteration metric
             Metrics::record_mcp_tool_iteration(&current_request.model);
 
             let (mcp_tool_calls, function_tool_calls, tool_call_limit) =
                 partition_tool_calls(tool_calls, &session, &state, max_tool_calls, false);
 
-            // Resolve `response_format` once per call here and zip it through
-            // to the output processing pass — looking it up twice (once for
-            // arg prep, once for transform) allocates two extra `Arc<str>`s
-            // per call. `session.execute_tools` preserves input ordering.
+            // Reuse each format for arguments and output to avoid two extra `Arc<str>` allocations.
+            // `execute_tools` must preserve input order and length for the format zip.
             let prepared: Vec<(ToolExecutionInput, ResponseFormat)> = mcp_tool_calls
                 .into_iter()
                 .map(|tc| {
@@ -368,15 +309,12 @@ pub(super) async fn execute_tool_loop(
                 .collect();
             let (inputs, formats): (Vec<_>, Vec<_>) = prepared.into_iter().unzip();
 
-            // A client's next ask would run the tools again. A request that
-            // a queue's `can_preempt` put out ahead of them runs none: its
-            // handler's watch answers.
+            // Commit before executing tools. If `can_preempt` already removed this request,
+            // let the watch answer without running tools that a client retry would repeat.
             if !placement::committed() {
                 return Err(placement::preempted(None));
             }
             let results = session.execute_tools(inputs).await;
-            // `session.execute_tools` preserves input order and length; assert
-            // it so a regression there can't silently truncate via `zip`.
             assert_eq!(
                 results.len(),
                 formats.len(),
@@ -405,13 +343,12 @@ pub(super) async fn execute_tool_loop(
                     output_item,
                 );
 
-                // Increment total calls counter
                 state.total_calls += 1;
             }
 
-            // A client call or the internal safety cap ends the response
-            // here. The request's own cap does not: the loop gives the model
-            // one final turn on the results, the server tools withheld.
+            // The safety cap ends the response with an error. Otherwise a client call ends it
+            // with the generation's status. The user cap alone allows one final turn on the
+            // results with server tools withheld.
             if tool_call_limit == Some(McpToolCallLimit::Safety) || !function_tool_calls.is_empty()
             {
                 let mut responses_response = conversions::chat_to_responses(
@@ -430,8 +367,6 @@ pub(super) async fn execute_tool_loop(
                     )
                 })?;
 
-                // Preserve client functions while replacing server calls with
-                // their executed results. Calls beyond the cap stay hidden.
                 responses_response.output.retain(|item| {
                     !matches!(item,
                         ResponseOutputItem::FunctionToolCall { call_id, .. }
@@ -445,8 +380,6 @@ pub(super) async fn execute_tool_loop(
                     &user_function_names,
                 );
 
-                // Only the internal safety cap introduces an error; a client
-                // call keeps the generation's status intact.
                 if tool_call_limit == Some(McpToolCallLimit::Safety) {
                     responses_response.status = ResponseStatus::Failed;
                     responses_response.incomplete_details = None;
@@ -461,17 +394,12 @@ pub(super) async fn execute_tool_loop(
 
             state.final_turn = tool_call_limit == Some(McpToolCallLimit::User);
 
-            // The next turn starts here, and its stamp is taken here: its
-            // dispatch wait is the gateway's time from this instant to its
-            // dispatch. Counted from the request's entry it would hold every
-            // generation and tool call before it. A loop that runs under no
-            // entry stamp (a background response's) takes none.
+            // Start timing before building the next request to exclude earlier generations and
+            // tool calls from `context::dispatch_wait`. The first turn uses request entry. Without
+            // an entry stamp (as in background sync work), no turn records a wait.
             turn_entered = RequestStarted::current().map(|_| RequestStarted::now());
 
-            // Build resume request with conversation history
             current_request = build_next_request(&mut state, current_request);
-
-            // Continue to next iteration
         }
     }
 }

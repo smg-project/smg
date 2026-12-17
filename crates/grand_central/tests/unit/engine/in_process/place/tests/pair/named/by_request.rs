@@ -192,8 +192,7 @@ fn a_named_decode_stands_where_its_decode_call_finds_another_binding() {
 /// the binding its request takes. Every decode is over its thresholds.
 /// Under bindings that steer such a pool, a decode over its thresholds
 /// counts as a prefill's partner: a long prompt's number is read on the
-/// prefill's side, and the decode is the one that holds the fewest
-/// requests. Under bindings that shed it no prefill is counted: the pair
+/// prefill's side, and the decode profile places among the decodes. Under bindings that shed it no prefill is counted: the pair
 /// is shed as saturated, as one that names no worker is, and never under
 /// the name of a named worker. The validator holds the pair bindings one
 /// request can be taken by to one overload block, so the two bindings
@@ -218,7 +217,8 @@ fn the_count_goes_by_the_overload_rule_of_the_requests_binding() {
     let at = |engine, number| sent(engine, &lists, LONG, &[(TARGET, number)]).0;
 
     let steers = ruled(false);
-    assert_eq!((at(steers, "0"), at(steers, "1")), (Ok((0, 1)), Ok((1, 1))));
+    let prefill = |number| at(steers, number).map(|(prefill, _)| prefill);
+    assert_eq!((prefill("0"), prefill("1")), (Ok(0), Ok(1)));
     let past = Err(missed_on(PairSide::Prefill));
     assert_eq!(at(steers, "2"), past, "the prefills are counted");
 

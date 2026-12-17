@@ -1,6 +1,3 @@
-// Core types for the data connector module.
-// Contains all traits, data types, error types, and IDs for all storage backends.
-
 use std::{
     collections::{HashMap, HashSet},
     fmt::{Display, Formatter, Write},
@@ -15,12 +12,7 @@ use serde_json::{Map as JsonMap, Value};
 
 use crate::common::describe_error;
 
-// ============================================================================
-// Shared helpers
-// ============================================================================
-
-/// Generate a 50-character hex string from 25 cryptographically random bytes.
-/// Used by both `ConversationId::new()` and `make_item_id()`.
+/// Generate 50 hex characters from 25 cryptographically random bytes.
 fn random_hex_id() -> String {
     let mut rng = rand::rng();
     let mut bytes = [0u8; 25];
@@ -32,10 +24,6 @@ fn random_hex_id() -> String {
     }
     hex_string
 }
-
-// ============================================================================
-// PART 1: Conversation Storage
-// ============================================================================
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, PartialOrd, Ord)]
 pub struct ConversationId(pub String);
@@ -70,10 +58,8 @@ impl Display for ConversationId {
     }
 }
 
-/// Metadata payload persisted with a conversation
 pub type ConversationMetadata = JsonMap<String, Value>;
 
-/// Input payload for creating a conversation
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct NewConversation {
     /// Optional conversation ID (if None, a random ID will be generated)
@@ -86,17 +72,13 @@ pub struct NewConversation {
     pub tenant: Option<String>,
 }
 
-/// Stored conversation data structure
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Conversation {
     pub id: ConversationId,
     pub created_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<ConversationMetadata>,
-    /// The tenant the conversation is scoped to: the identity the gateway
-    /// resolved for the request that created it, when it resolved one. A
-    /// conversation stored under a tenant is served only to that tenant; one
-    /// stored under none is served as before (see [`tenant_scope_allows`]).
+    /// Identity the gateway resolved at creation, if any. See [`tenant_scope_allows`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenant: Option<String>,
 }
@@ -125,20 +107,15 @@ impl Conversation {
         }
     }
 
-    /// Whether a caller the gateway resolved `tenant` for may read, write
-    /// into or delete this conversation (see [`tenant_scope_allows`]).
+    /// [`tenant_scope_allows`] governs reads, writes and deletion.
     pub fn is_visible_to(&self, tenant: Option<&str>) -> bool {
         tenant_scope_allows(self.tenant.as_deref(), tenant)
     }
 }
 
-/// The one rule of tenant scope, for responses and conversations alike: a
-/// record stored under a tenant is served only to a caller of that tenant; a
-/// record stored under none is served to every caller, as every record was
-/// before records carried a tenant. A record has no tenant when the gateway
-/// runs without tenant identity, when it resolved none for the request that
-/// stored it (a caller known by its address only, or anonymous), or when it
-/// was stored before this field existed.
+/// Only a matching tenant may access a scoped record. All callers may access records
+/// without a tenant, including those predating the field and those stored with tenant
+/// identity disabled or unresolved (anonymous or address-only callers).
 pub fn tenant_scope_allows(record: Option<&str>, caller: Option<&str>) -> bool {
     match record {
         None => true,
@@ -146,12 +123,9 @@ pub fn tenant_scope_allows(record: Option<&str>, caller: Option<&str>) -> bool {
     }
 }
 
-/// The responses of a chain (oldest first, as [`ResponseStorage::get_response_chain`]
-/// answers it) that a caller of `tenant` may see: the newest records down to
-/// the first one stored under another tenant, where the history ends as it
-/// would at a missing record. Empty when the chain's head itself is not
-/// visible. The cut is made in the list it is handed: the hidden records
-/// leave it and no second list is built.
+/// Given an oldest-first chain from [`ResponseStorage::get_response_chain`], keep the
+/// newest visible suffix in place. A hidden response cuts history like a missing one.
+/// A hidden head leaves the chain empty.
 pub fn visible_chain(
     mut responses: Vec<Arc<StoredResponse>>,
     tenant: Option<&str>,
@@ -164,10 +138,9 @@ pub fn visible_chain(
     responses
 }
 
-/// Result alias for conversation storage operations
 pub type ConversationResult<T> = Result<T, ConversationStorageError>;
 
-/// Error type for conversation storage operations
+/// See [`StorageFailure`] for timeout, outage and hook rejection handling.
 #[derive(Debug, thiserror::Error)]
 pub enum ConversationStorageError {
     #[error("Conversation not found: {0}")]
@@ -176,20 +149,12 @@ pub enum ConversationStorageError {
     #[error("Storage error: {0}")]
     StorageError(String),
 
-    /// The call exceeded the store's bound (`op_timeout_secs`): the store did
-    /// not answer in time.
     #[error("Storage timeout: {0}")]
     Timeout(String),
 
-    /// The store itself is not available: no connection to be had, the
-    /// connection gone, an I/O or protocol failure beneath the call, the
-    /// server shutting down or out of connections. Answered `503
-    /// storage_unavailable`, as a timed-out call is.
     #[error("Storage unavailable: {0}")]
     Unavailable(String),
 
-    /// A storage hook refused the operation on purpose: the endpoint's own
-    /// failure, not an outage.
     #[error("Rejected by the storage hook: {0}")]
     Rejected(String),
 
@@ -197,7 +162,6 @@ pub enum ConversationStorageError {
     SerializationError(#[from] serde_json::Error),
 }
 
-/// Trait describing the CRUD interface for conversation storage backends
 #[async_trait]
 pub trait ConversationStorage: Send + Sync + 'static {
     async fn create_conversation(&self, input: NewConversation)
@@ -216,16 +180,11 @@ pub trait ConversationStorage: Send + Sync + 'static {
 
     async fn delete_conversation(&self, id: &ConversationId) -> ConversationResult<bool>;
 
-    /// How many conversations the store holds, for a store that can tell
-    /// without a query (the in-memory backend); `None` otherwise.
+    /// Return the in-memory count, or `None` if counting would require a query.
     fn stored_record_count(&self) -> Option<usize> {
         None
     }
 }
-
-// ============================================================================
-// PART 2: ConversationItem Storage
-// ============================================================================
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, PartialOrd, Ord)]
 pub struct ConversationItemId(pub String);
@@ -257,18 +216,14 @@ pub struct ConversationItem {
     pub content: Value,
     pub status: Option<String>,
     pub created_at: DateTime<Utc>,
-    /// The tenant the item is scoped to: the identity the gateway resolved
-    /// for the request that created it (a conversation write, a stored
-    /// response), when it resolved one. An item is referenced by id (an
-    /// `item_reference`, an item added under its own id) only by its tenant;
-    /// one stored under none is served as before (see [`tenant_scope_allows`]).
+    /// Identity resolved for the conversation write or stored response, if any.
+    /// See [`tenant_scope_allows`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenant: Option<String>,
 }
 
 impl ConversationItem {
-    /// Whether a caller the gateway resolved `tenant` for may reference or
-    /// adopt this item by its id (see [`tenant_scope_allows`]).
+    /// [`tenant_scope_allows`] governs `item_reference` and adoption by ID.
     pub fn is_visible_to(&self, tenant: Option<&str>) -> bool {
         tenant_scope_allows(self.tenant.as_deref(), tenant)
     }
@@ -301,14 +256,9 @@ pub struct ListParams {
     pub after: Option<String>, // item_id cursor
 }
 
-/// Strictly increasing `added_at` stamps for the items one caller links to a conversation.
-///
-/// Every backend lists a conversation's items by `added_at`, then by item id, so items that
-/// share a stamp come back in id order, which is random. A caller that links several items in
-/// one operation stamps each of them from one sequence: the current time, or one microsecond
-/// past the previous stamp when the clock has not moved at least that far. Stamps are whole
-/// microseconds, the resolution the SQL backends store, so two stamps this sequence tells
-/// apart stay apart in every backend.
+/// Use one sequence per batch of links. Backends sort by `added_at` then item ID, so
+/// random IDs can reorder ties. Use the current time in whole microseconds (SQL precision)
+/// or one microsecond past the previous stamp, whichever is later.
 #[derive(Debug, Default)]
 pub struct AddedAtSequence {
     last: Option<DateTime<Utc>>,
@@ -319,7 +269,6 @@ impl AddedAtSequence {
         Self::default()
     }
 
-    /// The next stamp: later than every stamp this sequence handed out before.
     pub fn next_added_at(&mut self) -> DateTime<Utc> {
         let now = Utc::now().trunc_subsecs(6);
         let next = match self.last {
@@ -341,20 +290,13 @@ pub enum ConversationItemStorageError {
     #[error("Storage error: {0}")]
     StorageError(String),
 
-    /// The call exceeded the store's bound (`op_timeout_secs`): the store did
-    /// not answer in time.
+    /// See [`StorageFailure::timed_out`] and [`StorageFailure::is_unavailable`].
     #[error("Storage timeout: {0}")]
     Timeout(String),
 
-    /// The store itself is not available: no connection to be had, the
-    /// connection gone, an I/O or protocol failure beneath the call, the
-    /// server shutting down or out of connections. Answered `503
-    /// storage_unavailable`, as a timed-out call is.
     #[error("Storage unavailable: {0}")]
     Unavailable(String),
 
-    /// A storage hook refused the operation on purpose: the endpoint's own
-    /// failure, not an outage.
     #[error("Rejected by the storage hook: {0}")]
     Rejected(String),
 
@@ -364,24 +306,16 @@ pub enum ConversationItemStorageError {
 
 #[async_trait]
 pub trait ConversationItemStorage: Send + Sync + 'static {
-    /// Store `item` under its id (`item.id`, or a fresh one made for its
-    /// type) and answer it as stored. An item the store already holds under
-    /// that id is kept as it is and answered, neither replaced nor merged: a
-    /// stored item is written once and has no update path, and a caller that
-    /// creates under an existing id means the stored item (the response
-    /// persist, for a turn whose input echoes an item of an earlier response
-    /// with the id it came with; the Conversations API, for an item added
-    /// under its own id). The same answer on every backend.
+    /// Store the item under `item.id` or a fresh ID for its type and return it as stored.
+    /// Items are write-once. Every backend must return an existing item unchanged on ID
+    /// reuse, including echoed response items. Never merge or replace it.
     async fn create_item(
         &self,
         item: NewConversationItem,
     ) -> ConversationItemResult<ConversationItem>;
 
-    /// Link `item_id` into the conversation at `added_at`. An item the
-    /// conversation already has is moved, neither duplicated nor refused: its
-    /// one link takes the new stamp, so the item lists once, at its new
-    /// position, on every backend (the SQL stores upsert on the
-    /// (conversation, item) key).
+    /// Relinking must move the single link to the new `added_at` position on every backend.
+    /// SQL stores upsert on the conversation and item IDs.
     async fn link_item(
         &self,
         conversation_id: &ConversationId,
@@ -389,10 +323,7 @@ pub trait ConversationItemStorage: Send + Sync + 'static {
         added_at: DateTime<Utc>,
     ) -> ConversationItemResult<()>;
 
-    /// Batch-link multiple items to a conversation in a single operation,
-    /// each link as [`Self::link_item`] (an item the conversation already
-    /// has moves). Default implementation loops over `link_item`; backends
-    /// may override with a more efficient batched approach.
+    /// Backends may batch the default loop but must preserve [`Self::link_item`] semantics.
     async fn link_items(
         &self,
         conversation_id: &ConversationId,
@@ -410,14 +341,10 @@ pub trait ConversationItemStorage: Send + Sync + 'static {
         params: ListParams,
     ) -> ConversationItemResult<Vec<ConversationItem>>;
 
-    /// Lists a page as [`Self::list_items`] does and says whether the list ended behind
-    /// it: `true` only where the store knows that no item follows the last one listed.
-    ///
-    /// This default asks [`Self::list_items`] for one item more than the page and says
-    /// the list ended where the read came back short of that count, which is exact for
-    /// a store that lists every item it holds. A count past the largest signed value is
-    /// asked as it stands: the SQL stores bind it as that value, so one more would bring
-    /// nothing. A store whose read can come back short while items follow overrides it.
+    /// Mark a page complete only when the store knows no item follows. The default treats a
+    /// short read as the end. Override it if [`Self::list_items`] can return a short page
+    /// with more items remaining. The default asks for one extra item only below `isize::MAX`
+    /// because SQL stores saturate oversized limits.
     async fn list_page(
         &self,
         conversation_id: &ConversationId,
@@ -435,13 +362,11 @@ pub trait ConversationItemStorage: Send + Sync + 'static {
         Ok((items, ended))
     }
 
-    /// Get a single item by ID
     async fn get_item(
         &self,
         item_id: &ConversationItemId,
     ) -> ConversationItemResult<Option<ConversationItem>>;
 
-    /// Check if an item is linked to a conversation
     async fn is_item_linked(
         &self,
         conversation_id: &ConversationId,
@@ -455,14 +380,12 @@ pub trait ConversationItemStorage: Send + Sync + 'static {
         item_id: &ConversationItemId,
     ) -> ConversationItemResult<()>;
 
-    /// How many items the store holds, for a store that can tell without a
-    /// query (the in-memory backend); `None` otherwise.
+    /// Count items under the same rule as [`ConversationStorage::stored_record_count`].
     fn stored_record_count(&self) -> Option<usize> {
         None
     }
 }
 
-/// Helper to build id prefix based on item_type
 pub fn make_item_id(item_type: &str) -> ConversationItemId {
     let hex_string = random_hex_id();
 
@@ -473,7 +396,6 @@ pub fn make_item_id(item_type: &str) -> ConversationItemId {
         "mcp_list_tools" => "mcpl",
         "function_call" => "fc",
         other => {
-            // Fallback: first 3 letters of type or "itm"
             let fallback: String = other.chars().take(3).collect();
             if fallback.is_empty() {
                 return ConversationItemId(format!("itm_{hex_string}"));
@@ -484,11 +406,6 @@ pub fn make_item_id(item_type: &str) -> ConversationItemId {
     ConversationItemId(format!("{prefix}_{hex_string}"))
 }
 
-// ============================================================================
-// PART 3: Response Storage
-// ============================================================================
-
-/// Response identifier
 #[derive(Debug, Clone, Hash, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ResponseId(pub String);
 
@@ -522,19 +439,16 @@ impl From<&str> for ResponseId {
     }
 }
 
-/// Stored response data
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredResponse {
     /// Unique response ID
     pub id: ResponseId,
 
-    /// ID of the previous response in the chain (if any)
     pub previous_response_id: Option<ResponseId>,
 
     /// Input items as JSON array
     pub input: Value,
 
-    /// When this response was created
     pub created_at: DateTime<Utc>,
 
     /// Safety identifier for content moderation
@@ -543,7 +457,6 @@ pub struct StoredResponse {
     /// Model used for generation
     pub model: Option<String>,
 
-    /// Conversation id if associated with a conversation
     #[serde(default)]
     pub conversation_id: Option<String>,
 
@@ -551,11 +464,7 @@ pub struct StoredResponse {
     #[serde(default)]
     pub raw_response: Value,
 
-    /// The tenant the response is scoped to: the identity the gateway
-    /// resolved for the request that stored it, when it resolved one. A
-    /// response stored under a tenant is read, continued and deleted only by
-    /// that tenant; one stored under none is served as before (see
-    /// [`tenant_scope_allows`]).
+    /// Identity the gateway resolved for the storing request, if any. See [`tenant_scope_allows`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenant: Option<String>,
 }
@@ -575,22 +484,18 @@ impl StoredResponse {
         }
     }
 
-    /// Whether a caller the gateway resolved `tenant` for may read, continue
-    /// or delete this response (see [`tenant_scope_allows`]).
+    /// [`tenant_scope_allows`] governs reads, continuations and deletion.
     pub fn is_visible_to(&self, tenant: Option<&str>) -> bool {
         tenant_scope_allows(self.tenant.as_deref(), tenant)
     }
 }
 
-/// The statuses a response does not leave any more: a record in one of them
-/// is closed, and [`ResponseStorage::store_response_if_open`] refuses to
-/// rewrite it. The one list behind the gateway's notion of a closed record
-/// and the stores' conditional writes.
+/// The gateway and conditional writes must agree on which statuses close a response.
+/// [`ResponseStorage::store_response_if_open`] must leave these records unchanged.
 pub const TERMINAL_RESPONSE_STATUSES: [&str; 4] =
     ["completed", "incomplete", "failed", "cancelled"];
 
-/// `values` as a quoted, comma-separated SQL list (`'a', 'b'`), for the
-/// stores' `IN (...)` predicates over the status lists above.
+/// For SQL `IN` predicates over fixed status lists.
 pub(crate) fn sql_string_list(values: &[&str]) -> String {
     values
         .iter()
@@ -600,8 +505,6 @@ pub(crate) fn sql_string_list(values: &[&str]) -> String {
 }
 
 impl StoredResponse {
-    /// Whether the stored object's status is one a response does not leave
-    /// any more.
     pub fn is_closed(&self) -> bool {
         self.raw_response["status"]
             .as_str()
@@ -612,26 +515,23 @@ impl StoredResponse {
 /// What [`ResponseStorage::store_response_if_open`] found under the id.
 #[derive(Debug, Clone)]
 pub enum ConditionalStore {
-    /// The record was open (or carried no status) and now reads as the
-    /// response given.
+    /// An open record (including one without status) accepted the write. See
+    /// [`ResponseStorage::update_response_object_if_open`] for skipped objects.
     Stored,
-    /// The record had reached a terminal status and stays as it is: this is
-    /// it.
+    /// The write left a closed record unchanged. Carries the record read back.
     Closed(Box<StoredResponse>),
     /// Nothing is stored under the id; nothing was written.
     Missing,
 }
 
-/// The refusal of a write of a response whose id holds a record of another
-/// tenant: that record stays as it is. The text names no tenant.
+/// Refuse cross-tenant replacement without naming either tenant.
 pub(crate) fn id_held_by_another_record() -> ResponseStorageError {
     ResponseStorageError::StorageError("the response id is held by another record".to_string())
 }
 
-/// What a conditional write that moved nothing answers, from the record read
-/// back: `Missing` without one; the refusal of [`id_held_by_another_record`]
-/// for an open record of another tenant where the write checked the tenant
-/// (`writer` is the tenant of the write); `Closed` with it otherwise.
+/// After a conditional write changes nothing, `writer` distinguishes an unchecked write
+/// from a checked one, including `Some(None)` for an unscoped writer. Only a checked
+/// mismatch on an open record returns [`id_held_by_another_record`].
 pub(crate) fn unmoved_store_outcome(
     current: Option<StoredResponse>,
     writer: Option<Option<&str>>,
@@ -648,16 +548,13 @@ pub(crate) fn unmoved_store_outcome(
     }
 }
 
-/// Response chain - a sequence of related responses. The records are shared
-/// (`Arc`): a backend that holds them in memory hands out the ones it holds,
-/// and a caller that rebuilds a conversation from a chain reads them in place
-/// rather than taking a copy of every record, with its items, on every turn.
+/// Sharing in-memory records lets callers rebuild history without copying each response
+/// and its items on every turn.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResponseChain {
     /// The responses in chronological order
     pub responses: Vec<Arc<StoredResponse>>,
 
-    /// Metadata about the chain
     pub metadata: HashMap<String, Value>,
 }
 
@@ -675,18 +572,16 @@ impl ResponseChain {
         }
     }
 
-    /// Add a response to the chain
     pub fn add_response(&mut self, response: StoredResponse) {
         self.responses.push(Arc::new(response));
     }
 
-    /// Add a response the backend holds shared, without copying it.
     pub fn add_shared(&mut self, response: Arc<StoredResponse>) {
         self.responses.push(response);
     }
 }
 
-/// Error type for response storage operations
+/// See [`StorageFailure`] for timeout, outage and hook rejection handling.
 #[derive(Debug, thiserror::Error)]
 pub enum ResponseStorageError {
     #[error("Response not found: {0}")]
@@ -698,20 +593,12 @@ pub enum ResponseStorageError {
     #[error("Storage error: {0}")]
     StorageError(String),
 
-    /// The call exceeded the store's bound (`op_timeout_secs`): the store did
-    /// not answer in time.
     #[error("Storage timeout: {0}")]
     Timeout(String),
 
-    /// The store itself is not available: no connection to be had, the
-    /// connection gone, an I/O or protocol failure beneath the call, the
-    /// server shutting down or out of connections. Answered `503
-    /// storage_unavailable`, as a timed-out call is.
     #[error("Storage unavailable: {0}")]
     Unavailable(String),
 
-    /// A storage hook refused the operation on purpose: the endpoint's own
-    /// failure, not an outage.
     #[error("Rejected by the storage hook: {0}")]
     Rejected(String),
 
@@ -721,20 +608,14 @@ pub enum ResponseStorageError {
 
 pub type ResponseResult<T> = Result<T, ResponseStorageError>;
 
-/// What a caller can tell about a failed store call without reading the
-/// backend's text.
+/// Classify backend failures at the source (see [`Failure`]) without parsing error text.
 pub trait StorageFailure {
-    /// The call exceeded the store's bound (`op_timeout_secs`): the store is
-    /// not answering for now.
+    /// The call exceeded `op_timeout_secs`.
     fn timed_out(&self) -> bool;
-    /// Whether the store itself is not available: not answering within its
-    /// bound, no connection to be had, the connection gone or failing beneath
-    /// the call, the server shutting down or refusing connections. The API
-    /// reports that as a 503 the client may retry; anything the store decided
-    /// or anything about the record (a constraint it refused, a hook's
-    /// rejection, a record not found or undecodable, an invalid chain) keeps
-    /// the endpoint's own answer. The backends classify at the source (see
-    /// [`Failure`]).
+    /// Timeouts and outages map to a retryable `503 storage_unavailable`. Outages include
+    /// lost or unavailable connections, I/O or protocol failures, shutdown and connection
+    /// exhaustion. Operation and record errors keep the endpoint's own answer, including
+    /// constraint violations, hook refusals, missing or undecodable records and invalid chains.
     fn is_unavailable(&self) -> bool;
 }
 
@@ -750,7 +631,6 @@ macro_rules! storage_failure_impl {
         }
 
         impl $error {
-            /// The error for a classified backend failure.
             pub fn from_failure(failure: Failure) -> Self {
                 match failure {
                     Failure::Unavailable(text) => Self::Unavailable(text),
@@ -758,17 +638,14 @@ macro_rules! storage_failure_impl {
                 }
             }
 
-            /// The error for a failure to take a connection from the pool.
             pub fn pool_unavailable(error: &dyn std::error::Error) -> Self {
                 Self::from_failure(Failure::pool(error))
             }
 
-            /// The error for a Redis failure, classified.
             pub fn from_redis(error: redis::RedisError) -> Self {
                 Self::from_failure(Failure::redis(&error))
             }
 
-            /// The error for a Postgres failure, classified.
             pub fn from_pg(error: tokio_postgres::Error) -> Self {
                 Self::from_failure(Failure::postgres(&error))
             }
@@ -779,20 +656,15 @@ storage_failure_impl!(ResponseStorageError);
 storage_failure_impl!(ConversationStorageError);
 storage_failure_impl!(ConversationItemStorageError);
 
-/// A backend failure, classified where it happened.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Failure {
-    /// The store is not available.
     Unavailable(String),
     /// The store answered with a failure of the operation.
     Storage(String),
 }
 
 impl Failure {
-    /// The failure of taking a connection from the pool: the store is not
-    /// available, whatever the pool's reason (no connection, a timeout); the
-    /// cause chain stays in the text (`error connecting to server: Connection
-    /// refused`, not the kind alone).
+    /// Any pool checkout failure counts as unavailable. Keep the cause chain.
     pub fn pool(error: &dyn std::error::Error) -> Self {
         Self::Unavailable(format!(
             "no connection from the pool: {}",
@@ -800,10 +672,9 @@ impl Failure {
         ))
     }
 
-    /// A Redis error: the connection and I/O kinds (refused, dropped, timed
-    /// out, the cluster unreachable, a protocol failure the client cannot
-    /// recover from) are the store being unavailable; the rest (a wrong
-    /// type, a refused command) are the store's answer.
+    /// Redis connection refusals, dropped connections, I/O, timeout, cluster and unrecoverable
+    /// errors indicate unavailability. Other errors, such as a wrong type or refused command,
+    /// are store answers.
     pub fn redis(error: &redis::RedisError) -> Self {
         let text = error.to_string();
         if error.is_connection_refusal()
@@ -819,14 +690,9 @@ impl Failure {
         }
     }
 
-    /// A Postgres error: one without a server answer (the connection closed,
-    /// a timeout, an I/O or protocol failure) is the store being unavailable,
-    /// and so is a server answer that says the server is not serving: a
-    /// connection exception (class 08), insufficient resources such as too
-    /// many connections (class 53), an operator intervention such as a
-    /// shutdown or `cannot_connect_now` (57P..), or a write that reached a
-    /// read-only standby after a failover (`25006`). Any other server answer
-    /// (a constraint, a refused statement) is the store's own.
+    /// Treat missing server answers, connection exceptions (08), resource shortages (53),
+    /// operator interventions (57P) and read-only transactions (25006, e.g. after failover)
+    /// as unavailable. Other server answers are operation failures.
     pub fn postgres(error: &tokio_postgres::Error) -> Self {
         let text = describe_error(error);
         let Some(db) = error.as_db_error() else {
@@ -849,35 +715,22 @@ impl Failure {
 #[path = "../tests/unit/core/failure_tests.rs"]
 mod failure_tests;
 
-/// The most records a walk of a response chain keeps where its caller names
-/// no depth: the newest ones, as many as this.
+/// Keep the newest records up to this limit on bounded walks without an explicit depth.
 pub(crate) const CHAIN_DEPTH_LIMIT: usize = 100;
 
-/// Trait for response storage
 #[async_trait]
 pub trait ResponseStorage: Send + Sync {
-    /// Store a response under its id.
-    ///
-    /// A record already stored under the same id is replaced: a background
-    /// response is written as `queued` before its work starts and again with
-    /// its terminal object when the work ends, under the one id its client
-    /// polls. A record of another tenant under the id (no tenant counts as
-    /// one of its own) is not replaced: the write answers
-    /// [`ResponseStorageError::StorageError`] and that record stays.
+    /// Store by ID so clients can poll a background response from `queued` through its terminal
+    /// object. Replace a record only for the same tenant where the schema stores tenant identity.
+    /// An absent tenant matches only another absent tenant. A mismatch leaves the record intact
+    /// and returns [`ResponseStorageError::StorageError`].
     async fn store_response(&self, response: StoredResponse) -> ResponseResult<ResponseId>;
 
-    /// Store `response` under its id unless the record stored there has
-    /// reached a terminal status ([`TERMINAL_RESPONSE_STATUSES`]) or is
-    /// missing: the write of a background response's status transition
-    /// (`in_progress`, `cancelled`, `failed`, the terminal
-    /// object) is one conditional write, so a record closed on one gateway
-    /// is never rewritten by another whatever the timing. An open record of
-    /// another tenant is refused with [`ResponseStorageError::StorageError`]
-    /// and that record stays.
-    ///
-    /// The default reads then writes, two round trips with a window between
-    /// them; every backend of this crate overrides it with one atomic
-    /// operation (a check under the lock, a conditional `UPDATE`, a script).
+    /// Replace only an existing open record, subject to [`Self::store_response`]'s tenant check.
+    /// A missing status counts as open. Leave missing and [terminal](TERMINAL_RESPONSE_STATUSES)
+    /// records unchanged. The default read and write are two round trips with a race window.
+    /// The memory and remote stores check and write atomically so concurrent gateways cannot
+    /// overwrite a terminal status through this method.
     async fn store_response_if_open(
         &self,
         response: StoredResponse,
@@ -892,17 +745,11 @@ pub trait ResponseStorage: Send + Sync {
         }
     }
 
-    /// Moves the stored object of the record under `id` to `raw_response`
-    /// unless the record has reached a terminal status or is missing: the
-    /// write of a status transition (`in_progress`, `cancelled`, `failed`),
-    /// which changes the object alone. The columns written when the record
-    /// was created (the request's context, a hook's extra columns) are left
-    /// as they are: a transition written under no request context must not
-    /// reset them.
-    ///
-    /// The default reads the record and writes it whole through
-    /// [`Self::store_response_if_open`]; every backend of this crate
-    /// overrides it with one conditional write of the object's column.
+    /// Change only an open record's `raw_response` for transitions such as `in_progress`,
+    /// `cancelled` or `failed`. Preserve request context and hook columns even outside a request.
+    /// The default resubmits the whole record via [`Self::store_response_if_open`]. Memory and
+    /// remote stores use one conditional write. When the schema skips `raw_response`, remote
+    /// stores can report `Stored` without writing.
     async fn update_response_object_if_open(
         &self,
         id: &ResponseId,
@@ -918,25 +765,17 @@ pub trait ResponseStorage: Send + Sync {
         }
     }
 
-    /// Get a response by ID
     async fn get_response(
         &self,
         response_id: &ResponseId,
     ) -> ResponseResult<Option<StoredResponse>>;
 
-    /// Delete a response
     async fn delete_response(&self, response_id: &ResponseId) -> ResponseResult<()>;
 
-    /// Get the chain of responses leading to a given response.
-    ///
-    /// Walks `previous_response_id` links from the given response backwards,
-    /// collecting up to `max_depth` responses (or unlimited if `None`).
-    /// Returns responses in chronological order (oldest first).
-    ///
-    /// The default implementation calls `self.get_response()` in a loop with
-    /// cycle detection to prevent infinite loops from self-referencing chains.
-    /// Backends that can walk the chain more efficiently (e.g. with a single
-    /// lock or a recursive SQL query) should override this.
+    /// Follow `previous_response_id` back up to `max_depth` records and return oldest first.
+    /// With `None`, the default has no depth limit and memory uses `CHAIN_DEPTH_LIMIT`.
+    /// The default calls [`Self::get_response`] and detects cycles. Override it and
+    /// [`Self::get_response_chain_for`] together for a faster walk.
     async fn get_response_chain(
         &self,
         response_id: &ResponseId,
@@ -953,7 +792,6 @@ pub trait ResponseStorage: Send + Sync {
                 }
             }
 
-            // Cycle detection: error if we've already visited this ID.
             if !seen.insert(lookup_id.clone()) {
                 return Err(ResponseStorageError::InvalidChain(format!(
                     "cycle detected at response {}",
@@ -975,15 +813,10 @@ pub trait ResponseStorage: Send + Sync {
         Ok(chain)
     }
 
-    /// The part of [`Self::get_response_chain`] a caller of `tenant` may see:
-    /// the newest records down to the first it may not see (this walk reads
-    /// that one and stops), and no more of them than `CHAIN_DEPTH_LIMIT`, the
-    /// depth the in-memory store walks to; none for a hidden, missing or
-    /// unstored id.
-    ///
-    /// The Responses loaders read history through this method, not through
-    /// [`Self::get_response_chain`]: a backend that overrides that one with a
-    /// faster walk overrides this one too, as the in-memory store does.
+    /// Responses loaders use this tenant-aware walk. Return the newest visible suffix,
+    /// oldest first, up to `CHAIN_DEPTH_LIMIT` records. A hidden, missing or
+    /// [unstored](is_unstored) head yields no history. The default stops after reading
+    /// the first hidden record.
     async fn get_response_chain_for(
         &self,
         response_id: &ResponseId,
@@ -1018,11 +851,8 @@ pub trait ResponseStorage: Send + Sync {
         Ok(chain)
     }
 
-    /// Find the stored response whose `raw_response.output` carries an item
-    /// with the given id (the lookup behind `item_reference` input items).
-    ///
-    /// The default answers `None`: a backend without an index over output
-    /// items reports the item as unknown rather than scanning a table.
+    /// Resolve `item_reference` by ID in `raw_response.output`. Without an index, the
+    /// default returns `None` to avoid a table scan.
     async fn find_response_by_output_item(
         &self,
         item_id: &str,
@@ -1040,19 +870,16 @@ pub trait ResponseStorage: Send + Sync {
         limit: Option<usize>,
     ) -> ResponseResult<Vec<StoredResponse>>;
 
-    /// Delete the responses for a safety identifier that a caller of `tenant`
-    /// may see; answers how many went.
+    /// Delete visible responses for the safety identifier and return the count removed.
     async fn delete_identifier_responses(
         &self,
         identifier: &str,
         tenant: Option<&str>,
     ) -> ResponseResult<usize>;
 
-    /// Ask the store to drop the response under `response_id` on its own
-    /// once `after` has passed, where the store can keep such a deadline (a
-    /// key with a time to live). The default keeps none: the gateway's own
-    /// timer deletes the record while it runs, and a store without deadlines
-    /// answers through [`Self::delete_unstored_older_than`].
+    /// Request expiry after `after` where the store supports deadlines. The default sets none.
+    /// The gateway timer handles deletion while running. Stores without deadlines rely on
+    /// [`Self::delete_unstored_older_than`].
     async fn expire_response(
         &self,
         response_id: &ResponseId,
@@ -1062,34 +889,28 @@ pub trait ResponseStorage: Send + Sync {
         Ok(())
     }
 
-    /// Delete the records whose object says `store: false` and that reached a
-    /// terminal status before `cutoff` (see `unstored_terminal_before`):
-    /// what a gateway that stopped inside such a record's polling window, or
-    /// died, left behind in a store that outlives it. The default deletes
-    /// nothing: a store without a query over the stored object answers 0.
+    /// Remove terminal `store: false` records that ended before `cutoff` (see
+    /// `unstored_terminal_before`). This covers gateways that stopped during polling.
+    /// Without an object query, the default deletes nothing and returns zero.
     async fn delete_unstored_older_than(&self, cutoff: DateTime<Utc>) -> ResponseResult<usize> {
         let _ = cutoff;
         Ok(0)
     }
 
-    /// How many responses the store holds, for a store that can tell without
-    /// a query (the in-memory backend); `None` otherwise.
+    /// Count responses under the same rule as [`ConversationStorage::stored_record_count`].
     fn stored_record_count(&self) -> Option<usize> {
         None
     }
 }
 
-/// Whether `response` is the record of a response its client asked not to
-/// store (`store: false` in its object): a background run's record, kept for
-/// its polling window only. Such a record is no previous response and its
-/// items are no stored items, as the public API answers for an unstored id.
+/// A background response with `store: false` survives only for polling. The API cannot
+/// use it as a previous response or treat its items as stored.
 pub fn is_unstored(response: &StoredResponse) -> bool {
     response.raw_response.get("store").and_then(Value::as_bool) == Some(false)
 }
 
-/// Whether `response` is [unstored](is_unstored) and reached a terminal
-/// status ([`TERMINAL_RESPONSE_STATUSES`]) before `cutoff`: at its object's
-/// `completed_at` when it carries one, at the record's creation otherwise.
+/// For a closed [unstored](is_unstored) response, compare `completed_at` to `cutoff`
+/// in seconds, falling back to creation time if no integer timestamp is available.
 pub fn unstored_terminal_before(response: &StoredResponse, cutoff: DateTime<Utc>) -> bool {
     let raw = &response.raw_response;
     if !is_unstored(response) {

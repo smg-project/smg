@@ -1,0 +1,19 @@
+# Requests in band 100 use the profile interactive; every other request
+# uses rest. The stock priority table reads `x-smg-priority`: system 200,
+# interactive 100, default 0, bulk -100. A request that names none is in
+# the default band, 0.
+apiVersion: smg.policy/v1
+tenants:
+  # Every caller may ask up to band 200: the cap is otherwise the default
+  # band, 0, and would cut system and interactive to it.
+  "*": { max_priority: 200 }
+profiles:
+  interactive:
+    pick: round-robin
+  rest:
+    pick: round-robin
+bindings:
+  - match: { model: "*", priority: { min: 100, max: 100 } }
+    profile: interactive
+  - match: { model: "*" }
+    profile: rest

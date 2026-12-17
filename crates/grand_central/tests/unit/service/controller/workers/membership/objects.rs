@@ -1,22 +1,11 @@
-//! The cases of the worker objects behind a call: a decision behind an
-//! acknowledged call reads the fleet the call left, a call builds a row's
-//! object at its write, its status behind it, and the holder pairs two
-//! registered rows by the worker crate's reading of their runtime names.
-//! The holder counts the rows outside a list of engine families by the
-//! same reading.
+//! Rows retain the registered spelling. Pairing and engine family counts use the worker
+//! crate's interpretation of the runtime name, just as object construction does.
 
 use super::*;
 use crate::worker_host::{Members, Objects};
 
-/// The replica's worker objects hold a call's write when the call
-/// answers. No task follows the store here, and a decision follows
-/// nothing: each is the in-process front's over the list the holder
-/// lends as the door's last call left it. A worker registered through
-/// the door is named by a decision behind the call. One whose
-/// deregistration was acknowledged is named by none behind it, and
-/// neither is one whose drain was acknowledged: a drain is written on
-/// the worker object first. The replica's own writer shares the door's
-/// turn: a worker it drains is named by none behind its answer.
+/// No task follows the store here. Both writers share the door's turn and apply drains
+/// to the object first, so decisions can use the holder's list as soon as the call returns.
 #[tokio::test]
 async fn a_decision_behind_an_acknowledged_call_reads_the_fleet_the_call_left() {
     use std::collections::BTreeSet;
@@ -31,7 +20,6 @@ async fn a_decision_behind_an_acknowledged_call_reads_the_fleet_the_call_left() 
     store
         .apply(preset("round_robin", 1))
         .expect("above the unbound start");
-    // The workers twelve decisions name, with no follow of the case's.
     let named = || -> BTreeSet<WorkerId> {
         (1..=12)
             .filter_map(|seed| lent_pick(&store, &objects, frame(seed, u64::from(seed))))
@@ -58,15 +46,10 @@ async fn a_decision_behind_an_acknowledged_call_reads_the_fleet_the_call_left() 
         door.deregister(&operator(), under(TERM), &request)
             .expect("the door acknowledges");
     };
-    // An acknowledged deregistration: no decision behind it names the
-    // worker.
     leave(ids[0], false);
     assert_eq!(named(), BTreeSet::from([ids[1], ids[2]]));
-    // And an acknowledged drain.
     leave(ids[1], true);
     assert_eq!(named(), BTreeSet::from([ids[2]]));
-    // The last worker is drained through the replica's own writer,
-    // over the same door: no decision behind its answer names a worker.
     let hosted = ReplicaMembershipWriter::new(Arc::clone(&door), operator(), under(TERM));
     let last = door.objects.read_row(ids[2]).expect("the row stands");
     let by = Remover::Registrant(&last.maker);
@@ -77,14 +60,8 @@ async fn a_decision_behind_an_acknowledged_call_reads_the_fleet_the_call_left() 
     assert_eq!(named(), BTreeSet::new());
 }
 
-/// A call's write of a row builds the row's worker object where it is
-/// written, and what the table still leads reaches the object behind
-/// the write: the registry tells a registration, then the status the
-/// connect signal moved, as the log tells the two. So it is for a call
-/// of one row, for each rank of a wide call, and for a row the
-/// replica's own writer lays. A door that wrote the table alone would
-/// build each object behind its connect signal, ready from the start,
-/// and the registry would tell no status.
+/// The registry must match log order for each rank. Building the object after the signal
+/// would make it ready at registration and hide the status change.
 #[test]
 fn a_call_builds_a_rows_object_at_its_write_and_its_status_follows() {
     use smg_worker::registry::event::WorkerEvent;
@@ -96,7 +73,6 @@ fn a_call_builds_a_rows_object_at_its_write_and_its_status_follows() {
     let objects = holder(&store);
     let mut events = objects.registry().subscribe_events();
     let door = Arc::new(MembershipCalls::based(store, log, 0, objects));
-    // What the registry told since the last read, in its order.
     let mut told = move || -> Vec<&'static str> {
         let mut told = Vec::new();
         while let Ok(event) = events.try_recv() {
@@ -118,8 +94,7 @@ fn a_call_builds_a_rows_object_at_its_write_and_its_status_follows() {
     };
     door.register(&operator(), under(TERM), &ask(ranks, Mode::Add))
         .expect("two ranks");
-    // A rank's connect signal is written behind its own row: the first
-    // rank's status reaches its object ahead of the second rank's write.
+    // Each rank's signal precedes the next rank's registration.
     assert_eq!(told(), ["registered", "status", "registered", "status"]);
     let hosted = ReplicaMembershipWriter::new(Arc::clone(&door), operator(), under(TERM));
     let own = "grpc://own:8000";
@@ -139,10 +114,6 @@ fn a_call_builds_a_rows_object_at_its_write_and_its_status_follows() {
     assert_eq!(told(), ["registered", "status"]);
 }
 
-/// A registration states its runtime's name as its host writes it, and
-/// the row keeps that spelling. The replica's holder hands the pair rule
-/// the worker crate's reading of the name, so a prefill and a decode whose
-/// registrations spell one runtime two ways pair.
 #[test]
 fn two_registrations_that_spell_one_runtime_two_ways_pair() {
     use smg_worker::worker::RuntimeType;
@@ -187,7 +158,6 @@ fn two_registrations_that_spell_one_runtime_two_ways_pair() {
     }
 }
 
-/// The generation `number`, whose list of engine families holds `listed`.
 fn listing(number: u64, listed: &[&str]) -> crate::document::AppliedSpec {
     use crate::document::{AppliedSpec, PolicySpec};
 
@@ -197,8 +167,6 @@ fn listing(number: u64, listed: &[&str]) -> crate::document::AppliedSpec {
     AppliedSpec::validate(&document).expect("the document validates")
 }
 
-/// The door of [`door`] with the holder it decides over: the rows a
-/// scrape counts.
 fn held_door() -> (Arc<MemoryStore>, MembershipCalls, Arc<Objects<Members>>) {
     let (store, log, _) = journaled_from(&LeasePlace::Process, 0);
     MemoryStore::set_term(store.as_ref(), TERM);
@@ -207,15 +175,11 @@ fn held_door() -> (Arc<MemoryStore>, MembershipCalls, Arc<Objects<Members>>) {
     (store, door, objects)
 }
 
-/// What a scrape counts: the holder's rows outside the standing
-/// generation's list of engine families, then outside its list of zones.
+/// Counts outside the current generation's lists, engine families first and zones second.
 fn outside(store: &MemoryStore, objects: &Objects<Members>) -> [u32; 2] {
     store.deciding(|world| objects.outside(world.spec().lists()))
 }
 
-/// How many of the rows that register `names` as their runtimes stand
-/// outside a generation's list of engine families that holds `listed`, as
-/// the door's holder counts them. Each row keeps its name as written.
 fn outside_engines(listed: &[&str], names: &[&str]) -> u32 {
     let (store, door, objects) = held_door();
     store
@@ -238,14 +202,8 @@ fn outside_engines(listed: &[&str], names: &[&str]) -> u32 {
     outside(&store, &objects)[0]
 }
 
-/// A measurement for the Numbers table, not a check: what a scrape's walk
-/// of the holder's rows costs ([`outside`]), in release under Callgrind, by
-/// the difference of two runs that differ in their walks alone. The run is
-/// named in the environment, `OUTSIDE_WALK=<rows>:<walks>`, and with none
-/// nothing is walked. `OUTSIDE_HOLD=<rows>:<walks>` runs the part of each
-/// walk that the holder's read lock is held for, alone
-/// ([`Objects::every_remainder`]). The rows stand under a list that names
-/// one engine family, every second row outside it.
+/// In release, subtract Callgrind totals varying only walks in `OUTSIDE_WALK=<rows>:<walks>`.
+/// Use `OUTSIDE_HOLD` with the same format to isolate the part under the holder's read lock.
 #[test]
 #[ignore = "a measurement for the Numbers table, run by name"]
 fn measure_a_scrapes_walk() {
@@ -288,10 +246,6 @@ fn measure_a_scrapes_walk() {
     assert_eq!(read, rows / 2 * walks);
 }
 
-/// The holder counts the rows outside a list of engine families by the
-/// worker crate's reading of a row's runtime name, the reading its
-/// objects are built by. Two registrations that
-/// spell a listed runtime two ways both stand inside the list.
 #[test]
 fn two_registrations_that_spell_a_listed_runtime_two_ways_stand_inside_its_list() {
     use smg_worker::worker::RuntimeType;
@@ -300,19 +254,11 @@ fn two_registrations_that_spell_a_listed_runtime_two_ways_stand_inside_its_list(
     let spelled = name.to_uppercase();
     let spelled = spelled.as_str();
     assert_eq!(outside_engines(&[name], &[spelled, name]), 0);
-    // A runtime the list does not hold is outside it in either spelling.
     assert_eq!(outside_engines(&["another"], &[spelled, name]), 2);
 }
 
-/// What the same count reads of the other names. A list's entry in another
-/// spelling than the worker crate's names no member. Where the list holds
-/// no entry in that crate's own spelling, every row of the runtime is
-/// outside it, the row that writes the entry to the letter too. A list
-/// that holds both spellings holds the runtime, and neither row is
-/// counted. The worker crate's word for no runtime states none, so a row
-/// that writes it is outside no list. A name the worker crate does not
-/// know is compared as written: inside where the list holds it to the
-/// letter, and outside in another spelling.
+/// A nonempty family list must name known runtimes canonically. Unknown names match literally.
+/// The worker crate's value for no runtime never counts as outside.
 #[test]
 fn the_count_outside_a_list_reads_every_other_name_as_the_holder_does() {
     use smg_worker::worker::RuntimeType;
@@ -329,9 +275,7 @@ fn the_count_outside_a_list_reads_every_other_name_as_the_holder_does() {
     assert_eq!(outside_engines(&["made-up"], &["MADE-UP"]), 1);
 }
 
-/// The count is made where it is read, of the rows and the lists that
-/// stand: the reading holds under the next generation's lists, and for a
-/// row that a registration wrote again in place.
+/// Each scrape uses the current rows and lists, including in-place updates.
 #[test]
 fn a_later_list_and_a_row_written_again_are_counted_by_the_same_reading() {
     use smg_worker::worker::RuntimeType;
@@ -360,14 +304,10 @@ fn a_later_list_and_a_row_written_again_are_counted_by_the_same_reading() {
         .expect("above the unbound start");
     let first = register(&[], Mode::Add);
     assert_eq!(outside(&store, &objects)[0], 1);
-    // The next generation lists the runtime as the worker crate names it:
-    // the standing row is inside its list.
     store
         .apply(listing(2, &[name]))
         .expect("the next generation");
     assert_eq!(outside(&store, &objects)[0], 0);
-    // A registration that states a label more writes the row again in
-    // place: the row's name reads as before.
     let again = register(&[("tier", "a")], Mode::Upsert);
     assert_eq!(again.id, first.id);
     assert_eq!(again.facts.engine_kind, spelled);
@@ -375,8 +315,6 @@ fn a_later_list_and_a_row_written_again_are_counted_by_the_same_reading() {
     assert_eq!(outside(&store, &objects)[0], 0);
 }
 
-/// The generation `number`, whose lists hold the engine families
-/// `engines`, the zones `zones` and the label selectors `labels`.
 fn viewing(
     number: u64,
     engines: &[&str],
@@ -395,12 +333,7 @@ fn viewing(
     AppliedSpec::validate(&document).expect("the document validates")
 }
 
-/// The count a scrape renders reads as the store's own count did, over one
-/// script of writes and applied generations. Lists of label selectors
-/// alone leave no row outside them. A list of families counts the standing
-/// rows at its apply and the row that joins behind it, and a list of zones
-/// counts by zone. A row written again under a listed family and zone
-/// stands inside both, and a row that left is counted no more.
+/// Label selectors alone leave no rows outside. Family and zone counts are independent.
 #[test]
 fn the_count_outside_the_lists_follows_each_write_and_each_generation() {
     let (store, _door, objects) = held_door();
@@ -425,31 +358,20 @@ fn the_count_outside_the_lists_follows_each_write_and_each_generation() {
         written.expect("the store takes the write");
         outside(&store, &objects)
     };
-    // The selectors alone: no row is outside them, at an apply or a join.
     assert_eq!(apply(1, &[], &[], &["tier"]), [0, 0]);
     assert_eq!(write("http://a:8000", "beta", "west"), [0, 0]);
     assert_eq!(write("http://b:8000", "beta", "west"), [0, 0]);
-    // A list of families counts both rows at its apply, and the row that
-    // joins behind it.
     assert_eq!(apply(2, &["alpha"], &[], &[]), [2, 0]);
     assert_eq!(write("http://c:8000", "beta", "west"), [3, 0]);
-    // A list that takes the family in leaves none outside, and one that
-    // names another leaves the three.
     assert_eq!(apply(3, &["alpha", "beta"], &[], &[]), [0, 0]);
     assert_eq!(apply(4, &["gamma"], &[], &[]), [3, 0]);
-    // The selectors alone again.
     assert_eq!(apply(5, &[], &[], &["tier"]), [0, 0]);
     assert_eq!(write("http://d:8000", "beta", "west"), [0, 0]);
-    // A list of zones counts the four at its apply and the fifth at its
-    // join.
     assert_eq!(apply(6, &[], &["east"], &[]), [0, 4]);
     assert_eq!(write("http://e:8000", "beta", "west"), [0, 5]);
-    // Under both lists a row written again under a listed family and zone
-    // stands inside both, and outside both again under the names it had.
     assert_eq!(apply(7, &["alpha"], &["east"], &[]), [5, 5]);
     assert_eq!(write("http://a:8000", "alpha", "east"), [4, 4]);
     assert_eq!(write("http://a:8000", "beta", "west"), [5, 5]);
-    // A row that left is counted no more.
     let left = objects.read_row_under("http://e:8000").expect("the row");
     let removed = objects.remove(&store, left.id, left.revision);
     assert!(removed.is_some(), "the row leaves");

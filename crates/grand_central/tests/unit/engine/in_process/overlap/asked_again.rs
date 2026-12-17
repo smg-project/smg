@@ -1,12 +1,6 @@
-//! A decision that may be asked again ([`Again`]). The lookup tells it
-//! that its naming fills the cap and asks no test ahead of it. The
-//! decision's own draw asks the pass's filters about the holders named,
-//! and where they keep none it makes no decision: the lookup reads past
-//! the naming and asks once more, and says so. A naming under its cap
-//! says nothing. The cases hold both roads to one naming, a decision
-//! asked once behind the test and one asked again. They hold what the
-//! second saves too: a naming whose holder passes is decided once behind no
-//! test, and a holder its draw refused is not asked a second time.
+//! When a lookup defers its test to the draw, `Cap::Filled` signals that refused holders
+//! may hide a match. A retry must give the same final rows as testing before the decision,
+//! without retesting holders the draw already refused.
 
 use std::cell::RefCell;
 
@@ -15,33 +9,20 @@ use super::{
     *,
 };
 
-/// The word of a decision that may be asked again.
 enum Twice {}
 
 impl Again for Twice {
     const ASKS: bool = true;
 }
 
-/// What a decision that may be asked again was asked: the rows of each ask
-/// with the word of the cap said beside them, and the holders' rows each
-/// ask of the pass's test was handed.
+/// Rows and cap for each decision call, then the rows passed to each lookup test.
 type Asked = (Vec<(Named, Cap)>, Vec<Vec<u32>>);
 
 impl Bed {
-    /// What a request is named for a decision that may be asked again,
-    /// under a pass that refuses the rows of `refused` and keeps every
-    /// other. `key` is its entry in the token tree, where its host names
-    /// one.
-    ///
-    /// The decision answers as the engine's does. Handed a naming that is
-    /// said to fill its cap, a draw (`drawn`) makes none where its
-    /// filters refuse each holder named, and says that they were asked. A
-    /// road that asks no filter makes none either, and says nothing of a
-    /// filter. Every other ask is decided, by a shed.
-    ///
-    /// Each ask holds the lookup's word beside the facts to the naming's
-    /// own: it is said beside a naming that says its cap, and beside no
-    /// other. A caller hands the plain decision by that word alone.
+    /// `key` is the host's optional token tree entry. On `Cap::Filled`, retry if the draw
+    /// rejects every holder or no filter ran. Only the former reports running the filters.
+    /// A shed stands for a completed decision. The caller relies on the separate cap flag
+    /// alone, so it must agree with the naming.
     pub(super) fn asked_again(
         &self,
         facts: &RequestFacts<'_>,
@@ -96,18 +77,11 @@ impl Bed {
     }
 }
 
-/// [`refused_bed`] over a list of sixteen workers, the least that the
-/// profile draws from: the table of such a list leaves a full naming's
-/// test to the draw of a decision that may be asked again.
+/// Sixteen is the smallest list this profile draws from.
 fn drawn_bed(sample: u32, held: &[(usize, usize)]) -> (Bed, PromptHashes) {
     refused_bed_of(16, sample, held)
 }
 
-/// A naming one of whose holders passes is decided once, behind no test of
-/// the lookup's: the draw's own filters keep the holder. Under a sample of
-/// two the deeper of the two holders named is refused and the other passes.
-/// The decision is told that the cap is filled, and the rows are those a
-/// decision asked once is named behind its test.
 #[test]
 fn a_full_naming_whose_holder_passes_is_decided_once_behind_no_test() {
     let (bed, asked) = drawn_bed(2, &[(0, 4), (1, 3), (2, 1)]);
@@ -119,12 +93,7 @@ fn a_full_naming_whose_holder_passes_is_decided_once_behind_no_test() {
     assert!(tests.is_empty(), "{tests:?}");
 }
 
-/// A full naming whose draw refuses each holder is read past, and the
-/// decision is asked once more over the holders behind them, as the ask
-/// behind its answer. Under a sample of two the two deepest holders are
-/// refused. The test is asked of no holder first, for whether it answers
-/// at all, and then of the second read's two: neither refused holder is
-/// asked again.
+/// The empty probe checks whether the test answers at all.
 #[test]
 fn a_full_naming_its_draw_refuses_is_read_past_and_asked_once_more() {
     let (bed, asked) = drawn_bed(2, &[(0, 4), (1, 4), (2, 2), (3, 1)]);
@@ -138,11 +107,7 @@ fn a_full_naming_its_draw_refuses_is_read_past_and_asked_once_more() {
     assert_eq!(tests, [vec![], vec![2, 3], vec![3]]);
 }
 
-/// A road that asks no filter about a holder has the test asked first, of
-/// the holders named: a claim and a request held to places answer so.
-/// Where a holder passes the naming stands, and where none does it is read
-/// past. Either way the decision is asked once more, as the ask behind
-/// its answer.
+/// On a retry without a filter result, as for a claim, test the original holders first.
 #[test]
 fn a_road_that_asks_no_filter_has_the_test_asked_first() {
     let (bed, asked) = drawn_bed(2, &[(0, 4), (1, 4), (2, 2), (3, 1)]);
@@ -160,13 +125,6 @@ fn a_road_that_asks_no_filter_has_the_test_asked_first() {
     assert_eq!(tests, [vec![0, 1], vec![2, 3], vec![3]]);
 }
 
-/// Both roads name a request alike, whatever the pass refuses. Six lists
-/// under a sample of one or two, each under every set of refused rows among
-/// its first eight, at four seeds: the rows that a decision asked again is
-/// decided over are the rows that a decision asked once is named behind
-/// its test, whether its draw asked the filters or a road of it asked none.
-/// So over a list of eight workers, whose decision is told nothing of the
-/// cap, and over one of sixteen, whose decision is.
 #[test]
 fn both_roads_name_a_request_alike_whatever_the_pass_refuses() {
     let beds: [(u32, &[(usize, usize)]); 6] = [
@@ -198,11 +156,7 @@ fn both_roads_name_a_request_alike_whatever_the_pass_refuses() {
     }
 }
 
-/// A request held to places is named alike on both roads, within its
-/// places. Under a sample of one the deepest holder among them is refused,
-/// then the next: the one behind is named, and a deeper holder outside the
-/// places never is. No draw answers such a request, so its decision is
-/// told nothing of the cap and is asked once behind the test.
+/// Restricting the request to places disables the draw, so the lookup tests first.
 #[test]
 fn a_request_held_to_places_is_named_alike_on_both_roads() {
     let (bed, asked) = drawn_bed(1, &[(0, 4), (1, 3), (2, 2), (3, 1)]);
@@ -220,9 +174,7 @@ fn a_request_held_to_places_is_named_alike_on_both_roads() {
     }
 }
 
-/// A naming under its cap is decided once and asks no test, and nothing is
-/// said of the cap: it hides no holder. One worker holds the prompt under
-/// a sample of two, and the pass refuses it.
+/// Below the cap, even a refused holder hides no other match.
 #[test]
 fn a_naming_under_its_cap_is_decided_once() {
     let (bed, asked) = drawn_bed(2, &[(0, 4)]);
@@ -234,11 +186,7 @@ fn a_naming_under_its_cap_is_decided_once() {
     assert!(tests.is_empty(), "{tests:?}");
 }
 
-/// A list too short for its profile to draw from is told nothing of the
-/// cap: its decision is written whole and draws nothing, so no filter of
-/// a draw's would be asked about a holder. The test is asked ahead of the
-/// decision, of the holders named, and the decision is asked once. Eight
-/// workers under a sample of two, the two deepest holders refused.
+/// A short list gets a whole decision, so the lookup cannot rely on a draw to run filters.
 #[test]
 fn a_list_too_short_to_draw_from_is_told_no_cap() {
     let (bed, asked) = refused_bed(2, &[(0, 4), (1, 4), (2, 2), (3, 1)]);
@@ -250,9 +198,6 @@ fn a_list_too_short_to_draw_from_is_told_no_cap() {
     assert_eq!(tests, [vec![0, 1], vec![2, 3], vec![3]]);
 }
 
-/// A profile whose picker takes no sample has no cap to fill: its naming holds
-/// every holder and hides none. Twenty workers hold the prompt, the pass
-/// refuses every one, and the decision is asked once.
 #[test]
 fn a_profile_with_no_sample_is_told_no_cap() {
     let (affinity, _, index) = hosted(true);
@@ -271,9 +216,6 @@ fn a_profile_with_no_sample_is_told_no_cap() {
     assert!(tests.is_empty(), "{tests:?}");
 }
 
-/// The rows a request of `asked` is named inside the lent tree under
-/// `seed`, by a decision asked once and by one asked again, each under a
-/// pass that refuses the rows of `refused`.
 fn in_tree(bed: &Bed, asked: &[u32], seed: u64, refused: &[u32]) -> (Named, Asked) {
     let hashes = hashed(asked);
     let facts = request(&hashes, seed, NOW);
@@ -283,13 +225,7 @@ fn in_tree(bed: &Bed, asked: &[u32], seed: u64, refused: &[u32]) -> (Named, Aske
     (once, again)
 }
 
-/// A tree's draw of more workers than the sample is said to fill the cap,
-/// and one its decision's draw refuses is made again among the match's other
-/// workers. Eight workers hold the prompt in the lent tree under a sample
-/// of four, and the pass keeps two of them. Whatever the seed, both roads
-/// name the request alike. Where the first draw held one of the two, the
-/// decision is asked once behind no test. Where it held neither, the test
-/// is asked of none of the four drawn.
+/// With more matches than slots, retry among the workers outside the refused draw.
 #[test]
 fn a_trees_draw_its_decision_refuses_is_made_again() {
     let (bed, asked) = refused_tree(4, 8);
@@ -317,10 +253,7 @@ fn a_trees_draw_its_decision_refuses_is_made_again() {
     assert!(twice > 0 && one > 0, "both kinds: {twice}, {one}");
 }
 
-/// A tree's match within the sample says nothing of the cap: every worker
-/// it found is named. Four workers hold the prompt under a sample of
-/// four, the pass refuses each, and the decision is asked once behind no
-/// test.
+/// An exact fit hides no worker, even when every holder fails the filters.
 #[test]
 fn a_trees_match_within_the_sample_is_told_no_cap() {
     let (bed, asked) = refused_tree(4, 4);

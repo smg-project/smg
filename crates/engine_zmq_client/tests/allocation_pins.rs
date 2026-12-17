@@ -201,7 +201,10 @@ fn encoding_an_add_request_allocates_once_on_every_wire() {
 
     let request = sglang_add();
     for tensor_aux_frames in [true, false] {
-        let layout = SglangLayout { tensor_aux_frames };
+        let layout = SglangLayout {
+            tensor_aux_frames,
+            ..SglangLayout::default()
+        };
         let (payload, allocations, bytes) = encode_allocations::<SglangProtocol>(&request, &layout);
         assert_eq!(payload, rmp_serde::to_vec_named(&request).expect("encode"));
         let wire = if tensor_aux_frames {

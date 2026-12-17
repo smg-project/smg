@@ -1,11 +1,8 @@
-//! A disaggregated pair whose workers run a KV-store connector: the prefill
-//! writes its blocks to a shared store and the decode reads them back by
-//! prefix hash, so the gateway tags neither side, mints no handoff and runs
-//! the decode after the prefill. A store worker never pairs with a rendezvous
-//! worker of the same connector family.
+//! With store connectors on both sides, decode reads blocks by prefix hash. The gateway
+//! must run decode after prefill writes to the shared store. It creates no handoff and
+//! sends neither side KV transfer parameters.
 //!
-//! Each case runs on a current-thread runtime under a thread-local Prometheus
-//! recorder, so the request path's mode decision lands in the rendered text.
+//! Run on the current thread so the thread-local Prometheus recorder captures the mode.
 
 use std::sync::{Arc, Mutex};
 
@@ -29,15 +26,12 @@ use tonic::{Request, Response, Status};
 use crate::common;
 
 const MODEL: &str = "pd-kv-store-connector-test-model";
-/// Tokens every mock answers with; ids 1..=3 are in the mock tokenizer's vocabulary.
+/// The mock tokenizer knows token IDs 1 through 3.
 const OUTPUT_TOKENS: u32 = 3;
-/// The store connector of the Mooncake family, and the family's rendezvous
-/// connector.
 const STORE_CONNECTOR: &str = "MooncakeStoreConnector";
 const RENDEZVOUS_CONNECTOR: &str = "MooncakeConnector";
 
-/// The KV-transfer params one generate call carried: the JSON field, and
-/// whether the legacy typed field was set.
+/// Check both KV transfer formats. `typed` tracks the legacy field.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SeenParams {
     json: Option<String>,
@@ -53,8 +47,6 @@ impl SeenParams {
     }
 }
 
-/// A sequential-dispatch mock engine that records the KV-transfer params of
-/// every generate call it receives and answers with `OUTPUT_TOKENS` tokens.
 #[derive(Clone, Default)]
 struct RecordingEngine {
     seen: Arc<Mutex<Vec<SeenParams>>>,
@@ -85,8 +77,7 @@ impl VllmAnswers for RecordingEngine {
             json: request.kv_transfer_params_json.clone(),
             typed: request.kv_transfer_params.is_some(),
         });
-        // Room for the tokens and the completion: the stream is filled before
-        // it is returned.
+        // All tokens and the completion must fit before the receiver can drain the channel.
         let (tx, rx) = mpsc::channel(usize::try_from(OUTPUT_TOKENS).unwrap_or(8) + 1);
         for id in 1..=OUTPUT_TOKENS {
             let _ = tx.send(Ok(chunk(id))).await;
@@ -96,14 +87,10 @@ impl VllmAnswers for RecordingEngine {
     }
 }
 
-/// Serve a recording mock engine in-process; returns its port.
 async fn start_mock_engine(engine: RecordingEngine) -> u16 {
     serve_engine(engine.into_server()).await
 }
 
-/// One worker of the pair as it is registered: its mock engine's port, its type
-/// and its KV connector; a prefill worker also carries the engine id and the
-/// bootstrap port the rendezvous recipe registers.
 struct PairWorker {
     port: u16,
     worker_type: WorkerType,
@@ -111,8 +98,7 @@ struct PairWorker {
     bootstrap_port: Option<u16>,
 }
 
-/// A PD gRPC router over the given workers, all of the sequential-dispatch
-/// runtime, with pairing in its default mode.
+/// vLLM dispatches sequentially with the default pairing mode here.
 async fn build_pd_router(workers: &[PairWorker]) -> Box<dyn RouterTrait> {
     let config = grpc_router_config()
         .prefill_decode_mode(vec![], vec![])
@@ -142,7 +128,6 @@ fn tenant() -> TenantRequestMeta {
     TenantRequestMeta::new(TenantKey::new("pd-kv-store-connector-test-tenant"))
 }
 
-/// One streaming chat through `router`: its status and the whole body.
 #[expect(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -169,7 +154,6 @@ async fn one_streaming_chat(router: &dyn RouterTrait) -> (http::StatusCode, Stri
     )
 }
 
-/// The `smg_pd_kv_connector_mode_total` sample for `mode`, if emitted.
 fn mode_count(rendered: &str, mode: &str) -> Option<u64> {
     let label = format!("mode=\"{mode}\"");
     rendered
@@ -179,10 +163,7 @@ fn mode_count(rendered: &str, mode: &str) -> Option<u64> {
         .and_then(|value| value.parse().ok())
 }
 
-/// Both workers on the store, the prefill registered with the bootstrap port
-/// the rendezvous recipe carries: the pair is placed, neither worker's request
-/// carries KV-transfer params (the decode reads the store by prefix hash),
-/// the answer streams, and the mode is counted as `store`.
+/// A prefill engine ID and bootstrap port alone must not trigger a rendezvous in store mode.
 #[test]
 fn a_store_pair_runs_prefill_then_decode_with_no_handoff_params() {
     let prefill = RecordingEngine::default();
@@ -217,10 +198,8 @@ fn a_store_pair_runs_prefill_then_decode_with_no_handoff_params() {
     assert_eq!(mode_count(&rendered, "passthrough"), None, "{rendered}");
 }
 
-/// A rendezvous prefill and a store decode of the same connector family
-/// cannot hand KV to each other: the pair is refused at placement, instead of
-/// the decode side being handed a bootstrap address its connector never dials
-/// while the prefill pins its blocks for a pull that never comes.
+/// Reject this pair at placement. The store decode never dials the bootstrap address,
+/// so the rendezvous prefill would pin its blocks for a pull that never comes.
 #[test]
 fn a_store_worker_never_pairs_with_a_rendezvous_worker_of_the_same_family() {
     let prefill = RecordingEngine::default();

@@ -531,7 +531,7 @@ fn leading(bed: &Bed, told: watch::Receiver<u64>) -> (Discovery, Elector) {
     let signals = EventSignals::new(&bed.objects, &bed.store, Arc::<Asked>::clone(&bed.door));
     let task = Discovery {
         settings: settings.expect("a file source"),
-        host: Arc::new(Host::new(Arc::clone(bed.objects.registry()), None)),
+        host: Arc::new(Host::new(Arc::clone(&bed.objects), None)),
         fence: elector.fence(),
         _jobs: None,
         signals: Some((signals, told)),

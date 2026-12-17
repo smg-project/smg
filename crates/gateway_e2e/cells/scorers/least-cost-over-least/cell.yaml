@@ -1,0 +1,47 @@
+shows: Under least-cost with unreported over-least, a worker whose reports carry no waiting-token count ties the least reported cost with no request in flight, and loses with one.
+
+gateway:
+  # One runtime thread: no scrape or pick runs between the engine's restating
+  # of the load limit and its storing of the loads that placement reads.
+  args: [--runtime-worker-threads, "1"]
+
+workers:
+  # One decode pass every 100 ms: a request of N output tokens runs N passes.
+  - name: a
+    args: [--context-length, "65536", --engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
+  - name: b
+  - name: c
+
+script:
+  # Until the load limit counts all three workers: see the README (#11676).
+  - send: { as: prime, count: 3, headers: { x-setup: "on" } }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: setup }, is: 3 }
+  # `a` states its queue by depth alone. `b` costs 500 and `c` 800.
+  - state_load: { worker: a, load: { num_running_reqs: 0, num_waiting_reqs: 3 } }
+  - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 2, num_waiting_uncached_tokens: 500 } }
+  - state_load: { worker: c, load: { num_running_reqs: 0, num_waiting_reqs: 2, num_waiting_uncached_tokens: 800 } }
+  # The load limit's workers less its use, 3 - 7/192, holds once the engine
+  # has read every report.
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers{admission="setup"} - smg_policy_admission_load_limit_use_ratio
+        labels: { admission: setup }
+        is: 2.9635416667
+  # Nothing in flight on `a`: it costs 500, and ties with `b`.
+  - send: { as: idle, count: 20 }
+  # 6,000 passes: this request stays in flight on `a`, which now costs
+  # 1,500, above `c` too.
+  - send:
+      as: long
+      open: true
+      headers: { x-pin: a }
+      body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
+  - send: { as: busy, count: 6 }
+
+expect:
+  - answers: { of: prime, status: 200, worker: { a: 1, b: 1, c: 1 } }
+  # Counted as zero, `a` would take every request of both sends.
+  - answers: { of: idle, status: 200, worker: { a: { min: 1 }, b: { min: 1 }, c: 0 } }
+  - answers: { of: busy, status: 200, worker: { b: 6 } }
+  - received: { a: { min: 3 }, b: { min: 8 }, c: 1 }

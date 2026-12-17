@@ -1,15 +1,6 @@
-//! The cases of a pair's rule under a scorer that orders a side of the
-//! pair by a figure it takes over that side's rows
-//! ([`Scorer::orders_by_its_rows`](crate::engine::Scorer::orders_by_its_rows)):
-//! the rule is asked of the pair's two lists ahead of the call's first
-//! decision ([`Ahead`]), as under a picker that takes turns, and that
-//! decision is made among the workers the rule takes. The scorer's figure
-//! then counts no worker the pair cannot be sent to.
-//!
-//! The gateway's classic pair selection narrows each list by the route's
-//! filter ahead of that side's policy (`pair_pass` in
-//! `model_gateway/src/routers/common/placement.rs`): its policy is handed
-//! the filter's workers alone.
+//! In these pairs, a scorer ordering either side by its rows triggers `Ahead` for
+//! both lists. The first decision must score only workers the route accepts.
+//! The classic gateway's `pair_pass` likewise filters each list before its policy runs.
 
 use tokio::{task::yield_now, time::advance};
 
@@ -23,17 +14,13 @@ use crate::{
     policies::power_of_two::PowerOfTwoMetric,
 };
 
-/// A fresh engine under the stock pair document of the presets `prefill`
-/// and `decode`.
 fn paired_under(prefill: &str, decode: &str) -> &'static InProcess {
     let mut document = PolicySpec::pair_presets(prefill, decode).expect("presets");
     document.generation = 1;
     hosted(engine_of(&document))
 }
 
-/// Yields until `engine`'s task keeps a load snapshot at hand. The clock
-/// is first moved off a whole millisecond, where the task's first tick
-/// would wait on the runtime's timer.
+/// Move off the millisecond boundary so the first tick needn't wait on the runtime timer.
 async fn loads_kept(engine: &InProcess) {
     advance(Duration::from_micros(500)).await;
     let none = PublishedList::new(Arc::from(Vec::new()));
@@ -52,13 +39,9 @@ async fn loads_kept(engine: &InProcess) {
     panic!("the task keeps no load snapshot");
 }
 
-/// The place, on one list of a pair under `least_load` on that side, that
-/// a pair is sent to: the prefills' list (`0`) or the decodes' (`1`), of
-/// three workers. The list's first worker reports a long queue, and its
-/// third an empty one. Its second reports nothing and holds four requests.
-/// Where `ruled`, the pair's rule refuses the third worker of the list.
-/// Else the list holds its first two workers alone. The other list holds
-/// three workers that report nothing.
+/// Compare refusing the empty queue by rule with omitting that worker altogether.
+/// `list` selects the side under `least_load` (0 for prefill, 1 for decode).
+/// Its second worker holds four requests. Neither it nor the other side reports load.
 async fn silent_sent_to(list: usize, ruled: bool, names_prefill: bool) -> usize {
     let prefill = if names_prefill {
         "consistent_hashing"
@@ -117,7 +100,6 @@ async fn silent_sent_to(list: usize, ruled: bool, names_prefill: bool) -> usize 
     [prefill, decode][list]
 }
 
-/// Under `least_load` a silent worker of a pair is costed over the workers the rule takes.
 #[tokio::test(start_paused = true)]
 async fn a_silent_worker_of_a_pair_is_costed_over_the_workers_a_routes_rule_takes() {
     // Counted in, the refused worker's empty queue would make the silent worker the cheapest.
@@ -139,7 +121,6 @@ async fn a_named_prefill_scores_only_the_decodes_the_route_accepts() {
     );
 }
 
-/// Under `bucket` a pair's balance test reads the prefills the rule takes.
 #[test]
 fn the_bucket_weighs_the_prefills_a_routes_rule_takes() {
     // Booked 300, 100 and 140: the rule's two stand 40 apart, under the preset's 64.
@@ -147,8 +128,6 @@ fn the_bucket_weighs_the_prefills_a_routes_rule_takes() {
     let lists = Lists::of(3, 3);
     let classes = lists.every();
     let prefills: Vec<WorkerId> = (0..3).map(|at| lists.prefill_id(at)).collect();
-    // The prefill a pair of `tokens` is sent to, under a rule that takes
-    // every decode and the prefills `takes` names.
     let sent = |tokens: u32, takes: &dyn Fn(usize) -> bool| {
         let ids: Vec<u32> = (0..tokens).collect();
         let admits = |worker: &dyn Worker| {
@@ -173,7 +152,6 @@ fn the_bucket_weighs_the_prefills_a_routes_rule_takes() {
     assert_eq!(sent(3_000, &|place| place != 0), 2, "the size's owner");
 }
 
-/// A pair's rule is asked of both lists ahead where a scorer orders a side by its rows.
 #[test]
 fn a_pairs_rule_is_asked_of_both_lists_ahead_under_a_scorer_that_orders_a_side_by_its_rows() {
     let asked_under = |prefill: &str, decode: &str| {
@@ -207,7 +185,6 @@ fn a_pairs_rule_is_asked_of_both_lists_ahead_under_a_scorer_that_orders_a_side_b
     }
 }
 
-/// A cell lent beside the rule is read where a scorer holds the pair.
 #[test]
 fn a_cell_is_read_under_a_scorer_that_orders_a_side_by_its_rows() {
     let engine = paired_under("least_load", "least_load");
@@ -242,7 +219,6 @@ fn a_cell_is_read_under_a_scorer_that_orders_a_side_by_its_rows() {
     );
 }
 
-/// Which stock presets, and which `power_of_two` forms, hold each side of a pair to its rule.
 #[test]
 fn the_stock_presets_say_which_side_of_a_pair_they_hold_to_its_rule() {
     let held_under = |mut document: PolicySpec| {
@@ -268,8 +244,6 @@ fn the_stock_presets_say_which_side_of_a_pair_they_hold_to_its_rule() {
         assert_eq!(held(name, "random"), prefills, "{name} on the prefills");
         assert_eq!(held("random", name), decodes, "{name} on the decodes");
     }
-    // Each form of `power_of_two` as the prefills' profile beside `random`
-    // decodes: its scorers and its picker, as the preset writes the form.
     let form = |metric: PowerOfTwoMetric| {
         let single = PolicySpec::power_of_two(metric).expect("the preset's form");
         let written = single.profiles.get("power_of_two").expect("the form");

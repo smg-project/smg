@@ -1,27 +1,11 @@
-//! The classic bucket rows: a pool of prefill workers the policy lists, its
-//! configuration, requests of given sizes on a clock and the worker each one
-//! was placed on.
+//! Replay classic bucket placements. Decide and book each request at its recorded offset
+//! in milliseconds from the row's start so window cuts match the recorder's adjustments.
+//! The classic size doubles as the prompt token count and the lease charge.
 //!
-//! A request's size is what the classic policy read: its token count, else
-//! the characters of its text, else zero. This side hands that number to the
-//! decision as the prompt's tokens and books it on the worker the decision
-//! named, as an issued decision's lease does. A row's clock is the host's:
-//! a request at `at_ms` is decided and booked that many milliseconds after
-//! the row's start, so the scorer's window and its cut run on the times the
-//! recorder ran the classic policy's window and adjustment on.
-//!
-//! A row's workers are numbered from zero in the order they were listed; a
-//! worker that joins takes the next number and is reported to the engine
-//! as a join, as a host in process reports a registration, and one that
-//! leaves is reported as removed and leaves the view. A worker an update takes
-//! the row's model from leaves the view under the word of a model that left
-//! its id ([`Membership::Left`]), and keeps its id: when an update gives the
-//! model back it stands last in the view, as in the host's list of the
-//! model, and no word is said. One recorded row is decided apart here, by
-//! the rule its entry states ([`APART`]). An answer is a worker's
-//! number. A row over a pool of regular workers is one nobody listed: the
-//! classic policy draws for it, and this side decides it under the single
-//! phase, where the scorer places nothing and the picker draws.
+//! Answers use zero-based worker numbers in listing order. The host reports a join
+//! on registration and a removal on departure. See `Bed::serve` for model updates.
+//! The classic policy lists prefill workers and draws for unlisted regular pools.
+//! For regular pools the single-phase picker draws because the bucket scorer places nothing.
 
 use serde::Deserialize;
 use smg_grand_central::{
@@ -33,22 +17,16 @@ use smg_grand_central::{
 
 use crate::{same_outcome, Outcome};
 
-/// The classic policy these rows record, as a sheet's head names it, and
-/// the preset that replays it.
 pub const POLICY: &str = "bucket";
 
-/// How many times a row of steps is decided, each from a fresh engine under
-/// its own seeds: a row no draw decides gives one sequence every time.
+/// Runs with distinct seeds check that a sequence repeats across fresh engines.
 const RUNS: u32 = 32;
 
-/// The host's clock at a row's start, in microseconds: past zero, so no
-/// instant of a row reads as no clock.
+/// Start above zero in microseconds so no request sees the sentinel for an absent clock.
 const START_MICROS: u64 = 1_000_000_000;
 
-/// The model every row's requests name.
 const MODEL: &str = "m";
 
-/// The policy's configuration, in the gateway's own spelling.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Config {
@@ -65,9 +43,7 @@ const FLAGS: Config = Config {
 };
 
 impl Config {
-    /// The preset as named for a row recorded under the flags' defaults, so
-    /// the preset's own numbers are held to those rows; for any other row,
-    /// the preset with the row's numbers in its bucket stage.
+    /// Leave the preset untouched for default rows so they also test its defaults.
     fn spec(self) -> PolicySpec {
         let preset = PolicySpec::preset(POLICY).expect("the preset's form");
         if self == FLAGS {
@@ -85,7 +61,6 @@ impl Config {
     }
 }
 
-/// One request: the row's clock at its placement and what it is sized by.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
@@ -100,8 +75,7 @@ struct Request {
 }
 
 impl Request {
-    /// The size the classic policy read: the token count, else the text's
-    /// characters, else zero.
+    /// Use the text's character count if tokens are absent, or zero if both are absent.
     fn size(&self) -> u32 {
         self.tokens.or(self.text).unwrap_or(0)
     }
@@ -110,22 +84,17 @@ impl Request {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Step {
-    /// One request.
     Pick(Request),
     /// Whether each worker is ready, from here on.
     Ready(Vec<bool>),
     /// A prefill worker registers, under the next number.
     Join,
-    /// The worker of this number leaves.
     Leave(usize),
     /// The worker of this number is updated to serve another model.
     Unserve(usize),
-    /// The worker of this number is updated to serve the row's model again.
     Serve(usize),
 }
 
-/// Which pool a row's workers are: prefill workers the classic policy
-/// listed, or regular workers nobody listed.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum Pool {
@@ -139,31 +108,24 @@ pub struct Row {
     name: String,
     config: Config,
     pool: Pool,
-    /// How many workers the row starts with, numbered from zero.
     workers: usize,
     steps: Vec<Step>,
     outcome: Outcome,
 }
 
-/// A fresh engine over the row's view.
 struct Bed {
     engine: Engine,
     phase: Phase,
-    /// The model's workers that have not left, in the order its host lists
-    /// them, and the number of each row: their numbers' order, but for a
-    /// worker that serves the model again, which stands last.
+    /// Host order. The parallel `numbers` vector maps view positions to worker numbers.
     view: Vec<Candidate>,
     numbers: Vec<usize>,
     /// Whether each worker ever numbered is ready.
     ready: Vec<bool>,
     scratch: Scratch,
-    /// The seed of the next decision: each has its own.
     seed: u64,
 }
 
 impl Bed {
-    /// The bed, or the validator's words when this crate does not build the
-    /// row's form. `run` separates the seeds of a row's runs.
     fn new(row: &Row, run: u32) -> Result<Self, String> {
         let engine = row
             .config
@@ -188,8 +150,6 @@ impl Bed {
         Ok(bed)
     }
 
-    /// The view's rows stand at their own positions, each as ready as its
-    /// worker.
     fn settle(&mut self) {
         for (position, (row, &number)) in self.view.iter_mut().zip(&self.numbers).enumerate() {
             row.position = position as u32;
@@ -197,7 +157,6 @@ impl Bed {
         }
     }
 
-    /// The row of the worker `number`, under the id and the key it keeps.
     fn row_of(number: usize) -> Candidate {
         let mut row = Candidate::default();
         row.id = WorkerId(1_000 + number as u64);
@@ -206,8 +165,6 @@ impl Bed {
         row
     }
 
-    /// A worker registers: it stands last in the view, and the host says
-    /// the word of a join, as a host in process does at a registration.
     fn join(&mut self) {
         let number = self.ready.len();
         let row = Self::row_of(number);
@@ -218,7 +175,6 @@ impl Bed {
         self.engine.on_membership(&Membership::Added(row.id));
     }
 
-    /// The worker `number` out of the view: its row.
     fn unlisted(&mut self, number: usize) -> Candidate {
         let at = self
             .numbers
@@ -236,8 +192,7 @@ impl Bed {
         self.engine.on_membership(&Membership::Removed(gone.id));
     }
 
-    /// An update takes the model from the worker: it leaves the model's
-    /// view, and the host says that the model left its id.
+    /// Losing the model is a membership change for that model only. The worker keeps its id.
     fn unserve(&mut self, number: usize) {
         let gone = self.unlisted(number);
         let models = [MODEL.to_owned()];
@@ -245,8 +200,7 @@ impl Bed {
             .on_membership(&Membership::left(gone.id, &models));
     }
 
-    /// An update gives the model back: the worker stands last in the
-    /// model's view, under the id it kept, and the host says nothing.
+    /// Like the host, append a returning worker without announcing a new registration.
     fn serve(&mut self, number: usize) {
         self.view.push(Self::row_of(number));
         self.numbers.push(number);
@@ -259,7 +213,6 @@ impl Bed {
         self.settle();
     }
 
-    /// One request decided and booked: the number of its first target.
     fn place(&mut self, request: &Request) -> usize {
         self.seed += 1;
         let now_micros = START_MICROS + request.at_ms * 1_000;
@@ -300,8 +253,6 @@ impl Bed {
 }
 
 impl Row {
-    /// The row's steps decided once from a fresh engine: the worker each
-    /// request went to.
     fn run(&self, run: u32) -> Result<Vec<usize>, String> {
         let mut bed = Bed::new(self, run)?;
         let mut answers = Vec::new();
@@ -318,7 +269,6 @@ impl Row {
         Ok(answers)
     }
 
-    /// How many workers the row ever numbers.
     fn numbered(&self) -> usize {
         self.workers
             + self
@@ -328,8 +278,6 @@ impl Row {
                 .count()
     }
 
-    /// How often each worker took the row's last request over `draws` runs,
-    /// each from a fresh engine.
     fn counted(&self, draws: u32) -> Result<Outcome, String> {
         let mut counts = vec![0u32; self.numbered()];
         for run in 0..draws {
@@ -340,12 +288,7 @@ impl Row {
         Ok(Outcome::Counts { draws, counts })
     }
 
-    /// This crate's outcome for the row in the shape of the recorded one: a
-    /// drawn row's counts over as many draws as were recorded, or the one
-    /// sequence every run of a row of steps gives. Where a draw decides
-    /// such a row, the runs differ, and the outcome is how often each
-    /// worker took the row's last request, a shape no recorded sequence
-    /// has.
+    /// If runs disagree, count last picks so the result cannot match a recorded sequence.
     fn decided(&self) -> Result<Outcome, String> {
         if let Outcome::Counts { draws, .. } = self.outcome {
             return self.counted(draws);
@@ -360,32 +303,23 @@ impl Row {
     }
 }
 
-/// A recorded row this crate decides apart from the gateway, by a rule of
-/// its own that `rule` states: its replay must give the picks `here`. The
-/// row fails the day it replays as recorded, so an entry cannot outlive
-/// its rule, and on any third outcome.
+/// An exception must match `here` and still differ from the recording.
+/// The gateway lists workers in a model's bucket only at registration. A worker that
+/// missed one can be offered on return but gets no size until some worker registers.
 struct Apart {
     row: &'static str,
     here: &'static [usize],
     rule: &'static str,
 }
 
-/// The rows decided apart. The gateway lists a worker in a model's bucket
-/// at a registration step alone. A worker that serves its model again
-/// behind a registration it missed is offered by its callers there, and no
-/// size is placed on it until some worker registers. Here it joins the
-/// listing at the first decision whose view shows it, as a new row does:
-/// it stands last, and the span is split evenly again.
+/// Here the first decision that sees the returning worker lists it last and splits
+/// the span evenly again.
 const APART: &[Apart] = &[Apart {
     row: "a-worker-away-at-a-registration-is-listed-no-longer",
     here: &[0, 1, 2, 3, 1, 0],
     rule: "a worker that serves its model again is listed at the first decision that shows it",
 }];
 
-/// `None` when a row's outcome here is the recorded one, or its entry's
-/// when [`APART`] names the row; the reason otherwise. A row decided apart
-/// that replays as recorded is a defect of its entry, whose rule decides
-/// nothing of it.
 fn held(name: &str, recorded: &Outcome, here: &Outcome) -> Option<String> {
     let same = same_outcome(recorded, here);
     match APART.iter().find(|apart| apart.row == name) {
@@ -412,7 +346,6 @@ struct Sheet {
     rows: Vec<Row>,
 }
 
-/// The rows of a sheet replayed: how many, and what did not replay.
 pub fn replay_rows(text: &str, source: &str) -> (usize, Vec<String>) {
     let sheet: Sheet = match serde_json::from_str(text) {
         Ok(sheet) => sheet,
@@ -668,15 +601,12 @@ mod tests {
 
     use super::{replay_rows, APART, INLINE, POLICY};
 
-    /// What does not replay of `row` as the one row of a sheet.
     fn alone(row: &Value) -> Vec<String> {
         let sheet = json!({ "recorded_from": "a commit", "policy": POLICY, "rows": [row] });
         replay_rows(&sheet.to_string(), "a sheet").1
     }
 
-    /// Every row decided apart is an inline row, so a run that reads no
-    /// sheet still holds it. As recorded it is no defect; recorded as this
-    /// crate decides it, it replays, and its entry answers for that.
+    /// Keep every exception inline so it is checked even without a sheet.
     #[test]
     fn a_row_decided_apart_is_held_to_its_entry_until_it_replays() {
         let sheet: Value = serde_json::from_str(INLINE).expect("the inline sheet");
@@ -699,8 +629,6 @@ mod tests {
         }
     }
 
-    /// A row no entry names is held to what was recorded, and a row decided
-    /// apart to its entry: one pick moved in either is one defect.
     #[test]
     fn a_row_is_held_to_what_was_recorded_or_to_its_entry() {
         let sheet: Value = serde_json::from_str(INLINE).expect("the inline sheet");

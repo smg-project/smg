@@ -23,13 +23,10 @@ use crate::{
     },
 };
 
-/// WASM module registration request
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct WasmModuleConfigRequest {
-    /// Module descriptor containing name, file_path, attach_points, etc.
     pub descriptor: WasmModuleDescriptor,
-    /// The uuid the module registers under: assigned by the submitter, so
-    /// the answer names the module the job registered, and the job's key.
+    /// The submitter assigns this UUID so the response, job key and registered module agree.
     pub module_uuid: Uuid,
     /// The uuid as the job key (`Job::worker_url` lends it).
     pub(crate) uuid_string: String,
@@ -45,8 +42,7 @@ impl WasmModuleConfigRequest {
     }
 }
 
-/// Sensitive system directories that WASM modules cannot be loaded from.
-/// These are blocked to prevent information disclosure attacks.
+/// Block sensitive system paths to prevent information disclosure.
 const BLOCKED_PATH_PREFIXES: &[&str] = &[
     "/etc/",
     "/proc/",
@@ -58,8 +54,6 @@ const BLOCKED_PATH_PREFIXES: &[&str] = &[
     "/var/run/",
 ];
 
-/// Check if a path starts with any blocked prefix.
-/// Returns the matched prefix if found, None otherwise.
 fn find_blocked_prefix(path: &str) -> Option<&'static str> {
     BLOCKED_PATH_PREFIXES
         .iter()
@@ -67,7 +61,6 @@ fn find_blocked_prefix(path: &str) -> Option<&'static str> {
         .copied()
 }
 
-/// Check if a path has a .wasm extension (case-insensitive).
 fn has_wasm_extension(path: &Path) -> bool {
     path.extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("wasm"))
@@ -86,13 +79,8 @@ pub(super) fn module_manager<'a>(
         })
 }
 
-/// Step 1: Validate module descriptor
-///
-/// Validates that the module descriptor has all required fields:
-/// - Module name is not empty
-/// - File path is not empty
-/// - File exists and is readable
-/// - File size is not zero
+/// A symlink can point to a blocked directory or a file with a different extension.
+/// Apply the prefix and `.wasm` checks to both the supplied and resolved paths.
 pub struct ValidateDescriptorStep;
 
 #[async_trait]
@@ -105,7 +93,6 @@ impl StepExecutor<WasmRegistrationWorkflowData> for ValidateDescriptorStep {
 
         debug!("Validating WASM module descriptor: {}", descriptor.name);
 
-        // Validate name
         if descriptor.name.is_empty() {
             return Err(WorkflowError::StepFailed {
                 step_id: StepId::new("validate_descriptor"),
@@ -113,7 +100,6 @@ impl StepExecutor<WasmRegistrationWorkflowData> for ValidateDescriptorStep {
             });
         }
 
-        // Validate file path
         if descriptor.file_path.is_empty() {
             return Err(WorkflowError::StepFailed {
                 step_id: StepId::new("validate_descriptor"),
@@ -121,10 +107,8 @@ impl StepExecutor<WasmRegistrationWorkflowData> for ValidateDescriptorStep {
             });
         }
 
-        // Security: Validate path to prevent path traversal attacks
         let path = Path::new(&descriptor.file_path);
 
-        // Must be an absolute path
         if !path.is_absolute() {
             return Err(WorkflowError::StepFailed {
                 step_id: StepId::new("validate_descriptor"),
@@ -135,7 +119,6 @@ impl StepExecutor<WasmRegistrationWorkflowData> for ValidateDescriptorStep {
             });
         }
 
-        // Check for path traversal components (.. or symbolic links that could escape)
         for component in path.components() {
             match component {
                 PathComponent::ParentDir => {
@@ -159,7 +142,6 @@ impl StepExecutor<WasmRegistrationWorkflowData> for ValidateDescriptorStep {
             }
         }
 
-        // Require .wasm extension to prevent loading arbitrary files
         if !has_wasm_extension(path) {
             return Err(WorkflowError::StepFailed {
                 step_id: StepId::new("validate_descriptor"),
@@ -167,7 +149,6 @@ impl StepExecutor<WasmRegistrationWorkflowData> for ValidateDescriptorStep {
             });
         }
 
-        // Block access to sensitive system directories
         if let Some(prefix) = find_blocked_prefix(&descriptor.file_path) {
             warn!(
                 "Attempt to access blocked directory in WASM module path: {}",
@@ -179,7 +160,6 @@ impl StepExecutor<WasmRegistrationWorkflowData> for ValidateDescriptorStep {
             });
         }
 
-        // Check if file exists and get size
         let metadata = tokio::fs::metadata(&descriptor.file_path)
             .await
             .map_err(|e| WorkflowError::StepFailed {
@@ -194,7 +174,6 @@ impl StepExecutor<WasmRegistrationWorkflowData> for ValidateDescriptorStep {
             });
         }
 
-        // Canonicalize the path to resolve symlinks and verify final location is safe
         let canonical_path = tokio::fs::canonicalize(&descriptor.file_path)
             .await
             .map_err(|e| WorkflowError::StepFailed {
@@ -205,7 +184,6 @@ impl StepExecutor<WasmRegistrationWorkflowData> for ValidateDescriptorStep {
                 ),
             })?;
 
-        // Re-check blocked directories after symlink resolution
         let canonical_str = canonical_path.to_string_lossy();
         if let Some(prefix) = find_blocked_prefix(&canonical_str) {
             warn!(
@@ -218,7 +196,6 @@ impl StepExecutor<WasmRegistrationWorkflowData> for ValidateDescriptorStep {
             });
         }
 
-        // Ensure canonicalized path still has .wasm extension (symlink target check)
         if !has_wasm_extension(&canonical_path) {
             warn!(
                 "Symlink target is not a .wasm file: {} -> {}",
@@ -230,10 +207,8 @@ impl StepExecutor<WasmRegistrationWorkflowData> for ValidateDescriptorStep {
             });
         }
 
-        // Clone name for logging before mutable borrow
         let module_name = descriptor.name.clone();
 
-        // Store file size in typed data
         context.data.file_size_bytes = Some(metadata.len());
 
         info!(
@@ -244,14 +219,11 @@ impl StepExecutor<WasmRegistrationWorkflowData> for ValidateDescriptorStep {
     }
 
     fn is_retryable(&self, _error: &WorkflowError) -> bool {
-        false // Validation errors are not retryable (invalid input)
+        false
     }
 }
 
-/// Step 2: Calculate SHA256 hash of the module file
-///
-/// Reads the file and calculates its SHA256 hash for deduplication.
-/// This step is I/O intensive and may take time for large files.
+/// Hash in chunks for deduplication so memory use stays bounded even for large files.
 pub struct CalculateHashStep;
 
 #[async_trait]
@@ -264,7 +236,6 @@ impl StepExecutor<WasmRegistrationWorkflowData> for CalculateHashStep {
 
         debug!("Calculating SHA256 hash for: {}", file_path);
 
-        // Read file in chunks to handle large files efficiently
         let mut file =
             tokio::fs::File::open(file_path)
                 .await
@@ -274,7 +245,7 @@ impl StepExecutor<WasmRegistrationWorkflowData> for CalculateHashStep {
                 })?;
 
         let mut hasher = Sha256::new();
-        let mut buffer = vec![0u8; 1024 * 1024]; // 1MB buffer
+        let mut buffer = vec![0u8; 1024 * 1024]; // 1 MiB buffer
 
         loop {
             use tokio::io::AsyncReadExt;
@@ -295,10 +266,8 @@ impl StepExecutor<WasmRegistrationWorkflowData> for CalculateHashStep {
 
         let hash: [u8; 32] = hasher.finalize().into();
 
-        // Clone path for logging before mutable borrow
         let path_for_log = file_path.clone();
 
-        // Store hash in typed data
         context.data.sha256_hash = Some(hash);
 
         info!("SHA256 hash calculated for: {}", path_for_log);
@@ -306,14 +275,10 @@ impl StepExecutor<WasmRegistrationWorkflowData> for CalculateHashStep {
     }
 
     fn is_retryable(&self, _error: &WorkflowError) -> bool {
-        true // File I/O errors are retryable (network filesystem, etc.)
+        true
     }
 }
 
-/// Step 3: Check for duplicate SHA256 hash
-///
-/// Checks if a module with the same SHA256 hash already exists in the manager.
-/// This prevents duplicate modules from being registered.
 pub struct CheckDuplicateStep;
 
 #[async_trait]
@@ -336,7 +301,6 @@ impl StepExecutor<WasmRegistrationWorkflowData> for CheckDuplicateStep {
 
         let wasm_manager = module_manager(app_context, "check_duplicate")?;
 
-        // Check for duplicate hash using manager's internal method
         wasm_manager
             .check_duplicate_sha256_hash(sha256_hash)
             .map_err(|e| WorkflowError::StepFailed {
@@ -352,14 +316,11 @@ impl StepExecutor<WasmRegistrationWorkflowData> for CheckDuplicateStep {
     }
 
     fn is_retryable(&self, _error: &WorkflowError) -> bool {
-        false // Duplicate check failures are not retryable
+        false
     }
 }
 
-/// Step 4: Load WASM bytes into memory
-///
-/// Reads the entire WASM file into memory for faster execution.
-/// This is an I/O operation that may take time for large files.
+/// Keep bytes in memory for faster execution. Cloning the `Arc` avoids copying the module.
 pub struct LoadWasmBytesStep;
 
 #[async_trait]
@@ -372,7 +333,6 @@ impl StepExecutor<WasmRegistrationWorkflowData> for LoadWasmBytesStep {
 
         debug!("Loading WASM bytes from: {}", file_path);
 
-        // Clone path for logging before mutable borrow
         let path_for_log = file_path.clone();
 
         let wasm_bytes =
@@ -383,7 +343,6 @@ impl StepExecutor<WasmRegistrationWorkflowData> for LoadWasmBytesStep {
                     message: format!("Failed to read WASM file {file_path}: {e}"),
                 })?;
 
-        // Store WASM bytes in typed data (wrapped in Arc for cheap cloning during execution)
         context.data.wasm_bytes = Some(Arc::new(wasm_bytes));
 
         info!("WASM bytes loaded from: {}", path_for_log);
@@ -391,14 +350,11 @@ impl StepExecutor<WasmRegistrationWorkflowData> for LoadWasmBytesStep {
     }
 
     fn is_retryable(&self, _error: &WorkflowError) -> bool {
-        true // File read errors are retryable
+        true
     }
 }
 
-/// Step 5: Validate WASM component format
-///
-/// Validates that the loaded WASM bytes represent a valid component.
-/// This catches format errors early during registration rather than during execution.
+/// Catch component format errors during registration, before execution.
 pub struct ValidateWasmComponentStep;
 
 #[async_trait]
@@ -418,7 +374,6 @@ impl StepExecutor<WasmRegistrationWorkflowData> for ValidateWasmComponentStep {
             context.data.config.descriptor.name
         );
 
-        // Create a temporary engine to validate the component
         let mut config = Config::new();
         config.wasm_component_model(true);
 
@@ -427,7 +382,6 @@ impl StepExecutor<WasmRegistrationWorkflowData> for ValidateWasmComponentStep {
             message: format!("Failed to create WASM engine: {e}"),
         })?;
 
-        // Attempt to compile the component to validate it
         Component::new(&engine, wasm_bytes.as_ref())
             .map_err(|e| WorkflowError::StepFailed {
                 step_id: StepId::new("validate_wasm_component"),
@@ -446,14 +400,11 @@ impl StepExecutor<WasmRegistrationWorkflowData> for ValidateWasmComponentStep {
     }
 
     fn is_retryable(&self, _error: &WorkflowError) -> bool {
-        false // Validation errors are not retryable (invalid format)
+        false
     }
 }
 
-/// Step 6: Register module in WasmModuleManager
-///
-/// Creates the WasmModule object and registers it in the manager's module map.
-/// This is the final step that makes the module available for execution.
+/// Registration makes the module available for execution.
 pub struct RegisterModuleStep;
 
 #[async_trait]
@@ -476,7 +427,7 @@ impl StepExecutor<WasmRegistrationWorkflowData> for RegisterModuleStep {
             .wasm_bytes
             .as_ref()
             .ok_or_else(|| WorkflowError::ContextValueNotFound("wasm_bytes".to_string()))?
-            .clone(); // Arc clone (cheap)
+            .clone();
 
         let descriptor = &context.data.config.descriptor;
 
@@ -484,7 +435,6 @@ impl StepExecutor<WasmRegistrationWorkflowData> for RegisterModuleStep {
 
         let wasm_manager = module_manager(app_context, "register_module")?;
 
-        // Create module metadata
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_else(|_| Duration::from_nanos(0))
@@ -507,10 +457,8 @@ impl StepExecutor<WasmRegistrationWorkflowData> for RegisterModuleStep {
             },
         };
 
-        // Clone name for logging before mutable borrow
         let module_name = descriptor.name.clone();
 
-        // Register module in manager
         wasm_manager
             .register_module_internal(module)
             .map_err(|e| WorkflowError::StepFailed {
@@ -518,7 +466,6 @@ impl StepExecutor<WasmRegistrationWorkflowData> for RegisterModuleStep {
                 message: format!("Failed to register module: {e}"),
             })?;
 
-        // Store module UUID in typed data
         context.data.module_uuid = Some(module_uuid);
 
         info!(
@@ -530,27 +477,12 @@ impl StepExecutor<WasmRegistrationWorkflowData> for RegisterModuleStep {
     }
 
     fn is_retryable(&self, _error: &WorkflowError) -> bool {
-        false // Registration is a simple operation, not retryable
+        false
     }
 }
 
-/// Create WASM module registration workflow
-///
-/// This workflow handles the complete process of registering a WASM module:
-/// - Validates the module descriptor
-/// - Calculates SHA256 hash for deduplication
-/// - Checks for duplicates
-/// - Loads WASM bytes into memory
-/// - Validates WASM component format
-/// - Registers the module in the manager
-///
-/// Workflow configuration:
-/// - ValidateDescriptor: No retry, 5s timeout (fast validation)
-/// - CalculateHash: 3 retries, 60s timeout (I/O intensive, may need retry)
-/// - CheckDuplicate: No retry, 5s timeout (fast check)
-/// - LoadWasmBytes: 3 retries, 60s timeout (I/O intensive)
-/// - ValidateWasmComponent: No retry, 30s timeout (CPU intensive validation)
-/// - RegisterModule: No retry, 5s timeout (fast registration)
+/// Large files may take time to hash and load. Allow retries for transient I/O errors
+/// such as network filesystem failures. Component validation gets extra time for compilation.
 pub fn create_wasm_module_registration_workflow() -> WorkflowDefinition<WasmRegistrationWorkflowData>
 {
     WorkflowDefinition::new("wasm_module_registration", "WASM Module Registration")
@@ -623,7 +555,6 @@ pub fn create_wasm_module_registration_workflow() -> WorkflowDefinition<WasmRegi
         )
 }
 
-/// Helper to create initial workflow data for WASM module registration
 pub fn create_wasm_registration_workflow_data(
     config: WasmModuleConfigRequest,
     app_context: Arc<AppContext>,

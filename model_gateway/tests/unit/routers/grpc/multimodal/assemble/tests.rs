@@ -1838,7 +1838,7 @@ async fn the_zmq_sglang_arm_assembles_the_grpc_paths_payload_and_the_wire_carrie
 
     use engine_zmq_client::{
         codec::decode_msgpack,
-        mock_engine::{connect_to_frontend, default_ready_response},
+        mock_engine::{connect_to_frontend, sglang_ready_response},
         protocol::sglang::request::{SglangRequestType, TokenizedGenerateReqInput},
         EngineId,
     };
@@ -1863,7 +1863,7 @@ async fn the_zmq_sglang_arm_assembles_the_grpc_paths_payload_and_the_wire_carrie
         connect_to_frontend(
             &handshake,
             EngineId::from_engine_index(0),
-            default_ready_response()
+            sglang_ready_response()
         ),
     );
     let engine = engine.expect("mock scheduler");

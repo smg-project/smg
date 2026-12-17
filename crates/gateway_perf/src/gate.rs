@@ -242,6 +242,13 @@ fn extremes(values: &[f64]) -> (f64, f64) {
     )
 }
 
+// Tolerates a few ULPs of IEEE-754 roundoff on exact threshold boundaries without masking one extra count.
+const THRESHOLD_EPS: f64 = 8.0 * f64::EPSILON;
+
+fn threshold_limit(threshold: f64) -> f64 {
+    threshold + THRESHOLD_EPS * (1.0 + threshold)
+}
+
 pub fn judge(row: &Row) -> String {
     if row.pr.is_empty() {
         return if row.gate.is_some() {
@@ -275,7 +282,8 @@ pub fn judge(row: &Row) -> String {
         }
         return "ok".to_string();
     };
-    if change > gate.threshold {
+    let limit = threshold_limit(gate.threshold);
+    if change > limit {
         return if row.separated() {
             "regression"
         } else {
@@ -283,7 +291,7 @@ pub fn judge(row: &Row) -> String {
         }
         .to_string();
     }
-    if change < -gate.threshold && row.separated() {
+    if change < -limit && row.separated() {
         return "improvement".to_string();
     }
     "ok".to_string()

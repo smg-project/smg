@@ -1,5 +1,4 @@
-//! The values of a compiled table's calls, read as transformers reads them: one implementation,
-//! the crate's own port, behind symphony's value hook.
+//! symphony's value hook shares the parser and casts of [`parse_response`](crate::parse_response).
 
 use serde_json::Value;
 use symphony::shape::{Duplicates, Schema, ValueParser, ValueRead};
@@ -10,33 +9,18 @@ use crate::{
     response_parser::{coerce, coerce_argument, schema_types},
 };
 
-/// transformers 5.18.0's reading of a call's values, for a compiled table
-/// ([`symphony::Format::reads_values_with`]). It runs the crate's port of transformers, the code
-/// [`parse_response`](crate::parse_response) runs, so the compiled table and the template's own
-/// reader read a value with one implementation:
-///
-/// - a tagged value's text reads by the template's `value_parser` (`_sub_parse`): as it is, as
-///   `text` (stripped with Python's `str.strip` unless `strip: false`), as `json` (in its dialect,
-///   text that is not JSON read as `text` with `allow_non_json`), or as Python's `int`, `float`
-///   and `bool` do;
-/// - a result that is a string is then cast by the parameter's schema as `_coerce` casts it: to
-///   the first type `_schema_types` lists (`type`, a list of types, `anyOf`, `oneOf`, `nullable`;
-///   not `$ref`, `allOf`, `enum` or `const`) that the text is, or kept as the text; a result that
-///   is a list, where those types hold no array, has each string in it cast so, as
-///   `_coerce_tool_calls` does;
-/// - a string member of JSON arguments is cast the same way (`_coerce_tool_calls`), so it is held
-///   until it closes when its schema lists a type a string can be cast to;
-/// - a key written twice keeps its last value, as a Python dict does.
-///
-/// Where transformers raises (a value its parser cannot read, a schema `_schema_types` cannot
-/// read), or holds a value this crate's JSON cannot (NaN, an infinity, an integer outside 64 bits,
-/// a lone surrogate), the value is the text, as a JSON string, and the member keeps the model's
-/// bytes.
+/// transformers 5.18.0 semantics for [`symphony::Format::reads_values_with`].
+/// Tagged values use `value_parser`, including transformers' `int`, `float` and `bool` rules.
+/// Strings take the first schema type they fit or stay strings. This includes JSON strings
+/// passed to `member` and strings in lists unless `array` is among the types.
+/// `type` (single or list), `anyOf`, `oneOf` and `nullable` supply types. Missing or unreadable
+/// types skip casts. Ignore `$ref`, `allOf`, `enum` and `const`. Repeated keys keep the last value.
+/// On parse or coercion errors or values JSON cannot represent, tagged values revert
+/// to the input as a JSON string and JSON members keep the model's bytes.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Transformers;
 
-/// The reader as a value, for reading a value outside a table, as the tests do. A compiled table
-/// names the one shared reader instead (`compile`), since a table's reader compares by identity.
+/// For use outside compiled tables, which share a reader by identity.
 pub static TRANSFORMERS: Transformers = Transformers;
 
 /// The types a string can be cast to: a member of one of them waits until it is whole.
@@ -79,15 +63,14 @@ impl ValueRead for Transformers {
     }
 }
 
-/// The types `_schema_types` reads in the parameter's schema; `None` when there are none, or the
-/// request declares no such parameter, or `_schema_types` raises.
 fn types(schema: Option<Schema<'_>>) -> Option<Vec<String>> {
     schema_types(schema?.property)
         .ok()
         .filter(|types| !types.is_empty())
 }
 
-/// transformers' `_sub_parse` of a tagged value's text with the template's `value_parser`.
+/// Raw preserves input. Text uses Python's `str.strip` unless `strip: false`.
+/// With `allow_non_json`, JSON in the template's dialect falls back to text on decode errors.
 fn sub_parse(parser: &ValueParser, text: &str, taint: &mut Taint) -> PyResult<Value> {
     let content = match parser {
         ValueParser::Raw => return Ok(Value::String(text.to_owned())),
@@ -118,7 +101,6 @@ fn sub_parse(parser: &ValueParser, text: &str, taint: &mut Taint) -> PyResult<Va
     content.parse(text, taint)
 }
 
-/// `text` as a JSON string.
 fn string(text: &str) -> String {
     Value::String(text.to_owned()).to_string()
 }

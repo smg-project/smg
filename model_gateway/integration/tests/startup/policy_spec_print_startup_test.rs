@@ -35,6 +35,21 @@ fn is_one_sentence_headed(stderr: &str, head: &str) -> bool {
 }
 
 #[test]
+fn disabling_protection_prints_the_switch_on_every_binding_without_limits() {
+    let answer =
+        print(&["--enable-igw", "--disable-worker-overload-protection"]).expect("the binary runs");
+    assert!(answer.status.success(), "{}", text(&answer.stderr));
+    let spec: PolicySpec = serde_yaml::from_slice(&answer.stdout).expect("a printed spec");
+    assert!(spec.bindings.len() > 1);
+    assert!(spec.admissions.is_empty());
+    assert_eq!(spec.view.max_report_age_ms, None);
+    for binding in spec.bindings {
+        assert!(binding.admission.is_none());
+        assert!(!binding.overload.expect("the explicit switch").enabled);
+    }
+}
+
+#[test]
 fn the_print_is_the_document_alone_on_stdout_and_a_zero_exit() {
     let workers = ["http://worker-a:8000", "http://worker-b:8000"];
     let answer = print(&[
@@ -48,12 +63,19 @@ fn the_print_is_the_document_alone_on_stdout_and_a_zero_exit() {
     .expect("the binary runs");
     assert_eq!(answer.status.code(), Some(0), "{}", text(&answer.stderr));
     assert_eq!(text(&answer.stderr), "");
-    let document: PolicySpec =
+    let mut document: PolicySpec =
         serde_yaml::from_slice(&answer.stdout).expect("stdout is a document and nothing else");
-    assert_eq!(
-        document,
-        PolicySpec::preset("cache_aware").expect("a preset")
-    );
+    // The preset, beside the load limits the default overload thresholds write.
+    let preset = PolicySpec::preset("cache_aware").expect("a preset");
+    let limits: Vec<&str> = document.admissions.keys().map(String::as_str).collect();
+    assert_eq!(limits, ["worker_load_single"]);
+    assert_eq!(document.view.max_report_age_ms, None);
+    document.admissions.clear();
+    for binding in &mut document.bindings {
+        assert_eq!(binding.admission.as_deref(), Some("worker_load_single"));
+        binding.admission = None;
+    }
+    assert_eq!(document, preset);
 
     // A pair mode under the sticky override has its document too: the
     // override's rule stands on the pair's binding and on the binding of

@@ -1,6 +1,9 @@
-//! The limits in `enforce` ahead of the hold: a request over a budget is
-//! refused before the hold is asked, on a single request's road and on a
-//! pair's, and a ticket's turn is known by the file's own test.
+//! In `enforce`, an exhausted request budget refuses new singles and pairs before the hold,
+//! even for bands outside the hold. A budget refusal consumes no further budget.
+//!
+//! Local placement treats an early or unknown ticket as a new arrival. A controller recognizes
+//! the gateway's own ticket for the same model and pools at its turn, or while it waits under
+//! the same admission. In either case the original charge covers the repeated ask.
 
 use super::{
     super::{counted, validated},
@@ -11,8 +14,7 @@ use crate::engine::{
     framework::admission::AdmissionResult,
 };
 
-/// `document` as [`holding`] makes it, whose admission states one limit by
-/// admission too, in `enforce`, of `requests` a minute.
+/// `requests` is the per-admission budget per minute.
 fn enforcing(
     document: PolicySpec,
     load_limits: Value,
@@ -29,8 +31,7 @@ fn enforcing(
     document
 }
 
-/// What the one limit of the one admission that is on counted under the
-/// document `engine` runs: the requests it passed, and those it refused.
+/// Assumes one active limit. Its counters give passes first, refusals second.
 fn judged(engine: &InProcess) -> (u64, u64) {
     let document = engine.in_force();
     let admitted = document.spec.engine().admitted();
@@ -41,8 +42,6 @@ fn judged(engine: &InProcess) -> (u64, u64) {
     counts
 }
 
-/// Whether `answer` is the shed of a limit: the reason of a flow limit
-/// under the limits' name.
 fn over_a_budget(answer: &Result<(), Unplaced>) -> bool {
     matches!(
         answer,
@@ -54,15 +53,8 @@ fn over_a_budget(answer: &Result<(), Unplaced>) -> bool {
     )
 }
 
-/// The budget comes ahead of the hold on a single request's road. A
-/// request of a held band that a limit in `enforce` refuses takes no
-/// ticket and books no part, where the hold would have held it: it is
-/// shed under the limits' name. A request of a band the admission does
-/// not hold is refused the same way.
 #[test]
 fn a_single_request_over_a_budget_takes_no_ticket_and_no_room() {
-    // Two workers of one send each: the load limit's ceiling is two. The
-    // budget is two requests a minute as well.
     let load_limits =
         json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
     let engine = hosted(&enforcing(stock("round_robin"), load_limits, 4, 2));
@@ -76,8 +68,7 @@ fn a_single_request_over_a_budget_takes_no_ticket_and_no_room() {
     assert_eq!(held(engine), (vec![2.0], 2));
     assert_eq!(judged(engine), (2, 0));
 
-    // The load limit is full: a request with budget left would wait on a
-    // ticket.
+    // The load limit is full, so a held request with budget left would queue.
     let third = place(-100).map(|_| ());
     assert!(over_a_budget(&third), "{third:?}");
     assert_eq!(held(engine), (vec![2.0], 2), "no part booked");
@@ -90,14 +81,8 @@ fn a_single_request_over_a_budget_takes_no_ticket_and_no_room() {
     drop(fitted);
 }
 
-/// The budget comes ahead of the hold on a pair's road as well. A pair of
-/// a held band over the budget is answered at its entry, with the limits'
-/// shed and no lease: it takes no ticket and books no part. A pair of a
-/// band the admission does not hold is answered the same way.
 #[test]
 fn a_pair_over_a_budget_takes_no_ticket_and_no_room() {
-    // Two prefills of one send each, and two decodes of four: the
-    // prefills' load limit holds two pairs. The budget is two pairs a minute.
     let load_limits = json!({
         "prefill": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
         "decode": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
@@ -131,8 +116,6 @@ fn a_pair_over_a_budget_takes_no_ticket_and_no_room() {
     drop(fitted);
 }
 
-/// Whether `decision` is the shed of a limit, as a host that asks a
-/// decision by itself reads it.
 fn shed_over_a_budget(decision: &Decision) -> bool {
     matches!(
         decision,
@@ -144,11 +127,7 @@ fn shed_over_a_budget(decision: &Decision) -> bool {
     )
 }
 
-/// A pair over a budget is shed by whichever call decides it. The lists'
-/// own call and the call that takes no lease pass no hold: each charges a
-/// pair once ahead of its decision, of a band the admission holds and of
-/// one it does not, and answers the limits' shed in the place of that
-/// decision once the budget is spent.
+/// The lists' call and the call without a lease bypass the hold here. Both still check the budget.
 #[test]
 fn a_pair_over_a_budget_is_shed_by_a_call_that_passes_no_hold() {
     let load_limits = json!({
@@ -176,7 +155,6 @@ fn a_pair_over_a_budget_is_shed_by_a_call_that_passes_no_hold() {
         request.facts.priority = priority;
         request
     };
-    // The lists' own call.
     let over_lists = |priority: i32| {
         let mut request = of_band(priority);
         lists.decide(engine, None, Instant::now(), &mut request, None)
@@ -188,7 +166,6 @@ fn a_pair_over_a_budget_is_shed_by_a_call_that_passes_no_hold() {
     assert!(unheld.pick().is_some(), "{unheld:?}");
     assert_eq!(judged(engine), (2, 0), "a band the admission does not hold");
 
-    // The call that takes no lease, as a controller decides.
     let unleased = |priority: i32| {
         let asks = Asks {
             members: WorkerLists::Pair(lists),
@@ -201,7 +178,6 @@ fn a_pair_over_a_budget_is_shed_by_a_call_that_passes_no_hold() {
     assert!(held_band.pick().is_some(), "{held_band:?}");
     assert_eq!(judged(engine), (3, 0), "charged by that call as well");
 
-    // The budget of three is spent: each call sheds the next pair.
     let refused = over_lists(-100);
     assert!(shed_over_a_budget(&refused), "{refused:?}");
     let refused = unleased(0);
@@ -210,15 +186,8 @@ fn a_pair_over_a_budget_is_shed_by_a_call_that_passes_no_hold() {
     assert_eq!(counted(engine, AdmissionResult::Held), 0, "no hold ran");
 }
 
-/// A ticket's turn is not judged again: its request was judged and charged
-/// when it took the ticket, and it passes at the turn though the budget is
-/// spent. A request that hands back a ticket whose turn has not come, or a
-/// number the engine never issued, is the new arrival the hold takes it
-/// for: it is judged, and refused over the budget.
 #[tokio::test]
 async fn a_tickets_turn_is_not_judged_again_and_any_other_ticket_is_a_new_arrival() {
-    // Two workers of one send each: the load limit's ceiling is two. The
-    // budget is three requests a minute.
     let load_limits =
         json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
     let engine = hosted(&enforcing(stock("round_robin"), load_limits, 4, 3));
@@ -235,7 +204,6 @@ async fn a_tickets_turn_is_not_judged_again_and_any_other_ticket_is_a_new_arriva
     };
     assert_eq!(judged(engine), (3, 0), "charged where it took its ticket");
 
-    // The budget is spent. Ahead of its turn the ticket is no turn.
     let early = place(Some(ticket)).map(|_| ());
     assert!(over_a_budget(&early), "{early:?}");
     let forged = Ticket {
@@ -259,15 +227,9 @@ async fn a_tickets_turn_is_not_judged_again_and_any_other_ticket_is_a_new_arriva
     drop(placed);
 }
 
-/// A ticket's turn is its request's own behind an apply that names the
-/// admission otherwise: the file passes the request on its model and its
-/// pools, and the limits' step reads the turn by that test. The request
-/// was charged when it took the ticket, so the renamed admission's limit
-/// charges it nothing, and a spent budget does not refuse it at its turn.
+/// Limits use the queue's model and pool checks to recognize the turn across an admission rename.
 #[tokio::test]
 async fn a_turn_behind_an_apply_that_renames_the_admission_is_charged_once() {
-    // Two workers of one send each: the load limit's ceiling is two. The
-    // budget is three requests a minute.
     let load_limits =
         json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
     let engine = hosted(&enforcing(stock("round_robin"), load_limits.clone(), 4, 3));
@@ -287,8 +249,6 @@ async fn a_turn_behind_an_apply_that_renames_the_admission_is_charged_once() {
     engine.sweep(Instant::now());
     assert_eq!(engine.turn(ticket).await, Turn::Now);
 
-    // The later spec names the admission otherwise, with a budget of one
-    // request a minute, which a request of a band it does not hold spends.
     let mut next = enforcing(stock("round_robin"), load_limits, 4, 1);
     next.generation = 2;
     let admission = next.admissions.remove("batch").expect("the admission");
@@ -309,15 +269,8 @@ async fn a_turn_behind_an_apply_that_renames_the_admission_is_charged_once() {
     drop((unheld, placed));
 }
 
-/// A pair that a controller asks for and a limit in `enforce` refuses
-/// takes no ticket. The entry that takes no lease judges the pair ahead
-/// of the step that the controller's word of the ask opens. It answers
-/// the limits' shed in the place of that step, where the hold would have
-/// held the pair: the refused pair charges no limit, and the hold counts
-/// no second request.
 #[test]
 fn a_pair_a_controller_asks_for_over_a_budget_takes_no_ticket() {
-    // Two prefills of one send each: the prefills' load limit holds two pairs.
     let load_limits = json!({
         "prefill": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
         "decode": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
@@ -341,15 +294,10 @@ fn a_pair_a_controller_asks_for_over_a_budget_takes_no_ticket() {
     drop(fitted);
 }
 
-/// A ticket that still waits when an apply names its admission otherwise
-/// is turned by that apply, with nothing booked: no admission of its name
-/// is left to hold it. That turn is its request's own as well. The request
-/// was charged when it took the ticket, so the renamed admission's limit
-/// charges it nothing, and a spent budget does not refuse it.
+/// With no admission under the old name, applying the spec turns the waiting ticket without
+/// booking room. The original charge still covers its turn.
 #[tokio::test]
 async fn a_ticket_that_waits_through_an_apply_that_renames_the_admission_is_charged_once() {
-    // Two workers of one send each: the load limit's ceiling is two. The
-    // budget is three requests a minute.
     let load_limits =
         json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
     let engine = hosted(&enforcing(stock("round_robin"), load_limits.clone(), 4, 3));
@@ -366,9 +314,6 @@ async fn a_ticket_that_waits_through_an_apply_that_renames_the_admission_is_char
     };
     assert_eq!(judged(engine), (3, 0), "charged where it took its ticket");
 
-    // The load limit is still full and the ticket waits. The later spec names
-    // the admission otherwise, with a budget of one request a minute, which
-    // a request of a band it does not hold spends.
     let mut next = enforcing(stock("round_robin"), load_limits, 4, 1);
     next.generation = 2;
     let admission = next.admissions.remove("batch").expect("the admission");
@@ -391,15 +336,8 @@ async fn a_ticket_that_waits_through_an_apply_that_renames_the_admission_is_char
     drop((fitted, unheld, placed));
 }
 
-/// A pair that a controller asks for is charged once, where it takes its
-/// ticket. Its gateway asks again with that ticket, while the ticket still
-/// waits and at its turn. Neither ask charges a limit, and a budget that is
-/// spent refuses neither: the limits' step reads the ticket that the
-/// controller's word of the ask states, as the hold does.
 #[test]
 fn a_held_pair_a_controller_asks_for_again_with_its_ticket_is_charged_once() {
-    // Two prefills of one send each: the prefills' load limit holds two pairs.
-    // The budget is three requests a minute.
     let load_limits = json!({
         "prefill": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
         "decode": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
@@ -439,14 +377,8 @@ fn a_held_pair_a_controller_asks_for_again_with_its_ticket_is_charged_once() {
     assert_eq!(judged(engine), (3, 0), "its turn charges nothing");
 }
 
-/// A single request that a controller asks for is charged once too, where
-/// it takes its ticket: the ask its gateway makes again with that ticket
-/// charges no limit, while the ticket waits and at its turn, and a spent
-/// budget refuses neither.
 #[test]
 fn a_held_request_a_controller_asks_for_again_with_its_ticket_is_charged_once() {
-    // Two workers of one send each: the load limit's ceiling is two. The
-    // budget is three requests a minute.
     let load_limits =
         json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
     let engine = hosted(&enforcing(stock("round_robin"), load_limits, 4, 3));
@@ -485,16 +417,9 @@ fn a_held_request_a_controller_asks_for_again_with_its_ticket_is_charged_once() 
     assert_eq!(judged(engine), (3, 0), "its turn charges nothing");
 }
 
-/// A ticket is its own gateway's alone at the limits' step. A second
-/// gateway that states the first one's ticket beside a request of its own
-/// is charged as a new arrival, while that ticket waits and behind its
-/// turn, and is never passed on it. The ticket stands for the gateway that
-/// took it: its ask at the turn is picked, and charged nothing.
 #[test]
 fn another_gateways_ticket_leaves_a_request_a_new_arrival_at_the_limits() {
-    // Two workers of one send each: the load limit's ceiling is two. The
-    // budget is six requests a minute, so a charge shows as one more
-    // passed.
+    // Leave enough budget for each new arrival to register as a pass.
     let load_limits =
         json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
     let engine = hosted(&enforcing(stock("round_robin"), load_limits, 4, 6));
@@ -513,7 +438,6 @@ fn another_gateways_ticket_leaves_a_request_a_new_arrival_at_the_limits() {
     };
     assert_eq!(judged(engine), (3, 0), "two placed, and one that waits");
 
-    // The ticket waits: the other gateway's request is a new arrival.
     let stranger = other(Some(queue.ticket));
     assert_eq!(judged(engine), (4, 0), "charged as a new arrival");
     let Decision::Queue(behind) = stranger else {
@@ -523,7 +447,6 @@ fn another_gateways_ticket_leaves_a_request_a_new_arrival_at_the_limits() {
 
     drop(fitted);
     engine.sweep(Instant::now());
-    // The ticket has turned: it is still not the other gateway's.
     let stranger = other(Some(queue.ticket));
     assert_eq!(judged(engine), (5, 0), "charged behind the turn too");
     assert!(stranger.pick().is_none(), "not passed on it: {stranger:?}");

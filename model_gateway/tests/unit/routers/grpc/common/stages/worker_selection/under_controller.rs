@@ -554,7 +554,10 @@ async fn select(
     headers: Option<&HeaderMap>,
 ) -> Result<Selected, StatusCode> {
     let selected = select_held(stage, items, demand, headers).await;
-    selected.map(|(selected, _let_go)| selected)
+    selected.map(|(selected, (_, mut ahead))| {
+        ahead.take_count().count();
+        selected
+    })
 }
 
 /// What a selection holds once it is admitted: the request's workers, and
@@ -3146,6 +3149,16 @@ fn binding_the_bands_over_default(pair: bool) -> PolicySpec {
     serde_json::from_str(&text).expect("a policy spec")
 }
 
+/// Counts a placed request's send as its dispatch would (`CountAtSend`): a
+/// pair's count rides its prefill's load, a single request's its worker.
+/// [`route_rules::refused_once`] tells a late local placement apart by this count.
+fn count_sent(workers: &WorkerSelection, ahead: Option<PrefillAhead>) {
+    match ahead {
+        Some(mut ahead) => ahead.take_count().count(),
+        None => workers.take_count().count(),
+    }
+}
+
 /// One turn of `stage` for the request `ctx` holds. For a request the stage
 /// placed the answer is whether its controller's answer placed it
 /// ([`turn_counted`]). For one the stage refused it is the refusal's status
@@ -3157,7 +3170,8 @@ async fn turned(
     let (executed, by_controller) = turn_counted(stage, &mut ctx).await;
     match executed {
         Ok(()) => {
-            assert!(ctx.state.workers.is_some(), "the stage placed it");
+            let workers = ctx.state.workers.as_ref().expect("the stage placed it");
+            count_sent(workers, ctx.state.pd_prefill_guard.take());
             Ok(by_controller)
         }
         Err(refusal) => {

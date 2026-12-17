@@ -1,0 +1,20 @@
+shows: Under a controller a request that no binding takes is refused with 501 no_policy_plan_for_model and no retry hint, and reaches no worker.
+
+controller: { replicas: [lead] }
+
+workers:
+  - name: a
+
+script:
+  - send: { as: unbound, count: 3 }
+
+expect:
+  # As with no controller: such a request "is refused with a 501 under the
+  # code `no_policy_plan_for_model`, with no retry hint".
+  - answers:
+      of: unbound
+      status: 501
+      code: no_policy_plan_for_model
+      headers:
+        retry-after: { present: false }
+  - received: { a: 0 }

@@ -197,6 +197,15 @@ fn two_moves_in_a_row_end_with_the_table_at_the_objects_newest_status() {
 /// case was told to: with no model info, where that case left it so. A case
 /// that asks the port's overrides behind this call is handed these.
 pub(crate) async fn engine(model: &str) -> (String, oneshot::Sender<()>, JoinSet<()>) {
+    engine_asking(model, None).await
+}
+
+/// [`engine`] for an engine whose every gRPC call, health included, must
+/// carry `key` as `authorization: Bearer KEY`, where `key` is set.
+pub(crate) async fn engine_asking(
+    model: &str,
+    key: Option<&str>,
+) -> (String, oneshot::Sender<()>, JoinSet<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
     let addr = listener.local_addr().expect("the port's address");
     mock_worker::overrides::fresh_for_port(addr.port());
@@ -208,6 +217,7 @@ pub(crate) async fn engine(model: &str) -> (String, oneshot::Sender<()>, JoinSet
         loads_like: mock_worker::engine::LoadsLike::Vllm,
         realistic: true,
         model_id: model.to_string(),
+        grpc_api_key: key.map(|key| mock_worker::config::ApiKey(key.to_owned())),
         ..mock_worker::config::Config::default()
     };
     let (stop, stopped) = oneshot::channel::<()>();

@@ -1,0 +1,64 @@
+shows: Under prefix-affinity with proportional scoring, a runner-up KV-cache holder with light load beats a cold idle worker where collapsing runner-ups to 0.5 would pick the cold worker.
+
+gateway:
+  # One runtime thread: no scrape or pick runs between the engine's restating
+  # of the load limit and its storing of the loads that placement reads.
+  args: [--runtime-worker-threads, "1"]
+
+workers:
+  - name: a
+    wire: grpc
+    args: [--context-length, "65536", --engine, realistic]
+  - name: b
+    wire: grpc
+    args: [--context-length, "49152", --engine, realistic]
+  - name: c
+    wire: grpc
+    args: [--context-length, "32768", --engine, realistic]
+
+script:
+  - send: { as: prime, count: 3, headers: { x-setup: "on" } }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: setup }, is: 3 }
+  # Prime `a` with 10 blocks (160 tokens) and `b` with the first 8 blocks (128 tokens).
+  - send:
+      as: warm-a
+      headers: { x-pin: a }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: &walk "w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w105 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w105 w106 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w105 w106 w107 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w105 w106 w107 w108" }] }
+  - until:
+      metric: { name: smg_kv_event_blocks_total, labels: { worker: "${a}", op: stored }, min: 10 }
+  - send:
+      as: warm-b
+      headers: { x-pin: b }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: "w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w105 w107 w108 w109 w110 w111 w112 w113 w114 w115 w100 w101 w102 w103 w104 w105 w106" }] }
+  - until:
+      metric: { name: smg_kv_event_blocks_total, labels: { worker: "${b}", op: stored }, min: 8 }
+  # Running count 2 on all three marks the reports for the engine barrier (3 - 6/192 = 2.96875)
+  # and keeps least-load exact: `a` 0.0, `b` 0.9, `c` 1.0.
+  - state_load: { worker: a, load: { num_running_reqs: 2, num_waiting_reqs: 8, num_waiting_uncached_tokens: 100000 } }
+  - state_load: { worker: b, load: { num_running_reqs: 2, num_waiting_reqs: 1, num_waiting_uncached_tokens: 10000 } }
+  - state_load: { worker: c, load: { num_running_reqs: 2, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0 } }
+  - until:
+      report_read: { worker: a, running: 2, waiting: 8 }
+  - until:
+      report_read: { worker: b, running: 2, waiting: 1 }
+  - until:
+      report_read: { worker: c, running: 2, waiting: 0 }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers{admission="setup"} - smg_policy_admission_load_limit_use_ratio
+        labels: { admission: setup }
+        is: 2.96875
+  # Equal weights: `a` 1.0 + 0.0 = 1.0, `c` 0.5 + 1.0 = 1.5;
+  # `b` is 0.9 + 0.9 = 1.8 (> c) when proportional, 0.5 + 0.9 = 1.4 (< c) when flat.
+  - send:
+      as: probe
+      count: 4
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: *walk }] }
+
+expect:
+  - answers: { of: prime, status: 200, worker: { a: 1, b: 1, c: 1 } }
+  - answers: { of: warm-a, status: 200, worker: { a: 1 } }
+  - answers: { of: warm-b, status: 200, worker: { b: 1 } }
+  - answers: { of: probe, status: 200, worker: { b: 4 } }
+  - received: { a: 2, b: 6, c: 1 }

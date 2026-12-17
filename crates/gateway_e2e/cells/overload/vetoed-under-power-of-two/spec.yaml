@@ -1,0 +1,18 @@
+# Each request goes to the better scored of two workers drawn among those
+# under the load limit of 8 waiting requests.
+apiVersion: smg.policy/v1
+admissions:
+  worker_load:
+    load_limits:
+      single:
+        - { limit: 8, reopen_at_percent: 100, metrics: [{ name: load.queued }] }
+        - { limit: 800, reopen_at_percent: 100, metrics: [{ name: load.active_kv_permille }] }
+profiles:
+  two:
+    filter: [healthy, not-overloaded]
+    score: [least-load]
+    pick: power-of-two
+bindings:
+  - match: { model: "*" }
+    profile: two
+    admission: worker_load

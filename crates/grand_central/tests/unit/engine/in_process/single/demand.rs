@@ -1,12 +1,8 @@
-//! The cases of a demand a request states: the workers that meet it, over a
-//! list long enough for the passes that draw and under a pinned key, and the
-//! shed of a request whose demand no worker meets.
+//! Hard demands use published facts. Each excluded worker fails at its first unmet demand.
+//! If demands empty the pool, the latest such failure in the host's order names the shed.
 
 use super::*;
 
-/// The places sixteen decisions of one request that states `demands`
-/// name over `members`, each as a place or as a whole decision's first
-/// target, or what the request is shed for.
 fn places_named(
     engine: &InProcess,
     members: &PublishedList,
@@ -15,7 +11,6 @@ fn places_named(
     places_named_among(engine, members, demands, None)
 }
 
-/// [`places_named`], for a request its host holds to `among`.
 fn places_named_among(
     engine: &InProcess,
     members: &PublishedList,
@@ -41,24 +36,14 @@ fn places_named_among(
     Ok(places)
 }
 
-/// A request that states a hard demand is decided among the workers of
-/// its list that meet it, by what the list's host said of each worker
-/// when it published the list:
-/// every pick lands on one of them, and each of them takes its turn. A
-/// demand no worker meets sheds the list with no endpoint, under that
-/// demand's stage. Of a list its host said nothing of, no worker takes
-/// images and each holds a request of any size.
 #[test]
 fn a_request_that_states_a_demand_is_decided_among_the_workers_that_meet_it() {
     let engine = preset("round_robin");
     let list = pool(4);
-    // The second and the fourth worker take images; the fourth states
-    // a window, each of the others a runtime.
     let (sees, bounded) = (Arc::clone(&list[1]), Arc::clone(&list[3]));
     let said = PublishedList::with_facts(Arc::clone(&list), |worker| {
         let bounded = Arc::ptr_eq(worker, &bounded);
-        // Each fact behind the rest of the type: a further fact of a
-        // worker adds its field.
+        // Use defaults so new worker facts can add fields.
         let seeing = FixedFacts {
             vision: bounded || Arc::ptr_eq(worker, &sees),
             ..FixedFacts::default()
@@ -94,21 +79,14 @@ fn a_request_that_states_a_demand_is_decided_among_the_workers_that_meet_it() {
         ..Demands::default()
     };
     assert_eq!(asked(&said, stays), Ok(BTreeSet::from([0, 1, 2])));
-    // Held to places by its host too: the places that meet the demand,
-    // every place where each meets it, and the demand's stage where
-    // none does. The classic router's tests of a retry are one test of
-    // a candidate too
-    // (`model_gateway/src/routers/grpc/common/stages/worker_selection.rs:779-782`
-    // at main `f55a0a6bf`).
+    // As on a classic gateway retry, each candidate must meet the demand and the place restriction.
     let among = |places| places_named_among(&engine, &said, pixels, Some(places));
     assert_eq!(among(&[0, 1, 2]), Ok(BTreeSet::from([1])));
     assert_eq!(among(&[1, 3]), Ok(BTreeSet::from([1, 3])));
     let blind = Err((ShedReason::NoEndpoints, "vision"));
     assert_eq!(among(&[0, 2]), blind);
-    // Nobody meets both: the second worker alone takes images and is
-    // too small, and the others take none. The list is shed under the
-    // later of the two demands in a host's order, which is neither
-    // the first worker's failure nor the last one's.
+    // Only the second worker takes images. Its window fails later in demand order than the
+    // vision check that excludes the first and last workers.
     let narrow = PublishedList::with_facts(Arc::clone(&list), |worker| {
         let small = Arc::ptr_eq(worker, &sees);
         let seeing = FixedFacts {
@@ -125,19 +103,13 @@ fn a_request_that_states_a_demand_is_decided_among_the_workers_that_meet_it() {
     });
     let too_small = Err((ShedReason::NoEndpoints, "context-window"));
     assert_eq!(asked(&narrow, both), too_small);
-    // Nothing said of the list: no worker takes images. The classic
-    // router reads a worker with no label as taking them
-    // (`model_gateway/src/routers/grpc/multimodal/capability.rs:98-105`
-    // at main `c22acc3b9`): a host that follows it says so of each such
-    // worker when it makes the list's value.
+    // Unspecified facts allow any input size but no images. To match the classic router,
+    // the host must mark workers without a vision label as accepting images.
     assert_eq!(asked(&silent, long), Ok(BTreeSet::from([0, 1, 2, 3])));
     assert_eq!(asked(&silent, pixels), blind);
 }
 
-/// Over a list long enough for the passes that draw, a request that
-/// states a demand is answered a worker that meets it at every
-/// decision, whatever the picker: those passes step aside for a request
-/// held to places.
+/// Draw shortcuts step aside for requests restricted to particular places.
 #[test]
 fn a_demand_holds_under_a_pick_that_draws_over_a_long_list() {
     for name in [
@@ -148,7 +120,6 @@ fn a_demand_holds_under_a_pick_that_draws_over_a_long_list() {
     ] {
         let engine = preset(name);
         let list = pool(32);
-        // Every fourth worker takes images.
         let sees: Vec<_> = list.iter().step_by(4).cloned().collect();
         let members = PublishedList::with_facts(Arc::clone(&list), |worker| FixedFacts {
             vision: sees.iter().any(|seeing| Arc::ptr_eq(seeing, worker)),
@@ -173,37 +144,22 @@ fn a_demand_holds_under_a_pick_that_draws_over_a_long_list() {
             let places = pick.targets.iter().map(|target| target.position);
             landed.extend(places);
         }
-        // Every target takes images, the alternates too, and the first
-        // targets are more than one worker.
         let seeing = landed.iter().all(|place| place % 4 == 0);
         assert!(seeing, "{name}: {landed:?} take images");
         assert!(firsts.len() > 1, "{name}: {firsts:?}");
     }
 }
 
-/// Where a binding of the request's phase pins a key, a request that
-/// states a hard demand is decided among the workers that meet it, as
-/// a request held to places is: a pin on a worker that meets the
-/// demand is followed, and a pin on one that does not is not. That is
-/// the gateway's classic answer: it narrows its candidates by the
-/// request's own test before its policy runs
-/// (`model_gateway/src/routers/common/placement.rs:508-509` at main
-/// `f55a0a6bf`), and its sticky policy looks a key's pinned workers up
-/// among the workers it is handed and picks another of them where none
-/// is there (`model_gateway/src/policies/manual.rs:303-308`).
+/// As in the classic gateway, look for pins among eligible workers and repick if none qualify.
 #[test]
 fn a_demand_under_a_pinned_key_is_decided_among_the_workers_that_meet_it() {
-    // The stock sessions rule: its binding pins a key.
     let engine = preset("manual");
     let list = pool(8);
-    // Every other worker takes images.
     let sees: Vec<_> = list.iter().step_by(2).cloned().collect();
     let members = PublishedList::with_facts(Arc::clone(&list), |worker| FixedFacts {
         vision: sees.iter().any(|seeing| Arc::ptr_eq(seeing, worker)),
         ..FixedFacts::default()
     });
-    // One request of `key` that states `demands`, served by its first
-    // target: that target's place.
     let sent = |key: u64, demands: Demands| {
         let mut keyed = request();
         keyed.facts.seed = key;
@@ -218,7 +174,6 @@ fn a_demand_under_a_pinned_key_is_decided_among_the_workers_that_meet_it() {
     };
     let (mut followed, mut left) = (0, 0);
     for key in 1..=16 {
-        // The key's first request states nothing and is pinned.
         let pin = sent(key, Demands::default());
         assert_eq!(sent(key, Demands::default()), pin, "key {key}: its pin");
         let went = sent(key, pixels);
@@ -236,9 +191,7 @@ fn a_demand_under_a_pinned_key_is_decided_among_the_workers_that_meet_it() {
     );
 }
 
-/// One worker states runtime 7 and the other states no runtime.
-/// A request for runtime 9 is shed under `wires` with no endpoint.
-/// The shed takes no lease ID and sends no issue event.
+/// Runtime zero means the worker states no runtime.
 #[test]
 fn a_runtime_demand_no_member_meets_is_shed_without_a_lease() {
     let (engine, heard) = hearing_as(false, true, EventSet::LEASE);
@@ -270,9 +223,6 @@ fn a_runtime_demand_no_member_meets_is_shed_without_a_lease() {
     assert!(heard.lock().is_empty(), "no lease issue reaches the picker");
 }
 
-/// The workers state decoding values 5 and 0.
-/// A request for 7 is shed under `decoding`.
-/// A request for 5 picks the worker that states 5.
 #[test]
 fn a_constraint_no_member_decides_alike_is_shed_under_its_own_stage() {
     let engine = preset("random");
@@ -302,9 +252,6 @@ fn a_constraint_no_member_decides_alike_is_shed_under_its_own_stage() {
     assert_eq!(first.id, worker_id(list[0].as_ref()));
 }
 
-/// One worker takes a realtime session and the other states nothing.
-/// A session's set-up picks the worker that takes one, and names no other.
-/// Over a list none of whose workers takes one it is shed under `realtime`.
 #[test]
 fn a_realtime_set_up_no_member_takes_is_shed_under_its_own_stage() {
     let engine = preset("random");
@@ -339,9 +286,6 @@ fn a_realtime_set_up_no_member_takes_is_shed_under_its_own_stage() {
     );
 }
 
-/// Vision and reference demands select the workers that meet them.
-/// Each excluded worker fails at its first unmet demand.
-/// The latest of those demands names the shed when the pool empties.
 #[test]
 fn a_media_demand_keeps_the_members_that_take_it_and_names_its_shed() {
     use crate::engine::References;

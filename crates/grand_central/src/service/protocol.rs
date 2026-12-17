@@ -1,18 +1,17 @@
-//! What both sides of the controller's protocol write by hand over the
-//! generated contract ([`proto`](super::proto)). That module is the contract
-//! as the build script writes it. This one holds the words a controller and
-//! its caller must hold alike: the versions a build speaks and the metadata
-//! entry a caller states its name in, the ranges of a `Decide` frame
-//! (`frame_ranges`), the reading of a worker's row (`told_rows`), the
-//! words a replaced session ends with and the store's key for a gateway's
-//! name (`gateway_id`).
+//! Rules shared by both sides of the generated [`proto`](super::proto) contract.
+//! `Hello` and `Leader` advertise [`PROTOCOL_FLOOR`] through [`PROTOCOL_VERSION`].
+//! `Welcome` selects the newest common version. See `contracts/grand_central.proto` for
+//! version 2 demands and version 3 named profiles, tickets, turns and `Hello` pages.
+//!
+//! The link keeper must match both `ABORTED` and the exact message for a replaced
+//! session or lost watch leadership. Other failures share that status code.
 
-// The protocol's two sides read these two files, and nothing else does: a
-// build that names `protocol` and neither side holds neither.
 #[cfg(any(feature = "follower", feature = "controller"))]
 pub(crate) mod frame_ranges;
 #[cfg(any(feature = "follower", feature = "controller"))]
 pub(crate) mod told_rows;
+
+use std::time::Duration;
 
 #[cfg(any(feature = "follower", feature = "controller"))]
 use smg_worker::health::circuit_breaker::CircuitBreakerConfig;
@@ -20,23 +19,21 @@ use smg_worker::health::circuit_breaker::CircuitBreakerConfig;
 #[cfg(any(feature = "follower", feature = "controller"))]
 use crate::{document::spec::Digest, engine::view, store::GatewayId};
 
-/// The newest protocol version this build speaks: the top of the range its
-/// `Hello` offers and its `Leader` answers, and the newest its `Welcome`
-/// picks (the contract's header). A change a peer must know its controller
-/// reads raises it, and every other additive change within the package keeps
-/// it. The rule binds from the first shipped release that carries the
-/// contract, as the contract's header says. Version 2 is the first whose
-/// frames state a request's hard demands (`DecideRequest.demands`).
-/// Version 3 is the first whose sessions take four words the contract
-/// declares: a request's named profile and its ticket, a ticket's turn and
-/// the pages of a `Hello`. The contract's comment on each says whether a
-/// build states, tells or reads it.
+/// From the first release shipping the contract, raise the ceiling when a peer must know
+/// its controller reads a change. Other additive changes within the package keep it.
 pub const PROTOCOL_VERSION: u32 = 3;
 
-/// The oldest protocol version this build speaks, the bottom of the same
-/// two ranges: a controller speaks its own version and the one before it,
-/// and upgrades first.
+/// Upgrade the controller first. It accepts its own version and the preceding one.
 pub const PROTOCOL_FLOOR: u32 = PROTOCOL_VERSION - 1;
+
+/// Bounds each wait for the peer: an answer a loaded leader can give, a wait a blocking caller can
+/// afford. It covers the dial and each whole call; endpoint time-outs end at response headers.
+pub const ANSWER_WAIT: Duration = Duration::from_secs(5);
+
+/// How often each side pings its peer: a channel a client dials, and each connection a
+/// controller's listener accepts. A peer that answers none within [`ANSWER_WAIT`] ends the
+/// connection's streams, a watch's wait or a gateway's session among them.
+pub const KEEPALIVE: Duration = Duration::from_secs(5);
 
 #[cfg(any(feature = "follower", feature = "controller"))]
 const BUILD: &str = concat!(env!("CARGO_PKG_VERSION"), "/", env!("GRAND_CENTRAL_BUILD"));
@@ -50,10 +47,9 @@ pub(crate) fn settings_digest(
     digest_for(BUILD, PROTOCOL_VERSION, spec, breaker, replica_flags)
 }
 
-/// The spec part of a settings digest. A peer that has applied nothing is `Unapplied`, since
-/// the push or event behind its hello replaces what it runs. A gateway that refused a push runs
-/// its own spec, `Running`, even at generation 0, so a controller at generation 0 also takes the
-/// digest of the spec it runs itself.
+/// Use `Unapplied` when nothing has been applied and the push or event after `Hello`
+/// will replace the spec. A gateway that refused a push runs its own spec even at
+/// generation zero, so the controller also computes a `Running` digest at zero.
 #[cfg(any(feature = "follower", feature = "controller"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SpecState {
@@ -102,56 +98,35 @@ fn digest_for(
     hash.finalize().to_vec()
 }
 
-/// The first protocol version whose gateways hold requests: over a
-/// session that speaks it, an ask that says its host holds requests
-/// takes a queue ticket (`DecideRequest.holds_requests`). A controller
-/// issues no ticket over an older session, and sheds the request where
-/// it would hold it. A host states the ticket of a request it asks again
-/// over such a session alone. The field and the version both stand: the
-/// field is its host's word, and the version keeps a ticket's frames off
-/// a session that never agreed to them.
+/// Issuing a ticket requires both this session version or later and `holds_requests`.
+/// Older sessions shed instead of holding. Resubmit tickets only on supported sessions.
 #[cfg(any(feature = "follower", feature = "controller"))]
 pub(crate) const TAKES_TICKETS: u32 = 3;
 
-/// The metadata entry a caller states its name in, on a listener that takes
-/// identities as told.
+/// Metadata key for the caller's name on listeners that accept self-reported identities.
 pub const PRINCIPAL_ENTRY: &str = "x-smg-principal";
 
-/// The message of the `ABORTED` status a controller ends a session with
-/// where a newer session of the same gateway took its place. A gateway's
-/// link keeper reads its session's end against it: a controller answers
-/// `ABORTED` for other ends too, in other words.
+/// A newer session of the same gateway took over.
 #[cfg(any(feature = "follower", feature = "controller"))]
 pub(crate) const SESSION_REPLACED: &str = "a newer session of this gateway took this one's place";
 
-/// The message of the `ABORTED` status a controller ends a worker watch
-/// with where it no longer leads under the watch's term. A gateway's link
-/// keeper reads its watch's end against it: a controller answers `ABORTED`
-/// for other ends too, in other words.
+/// The replica no longer leads for the worker watch's term.
 #[cfg(any(feature = "follower", feature = "controller"))]
 pub(crate) const WATCH_LEAD_LOST: &str = "this replica no longer leads under the watch's term";
 
-/// The first protocol version whose sessions take the pages behind a
-/// `Hello`: a gateway's link sends them to a controller that offers it,
-/// and a controller reads them on a session that speaks it.
+/// Send `Hello` pages only if the controller offers at least this version.
+/// Read them only on a session that negotiated it or higher.
 #[cfg(any(feature = "follower", feature = "controller"))]
 pub(crate) const PAGED_FROM: u32 = 3;
 
-/// The first word of the status a controller refuses a page of a `Hello`
-/// by: the frame's own name. A gateway's link reads a refusal of its pages
-/// by it. A controller reads the pages whole and can refuse the `Hello`
-/// behind them for another cause, a term floor above its term or a
-/// presence table at its ceiling: such a status names no page, under any
-/// code.
+/// For pages sent, match this prefix on `INVALID_ARGUMENT` or `UNIMPLEMENTED`.
+/// Refusing the whole `Hello` after reading its pages omits the prefix under any code.
 #[cfg(any(feature = "follower", feature = "controller"))]
 pub(crate) const PAGE_NAMED: &str = "HelloPage";
 
-/// The store's key for the gateway whose session was authenticated as
-/// `subject`: the subject's fingerprint, never `0`, which is the embedded
-/// mode's own gateway. A controller keys a gateway's leases, vetoes and
-/// reports by it, and a row that one gateway alone reaches names it. A
-/// host that follows a controller reads its own key from the subject its
-/// session's welcome echoes.
+/// Key leases, vetoes, reports and gateway-only reachability by the authenticated
+/// subject echoed in `Welcome`. Followers derive the same key from that echo.
+/// The fingerprint is nonzero because embedded mode reserves zero.
 #[cfg(any(feature = "follower", feature = "controller"))]
 pub(crate) fn gateway_id(subject: &str) -> GatewayId {
     GatewayId(view::fingerprint(subject.as_bytes()))

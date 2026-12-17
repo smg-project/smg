@@ -1,18 +1,10 @@
-//! Cases of an encode request under a controller: the encoders its answer
-//! names, its encode out, an encoder that does not hold, a column of
-//! another length, and a request that names its worker.
+//! With no items the three lists form a pair request. With items the host checks the
+//! answer against local encoder facts and restrictions that the frame does not carry.
+//! One unusable encoder invalidates the pick. References need an encoder that processes them.
+//! `one` requires push. Fewer encoders than keys without `one` means chunks of prepared input.
 
 use super::*;
 
-/// An encode request's items go to the encoders the answer names beside
-/// its pair, in the keys' order, each the host's own object in its encoder
-/// list. The frame is the pair's one ask: it states the items, at the
-/// encode phase. An answer by chunks names fewer encoders than keys, and
-/// each takes a chunk of the items ([`EncodePlaced::runs`]): the host says
-/// its encoders hand a prepared input on. Items that are references go as
-/// one to an encoder the host says pushes and processes references itself.
-/// Three lists with no item stated are asked as their pair, and their
-/// placement names no encoder.
 #[tokio::test(start_paused = true)]
 async fn an_encode_requests_items_go_to_the_encoders_the_answer_names() {
     let mut peer = Peer::new(4);
@@ -57,8 +49,6 @@ async fn an_encode_requests_items_go_to_the_encoders_the_answer_names() {
     assert!(!placement.encoders.one() && placement.owes_events());
     drop(placement);
 
-    // An answer by chunks: one encoder that hands a prepared input on takes
-    // both items, and not as one.
     let prepared = EncoderFacts {
         handoff: EncodeHandoff::PreparedInput,
         ..HANDS
@@ -117,15 +107,7 @@ async fn an_encode_requests_items_go_to_the_encoders_the_answer_names() {
     assert!(placement.encoders.workers().is_empty());
 }
 
-/// An encode request placed by its controller's answer says the
-/// controller the encode side's dispatch where the answer is taken: once,
-/// under the pair's lease and the index of the target taken, and ahead of
-/// every word of the pair. Its items go out from there, and the
-/// controller's file keeps the pair's lease while the encode runs. The
-/// handle owes what it owed: the prefill's send is the next word, and a
-/// placement let go unsent says the pair's release. Three lists with no
-/// item stated say no such word, and neither does a pair's request: the
-/// prefill's send is the first word of each.
+/// Dispatch encode on placement to keep the pair's lease live during encode. Prefill is still owed.
 #[tokio::test(start_paused = true)]
 async fn an_encode_request_placed_by_its_answer_says_its_encode_out() {
     let keys = [Identity::NONE; 2];
@@ -141,9 +123,7 @@ async fn an_encode_request_placed_by_its_answer_says_its_encode_out() {
         (said.lease_id, said.target_index, side)
     };
 
-    // Sent: the encode's word, then the prefill's own. The pick's second
-    // target is the one that holds: its first names a decode's row for its
-    // prefill.
+    // The first target names a decode row for prefill, so dispatch must use the second index.
     let mut peer = Peer::new(2);
     peer.read_hello().await;
     let pair = PairHost::with_encoders(2, 2, &peer);
@@ -169,8 +149,6 @@ async fn an_encode_request_placed_by_its_answer_says_its_encode_out() {
     assert_eq!(sent, (LEASE, 1, proto::Side::Prefill));
     drop(placement);
 
-    // Let go unsent: the encode's word, then the pair's release. The
-    // handle still owed the prefill's dispatch.
     let mut peer = Peer::new(2);
     peer.read_hello().await;
     let pair = PairHost::with_encoders(2, 2, &peer);
@@ -191,8 +169,6 @@ async fn an_encode_request_placed_by_its_answer_says_its_encode_out() {
     drop(placement);
     assert_eq!(report(&mut peer).await, released_whole(Reason::Abandoned));
 
-    // Three lists with no item stated, and a pair's two: no encode goes
-    // out, and the prefill's send is the first word.
     let mut peer = Peer::new(2);
     peer.read_hello().await;
     let pair = PairHost::with_encoders(2, 2, &peer);
@@ -224,16 +200,7 @@ async fn an_encode_request_placed_by_its_answer_says_its_encode_out() {
     }
 }
 
-/// Behind an encoder that does not hold no target is taken: the answer is
-/// given up whole and the host's engine decides. What the host states
-/// beside its encoders crosses in no frame, and is read of the encoders
-/// the answer names: one outside the places the request may take, one a
-/// veto of the host masks, one of another class than the pair's prefill,
-/// one that states no end, one outside the encoder list, one that does not
-/// process the references of items that are references, one that does not
-/// push for items placed as one, and one that is not ready hold for
-/// nothing. Neither does an answer of fewer encoders than keys whose
-/// encoder hands no prepared input on.
+/// Class zero names no handoff even if both columns agree.
 #[tokio::test(start_paused = true)]
 async fn behind_an_encoder_that_does_not_hold_no_target_is_taken() {
     let mut peer = Peer::new(9);
@@ -263,8 +230,6 @@ async fn behind_an_encoder_that_does_not_hold_no_target_is_taken() {
         one: Some(Identity::NONE),
         ..items
     };
-    // Each ask, under an id of its own: the lists as the host states them,
-    // the items, and where the answer puts them.
     let asks = [
         (
             EncodeLists {
@@ -307,7 +272,6 @@ async fn behind_an_encoder_that_does_not_hold_no_target_is_taken() {
         (open, references, both.clone()),
         (open, as_one, Some(placed_on(&[second], true))),
         (open, items, Some(placed_on(&[first], false))),
-        // The last ask: its second encoder is not ready from here on.
         (open, items, both.clone()),
     ];
     let ids = [
@@ -337,19 +301,7 @@ async fn behind_an_encoder_that_does_not_hold_no_target_is_taken() {
     assert!(silent(&mut peer));
 }
 
-/// Facts or classes of another length than their list are the host's
-/// mistake: its own engine declines a request with items for them, under
-/// the column's name. Under a controller the host reads that decline word
-/// for word, and its controller is asked nothing: facts longer than the
-/// encoder list and shorter than it, classes longer than the prefill list
-/// and shorter than it. The call does not ask such a request, and states
-/// no cause. Where a column turns so across the wait, the answer is given
-/// up, whatever it says: a pick, whose lease is released once as a commit
-/// that failed, a shed and a queue. The call that says a word says that
-/// no target held behind the pick, and none behind a refusal: the engine's
-/// decline is that request's answer. Columns that fit are placed by the
-/// answer, and so is a request whose items state no key, which reads
-/// neither column: the host's own engine places both.
+/// Check both column lengths at ask and placement. Items without keys read neither column.
 #[tokio::test(start_paused = true)]
 async fn a_column_of_another_length_is_declined_as_the_hosts_engine_declines_it() {
     let mut peer = Peer::new(5);
@@ -409,8 +361,7 @@ async fn a_column_of_another_length_is_declined_as_the_hosts_engine_declines_it(
         assert!(silent(&mut peer), "ask {id:?}");
     }
 
-    // Asked over columns that fit, and stated again beside one that does
-    // not: each answer is given up for the engine's decline.
+    // A mismatch after the wait overrides even a shed or queue. Only a pick has a lease to release.
     let fits = stated("\u{5}", open, items);
     let turned = stated("\u{5}", facts(&[HANDS; 3]), items);
     let own = host.engine.place(&turned).err();
@@ -443,7 +394,6 @@ async fn a_column_of_another_length_is_declined_as_the_hosts_engine_declines_it(
         let (_, asked) = host.asked_beside(&mut peer, &fits, told, None).await;
         let (placed, gave_up) = asked.place_saying(&turned);
         assert_eq!(placed.err(), own, "behind a shed or a queue");
-        // The engine's own decline is such a request's answer.
         assert_eq!(gave_up, None, "a refusal given up says no word");
     }
     assert!(silent(&mut peer), "one release: the pick's");
@@ -465,11 +415,7 @@ async fn a_column_of_another_length_is_declined_as_the_hosts_engine_declines_it(
     assert!(placement.encoders.workers().is_empty());
 }
 
-/// An encode request with items that names its worker is not asked: no
-/// frame of the encode phase states the number, and the host's engine
-/// holds the request's pair to that worker. Both sides of the pair here
-/// are the plain ring, which reads the number. Three lists with no item
-/// are asked as their pair, whose frame states the number.
+/// Both rings read the number here, so the host must enforce it locally when items are present.
 #[tokio::test(start_paused = true)]
 async fn an_encode_request_that_names_its_worker_is_the_hosts_to_decide() {
     let mut peer = Peer::new(1);
@@ -515,12 +461,7 @@ async fn an_encode_request_that_names_its_worker_is_the_hosts_to_decide() {
     assert_eq!((sent.named_worker, sent.encode.is_none()), (Some(1), true));
 }
 
-/// An encode request with items whose number no side of its pair reads
-/// is asked, and its frame states the number as the request carries it.
-/// Under the stock rotation on every side, with the target source in the
-/// view, the header is carried for nothing under this host's document.
-/// The frame holds the request's items and the number: its controller
-/// judges the number by the document it decides the frame under.
+/// If neither side reads the number in view, send it for the controller to judge.
 #[tokio::test(start_paused = true)]
 async fn an_encode_request_whose_number_no_side_reads_is_asked() {
     let mut peer = Peer::new(1);

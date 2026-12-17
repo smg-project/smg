@@ -14,10 +14,10 @@ use std::{
 
 use self::{
     admission::{check_admissions, check_admissions_alike, check_binding_admission, Host},
-    overload::check_overload_filters,
     profile::{accounting_of, check_own_rings, check_profile},
 };
 use super::{
+    routing_key::{BindingSources, KeySources, ISSUED_BYTES},
     selector, Admission, Assignment, BindingSpec, Bounds, CanarySpec, HashDepth, HashDepths,
     HeaderMatch, IndexKind, IndexSpec, KeySourceSpec, NamedPlugin, Needs, OverloadSpec, Override,
     PlanName, PluginFailure, PolicySpec, PrioritySpec, ProfileNames, ProfileSpec, RoutingKeySpec,
@@ -26,8 +26,10 @@ use super::{
     MAX_KEY_BYTES, MAX_KEY_SOURCES, MAX_LABELS, MAX_PRIORITY_VALUES, MAX_SIGNALS, MAX_SIGNAL_NAME,
     MAX_SIGNAL_UNIT, MAX_ZONES, SIDES, STOCK,
 };
+#[cfg(feature = "in-process")]
+use super::{FilterSpec, PickSpec, ScoreSpec, FILTERS, PICKERS, SCORERS};
 use crate::{
-    document::spec::routing_key::{BindingSources, KeySources, ISSUED_BYTES},
+    document::{Build, BuildFor},
     engine::{
         decision::KEPT,
         framework::{
@@ -1460,23 +1462,14 @@ fn check_holders_alike(
     })
 }
 
-/// Holds the bindings one request can be taken by to state alike what a
-/// host asks of a pair ahead of a request's facts, where a pair's plan
-/// stands among them ([`BesideAPair`]): one plan, and under a plan of
-/// several sides one overload block. Their decode profiles and their
-/// labels may differ under either plan, and their encode profiles under
-/// `epd`. A model's pair bindings then differ in what their `match` asks
-/// of a request, in their profiles, in their sessions rule and in their
-/// canaries, and the first of them answers for each question they state
-/// alike. The encode profile is no such question: what a host feeds a
-/// model's encoders ahead of a request is answered for each of them.
+/// A later decode can match another binding. Where a pair's bindings
+/// overlap ([`BesideAPair`]), the host can ask the first for the plan,
+/// overload block and resolved refusal rule before it knows the request.
+/// These must agree even when the match, profiles, sessions or canaries differ.
 ///
-/// Under either plan the decode profile is no such question: two such
-/// bindings may name one each, beside a canary too. Each of a pair's
-/// decisions runs the decode profile of its request's own binding, and
-/// what a host asks of a model's decode side ahead of a request is
-/// answered for every binding its requests can take
-/// (`Engine::needs_for`).
+/// Each decision runs its own binding's decode profile. The host checks
+/// every possible decode profile (`Engine::needs_for`) and, under `epd`,
+/// every encode profile when preparing the model's inputs.
 ///
 /// The labels (`labels`) are no such question under either plan,
 /// and two such bindings may list labels of their own. Each of a pair's
@@ -1505,17 +1498,17 @@ fn check_holders_alike(
 /// the place of the earlier one. `specs` are the document's bindings,
 /// place for place with the built ones `beside` asks.
 ///
-/// Each binding's two words get one number, so one compare tells two
-/// bindings that state them alike. Two that differ are asked whether one
-/// request can be taken by both, and no list of them is kept. So a
-/// document of many bindings that ask is checked in little time.
-fn check_pairs_alike(specs: &[BindingSpec], beside: &BesideAPair<'_>) -> Result<(), SpecError> {
+/// Number the combinations so only bindings that differ need an overlap check.
+fn check_pairs_alike(
+    specs: &[BindingSpec],
+    beside: &BesideAPair<'_>,
+    refuses: impl Fn(usize) -> bool,
+) -> Result<(), SpecError> {
     let overload = |b: &BindingSpec| b.overload.clone().unwrap_or_default();
     let mut stated = Vec::new();
     let mut numbers = Vec::with_capacity(specs.len());
-    for b in specs {
-        let plan = b.plan.unwrap_or_default();
-        let words = (plan, overload(b));
+    for (at, b) in specs.iter().enumerate() {
+        let words = (b.plan.unwrap_or_default(), overload(b), refuses(at));
         let known = stated.iter().position(|kept| *kept == words);
         numbers.push(known.unwrap_or_else(|| {
             stated.push(words);
@@ -1550,14 +1543,14 @@ fn check_pairs_alike(specs: &[BindingSpec], beside: &BesideAPair<'_>) -> Result<
                 };
                 return differs(at.field("plan"), what);
             }
-            // The two state one plan, of several sides: two bindings of
-            // one profile are asked nothing here ([`BesideAPair::share`]).
-            // A decode profile each stands under either plan, beside a
-            // canary too, and so does an encode profile each.
             if let Some(under) = UnderAPlan::of(plan) {
                 if overload(earlier) != overload(later) {
                     return differs(at.field("overload"), under.overload);
                 }
+                return differs(
+                    at.field("profile"),
+                    "an overload refusal chosen by a fact of the request",
+                );
             }
         }
     }
@@ -2759,22 +2752,16 @@ impl PolicySpec {
         &self,
         catalog: &StageRegistry,
         denied_headers: &[&str],
-    ) -> Result<(Engine, HashDepths, Arc<[SignalColumn]>), SpecError> {
-        let built = self.built_but_the_overload_rule(catalog, denied_headers)?;
-        // A request may name a profile the binding would load under.
-        check_overload_filters(&self.bindings, &self.profiles, |at, name| {
-            self.can_name(at, name, catalog, denied_headers)
-        })?;
-        Ok(built)
+    ) -> Result<Build<Engine>, SpecError> {
+        self.build_for(catalog, denied_headers, BuildFor::Validation)
     }
 
-    /// [`PolicySpec::built`] by every rule but [`check_overload_filters`],
-    /// which builds the documents an override turns the bindings into.
-    fn built_but_the_overload_rule(
+    pub(in crate::document) fn build_for(
         &self,
         catalog: &StageRegistry,
         denied_headers: &[&str],
-    ) -> Result<(Engine, HashDepths, Arc<[SignalColumn]>), SpecError> {
+        purpose: BuildFor<'_, Engine>,
+    ) -> Result<Build<Engine>, SpecError> {
         // The host's own judge, ahead of every check of the content.
         catalog.judged(self)?;
         // Then what the host's catalog says of its own requests: the
@@ -2922,6 +2909,7 @@ impl PolicySpec {
             sizes_by_estimate: cfg!(feature = "in-process"),
             asks_by_frames: catalog.states_places_by_frames(),
             answers_refusal_blocks: catalog.answers_refusal_blocks(),
+            counts_worker_load: catalog.counts_worker_load(),
         };
         check_admissions(self, &signal_columns, host, &mut deferred)?;
         // The tenants' own priorities and their caps, beside the admissions
@@ -2968,10 +2956,7 @@ impl PolicySpec {
                 named.flat_map(ProfileNames::names)
             }));
         }
-        // The built bindings whose document sheds a pool the overload veto
-        // empties, and those whose request may name its profile, by their
-        // place in `bindings`.
-        let (mut sheds, mut overridden) = (Vec::new(), Vec::new());
+        let mut overridden = Vec::new();
         let mut asked = Vec::with_capacity(self.bindings.len());
         // The mask of labels each binding holds its workers to, by its
         // place in the document.
@@ -2999,13 +2984,6 @@ impl PolicySpec {
             let matched = (&mut asked, &mut held);
             let built = check_binding(binding, &cx, &mut needs, matched, &mut deferred)?;
             if let Some(built) = built {
-                if binding
-                    .overload
-                    .as_ref()
-                    .is_some_and(|overload| overload.shed_when_all_vetoed)
-                {
-                    sheds.push(bindings.len());
-                }
                 if binding.profile_override == Override::Allowed {
                     overridden.push(bindings.len());
                 }
@@ -3035,8 +3013,7 @@ impl PolicySpec {
         if asked.iter().any(|asks| asks.uncached.is_some()) {
             depth.deepen(HashDepth::Whole, true);
         }
-        // Each built binding stands at its place in the document, so each
-        // rule reads a binding's fields off the document by that place.
+        let rules = self.resolve_overload(catalog, denied_headers, purpose)?;
         let mut apart = Vec::new();
         // Whether a fact of the request chooses a pair's decode profile:
         // the engine is told behind its build, and asks a pair's request
@@ -3094,7 +3071,8 @@ impl PolicySpec {
             if by_profile {
                 apart = beside.rows_apart(&holders);
             }
-            check_pairs_alike(&self.bindings, &beside)?;
+            let refuses = |at: usize| rules.as_ref().is_some_and(|rules| rules[at].0);
+            check_pairs_alike(&self.bindings, &beside, refuses)?;
             // A host that keys by the request's binding can read different
             // sources when the bindings' sessions rules differ.
             if !catalog.keys_by_binding() {
@@ -3134,20 +3112,19 @@ impl PolicySpec {
         if let Some(admitted) = admitted {
             engine.admit(admitted);
         }
-        // The table of priorities and each tenant's words, for the engine
-        // that makes a request's band by them: under a document that
-        // states a priority (an entry of `tenants`, `view.priority`) or reads one (a
-        // binding's match, an admission that is on and states a load limit:
-        // its queues take a request by its band). Under any other document
-        // nothing reads a band: the engine holds no table, and a request
-        // pays one test for it. An admission of rate limits alone reads
-        // none.
+        // Build the priority table when the document states a priority (`tenants`
+        // or `view.priority`), matches one, queues requests, or combines load limits
+        // with a plugin, a host-added stage or a controller-backed host.
         #[cfg(feature = "in-process")]
         {
             let states = self.tenants.values().any(|tenant| tenant.states_priority());
             let states = states || !super::is_default(&self.view.priority);
             let matched = |binding: &BindingSpec| binding.matcher.priority.is_some();
-            let holds = engine.admitted().is_some_and(|on| on.has_load_limits());
+            let holds = engine.admitted().is_some_and(|on| {
+                on.queues_requests()
+                    || (on.has_load_limits()
+                        && (uses_added_stage(&self.profiles) || catalog.asks_controller()))
+            });
             if states || holds || self.bindings.iter().any(matched) {
                 // The table's header is read from here on: a name that the
                 // host keeps to itself is refused where a document reads
@@ -3176,9 +3153,6 @@ impl PolicySpec {
             }
         }
         engine.set_explain_sample(self.explain.sample);
-        for at in sheds {
-            engine.shed_when_all_vetoed(at);
-        }
         for at in keyed {
             engine.places_by_key(at);
         }
@@ -3271,8 +3245,33 @@ impl PolicySpec {
                 what,
             })?;
         }
+        if let Some(rules) = rules {
+            self.check_overload_filters(catalog, denied_headers)?;
+            for (at, (live, shadow)) in rules.into_iter().enumerate() {
+                engine.set_overload_refusal(at, live, shadow);
+            }
+        }
         Ok((engine, depth, signal_columns))
     }
+}
+
+#[cfg(feature = "in-process")]
+fn uses_added_stage(profiles: &BTreeMap<String, ProfileSpec>) -> bool {
+    profiles.values().any(|profile| {
+        profile.filter.iter().any(|stage| match stage {
+            FilterSpec::Name(name) => !FILTERS.contains(&name.as_str()),
+            FilterSpec::Params(_) => false,
+            FilterSpec::Added { .. } => true,
+        }) || profile.score.iter().any(|stage| match stage {
+            ScoreSpec::Name(name) => !SCORERS.contains(&name.as_str()),
+            ScoreSpec::Params(_) => false,
+            ScoreSpec::Added { .. } => true,
+        }) || match &profile.pick {
+            PickSpec::Name(name) => !PICKERS.contains(&name.as_str()),
+            PickSpec::Params(_) => false,
+            PickSpec::Added { .. } => true,
+        }
+    })
 }
 
 #[cfg(test)]

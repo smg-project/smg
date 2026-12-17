@@ -1,20 +1,12 @@
 use super::*;
 
-/// A mask numbers the rows of the pool it is handed with, and it is read
-/// by where each row stood there. The pair's two lists go to its decision
-/// whole, each with its mask as handed: a masked row the pass leaves out
-/// was no candidate, and a masked row it admits is none while a row of its
-/// side stands: a side wholly under a liveness doubt has it lifted. The
-/// encoders offered to a key are a list numbered anew, and the mask is
-/// numbered with them: a masked encoder that was left out masks none.
+/// Pair masks keep pool positions. If liveness alone rules out a whole side, its veto is lifted.
 #[test]
 fn a_mask_is_read_by_where_each_row_stood() {
     let engine = engine();
     let open = Constraints::default();
     let (first, second, third) = (masking(&[0]), masking(&[1]), masking(&[2]));
-    // The first prefill's class has no encoder and the first decode takes
-    // no image: each side is narrowed to its other two rows, the last the
-    // fuller.
+    // A mask on an excluded row must not shift to the first admitted row.
     let mut narrowed = Bed::new();
     narrowed.prefills = (0..3)
         .map(|at| row(at, Role::Prefill, 1, 9 * (at / 2)))
@@ -30,18 +22,13 @@ fn a_mask_is_read_by_where_each_row_stood() {
         pair_of(&decide_under(&narrowed, &engine, &facts, narrowed.pools(), sides).0)
     };
     assert_eq!(pair([&open; 3]), (1, 1));
-    // A masked row the pass leaves out was no candidate: the pair stands.
     assert_eq!(pair([&first, &open, &open]), (1, 1));
     assert_eq!(pair([&open, &first, &open]), (1, 1));
-    // A masked row that was admitted is no candidate.
     assert_eq!(pair([&second, &open, &open]), (2, 1));
     assert_eq!(pair([&open, &second, &open]), (1, 2));
     assert_eq!(pair([&third, &third, &open]), (1, 1));
-    // A mask of a row left out and of a row admitted masks the one admitted.
     let both = masking(&[0, 1]);
     assert_eq!(pair([&both, &both, &open]), (2, 2));
-    // Two encoders of the pair's class, the second the fuller, and one of
-    // another class: a mask leaves the key to the class's open encoder.
     let mut offered = Bed::new();
     offered.encoders = (0..3)
         .map(|at| row(at, Role::Encode, 0, 9 * (at % 2)))
@@ -57,8 +44,6 @@ fn a_mask_is_read_by_where_each_row_stood() {
     assert_eq!(encoder(&first), Some(1));
     assert_eq!(encoder(&second), Some(0));
     assert_eq!(encoder(&third), Some(0));
-    // Every row admitted: a side's constraints go on as they are, and the
-    // masked prefill or decode is no candidate.
     let mut whole = Bed::new();
     whole.prefills = vec![row(0, Role::Prefill, 1, 0), row(1, Role::Prefill, 1, 9)];
     whole.prefill_classes = vec![1, 1];
@@ -72,9 +57,7 @@ fn a_mask_is_read_by_where_each_row_stood() {
     }
 }
 
-/// [`engine`] with an encode profile whose hard filters read no mask and
-/// whose one soft filter does ([`MaskedSoftly`]): a masked encoder is
-/// offered, and a key's run reads the mask.
+/// Only the soft filter reads the mask, so a masked encoder can still be offered.
 fn masked_softly() -> Engine {
     let mut engine = engine();
     let encode = engine
@@ -92,14 +75,9 @@ fn masked_softly() -> Engine {
     engine
 }
 
-/// A mask numbered anew is the decision's own. The encoders offered to a
-/// key are the one list a mask is numbered with: the next decision of one
-/// scratch reads its own mask over them and no row of the last.
 #[test]
 fn a_mask_numbered_anew_is_forgotten_by_the_next_decision() {
     let engine = masked_softly();
-    // The first encoder is of another class: the three offered stand at
-    // 0, 1 and 2, each fuller than the one before.
     let mut bed = Bed::new();
     bed.encoders = [0, 0, 5, 9]
         .into_iter()
@@ -141,15 +119,12 @@ fn a_mask_numbered_anew_is_forgotten_by_the_next_decision() {
         assert!(decision.pick().is_some(), "a pick, not {decision:?}");
         placed.encoders().first().map(|target| target.position)
     };
-    // The idle encoder is masked, then the next one. A mask kept from the
-    // first decision would leave the second the fullest encoder alone.
+    // A stale mask would leave only the busiest encoder for the second decision.
     assert_eq!(encoder(&[1]), Some(2));
     assert_eq!(encoder(&[2]), Some(1));
     assert_eq!(encoder(&[]), Some(1));
 }
 
-/// A soft filter that reads the mask: the pass that opens the encoders asks
-/// the hard filters alone.
 #[derive(Debug)]
 struct MaskedSoftly;
 
@@ -167,13 +142,10 @@ impl framework::Filter for MaskedSoftly {
     }
 }
 
-/// Where no hard filter reads the mask a masked encoder is offered, and a
-/// key's run reads the mask by the rows it is handed.
 #[test]
 fn a_mask_is_numbered_with_the_encoders_offered() {
     let engine = masked_softly();
-    // The first encoder is of another class: the two offered stand at 0 and
-    // 1, the first of them masked and the second the fuller.
+    // Pool row 1 becomes row 0 among the offered encoders. Its mask must move with it.
     let mut bed = Bed::new();
     bed.encoders = (0..3)
         .map(|at| row(at, Role::Encode, 0, 9 * (at / 2)))
@@ -187,10 +159,7 @@ fn a_mask_is_numbered_with_the_encoders_offered() {
     assert_eq!(placed.encoders().first().map(|t| t.position), Some(2));
 }
 
-/// Beside a whole pool a mask is read as it is handed. Both encoders are of
-/// the prefill's class and no hard filter reads the mask, so the encoders
-/// offered are the pool. A key's run then reads the list its host stated,
-/// an entry that names no row among it: nothing is numbered anew.
+/// Offering the whole pool preserves even mask entries outside the pool.
 #[test]
 fn a_mask_over_every_encoder_offered_is_read_as_it_is_handed() {
     let mut engine = engine();
@@ -215,13 +184,11 @@ fn a_mask_over_every_encoder_offered_is_read_as_it_is_handed() {
     let (decision, _) = decide_under(&bed, &engine, &facts, bed.pools(), sides);
     assert!(decision.pick().is_some(), "a pick, not {decision:?}");
     let read = noted_under(&notes, Phase::Encode);
-    // Each of the two encoders was asked, under the mask as handed.
     assert_eq!(read.iter().map(|note| note.at).collect::<Vec<_>>(), [0, 1]);
     assert!(read.iter().all(|note| note.mask == [1, 9]), "{read:?}");
 }
 
-/// A filter that refuses the rows the host holds and reads no mask: a hard
-/// one, or a soft one that the pass opening the encoders does not ask.
+/// A mask without a hold excludes no row through this filter.
 #[derive(Debug)]
 struct HeldOut {
     soft: bool,
@@ -241,11 +208,6 @@ impl framework::Filter for HeldOut {
     }
 }
 
-/// The held rows of a mask are numbered with it. A side of the pair reads
-/// both as its host numbered them, and a stage refuses a held row there:
-/// on the prefill side and on the decode side. Among the encoders
-/// offered, a list numbered anew, a stage reads a held row by where the
-/// row stands among them. A mask that holds no row refuses none here.
 #[test]
 fn the_held_rows_of_a_mask_are_numbered_with_it() {
     let mut engine = engine();
@@ -272,9 +234,7 @@ fn the_held_rows_of_a_mask_are_numbered_with_it() {
             ..Constraints::default()
         },
     );
-    // The first prefill's class has no encoder and the first decode takes
-    // no image: each side is narrowed to its other two rows, the last the
-    // fuller. The held row stands first among the rows admitted.
+    // The held row has pool index 1 on both sides but comes first among admitted rows.
     let mut narrowed = Bed::new();
     narrowed.prefills = (0..3)
         .map(|at| row(at, Role::Prefill, 1, 9 * (at / 2)))
@@ -293,8 +253,6 @@ fn the_held_rows_of_a_mask_are_numbered_with_it() {
     assert_eq!(pair([&masked, &masked, &open]), (1, 1));
     assert_eq!(pair([&held, &open, &open]), (2, 1));
     assert_eq!(pair([&open, &held, &open]), (1, 2));
-    // The first encoder is of another class: the two offered stand at 0 and
-    // 1, the first of them held and the second the fuller.
     let mut bed = Bed::new();
     bed.encoders = (0..3)
         .map(|at| row(at, Role::Encode, 0, 9 * (at / 2)))
@@ -309,8 +267,7 @@ fn the_held_rows_of_a_mask_are_numbered_with_it() {
     };
     assert_eq!(encoder(&masked), Some(1));
     assert_eq!(encoder(&held), Some(2));
-    // One scratch through two decisions: the held rows numbered for the
-    // first are forgotten by the second, whose mask holds none.
+    // Reusing scratch must not carry a hold into a decision with just a mask.
     let encode = EncodePool {
         encoders: &bed.encoders,
         facts: &bed.facts,
@@ -346,9 +303,7 @@ fn the_held_rows_of_a_mask_are_numbered_with_it() {
     assert_eq!(through(&masked), Some(1));
 }
 
-/// The held list of the encoders offered takes its room where a hold is
-/// first numbered, one place a row admitted. A mask with no hold takes
-/// none, and a fuller hold over as many rows grows nothing.
+/// The first hold reserves room for every admitted row, even if only one is held.
 #[test]
 fn the_held_list_is_sized_once_where_a_hold_is_numbered() {
     let mut offered = Admitted::default();

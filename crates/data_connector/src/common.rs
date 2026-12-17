@@ -6,10 +6,8 @@ use crate::{
     schema::{SchemaConfig, TableConfig},
 };
 
-/// An error with its sources after it: the database driver's errors print
-/// only their kind (`db error`) and keep the server's message in the source,
-/// and the pool wraps the driver's error once more. A source whose text the
-/// error already printed is not repeated.
+/// Pool errors wrap driver errors that may show only `db error`. Include the server message
+/// from the source chain, skipping causes whose text already ends the message.
 pub(crate) fn describe_error(error: &dyn std::error::Error) -> String {
     let mut text = error.to_string();
     let mut source = error.source();
@@ -24,12 +22,8 @@ pub(crate) fn describe_error(error: &dyn std::error::Error) -> String {
     text
 }
 
-/// Logical column names for the responses table, in canonical SELECT order.
-///
-/// The one list of the table's columns: the Oracle and Postgres backends build
-/// their SELECT base from it (both read by name, so the order is a convention),
-/// and the schema validation reads it as the core columns an extra column may
-/// not shadow and a skipped column has to be one of.
+/// Oracle and Postgres read by name, so SELECT order is conventional. Only these core
+/// columns may be skipped, and extra columns must not shadow them.
 pub(super) const RESPONSE_COLUMNS: &[&str] = &[
     "id",
     "conversation_id",
@@ -42,12 +36,8 @@ pub(super) const RESPONSE_COLUMNS: &[&str] = &[
     "tenant",
 ];
 
-/// Build the `SELECT col1, col2, ... FROM table` base query for responses.
-///
-/// Used by Oracle and Postgres to pre-build the SELECT prefix at construction
-/// time, avoiding repeated string formatting on every query. Respects
-/// `skip_columns` (omits them). Extra columns are write-side enrichment only
-/// and are NOT included in SELECT.
+/// Build the response SELECT prefix at construction to avoid formatting it per query.
+/// Exclude skipped columns and write-only extras.
 pub(super) fn build_response_select_base(schema: &SchemaConfig) -> String {
     let s = &schema.responses;
     let table = s.qualified_table(schema.owner.as_deref());
@@ -59,10 +49,6 @@ pub(super) fn build_response_select_base(schema: &SchemaConfig) -> String {
     format!("SELECT {} FROM {table}", cols.join(", "))
 }
 
-/// Generate DDL column definitions for extra columns.
-///
-/// Returns e.g. `["TENANT_ID VARCHAR(128)", "EXPIRES_AT TIMESTAMP"]`.
-/// Sorted for deterministic DDL generation.
 pub(super) fn extra_column_defs(tc: &TableConfig) -> Vec<String> {
     let names = sorted_extra_column_names(tc);
     names
@@ -82,10 +68,7 @@ pub(super) fn sorted_extra_column_names(tc: &TableConfig) -> Vec<&str> {
     names
 }
 
-/// Convert a `serde_json::Value` to a SQL-bindable string representation.
-///
-/// Used by backends to bind extra column values (from hooks or defaults)
-/// as text parameters in SQL statements.
+/// Bind hook values and defaults as text, leaving strings unquoted.
 pub(super) fn value_to_sql_string(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
@@ -93,14 +76,8 @@ pub(super) fn value_to_sql_string(v: &Value) -> String {
     }
 }
 
-/// Resolve extra column values for a write operation.
-///
-/// For each extra column defined in the table config, resolves the value from:
-/// 1. Hook-provided `ExtraColumns` (highest priority)
-/// 2. `ColumnDef.default_value` from schema config
-/// 3. `None` (if neither provides a non-null value)
-///
-/// Returns `(column_name, resolved_value)` pairs in sorted order.
+/// For each configured extra in name order, take the first non-null value from the hook
+/// or schema default, or `None` if neither supplies one.
 pub(super) fn resolve_extra_column_values<'a>(
     tc: &'a TableConfig,
     hook_extra: &ExtraColumns,
@@ -124,10 +101,7 @@ pub(super) fn resolve_extra_column_values<'a>(
         .collect()
 }
 
-/// Parse raw JSON string into `ConversationMetadata` (`JsonMap<String, Value>`).
-///
-/// Shared across Postgres, Redis, and Oracle conversation storage backends.
-/// Returns `Ok(None)` for `None`, empty strings, and the literal `"null"`.
+/// Missing, blank and case-insensitive `null` values all mean absent metadata.
 pub(super) fn parse_conversation_metadata(
     raw: Option<String>,
 ) -> Result<Option<ConversationMetadata>, String> {
@@ -163,9 +137,7 @@ pub(super) fn parse_json_value(raw: Option<String>) -> Result<Value, String> {
     parse_json_or(raw, || Value::Array(Vec::new()))
 }
 
-/// The count of a list read as the signed value a statement binds. A count past the
-/// largest signed value is bound as that value, which no table holds, so the read
-/// answers every row; cast unchecked it wraps negative.
+/// Saturate oversized limits to cover every row. An unchecked cast could wrap negative.
 pub(super) fn bound_count(count: usize) -> i64 {
     i64::try_from(count).unwrap_or(i64::MAX)
 }

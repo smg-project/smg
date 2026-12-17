@@ -1,5 +1,4 @@
-//! A lease on file: the term it is minted and kept under, and its place in
-//! the queue of dispatch deadlines.
+//! Lease terms, ID allocation and the dispatch deadline queue.
 
 use super::*;
 
@@ -53,7 +52,6 @@ fn a_lease_above_the_stores_term_is_refused_and_one_below_is_kept() {
     assert_eq!(leases.live(gateway), 0);
 }
 
-/// No lease's counter: what an issue that ended nothing hands back.
 const NONE: [u64; 0] = [];
 
 #[test]
@@ -84,15 +82,12 @@ fn the_store_mints_a_decisions_lease_under_its_own_term_alone() {
         (filed.lease.id, filed.term, filed.target, filed.state),
         (second, 3, a, LeaseState::ISSUED)
     );
-    // A term's counter starts at 1, and an id a restored lease holds is
-    // passed over: the store's `Duplicate` is no decision's answer.
+    // Decisions skip IDs still on file for this gateway to avoid returning `Duplicate`.
     leases.set_term(4);
     let restored = lease(gateway, 4 << 32 | 2, 4, now);
     leases.issue(restored).expect("the key is free");
     assert_eq!(decided(4), Ok(4 << 32 | 1));
     assert_eq!(decided(4), Ok(4 << 32 | 3), "the id on file is passed over");
-    // A term's last id is its counter's last value: the next is refused,
-    // and the one after it too.
     store.spend_ids(1);
     assert_eq!(decided(4), Ok(4 << 32 | u64::from(u32::MAX)));
     let spent = LeaseRefused::Unminted { lease: 4, store: 4 };
@@ -108,10 +103,7 @@ fn the_store_mints_a_decisions_lease_under_its_own_term_alone() {
     assert_eq!(decided(1 << 31), Err(wide));
 }
 
-/// A rise of the store's term hands the blocks the ids on file: the term a
-/// lease was issued under keeps its table through the rises past it, and
-/// the table goes at the first rise behind the lease's end. One file names
-/// every id either way, so the kept terms are read through a test's door.
+/// All IDs map to one file here. Use `kept_terms` to tell whether the old table survived.
 #[test]
 fn a_rise_keeps_the_table_of_a_term_whose_lease_is_on_file() {
     let store = hosted(MemoryStore::new());
@@ -138,10 +130,7 @@ fn a_rise_keeps_the_table_of_a_term_whose_lease_is_on_file() {
     );
 }
 
-/// A restore that raises the store's term tells the blocks, as the term's
-/// own door does, with the ids on file: the table of a term that holds a
-/// lease is kept, and the first lease decided behind the restore is the
-/// new term's first id.
+/// Like `set_term`, a restore that raises the term needs the IDs still on file before release.
 #[test]
 fn a_restore_that_raises_the_term_starts_the_blocks_under_it() {
     let standby = hosted(MemoryStore::new());
@@ -171,28 +160,21 @@ fn an_issue_ends_two_leases_past_their_dispatch_deadline_at_most() {
     let (gateway, t0) = (GatewayId(1), Instant::now());
     leases.set_term(1);
     let id = |counter: u64| LeaseId(1 << 32 | counter);
-    // Five leases at the start: the second is dispatched, the fourth ends.
     for counter in 1..=5 {
         assert_eq!(issued_at(&store, a, t0), (counter, vec![]));
     }
     assert!(leases.dispatched(gateway, id(2), Dispatch::default(), t0));
     assert!(leases.released(gateway, id(4), None, ReleaseReason::ClientGone));
     assert_eq!(in_flight(&store), [(a, 4)]);
-    // An issue inside the deadline ends nothing.
     assert_eq!(issued_at(&store, a, t0 + Duration::from_secs(4)).1, NONE);
-    // One past it ends the first and the third: two, and the dispatched
-    // lease between them stands.
     let late = t0 + Duration::from_secs(6);
     assert_eq!(issued_at(&store, a, late).1, [1, 3]);
-    // The next steps over the place of the lease that left and ends the
-    // fifth; the one after finds nothing due.
     assert_eq!(issued_at(&store, a, late).1, [5]);
     assert_eq!(issued_at(&store, a, late).1, NONE);
     for ended in [1, 3, 5] {
         assert_eq!(leases.get(gateway, id(ended)), None);
     }
-    // On file: the dispatched lease, the one issued at four seconds and
-    // the three late ones, each on its worker's count.
+    // The five survivors are lease 2, the issue at four seconds and the three late issues.
     assert_eq!(leases.live(gateway), 5);
     assert_eq!(in_flight(&store), [(a, 5)]);
 }
@@ -204,8 +186,7 @@ fn an_issue_steps_over_four_places_of_the_deadline_queue_at_most() {
     let leases: &MemoryStore = &store;
     let (gateway, t0) = (GatewayId(1), Instant::now());
     leases.set_term(1);
-    // Seven leases at the start; the first six leave at their gateway's
-    // word and keep their places in the queue.
+    // The six released leases still occupy queue slots, more than one issue can skip.
     for counter in 1..=7 {
         assert_eq!(issued_at(&store, a, t0).0, counter);
     }
@@ -213,8 +194,6 @@ fn an_issue_steps_over_four_places_of_the_deadline_queue_at_most() {
         let id = LeaseId(1 << 32 | counter);
         assert!(leases.released(gateway, id, None, ReleaseReason::ClientGone));
     }
-    // Past the deadline one issue steps over four of those places and ends
-    // nothing; the next steps over the last two and ends the seventh.
     let late = t0 + Duration::from_secs(6);
     assert_eq!(issued_at(&store, a, late).1, NONE);
     assert_eq!(leases.live(gateway), 2, "the seventh still stands");
@@ -230,23 +209,19 @@ fn a_lease_that_left_or_was_dispatched_leaves_the_deadline_queue_at_the_next_iss
     let (gateway, t0) = (GatewayId(1), Instant::now());
     let id = |counter: u64| LeaseId(1 << 32 | counter);
     leases.set_term(1);
-    // A hundred leases inside one dispatch deadline, each ended before the
-    // next is issued: the queue holds the place of the last one ended and
-    // of the one just issued, not a hundred places.
+    // Only the last release and the new issue can still occupy slots here.
     for counter in 1..=100 {
         assert_eq!(issued_at(&store, a, t0), (counter, NONE.to_vec()));
         assert!(store.queued() <= 2, "at lease {counter}");
         assert!(leases.released(gateway, id(counter), None, ReleaseReason::ClientGone));
     }
-    // A lease that waits for its dispatch keeps its place, and the places
-    // behind it stand until it moves.
+    // Until lease 101 moves, it blocks removal of the released entries behind it.
     assert_eq!(issued_at(&store, a, t0).0, 101);
     for counter in 102..=105 {
         assert_eq!(issued_at(&store, a, t0).0, counter);
         assert!(leases.released(gateway, id(counter), None, ReleaseReason::ClientGone));
     }
     assert_eq!(store.queued(), 5);
-    // Its dispatch frees them: the next issue steps over four.
     assert!(leases.dispatched(gateway, id(101), Dispatch::default(), t0));
     assert_eq!(issued_at(&store, a, t0), (106, NONE.to_vec()));
     assert_eq!(store.queued(), 2);
@@ -263,7 +238,6 @@ fn the_dispatch_deadlines_fall_due_in_their_own_order_whatever_order_they_were_f
     let leases: &MemoryStore = &store;
     let (gateway, now) = (GatewayId(1), Instant::now());
     leases.set_term(1);
-    // Filed with deadlines of five, one and three seconds, in that order.
     for (id, secs) in [(1, 5), (2, 1), (3, 3)] {
         let record = LeaseRecord {
             dispatch_deadline: now + Duration::from_secs(secs),
@@ -279,8 +253,7 @@ fn the_dispatch_deadlines_fall_due_in_their_own_order_whatever_order_they_were_f
     assert_eq!(due(0), NONE);
     assert_eq!(due(2), [2]);
     assert_eq!(due(2), NONE, "an ended lease is ended once");
-    // A lease written again with a later deadline is due at the later one:
-    // the place its first deadline left in the queue ends nothing.
+    // The stale queue entry must not expire the restored lease at its original deadline.
     let again = LeaseRecord {
         dispatch_deadline: now + Duration::from_secs(9),
         ..lease(gateway, 3, 1, now)

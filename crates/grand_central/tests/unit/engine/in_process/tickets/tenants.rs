@@ -1120,3 +1120,22 @@ fn the_close_takes_every_ticket_out_of_its_line() {
     tickets.close(&spec, now);
     assert!(emptied(), "no ticket stands in a line behind the close");
 }
+
+/// A take of the lead leaves no line to a ticket whose turn came by arrival, which its line
+/// keeps: the next leader's turns go by the tickets it files.
+#[test]
+fn a_take_of_the_lead_leaves_no_line_of_a_ticket_it_dropped_at_its_turn() {
+    let (tickets, spec, now) = (Tickets::default(), fair(), Instant::now());
+    let [first, _] = filed(&tickets, &spec, now, [of_tenant(1, A), of_tenant(2, A)]);
+    spec.pool().unlisted.set(true);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    assert_eq!(stands(&tickets, first), Some(Wait::Now));
+    assert_eq!(
+        lined(&tickets),
+        Some(2),
+        "the turn's ticket still stands in its line"
+    );
+
+    assert!(tickets.lead_taken(&spec, 3 << LeaseId::MINTED_UNDER, now));
+    assert_eq!(lined(&tickets), None);
+}

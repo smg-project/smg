@@ -32,7 +32,7 @@ use openai_protocol::{
     interactions::InteractionsRequest,
     messages::{
         CountMessageTokensRequest, CreateMessageRequest, InputContent, InputContentBlock,
-        ToolResultContent, ToolResultContentBlock,
+        InputMessage, SystemContent, SystemContentBlock, ToolResultContent, ToolResultContentBlock,
     },
     rerank::RerankRequest,
     responses::{
@@ -168,9 +168,46 @@ impl TenantCharge for CompletionRequest {
     }
 }
 
+/// Counts the whitespace-separated words of a Messages request's system prompt
+/// and message text blocks directly from borrowed strings, matching
+/// `extract_text_for_routing` without allocating a concatenated copy or counting
+/// routing markers as words.
+fn messages_routed_words(system: Option<&SystemContent>, messages: &[InputMessage]) -> usize {
+    let system_words = match system {
+        Some(SystemContent::String(s)) => word_count(s),
+        Some(SystemContent::Blocks(blocks)) => blocks
+            .iter()
+            .map(|SystemContentBlock::Text(text)| word_count(&text.text))
+            .sum(),
+        None => 0,
+    };
+    let message_words: usize = messages
+        .iter()
+        .map(|message| match &message.content {
+            InputContent::String(s) => word_count(s),
+            InputContent::Blocks(blocks) => blocks
+                .iter()
+                .map(|block| match block {
+                    InputContentBlock::Text(text) => word_count(&text.text),
+                    _ => 0,
+                })
+                .sum(),
+        })
+        .sum();
+    system_words + message_words
+}
+
 /// The input of each `tool_use` block in the history and the text of each
 /// `tool_result`, a string or text blocks; not their images or documents.
 impl TenantCharge for CreateMessageRequest {
+    /// Counts the prompt's own text words directly without reading markers
+    /// from `routing_text` and without copying the prompt into a fresh buffer.
+    fn estimated_input_tokens(&self, _routing_text: Option<&str>) -> u32 {
+        tokens_for_words(
+            messages_routed_words(self.system.as_ref(), &self.messages) + self.unrouted_words(),
+        )
+    }
+
     fn unrouted_words(&self) -> usize {
         self.messages
             .iter()
@@ -223,16 +260,16 @@ impl TenantCharge for GenerateRequest {
     }
 }
 
-/// The instructions, and the function and custom tool calls in the history
-/// with their outputs, a function call's arguments by the words of their
-/// JSON. Images, files and the built-in tools' items are not counted.
+/// The function and custom tool calls in the history with their outputs, a
+/// function call's arguments by the words of their JSON. The instructions
+/// are in the routing text. Images, files and the built-in tools' items are
+/// not counted.
 impl TenantCharge for ResponsesRequest {
     fn unrouted_words(&self) -> usize {
-        let instructions = self.instructions.as_deref().map_or(0, word_count);
         let ResponseInput::Items(items) = &self.input else {
-            return instructions;
+            return 0;
         };
-        let history: usize = items
+        items
             .iter()
             .map(|item| match item {
                 ResponseInputOutputItem::FunctionToolCall {
@@ -259,8 +296,7 @@ impl TenantCharge for ResponsesRequest {
                 },
                 _ => 0,
             })
-            .sum();
-        instructions + history
+            .sum()
     }
 }
 
@@ -284,7 +320,13 @@ impl TenantCharge for InteractionsRequest {
 }
 
 // Routes that never reserve.
-impl TenantCharge for CountMessageTokensRequest {}
+impl TenantCharge for CountMessageTokensRequest {
+    fn estimated_input_tokens(&self, _routing_text: Option<&str>) -> u32 {
+        tokens_for_words(
+            messages_routed_words(self.system.as_ref(), &self.messages) + self.unrouted_words(),
+        )
+    }
+}
 impl TenantCharge for DecisionsRequest {}
 impl TenantCharge for SystemOneRequest {}
 impl TenantCharge for RerankRequest {}

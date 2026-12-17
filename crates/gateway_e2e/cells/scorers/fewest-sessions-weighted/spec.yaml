@@ -1,0 +1,20 @@
+# Sessions in flight weigh three to the one of requests in flight. A
+# request carrying `x-pin: a` is held to `a` by the context it alone is
+# labelled with: 65,536 tokens.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-pin]
+  labels: [max_model_len=65536]
+profiles:
+  default:
+    filter: [healthy]
+    score:
+      - fewest-sessions: { weight: 3 }
+      - least-requests: { weight: 1 }
+    pick: best
+bindings:
+  - match: { model: "*", header: { name: x-pin, values: [a] } }
+    labels: [max_model_len=65536]
+    profile: default
+  - match: { model: "*" }
+    profile: default

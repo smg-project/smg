@@ -113,7 +113,9 @@ fn written(record: &DecisionRecord, spec: &AppliedSpec, before: SystemTime) -> V
         .expect("a decimal string")
         .parse()
         .expect("digits");
-    assert!(micros(before) <= at && at <= micros(SystemTime::now()));
+    // The instant is rebuilt from a monotonic age and a wall clock that may
+    // step in whole microseconds, so it may read one microsecond before `before`.
+    assert!(micros(before) <= at + 1 && at <= micros(SystemTime::now()));
     json
 }
 

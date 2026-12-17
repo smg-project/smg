@@ -726,3 +726,49 @@ fn a_second_cut_keeps_the_very_object_of_each_row_of_a_varied_fleet() {
         }
     }
 }
+
+#[test]
+fn a_label_only_bootstrap_port_patch_updates_the_objects_effective_port() {
+    let objects = holder();
+    let store = MemoryStore::new();
+    let mut initial = WorkerFacts {
+        role: Role::Prefill,
+        labels: BTreeMap::from([(
+            "disaggregation_bootstrap_port".to_owned(),
+            "8999".to_owned(),
+        )]),
+        ..at("http://prefill-label:8000")
+    };
+    let id = laid(&objects, &store, initial.clone());
+    let registry = objects.registry();
+    let obj_id = objects.object(id).expect("prefill object");
+    let before = registry.get(&obj_id).expect("worker before patch");
+    assert_eq!(before.bootstrap_port(), Some(8999));
+    assert_eq!(before.metadata().spec.bootstrap_port, None);
+    let read = objects.row_of(&obj_id).expect("row before patch");
+    assert_eq!(read.facts.bootstrap_port, None);
+
+    let patch = WorkerPatch {
+        labels: Some(BTreeMap::from([(
+            "disaggregation_bootstrap_port".to_owned(),
+            "9001".to_owned(),
+        )])),
+        ..WorkerPatch::default()
+    };
+    let change = objects
+        .patch(&store, id, patch, read.revision)
+        .expect("patch accepted");
+    assert_eq!(change, crate::store::MembershipChange::Relabelled { id });
+
+    let obj_id = objects.object(id).expect("patched object");
+    let after = registry.get(&obj_id).expect("worker after patch");
+    assert_eq!(after.metadata().spec.bootstrap_port, None);
+    assert_eq!(after.bootstrap_port(), Some(9001));
+    initial.labels.insert(
+        "disaggregation_bootstrap_port".to_owned(),
+        "9001".to_owned(),
+    );
+    let read_after = objects.row_of(&obj_id).expect("row after patch");
+    assert_eq!(read_after.facts.bootstrap_port, None);
+    assert_eq!(read_after.facts.labels, initial.labels);
+}

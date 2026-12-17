@@ -11,7 +11,7 @@ fn standby(
 ) -> Elector {
     let mut elector =
         Elector::new(Box::new(lease.clone()), identity, settings).expect("valid settings");
-    elector.unsynced_at(move |_| unsynced);
+    elector.unsynced_at(move |_| Some(unsynced));
     elector
 }
 
@@ -151,7 +151,7 @@ fn the_sync_is_read_at_the_first_sight_of_the_record_and_not_at_the_take() {
     candidate(&lease, "a@host:1").lead_at(t0);
     let saw = t0 + S / 2;
     let mut c = candidate(&lease, "c@host:3");
-    c.unsynced_at(move |at| at > saw);
+    c.unsynced_at(move |at| Some(at > saw));
     assert!(following(c.tick(saw).expect("a look")));
     assert_eq!(
         c.tick(saw + 3 * S).expect("the take"),
@@ -168,7 +168,7 @@ fn a_candidate_that_reads_synced_or_nothing_takes_at_the_records_duration() {
         candidate(&lease, "a@host:1").lead_at(t0);
         let mut c = candidate(&lease, "c@host:3");
         if read {
-            c.unsynced_at(|_| false);
+            c.unsynced_at(|_| Some(false));
         }
         let saw = t0 + S / 2;
         assert!(following(c.tick(saw).expect("a look")));
@@ -252,7 +252,7 @@ fn the_wait_runs_from_one_reads_end_to_another_and_is_two_renew_periods_not_thre
         delay,
     };
     let mut b = Elector::new(Box::new(backend), "b@host:2", settings).expect("valid settings");
-    b.unsynced_at(|_| true);
+    b.unsynced_at(|_| Some(true));
     let first = b.tick(Instant::now()).expect("a look");
     assert_eq!(first, TickOutcome::Gone { term: 1 });
     let since = b.observed.as_ref().expect("the release").since;

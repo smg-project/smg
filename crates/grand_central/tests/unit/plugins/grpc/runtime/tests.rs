@@ -28,7 +28,6 @@ use crate::{
     tracking::lease,
 };
 
-/// What a lane tells its plugin, counted.
 #[derive(Default)]
 struct Counted {
     late: AtomicU64,
@@ -59,7 +58,6 @@ fn standing_on(version: u32) -> Spoken {
     }
 }
 
-/// A peer nothing listens behind, its `Decide` streams as `spoken` says.
 fn peer(spoken: Spoken) -> Arc<Peer> {
     Arc::new(Peer {
         name: "p".to_owned(),
@@ -77,7 +75,6 @@ fn peer(spoken: Spoken) -> Arc<Peer> {
     })
 }
 
-/// A lane nothing listens behind, not asked to connect yet.
 fn cold_lane(events: &Arc<Counted>) -> Lane {
     let peer = nowhere();
     let events: Arc<dyn LaneEvents> = Arc::clone(events) as _;
@@ -120,7 +117,6 @@ fn two_frames_in_flight_each_find_their_own_answer() {
         .expect("sent");
     lane.send(second, proto::PluginDecide::default())
         .expect("sent");
-    // The second side's answer arrives first and waits in its place.
     lane.deliver(answer(second));
     lane.deliver(answer(first));
     let soon = Instant::now() + Duration::from_secs(5);
@@ -201,7 +197,6 @@ fn a_stream_that_goes_breaks_every_frame_in_flight_and_refuses_the_next() {
     assert!(lane.stages().is_none());
 }
 
-/// The witness on instants of the case's own: `ms` after its zero.
 fn at(witness: &Witness, ms: u64) -> Instant {
     witness.origin + Duration::from_millis(ms)
 }
@@ -210,8 +205,7 @@ fn at(witness: &Witness, ms: u64) -> Instant {
 fn a_thread_not_seen_for_longer_than_its_promise_has_stalled() {
     let promise = Duration::from_micros(PROMISE_MICROS);
     let witness = Witness::new();
-    // The first frame in flight starts the promise: the idle time
-    // before it is no gap.
+    // Idle time before the first flight cannot count as a stall.
     let sent = at(&witness, 10_000);
     witness.took_flight(sent);
     assert!(!witness.stalled_between(sent, sent + promise));
@@ -219,8 +213,7 @@ fn a_thread_not_seen_for_longer_than_its_promise_has_stalled() {
         witness.stalled_between(sent, sent + promise + Duration::from_micros(1)),
         "the gap stands: the thread has not run since"
     );
-    // The thread runs a tick later than its promise: the gap is
-    // closed and kept, and the stamps after it are in time.
+    // Later timely stamps must preserve the last closed gap.
     let back = sent + promise + Duration::from_millis(6);
     witness.stamp_at(back);
     witness.stamp_at(back + Duration::from_millis(1));
@@ -246,9 +239,7 @@ fn a_thread_not_seen_for_longer_than_its_promise_has_stalled() {
         !witness.stalled_between(at(&witness, 1), at(&witness, 9_999)),
         "a frame that landed before it"
     );
-    // The gap began in the microsecond the thread last ran: an answer
-    // owed only until then is not crossed, and one owed a microsecond
-    // longer is.
+    // Touching either endpoint of a closed gap alone does not count as crossing it.
     assert!(
         !witness.stalled_between(at(&witness, 1), sent),
         "a frame that landed in the microsecond it began"
@@ -265,13 +256,9 @@ fn the_first_frame_in_flight_starts_the_promise_and_a_later_one_does_not() {
     let witness = Witness::new();
     let first = at(&witness, 1_000);
     witness.took_flight(first);
-    // A second frame takes flight while the first is out: the thread
-    // owed a run since the first, and the second moves nothing.
     let second = first + promise;
     witness.took_flight(second);
     assert!(witness.stalled_between(second, second + Duration::from_micros(1)));
-    // Both land; the next first frame starts the promise over, and
-    // the stamp that follows in time closes no gap.
     witness.landed();
     witness.landed();
     let third = at(&witness, 60_000);
@@ -281,13 +268,7 @@ fn the_first_frame_in_flight_starts_the_promise_and_a_later_one_does_not() {
     assert!(!witness.stalled_between(third, third + promise));
 }
 
-/// An answer's arrival is a run of the I/O thread: the gap it came
-/// across is kept for the frame that waited, and a frame sent after
-/// it starts in time, in the gap's closing microsecond too. Nothing
-/// ticks here: no I/O thread runs, and this thread stands for it. A
-/// try whose runner held the thread past the promise between the
-/// arrival and the next frame says nothing of the witness and is made
-/// again.
+/// No ticker runs here. Retry if scheduling may have delayed the next send past the promise.
 #[test]
 fn an_arriving_answer_stamps_the_witness_and_keeps_the_gap_before_it() {
     let events = Arc::new(Counted::default());
@@ -301,8 +282,7 @@ fn an_arriving_answer_stamps_the_witness_and_keeps_the_gap_before_it() {
         std::thread::sleep(Duration::from_micros(PROMISE_MICROS + 2_000));
         let before = Instant::now();
         lane.deliver(answer(first));
-        // The first frame is still in its place: this one starts no
-        // promise of its own.
+        // The first frame still holds its place, so the next send cannot restart the promise.
         let after = lane
             .send(lane.next_id(), proto::PluginDecide::default())
             .expect("sent");
@@ -322,9 +302,6 @@ fn an_arriving_answer_stamps_the_witness_and_keeps_the_gap_before_it() {
             lane.stalled_between(sent, arrived),
             "the answer came across a gap past the promise"
         );
-        // The gap ends at the arrival, exclusive: a frame that took
-        // flight in its closing microsecond is not crossed, and one a
-        // microsecond earlier is.
         assert!(
             !lane.stalled_between(arrived, arrived),
             "a frame in the gap's closing microsecond"
@@ -333,9 +310,6 @@ fn an_arriving_answer_stamps_the_witness_and_keeps_the_gap_before_it() {
             lane.stalled_between(arrived - Duration::from_micros(1), arrived),
             "a frame a microsecond before the gap closed"
         );
-        // The gap began in the microsecond the first frame took
-        // flight: an answer owed only until then is not crossed, and
-        // one owed a microsecond longer is.
         assert!(
             !lane.stalled_between(sent, sent),
             "an answer owed until the gap's first microsecond"
@@ -348,8 +322,6 @@ fn an_arriving_answer_stamps_the_witness_and_keeps_the_gap_before_it() {
     }
 }
 
-/// The ticker stamps the witness while a frame is in flight and
-/// parks with none: an idle runtime wakes for nothing.
 #[test]
 fn the_ticker_stamps_while_a_frame_is_in_flight_and_parks_with_none() {
     let runtime = Runtime::new(&OpenDecisions::new()).expect("a runtime");
@@ -383,8 +355,6 @@ fn the_ticker_stamps_while_a_frame_is_in_flight_and_parks_with_none() {
     );
 }
 
-/// A runtime makes its lanes: a lane counts its frames on its maker's
-/// witness, the one that runtime's I/O thread stamps, and on no other's.
 #[test]
 fn a_runtimes_lane_counts_its_frames_on_that_runtimes_witness() {
     let (maker, other) = (
@@ -399,9 +369,7 @@ fn a_runtimes_lane_counts_its_frames_on_that_runtimes_witness() {
     assert!(!lane.is_of(&other));
 }
 
-/// A lane asked for its stream through another runtime than its maker
-/// would count its flights where no thread stamps: a debug build stops at
-/// the ask.
+/// Use the lane's own runtime so its I/O thread stamps the witness counting those flights.
 #[cfg(debug_assertions)]
 #[test]
 #[should_panic(expected = "the runtime that made it")]
@@ -430,7 +398,6 @@ fn a_lane_counts_its_frames_in_flight_on_the_witness_until_each_lands() {
     lane.send(answered_id, proto::PluginDecide::default())
         .expect("sent");
     assert_eq!(flying(), 1);
-    // The stream takes one frame: the next is not sent and never flew.
     assert_eq!(
         lane.send(refused, proto::PluginDecide::default()).err(),
         Some(SendError::Full)
@@ -460,7 +427,6 @@ fn a_lane_counts_its_frames_in_flight_on_the_witness_until_each_lands() {
     assert_eq!(flying(), 0, "a forgotten frame landed, once");
     lane.forget(0);
     assert_eq!(flying(), 0, "an id of zero names no frame");
-    // A frame still out when its lane goes lands with it.
     let witness = Arc::clone(&lane.witness);
     lane.send(lane.next_id(), proto::PluginDecide::default())
         .expect("sent");
@@ -469,10 +435,7 @@ fn a_lane_counts_its_frames_in_flight_on_the_witness_until_each_lands() {
     assert_eq!(witness.in_flight.load(Ordering::Relaxed), 0);
 }
 
-/// The I/O loop takes an ended stream's task out of its set: a stream
-/// that ends and reopens for the life of a process leaves no task behind
-/// for each end. Here the connect finds no socket, so the lane's task
-/// fails the lane and ends.
+/// Reconnecting repeatedly must not leave one task per ended stream in the I/O loop.
 #[tokio::test]
 async fn an_ended_streams_task_leaves_the_loops_set() {
     let (commands, taken) = mpsc::unbounded_channel();
@@ -487,8 +450,7 @@ async fn an_ended_streams_task_leaves_the_loops_set() {
         assert!(waits < 10_000, "the connect to no socket never failed");
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
-    // The task ended with the lane's failure: the loop's next turn takes
-    // it out.
+    // Give the loop a turn to reap the failed connect.
     for _ in 0..3 {
         tokio::task::yield_now().await;
     }
@@ -501,8 +463,6 @@ async fn an_ended_streams_task_leaves_the_loops_set() {
     assert_eq!(streams.len(), 1, "the witness's ticker alone is left");
 }
 
-/// What a lane tells its plugin, with the instant of each failed stream
-/// kept.
 #[derive(Default)]
 struct Dated {
     failed: parking_lot::Mutex<Vec<Instant>>,
@@ -517,10 +477,7 @@ impl LaneEvents for Dated {
     fn observe_failed(&self, _why: &str) {}
 }
 
-/// A failed stream's telling carries the instant its lane dated the
-/// failure by, the one its pause runs from: the count on the breaker
-/// reads that instant and not the telling's own, which a held I/O thread
-/// moves. Here the connect finds no socket.
+/// The breaker must use the lane's failure time even if the I/O thread reports late.
 #[tokio::test]
 async fn a_failed_streams_telling_carries_the_instant_its_lane_was_dated_by() {
     let (commands, taken) = mpsc::unbounded_channel();
@@ -551,8 +508,7 @@ async fn a_failed_streams_telling_carries_the_instant_its_lane_was_dated_by() {
     );
 }
 
-/// What an `Observe` lane tells its plugin: each telling's words with
-/// the loop's clock, and a panic at each of the first `panics`.
+/// Records each `Observe` failure before panicking on the first `panics` notifications.
 struct Told {
     panics: usize,
     told: parking_lot::Mutex<Vec<(tokio::time::Instant, String)>>,
@@ -572,9 +528,7 @@ impl LaneEvents for Told {
     }
 }
 
-/// A lane nothing listens behind, with its listener, whose first
-/// `panics` tellings panic, and its queue's sender. Its plugin's
-/// `Decide` streams stand on version 1, so its calls open.
+/// A `Decide` stream stands on version 1 so `Observe` can open.
 fn told(panics: usize) -> (Arc<Told>, ObserveLane, mpsc::Sender<proto::ObserveRequest>) {
     let events = Arc::new(Told {
         panics,
@@ -586,7 +540,6 @@ fn told(panics: usize) -> (Arc<Told>, ObserveLane, mpsc::Sender<proto::ObserveRe
     (events, lane, raise)
 }
 
-/// The error lines a case's own subscriber heard on its thread.
 #[derive(Clone, Default)]
 struct Errors(Arc<AtomicU64>);
 
@@ -606,8 +559,7 @@ impl tracing::Subscriber for Errors {
     fn exit(&self, _: &tracing::span::Id) {}
 }
 
-/// A failure says its line once an outage and a panicked turn once a
-/// streak. One edge arms both again: the end of a call that stood.
+/// Log once per outage and once per panic streak. A call that stood resets both when it ends.
 #[test]
 fn the_end_of_a_call_that_stood_arms_both_lines() {
     let mut said = Said::default();
@@ -622,31 +574,25 @@ fn the_end_of_a_call_that_stood_arms_both_lines() {
     assert!(!said.panicked());
 }
 
-/// One step of a case's script of `Observe` calls.
 enum Step {
-    /// No call opens.
     Refused,
-    /// The opener panics.
     Panics,
     /// A call opens and ends by its outcome this long after.
     Ends(Duration),
-    /// A call opens, lets its receiver go this long after as an event
-    /// is raised, and says no outcome.
+    /// After this delay the receiver drops as an event is raised. The call gives no outcome.
     Goes(Duration),
 }
 
 type Scripted = Pin<Box<dyn Future<Output = Result<(), tonic::Status>>>>;
 
-/// What a script of calls saw: the loop's clock at each open, and the
-/// number of each event a call was sent.
+/// Records open attempts on the loop clock and event numbers received.
 #[derive(Default)]
 struct Ran {
     opens: RefCell<Vec<tokio::time::Instant>>,
     taken: Rc<RefCell<Vec<u64>>>,
 }
 
-/// The events task of `lane` over a script of calls, then an hour of
-/// the loop's paused clock in which no call opens.
+/// After the scripted steps, the next open stays pending until the one-hour timeout.
 async fn scripted(
     lane: &ObserveLane,
     raise: &mpsc::Sender<proto::ObserveRequest>,
@@ -695,13 +641,10 @@ async fn scripted(
     ran
 }
 
-/// An `Observe` call names the version its plugin's `Decide` streams
-/// last fixed. None opens before the first settle, which opens one. It
-/// lives on when the last stream ends. Once a settle fixes another
-/// version it is ended, its answer awaited, and the next call names that
-/// one, in the same instant and with nothing told: no call failed.
+/// `Observe` waits for the first `Decide` settle and can outlive the last stream.
 #[tokio::test(start_paused = true)]
 async fn an_observe_call_names_the_version_its_plugins_decide_streams_fixed() {
+    // On a version change, wait up to one frame for the old answer with no failure or retry pause.
     let events = Arc::new(Told {
         panics: 0,
         told: parking_lot::Mutex::new(Vec::new()),
@@ -709,7 +652,6 @@ async fn an_observe_call_names_the_version_its_plugins_decide_streams_fixed() {
     let listener: Arc<dyn LaneEvents> = Arc::clone(&events) as _;
     let (_raise, raised) = mpsc::channel(4);
     let lane = ObserveLane::new(nowhere(), Arc::downgrade(&listener), raised);
-    // Each call stands until its request stream ends, then answers.
     let (named, answered) = (RefCell::new(Vec::new()), Rc::new(Cell::new(0)));
     let open = |version: u32| {
         named
@@ -751,12 +693,9 @@ async fn an_observe_call_names_the_version_its_plugins_decide_streams_fixed() {
     assert_eq!(answered.get(), 1, "the ended call's answer was awaited");
 }
 
-/// One event an `Observe` call was written: the version the call named,
-/// the event's number, whether it is a left word, and the instant.
+/// Protocol version, event number, whether the word is `Left`, and receipt time.
 type Heard = (u32, u64, bool, tokio::time::Instant);
 
-/// A lane nothing listens behind, none of its plugin's `Decide` streams
-/// settled, with its listener and its queue's sender.
 fn unsettled() -> (Arc<Told>, ObserveLane, mpsc::Sender<proto::ObserveRequest>) {
     let events = Arc::new(Told {
         panics: 0,
@@ -768,8 +707,7 @@ fn unsettled() -> (Arc<Told>, ObserveLane, mpsc::Sender<proto::ObserveRequest>) 
     (events, lane, raise)
 }
 
-/// One `Observe` call that stands until the host ends it, and says each
-/// event it was written: an opener's answer.
+/// The call records events until the host closes the request stream.
 fn standing_call(
     version: u32,
     heard: Rc<RefCell<Vec<Heard>>>,
@@ -805,19 +743,12 @@ fn word(change: &lease::Membership<'_>) -> proto::ObserveRequest {
     }
 }
 
-/// A word raised behind a settle that moves the version to 2 is written
-/// by the call that names 2: a left word, and a word every version
-/// carries alike. Here a call that named 1 still stands as the settle
-/// falls, and the word is raised in the same instant: the call's next
-/// turn finds the word and the move together, round after round. The
-/// call on 1 is written nothing, the call on 2 the word, numbered, and
-/// no call failed.
+/// A ready version change takes priority even over a relabelling that both versions support.
 #[tokio::test(start_paused = true)]
 async fn a_word_raised_behind_a_move_is_written_by_the_call_that_names_it() {
     use crate::{engine::view::WorkerId, tracking::lease::Membership};
     let (models, minute) = (["m".to_owned()], Duration::from_secs(60));
     for round in 0..32 {
-        // A left word in one round, a relabelling in the next.
         let is_left = round % 2 == 0;
         let (events, lane, raise) = unsettled();
         let heard = Rc::new(RefCell::new(Vec::new()));
@@ -853,13 +784,10 @@ async fn a_word_raised_behind_a_move_is_written_by_the_call_that_names_it() {
     }
 }
 
-/// The staging of the four cases below. The last stream on 1 ends and
-/// the call that named 1 lives on. A minute later a left word is raised
-/// and a relabelling behind it, and a frame and a half after that a
-/// stream settles on `next`: inside a frame of the kept word's wait, so
-/// the settle itself must wake it. Where it does not stand, that stream
-/// ends before the events task looks. It says that settle's instant and
-/// what the calls were written; no call failed.
+/// With no `Decide` stream left and version 1 fixed, the events task holds `Left` and later events.
+/// Settle midway through a wait frame to distinguish a settle wakeup from a timeout.
+/// Even if the stream ends before the task runs, the new call uses the settled version.
+/// Version 2 sends both in order. Version 1 drops `Left` unnumbered and sends the relabelling.
 async fn a_stream_settles_behind_a_left_word(
     next: u32,
     stands: bool,
@@ -899,59 +827,37 @@ async fn a_stream_settles_behind_a_left_word(
     (settled.get().expect("the settle fell"), heard)
 }
 
-/// A left word raised while no stream stands waits for the stream that
-/// settles next, though the events call that named 1 still stands as
-/// it is raised. Here that stream settles on 2: the call that names 2
-/// writes the word and the relabelling behind it, in their order and
-/// numbered, as the settle falls. The call on 1 was written neither.
 #[tokio::test(start_paused = true)]
 async fn a_left_word_raised_with_no_stream_standing_is_written_once_one_settles_on_2() {
     let (settled, heard) = a_stream_settles_behind_a_left_word(2, true).await;
     assert_eq!(heard, [(2, 1, true, settled), (2, 2, false, settled)]);
 }
 
-/// The same word where the next stream settles on 1: no stream of the
-/// plugin carries it, so it is let go and takes no number. The
-/// relabelling behind it waited with it: the call that opens as the
-/// settle falls writes it, the first event.
 #[tokio::test(start_paused = true)]
 async fn a_left_word_raised_with_no_stream_standing_is_let_go_once_one_settles_on_1() {
     let (settled, heard) = a_stream_settles_behind_a_left_word(1, true).await;
     assert_eq!(heard, [(1, 1, false, settled)]);
 }
 
-/// A stream that settles on 1 and ends before the events task looks
-/// still says what becomes of a kept left word. The word is let go and
-/// takes no number, and the call that opens as the settle falls writes
-/// the relabelling behind it, the first event.
 #[tokio::test(start_paused = true)]
 async fn a_kept_left_word_is_let_go_by_a_settle_on_1_whose_stream_has_ended() {
     let (settled, heard) = a_stream_settles_behind_a_left_word(1, false).await;
     assert_eq!(heard, [(1, 1, false, settled)]);
 }
 
-/// The same where the stream settled on 2: the call that names 2 opens
-/// as the settle falls and writes the word first, though no stream
-/// stands.
 #[tokio::test(start_paused = true)]
 async fn a_kept_left_word_is_written_behind_a_settle_on_2_whose_stream_has_ended() {
     let (settled, heard) = a_stream_settles_behind_a_left_word(2, false).await;
     assert_eq!(heard, [(2, 1, true, settled), (2, 2, false, settled)]);
 }
 
-/// A call that stood and was ended by the host arms the outage's line
-/// again, as one that ended by itself does. Here a call fails at once
-/// and says the line, the next stands until a settle fixes another
-/// version, and the call that names that one fails at once. Behind a
-/// stand that is a new outage, and its line is said; a millisecond
-/// short of one it is the same outage, and quiet.
+/// A version change resets an existing outage only if the outgoing call lasted at least `STAND`.
 #[tokio::test(start_paused = true)]
 async fn a_call_that_stood_and_was_ended_for_a_move_arms_the_outage_line() {
     let short = STAND - Duration::from_millis(1);
     for (stand, lines) in [(short, 1), (STAND, 2)] {
         let (events, lane, _raise) = unsettled();
         let opens = Cell::new(0);
-        // The second call alone stands, until the host ends it.
         let open = |_version: u32| {
             opens.set(opens.get() + 1);
             let stands = opens.get() == 2;
@@ -986,11 +892,7 @@ async fn a_call_that_stood_and_was_ended_for_a_move_arms_the_outage_line() {
     }
 }
 
-/// A word taken ahead of the move's signal is kept all the same: it is
-/// judged by the plugin's version as it stands. Here a call that named
-/// 1 takes a left word while a stream stands on 2 and no signal comes:
-/// the call yields, the word kept and no number taken. The call that
-/// names 2 writes it first, numbered.
+/// Even before the move signal, keep `Left` unnumbered if only the new version can carry it.
 #[tokio::test(start_paused = true)]
 async fn a_word_taken_ahead_of_the_moves_signal_is_kept_for_the_call_that_carries_it() {
     use crate::{engine::view::WorkerId, tracking::lease::Membership};
@@ -1016,7 +918,6 @@ async fn a_word_taken_ahead_of_the_moves_signal_is_kept_for_the_call_that_carrie
         };
         let (queue, never) = (&mut queue, std::future::pending());
         let turn = super::forward(call, requests, queue, &mut sent, &mut lost, hour, never);
-        // The call on 2 stands: an hour ends its turn here.
         match (version, tokio::time::timeout(hour, turn).await) {
             (1, Ok(Turn::Moved { stood: false })) => {
                 assert!(kept.is_some(), "the word is kept");
@@ -1035,11 +936,7 @@ async fn a_word_taken_ahead_of_the_moves_signal_is_kept_for_the_call_that_carrie
     assert_eq!((sent, lost), (1, 0));
 }
 
-/// An event that finds its call's window full is written by the next
-/// call. Here the call that named 1 is written a full window and reads
-/// none of it, two more events are raised, and a settle moves the
-/// version to 2. The call that names 2 writes both, numbered behind the
-/// window: the one the first call held took no number there.
+/// An event waiting for room takes no number until written, even across a version change.
 #[tokio::test(start_paused = true)]
 async fn an_event_that_finds_its_call_full_is_written_by_the_next_call() {
     use crate::{engine::view::WorkerId, tracking::lease::Membership};
@@ -1087,11 +984,7 @@ async fn an_event_that_finds_its_call_full_is_written_by_the_next_call() {
     assert_eq!(numbers, [(2, window + 1), (2, window + 2)]);
 }
 
-/// A word kept while the version fixed already carries it is written,
-/// though no stream stands and none has settled since. Here a stream
-/// settled on 2 and ended, and a call that named 1 then took a left
-/// word: the word is kept under the settles of that instant. The next
-/// call names 2 and writes the word first.
+/// No further settle is needed if the version already fixed when the word was kept carries it.
 #[tokio::test(start_paused = true)]
 async fn a_word_kept_under_a_version_that_carries_it_is_written_with_no_stream_standing() {
     use crate::{engine::view::WorkerId, tracking::lease::Membership};
@@ -1113,7 +1006,6 @@ async fn a_word_kept_under_a_version_that_carries_it_is_written_with_no_stream_s
     let task = super::observe_streams(
         &lane, &mut queue, &mut kept, &mut sent, &mut lost, &mut said, &mut open,
     );
-    // The call on 2 stands: a minute ends the case's look at it.
     let stood = tokio::time::timeout(Duration::from_secs(60), task).await;
     assert!(stood.is_err(), "the call on 2 stands");
     let heard: Vec<_> = heard
@@ -1125,9 +1017,7 @@ async fn a_word_kept_under_a_version_that_carries_it_is_written_with_no_stream_s
     assert!(events.told.lock().is_empty(), "no call failed");
 }
 
-/// One call's turn where a stream stands on protocol 1 and nothing
-/// moves its plugin's version: how the call ended, or `None` once the
-/// plugin is dropped.
+/// One turn with a standing version 1 stream and no version change. `None` means plugin drop.
 async fn forward<C, T>(
     call: C,
     tx: mpsc::Sender<proto::ObserveRequest>,
@@ -1153,10 +1043,7 @@ where
     }
 }
 
-/// The first stream to settle fixes its plugin's version. While one
-/// stands a hello offers that version alone, and an ack that names
-/// another comes back with the fixed one. The end of the last stream
-/// frees the version, and the next settle fixes it anew.
+/// While a stream stands, both the hello and the error for a conflicting ack name its version.
 #[test]
 fn the_first_settle_fixes_a_plugins_version_until_its_last_stream_ends() {
     let (spoken, host) = (Spoken::default(), 1..=2);
@@ -1187,13 +1074,7 @@ fn raised() -> proto::ObserveRequest {
     }
 }
 
-/// A turn that finds the call's receiver gone, ahead of the call's own
-/// outcome, ends the call as that outcome does. Here the call takes one
-/// event and lets its receiver go, a second event is raised, and the
-/// outcome comes a moment later: the turn waits for it, and the end says
-/// the outcome, dated where the turn saw it. The second event takes no
-/// number: it rests in the task's keep for the next call. An event
-/// carried is no stand.
+/// If a send sees receiver loss first, date the end then and wait up to one frame for the outcome.
 #[tokio::test(start_paused = true)]
 async fn a_send_that_sees_a_calls_end_first_says_the_calls_outcome() {
     let (raise, mut queue) = mpsc::channel(4);
@@ -1218,10 +1099,6 @@ async fn a_send_that_sees_a_calls_end_first_says_the_calls_outcome() {
     assert!(queue.try_recv().is_err(), "and left the queue for the keep");
 }
 
-/// An event taken as the call's receiver goes is kept for the next call
-/// and takes no number. Here a turn waits for an event. The receiver
-/// goes, an event is raised, and the call says its outcome a moment
-/// later: the event is kept, unnumbered.
 #[tokio::test(start_paused = true)]
 async fn an_event_taken_as_the_calls_receiver_goes_is_kept_for_the_next_call() {
     let (raise, mut queue) = mpsc::channel(4);
@@ -1255,12 +1132,7 @@ async fn an_event_taken_as_the_calls_receiver_goes_is_kept_for_the_next_call() {
     assert_eq!(sent, 0, "and took no number");
 }
 
-/// A word the call's version has no kind for is judged though the
-/// call's receiver has gone. Here a call that named 1 waits for an
-/// event, and a stream stands on 1. The receiver goes and a left word
-/// is raised: no stream of the plugin hears the word, so it is let go,
-/// as it is under a call that stands. Kept, it would wait for the next
-/// settle with the events behind it.
+/// Even after receiver loss, a standing version 1 stream rules out keeping `Left` for a settle.
 #[tokio::test(start_paused = true)]
 async fn a_left_word_taken_as_the_calls_receiver_goes_is_let_go_under_a_stream_on_1() {
     use crate::{engine::view::WorkerId, tracking::lease::Membership};
@@ -1300,11 +1172,7 @@ async fn a_left_word_taken_as_the_calls_receiver_goes_is_let_go_under_a_stream_o
     assert_eq!(sent, 0, "and took no number");
 }
 
-/// A dropped plugin's call ends though its window is full. Here the
-/// call's peer reads nothing: the window fills and one more event waits
-/// for the stream's room. The plugin is then dropped. The wait for room
-/// is cut each frame and reads the drop there, so the task ends within
-/// two frames of it.
+/// A full window allows one frame to detect plugin drop and one more for the call to answer.
 #[tokio::test(start_paused = true)]
 async fn a_dropped_plugins_call_ends_though_its_window_is_full() {
     let (raise, mut queue) = mpsc::channel(OBSERVE_WINDOW + 1);
@@ -1312,7 +1180,6 @@ async fn a_dropped_plugins_call_ends_though_its_window_is_full() {
         raise.try_send(raised()).expect("the queue takes an event");
     }
     let (tx, rx) = mpsc::channel(OBSERVE_WINDOW);
-    // The call's peer holds its receiver and reads nothing.
     let call = async move {
         let _held = rx;
         std::future::pending::<Result<(), tonic::Status>>().await
@@ -1340,12 +1207,7 @@ async fn a_dropped_plugins_call_ends_though_its_window_is_full() {
     );
 }
 
-/// A word the call's version has no kind for is judged though the
-/// call's window is full. Here the call that named 1 is written a full
-/// window and reads none of it, no stream stands, and a left word is
-/// raised behind the window: the word is kept and the call yields to
-/// the next one. Behind a wait for room the word would stay unread, and
-/// the events behind it with it.
+/// Check version support before waiting for room or `Left` could block the queue on version 1.
 #[tokio::test(start_paused = true)]
 async fn a_left_word_is_judged_though_its_calls_window_is_full() {
     use crate::{engine::view::WorkerId, tracking::lease::Membership};
@@ -1362,7 +1224,6 @@ async fn a_left_word_is_judged_though_its_calls_window_is_full() {
         .try_send(word(&left))
         .expect("the queue takes the word");
     let (tx, rx) = mpsc::channel(OBSERVE_WINDOW);
-    // The call's peer holds its receiver and reads nothing.
     let call = async move {
         let _held = rx;
         std::future::pending::<Result<(), tonic::Status>>().await
@@ -1392,10 +1253,6 @@ async fn a_left_word_is_judged_though_its_calls_window_is_full() {
     );
 }
 
-/// An event that waited for its call's room is written in that call
-/// once the peer reads. Here the window fills, one more event waits, and
-/// the peer then reads every event and ends the call: the event that
-/// waited took the next number.
 #[tokio::test(start_paused = true)]
 async fn an_event_that_waited_for_room_is_written_once_its_call_reads() {
     let (raise, mut queue) = mpsc::channel(OBSERVE_WINDOW + 1);
@@ -1403,7 +1260,6 @@ async fn an_event_that_waited_for_room_is_written_once_its_call_reads() {
         raise.try_send(raised()).expect("the queue takes an event");
     }
     let (tx, mut rx) = mpsc::channel(OBSERVE_WINDOW);
-    // The call's peer reads nothing for a second, then every event.
     let call = async move {
         tokio::time::sleep(Duration::from_secs(1)).await;
         for _ in 0..=OBSERVE_WINDOW {
@@ -1424,9 +1280,6 @@ async fn an_event_that_waited_for_room_is_written_once_its_call_reads() {
     );
 }
 
-/// A call that lets its receiver go and says no outcome within the frame
-/// is said as that, at the frame and no later, and dated where the send
-/// saw it.
 #[tokio::test(start_paused = true)]
 async fn a_call_gone_with_no_outcome_is_said_at_the_frame() {
     let (raise, mut queue) = mpsc::channel(4);
@@ -1448,26 +1301,17 @@ async fn a_call_gone_with_no_outcome_is_said_at_the_frame() {
     );
 }
 
-/// A count carried late moves no number back. Two threads raise at a
-/// full queue, and the one that read the count first enters the queue
-/// last: the counts handed here are the ones the events carried.
+/// A thread can read the refusal count first and enqueue last.
 #[test]
 fn a_count_carried_late_moves_no_number_back() {
     let (mut sent, mut lost) = (0_u64, 0_u64);
     assert_eq!(number(&mut sent, &mut lost, 0), 1);
-    // Two refusals fell before the second event was raised.
     assert_eq!(number(&mut sent, &mut lost, 2), 4);
-    // The third was raised before them and queued after the second.
     assert_eq!(number(&mut sent, &mut lost, 0), 5);
-    // One more refusal: a gap of one, behind the third.
     assert_eq!(number(&mut sent, &mut lost, 3), 7);
 }
 
-/// A word the call's version has no kind for is not written and takes no
-/// number, and the refusals it carried still count. Here a stream on
-/// protocol 1 is handed a left word raised behind two refusals, then a
-/// relabelling raised ahead of them: the call hears the relabelling
-/// alone, numbered behind both.
+/// The relabelling enters the queue after `Left` but carries an older refusal count.
 #[tokio::test(start_paused = true)]
 async fn a_word_the_calls_version_has_no_kind_for_takes_no_number_and_keeps_its_refusals() {
     use crate::{engine::view::WorkerId, plugins::grpc::view, tracking::lease::Membership};
@@ -1513,11 +1357,6 @@ async fn a_word_the_calls_version_has_no_kind_for_takes_no_number_and_keeps_its_
     assert_eq!((sent, lost), (1, 2), "the left word took no number");
 }
 
-/// An outage is the failures with no call that stood between them, and
-/// says one line. Here a call fails at once, a connect is refused and a
-/// call ends a millisecond short of a stand: one outage. A call that
-/// stood then ends and says the line again, and a failure after it is
-/// quiet.
 #[tokio::test(start_paused = true)]
 async fn an_outage_says_one_line_until_a_call_stood() {
     let (events, lane, raise) = told(0);
@@ -1539,16 +1378,11 @@ async fn an_outage_says_one_line_until_a_call_stood() {
     assert_eq!(told[1].0.duration_since(opens[3]), STAND);
 }
 
-/// A telling that panics is told once an outage: the lines' state is
-/// held outside the turn and moves before the telling. Here the first
-/// telling panics, and the refusals of the turns after it are the same
-/// outage: told again only where a call that stood has ended.
+/// Keep outage state outside the turn and update it before notifying a listener that may panic.
 #[tokio::test(start_paused = true)]
 async fn a_telling_that_panics_is_told_once_an_outage() {
-    // A subscriber of the case's own counts this thread's error lines.
-    // A second one stays registered beside it: with one alone a line is
-    // on or off by the thread that reaches it first, and a case beside
-    // this one reaches it under none.
+    // `Errors` counts this thread's errors. Keep a second subscriber registered, or a parallel
+    // test with no subscriber can decide whether the call site logs by reaching it first.
     let errors = Errors::default();
     let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let _kept = tracing::subscriber::set_default(errors.clone());
@@ -1565,17 +1399,10 @@ async fn a_telling_that_panics_is_told_once_an_outage() {
     assert_eq!(errors.0.load(Ordering::Relaxed), 1, "one turn panicked");
 }
 
-/// A turn that panicked is started again a pause later, never at once
-/// (the I/O thread carries every stream and would spin), and a streak
-/// of such turns says one line: the turns with no call that stood
-/// between them. Here the opener panics three times, a call stands and
-/// ends, and the opener panics twice more: two streaks, two lines.
+/// Pause before retrying so a panicking opener cannot spin on the runtime's shared I/O thread.
 #[tokio::test(start_paused = true)]
 async fn a_streak_of_panicked_turns_says_one_line_until_a_call_stood() {
-    // A subscriber of the case's own counts this thread's error lines.
-    // A second one stays registered beside it: with one alone a line is
-    // on or off by the thread that reaches it first, and a case beside
-    // this one reaches it under none.
+    // See `a_telling_that_panics_is_told_once_an_outage` for the second subscriber.
     let errors = Errors::default();
     let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let _kept = tracing::subscriber::set_default(errors.clone());
@@ -1597,10 +1424,7 @@ async fn a_streak_of_panicked_turns_says_one_line_until_a_call_stood() {
     assert_eq!(errors.0.load(Ordering::Relaxed), 2, "one line a streak");
 }
 
-/// An `Observe` task that panics is not the end of the plugin's events:
-/// the queue and the numbers are held outside the turn. Here an event
-/// is raised and the opener panics; the call of the next turn is sent
-/// that event, with the first number.
+/// Keep the queue and sequence counters outside the turn so they survive a panic.
 #[tokio::test(start_paused = true)]
 async fn an_observe_task_that_panics_is_started_again() {
     let (_events, lane, raise) = told(0);
@@ -1614,10 +1438,7 @@ async fn an_observe_task_that_panics_is_started_again() {
     );
 }
 
-/// The pause before the next call runs from the instant the end was
-/// seen: a turn's wait for the call's outcome is inside it. Here a call
-/// lets its receiver go and says no outcome, and the next call opens
-/// one frame after the turn saw the end, not two.
+/// Waiting for the outcome uses up part or all of the pause.
 #[tokio::test(start_paused = true)]
 async fn the_pause_runs_from_the_instant_an_end_was_seen() {
     let (_events, lane, raise) = told(0);
@@ -1628,9 +1449,7 @@ async fn the_pause_runs_from_the_instant_an_end_was_seen() {
     assert_eq!(opens[1].duration_since(opens[0]), quick + lane.peer.connect);
 }
 
-/// A call stood when its end was seen a stand or longer after its open,
-/// whichever side saw the end: the call's outcome, or a send that found
-/// the receiver gone. A millisecond short of a stand is no stand.
+/// Measure `STAND` from open until the outcome or a send first reveals the end.
 #[tokio::test(start_paused = true)]
 async fn a_call_stood_when_its_end_was_seen_a_stand_after_its_open() {
     for (age, stood) in [(STAND - Duration::from_millis(1), false), (STAND, true)] {
@@ -1661,8 +1480,7 @@ async fn a_call_stood_when_its_end_was_seen_a_stand_after_its_open() {
     }
 }
 
-/// An `Observe` call's status is the plugin's words: the end carries
-/// their start and no more than the bound.
+/// Keep a bounded prefix of plugin text for both `Observe` errors and stream opening faults.
 #[tokio::test(start_paused = true)]
 async fn an_observe_calls_status_is_cut_at_the_bound() {
     let (_raise, mut queue) = mpsc::channel(4);
@@ -1677,8 +1495,6 @@ async fn an_observe_calls_status_is_cut_at_the_bound() {
     assert!(ended.why.ends_with("x..."), "{}", ended.why);
 }
 
-/// A stream fault made of a text carries the plugin's words (a status
-/// at a stream's open): their start and no more than the bound.
 #[test]
 fn a_stream_faults_text_is_cut_at_the_bound() {
     let said = Fault::from("\u{20ac}".repeat(1_000)).to_string();
@@ -1691,10 +1507,7 @@ fn a_stream_faults_text_is_cut_at_the_bound() {
     assert!(said.ends_with("\u{20ac}..."), "{said}");
 }
 
-/// A plugin that cannot be reached says its failure once, not once a
-/// connect: the failed connects of one outage are one line. The loop's
-/// clock is paused here and moves by its sleeps alone, and the listener
-/// records every telling and panics at none.
+/// With time paused, the one-second retry delay lets several connects fail in five seconds.
 #[tokio::test(start_paused = true)]
 async fn the_failed_connects_of_one_outage_say_one_line() {
     let (commands, taken) = mpsc::unbounded_channel();
@@ -1702,15 +1515,11 @@ async fn the_failed_connects_of_one_outage_say_one_line() {
     looping.spawn(run_commands(taken, Arc::new(Witness::new())));
     let (events, lane, _raise) = told(0);
     assert!(commands.send(Command::Observe(Arc::new(lane))).is_ok());
-    // The peer's connect frame is one second: five connects fail here.
     tokio::time::sleep(Duration::from_secs(5)).await;
     assert_eq!(events.told.lock().len(), 1, "one line an outage");
 }
 
-/// An answer that lands in its place as the wait runs out is read: the
-/// wait's last look is at the place, after the deadline. Here the answer
-/// is written with no wake, so the waiting thread finds it by that look
-/// alone.
+/// Write the answer without waking the waiter to exercise the final check after timeout.
 #[test]
 fn an_answer_that_lands_as_the_wait_runs_out_is_read() {
     let events = Arc::new(Counted::default());

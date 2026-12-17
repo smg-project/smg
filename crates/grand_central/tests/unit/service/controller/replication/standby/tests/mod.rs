@@ -39,19 +39,15 @@ mod sync_ends;
 mod takes;
 
 impl Lag {
-    /// The age at `now` of the last frame at the head; `None` where the lag
-    /// holds none.
+    /// Age of the last kept head frame, regardless of take. `None` if there is no frame.
     pub(in crate::service::controller) fn age(&self, now: Instant) -> Option<Duration> {
         self.kept(now).map(|(age, _)| age)
     }
 
-    /// Whether this replica is synced at `now`: its last frame at the head
-    /// is younger than the bound.
     fn synced(&self, now: Instant) -> bool {
         self.read(now).is_some_and(|(_, lapse)| lapse.synced())
     }
 
-    /// The bound [`Lag::synced`] reads under.
     pub(in crate::service::controller) fn within(&self) -> Duration {
         self.within
     }
@@ -65,8 +61,7 @@ impl LagWriter {
         });
     }
 
-    /// A case's lag whose frames count for every reader: the take the lease
-    /// records is the one its frames come from.
+    /// Match the stream and lease takes so all readers can count the frames.
     pub(in crate::service::controller) fn of_one_take(&self) {
         let take = Take {
             holder: "leader@case".to_owned(),
@@ -76,9 +71,6 @@ impl LagWriter {
         self.follow_take(&take, 1);
     }
 
-    /// The lag this writer writes. The cases of a standby read the count of
-    /// its asks and its turns through the standby's own writer, and their
-    /// set-up reads there the word its build said.
     fn lag(&self) -> &Arc<Lag> {
         &self.lag
     }
@@ -86,15 +78,13 @@ impl LagWriter {
 
 type Replica = (Arc<MemoryStore>, Arc<Log>);
 
-/// A replica's store and the log it journals to under a shared lease:
-/// the log's places start where this replica's run drew.
+/// Each run under the shared lease draws its own starting log position.
 fn replica() -> Replica {
     let (store, log, _) = journaled(&LeasePlace::File("shared".into()), 1);
     (store, log)
 }
 
-/// The place before a log's first write, where a standby that applied
-/// nothing is continued from.
+/// A standby with no applied entries resumes just before the first write.
 fn start(log: &Log) -> Position {
     log.first().expect("every write is retained")
 }
@@ -111,15 +101,13 @@ fn facts(key: &str, incarnation: u64) -> WorkerFacts {
     }
 }
 
-/// Rows for a snapshot of two parts: one more than a page of rows
-/// holds, which is 128.
+/// Snapshot pages hold 128 rows, so the extra row forces a second part.
 fn a_page_and_one(leader: &MemoryStore) {
     for n in 0..129 {
         leader.upsert(facts(&format!("http://w{n:03}:8000"), 1));
     }
 }
 
-/// Every entry of `log` after `place`.
 fn entries(log: &Log, mut place: Position) -> Vec<Entry> {
     let (mut all, mut out) = (Vec::new(), Vec::new());
     loop {
@@ -132,14 +120,12 @@ fn entries(log: &Log, mut place: Position) -> Vec<Entry> {
     }
 }
 
-/// One entry as the batch a leader sends it in, the last its log
-/// holds.
+/// Treat this single entry as the head of the leader's log.
 fn batch(entry: &Entry) -> proto::ReplicationBatch {
     batch_of(std::slice::from_ref(entry), entry.at.seq)
 }
 
-/// `entries`, written under one term, as the batch a leader sends them
-/// in while its log's head stands at `head`.
+/// Supply a nonempty batch from one term. The leader's head may lie beyond the batch.
 fn batch_of(entries: &[Entry], head: u64) -> proto::ReplicationBatch {
     proto::ReplicationBatch {
         first_seq: entries[0].at.seq,
@@ -154,8 +140,6 @@ fn batch_of(entries: &[Entry], head: u64) -> proto::ReplicationBatch {
     }
 }
 
-/// The standby applies what the leader's log holds after its place, a
-/// standby that applied nothing from the leader's first write.
 fn follow(follower: &Follower, leader: &Log, now: Instant) {
     let place = match follower.place() {
         nothing if nothing == Position::default() => start(leader),
@@ -166,8 +150,7 @@ fn follow(follower: &Follower, leader: &Log, now: Instant) {
     }
 }
 
-/// What a replica holds, without the instants: its place, its epoch,
-/// its rows and the term its store reads.
+/// Position, epoch, rows and store term, excluding timestamps.
 type Held = (
     Position,
     u64,
@@ -175,36 +158,31 @@ type Held = (
     u64,
 );
 
-/// What `cut` states of the replica that keeps `store`.
 fn stated(cut: StoreCheckpoint, store: &MemoryStore) -> Held {
     let rows = cut.rows.into_iter();
     let rows = rows.map(|row| (row.id, row.facts, row.status, row.revision));
     (cut.at, cut.epoch, rows.collect(), store.term())
 }
 
-/// What a leader of these cases holds. Its rows are written through
-/// its store's own entries, which keep them.
+/// The leader's own store entries retain its rows.
 fn held(store: &MemoryStore) -> Held {
     stated(store.checkpoint(), store)
 }
 
-/// What a standby holds. Its store keeps no row its applier wrote:
-/// the holder the applier writes through states each.
+/// The standby's applier writes rows through the holder. Its store does not retain them.
 fn held_by(follower: &Follower) -> Held {
     let cut = follower.objects.checkpoint(&follower.store);
     stated(cut, &follower.store)
 }
 
-/// The parts of the leader's snapshot at `at`, as its replication scope
-/// sends them under the term its store wrote.
+/// The term at the cut must match the term acquired by the test elector.
 fn snapshot((store, log): &Replica, at: Instant) -> Vec<proto::ReplicationBatch> {
     let mut elector = Elector::alone("controller-0@10.0.0.7:30100", ElectionSettings::default())
         .expect("the default settings are in order");
     let Ok(TickOutcome::Acquired { term }) = elector.tick(at) else {
         panic!("a free lease is taken at the first tick");
     };
-    // The cases write the leader's rows through its store's own
-    // entries: the holder its cut is taken from lays what stands.
+    // Populate the holder for the cut because the test writes directly to the leader's store.
     let cut_from = holder(store);
     lay_standing(&cut_from, store);
     let cut = Replication::new(
@@ -219,7 +197,6 @@ fn snapshot((store, log): &Replica, at: Instant) -> Vec<proto::ReplicationBatch>
     parts(cut, at)
 }
 
-/// A leader's store with its first worker, under term 1.
 fn led() -> Replica {
     let leader = replica();
     leader.0.set_term(1);
@@ -227,7 +204,6 @@ fn led() -> Replica {
     leader
 }
 
-/// The stock door over a replica's store.
 fn door((store, _): &Replica) -> Arc<Generations> {
     let catalog = Arc::new(registry::StageRegistry::builtin());
     Arc::new(Generations::new(Arc::clone(store), catalog))

@@ -101,7 +101,11 @@ fn a_repeat_can_compare_the_ranks_in_their_last_input_order() {
             rank.dp_rank = id;
         }
         assert_eq!(report_samples(&report, at, &mut samples), step == 0);
-        let expected = order.map(|id| ReportSample::Rank { id, at: None });
+        let expected = order.map(|id| ReportSample::Rank {
+            id,
+            at: None,
+            excluded: false,
+        });
         assert_eq!(samples[1..], expected);
         let storage = samples.as_ptr();
         assert!(!report_samples(&report, at, &mut samples));
@@ -550,4 +554,63 @@ fn the_fixed_token_counts_are_offered_under_their_names() {
         made(&report(vec![rank(0)]), &columns, received),
         [value("kv_tokens_used", "tokens", 0.0, 50)]
     );
+}
+
+#[test]
+fn a_rank_a_newer_poll_left_out_adds_nothing_to_the_row() {
+    let now = Instant::now();
+    let mut withdrawn = rank(2, 8, 0.9, 50.0, Some(500.0));
+    withdrawn.verdict_excluded = true;
+    let mut idle = rank(0, 0, 0.1, 0.0, Some(400.0));
+    idle.dp_rank = 1;
+    let row = load_row(
+        &report(vec![withdrawn, idle]),
+        Role::Prefill,
+        now,
+        now,
+        SignalSource::Events,
+    );
+    assert_eq!((row.running, row.queued), (0, 0));
+    assert_eq!(row.kv_usage_permille, 100);
+    assert!(!row.resident_counted, "the row lacks the rank's tokens");
+    assert_eq!(row.live_rate, 0, "the row lacks the rank's rate");
+}
+
+#[test]
+fn a_rank_a_newer_poll_left_out_states_no_signal_value() {
+    let received = Instant::now() + Duration::from_secs(5);
+    let columns = columns(&[("depth", "items", AcrossRanks::Max)]);
+    // Each rank of the report, left out or not, and whether the row has a value.
+    let cases: [(&[bool], bool); 5] = [
+        (&[false], true),
+        (&[true], false),
+        (&[false, false], true),
+        (&[true, false], false),
+        (&[false, true], false),
+    ];
+    for (left_out, valued) in cases {
+        let ranks = left_out.iter().map(|&out| {
+            let mut rank = stating(vec![stated("depth", "items", 3.0, None)]);
+            rank.verdict_excluded = out;
+            rank
+        });
+        let made = made(&report(ranks.collect()), &columns, received);
+        assert_eq!(!made.is_empty(), valued, "{left_out:?}");
+    }
+}
+
+#[test]
+fn report_samples_notices_a_verdict_exclusion_change() {
+    let at = Instant::now();
+    let mut live = rank(0, 8, 0.5, 0.0, None);
+    live.sampled_at = Some(at);
+    let mut excluded = live.clone();
+    excluded.verdict_excluded = true;
+    let mut previous = Vec::new();
+    assert!(report_samples(&report(vec![live]), at, &mut previous));
+    assert!(
+        report_samples(&report(vec![excluded.clone()]), at, &mut previous),
+        "flipping verdict_excluded changes the sample"
+    );
+    assert!(!report_samples(&report(vec![excluded]), at, &mut previous));
 }

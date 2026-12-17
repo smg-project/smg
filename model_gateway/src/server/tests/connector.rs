@@ -10,7 +10,9 @@ use async_trait::async_trait;
 use mock_worker::config::SchedulerWire;
 use smg_worker::{
     common_proto::KvEventBatch,
-    connection::engine::{AdminAnswer, EngineConnection, EngineConnector, HealthAnswer, ZmqLink},
+    connection::engine::{
+        AdminAnswer, EngineConnection, EngineConnector, HealthAnswer, LoadRecordStream, ZmqLink,
+    },
     identity::{
         basic::{ConnectionMode, Worker},
         error::WorkerError,
@@ -120,9 +122,7 @@ impl EngineConnection for HostConnection {
         NoEngine.subscribe_kv_events(start_seq).await
     }
 
-    async fn subscribe_load_records(
-        &self,
-    ) -> Result<tonic::Streaming<KvEventBatch>, tonic::Status> {
+    async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
         NoEngine.subscribe_load_records().await
     }
 }
@@ -408,9 +408,7 @@ impl EngineConnection for HostLoads {
         self.0.subscribe_kv_events(start_seq).await
     }
 
-    async fn subscribe_load_records(
-        &self,
-    ) -> Result<tonic::Streaming<KvEventBatch>, tonic::Status> {
+    async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
         self.0.subscribe_load_records().await
     }
 }

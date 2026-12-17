@@ -494,7 +494,7 @@ impl Bed {
     /// One worker's restate, as a report or the end of a request put out restates it.
     fn restate(&mut self, pool: usize, worker: usize) {
         let target = self.target(pool, worker);
-        self.admitted.restated_of(&target, &self.clock, self.now());
+        let _ = self.admitted.restated_of(&target, &self.clock, self.now());
         self.restated(Some((pool, worker)));
     }
 

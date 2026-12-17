@@ -1,8 +1,4 @@
-//! The cases of the estimate at the decision: a request of whose body the
-//! engine estimates a cached part is charged that part in the cached
-//! budget and the rest in the uncached one, its end corrects each by what
-//! its decision charged, and an early refusal must hold for every split.
-//! The word of the charge keeps the part in sixteen bits.
+//! An early refusal must hold for every cached split. Passing the look reserves no tokens.
 
 use std::mem::size_of;
 
@@ -17,10 +13,7 @@ impl Limit {
     }
 }
 
-/// A limit by admission in `enforce` that states `requests` and `tokens`
-/// for a minute, and for the kinds what `kinds` states: the output's
-/// tokens, the uncached input's and the cached input's, and no budget of
-/// the whole input.
+/// Per-minute budgets without a separate limit on total input.
 fn by_kind(plain: (Option<u32>, Option<u32>), kinds: [Option<u32>; 3]) -> Limit {
     let (requests, tokens) = plain;
     let [output, uncached, cached] = kinds;
@@ -30,18 +23,13 @@ fn by_kind(plain: (Option<u32>, Option<u32>), kinds: [Option<u32>; 3]) -> Limit 
         .enforcing(true)
 }
 
-/// The word of the request of no tenant with `tokens` tokens, `cached` of
-/// them held by the engine's estimate, that `limits` pass at `now`, its
-/// first decision: the request is charged there.
 fn estimated(limits: &[Limit], tokens: u32, cached: u32, now: u64) -> Charged {
     let held = Held::of(tokens, cached);
     let passed = judge_estimated(limits, NOBODY, held, now, |_| ()).expect("the limits have room");
     Charged::first(limits, 0, passed, NOBODY, tokens).holding(held.cached())
 }
 
-/// The good end, at `now`, of the request that `limits` charged under
-/// `word`: it states `tokens_in` tokens of its prompt, `tokens_cached` of
-/// them from a cache, and `tokens_out` of its answer.
+/// Counts are prompt tokens, the cached subset, then output tokens.
 fn ended(limits: &[Limit], word: Charged, counts: (u32, u32, u32), now: u64) {
     let (tokens_in, tokens_cached, tokens_out) = counts;
     let counts = EndCounts {
@@ -53,20 +41,16 @@ fn ended(limits: &[Limit], word: Charged, counts: (u32, u32, u32), now: u64) {
     true_up(limits, by_kind, word, counts, || now);
 }
 
-/// What the one counter of a limit by admission has spent of each amount,
-/// in the refusal's order.
+/// Admission spend in refusal order (`AMOUNTS`).
 fn spent(limit: &Limit) -> [f64; 6] {
     AMOUNTS.map(|amount| limit.spent_of(NOBODY, amount).expect("an amount it keeps"))
 }
 
-/// What that counter has spent of its two parts of the input: the uncached
-/// input's tokens, then the cached input's.
 fn inputs(limit: &Limit) -> [f64; 2] {
     let [.., uncached, cached, _] = spent(limit);
     [uncached, cached]
 }
 
-/// The refusal of a request that `amount` keeps out for `secs` seconds.
 const fn out_of(amount: LimitAmount, secs: u16) -> NoRoom {
     NoRoom {
         retry_after_secs: secs,
@@ -74,29 +58,18 @@ const fn out_of(amount: LimitAmount, secs: u16) -> NoRoom {
     }
 }
 
-/// A decision that estimates a cached part charges it to the cached
-/// budget, and the rest of the body to the uncached one. So three bodies
-/// pass an uncached budget that two of them would fill whole. A body
-/// charged with no estimate still counts whole, and a part that the cached
-/// budget has no room for is refused under that amount, with nothing
-/// taken.
 #[test]
 fn a_decision_charges_its_estimate_as_cached_and_the_rest_as_uncached() {
-    // A hundred uncached tokens a minute, and five hundred cached.
     let limits = [by_kind((None, None), [None, Some(100), Some(500)])];
-    // Three bodies of sixty tokens, fifty of each held: ten uncached each.
     for _ in 0..3 {
         let word = estimated(&limits, 60, 50, MINUTE);
         assert_eq!(word.cached(), 50, "the word keeps the part");
     }
     assert_eq!(spent(&limits[0]), [3.0, 180.0, 0.0, 30.0, 150.0, 180.0]);
-    // A body of eighty with no estimate lacks ten uncached tokens, which a
-    // tenth of a minute fills.
     assert_eq!(
         judge_marking(&limits, NOBODY, 80, MINUTE, |_| ()),
         Err(out_of(LimitAmount::UncachedTokens, 6))
     );
-    // A part of four hundred: the cached budget lacks fifty of them.
     let held = Held::of(410, 400);
     assert_eq!(
         judge_estimated(&limits, NOBODY, held, MINUTE, |_| ()),
@@ -121,13 +94,10 @@ fn an_end_corrects_each_input_budget_by_what_its_decision_charged() {
     )];
     let word = estimated(&limits, 60, 40, MINUTE);
     assert_eq!(spent(&limits[0]), [1.0, 60.0, 0.0, 20.0, 40.0, 60.0]);
-    // A prompt of eighty tokens, fifty of them cached, and an answer of
-    // twenty.
     ended(&limits, word, (80, 50, 20), MINUTE);
     assert_eq!(spent(&limits[0]), [1.0, 100.0, 20.0, 30.0, 50.0, 80.0]);
     assert_eq!(limits[0].read().told, Some([30, 50, 20]));
 
-    // The whole body estimated as cached, and ten tokens read from a cache.
     let word = estimated(&limits, 60, 60, MINUTE);
     assert_eq!(spent(&limits[0]), [2.0, 160.0, 20.0, 30.0, 110.0, 140.0]);
     ended(&limits, word, (60, 10, 0), MINUTE);
@@ -250,10 +220,8 @@ fn a_part_in_debt_needs_the_estimate_for_its_wait() {
     assert_eq!(limits[0].read().refused, [0, 0, 0, 0, 3, 0]);
 }
 
-/// The whole input needs no estimate and counts cached tokens too.
 #[test]
 fn an_input_budget_is_asked_the_whole_body_ahead_of_and_behind_an_estimate() {
-    // A hundred input tokens a minute, and no budget of either part.
     let limit = Limit::new(RateLimitBy::Admission, None, None, 1.0);
     let limits = [limit
         .with_kinds([None, None, None, Some(100)], 1.0)
@@ -266,7 +234,6 @@ fn an_input_budget_is_asked_the_whole_body_ahead_of_and_behind_an_estimate() {
         look_ahead(&limits, NOBODY, 60, MINUTE),
         Some(out_of(LimitAmount::InputTokens, 12))
     );
-    // Twenty are missing, which a fifth of a minute fills.
     assert_eq!(
         judge_estimated(&limits, NOBODY, Held::of(60, 60), MINUTE, |_| ()),
         Err(out_of(LimitAmount::InputTokens, 12))
@@ -300,13 +267,9 @@ fn an_input_budget_refills_from_the_true_prompt_count() {
 /// Another request can spend the remaining tokens before the estimate arrives.
 #[test]
 fn a_request_that_passes_the_look_may_be_refused_by_its_charge() {
-    // Fifty uncached tokens a minute.
     let limits = [by_kind((None, None), [None, Some(50), None])];
     assert_eq!(look_ahead(&limits, NOBODY, 60, MINUTE), None);
-    // Another request takes forty of them behind that look.
     let _other = estimated(&limits, 40, 0, MINUTE);
-    // Twenty of the sixty are uncached by the estimate: ten are missing,
-    // which a fifth of a minute fills.
     let held = Held::of(60, 40);
     assert_eq!(
         judge_estimated(&limits, NOBODY, held, MINUTE, |_| ()),
@@ -320,12 +283,8 @@ fn a_request_that_passes_the_look_may_be_refused_by_its_charge() {
     assert_eq!(limits[0].read().refused, [0, 0, 0, 1, 0, 0]);
 }
 
-/// The word of a charge keeps the cached part in sixteen bits, and stays
-/// sixteen bytes. The part is exact under 65,536 tokens of body. At that
-/// line it is a multiple of two tokens, and above it a multiple of two to
-/// the power of the body's bits over sixteen: rounded down, by one part in
-/// 32,768 of the body at the most, and never more than the body. A word
-/// of no limit keeps no part, and neither does a word with no prompt part.
+/// `Held` caps the estimate at body size, then rounds down by at most 1/32,768 of the body.
+/// Units double from one token for each bit of body size beyond 16.
 #[test]
 fn a_word_keeps_its_cached_part_in_sixteen_bits() {
     assert_eq!(size_of::<Charged>(), 16);
@@ -356,12 +315,7 @@ fn a_word_keeps_its_cached_part_in_sixteen_bits() {
     assert_eq!(no_prompt.cached(), 0);
 }
 
-/// A body at the 65,536 line, and one above it: the decision charges the
-/// rounded part as cached and the remainder as uncached, the dearer of the
-/// two. The end gives back to the token what the decision charged: where
-/// the worker read nothing from its cache the uncached budget stands at
-/// the whole body and the cached one at nothing, and where the worker's
-/// count is the estimate itself each stands at that count.
+/// Rounding charges the remainder as costlier uncached input. A reported prompt corrects the split.
 #[test]
 fn a_long_bodys_end_gives_back_to_the_token_what_its_decision_charged() {
     for (tokens, cached) in [(65_536_u32, 65_535_u32), (200_001, 123_457)] {
@@ -384,12 +338,8 @@ fn a_long_bodys_end_gives_back_to_the_token_what_its_decision_charged() {
     }
 }
 
-/// A word made again states the cached part that its caller hands it, as
-/// a ticket keeps it for its turn: the turn's end corrects each input
-/// budget as the first word's would. A word that takes alone gives the
-/// uncached budget nothing back, and its cached budget takes what the
-/// worker read beyond the part. A retry is handed no part: the cached
-/// budget takes the worker's whole count, as it did.
+/// Restore the ticket's cached charge on rebuild. A sized retry has no estimate and owes all
+/// cached tokens in the reported prompt. `Again::Taking` cannot refund uncached tokens.
 #[test]
 fn a_word_made_again_states_the_part_it_is_handed() {
     let limits = [by_kind(
@@ -413,21 +363,14 @@ fn a_word_made_again_states_the_part_it_is_handed() {
     assert_eq!(spent(&limits[0]), [2.0, 160.0, 20.0, 50.0, 150.0, 140.0]);
 }
 
-/// A word that ends untrued keeps its charge, and the part that its
-/// decision charged as cached moves to the uncached budget: no count
-/// confirmed the estimate. So the retry that follows, which is handed no
-/// part, is charged no less than its worker read: where that worker holds
-/// nothing of the prompt, the retry's end moves no budget, and the
-/// uncached one holds the whole body. A word that takes alone gives the
-/// cached budget nothing back. A word that holds no part moves nothing
-/// and reads no clock, and an untrued end tells no token by kind.
+/// An untrued end reports no usage by kind. Charge unconfirmed input as uncached because a retry
+/// gets no estimate. `Again::Taking` also keeps the cached charge.
 #[test]
 fn a_word_that_ends_untrued_moves_its_estimate_to_the_uncached_budget() {
     let limits = [by_kind(
         (None, Some(1_000)),
         [Some(300), Some(1_000), Some(500)],
     )];
-    // The whole body estimated as cached: nothing as uncached.
     let first = estimated(&limits, 60, 60, MINUTE);
     assert_eq!(spent(&limits[0]), [1.0, 60.0, 0.0, 0.0, 60.0, 60.0]);
     untrued(&limits, first, || MINUTE);
@@ -449,10 +392,7 @@ fn a_word_that_ends_untrued_moves_its_estimate_to_the_uncached_budget() {
     assert_eq!(spent(&limits[0]), [3.0, 180.0, 0.0, 180.0, 40.0, 180.0]);
 }
 
-/// A limit takes an estimate where it states the budget of a part of the input,
-/// and no other does. In one list with such a limit, a limit that states
-/// no kind is charged its two amounts as ever, whatever the estimate, and
-/// its end takes the one number it took.
+/// Only limits with a cached or uncached budget need the split, even in a mixed list.
 #[test]
 fn a_limit_with_no_input_kind_is_charged_as_it_was() {
     let plain = Limit::new(RateLimitBy::Admission, None, Some(1_000), 1.0).enforcing(true);

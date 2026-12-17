@@ -1,24 +1,15 @@
-//! The cases of an admission's limits at a place that its picker's draw of
-//! two rows decides: the call that places a request charges it ahead of
-//! the draw, once, and no request is made.
+//! With `power_of_two`, adding a load limit to the request limit on the same admission
+//! requires a whole decision instead of an early two-row draw.
 
 use super::*;
 use crate::engine::decision::ShedReason;
 
-/// Whether a whole decision of a request made ran over the list that
-/// `members` lends: its judge asks the list its word, and no draw does.
 fn judged(engine: &'static InProcess, members: &PublishedList) -> bool {
     let own = engine.loaded().members_of(members.lent());
     own.load_limits[0].get().is_some()
 }
 
-/// A place that its picker's draw decides but for a limit says so. The
-/// engine names its profile for the call that draws a request's place, and
-/// the document asks that draw first, as under no admission. One pick
-/// decides no request of it, charged or not, and a caller that asks for
-/// picks alone is named the stage it is named under no admission. An
-/// admission that states a load limit beside its rate limits judges a
-/// request, and no draw decides its place.
+/// A caller asking only for picks sees the same blocking stage with or without the charge.
 #[test]
 fn a_place_drawn_but_for_a_limit_keeps_its_draw() {
     let limits = json!([{ "by": "admission", "requests_per_minute": 3 }]);
@@ -47,8 +38,6 @@ fn a_place_drawn_but_for_a_limit_keeps_its_draw() {
     assert!(!asked.picks_charged() && !asked.singles_alone());
     assert!(document.first_ask.draws_charged && !document.first_ask.picks_charged);
     assert_eq!(document.single_first, SingleFirst::Drawn);
-    // A load limit beside the rate limit: the admission judges, and no draw
-    // decides.
     let load_limits =
         json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
     let mut both = admitting(stock("power_of_two"), 1, load_limits);
@@ -64,18 +53,6 @@ fn a_place_drawn_but_for_a_limit_keeps_its_draw() {
     assert_eq!(document.single_first, SingleFirst::Decision);
 }
 
-/// A plain single request of a place that a draw decides but for a limit
-/// is charged and drawn, and no request is made. It is charged once ahead
-/// of the draw, in each limit, by the tenant and the size that it states.
-/// No request of the list is judged behind the draws.
-///
-/// A request that its host says it asks again is drawn too, and charged
-/// nothing. A retry is a request made, as before: its whole decision
-/// charges nothing.
-///
-/// The limits state requests alone. Under a limit of tokens the place's
-/// request takes its whole decision and a lease, whose end trues it up
-/// (`limits/trued.rs`).
 #[test]
 fn a_plain_request_under_a_limit_alone_is_charged_and_drawn() {
     let limits = json!([
@@ -108,8 +85,6 @@ fn a_plain_request_under_a_limit_alone_is_charged_and_drawn() {
     place(&asked(Some("a"), 1, lists));
     assert_eq!(limits_of(engine), six, "a retry charges nothing");
     assert!(judged(engine, &members), "a retry is a request made");
-    // A tenant stated by its fingerprint, as a gateway states it, is
-    // charged in a counter of its own.
     let hashed = PlaceRequest {
         tenant_hash: 9,
         ..asked(None, 0, lists)
@@ -119,9 +94,7 @@ fn a_plain_request_under_a_limit_alone_is_charged_and_drawn() {
     assert_eq!(limits_of(engine), seven);
 }
 
-/// A request whose draw names nobody is charged once: ahead of the draw.
-/// The decision that answers behind the draw names its shed and charges
-/// nothing more, and no request is made for it.
+/// Here the decision after an empty draw sheds without building a request or charging again.
 #[test]
 fn a_request_whose_draw_names_nobody_is_charged_once() {
     let limits = json!([{ "by": "admission", "requests_per_minute": 600 }]);
@@ -138,9 +111,6 @@ fn a_request_whose_draw_names_nobody_is_charged_once() {
     assert!(!judged(engine, &members), "no request was made");
 }
 
-/// The charge is the binding's: under a spec of two bindings that a draw
-/// decides, a request of the binding that names the limit is charged and
-/// drawn, and a request of the other is drawn and charged nothing.
 #[test]
 fn a_draw_charges_the_binding_that_names_the_limit_alone() {
     let limits = json!([{ "by": "admission", "requests_per_minute": 600 }]);
@@ -171,9 +141,7 @@ fn a_draw_charges_the_binding_that_names_the_limit_alone() {
     assert!(!judged(engine, &members), "no whole decision ran");
 }
 
-/// A spec that mixes a place a draw decides but for a limit with a place
-/// of a whole decision keeps the whole decision: a request of the limited
-/// place is made, and its decision charges it once.
+/// A binding requiring a whole decision here also disables the limited binding's early draw.
 #[test]
 fn a_spec_that_mixes_a_charged_draw_with_a_whole_decision_stays_whole() {
     let limits = json!([{ "by": "admission", "requests_per_minute": 600 }]);
@@ -199,11 +167,6 @@ fn a_spec_that_mixes_a_charged_draw_with_a_whole_decision_stays_whole() {
     assert!(judged(engine, &members), "each is a request made");
 }
 
-/// A plain request that a limit in `enforce` refuses at a place a draw
-/// decides but for the charge is shed with no request made: under the
-/// limits' name, with the seconds until the budget has room for it. A
-/// request that its host says it asks again is drawn, and judged by no
-/// limit.
 #[test]
 fn a_request_that_a_limit_refuses_ahead_of_its_draw_is_shed_with_none_made() {
     let limits = json!([{ "by": "admission", "requests_per_minute": 2, "mode": "enforce" }]);

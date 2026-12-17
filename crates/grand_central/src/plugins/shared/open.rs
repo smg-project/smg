@@ -1,7 +1,4 @@
-//! The decision open on a thread: what the plugins of one deciding host
-//! share while it is open, whatever their kind. A decision is one unit to
-//! everything it opens: it is numbered once, its budget is seeded once, and
-//! every call of every plugin and side it opens draws the same remainder.
+//! Decision identity and budget shared across plugin kinds.
 
 #[cfg(feature = "controller")]
 use std::time::{Duration, Instant};
@@ -17,74 +14,48 @@ use super::breaker::Latency;
 use super::config::FrameBudget;
 use crate::engine::framework::{self, DecisionScope};
 
-/// The decisions open on a deciding host's threads, one a thread, each with
-/// its number and what is left of its budget. Whoever hosts the engine makes
-/// one of these and builds every plugin kind's runtime over it. A plugin is
-/// loaded over a runtime, so the plugins of every runtime built over the
-/// same one share the open decision: its first open on a thread numbers it
-/// and seeds its budget, and each call of each of them draws that
-/// remainder, whichever engine build opened it.
+/// Build all plugin runtimes on a deciding host over one `OpenDecisions`, even across
+/// overlapping engine builds. Each thread starts with no decision. All plugins, bindings
+/// and sides of a decision share its number and remaining budget. If a decision opens plugins
+/// under two `OpenDecisions`, each numbers and budgets it independently.
 ///
-/// Runtimes built over two of these share nothing: a decision that opens
-/// plugins of both is two decisions to them, each with a remainder of its
-/// own.
-///
-/// The premise: a decision is opened and closed on one thread, with no
-/// other decision between. The engine keeps it: its decide is a plain
-/// function. A host's own stage must keep it too. One that decides again
-/// on that thread starts no second decision: its opens join the open one
-/// (one count, one remainder), and a plugin bound in both is asked over
-/// the outer decision's view and closed by the inner one's close.
+/// Open and close each decision on the same thread. The engine decides synchronously.
+/// Host stages must never nest decisions on that thread. Nested opens join the outer decision's
+/// count and budget. A plugin bound in both sees the outer view until the inner decision closes it.
 #[derive(Debug, Default)]
 pub struct OpenDecisions {
-    /// By `thread_local`'s thread id. That crate recycles the id of a thread
-    /// that exited, and a cell at rest has no open, so an adopter's first
-    /// open starts a decision of its own under the next number.
+    /// `thread_local` recycles thread IDs. An idle cell has no opens, so the new thread's
+    /// first open takes the next number.
     threads: ThreadLocal<RefCell<Budget>>,
 }
 
 impl OpenDecisions {
-    /// No decision open on any thread.
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
 
-    /// The budget of the decision open on this thread.
     pub(crate) fn on_this_thread(&self) -> RefMut<'_, Budget> {
         self.threads.get_or_default().borrow_mut()
     }
 }
 
-/// The budget of the decision open on a thread: what is left of it and
-/// the budget as seeded, in microseconds of the request's, with the
-/// decision's number and the count of its opens. A budget begins at a
-/// decision's first open, which numbers the decision and seeds it
-/// ([`Budget::open`]), or outside every decision under a bound of its own
-/// ([`Budget::alone`]). Every call of every plugin and side the decision
-/// opens asks here what it may spend, and draws the remainder down here
-/// and nowhere else ([`Budget::draw`]): the remainder only falls, and
-/// never below zero. The decision's last close forgets it
-/// ([`Budget::close`]): the next open seeds it anew. That rule is of the
-/// fields: a whole budget can still be assigned through
-/// [`OpenDecisions::on_this_thread`] or any `&mut Budget`, and such an
-/// assignment takes the decision's number and its count of opens with it.
+/// All kinds ask here what a call may spend in microseconds. Once a decision or standalone call
+/// has its budget, only [`Budget::draw`] writes the remainder. It can only decrease, down to zero.
+/// Replacing the entire budget via [`OpenDecisions::on_this_thread`] or any `&mut Budget`
+/// also replaces the decision number and open count.
 #[derive(Debug, Default)]
 pub(crate) struct Budget {
     remaining_micros: u64,
     seed_micros: u64,
-    /// The decision's number on this thread, never zero once one opened: a
-    /// plugin keys its part in the decision by it ([`Part`]). A budget that
-    /// no decision seeded keeps zero.
+    /// Per-thread key for [`Part`]. Zero until a decision opens, then never zero.
     number: u64,
     opens: u32,
 }
 
 impl Budget {
-    /// A budget of `micros` that no decision seeded: what a call outside
-    /// every decision runs under (a lifecycle event, a destructor), a bound
-    /// of its own. Its seed is zero. So [`Self::own_bound`] answers yes for
-    /// every call under it, and such a call's frame names no decision: its
-    /// run-out is its plugin's own and is never laid on a decision's budget.
+    /// Calls outside a decision, such as lifecycle events and destructors, have their
+    /// own bound and no decision number in the frame. The zero seed makes
+    /// [`Self::own_bound`] true, so running out counts against the plugin alone.
     #[cfg(feature = "wasm")]
     pub(crate) fn alone(micros: u32) -> Self {
         Self {
@@ -93,10 +64,9 @@ impl Budget {
         }
     }
 
-    /// One more open of the decision on this thread (a plugin, a side, a
-    /// binding): the first numbers the decision and seeds its budget from
-    /// the request's. Returns the decision's number, the one way to learn
-    /// it: a kind keeps what its open returned.
+    /// Call for each binding that opens, including on each side of a pair. The first open
+    /// numbers the decision and seeds its budget from the request. Each kind must keep
+    /// the returned number, the only way to obtain it.
     pub(crate) fn open(&mut self, budget_micros: u32) -> u64 {
         self.opens += 1;
         if self.opens == 1 {
@@ -106,37 +76,28 @@ impl Budget {
         self.number
     }
 
-    /// One close of the decision on this thread: after its last, the next
-    /// open starts another decision.
+    /// After the last close, the next open starts a new decision.
     pub(crate) fn close(&mut self) {
         self.opens = self.opens.saturating_sub(1);
     }
 
-    /// Seeds the budget from the request's: a decision's first open.
     fn seed(&mut self, micros: u32) {
         self.remaining_micros = u64::from(micros);
         self.seed_micros = u64::from(micros);
     }
 
-    /// Draws `micros` from the remainder, which never falls below zero: the
-    /// one write of the remainder after the budget began, seeded by a
-    /// decision's first open or made alone ([`Budget::alone`]).
     pub(crate) fn draw(&mut self, micros: u64) {
         self.remaining_micros = self.remaining_micros.saturating_sub(micros);
     }
 
-    /// Whether nothing is left: an open or a call that asks now gets no
-    /// frame.
+    /// A spent budget gives an open or call no frame.
     pub(crate) fn is_spent(&self) -> bool {
         self.remaining_micros == 0
     }
 
-    /// What a call of the WebAssembly kind may spend: its fuel at
-    /// `fuel_per_micro` under a frame of `cap` fuel, and its time on the
-    /// clock under a frame of `frame_micros`. Each is the frame, or what is
-    /// left where that is less. The two frames are the call's own and need
-    /// not agree. No fuel says no call. A kind bounds a call here, and
-    /// reads no remainder to bound one.
+    /// Use this grant to bound WebAssembly calls without reading the remainder directly.
+    /// Fuel (`cap`) and time (`frame_micros`) may have different limits. Each grant is capped
+    /// by the remainder in its own units, using `fuel_per_micro` for fuel. Zero fuel means no call.
     #[cfg(feature = "wasm")]
     pub(crate) fn grant_call(
         &self,
@@ -150,11 +111,9 @@ impl Budget {
         )
     }
 
-    /// Takes a frame of `frame_micros` whole, for a step that is no call
-    /// and is not to be cut short: whether what is left holds the frame,
-    /// which is drawn where it does. The WebAssembly kind asks before it
-    /// makes an instance again at the close of a shadow profile's run,
-    /// where the request waits for an answer that is only counted.
+    /// For indivisible work outside a call, draw the whole frame or nothing. Check before
+    /// rebuilding a WebAssembly instance at shadow close because the request waits even
+    /// though the shadow answer is only counted.
     #[cfg(feature = "wasm")]
     pub(crate) fn take_whole(&mut self, frame_micros: u32) -> bool {
         let frame = u64::from(frame_micros);
@@ -165,59 +124,47 @@ impl Budget {
         holds
     }
 
-    /// What a frame of the gRPC kind is sent with, for a plugin whose
-    /// frame budget is `frame`. First what the frame may spend: the
-    /// plugin's own frame, or what is left where that is less. Then what
-    /// is left, which the frame tells its plugin: zero says no frame.
+    /// Returns the gRPC frame capped at the remainder, then the remainder to report to the
+    /// plugin, both in microseconds. Send no frame if the remainder is zero.
     #[cfg(feature = "controller")]
     pub(crate) fn grant_frame(&self, frame: FrameBudget) -> (u32, u32) {
         let left = self.remaining_micros_u32();
         (frame.frame_micros(left), left)
     }
 
-    /// How long a wait for a frame's answer may last. The wait began at
-    /// `started` and the frame's own deadline is `deadline`: the wait ends
-    /// at the deadline, or where what is left runs out if that is sooner.
+    /// Limit the wait to the earlier of the frame deadline and the time the remaining budget
+    /// runs out, measured from the start of the wait (`started`).
     #[cfg(feature = "controller")]
     pub(crate) fn grant_wait(&self, started: Instant, deadline: Instant) -> Instant {
         deadline.min(started + Duration::from_micros(self.remaining_micros))
     }
 
-    /// What a frame with no answer was given. Its wait began
-    /// `before_micros` after a frame of `frame_micros` was sent: the frame
-    /// as sent, or the time ahead of the wait and what is left where that
-    /// is less. A kind asks behind a missed wait, ahead of the frame's
-    /// draw: an answered frame never asks.
+    /// Ask only for an unanswered frame after a missed wait, before drawing it. The grant covers
+    /// the time from send to wait start (`before_micros`) plus the remainder, up to the frame sent.
     #[cfg(feature = "controller")]
     pub(crate) fn grant_missed(&self, frame_micros: u32, before_micros: u64) -> u64 {
         u64::from(frame_micros).min(before_micros.saturating_add(self.remaining_micros))
     }
 
-    /// What is left, in the width a frame and the wire carry it. A budget
-    /// is seeded from a `u32` and only falls, so nothing is cut off.
+    /// The remainder fits both frame and wire because it starts as a `u32` and only falls.
     fn remaining_micros_u32(&self) -> u32 {
         u32::try_from(self.remaining_micros).unwrap_or(u32::MAX)
     }
 
-    /// What is left, as fuel at `fuel_per_micro`.
     #[cfg(feature = "wasm")]
     fn fuel(&self, fuel_per_micro: u64) -> u64 {
         self.remaining_micros.saturating_mul(fuel_per_micro)
     }
 
-    /// Whether the bound a call ran out under was its plugin's own: the call
-    /// had its whole frame, or the plugin alone consumed the budget (its own
-    /// time in the decision before the call, `spent_micros`, and the call's
-    /// grant in full, `granted_micros`, reach the budget as seeded). Short of
-    /// both, the shared remainder clamped the call (other plugins drew it, or
-    /// the host held a call of this one): its run-out is the decision's
-    /// budget spent and no failure. Every kind asks here whose bound a
-    /// run-out was, and nowhere else.
+    /// All kinds must use this test alone to decide whose bound a call exhausted.
+    /// A run-out is the plugin's own if it got its whole frame or its prior spend in this
+    /// decision plus the full grant reached the initial budget. If the frame was partial and
+    /// the sum fell short by even one microsecond, another plugin drew time or the host held
+    /// a call of this plugin. Exhausting that grant spends the budget without a plugin failure.
     ///
-    /// The WebAssembly kind reads `whole_frame` against its frame under the
-    /// request's budget and the gRPC kind against its plugin's own frame,
-    /// with the same verdicts. A grant of the whole budget under a wider
-    /// frame reaches the budget by itself.
+    /// WebAssembly checks `whole_frame` against the frame under the request budget.
+    /// gRPC checks against the plugin's own frame. Both agree because a grant of the
+    /// entire budget reaches the seed even under a wider frame.
     pub(crate) fn own_bound(
         &self,
         whole_frame: bool,
@@ -227,36 +174,25 @@ impl Budget {
         whole_frame || reaches_the_budget(spent_micros, granted_micros, self.seed_micros)
     }
 
-    /// The frame a decision's latency sample is taken over, for a plugin
-    /// that was given `frames_micros` of frames in the decision: those
-    /// frames, at most the budget as seeded ([`Latency::frame`]). A kind
-    /// asks at its last close of the decision.
+    /// Pass the full frame sum required by [`Latency::frame`].
     pub(crate) fn sample_frame(&self, frames_micros: u64) -> u32 {
         Latency::frame(self.seed_micros, frames_micros)
     }
 }
 
-/// Whether a plugin alone consumed its decision's budget: its own time in
-/// the decision before a call, `spent_micros`, and the call's grant in
-/// full, `granted_micros`, reach the budget as seeded. Exact: a microsecond
-/// short, some other draw took part of the budget, and a call that runs out
-/// there is the decision's budget spent.
 fn reaches_the_budget(spent_micros: u64, granted_micros: u64, seed_micros: u64) -> bool {
     spent_micros.saturating_add(granted_micros) >= seed_micros
 }
 
-/// An open of a plugin's bound decision that has not returned yet. The
-/// engine closes a scope only after its open returned, and a plugin's open
-/// marks its phase open and counts the decision before its own steps. So an
-/// open that stops half-way takes both back itself, by the walk the close
-/// does. Every kind's open runs under one of these.
+/// Guard each plugin open before its first step. The engine closes only scopes whose
+/// open returned. Plugins mark the phase open and count the decision up front, so an
+/// interrupted open must call the same close path to undo both.
 pub(crate) struct HalfOpen<'a, S: DecisionScope> {
     scope: &'a S,
     returned: bool,
 }
 
 impl<'a, S: DecisionScope> HalfOpen<'a, S> {
-    /// The guard of `scope`'s open, made before the open's first step.
     pub(crate) fn new(scope: &'a S) -> Self {
         Self {
             scope,
@@ -269,11 +205,8 @@ impl<'a, S: DecisionScope> HalfOpen<'a, S> {
         self.returned = true;
     }
 
-    /// The open is unwinding, and a second panic let out here would end the
-    /// process. So the walk runs contained: if it panics too (the host's
-    /// clock again, a destructor's host call), it stops there and the open's
-    /// panic is the one the host sees. Out of line: an open that returned
-    /// pays the guard's one test.
+    /// Letting a second panic escape during unwinding would abort the process. Contain it in
+    /// cleanup so the host sees the original panic even if close stops early.
     #[cold]
     #[inline(never)]
     fn undo(&self) {
@@ -289,19 +222,10 @@ impl<S: DecisionScope> Drop for HalfOpen<'_, S> {
     }
 }
 
-/// One plugin's part in the decision open on a thread: the decision's
-/// number, the plugin's opens of it still to close (each side of a pair,
-/// each binding), and whether the plugin already failed it. The decision is
-/// the breaker's unit: once a plugin failed one, its later opens of it
-/// bypass, so a threshold of N failures is N decisions on a pair as on a
-/// single placement. A kind keeps one a plugin and thread, beside the
-/// plugin's own time in the decision.
-///
-/// A part is keyed by the number alone: equal numbers are one decision to
-/// it. A plugin is bound into every engine build that names it, an earlier
-/// build still deciding while a later one starts, so the numbers a plugin
-/// sees come from one issuer as wide as that sharing: the
-/// [`OpenDecisions`] its runtime was built over.
+/// Keep one part per plugin and thread alongside the plugin's time. A part identifies
+/// decisions by number alone, so its numbers must come from the same [`OpenDecisions`].
+/// Match each [`Budget::open`] for this plugin. After it fails, bypass it on later opens
+/// of the same decision, including the other side of a pair.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Part {
     number: u64,
@@ -310,15 +234,12 @@ pub(crate) struct Part {
 }
 
 impl Part {
-    /// Whether `number` is the decision this part is of. A kind asks before
-    /// an open, to start its own time over with the part.
+    /// Check before opening so the plugin resets its own time when the decision changes.
     pub(crate) fn is_of(&self, number: u64) -> bool {
         self.number == number
     }
 
-    /// One of the plugin's opens of decision `number`; says whether the
-    /// plugin already failed that decision, the one question an open asks. A
-    /// number the part does not hold starts it over.
+    /// Returns true if the plugin already failed this decision.
     pub(crate) fn open(&mut self, number: u64) -> bool {
         if self.number != number {
             *self = Self {
@@ -331,23 +252,20 @@ impl Part {
         self.failed
     }
 
-    /// The plugin failed: the decision it has open is marked. Outside a
-    /// decision (a lifecycle event) nothing is marked.
+    /// A failure outside a decision, such as a lifecycle failure, marks no decision.
     pub(crate) fn fail(&mut self) {
         if self.opens != 0 {
             self.failed = true;
         }
     }
 
-    /// Whether the plugin already failed decision `number`; true until the
-    /// thread's next decision opens the plugin.
+    /// The mark survives the last close until this thread opens the plugin under a new number.
     pub(crate) fn failed_in(&self, number: u64) -> bool {
         self.number == number && self.failed
     }
 
-    /// One of the plugin's closes of decision `number`: `true` at its last,
-    /// where a kind takes the decision's sample. A number the part does not
-    /// hold closes nothing.
+    /// On the plugin's last close (`true`), sample any charges using [`Budget::sample_frame`].
+    /// A different decision number closes nothing.
     pub(crate) fn close(&mut self, number: u64) -> bool {
         if self.number != number {
             return false;

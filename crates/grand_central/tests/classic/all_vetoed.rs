@@ -336,13 +336,11 @@ fn replay(row: &Row, lent: bool) -> Replayed {
             for draw in 1..=u64::from(*draws) {
                 match run(row, draw, lent) {
                     Ok(picked) => {
-                        let last = *picked.last().expect("a drawn row ends with a request");
-                        match counts.get_mut(last) {
-                            Some(count) => *count += 1,
-                            None => {
-                                return Replayed::Ran(Outcome::Sequence(picked));
-                            }
+                        if picked.iter().any(|&at| at >= counts.len()) {
+                            return Replayed::Ran(Outcome::Sequence(picked));
                         }
+                        let last = *picked.last().expect("a drawn row ends with a request");
+                        counts[last] += 1;
                     }
                     Err(why) => return Replayed::Refused(why),
                 }
@@ -366,6 +364,37 @@ impl Recorded for Row {
         &self.outcome
     }
 
+    fn accepts(&self, here: &Outcome) -> bool {
+        if !crate::overload_apart(&self.name) {
+            return crate::same_outcome(&self.outcome, here);
+        }
+        let workers = self.workers.len();
+        match (&self.outcome, here) {
+            (Outcome::Sequence(recorded), Outcome::Sequence(picks)) => {
+                recorded.len() == picks.len()
+                    && recorded.iter().chain(picks).all(|&at| at < workers)
+            }
+            (
+                Outcome::Counts {
+                    draws,
+                    counts: recorded,
+                },
+                Outcome::Counts {
+                    draws: runs,
+                    counts,
+                },
+            ) => {
+                draws == runs
+                    && [recorded, counts].into_iter().all(|by_worker| {
+                        by_worker.len() == workers
+                            && by_worker.iter().copied().map(u64::from).sum::<u64>()
+                                == u64::from(*draws)
+                    })
+            }
+            _ => false,
+        }
+    }
+
     fn replay(&self) -> Replayed {
         replay(self, false)
     }
@@ -378,7 +407,7 @@ pub fn replay_on_a_lent_ring(text: &str) -> (usize, Vec<String>) {
     let sheet: Rows<Row> = serde_json::from_str(text).expect("a sheet of these rows");
     let ring_rows = sheet.rows.iter().filter(|row| row.ring_key.is_some());
     let verdicts: Vec<Option<String>> = ring_rows
-        .map(|row| verdict(&row.outcome, &replay(row, true)))
+        .map(|row| verdict(row, &replay(row, true)))
         .collect();
     (verdicts.len(), verdicts.into_iter().flatten().collect())
 }

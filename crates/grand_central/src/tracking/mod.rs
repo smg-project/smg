@@ -2,6 +2,8 @@
 //! requests in flight on each worker and the dispatches since a worker's last
 //! report.
 
+#[cfg(feature = "in-process")]
+mod ahead_guard;
 pub(crate) mod decision_guard;
 pub(crate) mod dispatch_credit;
 pub(crate) mod in_flight;

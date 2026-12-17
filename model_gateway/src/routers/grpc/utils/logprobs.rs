@@ -66,7 +66,7 @@ fn chat_rows(content_items: Vec<ChatLogProbsContent>) -> ChatLogProbs {
 
 /// The rows of the positions `positions` of `proto_logprobs`, appended to
 /// `content_items`.
-fn push_chat_rows(
+pub(super) fn push_chat_rows(
     content_items: &mut Vec<ChatLogProbsContent>,
     proto_logprobs: ProtoOutputLogProbs<'_>,
     positions: Range<usize>,

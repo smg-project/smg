@@ -1,41 +1,10 @@
-//! The classic cache-aware rows in single placement: the policy's
-//! configuration, the matcher the row's requests reach (the tree of text,
-//! the tree of token ids, or the index of the blocks the workers report), a
-//! pool of workers, what a router holds of each one and a list of steps.
+//! Replay classic cache-aware single placements. Prompts and their shared prefixes span
+//! whole blocks in these rows. The direct replay reconstructs affinity from placement
+//! history for trees and from stored and removed blocks for the event index. See
+//! `Row::hosted` for rows requiring worker objects instead.
 //!
-//! A prompt is runs of token ids, `[first, count]` each: the ids `first`,
-//! `first + 1` and so on. Under the text matcher it is carried as text,
-//! four characters an id. Every prompt and every shared prefix of the rows
-//! is whole blocks.
-//!
-//! What a worker holds of a request reaches the decision as a host lends
-//! it. The matchers read apart, and the row's matcher says which reading
-//! the replay hands the engine:
-//!
-//! - the index: the affinity column, every worker holding its own depth,
-//!   by the blocks the row's `stored` and `removed` steps wrote for it;
-//! - a tree: the classic's tree names the holders of the deepest match over
-//!   the whole pool and nobody else, and reads the match by two numbers,
-//!   its size and the prompt's in the tree's own unit. The replay names
-//!   those holders as the rows of a tree's match, with the two numbers,
-//!   from the row's own history: each request wrote its prompt for the
-//!   worker it was placed on.
-//!
-//! A row under the index is handed that column by the replay's own count
-//! of the blocks each worker stored.
-//!
-//! A row under an accounting time is run another way ([`accounted`]): by
-//! the engine over a gateway's worker objects and the index of cache
-//! events its host lends. The engine itself writes there what the time
-//! reads, its record of sent prefixes, as each request's dispatch is said.
-//! A row under the uncached credit runs that way too: the host that holds
-//! a request's decision says at the dispatch what the request's worker
-//! holds, and a dispatch the first bed tells the engine itself states no
-//! holding. One such row is decided apart ([`APART`]).
-//!
-//! The profile is stated here from the row's configuration ([`Row::spec`]).
-//! Every worker of a row is as young as the row, and no index holds a
-//! thousand blocks, so no row reaches the warm-up slice or the diversion.
+//! Workers are as young as the row and each index holds fewer than a thousand blocks,
+//! so these rows exercise neither the warm-up slice nor diversion.
 
 use std::time::Instant;
 
@@ -54,31 +23,24 @@ use smg_grand_central::{
 
 use crate::{Outcome, Recorded, Replayed};
 
-/// The classic policy these rows record, as a sheet's head names it.
 pub const POLICY: &str = "cache_aware";
 
 const MODEL: &str = "m";
 
-/// Characters of a text an id: a prompt carried as text spells each id as
-/// four hex digits.
+/// The recorder spells each text id as four hex digits, estimated as one token.
 const CHARS_PER_ID: u32 = 4;
 
-/// What a request's prompt is matched by.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum Matcher {
-    /// The tree of text: the request carries its prompt as text.
     Text,
-    /// The tree of token ids.
     Tokens,
     /// The index of the blocks the workers report.
     Events,
 }
 
-/// The classic policy's configuration, each field in the spelling of the
-/// gateway's configuration file. A row states a selection temperature, an
-/// overlap decay, an accounting time and the uncached credit only where it
-/// sets one.
+/// Rows use gateway field names and omit unset temperature, decay, accounting time and
+/// uncached credit.
 #[derive(Clone, Copy, Debug, Deserialize)]
 struct Config {
     cache_threshold: f32,
@@ -97,7 +59,6 @@ struct Config {
     balance_uncached_credit: bool,
 }
 
-/// What the router holds of a worker besides its requests and its report.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum State {
@@ -118,9 +79,8 @@ impl State {
     }
 }
 
-/// What a worker's report says: running and waiting requests, the resident
-/// context tokens when the worker counts them, the token-work of its queue,
-/// the tokens per second it drains (`0`: unknown) and its KV-cache usage.
+/// Resident tokens count request contexts where reported. Waiting tokens measure queued
+/// work. Throughput is tokens per second, with zero meaning unknown.
 #[derive(Clone, Copy, Debug, Deserialize)]
 struct Report {
     running: u32,
@@ -131,8 +91,6 @@ struct Report {
     kv_usage_permille: u16,
 }
 
-/// One worker of a row: the requests the host holds on it, its state and
-/// its report, if there is one.
 #[derive(Clone, Copy, Debug, Deserialize)]
 struct WorkerState {
     in_flight: u32,
@@ -146,11 +104,9 @@ type Prompt = Vec<[u32; 2]>;
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Step {
-    /// One request: its prompt and the workers an earlier attempt of it
-    /// already tried. The picked worker then holds one more request.
+    /// `tried` lists workers from earlier attempts.
     Pick { prompt: Prompt, tried: Vec<usize> },
-    /// The request of an earlier `Pick` ends, named by its number among the
-    /// row's picks: its worker holds one fewer and the engine is told.
+    /// Count all picks. Completing an unplaced or future pick fails the row.
     Complete(usize),
     /// The requests the host holds on each worker, from here on.
     Loads(Vec<u32>),
@@ -160,8 +116,7 @@ enum Step {
     Reports(Vec<Option<Report>>),
     /// A worker reports that it stored the blocks of a prompt.
     Stored { worker: usize, prompt: Prompt },
-    /// A worker reports that it removed the blocks of a prompt past the
-    /// first `kept_blocks`.
+    /// Remove this prompt's blocks after the first `kept_blocks`.
     Removed {
         worker: usize,
         prompt: Prompt,
@@ -181,9 +136,7 @@ pub struct Row {
     outcome: Outcome,
 }
 
-/// The gateway's command line defaults. The crate's preset states the same
-/// numbers by stating none, so a row recorded under them asks the preset as
-/// it is named.
+/// Gateway command-line defaults, implicit in the named preset.
 const NAMED: Config = Config {
     cache_threshold: 0.3,
     balance_abs_threshold: 64,
@@ -197,20 +150,14 @@ const NAMED: Config = Config {
     balance_uncached_credit: false,
 };
 
-/// Whether two numbers of a configuration are the same number as written.
 fn same(one: f32, other: f32) -> bool {
     one.to_bits() == other.to_bits()
 }
 
 impl Row {
-    /// The row's profile: the crate's `cache_aware` preset, with each
-    /// number of the classic's configuration set on the preset's own stage
-    /// where it differs from the gateway's command line default. The
-    /// filters, the stages and their order, their weights and the pick are
-    /// the preset's, so a change of the preset reaches every row, and a row
-    /// recorded under those defaults asks the preset as it is named. A tree
-    /// is a predictor of placements: a tree row names that source, and an
-    /// index row names none.
+    /// Keep the preset's filters, stage order, weights and picker under test. Override
+    /// settings that differ from `NAMED`. At defaults only tree rows need a change because
+    /// trees predict placements.
     fn spec(&self) -> Result<PolicySpec, String> {
         let config = &self.config;
         let preset = PolicySpec::preset(POLICY).map_err(|err| err.to_string())?;
@@ -246,25 +193,18 @@ impl Row {
                         "rel": config.balance_rel_threshold
                     });
                 }
-                // The classic policy draws under its temperature among
-                // the holders: the stage's own number, as the gateway's
-                // settings write it.
+                // Temperature controls the draw among holders.
                 if !same(config.selection_temperature, NAMED.selection_temperature) {
                     affinity["temperature"] = config.selection_temperature.into();
                 }
-                // The classic policy decays a holder's overlap by its
-                // backlog: the stage's own number too.
+                // Backlog decays a holder's overlap.
                 if !same(config.overlap_decay, NAMED.overlap_decay) {
                     affinity["decay"] = config.overlap_decay.into();
                 }
-                // The classic policy books a dispatch for its accounting
-                // time: the stage's own number as well.
                 if config.selection_accounting_ttl_ms != NAMED.selection_accounting_ttl_ms {
                     affinity["accounting_ttl_ms"] = config.selection_accounting_ttl_ms.into();
                 }
-                // The classic policy credits a pick on a holder with the
-                // prompt left to prefill: the gate's own word, written
-                // beside whatever the gate states already.
+                // Keep any spill thresholds when enabling credit for the remaining prefill work.
                 if config.balance_uncached_credit != NAMED.balance_uncached_credit {
                     affinity["spill"]["uncached_credit"] = config.balance_uncached_credit.into();
                 }
@@ -286,25 +226,19 @@ impl Row {
         serde_json::from_value(document).map_err(|err| err.to_string())
     }
 
-    /// Whether the row's requests are booked: a row under the index and an
-    /// accounting time. The classic policy books beside its index of cache
-    /// events alone, so a tree row reads no time whatever it states.
+    /// The classic policy books dispatches for the accounting window only with the
+    /// event index. Tree rows ignore the TTL even when it is nonzero.
     fn accounted(&self) -> bool {
         self.matcher == Matcher::Events && self.config.selection_accounting_ttl_ms != 0
     }
 
-    /// Whether the row runs over a gateway's worker objects ([`accounted`]):
-    /// a row whose requests are booked, and a row under the uncached
-    /// credit. The credit reads what a request's worker holds by the
-    /// request's own decision, which the host that holds the decision says
-    /// at the dispatch.
+    /// Uncached credit needs the decision's statement of what the worker holds at dispatch.
+    /// The direct replay omits that information.
     fn hosted(&self) -> bool {
         self.accounted() || self.config.balance_uncached_credit
     }
 
-    /// Token ids a block: the block size under the tree of token ids and
-    /// the index, a quarter of it under the tree of text, whose blocks are
-    /// characters.
+    /// Text blocks count characters. Token trees and the event index count ids.
     fn ids_per_block(&self) -> usize {
         let block = self.config.block_size as usize;
         match self.matcher {
@@ -314,7 +248,6 @@ impl Row {
     }
 }
 
-/// The token ids of a prompt.
 fn ids(prompt: &[[u32; 2]]) -> Vec<u32> {
     prompt
         .iter()
@@ -322,7 +255,6 @@ fn ids(prompt: &[[u32; 2]]) -> Vec<u32> {
         .collect()
 }
 
-/// The report as an engine of one rank sends it.
 fn wire(report: Report) -> WorkerLoadResponse {
     let count = |n: u32| i32::try_from(n).expect("a recorded count fits the wire's field");
     WorkerLoadResponse {
@@ -340,47 +272,33 @@ fn wire(report: Report) -> WorkerLoadResponse {
     }
 }
 
-/// The report as a host writes it into the view: through the crate's own
-/// row builder, as the polled report of a worker outside a pair, read at
-/// the instant it was sampled.
+/// Replay a polled report outside a pair, read at its sample instant.
 fn load_row(report: Report) -> LoadRow {
     let now = Instant::now();
     smg_grand_central::load::load_row(&wire(report), Role::Single, now, now, SignalSource::Poll)
 }
 
-/// The worker the row lists at `i`, as the view names it.
 fn id(i: usize) -> WorkerId {
     WorkerId(1_000 + i as u64)
 }
 
-/// The engine of the row's profile over the row's pool in its starting
-/// state, with the host's side of a dispatch and what each worker holds.
 struct Bed {
     engine: Engine,
     pool: Vec<Candidate>,
     scratch: Scratch,
-    /// The host's clock, microseconds: a report is sampled and a decision
-    /// issued each at its own instant.
+    /// Host microseconds, with distinct instants for report steps and decisions.
     clock: u64,
     matcher: Matcher,
     block_size: u32,
     ids_per_block: usize,
-    /// What each worker holds, as token ids. Under a tree: the prompts of
-    /// the requests placed on it. Under the index: every prefix of whole
-    /// blocks it stored and did not remove.
+    /// Token ids of placed prompts for trees, or of each stored, unremoved whole-block
+    /// prefix for the event index.
     held: Vec<Vec<Vec<u32>>>,
-    /// The lease, the target and the worker of each request so far, or
-    /// nothing where the request was not placed: a row numbers its
-    /// requests by every pick, as its recorder does.
     picked: Vec<Option<(Lease, Target, usize)>>,
-    /// What stops the row's run, in its own words: the end of a request
-    /// that no worker holds.
     parted: Option<String>,
 }
 
 impl Bed {
-    /// The bed, or the validator's words when this crate does not build the
-    /// row's profile.
     fn new(row: &Row, spec: &PolicySpec) -> Result<Self, String> {
         let engine = spec.validate().map_err(|err| err.to_string())?;
         let clock = 1_000;
@@ -414,9 +332,7 @@ impl Bed {
         })
     }
 
-    /// The affinity column of a request for `prompt` under the index: the
-    /// replay's own count. Every worker by its own depth: the leading
-    /// blocks of the prompt it holds, each as the prefix that ends at it.
+    /// Reconstruct each worker's index depth by counting consecutive leading blocks it holds.
     fn column(&self, prompt: &[u32]) -> Vec<AffinityFacts> {
         let per = self.ids_per_block;
         let depth = |held: &Vec<Vec<u32>>| {
@@ -432,12 +348,9 @@ impl Bed {
         self.held.iter().map(depth).collect()
     }
 
-    /// What a tree's match of a request for `prompt` names: the holders of
-    /// the deepest match alone, by the prompts placed on each worker, and
-    /// the match's two numbers in the tree's own unit. The tree of token
-    /// ids walks whole pages, a page a block. The tree of text matches
-    /// character by character, each id spelled as the recorder spells it.
-    /// A holder's row counts the whole blocks of its match.
+    /// Only holders of the deepest positive match in the pool qualify. Measure both match
+    /// and prompt in the tree's units. Token trees walk whole blocks and text trees compare
+    /// characters. Holder rows always count whole blocks.
     fn tree_rows(&self, prompt: &[u32]) -> (Vec<AffinityHolder>, TreeMatch) {
         let text = self.matcher == Matcher::Text;
         let asked = spelled(prompt);
@@ -476,14 +389,11 @@ impl Bed {
         (holders, tree)
     }
 
-    /// One request decided and, when it is placed, dispatched as a host
-    /// commits it. The answer is the worker's place in the row, or a number
-    /// past the last worker for a request placed nowhere: the count of the
-    /// workers for a shed as saturated, the count plus one for any other.
+    /// Both replays return the worker position, pool size for a saturation shed, or
+    /// pool size plus one for any other failure to place.
     fn pick(&mut self, prompt: &[[u32; 2]], tried: &[usize], seed: u64) -> usize {
         self.clock += 1_000;
         let prompt = ids(prompt);
-        // The index's column, or the rows a tree's match names.
         let (column, (holders, tree)) = if self.matcher == Matcher::Events {
             (self.column(&prompt), (Vec::new(), None))
         } else {
@@ -497,8 +407,6 @@ impl Bed {
         let text = self.matcher == Matcher::Text;
         let mut facts = RequestFacts::default();
         facts.model = MODEL;
-        // A text of four characters an id is an estimate of one token
-        // an id.
         facts.prompt_tokens = prompt.len() as u32;
         facts.hash_kind = if text {
             HashKind::Text
@@ -533,23 +441,18 @@ impl Bed {
         let target = *pick.targets.first().expect("a target");
         let mut lease = Lease::default();
         lease.issued_micros = self.clock;
-        // A request carried as text states no size: the load stage
-        // credits its dispatch at its own mean.
+        // Text dispatches omit size so the load stage credits its own mean.
         lease.tokens = if text { 0 } else { prompt.len() as u32 };
         self.engine.on_dispatched(&lease, &target, Side::Single, 0);
         let place = target.position as usize;
         self.pool[place].in_flight += 1;
         self.picked.push(Some((lease, target, place)));
-        // A tree is written at every request, for the worker it chose.
         if self.matcher != Matcher::Events {
             self.held[place].push(prompt);
         }
         place
     }
 
-    /// The request of pick `n` ends: its worker holds one fewer, and the
-    /// engine is told. A row that ends a request no worker holds, one
-    /// placed nowhere or one not picked yet, stops in those words.
     fn complete(&mut self, n: usize) {
         let Some((lease, target, place)) = self.picked.get(n).copied().flatten() else {
             self.parted.get_or_insert_with(|| {
@@ -564,7 +467,6 @@ impl Bed {
         self.engine.on_completed(&lease, &ended);
     }
 
-    /// One step of the row; a request answers where it was placed.
     fn step(&mut self, step: &Step, seed: u64) -> Option<usize> {
         let per = self.ids_per_block;
         match step {
@@ -615,24 +517,16 @@ impl Bed {
     }
 }
 
-/// A prompt carried as text, as the recorder spells it: four hex digits an
-/// id.
 fn spelled(prompt: &[u32]) -> String {
     prompt.iter().map(|id| format!("{id:04x}")).collect()
 }
 
-/// The leading whole blocks two prompts share.
 fn shared_blocks(a: &[u32], b: &[u32], ids_per_block: usize) -> u32 {
     let shared = a.iter().zip(b).take_while(|(x, y)| x == y).count();
     (shared / ids_per_block) as u32
 }
 
-/// The row run once from a fresh engine: where each request was placed, or
-/// the validator's words, or what stopped the run: the end of a request
-/// that no worker holds. `draw` separates the seeds of a drawn row's
-/// runs; a sequence row is run `0`. `spec` is the row's profile, read once
-/// a row. A row under an accounting time or the uncached credit runs over
-/// a gateway's worker objects ([`accounted`], [`Row::hosted`]).
+/// Each draw gets a fresh engine and separate seeds. Sequence rows use draw zero.
 fn run(row: &Row, spec: &PolicySpec, draw: u64) -> Result<Vec<usize>, String> {
     if row.hosted() {
         return accounted::run(row, spec, draw);
@@ -650,15 +544,10 @@ fn run(row: &Row, spec: &PolicySpec, draw: u64) -> Result<Vec<usize>, String> {
     }
 }
 
-/// The rows under an accounting time, and the rows under the uncached
-/// credit, through the engine over a gateway's
-/// worker objects. The host lends its index of cache events, which the
-/// row's `stored` and `removed` steps write, and each request's guard says
-/// its dispatch. The engine then writes its own record of sent prefixes,
-/// and reads it inside the time: the bed hands no column of its own count.
-/// The clock is the bed's: a request is decided and sent a millisecond
-/// behind the step before it, and a `wait` step moves the clock by its
-/// milliseconds, where the recorder sleeps.
+/// The host lends its event index instead of a reconstructed affinity column.
+/// Dispatch through the guard lets the engine record sent prefixes for the accounting
+/// window. Decide and send one millisecond after the preceding step. A wait advances
+/// the clock by the recorded milliseconds in place of sleeping.
 mod accounted {
     use std::{
         sync::Arc,
@@ -685,13 +574,11 @@ mod accounted {
 
     use super::{ids, wire, Report, Row, State, Step, MODEL};
 
-    /// The address of the worker the row lists at `place`.
     fn address(place: usize) -> String {
         format!("http://worker-{place}:8000")
     }
 
-    /// A host's index of cache events for the row's model, lent to its
-    /// engine, with the size of a block its workers' events taught it.
+    /// The row's block size stands in for the size a host learns from worker events.
     struct Lends {
         index: Arc<ChainIndex>,
         block_size: u32,
@@ -707,8 +594,6 @@ mod accounted {
         }
     }
 
-    /// A request stated ahead, with the list its host lends and the reports
-    /// it hands.
     struct Asks<'a> {
         request: Request<'a>,
         members: LentList<'a>,
@@ -735,9 +620,6 @@ mod accounted {
         }
     }
 
-    /// A gateway's side of a row: its worker objects, its index of cache
-    /// events with what each worker stored, the reports a decision reads,
-    /// its clock and the requests it sent.
     struct Host<'e> {
         engine: &'e InProcess,
         /// The row's document, for the hashes of a prompt's blocks.
@@ -752,11 +634,7 @@ mod accounted {
         start: Instant,
         /// Microseconds since `start`.
         clock: u64,
-        /// The guard and the worker of each request so far, or nothing
-        /// where the request was not placed.
         picked: Vec<Option<(DecisionGuard<&'e InProcess>, usize)>>,
-        /// What stops the row's run, in its own words: the end of a request
-        /// that no worker holds.
         parted: Option<String>,
     }
 
@@ -798,21 +676,17 @@ mod accounted {
             host
         }
 
-        /// The instant of the bed's clock.
         fn now(&self) -> Instant {
             self.start + Duration::from_micros(self.clock)
         }
 
-        /// What a host hashes of a tokenized prompt under the row's
-        /// document.
         fn hashed(&self, ids: &[u32]) -> PromptHashes {
             let block = Some(self.block_size);
             PromptHashes::under_document(self.document, block, Some(ids), None, HashSeeds::PLAIN)
         }
 
-        /// The whole blocks of a prompt as a worker reports them: each
-        /// block's hash as a request states it, named by the hash of the
-        /// prefix that ends at it.
+        /// Use the same hashes for simulated worker events and requests. Each whole block
+        /// is keyed by the hash of the prefix ending there.
         fn blocks(&self, ids: &[u32]) -> Vec<StoredBlock> {
             let prompt = self.hashed(ids);
             let mut facts = RequestFacts::default();
@@ -856,8 +730,7 @@ mod accounted {
             }
         }
 
-        /// The reports a decision reads from here on, sampled at the bed's
-        /// instant.
+        /// Sample all reports at the host clock's current instant.
         fn publish(&mut self, reports: &[Option<Report>]) {
             assert_eq!(reports.len(), self.list.len(), "a report of every worker");
             let at = self.now();
@@ -869,10 +742,7 @@ mod accounted {
             self.loads = LoadSnapshot::from_loads_for_test(sampled.collect());
         }
 
-        /// One request decided and, when it is placed, sent as a host sends
-        /// it: its guard says the dispatch and its worker holds one more.
-        /// The answer is the worker's place in the row, or a number past
-        /// the last worker, as the bed above answers.
+        /// Use the same placement codes as `Bed::pick`.
         fn pick(&mut self, prompt: &[[u32; 2]], tried: &[usize], seed: u64) -> usize {
             self.clock += 1_000;
             let now = self.now();
@@ -917,9 +787,6 @@ mod accounted {
             place
         }
 
-        /// The request of pick `n` ends: its guard says so and its worker
-        /// holds one fewer. A row that ends a request no worker holds stops
-        /// in those words.
         fn complete(&mut self, n: usize) {
             let now = self.now();
             let Some((guard, place)) = self.picked.get_mut(n).and_then(Option::as_mut) else {
@@ -936,7 +803,6 @@ mod accounted {
             self.list[*place].decrement_load();
         }
 
-        /// One step of the row; a request answers where it was placed.
         fn step(&mut self, step: &Step, seed: u64) -> Option<usize> {
             match step {
                 Step::Pick { prompt, tried } => return Some(self.pick(prompt, tried, seed)),
@@ -973,8 +839,6 @@ mod accounted {
         }
     }
 
-    /// The row run once from a fresh engine over a fresh host: where each
-    /// request was placed, the validator's words, or what stopped the run.
     pub(super) fn run(row: &Row, spec: &PolicySpec, draw: u64) -> Result<Vec<usize>, String> {
         let applied = || AppliedSpec::validate(spec).map_err(|err| err.to_string());
         let engine = InProcess::new(applied()?);
@@ -993,8 +857,6 @@ mod accounted {
     }
 }
 
-/// This crate's outcome for the row, in the shape of the recorded one, or
-/// its refusal of the row's profile.
 fn replay(row: &Row) -> Replayed {
     let spec = match row.spec() {
         Ok(spec) => spec,
@@ -1006,10 +868,8 @@ fn replay(row: &Row) -> Replayed {
             Err(why) => Replayed::Refused(why),
         },
         Outcome::Counts { draws, .. } => {
-            // Each draw runs the row from a fresh engine, as the recorder
-            // ran it from a fresh policy. The row's last request is the one
-            // counted. A drawn row places every request: a draw that places
-            // one nowhere answers as its sequence, which no count equals.
+            // As in the recording, count only the last request. Every request must place,
+            // so return a mismatching sequence if even an earlier pick failed.
             let mut counts = vec![0u32; row.workers.len()];
             for draw in 1..=u64::from(*draws) {
                 match run(row, &spec, draw) {
@@ -1047,32 +907,23 @@ impl Recorded for Row {
     }
 }
 
-/// A recorded row this crate decides apart from the gateway, by a rule of
-/// its own that `rule` states: its replay must give the picks `here`. The
-/// row fails the day it replays as recorded, so an entry cannot outlive its
-/// rule, and on any third outcome.
+/// An exception must match `here` and still differ from the recording.
+/// With uncached credit the gateway charges the remainder only for picks among the
+/// deepest holders kept by its count gate. All other picks cost the full prompt.
 struct Apart {
     row: &'static str,
     here: &'static [usize],
     rule: &'static str,
 }
 
-/// The rows decided apart. Under the uncached credit the gateway books a
-/// remainder for a pick among the deepest holders its count gate keeps,
-/// and the whole prompt for every other pick. The engine's tally counts a
-/// send by what its worker holds of the prompt, by the decision's own
-/// statement, whichever way the worker was picked: a spill onto a worker
-/// that holds a shallower part of the prompt counts the rest of it.
+/// With uncached credit the engine charges only what the decision says remains to
+/// prefill, even after a spill to a shallower match.
 const APART: &[Apart] = &[Apart {
     row: "events-under-the-uncached-credit-a-spill-is-booked-the-whole-prompt",
     here: &[1, 1],
     rule: "a send counts the prompt its worker has left to prefill, after a spill too",
 }];
 
-/// A row's replay as the whole replay reads it. A row of [`APART`] that
-/// replays as its entry holds it answers as recorded. The day it replays
-/// as recorded its entry is the defect, and the replay says so. Every
-/// other replay stands as it is.
 fn held(row: &Row, here: Replayed) -> Replayed {
     let Some(apart) = APART.iter().find(|apart| apart.row == row.name) else {
         return here;
@@ -1095,12 +946,7 @@ fn held(row: &Row, here: Replayed) -> Replayed {
     }
 }
 
-/// Rows copied from the recorded sheet: under the tree of token ids a holder
-/// kept, the count gate with its spill, a match at the threshold, the deepest
-/// holder tried and a KV gate; under the index the deepest holder and equal
-/// holders, the deepest holder tried, a removed block, a drawn pair of
-/// holders and holders of two depths drawn under a temperature; under the
-/// tree of text a match at the threshold.
+/// Recorded examples for both trees and the event index.
 pub const INLINE: &str = r#"{
   "recorded_from": "c980fab8e689d8286ee55d6932b0669c2b4c46b1",
   "policy": "cache_aware",
@@ -1315,10 +1161,6 @@ pub const INLINE: &str = r#"{
   ]
 }"#;
 
-/// A row recorded under the gateway's command line defaults sets no number
-/// on the preset: an index row asks it as it is named, and a tree row names
-/// its source alone. The sheet holds such rows under both readings, so the
-/// preset's own numbers are held to the gateway's.
 #[test]
 fn a_row_at_the_command_lines_defaults_asks_the_preset_as_it_is_named() {
     let sheet: serde_json::Value =
@@ -1372,10 +1214,6 @@ fn a_row_at_the_command_lines_defaults_asks_the_preset_as_it_is_named() {
     );
 }
 
-/// A row that parts from what its recorder holds fails by its name, not by
-/// a panic of the walk. The end of a request that no worker holds stops the
-/// row in those words. A draw that places a request nowhere answers as its
-/// sequence, though its last request is placed.
 #[test]
 fn a_request_placed_nowhere_fails_its_row() {
     let row = |steps: serde_json::Value, outcome: serde_json::Value| -> Row {
@@ -1403,21 +1241,17 @@ fn a_request_placed_nowhere_fails_its_row() {
         Replayed::Ran(outcome) => panic!("the row ran: {outcome:?}"),
     };
 
-    // No worker is ready, so the pick places nothing, and the row ends it.
     let ended = row(
         serde_json::json!([pick, {"complete": 0}]),
         serde_json::json!({"sequence": [4]}),
     );
     assert!(refused(&ended).contains("pick 0"), "{}", refused(&ended));
-    // A row that ends a request ahead of its pick stops the same way.
     let early = row(
         serde_json::json!([{"complete": 1}, pick]),
         serde_json::json!({"sequence": [4]}),
     );
     assert!(refused(&early).contains("pick 1"), "{}", refused(&early));
 
-    // The first pick places nothing and the last, with every worker back,
-    // is placed: no draw of the row is counted.
     let drawn = row(
         serde_json::json!([pick, {"states": ["free", "free", "free"]}, pick]),
         serde_json::json!({"counts": {"draws": 6, "counts": [2, 2, 2]}}),

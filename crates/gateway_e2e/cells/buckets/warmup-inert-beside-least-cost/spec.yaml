@@ -1,0 +1,34 @@
+# Each waiting request costs 1. The warm-up slice is written to divert all
+# it can, at eight times the weight of the cost, so a worker it took would
+# lead; at `blocks: 0` an empty index is thin. Mock workers send no cache
+# events, so the model's index holds no block, nobody warms over it, and
+# the cost alone decides. The setup binding's admission refuses nothing:
+# its load limit shows the queues the engine has read, and it rotates over
+# the workers.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-setup]
+  max_report_age_ms: 5000
+profiles:
+  default:
+    filter: [healthy]
+    score:
+      - warmup-slice: { weight: 8, secs: 0, share: 1, blocks: 0, miss_share: 1, divert_every: 1, thin_ratio: 1 }
+      - least-cost:
+          terms: { load.queued: 1 }
+          unreported: missing-as-zero
+    pick: best
+  setup:
+    pick: round-robin
+admissions:
+  setup:
+    load_limits:
+      single:
+        - limit: 64
+          metrics: [{ name: load.queued }]
+bindings:
+  - match: { model: "*", header: { name: x-setup, values: ["on"] } }
+    profile: setup
+    admission: setup
+  - match: { model: "*" }
+    profile: default

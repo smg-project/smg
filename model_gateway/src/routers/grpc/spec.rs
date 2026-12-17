@@ -19,7 +19,10 @@ use openai_protocol::{
 };
 
 use crate::routers::grpc::{
-    regular::{stages::decisions::scoring::DecisionScoring, symphony::Assignment},
+    regular::{
+        stages::decisions::scoring::DecisionScoring,
+        symphony::{Assignment, StopRest},
+    },
     wire::Wire,
 };
 
@@ -98,6 +101,7 @@ pub(crate) struct ChatResponseSpec {
     pub top_logprobs: Option<u32>,
     pub stop: Option<StringOrArray>,
     pub stop_token_ids: Option<Vec<u32>>,
+    pub min_tokens: u32,
     pub no_stop_trim: bool,
     pub ignore_eos: bool,
     /// Fallback when preparation derived no override.
@@ -118,6 +122,11 @@ pub(crate) struct ChatResponseSpec {
     /// Set by request building for the response (`regular::symphony`):
     /// the table, and the part of the rendered prompt the engine replays.
     pub symphony: Assignment,
+    /// Thought boundaries shared by all choices, each with its own stop decoder.
+    pub stop_rest: Option<Arc<StopRest>>,
+    /// Stop token IDs the table sends the engine beyond the request's own
+    /// (`helpers::table_stop_ids`); the decoder does not stop on them.
+    pub engine_stop_ids: Vec<u32>,
 }
 
 /// Whether the response to a chat `request` is scanned for tool calls: the
@@ -190,6 +199,7 @@ impl ChatResponseSpec {
             top_logprobs: request.top_logprobs,
             stop: request.stop.clone(),
             stop_token_ids: request.stop_token_ids.clone(),
+            min_tokens: request.min_tokens.unwrap_or_default(),
             no_stop_trim: request.no_stop_trim,
             ignore_eos: request.ignore_eos,
             skip_special_tokens: request.skip_special_tokens,
@@ -197,6 +207,8 @@ impl ChatResponseSpec {
             unbilled_prompt_tokens: 0,
             image_tokens: None,
             symphony: assignment,
+            stop_rest: None,
+            engine_stop_ids: Vec::new(),
         }
     }
 }
@@ -251,6 +263,8 @@ pub(crate) struct MessagesResponseSpec {
     pub stop_sequences: Option<StringOrArray>,
     /// Symphony's assignment for this message (see `regular::symphony`).
     pub symphony: Assignment,
+    /// Thought boundaries for the message's stop decoder.
+    pub stop_rest: Option<Arc<StopRest>>,
     /// `disable_parallel_tool_use: true`: only the first tool call is
     /// returned.
     pub first_tool_call_only: bool,
@@ -316,6 +330,7 @@ impl MessagesResponseSpec {
             chat_tools: tools.chat_tools,
             stop_sequences: request.stop_sequences.clone().map(StringOrArray::Array),
             symphony: Assignment::plain(),
+            stop_rest: None,
             first_tool_call_only: request.disables_parallel_tool_use(),
         }
     }

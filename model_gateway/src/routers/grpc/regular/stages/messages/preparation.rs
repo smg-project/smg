@@ -66,11 +66,19 @@ impl MessagePreparationStage {
         let tokenizer = utils::resolve_tokenizer(ctx, "MessagePreparationStage::prepare_messages")
             .map_err(|e| *e)?;
 
+        // The model's provider profile, derived once for the request, before
+        // the tools the prompt lists and the render that read it (the
+        // thinking the prompt is rendered with), and read by the later stages
+        // from the state.
+        let provider = ProviderProfile::for_model(&request.model);
+        ctx.state.provider = Some(provider);
+
         // Step 1: The response spec, built here because its chat tools (the
         // custom tools, converted once) are what the template renders,
-        // narrowed by tool_choice and shared with count_tokens so both render
-        // the same prompt; the constraints read the narrowed tools too, the
-        // parsers read them all from the spec.
+        // narrowed by tool_choice (and by the profile, `listed_tools`) and
+        // shared with count_tokens so both render the same prompt; the
+        // constraints read the narrowed tools too, the parsers read them all
+        // from the spec.
         let spec = Box::new(MessagesResponseSpec::with_tools(
             request,
             ctx.state.messages_tools.clone(),
@@ -78,7 +86,9 @@ impl MessagePreparationStage {
         let filtered_tools =
             message_utils::template_tools(&spec.chat_tools, request.tool_choice.as_ref());
         let chat_tool_choice = request.tool_choice.as_ref().map(ToolChoice::from);
-        let tools_for_template = (!filtered_tools.is_empty()).then_some(&*filtered_tools);
+        let listed_tools =
+            message_utils::listed_tools(&filtered_tools, chat_tool_choice.as_ref(), provider);
+        let tools_for_template = (!listed_tools.is_empty()).then_some(&*listed_tools);
 
         // The media-part order and, for a request with media, the plan and the
         // placeholder tokens: resolved once, shared with count_tokens.
@@ -93,12 +103,6 @@ impl MessagePreparationStage {
         )
         .await?;
         let media_order = media.media_order;
-
-        // The model's provider profile, derived once for the request, before
-        // the render that reads it (the thinking the prompt is rendered with)
-        // and read by the later stages from the state.
-        let provider = ProviderProfile::for_model(&request.model);
-        ctx.state.provider = Some(provider);
 
         // Step 2: Process messages and apply chat template
         let (mut processed_messages, prompt_encoding, forced_calls) =
@@ -172,6 +176,13 @@ impl MessagePreparationStage {
         // decoder keeps the special tokens the reader needs, is decided as for
         // a chat request (`reading::prepare`), over the tools the template
         // renders.
+        let switch = utils::messages_reasoning_starts_in_prefill_for(
+            request,
+            provider,
+            processed_messages.generation_prompt,
+            processed_messages.continued_final_message,
+            tokenizer.as_ref(),
+        );
         let reading::Prepared {
             constraint: tool_call_constraint,
             json_schema: json_schema_constraint,
@@ -187,23 +198,16 @@ impl MessagePreparationStage {
                 has_tools: spec.has_tools,
             },
             &filtered_tools,
-            // The template rendered this very list, so what its prepared set
-            // keeps for its forced calls is the constraint's to read.
+            // The template rendered this list (none of it where the profile
+            // lists no tool, and then nothing is forced), so what its
+            // prepared set keeps for its forced calls is the constraint's to
+            // read.
             forced_calls.as_deref(),
             &processed_messages.text,
-            utils::messages_reasoning_starts_in_prefill_for(
-                request,
-                provider,
-                processed_messages.continued_final_message,
-                tokenizer.as_ref(),
-            ),
+            switch,
             &tokenizer,
             "MessagePreparationStage::execute",
         )?;
-        ctx.state.parser_names = Some(parser_names);
-        ctx.state.prompt_thought = Some(prompt_thought);
-        ctx.state.reading = reading;
-
         // Derive skip_special_tokens from parser and constraint type:
         // - typed reasoning parsers need their control tokens preserved
         // - json_schema: backend forces JSON, no trigger tokens to preserve
@@ -220,8 +224,7 @@ impl MessagePreparationStage {
                 )
         };
 
-        // Step 5: the stop sequence decoder, over the stop sequences the spec
-        // carries on to the stream's decoder.
+        // Streams build their own decoder from the same stop sequences.
         let stop_decoder = utils::create_stop_decoder(
             &tokenizer,
             spec.stop_sequences.as_ref(),
@@ -230,8 +233,22 @@ impl MessagePreparationStage {
             false, // no_stop_trim default
             false, // ignore_eos — not available in Messages API
         );
+        ctx.state.response.stop_rest = symphony::StopRest::prepare(
+            reading.as_ref(),
+            prompt_thought,
+            || {
+                utils::messages_user_thinking_for(request, provider, tokenizer.as_ref())
+                    == Some(false)
+            },
+            request.is_stream(),
+            &processed_messages.text,
+            !matches!(tool_call_constraint, Ok(symphony::Prepared::None)),
+            &stop_decoder,
+        );
+        ctx.state.parser_names = Some(parser_names);
+        ctx.state.prompt_thought = Some(prompt_thought);
+        ctx.state.reading = reading;
 
-        // Store results in context.
         ctx.state.multimodal_intermediate = multimodal_intermediate;
         ctx.state.multimodal_refs = multimodal_refs;
         ctx.state.preparation = Some(PreparationOutput::Messages {
@@ -241,7 +258,6 @@ impl MessagePreparationStage {
             spec,
         });
 
-        // Store stop decoder and derived skip_special_tokens for response processing.
         ctx.state.response.stop_decoder = Some(stop_decoder);
         ctx.state.response.skip_special_tokens = Some(skip_special_tokens);
 

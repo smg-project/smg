@@ -18,10 +18,10 @@ use tokio::{sync::Semaphore, task::JoinSet, time::timeout};
 pub use crate::files::RunFolder;
 use crate::{
     bed::{self, Bed, Programs},
-    cell::{self, Loaded, CELL_FILE},
+    cell::{self, Loaded},
     expect,
     files::{self, new_folder},
-    http,
+    http, invariants,
     script::{self, Seen},
 };
 
@@ -199,7 +199,7 @@ fn unshared(made: &[(&str, PathBuf)]) -> Result<()> {
 /// not stand yet names nothing to hold a file against.
 fn outside(cells: &[Loaded], out: &Path) -> Result<()> {
     for cell in cells {
-        for file in [cell.dir.join(CELL_FILE), cell.spec()] {
+        for file in cell.files() {
             let reading = || format!("reading {}", file.display());
             let way = path::absolute(&file).with_context(reading)?;
             let mut at = PathBuf::new();
@@ -353,7 +353,7 @@ pub async fn run(
     for cell in &cells {
         let of = || format!("the cell {}", cell.name);
         inside(&cell.name, &settings.out).with_context(of)?;
-        cell.cell.check().with_context(of)?;
+        cell.check().with_context(of)?;
     }
     // Each named cell's run folder is made, or taken as the harness's own,
     // here, ahead of every cell: two names are one where the file system of
@@ -428,11 +428,15 @@ async fn findings(
     files::make_way(&dir.join(SEEN_FILE))?;
     let mut bed = Bed::start(cell, &settings.programs, dir, client).await?;
     let seen = script::run(&cell.cell, &mut bed, client).await;
-    let findings = seen.and_then(|seen| {
-        write_seen(dir, &seen)?;
-        let fill = |text: &str| script::fill(text, None, &bed);
-        Ok(expect::check(&cell.cell.expect, &seen, &fill))
-    });
+    let findings = match seen.and_then(|seen| write_seen(dir, &seen).map(|()| seen)) {
+        Ok(seen) => {
+            let fill = |text: &str| script::fill(text, None, &bed);
+            let mut findings = expect::check(&cell.cell.expect, &seen, &fill);
+            findings.extend(invariants::check(cell, &seen, &bed, client).await);
+            Ok(findings)
+        }
+        Err(error) => Err(error),
+    };
     bed.stop().await;
     findings
 }

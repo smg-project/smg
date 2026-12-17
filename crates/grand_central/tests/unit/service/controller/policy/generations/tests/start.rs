@@ -1,5 +1,4 @@
-//! A start's document: the one source a door takes, a document deferred
-//! to its replica's first take, and what an unbound start waits for.
+//! A deferred file counts as the sole source even before the first generation stands.
 
 use std::{
     cell::{Cell, RefCell},
@@ -31,8 +30,6 @@ use crate::{
 #[test]
 fn a_door_takes_one_source() {
     let (_dir, _store, generations) = stored();
-    // A second store, on a directory of its own: the door holds its
-    // first one's.
     let other = tempfile::tempdir().expect("a temp dir");
     let open = || SpecStore::open(other.path().to_owned()).expect("the directory opens");
     assert_eq!(
@@ -40,13 +37,11 @@ fn a_door_takes_one_source() {
         Err(StoreRefused::SecondSource)
     );
 
-    // A file's document applied first is a source too.
     let (_store, filed) = self::generations();
     assert_eq!(yaml(&filed, LEAST_LOAD), Ok(ApplyOutcome::Generation(1)));
     assert_eq!(filed.bind_store(open()), Err(StoreRefused::SecondSource));
     assert!(!filed.writable());
 
-    // So is a file's document that waits for its replica's first take.
     let (_store, deferred) = self::generations();
     deferred
         .defer(LEAST_LOAD.into(), Format::Yaml)
@@ -54,13 +49,11 @@ fn a_door_takes_one_source() {
     assert!(deferred.bound(), "a source, with nothing applied yet");
     assert_eq!(deferred.bind_store(open()), Err(StoreRefused::SecondSource));
 
-    // And a file's document is not applied beside a store.
     assert_eq!(
         yaml(&generations, LEAST_LOAD),
         Err(SpecRejected::SecondSource)
     );
     assert_eq!(generations.apply_counts(), applied(0, 0));
-    // Nor is one passed there for a later take.
     assert_eq!(
         generations.defer(LEAST_LOAD.into(), Format::Yaml),
         Err(SpecRejected::SecondSource)
@@ -88,7 +81,6 @@ fn a_deferred_document_runs_at_the_first_take_and_at_no_later_one() {
         door.deferred.lock().is_none(),
         "the start's bytes are let go"
     );
-    // A later take applies nothing: what was applied since stands.
     yaml(&door, LEAST_LOAD).expect("a changed document");
     door.at_take();
     assert_eq!(standing(&store).0, 2);
@@ -103,7 +95,6 @@ fn a_deferred_document_that_does_not_run_refuses_the_start() {
     let unrun = LEAST_LOAD.replace("healthy", "no-such-stage");
     door.defer(unrun.into_bytes(), Format::Yaml)
         .expect_err("a stage this build lacks");
-    // Nothing is kept for a take, and the door has no source.
     assert!(!door.bound());
     door.at_take();
     assert_eq!(standing(&store), (0, None));
@@ -113,8 +104,7 @@ fn a_deferred_document_that_does_not_run_refuses_the_start() {
 
 #[test]
 fn a_replica_that_deferred_its_document_follows_a_leader_under_any_number() {
-    // The leader runs its first generation over another document: a
-    // replica that had applied its own at its start could not follow.
+    // Applying at startup would prevent following a different generation 1.
     let (_, leader) = generations();
     yaml(&leader, RANDOM).expect("a valid document");
     let (store, standby) = generations();
@@ -127,9 +117,7 @@ fn a_replica_that_deferred_its_document_follows_a_leader_under_any_number() {
         standby.document(0).expect("held").document,
         RANDOM.as_bytes()
     );
-    // Promoted behind a followed generation, the start's bytes are not
-    // applied: they are as old as the start, and the file's watch reads
-    // the file as it stands then.
+    // After following, skip the possibly stale startup bytes. The watch reads the current file.
     standby.at_take();
     assert_eq!(standing(&store).0, 1);
     assert_eq!(standby.apply_counts().applied, 1);
@@ -139,11 +127,7 @@ fn a_replica_that_deferred_its_document_follows_a_leader_under_any_number() {
     );
 }
 
-/// A replica's source applies its document through the replica. The
-/// check its caller hands in is asked ahead of the pass and behind it,
-/// and the pass's notice runs between the two: at the second asking the
-/// document the source handed has passed and has not stood. It stands
-/// behind the apply.
+/// The validation notice runs between the caller's checks, before the file stands.
 #[test]
 fn a_sources_apply_tells_its_pass_between_its_callers_two_checks() {
     let (_, replica) = generations();
@@ -168,8 +152,6 @@ fn a_sources_apply_tells_its_pass_between_its_callers_two_checks() {
     assert!(replica.source_stood(), "the source's document stands");
 }
 
-/// A host can publish and serve its start's document with no replica
-/// beside its door: the door applies it, holds it and answers it.
 #[test]
 fn a_local_start_serves_its_document_with_no_replica() {
     let door = DocumentManager::new(Arc::new(MemoryStore::new()), stock(), Vec::new());
@@ -186,9 +168,7 @@ fn a_local_start_serves_its_document_with_no_replica() {
     assert_eq!((status.generation, status.digest), (1, Some(held.digest)));
 }
 
-/// A start that defers its document passes it under the door's lock,
-/// as an apply does. It lets the lock go behind the start. So no second
-/// source comes between its pass and its mark.
+/// The apply lock excludes a second source between validation and marking the file as the source.
 #[test]
 fn a_deferred_start_passes_its_document_under_the_doors_lock() {
     thread_local! {
@@ -221,12 +201,7 @@ fn a_deferred_start_passes_its_document_under_the_doors_lock() {
     );
 }
 
-/// A store runs the unbound start, which has no document, until its
-/// first publication and never behind it: with no source, with a start's
-/// document that waits for its replica's first lead, and until a followed
-/// generation stands. Every road of a publication leaves a document's
-/// digest: a file a replica alone applies, a take, and a generation that
-/// is followed. A controller makes no decision under the unbound start.
+/// The controller makes no decision until the first publication supplies a digest.
 #[test]
 fn a_store_runs_the_unbound_start_until_its_first_publication() {
     let unbound = |store: &MemoryStore| store.snapshot().spec().digest().is_none();
@@ -254,19 +229,15 @@ fn a_store_runs_the_unbound_start_until_its_first_publication() {
     assert!(!unbound(&store), "a followed generation stands");
 }
 
-/// The watch's sleep where the start's document waits: no longer than
-/// to the opening of a lead that is still ahead, no time once the fence
-/// shows a term, and the whole of it where nothing waits.
+/// With a deferred file, cap sleep at a known fence opening and skip sleep if already open.
 #[test]
 fn the_watch_sleeps_no_longer_than_to_the_opening_a_starts_document_waits_for() {
     let most = Duration::from_secs(3_600);
     let deadline = Duration::from_secs(600);
-    // A replica alone has no fence, and no opening to wait for.
     let (_, alone) = generations();
     assert_eq!(alone.nap(most), most);
 
-    // A take with no holder to wait for opens one renew deadline
-    // later, and its first renewal says when.
+    // The first renewal reveals the opening time for this take.
     let mut elector = candidate_under(deadline);
     let (store, door) = generations_under(elector.fence());
     assert_eq!(door.nap(most), most, "no document waits");
@@ -282,8 +253,6 @@ fn the_watch_sleeps_no_longer_than_to_the_opening_a_starts_document_waits_for() 
     );
     assert_eq!(standing(&store), (0, None), "the lead is not open");
 
-    // Under an open fence it is no time, and the whole once the
-    // document stands.
     let mut elector = election();
     let (store, door) = generations_under(elector.fence());
     door.defer(RANDOM.into(), Format::Yaml)
@@ -295,14 +264,12 @@ fn the_watch_sleeps_no_longer_than_to_the_opening_a_starts_document_waits_for() 
     assert_eq!(door.nap(most), most);
 }
 
-/// A start's document that its take's pass refuses is counted and let
-/// go, and the door keeps its source: the spec calls are served on.
+/// Keeping the source bound lets the controller continue serving spec calls.
 #[test]
 fn a_starts_document_refused_at_its_take_leaves_the_door_its_source() {
     thread_local! {
         static PASSES: Cell<u32> = const { Cell::new(0) };
     }
-    // The start's pass runs, and the take's faults.
     fn faulting_again(
         document: &PolicySpec,
         digest: Digest,
@@ -324,14 +291,11 @@ fn a_starts_document_refused_at_its_take_leaves_the_door_its_source() {
     assert!(door.bound(), "a source all the same");
 }
 
-/// The elector's take and the file's watch can hand the start's document
-/// at once. One of them holds it through its pass, and the other finds it
-/// let go: a document the door refuses is refused once.
+/// The elector and file watch can race. The second caller must wait for the first pass to finish.
 #[test]
 fn a_starts_document_handed_by_two_at_once_is_refused_once() {
     static PASSES: AtomicU32 = AtomicU32::new(0);
-    // The start's pass runs. A hand-over's pass faults, and slowly: the
-    // second caller comes while it is in flight.
+    // Delay the failure so the second caller can arrive during validation.
     fn faulting_slowly(
         document: &PolicySpec,
         digest: Digest,
@@ -351,7 +315,6 @@ fn a_starts_document_handed_by_two_at_once_is_refused_once() {
         .expect("a valid document");
     thread::scope(|scope| {
         scope.spawn(|| door.deferred_now());
-        // A hand-over that made no pass would leave this wait without end.
         let waited = Instant::now();
         while PASSES.load(Ordering::SeqCst) < 2 {
             assert!(

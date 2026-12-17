@@ -1,8 +1,4 @@
-//! The cases of the joins a deciding thread remembers: a gateway's vetoes
-//! joined to a list, kept from decision to decision.
-//!
-//! Every answer a case reads through the table is held against the answer
-//! of the join made for that ask alone ([`asked`]).
+//! `asked` checks each cached gateway veto join against a fresh join at the same instant.
 
 use std::{ptr, sync::Weak};
 
@@ -14,8 +10,6 @@ use super::{
 };
 use crate::store::StoreSnapshot;
 
-/// A store that holds a row for each of `count` workers of [`MODEL`], and
-/// their ids.
 fn fleet(count: usize) -> (MemoryStore, Vec<WorkerId>) {
     let store = MemoryStore::new();
     let row = |n: usize| {
@@ -35,8 +29,7 @@ fn fleet(count: usize) -> (MemoryStore, Vec<WorkerId>) {
     (store, ids)
 }
 
-/// One list as a decision hands it: its generation, its ids in rising
-/// order beside their places, and its workers' reach.
+/// IDs are sorted for the join but retain their original positions.
 struct List {
     of: Arc<Members>,
     ids: Vec<(WorkerId, u32)>,
@@ -44,8 +37,6 @@ struct List {
 }
 
 impl List {
-    /// A list of `workers` in that order, of a generation of its own, every
-    /// worker dialed by every gateway.
     fn of(workers: &[WorkerId]) -> Self {
         let mut ids: Vec<(WorkerId, u32)> = workers.iter().copied().zip(0..).collect();
         ids.sort_unstable();
@@ -64,9 +55,6 @@ impl List {
     }
 }
 
-/// What the thread whose joins are `table` answers `gateway` over `list`
-/// under `world` at `now`: read through its table, and equal to the answer
-/// of the join made for this ask alone.
 fn asked(
     table: &mut Joins,
     world: &StoreSnapshot,
@@ -88,8 +76,6 @@ fn asked(
     read
 }
 
-/// The table's counts are what its entries hold, and it stands within its
-/// bound. A table of a few joins is held to its names too ([`names_hold`]).
 fn counts_hold(table: &Joins) {
     let kept: usize = table.joins.values().map(|join| join.kept.len()).sum();
     let runs: usize = table.runs.values().map(|hold| hold.run.len()).sum();
@@ -103,8 +89,6 @@ fn counts_hold(table: &Joins) {
     }
 }
 
-/// Each join is named once, and each hold counts the joins made under its
-/// run: a run with no join is not held.
 fn names_hold(table: &Joins) {
     let mut names = table.names.clone();
     names.sort_unstable();
@@ -118,10 +102,7 @@ fn names_hold(table: &Joins) {
     }
 }
 
-/// A join is made at the first decision under a run over a list, and read
-/// by each decision after it. The table keeps a veto's two ends, never
-/// whether it stands: each decision reads them at its own instant. A
-/// gateway that holds no veto reads no table.
+/// Cache the veto and hold deadlines per run and list. Test both at each decision's instant.
 #[test]
 fn a_join_is_made_once_and_read_at_each_decisions_instant() {
     let (store, ids) = fleet(6);
@@ -140,14 +121,12 @@ fn a_join_is_made_once_and_read_at_each_decisions_instant() {
     assert_eq!(table.made, 1);
     asked(&mut table, &world, ASKER, &first, t0);
     assert_eq!(table.made, 1, "the second decision reads the join");
-    // Another list of the same run: a join of its own, beside the first.
     assert_eq!(
         asked(&mut table, &world, ASKER, &second, t0),
         held(None, &[0, 2], &[0, 2])
     );
     asked(&mut table, &world, ASKER, &first, t0);
     assert_eq!(table.made, 2);
-    // Past the vetoes' end nothing stands, and nothing is joined again.
     assert_eq!(asked(&mut table, &world, ASKER, &first, at(61)), whole());
     assert_eq!(asked(&mut table, &world, ASKER, &second, at(61)), whole());
     assert_eq!(table.made, 2);
@@ -165,15 +144,11 @@ fn a_join_is_made_once_and_read_at_each_decisions_instant() {
         held(None, &[1, 2], &[1])
     );
     assert_eq!(table.made, 3);
-    // A gateway with no veto in the world reads no table. The earlier run
-    // stays held for the second list's join, which was made under it.
+    // A gateway without vetoes skips the table. The second list's join retains the earlier run.
     assert_eq!(asked(&mut table, &world, OTHER, &first, t0), whole());
     assert_eq!((table.made, table.runs.len()), (3, 2));
 }
 
-/// Over a script of veto writes by three gateways, each decision of each
-/// gateway over each of three lists, at four instants, reads through one
-/// thread's table what the join of that ask answers.
 #[test]
 fn a_script_of_writes_is_answered_as_the_join_answers_it() {
     let (store, ids) = fleet(12);
@@ -186,7 +161,6 @@ fn a_script_of_writes_is_answered_as_the_join_answers_it() {
         List::of(&[ids[11], ids[0], ids[7], ids[9]]),
     ];
     let mut table = Joins::default();
-    // A fixed sequence of draws.
     let mut state = 0x9e37_79b9_7f4a_7c15_u64;
     let mut draw = |under: u64| {
         state = state
@@ -212,8 +186,6 @@ fn a_script_of_writes_is_answered_as_the_join_answers_it() {
     assert!(made > 0 && made < asks, "{made} joins for {asks} asks");
 }
 
-/// A decision in flight holds the world it took. Beside decisions under
-/// the next world it is answered by its own world's run, and so are they.
 #[test]
 fn a_decision_under_an_older_world_is_answered_by_its_own_run() {
     let (store, ids) = fleet(3);
@@ -234,14 +206,10 @@ fn a_decision_under_an_older_world_is_answered_by_its_own_run() {
         );
     }
     assert_eq!(table.made, 3, "each change of run is joined again");
-    // One join stands, the last, and the one run it was made under.
     assert_eq!((table.joins.len(), table.runs.len()), (1, 1));
 }
 
-/// A decision takes its world at its door and its list from the registry
-/// later: a decision in flight across a join reads a list of a later
-/// membership. Through the table it reads that list under its own world's
-/// run, never under the run a later decision joined to the list.
+/// A worker can join after the decision takes its world but before it borrows the registry list.
 #[test]
 fn a_list_of_a_later_membership_is_read_under_the_decisions_own_run() {
     let store = MemoryStore::new();
@@ -264,7 +232,6 @@ fn a_list_of_a_later_membership_is_read_under_the_decisions_own_run() {
         written.expect("the store takes the write").id()
     };
     let engine = engine("round_robin");
-    // The list the holder lends now, as a decision reads it.
     let lent = || {
         let generation = objects.registry().model_generation(MODEL);
         let generation = generation.expect("a generation");
@@ -287,10 +254,8 @@ fn a_list_of_a_later_membership_is_read_under_the_decisions_own_run() {
     let (first, second) = (row(0), row(1));
     store.gateway_veto(ASKER, first, until);
     store.gateway_veto(ASKER, second, until);
-    // The world a decision in flight holds, and the list of its hour.
     let older = store.snapshot();
     let (before, listed_before) = lent();
-    // A worker joins, and the gateway vetoes it too.
     let third = row(2);
     store.gateway_veto(ASKER, third, until);
     let newer = store.snapshot();
@@ -298,22 +263,18 @@ fn a_list_of_a_later_membership_is_read_under_the_decisions_own_run() {
     assert_eq!(listed_after.len(), listed_before.len() + 1, "the joiner");
     assert!(!Arc::ptr_eq(&before.of, &after.of), "another generation");
     let mut table = Joins::default();
-    // A decision under the later world joins its run to the later list.
     let all = stalled(&listed_after, &[first, second, third]);
     assert_eq!(all.len(), 3);
     assert_eq!(
         asked(&mut table, &newer, ASKER, &after, t0),
         held(None, &all, &all)
     );
-    // The decision in flight reads the later list under its own run: the
-    // joiner's veto is no part of its world.
+    // The earlier world lacks the new worker's veto.
     let two = stalled(&listed_after, &[first, second]);
     assert_eq!(
         asked(&mut table, &older, ASKER, &after, t0),
         held(None, &two, &two)
     );
-    // And a later decision that still holds the earlier list reads it
-    // under the later run.
     let two = stalled(&listed_before, &[first, second]);
     assert_eq!(
         asked(&mut table, &newer, ASKER, &before, t0),
@@ -322,11 +283,8 @@ fn a_list_of_a_later_membership_is_read_under_the_decisions_own_run() {
     assert_eq!((table.made, two.len()), (3, 2));
 }
 
-/// The table names a list by the address of its ids, and holds the list's
-/// generation weakly beside it. Ids that stand at an address the table
-/// knows, under another generation, are another list: the join is made
-/// again. And while the table names a generation, no later generation
-/// stands at its address.
+/// The ID buffer address can recur. The join's weak reference reserves the generation's
+/// address for comparison without keeping its workers alive.
 #[test]
 fn an_address_given_again_is_another_list() {
     let (store, ids) = fleet(5);
@@ -342,8 +300,6 @@ fn an_address_given_again_is_another_list() {
         asked(&mut table, &world, ASKER, &list, t0),
         held(None, &[0], &[0])
     );
-    // The generation falls. Other ids are written where its ids stood, for
-    // a list of another generation.
     for (id, place) in &mut list.ids {
         if *place < 2 {
             *id = ids[2 + *place as usize];
@@ -355,8 +311,6 @@ fn an_address_given_again_is_another_list() {
     assert_eq!(asked(&mut table, &world, ASKER, &list, t0), whole());
     assert_eq!(table.made, 2, "joined again");
     assert_eq!(table.joins.len(), 1, "in the place of the list that fell");
-    // That generation falls too. The table names it still: no generation
-    // made behind its fall stands at its address.
     let fallen = Arc::as_ptr(&list.of);
     drop(list);
     let later: Vec<Arc<Members>> = (0..64)
@@ -366,9 +320,7 @@ fn an_address_given_again_is_another_list() {
     assert!(!given_again, "the table's hold keeps the address");
 }
 
-/// A list that holds no worker reads no table: no veto is on a worker of
-/// it. Every empty list's ids read one address, so two empty lists of one
-/// gateway would share a name, and each ask would make its join again.
+/// Empty lists for one gateway share an ID buffer address, so their joins would collide.
 #[test]
 fn a_list_with_no_worker_reads_no_table() {
     let (store, ids) = fleet(2);
@@ -384,8 +336,6 @@ fn a_list_with_no_worker_reads_no_table() {
     assert_eq!((table.made, table.joins.len()), (0, 0));
 }
 
-/// A generation that falls while the table holds a join of its list takes
-/// its workers with it: the table's hold of it is weak.
 #[test]
 fn a_dropped_generation_keeps_no_worker_alive_through_the_table() {
     let (store, ids) = fleet(2);
@@ -407,10 +357,7 @@ fn a_dropped_generation_keeps_no_worker_alive_through_the_table() {
     assert!(generation.upgrade().is_none());
 }
 
-/// A veto past its end leaves the store's lists at the next leave. The
-/// run of every other gateway is the same list behind that leave, at the
-/// same address: a thread reads its joins of those runs and makes none
-/// again.
+/// A leave prunes expired vetoes but must preserve unaffected runs by address for join reuse.
 #[test]
 fn a_veto_that_ends_leaves_the_other_gateways_runs_and_joins_as_they_stood() {
     let (store, ids) = fleet(4);
@@ -437,7 +384,6 @@ fn a_veto_that_ends_leaves_the_other_gateways_runs_and_joins_as_they_stood() {
     while Instant::now() <= ended {
         std::thread::yield_now();
     }
-    // A worker no gateway vetoes leaves: the ended veto goes with it.
     let revision = store.row(ids[3]).expect("the row").revision;
     store.remove(ids[3], revision).expect("removed");
     let after = store.snapshot();
@@ -453,11 +399,7 @@ fn a_veto_that_ends_leaves_the_other_gateways_runs_and_joins_as_they_stood() {
     assert_eq!(table.made, made, "read, not made again");
 }
 
-/// At its bound of joins the table holds every one of them, and each is
-/// read. One more is made, kept, and lets one other go: the table turns
-/// over by a join, never whole. A round of asks one past the bound makes
-/// a few joins, never a join an ask: the join that goes is not the one
-/// the round comes to next.
+/// Evicting the next join in rotation could turn every lookup one past capacity into a miss.
 #[test]
 fn at_its_bound_the_table_reads_every_join_and_one_more_lets_one_go() {
     let (store, ids) = fleet(3);
@@ -466,7 +408,6 @@ fn at_its_bound_the_table_reads_every_join_and_one_more_lets_one_go() {
         store.gateway_veto(ASKER, id, Some(t0 + Duration::from_secs(60)));
     }
     let world = store.snapshot();
-    // One list over the bound, each of a generation of its own.
     let lists: Vec<List> = (0..=JOINS).map(|n| List::of(&ids[..1 + n % 2])).collect();
     let (within, past) = lists.split_at(JOINS);
     let mut table = Joins::default();
@@ -485,8 +426,6 @@ fn at_its_bound_the_table_reads_every_join_and_one_more_lets_one_go() {
         );
         assert_eq!((table.made, table.joins.len()), (joins + 1, JOINS));
     }
-    // Rounds over them all, one past the bound: the one that went is
-    // joined again, and the table stays at its bound.
     for _ in 0..3 {
         let made = table.made;
         for list in &lists {
@@ -499,13 +438,8 @@ fn at_its_bound_the_table_reads_every_join_and_one_more_lets_one_go() {
     names_hold(&table);
 }
 
-/// The table counts the vetoes it holds, in the runs it holds and in its
-/// joins. A join past that bound lets one other go first. A join that
-/// finds no room behind that is answered and not kept, and its next
-/// decision lets one more go. The table does not ask whether a join could
-/// ever fit: under its own bound every one does, for a run and its join
-/// hold 8,192 vetoes at the most. Here, under a bound of eight, a run of
-/// nine is joined at each decision and never kept.
+/// A run and its join always fit alone under the normal bound (at most 8,192 vetoes combined).
+/// With a smaller bound, an ask may have to use the join without caching it.
 #[test]
 fn past_its_vetoes_the_table_lets_a_join_go_or_keeps_none() {
     let (store, ids) = fleet(12);
@@ -521,7 +455,6 @@ fn past_its_vetoes_the_table_lets_a_join_go_or_keeps_none() {
     let (vetoed, free) = (List::of(&ids[..3]), List::of(&ids[9..]));
     let four = List::of(&ids[..4]);
     let all = held(None, &[0, 1, 2], &[0, 1, 2]);
-    // At most eight vetoes: a run of three and a join that keeps three.
     let mut table = Joins {
         most: Most(64, 8),
         ..Joins::default()
@@ -529,21 +462,16 @@ fn past_its_vetoes_the_table_lets_a_join_go_or_keeps_none() {
     let counts = |table: &Joins| (table.joins.len(), table.vetoes);
     assert_eq!(asked(&mut table, &world, ASKER, &vetoed, t0), all);
     assert_eq!(counts(&table), (1, 6));
-    // One more run of three is past the bound: the first join goes, and
-    // its run with it.
     assert_eq!(asked(&mut table, &world, OTHER, &free, t0), whole());
     assert_eq!(counts(&table), (1, 3));
     assert_eq!(table.runs.len(), 1);
-    // A third run of three fits beside it, and both are read.
     assert_eq!(asked(&mut table, &world, third, &free, t0), whole());
     assert_eq!(counts(&table), (2, 6));
     let made = table.made;
     asked(&mut table, &world, OTHER, &free, t0);
     asked(&mut table, &world, third, &free, t0);
     assert_eq!(table.made, made);
-    // A run of four whose join keeps four fills the bound alone. One
-    // eviction leaves no room for it: it is answered and not kept. Its
-    // next decision lets the other join go, and it is kept.
+    // At most one eviction per ask means this join needs two asks to fit.
     let every = held(None, &[0, 1, 2, 3], &[0, 1, 2, 3]);
     assert_eq!(asked(&mut table, &world, fourth, &four, t0), every);
     assert_eq!(counts(&table), (1, 3));
@@ -552,8 +480,6 @@ fn past_its_vetoes_the_table_lets_a_join_go_or_keeps_none() {
     assert_eq!(table.made, made + 2);
     asked(&mut table, &world, fourth, &four, t0);
     assert_eq!(table.made, made + 2, "and read from there on");
-    // A run of nine is past this bound alone: joined at each decision and
-    // never kept.
     for _ in 0..2 {
         assert_eq!(asked(&mut table, &world, wide, &vetoed, t0), all);
     }
@@ -561,9 +487,7 @@ fn past_its_vetoes_the_table_lets_a_join_go_or_keeps_none() {
     assert_eq!(counts(&table), (0, 0));
 }
 
-/// A gateway's run that moves under its joins: each join is written
-/// where its name stood, and the old run goes with the last join made
-/// under it. The table grows by no join, and holds no run without one.
+/// Keep the old run until its last join is replaced.
 #[test]
 fn a_new_run_takes_the_place_of_the_old_under_each_name() {
     let (store, ids) = fleet(6);
@@ -580,7 +504,6 @@ fn a_new_run_takes_the_place_of_the_old_under_each_name() {
     let mut table = Joins::default();
     let mut made = 0;
     for round in 0..4_u64 {
-        // One veto's end moves: another run of the same vetoes.
         store.gateway_veto(ASKER, ids[4], at(120 + round));
         let world = store.snapshot();
         for _ in 0..2 {
@@ -590,14 +513,9 @@ fn a_new_run_takes_the_place_of_the_old_under_each_name() {
         }
         made += 3;
         assert_eq!(table.made, made, "round {round}");
-        // Five vetoes of the one run, and two, two and four in its joins.
         assert_eq!((table.runs.len(), table.vetoes), (1, 5 + 2 + 2 + 4));
         assert_eq!(table.joins.len(), 3);
     }
-    // A join made under an earlier run is read by no decision under a
-    // later one: one list asked under the next run leaves the two others
-    // as they stood, under their run, and each is made again at its next
-    // ask. The earlier run goes with the last of them.
     store.gateway_veto(ASKER, ids[5], at(60));
     let world = store.snapshot();
     asked(&mut table, &world, ASKER, &lists[0], t0);
@@ -610,24 +528,15 @@ fn a_new_run_takes_the_place_of_the_old_under_each_name() {
     assert_eq!((table.runs.len(), table.vetoes), (1, 6 + 2 + 2 + 4));
 }
 
-/// What the table's bound states of its bytes: an entry a run, an entry
-/// and a name a join, under 1 MiB at the bound, and the value of a
-/// generation, which a join's weak hold keeps in memory once the
-/// generation fell.
 #[test]
 fn an_entry_and_a_fallen_generation_weigh_what_the_bound_states() {
     let (hold, join) = (size_of::<(usize, Hold)>(), size_of::<(Named, Join)>());
     assert!(hold <= 40 && join <= 48, "{hold} and {join}");
-    // A table of 4,096 entries stands in 8,192 places, a byte beside each:
-    // a run a join at the most.
+    // Allow two slots per entry, one extra byte per slot and at most one run per join.
     let entries = 2 * JOINS * (hold + 1 + join + 1) + JOINS * size_of::<Named>();
     assert!(entries < 1 << 20, "the entries: {entries}");
-    // Each join may name a generation of its own that fell: its weak hold
-    // keeps the allocation, the two counts and the value. Where the build
-    // follows a controller too, each of the value's four cells keeps two
-    // words for its list's places. The cell of the generation's hash ring
-    // is two words more: the generations then weigh the bound's 3 MiB and
-    // 64 KiB to the byte.
+    // Each weak reference can retain a separate allocation for two counts and a dropped `Members`.
+    // With follower support, allow two words per role for list places and two for the ring cell.
     let fallen = JOINS * (2 * size_of::<usize>() + size_of::<Members>());
     let bound = (3 << 20) + (64 << 10);
     assert!(fallen <= bound, "the fallen generations: {fallen}");

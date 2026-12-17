@@ -1,36 +1,10 @@
-//! The classic media rows: a pool of regular workers, each with what it
-//! registered of the media it takes, and a list of requests that carry
-//! media: pixel media, media by reference under the pipeline pin of its
-//! plan, or both, a retry on its wire among them. A row holds the gateway's
-//! answer to each request: the workers it may be placed on, or its refusal.
+//! Replay pixel and reference demands, alone or together. The first replay uses recorded
+//! media facts directly, ignoring their source labels. A reference needs a worker that
+//! processes references. Its plan may require or exclude the gateway's pipeline.
 //!
-//! The rows replay on the hard demands' bed ([`Bed`]). A worker states
-//! three of the facts its row records: whether it takes images, which is
-//! its own vision bit, whether it processes media by reference, and whether
-//! by the gateway's own pipeline.
-//! The labels a row also records are the gateway's source of those facts,
-//! and the first replay reads none. A request states its media as hard
-//! demands ([`Demands`]): `any` worker that processes references, `only`
-//! one that runs the gateway's pipeline, or `never` one.
-//!
-//! The engine keeps no demand for the per-item hints a request's
-//! references may carry. The gateway holds such a request to the workers
-//! that apply hints by its route's own rule for a worker. The replay states
-//! that rule ([`Bed::answer_by_rule`]) over the fourth fact a row records:
-//! whether a worker applies hints.
-//!
-//! A refusal replays in the gateway's words ([`refusal`]): each media
-//! demand that leaves a pool nobody has words of its own.
-//!
-//! The rows replay a second way ([`Found`]). There each worker is built as
-//! a worker object of the runtime and on the wire its row records, under
-//! the `mm_processor` and `supports_vision` labels the row records, or
-//! under neither. Its three facts are the ones the crate's own reading
-//! takes of that object ([`facts`]): what a controller states of a worker
-//! it finds. Each is held to the fact the row records, and then the row is
-//! answered over them. A row's runtime is read there as its sheet spells
-//! it, so the second way replays a recorded sheet and not the inline rows,
-//! whose runtimes are tokens.
+//! Per-item reference hints have no engine demand. The gateway restricts hinted requests
+//! to workers that apply hints. Replay that route rule via `Bed::answer_by_rule` using
+//! the recorded `applies_hints` bit.
 
 use serde::Deserialize;
 use smg_grand_central::{
@@ -48,8 +22,6 @@ use super::demand_bed::{
     Wire,
 };
 
-/// What these rows record, as a sheet's head names it: where a request's
-/// media may go.
 pub const POLICY: &str = "media-refs";
 
 #[derive(Debug, Deserialize)]
@@ -59,20 +31,14 @@ struct Worker {
     state: State,
     processes_references: bool,
     gateway_pipeline: bool,
-    /// Whether it applies the per-item hints a request's references carry.
     applies_hints: bool,
     vision: bool,
-    /// The label the gateway reads the vision bit of, where the worker
-    /// registered one.
+    /// Optional source of the gateway's vision bit.
     supports_vision: Option<String>,
-    /// The label the gateway reads the two facts of its references of,
-    /// where the worker registered one.
+    /// Optional source of reference support and pipeline choice.
     mm_processor: Option<String>,
 }
 
-/// What a worker states of the media it takes: whether it takes images,
-/// whether it processes media by reference, and whether by the gateway's
-/// own pipeline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Stated {
     vision: bool,
@@ -81,7 +47,6 @@ struct Stated {
 }
 
 impl Worker {
-    /// The three facts as the row records them.
     fn recorded(&self) -> Stated {
         Stated {
             vision: self.vision,
@@ -90,12 +55,8 @@ impl Worker {
         }
     }
 
-    /// The three facts by the crate's own reading. The worker is built as
-    /// a worker object of the runtime and on the wire its row records,
-    /// under the `mm_processor` and `supports_vision` labels the row
-    /// records, or under neither, and the reading takes that object over
-    /// no standing row. A reading that states another fact than the row
-    /// records is refused, and so is a runtime no worker object takes.
+    /// Read the object as a controller would on discovery, with no standing row.
+    /// All three facts must agree with the recording before replay.
     fn found(&self) -> Result<Stated, String> {
         let runtime: RuntimeType = self.runtime.parse()?;
         let mut object = <BasicWorkerBuilder>::new("grpc://found:9000")
@@ -156,14 +117,10 @@ impl Asked {
     }
 }
 
-/// The gateway's words for a shed under `demands`. No worker that takes
-/// pixel media: the model supports no such input. No worker that processes
-/// references: none is capable. Workers that do, all on the other side of
-/// the pin: a plan that takes only the gateway's pipeline finds the model
-/// unsupported there, and one that never takes it finds the input
-/// unsupported. A shed under the host's rule (`admits`) is a hinted
-/// request's: workers meet its demands and none of them applies hints. Any
-/// other shed is the pool's ([`pool_refusal`]).
+/// On a pipeline miss some remaining workers process references but none satisfy the pin.
+/// For that miss, requiring the gateway pipeline means the model is unsupported there.
+/// Excluding it means the input is unsupported. On an `admits` miss some workers meet
+/// the hinted request's demands but none of those workers applies hints.
 fn refusal(demands: Demands, reason: ShedReason, emptied_by: &str) -> Refusal {
     match (emptied_by, demands.references) {
         ("vision", _) | ("pipeline", References::Worker) => {
@@ -201,9 +158,6 @@ impl Replayed for Row {
 }
 
 impl Row {
-    /// The row's answers over workers that each state the three facts
-    /// `stated` reads of them. A worker `stated` refuses is the row's
-    /// refusal, with the worker's place in the row's list.
     fn replay_by(
         &self,
         stated: impl Fn(&Worker) -> Result<Stated, String>,
@@ -225,8 +179,7 @@ impl Row {
                 },
             });
         }
-        // A hinted request is placed by rule, through the call that borrows
-        // its engine for the life of the process.
+        // The host rule needs a standing engine.
         let mut bed = if self.requests.iter().any(|asked| asked.hints) {
             Bed::standing(self.shed, &pooled)?
         } else {
@@ -254,13 +207,11 @@ impl Row {
     }
 }
 
-/// The rows of a sheet replayed: how many, and what did not replay.
 pub fn replay_rows(text: &str, source: &str) -> (usize, Vec<String>) {
     demand_bed::replay_rows::<Row>(text, source, POLICY)
 }
 
-/// A row replayed the second way: its workers state the three facts the
-/// crate's own reading takes of their worker objects ([`Worker::found`]).
+/// Replay over worker objects needs the sheet's runtime names because inline tokens may not parse.
 #[derive(Debug, Deserialize)]
 #[serde(transparent)]
 pub struct Found(Row);
@@ -279,14 +230,12 @@ impl Replayed for Found {
     }
 }
 
-/// [`replay_rows`] the second way ([`Found`]).
 pub fn replay_rows_found(text: &str, source: &str) -> (usize, Vec<String>) {
     demand_bed::replay_rows::<Found>(text, source, POLICY)
 }
 
-/// The recorded sheet, whole: its rows are few. Each runtime's spelling is
-/// replaced by a token: the first replay compares the spellings for
-/// equality and reads none, and the tokens keep the spellings' order.
+/// Complete sheet with order-preserving tokens. The first replay uses runtime names
+/// only for equality.
 pub const INLINE: &str = r#"{
   "recorded_from": "4b858cc724bf9ded3b911a4b39c83db0229b78ec",
   "policy": "media-refs",

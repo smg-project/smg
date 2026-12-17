@@ -86,6 +86,7 @@ fn dispatch() -> context::DispatchMetadata {
         model: MODEL.to_string(),
         created: 1,
         weight_version: None,
+        selection: None,
     }
 }
 

@@ -1,8 +1,7 @@
-//! The cases of the amount that a rate limit under `count-only` had no
-//! room for, at the engine over worker lists: the limit refuses nothing,
-//! and the placing call writes the amount in the cell its request lends
-//! ([`PlaceRequest::would_refuse_kept`]). An ask that a controller decides
-//! leaves the same word with the thread that decided it.
+//! A `count-only` limit with insufficient room reports its amount without refusing the request.
+//! Local placement writes to `PlaceRequest::would_refuse_kept` and leaves no thread-local amount.
+//! Use a fresh cell per request because nothing clears it. The controller's deciding thread takes
+//! the same result once after the decision. Each request here declares four body tokens.
 
 use super::*;
 use crate::{
@@ -18,11 +17,8 @@ use crate::{
     tracking::lease::LeaseId,
 };
 
-/// A request that a limit under `count-only` has no room for is placed,
-/// and its host reads the amount in the cell it lent, on every road a
-/// single request takes to its worker: its pick, its draw and its whole
-/// decision. A request the limit has room for reads none. Neither does one
-/// that a limit in `enforce` refuses: its refusal names the amount.
+/// Picks, draws and full decisions leave the cell empty with room or on enforced refusal.
+/// An enforced refusal carries the amount itself.
 #[test]
 fn a_counted_limit_with_no_room_tells_the_host_its_amount() {
     for name in ["round_robin", "random", "power_of_two", "least_load"] {
@@ -31,7 +27,6 @@ fn a_counted_limit_with_no_room_tells_the_host_its_amount() {
             let engine = hosted(&limiting(stock(name), 1, limits));
             let list = pool(2);
             let members = PublishedList::new(Arc::clone(&list));
-            // A cell a request: nothing clears one.
             let kept: [Cell<Option<LimitAmount>>; 2] = Default::default();
             let request = |cell: usize| PlaceRequest {
                 would_refuse_kept: Some(&kept[cell]),
@@ -47,16 +42,10 @@ fn a_counted_limit_with_no_room_tells_the_host_its_amount() {
     }
 }
 
-/// Where more than one limit under `count-only` has no room, the host
-/// reads the first amount in the order a refusal names them, whichever
-/// limit stands first in the list. A document that states a limit of
-/// tokens charges by the step that keeps the word of a charge, and that
-/// step tells the amount as the other does. A retry is charged nothing,
-/// and is told nothing.
+/// With token limits the engine tracks charges but still reports in refusal order, regardless
+/// of list order. Retries incur no charge and report no amount.
 #[test]
 fn several_counted_limits_tell_the_first_amount_in_a_refusals_order() {
-    // Two requests a minute for the admission, and four tokens a tenant:
-    // one request of the cases' body. Each is counted alone.
     let of_requests = json!({ "by": "admission", "requests_per_minute": 2 });
     let of_tokens = json!({ "by": "tenant", "tokens_per_minute": 4 });
     let orders = [
@@ -81,20 +70,15 @@ fn several_counted_limits_tell_the_first_amount_in_a_refusals_order() {
             kept.get()
         };
         assert_eq!(told("a", 0), None, "{order}: room in both limits");
-        // The tenant's four tokens are spent, and the admission has a
-        // request left.
         assert_eq!(told("a", 0), Some(LimitAmount::Tokens), "{order}");
-        // The admission's two requests are spent. Another tenant's request
-        // lacks a request alone, and the first tenant's lacks both.
+        // Tenant b lacks only requests. Tenant a lacks both.
         assert_eq!(told("b", 0), Some(LimitAmount::Requests), "{order}");
         assert_eq!(told("a", 0), Some(LimitAmount::Requests), "{order}");
         assert_eq!(told("a", 1), None, "{order}: a retry is charged nothing");
     }
 }
 
-/// An admission that states no limit of tokens, under a document one of
-/// whose admissions states one, is judged by the judge that keeps no word
-/// inside the step that keeps one. That road tells the amount too.
+/// Another admission enables charge tracking, but this request-only check keeps no charge record.
 #[test]
 fn a_limit_of_requests_beside_another_admissions_tokens_tells_its_amount() {
     let limits = json!([{ "by": "admission", "requests_per_minute": 1 }]);
@@ -131,11 +115,8 @@ fn a_limit_of_requests_beside_another_admissions_tokens_tells_its_amount() {
     }
 }
 
-/// A pair's request that a limit under `count-only` has no room for is
-/// placed on its two sides, and reads its amount as a single request does.
 #[test]
 fn a_counted_pair_tells_its_host_the_amount() {
-    // Three tokens a tenant, counted alone: less than the cases' body.
     let limits = json!([{ "by": "tenant", "tokens_per_minute": 3 }]);
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let engine = hosted(&limiting(presets, 1, limits));
@@ -168,19 +149,8 @@ fn a_counted_pair_tells_its_host_the_amount() {
     assert_eq!(kept.get(), Some(LimitAmount::Tokens));
 }
 
-/// One spec and one request give one word in a host's own process and
-/// under a controller. A limit under `count-only` that has no room tells
-/// its amount by one teller. A placing call's request reads it in the cell
-/// it lent. An ask that a controller decides leaves it with the thread
-/// that decided it, and that thread takes it once, behind the decision.
-/// Two engines run one document and are asked the same requests. The two
-/// words are the same at each request: where no limit lacks, where one
-/// does and where two do, whichever limit stands first in the list. A
-/// host's own placing call leaves nothing with its thread.
 #[test]
 fn a_counted_limit_says_one_word_to_a_hosts_own_call_and_to_a_controllers_thread() {
-    // Two requests and four tokens a minute for the admission, each
-    // counted alone: one request of the cases' body fits the tokens.
     let of_requests = json!({ "by": "admission", "requests_per_minute": 2 });
     let of_tokens = json!({ "by": "admission", "tokens_per_minute": 4 });
     let orders = [
@@ -189,8 +159,6 @@ fn a_counted_limit_says_one_word_to_a_hosts_own_call_and_to_a_controllers_thread
     ];
     for (order, limits) in orders.into_iter().enumerate() {
         let document = limiting(stock("round_robin"), 1, limits);
-        // Two engines of the one document: a host's own, and a
-        // controller's.
         let (own, served) = (hosted(&document), hosted(&document));
         let members = PublishedList::new(pool(2));
         let placed = || {
@@ -223,8 +191,7 @@ fn a_counted_limit_says_one_word_to_a_hosts_own_call_and_to_a_controllers_thread
             let decided = front.decide_without_lease_beside(&asks, Some(&asker), now, None);
             let (decision, _) = decided.expect("a decision");
             assert!(decision.pick().is_some(), "{order}: {decision:?}");
-            // The case files no lease: it takes the word of the charge,
-            // as a filing does.
+            // Take the charge here because no lease filing will consume it.
             let _unfiled = take_unfiled();
             let told = take_would_refuse();
             assert_eq!(take_would_refuse(), None, "{order}: taken once");

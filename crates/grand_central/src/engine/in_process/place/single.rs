@@ -27,14 +27,14 @@ use super::{
 use crate::{
     document::{spec::AppliedSpec, DerivedKey},
     engine::{
-        decision::{Decision, LiftedVeto, Target, ADMITS},
+        decision::{Decision, LiftedVeto, ShedReason, Target, ADMITS},
         decision_engine::{AlonePick, DecisionRefused, RequestMaker},
         framework::{AloneAsks, HeldAhead, DRAW_FROM},
         in_process::{
             call::{Call, ASKED_AGAIN},
             lists::LentList,
             made::{ready, Made},
-            request::{matched_of, plain_of, ByKeptName, PlaceRequest},
+            request::{matched_of, plain_of, plain_single, ByKeptName, PlaceRequest},
             single::Ahead,
             unplaced::Unplaced,
             Loaded, RuledBehind,
@@ -148,8 +148,8 @@ pub(super) fn place_ahead<'a>(
     list: LentList<'_>,
 ) -> Result<Placement<'a>, Unplaced> {
     debug_assert!(request.admits.is_none(), "a rule is asked of a decision");
-    let Some(plain) = plain_of(request, &[], None) else {
-        return not_plain(engine, request, Some(list), &mut Call::default());
+    let Some(plain) = plain_single(request) else {
+        return not_plain_ahead(engine, request, list);
     };
     let began = (request.budget_micros != 0).then(Instant::now);
     let pick = engine.caught(|| {
@@ -179,6 +179,18 @@ pub(super) fn place_ahead<'a>(
     let worker = worker_picked(engine, Some(list), pick).ok_or(Unplaced::NoWorkers)?;
     let label = engine.label_at(pick.profile);
     Ok(Placement::alone(Arc::clone(worker), label))
+}
+
+/// Cold fallback for [`place_ahead`] when the request is not plain, keeping `Call::default()`
+/// construction off the hot frame.
+#[cold]
+#[inline(never)]
+fn not_plain_ahead<'a>(
+    engine: Loaded<'static, '_>,
+    request: &PlaceRequest<'a>,
+    list: LentList<'_>,
+) -> Result<Placement<'a>, Unplaced> {
+    not_plain(engine, request, Some(list), &mut Call::default())
 }
 
 /// The first ask of a call for a single request over `list` under [`SingleFirst::Owing`]: the
@@ -963,7 +975,9 @@ fn behind_key<'a>(
 /// - A pick the rule refuses under the crate's `passthrough`, where the rule is asked on
 ///   ([`asks_on`]), goes to the list's next eligible worker it takes, if one ([`asked_on`]).
 /// - Later asks of a ruled request are held to its rule's workers ([`hold_to_rule`]); a walk that
-///   takes no target tests once whether a rule is stated, in both `RULE` instances.
+///   takes no target tests once whether a rule is stated, in both `RULE` instances. So is the
+///   ask behind a shed as saturated, as a pair's is, where the rule refuses a worker: its
+///   decision judged the whole list.
 /// - `ASKED_AHEAD` (behind [`behind_pick`], [`behind_key`], [`behind_word`]): the decision is
 ///   given the whole budget and asks no pick for the place again ([`decide`]).
 fn ask_seeded<'a, const RULE: bool, const ASKED_AHEAD: bool, S>(
@@ -1103,6 +1117,19 @@ where
                     // The walk gave the decision up: a rule is asked of
                     // the list while the call holds none.
                     hold_to_rule(request, list, None, &mut call.admitted)?;
+                    call.again(|call| ask::<RULE, false>(engine, request, list, call))
+                }
+                Err(
+                    shed @ Unplaced::Shed {
+                        reason: ShedReason::Saturated,
+                        ..
+                    },
+                ) if RULE && call.admitted.is_none() => {
+                    hold_to_rule(request, list, None, &mut call.admitted)?;
+                    let held = call.admitted.as_deref().map_or(0, <[u32]>::len);
+                    if held == list.map_or(0, |list| list.workers.len()) {
+                        return Err(shed);
+                    }
                     call.again(|call| ask::<RULE, false>(engine, request, list, call))
                 }
                 Err(unplaced) => Err(unplaced),

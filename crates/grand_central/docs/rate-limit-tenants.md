@@ -317,7 +317,7 @@ A request of a band that an admission holds waits at its gateway instead: the ga
 The last table of this page says what a change of the controller's leader does.
 
 At the worst a tenant spends, in one minute, the controller's full bucket and its refill, and as much again at the gateways together.
-With no `burst_s` that is four budgets, and a change of leader adds a fifth.
+Without `burst_s` that is four budgets, or five if a new leader missed a burst.
 Requests that ask more than one gateway's part raise that minute: each gateway can pass one of up to the limit's amount.
 It can then reach three budgets and one more for each gateway: seven with four gateways.
 The rate does not rise: each such gateway then refuses until the refill has paid.
@@ -368,4 +368,4 @@ To watch one tenant, give it an admission of its own, as [One tenant's own budge
 | One caller arrives from many addresses. | Each address is a tenant where the caller shows no key. A limit with `shared: true` bounds them together. |
 | A client leaves its stream before the end. | The end states no count, so the answer's tokens are not charged. The request's other amounts still bound its caller. |
 | A controller gives no answer. | Each gateway limits alone, by `share`; at the default, as at a `share` of 1, each hands out a whole budget. |
-| The controller changes leader. | A tenant can spend one bucket more in that minute: the new leader's buckets start full. With no `burst_s` written, that is one budget more. |
+| The controller changes leader. | A standby keeps the [last spending it copied](guarantees.md#replication). It can miss newer charges. With no copy, a tenant can spend another full bucket. |

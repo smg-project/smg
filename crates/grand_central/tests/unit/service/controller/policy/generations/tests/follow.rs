@@ -1043,7 +1043,7 @@ impl Standby {
     fn restore(&self, told: Option<&proto::GenerationEvent>) {
         let cut = self.leader.0.checkpoint();
         let at = cut.at;
-        let restored = self.follower.restore(cut, told);
+        let restored = self.follower.restore(cut, told, Default::default());
         assert_eq!(restored, Ok(true), "a cut at {at:?}");
     }
 

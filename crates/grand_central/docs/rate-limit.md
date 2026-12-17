@@ -297,7 +297,7 @@ Its answers may hold 400,000 tokens.
 
 - **One charge a request.**
   It falls at the request's first decision, or ahead of the one pick or the draw that decides its place.
-  A retry, a ticket's turn and a pair's decode charge nothing, and a shadow charges nothing.
+  Retries, recognized tickets, pair decodes and shadows charge nothing.
   A canary's request is charged once, under its binding's admission.
 
 - **An ask made again inside one attempt.**
@@ -630,7 +630,7 @@ Each side's counter holds `burst_s` seconds of its own budget: the controller's 
 A tenant's rate is then two budgets a minute at most: the controller's, and the gateways' together.
 In one minute the two can hand out two budgets and two buckets, by [the bucket's rule](#the-bucket): a full counter and its refill at each.
 At the default that is four budgets.
-A leader's change adds one bucket more in its minute: the new leader's counters start full.
+A leader change can add another bucket if the new leader missed a burst.
 A debt that an end leaves comes on top: it is bounded by the requests in flight, as [What can go wrong](#what-can-go-wrong) says.
 
 That sum holds while no request asks more than a gateway's part.
@@ -661,15 +661,25 @@ The rate stays two budgets a minute: each such gateway then refuses that key unt
 
 - Proposed: an ask carries no estimate, and the controller takes one from the block hashes that the ask states.
 
-- A new leader starts each counter full, or as its own earlier lead left it, refilled.
-  No counter is replicated.
-  What a gateway decides alone reaches no controller's count.
+- A leader samples spending when a standby joins, when the policy changes and once a second while the stream runs.
+  A standby applies each changed limit before reporting sync.
+  It carries over spending and debt, with the usual refill, for each tenant or for the whole admission.
+
+- A change of leader can lose charges or refunds after the last sample the standby applied.
+  Without a matching copy, a limit starts full or keeps its own earlier spending after refill.
+  Both replicas must support copies.
+
+- What a gateway decides alone reaches no controller's count.
   A request whose answer came behind its ask's wait may be charged twice: at the controller and at its gateway.
 
 - A held band's request waits for its controller: a gateway keeps the request's first ask on its own ticket, and sends no second frame while that ask is out.
 
-- So the controller charges such a request twice only for a lost answer: its session ends between the decision and its answer, and the request asks again.
+- A lost answer can cost a second charge if the session ends after the decision and the gateway asks again.
   A client that leaves keeps its charge.
+
+- A standby copies spending without the queue tickets.
+  When a gateway resubmits a queued request after promotion, the new leader can charge it again.
+  If the first charge exhausted the budget, the new leader can refuse that same request.
 
 - A pick that is given up is asked no second time: the gateway's own engine decides that request.
   That is a pick behind its lease's dispatch deadline, or one with no target to send to.
@@ -814,7 +824,7 @@ The table stays for the decisions that cite it, and the rows under it are the de
 | A worker sends no usage frame when asked. | If a binding names an admission that limits tokens, the gateway requests usage on every HTTP chat or completions stream. Without usage, the original charge stands. |
 | A client leaves its stream before the end. | The end states no count, so an output budget charges nothing for that answer. The request's other amounts still bound its caller. |
 | A limit of tokens ends the unread road. | A gateway then reads, parses and holds each body that main passes unread, up to the payload limit. One it cannot parse gets the gateway's 400. |
-| A new leader has none of the old one's counters. | A tenant can spend one bucket more in that minute, beside [the sum of any minute](#in-a-hosts-own-process-and-under-a-controller): the new leader's counters start full. Not answered: no counter is replicated. |
+| The leader fails before a standby copies a burst. | The new leader can admit that burst again. [Replication](guarantees.md#replication) copies spending periodically and can miss the last requests. |
 | A controller gives no answer. | Each gateway limits alone, by `share`. With `share` at 1, each hands out a whole budget until an answer comes. |
 | A gateway under a controller runs an older spec. | It states no tenant and possibly no size. A per-tenant limit counts nothing for those requests. A request limit with `shared: true` still bounds them. |
 | A build from before `burst_s` reads a spec that writes it. | It refuses the spec, and the one in force stays. Under a newer controller such a gateway counts what it decides alone by its older spec. |
@@ -1051,7 +1061,7 @@ The others:
     Under a controller a limit reads it at each gateway, where the hold reads it nowhere.
 
 19. Under a controller.
-    Recommended: one count for each asked request, and no counter replicated.
+    The controller counts its decisions and sends spending samples to standbys.
     A gateway counts what it decides alone, by `share`: refusing in a controller's silence is an outage.
     A request with no tenant stated passes a limit by tenant uncounted.
     The other road: one shared counter.
@@ -1218,6 +1228,6 @@ Pieces 6 and 7 land behind pieces 1 to 3: a counter counts only what a gateway s
 - Separate budgets for tokens written to a cache and for reasoning tokens.
   The first count as uncached input, and the second as output.
 
-- A list of tenants in a limit, weights, fair shares between tenants, a bound on requests in flight, and counters replicated between controllers.
+- A list of tenants in a limit, weights, fair shares between tenants, a bound on requests in flight, and synchronous replication of each charge.
 
 - `Engine::decide`, as on the admission page.

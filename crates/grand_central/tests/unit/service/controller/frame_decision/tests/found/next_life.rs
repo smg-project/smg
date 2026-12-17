@@ -1,10 +1,4 @@
-//! The cases of a found worker its provider registers again as another
-//! worker: at the same address, now serving a second model beside its
-//! first. By the store's rule the registration starts the address's next
-//! life, under a new id and pending. The next life's object is laid in the
-//! place of the one that stood, with that object's running state: the
-//! requests that still run on the address, and its breaker. A breaker that
-//! stood open goes on trial where the next life turns ready.
+//! Adding a second model at the same address starts a new life with a new ID.
 
 use std::{iter, sync::Arc, time::Instant};
 
@@ -28,11 +22,8 @@ use crate::{
     },
 };
 
-/// The model a worker's next life serves beside [`MODEL`].
 const SECOND: &str = "model-b";
 
-/// A store under a preset, the holder of its objects, and a door over
-/// the two, as a controller's door writes through its holder.
 struct Bed {
     store: Arc<MemoryStore>,
     objects: Arc<Objects<Members>>,
@@ -40,8 +31,6 @@ struct Bed {
 }
 
 impl Bed {
-    /// A bed under the preset `policy`, whose store leads term 1: a case
-    /// files leases of that term.
     fn under(policy: &str) -> Self {
         let (store, objects) = bed_under(policy);
         MemoryStore::set_term(&store, 1);
@@ -53,18 +42,13 @@ impl Bed {
         }
     }
 
-    /// The ready row of a regular worker found at `name`, which serves
-    /// [`MODEL`] alone.
     fn found(&self, name: &str) -> WorkerId {
         let regular = (name, WorkerType::Regular);
         found(&self.store, &self.objects, regular, MODEL, 1_024).0
     }
 
-    /// The provider registers the worker at `name` again, now serving
-    /// [`SECOND`] beside [`MODEL`]: an upsert through the door, over the
-    /// row `id`. The door answers another worker, the address's next life,
-    /// whose id this hands back. That life stands ready: its checks are
-    /// off, so the door's connect signal readies it behind the write.
+    /// The registry must announce the pending replacement before any status change.
+    /// With health checks off, the door's connect signal makes it ready after the write.
     fn next_life(&self, name: &str, id: WorkerId) -> WorkerId {
         let cards = [MODEL, SECOND].map(|model| ModelCard::new(model).with_context_length(1_024));
         let again = <BasicWorkerBuilder>::new(address(name))
@@ -94,14 +78,11 @@ impl Bed {
         new
     }
 
-    /// The object the registry holds for the worker at `name`.
     fn object(&self, name: &str) -> Arc<dyn Worker> {
         let held = self.objects.registry().get_by_url(&address(name));
         held.expect("the row's object")
     }
 
-    /// The worker the decision of the `n`th frame for [`MODEL`] names
-    /// first, at `now`.
     fn asked(&self, n: u8, now: Instant) -> Option<WorkerId> {
         let frame = frame_for(MODEL, n, u64::from(n));
         let taken = (now, now);
@@ -116,16 +97,7 @@ impl Bed {
     }
 }
 
-/// An open breaker is kept behind its worker's next life, and goes on
-/// trial where that life turns ready. The breaker of the model's one
-/// worker opens, and the worker is answered to no frame. The registration
-/// starts another worker's next life, which the store's rule starts
-/// pending. So the registry tells one replacement, whose object reads
-/// pending, then the turn to ready of the door's connect signal: no
-/// status is told ahead of the replacement. The next life's object took
-/// the breaker of the one that stood, and the turn to ready puts it on
-/// trial: it reads half open, and the worker is answered again. One
-/// failure of the trial opens the breaker again.
+/// Readiness puts the inherited open breaker on trial. One failed trial reopens it.
 #[test]
 fn an_open_breaker_is_kept_and_goes_on_trial_behind_a_next_life() {
     type Told = (&'static str, Option<(ObjectStatus, ObjectStatus)>);
@@ -171,11 +143,6 @@ fn an_open_breaker_is_kept_and_goes_on_trial_behind_a_next_life() {
     );
 }
 
-/// The requests that run on a worker are counted behind its next life. A
-/// holds three requests and B one, so a rule that places by the fewest
-/// running requests answers B. It answers B still behind A's next life:
-/// the three requests run on at A's address, and the next life's object
-/// reads them on the running state it took.
 #[test]
 fn the_requests_that_run_on_a_worker_are_counted_behind_its_next_life() {
     let bed = Bed::under("least_load");

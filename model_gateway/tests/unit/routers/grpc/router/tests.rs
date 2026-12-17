@@ -19,6 +19,7 @@ use smg_worker::{
     jobs::WorkerJobAsker,
     workflow::WorkerKind,
 };
+use tokio::sync::oneshot;
 use tonic::{transport::Server, Request as TonicRequest, Response as TonicResponse, Status};
 use ts::token_speed_scheduler_server::{TokenSpeedScheduler, TokenSpeedSchedulerServer};
 use wfaas::{StepExecutor, WorkflowContext, WorkflowInstanceId};
@@ -723,33 +724,37 @@ async fn a_registration_without_a_path_defers_to_the_models_load_in_flight() {
         .expect("utf-8 path")
         .to_string();
 
-    // A load of `m` held on the registry's per-name lock for 1.5 s: worker
-    // A's job, submitted next, waits behind it; worker B registers without
-    // a path meanwhile.
+    // A load of `m` held on the registry's per-name lock until the model has
+    // answered: worker A's job, submitted next, waits behind it; worker B
+    // registers without a path meanwhile.
+    let (locked, lock_taken) = oneshot::channel();
+    let (release, released) = oneshot::channel::<()>();
     let held_path = path.clone();
     let held = ctx
         .tokenizer_registry
         .load("held", "m", &path, move || async move {
-            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let _ = locked.send(());
+            let _ = released.await;
             factory::create_tokenizer_with_chat_template(&held_path, None)
                 .map_err(|e| e.to_string())
         });
     let registrations = async {
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        lock_taken.await.expect("the held load takes the lock");
         let mut step = tokenizer_step_input(&ctx, &worker, &[("tokenizer_path", &path)]);
         SubmitTokenizerJobStep
             .execute(&mut step)
             .await
             .expect("the step runs");
-        tokio::time::sleep(Duration::from_millis(200)).await;
         let mut step = tokenizer_step_input(&ctx, &worker, &[]);
         SubmitTokenizerJobStep
             .execute(&mut step)
             .await
             .expect("the step runs");
-        router
+        let response = router
             .route_messages_count_tokens(None, &tenant_meta, count_request("m"), "m")
-            .await
+            .await;
+        release.send(()).expect("the held load waits");
+        response
     };
     let (held, response) = tokio::join!(held, registrations);
     held.expect("the held load succeeds");
@@ -1097,6 +1102,112 @@ async fn counts_render_the_output_config_effort() {
             );
         }
     }
+}
+
+/// count_tokens and `max_tokens: 0` count the prompt `/v1/messages` renders,
+/// tools included as it lists them: under `tool_choice: none` a DeepSeek V4
+/// model's prompt lists no tool, as DeepSeek's API does
+/// (`ProviderProfile::prompt_tools`), so it counts as the request without
+/// tools; another model lists the tool under `none` as under `auto`.
+#[tokio::test]
+async fn counts_follow_the_tools_the_prompt_lists() {
+    use llm_tokenizer::traits::Tokenizer as _;
+
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let template = "{%- if tools %}tools:{% for t in tools %} {{ t.function.name }}{% endfor %} \
+                    {% endif -%}{%- for m in messages -%}{{ m.role }}: {{ m.content }} {% endfor -%}";
+    for (model, url) in [
+        ("deepseek-v4-pro", "grpc://deepseek:30000"),
+        ("m", "grpc://m:30000"),
+    ] {
+        let mut tokenizer =
+            llm_tokenizer::TiktokenTokenizer::new(llm_tokenizer::TiktokenModel::Cl100kBase)
+                .expect("tokenizer");
+        tokenizer
+            .set_chat_template(template.to_string())
+            .expect("template");
+        let tokenizer: Arc<dyn llm_tokenizer::traits::Tokenizer> = Arc::new(tokenizer);
+        ctx.tokenizer_registry
+            .load(model, model, "mock", || async move { Ok(tokenizer) })
+            .await
+            .expect("register the tokenizer");
+        let worker = BasicWorkerBuilder::new(url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new(model))
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build();
+        ctx.worker_registry
+            .register(Arc::new(worker))
+            .expect("register worker");
+    }
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+    let tenant_meta = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let counts = |model: &'static str, tool_choice: Option<serde_json::Value>| {
+        let router = &router;
+        let tenant_meta = &tenant_meta;
+        async move {
+            let mut body = json!({
+                "model": model,
+                "messages": [{"role": "user", "content": "What is the weather in Paris?"}]
+            });
+            if let Some(tool_choice) = tool_choice {
+                body["tools"] = json!([{
+                    "name": "get_weather",
+                    "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}}
+                }]);
+                body["tool_choice"] = tool_choice;
+            }
+            let count = router
+                .route_messages_count_tokens(
+                    None,
+                    tenant_meta,
+                    serde_json::from_value(body.clone()).expect("count request"),
+                    model,
+                )
+                .await;
+            let mut message = body;
+            message["max_tokens"] = json!(0);
+            let empty = router
+                .route_messages(None, tenant_meta, Arc::new(message_request(message)), model)
+                .await;
+            let mut tokens = Vec::new();
+            for (response, field) in [(count, "/input_tokens"), (empty, "/usage/input_tokens")] {
+                assert_eq!(response.status(), StatusCode::OK, "{model}");
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .expect("body");
+                let json: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+                tokens.push(json.pointer(field).and_then(serde_json::Value::as_u64));
+            }
+            assert_eq!(
+                tokens[0], tokens[1],
+                "{model}: count_tokens and max_tokens 0"
+            );
+            tokens[0].expect("a count")
+        }
+    };
+
+    let (bare, none, auto) = (
+        counts("deepseek-v4-pro", None).await,
+        counts("deepseek-v4-pro", Some(json!({"type": "none"}))).await,
+        counts("deepseek-v4-pro", Some(json!({"type": "auto"}))).await,
+    );
+    assert_eq!(none, bare, "DeepSeek lists no tool under none");
+    assert!(auto > bare, "DeepSeek lists the tool under auto");
+    let (bare, none, auto) = (
+        counts("m", None).await,
+        counts("m", Some(json!({"type": "none"}))).await,
+        counts("m", Some(json!({"type": "auto"}))).await,
+    );
+    assert_eq!(
+        none, auto,
+        "another model lists the tool under none as under auto"
+    );
+    assert!(none > bare, "{none} {bare}");
 }
 
 /// A rate-limit backend that counts the reservations closed unsettled.
@@ -2747,6 +2858,76 @@ async fn a_router_built_inside_a_storage_context_scope_stores_no_request_context
         context.request_context.is_none(),
         "the router stored a construction-time storage context: {:?}",
         context.request_context
+    );
+}
+
+/// The gRPC pipeline holds each request's selection tag from the cache-aware
+/// pick to the stream that answers from it: a streamed chat answer over two
+/// workers files its first token under its pick's class, the first request
+/// of a prompt a miss, under the model `smg_router_ttft_seconds` names.
+#[tokio::test]
+async fn a_streamed_answer_files_its_first_token_under_its_cache_aware_pick() {
+    let config = grpc_config(regular_routing_mode())
+        .policy(crate::config::PolicyConfig::cache_aware(
+            0.5, 32, 1.1, 0, 4096,
+        ))
+        .build_unchecked();
+    let ctx = grpc_ctx_from(&config, mcp_orchestrator().await);
+    register_tokenizer_for(
+        &ctx,
+        KNOWN_MODEL,
+        CHAT_TEMPLATE,
+        (TABLE_OUTPUT, TABLE_OUTPUT_ID),
+    )
+    .await;
+    for _ in 0..2 {
+        let port = spawn_engine(vec![TABLE_OUTPUT_ID]).await;
+        register_worker(
+            &ctx,
+            &format!("grpc://127.0.0.1:{port}"),
+            WorkerType::Regular,
+            ModelCard::new(KNOWN_MODEL),
+        );
+    }
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("router");
+    // A recorder of this test's own: the runtime is single-threaded, so it
+    // sees every record of the request below, the stream's included.
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let guard = metrics::set_default_local_recorder(&recorder);
+    let tenant_meta = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let body: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": KNOWN_MODEL, "stream": true,
+        "messages": [{"role": "user", "content": "hi"}]
+    }))
+    .expect("chat request");
+    let response = router
+        .route_chat(None, &tenant_meta, Arc::new(body), KNOWN_MODEL)
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let rendered = handle.render();
+    drop(guard);
+    let filed: Vec<&str> = rendered
+        .lines()
+        .filter(|line| line.starts_with("smg_selection_time_to_first_token_seconds_count"))
+        .collect();
+    assert_eq!(
+        filed,
+        [format!(
+            "smg_selection_time_to_first_token_seconds_count{{model=\"{KNOWN_MODEL}\",\
+             selection=\"cache-aware-default\",outcome=\"miss\"}} 1"
+        )],
+        "{rendered}"
+    );
+    assert!(
+        rendered.lines().any(|line| {
+            line
+            == "smg_selection_decisions_total{selection=\"cache-aware-default\",outcome=\"miss\"} 1"
+        }),
+        "{rendered}"
     );
 }
 

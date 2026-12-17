@@ -1,49 +1,29 @@
-//! Scripted output: what the model says, stated ahead of the request, on
-//! every wire the worker speaks (HTTP, gRPC, ZMQ). One store serves them all;
-//! each wire renders the answer's frames in its own shape.
+//! Scripted output: what the model says, stated ahead of the request, on every wire the worker
+//! speaks (HTTP, gRPC, ZMQ). One store serves them all; each wire renders the frames its own way.
 //!
-//! Two sources:
-//! - `--script PATH`: a JSONL of answers keyed by the prompt's token ids, for
-//!   recorded corpora and bisects (one line per answer, see [`Answer::parse`]);
-//! - `POST /admin/script/{worker}`: answers enqueued in order for the next
-//!   requests of one worker, or of every worker (`all`), for a test that
-//!   states the model's answer right before it sends the request; an answer
-//!   given a `prompt_contains` text is filed for the first request whose
-//!   prompt holds the text instead, whatever order the requests arrive in
-//!   (concurrent requests, or a fleet whose worker the gateway picks).
+//! Sources: `--script PATH`, a JSONL of answers keyed by prompt token ids ([`Answer::parse`]);
+//! `POST /admin/script/{worker}`, answers enqueued in order for the next requests of one worker or
+//! of every worker (`all`). One given a `prompt_contains` text is filed for the first request whose
+//! prompt holds the text, whatever order requests arrive in.
 //!
-//! For a request a worker looks in this order: its own queue, the shared
-//! queue, the answers filed under a text its prompt holds (its own, then the
-//! shared ones, each served once), the keyed answers under its prompt's key.
-//! Nothing found is a miss, counted per worker, and the request goes on to
-//! the worker's canned or realistic engine as if no script existed. A
-//! scripted answer is served by the wire, not by the engine simulator: it
-//! adds no load, publishes no KV events and leaves no request record.
+//! A worker looks in this order: its own queue, the shared queue, the answers filed under a text
+//! its prompt holds (its own, then the shared ones, each served once), the keyed answers under its
+//! prompt's key. Nothing found is a miss, counted per worker, and the request goes on to the
+//! worker's canned or realistic engine. A scripted answer is served by the wire, not the engine
+//! simulator: it adds no load, publishes no KV events and leaves no request record.
 //!
-//! The prompt's key is `<len>:<fold>` with `fold` the FNV-style fold of the
-//! prompt's token ids: `h = (h * 1099511628211) ^ id` over a `u64` starting at
-//! 0, wrapping. gRPC and ZMQ workers key on the ids the gateway sent; an HTTP
-//! worker keys on its synthetic ids, one per whitespace word of the prompt
-//! text, the ids its realistic engine runs on. The prompt's text, for the
-//! answers filed under one, is the text an HTTP worker was sent, and the ids
-//! decoded with the worker's tokenizer on the token wires: read only while
-//! such answers are filed for the worker.
+//! The key is `<len>:<fold>`, `fold` being `h = (h * 1099511628211) ^ id` (a wrapping `u64` from 0)
+//! over the token ids: the ones the gateway sent, for gRPC and ZMQ workers; the synthetic ones (one
+//! per whitespace word of the prompt text) for an HTTP worker. The prompt's text, for answers filed
+//! under one, is what an HTTP worker was sent, or the ids decoded with the worker's tokenizer.
 //!
-//! A recorded line (`--record` writes them) states under `recorded.asked`
-//! what its request asked beyond the prompt, and is filed under the prompt
-//! AND that: `<len>:<fold>/<ask>`, with `ask` the same fold over the object's
-//! text (`ask_fold`). The lines of one such key are served in turn, in file
-//! order, and from the first again; a line without `recorded.asked` is filed
-//! under its prompt alone, serves that prompt whatever is asked, and the last
-//! such line of a key is the one served. Once a recorded line is in the
-//! store, a gRPC worker fails a request that finds nothing with the key it
-//! missed (`INTERNAL`, the code of a request an engine took and failed on)
-//! instead of going on to its engine: a recording is replayed whole, or the
-//! test learns what was not recorded. The other wires do not read what a
-//! request asks, so no recorded line serves them. A recorded line names the
-//! gRPC wire it was read off (`recorded.wire`): a gRPC worker of that wire
-//! reports the completion count the line states, and one of another gRPC
-//! wire never a count below the line's output ids.
+//! A recorded line (`--record`) with `recorded.asked` is filed under `<len>:<fold>/<ask>`, `ask`
+//! being the `ask_fold` of what the request asked beyond its prompt; the lines of such a key are
+//! served in turn and from the first again. A line without it is filed under its prompt alone,
+//! serves that prompt whatever is asked, and the last such line of a key is the one served. Once a
+//! recorded line is in the store, a gRPC worker fails a request that finds nothing (`INTERNAL`)
+//! instead of going on to its engine: a recording is replayed whole, or the test learns what was
+//! not recorded. The other wires do not read what a request asks, so no recorded line serves them.
 
 use std::{
     cell::Cell,
@@ -90,9 +70,8 @@ impl MatchedStop {
 pub struct Answer {
     /// The output's token ids, in order (what the token wires stream).
     pub output_ids: Vec<u32>,
-    /// The output's text, as pieces: one per output id when given as a list
-    /// alongside `output_ids`, or the whole text as one piece (what the HTTP
-    /// wire streams).
+    /// The output's text as pieces (what the HTTP wire streams): one per output id if given as a
+    /// list beside `output_ids`, else the whole text as one piece.
     pub output_text: Option<Vec<String>>,
     /// `stop`, `length`, `abort`, or whatever the wire's reader expects.
     pub finish_reason: String,
@@ -101,38 +80,31 @@ pub struct Answer {
     pub cached_tokens: u32,
     /// Prompt tokens reported; the request's own count when unset.
     pub prompt_tokens: Option<u32>,
-    /// Completion tokens reported (`completion_tokens`), as an engine counted
-    /// them: one more than the output where it took a matched stop token
-    /// off. Unset: the output's own count.
+    /// Completion tokens reported, as an engine counted them (one more than the output where it
+    /// took a matched stop token off). Unset: the output's own count.
     pub completion_tokens: Option<u32>,
     /// The sampled token's logprob per output token, sent when the request
     /// asks for logprobs.
     pub logprobs: Option<Vec<f32>>,
-    /// `"logprobs": "sampled"`: the logprobs are made up, one per output id,
-    /// once the ids are known (the encode of a text answer), so a scripted
-    /// text can answer a request that asks for logprobs on a token wire.
+    /// `"logprobs": "sampled"`: made up, one per output id, once the ids are known (the encode of
+    /// a text answer), so a scripted text can answer a logprobs request on a token wire.
     pub sampled_logprobs: bool,
-    /// The logprob of each token id the request asks a score for
-    /// (`token_ids_logprob` on the SGLang wire), in the request's order: the
-    /// answer of a prefill-only scoring request, whose output is empty. The
-    /// request asks for logprobs too, as the engine computes the row only
-    /// then; one that does not is refused.
+    /// The logprob of each token id the request asks a score for (`token_ids_logprob`, SGLang
+    /// wire), in the request's order: a prefill-only scoring answer, whose output is empty. The
+    /// request must ask for logprobs too (the engine computes the row only then), or it is refused.
     pub token_id_logprobs: Option<Vec<f32>>,
-    /// How long the call is held before it is answered (`stall_ms`): its
-    /// first frame comes behind the hold, with the head of the response on
-    /// the gRPC and HTTP wires, and so does the status of an answer that
-    /// states one. A call of several choices is held for the longest of
-    /// its answers.
+    /// How long the call is held before it is answered (`stall_ms`): the first frame comes behind
+    /// the hold, with the head of the response on the gRPC and HTTP wires, and so does the status
+    /// of an answer that states one.
     pub stall: Duration,
     /// The pause before every frame but the first.
     pub delay: Duration,
     /// Tokens per frame.
     pub chunk_tokens: usize,
-    /// The tokens of each frame in turn, as an engine cut a recorded answer
-    /// (`chunks`); they add up to the output's tokens, and a frame may hold
-    /// none. Cuts that hold none of an output (an empty list too) say the
-    /// engine sent it in its completion alone: a gRPC wire streams a frame
-    /// of no tokens for each. Unset: `chunk_tokens` per frame.
+    /// The tokens of each frame in turn (`chunks`); they add up to the output's tokens, and a frame
+    /// may hold none. Cuts that hold none of an output (an empty list too) say the engine sent it
+    /// in its completion alone: a gRPC wire streams a frame of no tokens for each. Unset:
+    /// `chunk_tokens` per frame.
     pub chunks: Option<Vec<usize>>,
     /// The status a recorded engine ended the call with (`status`): a gRPC
     /// wire ends the call with it, behind the frames the call's answers
@@ -156,11 +128,9 @@ pub struct Answer {
 pub struct Refusal {
     /// The gRPC code.
     pub code: i32,
-    /// The status's message.
     pub message: String,
-    /// The trailers of the status that say what kind of failure the worker
-    /// reports (`trailers`, name and value; a recorder keeps the ones named
-    /// `smg-...`): a gateway answers its client by them.
+    /// The trailers that say what kind of failure the worker reports (`trailers`, name and value;
+    /// a recorder keeps the ones named `smg-...`): a gateway answers its client by them.
     pub trailers: Vec<(String, String)>,
 }
 
@@ -193,7 +163,6 @@ pub struct Frame {
 }
 
 impl Frame {
-    /// The frame's text: its pieces, joined.
     pub fn text(&self) -> String {
         self.pieces.concat()
     }
@@ -207,17 +176,13 @@ pub struct TopAlternatives {
     pub values: Vec<f32>,
 }
 
-/// The top alternatives of the entries of one pool, `k` at most for each:
-/// the sampled entry first at its logprob, then the pool's other distinct
-/// entries in order from its first occurrence on (wrapping), each half a nat
-/// less likely than the one before. Keyed by value, not by position: a
-/// repeated entry reads the same alternatives wherever it stands, which keeps
-/// a streamed chunk's reading the whole answer's. A table walks the pool
-/// for each position on its own until those walks have looked at more
-/// entries than the pool holds; then it finds the first places in one pass
-/// and walks each distinct entry's alternatives once. A reader of a few
-/// positions so looks at what it did, and a reader of a whole answer, at
-/// once or a frame at a time, does not walk it once per position.
+/// The top alternatives of the entries of one pool, `k` at most for each: the sampled entry first
+/// at its logprob, then the pool's other distinct entries in order from its first occurrence on
+/// (wrapping), each half a nat less likely than the one before. Keyed by value, not by position:
+/// a repeated entry reads the same alternatives wherever it stands, so a streamed chunk reads as
+/// the whole answer does. A table walks the pool per position until those walks have looked at
+/// more entries than the pool holds; then it finds first places in one pass and walks each
+/// distinct entry once, so a reader of a whole answer does not walk it once per position.
 pub(crate) struct TopTable<T> {
     k: usize,
     /// The entries the walks on their own have looked at.
@@ -324,20 +289,15 @@ impl Answer {
     ///  "chunks": [2, 1], "status": {"code": 3, "message": "...", "trailers": {}}}
     /// ```
     ///
-    /// Everything is optional but one of `output_ids` and `output_text`;
-    /// `key` and `input_ids` file the answer under a prompt (a `--script`
-    /// line needs one of them, an enqueued answer may carry one), and
-    /// `prompt_contains` files an enqueued answer for the first request
-    /// whose prompt holds the text (one of the three at most). An empty
-    /// `output_text` without `output_ids` is an answer of no tokens: the
-    /// completion alone, as an engine answers a request it may not generate
-    /// for. Beside ids, an empty string is one whole-text piece like any other.
-    /// `token_id_logprobs` scores the token ids a request asks for, in the
-    /// request's order: the answer of a prefill-only scoring request.
-    /// `chunks` states the tokens of each frame in turn (all of the output,
-    /// or none of it where the completion alone carries it), and `status` the
-    /// gRPC status the call ends with behind them: its `code` is the number
-    /// of a failure (1 to 16), and a line whose call ends well states none.
+    /// Everything is optional but one of `output_ids` and `output_text`. `key` and `input_ids` file
+    /// the answer under a prompt (a `--script` line needs one, an enqueued answer may carry one);
+    /// `prompt_contains` files an enqueued answer for the first request whose prompt holds the
+    /// text (one of the three at most). An empty `output_text` without `output_ids` is an answer
+    /// of no tokens: the completion alone, as an engine answers a request it may not generate
+    /// for. Beside ids, an empty string is one whole-text piece like any other. `chunks` states
+    /// the tokens of each frame (all of the output, or none of it where the completion alone
+    /// carries it), and `status` the gRPC status the call ends with behind them: its `code` is the
+    /// number of a failure (1 to 16), and a line whose call ends well states none.
     pub fn parse(value: &Value) -> Result<Scripted, String> {
         let object = value.as_object().ok_or("an answer is a JSON object")?;
         let known = [
@@ -358,10 +318,9 @@ impl Answer {
             "chunk_tokens",
             "chunks",
             "status",
-            // What a recorded line says beside its answer (the recorder's
-            // facts of the exchange): `asked` joins the key, `wire` says
-            // whose count the line states, `complete_ids` that the choice's
-            // completion came, the rest is for people and tools.
+            // What a recorded line says beside its answer: `asked` joins the key, `wire` says
+            // whose count the line states, `complete_ids` that the choice's completion came; the
+            // rest is for people and tools.
             "recorded",
         ];
         if let Some(unknown) = object.keys().find(|k| !known.contains(&k.as_str())) {
@@ -389,8 +348,6 @@ impl Answer {
             (None, Some(input_ids)) => Some(script_key(&input_ids)),
             (None, None) => None,
         };
-        // A recorded line is filed under its prompt and what its request
-        // asked beyond it.
         let key = match (key, object.get("recorded").and_then(|r| r.get("asked"))) {
             (Some(key), Some(asked)) if !asked.is_null() => Some(asked_key(&key, ask_fold(asked))),
             (key, _) => key,
@@ -421,9 +378,8 @@ impl Answer {
         let output_ids = ids("output_ids")?.unwrap_or_default();
         let output_text = match object.get("output_text") {
             None | Some(Value::Null) => None,
-            // No tokens: nothing said and no ids to say it with. An empty
-            // string beside ids is the one whole-text piece it always was (a
-            // recorded answer of one special token decodes to "").
+            // No tokens: nothing said and no ids to say it with. Beside ids an empty string is one
+            // whole-text piece (a recorded answer of one special token decodes to "").
             Some(Value::String(text)) if text.is_empty() && output_ids.is_empty() => {
                 Some(Vec::new())
             }
@@ -748,14 +704,11 @@ impl Answer {
         self.status.is_some() && self.finish_reason == "error" && !self.recorded_complete
     }
 
-    /// The prompt tokens to report for a prompt of `prompt_len` ids.
     pub fn prompt_tokens(&self, prompt_len: usize) -> u32 {
         self.prompt_tokens
             .unwrap_or_else(|| u32::try_from(prompt_len).unwrap_or(u32::MAX))
     }
 
-    /// The completion tokens to report: the count the answer states, else
-    /// the output ids, or the text pieces when the answer has no ids.
     pub fn completion_tokens(&self) -> u32 {
         if let Some(stated) = self.completion_tokens {
             return stated;
@@ -845,16 +798,11 @@ impl Answer {
         )
     }
 
-    /// The top alternatives of some output tokens, as a request asking for
-    /// `top_logprobs` reads them: at most `k` entries per position, the
-    /// sampled token first with its own logprob, then the answer's other
-    /// distinct tokens in output order from the token's first occurrence in
-    /// the answer on (wrapping), each half a nat less likely than the one
-    /// before; a token the answer repeats reads the same alternatives at each
-    /// of its positions. The alternatives are the answer's own
-    /// tokens, so they decode under the request's tokenizer; an answer with
-    /// fewer distinct tokens than `k` reports fewer. Empty when `k` is 0 or
-    /// the logprobs do not align with the tokens.
+    /// The top alternatives of some output tokens, as a request asking for `top_logprobs` reads
+    /// them: at most `k` entries per position, the sampled token first with its own logprob, then
+    /// the others in the order of `TopTable`. The alternatives are the answer's own tokens, so
+    /// they decode under the request's tokenizer; an answer with fewer distinct tokens than `k`
+    /// reports fewer. Empty when `k` is 0 or the logprobs do not align with the tokens.
     pub fn top_logprobs(&self, ids: &[u32], logprobs: &[f32], k: usize) -> Vec<TopAlternatives> {
         self.top_logprobs_in(&mut TopTable::new(k), ids, logprobs)
     }
@@ -1187,7 +1135,6 @@ impl Asked {
             "logprobs": self.logprobs,
             "score_ids": self.score_ids,
         });
-        // A call without a trace context leaves the entry out.
         if let Some(traceparent) = &self.traceparent {
             asked["traceparent"] = json!(traceparent);
         }
@@ -1197,19 +1144,15 @@ impl Asked {
 
 #[derive(Default)]
 struct Store {
-    /// Answers by key, from `--script` lines and keyed enqueues, with how
-    /// many of a key were served so far. Under a prompt's key: one answer,
-    /// the last one stated. Under a recorded line's key ([`asked_key`]): the
-    /// lines in file order, served in turn and from the first again (a
-    /// recorded request sent many times).
+    /// Answers by key, with how many of a key were served so far: one answer (the last stated)
+    /// under a prompt's key, the lines in file order under a recorded line's key ([`asked_key`]).
     keyed: HashMap<String, (Vec<Answer>, usize)>,
     /// The prompts' keys of the recorded lines in `keyed` ([`asked_prompt`]),
     /// which a miss asks ([`Store::holds_prompt`]). No key leaves `keyed`,
     /// so none leaves this set.
     recorded_prompts: HashSet<String>,
-    /// Whether a recording was ever loaded: a recorded line, or a record
-    /// file with no line beside its recorder's info file. A gRPC worker
-    /// fails a request that finds nothing from then on ([`not_recorded`]).
+    /// Whether a recording was ever loaded (a recorded line, or a record file with no line beside
+    /// its info file): a gRPC worker then fails a request that finds nothing ([`not_recorded`]).
     recorded: bool,
     /// Answers in order, per worker name; [`ALL`] is the shared queue.
     queues: HashMap<String, VecDeque<Answer>>,
@@ -1259,10 +1202,9 @@ impl Store {
             })?;
             answers.push((key, scripted.answer));
         }
-        // A recorder's info file stands beside a record file: one that holds
-        // a recorded line, or none at all (a session of info calls alone, or
-        // of no call). A file of hand-written answers is read alone, whatever
-        // stands beside it.
+        // A recorder's info file stands beside a record file that holds a recorded line, or none at
+        // all (a session of info calls alone, or of no call). A file of hand-written answers is
+        // read alone, whatever stands beside it.
         if answers.is_empty() || answers.iter().any(|(key, _)| names_an_ask(key)) {
             if let Some(info) = info_beside(path)? {
                 for (call, answer) in info {
@@ -1335,18 +1277,13 @@ impl Store {
         })
     }
 
-    /// The answers for the `n` choices of `worker`'s next request whose
-    /// prompt has `key`, asks `ask` beyond it (`None`: a wire that does not
-    /// say) and reads `prompt_text` (`None`: unread, no answer filed under a
-    /// text is looked at), taken under this one lock: the worker's queue,
-    /// then the shared one, then the answer filed under a text the prompt
-    /// holds (served once) or the keyed answers for the rest (the one under
-    /// the prompt's key, else the recorded ones under the prompt and the
-    /// ask, in turn). `None` when nothing is scripted for the first choice
-    /// (the request takes the worker's other mode, whatever `n`); an `Err`
-    /// when `n` is above [`CHOICES_LIMIT`], or naming the counts when the
-    /// queues hold some of the choices but not all and nothing fills the
-    /// rest, with the queues as they were.
+    /// The answers for the `n` choices of `worker`'s next request whose prompt has `key`, asks
+    /// `ask` beyond it (`None`: a wire that does not say) and reads `prompt_text` (`None`: unread,
+    /// no answer filed under a text is looked at), taken under this one lock in the order of the
+    /// module header: one queued answer per choice, then the one answer filed under a text the
+    /// prompt holds fills every remaining choice, else the keyed answers do (the one under the
+    /// prompt's key, else the recorded ones under the prompt and the ask, in turn). `None` and
+    /// `Err` as for [`take_per_choice`] (an `Err` leaves the queues as they were).
     fn take_n(
         &mut self,
         worker: &str,
@@ -1642,9 +1579,8 @@ pub(crate) fn knows(worker: &str) -> bool {
     store().knows(worker)
 }
 
-/// The workers that started in this process, by name, sorted: every listener
-/// on every wire, canned or realistic. The admin fleet list walks them and
-/// joins the engines a realistic worker spawned.
+/// The workers that started in this process, by name, sorted: every listener on every wire,
+/// canned or realistic.
 pub fn registered() -> Vec<String> {
     let mut names: Vec<String> = store().workers.iter().cloned().collect();
     names.sort();
@@ -1767,14 +1703,11 @@ fn output_table_of(tokenizer: &dyn Tokenizer) -> (OutputTable, bool) {
     (table, any_decodes.get())
 }
 
-/// The prompt's text for the answers filed under one: the rendered text the
-/// request carries beside its ids (`rendered`, what the gateway sends on the
-/// gRPC wire), else the ids decoded with the worker's tokenizer. Read only
-/// while such answers are filed for the worker (a decode per request for
-/// nothing otherwise). A prompt that cannot be read then (no tokenizer to
-/// load, ids it refuses) is an `Err` the wire fails the request with, the
-/// filed answers left where they are, so a test learns the reason instead of
-/// reading a canned answer.
+/// The prompt's text for the answers filed under one: the rendered text the request carries
+/// beside its ids (`rendered`, what the gateway sends on the gRPC wire), else the ids decoded
+/// with the worker's tokenizer. Read only while such answers are filed for the worker. A prompt
+/// that cannot be read then (no tokenizer to load, ids it refuses) is an `Err` the wire fails the
+/// request with, the filed answers left where they are, so a test learns the reason.
 fn prompt_text_when_marked(
     cfg: &Config,
     worker: &str,
@@ -1838,23 +1771,18 @@ fn encode_for_wire(cfg: &Config, worker: &str, mut answer: Answer) -> Result<Ans
         })
 }
 
-/// The most choices one request takes scripted answers for: a bound on what
-/// a request's `n` makes the worker hold (a keyed answer is cloned once per
-/// choice), reported like a short script; a request nothing is scripted for
-/// is not bound by it.
+/// The most choices one request takes scripted answers for, bounding what `n` makes the worker
+/// hold (a keyed answer is cloned once per choice); a request nothing is scripted for is exempt.
 pub const CHOICES_LIMIT: usize = 128;
 
-/// [`take`] for every choice of a request that samples `n` times and whose
-/// prompt reads `prompt_text` (the text wire's own; `None` leaves the answers
-/// filed under a text alone), under the store's one lock: one scripted
-/// answer per choice, in the order they were enqueued (the worker's queue,
-/// then the shared one), the answer filed under a text the prompt holds or
-/// keyed by the prompt for the rest. `None` when nothing is scripted for the
-/// first choice: the request takes the worker's other mode, as a request for
-/// one choice does, whatever `n`. An `Err` when `n` is above
-/// [`CHOICES_LIMIT`], or when the queues hold some of the choices but not
-/// all and nothing fills the rest, the queues left as they were either way:
-/// a test learns what it stated instead of reading a canned choice.
+/// [`take`] for every choice of a request that samples `n` times and whose prompt reads
+/// `prompt_text` (the text wire's own; `None` leaves the answers filed under a text alone), under
+/// the store's one lock: one queued answer per choice in the order of the module header, then the
+/// answer filed under a text the prompt holds or keyed by the prompt for the rest. `None` when
+/// nothing is scripted for the first choice: the request takes the worker's other mode, as a
+/// request for one choice does, whatever `n`. An `Err` when `n` is above [`CHOICES_LIMIT`], or
+/// when the queues hold some of the choices but not all and nothing fills the rest, the queues
+/// left as they were either way: a test learns what it stated instead of reading a canned choice.
 pub fn take_per_choice(
     worker: &str,
     prompt_ids: &[u32],
@@ -1940,9 +1868,7 @@ pub fn load(path: &Path) -> Result<usize, String> {
     store().load(path)
 }
 
-/// Load the configuration's `--script` file if it has one and it is not
-/// loaded yet (the workers call this as they start; the binary checks the
-/// file once before any of them does).
+/// Load the configuration's `--script` file if it has one and it is not loaded yet.
 pub fn ensure_loaded(cfg: &Config) -> Result<(), String> {
     match &cfg.replay.script {
         Some(path) => load(path).map(|_| ()),
@@ -1997,21 +1923,17 @@ pub fn clear(worker: &str) -> Option<Value> {
     Some(store.status(worker))
 }
 
-/// What the newest calls of the gRPC worker `worker` that took a scripted
-/// answer asked, the oldest first, eight at most: the request id
-/// (`request_id`), the prompt ids (`prompt_ids`), the choices as the request
-/// names them (`n`: 0 where it names none, and one answer serves it), the
-/// token limit (`max_new_tokens`), the stream flag (`stream`), the top
-/// logprobs (`logprobs`) and the ids to score (`score_ids`), both as the
-/// request names them, whatever the worker serves of them: a wire's -1 for
-/// every alternative reads -1, and ids are kept on a wire whose answer has
-/// no scores row; the trace context its metadata names (`traceparent`), left
-/// out where it names none. A call is kept as it takes its answers, beside
-/// its hits: the calls stand in the order of their takes, and one whose
-/// answer then cannot be encoded for the wire is kept all the same. A call
-/// that found no scripted answer is not kept. A clear leaves the kept calls;
-/// a start of the worker drops them. [`ALL`] reads none: a call is kept
-/// under its worker. `None` for a name no worker of the process has.
+/// What the newest calls of the gRPC worker `worker` that took a scripted answer asked, the oldest
+/// first, eight at most: the request id (`request_id`), the prompt ids (`prompt_ids`), the choices
+/// as the request names them (`n`: 0 where it names none, and one answer serves it), the token
+/// limit (`max_new_tokens`), the stream flag (`stream`), the top logprobs (`logprobs`) and the ids
+/// to score (`score_ids`), both as the request names them, whatever the worker serves of them (a
+/// wire's -1 for every alternative reads -1; ids are kept on a wire whose answer has no scores
+/// row), and the trace context its metadata names (`traceparent`, left out where it names none).
+/// A call is kept as it takes its answers, beside its hits, in the order of the takes, and also
+/// where its answer then cannot be encoded for the wire; a call that found none is not kept. A
+/// clear leaves the kept calls; a start of the worker drops them. [`ALL`] reads none. `None` for
+/// a name no worker of the process has.
 pub fn asked(worker: &str) -> Option<Vec<Value>> {
     let store = store();
     let kept = store.knows(worker).then(|| store.asked(worker));
@@ -2258,10 +2180,8 @@ mod tests {
         );
     }
 
-    /// A worker's port, bound again by a later worker of the same process,
-    /// names the same entry: the new worker starts it clean, so the counts
-    /// it reports are its own (two filed answers served and one miss read as
-    /// two hits and one miss, not the predecessor's hit on top).
+    /// A port bound again by a later worker of the process starts its entry clean: the counts it
+    /// reports are its own (two filed answers served and one miss read as two hits and one miss).
     #[test]
     fn a_name_bound_again_starts_with_nothing_of_its_predecessor() {
         let mut store = Store::default();
@@ -2492,9 +2412,8 @@ mod tests {
             .contains("needs key or input_ids"));
     }
 
-    /// Per-piece logprobs align with the ids of an encoded text only where
-    /// the pieces were tokens: more logprobs than the encode gives ids are
-    /// refused with both counts, as fewer are (the case below).
+    /// Per-piece logprobs align with encoded ids only where the pieces were tokens: more logprobs
+    /// than the encode gives ids are refused with both counts, as fewer are (the case below).
     #[test]
     fn more_logprobs_than_encoded_ids_are_refused() {
         use llm_tokenizer::{traits::Encoder, MockTokenizer};
@@ -2565,9 +2484,8 @@ mod tests {
 
     #[test]
     fn an_answer_scripted_with_ids_gets_its_sampled_logprobs_on_the_wire() {
-        // Through `take_ids`, the token wires' path: an answer that carries
-        // ids skips the encode, and its sampled logprobs are made up all the
-        // same, so a request that asks for logprobs is answered with them.
+        // Through `take_ids`, the token wires' path: an answer that carries ids skips the encode,
+        // and its sampled logprobs are made up all the same.
         let worker = "zmq:sampled-logprobs";
         register(worker);
         let scripted = parse(
@@ -2583,10 +2501,8 @@ mod tests {
         assert_eq!(answer.token_frames().len(), 2, "one logprob per frame");
     }
 
-    /// The table of a tokenizer keeps each id of the draw the tokenizer
-    /// decodes and gives every other one an id that decodes: an id outside
-    /// the vocabulary, a special token, and the end-of-sequence id whatever
-    /// its text.
+    /// The table of a tokenizer keeps each id of the draw it decodes; every other id (outside the
+    /// vocabulary, a special token, the end-of-sequence id whatever its text) gets a decoding one.
     #[test]
     fn the_output_table_holds_the_ids_the_tokenizer_decodes() {
         use llm_tokenizer::MockTokenizer;
@@ -2618,9 +2534,8 @@ mod tests {
         assert_ne!(table[2_500 - 100], 2_500, "a part of a character");
     }
 
-    /// A worker whose `--tokenizer` names local files takes the table of
-    /// that tokenizer for its engine; one whose tokenizer is no local file
-    /// takes none, and its engine sends the ids it draws.
+    /// A worker whose `--tokenizer` names local files takes that tokenizer's table for its engine;
+    /// one whose tokenizer is no local file takes none, and its engine sends the ids it draws.
     #[test]
     fn a_workers_engine_takes_the_table_of_its_local_tokenizer() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -2678,10 +2593,9 @@ mod tests {
         std::fs::write(Path::new(dir).join("tokenizer.json"), json).expect("tokenizer.json");
     }
 
-    /// Local tokenizer files that give the synthetic output no table owe a
-    /// warning: files that do not load, and a tokenizer that decodes no id
-    /// of the draw. Files that give a table owe none, and neither does a
-    /// path that is no local file, which is expected to give no table.
+    /// Local tokenizer files that give no table owe a warning: files that do not load, a tokenizer
+    /// that decodes no id of the draw. Files that give one, and a path that is no local file (which
+    /// is expected to give none), owe none.
     #[test]
     fn local_tokenizer_files_that_give_no_table_owe_a_warning() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -2757,9 +2671,8 @@ mod tests {
         );
     }
 
-    /// Alternatives need one logprob a position: a list of logprobs of
-    /// another length than the ids, or than the pieces, gives none, and so
-    /// does a `k` of 0.
+    /// Alternatives need one logprob a position: logprobs of another length than the ids or the
+    /// pieces give none, and so does a `k` of 0.
     #[test]
     fn alternatives_need_one_logprob_a_position() {
         let answer = parse(r#"{"output_ids": [4, 5], "output_text": "hello world"}"#)
@@ -2802,9 +2715,8 @@ mod tests {
         }
     }
 
-    /// A table asked for one position walks the pool on its own, as a reader
-    /// of a few positions did: the first of 8,000 distinct entries takes a
-    /// handful of compares and no hash.
+    /// A table asked for one position walks the pool on its own: the first of 8,000 distinct
+    /// entries takes a handful of compares and no hash.
     #[test]
     fn a_table_asked_for_one_position_hashes_nothing() {
         let pool = (0..8_000).map(Counted).collect::<Vec<_>>();
@@ -2815,9 +2727,8 @@ mod tests {
         assert_eq!(HASHES.with(Cell::get), 0);
     }
 
-    /// Reading the alternatives of every position of an answer through one
-    /// table compares entries in step with the answer's length: eight times
-    /// the answer is not sixty-four times the compares, whether its entries
+    /// Reading every position of an answer through one table compares entries in step with its
+    /// length: eight times the answer is not sixty-four times the compares, whether its entries
     /// are all distinct or one entry fills it.
     #[test]
     fn alternatives_of_a_whole_answer_grow_with_its_length() {
@@ -2850,10 +2761,9 @@ mod tests {
         }
     }
 
-    /// A table walks the pool from an entry's first place on, wrapping, the
-    /// entry itself first, up to `k`, and reads the same at every ask; an
-    /// entry the pool does not hold walks it from its start, and a pool of
-    /// fewer distinct entries than `k` gives what it holds.
+    /// A table walks the pool from an entry's first place on, wrapping, the entry first, up to `k`,
+    /// the same at every ask; an absent entry walks from the pool's start; a pool of fewer distinct
+    /// entries than `k` gives what it holds.
     #[test]
     fn a_table_walks_the_pool_from_an_entrys_first_place() {
         let pool = [3, 1, 3, 2, 1, 4];
@@ -3036,7 +2946,7 @@ mod tests {
         .concat();
         std::fs::write(dir.path().join("record.info.jsonl"), info).expect("write");
         let mut store = Store::default();
-        // The record loads all the same: a start with it runs as before.
+        // The record loads all the same.
         assert_eq!(store.load(&record).expect("loads"), 0);
         let fetch = |call: &str| store.info.get(call).expect("the answer is kept").fetch();
         assert_eq!(
@@ -3045,8 +2955,7 @@ mod tests {
                 .as_ref(),
             [0x04, 0x0a, 0x02, 0x61, 0x62]
         );
-        // The fetch that does not decode ends as it did when every fetch
-        // read its chunks to learn it.
+        // The fetch that does not decode ends with an internal status.
         let status = fetch("/b.Service/GetTokenizer").expect_err("a record cut short");
         assert_eq!(status.code(), tonic::Code::Internal);
         assert!(
@@ -3167,9 +3076,8 @@ mod tests {
         }
     }
 
-    /// Cuts whose sum wraps around to the output's own count are refused at
-    /// the load, and an answer built with such cuts streams even frames: no
-    /// frame is sliced by them.
+    /// Cuts whose sum wraps around to the output's own count are refused at the load, and an answer
+    /// built with such cuts streams even frames: no frame is sliced by them.
     #[test]
     fn cuts_that_add_up_past_any_count_are_refused() {
         let wrapped = format!(
@@ -3414,9 +3322,8 @@ mod tests {
         assert!(!miss(&store, 70));
     }
 
-    /// A worker keeps its newest eight calls that took a scripted answer,
-    /// the oldest first: of nine the first leaves; a clear leaves them and a
-    /// start drops them.
+    /// A worker keeps its newest eight calls that took a scripted answer, oldest first: of nine the
+    /// first leaves; a clear leaves them and a start drops them.
     #[test]
     fn a_worker_keeps_its_newest_scripted_calls() {
         let mut store = Store::default();

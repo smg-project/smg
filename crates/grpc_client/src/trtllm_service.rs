@@ -671,6 +671,7 @@ mod tests {
             dp_rank_count: 2,
             loads: vec![
                 proto::SchedulerLoad {
+                    is_placeholder: false,
                     dp_rank: 0,
                     num_running_reqs: 3,
                     num_waiting_reqs: 1,
@@ -690,8 +691,10 @@ mod tests {
                     ..Default::default()
                 },
             ],
+            dp_rank_count_verified: true,
         };
         let loads = openai_protocol::worker::WorkerLoadResponse::from(response);
+        assert!(!loads.dp_rank_count_unverified);
         assert_eq!(
             (
                 loads.dp_rank_count,

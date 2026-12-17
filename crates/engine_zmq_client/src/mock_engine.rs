@@ -23,6 +23,7 @@ use crate::{
     codec::{decode_msgpack, dtype::ModelDtype, encode_msgpack, OpaqueValue},
     protocol::{
         handshake::{EngineCoreReadyResponse, HandshakeInitMessage, ReadyMessage},
+        sglang::request::{ENCODER_DISPATCH_ERROR_REQ_TAG, ENCODER_DISPATCH_ERROR_WIRE_FIELDS},
         vllm::{
             output::{EngineCoreOutputs, UtilityCallOutput, UtilityOutput},
             request::{EngineCoreRequest, EngineCoreRequestType, UtilityCall},
@@ -109,6 +110,23 @@ pub fn default_ready_response() -> EngineCoreReadyResponse {
         video_token_id: None,
         vision_patch_size: None,
         vision_downsample_ratio: None,
+    }
+}
+
+/// [`default_ready_response`] as an SGLang plugin reports it: with its release
+/// and the encode dispatch's failure notice among its declared structs.
+pub fn sglang_ready_response() -> EngineCoreReadyResponse {
+    EngineCoreReadyResponse {
+        vllm_version: "sglang-0.5.21".to_string(),
+        // The plugin of 0.5.20 and later declares the encode dispatch's
+        // failure notice; the scheduler is then sent media to encode.
+        positional_layouts: std::collections::BTreeMap::from([(
+            ENCODER_DISPATCH_ERROR_REQ_TAG.to_string(),
+            ENCODER_DISPATCH_ERROR_WIRE_FIELDS
+                .map(str::to_string)
+                .to_vec(),
+        )]),
+        ..default_ready_response()
     }
 }
 

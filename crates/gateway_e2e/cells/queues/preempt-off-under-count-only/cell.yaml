@@ -1,0 +1,61 @@
+shows: A queue that may put others out puts nobody out under count-only, so every request is served at once and the counters read would-hold.
+
+workers:
+  # One decode pass every 250 ms: a request of 24 output tokens runs 6 seconds.
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
+
+script:
+  # Until the load limit counts the worker: see the README (#11676).
+  - send:
+      as: prime
+      headers: { x-smg-priority: bulk }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers
+        labels: { admission: gate }
+        is: 1
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0
+  # The default band: it runs 6 seconds and fills the load limit. Put out,
+  # it would end with a 503, and an open request that ends so fails the cell.
+  - send:
+      as: ahead
+      open: true
+      body: { model: mock-model, max_tokens: 24, messages: [{ role: user, content: hello }] }
+  - until:
+      report_read: { worker: a, running: 1 }
+  # The interactive class is band 100, in the top queue.
+  - send:
+      as: high
+      headers: { x-smg-priority: interactive }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  # `ahead` ends with nothing left open.
+  - until:
+      report_read: { worker: a, running: 0 }
+      within_ms: 10000
+
+expect:
+  - answers:
+      of: prime
+      status: 200
+  # Not held behind the 6 seconds of `ahead`: answered in its own pass.
+  - answers:
+      of: high
+      status: 200
+      worker: { a: 1 }
+      took_ms: { max: 3000 }
+  - received: { a: 3 }
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "100", result: would-hold }
+      is: 1
+  # Read whole, so under enforce `ahead` would be put out.
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: buffered, reason: policy_needs_text }
+      is: 3

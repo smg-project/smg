@@ -3422,8 +3422,10 @@ mod tests {
         }
     }
 
-    /// The Chat Completions extractor applies the Flash budget to model names
-    /// and registered aliases, preserving both wire fields and their precedence.
+    /// The Chat Completions extractor leaves a Flash budget past z.ai's hosted
+    /// maximum (131,072) to the backend, under a model name and a registered
+    /// alias alike, preserving both wire fields and their precedence. The shared
+    /// lower bound still applies to each field.
     #[tokio::test]
     async fn glm53_flash_chat_output_budget() {
         use serde_json::json;
@@ -3473,11 +3475,12 @@ mod tests {
 
             for fields in [
                 json!({"max_tokens": 1}),
-                json!({"max_tokens": 131_072}),
+                json!({"max_tokens": 131_073}),
+                json!({"max_tokens": 262_144}),
                 json!({"max_completion_tokens": 1}),
-                json!({"max_completion_tokens": 131_072}),
-                json!({"max_tokens": 131_072, "max_completion_tokens": 1}),
-                json!({"max_tokens": 1, "max_completion_tokens": 131_072}),
+                json!({"max_completion_tokens": 1_048_576}),
+                json!({"max_tokens": 262_144, "max_completion_tokens": 1}),
+                json!({"max_tokens": 1, "max_completion_tokens": 262_144}),
             ] {
                 let mut input = body.clone();
                 input
@@ -3500,22 +3503,20 @@ mod tests {
                 );
             }
 
-            for (value, code) in [
-                (0, "integer_below_min_value"),
-                (131_073, "max_tokens_out_of_range"),
+            for (field, other) in [
+                ("max_tokens", "max_completion_tokens"),
+                ("max_completion_tokens", "max_tokens"),
             ] {
-                for (field, other) in [
-                    ("max_tokens", "max_completion_tokens"),
-                    ("max_completion_tokens", "max_tokens"),
-                ] {
-                    for other_value in [Value::Null, json!(1)] {
-                        body[field] = json!(value);
-                        body[other] = other_value;
-                        let (status, error) = chat_request(&body.to_string()).await.unwrap_err();
-                        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-                        assert_eq!(error["error"]["code"], code, "{body}: {error}");
-                        assert_eq!(error["error"]["param"], field, "{body}: {error}");
-                    }
+                for other_value in [Value::Null, json!(1)] {
+                    body[field] = json!(0);
+                    body[other] = other_value;
+                    let (status, error) = chat_request(&body.to_string()).await.unwrap_err();
+                    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+                    assert_eq!(
+                        error["error"]["code"], "integer_below_min_value",
+                        "{body}: {error}"
+                    );
+                    assert_eq!(error["error"]["param"], field, "{body}: {error}");
                 }
             }
         }

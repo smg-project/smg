@@ -1,25 +1,13 @@
-//! The Kubernetes backend of the elector, behind the `kubernetes` feature:
-//! one `Lease` object of `coordination.k8s.io/v1` holds the record, and the
-//! compare-and-swap is the object's resource version.
+//! One `coordination.k8s.io/v1` Lease per election. The server checks the resource version
+//! on replacement. Acquiring an existing Lease requires the version observed because a
+//! reset can restore an identical record. Renewals and releases may retry after metadata
+//! changes if the record still matches.
 //!
-//! The `Lease` spec stores the holder in `holderIdentity`, the two wall
-//! timestamps in `acquireTime` and `renewTime` (a `MicroTime`, exact to the
-//! microsecond), and the duration in `leaseDurationSeconds`. A release
-//! clears `holderIdentity` and records the acquisition in an annotation.
-//! The term lives in [`TERM_ANNOTATION`]. After the first acquisition,
-//! each new `acquireTime` on a held record increments `leaseTransitions`,
-//! even for the same holder. Renewals and releases keep the count.
-//! The spec stores whole seconds. The first write rejects a fractional
-//! election duration and a release rounds its remaining wait up.
-//!
-//! A write replaces the object under the resource version of the object
-//! read last; the server refuses a replace over a version that moved. An
-//! acquisition must use that version because a reset can restore the same
-//! record. A holder can retry a renewal or release after a metadata edit.
-//!
-//! The trait is synchronous and the election thread is a plain thread: each
-//! round trip blocks that thread on the runtime handle the backend was
-//! given. A shard thread never waits on it.
+//! The spec stores wall times to the microsecond. After the first acquisition, a new
+//! `acquireTime` on a held record increments `leaseTransitions` even for the same holder.
+//! Renewals and releases keep the count. A release clears `holderIdentity` and records
+//! the acquisition in an annotation. The first write of a held record rejects a lease
+//! duration that is not a whole number of seconds.
 
 use std::{borrow::Cow, collections::BTreeMap, fmt, io};
 
@@ -37,34 +25,24 @@ use super::{ConditionalWriteOutcome, ElectError, LeaseBackend, LeaseRecord};
 pub const TERM_ANNOTATION: &str = "smg.policy/term";
 const RELEASE_ANNOTATION: &str = "smg.policy/released-by";
 
-/// How many times a write follows an object whose metadata moved under an
-/// unchanged record before it gives up.
 const MOVES_UNDER_AN_UNCHANGED_RECORD: usize = 3;
 
 const CONFLICT: u16 = 409;
 const NOT_FOUND: u16 = 404;
 
-/// A lease record in a `Lease` object of `coordination.k8s.io/v1`.
-///
-/// The client is one the caller built inside its runtime and `handle` is
-/// that runtime's: every call of the trait blocks the calling thread on it,
-/// so the elector runs on a thread of its own, never on a runtime worker.
-/// The runtime is a multi-thread one: `Handle::block_on` drives no I/O of a
-/// current-thread runtime unless another thread runs it. The client's
-/// timeouts are the caller's `Config`; a read timeout at or under the renew
-/// deadline keeps a stalled round trip from outliving the fence, which
-/// closes by itself either way. The client's own retry of an answer that
-/// says try later is the caller's `Config` too, and the client library turns
-/// it on by default: a caller turns it off, or one call waits out the time
-/// the answer names.
+/// Run the elector on a dedicated thread, never a runtime worker. Lease I/O blocks it.
+/// Build the client inside the multi-thread runtime that owns the handle. On a
+/// current-thread runtime, `Handle::block_on` needs another thread to drive I/O.
+/// A read timeout at or below the renew deadline bounds stalled reads. The fence expires
+/// independently. Disable the default retry in the client's `Config` or a try-later
+/// response can delay a call for the interval the server specifies.
 pub struct KubernetesLease {
     api: Api<Lease>,
     namespace: String,
     name: String,
     handle: Handle,
-    /// The object as the server returned it last, by a read or by this
-    /// backend's own write: the resource version the next write is
-    /// conditional on, and the metadata that write keeps.
+    /// The last read or write response supplies the next write's
+    /// resource version and metadata.
     seen: Option<Lease>,
 }
 
@@ -78,8 +56,6 @@ impl fmt::Debug for KubernetesLease {
 }
 
 impl KubernetesLease {
-    /// The `Lease` named `name` in `namespace`, through `client`, with the
-    /// runtime `handle` the election thread blocks on.
     pub fn new(client: Client, namespace: &str, name: &str, handle: Handle) -> Self {
         Self {
             api: Api::namespaced(client, namespace),
@@ -90,12 +66,10 @@ impl KubernetesLease {
         }
     }
 
-    /// The object's namespace.
     pub fn namespace(&self) -> &str {
         &self.namespace
     }
 
-    /// The object's name.
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -144,14 +118,12 @@ impl KubernetesLease {
                 self.seen = Some(stored);
                 Ok(ConditionalWriteOutcome::Done)
             }
-            // Another candidate created the object first.
             Err(err) if status_code(&err) == Some(CONFLICT) => Ok(ConditionalWriteOutcome::Moved),
             Err(err) => Err(self.io(err)),
         }
     }
 
-    /// Replace `seen` by `record` under its resource version; `None` when
-    /// the object moved (its version, or the object itself) since `seen`.
+    /// `None` means the object changed version or disappeared since `seen`.
     fn replace(&self, seen: &Lease, record: &LeaseRecord) -> Result<Option<Lease>, ElectError> {
         let mut object = seen.clone();
         self.annotate(&mut object.metadata, record)?;
@@ -281,8 +253,7 @@ fn release_seconds(duration_ms: u64) -> u64 {
     duration_ms.div_ceil(1_000)
 }
 
-/// The spec for `record`, over `base` for the fields the record has no say
-/// in (a preferred holder, a strategy).
+/// Preserve unrelated spec fields such as the preferred holder and strategy.
 fn spec_of(record: &LeaseRecord, base: LeaseSpec) -> Result<LeaseSpec, ElectError> {
     // A release rounds up to cover the wait still owed. A holder's duration is a setting.
     let whole = if record.is_released() {
@@ -319,7 +290,6 @@ fn micros_of(time: Option<&MicroTime>) -> Result<u64, String> {
     }
 }
 
-/// The `MicroTime` of microseconds since the Unix epoch; none for `0`.
 fn micro_time(micros: u64) -> Result<Option<MicroTime>, &'static str> {
     if micros == 0 {
         return Ok(None);

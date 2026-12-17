@@ -1,22 +1,16 @@
-//! Regular gRPC latency starts at dispatch, including a worker that holds
-//! response headers until its first chunk: every streaming route and the
-//! collected ones, the batched completion stream, a
-//! dispatch that answers on its retry, and the client that leaves after the
-//! first chunk (which records nothing). Each case captures metrics on a
-//! current-thread runtime, as the PD TTFT regressions do.
+//! Regular gRPC generation and time to first token (TTFT) start at the answering dispatch,
+//! including time spent waiting for response headers. A batch uses its earliest dispatch.
+//! A streamed batch has one TTFT and uses all its tokens for TPOT.
 //!
-//! The request's wait ahead of that dispatch
-//! (`smg_router_dispatch_wait_seconds`) is recorded once per answer, under
-//! the labels of its other records, counted from the entry stamp the
-//! request's handler runs under, so a failed attempt is inside it: with a
-//! streamed route's time to first token, and alone for a collected answer,
-//! which has no first token. The body is read outside the stamp, as the
-//! connection reads it.
+//! An entry stamp covers the handler. The connection reads the body outside it. With a stamp,
+//! each completed answer records one wait from entry to dispatch, including failed attempts.
+//! Labels match TTFT for streams or generation for collected answers, which have no TTFT or TPOT.
+//! A chat client leaving after the first chunk skips all four records even with a stamp.
 //!
-//! A Responses tool loop dispatches one chat generation per turn (the
-//! streamed loop from a task of its own). Every turn records a wait, a
-//! streamed turn with its TTFT: the first from the request's entry stamp, a
-//! later one from where that turn starts.
+//! Responses uses chat labels. Each tool-loop turn is a chat generation with its own wait, even
+//! when the streamed loop runs in a separate task. The first wait starts at request entry.
+//! Later waits start with their turn, excluding the previous generation and tool call.
+//! `render_after` captures the metrics on a current-thread runtime.
 
 use std::{
     sync::{
@@ -59,41 +53,27 @@ use smg_worker::identity::basic::{RuntimeType, Worker, WorkerType};
 use tonic::{Request, Response, Status};
 
 const MODEL: &str = "regular-dispatch-ttft-test-model";
-/// A model id the one transcription family recognises: a transcription is a
-/// chat-shaped generation to the engine.
+/// This model selects the transcription family that sends a chat-shaped generation to the engine.
 const ASR_MODEL: &str = "qwen3-asr-dispatch-ttft-test-model";
-/// An alias a case's workers give `ASR_MODEL`.
 const ASR_ALIAS: &str = "dispatch-ttft-test-transcription-alias";
-/// The audio of every transcription request here.
 const CLIP: &[u8] = b"not real audio";
-/// The ids the transcription case's engine answers, words of its tokenizer.
 const TRANSCRIPT_IDS: [u32; 3] = [100, 101, 102];
-/// An id the transcription case's tokenizer decodes to a blank.
 const BLANK_ID: u32 = 103;
 const OUTPUT_TOKENS: u32 = 3;
 const HELD_HEADERS_DELAY: Duration = Duration::from_millis(300);
 const POST_FIRST_DELAY: Duration = Duration::from_millis(600);
-/// The most a first token may carry over the hold on a loaded machine: the
-/// first chunk arrives with the headers, so the in-stream delay
-/// (`POST_FIRST_DELAY`, longer than this slack) is never part of it. The
-/// worst first-token stall measured under a heavy parallel build load was
-/// 283 ms; at a moderate load the stalls stay under 100 ms.
+/// Allow scheduling stalls under load while keeping the delay after the first chunk outside TTFT.
 const FIRST_TOKEN_SLACK: Duration = Duration::from_millis(500);
 const _: () = assert!(FIRST_TOKEN_SLACK.as_millis() < POST_FIRST_DELAY.as_millis());
-/// What a worker that fails its attempt spends before failing it: longer
-/// than the slack, so the retry case tells a TTFT anchored at the answering
-/// attempt from one anchored at the request's entry.
+/// Exceed the slack so a TTFT measured from entry would include a detectable failed attempt.
 const FAILED_ATTEMPT_DELAY: Duration = Duration::from_millis(700);
 const _: () = assert!(FIRST_TOKEN_SLACK.as_millis() < FAILED_ATTEMPT_DELAY.as_millis());
-/// How long before its handler runs a stamped request entered at the edge:
-/// the dispatch wait must reach it, so a wait counted from anywhere at or
-/// after the dispatch fails its lower bound.
+/// Backdate entry so a wait measured from dispatch would miss the lower bound.
 const ENTRY_LEAD: Duration = Duration::from_millis(100);
 const DISPATCH_WAIT: &str = "smg_router_dispatch_wait_seconds";
 
-/// The engine of these cases: the RPC await absorbs the hold, with the first
-/// chunk already buffered when it returns, like a Python servicer holding
-/// headers; the rest of the answer follows after `POST_FIRST_DELAY`.
+/// As with a Python servicer holding headers, the RPC returns with the first chunk buffered.
+/// The rest of the answer follows after `POST_FIRST_DELAY`.
 fn held_headers_engine(output_ids: Option<Vec<u32>>) -> HeldHeadersEngine {
     HeldHeadersEngine {
         hold: HELD_HEADERS_DELAY,
@@ -104,7 +84,6 @@ fn held_headers_engine(output_ids: Option<Vec<u32>>) -> HeldHeadersEngine {
     }
 }
 
-/// A regular gRPC router over the workers of `ports`, all serving `model`.
 async fn router_over(
     ports: &[u16],
     model: &str,
@@ -131,17 +110,14 @@ async fn regular_router() -> Box<dyn RouterTrait> {
     router_over(&[port], MODEL, None).await
 }
 
-/// A regular router serving `ASR_MODEL` over one held-headers engine.
 async fn transcription_router() -> Box<dyn RouterTrait> {
     let engine = held_headers_engine(Some(TRANSCRIPT_IDS.to_vec()));
     let port = serve_engine(engine.into_server()).await;
     transcription_router_over(&[port], None).await
 }
 
-/// The test context of a regular router under `config` that serves
-/// `ASR_MODEL`. Its mock tokenizer renders media as template text, so the
-/// audio turn needs no media processing, and it names the engines' ids, so
-/// the transcript is text.
+/// Rendering media as template text bypasses audio processing. The mock tokens give the
+/// transcript readable text.
 fn transcription_context(
     config: RouterConfigBuilder,
 ) -> impl std::future::Future<Output = Arc<AppContext>> {
@@ -159,7 +135,6 @@ fn transcription_context(
     grpc_test_context_with_tokenizer(config.build_unchecked(), ASR_MODEL, Arc::new(tokenizer))
 }
 
-/// A regular router serving `ASR_MODEL` over the engines of `ports`.
 async fn transcription_router_over(
     ports: &[u16],
     retries: Option<RetryConfig>,
@@ -201,8 +176,7 @@ impl Route {
         }
     }
 
-    /// The tokens the route's answer carries: every prompt of a batch answers
-    /// `OUTPUT_TOKENS`.
+    /// Each prompt in a batch contributes `OUTPUT_TOKENS`.
     fn output_tokens(self) -> u32 {
         match self {
             Self::BatchedCompletions => 2 * OUTPUT_TOKENS,
@@ -210,7 +184,6 @@ impl Route {
         }
     }
 
-    /// The model the route's request names and its router serves.
     fn model(self) -> &'static str {
         match self {
             Self::Transcriptions => ASR_MODEL,
@@ -218,7 +191,6 @@ impl Route {
         }
     }
 
-    /// The router of the route's case, over one held-headers engine.
     async fn router(self) -> Box<dyn RouterTrait> {
         match self {
             Self::Transcriptions => transcription_router().await,
@@ -240,7 +212,6 @@ fn chat_request(model: &str, streaming: bool) -> serde_json::Value {
     })
 }
 
-/// The answer of one transcription request for `model`, its body unread.
 async fn transcribe(router: &dyn RouterTrait, model: &str) -> axum::response::Response {
     let request = TranscriptionRequest {
         model: model.to_string(),
@@ -256,8 +227,6 @@ async fn transcribe(router: &dyn RouterTrait, model: &str) -> axum::response::Re
         .await
 }
 
-/// The answer of one request on `route`: what the route's handler returns,
-/// its body unread.
 #[expect(clippy::expect_used, reason = "test helper")]
 async fn route_request(
     router: &dyn RouterTrait,
@@ -315,16 +284,12 @@ async fn route_request(
     }
 }
 
-/// One request on `route`, read to its end: the status and the body are
-/// checked, and a generate answer's `e2e_latency` (its processor-entry clock)
-/// is returned for the comparison with the dispatch-anchored record.
 async fn request(router: &dyn RouterTrait, route: Route, streaming: bool) -> Option<f64> {
     request_entered(router, route, streaming, None).await
 }
 
-/// [`request`], its handler run under the entry stamp `entered` when there is
-/// one, as the edge runs every request; the body is read outside it either
-/// way, as the connection reads it.
+/// Generate returns `e2e_latency` from processor entry, so it excludes the header wait that
+/// Prometheus generation includes.
 #[expect(clippy::expect_used, reason = "test helper")]
 async fn request_entered(
     router: &dyn RouterTrait,
@@ -392,7 +357,6 @@ async fn request_entered(
     None
 }
 
-/// The regular router's `_sum` or `_count` sample of `family` on `endpoint`.
 fn sample(rendered: &str, family: &str, field: &str, endpoint: &str) -> Option<f64> {
     let endpoint = format!("endpoint=\"{endpoint}\"");
     metrics_capture::sample(
@@ -413,9 +377,6 @@ fn observation(rendered: &str, family: &str, endpoint: &str) -> f64 {
     sample(rendered, family, "sum", endpoint).expect("histogram sum")
 }
 
-/// The stream records of `endpoint`, read against the held-header floor:
-/// TTFT carries the hold and not the in-stream delay, generation shares its
-/// base, and TPOT is the mean gap over `tokens - 1` intervals.
 fn assert_stream_records(rendered: &str, endpoint: &str, generation: f64, tokens: u32) {
     let ttft = observation(rendered, "smg_router_ttft_seconds", endpoint);
     let tpot = observation(rendered, "smg_router_tpot_seconds", endpoint);
@@ -479,12 +440,10 @@ fn held_headers_are_included(route: Route, streaming: bool) {
     if streaming {
         assert_stream_records(&rendered, endpoint, generation, route.output_tokens());
     } else {
-        // A collected response shows no first token: no TTFT and no TPOT.
         assert!(ttft.is_none(), "{endpoint}: collected TTFT {ttft:?}");
         assert!(tpot.is_none(), "{endpoint}: collected TPOT {tpot:?}");
     }
-    // The request ran outside an entry stamp: its other records are made
-    // alone, the dispatch wait has no start to count from.
+    // Without an entry stamp there is no starting point for dispatch wait.
     assert!(
         sample(&rendered, DISPATCH_WAIT, "count", endpoint).is_none(),
         "{endpoint}: a dispatch wait outside an entry stamp:\n{rendered}"
@@ -531,34 +490,25 @@ fn collected_batched_completions_includes_the_held_header_delay() {
     held_headers_are_included(Route::BatchedCompletions, false);
 }
 
-/// A batched completion stream anchors at its prompts' dispatch too, its
-/// TPOT read over the batch's tokens.
 #[test]
 fn streaming_batched_completions_includes_the_held_header_delay() {
     held_headers_are_included(Route::BatchedCompletions, true);
 }
 
-/// A collected generate answer keeps its own `e2e_latency` on the
-/// processor-entry clock while its Prometheus generation includes the hold.
 #[test]
 fn collected_generate_includes_the_held_header_delay() {
     held_headers_are_included(Route::Generate, false);
 }
 
-/// A transcription decodes through the same processor: its generation record
-/// includes the hold.
 #[test]
 fn collected_transcription_includes_the_held_header_delay() {
     held_headers_are_included(Route::Transcriptions, false);
 }
 
-/// The entry stamp of a request that came in at the edge `ENTRY_LEAD` ago.
 fn entered_a_lead_ago() -> RequestStarted {
     RequestStarted::at(std::time::Instant::now() - ENTRY_LEAD)
 }
 
-/// The label set of `family`'s `_count` series whose labels hold every
-/// fragment of `labels`.
 fn count_labels<'a>(rendered: &'a str, family: &str, labels: &[&str]) -> Option<&'a str> {
     let prefix = format!("{family}_count{{");
     rendered
@@ -568,15 +518,11 @@ fn count_labels<'a>(rendered: &'a str, family: &str, labels: &[&str]) -> Option<
         .and_then(|rest| rest.split('}').next())
 }
 
-/// The dispatch wait of the one stamped stream whose series carry `labels`,
-/// in seconds: recorded once, as its TTFT is, and under the TTFT's labels.
 fn dispatch_wait_beside_the_ttft(rendered: &str, labels: &[&str]) -> f64 {
     dispatch_waits_beside_the_ttfts(rendered, labels, 1)
 }
 
-/// The dispatch waits of the `streams` stamped streams whose series carry
-/// `labels`, summed, in seconds: one per stream, as the TTFT has, and under
-/// the TTFT's labels.
+/// Returns the sum of the matching streams' dispatch waits in seconds.
 #[expect(clippy::expect_used, reason = "test helper")]
 fn dispatch_waits_beside_the_ttfts(rendered: &str, labels: &[&str], streams: u32) -> f64 {
     for family in [DISPATCH_WAIT, "smg_router_ttft_seconds"] {
@@ -594,16 +540,8 @@ fn dispatch_waits_beside_the_ttfts(rendered: &str, labels: &[&str], streams: u32
     metrics_capture::sample(rendered, DISPATCH_WAIT, "sum", labels).expect("histogram sum")
 }
 
-/// A request whose handler runs under an entry stamp taken `ENTRY_LEAD` ago.
-/// A streamed answer records its dispatch wait once, with its TTFT and under
-/// its labels: the wait reaches the stamp's lead, and the two add up to the
-/// time to first token from the request's entry, the worker's hold included.
-/// A collected answer records its wait once too, under its generation
-/// record's labels and with no first token: the wait reaches the stamp's lead
-/// and ends where the generation clock starts, so the two add up to no more
-/// than the request's own time since its entry. A wait read after the
-/// worker's hold, or where the answer is built, counts that time twice and
-/// passes it.
+/// For streams, wait plus TTFT covers entry through the first token. For collected answers,
+/// ending the wait after the header hold would count it twice in wait plus generation.
 #[expect(
     clippy::print_stderr,
     reason = "report the measured intervals alongside the regression result"
@@ -691,8 +629,6 @@ fn streaming_completions_records_its_dispatch_wait_with_its_ttft() {
     under_an_entry_stamp(Route::Completions, true);
 }
 
-/// A batched completion stream has one TTFT, anchored at its earliest
-/// dispatch, and one dispatch wait ahead of it.
 #[test]
 fn streaming_batched_completions_records_one_dispatch_wait() {
     under_an_entry_stamp(Route::BatchedCompletions, true);
@@ -718,22 +654,18 @@ fn collected_completions_records_its_dispatch_wait_and_no_ttft() {
     under_an_entry_stamp(Route::Completions, false);
 }
 
-/// A collected batch has one wait, ahead of its earliest dispatch.
 #[test]
 fn collected_batched_completions_records_one_dispatch_wait() {
     under_an_entry_stamp(Route::BatchedCompletions, false);
 }
 
-/// A transcription decodes through the generate processor and records its
-/// wait under its own endpoint label.
+/// Transcription uses the generate processor but has its own endpoint label.
 #[test]
 fn collected_transcription_records_its_dispatch_wait_and_no_ttft() {
     under_an_entry_stamp(Route::Transcriptions, false);
 }
 
-/// An engine whose first generate call, across every worker it serves, fails
-/// after `FAILED_ATTEMPT_DELAY`; every later call answers as the held-headers
-/// engine does.
+/// All workers share the counter so only the first generate call fails.
 #[derive(Clone)]
 struct FailsFirstEngine {
     calls: Arc<AtomicU32>,
@@ -754,11 +686,6 @@ impl VllmAnswers for FailsFirstEngine {
     }
 }
 
-/// A dispatch that answers on its retry anchors at the answering attempt:
-/// the TTFT carries the answering worker's hold and not the failed attempt's
-/// wait, which a clock started at the request's entry would include. That
-/// wait is in the request's dispatch wait, which runs from its entry stamp to
-/// the answering attempt's dispatch and is recorded once, not per attempt.
 #[test]
 fn a_retried_dispatch_anchors_at_the_answering_attempt() {
     let calls = Arc::new(AtomicU32::new(0));
@@ -809,9 +736,7 @@ fn a_retried_dispatch_anchors_at_the_answering_attempt() {
     );
 }
 
-/// A transcription whose first attempt fails with a retryable status answers
-/// from the other worker, as a chat does: the route hands the pipeline the
-/// retry settings it resolved.
+/// As in chat, the resolved retry settings let another worker answer after a retryable failure.
 #[tokio::test]
 async fn a_transcription_answers_on_its_retry() {
     let calls = Arc::new(AtomicU32::new(0));
@@ -828,7 +753,6 @@ async fn a_transcription_answers_on_its_retry() {
         ..Default::default()
     };
     let router = transcription_router_over(&[first, second], Some(retries)).await;
-    // A 200 with the transcript, or this fails on the first attempt's status.
     request_entered(router.as_ref(), Route::Transcriptions, false, None).await;
     assert_eq!(
         calls.load(Ordering::SeqCst),
@@ -837,8 +761,6 @@ async fn a_transcription_answers_on_its_retry() {
     );
 }
 
-/// An engine that counts its generate calls, across every worker it serves,
-/// and answers each as the held-headers engine does.
 #[derive(Clone)]
 struct CountedEngine {
     calls: Arc<AtomicU32>,
@@ -856,9 +778,7 @@ impl VllmAnswers for CountedEngine {
     }
 }
 
-/// A transcript of nothing but blanks is refused by the gateway itself, on a
-/// whole engine answer: the caller reads that 500 behind one dispatch, and no
-/// retry runs an engine again on the same audio for the same reading.
+/// The gateway rejects a complete but all-blank transcript without replaying the same audio.
 #[tokio::test]
 async fn a_blank_transcript_is_refused_behind_one_dispatch() {
     let calls = Arc::new(AtomicU32::new(0));
@@ -890,9 +810,7 @@ async fn a_blank_transcript_is_refused_behind_one_dispatch() {
     );
 }
 
-/// A transcription asked for by a model's alias retries under that model's
-/// own retry settings, as a chat does: the router's allow one attempt here
-/// and the model's two, and the second attempt answers.
+/// The alias must use the model's two attempts even though the router allows only one.
 #[tokio::test]
 async fn a_transcription_by_an_alias_retries_under_its_model_s_settings() {
     let calls = Arc::new(AtomicU32::new(0));
@@ -939,9 +857,7 @@ async fn a_transcription_by_an_alias_retries_under_its_model_s_settings() {
     );
 }
 
-/// A transcription whose audio is larger than `max_buffered_request_bytes`
-/// gets one attempt, as on the HTTP router: the caller reads the first
-/// attempt's failure, and no second dispatch runs.
+/// As on HTTP, audio above `max_buffered_request_bytes` cannot be retried.
 #[tokio::test]
 async fn a_transcription_above_the_buffer_bound_gets_one_attempt() {
     let calls = Arc::new(AtomicU32::new(0));
@@ -975,10 +891,7 @@ async fn a_transcription_above_the_buffer_bound_gets_one_attempt() {
     assert_eq!(calls.load(Ordering::SeqCst), 1, "one attempt and no retry");
 }
 
-/// A client that leaves after the first chunk records nothing: no TTFT,
-/// generation or TPOT sample for the route, and no dispatch wait though its
-/// handler ran under an entry stamp (the wait is recorded with the answer's
-/// other records, at the stream's end, and this stream makes none).
+/// The route records these timings together at stream end.
 #[test]
 fn a_client_leaving_after_the_first_chunk_records_no_stream_metrics() {
     let rendered = render_after(|| async {
@@ -997,8 +910,7 @@ fn a_client_leaving_after_the_first_chunk_records_no_stream_metrics() {
             .expect("a frame");
         assert!(first.is_data(), "the first frame carries the first chunk");
         drop(body);
-        // The stream learns of the departed client at its next send, after
-        // the engine's post-first delay; the records, if any, would follow.
+        // The next send detects the disconnect after the delay. Allow time for any records.
         tokio::time::sleep(POST_FIRST_DELAY * 3).await;
     });
     for family in [
@@ -1014,23 +926,14 @@ fn a_client_leaving_after_the_first_chunk_records_no_stream_metrics() {
     }
 }
 
-/// The tool-loop engine's first generation, as its tokenizer decodes it: a
-/// call of the MCP server's search tool. The generation after the tool's
-/// result decodes to `FINAL_ANSWER`.
 const TOOL_CALL: &str =
     "<tool_call>\n{\"name\":\"brave_web_search\",\"arguments\":{\"query\":\"test\"}}\n</tool_call>";
 const FINAL_ANSWER: &str = "Final answer after tools";
-/// The ids the tool-loop engine answers every generation with: the scripted
-/// tokenizer reads the generation's text off id 100, which arrives with the
-/// headers.
+/// The scripted tokenizer reads each generation's text from ID 100, sent with the headers.
 const TOOL_LOOP_IDS: [u32; 2] = [100, 101];
 
-/// A regular router over one held-headers engine whose tokenizer decodes a
-/// request's first generation to a call of the MCP server's search tool and
-/// the generation after one tool result to a plain answer, under the `qwen`
-/// tool-call parser: a Responses request with that server as its tool runs a
-/// loop of two turns, each a generation the engine holds and stretches as it
-/// does any other.
+/// With the MCP tool enabled, the first generation calls search and the next answers after one
+/// result. Both turns use the same header hold and delay after the first chunk.
 async fn tool_loop_router() -> Box<dyn RouterTrait> {
     let engine = held_headers_engine(Some(TOOL_LOOP_IDS.to_vec()));
     let port = serve_engine(engine.into_server()).await;
@@ -1048,10 +951,6 @@ async fn tool_loop_router() -> Box<dyn RouterTrait> {
     .await
 }
 
-/// One Responses request, read to its end: the body. Its handler runs under
-/// the entry stamp `entered`, and the body is read outside it, as the
-/// connection reads it. With `mcp_server` the request names the MCP server
-/// at that URL as its tool, which makes it a tool loop.
 #[expect(clippy::expect_used, reason = "test helper")]
 async fn responses_request(
     router: &dyn RouterTrait,
@@ -1087,7 +986,6 @@ async fn responses_request(
     body
 }
 
-/// One streamed Responses request, read to its end (see [`responses_request`]).
 async fn streamed_responses(
     router: &dyn RouterTrait,
     mcp_server: Option<&str>,
@@ -1098,9 +996,8 @@ async fn streamed_responses(
     body
 }
 
-/// One Responses tool loop of two turns against `mcp`, streamed or collected,
-/// read to its end: the first generation calls the server's tool once, the
-/// second answers.
+/// With entry backdated by `ENTRY_LEAD`, subtracting that lead from the sum of both waits gives
+/// an upper bound on the second wait. It must be shorter than the first generation.
 async fn tool_loop(
     router: &dyn RouterTrait,
     mcp: &MockMCPServer,
@@ -1124,13 +1021,6 @@ async fn tool_loop(
     );
 }
 
-/// A streamed Responses request whose tool loop runs two turns records a
-/// dispatch wait with each turn's TTFT, under the TTFT's labels, though the
-/// loop dispatches from a task of its own. The first turn's wait counts from
-/// the request's entry stamp. The second turn's counts from where that turn
-/// starts: counted from the request's entry it would hold the whole first
-/// generation and the tool call, and the two waits together stay under the
-/// first generation alone.
 #[expect(
     clippy::print_stderr,
     reason = "report the measured intervals alongside the regression result"
@@ -1143,8 +1033,6 @@ fn a_streamed_tool_loop_records_a_dispatch_wait_with_every_turn_s_ttft() {
         tool_loop(router.as_ref(), &mcp, true, entered_a_lead_ago()).await;
         mcp.stop().await;
     });
-    // A turn of the loop is a chat generation: it records under the chat
-    // route's labels.
     let labels = ["backend_type=\"regular\"", "endpoint=\"chat\""];
     let waits = dispatch_waits_beside_the_ttfts(&rendered, &labels, 2);
     let ttfts = metrics_capture::sample(&rendered, "smg_router_ttft_seconds", "sum", &labels)
@@ -1159,8 +1047,6 @@ fn a_streamed_tool_loop_records_a_dispatch_wait_with_every_turn_s_ttft() {
         waits >= lead,
         "the first turn's dispatch wait runs from the request's entry stamp ({ENTRY_LEAD:?} before the handler): {waits}"
     );
-    // The first turn's wait is the stamp's lead at least, so the rest of the
-    // sum bounds the second turn's from above.
     let second_turn_at_most = waits - lead;
     let first_generation = (HELD_HEADERS_DELAY + POST_FIRST_DELAY).as_secs_f64();
     assert!(
@@ -1169,10 +1055,6 @@ fn a_streamed_tool_loop_records_a_dispatch_wait_with_every_turn_s_ttft() {
     );
 }
 
-/// A chat stream, a streamed Responses answer and a turn of a streamed tool
-/// loop are all chat generations and record under the same labels. On a
-/// router that served one of each (the loop two turns), the dispatch wait
-/// has as many observations as the TTFT: four.
 #[test]
 fn chat_and_responses_streams_record_as_many_dispatch_waits_as_ttfts() {
     let rendered = render_after(|| async {
@@ -1193,12 +1075,6 @@ fn chat_and_responses_streams_record_as_many_dispatch_waits_as_ttfts() {
     dispatch_waits_beside_the_ttfts(&rendered, &labels, 4);
 }
 
-/// A collected Responses request whose tool loop runs two turns records a
-/// dispatch wait for each turn's generation, under the chat route's labels,
-/// and no first token. The first turn's wait counts from the request's entry
-/// stamp. The second turn's counts from where that turn starts: counted from
-/// the request's entry it would hold the whole first generation and the tool
-/// call, and the two waits together stay under the first generation alone.
 #[expect(
     clippy::print_stderr,
     reason = "report the measured intervals alongside the regression result"
@@ -1231,8 +1107,6 @@ fn a_collected_tool_loop_records_a_dispatch_wait_for_every_turn() {
         waits >= lead,
         "the first turn's dispatch wait runs from the request's entry stamp ({ENTRY_LEAD:?} before the handler): {waits}"
     );
-    // The first turn's wait is the stamp's lead at least, so the rest of the
-    // sum bounds the second turn's from above.
     let second_turn_at_most = waits - lead;
     let first_generation = (HELD_HEADERS_DELAY + POST_FIRST_DELAY).as_secs_f64();
     assert!(

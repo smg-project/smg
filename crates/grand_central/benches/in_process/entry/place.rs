@@ -1,32 +1,10 @@
-//! `--entry place`: a cell's requests asked through the one call a host
-//! makes for a request ([`InProcess::place`]), instead of the engine's
-//! entry.
+//! `--entry place` measures the host call `InProcess::place`. The engine reads its own load
+//! snapshot. Plain requests and pairs supply a token-tree entry even when the spec never
+//! reads it, so those runs include the cost of supplying an unused field. Conversations
+//! supply each turn's own entry.
 //!
-//! It is asked for a cell whose request is plain and carries no key, and
-//! for a cell that hands lists of its own ([`asked_with_lists`]): a
-//! pair's, or an encode request's whose request states no hard demand.
-//! It is asked for a cell whose single request states a hard demand too,
-//! where the request is plain but for the demand: the caller states the
-//! demand as the cell's request does ([`held`], [`one_held`]).
-//! For a plain cell the caller states the model, its list and a prompt of
-//! the size the plain request states, and says the dispatch and the end
-//! of the placement it is answered. It lends no load snapshot: the engine
-//! reads its own. The result line names the entry asked (`entry=`).
-//!
-//! `--entry place_keyed` asks the one call for a plain cell whose request
-//! carries a key ([`keyed`]): the request states the key under the header
-//! a sessions rule reads, and the engine derives it, as it does for a
-//! gateway's request.
-//!
-//! Every request of a plain cell states its prompt's entry in a token tree
-//! ([`Prompt::entry`]), as a host that lends one states it for each
-//! request, and so does a pair's. A cell whose document reads no tree
-//! never has it asked: its count is what the stated field costs unread. A
-//! cell whose callers hold conversations states each turn's own
-//! ([`turn`]).
-//!
-//! [`InProcess::place`]: smg_grand_central::engine::InProcess::place
-//! [`Prompt::entry`]: smg_grand_central::engine::Prompt::entry
+//! Placement returns workers without list positions. Plain and keyed turns report success
+//! with position 0. Conversation turns need a worker identifier to measure returns.
 
 use std::{
     borrow::Cow,
@@ -50,12 +28,10 @@ use super::{
     CALLER_WARM, MODEL, RING,
 };
 
-/// The prompt a request by the one call states: 1,024 token ids, the size
-/// the plain request states.
+/// Match the plain request's prompt length in tokens.
 pub(super) static PROMPT: [u32; 1_024] = [0; 1_024];
 
-/// The plain prompt's entry in a token tree: its token ids, under no cache
-/// partition. A pair's request by the one call states it too.
+/// Plain requests and pairs use the same unpartitioned token key.
 pub(super) struct Whole;
 
 impl PromptEntry for Whole {
@@ -64,15 +40,8 @@ impl PromptEntry for Whole {
     }
 }
 
-/// The entry of a keyed cell through the one call ([`keyed`]).
 pub(super) const KEYED: &str = "place_keyed";
 
-/// The entry `value` names: `decide_at`, the engine's entry, `place`,
-/// `place` with a rule ([`ruled::names`]), `place` with a prompt of text
-/// ([`worded::ENTRY`]), `place` by a host that lets a request's sides go
-/// on another thread ([`handed::ENTRY`]), `place` with a routing key
-/// ([`KEYED`]), or `place` by the answer its host holds, with none held
-/// ([`by_answer::ENTRY`]).
 pub(super) fn named(value: &str) -> String {
     let known = matches!(
         value,
@@ -88,19 +57,12 @@ pub(super) fn named(value: &str) -> String {
     value.to_owned()
 }
 
-/// Whether this run's requests go through the one call: what the result
-/// line's word says. A run another file measures asks the engine's entry.
 static ASKED: AtomicBool = AtomicBool::new(false);
 
-/// Whether this run's requests state a routing key through the one call
-/// ([`KEYED`]): what the result line's word says.
 static KEYED_ASKED: AtomicBool = AtomicBool::new(false);
 
-/// Whether `run` asks the one call of `host`'s cell. The call here states a
-/// model, a list and a prompt's size, and under [`KEYED`] a routing key: a
-/// cell whose request carries a key is asked through that entry and no
-/// other, and the run stops on a cell of the other kind. So it does under
-/// [`KEYED`] on a cell that made no sessions: the keys are theirs.
+/// Within the placement entries, keyed cells require `place_keyed` and vice versa.
+/// The cell's sessions supply the keys, so a keyed cell needs a sessions rule.
 pub(super) fn asked(run: &Run, host: &Host) -> bool {
     let states_key = run.entry == KEYED;
     let asks = matches!(
@@ -111,17 +73,13 @@ pub(super) fn asked(run: &Run, host: &Host) -> bool {
         return false;
     }
     let keyed = (host.request)(0).facts.session_key != Identity::NONE;
-    // A cell whose request is plain but for a hard demand is asked by the
-    // entry `place` alone, with no rule: its turn states the demand
-    // ([`one_held`]), and no other turn does.
+    // Only plain `place` without a route rule can carry this single request's hard demand.
     let held = held(host).is_some();
     assert!(
         !held || (run.entry == "place" && !ruled::stated(run)),
         "a cell whose request states a hard demand takes the entry `place`, with no rule"
     );
-    // Nor does its turn take a ticket, a wait or a tenant, and no limit
-    // refuses it: a run that asks for one of those turns is refused here,
-    // so no result line names a turn that was not run.
+    // Reject incompatible turns so the result cannot name a turn that never ran.
     let other_turn = run.ticketed.by_many()
         || admitted::turn_of(run).is_some()
         || admitted::refuses(run)
@@ -135,8 +93,6 @@ pub(super) fn asked(run: &Run, host: &Host) -> bool {
         (host.plain.is_some() || held) && keyed == states_key,
         "the place entry takes a plain cell whose request carries no key, and place_keyed one that carries one"
     );
-    // The keys such a run states are its cell's sessions' own: a keyed
-    // cell under no sessions rule made none, and is refused by name here.
     assert!(
         !states_key || super::keeps_sessions(),
         "place_keyed takes a cell under a sessions rule: its sessions name the keys"
@@ -146,36 +102,22 @@ pub(super) fn asked(run: &Run, host: &Host) -> bool {
     true
 }
 
-/// The ring `host` lends with each request by the one call: the run's
-/// ring under a cell whose document reads one, as a host that keeps rings
-/// lends its own with such a request, and none under any other document.
+/// Mirror a host that lends its ring only when the spec needs one.
 pub(super) fn lent(host: &Host) -> Option<&'static dyn LentRing> {
     let reads = host.engine.spec().needs().ring;
     let ring = RING.get().filter(|_| reads)?;
     Some(ring)
 }
 
-/// One request by the one call: the model, the list and a prompt of the
-/// plain request's size, and the dispatch and the end said of a placement
-/// that owes them. The answer stays where the call wrote it: a placement
-/// is not moved. The call answers a worker and no place of the list, so
-/// the place this says is the first. With `rule` the request states a
-/// route's rule ([`ruled::admits`]), and it lends `ring` ([`lent`]).
-///
-/// Under `HANDED` the placement that owes them is moved instead, as a host
-/// that keeps a side with its send moves it, and let go on another thread
-/// ([`handed::over`]). Under `BY` the request is placed by the call of a
-/// host that may hold a controller's answer for it, with none held
-/// ([`by_answer::placed`]). Every other run's turn is compiled without
-/// either.
+/// Keep the answer in place for ordinary turns. `HANDED` moves the placement and hands it
+/// off only if it owes events (`handed::over`). `BY` exercises a host that can hold a
+/// controller answer but has none. Compile both options out of ordinary turns.
 pub(super) fn one<const HANDED: bool, const BY: bool>(
     host: &Host,
     rule: bool,
     ring: Option<&'static dyn LentRing>,
 ) -> Option<u32> {
-    // The route's rule is read before the request starts. The request then
-    // starts in a block of its own, with nothing between its start and its
-    // assignments, so that it can be written once.
+    // Read the rule first and keep initialization together so the request can be written once.
     let admits = ruled::admits(rule);
     let request = {
         let mut request = PlaceRequest::of(MODEL, WorkerLists::Single(host.list.lent()));
@@ -204,10 +146,7 @@ pub(super) fn one<const HANDED: bool, const BY: bool>(
     Some(0)
 }
 
-/// The hard demand `host`'s cell states, where its request is plain but
-/// for that demand: the one call states the demand for such a cell
-/// ([`one_held`]). `None` for a plain cell, and for a cell whose request
-/// is not plain for another reason.
+/// A hard demand qualifies only if removing it leaves a plain request.
 pub(super) fn held(host: &Host) -> Option<Demands> {
     let mut stated = (host.request)(0);
     let demands = stated.constraints.demands;
@@ -215,12 +154,6 @@ pub(super) fn held(host: &Host) -> Option<Demands> {
     (!demands.is_none() && stated.plain().is_some()).then_some(demands)
 }
 
-/// One request by the one call that states the hard demand of its cell
-/// ([`held`]): the model, the list, a prompt of the plain request's size
-/// and the demand, as a host states what its request is held to. It lends
-/// `ring` ([`lent`]). The dispatch and the end are said of a placement
-/// that owes them, as [`one`] says them. A turn of its own: no other
-/// cell's turn states a demand.
 pub(super) fn one_held(
     host: &Host,
     demands: Demands,
@@ -242,30 +175,19 @@ pub(super) fn one_held(
     Some(0)
 }
 
-/// One keyed request by the one call: the model, the list, a prompt of
-/// the plain request's size and `key` under the header the stock sessions
-/// rule reads its routing key from ([`MANUAL_SESSION_HEADER`]), with
-/// the dispatch and the end said of a placement that owes them. The engine
-/// reads the header and derives the key itself: nothing of the cell's own
-/// request is handed on. The call answers a worker and no place of the
-/// list, so the place this says is the first.
+/// As in the gateway, let the engine derive the key from the stock session header. The cell's
+/// own request is not forwarded.
 pub(super) fn keyed(host: &Host, key: &str) -> Option<u32> {
     keyed_of::<false>(host, key)
 }
 
-/// [`keyed`] by a host that states the size of each request's body, as a
-/// gateway does under a limit of tokens (`--key-body 1`): the count of the
-/// prompt's token ids. A limit that states a part of the input charges it by
-/// the estimate of its cached part, which reads the naming that a key's pin
-/// spares a request of no stated size. A switch of its own asks it, so no
-/// other run's keyed request holds a test of a body.
+/// `--key-body 1` supplies the prompt token count as the gateway does under token limits.
+/// Charging an input kind needs a cached estimate, even when a session pin would otherwise
+/// skip the holder lookup. Specialize on `SIZED` to spare other keyed runs the size check.
 pub(super) fn keyed_sized(host: &Host, key: &str) -> Option<u32> {
     keyed_of::<true>(host, key)
 }
 
-/// The one body of a keyed request by the one call ([`keyed`],
-/// [`keyed_sized`]): under `SIZED` the request states the size of its
-/// body. In line at both, each compiled with its own word.
 #[inline(always)]
 fn keyed_of<const SIZED: bool>(host: &Host, key: &str) -> Option<u32> {
     let headers = [(MANUAL_SESSION_HEADER, key)];
@@ -287,38 +209,27 @@ fn keyed_of<const SIZED: bool>(host: &Host, key: &str) -> Option<u32> {
     Some(0)
 }
 
-/// Whether this run's requests go through the one call, for a cell whose
-/// callers make their own turns, and whether they state a route's rule
-/// then ([`ruled::ENTRY`]).
+/// For cells with their own loops, `None` selects the engine entry. `Some` selects placement
+/// and says whether to supply a route rule.
 pub(super) fn asks() -> Option<bool> {
     let asked = ASKED.load(Ordering::Relaxed);
     asked.then(|| ruled::word().is_some())
 }
 
-/// One turn of a conversation by the one call: the model, the list, the
-/// turn's token ids and its entry in the tree the cell's host lends. The
-/// engine hashes the prompt itself here, where the engine's entry is handed
-/// the hashes. Says the worker the turn was placed on, by its id's low
-/// half: the call answers a worker and no place of the list. With `rule`
-/// the turn states a route's rule ([`ruled::admits`]), which a decision
-/// made inside the tree asks ahead of the tree's write.
+/// Here the engine hashes the prompt itself. `decide_at` receives hashes. A decision inside
+/// the tree checks any route rule before writing. The low 32 bits of the worker ID identify
+/// the placement for return counts.
 pub(super) fn turn(host: &Host, prompt: &conversations::Turn<'_>, rule: bool) -> Option<u32> {
     turn_of::<false>(host, prompt, rule)
 }
 
-/// [`turn`] by a host that states the size of each request's body, as a
-/// gateway does under a limit of tokens: the count of the turn's token
-/// ids. A limit of tokens charges it, and a limit that states an input
-/// kind charges it by the estimate of its cached part. A cell of its own
-/// asks it (`cache_aware_body`), so no other cell's turn holds a test of a
-/// body.
+/// `cache_aware_body` supplies the turn's token count as the gateway does under token limits.
+/// Token limits charge that count. Input kinds use the cached estimate from the deepest
+/// holder. Keep the size check out of other cells' turns.
 pub(super) fn turn_sized(host: &Host, prompt: &conversations::Turn<'_>, rule: bool) -> Option<u32> {
     turn_of::<true>(host, prompt, rule)
 }
 
-/// The one body of a conversation's turn by the one call ([`turn`],
-/// [`turn_sized`]): under `SIZED` the request states the size of its body.
-/// In line at both, each compiled with its own word.
 #[inline(always)]
 fn turn_of<const SIZED: bool>(
     host: &Host,
@@ -356,8 +267,7 @@ pub(super) fn of_tenants(host: &Host, seed: u64, tenants: u64) -> Option<u32> {
         let mut request = PlaceRequest::of(MODEL, WorkerLists::Single(host.list.lent()));
         request.prompt.tokens = Some(&PROMPT);
         request.prompt.entry = Some(&Whole);
-        // Never zero, which states none, and mixed over every bit, as a
-        // host's fingerprint is.
+        // Mix all bits like a host fingerprint and skip zero, which means no tenant.
         request.tenant_hash = (seed % tenants + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         request
     };
@@ -389,12 +299,8 @@ pub(super) fn warm_tenants(run: &Run, warm: u64, decide: &impl Fn(u64) -> Option
     }
 }
 
-/// One request by the one call under a limit that refuses it
-/// (`--limit-mode refused`): the model, the list, a prompt of the plain
-/// request's size, and the tenant's fingerprint that [`of_tenants`] states
-/// where `tenant` says so. A budget's first request is placed. Every
-/// other is shed under the limits' reason, and a turn answered so counts:
-/// no other refusal does.
+/// Under `--limit-mode refused`, count placements and only `FlowLimit` refusals. The first
+/// request within budget can pass. When stating a tenant, match `of_tenants` at `TENANTS`.
 pub(super) fn limited(host: &Host, seed: u64, tenant: bool) -> Option<u32> {
     let request = {
         let mut request = PlaceRequest::of(MODEL, WorkerLists::Single(host.list.lent()));
@@ -420,10 +326,7 @@ pub(super) fn limited(host: &Host, seed: u64, tenant: bool) -> Option<u32> {
     }
 }
 
-/// [`limited`] by a host that answers by a refusal's block
-/// (`--refusal-block`): the request lends the cell that the engine writes
-/// the block in, and a turn that the limit sheds reads the block there. A
-/// turn of its own, so no other run's turn lends a cell.
+/// Keep refusal-block storage and reads out of ordinary `limited` turns.
 pub(super) fn limited_lending(host: &Host, seed: u64, tenant: bool) -> Option<u32> {
     let lent = Cell::new(None);
     let request = {
@@ -455,8 +358,7 @@ pub(super) fn limited_lending(host: &Host, seed: u64, tenant: bool) -> Option<u3
     }
 }
 
-/// The dispatch and the end a host says of a placement, in a function of
-/// its own as the engine's entry has one for its guard.
+/// Keep event reporting separate for profiling, like the engine entry's guard calls.
 #[inline(never)]
 pub(super) fn said(placement: &mut Placement<'_>) {
     placement.sent(Side::Single);
@@ -466,8 +368,6 @@ pub(super) fn said(placement: &mut Placement<'_>) {
     placement.ended(Side::Single, end);
 }
 
-/// The word this file adds at the end of a run's result line: the entry
-/// the run's requests went through.
 pub(super) fn word() -> &'static str {
     if KEYED_ASKED.load(Ordering::Relaxed) {
         return " entry=place_keyed";
@@ -484,14 +384,8 @@ pub(super) fn word() -> &'static str {
     }
 }
 
-/// Whether `run` asks the one call of a cell that hands lists of its own,
-/// which its own file runs: a pair's, or an encode request's whose request
-/// states no hard demand (its file stops the run on one that states one).
-/// Either takes a route's rule, which its file then states
-/// ([`ruled::stated`]). A pair's cell names a worker too (`names`), and
-/// hands its sides to another thread ([`handed::ENTRY`]): an encode
-/// request's does neither, and the run stops on either entry. The result
-/// line's word says the entry asked.
+/// Pairs and encode cells supply their own lists and can state a route rule. Of these two,
+/// only pairs can name a worker or hand sides to another thread (`names`).
 pub(super) fn asked_with_lists(run: &Run, names: bool) -> bool {
     let named = run.entry == pair::NAMED;
     assert!(names || !named, "such a cell names no worker");
@@ -514,7 +408,6 @@ pub(super) mod priority {
 
     use super::super::{Host, Run, MODEL};
 
-    /// The run's word for its priority header and the bytes its requests carry.
     #[derive(Clone, Copy)]
     pub(crate) struct Header {
         word: &'static str,
@@ -527,7 +420,6 @@ pub(super) mod priority {
             value: None,
         };
 
-        /// The header that `--priority-header` names.
         pub(crate) fn named(value: &str) -> Self {
             let (word, value): (&str, &[u8]) = match value {
                 "none" => return Self::NONE,
@@ -543,7 +435,6 @@ pub(super) mod priority {
     }
 
     impl HeaderRead for Header {
-        /// Reads the priority header a request carries.
         fn header(&self, name: &str) -> Option<&[u8]> {
             if name == "x-smg-priority" {
                 self.value
@@ -553,17 +444,14 @@ pub(super) mod priority {
         }
     }
 
-    /// What each caller lends its requests under `--priority-tenants`.
     pub(crate) struct Table {
         tenants: Box<[u64]>,
         header: Header,
     }
 
-    /// The table that the run's callers share.
     pub(crate) static TABLE: OnceLock<Table> = OnceLock::new();
 
-    /// Writes the run's tenants into `document` and keeps the named tenants'
-    /// fingerprints in tenant number order.
+    /// Keep fingerprints in tenant number order for the seeded lookup.
     pub(crate) fn named(run: &Run, document: &mut PolicySpec) {
         let Some(count) = run.priority_tenants else {
             return;
@@ -585,12 +473,7 @@ pub(super) mod priority {
     }
 
     impl Table {
-        /// One request by the one call under the table: the plain request of
-        /// [`super::one`], with the demand its cell states and the ring its
-        /// host lends, the run's header, and the tenant that `seed` names
-        /// among the table's. A run under `--priority-tenants` asks it in
-        /// [`super::one`]'s place, so no other run's turn holds a test of a
-        /// table.
+        /// A separate turn keeps the table check out of runs without `--priority-tenants`.
         pub(crate) fn one(
             &self,
             host: &Host,
@@ -623,7 +506,6 @@ pub(super) mod priority {
         }
     }
 
-    /// The words a run under a priority table adds to its result line.
     pub(crate) fn word() -> String {
         let Some(table) = TABLE.get() else {
             return String::new();

@@ -1,44 +1,28 @@
-//! The cases of a hash ring on a side of a pair whose bindings ask a fact
-//! of the request. The document holds one profile that reads a ring, and
-//! a pair's binding names it on its prefill side, on its decode side or
-//! on both. What makes a request states the ring's places by that one
-//! profile for every pair of the model: the side that names the profile
-//! walks the ring its caller lends, and a side under another profile
-//! reads none of the places. A request may name the profile too, under a
-//! binding that lets it: the ring then places both of its sides. A pair
-//! another binding's canary took walks the ring where its decode is
-//! decided again under the binding that names the profile. Under a host
-//! that keys a request by the request's own binding, a side that reads the
-//! ring by the routing key walks it from the key of that binding.
+//! When the model's first binding matches on request facts and the spec has one ring profile,
+//! that profile determines the lent ring positions even for pairs whose binding skips the ring.
+//! Only sides using that profile read the positions. An allowed override can select it for both.
 //!
-//! The last cases hold a second such profile. A pair's two sides may name
-//! two of one rule: one list of places is both sides'. Two pair bindings
-//! may read the ring by two rules: what makes a pair's request asks the
-//! request's own binding, and states the places of that binding's sides.
+//! Two sides using the same ring rule share positions even under different profiles.
+//! When bindings use different rules, the request's binding determines the positions.
+//! Each side walking the lent ring here takes the first worker it reaches on its own list.
 
 use super::{
     super::{lent_ring_shadows::Walked, overriding::naming},
     *,
 };
 
-/// A lent ring that names `owners`, in their order, with a count of its
-/// walks.
+/// The ring counts walks. Each starts at the requested position and follows `owners` in order.
 pub(in super::super) fn owned_by(owners: &[&Arc<dyn Worker>]) -> Walked {
     let urls = owners.iter().map(|owner| owner.url().to_owned());
     Walked(Lent(urls.collect()), AtomicU32::new(0))
 }
 
-/// How often `ring` was walked.
 pub(in super::super) fn walks(ring: &Walked) -> u32 {
     ring.1.load(atomic::Ordering::Relaxed)
 }
 
-/// A document of the plan `plan` and three profiles: `ring`, written as
-/// `ring` says, `turns`, which takes the next worker in rotation, and
-/// `idle`, which takes the worker with the fewest requests. Prompts of 512
-/// token ids or more are placed under the first binding, whose sides are
-/// `long`, and every other request under the second, whose sides are
-/// `short`. Each binding states `rule` beside its sides.
+/// `long` matches prompts of at least 512 tokens. `short` catches the rest.
+/// Both bindings include `rule`. `idle` picks the worker with the fewest requests.
 pub(in super::super) fn by_ring(
     plan: &str,
     ring: &str,
@@ -62,32 +46,22 @@ pub(in super::super) fn by_ring(
     serde_json::from_str(&text).expect("a well-formed document")
 }
 
-/// The ring by a prompt's heads.
 pub(in super::super) const BY_HEADS: &str = r#"{"consistent-hash":{"prefix_tokens":256}}"#;
 /// The ring by the routing key's own text.
 pub(in super::super) const BY_KEY: &str = r#""consistent-hash""#;
 /// A sessions rule that reads the header `x-talk`.
 pub(in super::super) const BY_TALK: &str = r#","sessions":"sticky""#;
-/// The word of a binding that lets a request name its profile.
 pub(in super::super) const ALLOWED: &str = r#","override":"allowed""#;
 
-/// The sides of a pair that read no ring: its prefill by `turns`, its
-/// decode by `idle`.
 const UNREAD: &str = r#""prefill":"turns","decode":"idle""#;
 
-/// [`by_ring`] for pairs, in an engine: a long prompt's pair takes the
-/// sides `long`, and every other pair the sides that read no ring.
 fn pairs_by_ring(ring: &str, long: &str, rule: &str) -> &'static InProcess {
     hosted(engine_of(&by_ring("pd-pair", ring, [long, UNREAD], rule)))
 }
 
-/// The labels of the profiles that decided a pair's two sides.
 type Labels = (&'static str, Option<&'static str>);
 
-/// The pair a prompt of `tokens` token ids is placed on, by its places in
-/// `lists`, with the labels of the profiles that decided its two sides.
-/// `ring` is lent, `headers` are stated, and the request names the profile
-/// `name`, or none.
+/// Returns list positions and profile labels, each in prefill then decode order.
 fn asked(
     engine: &'static InProcess,
     lists: &Lists,
@@ -120,8 +94,6 @@ fn asked(
     (lists.places(&placement), labels)
 }
 
-/// The places in `lists` of the pair a prompt of `tokens` token ids is
-/// placed on, with `ring` lent and `headers` stated.
 fn placed(
     engine: &'static InProcess,
     lists: &Lists,
@@ -132,12 +104,6 @@ fn placed(
     asked(engine, lists, Some(ring), tokens, headers, None).0
 }
 
-/// A pair's decode side that names the profile that reads the ring walks
-/// the ring its request's caller lends, beside a match on the request. A
-/// long prompt's decode is the lent ring's owner, though that worker holds
-/// two requests and the other holds none. A short prompt pairs under the
-/// other binding: it is stated the same places, neither of its sides reads
-/// them, and the ring is walked no more: its decode is the idle worker.
 #[test]
 fn a_pairs_decode_side_walks_the_lent_ring_beside_a_request_match() {
     let engine = pairs_by_ring(BY_HEADS, r#""prefill":"turns","decode":"ring""#, "");
@@ -152,10 +118,6 @@ fn a_pairs_decode_side_walks_the_lent_ring_beside_a_request_match() {
     assert_eq!(walks(&ring), walked, "a short prompt's pair walks none");
 }
 
-/// A pair's prefill side that names that profile walks the lent ring too:
-/// a long prompt's prefill is the ring's owner, whatever turn the list is
-/// at, and its decode is the idle worker. A short prompt's prefill takes
-/// the list's turns.
 #[test]
 fn a_pairs_prefill_side_walks_the_lent_ring_beside_a_request_match() {
     let engine = pairs_by_ring(BY_HEADS, r#""prefill":"ring","decode":"idle""#, "");
@@ -174,9 +136,6 @@ fn a_pairs_prefill_side_walks_the_lent_ring_beside_a_request_match() {
     assert_eq!(walks(&ring), walked, "a short prompt's pair walks none");
 }
 
-/// A pair's binding may name that profile on both of its sides. One list
-/// of places is both sides', and each side takes the first worker of its
-/// own list that the ring's walk reaches.
 #[test]
 fn both_sides_of_a_pair_walk_the_lent_ring_beside_a_request_match() {
     let engine = pairs_by_ring(BY_HEADS, r#""prefill":"ring","decode":"ring""#, "");
@@ -188,10 +147,7 @@ fn both_sides_of_a_pair_walk_the_lent_ring_beside_a_request_match() {
     assert!(walks(&ring) > 0, "the two sides walk the ring");
 }
 
-/// The profile may place by the routing key's own text. Here the view
-/// leaves the key to the sessions rules. Both read the same header.
-/// A long prompt's decode is the first the ring's walk reaches from its
-/// key. The keys spread over the decodes.
+/// The view leaves the routing key to the sessions rules, which both read `x-talk`.
 #[test]
 fn a_pairs_decode_side_takes_its_keys_place_on_the_lent_ring_beside_a_request_match() {
     let sides = r#""prefill":"turns","decode":"ring""#;
@@ -211,14 +167,7 @@ fn a_pairs_decode_side_takes_its_keys_place_on_the_lent_ring_beside_a_request_ma
     assert!(homes.len() > 1, "eight keys on one decode: {homes:?}");
 }
 
-/// Each binding's sessions rule reads a header and pins the prefill side.
-/// The decode side reads the ring by that key. A long prompt's key is the
-/// value of `x-talk`, and every other request's the value of `x-chat`.
-/// A pair's decode is the first decode the ring's walk reaches from where
-/// its own binding's key stands, at its first decision and where its
-/// decode is decided again. A decode call that states a prompt of the
-/// other binding walks from that binding's key. The keys spread over the
-/// decodes.
+/// Only prefill is pinned. This host uses each call's binding for the key, even on `decode_again`.
 #[test]
 fn a_pairs_decode_side_walks_the_lent_ring_from_its_sessions_key() {
     let sides = r#""prefill":"turns","decode":"ring""#;
@@ -254,7 +203,6 @@ fn a_pairs_decode_side_walks_the_lent_ring_from_its_sessions_key() {
             decode_again: true,
             ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
         };
-        // The prompt each call states, and the key each call reads.
         for (first, again, keys) in [
             (LONG, LONG, [talk, talk]),
             (SHORT, SHORT, [chat, chat]),
@@ -276,16 +224,7 @@ fn a_pairs_decode_side_walks_the_lent_ring_from_its_sessions_key() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// A request may name the profile that reads the ring, under a binding
-/// that says `override: allowed`: the document held for the name writes
-/// the profile on that binding's two sides, and it stands beside the
-/// match. A long prompt that names `ring` is placed by the ring on both
-/// sides, by its heads or from where its key stands. Over a lent ring each
-/// side takes the first worker of its own list that the walk reaches,
-/// though those two hold a request each. With no ring lent each side's
-/// stage places by its own ring, and one request keeps one pair. A long
-/// prompt that names no profile is placed by the binding's own sides, and
-/// walks no ring.
+/// When `ring` overrides both sides without a lent ring, each side uses its stage's own ring.
 #[test]
 fn a_pair_that_names_the_ring_profile_is_placed_by_it_on_both_sides_beside_a_request_match() {
     for (form, rule) in [
@@ -304,13 +243,11 @@ fn a_pair_that_names_the_ring_profile_is_placed_by_it_on_both_sides_beside_a_req
         assert_eq!(named, ((1, 1), ringed), "{form}: over the lent ring");
         let walked = walks(&ring);
         assert!(walked > 0, "{form}: the named pair's sides walk the ring");
-        // A key keeps its pin under either profile: this request states none.
+        // With `BY_TALK`, the same key would keep its pin with or without the override.
         let (places, labels) = asked(engine, &lists, Some(&ring), 1024, &(), None);
         assert_eq!(labels, ("turns", Some("idle")), "{form}: no name");
         assert_eq!(places.1, 0, "{form}: the idle decode");
         assert_eq!(walks(&ring), walked, "{form}: no name walks no ring");
-        // With no ring lent each side's stage places by its own ring: a key
-        // that holds no pin yet.
         let other = [("x-talk", "t-2")];
         let own = asked(engine, &lists, None, 1024, &other, Some("ring"));
         assert_eq!(own.1, ringed, "{form}: the stage's own ring");
@@ -320,19 +257,10 @@ fn a_pair_that_names_the_ring_profile_is_placed_by_it_on_both_sides_beside_a_req
     }
 }
 
-/// A prompt the first binding of [`by_ring`] takes, and one it leaves to
-/// the second.
 const LONG: &[u32] = &[7; 1024];
 const SHORT: &[u32] = &[7; 64];
 
-/// Beside another binding's canary a binding that names none reads the
-/// ring on its decode side: the rule is the binding's own. The short
-/// prompts' canary takes every pair of its binding and decides its decode
-/// by `turns`. Such a pair, decided again by a call that states a long
-/// prompt, runs the long prompts' own decode profile: it walks the lent
-/// ring and takes the ring's owner, though that worker holds two requests,
-/// as the later decode of a pair no canary took does. The placement keeps
-/// the label of its first decision.
+/// On a long prompt, `decode_again` uses the long binding's ring and keeps the first decode label.
 #[test]
 fn a_canarys_pair_decided_again_under_a_ring_binding_walks_the_lent_ring() {
     let sides = r#""prefill":"turns","decode":"ring""#;
@@ -359,8 +287,6 @@ fn a_canarys_pair_decided_again_under_a_ring_binding_walks_the_lent_ring() {
         decode_again: true,
         ..PlaceRequest::of(MODEL, WorkerLists::Pair(lists.under(&classes, &Open)))
     };
-    // The first call's prompt and the decode label it writes: the canary's
-    // for a short prompt, the ring's for a long one.
     for (first, label) in [(SHORT, "turns"), (LONG, "ring")] {
         let mut placement = engine.place(&sized(first)).expect("a placement");
         assert_eq!(placement.decode_profile, Some(label));
@@ -374,13 +300,6 @@ fn a_canarys_pair_decided_again_under_a_ring_binding_walks_the_lent_ring() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// A pair's two sides may name two profiles that read the ring by one
-/// rule, beside a match on the request. Here the prefill side is `ring`'s
-/// and the decode side is `zone`'s, the same profile under another name.
-/// One list of places is both sides', whichever profile states it, and
-/// each side takes the first worker of its own list that the ring's walk
-/// reaches, though those two hold a request each. A short prompt's pair
-/// reads none of the places.
 #[test]
 fn a_pairs_two_sides_of_two_profiles_of_one_rule_walk_the_lent_ring() {
     let sides = r#""prefill":"ring","decode":"zone""#;
@@ -402,17 +321,7 @@ fn a_pairs_two_sides_of_two_profiles_of_one_rule_walk_the_lent_ring() {
     assert_eq!(walks(&ring), walked, "a short prompt's pair walks none");
 }
 
-/// Two pair bindings of one model read the lent ring by two rules, each
-/// pair by its own binding's decode profile. A long prompt's decode side
-/// is `ring`'s, which cuts a prompt at 256 tokens, and every other pair's
-/// is `zone`'s, which cuts at 16. The lent ring places a head at its
-/// length in tokens, and its walk reaches the first decode from the place
-/// of a head of sixteen tokens and the second from every other place. So
-/// a prompt of 300 tokens pairs with the first decode, stated its head of
-/// sixteen, and one of 1,024 tokens with the second, stated its head of
-/// 256. Each answer holds whichever of the two was asked last, for eight
-/// prompts of each length that hold other tokens each: lent no ring, a
-/// decode stage would spread them by its own.
+/// `ByDepth` maps only 16-token prefixes to decode 0. The stage's ring would spread these picks.
 #[test]
 fn two_pair_bindings_each_read_the_lent_ring_by_their_own_decode_rule() {
     let long = r#""prefill":"turns","decode":"ring""#;
@@ -441,9 +350,6 @@ fn two_pair_bindings_each_read_the_lent_ring_by_their_own_decode_rule() {
         let placement = engine.place(&request).expect("a placement");
         (lists.places(&placement).1, placement.decode_profile)
     };
-    // Eight prompts of each length, of other tokens each: on the lent ring
-    // a head stands at its length, whatever it holds. A decode stage's own
-    // ring would spread them.
     for turn in 0..8 {
         let from = turn * 2_000;
         let short = placed(from, 300);

@@ -1,9 +1,8 @@
-//! A sleeping stream's wakes: what wakes it, under which waker, and which side its next poll asks.
+//! After a send, skip a pending side if it registered a waker and has not woken the stream.
+//! A budget refusal can prevent registration. Retry on the next poll even before the wake.
 
 use super::*;
 
-/// Polls `stream`, which sleeps, under one waker and then under
-/// another: how often the second was woken is read at `Woken`.
 fn slept_under_two<S: Stream + Unpin>(stream: &mut S) -> Arc<Woken> {
     let wakers = [Woken::waker(), Woken::waker()];
     for (_, waker) in &wakers {
@@ -14,12 +13,9 @@ fn slept_under_two<S: Stream + Unpin>(stream: &mut S) -> Arc<Woken> {
     second
 }
 
-/// Either end wakes a sleeping stream under the waker it was last
-/// polled under: a stream polled under another one holds that one.
 #[tokio::test]
 async fn an_end_wakes_a_stream_under_the_waker_it_was_last_polled_under() {
     let bed = bed().await;
-    // The sweep lets the gateway go.
     let seat = bed.welcomed(NAME, 1);
     let (_frames, mut stream) = by_hand(&bed);
     let second = slept_under_two(&mut stream);
@@ -27,7 +23,6 @@ async fn an_end_wakes_a_stream_under_the_waker_it_was_last_polled_under() {
     bed.at(GRACE_PERIOD);
     assert_eq!(bed.shared.gateways.sweep(bed.now()), 1);
     assert_eq!(second.wakes(), 1);
-    // The listeners close, under a new presence.
     let _seat = bed.welcomed(NAME, 1);
     let (_frames, mut stream) = by_hand(&bed);
     let second = slept_under_two(&mut stream);
@@ -35,10 +30,8 @@ async fn an_end_wakes_a_stream_under_the_waker_it_was_last_polled_under() {
     assert_eq!(second.wakes(), 1);
 }
 
-/// Polls `stream`, which sleeps, under `waker`, behind what spends the
-/// budget of the task's poll it is called in.
+/// Use a separate no-op waker to exhaust the task budget before polling the stream.
 fn refused_by_the_budget<S: Stream + Unpin>(stream: &mut S, waker: &Waker) {
-    // More units than a task's budget holds.
     let mut spent = pin!(async {
         for _ in 0..1_024 {
             consume_budget().await;
@@ -51,9 +44,7 @@ fn refused_by_the_budget<S: Stream + Unpin>(stream: &mut S, waker: &Waker) {
     assert!(Pin::new(&mut *stream).poll_next(&mut cx).is_pending());
 }
 
-/// Polls `stream`, which sleeps, under `waker` in a poll of the case's
-/// task that spent its budget first. The task then yields, as the runtime
-/// makes one that spent its budget.
+/// Yield as the runtime would after the task exhausts its budget.
 async fn polled_with_no_budget<S: Stream + Unpin>(stream: &mut S, waker: &Waker) {
     poll_fn(|_| {
         refused_by_the_budget(&mut *stream, waker);
@@ -63,10 +54,7 @@ async fn polled_with_no_budget<S: Stream + Unpin>(stream: &mut S, waker: &Waker)
     yield_now().await;
 }
 
-/// What `stream` answers at its next poll behind one that spent its
-/// task's budget, in the same poll of the case's task. That next poll
-/// runs outside the budget, ahead of the wake the runtime owes a side it
-/// refused.
+/// Poll again outside the budget in the same task poll, before the deferred wake.
 async fn next_ahead_of_the_runtimes_wake<S: Stream + Unpin>(
     stream: &mut S,
     waker: &Waker,
@@ -82,9 +70,7 @@ async fn next_ahead_of_the_runtimes_wake<S: Stream + Unpin>(
     .await
 }
 
-/// Polls `stream`, which sleeps, in a poll of the case's task that spent
-/// its budget first, then in the task's next poll under the same
-/// waker, as the runtime polls a task it made yield.
+/// Reuse the waker across the yield so the next poll can register it.
 async fn slept_with_no_budget<S: Stream + Unpin>(stream: &mut S) -> Arc<Woken> {
     let (woken, waker) = Woken::waker();
     polled_with_no_budget(stream, &waker).await;
@@ -93,13 +79,10 @@ async fn slept_with_no_budget<S: Stream + Unpin>(stream: &mut S) -> Arc<Woken> {
     woken
 }
 
-/// Either end wakes a stream that slept with its task's budget spent:
-/// the runtime refuses a budgeted wait before it registers a waker, and
-/// a stream's two waits run outside the budget.
+/// Both end waits run outside the task budget so they can register their wakers.
 #[tokio::test]
 async fn an_end_wakes_a_stream_that_slept_with_its_tasks_budget_spent() {
     let bed = bed().await;
-    // The sweep lets the gateway go. The budget's own wakes came first.
     let seat = bed.welcomed(NAME, 1);
     let (_frames, mut stream) = by_hand(&bed);
     let woken = slept_with_no_budget(&mut stream).await;
@@ -108,7 +91,6 @@ async fn an_end_wakes_a_stream_that_slept_with_its_tasks_budget_spent() {
     bed.at(GRACE_PERIOD);
     assert_eq!(bed.shared.gateways.sweep(bed.now()), 1);
     assert_eq!(woken.wakes(), before + 1);
-    // The listeners close, under a new presence.
     let _seat = bed.welcomed(NAME, 1);
     let (_frames, mut stream) = by_hand(&bed);
     let woken = slept_with_no_budget(&mut stream).await;
@@ -117,8 +99,7 @@ async fn an_end_wakes_a_stream_that_slept_with_its_tasks_budget_spent() {
     assert_eq!(woken.wakes(), before + 1);
 }
 
-/// A request that brings no budget: the stream answers it itself, in the
-/// poll that reads it.
+/// The stream answers a zero-budget request in the poll that reads it.
 fn no_budget(id: u8) -> proto::DecideRequest {
     let mut none = frame(id, u64::from(id));
     none.facts
@@ -128,8 +109,6 @@ fn no_budget(id: u8) -> proto::DecideRequest {
     none
 }
 
-/// A frame wakes a sleeping stream under the waker it was last polled
-/// under, once, and the stream reads the frame at its next poll.
 #[tokio::test]
 async fn a_frame_wakes_a_stream_under_the_waker_it_was_last_polled_under() {
     let bed = bed().await;
@@ -146,16 +125,13 @@ async fn a_frame_wakes_a_stream_under_the_waker_it_was_last_polled_under() {
     told_at_once(&mut stream, 1);
 }
 
-/// A decider's answer wakes a sleeping stream under the waker it was last
-/// polled under, once, and the answer leaves at the stream's next poll.
 #[tokio::test]
 async fn an_answer_wakes_a_stream_under_the_waker_it_was_last_polled_under() {
     let (step, at_read, release) = hold();
     let bed = bed_with((1, 8), None, [step]).await;
     let _seat = bed.welcomed(NAME, 1);
     let (frames, mut stream) = by_hand(&bed);
-    // The first poll hands the request to its decider, which the case
-    // holds at its first read: the stream sleeps under both wakers.
+    // Hold the decider at its first read until the stream has slept under both wakers.
     assert!(frames.try_send(Ok(frame(1, 1))).is_ok());
     let wakers = [Woken::waker(), Woken::waker()];
     for (_, waker) in &wakers {
@@ -186,10 +162,6 @@ async fn an_answer_wakes_a_stream_under_the_waker_it_was_last_polled_under() {
     }
 }
 
-/// A frame wakes a stream that slept with its task's budget spent. The
-/// runtime refused the read of the gateway's side before it registered a
-/// waker, and woke the stream for it. So the stream's next poll asks that
-/// side again.
 #[tokio::test]
 async fn a_frame_wakes_a_stream_that_slept_with_its_tasks_budget_spent() {
     let bed = bed().await;
@@ -202,10 +174,6 @@ async fn a_frame_wakes_a_stream_that_slept_with_its_tasks_budget_spent() {
     told_at_once(&mut stream, 1);
 }
 
-/// An answer wakes a stream whose request the runtime's budget held back
-/// a poll. The poll that spent the budget was refused the read of the
-/// gateway's side. The next poll reads the request and hands it on, and
-/// its decider's answer wakes the stream.
 #[tokio::test]
 async fn an_answer_wakes_a_stream_whose_request_a_spent_budget_held_back() {
     let (step, at_read, release) = hold();
@@ -213,8 +181,7 @@ async fn an_answer_wakes_a_stream_whose_request_a_spent_budget_held_back() {
     let _seat = bed.welcomed(NAME, 1);
     let (frames, mut stream) = by_hand(&bed);
     assert!(frames.try_send(Ok(frame(1, 1))).is_ok());
-    // The second of the two polls hands the request to its decider, which
-    // the case holds at its first read.
+    // The spent budget defers submission until the second poll.
     let woken = slept_with_no_budget(&mut stream).await;
     held(at_read).await;
     let before = woken.wakes();
@@ -236,7 +203,6 @@ async fn an_answer_wakes_a_stream_whose_request_a_spent_budget_held_back() {
     }
 }
 
-/// The gateway's side, counting how often the stream asks it.
 struct Counted<S>(S, Arc<AtomicU32>);
 
 impl<S: Stream + Unpin> Stream for Counted<S> {
@@ -248,11 +214,7 @@ impl<S: Stream + Unpin> Stream for Counted<S> {
     }
 }
 
-/// A sleeping stream polled again asks its gateway's side nothing: the
-/// side holds the stream's waker and woke nothing. The transport polls a
-/// stream again behind every answer and every frame it sends. A frame's
-/// wake has the side asked once more, and a frame the stream answered
-/// itself leaves the side to ask at the next poll, with no wake between.
+/// A local reply can leave another frame ready without an intervening wake.
 #[tokio::test]
 async fn a_stream_polled_again_asks_no_side_that_woke_nothing() {
     let bed = bed().await;
@@ -267,42 +229,31 @@ async fn a_stream_polled_again_asks_no_side_that_woke_nothing() {
     let asked = || asked.load(Ordering::Relaxed);
     let (woken, waker) = Woken::waker();
     let mut cx = Context::from_waker(&waker);
-    // The stream sleeps: its first poll asked the side once, and three
-    // more polls ask it nothing.
     for _ in 0..4 {
         assert!(Pin::new(&mut stream).poll_next(&mut cx).is_pending());
     }
     assert_eq!((asked(), woken.wakes()), (1, 0));
-    // Two frames at once wake it once. The first is the stream's own to
-    // answer: the side is asked for it alone, and left with the second.
     assert!(frames.try_send(Ok(no_budget(1))).is_ok());
     assert!(frames.try_send(Ok(no_budget(2))).is_ok());
     assert_eq!(woken.wakes(), 1);
     told_at_once(&mut stream, 1);
     assert_eq!(asked(), 2);
-    // No wake came since: the next poll asks the side all the same.
     told_at_once(&mut stream, 2);
     assert_eq!((asked(), woken.wakes()), (3, 1));
-    // The side is empty: one poll leaves it pending, and one more asks it
-    // nothing.
     for _ in 0..2 {
         assert!(Pin::new(&mut stream).poll_next(&mut cx).is_pending());
     }
     assert_eq!(asked(), 4);
 }
 
-/// A sleeping stream polled again with its task's budget spent asks
-/// neither side. The runtime refuses a side asked there and wakes the
-/// stream for it, and no wake comes. The queue of answers holds the
-/// stream's waker as the gateway's side does.
+/// A read of either side with the budget spent would trigger a runtime wake.
 #[tokio::test]
 async fn a_sleeping_stream_polled_with_its_tasks_budget_spent_asks_neither_side() {
     let bed = bed().await;
     let _seat = bed.welcomed(NAME, 1);
     let (_frames, mut stream) = by_hand(&bed);
     let (woken, waker) = Woken::waker();
-    // Both sides are refused at the first poll and wake the stream. The
-    // second poll leaves each pending under its waker.
+    // Both reads first hit the budget limit. The next poll registers their wakers.
     polled_with_no_budget(&mut stream, &waker).await;
     let mut cx = Context::from_waker(&waker);
     assert!(Pin::new(&mut stream).poll_next(&mut cx).is_pending());
@@ -312,10 +263,6 @@ async fn a_sleeping_stream_polled_with_its_tasks_budget_spent_asks_neither_side(
     assert_eq!(woken.wakes(), before);
 }
 
-/// A frame the runtime's budget hid is read at the stream's next poll,
-/// ahead of the wake the runtime owes for it. The poll that spent its
-/// task's budget was refused the gateway's side, and a side refused holds
-/// no waker. So it stays to ask, as it does at every poll on main.
 #[tokio::test]
 async fn a_frame_a_spent_budget_hid_is_read_at_the_next_poll_ahead_of_the_runtimes_wake() {
     let bed = bed().await;
@@ -334,9 +281,6 @@ async fn a_frame_a_spent_budget_hid_is_read_at_the_next_poll_ahead_of_the_runtim
     }
 }
 
-/// A decision the runtime's budget hid leaves at the stream's next poll,
-/// ahead of the wake the runtime owes for it. The queue of answers stays
-/// to ask there, as the gateway's side does.
 #[tokio::test]
 async fn a_decision_a_spent_budget_hid_leaves_at_the_next_poll_ahead_of_the_runtimes_wake() {
     let (step, at_read, release) = hold();
@@ -346,8 +290,6 @@ async fn a_decision_a_spent_budget_hid_leaves_at_the_next_poll_ahead_of_the_runt
     assert!(frames.try_send(Ok(frame(1, 1))).is_ok());
     let (woken, waker) = Woken::waker();
     let mut cx = Context::from_waker(&waker);
-    // The request is with its decider, which the case holds at its first
-    // read, and the stream sleeps until the answer wakes it.
     assert!(Pin::new(&mut stream).poll_next(&mut cx).is_pending());
     held(at_read).await;
     release.send(()).expect("the decider waits for the case");
@@ -366,9 +308,7 @@ async fn a_decision_a_spent_budget_hid_leaves_at_the_next_poll_ahead_of_the_runt
     }
 }
 
-/// A second answer that waits in a stream's queue leaves at the stream's
-/// next poll. It woke nothing: the first answer took the queue's waker.
-/// So the queue behind an answer is asked again, with no wake between.
+/// The first answer takes the queue's waker, so a second queued answer cannot rely on another wake.
 #[tokio::test]
 async fn a_second_answer_in_the_queue_leaves_at_the_next_poll_with_no_wake_between() {
     let (step, at_read, release) = hold();
@@ -383,8 +323,7 @@ async fn a_second_answer_in_the_queue_leaves_at_the_next_poll_with_no_wake_betwe
         Ok(stream) => stream,
         Err(status) => panic!("a present gateway's stream opens: {status:?}"),
     };
-    // One poll hands both requests to their decider, which the case holds
-    // at its first read: the stream sleeps.
+    // Hold the decider at its first read until one poll has submitted both requests.
     assert!(frames.try_send(Ok(frame(1, 1))).is_ok());
     assert!(frames.try_send(Ok(frame(2, 2))).is_ok());
     let (woken, waker) = Woken::waker();

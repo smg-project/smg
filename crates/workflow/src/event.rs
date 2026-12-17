@@ -1,5 +1,3 @@
-//! Workflow event system for observability and monitoring
-
 use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
@@ -8,10 +6,8 @@ use tracing::{error, info, warn};
 
 use crate::types::{StepId, WorkflowId, WorkflowInstanceId};
 
-/// Default timeout for subscriber event handlers
 const DEFAULT_SUBSCRIBER_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Events emitted by the workflow engine
 #[derive(Debug, Clone)]
 pub enum WorkflowEvent {
     WorkflowStarted {
@@ -54,24 +50,16 @@ pub enum WorkflowEvent {
     },
 }
 
-/// Trait for subscribing to workflow events
 #[async_trait]
 pub trait EventSubscriber: Send + Sync {
     async fn on_event(&self, event: &WorkflowEvent);
 }
 
-/// Event bus for publishing and subscribing to workflow events
-///
-/// # Subscriber Isolation
-///
-/// Each subscriber is notified in a separate spawned task with a timeout.
-/// This ensures that:
-/// - A slow subscriber doesn't block other subscribers
-/// - A panicking subscriber doesn't affect other subscribers
-/// - Event publishing returns quickly regardless of subscriber behavior
+/// Each notification runs in its own task with a timeout (30 seconds by default).
+/// A slow handler does not hold up the others. A panic ends only that task.
+/// On timeout the bus drops the handler future and logs the subscriber index.
 pub struct EventBus {
     subscribers: Arc<RwLock<Vec<Arc<dyn EventSubscriber>>>>,
-    /// Timeout for each subscriber's event handler
     subscriber_timeout: Duration,
 }
 
@@ -80,7 +68,6 @@ impl EventBus {
         Self::with_timeout(DEFAULT_SUBSCRIBER_TIMEOUT)
     }
 
-    /// Create an EventBus with a custom subscriber timeout
     pub fn with_timeout(timeout: Duration) -> Self {
         Self {
             subscribers: Arc::new(RwLock::new(Vec::new())),
@@ -88,15 +75,11 @@ impl EventBus {
         }
     }
 
-    /// Subscribe to workflow events
     pub async fn subscribe(&self, subscriber: Arc<dyn EventSubscriber>) {
         self.subscribers.write().await.push(subscriber);
     }
 
-    /// Unsubscribe from workflow events
-    ///
-    /// Removes the subscriber by Arc pointer equality.
-    /// Returns true if the subscriber was found and removed.
+    /// Removes subscriptions by `Arc` pointer equality. Returns true if any were removed.
     pub async fn unsubscribe(&self, subscriber: &Arc<dyn EventSubscriber>) -> bool {
         let mut subs = self.subscribers.write().await;
         let len_before = subs.len();
@@ -104,34 +87,18 @@ impl EventBus {
         subs.len() < len_before
     }
 
-    /// Publish an event to all subscribers concurrently
-    ///
-    /// Each subscriber is notified in a separate spawned task with a timeout.
-    /// This method returns after spawning all notification tasks, without
-    /// waiting for subscribers to complete (fire-and-forget).
-    ///
-    /// Subscriber failures (timeout or panic) are logged but don't affect
-    /// other subscribers or the caller.
+    /// Returns after spawning all subscriber tasks, without waiting for them to finish.
     pub async fn publish(&self, event: WorkflowEvent) {
         self.notify_all(&event).await;
     }
 
-    /// Publish an event and wait for all subscribers to complete
-    ///
-    /// Unlike `publish`, this method waits for all subscribers to finish
-    /// (or timeout). Use this when you need to ensure all subscribers
-    /// have processed the event before continuing.
+    /// Waits for all subscriber tasks to finish or time out, ignoring panics.
     pub async fn publish_and_wait(&self, event: WorkflowEvent) {
-        // Wait for all spawned tasks, ignoring individual failures (panics)
         for handle in self.notify_all(&event).await {
             let _ = handle.await;
         }
     }
 
-    /// One task per subscriber under the bus's timeout, their handles handed
-    /// back: `publish` drops them (fire and forget), `publish_and_wait` awaits
-    /// them. A subscriber that runs past the timeout is cancelled (its future
-    /// dropped) and logged by its index; a panicking one ends its own task only.
     async fn notify_all(&self, event: &WorkflowEvent) -> Vec<tokio::task::JoinHandle<()>> {
         let subscribers: Vec<_> = self.subscribers.read().await.iter().cloned().collect();
         let timeout = self.subscriber_timeout;
@@ -173,7 +140,6 @@ impl std::fmt::Debug for EventBus {
     }
 }
 
-/// Logging subscriber that logs events using tracing
 pub struct LoggingSubscriber;
 
 #[async_trait]

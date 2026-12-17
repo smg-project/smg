@@ -1,20 +1,11 @@
-//! Cases of the end a host tells its controller: of a request it placed,
-//! of a pair's sides, of a worker with no row or a replaced object, and
-//! of a decode its engine took by the two halves.
+//! A local placement needs a session at placement to report. If the ask found no session,
+//! reconnecting before placement does not restore reporting. Report eligible outcomes once
+//! per side under the serving row, without a dispatch or encode end. Reports share one
+//! nonzero host ID per placement with bit 63 set. Reuse the local lease ID if present,
+//! otherwise draw one from the engine's counter.
 
 use super::*;
 
-/// A request its host placed itself under a controller tells that
-/// controller its end: one completion a side, with no dispatch ahead of
-/// it, that names the controller's row of the worker that served and
-/// states the outcome its host said. The frame goes under an id of the
-/// host's own, bit 63 and never 0, one a placement: one of the engine's
-/// count where the placement holds no lease, and its lease's where the
-/// host's engine issued one, so a pair tells both its sides under it. The
-/// placement owes each end until it is told. Each side is told once, and
-/// an encode side never. A request placed while no session stands tells
-/// and owes nothing. Neither does one asked while none stood, though a
-/// session stands where it is placed and at its end.
 #[tokio::test(start_paused = true)]
 async fn a_request_its_host_placed_tells_its_controller_its_end() {
     let mut peer = Peer::new(4);
@@ -30,7 +21,6 @@ async fn a_request_its_host_placed_tells_its_controller_its_end() {
         let (_, asked) = host.asked(&mut peer, &host.request(), busy()).await;
         let mut placement = asked.place(&host.request()).expect("a placement");
         assert!(host.decided_itself(&placement));
-        // The engine's count stands one past the id the placement took.
         let next = host.engine.own_id().0;
         let listed = |worker: &Arc<dyn Worker>| Arc::ptr_eq(worker, &placement.worker);
         let at = host.workers.iter().position(listed);
@@ -38,7 +28,6 @@ async fn a_request_its_host_placed_tells_its_controller_its_end() {
         placement.ended(Side::Encode, ok());
         assert!(silent(&mut peer), "no dispatch, and no encode side's end");
         placement.ended(Side::Single, Outcome::reported(status, class));
-        // The first word the controller hears of it.
         let told = told_of(report(&mut peer).await);
         assert_eq!(told.served, host.rows[at.expect("a listed worker")].0);
         let stated = (told.side, told.class, told.status);
@@ -95,20 +84,15 @@ async fn a_request_its_host_placed_tells_its_controller_its_end() {
         i32::from(proto::Side::Decode),
     );
     assert_eq!((first.side, second.side), sides);
-    // The engine's count moved by the lease's one id: the tell took none.
     let ids = (first.lease_id, second.lease_id, after);
     assert_eq!(ids, (before + 1, before + 1, before + 2), "the lease's id");
     assert!(silent(&mut peer));
 
-    // Asked while a session stood and placed while none does: nothing is
-    // told or owed.
     let (_, asked) = host.asked(&mut peer, &host.request(), busy()).await;
     peer.end_session().await;
     let placement = asked.place(&host.request()).expect("a placement");
     assert!(host.decided_itself(&placement), "nothing is owed");
 
-    // Asked while no session stood: nothing is told or owed, though a
-    // session stands where it is placed and at its end.
     let asked = host.ask(&host.request()).await;
     drop(peer.redial(1));
     peer.read_hello().await;
@@ -119,10 +103,7 @@ async fn a_request_its_host_placed_tells_its_controller_its_end() {
     assert!(silent(&mut peer), "nothing is told");
 }
 
-/// The end of a worker the host's holder has no row for is told nobody:
-/// its placement owes its controller nothing, and its host keeps no side
-/// for it. Nothing is made for such a placement: no id of the engine's
-/// count is drawn.
+/// Here a missing row means no reporting side and no ID drawn for the completion.
 #[tokio::test(start_paused = true)]
 async fn the_end_of_a_worker_with_no_row_is_told_nobody() {
     let mut peer = Peer::new(4);
@@ -144,13 +125,7 @@ async fn the_end_of_a_worker_with_no_row_is_told_nobody() {
     assert!(silent(&mut peer), "no row names the worker");
 }
 
-/// The end of an object the holder has laid another in the place of is
-/// told nobody. A key's next life stands under the same address with a row
-/// of its own, and a list lent before it still holds the old life's
-/// object. Where the host's engine places that object, the row under its
-/// address is the next life's: an end told under it would count on a
-/// worker that never served the request. Such a placement owes its
-/// controller nothing. The next life's own object tells under its row.
+/// Reporting by address alone could credit a replacement that never served the request.
 #[tokio::test(start_paused = true)]
 async fn the_end_of_an_object_its_holder_replaced_is_told_nobody() {
     let mut peer = Peer::new(4);
@@ -160,8 +135,6 @@ async fn the_end_of_an_object_its_holder_replaced_is_told_nobody() {
         let id = host.objects.object(row).expect("the row's object");
         (host.objects.registry().get(&id).expect("it stands"), id)
     };
-    // The key's next life: another row, and another object under the
-    // address. The host's list still lends the first life's object.
     let (first, id) = object(host.rows[0]);
     let stood = host.objects.row_of(&id).expect("the first life's row");
     let next = WorkerFacts {
@@ -173,8 +146,7 @@ async fn the_end_of_an_object_its_holder_replaced_is_told_nobody() {
     let (second, _) = object(row);
     assert!(row != host.rows[0] && !Arc::ptr_eq(&first, &second));
     assert_eq!(first.url(), second.url(), "one address");
-    // As an engine holds the first life's object that picked it just
-    // ahead of that write: ready, in the list it was lent.
+    // Keep the old object ready to model a pick just before replacement.
     first.set_status(WorkerStatus::Ready);
     second.set_status(WorkerStatus::Ready);
     let busy = || Answer::Busy(proto::Busy::default());
@@ -186,8 +158,6 @@ async fn the_end_of_an_object_its_holder_replaced_is_told_nobody() {
     placement.ended(Side::Single, failed());
     assert!(silent(&mut peer), "the next life's row is told nothing");
 
-    // A list that lends the next life's object: its end is told under its
-    // own row.
     let standing = PublishedList::new([second].into());
     let request = PlaceRequest {
         request_id: Some(ID),
@@ -199,15 +169,8 @@ async fn the_end_of_an_object_its_holder_replaced_is_told_nobody() {
     assert_eq!(told_of(report(&mut peer).await).served, row.0);
 }
 
-/// A host that keeps a value with each send takes the placement apart, and
-/// its sides tell. The placement owes its controller each end, so its host
-/// keeps its sides. Under no lease and under a document that takes no end,
-/// a side shares the placement with the handles on its end, and the outcome
-/// a handle reported is told once the side and its handles are gone. A side
-/// that ends with nothing reported tells nothing. A pair with no lease
-/// tells both its sides, under one id. Every call a host makes on a side
-/// answers as it answers a side that owes nothing: a send says no dispatch,
-/// and a decode asked again is refused by name with nothing asked.
+/// With neither lease nor local end tracking, only a reported outcome is forwarded,
+/// once the side and all its handles are gone.
 #[tokio::test(start_paused = true)]
 async fn the_sides_of_a_request_its_host_placed_tell_its_end() {
     let mut peer = Peer::new(4);
@@ -286,15 +249,7 @@ async fn the_sides_of_a_request_its_host_placed_tell_its_end() {
     assert!(silent(&mut peer));
 }
 
-/// A decode the host's own engine takes again behind its prefill's answer
-/// is told under its own row where the decode call's two halves took it:
-/// the second half reads the row of the decode taken, which is not the
-/// first decision's here. The placement's own call reads no row, and
-/// nothing is told of the decode it took. The prefill's end is told as
-/// before, and a first decision's decode that is sent as it stood is told
-/// under its row. A host that keeps the placement's sides asks the two
-/// halves of the pair's decode side: the decode it takes is told under its
-/// own row too, by the outcome its side's handle reported.
+/// The second half reads the row. Local `decode_again` reads none, so only prefill reports.
 #[tokio::test(start_paused = true)]
 async fn a_decode_its_hosts_engine_took_by_the_two_halves_is_told_under_its_row() {
     let ok = || Outcome::reported(200, TransportClass::Ok);
@@ -315,8 +270,6 @@ async fn a_decode_its_hosts_engine_took_by_the_two_halves_is_told_under_its_row(
         match road {
             "its own call" => placement.decode_again(&request).expect("a decode"),
             "two halves" => {
-                // The first decode takes no request now: the engine takes
-                // the other one.
                 trip(&first);
                 let ask = placement.decode_asked(&host.objects, &request, WAIT);
                 let unasked = timeout(PATIENCE, ask).await.expect("nothing is asked");
@@ -345,8 +298,6 @@ async fn a_decode_its_hosts_engine_took_by_the_two_halves_is_told_under_its_row(
         assert!(!placement.owes_events(), "{road}");
     }
 
-    // The road of a host that keeps the sides: the two halves of the
-    // pair's decode side reach the same read of the row.
     let mut peer = Peer::speaking(4, 2);
     peer.read_hello().await;
     let pair = PairHost::of(later(), 2, 0, &peer).paired_with_all();
@@ -387,13 +338,7 @@ async fn a_decode_its_hosts_engine_took_by_the_two_halves_is_told_under_its_row(
     assert!(silent(&mut peer), "its sides");
 }
 
-/// A decode the host's own engine takes by the two halves under another
-/// routing key than the pair's first decision read is counted under that
-/// key, as behind the engine's own call: the answer a host keeps hands its
-/// guard back under it, where the decode stands and where it moves. Here
-/// the first decision is made under a document that states no sessions
-/// rule, and one that states a rule by a header comes in force behind the
-/// prefill's send.
+/// A new session rule after prefill can change the guard's key even if the decode stays put.
 #[tokio::test(start_paused = true)]
 async fn an_answers_guard_follows_the_key_its_hosts_engine_read_by_the_two_halves() {
     const KEY: &str = "talk-9";
@@ -445,24 +390,14 @@ async fn an_answers_guard_follows_the_key_its_hosts_engine_read_by_the_two_halve
     assert_eq!(counted, (1, 1), "under the key the engine read");
 }
 
-/// A decode the host's own engine takes by the two halves reads its first
-/// decode without the request under the key its host's guard counts under,
-/// as behind the engine's own call. Here the first decision is made under a
-/// document that states no sessions rule, and the host's guard counts the
-/// request under its route's own key. A document that states a rule by that
-/// key's header under a cap of two comes in force behind the prefill's
-/// send, and the session's first request runs on the same decode. The pin
-/// holds one other request: the decode stands, and the guard keeps its key.
-/// Read with the request itself, the pin would stand at its cap and the
-/// decode would move.
+/// Counting this request against its own pin would reach the cap of two and move the decode.
 #[tokio::test(start_paused = true)]
 async fn a_decode_taken_by_the_two_halves_is_read_without_the_request_under_its_guards_key() {
     const KEY: &str = "talk-9";
     let talks = [("x-talk", KEY)];
     let mut peer = Peer::speaking(4, 2);
     peer.read_hello().await;
-    // The decode is picked by the fewest requests: a load on the other
-    // decode names the first.
+    // Load on the other decode steers both initial picks to the same worker.
     let mut document = PolicySpec::pair_presets("round_robin", "least_load").expect("presets");
     document.generation = 1;
     document.plans.pd_pair.decode = DecodePick::AfterPrefill;
@@ -497,7 +432,6 @@ async fn a_decode_taken_by_the_two_halves_is_read_without_the_request_under_its_
     let ruled = AppliedSpec::validate(&document).expect("the document validates");
     let applied = host.engine.apply(ruled);
     applied.expect("a number above the standing one");
-    // The session's first request under the rule runs on the same decode.
     let first = PlaceRequest {
         headers: &talks,
         ..PairHost::request("\u{2}", pair.lists(&Open))

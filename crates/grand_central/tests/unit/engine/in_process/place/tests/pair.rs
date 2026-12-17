@@ -26,6 +26,8 @@ mod ruled_ring;
 pub(super) mod trace_rows;
 #[path = "pair/lent/trees.rs"]
 mod trees;
+#[path = "pair/rule/turned_whole.rs"]
+mod turned_whole;
 #[path = "pair/rule/turns.rs"]
 pub(super) mod turns;
 #[path = "pair/rule/waits.rs"]

@@ -285,7 +285,7 @@ fn dead_runs_and_arrays_are_reused() {
     }
     let stats = index.stats();
     assert!(
-        stats.runs_allocated <= 3,
+        stats.runs_allocated <= ROOT_SHARDS as usize + 2,
         "runs were not recycled: {stats:?}"
     );
     assert!(
@@ -373,16 +373,32 @@ fn the_arena_caps_a_table_and_an_array_at_one_chunk() {
 fn a_child_table_holds_its_children_at_three_quarters_load_from_eight_slots() {
     let index = ChainIndex::with_max_workers(8);
     let w = index.intern_worker("w").expect("id");
+    let w2 = index.intern_worker("w2").expect("id");
     let mut mw = ChainBlockMap::default();
+    let mut mw2 = ChainBlockMap::default();
+    let head = content(8, 0);
+    let parent_blocks = blocks_of(&[head]);
+    index
+        .apply_stored(w, &parent_blocks, None, &mut mw)
+        .expect("parent block");
+    index
+        .apply_stored(w2, &parent_blocks, None, &mut mw2)
+        .expect("second holder keeps parent shared");
+    let parent_seq = parent_blocks[0].seq_hash;
+    let parent_run = index.head_entry(head.0).expect("parent run").0;
     let mut stored = 0;
     for children in [8, 64, 1024] {
         while stored < children {
+            let child = StoredBlock {
+                content_hash: content(8, stored + 1),
+                seq_hash: SequenceHash(chain_prefix_hash(parent_seq, content(8, stored + 1)).0),
+            };
             index
-                .apply_stored(w, &blocks_of(&[content(8, stored)]), None, &mut mw)
-                .expect("a first block");
+                .apply_stored(w, &[child], Some(parent_seq), &mut mw)
+                .expect("a child block");
             stored += 1;
         }
-        let table = index.slab.run(ROOT).children.load(Ordering::Acquire);
+        let table = index.slab.run(parent_run).children.load(Ordering::Acquire);
         let slots = index.arena.table_slots(table);
         assert_eq!(index.arena.table_live(table), children);
         assert!(
@@ -399,19 +415,37 @@ fn a_child_table_holds_its_children_at_three_quarters_load_from_eight_slots() {
 fn a_child_table_is_rebuilt_before_its_tombstones_fill_it() {
     let index = ChainIndex::with_max_workers(8);
     let w = index.intern_worker("w").expect("id");
+    let w2 = index.intern_worker("w2").expect("id");
     let mut mw = ChainBlockMap::default();
-    let first = |i: usize| blocks_of(&[content(9, i)]);
+    let mut mw2 = ChainBlockMap::default();
+    let head = content(9, 0);
+    let parent_blocks = blocks_of(&[head]);
+    index
+        .apply_stored(w, &parent_blocks, None, &mut mw)
+        .expect("parent block");
+    index
+        .apply_stored(w2, &parent_blocks, None, &mut mw2)
+        .expect("second holder keeps parent shared");
+    let parent_seq = parent_blocks[0].seq_hash;
+    let parent_run = index.head_entry(head.0).expect("parent run").0;
+    let child = |i: usize| {
+        let c = content(9, i + 1);
+        StoredBlock {
+            content_hash: c,
+            seq_hash: SequenceHash(chain_prefix_hash(parent_seq, c).0),
+        }
+    };
     for i in 0..40 {
         index
-            .apply_stored(w, &first(i), None, &mut mw)
-            .expect("a first block");
+            .apply_stored(w, &[child(i)], Some(parent_seq), &mut mw)
+            .expect("a child block");
     }
     for i in 40..200 {
-        index.apply_removed(w, &[first(i - 40)[0].seq_hash], &mut mw);
+        index.apply_removed(w, &[child(i - 40).seq_hash], &mut mw);
         index
-            .apply_stored(w, &first(i), None, &mut mw)
-            .expect("a first block");
-        let table = index.slab.run(ROOT).children.load(Ordering::Acquire);
+            .apply_stored(w, &[child(i)], Some(parent_seq), &mut mw)
+            .expect("a child block");
+        let table = index.slab.run(parent_run).children.load(Ordering::Acquire);
         let slots = index.arena.table_slots(table);
         let live = index.arena.table_live(table);
         let claimed = live + index.arena.table_dead(table);
@@ -421,6 +455,51 @@ fn a_child_table_is_rebuilt_before_its_tombstones_fill_it() {
             "{claimed} of {slots} slots claimed after store {i}"
         );
     }
+}
+
+/// Sharding position 0 across `ROOT_SHARDS` roots lets the index hold far more distinct first
+/// blocks than fit in a single child table, and `is_empty` tracks transitions across all shards.
+#[test]
+fn root_shards_hold_beyond_a_single_child_table_cap() {
+    let mut index = ChainIndex::with_max_workers(8);
+    // 64-word cap -> largest_table_slots() = 16 -> 12 live children per table.
+    index.lower_arena_cap(64);
+    assert_eq!(index.arena.largest_table_slots(), 16);
+    assert!(index.is_empty());
+
+    let w = index.intern_worker("w").expect("id");
+    let mut mw = ChainBlockMap::default();
+    let mut stored = Vec::new();
+    let mut per_shard = [0usize; ROOT_SHARDS as usize];
+    // 200 distinct roots is >16x a single table's 12-child limit; cap per-shard occupancy at 8
+    // so the test stays deterministic under every random `child_key_xor`.
+    let mut next_i = 0usize;
+    while stored.len() < 200 {
+        assert!(
+            next_i < 10_000,
+            "root sharding did not spread 200 distinct hashes across >= 25 shards"
+        );
+        let hash = content(77, next_i);
+        next_i += 1;
+        let shard = index.root_for(hash.0) as usize;
+        if per_shard[shard] >= 8 {
+            continue;
+        }
+        per_shard[shard] += 1;
+        let b = blocks_of(&[hash]);
+        index
+            .apply_stored(w, &b, None, &mut mw)
+            .expect("sharded root fits 200 distinct first blocks");
+        stored.push(b[0]);
+    }
+    assert!(!index.is_empty());
+    assert_eq!(index.stats().cap_refusals, 0);
+    for b in &stored {
+        assert_eq!(scores(&index, &[b.content_hash]), vec![(w, 1)]);
+    }
+    let hashes: Vec<SequenceHash> = stored.iter().map(|b| b.seq_hash).collect();
+    index.apply_removed(w, &hashes, &mut mw);
+    assert!(index.is_empty());
 }
 
 /// With the arena's cap lowered to 64 words a run's child table stops at 16 slots and takes
@@ -681,8 +760,8 @@ fn many_children_grow_the_table_and_stay_findable() {
     assert_eq!(index.debug_blocks(), reference.blocks());
 }
 
-/// First hashes that differ only above their low 32 bits share every low bit of the unkeyed
-/// mix, so they would share one home slot of the root table and lie in one probe run. Under
+/// Child hashes that differ only above their low 32 bits share every low bit of the unkeyed
+/// mix, so they would share one home slot of a child table and lie in one probe run. Under
 /// each of a fixed set of index key words, the keyed mix spreads them over the table, and
 /// every one stays findable.
 #[test]
@@ -705,12 +784,18 @@ fn a_child_home_slot_does_not_follow_from_its_hash_alone() {
 fn a_keyed_index_spreads_its_children(index: &ChainIndex, firsts: &[ContentHash]) {
     let w = index.intern_worker("w").expect("id");
     let mut map = ChainBlockMap::default();
+    let parent = content(99, 0);
+    // Hang the remaining 511 children off one non-root run (`firsts[0]` stays inside the parent
+    // run, so the other 511 branch at offset 1) so they land in a single 1,024-slot child table,
+    // exercising the full low 10-bit spread of `child_key`.
     for &first in firsts {
         index
-            .apply_stored(w, &blocks_of(&[first]), None, &mut map)
-            .expect("a first block");
+            .apply_stored(w, &blocks_of(&[parent, first]), None, &mut map)
+            .expect("a child block");
     }
-    let table = index.slab.run(ROOT).children.load(Ordering::Acquire);
+    let (parent_run, _) = index.head_entry(parent.0).expect("parent run");
+    let table = index.slab.run(parent_run).children.load(Ordering::Acquire);
+    assert_ne!(table, NONE);
     let mask = index.arena.table_slots(table) as u64 - 1;
     let homes: FxHashSet<u64> = index
         .arena
@@ -725,7 +810,7 @@ fn a_keyed_index_spreads_its_children(index: &ChainIndex, firsts: &[ContentHash]
         firsts.len()
     );
     for &first in firsts {
-        assert_eq!(scores(index, &[first]), vec![(w, 1)]);
+        assert_eq!(scores(index, &[parent, first]), vec![(w, 2)]);
     }
 }
 
@@ -1695,6 +1780,91 @@ fn a_score_the_cap_cuts_is_drawn_by_position_each_worker_as_likely() {
         least >= Some(&25) && most <= Some(&90),
         "{least:?} to {most:?}"
     );
+}
+
+#[test]
+fn a_single_word_cut_score_is_drawn_by_position_each_worker_as_likely() {
+    let (index, chain) = fleet(64, 8, |_| 8);
+    // Deterministic lowest-position check: always drawing index 0 yields the lowest worker ids.
+    for cap in [3usize, 16] {
+        let mut kept = Vec::new();
+        index.deepest_into(&chain, |h| h.0, &EVERY, cap, |_| 0, &mut kept);
+        let ids: Vec<u32> = kept.iter().map(|&(w, _)| w).collect();
+        assert_eq!(ids, (0..cap as u32).collect::<Vec<_>>());
+    }
+    // Uniformity across all 64 workers in a single coverage word at both small and large caps.
+    for cap in [3usize, 16] {
+        let mut picked = [0u32; 64];
+        for seed in 0..2_000u64 {
+            let (kept, asked) = deepest(&index, &chain, &EVERY, cap, seed);
+            assert_eq!(
+                (kept.len(), asked),
+                (cap, cap as u32),
+                "cap {cap} seed {seed}"
+            );
+            assert!(
+                kept.windows(2).all(|pair| pair[0].0 < pair[1].0),
+                "{kept:?}"
+            );
+            for (worker, score) in kept {
+                assert_eq!(score, 8);
+                picked[worker as usize] += 1;
+            }
+        }
+        let expected = 2_000 * cap / 64;
+        let low = (expected / 2) as u32;
+        let high = (expected * 3 / 2 + 20) as u32;
+        let (least, most) = (picked.iter().min(), picked.iter().max());
+        assert!(
+            least >= Some(&low) && most <= Some(&high),
+            "cap {cap}: {least:?} to {most:?} (expected ~{expected})"
+        );
+    }
+}
+
+/// The branchless `select` helper matches a naive bit scan across every bit position of
+/// edge-case masks and pseudo-random 64-bit words.
+#[test]
+fn select_matches_linear_scan() {
+    fn reference(mut word: u64, nth: u32) -> u32 {
+        for _ in 0..nth {
+            word &= word - 1;
+        }
+        word.trailing_zeros()
+    }
+    let mut words = vec![
+        1u64,
+        1u64 << 63,
+        u64::MAX,
+        0x5555_5555_5555_5555,
+        0xAAAA_AAAA_AAAA_AAAA,
+        0x0101_0101_0101_0101,
+        0x8080_8080_8080_8080,
+        0xFFFF_0000_0000_FFFF,
+        0x0000_FFFF_FFFF_0000,
+    ];
+    for bit in 0..64u32 {
+        words.push(1u64 << bit);
+        words.push(u64::MAX ^ (1u64 << bit));
+    }
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    for _ in 0..512 {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        if state != 0 {
+            words.push(state);
+        }
+    }
+    for word in words {
+        for nth in 0..word.count_ones() {
+            assert_eq!(
+                walk::select(word, nth),
+                reference(word, nth),
+                "word={word:#018x} nth={nth}"
+            );
+        }
+    }
 }
 
 /// A few workers deeper than a head the fleet holds are kept whole and the head fills what is

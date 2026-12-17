@@ -1,5 +1,5 @@
-//! Kimi K3's structural tag: the block of calls as the gateway's Kimi K3 parser writes it by hand,
-//! here from the table's markers, the tags' spelling and the request's tools.
+//! Kimi K3's structural tag: the block of calls, written from the table's markers, the tags'
+//! spelling and the request's tools.
 //!
 //! The table gives the block its close and its ways in (`Format::ways_into`): Kimi K3's prompt
 //! leaves the thought open in thinking mode and the answer otherwise, and a block the model could
@@ -108,7 +108,6 @@ fn argument(tags: &Tags, key: &str, schema: &Value, definitions: Definitions<'_>
     }
 }
 
-/// An argument tag with any key, any type and any value.
 fn any_argument(tags: &Tags) -> Grammar {
     Grammar::Sequence(vec![
         Grammar::ConstString(tags.parameter_open.to_string()),
@@ -172,8 +171,7 @@ mod tests {
 
     #[test]
     fn a_call_pins_its_framing_and_the_tools_name() {
-        // The old crate's `build_call_format`: the opener with the name, the index, `"<|sep|>`,
-        // the arguments, the call's close.
+        // The opener with the name, the index, `"<|sep|>`, the arguments, the call's close.
         let call = first_call(&[tool(
             "get_weather",
             value!({"type": "object", "properties": {"city": {"type": "string"}}}),
@@ -196,9 +194,8 @@ mod tests {
 
     #[test]
     fn the_arguments_follow_the_schema_one_tag_per_property_in_its_order() {
-        // The old crate's `build_args_format` and `classify_arg`: a required string as any text up
-        // to a marker, a required integer as `number` with the property's schema, an optional
-        // string enum as one of its values inside `optional`.
+        // A required string as any text up to a marker, a required integer as `number` with the
+        // property's schema, an optional string enum as one of its values inside `optional`.
         let call = first_call(&[tool(
             "get_weather",
             value!({

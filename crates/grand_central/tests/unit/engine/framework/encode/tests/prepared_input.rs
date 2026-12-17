@@ -1,7 +1,5 @@
-//! A class that takes a prepared input: the load bound an item is placed
-//! under and the spread of several items, each held against the gateway's
-//! own lines written out apart from the code under test, and the runs of
-//! items an answer names for its encoders.
+//! Independent checks of prepared-input placement against the gateway's load and chunk rules.
+//! `counts` measure requests in flight. `limits` cap running requests.
 
 use super::{
     lent_rings::{addressed, encoders_of, encoding_by, reaches, TEXTS},
@@ -11,10 +9,7 @@ use super::{
 /// The order the cases' ring reaches four encoders in.
 const ORDER: [u32; 4] = [2, 0, 3, 1];
 
-/// Four encoders of one class that takes a prepared input, each carrying
-/// its address's id and holding `counts` requests, each held to `limits`,
-/// under a ring lent for the items that reaches them in [`ORDER`]. The
-/// request carries one item of the text `text`.
+/// One item on a lent ring. `None` means the encoder has no stated limit.
 fn fleet(counts: [u32; 4], limits: [Option<u32>; 4], text: &'static str) -> Bed {
     let mut bed = Bed::new();
     bed.encoders = addressed(4);
@@ -28,7 +23,6 @@ fn fleet(counts: [u32; 4], limits: [Option<u32>; 4], text: &'static str) -> Bed 
     bed
 }
 
-/// The encoder of the bed's one item under `engine`.
 fn encoder_of(bed: &Bed, engine: &Engine) -> u32 {
     let [encoder] = encoders_of(bed, engine)[..] else {
         panic!("one encoder for one item");
@@ -36,19 +30,12 @@ fn encoder_of(bed: &Bed, engine: &Engine) -> u32 {
     encoder
 }
 
-/// Every encoder of a case's fleet, by its place.
 const ALL: [usize; 4] = [0, 1, 2, 3];
 
-/// The gateway's bounded pick of a key over the encoders `among` names,
-/// written out apart from the code under test
-/// (`model_gateway/src/policies/consistent_hashing.rs`, `bounded_load_cap`
-/// and `find_by_bounded_hash`). The ceiling is 1 while those encoders'
-/// counts sum under their number, else five fourths of the sum plus one
-/// over that number, rounded up. An encoder's cap is the lesser of the
-/// ceiling and its limit. The key takes the first of them under its cap
-/// that the ring's walk reaches from the key's place. With none, it takes
-/// the first of the least loaded in their order from that place, one
-/// under its limit ahead of one at it.
+/// Reference for the gateway's `bounded_load_cap` and `find_by_bounded_hash` on this ring.
+/// Walk from the key's position to the first encoder below the ceiling and any limit.
+/// If none qualifies, prefer encoders below their limit or without one, then lower load.
+/// Break ties in list order starting at `place` modulo the number of candidates.
 fn classic(counts: [u32; 4], limits: [Option<u32>; 4], among: &[usize], place: u64) -> u32 {
     let n = among.len();
     let total: u64 = among.iter().map(|&at| u64::from(counts[at])).sum();
@@ -69,17 +56,11 @@ fn classic(counts: [u32; 4], limits: [Option<u32>; 4], among: &[usize], place: u
     least.expect("an encoder") as u32
 }
 
-/// The gateway's spread of several items, written out apart from the code
-/// under test
-/// (`model_gateway/src/routers/grpc/common/stages/worker_selection.rs`,
-/// `assign_prepared_encode_workers` and `chunk_anchor_indices`). `places`
-/// holds each item's place on the ring. The light encoders hold fewer
-/// than two requests and fewer than their limit. One light encoder takes
-/// the request, and with none one encoder of all does: either way by the
-/// first item's bounded pick. Two or more take as many contiguous chunks
-/// as the lesser of the items and their number, the longer first. Each
-/// chunk goes by its first item's bounded pick over the light encoders no
-/// earlier chunk took.
+/// Reference for the gateway's `assign_prepared_encode_workers` and `chunk_anchor_indices`.
+/// Light encoders hold fewer than two requests and have room under any limit.
+/// The first item's bounded pick uses the sole light encoder or, with none, all encoders.
+/// With multiple light encoders, split into contiguous chunks, longer ones first. Each chunk's
+/// first item makes a bounded pick among light encoders unused by earlier chunks.
 fn classic_spread(counts: [u32; 4], limits: [Option<u32>; 4], places: &[u64]) -> Vec<u32> {
     let is_light =
         |&at: &usize| counts[at] < 2 && limits[at].is_none_or(|limit| counts[at] < limit);
@@ -101,40 +82,22 @@ fn classic_spread(counts: [u32; 4], limits: [Option<u32>; 4], places: &[u64]) ->
     taken
 }
 
-/// One item of a class that takes a prepared input, under a profile that
-/// places a key by its text, goes where the gateway's bounded pick puts
-/// it: over fleets that hold each rule of the bound, and over eight texts
-/// that stand at every place of the ring.
 #[test]
 fn one_item_of_a_prepared_input_is_placed_under_the_load_bound() {
     let engine = encoding_by("consistent_hashing");
     let ring = reaches(&ORDER);
     let none = [None; 4];
     let fleets = [
-        // Every encoder idle: the ceiling is 1 and the ring's owner keeps
-        // its key.
+        // A mean below one gives a ceiling of one, even with a busy encoder.
         ([0, 0, 0, 0], none),
-        // One encoder holds a request while the others are idle: the
-        // ceiling is 1 and that encoder is passed.
         ([0, 0, 1, 0], none),
-        // The counts sum to thirteen: the ceiling is five, and an encoder
-        // that holds four keeps its key.
+        // The next two fleets share a ceiling of five. Only the second has an owner at the cap.
         ([4, 3, 3, 3], none),
-        // They sum to fourteen: the ceiling is five still, and the encoder
-        // that holds five is passed.
         ([5, 3, 3, 3], none),
-        // Under the ceiling of three, an encoder at its own limit of two
-        // is passed.
         ([2, 2, 2, 2], [Some(2), None, None, None]),
-        // No encoder under its cap, every one at its limit: the least
-        // loaded, the first of them in the list's order from the key's
-        // place.
         ([2, 1, 1, 2], [Some(2), Some(1), Some(1), Some(2)]),
-        // No encoder under its cap: one under its limit stands ahead of
-        // those at theirs, whatever it holds.
+        // With none under cap, the unlimited encoder wins despite having the highest load.
         ([9, 1, 1, 1], [None, Some(1), Some(1), Some(1)]),
-        // Every encoder at its limit with equal counts: the encoder at the
-        // key's place.
         ([1, 1, 1, 1], [Some(1); 4]),
     ];
     let mut places = [false; 4];
@@ -152,8 +115,6 @@ fn one_item_of_a_prepared_input_is_placed_under_the_load_bound() {
         }
     }
     assert_eq!(places, [true; 4], "the texts stand at every place");
-    // The bound's two edges and its limit, by their numbers: the key whose
-    // walk starts at encoder 0.
     let at_zero = TEXTS
         .into_iter()
         .find(|text| ORDER[(ring.position(text) % 4) as usize] == 0);
@@ -174,8 +135,7 @@ fn one_item_of_a_prepared_input_is_placed_under_the_load_bound() {
     );
 }
 
-/// The bound is the form's: a class that pushes places the same key over
-/// the same counts on the ring's owner, whatever the owner holds.
+/// Push keeps the ring owner even when it exceeds its running request limit.
 #[test]
 fn a_class_of_another_form_reads_no_bound() {
     let engine = encoding_by("consistent_hashing");
@@ -189,10 +149,7 @@ fn a_class_of_another_form_reads_no_bound() {
     }
 }
 
-/// A profile that places a key by no text runs over the encoders offered
-/// with no bound, as the gateway's own lines ask any policy but the ring's
-/// for its plain pick: the encoder that holds the fewest requests takes
-/// the item at its limit, where the ring's profile passes it.
+/// As in the gateway, a policy without a load bound uses its plain pick, even at the limit.
 #[test]
 fn a_profile_that_places_by_no_text_reads_no_bound() {
     let counts = [1, 2, 2, 2];
@@ -205,9 +162,7 @@ fn a_profile_that_places_by_no_text_reads_no_bound() {
     }
 }
 
-/// With no ring lent the stage's own ring places a key among the encoders
-/// under the bound, and a key no encoder is under the bound for goes to
-/// the least loaded from its own fingerprint's place.
+/// With no lent ring and no encoder under cap, fallback order starts at the key's fingerprint.
 #[test]
 fn a_key_with_no_place_on_a_lent_ring_is_held_to_the_bound_too() {
     let engine = encoding_by("consistent_hashing");
@@ -217,7 +172,6 @@ fn a_key_with_no_place_on_a_lent_ring_is_held_to_the_bound_too() {
         bed.ring = None;
         bed.keys = vec![Identity::hashed(key)];
         assert_eq!(encoder_of(&bed, &engine), 2, "the key {key}");
-        // Every encoder at its limit with equal counts.
         let mut bed = fleet([1, 1, 1, 1], [Some(1); 4], "unread");
         bed.ring = None;
         bed.keys = vec![Identity::hashed(key)];
@@ -225,30 +179,19 @@ fn a_key_with_no_place_on_a_lent_ring_is_held_to_the_bound_too() {
     }
 }
 
-/// Several items of a class that takes a prepared input go where the
-/// gateway's spread puts them, under a profile that places a key by its
-/// text. The fleets hold each rule of the spread, a request carries two
-/// items to five, and its first item stands at every place of the ring.
 #[test]
 fn several_items_of_a_prepared_input_are_spread_as_the_gateway_spreads_them() {
     let engine = encoding_by("consistent_hashing");
     let ring = reaches(&ORDER);
     let none = [None; 4];
     let fleets = [
-        // Every encoder idle: a chunk each, to four chunks.
         ([0, 0, 0, 0], none),
-        // Light encoders that hold a request beside idle ones: the ceiling
-        // over the ones that remain is 1 while an idle one remains.
+        // The ceiling stays at one while any remaining light encoder is idle.
         ([1, 0, 1, 0], none),
-        // Every light encoder holds a request: the ceiling over them is 2.
         ([1, 1, 1, 1], none),
-        // Two light encoders: two chunks, whatever the items.
         ([2, 0, 1, 5], none),
-        // An encoder at its own limit is not light.
         ([1, 0, 0, 1], [Some(1), None, None, Some(2)]),
-        // One light encoder takes the whole request.
         ([2, 1, 2, 2], none),
-        // No light encoder: one encoder of all takes it, under the bound.
         ([2, 2, 3, 2], none),
         ([2, 1, 1, 2], [Some(2), Some(1), Some(1), Some(2)]),
     ];
@@ -272,19 +215,12 @@ fn several_items_of_a_prepared_input_are_spread_as_the_gateway_spreads_them() {
             }
         }
     }
-    // The fleets hold something: answers of one encoder, and of two, three
-    // and four chunks.
     assert!(
         spreads[1..].iter().all(|&answers| answers > 0),
         "{spreads:?}"
     );
 }
 
-/// Each chunk the pass places is keyed by the first item of the run the
-/// answer names for its encoder ([`EncodePlaced::runs`]). Seven items
-/// over four idle encoders are four runs, the longer first. Each run's
-/// encoder is the first one left that the ring's walk reaches from where
-/// the run's first item stands.
 #[test]
 fn a_chunk_is_keyed_by_the_first_item_of_its_run() {
     let engine = encoding_by("consistent_hashing");
@@ -308,10 +244,7 @@ fn a_chunk_is_keyed_by_the_first_item_of_its_run() {
     }
 }
 
-/// A profile that places a key by no text places each chunk by its plain
-/// pick over the light encoders that remain, as the gateway's own lines
-/// ask any policy but the ring's. An encoder at its limit is not light,
-/// though it holds the fewest requests.
+/// Plain picks spread chunks over unused light encoders. Even an idle encoder may be at its limit.
 #[test]
 fn a_profile_that_places_by_no_text_spreads_over_the_light_encoders_too() {
     let engine = engine();
@@ -324,18 +257,12 @@ fn a_profile_that_places_by_no_text_spreads_over_the_light_encoders_too() {
         encoders_of(&bed, &engine)
     };
     let at_its_limit = [None, None, Some(0), None];
-    // Two light encoders: the idle one, then the one that remains.
     assert_eq!(three([1, 0, 0, 2], at_its_limit), [1, 0]);
-    // One light encoder takes the whole request.
     assert_eq!(three([2, 1, 0, 2], at_its_limit), [1]);
-    // No light encoder: the one that holds the fewest takes it, of all.
     assert_eq!(three([3, 2, 4, 5], [None; 4]), [1]);
 }
 
-/// A chunk whose key is turned away drops every chunk's encoder: the
-/// whole request then goes to one encoder of all the offered, by its
-/// first item. Where that item is turned away too, its answer is the
-/// request's and nothing stays placed.
+/// If a chunk key is refused, drop all chunks and retry the first item over all offered encoders.
 #[test]
 #[expect(clippy::single_range_in_vec_init, reason = "a list of the one run")]
 fn a_chunk_that_is_turned_away_leaves_the_request_to_one_encoder() {
@@ -345,13 +272,12 @@ fn a_chunk_that_is_turned_away_leaves_the_request_to_one_encoder() {
         }
         let mut bed = fleet([0; 4], [None; 4], "unread");
         bed.ring = None;
-        // The second chunk's key is the one the engine refuses.
         bed.keys = vec![Identity::hashed(11), Identity::hashed(12)];
         let (decision, placed) = bed.decide_with(&engine);
         assert!(matches!(decision, Decision::Pick(_)), "{decision:?}");
         let runs: Vec<_> = placed.runs(2).map(|(_, run)| run).collect();
         assert_eq!(runs, [0..2], "one encoder takes both items");
-        // The first item's key is.
+        // If the first key is also refused on retry, the whole request gets that refusal.
         bed.keys.reverse();
         let (decision, placed) = bed.decide_with(&engine);
         assert_eq!(shed_of(&decision).1, "refuses-the-key");
@@ -359,31 +285,23 @@ fn a_chunk_that_is_turned_away_leaves_the_request_to_one_encoder() {
     }
 }
 
-/// The runs of items an answer names for its encoders, in its three
-/// forms: one encoder an item, the one key's encoder, and chunks. An
-/// answer that is no pick names none. A count that is not the request's
-/// is cut as that count: an encoder past the last item takes an empty
-/// run, and the greatest count overflows nothing.
+/// `runs` uses the supplied item count, leaving empty runs for any excess encoders.
 #[test]
 #[expect(clippy::single_range_in_vec_init, reason = "a list of the one run")]
 fn an_answer_names_the_run_of_items_each_encoder_takes() {
     let runs_of = |placed: &EncodePlaced, items: usize| -> Vec<Range<usize>> {
         placed.runs(items).map(|(_, run)| run).collect()
     };
-    // One encoder an item: three items of a class that pushes.
     let mut bed = Bed::new();
     bed.keys = (0..3).map(|item| Identity::hashed(100 + item)).collect();
     let (decision, placed) = bed.decide();
     assert!(matches!(decision, Decision::Pick(_)), "{decision:?}");
     assert_eq!(runs_of(&placed, 3), [0..1, 1..2, 2..3]);
-    // The one key in the items' stead: its encoder takes every item, and
-    // none of a request it is asked for with no item.
     bed.one = Some(Identity::hashed(12));
     let (_, placed) = bed.decide();
     assert!(placed.one());
     assert_eq!(runs_of(&placed, 3), [0..3]);
     assert_eq!(runs_of(&placed, 0), [0..0]);
-    // Chunks: seven items of a prepared input over three light encoders.
     let mut bed = fleet([0, 0, 2, 0], [None; 4], TEXTS[0]);
     bed.keys = TEXTS[..7]
         .iter()
@@ -392,12 +310,10 @@ fn an_answer_names_the_run_of_items_each_encoder_takes() {
     let (decision, placed) = bed.decide();
     assert!(matches!(decision, Decision::Pick(_)), "{decision:?}");
     assert_eq!(runs_of(&placed, 7), [0..3, 3..5, 5..7]);
-    // A count below the encoders named, no item, and the greatest count.
     assert_eq!(runs_of(&placed, 2), [0..1, 1..2, 2..2]);
     assert_eq!(runs_of(&placed, 0), [0..0, 0..0, 0..0]);
     let most = runs_of(&placed, usize::MAX);
     assert_eq!(most.last().map(|run| run.end), Some(usize::MAX));
-    // No pick: every encoder is down, and the answer names no run.
     bed.encoders = bed.encoders.into_iter().map(unready).collect();
     let (decision, placed) = bed.decide();
     assert!(decision.pick().is_none(), "a shed, not {decision:?}");

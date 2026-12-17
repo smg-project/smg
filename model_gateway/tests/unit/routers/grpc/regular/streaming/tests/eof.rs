@@ -121,6 +121,17 @@ pub(crate) async fn scripted_stream(
     (stream, server)
 }
 
+/// A stream the worker ends with `status`, its metadata in the trailers, before any response.
+pub(crate) async fn status_stream(status: &tonic::Status) -> (ProtoStream, JoinHandle<()>) {
+    let mut trailers = status.metadata().clone().into_headers();
+    trailers.insert("grpc-status", HeaderValue::from(status.code() as i32));
+    let message = HeaderValue::from_str(status.message()).expect("a header-safe message");
+    trailers.insert("grpc-message", message);
+    let (client, server) = mock_client().await;
+    let frames = stream::iter([Ok(Frame::trailers(trailers))]);
+    (response_stream(frames, client), server)
+}
+
 /// [`scripted_stream`] with the frames after `first` held back until `gate`
 /// fires: the processor sees the first engine output on its own.
 pub(crate) async fn gated_stream(
@@ -266,6 +277,7 @@ pub(super) fn dispatch() -> context::DispatchMetadata {
         model: "eof-test".to_string(),
         created: 1,
         weight_version: None,
+        selection: None,
     }
 }
 
@@ -911,7 +923,7 @@ fn byte_fallback_chunks(ids: &[u32]) -> Vec<proto::GenerateResponse> {
         .collect()
 }
 
-fn byte_fallback_reasoning_tokenizer() -> Arc<dyn Tokenizer> {
+pub(super) fn byte_fallback_reasoning_tokenizer() -> Arc<dyn Tokenizer> {
     let mut vocab = serde_json::Map::new();
     vocab.insert("[UNK]".into(), serde_json::json!(0));
     for byte in 0u32..=255 {
@@ -2483,6 +2495,7 @@ async fn messages_stream_stop_reason_follows_what_the_engine_matched() {
             chat_tools: Vec::new().into(),
             stop_sequences: Some(StringOrArray::Array(vec!["###".to_string()])),
             symphony: Assignment::plain(),
+            stop_rest: None,
             first_tool_call_only: false,
         };
         let result = processor()

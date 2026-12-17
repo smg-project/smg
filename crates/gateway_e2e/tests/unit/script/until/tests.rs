@@ -1,9 +1,14 @@
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
+
 use anyhow::anyhow;
 use serde_json::json;
 
 use super::*;
 use crate::{
-    bed::tests::{gateway_of, metrics_of, serving, writing},
+    bed::tests::{add_gateway, gateway_of, metrics_of, serving, with_controller, writing},
     cell::Bound,
     http,
     script::tests::{bed, held_and_gauge},
@@ -252,5 +257,72 @@ async fn a_page_that_shows_the_request_held_is_not_read_for_the_wait_itself() {
         format!("{:#}", waited.unwrap_err()),
         "within 500 ms smg_policy_admission_held{admission=\"gate\"} reads 1, where the cell \
          expects 0"
+    );
+}
+
+#[tokio::test]
+async fn a_wait_for_a_metric_reads_the_named_program_or_each_gateway() {
+    let mut bed = bed();
+    *metrics_of(&mut bed) = format!(
+        "{}/metrics",
+        writing(page_after(Duration::ZERO, "smg_hosts 2\nsmg_split 2\n"))
+    );
+    let g2_reads = Arc::new(AtomicUsize::new(0));
+    let seen_reads = Arc::clone(&g2_reads);
+    let g2_metrics = format!(
+        "{}/metrics",
+        writing(move |read| {
+            seen_reads.fetch_add(1, Ordering::SeqCst);
+            let value = if read == 0 { 1 } else { 2 };
+            let body = format!("smg_hosts {value}\nsmg_split 1\n");
+            format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\n\
+                 connection: close\r\n\r\n{body}",
+                body.len()
+            )
+        })
+    );
+    add_gateway(&mut bed, "g2", "http://127.0.0.1:3", &g2_metrics);
+    let lead_metrics = format!(
+        "{}/metrics",
+        writing(page_after(Duration::ZERO, "smg_policy_sheds_total 3\n"))
+    );
+    with_controller(&mut bed, "lead", "127.0.0.1:4", &lead_metrics);
+    let client = http::client().unwrap();
+    let mut open = JoinSet::new();
+
+    let on_lead: Metric =
+        serde_yaml::from_str("{ name: smg_policy_sheds_total, of: lead, is: 3 }").unwrap();
+    until_metric(&on_lead, 2000, None, &mut bed, &client, &mut open)
+        .await
+        .unwrap();
+
+    // `g2` reaches 2 on its second scrape, so `of: each` waits past the first.
+    let on_each: Metric = serde_yaml::from_str("{ name: smg_hosts, of: each, is: 2 }").unwrap();
+    until_metric(&on_each, 2000, None, &mut bed, &client, &mut open)
+        .await
+        .unwrap();
+    assert!(
+        g2_reads.load(Ordering::SeqCst) >= 2,
+        "expected `of: each` to wait for `g2`'s second scrape"
+    );
+
+    // A mismatch on `g2` alone fails `of: each` even when the first gateway holds.
+    let split_each: Metric = serde_yaml::from_str("{ name: smg_split, of: each, is: 2 }").unwrap();
+    let split_failed = until_metric(&split_each, 200, None, &mut bed, &client, &mut open)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        format!("{split_failed:#}"),
+        "within 200 ms `g2`: smg_split{} reads 1, where the cell expects 2"
+    );
+
+    let miss_g2: Metric = serde_yaml::from_str("{ name: smg_hosts, of: g2, is: 9 }").unwrap();
+    let failed = until_metric(&miss_g2, 200, None, &mut bed, &client, &mut open)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        format!("{failed:#}"),
+        "within 200 ms `g2`: smg_hosts{} reads 2, where the cell expects 9"
     );
 }

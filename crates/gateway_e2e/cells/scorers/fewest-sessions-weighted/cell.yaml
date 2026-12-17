@@ -1,0 +1,47 @@
+shows: Where fewest-sessions at weight three and least-requests at weight one disagree, the gateway sends each request to the worker with fewer sessions in flight.
+
+workers:
+  # One decode pass every 100 ms: a request of N output tokens runs N passes.
+  - name: a
+    args: [--context-length, "65536", --engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
+  - name: b
+    args: [--context-length, "32768", --engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
+
+script:
+  # The session `talk-1` stays in flight on `a`, where the binding holds it.
+  - send:
+      as: long
+      open: true
+      headers: { x-smg-routing-key: talk-1, x-pin: a }
+      body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
+  # No key: both go to `b`, which holds no session. So `a` holds one
+  # session and one request in flight, `b` no session and two requests.
+  - send:
+      as: side
+      count: 2
+      open: true
+      body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
+  # One pass each, one after the other: fewest-sessions scores `b` first,
+  # least-requests scores `a` first.
+  - send:
+      as: short
+      count: 6
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+
+expect:
+  # Three to one: `b` wins every conflict. At a request weight above
+  # three, `a` would win every one.
+  - answers:
+      of: short
+      status: 200
+      worker: { b: 6 }
+  - received: { a: 1, b: 8 }
+  - metric:
+      name: smg_worker_routing_keys_active
+      labels: { worker: "${a}" }
+      is: 1
+  # Open requests turn the retries off: the gateway streams the bodies unread.
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: streamed }
+      is: 9

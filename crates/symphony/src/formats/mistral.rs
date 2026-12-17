@@ -16,14 +16,12 @@
 //! keep the two spellings apart. The list reads framed, as Llama Nemotron's does: text in place of
 //! it is malformed. The generation prompt ends at `[/INST]`, whatever the request says, so the
 //! prompt's replay starts there. Recorded as `mistral-small-24b-instruct-2501`, whose sets hold
-//! content alone; the calls stand on the turns 7B v0.3's template renders, held in the tests below
-//! (bellwether's hand-written sets record them once its recorder has a rule for call ids).
+//! content alone; the calls stand on the turns 7B v0.3's template renders, held in the tests below.
 //!
 //! Notes on this table, and on what it leaves open: `docs/tables.md`.
 
 use crate::format::{CallSyntax, Emits, Format};
 
-/// The Mistral list table.
 pub fn mistral() -> Format {
     Format::new("mistral")
         .terminal("calls_open", "[TOOL_CALLS]")
@@ -100,9 +98,8 @@ mod tests {
         calls: &'static [(&'static str, &'static str)],
     }
 
-    /// The turns the template renders: one call, a call with no arguments, three calls, nested
-    /// and non-ASCII values, content alone; and the spellings the model writes beyond the template,
-    /// no space after the marker and no `id`.
+    /// The turns the template renders, and the spellings the model writes beyond it: no space
+    /// after the marker, no `id`.
     const TURNS: &[Turn] = &[
         Turn {
             output: "[TOOL_CALLS] [{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}, \"id\": \"call00000\"}]",
@@ -262,9 +259,8 @@ mod tests {
         assert_eq!(finish(&events).0, FinishReason::Length);
     }
 
-    /// A call list the model writes without the marker is content, at the output's start and
-    /// behind prose: the table enters its calls at the marker alone, and a list it did not open
-    /// is text like any other.
+    /// A call list written without the marker is content, at the output's start and behind prose:
+    /// the table enters its calls at the marker alone.
     #[test]
     fn a_call_list_written_without_the_marker_is_content() {
         let list = "[{\"name\": \"get_stock_price\", \"arguments\": {\"ticker\": \"ACME\"}}]";
@@ -281,7 +277,7 @@ mod tests {
     fn the_prompt_after_a_tool_result_leaves_the_output_in_content() {
         // After a tool result the prompt ends in `[/TOOL_RESULTS]`, and its last `[/INST]` stands
         // before the previous turn's list: the replay walks into the call state, which the prompt
-        // never enters, so the output starts in content, where the template puts it.
+        // never enters, so the output starts in content.
         let prompt = "[INST] Weather in Paris?[/INST][TOOL_CALLS] [{\"name\": \"get_weather\", \
                       \"arguments\": {\"city\": \"Paris\"}, \"id\": \"call00000\"}]</s>\
                       [TOOL_RESULTS] {\"content\": {\"temperature\": 18}, \"call_id\": \"call00000\"}\

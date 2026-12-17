@@ -166,6 +166,10 @@ pub(super) fn admitted_of(
                     uncached = multiplier;
                     continue;
                 }
+                if written == AdmissionLoadLimit::IN_FLIGHT {
+                    terms.push((CostTerm::InFlight, multiplier));
+                    continue;
+                }
                 let at = At::new(format!("{}.metrics[{place}]", at.0));
                 match named_term(signals, &at, "name", written)? {
                     Named::Field(term) => terms.push((term, multiplier)),
@@ -205,7 +209,10 @@ pub(super) fn admitted_of(
                 uncached = 0.0;
             }
             let counts = terms.iter().any(|(term, _)| term.reads_sent());
-            if side == "encode" && counts {
+            let reads_in_flight = terms
+                .iter()
+                .any(|(term, _)| matches!(term, CostTerm::InFlight));
+            if side == "encode" && (counts || reads_in_flight) {
                 deferred.note(at.field("metrics"), ENCODE_LOAD_LIMIT_COUNTS_SENDS);
                 continue;
             }

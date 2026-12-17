@@ -120,6 +120,32 @@ def test_the_print_is_the_document_alone(printed):
     assert document["profiles"] and document["bindings"]
 
 
+@pytest.mark.parametrize("interval_ms", [None, 1, 250, 30_000])
+def test_printed_load_limits_have_no_report_age(capfd, interval_ms):
+    router = _Router(worker_urls=[], print_policy_spec=True, load_monitor_interval_ms=interval_ms)
+    router.start()
+    document = yaml.safe_load(capfd.readouterr().out)
+    limits = document["admissions"]["worker_load_single"]["load_limits"]["single"]
+    assert [limit["reopen_at_percent"] for limit in limits] == [100, 100]
+    assert "max_report_age_ms" not in document.get("view", {})
+
+
+def test_printing_without_thresholds_switches_off_controller_defaults(capfd):
+    router = _Router(
+        worker_urls=[],
+        print_policy_spec=True,
+        worker_overload_waiting_requests=None,
+        worker_overload_token_usage=None,
+    )
+    router.start()
+    document = yaml.safe_load(capfd.readouterr().out)
+    assert not document.get("admissions")
+    assert document["bindings"]
+    for binding in document["bindings"]:
+        assert binding["overload"]["enabled"] is False
+        assert "admission" not in binding
+
+
 def test_the_print_holds_the_schedulers_default_cap():
     # A start caps every tenant at the default class: the print states that cap.
     line = [*WORKER, "--policy", "round_robin", "--priority-scheduler-default-max-class"]

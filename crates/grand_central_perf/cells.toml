@@ -33,6 +33,14 @@ counted = "decisions"
 allocations = "allocations_per_decision"
 nanos = "ns_per_decision"
 
+# A controller served on loopback, asked by a client in the same process.
+[program.decide_stream]
+package = "smg-grand-central"
+bench = "decide_stream"
+features = ["controller"]
+counted = "decisions"
+allocations = "allocations_per_decision"
+
 [[cell]]
 name = "plain"
 part = "A plain decision: a preset's profile, no admission and no limit."
@@ -198,6 +206,18 @@ part = "A session's first request: each request states a key of its own, and is 
 program = "in_process"
 args = "--cell round_robin_sessions --workers {workers} --callers 1 --decisions {count} --entry place_keyed --upkeep-thread 0 --new-keys 1"
 counts = [20000, 60000]
+
+[[cell]]
+name = "consistent-hashing"
+part = "A keyed decision under the `consistent_hashing` preset at the engine's own entry, placed on the host's lent ring."
+program = "in_process"
+args = "--cell consistent_hashing --workers {workers} --callers 1 --decisions {count} --entry decide_at --upkeep-thread 0"
+
+[[cell]]
+name = "consistent-hashing-no-key"
+part = "The `consistent_hashing` preset with a request that carries no routing key: `place` checks headers and places it on the short path."
+program = "in_process"
+args = "--cell consistent_hashing_no_key --workers {workers} --callers 1 --decisions {count} --entry place --upkeep-thread 0"
 
 # The cost map: what a profile a user composes costs, stage by stage. Each cell of the
 # `composed` cell's line states its profile as a document writes it; its control is the
@@ -540,4 +560,11 @@ part = "A session's first request, as `sessions-first`, over a million sessions:
 program = "in_process"
 args = '--cell round_robin_sessions --workers {workers} --callers 1 --decisions {count} --entry place_keyed --upkeep-thread 0 --new-keys 1'
 counts = [200000, 1000000]
+set = "nightly"
+
+[[cell]]
+name = "served"
+part = "A single request decided by a controller served on loopback: the ask decoded, decided and answered, with its client's calls."
+program = "decide_stream"
+args = "--bench --count stream --members {workers} --decisions {count}"
 set = "nightly"

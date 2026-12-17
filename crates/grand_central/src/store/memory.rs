@@ -265,6 +265,8 @@ impl MemoryStore {
         self.rise(&mut turns, term);
         self.empty(turns);
         self.forget_gone(&ended);
+        #[cfg(feature = "controller")]
+        self.leader_followed(term);
         true
     }
 
@@ -529,8 +531,13 @@ impl MemoryStore {
         door: Door,
     ) -> bool {
         let workers = self.writing_at(Some(at));
-        epoch == workers.epoch + 1
-            && self.decided(workers, Instant::now(), change, row, before, door)
+        let landed = epoch == workers.epoch + 1
+            && self.decided(workers, Instant::now(), change, row, before, door);
+        #[cfg(feature = "controller")]
+        if landed {
+            self.leader_followed(at.term);
+        }
+        landed
     }
 
     /// Follow a status and its veto at the next epoch, only from the
@@ -777,7 +784,12 @@ impl MemoryStore {
         if let Some(journal) = &self.journal {
             journal.term_followed(at);
         }
-        self.rise(&mut turns, at.term);
+        if self.rise(&mut turns, at.term) {
+            // Under every turn, which a take's rise waits for: no lead of
+            // this store's own starts ahead of the read.
+            #[cfg(feature = "controller")]
+            self.leader_followed(at.term);
+        }
     }
 
     /// Applies a generation: every world from now on is published under `spec`, the first at

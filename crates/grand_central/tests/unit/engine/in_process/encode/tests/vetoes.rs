@@ -1,22 +1,11 @@
-//! Cases of the vetoes and masks an encode request reads: each side's and
-//! the encoders' standing vetoes, a mask of the encoders' places, a stage
-//! that reads the mask and the hold, a profile that shows its rows, a
-//! request's own mask and its host's exclusions.
+//! A standing veto names a place in one host list, even when only part of that list is eligible.
+//! The pair's default lifts a liveness veto covering a whole side but never lifts a hold.
+//! The encode side lifts neither. Masking every encoder of a class has the same effect on
+//! prefill eligibility as making them all unready.
 
 use super::*;
 
-/// An encode request's pair reads each side's standing vetoes beside that
-/// side's list. The worker at one place of each list reports the shorter
-/// queue, so with no veto the pair and the encoder are of that place. A
-/// veto on the prefill there, with a hold or without, moves the prefill
-/// alone: the decode and the encoder at that place still take the request.
-/// A veto on the decode there moves the decode alone. Where the engine
-/// admits a part of the prefills for the items, the mask is read as its
-/// host numbered it: masking the third prefill leaves the first, the
-/// other one an encoder can hand to. A side masked
-/// whole is paired by the pair's default, which lifts the liveness veto
-/// and never takes a place a hold stands on: under a hold on every place
-/// of a side no pair is made, and what was placed is emptied.
+/// `reports` gives the same place the shortest queue on each list so a misplaced veto is visible.
 #[test]
 fn an_encode_requests_pair_reads_each_sides_vetoes() {
     let mut host = Host::of(2, 2, 2);
@@ -38,13 +27,11 @@ fn an_encode_requests_pair_reads_each_sides_vetoes() {
                 (pair, encoders),
                 ((Some(masked), Some(masked)), vec![masked])
             );
-            // The prefill at the place is vetoed, and no decode.
             host.vetoes = [on(masked), Default::default()];
             let (decision, prefill, encoders) = host.decide(said, &keys, None, &mut placed);
             let pair = (prefill, decode_of(&decision));
             assert_eq!(pair, (Some(other), Some(masked)), "held {held}");
             assert_eq!(encoders, vec![masked], "held {held}");
-            // The decode at the place is vetoed, and no prefill.
             host.vetoes = [Default::default(), on(masked)];
             let (decision, prefill, encoders) = host.decide(said, &keys, None, &mut placed);
             let pair = (prefill, decode_of(&decision));
@@ -52,9 +39,6 @@ fn an_encode_requests_pair_reads_each_sides_vetoes() {
             assert_eq!(encoders, vec![masked], "held {held}");
         }
     }
-    // A side masked whole: the pair's default pairs past the mask, and the
-    // key is placed. Under a hold on every place of the side no pair is
-    // made, and what was placed is emptied.
     let whole = |held: bool| [vec![0, 1], if held { vec![0, 1] } else { Vec::new() }];
     for side in 0..2 {
         host.vetoes = Default::default();
@@ -73,8 +57,7 @@ fn an_encode_requests_pair_reads_each_sides_vetoes() {
     let (decision, _, _) = host.decide(said, &keys, None, &mut placed);
     assert_eq!(gap(&decision), Some("healthy"));
 
-    // The second prefill's class holds no encoder: the engine admits the
-    // first and the third, and reads the mask by the host's own numbers.
+    // Only prefills 0 and 2 have a matching encoder.
     let mut host = Host::of(3, 1, 1);
     let said = (&[of(1)][..], &[1, 2, 1][..]);
     for (masked, left) in [(2, 0), (0, 2)] {
@@ -84,20 +67,11 @@ fn an_encode_requests_pair_reads_each_sides_vetoes() {
             assert_eq!(prefill, Some(left), "masked {masked}");
         }
     }
-    // A mask on the prefill left out masks neither of the two admitted.
     host.vetoes = [[vec![1], Vec::new()], Default::default()];
     let (_, prefill, _) = host.decide(said, &keys, None, &mut placed);
     assert!(matches!(prefill, Some(0 | 2)), "{prefill:?}");
 }
 
-/// The encoders read their own list's standing vetoes, stated beside it.
-/// The worker at one place of each list reports the shorter queue, so with
-/// no veto the pair and the encoder are of that place. A veto on the
-/// encoder there, with a hold or without, moves the key alone: the pair
-/// stays. A place past the list's end masks nothing. The encode side lifts
-/// no such veto: with every encoder masked the request is shed under the
-/// encode side's stage, as with no encoder ready, and what was placed is
-/// emptied.
 #[test]
 fn an_encode_requests_encoders_read_their_own_lists_vetoes() {
     let mut host = Host::of(2, 2, 2);
@@ -117,7 +91,6 @@ fn an_encode_requests_encoders_read_their_own_lists_vetoes() {
                     ((at, at), vec![masked])
                 );
             }
-            // The encoder at the place is vetoed, and no worker of the pair.
             let mask = vec![masked as u32];
             host.encoder_vetoes = [mask.clone(), if held { mask } else { Vec::new() }];
             let (decision, prefill, encoders) = host.decide(said, &keys, None, &mut placed);
@@ -138,14 +111,6 @@ fn an_encode_requests_encoders_read_their_own_lists_vetoes() {
     }
 }
 
-/// A mask names places of the encoder list, whatever part of the list a
-/// key is offered. The second encoder is of another class than the prefill
-/// names, so a key is offered the first and the third: masking the third
-/// leaves the first, and masking the first leaves the third. A mask on the
-/// encoder left out moves no key: the third encoder reports the shorter
-/// queue and keeps the key, though it is the second of the two offered.
-/// With both of the class masked the prefill is admitted no more than with
-/// neither of them ready, and the two sheds name one stage.
 #[test]
 fn an_encoders_mask_names_places_of_the_list_under_a_class_that_holds_a_part_of_it() {
     let mut host = Host::of(1, 1, 3);
@@ -159,8 +124,7 @@ fn an_encoders_mask_names_places_of_the_list_under_a_class_that_holds_a_part_of_
             assert_eq!(encoders, vec![left], "masked {masked}");
         }
     }
-    // The encoder of the other class masked, with none and beside it: the
-    // key stays on the third encoder, which reports the shorter queue.
+    // Encoder 2 is second in the offered list but still wins on queue length with place 1 masked.
     let queued = |place, queued| (url(2, place), one_rank_load(queued, 0.1, 1_000.0));
     host.loads = Some(LoadSnapshot::from_loads_for_test(vec![
         queued(0, 5),
@@ -172,8 +136,6 @@ fn an_encoders_mask_names_places_of_the_list_under_a_class_that_holds_a_part_of_
         assert_eq!(encoders, vec![2], "{:?}", host.encoder_vetoes);
     }
     host.loads = None;
-    // The prefill's class masked whole, beside an encoder of another
-    // class that no veto holds back.
     host.encoder_vetoes = [vec![0, 2], Vec::new()];
     let (vetoed, _, encoders) = host.decide(said, &keys, None, &mut placed);
     assert!(vetoed.pick().is_none() && encoders.is_empty());
@@ -187,14 +149,9 @@ fn an_encoders_mask_names_places_of_the_list_under_a_class_that_holds_a_part_of_
     assert_eq!(gap(&vetoed), gap(&unready));
 }
 
-/// The pair is picked where an encoder is open, under the encoders' vetoes
-/// as under their readiness: a prefill whose class is masked whole steps
-/// aside for the prefill of a class that holds an open encoder, with a
-/// hold or without.
 #[test]
 fn a_prefill_whose_encoders_are_all_vetoed_steps_aside() {
     let mut host = Host::of(2, 2, 3);
-    // Encoders 0 and 1 hand to prefill 0, encoder 2 to prefill 1.
     let said = (&[of(1), of(1), of(2)][..], &[1, 2][..]);
     let keys = [Identity::plain("item")];
     let mut placed = EncodePlaced::new();
@@ -220,17 +177,8 @@ fn a_prefill_whose_encoders_are_all_vetoed_steps_aside() {
     }
 }
 
-/// A stage of the encode profile reads the encoders' mask and their hold
-/// in its constraints. The first encoder is of another class than the
-/// prefill names. Where the engine asks which encoders are open, the two
-/// are numbered by the list. A key is offered the open encoders of the
-/// class, and its stages read the two numbered with those: under a profile
-/// whose filters keep a masked encoder open, the third encoder is the
-/// second of the two offered. Under the stock filters the masked encoder is
-/// not open, so a key is offered the second alone, under no mask. A hold
-/// on a part of the mask is handed on as that part. A place past the
-/// list's end is handed on as stated and names no encoder. The mask stays
-/// beside the rows: no row a stage is handed carries a veto's bit.
+/// The open check sees list positions, even out-of-range ones that mask nothing. For a key,
+/// the mask and held subset follow the offered rows. Veto bits stay outside the rows.
 #[test]
 fn a_stage_of_the_encode_profile_reads_the_encoders_mask_and_hold() {
     let (handed, written) = (Handed::default(), Arc::new(Mutex::new(false)));
@@ -246,7 +194,6 @@ fn a_stage_of_the_encode_profile_reads_the_encoders_mask_and_hold() {
     let mut placed = EncodePlaced::new();
     let read = || std::mem::take(&mut *handed.lock());
     let none = || (Vec::new(), Vec::new());
-    // The filter alone: no stage holds a masked encoder back.
     let mut host = filtering("reads-vetoes", true, &catalog, 3);
     host.encoder_vetoes = [vec![2], vec![2]];
     let (_, _, encoders) = host.decide(said, &keys, None, &mut placed);
@@ -264,8 +211,7 @@ fn a_stage_of_the_encode_profile_reads_the_encoders_mask_and_hold() {
     let (_, _, encoders) = host.decide(said, &keys, None, &mut placed);
     assert_eq!(encoders.len(), 1);
     assert_eq!(read(), [none()]);
-    // Behind the stock filters: the third encoder, masked under a hold,
-    // is not open, and the second takes the key.
+    // Stock filters leave only encoder 1 open, so the key sees an empty mask.
     let mut host = filtering("reads-vetoes", false, &catalog, 3);
     host.encoder_vetoes = [vec![2], vec![2]];
     let (_, _, encoders) = host.decide(said, &keys, None, &mut placed);
@@ -274,10 +220,8 @@ fn a_stage_of_the_encode_profile_reads_the_encoders_mask_and_hold() {
     assert!(!*written.lock());
 }
 
-/// An encode profile that shows its rows to a stage is declined for a
-/// request with items under the stage `encode-scope`, with an encoder's
-/// veto as with none: no scope is opened over the encoders and no key is
-/// placed either way. So no mask need be written into an encoder's record.
+/// For requests with items, `encode-scope` declines encode profiles that expose rows, with
+/// or without an encoder veto. No scope opens, so the mask can stay outside the records.
 #[test]
 fn an_encode_profile_that_shows_its_rows_is_declined_under_a_veto_as_under_none() {
     let opened = Arc::new(Mutex::new(0));
@@ -306,14 +250,8 @@ fn an_encode_profile_that_shows_its_rows_is_declined_under_a_veto_as_under_none(
     }
 }
 
-/// An encode request that states a mask of its own is declined under the
-/// stage `places`, as its pair's own decision declines it, and no key is
-/// placed: the mask names places of one list, and each side's vetoes are
-/// stated beside its list. So the request is answered alike at its first
-/// decision and at its decode asked again, which is the pair's. What a
-/// pair is not narrowed by is answered first: a hint of 0 sheds the same
-/// request under its own stage. The same place stated beside the prefill
-/// list is passed over, and the request is decided.
+/// A mask belongs to one list. Both the first decision and a later pair decode decline a
+/// request-wide mask, subject to earlier checks such as a zero subset hint.
 #[test]
 fn an_encode_request_that_states_a_mask_of_its_own_is_declined_under_the_places_name() {
     let mut host = Host::of(2, 2, 2);
@@ -339,16 +277,8 @@ fn an_encode_request_that_states_a_mask_of_its_own_is_declined_under_the_places_
     }
 }
 
-/// The request's constraints reach each of the three sides: a worker its
-/// host excludes steps aside in its own list while another is left, though
-/// it reports the shorter queue. The classic router does the same on a
-/// pair's two sides for the engines a failed attempt used
-/// (`model_gateway/src/routers/common/placement.rs:1492-1493` and
-/// `:1568-1569` on main ddd8a44cb). It names no encoder tried
-/// (`model_gateway/src/routers/grpc/context.rs:1577-1581`) and places each
-/// item with no word of that list
-/// (`model_gateway/src/routers/grpc/common/stages/worker_selection.rs:2324-2338`),
-/// so a host that excludes a pair's workers alone reads its answer.
+/// On retries the classic pair policy prefers untried workers where alternatives remain.
+/// It lists no tried encoders. Here the host can also exclude an encoder if another is available.
 #[test]
 fn a_worker_the_requests_host_excludes_steps_aside_in_each_of_the_three_lists() {
     let mut host = Host::of(2, 2, 2);

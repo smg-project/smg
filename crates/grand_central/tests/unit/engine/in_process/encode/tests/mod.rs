@@ -249,6 +249,10 @@ impl Host {
             encoders_held: &self.encoder_vetoes[1],
             facts: said.0,
             prefill_classes: said.1,
+            prepared_input: said
+                .0
+                .iter()
+                .any(|of| of.handoff == EncodeHandoff::PreparedInput),
         }
     }
 
@@ -349,6 +353,7 @@ impl Host {
                     noted,
                     SessionCountedUnder::default,
                     None,
+                    false,
                     NoStep,
                     &mut decision,
                 );

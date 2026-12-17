@@ -21,13 +21,19 @@ script:
         name: smg_policy_admission_load_limit_use_ratio
         labels: { admission: gate }
         is: 0
-  # Three requests at once: one is placed, one is held behind it, and one
-  # finds the queue full.
+  # A burst can pass before its first pick books a send. Occupy the worker
+  # directly so the gateway keeps retries and buffers both competing requests.
   - send:
-      as: three
-      count: 3
-      at_once: true
+      as: running
+      to: a
+      open: true
       body: { model: mock-model, max_tokens: 24, messages: [{ role: user, content: hello }] }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 1 }
+  - send: { as: contenders, count: 2, at_once: true }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 0 }
+  - send: { as: after-release }
 
 expect:
   - answers:
@@ -35,19 +41,22 @@ expect:
       status: 200
   # Decision #11274: a full queue answers 429 with Retry-After.
   - answers:
-      of: three
-      status: { 200: 2, 429: 1 }
-      worker: { a: 2 }
-  # The refusal names no worker, and comes within 3 seconds: the two that
-  # are served take 6 and 12 seconds.
+      of: contenders
+      status: { 200: 1, 429: 1 }
+      worker: { a: 1 }
   - answers:
-      of: three
+      of: contenders
       only: 429
       status: 429
       code: policy_hold_full
+      worker: { a: 0 }
       headers:
         retry-after: { min: 1, max: 5 }
       took_ms: { max: 3000 }
+  - answers:
+      of: after-release
+      status: 200
+      worker: { a: 1 }
   - received: { a: 3 }
   - metric:
       name: smg_policy_admission_requests_total
@@ -61,7 +70,10 @@ expect:
       name: smg_policy_admission_requests_total
       labels: { admission: gate, band: "0", result: passed }
       is: 1
-  # No request stays open, so the gateway reads every body whole.
+  - metric:
+      name: smg_policy_admission_tickets_total
+      labels: { admission: gate, band: "0", end: turn }
+      is: 1
   - metric:
       name: smg_router_request_body_path_total
       labels: { path: buffered }

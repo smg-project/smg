@@ -1,28 +1,11 @@
-//! The recorder of round robin's turns under a request's own rule: a pool
-//! of regular workers, each ready and holding nothing, and one round of
-//! requests placed again and again by the gateway's selection of one worker
-//! (`select_single` over the regular pool). A request of the round states
-//! no rule, or a candidate filter that refuses the workers at the places it
-//! names. The pair placement recorder ([`super`]) lends its model and its
-//! writer; the rows are of a shape of their own, on a sheet of their own.
+//! Records round-robin turns for `select_single` on a ready, idle pool of regular workers.
+//! `accepted_by` applies the request's filter before the policy runs. Narrowing the list
+//! drops its name, so each distinct narrowed set rotates independently. A filter that
+//! refuses nobody shares the whole list's counter with unfiltered requests.
 //!
-//! The selection narrows a request's candidates by its filter ahead of its
-//! policy (`accepted_by` in `placement.rs`). A list a filter narrowed has
-//! no name, and round robin steps a list's own counter for a list named
-//! whole alone (`policies/round_robin.rs`): a narrowed set turns a rotation
-//! of its own. So a request under a rule takes no turn of the whole list,
-//! and the requests with no rule keep the list's turns to themselves. A
-//! filter that refuses nobody narrows nothing, and its request takes the
-//! list's turn.
-//!
-//! A row holds the workers its first rounds went to, a round a line, and
-//! of each request of the round how many of the row's rounds each worker
-//! took. A fresh policy starts a set it sees first at a count all its sets
-//! share, so a row's first worker is this recording's own: the rounds are
-//! as many as leave every share whole, wherever a rotation starts.
-//!
-//! A row is recorded twenty times from a fresh pool and a fresh policy and
-//! must come out the same each time. To record this sheet again:
+//! New sets start at a shared counter, so the first worker depends on the recording.
+//! Choose enough rounds for every share to be whole regardless of the starting worker.
+//! All 20 recordings from fresh pools and policies must agree.
 //!
 //! ```text
 //! CLASSIC_ROWS_OUT=<dir> CLASSIC_ROWS_COMMIT=<commit> \
@@ -53,15 +36,11 @@ use crate::{
     },
 };
 
-/// The rounds a row places.
 const ROUNDS: usize = 600;
-/// The first rounds a row writes down whole.
 const SHOWN: usize = 12;
-/// The recordings a row must come out the same in.
 const TIMES: usize = 20;
 
-/// One request of a round: it states no rule, or a candidate filter that
-/// refuses the workers at these places of the row's pool and no other.
+/// `None` means no filter. A filter rejects exactly the listed pool indices.
 #[derive(Clone, Serialize)]
 struct Asked {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -78,9 +57,8 @@ fn ruled(refused: &[usize]) -> Asked {
     }
 }
 
-/// A recorded row: the pool's size, the round, how many rounds were
-/// placed, the workers the first of them went to, and of each request of
-/// the round how many rounds each worker took.
+/// `first[round][request]` is a pool index. `shares[request][worker]` counts rounds
+/// in which that worker took that request.
 #[derive(Serialize)]
 struct Row {
     name: &'static str,
@@ -91,14 +69,12 @@ struct Row {
     shares: Vec<Vec<usize>>,
 }
 
-/// A row before its answers are recorded.
 struct Turns {
     name: &'static str,
     workers: usize,
     round: Vec<Asked>,
 }
 
-/// One worker of a row: a regular worker over HTTP, ready.
 fn single_worker(place: usize) -> Arc<dyn Worker> {
     let worker = BasicWorkerBuilder::from_spec(WorkerSpec::new(format!("http://w{place}:8000")))
         .model(ModelCard::new(MODEL))
@@ -111,8 +87,6 @@ fn single_worker(place: usize) -> Arc<dyn Worker> {
 }
 
 impl Turns {
-    /// Every round of the row from a fresh pool under a fresh policy: the
-    /// place, in the row's pool, of the worker each request went to.
     fn placed(&self) -> Vec<Vec<usize>> {
         let registry = WorkerRegistry::new();
         let pool: Vec<Arc<dyn Worker>> = (0..self.workers)
@@ -190,7 +164,6 @@ fn rows() -> Vec<Row> {
         .recorded()
     };
     vec![
-        // The two workers a rule takes share its requests, turn about.
         turns(
             "ruled-requests-turn-among-the-workers-their-rule-takes",
             3,
@@ -201,8 +174,6 @@ fn rows() -> Vec<Row> {
             3,
             vec![ruled(&[2])],
         ),
-        // A ruled request takes no turn of the whole list: the requests
-        // with no rule go round all three workers beside it.
         turns(
             "a-plain-request-and-a-ruled-one-keep-their-own-turns",
             3,
@@ -213,13 +184,11 @@ fn rows() -> Vec<Row> {
             3,
             vec![plain(), plain(), ruled(&[0])],
         ),
-        // A filter that refuses nobody narrows nothing.
         turns(
             "a-rule-that-takes-every-worker-takes-the-lists-turn",
             3,
             vec![plain(), ruled(&[])],
         ),
-        // Each narrowed set turns a rotation of its own.
         turns(
             "two-rules-turn-two-rotations",
             3,

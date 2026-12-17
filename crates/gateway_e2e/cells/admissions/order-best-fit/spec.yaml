@@ -1,0 +1,41 @@
+# One worker carries at most 1 running request and at most 20 resident + sent
+# tokens. With 4 resident tokens stated, 16 tokens of room remain: best-fit
+# picks the 14-token ticket (leaving 2 tokens) ahead of the earlier 4-token
+# ticket (leaving 12 tokens).
+apiVersion: smg.policy/v1
+view:
+  max_report_age_ms: 5000
+  headers: [x-cell-request]
+profiles:
+  shared:
+    pick: round-robin
+  small:
+    pick: round-robin
+  big:
+    pick: round-robin
+admissions:
+  gate:
+    load_limits:
+      single:
+        - limit: 1
+          metrics: [{ name: load.running }, { name: sent.requests }]
+        - limit: 20
+          metrics: [{ name: load.resident_tokens }, { name: sent.tokens }]
+    scheduler:
+      mode: enforce
+      retry_after_s: { min: 1, max: 5 }
+      queues:
+        - size: 10
+          timeout_ms: 60000
+          starvation_threshold_ms: 50000
+          order: best-fit
+bindings:
+  - match: { model: "*", header: { name: x-cell-request, values: [small] } }
+    profile: small
+    admission: gate
+  - match: { model: "*", header: { name: x-cell-request, values: [big] } }
+    profile: big
+    admission: gate
+  - match: { model: "*" }
+    profile: shared
+    admission: gate

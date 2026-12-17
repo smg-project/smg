@@ -31,6 +31,7 @@ pub mod realtime_session;
 pub mod rerank;
 pub mod responses;
 pub mod rl;
+mod routing_marker;
 pub mod sampling_params;
 mod strict_value;
 pub mod systemone;

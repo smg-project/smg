@@ -1,0 +1,7 @@
+kind: refused
+command: smg --check-policy-spec
+spec: spec.json
+exit: 1
+contains:
+  - "not a policy spec in json"
+  - "trailing comma"

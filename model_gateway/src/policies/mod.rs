@@ -50,6 +50,7 @@ mod prefix_hash;
 mod random;
 mod registry;
 mod round_robin;
+pub mod selection_tag;
 #[cfg(test)]
 pub(crate) mod test_support;
 #[cfg(test)]

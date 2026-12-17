@@ -1,9 +1,6 @@
-//! An encode request under a limit of tokens of its binding's admission, in
-//! a host's own process. The limits' step keeps the word of the request's
-//! charge under its pair's lease, and the good end of the pair's decode
-//! settles each limit that charged it: the output's tokens and the prompt's
-//! true count, less the charge. A pair's own cases stand with the limits'
-//! (tests/unit/engine/in_process/admitted/limits).
+//! In process, the pair lease keeps the request's charge record. A successful decode
+//! settles each limit that charged it against actual prompt and output tokens. The prefill
+//! end leaves the record intact even when it reports tokens, with or without items.
 
 use serde_json::{json, Value};
 
@@ -19,20 +16,15 @@ use crate::{
     tracking::lease::{Outcome, Side},
 };
 
-/// One item, under a key its host holds as a fingerprint.
 const KEYS: [Identity<'static>; 1] = [Identity::hashed(1)];
 
-/// What the caller says of its one encoder and of its two prefills.
 const SAID: Said<'static> = (&[PLAIN; 1], &[1; 2]);
 
-/// An admission that is on, with one limit by admission in `enforce`: sixty
-/// tokens a minute, so a token fills again in a second.
 fn sixty() -> Value {
     let limits = json!([{ "by": "admission", "tokens_per_minute": 60, "mode": "enforce" }]);
     json!({ "rate_limits": limits })
 }
 
-/// The request's one item.
 fn item() -> EncodeItems<'static> {
     EncodeItems {
         keys: &KEYS,
@@ -40,8 +32,7 @@ fn item() -> EncodeItems<'static> {
     }
 }
 
-/// A good end that states `tokens_in` tokens of its prompt, `tokens_cached`
-/// of them from a cache, and `tokens_out` of its answer.
+/// `tokens_cached` is part of `tokens_in`.
 fn good(tokens_in: u32, tokens_cached: u32, tokens_out: u32) -> Outcome {
     Outcome {
         tokens_in,
@@ -51,8 +42,7 @@ fn good(tokens_in: u32, tokens_cached: u32, tokens_out: u32) -> Outcome {
     }
 }
 
-/// One request over the lists of `three`, of a body that its host sizes at
-/// `body_tokens` tokens, with `encode` its items.
+/// `body_tokens` is the host's estimate.
 fn sized<'a>(
     three: &'a Three,
     body_tokens: u32,
@@ -66,9 +56,7 @@ fn sized<'a>(
     }
 }
 
-/// The tokens that the first limit of the admission `batch` has spent, how
-/// many requests its engine keeps the word of a charge for, and how many
-/// book a part.
+/// Tokens spent in the first limit, requests with charge records and requests with bookings.
 fn stands(engine: &InProcess) -> (f64, usize, usize) {
     let document = engine.in_force();
     let admitted = document.spec.engine().admitted();
@@ -78,26 +66,18 @@ fn stands(engine: &InProcess) -> (f64, usize, usize) {
     (spent, charged(admitted), booked(admitted))
 }
 
-/// Holds that `spent` stands at `tokens`, less what the refill gave back
-/// since: these cases run on the engine's own clock, and five seconds of it
-/// give five tokens back.
+/// Allow five seconds of refill on the engine clock at one token per second.
 #[track_caller]
 fn about(spent: f64, tokens: f64) {
     let stands = (tokens - 5.0..=tokens).contains(&spent);
     assert!(stands, "{spent} tokens are spent, not about {tokens}");
 }
 
-/// Whether a call answered the limits' shed.
 fn limited(answer: Result<Placement<'_>, Unplaced>) -> bool {
     let shed = answer.map(drop).err();
     matches!(shed, Some(Unplaced::Shed { emptied_by, .. }) if emptied_by == ADMISSION_LIMIT)
 }
 
-/// An encode request is charged once and trued up once, at its pair's
-/// decode side's end: that side states the request's tokens. The prefill's
-/// end leaves the word where it stands, under the pair's lease. So it is
-/// with an item as with none: three lists with no item take the pair's
-/// road.
 #[test]
 fn an_encode_request_is_trued_up_at_its_decodes_end() {
     for encode in [Some(item()), None] {
@@ -114,7 +94,6 @@ fn an_encode_request_is_trued_up_at_its_decodes_end() {
         about(spent, 40.0);
         assert_eq!(kept, 1, "the prefill states no token of the request");
         placed.sent(Side::Decode);
-        // A prompt of ten tokens and an answer of five: 25 under the charge.
         placed.ended(Side::Decode, good(10, 0, 5));
         let (spent, kept, _) = stands(engine);
         about(spent, 15.0);
@@ -122,9 +101,7 @@ fn an_encode_request_is_trued_up_at_its_decodes_end() {
     }
 }
 
-/// The charge stands at every other end, as a pair's does: a decode's end
-/// that failed keeps it, and so does a request given up ahead of its send.
-/// Each takes the word, and no record is left.
+/// A failed decode and a release before send both clear the record without refunding the charge.
 #[test]
 fn an_encode_requests_end_that_is_not_good_keeps_its_charge() {
     let after = |ends: fn(Placement<'_>)| {
@@ -151,15 +128,12 @@ fn an_encode_requests_end_that_is_not_good_keeps_its_charge() {
     assert_eq!(kept, 0, "a release takes the word untrued");
 }
 
-/// A call that decides again charges its request once. The first decision
-/// takes an encoder whose breaker is open, so the call gives it up, and its
-/// word goes with its lease. The later decision takes the word made again,
-/// and the end of the pair that is sent trues the request up.
+/// Giving up the first decision on the lighter encoder's open breaker releases its lease
+/// and record. The next decision recreates the record for the same charge.
 #[test]
 fn an_encode_requests_call_that_decides_again_is_trued_up_once() {
     let engine = admitting(keeping(), sixty());
     let three = Three::of([1, 1, 2], |_, _| false);
-    // The first encoder holds fewer requests, and its breaker is open.
     three.workers[2][1].increment_load();
     trip(&three.workers[2][0]);
     let request = PlaceRequest {
@@ -179,13 +153,11 @@ fn an_encode_requests_call_that_decides_again_is_trued_up_once() {
     assert_eq!(kept, 0);
 }
 
-/// An encode request that books its part keeps the word of its charge with
-/// its booking, under its pair's lease: at a `share` under 1 an admission
-/// under `count-only` keeps a booking. The prefill's send ends the booking
-/// and leaves the word, and the decode's end trues the limit up.
+/// With a share below one, even `count-only` can book room. The prefill send ends the
+/// booking while the charge record stays with the lease.
 #[test]
 fn a_booked_encode_request_keeps_its_word_with_its_booking() {
-    // Two prefills of two sends each: this host's half of that room is two.
+    // This host's half covers two prefill sends.
     let load_limits =
         json!({ "prefill": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
     let mut written = load_limited(load_limits);
@@ -209,17 +181,10 @@ fn a_booked_encode_request_keeps_its_word_with_its_booking() {
     assert_eq!((kept, booked), (0, 0));
 }
 
-/// A kind's budget of an admission that an `epd` binding names is corrected
-/// at an encode request's end, by the three counts that end states. The
-/// body is charged to the uncached budget whole, and a second body has no
-/// room. The first end states that most of its prompt came from a cache:
-/// the uncached budget gets that part back, and the same body is placed. A
-/// long answer then takes the output's budget into debt, and the next
-/// request is refused.
+/// The full body starts in the uncached budget. Decode usage moves cached tokens to their
+/// own budget and can put output into debt, blocking even a one-token request.
 #[test]
 fn a_kinds_budget_is_corrected_at_an_encode_requests_end() {
-    // A minute's budgets: a hundred uncached tokens, a thousand cached,
-    // thirty of output.
     let limits = json!([{
         "by": "admission",
         "uncached_tokens_per_minute": 100,
@@ -236,13 +201,9 @@ fn a_kinds_budget_is_corrected_at_an_encode_requests_end() {
         placed.ended(Side::Decode, outcome);
     };
     let first = place(60).expect("room");
-    // Forty uncached tokens are left: a second body of sixty has none.
     assert!(limited(place(60)), "the uncached budget has no room");
-    // Fifty-five of the first prompt's sixty tokens were cached.
     ends(first, good(60, 55, 5));
     let second = place(60).expect("the cached part came back");
-    // An answer of a hundred tokens: over seventy of debt, on thirty a
-    // minute.
     ends(second, good(60, 0, 100));
     assert!(limited(place(1)), "the output budget is in debt");
 }

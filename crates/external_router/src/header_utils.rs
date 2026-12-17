@@ -14,27 +14,22 @@ static HEADER_TARGET_WORKER: HeaderName = HeaderName::from_static("x-smg-target-
 static HEADER_ROUTING_KEY: HeaderName = HeaderName::from_static("x-smg-routing-key");
 static HEADER_ROUTING_TOKENS: HeaderName = HeaderName::from_static("x-smg-routing-tokens");
 static HEADER_MCP: HeaderName = HeaderName::from_static("x-smg-mcp");
-/// The response header [`insert_routed_worker_id`] stamps.
 pub static HEADER_ROUTED_WORKER_ID: HeaderName = HeaderName::from_static("x-smg-routed-worker-id");
 
-/// `x-smg-routing-tokens` hard caps: token id count and header-value bytes.
 pub const ROUTING_TOKENS_HINT_MAX_IDS: usize = 512;
 pub const ROUTING_TOKENS_HINT_MAX_BYTES: usize = 4096;
-/// `x-smg-routing-key` hard cap: bytes of opaque UTF-8.
 pub const ROUTING_KEY_HINT_MAX_BYTES: usize = 128;
 
-/// Parse the `x-smg-routing-tokens` hint: comma-separated decimal u32 ids.
-/// Hints affect placement only, never authorization; malformed or over-cap
-/// values are ignored entirely (`None`, falling back to body-derived
-/// routing), never an error.
+/// Routing hints affect placement only, never authorization. `x-smg-routing-tokens` takes
+/// comma-separated decimal `u32` IDs. Malformed hints or those over the ID or byte limit
+/// return `None` for body-derived routing without rejecting the request.
 pub fn parse_routing_tokens_hint(headers: Option<&HeaderMap>) -> Option<Vec<u32>> {
     let value = headers?.get(&HEADER_ROUTING_TOKENS)?.as_bytes();
     if value.is_empty() || value.len() > ROUTING_TOKENS_HINT_MAX_BYTES {
         return None;
     }
     let text = std::str::from_utf8(value).ok()?;
-    // Every id but the last costs at least two bytes (digit + comma), so this
-    // capacity always suffices and the loop never reallocates.
+    // Each ID except the last needs at least two bytes (digit and comma), so no growth is needed.
     let mut ids = Vec::with_capacity(ROUTING_TOKENS_HINT_MAX_IDS.min(value.len() / 2 + 1));
     for part in text.split(',') {
         if ids.len() == ROUTING_TOKENS_HINT_MAX_IDS {
@@ -66,11 +61,8 @@ pub fn extract_routing_key_hint(headers: Option<&HeaderMap>) -> Option<&str> {
     extract_routing_key_hint_named(headers, &HEADER_ROUTING_KEY)
 }
 
-/// Whether the request's `anthropic-beta` header names the beta `name` in
-/// its dated form, `name-YYYY-MM-DD` (the reading of [`MessagesBetas`],
-/// without building the set): the header may repeat, and each value may list
-/// several betas, comma separated. A longer beta name that begins with
-/// `name` is another beta, not this one.
+/// Look for an exact `name-YYYY-MM-DD` match across repeated, comma-separated `anthropic-beta`
+/// values. [`MessagesBetas`] treats longer names with the same prefix as distinct.
 pub fn anthropic_beta_named(headers: &HeaderMap, name: &str) -> bool {
     MessagesBetas::values_name(
         headers
@@ -106,7 +98,6 @@ pub fn extract_routing_key(headers: Option<&HeaderMap>) -> Option<&str> {
     extract_header_value(headers, &HEADER_ROUTING_KEY)
 }
 
-/// Check if SMG MCP orchestration is enabled via `X-SMG-MCP: enabled` header.
 pub fn is_smg_mcp_enabled(headers: Option<&HeaderMap>) -> bool {
     headers
         .and_then(|h| h.get(&HEADER_MCP))
@@ -114,13 +105,11 @@ pub fn is_smg_mcp_enabled(headers: Option<&HeaderMap>) -> bool {
         .is_some_and(|v| v.eq_ignore_ascii_case("enabled"))
 }
 
-/// Copy request headers to a Vec of name-value string pairs
-/// Used for forwarding headers to backend workers
+/// Copy request headers for worker forwarding, skipping values that fail `to_str`.
 pub fn copy_request_headers(req: &Request<Body>) -> Vec<(String, String)> {
     req.headers()
         .iter()
         .filter_map(|(name, value)| {
-            // Convert header value to string, skipping non-UTF8 headers
             value
                 .to_str()
                 .ok()
@@ -129,30 +118,18 @@ pub fn copy_request_headers(req: &Request<Body>) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Convert headers from reqwest Response to axum HeaderMap.
-///
-/// Filters out hop-by-hop and SMG-owned headers that must not be forwarded, and
-/// the upstream's `server` header: the upstream's software and version are not the
-/// client's to read, and the gateway's own answers carry no `server` header. An
-/// answer that also carries `transfer-encoding` loses its `content-length`
-/// (RFC 9112, 6.3): the gateway's own framing describes the body it sends.
-/// The upstream's `access-control-*` fields stay behind as well: only the
-/// gateway's CORS layer writes them.
+/// Keep all values of each header accepted by `should_forward_header_no_alloc` in order
+/// (e.g. `set-cookie`). If `transfer-encoding` is present, drop `content-length` so the
+/// gateway controls framing (RFC 9112 §6.3).
 pub fn preserve_response_headers(reqwest_headers: &HeaderMap) -> HeaderMap {
     let mut headers = HeaderMap::new();
-    // A message with both fields is framed by its transfer coding: the length
-    // it also carries is removed before the message goes on (RFC 9112, 6.3).
     let framed_by_transfer_coding = reqwest_headers.contains_key(http::header::TRANSFER_ENCODING);
 
     for (name, value) in reqwest_headers {
         if framed_by_transfer_coding && name == http::header::CONTENT_LENGTH {
             continue;
         }
-        // Use case-insensitive checks to avoid string allocation.
         if should_forward_header_no_alloc(name.as_str()) {
-            // One pair per value: a header the upstream sent more than once
-            // (`set-cookie`, `vary`, `link`, `www-authenticate`) keeps every
-            // value, in order. The name and value are already valid: a clone.
             headers.append(name.clone(), value.clone());
         }
     }
@@ -160,42 +137,30 @@ pub fn preserve_response_headers(reqwest_headers: &HeaderMap) -> HeaderMap {
     headers
 }
 
-/// Stamp the response with the id of the worker that served the request: the
-/// rendering of its URL that the caller passes. Callers must pass it with any
-/// userinfo masked (keeping a dp-aware worker's `@<rank>` suffix), since the
-/// value reaches every client and the access log.
-///
-/// Lets a client see which replica answered: which pod to pull logs from, and
-/// whether retries landed somewhere new. Call after
-/// [`preserve_response_headers`] so the gateway's value wins over anything an
-/// upstream set under the same name. Skipped if the URL isn't representable as
-/// a header value.
+/// Identify the serving replica so clients can locate pod logs and trace retries.
+/// Callers must mask URL userinfo and retain a DP-aware worker's `@<rank>` suffix.
+/// The URL reaches clients and the access log.
+/// Call after [`preserve_response_headers`] to override any upstream value. A URL that cannot
+/// be encoded as a header value leaves the headers unchanged.
 pub fn insert_routed_worker_id(headers: &mut HeaderMap, worker_url: &str) {
     if let Ok(value) = HeaderValue::from_str(worker_url) {
         headers.insert(HEADER_ROUTED_WORKER_ID.clone(), value);
     }
 }
 
-/// Whether `name` is SMG's own error-code response header.
-///
-/// Backend responses must not mint this marker: downstream gateways use it to
-/// distinguish a gateway decision from an upstream response.
+/// Backends must not set SMG's error-code marker. Downstream gateways use it to distinguish
+/// gateway decisions from upstream responses.
 pub fn is_smg_owned_error_code_header(name: &str) -> bool {
     name.eq_ignore_ascii_case(HEADER_X_SMG_ERROR_CODE)
 }
 
-/// Whether an upstream response header crosses the relay (case-insensitive, no allocation).
-///
-/// Every HTTP relay reads this one list: `preserve_response_headers` for the buffered
-/// and the OpenAI-style streamed answers, `anthropic::sse::build_sse_response` for the
-/// Messages streamed ones.
+/// Use one case-insensitive filter for buffered responses and OpenAI-style streams via
+/// [`preserve_response_headers`] and for Messages streams via `build_sse_response`.
+/// Exclude hop-by-hop fields and SMG's error marker. Omit `server` to hide upstream software
+/// and version, as on gateway responses. Only the gateway's CORS layer writes `access-control-*`.
 pub(crate) fn should_forward_header_no_alloc(name: &str) -> bool {
     const ACCESS_CONTROL_PREFIX: &str = "access-control-";
 
-    // List of headers that should NOT be forwarded: hop-by-hop, the SMG error-code
-    // marker, the upstream's `server` header, which names the upstream's software
-    // and version to every client while the gateway's own answers carry none, and
-    // the `access-control-*` family, which only the gateway's CORS layer writes.
     !(name.eq_ignore_ascii_case("connection")
         || name.eq_ignore_ascii_case("keep-alive")
         || name.eq_ignore_ascii_case("proxy-authenticate")
@@ -213,7 +178,6 @@ pub(crate) fn should_forward_header_no_alloc(name: &str) -> bool {
         || is_smg_owned_error_code_header(name))
 }
 
-/// API provider types for provider-specific header handling
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApiProvider {
     Anthropic,
@@ -224,7 +188,6 @@ pub enum ApiProvider {
 }
 
 impl ApiProvider {
-    /// Detect provider type from URL
     pub fn from_url(url: &str) -> Self {
         if url.contains("anthropic") {
             ApiProvider::Anthropic
@@ -239,11 +202,9 @@ impl ApiProvider {
         }
     }
 
-    /// Extract auth credential from request headers with provider-specific logic.
-    ///
-    /// - **Gemini**: prefers `x-goog-api-key`, then `Authorization`, then worker key.
-    /// - **Anthropic**: prefers `x-api-key`, then `Authorization`, then worker key.
-    /// - **All others**: prefers `Authorization`, then worker key with `Bearer` prefix.
+    /// Anthropic prefers `x-api-key` and Gemini prefers `x-goog-api-key` if `to_str` succeeds
+    /// and the value is nonblank. Otherwise use [`crate::header_utils::extract_auth_header`],
+    /// as all other providers do.
     pub fn extract_auth_header(
         self,
         headers: Option<&HeaderMap>,
@@ -252,7 +213,6 @@ impl ApiProvider {
         if let Some(h) = headers {
             match self {
                 ApiProvider::Anthropic => {
-                    // Prefer x-api-key
                     if let Some(v) = h.get("x-api-key").and_then(|v| {
                         v.to_str()
                             .ok()
@@ -263,7 +223,6 @@ impl ApiProvider {
                     }
                 }
                 ApiProvider::Gemini => {
-                    // Prefer x-goog-api-key
                     if let Some(v) = h.get("x-goog-api-key").and_then(|v| {
                         v.to_str()
                             .ok()
@@ -277,15 +236,13 @@ impl ApiProvider {
             }
         }
 
-        // Standard: Authorization header first, then worker key with Bearer
         extract_auth_header(headers, worker_api_key)
     }
 
-    /// Apply provider-specific auth headers to a reqwest request builder.
-    ///
-    /// - **Anthropic**: strips `Bearer` prefix and sets `x-api-key` + `anthropic-version`.
-    /// - **Gemini**: strips `Bearer` prefix and sets `x-goog-api-key`.
-    /// - **Others**: forwards the `Authorization` header as-is.
+    /// For Anthropic and Gemini, if `to_str` succeeds, strip a leading `Bearer ` regardless
+    /// of case (RFC 7235) and trim the key. A nonempty key sets Anthropic's `x-api-key`
+    /// and `anthropic-version` or Gemini's `x-goog-api-key`. Other providers pass the
+    /// supplied `Authorization` through unchanged.
     pub fn apply_headers(
         self,
         mut req: reqwest::RequestBuilder,
@@ -295,7 +252,6 @@ impl ApiProvider {
             ApiProvider::Anthropic => {
                 if let Some(auth) = auth_header {
                     if let Ok(auth_str) = auth.to_str() {
-                        // Strip Bearer scheme case-insensitively (RFC 7235)
                         let api_key = auth_str
                             .split_once(' ')
                             .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
@@ -336,7 +292,6 @@ impl ApiProvider {
     }
 }
 
-/// Apply provider-specific headers to request
 pub fn apply_provider_headers(
     req: reqwest::RequestBuilder,
     url: &str,
@@ -345,41 +300,25 @@ pub fn apply_provider_headers(
     ApiProvider::from_url(url).apply_headers(req, auth_header)
 }
 
-/// Extract auth header with passthrough semantics.
-///
-/// Passthrough mode: User's Authorization header takes priority.
-/// Fallback: Worker's API key is used only if user didn't provide auth.
-///
-/// This enables use cases where:
-/// 1. Users send their own API keys (multi-tenant, BYOK)
-/// 2. Router has a default key for users who don't provide one
+/// Pass the caller's `Authorization` through unchanged so tenants can use their own keys.
+/// Only if absent, try the worker's key with the `Bearer` prefix.
 pub fn extract_auth_header(
     headers: Option<&HeaderMap>,
     worker_api_key: Option<&String>,
 ) -> Option<HeaderValue> {
-    // Passthrough: Try user's auth header first
     let user_auth = headers.and_then(|h| {
         h.get("authorization")
             .or_else(|| h.get("Authorization"))
             .cloned()
     });
 
-    // Return user's auth if provided, otherwise use worker's API key
     user_auth
         .or_else(|| worker_api_key.and_then(|k| HeaderValue::from_str(&format!("Bearer {k}")).ok()))
 }
 
-/// Apply the effective `Authorization` header plus every other forwardable
-/// request header to an outbound reqwest builder, without ever emitting a
-/// duplicate `Authorization`.
-///
-/// `reqwest::RequestBuilder::header` appends rather than replaces, so setting the
-/// worker API key and *then* forwarding the caller's `Authorization` separately
-/// sends two `Authorization` headers (worker-key-first) and inverts the
-/// passthrough precedence documented on [`extract_auth_header`]. Callers that
-/// proxy a request to a worker should use this instead of doing both: it resolves
-/// the single correct value (user header wins, worker key is the fallback) and
-/// forwards every other allow-listed header.
+/// Use this on worker requests to apply [`extract_auth_header`] once and forward the other
+/// allowed headers. Do not set `Authorization` separately. `RequestBuilder::header` appends,
+/// so setting the worker key first would put it ahead of the caller's credentials.
 pub fn apply_forwarded_request_headers(
     mut builder: reqwest::RequestBuilder,
     headers: Option<&HeaderMap>,
@@ -391,8 +330,6 @@ pub fn apply_forwarded_request_headers(
 
     if let Some(headers) = headers {
         for (name, value) in headers {
-            // Authorization is applied above with the correct precedence; never
-            // forward it again or reqwest appends a second header.
             if name.as_str().eq_ignore_ascii_case("authorization") {
                 continue;
             }
@@ -405,8 +342,7 @@ pub fn apply_forwarded_request_headers(
     builder
 }
 
-/// Extract the subset of request headers that SMG is allowed to preserve for
-/// internal execution paths such as MCP tool calls.
+/// Keep allowed headers for internal use, including MCP tool calls.
 pub fn extract_forwardable_request_headers(headers: Option<&HeaderMap>) -> HashMap<String, String> {
     let Some(headers) = headers else {
         return HashMap::new();
@@ -435,17 +371,14 @@ pub fn extract_forwardable_request_headers(headers: Option<&HeaderMap>) -> HashM
     forwarded
 }
 
-/// Whether a worker is sent a request header of this name: the routers' one
-/// allow-list of request headers. The gateway's own request-id header,
-/// `x-smg-request-id`, never joins it: the gateway states its own id of a
-/// request to Grand Central under that name, and no worker is sent it.
+/// Shared worker request allow-list. Reserve `x-smg-request-id` for the gateway's request ID
+/// to Grand Central. Never forward it to workers.
 #[inline]
 pub fn should_forward_request_header(name: &str) -> bool {
     const REQUEST_ID_PREFIX: &str = "x-request-id-";
 
     name.eq_ignore_ascii_case("authorization")
-        // Anthropic Messages protocol headers: engines serving /v1/messages
-        // select API version and beta behavior from them.
+        // Engines use these to select the /v1/messages API version and betas.
         || name.eq_ignore_ascii_case("anthropic-version")
         || name.eq_ignore_ascii_case("anthropic-beta")
         || name.eq_ignore_ascii_case("x-request-id")
@@ -453,9 +386,8 @@ pub fn should_forward_request_header(name: &str) -> bool {
         || name.eq_ignore_ascii_case("traceparent")
         || name.eq_ignore_ascii_case("tracestate")
         || name.eq_ignore_ascii_case("x-smg-routing-key")
-        // SGLang's scheduling priority, read by an engine started with
-        // SGLANG_ENABLE_REQUEST_HEADER_OVERRIDES. The other x-override-* headers stay
-        // blocked: the engine would apply them over the PD, DP-rank and rid fields.
+        // With SGLANG_ENABLE_REQUEST_HEADER_OVERRIDES, SGLang reads scheduling priority.
+        // Block other x-override-* headers because the engine would override PD, DP-rank and rid.
         || name.eq_ignore_ascii_case("x-override-priority")
         || name
             .get(..REQUEST_ID_PREFIX.len())

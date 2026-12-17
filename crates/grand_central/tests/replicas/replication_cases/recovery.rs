@@ -1,6 +1,4 @@
-//! A standby restored from a snapshot: the parts on its stream, the log that
-//! follows from the snapshot's place, and the snapshot call, which is the
-//! operators' read and restores no standby.
+//! Replay from each snapshot's position must reproduce the next snapshot without gaps.
 
 use std::{
     net::SocketAddr,
@@ -20,7 +18,6 @@ use crate::{
     with_leader, writes, written_past, Twin,
 };
 
-/// The snapshot call at `addr`, the operators' read.
 async fn get_snapshot(addr: SocketAddr) -> Result<proto::Snapshot, Status> {
     client(addr)
         .await
@@ -39,8 +36,6 @@ async fn a_snapshot_and_the_batches_after_it_are_the_next_snapshot_under_a_write
             let stop = Arc::clone(&stop);
             thread::spawn(move || churn(&hands, &stop))
         };
-        // Three standbys restored while the writer writes, each on a stream
-        // of its own, which then carries the log from its snapshot's place.
         let mut streams = Vec::new();
         for _ in 0..3 {
             tokio::time::sleep(Duration::from_millis(150)).await;
@@ -48,12 +43,10 @@ async fn a_snapshot_and_the_batches_after_it_are_the_next_snapshot_under_a_write
                 .await
                 .expect("a stream");
             let taken = standby.restored().await.expect("a snapshot");
-            // The next snapshot parts from this one by a write: the writer
-            // is waited for, never taken to have run meanwhile.
+            // Require a write between snapshots even if the writer was delayed.
             written_past(&leader, taken.replication_seq).await;
             streams.push((standby, taken));
         }
-        // The events the case counts are waited for, never timed.
         let first = streams[0].1.replication_seq;
         written_past(&leader, first + 100).await;
         stop.store(true, Ordering::Relaxed);
@@ -62,8 +55,6 @@ async fn a_snapshot_and_the_batches_after_it_are_the_next_snapshot_under_a_write
         let later = streams.iter().skip(1).map(|(_, taken)| taken.clone());
         let nexts: Vec<_> = later.chain([last]).collect();
 
-        // A snapshot and the batches after it on its stream are the next
-        // snapshot: every position after its place, with no gap.
         let mut events = 0;
         for ((mut standby, from), to) in streams.into_iter().zip(nexts) {
             assert!(
@@ -96,16 +87,12 @@ async fn the_snapshot_call_restores_no_standby() {
     let dir = tempfile::tempdir().expect("a temp dir");
     with_leader(shared(&dir), |leader| async move {
         let id = writes(&leader, 2);
-        // A standby's snapshot rides its stream: the row, and no load row.
         let restored = snapshot(leader.replication).await.expect("a snapshot");
         let rows: Vec<u64> = restored.workers.iter().map(|row| row.id).collect();
         assert_eq!(rows, [id.0]);
         assert!(restored.loads.is_empty());
-        // The call is the operators' read: the replication listener and the
-        // gateways' mount no scope of it. A request that names no slice
-        // asks for every slice, the spec's status among them: the control
-        // scope of this controller, which was given no spec source, refuses
-        // it by that slice's name.
+        // Here only control serves this operator call. Omitting slices requests all of them.
+        // Without a spec source, control refuses the spec slice by name.
         for (addr, code) in [
             (leader.replication, Code::PermissionDenied),
             (leader.gateway, Code::PermissionDenied),
@@ -114,9 +101,6 @@ async fn the_snapshot_call_restores_no_standby() {
             let refused = get_snapshot(addr).await.expect_err("no snapshot");
             assert_eq!(refused.code(), code, "{addr}");
         }
-        // The operators' rows over the wire: the row by its id under the
-        // leader's term, with no load row and no place of the log. No
-        // standby starts from this answer.
         let slice = |slice: proto::snapshot_request::Slice| {
             stated({
                 let mut snapshot_request = proto::SnapshotRequest::default();
@@ -143,8 +127,6 @@ async fn the_snapshot_call_restores_no_standby() {
             ),
             (0, 0, 0)
         );
-        // This controller was given no spec source: the spec slice is
-        // refused by its name.
         let refused = operator
             .get_snapshot(slice(proto::snapshot_request::Slice::Spec))
             .await
@@ -160,14 +142,10 @@ async fn the_snapshot_call_restores_no_standby() {
     .await;
 }
 
-/// A store whose rows pass one message of the transport restores a standby
-/// whole: its snapshot arrives in parts on the standby's stream, each one
-/// the transport reads, and the log follows from the snapshot's place.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_store_past_one_message_restores_a_standby_whole_on_its_stream() {
     let dir = tempfile::tempdir().expect("a temp dir");
     with_leader(shared(&dir), |leader| async move {
-        // Rows of a few kilobytes each, by their key.
         let wide = "k".repeat(2_000);
         for row in 0..1_500 {
             lays(&leader, facts(&format!("http://{wide}-{row}:8000"), 1, 0));
@@ -179,14 +157,10 @@ async fn a_store_past_one_message_restores_a_standby_whole_on_its_stream() {
         let restored = standby.restored().await.expect("a snapshot");
         let (parts, bytes) = (standby.parts.len(), standby.parts.iter().sum::<usize>());
         assert!(bytes > 4 * 1024 * 1024, "{bytes} bytes in {parts} parts");
-        // Each part is a page of rows and the batch's own fields at most:
-        // half of what the transport reads.
+        // Allow half the transport's 4 MiB limit for rows plus 64 bytes for batch fields.
         let page = 2 * 1024 * 1024 + 64;
         assert!(standby.parts.iter().all(|part| *part <= page));
-        // Every row the leader holds, at its head, and no load row.
         let held = leader.workers.checkpoint(&leader.store);
-        // The cut is whole by the case's own count: the wide rows and the
-        // one row of `writes`.
         assert_eq!(held.rows.len(), 1_501, "every row the case laid");
         let at = (restored.replication_seq, restored.replication_term);
         assert_eq!(at, (held.at.seq, held.at.term));
@@ -198,7 +172,6 @@ async fn a_store_past_one_message_restores_a_standby_whole_on_its_stream() {
         let keys: Vec<&str> = held.rows.iter().map(|row| &*row.facts.key).collect();
         assert!(keys.windows(2).all(|pair| pair[0] < pair[1]), "by key");
         assert!(restored.loads.is_empty());
-        // The log follows from the snapshot's place, on the same stream.
         turn(&leader, id, 3);
         let next = standby.batch().await;
         assert_eq!((next.first_seq, next.term), (at.0 + 1, at.1));

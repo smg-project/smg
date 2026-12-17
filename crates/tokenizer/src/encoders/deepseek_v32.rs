@@ -174,6 +174,10 @@ fn encode_arguments_to_dsml(tool_call: &Value) -> Result<String, DsEncodingError
             Value::String(s) => ("true", s.clone()),
             other => ("false", to_json(other)),
         };
+        // The parse above makes a mark a client escaped in JSON text (`\ufdd0`) a
+        // character after the request's marks were stripped: strip it here, so that
+        // only the renderer's own marks reach the prompt.
+        let (k, value_str) = (marks::strip(k), marks::strip(&value_str));
         parts.push(format!(
             "<{DSML}parameter name=\"{k}\" string=\"{is_str}\">{value_str}</{DSML}parameter>",
         ));

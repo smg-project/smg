@@ -31,7 +31,17 @@ struct Driven {
 }
 
 impl Driven {
-    async fn open(leader: &Leader, source: &Replication, place: Position) -> Self {
+    async fn open(leader: &Leader, source: &Replication, place: Position, copies: bool) -> Self {
+        Self::dial(leader, source, place, copies, None).await
+    }
+
+    async fn dial(
+        leader: &Leader,
+        source: &Replication,
+        place: Position,
+        copies: bool,
+        follower: Option<&standby::Follower>,
+    ) -> Self {
         let (frames, sent) = mpsc::channel(1);
         let hello = proto::ReplicaFrame {
             frame: Some(Frame::Hello(proto::ReplicaHello {
@@ -39,6 +49,7 @@ impl Driven {
                 last_applied_seq: place.seq,
                 term_seen: leader.term,
                 last_applied_term: place.term,
+                rate_limit_copies: copies,
                 ..Default::default()
             })),
         };
@@ -55,6 +66,10 @@ impl Driven {
             None,
             None,
         );
+        let mut request = Request::new(inbound);
+        if let Some(follower) = follower {
+            follower.report_spending(place, request.metadata_mut());
+        }
         leader
             .feed
             .start(leader.role.subscribe(), Arc::clone(&leader.store));
@@ -64,14 +79,15 @@ impl Driven {
                 &Floors::default(),
                 leader.term,
                 &standby_identity(),
-                inbound,
+                request,
                 |_| None,
             )
             .await
             .expect("the stream opens");
+        assert_eq!(batches.metadata().contains_key(RATE_LIMIT_COPIES), copies);
         Self {
             _frames: frames,
-            batches,
+            batches: batches.into_inner(),
             wakes: Arc::default(),
         }
     }
@@ -120,7 +136,7 @@ async fn an_idle_stream_is_woken_by_a_write_and_its_beat_alone() {
     leader.writes(1);
     to_the_take(&leader).await;
     let head = leader.log.head();
-    let mut stream = Driven::open(&leader, &leader.replication(), head).await;
+    let mut stream = Driven::open(&leader, &leader.replication(), head, true).await;
     assert!(
         stream.poll().is_pending(),
         "a standby at the head is sent nothing"
@@ -175,13 +191,245 @@ async fn an_idle_stream_is_woken_by_a_write_and_its_beat_alone() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_named_hand_off_counts_each_copy_the_standby_held_before_the_redial_sample() {
+    use super::rate_limits::{follows_from, passes, redial, source, standby};
+
+    // Every request changes the tenant limit. Only a positive token count changes the shared limit.
+    for (missing, tokens, met) in [
+        (0, 0, true),
+        (0, 1, true),
+        (1, 0, true),
+        (1, 1, false),
+        (2, 0, false),
+        (2, 1, false),
+    ] {
+        for other_streams in [0, 1, 3] {
+            let leader = Leader::leading();
+            let source = source(&leader);
+            let (_, follower) = standby();
+            let mut first = follows_from(&source, &leader, START, true);
+            let target = leader.log.head();
+            first.backlog = target.seq - missing;
+            follower
+                .apply(&batch(first.look(leader.at)), leader.at)
+                .expect("the first stream");
+            assert_eq!(follower.place().seq, target.seq - missing);
+            drop(first);
+
+            let replay = |feed: &mut Feed| {
+                let sent = batch(feed.look(leader.at));
+                assert_eq!(sent.events.len(), 1);
+                follower.apply(&sent, leader.at).expect("one event");
+                feed.ack(follower.place().seq);
+            };
+            let (result, mut feed) = tokio::join!(
+                biased;
+                source.synced_standby(leader.term, STANDBY, 2 * RECHECK),
+                async {
+                    assert!(passes(&leader.store, 7, tokens, leader.at));
+                    for n in 0..other_streams {
+                        assert!(passes(&leader.store, 8 + n, tokens, leader.at));
+                        drop(follows_from(&source, &leader, START, true));
+                    }
+                    let mut feed = redial(&source, &leader, &follower);
+                    feed.backlog = 1;
+                    for _ in 0..missing {
+                        assert_eq!(feed.said.load(Ordering::Relaxed), 0);
+                        replay(&mut feed);
+                    }
+                    feed
+                }
+            );
+            assert_eq!(follower.place(), target);
+            assert!(leader.log.head().seq > target.seq);
+            let expected = if met { Ok(()) } else { Err(Unsynced::Behind) };
+            assert_eq!(
+                result, expected,
+                "missing {missing}, tokens {tokens}, streams {other_streams}"
+            );
+
+            let next = || source.synced_standby(leader.term, STANDBY, Duration::ZERO);
+            for _ in target.seq..leader.log.head().seq {
+                assert_eq!(next().await, Err(Unsynced::Behind));
+                replay(&mut feed);
+            }
+            assert_eq!(next().await, Ok(()));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_redial_at_the_same_position_distinguishes_a_copy_from_a_pointer() {
+    use super::rate_limits::{follows_from, passes, receive_baseline, redial, source, standby};
+
+    for (baseline, pointer) in [
+        (None, false),
+        (None, true),
+        (Some(false), false),
+        (Some(false), true),
+        (Some(true), false),
+        (Some(true), true),
+    ] {
+        let leader = Leader::leading();
+        let source = source(&leader);
+        let (_, follower) = standby();
+        to_the_take(&leader).await;
+        if let Some(snapshot) = baseline {
+            assert_eq!(
+                receive_baseline(&source, &leader, &follower, snapshot, stream_now()),
+                Ok(true)
+            );
+            assert!(passes(&leader.store, 6, 0, leader.at));
+        }
+        let prior = follower.place().seq;
+        let mut feed = redial(&source, &leader, &follower);
+        let target = leader.log.head();
+        feed.backlog = target.seq - prior;
+        let (result, mut resumed) = tokio::join!(
+            biased;
+            source.synced_standby(leader.term, STANDBY, 2 * RECHECK),
+            async {
+                let publish = |tenant| {
+                    assert!(passes(&leader.store, tenant, 0, leader.at));
+                    drop(follows_from(&source, &leader, START, true));
+                };
+                if pointer {
+                    publish(7);
+                }
+                let sent = batch(feed.look(leader.at));
+                follower.apply(&sent, stream_now()).expect("the same log prefix");
+                assert_eq!(follower.place(), target);
+                drop(feed);
+                if pointer && baseline.is_some() {
+                    let mut chain = redial(&source, &leader, &follower);
+                    chain.backlog = 1;
+                    publish(8);
+                    let next = batch(chain.look(leader.at));
+                    follower.apply(&next, stream_now()).expect("another pointer");
+                } else if !pointer {
+                    publish(7);
+                }
+                Driven::dial(&leader, &source, follower.place(), true, Some(&follower)).await
+            }
+        );
+        assert_eq!(leader.log.head().seq, follower.place().seq + 1);
+        let expected = if pointer {
+            Err(Unsynced::Behind)
+        } else {
+            Ok(())
+        };
+        assert_eq!(result, expected, "baseline {baseline:?}, pointer {pointer}");
+        let mark = if pointer { prior } else { target.seq };
+        assert_eq!(resumed.batches.feed.said.load(Ordering::Relaxed), mark);
+        let Poll::Ready(Some(Ok(next))) = resumed.poll() else {
+            panic!("the newer copy");
+        };
+        follower
+            .apply(&next, stream_now())
+            .expect("the replacement");
+        resumed.batches.feed.ack(follower.place().seq);
+        assert_eq!(
+            source
+                .synced_standby(leader.term, STANDBY, Duration::ZERO)
+                .await,
+            Ok(())
+        );
+    }
+}
+
+#[test]
+fn a_batch_puts_the_heartbeat_off_a_second() {
+    let leader = Leader::leading();
+    let mut feed = leader.feed(START, RING);
+    // The take's own event, sent 600 ms after the hello.
+    let sent = leader.at + Duration::from_millis(600);
+    assert!(!batch(feed.look(sent)).events.is_empty());
+    // A second after the hello, 600 ms after the batch: silent still.
+    assert!(matches!(
+        feed.look(leader.at + Duration::from_millis(1_200)),
+        Step::Idle
+    ));
+    assert!(batch(feed.look(sent + BEAT)).events.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_beat_sends_changed_spending_without_a_worker_write() {
+    let leader = Leader::leading();
+    let source = rate_limits::source(&leader);
+    to_the_take(&leader).await;
+    let mut stream = Driven::open(&leader, &source, leader.log.head(), true).await;
+    let Poll::Ready(Some(Ok(first))) = stream.poll() else {
+        panic!("the baseline");
+    };
+    assert_eq!(first.events.len(), 2);
+    assert!(stream.poll().is_pending());
+    assert!(rate_limits::passes(&leader.store, 7, 0, leader.at));
+    assert_eq!(leader.log.head().seq, first.head_seq);
+    tokio::time::advance(BEAT).await;
+    let Poll::Ready(Some(Ok(next))) = stream.poll() else {
+        panic!("the changed limit");
+    };
+    assert_eq!(next.events.len(), 1);
+    let Some(Sent::RateLimits(copy)) = &next.events[0].event else {
+        panic!("the tenant copy");
+    };
+    assert_eq!(copy.tenant_fingerprints, [7]);
+}
+
+/// A write that wakes the stream inside a failed sample's wait samples nothing.
+#[tokio::test(start_paused = true)]
+async fn a_failed_sample_is_taken_again_on_its_clock_not_at_a_write() {
+    let mut leader = Leader::leading();
+    let source = rate_limits::source(&leader);
+    to_the_take(&leader).await;
+    let mut stream = Driven::open(&leader, &source, leader.log.head(), true).await;
+    let Poll::Ready(Some(Ok(baseline))) = stream.poll() else {
+        panic!("the baseline");
+    };
+    assert_eq!(baseline.events.len(), 2);
+    assert!(stream.poll().is_pending());
+    // The same samples behind a door ahead of the store: a changed limit cannot be published.
+    stream.batches.feed.source = source.clone().telling(restores::door_ahead());
+    assert!(rate_limits::passes(&leader.store, 7, 0, leader.at));
+    tokio::time::advance(BEAT).await;
+    assert!(stream.poll().is_pending(), "a failed sample sends nothing");
+    // The retry falls past the take's renew deadline.
+    let renewed = leader.elector.tick(stream_now());
+    assert!(
+        matches!(renewed, Ok(TickOutcome::Renewed { .. })),
+        "{renewed:?}"
+    );
+    // The cause clears, and a write wakes the stream half a beat ahead of the retry.
+    stream.batches.feed.source = source;
+    tokio::time::advance(BEAT / 2).await;
+    let woken = stream.woken();
+    let mut told = leader.feed.moved();
+    leader.writes(0);
+    tokio::time::timeout(BEAT, told.changed())
+        .await
+        .expect("the feed's task tells the write")
+        .expect("the feed lives");
+    assert_eq!(stream.woken(), woken + 1, "the write's wake");
+    assert!(stream.poll().is_pending(), "the write's look took a sample");
+    tokio::time::advance(BEAT / 2).await;
+    let Poll::Ready(Some(Ok(retried))) = stream.poll() else {
+        panic!("the retry's batch");
+    };
+    assert_eq!(retried.events.len(), 2, "the write and the changed limit");
+    let Some(Sent::RateLimits(copy)) = &retried.events[1].event else {
+        panic!("the tenant copy");
+    };
+    assert_eq!(copy.tenant_fingerprints, [7]);
+}
+
 /// The role's word ends an idle stream whose lead ended, with no tick.
 #[tokio::test(start_paused = true)]
 async fn an_idle_stream_ends_at_the_roles_word_where_the_lead_ends() {
     let mut leader = Leader::leading();
     to_the_take(&leader).await;
     let head = leader.log.head();
-    let mut stream = Driven::open(&leader, &leader.replication(), head).await;
+    let mut stream = Driven::open(&leader, &leader.replication(), head, false).await;
     assert!(
         stream.poll().is_pending(),
         "a standby at the head is sent nothing"
@@ -206,12 +454,12 @@ async fn a_stream_waiting_for_restore_room_is_woken_when_a_restore_ends() {
     let mut held: Vec<_> = (0..4)
         .map(|_| {
             source
-                .restore(leader.term, leader.at)
+                .restore(leader.term, || leader.at, false)
                 .expect("the term is served")
         })
         .collect();
     assert!(held.iter().all(Option::is_some));
-    let mut stream = Driven::open(&leader, &source, past_the_head(&leader)).await;
+    let mut stream = Driven::open(&leader, &source, past_the_head(&leader), false).await;
     match stream.poll() {
         Poll::Ready(Some(Ok(word))) => assert!(word.resync_required),
         other => panic!("the word to re-sync, not {other:?}"),
@@ -233,10 +481,10 @@ async fn a_restores_end_leaves_a_caught_up_stream_asleep() {
     to_the_take(&leader).await;
     let source = leader.replication();
     let held = source
-        .restore(leader.term, leader.at)
+        .restore(leader.term, || leader.at, false)
         .expect("the term is served")
         .expect("a restore holds a slot");
-    let mut stream = Driven::open(&leader, &source, leader.log.head()).await;
+    let mut stream = Driven::open(&leader, &source, leader.log.head(), false).await;
     assert!(
         stream.poll().is_pending(),
         "a caught-up standby is sent nothing"

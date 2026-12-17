@@ -1,0 +1,12 @@
+# The binding keeps the workers whose model list states 65536 and takes
+# them in turn.
+apiVersion: smg.policy/v1
+view:
+  labels: [max_model_len=65536]
+profiles:
+  rr:
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    labels: [max_model_len=65536]
+    profile: rr

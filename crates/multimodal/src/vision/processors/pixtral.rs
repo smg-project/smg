@@ -18,14 +18,18 @@
 //!   the reference pads such a batch to its largest image after normalizing,
 //!   with 0.0, a value no byte maps to
 
-use std::borrow::Cow;
+use std::{alloc::Layout, borrow::Cow, cell::RefCell, sync::Arc};
 
 use image::DynamicImage;
 use ndarray::Array4;
 
 use crate::{
     buffer_pool,
-    encoder_inputs::{EncoderInput, ModelSpecificValue, PixelNorm, PreprocessedEncoderInputs},
+    encoder_inputs::{
+        f32_to_bf16_bits, EncoderDtype, EncoderInput, ModelSpecificValue, PixelNorm,
+        PreprocessedEncoderInputs,
+    },
+    pixel_convert::{PatchFormula, WireWriter},
     vision::{
         preprocessor_config::PreProcessorConfig,
         processor::VisionPreProcessor,
@@ -35,6 +39,58 @@ use crate::{
         transforms::{plain_buffer, resize_bicubic_torch_aa_rgb, rgb_bytes, TransformError},
     },
 };
+
+/// Maximum batch pixel count (`batch_size * height * width`) that the
+/// `< 256 KiB` append road writes per pixel (`append_planes_direct`) instead
+/// of splitting planes and converting them in vector runs: below one 16-pixel
+/// AVX2 step, direct scalar conversion avoids vector setup overhead.
+const DIRECT_BF16_F32_MAX_PIXELS: usize = 15;
+
+/// Wire byte threshold matching `buffer_pool`'s smallest pooled class (256 KiB):
+/// wires below this threshold whose image planes fit inside
+/// [`WIRE_STRIP_PIXELS`] are taken empty via `buffer_pool::take_empty` and
+/// filled by appending each channel plane once, avoiding `try_take`'s zero-fill.
+const APPEND_WIRE_MAX_BYTES: usize = 256 * 1024;
+
+/// L1D-resident strip width (`3 * 8,192 = 24 KiB` across R, G and B).
+const WIRE_STRIP_PIXELS: usize = 8_192;
+
+thread_local! {
+    /// Reusable per-thread planar strip scratch, capped at
+    /// `3 * WIRE_STRIP_PIXELS` (24 KiB): used by `write_wire_images_striped`
+    /// and by `< 256 KiB` append planes between `STACK_SPLIT_MAX_PIXELS + 1`
+    /// and `WIRE_STRIP_PIXELS` pixels so calls avoid zero-filling a 24 KiB
+    /// stack array per request without retaining unbounded per-thread memory.
+    static WIRE_STRIP_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Calls `f` with three `need`-byte scratch slices (`r`, `g`, `b`) backed by
+/// [`WIRE_STRIP_SCRATCH`] without zeroing previously written bytes; falls back
+/// to a fresh buffer only if re-entered on the same thread.
+fn with_strip_scratch<R>(need: usize, f: impl FnOnce(&mut [u8], &mut [u8], &mut [u8]) -> R) -> R {
+    debug_assert!(
+        need <= WIRE_STRIP_PIXELS,
+        "WIRE_STRIP_SCRATCH is capped at WIRE_STRIP_PIXELS ({WIRE_STRIP_PIXELS}), got {need}"
+    );
+    let total = 3 * need;
+    WIRE_STRIP_SCRATCH.with(|cell| {
+        if let Ok(mut buf) = cell.try_borrow_mut() {
+            if buf.len() < total {
+                let add = total - buf.len();
+                buf.reserve_exact(add);
+                buf.resize(total, 0);
+            }
+            let (r, rest) = buf[..total].split_at_mut(need);
+            let (g, b) = rest.split_at_mut(need);
+            f(r, g, b)
+        } else {
+            let mut fallback = vec![0u8; total];
+            let (r, rest) = fallback.split_at_mut(need);
+            let (g, b) = rest.split_at_mut(need);
+            f(r, g, b)
+        }
+    })
+}
 
 /// Default normalization mean values (CLIP)
 const DEFAULT_IMAGE_MEAN: [f64; 3] = [0.48145466, 0.4578275, 0.40821073];
@@ -67,6 +123,15 @@ pub struct PixtralProcessor {
     /// the reference's fused arithmetic; its channel block is one image plane
     /// of the batch, set per call.
     norm: PixelNorm,
+    /// Precomputed AVX2 `bfloat16` interleaved-RGB plane formula where it
+    /// reproduces `PixelNorm::table_f32` bit-for-bit.
+    bf16_formula: Option<PatchFormula>,
+    /// Precomputed `bfloat16` per-channel wire writer (reused by `< 256 KiB`
+    /// append paths and non-x86 targets).
+    bf16_writer: Option<Arc<WireWriter>>,
+    /// Precomputed `float32` per-channel wire writer (reused across calls with
+    /// zero per-request table allocation or formula verification).
+    f32_writer: Option<Arc<WireWriter>>,
 }
 
 impl Default for PixtralProcessor {
@@ -121,12 +186,21 @@ impl PixtralProcessor {
             .map(|s| [s[0], s[1], s[2]])
             .unwrap_or(DEFAULT_IMAGE_STD);
 
+        let norm = pixel_norm(config, DEFAULT_IMAGE_MEAN, DEFAULT_IMAGE_STD, 1);
+        let table_f32 = norm.table_f32();
+        let bf16_formula = PatchFormula::of_table(&table_f32, &norm);
+        let bf16_writer = WireWriter::new(&norm, EncoderDtype::BFloat16).map(Arc::new);
+        let f32_writer = WireWriter::new(&norm, EncoderDtype::Float32).map(Arc::new);
+
         Self {
             max_size,
             patch_size,
             image_mean,
             image_std,
-            norm: pixel_norm(config, DEFAULT_IMAGE_MEAN, DEFAULT_IMAGE_STD, 1),
+            norm,
+            bf16_formula,
+            bf16_writer,
+            f32_writer,
         }
     }
 
@@ -225,6 +299,265 @@ impl PixtralProcessor {
         Ok(())
     }
 
+    /// Writes a same-size batch directly into a pooled `[B, 3, H, W]` wire
+    /// buffer in `bfloat16` or `float32` without allocating or zero-filling an
+    /// intermediate planar byte buffer. Returns `None` for `uint8`, `float16`,
+    /// mixed-size batches, and representable multi-image batches where a
+    /// trailing image needs RGB conversion or resizing (`batch_tail_allocates`);
+    /// all of these fall back to [`VisionPreProcessor::preprocess`]. Empty
+    /// inputs and overflowing/unrepresentable same-size wires are refused
+    /// directly ahead of the tail guard.
+    fn preprocess_into_wire(
+        &self,
+        images: &[&DynamicImage],
+        dtype: EncoderDtype,
+    ) -> Option<Result<PreprocessedEncoderInputs, TransformError>> {
+        if matches!(dtype, EncoderDtype::Uint8 | EncoderDtype::Float16) {
+            return None;
+        }
+        if images.is_empty() {
+            return Some(Err(TransformError::EmptyBatch));
+        }
+        let (max_height, max_width) = self.resized_size(images[0]);
+        if !images[1..]
+            .iter()
+            .all(|image| self.resized_size(image) == (max_height, max_width))
+        {
+            return None;
+        }
+        // Refuse empty inputs ahead of layout validation, the batch guard, and
+        // any storage reservation, delegating to `self.resized` so the error
+        // matches `preprocess`.
+        if let Some(empty) = images
+            .iter()
+            .find(|image| image.width() == 0 || image.height() == 0)
+        {
+            if let Err(err) = self.resized(empty) {
+                return Some(Err(err));
+            }
+        }
+        // Validate the wire's byte length and allocation layout once ahead of
+        // the batch tail guard and `images[0]` resize so overflowing or
+        // unrepresentable batches return `ReserveRefused` instead of falling
+        // back to `preprocess`'s infallible allocation.
+        let wire_layout = match validated_wire_layout(images.len(), max_height, max_width, dtype) {
+            Ok(layout) => layout,
+            Err(err) => return Some(Err(err)),
+        };
+        // On a multi-image batch, `write_same_size_wire` holds the whole batch
+        // wire live while walking `images[1..]`. Decline to the two-pass road
+        // whenever any trailing image needs RGB conversion or resizing so zero
+        // trailing-image allocations occur while the wire is held, on any
+        // target and under any parallelism.
+        if batch_tail_allocates(images, max_height, max_width) {
+            return None;
+        }
+        Some(self.write_same_size_wire(images, (max_height, max_width), wire_layout, dtype))
+    }
+
+    fn write_same_size_wire(
+        &self,
+        images: &[&DynamicImage],
+        (height, width): (usize, usize),
+        (plane, image_bytes, total): (usize, usize, usize),
+        dtype: EncoderDtype,
+    ) -> Result<PreprocessedEncoderInputs, TransformError> {
+        let batch_size = images.len();
+        let elem = dtype.element_size();
+        let norm = PixelNorm {
+            channel_block: plane,
+            ..self.norm
+        };
+        // Prepare the first image before taking the wire so a large source
+        // conversion (e.g. grayscale -> RGB) and resize finish and drop before
+        // the output wire buffer is reserved.
+        let first = self.resized(images[0])?;
+        let total_pixels = batch_size.saturating_mul(plane);
+        let wire = if total < APPEND_WIRE_MAX_BYTES && plane <= WIRE_STRIP_PIXELS {
+            let mut wire = buffer_pool::take_empty(total)
+                .map_err(|e| TransformError::ReserveRefused(e.to_string()))?;
+            if total_pixels <= DIRECT_BF16_F32_MAX_PIXELS {
+                self.append_wire_images_direct(first, &images[1..], &norm, dtype, &mut wire)?;
+            } else if let Some(writer) = self.writer_for(dtype) {
+                self.append_wire_images_striped(first, &images[1..], writer, elem, &mut wire)?;
+            } else {
+                self.append_wire_images_direct(first, &images[1..], &norm, dtype, &mut wire)?;
+            }
+            wire
+        } else {
+            let mut wire = buffer_pool::try_take(total)
+                .map_err(|e| TransformError::ReserveRefused(e.to_string()))?;
+            if let (EncoderDtype::BFloat16, Some(formula)) = (dtype, &self.bf16_formula) {
+                self.write_wire_images_bf16_formula(
+                    first,
+                    &images[1..],
+                    formula,
+                    image_bytes,
+                    &mut wire,
+                )?;
+            } else if let Some(writer) = self.writer_for(dtype) {
+                self.write_wire_images_striped(
+                    (first, &images[1..]),
+                    writer,
+                    plane,
+                    elem,
+                    image_bytes,
+                    &mut wire,
+                )?;
+            } else {
+                return Err(TransformError::ShapeError(format!(
+                    "unsupported Pixtral wire dtype {dtype}"
+                )));
+            }
+            wire
+        };
+
+        let mut original_sizes = Vec::with_capacity(batch_size);
+        let mut feature_token_counts = Vec::with_capacity(batch_size);
+        let mut image_sizes = Vec::with_capacity(batch_size * 2);
+        for image in images {
+            original_sizes.push((image.height(), image.width()));
+            feature_token_counts.push(self.calculate_num_tokens(image.width(), image.height())?);
+            image_sizes.push(height as i64);
+            image_sizes.push(width as i64);
+        }
+        let shape = vec![batch_size, 3, height, width];
+        let encoder_input =
+            EncoderInput::wire(wire, dtype, shape, norm).map_err(TransformError::ShapeError)?;
+        Ok(
+            PreprocessedEncoderInputs::new(encoder_input, feature_token_counts, original_sizes)
+                .with_extra(
+                    "image_sizes",
+                    ModelSpecificValue::int_2d(image_sizes, batch_size, 2),
+                ),
+        )
+    }
+
+    fn writer_for(&self, dtype: EncoderDtype) -> Option<&WireWriter> {
+        match dtype {
+            EncoderDtype::BFloat16 => self.bf16_writer.as_deref(),
+            EncoderDtype::Float32 => self.f32_writer.as_deref(),
+            EncoderDtype::Float16 | EncoderDtype::Uint8 => None,
+        }
+    }
+
+    #[inline(never)]
+    fn append_wire_images_direct(
+        &self,
+        first: Cow<'_, [u8]>,
+        rest: &[&DynamicImage],
+        norm: &PixelNorm,
+        dtype: EncoderDtype,
+        wire: &mut Vec<u8>,
+    ) -> Result<(), TransformError> {
+        #[cfg(test)]
+        tests::record_road(|v| v.direct += 1);
+        append_planes_direct(wire, first.as_chunks::<3>().0, norm, dtype);
+        drop(first);
+        for image in rest {
+            let resized = self.resized(image)?;
+            append_planes_direct(wire, resized.as_chunks::<3>().0, norm, dtype);
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn append_wire_images_striped(
+        &self,
+        first: Cow<'_, [u8]>,
+        rest: &[&DynamicImage],
+        writer: &WireWriter,
+        elem: usize,
+        wire: &mut Vec<u8>,
+    ) -> Result<(), TransformError> {
+        #[cfg(test)]
+        tests::record_road(|v| {
+            v.striped += 1;
+            v.append_striped += 1;
+        });
+        let splitter = RgbSplitter::detect();
+        let mut out = [0u8; 1024];
+        let mut append_one = |resized: &[u8]| {
+            with_split_planes(resized, splitter, |r, g, b| {
+                append_writer_plane(wire, r, writer, elem, 0, &mut out);
+                append_writer_plane(wire, g, writer, elem, 1, &mut out);
+                append_writer_plane(wire, b, writer, elem, 2, &mut out);
+            });
+        };
+        append_one(&first);
+        drop(first);
+        for image in rest {
+            let resized = self.resized(image)?;
+            append_one(&resized);
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn write_wire_images_bf16_formula(
+        &self,
+        first: Cow<'_, [u8]>,
+        rest: &[&DynamicImage],
+        formula: &PatchFormula,
+        image_bytes: usize,
+        wire: &mut [u8],
+    ) -> Result<(), TransformError> {
+        #[cfg(test)]
+        tests::record_road(|v| v.striped += 1);
+        let mut slots = wire.chunks_exact_mut(image_bytes.max(1));
+        if let Some(slot) = slots.next() {
+            formula.write_planes(slot, &first);
+        }
+        drop(first);
+        for (image, slot) in rest.iter().zip(slots) {
+            let resized = self.resized(image)?;
+            formula.write_planes(slot, &resized);
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn write_wire_images_striped(
+        &self,
+        (first, rest): (Cow<'_, [u8]>, &[&DynamicImage]),
+        writer: &WireWriter,
+        plane: usize,
+        elem: usize,
+        image_bytes: usize,
+        wire: &mut [u8],
+    ) -> Result<(), TransformError> {
+        #[cfg(test)]
+        tests::record_road(|v| v.striped += 1);
+        let splitter = RgbSplitter::detect();
+        let need = plane.min(WIRE_STRIP_PIXELS);
+        let plane_bytes = plane * elem;
+        with_strip_scratch(need, |r_buf, g_buf, b_buf| {
+            let mut write_one = |resized: &[u8], slot: &mut [u8]| {
+                let (r_dst, rest_slot) = slot.split_at_mut(plane_bytes);
+                let (g_dst, b_dst) = rest_slot.split_at_mut(plane_bytes);
+                for (idx, chunk) in resized.chunks(need * 3).enumerate() {
+                    let n = chunk.len() / 3;
+                    splitter.split(chunk, &mut r_buf[..n], &mut g_buf[..n], &mut b_buf[..n]);
+                    let off = idx * need * elem;
+                    let bytes = n * elem;
+                    writer.write_run(&mut r_dst[off..off + bytes], &r_buf[..n], 0);
+                    writer.write_run(&mut g_dst[off..off + bytes], &g_buf[..n], 1);
+                    writer.write_run(&mut b_dst[off..off + bytes], &b_buf[..n], 2);
+                }
+            };
+            let mut slots = wire.chunks_exact_mut(image_bytes.max(1));
+            if let Some(slot) = slots.next() {
+                write_one(&first, slot);
+            }
+            drop(first);
+            for (image, slot) in rest.iter().zip(slots) {
+                let resized = self.resized(image)?;
+                write_one(&resized, slot);
+            }
+            Ok(())
+        })
+    }
+
     /// One image's RGB bytes at its size behind its resize. An image already
     /// at its target size passes through, as the reference's resize does.
     fn resized<'a>(&self, image: &'a DynamicImage) -> Result<Cow<'a, [u8]>, TransformError> {
@@ -240,12 +573,129 @@ impl PixtralProcessor {
     }
 }
 
+/// Validates the byte arithmetic and allocation layout of a
+/// `[batch_size, 3, height, width]` wire buffer, returning
+/// `(plane, image_bytes, total)` or `TransformError::ReserveRefused`.
+fn validated_wire_layout(
+    batch_size: usize,
+    height: usize,
+    width: usize,
+    dtype: EncoderDtype,
+) -> Result<(usize, usize, usize), TransformError> {
+    let plane = height
+        .checked_mul(width)
+        .ok_or_else(|| TransformError::ReserveRefused("pixtral wire plane overflow".to_string()))?;
+    let image_bytes = plane
+        .checked_mul(3)
+        .and_then(|bytes| bytes.checked_mul(dtype.element_size()))
+        .ok_or_else(|| {
+            TransformError::ReserveRefused("pixtral wire image size overflow".to_string())
+        })?;
+    let total = batch_size.checked_mul(image_bytes).ok_or_else(|| {
+        TransformError::ReserveRefused("pixtral wire length overflow".to_string())
+    })?;
+    if Layout::array::<u8>(total).is_err() {
+        return Err(TransformError::ReserveRefused(format!(
+            "pixtral wire layout overflow ({total} bytes)"
+        )));
+    }
+    Ok((plane, image_bytes, total))
+}
+
+/// Returns `true` when `images.len() >= 2` and any trailing image
+/// (`images[1..]`) needs RGB conversion or resizing. Declining those batches
+/// to the two-pass road guarantees zero trailing-image allocations while the
+/// batch wire is live, on every target and under any parallelism.
+fn batch_tail_allocates(images: &[&DynamicImage], height: usize, width: usize) -> bool {
+    images.len() >= 2
+        && images[1..].iter().any(|image| {
+            !matches!(image, DynamicImage::ImageRgb8(_))
+                || (image.width() as usize, image.height() as usize) != (width, height)
+        })
+}
+
 /// Interleaved RGB bytes as their R, G and B planes back to back in `planes`.
 fn split_planes(rgb: &[u8], planes: &mut [u8]) {
     let pixels = planes.len() / 3;
     let (r_plane, rest) = planes.split_at_mut(pixels);
     let (g_plane, b_plane) = rest.split_at_mut(pixels);
     RgbSplitter::detect().split(rgb, r_plane, g_plane, b_plane);
+}
+
+/// Maximum image pixel count split on the stack inside the append helpers so
+/// small images (`<= 1,024` px) allocate zero heap scratch on a fresh thread.
+const STACK_SPLIT_MAX_PIXELS: usize = 1_024;
+
+/// Splits `resized` once into three contiguous channel slices via `splitter`
+/// (on the stack for `<= STACK_SPLIT_MAX_PIXELS` so small images allocate no
+/// heap scratch; in `WIRE_STRIP_SCRATCH` above that) and runs `f(r, g, b)`.
+#[inline]
+fn with_split_planes(resized: &[u8], splitter: RgbSplitter, f: impl FnOnce(&[u8], &[u8], &[u8])) {
+    let plane = resized.len() / 3;
+    if plane <= 256 {
+        let (mut r, mut g, mut b) = ([0u8; 256], [0u8; 256], [0u8; 256]);
+        splitter.split(resized, &mut r[..plane], &mut g[..plane], &mut b[..plane]);
+        f(&r[..plane], &g[..plane], &b[..plane]);
+    } else if plane <= STACK_SPLIT_MAX_PIXELS {
+        let (mut r, mut g, mut b) = (
+            [0u8; STACK_SPLIT_MAX_PIXELS],
+            [0u8; STACK_SPLIT_MAX_PIXELS],
+            [0u8; STACK_SPLIT_MAX_PIXELS],
+        );
+        splitter.split(resized, &mut r[..plane], &mut g[..plane], &mut b[..plane]);
+        f(&r[..plane], &g[..plane], &b[..plane]);
+    } else {
+        with_strip_scratch(plane, |r, g, b| {
+            splitter.split(resized, r, g, b);
+            f(r, g, b);
+        });
+    }
+}
+
+/// Appends all three channels of interleaved RGB `pixels` as three contiguous
+/// planes into `wire` directly from `norm`, without zero-filling `wire` or
+/// building a channel table.
+fn append_planes_direct(
+    wire: &mut Vec<u8>,
+    pixels: &[[u8; 3]],
+    norm: &PixelNorm,
+    dtype: EncoderDtype,
+) {
+    let norm_one =
+        |v: u8, ch: usize| (f32::from(v) * norm.scale - norm.offset[ch]) / norm.divisor[ch];
+    for ch in 0..3 {
+        match dtype {
+            EncoderDtype::Uint8 | EncoderDtype::Float16 => {}
+            EncoderDtype::BFloat16 => {
+                for px in pixels {
+                    wire.extend_from_slice(&f32_to_bf16_bits(norm_one(px[ch], ch)).to_le_bytes());
+                }
+            }
+            EncoderDtype::Float32 => {
+                for px in pixels {
+                    wire.extend_from_slice(&norm_one(px[ch], ch).to_le_bytes());
+                }
+            }
+        }
+    }
+}
+
+/// Appends one channel plane through `writer` into `wire` in 256-pixel chunks
+/// using caller-provided `out` (1 KiB) so `writer.write_run` runs AVX2 strips.
+#[inline]
+fn append_writer_plane(
+    wire: &mut Vec<u8>,
+    src: &[u8],
+    writer: &WireWriter,
+    elem: usize,
+    ch: usize,
+    out: &mut [u8; 1024],
+) {
+    for chunk in src.chunks(256) {
+        let bytes = chunk.len() * elem;
+        writer.write_run(&mut out[..bytes], chunk, ch);
+        wire.extend_from_slice(&out[..bytes]);
+    }
 }
 
 impl VisionPreProcessor for PixtralProcessor {
@@ -371,6 +821,14 @@ impl VisionPreProcessor for PixtralProcessor {
         )
     }
 
+    fn preprocess_wire(
+        &self,
+        images: &[&DynamicImage],
+        dtype: EncoderDtype,
+    ) -> Option<Result<PreprocessedEncoderInputs, TransformError>> {
+        self.preprocess_into_wire(images, dtype)
+    }
+
     fn calculate_num_tokens(&self, width: u32, height: u32) -> Result<usize, TransformError> {
         let (target_h, target_w) = self.get_resize_output_size(height, width);
         let patch_size = self.patch_size;
@@ -404,6 +862,35 @@ mod tests {
         test_support::{hex, lcg_rgb_image},
         vision::preprocessor_config::PatchSize,
     };
+
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+    pub(super) struct WireRoadCounts {
+        pub(super) direct: usize,
+        pub(super) striped: usize,
+        pub(super) append_striped: usize,
+    }
+
+    thread_local! {
+        static WIRE_ROAD_COUNTS: std::cell::Cell<WireRoadCounts> = const {
+            std::cell::Cell::new(WireRoadCounts {
+                direct: 0,
+                striped: 0,
+                append_striped: 0,
+            })
+        };
+    }
+
+    fn wire_road_counts() -> WireRoadCounts {
+        WIRE_ROAD_COUNTS.with(std::cell::Cell::get)
+    }
+
+    pub(super) fn record_road(update: impl FnOnce(&mut WireRoadCounts)) {
+        WIRE_ROAD_COUNTS.with(|c| {
+            let mut v = c.get();
+            update(&mut v);
+            c.set(v);
+        });
+    }
 
     fn create_test_image(width: u32, height: u32) -> DynamicImage {
         let mut img = RgbImage::new(width, height);
@@ -794,5 +1281,576 @@ mod tests {
                 "{width}x{height} bf16"
             );
         }
+    }
+
+    /// One-pass `preprocess_wire` matches two-pass `preprocess` + `write_as`
+    /// bit-for-bit across all wire roads (`<= 15` batch pixels direct,
+    /// `< 256 KiB` append with `plane <= WIRE_STRIP_PIXELS`, and pooled
+    /// formula/striped writes above either bound), passthrough (`patch_size = 1`)
+    /// and resized (`patch_size = 16`), every color type, batches of 1/2/10,
+    /// mixed-size fallback (`None`), `Float16`/`Uint8` decline (`None`), and
+    /// empty-image refusals in the middle and at the end of a batch.
+    #[test]
+    fn pixtral_one_pass_wire_matches_two_pass_across_sizes_color_types_dtypes_and_batches() {
+        let default_proc = PixtralProcessor::from_preprocessor_config(&checkpoint_config());
+        let mut unit_cfg = checkpoint_config();
+        unit_cfg.patch_size = Some(PatchSize {
+            height: Some(1),
+            width: Some(1),
+        });
+        let unit_proc = PixtralProcessor::from_preprocessor_config(&unit_cfg);
+
+        let assert_eq_two_pass =
+            |proc: &PixtralProcessor, images: &[&DynamicImage], label: &str| {
+                let two_pass = proc.preprocess(images).expect(label);
+                for declined in [EncoderDtype::Uint8, EncoderDtype::Float16] {
+                    assert!(
+                        proc.preprocess_wire(images, declined).is_none(),
+                        "{label}: {declined} stays None"
+                    );
+                }
+                for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float32] {
+                    let wire_opt = proc.preprocess_wire(images, dtype);
+                    assert!(
+                        wire_opt.is_some(),
+                        "{label} ({dtype}): bfloat16/float32 returns Some"
+                    );
+                    let one_pass = wire_opt.expect("checked Some above").expect(label);
+                    assert!(
+                        matches!(one_pass.encoder_input, EncoderInput::Wire { .. }),
+                        "{label} ({dtype}): must emit Wire"
+                    );
+                    assert_eq!(
+                        one_pass.encoder_input.shape(),
+                        two_pass.encoder_input.shape(),
+                        "{label} ({dtype}): shape"
+                    );
+                    assert_eq!(
+                        one_pass.feature_token_counts, two_pass.feature_token_counts,
+                        "{label} ({dtype}): tokens"
+                    );
+                    assert_eq!(
+                        one_pass.item_sizes, two_pass.item_sizes,
+                        "{label} ({dtype}): item_sizes"
+                    );
+                    assert_eq!(
+                        format!("{:?}", one_pass.model_specific),
+                        format!("{:?}", two_pass.model_specific),
+                        "{label} ({dtype}): model_specific"
+                    );
+                    assert_eq!(
+                        one_pass.encoder_input.write_as(dtype),
+                        two_pass.encoder_input.write_as(dtype),
+                        "{label} ({dtype}): wire bytes"
+                    );
+                }
+            };
+
+        // Sizes hitting every road (direct <= 15 px, < 256 KiB append for
+        // plane <= 8,192 px, and bounded formula/striped writes above either
+        // threshold), both passthrough (patch_size = 1) and default (16).
+        for (w, h) in [
+            (1u32, 1u32),
+            (8, 8),
+            (16, 16),
+            (17, 17),
+            (32, 32),
+            (64, 64),
+            (96, 96),
+            (160, 128),
+            (336, 336),
+            (1000, 10),
+            (10, 1000),
+        ] {
+            let img = lcg_rgb_image(w, h, w.wrapping_mul(31) ^ h);
+            assert_eq_two_pass(&default_proc, &[&img], &format!("p16 {w}x{h}"));
+            assert_eq_two_pass(&unit_proc, &[&img], &format!("p1 {w}x{h}"));
+        }
+
+        // Every color type (L8, L16, LA8, LA16, RGB8, RGBA8, RGB16, RGBA16).
+        let (w, h) = (32u32, 32u32);
+        let variants = [
+            (
+                "L8",
+                DynamicImage::ImageLuma8(image::GrayImage::from_fn(w, h, |x, y| {
+                    image::Luma([((x * 13 + y * 7) & 0xff) as u8])
+                })),
+            ),
+            (
+                "L16",
+                DynamicImage::ImageLuma16(image::ImageBuffer::from_fn(w, h, |x, y| {
+                    image::Luma([((x * 997 + y * 31) & 0xffff) as u16])
+                })),
+            ),
+            (
+                "LA8",
+                DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_fn(w, h, |x, y| {
+                    image::LumaA([((x * 17 + y) & 0xff) as u8, ((x + y * 29) & 0xff) as u8])
+                })),
+            ),
+            (
+                "LA16",
+                DynamicImage::ImageLumaA16(image::ImageBuffer::from_fn(w, h, |x, y| {
+                    image::LumaA([(x * 509 + y) as u16, (x + y * 733) as u16])
+                })),
+            ),
+            ("RGB8", lcg_rgb_image(w, h, 71)),
+            (
+                "RGBA8",
+                DynamicImage::ImageRgba8(image::RgbaImage::from_fn(w, h, |x, y| {
+                    image::Rgba([x as u8, y as u8, (x ^ y) as u8, 200])
+                })),
+            ),
+            (
+                "RGB16",
+                DynamicImage::ImageRgb16(image::ImageBuffer::from_fn(w, h, |x, y| {
+                    Rgb([(x * 419) as u16, (y * 613) as u16, ((x + y) * 257) as u16])
+                })),
+            ),
+            (
+                "RGBA16",
+                DynamicImage::ImageRgba16(image::ImageBuffer::from_fn(w, h, |x, y| {
+                    image::Rgba([(x * 419) as u16, (y * 613) as u16, 1000, 65535])
+                })),
+            ),
+        ];
+        for (name, img) in &variants {
+            assert_eq_two_pass(&default_proc, &[img], name);
+        }
+
+        // Same-size batches of 2 and 10 (table and striped roads).
+        let imgs10: Vec<DynamicImage> = (0..10).map(|i| lcg_rgb_image(80, 64, i + 1)).collect();
+        let refs2: Vec<&DynamicImage> = imgs10[..2].iter().collect();
+        let refs10: Vec<&DynamicImage> = imgs10.iter().collect();
+        assert_eq_two_pass(&default_proc, &refs2, "batch-2 80x64");
+        assert_eq_two_pass(&default_proc, &refs10, "batch-10 80x64");
+
+        // Mixed-size batch returns None so preprocess emits 0.0-padded F32.
+        let a = lcg_rgb_image(32, 32, 1);
+        let b = lcg_rgb_image(64, 64, 2);
+        for dtype in [
+            EncoderDtype::BFloat16,
+            EncoderDtype::Float16,
+            EncoderDtype::Float32,
+        ] {
+            assert!(
+                default_proc.preprocess_wire(&[&a, &b], dtype).is_none(),
+                "mixed-size batch returns None for {dtype}"
+            );
+        }
+
+        // Refusals: empty batch, single 0x0, zero-column 0x16, zero-row 16x0,
+        // middle 0x0, trailing 0x0. Zero large allocation and zero pool leak on
+        // refusal are pinned by `a_refused_pixtral_batch_leaks_and_recycles_no_wire`
+        // in `tests/alloc_pins.rs`; here we also assert neither wire writer runs.
+        let good = lcg_rgb_image(16, 16, 3);
+        let empty = DynamicImage::ImageRgb8(RgbImage::new(0, 0));
+        let zero_col = DynamicImage::ImageRgb8(RgbImage::new(0, 16));
+        let zero_row = DynamicImage::ImageRgb8(RgbImage::new(16, 0));
+        let refusal_cases: [(&str, Vec<&DynamicImage>); 8] = [
+            ("empty batch", vec![]),
+            ("single 0x0", vec![&empty]),
+            ("zero-column 0x16", vec![&zero_col]),
+            ("zero-row 16x0", vec![&zero_row]),
+            ("middle 0x0", vec![&good, &empty, &good]),
+            ("trailing 0x0", vec![&good, &empty]),
+            ("middle 16x0", vec![&good, &zero_row, &good]),
+            ("trailing 16x0", vec![&good, &zero_row]),
+        ];
+        for (label, batch) in &refusal_cases {
+            let expected = default_proc
+                .preprocess(batch)
+                .expect_err("preprocess must refuse");
+            assert!(
+                default_proc
+                    .preprocess_wire(batch, EncoderDtype::Float16)
+                    .is_none(),
+                "{label} (float16): declined so preprocess refuses"
+            );
+            for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float32] {
+                let before = wire_road_counts();
+                let got = default_proc
+                    .preprocess_wire(batch, dtype)
+                    .expect("same-size refusal returns Some")
+                    .expect_err("preprocess_wire must refuse");
+                assert_eq!(
+                    wire_road_counts(),
+                    before,
+                    "{label} ({dtype}): refusal must not enter wire writers"
+                );
+                assert_eq!(
+                    std::mem::discriminant(&got),
+                    std::mem::discriminant(&expected),
+                    "{label} ({dtype}): error variant"
+                );
+                assert_eq!(
+                    got.to_string(),
+                    expected.to_string(),
+                    "{label} ({dtype}): error text"
+                );
+            }
+        }
+    }
+
+    /// Pins each wire road by road counter and exact output bytes: `Float16`
+    /// is declined (`None`, zero one-pass road hits) so the two-pass road
+    /// serves it; `BFloat16`/`Float32` route `<= 15` px direct and `>= 16` px
+    /// vectorized/striped (covering `< 256 KiB` `take_empty` plane appends and
+    /// `>= 256 KiB` pooled writes), and a smaller dark image after a large
+    /// bright image reads no stale bytes from `WIRE_STRIP_SCRATCH`.
+    #[test]
+    fn pixtral_wire_road_bounds_and_scratch_reuse() {
+        let mut unit_cfg = checkpoint_config();
+        unit_cfg.patch_size = Some(PatchSize {
+            height: Some(1),
+            width: Some(1),
+        });
+        let unit_proc = PixtralProcessor::from_preprocessor_config(&unit_cfg);
+        let default_proc = PixtralProcessor::from_preprocessor_config(&checkpoint_config());
+
+        let delta = |before: WireRoadCounts, after: WireRoadCounts| {
+            (after.direct - before.direct, after.striped - before.striped)
+        };
+
+        // Float16 stays on the two-pass road (declined -> None, 0 one-pass road hits).
+        for (w, h) in [
+            (15u32, 1u32),
+            (16, 1),
+            (16, 16),
+            (32, 16),
+            (48, 48),
+            (336, 336),
+        ] {
+            let img = lcg_rgb_image(w, h, w * 7 + h);
+            let before = wire_road_counts();
+            assert!(
+                unit_proc
+                    .preprocess_wire(&[&img], EncoderDtype::Float16)
+                    .is_none(),
+                "f16 {w}x{h} must be declined to two-pass road"
+            );
+            let after = wire_road_counts();
+            assert_eq!(delta(before, after), (0, 0), "f16 {w}x{h} road count");
+        }
+
+        // BFloat16 & Float32 boundary: <= 15 px -> direct; 16 px and 48x48
+        // (< 256 KiB take_empty appended planes) -> striped.
+        for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float32] {
+            for (w, h, want_road) in [(15u32, 1u32, (1, 0)), (16, 1, (0, 1)), (48, 48, (0, 1))] {
+                let img = lcg_rgb_image(w, h, w ^ h);
+                let expected = unit_proc
+                    .preprocess(&[&img])
+                    .unwrap()
+                    .encoder_input
+                    .write_as(dtype);
+                let before = wire_road_counts();
+                let got = unit_proc
+                    .preprocess_wire(&[&img], dtype)
+                    .unwrap()
+                    .unwrap()
+                    .encoder_input
+                    .write_as(dtype);
+                let after = wire_road_counts();
+                assert_eq!(
+                    delta(before, after),
+                    want_road,
+                    "{dtype} {w}x{h} road selection"
+                );
+                assert_eq!(got, expected, "{dtype} {w}x{h} bytes");
+            }
+        }
+
+        // Stale scratch check: fill all 24 KiB of WIRE_STRIP_SCRATCH with a
+        // large bright image (0xFF), then process smaller dark images (0x00 and
+        // non-multiple-of-strip 9,000 px) on the same thread in every served dtype.
+        let bright = DynamicImage::ImageRgb8(RgbImage::from_pixel(256, 256, Rgb([255, 254, 253])));
+        let small_dark = DynamicImage::ImageRgb8(RgbImage::from_pixel(48, 48, Rgb([1, 2, 3])));
+        let odd_dark = DynamicImage::ImageRgb8(RgbImage::from_pixel(112, 80, Rgb([4, 5, 6])));
+        for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float32] {
+            let _ = default_proc
+                .preprocess_wire(&[&bright], dtype)
+                .unwrap()
+                .unwrap();
+            for (label, img) in [("48x48 dark", &small_dark), ("112x80 dark", &odd_dark)] {
+                let expected = default_proc
+                    .preprocess(&[img])
+                    .unwrap()
+                    .encoder_input
+                    .write_as(dtype);
+                let got = default_proc
+                    .preprocess_wire(&[img], dtype)
+                    .unwrap()
+                    .unwrap()
+                    .encoder_input
+                    .write_as(dtype);
+                assert_eq!(got, expected, "stale scratch check {label} ({dtype})");
+            }
+        }
+
+        // Multi-image batch tail decline: any batch with a trailing image that
+        // needs RGB conversion or resizing declines to two-pass (`None`, 0 road
+        // hits) on every target, while single images and batches whose trailing
+        // images are already RGB8 at the target size stay on the one-pass road.
+        let big_gray = DynamicImage::ImageLuma8(image::GrayImage::new(2048, 2048));
+        let big_rgb = DynamicImage::ImageRgb8(RgbImage::new(2048, 2048));
+        let rgb_4k = DynamicImage::ImageRgb8(RgbImage::new(3840, 2160));
+        let tall_gray = DynamicImage::ImageLuma8(image::GrayImage::new(150, 1000));
+        let pass_rgb = DynamicImage::ImageRgb8(RgbImage::new(512, 512));
+        let pass_gray = DynamicImage::ImageLuma8(image::GrayImage::new(512, 512));
+        let pass_1k_sq = DynamicImage::ImageRgb8(RgbImage::new(1024, 1024));
+        let batch_10x1k: Vec<DynamicImage> = (0..10)
+            .map(|_| DynamicImage::ImageRgb8(RgbImage::new(1024, 768)))
+            .collect();
+        let batch_10x1k_refs: Vec<&DynamicImage> = batch_10x1k.iter().collect();
+        for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float32] {
+            let before = wire_road_counts();
+            for (label, batch) in [
+                ("2x 3840x2160 rgb", [&rgb_4k, &rgb_4k]),
+                ("2x 150x1000 gray", [&tall_gray, &tall_gray]),
+                ("2x 2048x2048 gray", [&big_gray, &big_gray]),
+                ("rgb then gray 2048x2048", [&big_rgb, &big_gray]),
+                ("2x 2048x2048 rgb", [&big_rgb, &big_rgb]),
+                ("rgb then gray 512x512", [&pass_rgb, &pass_gray]),
+            ] {
+                assert!(
+                    default_proc.preprocess_wire(&batch, dtype).is_none(),
+                    "{label} ({dtype}) declines to two-pass"
+                );
+            }
+            assert_eq!(delta(before, wire_road_counts()), (0, 0));
+
+            for (label, batch) in [
+                ("1x 2048x2048 gray", vec![&big_gray]),
+                ("2x 512x512 rgb", vec![&pass_rgb, &pass_rgb]),
+                ("10x 1024x768 rgb", batch_10x1k_refs.clone()),
+                (
+                    "gray 2048 then passthrough 1024 rgb",
+                    vec![&big_gray, &pass_1k_sq],
+                ),
+            ] {
+                let before = wire_road_counts();
+                assert!(
+                    default_proc
+                        .preprocess_wire(&batch, dtype)
+                        .expect("admitted one-pass")
+                        .is_ok(),
+                    "{label} ({dtype}) stays on one-pass road"
+                );
+                assert_eq!(
+                    delta(before, wire_road_counts()),
+                    (0, 1),
+                    "{label} ({dtype}) road counter"
+                );
+            }
+        }
+    }
+
+    /// Pins the exact `plane <= WIRE_STRIP_PIXELS` (8,192 vs 8,193) append/bounded
+    /// boundary on a cold thread for both `bfloat16` and `float32`: `8,192` px
+    /// enters `append_wire_images_striped` with `<= 24,576 B` retained scratch
+    /// capacity, while `8,193` px bypasses the append road into the bounded writer
+    /// (`0 B` scratch under `PatchFormula`, `24,576 B` under
+    /// `write_wire_images_striped`), and sequential growing requests on one thread
+    /// never double scratch capacity past `24,576 B`.
+    #[test]
+    fn pixtral_append_road_cuts_off_between_8192_and_8193_pixels() {
+        let mut unit_cfg = checkpoint_config();
+        unit_cfg.size = Some(HashMap::from([("longest_edge".to_string(), 16_384)]));
+        unit_cfg.patch_size = Some(PatchSize {
+            height: Some(1),
+            width: Some(1),
+        });
+        let unit_proc = PixtralProcessor::from_preprocessor_config(&unit_cfg);
+        let default_proc = PixtralProcessor::from_preprocessor_config(&checkpoint_config());
+        let max_scratch = 3 * WIRE_STRIP_PIXELS;
+
+        for (dtype, elem) in [(EncoderDtype::BFloat16, 2usize), (EncoderDtype::Float32, 4)] {
+            for (pixels, want_append) in [(WIRE_STRIP_PIXELS, 1usize), (WIRE_STRIP_PIXELS + 1, 0)] {
+                let img = lcg_rgb_image(pixels as u32, 1, pixels as u32 ^ 0x55);
+                let expected = unit_proc
+                    .preprocess(&[&img])
+                    .unwrap()
+                    .encoder_input
+                    .write_as(dtype);
+                assert_eq!(
+                    expected.len(),
+                    3 * pixels * elem,
+                    "{pixels}x1 ({dtype}) must not resize away from exact pixel boundary"
+                );
+                let (got, d_direct, d_striped, d_append, scratch_len, scratch_cap) =
+                    std::thread::scope(|scope| {
+                        scope
+                            .spawn(|| {
+                                let before = wire_road_counts();
+                                let wire = unit_proc
+                                    .preprocess_wire(&[&img], dtype)
+                                    .unwrap()
+                                    .unwrap()
+                                    .encoder_input
+                                    .write_as(dtype);
+                                let after = wire_road_counts();
+                                let (scratch_len, scratch_cap) = WIRE_STRIP_SCRATCH.with(|c| {
+                                    let b = c.borrow();
+                                    (b.len(), b.capacity())
+                                });
+                                (
+                                    wire,
+                                    after.direct - before.direct,
+                                    after.striped - before.striped,
+                                    after.append_striped - before.append_striped,
+                                    scratch_len,
+                                    scratch_cap,
+                                )
+                            })
+                            .join()
+                            .expect("cold thread")
+                    });
+                assert_eq!(got, expected, "{pixels}x1 ({dtype}) bytes");
+                assert_eq!(d_direct, 0, "{pixels}x1 ({dtype}) direct count");
+                assert_eq!(d_striped, 1, "{pixels}x1 ({dtype}) striped count");
+                assert_eq!(
+                    d_append, want_append,
+                    "{pixels}x1 ({dtype}) append road count"
+                );
+                let want_scratch = if want_append == 1 {
+                    max_scratch
+                } else if dtype == EncoderDtype::BFloat16 && unit_proc.bf16_formula.is_some() {
+                    0
+                } else {
+                    max_scratch
+                };
+                assert_eq!(
+                    scratch_len, want_scratch,
+                    "{pixels}x1 ({dtype}) cold-thread scratch len"
+                );
+                assert_eq!(
+                    scratch_cap, want_scratch,
+                    "{pixels}x1 ({dtype}) cold-thread scratch capacity"
+                );
+                assert!(
+                    scratch_cap <= max_scratch,
+                    "{pixels}x1 ({dtype}) scratch capacity {scratch_cap} > {max_scratch}"
+                );
+            }
+        }
+
+        // Sequential growing float32 requests on one thread (including 96x80 ->
+        // 128x64) must reserve exact capacity rather than doubling past 24,576 B.
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    for (w, h) in [
+                        (32u32, 48u32),
+                        (64, 48),
+                        (80, 64),
+                        (96, 80),
+                        (128, 64),
+                    ] {
+                        let img = lcg_rgb_image(w, h, w * 31 + h);
+                        let _ = default_proc
+                            .preprocess_wire(&[&img], EncoderDtype::Float32)
+                            .unwrap()
+                            .unwrap();
+                        let (len, cap) = WIRE_STRIP_SCRATCH.with(|c| {
+                            let b = c.borrow();
+                            (b.len(), b.capacity())
+                        });
+                        assert_eq!(len, 3 * w as usize * h as usize, "{w}x{h} scratch len");
+                        assert!(
+                            cap <= max_scratch,
+                            "{w}x{h} sequential growth retained scratch capacity {cap} > {max_scratch}"
+                        );
+                    }
+                })
+                .join()
+                .expect("sequential growth thread");
+        });
+    }
+
+    /// Unrepresentable and overflowing same-size wire layouts (`1x1` with
+    /// `patch_size = 1 << 30`: single `float32` 12 EiB exceeding `isize::MAX`,
+    /// 2-image `bfloat16`/`float32`, and 3-image `bfloat16`/`float32` whose
+    /// trailing images would otherwise allocate) are refused with
+    /// `ReserveRefused` ahead of `batch_tail_allocates` and before resizing
+    /// `images[0]`, while `uint8`/`float16`, empty-image refusals, and
+    /// representable allocating-tail batches keep their expected roads.
+    #[test]
+    fn pixtral_wire_refuses_unrepresentable_layout_before_resize() {
+        let cfg = PreProcessorConfig {
+            patch_size: Some(PatchSize {
+                height: Some(1 << 30),
+                width: Some(1 << 30),
+            }),
+            ..Default::default()
+        };
+        let proc = PixtralProcessor::from_preprocessor_config(&cfg);
+        let default_proc = PixtralProcessor::from_preprocessor_config(&checkpoint_config());
+        let img = DynamicImage::ImageRgb8(RgbImage::new(1, 1));
+        let empty = DynamicImage::ImageRgb8(RgbImage::new(16, 0));
+        let before = wire_road_counts();
+
+        // Single 1x1 f32 (12 EiB), 2x 1x1 bf16/f32 (12/24 EiB), and 3x 1x1
+        // bf16/f32 (18/36 EiB) must all return ReserveRefused in-process.
+        let refused_cases: [(&str, Vec<&DynamicImage>, EncoderDtype); 5] = [
+            ("1x 1x1 f32 (12 EiB)", vec![&img], EncoderDtype::Float32),
+            (
+                "2x 1x1 bf16 (12 EiB)",
+                vec![&img, &img],
+                EncoderDtype::BFloat16,
+            ),
+            (
+                "2x 1x1 f32 (24 EiB)",
+                vec![&img, &img],
+                EncoderDtype::Float32,
+            ),
+            (
+                "3x 1x1 bf16 (18 EiB)",
+                vec![&img, &img, &img],
+                EncoderDtype::BFloat16,
+            ),
+            (
+                "3x 1x1 f32 (36 EiB)",
+                vec![&img, &img, &img],
+                EncoderDtype::Float32,
+            ),
+        ];
+        for (label, batch, dtype) in &refused_cases {
+            let err = proc
+                .preprocess_wire(batch, *dtype)
+                .expect("overflowing wire returns Some")
+                .expect_err("overflowing wire is refused");
+            assert!(
+                matches!(err, TransformError::ReserveRefused(_)),
+                "{label}: expected ReserveRefused, got {err:?}"
+            );
+        }
+
+        // Dtype check stays first: uint8 and float16 remain declined to two-pass.
+        for dtype in [EncoderDtype::Uint8, EncoderDtype::Float16] {
+            assert!(
+                proc.preprocess_wire(&[&img, &img, &img], dtype).is_none(),
+                "3x 1x1 ({dtype}) stays declined to main's road"
+            );
+        }
+
+        // Empty-image refusal stays ahead of layout validation.
+        let empty_err = proc
+            .preprocess_wire(&[&empty], EncoderDtype::Float32)
+            .expect("empty image returns Some")
+            .expect_err("empty image is refused");
+        assert!(
+            matches!(empty_err, TransformError::ShapeError(_)),
+            "empty image keeps ShapeError ahead of layout check, got {empty_err:?}"
+        );
+
+        // A representable batch whose tail allocates still takes the tail guard (`None`).
+        for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float32] {
+            assert!(
+                default_proc.preprocess_wire(&[&img, &img], dtype).is_none(),
+                "representable resizing batch [1x1, 1x1] ({dtype}) still declines via tail guard"
+            );
+        }
+
+        assert_eq!(wire_road_counts(), before, "refusals enter no wire road");
     }
 }

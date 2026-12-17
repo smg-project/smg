@@ -126,9 +126,14 @@ def build_loads_response(engine, request, version="", *, trackers=None):
         fields["dp_rank"] = rank
         loads.append(pb.SchedulerLoad(**fields))
 
-    return pb.GetLoadsResponse(
-        timestamp=datetime.now(timezone.utc).isoformat(),
-        version=version,
-        dp_rank_count=max(len(loads), len(ranks)) if requested_rank is None else len(loads),
-        loads=loads,
-    )
+    response_fields = {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "version": version,
+        "dp_rank_count": max(len(loads), len(ranks)) if requested_rank is None else len(loads),
+        "loads": loads,
+    }
+    if "dp_rank_count_verified" in pb.GetLoadsResponse.DESCRIPTOR.fields_by_name:
+        response_fields["dp_rank_count_verified"] = (
+            bool(loads) if requested_rank is not None else bool(ranks)
+        )
+    return pb.GetLoadsResponse(**response_fields)

@@ -1,20 +1,6 @@
-//! A keep-alive on every open SSE stream while the engine is silent.
-//!
-//! The gateway sends a streamed response's headers at once and its first
-//! delta when the engine produces it; a long prefill leaves the connection
-//! carrying nothing in between, which an idle-timeout proxy cuts. With the
-//! keep-alive interval at one second and an engine that speaks after three
-//! and a half, each of the four streaming endpoints carries keep-alive frames
-//! through the silence and none once deltas flow: an SSE comment on the
-//! OpenAI-shaped endpoints, the `ping` event on the Messages API. With the
-//! interval at zero nothing is sent, as before.
-//!
-//! The clock pauses once each response's headers are in (the request and
-//! its hops to the engine run on the wall clock, as the default test's doc
-//! says) and resumes a margin before the engine speaks, as its frames cross
-//! a real socket: the keep-alive timer is tokio's, so the runtime advances
-//! to it with no wall time spent and the tests read its frames as exact
-//! instants instead of judging on windows.
+//! Keep-alive frames protect silent SSE streams from idle proxy timeouts during long prefills.
+//! Run the request on wall time, then pause Tokio's clock at the headers for exact timing.
+//! Resume shortly before the engine responds because its frames cross a real socket.
 
 use std::time::Duration;
 
@@ -27,14 +13,11 @@ const COMMENT: &str = ": ping\n\n";
 const PING: &str = "event: ping\ndata: {\"type\":\"ping\"}\n\n";
 /// The engine's silence before its first token.
 const SILENCE: Duration = Duration::from_millis(3500);
-/// The keep-alive interval the tests configure.
 const INTERVAL: Duration = Duration::from_secs(1);
 const BUDGET: Duration = Duration::from_secs(20);
 /// The timer wheel's resolution: a timer fires on its deadline's millisecond.
 const WHEEL: Duration = Duration::from_millis(1);
 
-/// A streaming endpoint: its path, request, keep-alive frame and the frame
-/// that ends the stream.
 struct Endpoint {
     path: &'static str,
     body: Value,
@@ -88,14 +71,9 @@ fn endpoints() -> Vec<Endpoint> {
     ]
 }
 
-/// The arrivals split at the engine's first frame: the first frame after the
-/// first keep-alive that is not a keep-alive. A stream's early events come
-/// with the response headers, before any keep-alive is due; the engine's
-/// frames come after its silence, once keep-alive frames went out. The split
-/// reads the frame order and not the arrival clock: that clock starts at the
-/// response headers, while the engine's silence started at the request it
-/// was sent before them, so on a loaded host the engine's frames land a few
-/// milliseconds before the silence's length on the arrival clock.
+/// Early events accompany the headers, before any keep-alive. The first non-keep-alive
+/// after a keep-alive marks the engine's first frame. Use order because the engine's
+/// silence starts at the request, up to `slack` before the arrival clock starts at headers.
 fn split_at_first_engine_frame<'a>(
     arrivals: &'a [Arrival],
     keep_alive: &str,
@@ -141,9 +119,7 @@ async fn every_streaming_endpoint_carries_a_keep_alive_through_the_engine_s_sile
         let arrivals = &read.arrivals;
         let (silence, flowing) = split_at_first_engine_frame(arrivals, endpoint.keep_alive);
         let during = keep_alives(silence, endpoint.keep_alive);
-        // One keep-alive per whole interval of the silence: every one due
-        // before the clock resumed is in, read exact on the paused clock,
-        // and the silence holds no more than its length allows.
+        // Count every whole interval before resumption, allowing for the rest of the silence.
         let at_least = read.resumed_at.as_millis() / INTERVAL.as_millis();
         let at_most = SILENCE.as_millis() / INTERVAL.as_millis();
         assert!(
@@ -155,8 +131,7 @@ async fn every_streaming_endpoint_carries_a_keep_alive_through_the_engine_s_sile
             read.resumed_at,
             read.slack
         );
-        // Each one read on the paused clock an interval after the previous
-        // frame, whatever it was, on the timer wheel's millisecond.
+        // On the paused clock, measure from the previous frame even if it carried data.
         for pair in silence.windows(2) {
             if pair[1].text() == endpoint.keep_alive && pair[1].at < read.resumed_at {
                 let gap = pair[1].at.saturating_sub(pair[0].at);
@@ -167,8 +142,7 @@ async fn every_streaming_endpoint_carries_a_keep_alive_through_the_engine_s_sile
                 );
             }
         }
-        // The first one interval after the headers, where the timer was
-        // armed at most `slack` before the clock paused.
+        // The timer may have been armed up to `slack` before the pause.
         if read.resumed_at >= INTERVAL {
             let first = during
                 .first()
@@ -200,8 +174,7 @@ async fn every_streaming_endpoint_carries_a_keep_alive_through_the_engine_s_sile
             endpoint.path,
             read.eof
         );
-        // Every data line is still whole JSON (or the terminator): no
-        // keep-alive landed inside a frame.
+        // A keep-alive must never split a data frame.
         for data in whole.lines().filter_map(|line| line.strip_prefix("data: ")) {
             assert!(
                 data == "[DONE]" || serde_json::from_str::<Value>(data).is_ok(),
@@ -225,10 +198,7 @@ async fn an_interval_of_zero_sends_nothing_through_the_silence() {
         keep_alives(arrivals, chat.keep_alive).is_empty(),
         "a keep-alive with the interval at zero: {arrivals:#?}"
     );
-    // The engine's frames are the first on the stream, at the end of its
-    // silence (started at the request, up to `slack` before the arrival
-    // clock), through which a 1 s interval would have sent three keep-alive
-    // frames.
+    // With keep-alive frames disabled, chat's first frame is due at the end of the engine's silence.
     let first = arrivals
         .first()
         .unwrap_or_else(|| {

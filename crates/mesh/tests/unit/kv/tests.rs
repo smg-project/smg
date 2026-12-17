@@ -311,3 +311,99 @@ fn test_duplicate_drain_registration_panics() {
     let _h1 = ns.register_drain(Box::new(Vec::new));
     let _h2 = ns.register_drain(Box::new(Vec::new)); // panics
 }
+
+#[tokio::test]
+async fn test_subscribe_with_sender_delivers_remote_peer_id() {
+    let kv = MeshKV::new("router-1".to_string());
+    let ns = kv.configure_stream_prefix(
+        "td:",
+        StreamConfig {
+            max_buffer_bytes: 2048,
+            routing: StreamRouting::Broadcast,
+        },
+    );
+    assert_eq!(ns.max_buffer_bytes(), 2048);
+
+    let mut plain = ns.subscribe("");
+    let mut with_sender = ns.subscribe_with_sender("");
+    let dropped_sub = ns.subscribe_with_sender("");
+    drop(dropped_sub);
+
+    let peer_arc: Arc<str> = Arc::from("router-0");
+    kv.notify_subscribers_from(
+        Some(&peer_arc),
+        "td:m1",
+        Some(vec![Bytes::from_static(b"p1")]),
+    );
+    kv.notify_subscribers_from(None, "td:m2", Some(vec![Bytes::from_static(b"p2")]));
+
+    let (k1, v1) = plain.receiver.try_recv().expect("plain event 1");
+    assert_eq!(k1, "td:m1");
+    assert_eq!(v1, Some(vec![Bytes::from_static(b"p1")]));
+    let (k2, _) = plain.receiver.try_recv().expect("plain event 2");
+    assert_eq!(k2, "td:m2");
+
+    let (peer1, pk1, pv1) = with_sender.receiver.try_recv().expect("peer event 1");
+    let peer1_arc = peer1.expect("remote peer name");
+    assert_eq!(peer1_arc.as_ref(), "router-0");
+    assert!(
+        Arc::ptr_eq(&peer1_arc, &peer_arc),
+        "queued event must share the sender Arc<str> instead of cloning a new String"
+    );
+    assert_eq!(pk1, "td:m1");
+    assert_eq!(pv1, Some(vec![Bytes::from_static(b"p1")]));
+
+    let (peer2, pk2, _) = with_sender.receiver.try_recv().expect("peer event 2");
+    assert_eq!(peer2, None);
+    assert_eq!(pk2, "td:m2");
+
+    // Dropped receiver must have been pruned from the registry.
+    assert_eq!(
+        kv.subscriber_registry
+            .subscribers
+            .get("td:")
+            .map(|v| v.len()),
+        Some(2),
+        "closed subscription sender must be pruned on notify"
+    );
+}
+
+#[test]
+fn test_register_prunes_closed_subscribers_and_empty_buckets_before_notify() {
+    let kv = MeshKV::new("router-1".to_string());
+    let ns = kv.configure_stream_prefix(
+        "td:",
+        StreamConfig {
+            max_buffer_bytes: 2048,
+            routing: StreamRouting::Broadcast,
+        },
+    );
+
+    // Drop the sole subscriber for `td:stale-a`, then register under another
+    // prefix via `subscribe`: stale bucket must vanish before any notification.
+    let stale_plain = ns.subscribe("stale-a");
+    drop(stale_plain);
+    let live_a = ns.subscribe("live-a");
+    assert!(
+        !kv.subscriber_registry
+            .subscribers
+            .contains_key("td:stale-a"),
+        "plain register must prune empty closed prefix buckets before notify"
+    );
+    assert!(kv.subscriber_registry.subscribers.contains_key("td:live-a"));
+
+    // Repeat for `subscribe_with_sender` (`register_with_peer`).
+    let stale_peer = ns.subscribe_with_sender("stale-b");
+    drop(stale_peer);
+    let live_b = ns.subscribe_with_sender("live-b");
+    assert!(
+        !kv.subscriber_registry
+            .subscribers
+            .contains_key("td:stale-b"),
+        "peer register must prune empty closed prefix buckets before notify"
+    );
+    assert!(kv.subscriber_registry.subscribers.contains_key("td:live-b"));
+    assert_eq!(kv.subscriber_registry.subscribers.len(), 2);
+
+    drop((live_a, live_b));
+}

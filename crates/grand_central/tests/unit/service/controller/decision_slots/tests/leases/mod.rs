@@ -1,7 +1,4 @@
-//! The cases of the lease a decision files and of the leases it reads: what
-//! an answer carries of its lease, what the leases on file book and when a
-//! decision reads them, the answer that files none, and the abandoned
-//! lease, which is told to no stage that a later generation built new.
+//! Lease accounting and delivery to the gateway and policy stages.
 
 use super::*;
 
@@ -10,10 +7,7 @@ mod give_up;
 mod marks;
 mod unheard;
 
-/// A decision waits in its stream's queue as it was made, with the
-/// lease issued for its pick and what is left of that lease's span: its
-/// frame is its stream's to build. A `Busy` is handed over as its
-/// frame.
+/// The stream builds the frame using the dispatch span left at the decision's last read.
 #[tokio::test]
 async fn a_decision_is_handed_to_its_stream_as_it_was_made_and_a_busy_as_its_frame() {
     let steps = [Duration::ZERO, Duration::ZERO, BUDGET].map(Step::At);
@@ -38,8 +32,7 @@ async fn a_decision_is_handed_to_its_stream_as_it_was_made_and_a_busy_as_its_fra
     assert!(bed.workers.contains(&first.id), "{decision:?}");
     assert_eq!(leased.lease.id, LeaseId(1 << 32 | 1));
     assert_eq!(leased.left, DISPATCH_TTL);
-    // A request taken with its budget gone is answered where it is
-    // taken, and the answer carries no list.
+    // The budget is gone when the decider takes the request, so it answers without a list.
     assert_eq!(bed.submit(frame(2, 2)), None);
     let handed = timeout(PATIENCE, bed.answers.recv()).await;
     let Ok(Some(wire::Decided::Frame(told))) = handed else {
@@ -49,17 +42,13 @@ async fn a_decision_is_handed_to_its_stream_as_it_was_made_and_a_busy_as_its_fra
     assert_eq!(told.request_id, [2]);
 }
 
-/// A member's requests in flight are the leases on file that book it:
-/// a decision by the fewest requests goes where the decisions before
-/// it left the fewest, and a lease that ends gives its worker the next.
+/// In-flight counts here come from outstanding lease bookings.
 #[tokio::test]
 async fn a_decision_by_the_fewest_requests_reads_the_leases_the_decisions_before_it_left() {
     let mut document = PolicySpec::power_of_two(PowerOfTwoMetric::LeastRequests)
         .expect("a form of this build's preset");
     document.generation = 1;
     let mut bed = bed(Some(applied(&document)), true, (2, 8), []);
-    // Nine decisions and no word from their gateway: each round of
-    // three names each of the three members once.
     let mut held = Vec::new();
     for round in 0..3u8 {
         let mut named = BTreeSet::new();
@@ -71,8 +60,6 @@ async fn a_decision_by_the_fewest_requests_reads_the_leases_the_decisions_before
         }
         assert_eq!(named.len(), 3, "round {round} named {named:?}");
     }
-    // One member's three leases end at their gateway's word: the next
-    // three decisions are that member's.
     let (freed, _) = held[0];
     for &(_, lease) in held.iter().filter(|(worker, _)| *worker == freed) {
         let ended = bed
@@ -86,11 +73,7 @@ async fn a_decision_by_the_fewest_requests_reads_the_leases_the_decisions_before
     }
 }
 
-/// A decision reads its rows behind what was handed while its decider
-/// worked: a release handed while the decider is held at a request is
-/// applied by that request ahead of its reads. Under the fewest
-/// requests the request then picks as the first one did under its
-/// seed: that worker stands at no request again.
+/// Reusing the seed reproduces the first pick if the release precedes the count read.
 #[tokio::test]
 async fn a_decision_reads_its_rows_behind_what_was_handed_ahead_of_it() {
     let mut document = PolicySpec::power_of_two(PowerOfTwoMetric::LeastRequests)
@@ -98,8 +81,7 @@ async fn a_decision_reads_its_rows_behind_what_was_handed_ahead_of_it() {
     document.generation = 1;
     let mut bed = bed(Some(applied(&document)), true, (1, 8), []);
     let first = bed.ask(frame(1, 7)).await;
-    // The second request is held at its read of the clock: its decider
-    // is at work, and what is handed is left to it.
+    // Holding the clock read leaves the release for the busy decider.
     let (reached, held) = std_mpsc::sync_channel(1);
     let (go, word) = std_mpsc::sync_channel(1);
     let hold = Step::Hold { reached, go: word };
@@ -146,9 +128,6 @@ async fn a_picks_answer_carries_the_lease_the_store_filed_under_the_fences_term(
         (picked(&answer), 1, LeaseState::ISSUED, fingerprint(&[7]))
     );
     assert_eq!(filed.dispatch_deadline, filed.issued_at + DISPATCH_TTL);
-    // The next decision's id is the term's next count, its lease
-    // carries its request's prompt tokens, and both leases stand for
-    // their gateway alone.
     assert_eq!(lease.tokens, 0, "a request that states no prompt");
     let mut prompted = frame(8, 8);
     let facts = prompted.facts.as_mut();
@@ -164,8 +143,7 @@ async fn a_picks_answer_carries_the_lease_the_store_filed_under_the_fences_term(
     );
     let store: &MemoryStore = bed.store.as_ref();
     assert_eq!((store.live(GATEWAY), store.live(OTHER)), (2, 0));
-    // The lease carries its request's session, on the wire as on file:
-    // never zero for a request that states one.
+    // For a supplied session, the lease key must be nonzero and match on file and on the wire.
     let session = lease_of(&next).session_key;
     let filed = store.get(GATEWAY, LeaseId(1 << 32 | 2));
     let filed = filed.expect("the lease is on file").lease;
@@ -173,15 +151,11 @@ async fn a_picks_answer_carries_the_lease_the_store_filed_under_the_fences_term(
     assert_eq!(filed.session.get(), session);
 }
 
-/// Requests that state no prompt size spread over the members: each
-/// dispatch is its worker's credit at the load stage's mean until that
-/// worker's next report, and each lease states no size.
+/// An unsized dispatch costs the load stage's mean prompt size until the worker's next report.
 #[tokio::test]
 async fn a_dispatched_request_that_stated_no_size_is_priced_until_its_workers_next_report() {
     let mut bed = bed(Some(preset("least_load", 1)), true, (2, 8), []);
-    // Each member's report, sampled ahead of every send, at one rate:
-    // the first holds no work and the other two a quarter of a mean
-    // prompt each. The load monitor publishes the three.
+    // Sample before all sends at equal rates. Each busy worker has a quarter of a mean prompt.
     let at = bed.script.taken;
     let loads = ["w0", "w1", "w2"].iter().enumerate();
     let loads = loads.map(|(turn, name)| {
@@ -191,11 +165,7 @@ async fn a_dispatched_request_that_stated_no_size_is_priced_until_its_workers_ne
     });
     bed.loads
         .send_replace(LoadSnapshot::from_loads_for_test(loads.collect()));
-    // Three requests that state no prompt size, each dispatched before
-    // the next is decided. A dispatch is its worker's credit until that
-    // worker's next report, and the load stage credits one of no stated
-    // size at its mean: at no tokens it would cost nothing there, and
-    // each request would read the first member as free.
+    // If missing size cost nothing, every pick would see the first worker as free.
     let mut named = Vec::new();
     for id in 1..=3u8 {
         let answer = bed.ask(frame(id, u64::from(id))).await;
@@ -222,14 +192,11 @@ async fn a_dispatched_request_that_stated_no_size_is_priced_until_its_workers_ne
 
 #[tokio::test]
 async fn an_answer_that_names_no_worker_or_does_not_leave_files_no_lease() {
-    // A shed: no member serves the model.
     let mut bed = leading([]);
     let answer = bed.ask(frame_for("model-none", 1, 1)).await;
     assert!(matches!(outcome(&answer), Outcome::Shed(_)), "{answer:?}");
     assert_eq!(unleased(answer.clone()), answer, "a shed carries no lease");
     assert_eq!(bed.store.live(GATEWAY), 0);
-    // A decision whose fence closed at its hand-over, and one whose
-    // budget ended while it was made: `Busy`, and nothing on file.
     for (second_read, reason) in [
         (FENCED, Reason::NotLeader),
         (BUDGET, Reason::BudgetGoneOnArrival),
@@ -242,7 +209,6 @@ async fn an_answer_that_names_no_worker_or_does_not_leave_files_no_lease() {
 
 #[tokio::test]
 async fn a_pick_the_store_mints_no_lease_for_leaves_as_busy() {
-    // The term's last id, then none: `Busy` with no reason, counted.
     let mut bed = leading([]);
     bed.store.spend_ids(1);
     let last = bed.ask(frame(1, 1)).await;
@@ -252,28 +218,17 @@ async fn a_pick_the_store_mints_no_lease_for_leaves_as_busy() {
     }
     assert_eq!(bed.counts.unleased.load(Ordering::Relaxed), 2);
     assert_eq!(bed.store.live(GATEWAY), 1, "the last id's lease alone");
-    // A store that stands under a later term than the fence showed:
-    // not this leader's to answer, and no lease.
     let mut bed = leading([]);
     bed.store.set_term(2);
     let answer = bed.ask(frame(4, 1)).await;
     assert_eq!(busy(&answer), Reason::NotLeader);
-    // The `Busy` carries term 1, the term of the last lease this replica
-    // held, and not the store's later term.
+    // This refusal carries the replica's last lease term even though the store has advanced.
     assert_eq!(answer.term, 1);
     assert_eq!(bed.counts.unleased.load(Ordering::Relaxed), 0);
     assert_eq!(bed.store.live(GATEWAY), 0);
 }
 
-/// A pick that is no member of the store gets no lease and is no answer:
-/// `Busy` with no reason, under a count of its own, and nothing goes on
-/// file. The row of each of the three members is taken out around the
-/// holder, so every object a decision is lent stands where neither the
-/// standing world nor the store's table lists its worker. A
-/// keyed pick is refused alike: its lease would count for its key. A
-/// store that stands under a later term than the fence showed answers
-/// for its term first, as it answers a member's pick: "not leader", and
-/// no pick of no member is counted.
+/// A newer store term takes priority over a missing worker. A keyed lease would count for its key.
 #[tokio::test]
 async fn a_pick_that_is_no_member_of_the_store_gets_no_lease_and_leaves_as_busy() {
     let mut bed = leading([]);
@@ -297,11 +252,7 @@ async fn a_pick_that_is_no_member_of_the_store_gets_no_lease_and_leaves_as_busy(
     assert_eq!(bed.store.live(GATEWAY), 0, "a lease went on file");
 }
 
-/// A removal the store refuses moves nothing a decision reads: the row
-/// stands and the store lists its worker, and the worker's next pick gets
-/// its lease as before, under no count. Each member's row moved in the
-/// store around the holder, so the holder's removal names a revision the
-/// store holds no more.
+/// Patching outside the holder makes its removal revision stale without removing the worker.
 #[tokio::test]
 async fn a_pick_behind_a_refused_removal_of_its_worker_gets_its_lease() {
     let mut bed = leading([]);
@@ -324,10 +275,7 @@ async fn a_pick_behind_a_refused_removal_of_its_worker_gets_its_lease() {
     assert_eq!(bed.store.live(GATEWAY), 1, "the pick's lease");
 }
 
-/// An abandoned lease is told to the engine whose generation issued it
-/// and to no stage a later one built new: such a stage never saw the
-/// issue. Each generation here is validated over a stage table of its
-/// own, so the later one keeps none. The lease is ended all the same.
+/// A stage from a fresh registry gets no abandonment notice for an issue it never saw.
 #[tokio::test]
 async fn a_later_generations_engine_is_not_told_of_a_lease_it_did_not_issue() {
     let told = Arc::new(Mutex::new(Vec::new()));
@@ -335,8 +283,6 @@ async fn a_later_generations_engine_is_not_told_of_a_lease_it_did_not_issue() {
     let mut bed = bed(Some(spec(1)), true, (2, 8), []);
     let id = |count: u64| 1 << 32 | count;
     bed.ask(frame(1, 1)).await;
-    // The next generation stands when the first lease's deadline is
-    // past: its engine is told of its own issue and of nothing else.
     bed.store.apply(spec(2)).expect("a later generation");
     let late = DISPATCH_TTL + Duration::from_secs(1);
     bed.script.steps.lock().push_back(Step::At(late));
@@ -348,10 +294,7 @@ async fn a_later_generations_engine_is_not_told_of_a_lease_it_did_not_issue() {
     assert_eq!(store.live(GATEWAY), 1);
 }
 
-/// A decision reads what the leases on file book, whatever its profile
-/// and with nothing declared: the three leases the decisions before it
-/// left are counted on their workers' objects, and its records carry
-/// each worker's count.
+/// Worker records include lease counts even when the profile declares no dependency on them.
 #[tokio::test]
 async fn a_decision_reads_the_leases_on_file_in_its_workers_records() {
     let rows = Arc::new(Mutex::new(Vec::new()));
@@ -369,13 +312,9 @@ async fn a_decision_reads_the_leases_on_file_in_its_workers_records() {
     let spec = AppliedSpec::validate_digested(&document, digest, &catalog, &[])
         .expect("the catalog holds the stage");
     let mut bed = bed(Some(spec), true, (2, 8), []);
-    // Three decisions and no word from their gateway: three leases
-    // stand on file when the fourth is made.
     for request in 1..=4u8 {
         bed.ask(frame(request, u64::from(request))).await;
     }
-    // What the fourth decision was handed: its facts read the three
-    // leases, in its records.
     let rows = rows.lock();
     let (read, own): (Vec<u32>, Vec<u32>) = rows[3].iter().copied().unzip();
     assert_eq!(read.iter().sum::<u32>(), 3, "{rows:?}");

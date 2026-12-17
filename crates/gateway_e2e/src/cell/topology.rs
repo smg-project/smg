@@ -2,6 +2,8 @@
 
 use serde::Deserialize;
 
+use crate::written::{key_written, Written};
+
 /// The gateway's own settings.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -18,7 +20,9 @@ pub struct Controller {
     /// The replicas' names, the first one leading at the start.
     pub replicas: Vec<String>,
     /// Whether the standbys copy the leader's state. Unwritten, they do.
-    pub copies: Option<bool>,
+    #[serde(default, deserialize_with = "key_written")]
+    pub copies: Written<bool>,
     /// The replica the gateways dial. Unwritten, the last one.
-    pub dial: Option<String>,
+    #[serde(default, deserialize_with = "key_written")]
+    pub dial: Written<String>,
 }

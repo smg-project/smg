@@ -1,14 +1,5 @@
-//! A per-callsite cap on log lines written for a sustained condition.
-//!
-//! A refusal the gateway answers thousands of times per second (every worker
-//! of a model down while a client retries at once) is one condition, not
-//! thousands of events: the counters carry the volume, and the log needs a
-//! few lines per second to show that the condition is still on, not a line
-//! per request. [`LogThrottle`] admits at most `limit` lines per `window`
-//! and counts the rest; the count rides on the next admitted line as its
-//! `suppressed` figure, so a reader sees how much the window hid.
-//! [`KeyedLogThrottle`] keeps one such allowance per key (a model id), so one
-//! subject's storm never silences another's first line.
+//! Use a static throttle per callsite for sustained conditions. Counters carry the volume,
+//! while occasional log lines show that the condition persists.
 
 use std::{
     collections::VecDeque,
@@ -16,12 +7,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// At most `limit` admissions per `window`, the rest counted.
-///
-/// Windows are fixed-length and anchored on the first call at or after the
-/// previous window's end, so a burst that starts mid-window still gets the
-/// full allowance. One short critical section per call; built `const`, so a
-/// callsite holds its throttle in a `static`.
+/// Admit at most `limit` lines per fixed `window`. Each window starts on the first call
+/// at or after the previous window ends. Each call takes the lock once.
 pub struct LogThrottle {
     limit: u32,
     window: Duration,
@@ -29,11 +16,8 @@ pub struct LogThrottle {
 }
 
 struct State {
-    /// Start of the current window; `None` until the first call.
     window_start: Option<Instant>,
-    /// Lines admitted in the current window.
     admitted: u32,
-    /// Calls suppressed since the last admitted line, across windows.
     suppressed: u64,
 }
 
@@ -44,8 +28,6 @@ impl State {
         suppressed: 0,
     };
 
-    /// One call at `now` under `limit` per `window`: admitted with the count
-    /// suppressed since the previous admitted call, or counted.
     fn admit(&mut self, limit: u32, window: Duration, now: Instant) -> Option<Admitted> {
         let window_over = self
             .window_start
@@ -65,16 +47,14 @@ impl State {
     }
 }
 
-/// An admitted line, with the number of calls the throttle suppressed since
-/// the previous admitted one: the figure the line reports so the suppressed
-/// volume is not lost. Zero while the callsite stays under its limit.
+/// Report `suppressed` on this line. It counts calls suppressed since the last admission,
+/// even across windows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Admitted {
     pub suppressed: u64,
 }
 
 impl LogThrottle {
-    /// A throttle admitting `limit` lines per `window`.
     pub const fn new(limit: u32, window: Duration) -> Self {
         Self {
             limit,
@@ -88,7 +68,6 @@ impl LogThrottle {
         self.admit_at(Instant::now())
     }
 
-    /// [`Self::admit`] at an explicit instant.
     pub fn admit_at(&self, now: Instant) -> Option<Admitted> {
         self.state
             .lock()
@@ -97,14 +76,9 @@ impl LogThrottle {
     }
 }
 
-/// A [`LogThrottle`] per key, for a line about one of many subjects (a
-/// model id): one subject's storm never consumes another's allowance, and a
-/// line's `suppressed` count is its own subject's. The key set is bounded:
-/// past `max_keys` the key seen least recently is evicted with its state, so
-/// a stream of unique names cannot grow it; a key that returns after an
-/// eviction opens a fresh window. Built `const`, so a callsite holds its
-/// throttle in a `static`; the lookup is a scan of at most `max_keys`
-/// entries under one short critical section.
+/// Independent [`LogThrottle`] allowance and suppression count per key, such as a model ID.
+/// Scan at most `max_keys.max(1)` entries under one lock. At capacity a new key evicts
+/// the least recently used key and its state. A returning evicted key starts a fresh window.
 pub struct KeyedLogThrottle {
     limit: u32,
     window: Duration,
@@ -114,8 +88,6 @@ pub struct KeyedLogThrottle {
 }
 
 impl KeyedLogThrottle {
-    /// A throttle admitting `limit` lines per `window` for each of at most
-    /// `max_keys` keys.
     pub const fn new(limit: u32, window: Duration, max_keys: usize) -> Self {
         Self {
             limit,
@@ -130,7 +102,6 @@ impl KeyedLogThrottle {
         self.admit_at(key, Instant::now())
     }
 
-    /// [`Self::admit`] at an explicit instant.
     pub fn admit_at(&self, key: &str, now: Instant) -> Option<Admitted> {
         let mut keys = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let mut entry = match keys.iter().position(|(known, _)| known == key) {
@@ -144,7 +115,6 @@ impl KeyedLogThrottle {
         }
         .unwrap_or_else(|| (key.to_owned(), State::NEW));
         let admitted = entry.1.admit(self.limit, self.window, now);
-        // The key just used goes to the back: the front is the eviction end.
         keys.push_back(entry);
         admitted
     }

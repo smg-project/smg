@@ -10,21 +10,20 @@ use wfaas::{StepExecutor, StepId, StepResult, WorkflowContext, WorkflowError, Wo
 use super::{
     data::{DpInfo, WorkerKind, WorkerRegistrationWorkflowData},
     host::{is_pool_tls_superseded, require_host, WorkflowHost, POOL_TLS_SUPERSEDED},
-    reach::http_base_url,
+    reach::{connect_grpc_for_probe, grpc_probe, http_base_url},
     registration::DISCOVER_DP_STEP,
     runtimes::reports_dp,
 };
 use crate::{
-    connection::{backend_tls::PoolTlsPolicyGuard, http_client::STALE_POOL_TLS_POLICY},
     identity::{
         basic::{ConnectionMode, RuntimeType},
-        endpoint::{grpc_base_url, Endpoint},
+        endpoint::Endpoint,
     },
     load::{
         counts::FetchFailure,
         monitor::{NativeLoads, WorkerMonitor, ENGINE_LOADS_ROUTE},
     },
-    worker::{WorkerSpec, WorkerType},
+    worker::{EngineDial, WorkerSpec, WorkerType},
     UNKNOWN_MODEL_ID,
 };
 
@@ -32,41 +31,12 @@ use crate::{
 /// normalized them: none where they name no DP size, an error where they
 /// name one that cannot be used (not a number, zero, a product past `usize`).
 pub fn dp_info_from_labels(labels: &HashMap<String, String>) -> Result<Option<DpInfo>, String> {
-    let width = |name: &str| {
-        labels
-            .get(name)
-            .map(|value| {
-                value
-                    .parse::<usize>()
-                    .map_err(|_| format!("invalid {name} in discovered metadata: {value}"))
-            })
-            .transpose()
-    };
-    let dp_size = routing_dp_size(width("dp_size")?, width("attn_dp_size")?)?;
+    let dp_size = crate::labels::routing_dp_width_from_labels(labels)?;
 
     Ok(dp_size.map(|dp_size| DpInfo {
         dp_size,
         model_id: model_id_from_labels(labels),
     }))
-}
-
-/// The routing width of an engine that names `dp_size`, `attn_dp_size` or
-/// both: none where it names neither.
-fn routing_dp_size(
-    dp_size: Option<usize>,
-    attn_dp_size: Option<usize>,
-) -> Result<Option<usize>, String> {
-    if dp_size.is_none() && attn_dp_size.is_none() {
-        return Ok(None);
-    }
-    // A newer engine reports model replicas apart from attention-DP groups;
-    // an older one reports its routing width in dp_size alone.
-    dp_size
-        .unwrap_or(1)
-        .checked_mul(attn_dp_size.unwrap_or(1))
-        .filter(|&width| width > 0)
-        .map(Some)
-        .ok_or_else(|| "DP sizes must be positive and their product must fit usize".to_string())
 }
 
 /// Best-effort model identity from discovered metadata labels.
@@ -119,31 +89,20 @@ fn dp_info_of(
     }
 }
 
-/// A vLLM servicer may manage only part of a DP group, including a slice
-/// starting above rank zero. Before creating workers at ranks 0..count from a
-/// configured count, read its own ranks under the registration probe deadline.
-///
-/// Propagates `Err` only when `policy_guard` becomes stale (policy superseded);
-/// ordinary connect or RPC failures log a warning and fall back to `Ok(None)`.
+/// A vLLM servicer may start above rank zero. Confirm ranks `0..count` under
+/// the probe deadline. A policy refusal must stop registration even when
+/// an unconfirmed width would otherwise give a single worker.
 async fn vllm_fallback_width<H: WorkflowHost>(
     host: &H,
     url: &str,
     count: usize,
-    policy_guard: Option<&PoolTlsPolicyGuard>,
+    dial: &EngineDial,
 ) -> Result<Option<usize>, String> {
-    let check_guard = || {
-        if policy_guard.is_some_and(|guard| !guard.is_current()) {
-            return Err(format!("{STALE_POOL_TLS_POLICY} ({POOL_TLS_SUPERSEDED})"));
-        }
-        Ok(())
-    };
-    check_guard()?;
+    dial.check_grpc(url)?;
     let read = async {
-        let connection = host
-            .engine_connector()
-            .connect_grpc(&grpc_base_url(url), RuntimeType::Vllm)
-            .await?;
-        check_guard()?;
+        let connector = host.engine_connector();
+        let connection =
+            connect_grpc_for_probe(connector.as_ref(), url, RuntimeType::Vllm, dial).await?;
         let loads = connection
             .get_loads()
             .await
@@ -158,8 +117,8 @@ async fn vllm_fallback_width<H: WorkflowHost>(
         }
     };
     let deadline = Duration::from_secs(host.registration_settings().health_check_timeout_secs);
-    let result = tokio::time::timeout(deadline, read)
-        .await
+    let result = grpc_probe(dial, tokio::time::timeout(deadline, read))
+        .await?
         .map_err(|expired| expired.to_string())
         .and_then(|answer| answer);
     match result {
@@ -268,17 +227,14 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Discov
                             && !labels.contains_key("dp_size")
                             && !labels.contains_key("attn_dp_size") =>
                     {
-                        vllm_fallback_width(
-                            host.as_ref(),
-                            &config.url,
-                            count,
-                            policy_guard.as_ref(),
-                        )
-                        .await
-                        .map_err(|message| WorkflowError::StepFailed {
-                            step_id: StepId::new(DISCOVER_DP_STEP),
-                            message,
-                        })?
+                        let dial = EngineDial::for_key(config.api_key.as_deref())
+                            .with_policy_guard(policy_guard);
+                        vllm_fallback_width(host.as_ref(), &config.url, count, &dial)
+                            .await
+                            .map_err(|message| WorkflowError::StepFailed {
+                                step_id: StepId::new(DISCOVER_DP_STEP),
+                                message,
+                            })?
                     }
                     _ => None,
                 };

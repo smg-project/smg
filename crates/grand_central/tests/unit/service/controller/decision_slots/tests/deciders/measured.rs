@@ -1,10 +1,7 @@
-//! The measurements of the deciders: what an idle watch costs, the lag of a
-//! frame handed on a lull, and a closed loop of decisions.
+//! Idle watch cost, handoff latency and stale counts in a closed loop.
 
 use super::*;
 
-/// The `random` picker, keeping the instant each release of a lease is
-/// told at.
 #[derive(Debug)]
 struct Heard(Arc<Mutex<Vec<Instant>>>);
 
@@ -36,12 +33,8 @@ impl Picker for Heard {
     }
 }
 
-/// The idle cost of a watch, for its measurement at `deciders`
-/// deciders: one dispatched lease on each decider's file and no job,
-/// for five seconds between two printed lines. A reader of the
-/// threads named `decide-*` counts their wakes and their time on a
-/// core over the pause. The tenth of a second before the first line
-/// is not counted: each decider's wait grows to its cap in it.
+/// Count wakes and CPU time on `decide-*` threads between the two markers.
+/// The first 100 ms let watches reach their maximum wait. A lone decider keeps no watch.
 async fn idle(deciders: usize) {
     use std::io::Write as _;
 
@@ -78,28 +71,19 @@ async fn idle(deciders: usize) {
     writeln!(out, "the idle pause ends").expect("stdout");
 }
 
-/// The idle cost of one decider's watch ([`idle`]).
 #[tokio::test]
 #[ignore = "a measurement for the Numbers table, run by name"]
 async fn one_idle_decider_measured() {
     idle(1).await;
 }
 
-/// The idle cost of eight deciders' watches ([`idle`]).
 #[tokio::test]
 #[ignore = "a measurement for the Numbers table, run by name"]
 async fn eight_idle_deciders_measured() {
     idle(8).await;
 }
 
-/// The lag of a frame handed on a lull, measured at one of two
-/// deciders: from its hand to the decider's tell, over `FRAMES`
-/// frames a cell. At
-/// the floor each frame is handed within one shortest wait of its
-/// decision. At the cap it is handed three longest waits behind its
-/// decision and within one more: the decider's wait has grown to its
-/// cap by then. Each is handed at a phase that sweeps that wait, so
-/// no frame's instant is locked to a look.
+/// Vary handoff timing to avoid syncing with a look. Three maximum waits let backoff reach its cap.
 #[tokio::test]
 #[ignore = "a measurement for the Numbers table, run by name"]
 async fn a_lulls_lag_measured() {
@@ -154,17 +138,9 @@ async fn a_lulls_lag_measured() {
     }
 }
 
-/// One closed-loop client, measured: the share of its decisions that
-/// read a count from before its last completion. The client asks,
-/// names its dispatch, reports the completion `served` later and asks
-/// again `think` later, so no lease of its own stands at a decision:
-/// one that reads a request in flight read a count from before the
-/// completion. Its requests are for one model, or for two in turn
-/// that two deciders take and the same members serve: each decision
-/// of the second form is made at another file than the completion
-/// before it.
-/// The stage that reads the counts is made by `stage`, and `under`
-/// names it in the cell's lines.
+/// The sole client reports completion before asking again, so a positive in-flight count is stale.
+/// Within a two-model run, consecutive requests use different files but share workers.
+/// `under` labels the stage that reads the counts.
 async fn closed_loop<P: Picker + 'static>(
     stage: impl Fn(Seen) -> P + Send + Sync + 'static,
     under: &str,
@@ -216,8 +192,7 @@ async fn closed_loop<P: Picker + 'static>(
                     .expect("the frame reads");
                 pause(think);
             }
-            // The first decision of a cell stands behind the cell
-            // before it: it is not counted.
+            // The first decision may follow a completion from another cell.
             let rows = rows.lock();
             let behind = rows.iter().skip(1);
             let late = behind.filter(|read| read.iter().any(|(count, _)| *count > 0));
@@ -234,15 +209,12 @@ async fn closed_loop<P: Picker + 'static>(
     }
 }
 
-/// [`closed_loop`] under a stage that only picks by its counts.
 #[tokio::test]
 #[ignore = "a measurement for the Numbers table, run by name"]
 async fn a_closed_loop_measured() {
     closed_loop(|seen| seen, "").await;
 }
 
-/// [`closed_loop`] under a stage that says it may refuse by a report
-/// of leases.
 #[tokio::test]
 #[ignore = "a measurement for the Numbers table, run by name"]
 async fn a_closed_loop_under_a_counting_stage_measured() {

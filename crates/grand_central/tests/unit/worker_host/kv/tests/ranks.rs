@@ -5,17 +5,17 @@
 
 use super::*;
 
-const UPPER: &str = "http://a:8000#1";
+pub(super) const UPPER: &str = "http://a:8000#1";
 /// A second key at rank 0 of the first engine's address.
 const BESIDE: &str = "http://a:8000#0";
 
-const OTHER: &str = "http://b:8000";
+pub(super) const OTHER: &str = "http://b:8000";
 const THIRD: &str = "http://a:8000#2";
 const FOURTH: &str = "http://b:8000#1";
 const FIFTH: &str = "http://b:8000#2";
 
 /// The row of one rank of the engine at `engine`, which asks for events.
-fn rank_facts(key: &str, engine: &str, dp_rank: u16) -> WorkerFacts {
+pub(super) fn rank_facts(key: &str, engine: &str, dp_rank: u16) -> WorkerFacts {
     WorkerFacts {
         key: key.into(),
         engine: engine.into(),
@@ -33,18 +33,18 @@ fn rank_facts(key: &str, engine: &str, dp_rank: u16) -> WorkerFacts {
 
 /// An engine of three ranks: its rank 0 row, the host whose holder
 /// writes the store, and the feed the host opened for that row.
-struct Ranked {
+pub(super) struct Ranked {
     store: Arc<MemoryStore>,
     /// The tables the holder was handed: it makes each row's lane.
-    tables: Arc<KvTables>,
-    host: KvHost<Members>,
-    sink: Arc<KvAdapter>,
-    lower: WorkerId,
+    pub(super) tables: Arc<KvTables>,
+    pub(super) host: KvHost<Members>,
+    pub(super) sink: Arc<KvAdapter>,
+    pub(super) lower: WorkerId,
 }
 
 impl Ranked {
     /// Rank 0's row alone: rank 1's is laid by [`Self::upper`].
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let store = Arc::new(MemoryStore::new());
         let tables = Arc::new(KvTables::default());
         let objects = Arc::new(
@@ -72,20 +72,20 @@ impl Ranked {
     }
 
     /// Write the row `facts` state through the host's holder: its id.
-    fn write(&self, facts: WorkerFacts) -> WorkerId {
+    pub(super) fn write(&self, facts: WorkerFacts) -> WorkerId {
         let objects = &self.host.objects;
         let written = objects.upsert(&self.store, facts, Registrant::Control);
         written.expect("the store takes the write").id()
     }
 
     /// Rank 1's row, laid where it is not yet.
-    fn upper(&self) -> WorkerId {
+    pub(super) fn upper(&self) -> WorkerId {
         self.write(rank_facts(UPPER, URL, 1))
     }
 
     /// The rank 0 row of another engine at `key`, laid, with its feed
     /// opened by the host.
-    fn other(&self, key: &str) -> WorkerId {
+    pub(super) fn other(&self, key: &str) -> WorkerId {
         self.lowest(key, key)
     }
 
@@ -1718,4 +1718,73 @@ fn a_take_asks_the_holder_in_the_hold_that_writes_its_row() {
     let outcome = sink.admit(beside, 1, facts(1), &stored(3));
     assert_eq!(outcome, BatchOutcome::Skipped);
     assert_eq!(asks(), (3, 3), "its route, then the take's two reads");
+}
+
+/// `take` hides a transitioning row from `written_view` (both its displaced
+/// owner and its new owner) until `tables.removed(row)` finishes clearing the
+/// lane, and latches `has_other_ranks` on the claiming feed so own-row
+/// admissions publish the summed gauge.
+#[test]
+fn a_take_publishes_its_written_snapshot_only_after_clearing_the_lane() {
+    let f = Ranked::new();
+    let upper = f.upper();
+    let store = |hash| Data::Stored(wide_store(hash, 16));
+    // First give `upper` to `other`, then move it back under `lower` so `take`
+    // must displace an existing published owner while clearing the lane.
+    let other = f.other(OTHER);
+    assert_eq!(f.write(rank_facts(UPPER, OTHER, 1)), upper);
+    assert_eq!(
+        f.sink.admit(other, 1, facts(1), &batch([store(99)])),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        f.sink
+            .written_view
+            .load()
+            .get(&upper)
+            .map(|entry| entry.stream),
+        Some(other)
+    );
+    assert_eq!(f.write(rank_facts(UPPER, URL, 1)), upper);
+
+    let (sink, lower) = (&f.sink, f.lower);
+    let take_call = || {
+        assert_eq!(
+            sink.admit(lower, 1, facts(1), &batch([store(1)])),
+            BatchOutcome::Applied
+        );
+    };
+    let during_clear = || {
+        // Wait briefly once `rows` is locked so `take` is parked inside
+        // `tables.removed(upper)` before checking `written_view`.
+        if sink.rows.try_lock().is_some() {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        sink.rows.try_lock().is_none().then(|| {
+            sink.written_view
+                .load()
+                .get(&upper)
+                .map(|entry| entry.stream)
+        })
+    };
+    let seen_during_clear = at_its_clear(&f.tables, upper, 1, 2, take_call, during_clear);
+    assert_eq!(
+        seen_during_clear, None,
+        "written_view must hide both displaced and new owners until the lane clear completes"
+    );
+    assert_eq!(
+        sink.written_view
+            .load()
+            .get(&upper)
+            .map(|entry| entry.stream),
+        Some(lower)
+    );
+    // Own-row admission on a stream that writes another rank takes the summed gauge path.
+    assert!(
+        f.feed().has_other_ranks.load(Ordering::Acquire),
+        "take must latch has_other_ranks on the claiming feed"
+    );
+    assert_eq!(f.admit(0, 1, store(2)), BatchOutcome::Applied);
+    assert_eq!(sink.held(lower), 2);
 }

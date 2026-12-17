@@ -17,7 +17,7 @@ use std::{
 use smg_grpc_client::{sglang_proto as sglang, vllm_proto as proto};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
-use tonic::{transport::Server, Request, Response, Status};
+use tonic::{metadata::MetadataValue, transport::Server, Request, Response, Status};
 
 pub type GenerateTx = mpsc::Sender<Result<proto::GenerateResponse, Status>>;
 pub type SglangGenerateTx = mpsc::Sender<Result<sglang::GenerateResponse, Status>>;
@@ -40,6 +40,7 @@ pub struct MockState {
     /// The status every generate call fails with before its stream opens,
     /// when set (both wires).
     generate_status: Mutex<Option<tonic::Code>>,
+    ranked_logprobs_version: Mutex<Option<&'static str>>,
     /// Sender feeding the currently open generate stream of the SGLang wire.
     generate_tx_sglang: Mutex<Option<SglangGenerateTx>>,
     /// The last generate request the mock decoded on the SGLang wire, whole.
@@ -97,6 +98,13 @@ impl MockState {
             .generate_status
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(code);
+    }
+
+    pub fn set_ranked_logprobs_version(&self, version: Option<&'static str>) {
+        *self
+            .ranked_logprobs_version
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = version;
     }
 
     /// Records `call` with the trace header `request` carried, if any.
@@ -162,7 +170,19 @@ impl proto::vllm_engine_server::VllmEngine for MockEngine {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(request.into_inner());
         let (tx, rx) = mpsc::channel(4);
         *self.state.lock_tx() = Some(tx);
-        Ok(Response::new(ReceiverStream::new(rx)))
+        let mut response = Response::new(ReceiverStream::new(rx));
+        if let Some(version) = *self
+            .state
+            .ranked_logprobs_version
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            response.metadata_mut().insert(
+                "smg-vllm-ranked-logprobs",
+                MetadataValue::from_static(version),
+            );
+        }
+        Ok(response)
     }
 
     async fn abort(

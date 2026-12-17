@@ -1,7 +1,5 @@
-//! Template loading and validation, ported from transformers'
-//! `response_templates.py`. Reading a template takes everything transformers
-//! takes; loading it also refuses, as `Unsupported`, what this crate's parser
-//! would not reproduce exactly.
+//! Template validation from transformers' `response_templates.py`. See [`read_response_template`]
+//! and [`load_response_template`] for the two levels of support.
 
 use std::{cmp::Reverse, collections::HashSet, sync::Arc};
 
@@ -14,12 +12,9 @@ use crate::{
     pyre::{Pattern, Regex, Role},
 };
 
-/// An open or close delimiter, or the start anchor: the pattern as the
-/// `regex` module reads it (`None` for literal strings), and as this crate's
-/// matcher runs it (`None` when it does not). `literals` when it came from
-/// literal strings, which `texts` holds in the order the pattern tries them
-/// (longest first); `can_extend` when one of them is a strict prefix of
-/// another.
+/// An open, close or start anchor. Literals have no `regex`. A pattern the matcher
+/// cannot run has no `pattern`. For literals, `texts` follows match order (longest
+/// first) and `can_extend` marks a strict prefix among them.
 #[derive(Debug)]
 pub(crate) struct Delimiter {
     pub(crate) regex: Option<Regex>,
@@ -31,13 +26,11 @@ pub(crate) struct Delimiter {
 }
 
 impl Delimiter {
-    /// The names of the pattern's named groups.
     pub(crate) fn group_names(&self) -> impl Iterator<Item = &str> {
         self.regex.iter().flat_map(Regex::group_names)
     }
 }
 
-/// transformers: `ResponseTemplateField`.
 #[derive(Debug)]
 pub(crate) struct ResponseTemplateField {
     pub(crate) name: String,
@@ -57,8 +50,6 @@ pub(crate) struct Template {
     pub(crate) fields: Vec<ResponseTemplateField>,
     pub(crate) implicit: Option<usize>,
     pub(crate) start_anchor: Delimiter,
-    /// Why this crate's parser does not run the template, if it does not:
-    /// the first construct it does not reproduce.
     unsupported: Option<LoadError>,
 }
 
@@ -67,28 +58,21 @@ pub(crate) struct Template {
 pub struct ResponseTemplate(pub(crate) Arc<Template>);
 
 impl ResponseTemplate {
-    /// transformers: `truncate_past_last_anchor`. The text after the last
-    /// start anchor, or the whole text when there is none.
+    /// Suffix after the last start anchor, or all `text` if [`Self::last_anchor_end`] is `None`.
     pub fn truncate_past_last_anchor<'a>(&self, text: &'a str) -> &'a str {
         &text[self.last_anchor_end(text).unwrap_or(0)..]
     }
 
-    /// Where the last start anchor in `text` ends, or `None` without one; a
-    /// caller can then tell a prompt that holds no anchor, which
-    /// [`truncate_past_last_anchor`](Self::truncate_past_last_anchor) keeps
-    /// whole, from one that ends with it. `None` also when this crate's
-    /// matcher does not run the anchor pattern (see
-    /// [`unsupported`](Self::unsupported)).
+    /// Byte offset after the last start anchor, including `text.len()` for a final anchor.
+    /// Returns `None` if no anchor matched or the matcher cannot run the anchor pattern
+    /// (see [`Self::unsupported`]).
     pub fn last_anchor_end(&self, text: &str) -> Option<usize> {
         let anchor = self.0.start_anchor.pattern.as_ref()?;
         anchor.finditer(text).last().map(|m| m.end)
     }
 
-    /// Why this crate's parser does not run the template
-    /// (`LoadError::Unsupported`, naming the first construct it does not
-    /// reproduce), or `None` when it does. A template from
-    /// [`load_response_template`] always runs; one from
-    /// [`read_response_template`] may not.
+    /// The first `LoadError::Unsupported` preventing parsing, or `None` if the template runs.
+    /// [`load_response_template`] guarantees `None`. [`read_response_template`] may not.
     pub fn unsupported(&self) -> Option<&LoadError> {
         self.0.unsupported.as_ref()
     }
@@ -108,13 +92,10 @@ fn unsupported(scope: &str, feature: Unsupported) -> LoadError {
     }
 }
 
-/// Keep the first construct this crate's parser does not run.
 fn refuse(refusal: &mut Option<LoadError>, scope: &str, feature: Unsupported) {
     refusal.get_or_insert_with(|| unsupported(scope, feature));
 }
 
-/// transformers: `_compile_anchor`. A pattern the reader does not read is
-/// refused here; one the matcher does not run is noted in `refusal`.
 fn compile_anchor(
     scope: &str,
     spec: &Map<String, Value>,
@@ -138,8 +119,6 @@ fn compile_anchor(
     pattern_delimiter(scope, pattern_key, raw, role, refusal).map(Some)
 }
 
-/// A delimiter given as literals under `literal_key`: one string or a list
-/// of distinct non-empty strings, kept longest first.
 fn literal_delimiter(scope: &str, literal_key: &str, raw: &Value) -> Result<Delimiter, LoadError> {
     let mut literals: Vec<String> = Vec::new();
     match raw {
@@ -180,8 +159,7 @@ fn literal_delimiter(scope: &str, literal_key: &str, raw: &Value) -> Result<Deli
             format!("'{literal_key}' literals cannot be empty strings"),
         ));
     }
-    // One literal is a strict prefix of another exactly when, in sorted
-    // order, one is a prefix of the next.
+    // After deduplication and sorting, a strict prefix must also prefix its neighbor.
     let mut sorted: Vec<&str> = literals.iter().map(String::as_str).collect();
     sorted.sort_unstable();
     let can_extend = sorted.windows(2).any(|pair| pair[1].starts_with(pair[0]));
@@ -197,9 +175,7 @@ fn literal_delimiter(scope: &str, literal_key: &str, raw: &Value) -> Result<Deli
     })
 }
 
-/// A delimiter given as a pattern under `pattern_key`: parsed by the
-/// reader (refused when it does not read it), compiled for the matcher
-/// (noted in `refusal` when it does not run it).
+/// An unreadable pattern fails the read. A matcher limitation goes in `refusal`.
 fn pattern_delimiter(
     scope: &str,
     pattern_key: &str,
@@ -228,7 +204,6 @@ fn pattern_delimiter(
     })
 }
 
-/// transformers: `_validate_template_shape`.
 fn validate_template_shape(spec: &Value) -> Result<&Map<String, Value>, LoadError> {
     let scope = "response_template";
     let Value::Object(spec) = spec else {
@@ -282,8 +257,6 @@ const ALLOWED_FIELD_KEYS: [&str; 11] = [
     "transform_each",
 ];
 
-/// transformers: `_build_field`. What this crate's parser does not run is
-/// noted in `refusal`.
 fn build_field(
     name: &str,
     field: &Value,
@@ -364,7 +337,6 @@ fn field_content_parser(
     }
 }
 
-/// The field's `join`, a string that needs `repeats`.
 fn field_join(
     scope: &str,
     field: &Map<String, Value>,
@@ -386,9 +358,7 @@ fn field_join(
     Ok(join)
 }
 
-/// The field's `transform` and `transform_each`: the transform's strings
-/// validated, and without a transform no named group in the delimiters
-/// (named captures only reach the output through a transform).
+/// Named delimiter captures can reach the output only through a transform.
 fn field_transform(
     scope: &str,
     field: &Map<String, Value>,
@@ -429,9 +399,8 @@ fn field_transform(
     Ok((transform, transform_each))
 }
 
-/// transformers: `load_response_template`. Rejects what transformers rejects
-/// (`LoadError::Invalid`), and what this crate would not parse exactly as it
-/// does (`LoadError::Unsupported`, naming the construct).
+/// Like [`read_response_template`], but also rejects templates the parser cannot
+/// reproduce exactly, returning [`ResponseTemplate::unsupported`]'s error.
 pub fn load_response_template(spec: &Value) -> Result<ResponseTemplate, LoadError> {
     let template = read_response_template(spec)?;
     match template.unsupported() {
@@ -440,12 +409,11 @@ pub fn load_response_template(spec: &Value) -> Result<ResponseTemplate, LoadErro
     }
 }
 
-/// transformers: `load_response_template`, for every template it takes: the
-/// template is read, its patterns as the `regex` module reads them, also
-/// where this crate's parser does not run it ([`ResponseTemplate::unsupported`]
-/// says why). Rejects what transformers rejects (`LoadError::Invalid`), and,
-/// as `LoadError::Unsupported`, a pattern with a construct the reader does not
-/// read (listed in the README).
+/// Validates like transformers' `load_response_template`, reading patterns as Python's
+/// `regex` module does. Returns `LoadError::Invalid` for templates transformers rejects
+/// and `LoadError::Unsupported` for unreadable regex constructs (see README).
+/// A successful read may still leave the parser unable to run the template.
+/// See [`ResponseTemplate::unsupported`].
 pub fn read_response_template(spec: &Value) -> Result<ResponseTemplate, LoadError> {
     let spec = validate_template_shape(spec)?;
     let mut refusal = None;
@@ -490,8 +458,7 @@ pub fn read_response_template(spec: &Value) -> Result<ResponseTemplate, LoadErro
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-    // transformers appends to a list default in place, so it would grow
-    // across parses.
+    // For repeats without `join`, transformers appends to a list default in place across parses.
     if fields.iter().any(|f| {
         f.repeats && f.join.is_none() && defaults.get(&f.name).is_some_and(Value::is_array)
     }) {

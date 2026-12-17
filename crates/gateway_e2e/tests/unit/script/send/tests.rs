@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    bed::tests::{hanging_up, serving, with_admin},
+    bed::tests::{add_gateway, hanging_up, serving, with_admin},
     script::tests::bed,
 };
 
@@ -36,11 +36,11 @@ fn the_chat_the_harness_writes_holds_a_prompt_of_the_tokens_asked() {
 
 #[test]
 fn the_requests_of_a_send_go_to_the_gateway_or_to_a_worker_itself() {
-    let bed = bed();
+    let one = bed();
     let client = http::client().unwrap();
     let send = |text: &str| -> SendStep { serde_yaml::from_str(text).unwrap() };
     let built = |text: &str| -> Vec<reqwest::Request> {
-        requests(&send(text), &bed, &client)
+        requests(&send(text), &one, &client)
             .unwrap()
             .into_iter()
             .map(|request| request.build().unwrap())
@@ -65,7 +65,27 @@ fn the_requests_of_a_send_go_to_the_gateway_or_to_a_worker_itself() {
     );
     let body = direct[0].body().and_then(|body| body.as_bytes()).unwrap();
     assert_eq!(body, br#"{"prompt":"0"}"#);
-    assert!(requests(&send("{ as: lost, to: gone }"), &bed, &client).is_err());
+    assert!(requests(&send("{ as: lost, to: gone }"), &one, &client).is_err());
+
+    let mut two = bed();
+    add_gateway(
+        &mut two,
+        "g2",
+        "http://127.0.0.1:7100",
+        "http://127.0.0.1:7101/metrics",
+    );
+    let via_g2 = requests(&send("{ as: second, via: g2 }"), &two, &client)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap()
+        .build()
+        .unwrap();
+    assert_eq!(
+        via_g2.url().as_str(),
+        "http://127.0.0.1:7100/v1/chat/completions"
+    );
+    assert!(requests(&send("{ as: lost, via: gone }"), &two, &client).is_err());
 }
 
 /// A send that names its own content type, in any case, sends that value
@@ -110,13 +130,14 @@ async fn requests_sent_together_are_answered_in_their_own_order_and_one_hung_up_
     let address = hanging_up("");
     let client = http::client().unwrap();
     let lost = || client.post(format!("{address}/v1/chat/completions"));
-    let answers = together(vec![lost(), lost(), lost()]).await;
+    let started = Instant::now();
+    let answers = together(vec![lost(), lost(), lost()], started).await;
     assert_eq!(answers.len(), 3);
     for answer in &answers {
         assert_eq!(answer.status, 0, "{answer:?}");
         assert!(answer.in_short().starts_with("no answer ("), "{answer:?}");
     }
-    assert_eq!(in_turn(vec![lost()]).await.len(), 1);
+    assert_eq!(in_turn(vec![lost()], started).await.len(), 1);
 }
 
 #[tokio::test]

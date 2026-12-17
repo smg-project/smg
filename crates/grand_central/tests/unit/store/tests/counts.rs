@@ -1,7 +1,5 @@
-//! The accounting of leases: the count a host keeps of the leases that
-//! book a worker, across memberships, the doors that move a
-//! count or give it back, and the decode sides on file beside the records
-//! that carry a pair's mark.
+//! When a worker leaves, its outstanding leases still release the counts they currently book.
+//! This host counts by id. A host with worker objects counts a new registration on its new object.
 
 use super::*;
 
@@ -22,7 +20,6 @@ fn a_rows_count_reads_the_leases_on_file_that_book_its_worker() {
         rows
     };
     assert_eq!(in_flight(&store), of(2, 1));
-    // A dispatch moves no count: the lease stands on file.
     assert!(MemoryStore::dispatched(
         &store,
         gateway,
@@ -31,14 +28,11 @@ fn a_rows_count_reads_the_leases_on_file_that_book_its_worker() {
         now
     ));
     assert_eq!(in_flight(&store), of(2, 1));
-    // A count is its worker's through a membership write and a status.
     let c = ready(&store, "http://c:1");
     let mut rows = in_flight(&store);
     rows.retain(|&(id, _)| id != c);
     assert_eq!(rows, of(2, 1), "a member that joined moved no count");
     assert!(in_flight(&store).contains(&(c, 0)));
-    // A lease of a worker that left ends on its own count, and no other
-    // member's moves.
     let revision = store.row(b).expect("the row").revision;
     assert!(store.remove(b, revision).is_some());
     let leases: &MemoryStore = &store;
@@ -48,9 +42,6 @@ fn a_rows_count_reads_the_leases_on_file_that_book_its_worker() {
     assert_eq!(in_flight(&store), left);
 }
 
-/// A member's count is its own whichever member leaves or joins beside it:
-/// a worker that joins reads zero, and the leaver's leases end on the
-/// count they booked.
 #[test]
 fn a_members_count_is_its_own_whoever_leaves_or_joins_beside_it() {
     let keys = ["http://a:1", "http://b:1", "http://c:1"];
@@ -60,8 +51,6 @@ fn a_members_count_is_its_own_whoever_leaves_or_joins_beside_it() {
         let leases: &MemoryStore = &store;
         let (gateway, now) = (GatewayId(1), Instant::now());
         leases.set_term(1);
-        // One lease on the first worker, two on the second, three on the
-        // third: the leaver's are the ones its turn filed.
         let (mut id, mut its) = (0, Vec::new());
         for (count, &target) in (1..).zip(&ids) {
             for _ in 0..count {
@@ -88,9 +77,7 @@ fn a_members_count_is_its_own_whoever_leaves_or_joins_beside_it() {
     }
 }
 
-/// A lease on a member that offers no model books its count all the same:
-/// its host's count reads the lease while the member stands in no pool,
-/// and through the write that gives it its first model.
+/// The booking survives the refresh that gives the worker its first model.
 #[test]
 fn a_lease_on_a_member_in_no_pool_books_its_count() {
     let store = hosted(MemoryStore::new());
@@ -116,9 +103,6 @@ fn a_lease_on_a_member_in_no_pool_books_its_count() {
     assert_eq!(in_flight(&store), rows);
 }
 
-/// A standby follows the refresh as its leader wrote it: behind the
-/// followed refresh of a member given its first model, a lease on the
-/// member books its count.
 #[test]
 fn a_lease_books_on_a_standby_behind_a_followed_refresh() {
     let leader = hosted(MemoryStore::new());
@@ -145,11 +129,6 @@ fn a_lease_books_on_a_standby_behind_a_followed_refresh() {
     assert_eq!(in_flight(&standby), [(owed, 1)]);
 }
 
-/// A member back under its key and incarnation takes its id again, and
-/// the leases on file for the registration that left end on the count
-/// they booked. The cases' host keeps one count an id, so it reads them
-/// under the id until they end: a host of worker objects counts the new
-/// registration on its new object.
 #[test]
 fn the_leases_of_a_member_that_left_end_on_the_count_they_booked() {
     let store = hosted(MemoryStore::new());
@@ -162,8 +141,7 @@ fn the_leases_of_a_member_that_left_end_on_the_count_they_booked() {
     }
     let row = store.row(leaves).expect("the row");
     assert!(store.remove(leaves, row.revision).is_some());
-    // The same key and incarnation after the leave: the same id, and the
-    // two leases of the registration that left still on file.
+    // Rejoining with the same key and incarnation reuses the id while old leases are still live.
     let back = ready(&store, "http://b:1");
     assert_eq!(back, leaves);
     let stand = |held| {
@@ -178,9 +156,7 @@ fn the_leases_of_a_member_that_left_end_on_the_count_they_booked() {
     assert_eq!(in_flight(&store), stand(0));
 }
 
-/// A record filed over one on file under its key gives the first's count
-/// back: a restore whose page names one lease twice keeps one lease and
-/// one count.
+/// Listing the same lease twice on a restore page must leave just one booking.
 #[test]
 fn a_record_filed_over_one_on_file_gives_the_firsts_count_back() {
     let store = hosted(MemoryStore::new());
@@ -193,9 +169,6 @@ fn a_record_filed_over_one_on_file_gives_the_firsts_count_back() {
     assert_eq!(in_flight(&store), [(a, 1)]);
 }
 
-/// A sweep's one write ends the leases of every gateway that goes: each
-/// gives its count back, and the leases of a gateway that stays still book
-/// their workers.
 #[test]
 fn a_sweeps_one_write_gives_back_the_counts_of_every_gateway_that_goes() {
     let store = hosted(MemoryStore::new());
@@ -203,7 +176,6 @@ fn a_sweeps_one_write_gives_back_the_counts_of_every_gateway_that_goes() {
     let leases: &MemoryStore = &store;
     let now = Instant::now();
     leases.set_term(1);
-    // Gateways 1 and 3 go, gateway 2 stays with its two leases.
     for (gateway, id, target) in [(1, 1, a), (1, 2, b), (2, 3, a), (2, 4, a), (3, 5, b)] {
         let filed = leases.issue(booking(GatewayId(gateway), id, target, now));
         filed.expect("the key is free");
@@ -230,7 +202,6 @@ fn a_dispatch_on_another_target_of_the_pick_moves_the_leases_count() {
         rows.sort_unstable();
         rows
     };
-    // A pick of a, then b: the lease books a.
     let mut targets = Targets::new();
     for id in [a, b] {
         targets.push(Target {
@@ -245,7 +216,6 @@ fn a_dispatch_on_another_target_of_the_pick_moves_the_leases_count() {
     let leases: &MemoryStore = &store;
     leases.issue(picked(1)).expect("filed");
     assert_eq!(in_flight(&store), of(1, 0));
-    // The gateway dispatched to the pick's second target: the count is b's.
     let on = |target_index| Dispatch {
         target_index,
         ..Dispatch::default()
@@ -254,14 +224,11 @@ fn a_dispatch_on_another_target_of_the_pick_moves_the_leases_count() {
     assert_eq!(in_flight(&store), of(0, 1));
     let filed = leases.get(gateway, LeaseId(1)).expect("on file");
     assert_eq!((filed.target, filed.lease.target_index), (b, 1));
-    // A second dispatch of one lease, on the first target, moves nothing.
     assert!(leases.dispatched(gateway, LeaseId(1), on(0), now));
     assert_eq!(in_flight(&store), of(0, 1));
-    // The lease ends on the count it books now.
     assert!(leases.released(gateway, LeaseId(1), None, ReleaseReason::ClientGone));
     assert_eq!(in_flight(&store), of(0, 0));
-    // An index the pick holds no target at moves the state, and neither a
-    // count nor the record's index.
+    // An out-of-range index on first dispatch changes the state but preserves the count and index.
     leases.issue(picked(2)).expect("filed");
     assert!(leases.dispatched(gateway, LeaseId(2), on(2), now));
     assert_eq!(in_flight(&store), of(1, 0));
@@ -272,9 +239,7 @@ fn a_dispatch_on_another_target_of_the_pick_moves_the_leases_count() {
     );
 }
 
-/// A lease moves at its first dispatch alone: a second one that names a
-/// third target of the pick, at a later instant, leaves the instant, the
-/// target and the counts as the first set them.
+/// A repeat dispatch cannot change the first dispatch's timestamp, target or booking.
 #[test]
 fn a_second_dispatch_on_a_third_target_of_the_pick_moves_nothing() {
     let store = hosted(MemoryStore::new());
@@ -320,9 +285,6 @@ fn a_second_dispatch_on_a_third_target_of_the_pick_moves_nothing() {
     );
 }
 
-/// One worker at two ranks of a pick: a dispatch on the second names the
-/// lease's own worker, so no count moves, and the record's index follows
-/// the dispatch all the same.
 #[test]
 fn a_dispatch_on_another_rank_of_the_leases_worker_moves_the_index_alone() {
     let store = hosted(MemoryStore::new());
@@ -354,11 +316,7 @@ fn a_dispatch_on_another_rank_of_the_leases_worker_moves_the_index_alone() {
     assert_eq!(filed.target_at(1), Some((a, 3)), "the rank dispatched to");
 }
 
-/// The file's records and its places of decode sides stand and fall
-/// together: at every check of a walk over the leases' doors a decode
-/// side is on file for each record that carries the mark of a pair's
-/// lease and for no other, and both agree with the walk's own plain map
-/// of what it filed.
+/// The decode places and pair marks must both agree with the independent map at each check.
 #[test]
 fn a_decode_side_is_on_file_for_each_record_that_carries_the_mark_and_for_no_other() {
     let store = hosted(MemoryStore::new());
@@ -367,8 +325,6 @@ fn a_decode_side_is_on_file_for_each_record_that_carries_the_mark_and_for_no_oth
     let (gateway, now) = (GatewayId(1), Instant::now());
     let gone = ReleaseReason::ClientGone;
     leases.set_term(1);
-    // The walk's own word: each id it filed, and whether a pair's lease
-    // stands under it; an id that left the file is not a key.
     let mut filed = std::collections::BTreeMap::<u64, bool>::new();
     let mut seen = Vec::new();
     let mut read = |door: &str, filed: &std::collections::BTreeMap<u64, bool>| {
@@ -384,8 +340,7 @@ fn a_decode_side_is_on_file_for_each_record_that_carries_the_mark_and_for_no_oth
             assert_eq!(pair, filed.get(id).copied(), "{door}: lease {id}");
         }
     };
-    // Filed by each door that files: a single's, a pair's, and a record
-    // alone that carries a mark, which is a single's.
+    // A mark alone cannot make a single into a pair.
     leases.issue(booking(gateway, 1, p, now)).expect("free");
     issue_pair(leases, pair(2, p, &[d0], now)).expect("free");
     issue_pair(leases, pair(3, p, &[d0, d1], now)).expect("free");
@@ -404,8 +359,7 @@ fn a_decode_side_is_on_file_for_each_record_that_carries_the_mark_and_for_no_oth
         leases.get(gateway, LeaseId(2)).expect("on file").decode,
         Some(DecodeMark)
     );
-    // A side's dispatch and a side's end leave both tables as they stand;
-    // the last side's end takes both.
+    // The mark and decode side stay together until the last side ends.
     assert!(leases.dispatched(gateway, LeaseId(2), on(Side::Prefill, 0), now));
     assert!(leases.dispatched(gateway, LeaseId(3), on(Side::Decode, 1), now));
     read("a side's dispatch", &filed);
@@ -419,8 +373,6 @@ fn a_decode_side_is_on_file_for_each_record_that_carries_the_mark_and_for_no_oth
     assert!(leases.released(gateway, LeaseId(3), Some(Side::Prefill), gone));
     filed.remove(&3);
     read("the last side's release", &filed);
-    // A decision's issue of a single, under an id the store mints, beside
-    // a pair; a release of the pair whole.
     let single = store.issue_decided(booking(gateway, 0, p, now), |_| ());
     let single = single.expect("minted under the store's term").id;
     issue_pair(leases, pair(10, p, &[d0], now)).expect("free");
@@ -429,8 +381,7 @@ fn a_decode_side_is_on_file_for_each_record_that_carries_the_mark_and_for_no_oth
     assert!(leases.released(gateway, LeaseId(10), None, gone));
     filed.remove(&10);
     read("a pair's release whole", &filed);
-    // The dispatch deadline: a pair that waits whole leaves, and one with
-    // a dispatched decode stands with its prefill side ended.
+    // A dispatched decode keeps its pair on file when the prefill times out.
     issue_pair(leases, pair(5, p, &[d0], now)).expect("free");
     issue_pair(leases, pair(6, p, &[d0], now)).expect("free");
     assert!(leases.dispatched(gateway, LeaseId(6), on(Side::Decode, 0), now));
@@ -445,8 +396,7 @@ fn a_decode_side_is_on_file_for_each_record_that_carries_the_mark_and_for_no_oth
     store.hand_back(hand);
     filed.remove(&6);
     read("a handed frame", &filed);
-    // A restore over a key on file: its pages list records alone, so the
-    // pair under that key leaves whole and a single's lease stands there.
+    // These restore pages carry records alone, so a listed record replaces the pair with a single.
     issue_pair(leases, pair(7, p, &[d0], now)).expect("free");
     issue_pair(leases, pair(8, p, &[d0], now)).expect("free");
     filed.extend([(7, true), (8, true)]);
@@ -454,7 +404,6 @@ fn a_decode_side_is_on_file_for_each_record_that_carries_the_mark_and_for_no_oth
     assert_eq!(leases.restore(gateway, &[pair(7, p, &[d0], now).0]), 1);
     filed = [(7, false)].into();
     read("a restore", &filed);
-    // The gateway's end takes every lease, a pair's two parts together.
     issue_pair(leases, pair(9, p, &[d1], now)).expect("free");
     filed.insert(9, true);
     read("a pair beside a restored lease", &filed);
@@ -509,8 +458,6 @@ fn every_door_that_takes_a_lease_off_the_file_gives_its_count_back() {
         assert_eq!(in_flight(&store), [(a, 0)], "{door}: the count is back");
         assert_eq!(leases.get(gateway, key), None, "{door}");
     }
-    // A restore lays the pages' leases on file, each on its worker's count,
-    // and a lease written again under its key books once.
     let pages = [booking(gateway, 1, a, now), booking(gateway, 2, a, now)];
     assert_eq!(leases.restore(gateway, &pages), 2);
     assert_eq!(in_flight(&store), [(a, 2)]);

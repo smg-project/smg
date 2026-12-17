@@ -3,8 +3,8 @@
 //!
 //! A data-parallel engine is one row a rank, with one events stream, its rank 0 row's. A batch
 //! names its rank and is written to the rank's row, which the adapter asks the holder for. A
-//! stream's reset, new connection and removal reach every row it writes; a reset or new connection
-//! in flight as a row moves to another stream can land behind that stream's clear.
+//! stream's reset, new connection and removal reach every row it still writes, skipping any row
+//! whose state has been released to another stream or a removal.
 //!
 //! One stream writes a row, and only while its feed's record ([`Feed`]) stands. A row moves between
 //! streams in one hold of the rows' lock, its old state released and its lane cleared there, so it
@@ -20,8 +20,8 @@
 //! they differ; a registration raises it only while the adapter keeps no word for the model.
 //!
 //! Series: the apply routine's under the worker's URL, plus the adapter's pace, index-blocks gauge
-//! (moved only at a batch), stale, gap and reset counts. None for a batch the adapter passes over
-//! by itself, nor a cursor's own state: restarts or gaps it read, missed batches, degraded ranks.
+//! (moved only at a batch), stale, gap, missed-batch and reset counts. None for a batch the adapter
+//! passes over by itself.
 //!
 //! # Invariants
 //!
@@ -37,30 +37,36 @@
 //!   opening waits for the clear's end, so the feed reads no cursor the clear takes away.
 
 use std::{
-    collections::HashMap,
+    collections::{hash_map::Entry, HashMap},
     mem,
     sync::{
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
 };
 
+use arc_swap::ArcSwap;
 use parking_lot::{Condvar, Mutex};
+use rustc_hash::{FxBuildHasher, FxHashMap};
+#[cfg(test)]
+use smg_worker::kv_events::apply::apply_counted;
 use smg_worker::{
     common_proto::{kv_cache_event::Data, KvEventBatch},
     identity::basic::Worker,
     kv_events::{
-        apply::{apply_counted, BlockIndex, HeldBlocks, WorkerIndexState},
+        apply::{apply_batch_measured, BlockIndex, HeldBlocks, WorkerIndexState},
         port::{BatchFacts, BatchOutcome, KvCursor, KvEventSink, ResyncReason},
-        KvEventFeed, KvEventHost,
+        KvBatchDisposition, KvEventFeed, KvEventHost, KvGapOutcome,
     },
     metrics::writers::Metrics,
     registry::Generation,
+    runtime::WorkerRuntime,
 };
 
 use super::{
     kv_tables::{
-        ApplyError, ChainBlockMap, KvTables, LaneWriter, SequenceHash, StoredBlock, WorkerGroups,
+        ApplyError, CachedLane, ChainBlockMap, KvTables, LaneWriter, SequenceHash, StoredBlock,
+        WorkerGroups,
     },
     Objects,
 };
@@ -72,6 +78,9 @@ use crate::engine::view::WorkerId;
 pub struct KvAdapter {
     /// Each row's stream and each stream's rows, which move together under this one lock.
     rows: Mutex<Rows>,
+    /// Lock-free snapshot of `rows.written` published on every mutation under `rows`, so
+    /// steady-state [`KvEventSink::admit`] avoids the global `rows` mutex and `Arc` clones.
+    written_view: ArcSwap<FxHashMap<WorkerId, WrittenEntry>>,
     /// Woken where a call has forgotten its marks ([`Marks`]): an opening waits here, the rows'
     /// lock let go, while its own row bears a mark ([`Self::leave`]).
     left: Condvar,
@@ -80,10 +89,20 @@ pub struct KvAdapter {
     sizes: Mutex<HashMap<Arc<str>, u32>>,
     /// Each row's [`Feed`] record. Taken alone, under `sizes` or under the rows' lock; while it is
     /// held, nothing waits for another lock of the adapter, tables or holder, or writes a series.
-    feeds: Mutex<HashMap<WorkerId, Arc<Feed>>>,
+    feeds: Mutex<FxHashMap<WorkerId, Arc<Feed>>>,
+    /// Lock-free snapshot of `feeds` published on open/remove under `feeds`, so steady-state
+    /// [`KvEventSink::admit`] avoids the global `feeds` mutex and `Arc` clones.
+    feeds_view: ArcSwap<FxHashMap<WorkerId, Arc<Feed>>>,
     /// Where the ranks of an engine stand, where a host handed its holder.
     ranks: Option<Arc<dyn Ranks>>,
     tables: Arc<KvTables>,
+}
+
+/// Snapshot entry of one row in [`KvAdapter::written_view`].
+#[derive(Clone)]
+struct WrittenEntry {
+    applied: Arc<AppliedCell>,
+    stream: WorkerId,
 }
 
 /// The rows the adapter's streams write, both ways.
@@ -100,14 +119,14 @@ impl Rows {
     /// that stream's state of it is released ([`Applied::release`]), waiting for a batch inside its
     /// admission. The caller holds the rows' lock and clears the row's lane next. Returns the new
     /// state, or `None`, with nothing done, where the row bears a leaving mark.
-    fn claim(&mut self, stream: WorkerId, row: WorkerId) -> Option<Arc<Mutex<Applied>>> {
+    fn claim(&mut self, stream: WorkerId, row: WorkerId) -> Option<Arc<AppliedCell>> {
         if self.written.get(&row).is_some_and(|before| before.leaving) {
             return None;
         }
         let begun = Written::begun(stream);
         let applied = Arc::clone(&begun.applied);
         if let Some(before) = self.written.insert(row, begun) {
-            Applied::release(&before.applied);
+            Applied::release(&before.applied.state);
             if let Some(list) = self.fed.get_mut(&before.stream) {
                 list.retain(|&other| other != row);
             }
@@ -133,6 +152,7 @@ impl Drop for Marks<'_> {
         for row in self.rows {
             rows.written.remove(row);
         }
+        self.adapter.publish_written(&rows);
         drop(rows);
         self.adapter.left.notify_all();
     }
@@ -140,14 +160,32 @@ impl Drop for Marks<'_> {
 
 /// What the adapter keeps of a row a stream writes.
 struct Written {
-    /// The row's apply state: a batch holds its lock from ahead of the row's cursor through its
-    /// body ([`KvAdapter::admit_under`]).
-    applied: Arc<Mutex<Applied>>,
+    /// The row's apply state and its last published block count.
+    applied: Arc<AppliedCell>,
     /// The stream that writes the row, named by the stream's own row (its engine's rank 0 row).
     stream: WorkerId,
     /// The row is leaving its stream ([`KvAdapter::leave`]): no stream takes the row while this
     /// mark stands, and a feed's opening for the row waits for its end.
     leaving: bool,
+}
+
+/// One row's apply state beside its last block count so multi-rank gauge sums read `blocks`
+/// without allocating or taking each row's mutex.
+#[derive(Default)]
+struct AppliedCell {
+    state: Mutex<Applied>,
+    blocks: AtomicUsize,
+}
+
+#[cfg(test)]
+impl AppliedCell {
+    fn lock(&self) -> parking_lot::MutexGuard<'_, Applied> {
+        self.state.lock()
+    }
+
+    fn try_lock(&self) -> Option<parking_lot::MutexGuard<'_, Applied>> {
+        self.state.try_lock()
+    }
 }
 
 impl Written {
@@ -167,7 +205,10 @@ impl Written {
             ..Applied::default()
         };
         Self {
-            applied: Arc::new(Mutex::new(released)),
+            applied: Arc::new(AppliedCell {
+                state: Mutex::new(released),
+                blocks: AtomicUsize::new(0),
+            }),
             stream,
             leaving: true,
         }
@@ -179,11 +220,11 @@ impl Written {
 struct Applied {
     /// The rules' state of the row; its map is the lane's, here for a batch alone ([`Lending`]).
     state: WorkerIndexState<Lent>,
+    /// Cached handle to this row's lane in `KvTables`, avoiding the global table lock per batch.
+    lane: Option<CachedLane>,
     /// The lane's [`LaneWriter::emptied`] when the state was last applied, `None` before the first
     /// batch. A batch that reads another resets the state first: the tables emptied the rank.
     emptied: Option<u64>,
-    /// The blocks the row's map held behind its last batch.
-    blocks: usize,
     /// The row left the stream this state was written under ([`KvAdapter::leave`],
     /// [`Rows::claim`]): a batch that holds the state stores nothing under it from then on.
     released: bool,
@@ -324,21 +365,63 @@ struct Feed {
     model: Arc<str>,
     /// The URL the feed's worker is named by in the cache-event series.
     url: Box<str>,
+    /// Worker runtime receiving per-worker KV event counters for host-local metrics recorders.
+    runtime: Option<Arc<WorkerRuntime>>,
     /// The row's open feeds, this record's own among them. Read and
     /// written only under the lock of the adapter's records.
     open: AtomicU32,
+    /// Packed `(1 << 63) | ((block_sizes_epoch & 0x7fff_ffff) << 32) | learned_block_size` last
+    /// confirmed with [`KvAdapter::learn`]. `0` until this feed learns a size, skipping
+    /// `sizes`/`feeds`/`tables` locks on steady-state stores.
+    learned_size: AtomicU64,
+    /// Set once this stream writes any rank row besides its own; while false and `row == id`,
+    /// `held(id)` is simply the row's own block count with no lock or allocation.
+    has_other_ranks: AtomicBool,
 }
 
 impl KvAdapter {
     fn over(tables: Arc<KvTables>, ranks: Option<Arc<dyn Ranks>>) -> Self {
         Self {
             rows: Mutex::new(Rows::default()),
+            written_view: ArcSwap::from_pointee(FxHashMap::default()),
             left: Condvar::new(),
             sizes: Mutex::new(HashMap::new()),
-            feeds: Mutex::new(HashMap::new()),
+            feeds: Mutex::new(FxHashMap::default()),
+            feeds_view: ArcSwap::from_pointee(FxHashMap::default()),
             ranks,
             tables,
         }
+    }
+
+    /// Publish `rows.written` to the lock-free [`Self::written_view`] snapshot.
+    /// Caller must hold `self.rows`.
+    fn publish_written(&self, rows: &Rows) {
+        let mut snap = FxHashMap::with_capacity_and_hasher(rows.written.len(), FxBuildHasher);
+        for (&id, written) in &rows.written {
+            snap.insert(
+                id,
+                WrittenEntry {
+                    applied: Arc::clone(&written.applied),
+                    stream: written.stream,
+                },
+            );
+        }
+        self.written_view.store(Arc::new(snap));
+    }
+
+    /// Hide `row` from the lock-free `written_view` while its ownership is in
+    /// transition (between releasing the previous owner's state and finishing
+    /// `tables.removed(row)`), so neither the old nor new owner can take the
+    /// fast path until [`Self::publish_written`] publishes the settled entry.
+    /// Caller must hold `self.rows`.
+    fn unpublish_row(&self, row: WorkerId) {
+        let current = self.written_view.load();
+        if !current.contains_key(&row) {
+            return;
+        }
+        let mut next = (**current).clone();
+        next.remove(&row);
+        self.written_view.store(Arc::new(next));
     }
 
     /// The row a batch of `rank` on `id`'s stream is written to. Rank 0 is
@@ -351,31 +434,43 @@ impl KvAdapter {
         }
     }
 
-    /// The rows `id`'s stream writes now, read in one hold of the lock:
-    /// its own first, unless another stream took it, then the rows of
-    /// other ranks.
-    fn written_by(&self, id: WorkerId) -> Vec<WorkerId> {
+    /// The rows `id`'s stream writes now alongside their apply states, read in
+    /// one hold of the lock: its own first, unless another stream took it or it
+    /// has left, then the rows of other ranks.
+    fn written_by(&self, id: WorkerId) -> Vec<(WorkerId, Arc<AppliedCell>)> {
         let rows = self.rows.lock();
-        let own = rows.written.get(&id).is_none_or(|own| own.stream == id);
-        let fed = rows.fed.get(&id).into_iter().flatten().copied();
-        own.then_some(id).into_iter().chain(fed).collect()
+        let own = rows
+            .written
+            .get(&id)
+            .filter(|own| own.stream == id && !own.leaving)
+            .map(|own| (id, Arc::clone(&own.applied)));
+        let fed = rows.fed.get(&id).into_iter().flatten().filter_map(|&row| {
+            rows.written
+                .get(&row)
+                .filter(|written| written.stream == id && !written.leaving)
+                .map(|written| (row, Arc::clone(&written.applied)))
+        });
+        own.into_iter().chain(fed).collect()
     }
 
     /// The blocks the rows `id`'s stream writes held behind their last
     /// batches: what its worker's index-blocks gauge says.
     fn held(&self, id: WorkerId) -> usize {
-        let states: Vec<_> = {
-            let rows = self.rows.lock();
-            let own = rows.written.get(&id).filter(|own| own.stream == id);
-            let fed = rows.fed.get(&id).into_iter().flatten();
-            let fed = fed.filter_map(|row| rows.written.get(row));
-            own.into_iter()
-                .chain(fed)
-                .map(|written| Arc::clone(&written.applied))
-                .collect()
-        };
-        // Each row's state by itself, outside the table's lock.
-        states.iter().map(|state| state.lock().blocks).sum()
+        let rows = self.rows.lock();
+        let own = rows
+            .written
+            .get(&id)
+            .filter(|own| own.stream == id)
+            .map_or(0, |own| own.applied.blocks.load(Ordering::Acquire));
+        let fed: usize = rows
+            .fed
+            .get(&id)
+            .into_iter()
+            .flatten()
+            .filter_map(|row| rows.written.get(row))
+            .map(|written| written.applied.blocks.load(Ordering::Acquire))
+            .sum();
+        own + fed
     }
 
     /// The state of `row` for a batch on `id`'s stream, and whether the table keeps it: the
@@ -387,7 +482,7 @@ impl KvAdapter {
         &self,
         id: WorkerId,
         (row, rank): (WorkerId, u16),
-    ) -> Option<(Arc<Mutex<Applied>>, bool)> {
+    ) -> Option<(Arc<AppliedCell>, bool)> {
         let known = {
             let rows = self.rows.lock();
             if rows.written.get(&id).is_some_and(|own| own.stream != id) {
@@ -410,7 +505,7 @@ impl KvAdapter {
     /// too. A row already the stream's in this hold hands back its state (a mark's is released),
     /// uncleared. `None`, nothing done and the batch passed over, where the holder routes `rank`
     /// there no longer, the row's stream could still write it ([`Self::writes`]), or a mark stands.
-    fn take(&self, stream: WorkerId, (row, rank): (WorkerId, u16)) -> Option<Arc<Mutex<Applied>>> {
+    fn take(&self, stream: WorkerId, (row, rank): (WorkerId, u16)) -> Option<Arc<AppliedCell>> {
         let mut rows = self.rows.lock();
         let before = rows.written.get(&row);
         if let Some(taken) = before.filter(|before| before.stream == stream) {
@@ -424,14 +519,28 @@ impl KvAdapter {
         }
         // The stream that writes the row keeps it while it could still
         // write it, asked in the same hold.
-        if before.is_some_and(|before| self.writes(&rows, before.stream, (row, rank))) {
+        if before
+            .is_some_and(|before| before.leaving || self.writes(&rows, before.stream, (row, rank)))
+        {
             return None;
         }
+        // Hide `row` from the fast path before `claim` releases the displaced
+        // owner's state, so neither the old owner nor a re-routed arrival can
+        // read a released entry while the clear runs.
+        self.unpublish_row(row);
         let applied = rows.claim(stream, row)?;
+        if row != stream {
+            if let Some(feed) = self.feeds.lock().get(&stream) {
+                feed.has_other_ranks.store(true, Ordering::Release);
+            }
+        }
         // In the hold that wrote the entry: no stream claims the row, and writes it, ahead of this
         // clear. What the engine told before stays out of the index until it is told again, and
         // the fresh cursor reads no gap and no degraded rank for it.
         self.tables.removed(row);
+        // Published after the clear while still holding `rows`: a lock-free fast-path admission
+        // sees the entry only once the lane is cleared, and until then waits in `applied`.
+        self.publish_written(&rows);
         Some(applied)
     }
 
@@ -487,6 +596,9 @@ impl KvAdapter {
                 let before = rows.written.insert(row, Written::mark(stream));
                 stood.extend(before.map(|before| before.applied));
             }
+            if !leaving.is_empty() {
+                self.publish_written(&rows);
+            }
             (leaving, stood, answer)
         };
         // Nothing was marked: nothing is cleared or forgotten, and nobody
@@ -501,7 +613,7 @@ impl KvAdapter {
             rows: &leaving,
         };
         for state in &stood {
-            Applied::release(state);
+            Applied::release(&state.state);
         }
         for &row in &leaving {
             self.tables.removed(row);
@@ -523,10 +635,23 @@ impl KvAdapter {
         released
     }
 
+    /// Test entry: [`Self::begin_with_runtime`] with no runtime.
+    #[cfg(test)]
+    fn begin(
+        &self,
+        row: WorkerId,
+        (model, url): (&str, &str),
+        stands: impl Fn() -> bool,
+    ) -> Result<(), SkipReason> {
+        self.begin_with_runtime(row, (model, url), None, stands)
+    }
+
     /// A feed's own `row` begins: it waits out a mark on the row, asks the holder in the hold that
     /// writes the row's entry, claims the row where its entry is missing or another stream's (its
-    /// lane cleared), and counts the feed ([`Self::opened`]). Rows of other ranks its stream still
-    /// writes that the holder names no longer are first released as at a removal ([`Self::leave`]).
+    /// lane cleared), and counts the feed ([`Self::opened_with_runtime`]). `runtime` receives
+    /// per-worker KV event counters that a host-local recorder reads. Rows of other ranks its
+    /// stream still writes that the holder names no longer are first released as at a removal
+    /// ([`Self::leave`]).
     ///
     /// # Errors
     ///
@@ -544,10 +669,11 @@ impl KvAdapter {
     ///   behind it stays the stream's until another take, a later opening or its last removal.
     /// - A refused second call leaves the first call's rows released and its claim standing, with
     ///   no feed counted, until the row's next opening, another stream's take or last removal.
-    fn begin(
+    fn begin_with_runtime(
         &self,
         row: WorkerId,
         (model, url): (&str, &str),
+        runtime: Option<Arc<WorkerRuntime>>,
         stands: impl Fn() -> bool,
     ) -> Result<(), SkipReason> {
         // Two calls at most: the second lists no row.
@@ -570,23 +696,42 @@ impl KvAdapter {
                 // No mark stands on the row in this hold: the opening waited it out. Each call
                 // claims ahead of what it lists, since a take asks whether a row's writer holds its
                 // own row; the second claims anew where a removal or a take took the entry.
-                if !own && rows.claim(row, row).is_some() {
-                    // In the hold that wrote the entry, as a take's clear
-                    // is, and on the caller's task: it ends before the feed
-                    // is handed back.
-                    self.tables.removed(row);
+                let mut claimed = false;
+                if !own && !rows.written.get(&row).is_some_and(|before| before.leaving) {
+                    // Hide `row` from the fast path before `claim` releases the
+                    // previous owner's state so no arrival sees a released entry
+                    // while the lane clears.
+                    self.unpublish_row(row);
+                    if rows.claim(row, row).is_some() {
+                        claimed = true;
+                        // In the hold that wrote the entry, as a take's clear
+                        // is, and on the caller's task: it ends before the feed
+                        // is handed back.
+                        self.tables.removed(row);
+                    }
                 }
                 // The rows the stream reaches no longer leave first, in a call that counts
-                // nothing, by this one read of the holder's answer.
+                // nothing, by this one read of the holder's answer. When rows are leaving,
+                // `leave` marks them and publishes both the ownership change and the leaving
+                // marks together so departing ranks are never briefly writable.
                 if releases {
                     let released = Self::unreached(rows, row, &reached.unwrap_or_default());
                     if !released.is_empty() {
                         return (released, None);
                     }
                 }
+                if claimed {
+                    self.publish_written(rows);
+                }
                 // Counted in the hold that begins the row, which lists no row to leave. The row's
                 // entry is the stream's own here, claimed here or found standing.
-                self.opened(row, model, url);
+                self.opened_with_runtime(
+                    row,
+                    model,
+                    url,
+                    runtime.clone(),
+                    rows.fed.get(&row).is_some_and(|f| !f.is_empty()),
+                );
                 (Vec::new(), Some(Ok(())))
             });
             match begun {
@@ -601,20 +746,43 @@ impl KvAdapter {
     /// began: the batch read its record ahead of its stream's removal and landed behind its end,
     /// or the stream that took the row has left it while the row's own removal is not told yet.
     /// An entry made in between is left: another stream took the row, or its next feed began it.
-    fn keep(&self, id: WorkerId, applied: Arc<Mutex<Applied>>) {
+    fn keep(&self, id: WorkerId, applied: Arc<AppliedCell>) {
         let mut rows = self.rows.lock();
-        rows.written.entry(id).or_insert(Written {
-            applied,
-            stream: id,
-            leaving: false,
-        });
+        if let Entry::Vacant(slot) = rows.written.entry(id) {
+            slot.insert(Written {
+                applied,
+                stream: id,
+                leaving: false,
+            });
+            self.publish_written(&rows);
+        }
+    }
+
+    /// Test entry: [`Self::opened_with_runtime`] with no runtime.
+    #[cfg(test)]
+    fn opened(&self, row: WorkerId, model: &str, url: &str) {
+        let has_other_ranks = self
+            .rows
+            .lock()
+            .fed
+            .get(&row)
+            .is_some_and(|fed| !fed.is_empty());
+        self.opened_with_runtime(row, model, url, None, has_other_ranks);
     }
 
     /// A feed opened for its own `row`, under `model` and `url`, is counted in the hold that
-    /// begins the row ([`Self::begin`]); its removal takes the count back ([`Feed`]). An opening
-    /// whose task ends with no removal (a collector that tells none, a host kept across two
-    /// collectors) leaves its row counted, and the row's later removals take nothing.
-    fn opened(&self, row: WorkerId, model: &str, url: &str) {
+    /// begins the row ([`Self::begin_with_runtime`]); its removal takes the count back ([`Feed`]).
+    /// `runtime` receives per-worker KV event counters that a host-local recorder reads. An
+    /// opening whose task ends with no removal (a collector that tells none, a host kept across
+    /// two collectors) leaves its row counted, and the row's later removals take nothing.
+    fn opened_with_runtime(
+        &self,
+        row: WorkerId,
+        model: &str,
+        url: &str,
+        runtime: Option<Arc<WorkerRuntime>>,
+        has_other_ranks: bool,
+    ) {
         let mut feeds = self.feeds.lock();
         let open = feeds
             .get(&row)
@@ -622,9 +790,13 @@ impl KvAdapter {
         let feed = Feed {
             model: Arc::from(model),
             url: Box::from(url),
+            runtime,
             open: AtomicU32::new(open + 1),
+            learned_size: AtomicU64::new(0),
+            has_other_ranks: AtomicBool::new(has_other_ranks),
         };
         feeds.insert(row, Arc::new(feed));
+        self.feeds_view.store(Arc::new(feeds.clone()));
     }
 
     /// The last events subscription of `model` ended: its engine's word and the tables' size go,
@@ -654,6 +826,9 @@ impl KvAdapter {
         let model = &feed.model;
         let last = sizes.get(model).copied();
         let word = last.map_or(size, |last| last.max(size));
+        // Seqlock order: capture the epoch ahead of validating `block_size` so any external
+        // update landing after validation forces a re-check instead of being folded into the cache.
+        let epoch = self.tables.block_sizes_epoch();
         let of_record = self.tables.block_size(model);
         let differs = of_record != Some(word);
         if differs {
@@ -668,6 +843,10 @@ impl KvAdapter {
         if last != Some(word) {
             sizes.insert(Arc::clone(model), word);
         }
+        feed.learned_size.store(
+            (1u64 << 63) | (u64::from(epoch & 0x7fff_ffff) << 32) | u64::from(word),
+            Ordering::Release,
+        );
         // Said with the lock let go: a subscriber's handler may name a size
         // on this adapter, and a registration takes the lock.
         drop(sizes);
@@ -685,12 +864,25 @@ impl KvAdapter {
     /// table keeps it): an admission behind its reads of route, feed and state. The state is
     /// locked ahead of the tables and held through the admission; a released one is read there,
     /// ahead of the row's cursor: the batch is passed over, cursor unmoved, and counted nowhere.
+    #[cfg(test)]
     fn admit_under(
+        &self,
+        id: WorkerId,
+        place: (WorkerId, u16),
+        feed: &Arc<Feed>,
+        (applied, kept): (Arc<AppliedCell>, bool),
+        facts: BatchFacts,
+        batch: &KvEventBatch,
+    ) -> BatchOutcome {
+        self.admit_under_ref(id, place, feed, (&applied, kept), facts, batch)
+    }
+
+    fn admit_under_ref(
         &self,
         id: WorkerId,
         (row, rank): (WorkerId, u16),
         feed: &Arc<Feed>,
-        (applied, kept): (Arc<Mutex<Applied>>, bool),
+        (applied, kept): (&Arc<AppliedCell>, bool),
         facts: BatchFacts,
         batch: &KvEventBatch,
     ) -> BatchOutcome {
@@ -702,78 +894,122 @@ impl KvAdapter {
             .iter()
             .any(|event| matches!(event.data, Some(Data::Stored(_))));
         let mut record = None;
-        let mut took = None;
+        let mut stats = None;
+        let mut row_blocks = 0usize;
         // Held from this read through the admission: a release behind the
         // read waits for it, and its clear takes what the batch stored.
-        let mut locked = applied.lock();
+        let mut locked = applied.state.lock();
         if locked.released {
             return BatchOutcome::Skipped;
         }
+        let Applied {
+            state,
+            lane: cached_lane,
+            emptied,
+            ..
+        } = &mut *locked;
         // The cursor reads the header alone. The body runs where it admits
         // the batch: inside the lane's turn, with the table's lock let go.
-        let outcome = self.tables.admit_through(row, rank, facts, &mut |lane| {
-            let Applied {
-                state,
-                emptied,
-                blocks,
-                ..
-            } = &mut *locked;
-            if *emptied != Some(lane.emptied()) {
-                // The tables emptied the rank since the row's last batch, or the row begins: the
-                // copies, the block of record and the view's blocks go too. A lane made again holds
-                // another view: a state that holds one takes it, and the rules write it.
-                state.index_emptied_in(&Lane(lane), lane.worker());
-            }
-            let worker = lane.worker();
-            {
-                let mut lending = Lending::new(lane);
-                let (op, disposition) = if snapshot {
-                    ("snapshot", "snapshot")
-                } else {
-                    ("stored", "applied")
-                };
-                // Applied and accounted for under the worker's name, with
-                // the lane's map the state's for the call.
-                let (spent, count) = state.holding(&mut lending.map, |state| {
-                    apply_counted(
-                        batch,
-                        url,
-                        worker,
-                        &Lane(lending.lane),
-                        state,
-                        op,
-                        disposition,
-                    )
+        let (outcome, note) =
+            self.tables
+                .admit_noted_cached(row, rank, cached_lane, facts, &mut |lane| {
+                    if *emptied != Some(lane.emptied()) {
+                        // The tables emptied the rank since the row's last batch, or the row begins: the
+                        // copies, the block of record and the view's blocks go too. A lane made again holds
+                        // another view: a state that holds one takes it, and the rules write it.
+                        state.index_emptied_in(&Lane(lane), lane.worker());
+                    }
+                    let worker = lane.worker();
+                    {
+                        let mut lending = Lending::new(lane);
+                        // Applied and accounted for under the worker's name, with
+                        // the lane's map the state's for the call.
+                        let (measured, count) = state.holding(&mut lending.map, |state| {
+                            apply_batch_measured(batch, url, worker, &Lane(lending.lane), state)
+                        });
+                        stats = Some(measured);
+                        row_blocks = count;
+                    }
+                    *emptied = Some(lane.emptied());
+                    record = state.block_of_record();
                 });
-                took = Some(spent);
-                *blocks = count;
-            }
-            *emptied = Some(lane.emptied());
-            record = state.block_of_record();
-        });
-        // Let go ahead of the gauge's sum, which locks each state.
+        if outcome == BatchOutcome::Applied {
+            applied.blocks.store(row_blocks, Ordering::Release);
+        }
+        // Let go ahead of the gauge's sum, which reads each state.
         drop(locked);
         match outcome {
             BatchOutcome::Applied => {
                 if !kept {
-                    self.keep(id, applied);
+                    self.keep(id, Arc::clone(applied));
+                }
+                if let Some(reason) = note.resync {
+                    Metrics::record_kv_event_resync(url, reason.as_str());
+                    if let Some(runtime) = &feed.runtime {
+                        runtime.record_kv_event_resync(reason);
+                    }
+                }
+                if note.missed > 0 {
+                    Metrics::record_kv_event_missed_batches(url, note.missed);
+                    if let Some(runtime) = &feed.runtime {
+                        runtime.record_kv_event_missed_batches(note.missed);
+                    }
+                }
+                if let Some((missed, cleared)) = note.unrecovered {
+                    let gap = if cleared {
+                        KvGapOutcome::UnrecoveredCleared
+                    } else {
+                        KvGapOutcome::UnrecoveredKept
+                    };
+                    Metrics::record_kv_event_gap(url, gap.as_str(), missed);
+                    if let Some(runtime) = &feed.runtime {
+                        runtime.record_kv_event_gap(gap, missed);
+                    }
                 }
                 // A batch whose feed left since it began names no model.
                 if let Some(width) = record.filter(|_| stores) {
-                    self.learn(id, feed, width);
+                    let epoch = self.tables.block_sizes_epoch() & 0x7fff_ffff;
+                    let learned = feed.learned_size.load(Ordering::Acquire);
+                    let cached_epoch = ((learned >> 32) as u32) & 0x7fff_ffff;
+                    if (learned >> 63) == 0 || cached_epoch != epoch || width > (learned as u32) {
+                        self.learn(id, feed, width);
+                    }
                 }
-                // A live batch's duration is the stream's pace. A snapshot
-                // chunk publishes none.
-                if let Some(took) = took.filter(|_| !snapshot) {
-                    Metrics::record_kv_event_apply(url, took.as_secs_f64());
+                // Read the current count at publication time so a batch delayed in `learn`
+                // cannot regress the gauge behind a newer removal on an overlapping feed.
+                let total_blocks = if row == id && !feed.has_other_ranks.load(Ordering::Acquire) {
+                    applied.blocks.load(Ordering::Acquire)
+                } else {
+                    self.held(id)
+                };
+                if let Some(measured) = stats {
+                    let (op, disposition) = if snapshot {
+                        ("snapshot", "snapshot")
+                    } else {
+                        ("stored", "applied")
+                    };
+                    // A live batch's duration and lag are the stream's pace. A snapshot
+                    // chunk publishes neither.
+                    Metrics::record_kv_event_batch_complete(
+                        url,
+                        op,
+                        measured.stored_blocks,
+                        measured.removed_blocks,
+                        measured.lag.filter(|_| !snapshot),
+                        disposition,
+                        (!snapshot).then_some(measured.took.as_secs_f64()),
+                        Some(total_blocks),
+                    );
                 }
-                Metrics::set_kv_index_blocks(url, self.held(id));
             }
             BatchOutcome::Skipped => {
                 // A batch behind its lane's cursor. A row with no lane
                 // skips every batch and counts none.
                 if self.tables.cursor(row, rank).is_some() {
-                    Metrics::record_kv_event_batch(url, "stale");
+                    Metrics::record_kv_event_batch(url, KvBatchDisposition::Stale.as_str());
+                    if let Some(runtime) = &feed.runtime {
+                        runtime.record_kv_event_batch(KvBatchDisposition::Stale);
+                    }
                 }
             }
             BatchOutcome::Gap { .. } => {
@@ -803,17 +1039,38 @@ impl KvEventSink for KvAdapter {
         };
         // A stream writes only while its record stands: none does where no feed was opened for
         // it, or its removal was told. Asked ahead of the row's state, so the batch takes no row.
-        let Some(feed) = self.feeds.lock().get(&id).cloned() else {
+        let feeds = self.feeds_view.load();
+        let Some(feed) = feeds.get(&id) else {
             return BatchOutcome::Skipped;
         };
-        let Some(state) = self.applied(id, (row, rank)) else {
+        let written = self.written_view.load();
+        if let Some(entry) = written.get(&row) {
+            if entry.stream == id
+                && (row == id || written.get(&id).is_some_and(|own| own.stream == id))
+            {
+                return self.admit_under_ref(
+                    id,
+                    (row, rank),
+                    feed,
+                    (&entry.applied, true),
+                    facts,
+                    batch,
+                );
+            }
+        }
+        drop(written);
+        let Some((applied, kept)) = self.applied(id, (row, rank)) else {
             return BatchOutcome::Skipped;
         };
-        self.admit_under(id, (row, rank), &feed, state, facts, batch)
+        self.admit_under_ref(id, (row, rank), feed, (&applied, kept), facts, batch)
     }
 
     fn reconnected(&self, id: WorkerId) {
-        for row in self.written_by(id) {
+        for (row, applied) in self.written_by(id) {
+            let locked = applied.state.lock();
+            if locked.released {
+                continue;
+            }
             self.tables.reconnected(row);
         }
     }
@@ -822,23 +1079,53 @@ impl KvEventSink for KvAdapter {
         // The record is read first and its lock let go; the series is written last, with no lock
         // held: a recorder is the host's, and a removal asks for the records' lock under the rows'.
         let feed = self.feeds.lock().get(&id).cloned();
+        let mut missed = 0;
         match rank {
-            // One rank's reset goes to the row `routed` names for it, whichever stream writes
+            // One rank's reset goes to the row `routed` names for it while this stream still owns
             // it; a rank with no row holds nothing to reset.
             Some(rank) => {
                 if let Some(row) = self.routed(id, rank) {
-                    self.tables.resync(row, Some(rank), reason);
+                    let applied = self
+                        .rows
+                        .lock()
+                        .written
+                        .get(&row)
+                        .filter(|written| written.stream == id && !written.leaving)
+                        .map(|written| Arc::clone(&written.applied));
+                    if let Some(applied) = applied {
+                        let locked = applied.state.lock();
+                        if !locked.released {
+                            missed = self.tables.resync(row, Some(rank), reason);
+                        }
+                    }
                 }
             }
-            // The stream's reset reaches every row it writes, its own
-            // first.
+            // Hold each row's state lock through `tables.resync` so a delayed reset cannot consume
+            // a pending gap written by another stream that claimed the row in between.
             None => {
-                for row in self.written_by(id) {
-                    self.tables.resync(row, None, reason);
+                for (row, applied) in self.written_by(id) {
+                    let locked = applied.state.lock();
+                    if locked.released {
+                        continue;
+                    }
+                    missed += self.tables.resync(row, None, reason);
                 }
             }
         }
         if let Some(feed) = feed {
+            // A snapshot carries the state a pending replay would have, and an abandoned snapshot
+            // has the next subscription ask from zero; the gateway's sink counts neither as missed.
+            if missed > 0
+                && !matches!(
+                    reason,
+                    ResyncReason::Snapshot | ResyncReason::SnapshotAbandoned
+                )
+            {
+                Metrics::record_kv_event_missed_batches(&feed.url, missed);
+                if let Some(runtime) = &feed.runtime {
+                    runtime.record_kv_event_missed_batches(missed);
+                }
+            }
             Metrics::record_kv_event_resync(&feed.url, reason.as_str());
         }
     }
@@ -861,7 +1148,9 @@ impl KvEventSink for KvAdapter {
                     return (Vec::new(), ());
                 }
                 // A batch that finds no record is passed over.
-                feeds.remove(&id);
+                if feeds.remove(&id).is_some() {
+                    self.feeds_view.store(Arc::new(feeds.clone()));
+                }
             }
             // The last feed: the rows of other ranks go, and its own unless another stream took
             // it or an earlier removal still clears it (that removal forgets the row).
@@ -971,7 +1260,8 @@ where
     /// The feed names the worker's row; a refusal is logged by its reason. Where a leaving stream
     /// still clears the row, this returns behind that clear, waiting on its caller's thread with
     /// no lock held: a one-thread runtime polls nothing else meanwhile, and the batches of the
-    /// engine's other ranks wait too. The holder is asked behind the wait (`KvAdapter::begin`).
+    /// engine's other ranks wait too. The holder is asked behind the wait
+    /// (`KvAdapter::begin_with_runtime`).
     fn open(
         &self,
         ticket: Self::Ticket,
@@ -982,7 +1272,7 @@ where
         // nothing, nor does a row the holder stands above rank 0. Both are asked as the row begins.
         let ticket = ticket.and_then(|row| {
             self.sink
-                .begin(row, (model, worker.url()), || {
+                .begin_with_runtime(row, (model, worker.url()), worker.runtime_state(), || {
                     self.row_of(worker) == Some(row)
                 })
                 .map(|()| row)

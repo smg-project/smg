@@ -1,5 +1,4 @@
-//! Shared driver for Responses tests that send scripted turns of the `gpt_oss`
-//! table through the server-tool loop in plain and streamed forms.
+//! One worker serves turns in order. Logs keep prompt render order and stop IDs in request order.
 
 use std::{
     sync::{
@@ -39,7 +38,6 @@ const MODEL: &str = "gpt-oss-loop-usage-model";
 
 pub(super) const ANSWER: &str = "<|channel|>final<|message|>The answer after the search<|return|>";
 
-/// How a scripted generation ends.
 #[derive(Clone, Copy)]
 pub(super) enum End {
     /// The terminal frame, with this finish reason.
@@ -50,7 +48,6 @@ pub(super) enum End {
     Fails,
 }
 
-/// One scripted generation.
 #[derive(Clone)]
 pub(super) struct Turn {
     pub(super) output_ids: Vec<u32>,
@@ -61,7 +58,6 @@ pub(super) struct Turn {
 /// The scripted tokenizer decodes its vocabulary from this id on.
 const FIRST_ID: u32 = 100;
 
-/// The format's markers, one token each, as a vocabulary of the format holds them.
 const MARKERS: [&str; 7] = [
     "<|start|>",
     "<|end|>",
@@ -72,11 +68,9 @@ const MARKERS: [&str; 7] = [
     "<|call|>",
 ];
 
-/// The tokens a generation of the format stops on. The vocabulary reports them as its
-/// end-of-sequence tokens, so the gateway ends a turn's text at the first and hides it.
+/// The gateway hides the first of these EOS tokens and ends the turn's text there.
 const STOPS: [&str; 2] = ["<|return|>", "<|call|>"];
 
-/// The scripted vocabulary: the markers, then every ASCII character.
 fn vocabulary() -> Vec<String> {
     MARKERS
         .iter()
@@ -85,8 +79,7 @@ fn vocabulary() -> Vec<String> {
         .collect()
 }
 
-/// The token ids of each text in the scripted vocabulary: a marker is one token and any other
-/// character is one token.
+/// Match `vocabulary` order, with one token per marker or other ASCII character.
 pub(super) fn token_ids(texts: &[&str]) -> Vec<Vec<u32>> {
     texts
         .iter()
@@ -112,11 +105,9 @@ pub(super) fn token_ids(texts: &[&str]) -> Vec<Vec<u32>> {
         .collect()
 }
 
-/// Answers its generations in order and counts them.
 struct ScriptedTurns {
     turns: Vec<Turn>,
     generations: Arc<AtomicUsize>,
-    /// The stop token ids of every request it received, in order.
     stop_token_ids: Arc<Mutex<Vec<Vec<u32>>>>,
 }
 
@@ -181,31 +172,22 @@ impl TokenSpeedAnswers for ScriptedTurns {
     }
 }
 
-/// What one request through the loop left behind.
 pub(super) struct Served {
-    /// The response object: the plain answer, or the one the stream's
-    /// terminal event carries.
+    /// The plain response or the response from the stream's terminal event.
     pub(super) response: Value,
     /// The stream's events in order; none in the plain form.
     pub(super) events: Vec<Value>,
-    /// The stored object.
     pub(super) stored: Value,
-    /// The input the store holds beside it.
     pub(super) stored_input: Value,
-    /// The generations the worker answered.
     pub(super) generations: usize,
     /// The tool calls the tool server received.
     pub(super) tool_calls: usize,
-    /// Every prompt the chat template rendered, in order.
     pub(super) prompts: Vec<String>,
-    /// The stop token ids of every request the worker received, in order.
     pub(super) stop_token_ids: Vec<Vec<u32>>,
 }
 
-/// One Responses request, plain or streamed, through a router whose one
-/// worker answers `turns` in order, with the mock tool server as the
-/// request's MCP tool. Protocol, setup, or storage failures panic and stop
-/// the calling table; successful responses are returned for collective checks.
+/// For plain and streamed Responses, setup, protocol or storage failures panic and stop the table.
+/// This wrapper supplies `Hello` to the loop with the mock MCP server.
 pub(super) async fn serve(turns: &[Turn], stream: bool) -> Served {
     serve_with_input(turns, stream, json!("Hello")).await
 }
@@ -214,13 +196,11 @@ pub(super) async fn serve_with_input(turns: &[Turn], stream: bool, input: Value)
     serve_request(turns, stream, input, &Setup::default()).await
 }
 
-/// What a request through the loop sets beside its turns and its input.
 #[derive(Clone, Copy)]
 pub(super) struct Setup<'a> {
     /// The model the worker serves and the request names.
     pub(super) model: &'a str,
-    /// The chat template the tokenizer renders prompts with; the scripted tokenizer's own
-    /// where `None`.
+    /// `None` selects the scripted tokenizer's own template.
     pub(super) template: Option<&'a str>,
     /// The tools the request declares beside the tool server.
     pub(super) tools: &'a [Value],
@@ -236,7 +216,6 @@ impl Default for Setup<'_> {
     }
 }
 
-/// [`serve_with_input`] under `setup`.
 #[expect(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -334,25 +313,18 @@ pub(super) async fn serve_request(
     }
 }
 
-/// A router with one worker that answers scripted turns in order, and what a case reads of
-/// it.
 struct Bed {
     router: Box<dyn RouterTrait>,
     context: Arc<AppContext>,
-    /// The generations the worker answered.
     generations: Arc<AtomicUsize>,
-    /// Every prompt the chat template rendered, in order.
     prompts: Arc<Mutex<Vec<String>>>,
-    /// The stop token ids of every request the worker received, in order.
     stop_token_ids: Arc<Mutex<Vec<Vec<u32>>>>,
 }
 
-/// What `log` holds now.
 fn sent(log: &Mutex<Vec<Vec<u32>>>) -> Vec<Vec<u32>> {
     log.lock().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
-/// The bed of `setup` whose worker answers `turns`.
 #[expect(clippy::unwrap_used, reason = "test helper: failures should panic")]
 async fn bed(turns: &[Turn], setup: &Setup<'_>) -> Bed {
     let generations = Arc::new(AtomicUsize::new(0));
@@ -418,22 +390,15 @@ async fn bed(turns: &[Turn], setup: &Setup<'_>) -> Bed {
     }
 }
 
-/// What one chat request left behind.
+/// Plain chat and Messages helpers return JSON answers regardless of HTTP status.
 pub(super) struct Chat {
-    /// The status of the answer.
     pub(super) status: StatusCode,
-    /// The body of the answer.
     pub(super) body: Value,
-    /// The generations the worker answered.
     pub(super) generations: usize,
-    /// Every prompt the chat template rendered, in order.
     pub(super) prompts: Vec<String>,
-    /// The stop token ids of every request the worker received, in order.
     pub(super) stop_token_ids: Vec<Vec<u32>>,
 }
 
-/// One plain chat request, `body`, through the router [`serve_request`] builds under `setup`.
-/// The answer is returned whatever its status.
 #[expect(clippy::unwrap_used, reason = "test helper: failures should panic")]
 pub(super) async fn serve_chat(turns: &[Turn], body: Value, setup: &Setup<'_>) -> Chat {
     let bed = bed(turns, setup).await;
@@ -443,8 +408,6 @@ pub(super) async fn serve_chat(turns: &[Turn], body: Value, setup: &Setup<'_>) -
     answered(&bed, response).await
 }
 
-/// One plain Messages request, `body`, through the router [`serve_request`] builds under
-/// `setup`, as [`serve_chat`] serves a chat request.
 #[expect(clippy::unwrap_used, reason = "test helper: failures should panic")]
 pub(super) async fn serve_messages(turns: &[Turn], body: Value, setup: &Setup<'_>) -> Chat {
     let bed = bed(turns, setup).await;
@@ -456,8 +419,7 @@ pub(super) async fn serve_messages(turns: &[Turn], body: Value, setup: &Setup<'_
     answered(&bed, response).await
 }
 
-/// One count request of the Messages route, `body`, through the router [`serve_request`]
-/// builds under `setup`: the prompt it counts is the one the Messages route renders.
+/// The counted prompt must match the one rendered by the Messages route.
 #[expect(clippy::unwrap_used, reason = "test helper: failures should panic")]
 pub(super) async fn count_messages(body: Value, setup: &Setup<'_>) -> Chat {
     let bed = bed(&[], setup).await;
@@ -469,7 +431,6 @@ pub(super) async fn count_messages(body: Value, setup: &Setup<'_>) -> Chat {
     answered(&bed, response).await
 }
 
-/// The answer of `response`, a request to `bed`'s router, whatever its status.
 #[expect(clippy::unwrap_used, reason = "test helper: failures should panic")]
 async fn answered(
     bed: &Bed,

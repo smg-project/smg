@@ -1,0 +1,19 @@
+# The canary next decides the requests of acme and globex. The tenant
+# initech is declared too, but the canary does not list it. A tenant the
+# header names has the id `header:<value>`.
+apiVersion: smg.policy/v1
+tenants:
+  "header:acme": {}
+  "header:globex": {}
+  "header:initech": {}
+profiles:
+  stable:
+    pick: passthrough
+  next:
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    profile: stable
+    canary:
+      profile: next
+      tenants: ["header:acme", "header:globex"]

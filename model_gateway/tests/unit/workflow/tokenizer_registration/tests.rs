@@ -605,6 +605,40 @@ async fn a_load_from_a_workers_bundle_parses_off_the_runtime_thread() {
     assert_eq!(lines.load(Ordering::SeqCst), 0);
 }
 
+/// The architecture decides what a load renders with: a DeepSeek V4.1
+/// checkpoint that ships a chat template renders with its encoder, not
+/// through the template.
+#[tokio::test]
+async fn a_deepseek_v41_checkpoint_with_a_chat_template_loads_with_its_encoder() {
+    let dir = test_support::tokenizer_dir();
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"architectures": ["DeepseekV41ForCausalLM"], "model_type": "deepseek_v41"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("chat_template.jinja"),
+        "{%- for m in messages -%}[{{ m.role }}]{{ m.content }}{%- endfor -%}",
+    )
+    .unwrap();
+    let tokenizer = load_from_source(dir.path().to_str().unwrap(), None, None)
+        .await
+        .unwrap();
+    let rendered = tokenizer
+        .apply_chat_template(
+            &[serde_json::json!({"role": "user", "content": "q"})],
+            llm_tokenizer::chat_template::ChatTemplateParams {
+                add_generation_prompt: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(
+        rendered.contains("Reasoning Effort: 75"),
+        "the V4.1 encoder renders the prompt: {rendered}"
+    );
+}
+
 /// A load that panics on the pool unwinds the step's task, as it did when
 /// it ran there: it is not turned into a failed load the step retries.
 #[tokio::test]

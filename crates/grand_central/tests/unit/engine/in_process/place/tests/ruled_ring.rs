@@ -1,52 +1,14 @@
-//! The cases of a hash ring with a bounded-load rule under a route's rule:
-//! which workers its bound counts, and which the rule is asked of.
+//! For single requests, match the gateway's bounded ring. The route rule limits both
+//! key ownership and the workers in the mean, which includes the incoming request.
+//! For these loads the preset's bound is the mean plus ten requests.
 
 use super::*;
 
-/// One state of
-/// [`a_bounded_ring_reads_its_bound_over_the_workers_a_routes_rule_takes`]:
-/// the requests its three workers hold, in the ring's order from the
-/// request's place, the one of them the route's rule refuses, and the one
-/// the request goes to.
+/// Requests in flight, excluded worker and expected pick, all in ring order
+/// starting at the key's original owner.
 type Ruled = ([usize; 3], Option<usize>, usize);
 
-/// Under a bounded-load rule a request that states a route's rule is
-/// placed as the gateway's own policy places it. That policy is handed
-/// the workers the rule takes and no other
-/// (`model_gateway/src/routers/common/placement.rs`, lines 1691 to 1696 at
-/// fe495ce55). So its mean, its bound and its place's owner are those
-/// workers' (`model_gateway/src/policies/prefix_hash.rs`, lines 262 to 273
-/// and 289 to 301). Three workers stand on the lent ring, and the rule
-/// refuses one of them. Under the preset's rule a worker is past the
-/// bound where it holds more requests than the mean and ten more, the
-/// request counted in the mean.
-///
-/// In the first state the rule refuses the place's owner, which is idle.
-/// The next worker on the ring holds 30 requests and the third none. The
-/// bound over the rule's two is 25.5: the next worker is passed over, and
-/// the third takes the request. Over all three the bound is 20.3, and the
-/// idle owner keeps the key with the next worker behind it.
-///
-/// In the second the rule refuses the third worker, which holds 60
-/// requests. The owner holds 24 and the next worker none. The bound over
-/// the rule's two is 22.5: the owner is passed over, and the next worker
-/// takes the request. Over all three the bound is 38.3.
-///
-/// In the third the rule refuses the third worker, which is idle. The
-/// owner holds 40 requests and the next worker 38. The bound over the
-/// rule's two is 49.5, and the owner takes the request. Over all three
-/// the bound is 36.3.
-///
-/// The last is the first with no rule: the request goes to the owner.
-///
-/// Each state that states a rule is asked a second time, over a list of
-/// the rule's two workers with no rule stated. The request goes to the
-/// same worker there: what a state expects is the ring's own answer over
-/// that list.
-///
-/// Each state is asked under six keys, whose places start the walk at
-/// more than one worker. A failure names each ask that parts, with the
-/// worker its request went to.
+/// Excluding the idle owner leaves the next worker over the bound. The third gets the key.
 #[test]
 fn a_bounded_ring_reads_its_bound_over_the_workers_a_routes_rule_takes() {
     const STATES: [Ruled; 4] = [
@@ -57,16 +19,13 @@ fn a_bounded_ring_reads_its_bound_over_the_workers_a_routes_rule_takes() {
     ];
     let engine = hosted(preset("prefix_hash"));
     let order = [2, 0, 1];
-    // Where a request of `key` goes in a state, as the steps of the ring's
-    // walk from the request's place to its worker, and the place's owner
-    // by its place in the list. `alone` lists the rule's workers and states
-    // no rule. Each ask is made over workers of its own.
+    // Return the pick's distance around the ring and the original owner's list index.
+    // `alone` applies the route rule to the list before placement, as the gateway does.
     let asked = |key: &str, (held, refused, _): Ruled, alone: bool| {
         let list = pool(3);
         let ring = Lent(order.iter().map(|&at| list[at].url().to_owned()).collect());
         let place = ring.head_position(Head::Text(key));
         let from = (place.expect("a lender of heads") % 3) as usize;
-        // The worker the ring's walk reaches `steps` behind the place.
         let along = |steps: usize| order[(from + steps) % 3];
         for (steps, requests) in held.into_iter().enumerate() {
             (0..requests).for_each(|_| list[along(steps)].increment_load());
@@ -116,10 +75,7 @@ fn a_bounded_ring_reads_its_bound_over_the_workers_a_routes_rule_takes() {
     assert!(owners.len() > 1, "every place has one owner");
 }
 
-/// Under a ring with a bounded-load rule a single request's rule is asked
-/// of every worker of its list ahead of the decision, in the list's order,
-/// and of the decision's pick behind that. The ring with no such rule
-/// holds no request: the rule is asked of its pick alone.
+/// The bounded ring checks the list in order, then its pick. The plain ring checks just its pick.
 #[test]
 fn a_bounded_ring_asks_a_routes_rule_of_its_whole_list_ahead() {
     let list = pool(4);
@@ -147,9 +103,6 @@ fn a_bounded_ring_asks_a_routes_rule_of_its_whole_list_ahead() {
     assert_eq!(*asked.borrow(), [placed], "the pick alone");
 }
 
-/// Under a ring with a bounded-load rule a rule that takes no worker sheds
-/// the request under its name with no decision made: it is asked of each
-/// worker of the list once, and of no pick.
 #[test]
 fn a_bounded_rings_rule_that_takes_no_worker_sheds_ahead_of_a_decision() {
     let list = pool(4);

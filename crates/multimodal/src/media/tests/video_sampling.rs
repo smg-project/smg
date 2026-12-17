@@ -45,10 +45,8 @@ fn interval_sampling_takes_one_frame_per_interval_and_keeps_the_last() {
     );
 }
 
-/// The walk's picks are its loader's whatever their number: a clip shorter
-/// than four intervals gives the frames the loader takes (no four-frame
-/// floor), a clip of more than 768 intervals every one of them (no thinning).
-/// The picks are the family's video loader's own on these clips.
+/// The picks are the family's video loader's whatever their number: no four-frame floor below four
+/// intervals, no thinning of a clip of more than 768 intervals.
 #[test]
 fn interval_sampling_takes_the_loaders_count_below_the_floor_and_above_the_cap() {
     // Half a second, one second and two seconds at 30 fps: the first frame,
@@ -134,13 +132,10 @@ fn budgeted_up_to_then_rate_admits_both_lists_before_sampling() {
     assert_eq!(sampled_frame_indices(90, 30.0, cfg), expected);
 }
 
-/// A rate binary32 cannot hold (0.3, 0.7, 0.9 or 3.3 frames a second, from
-/// a request or a checkpoint's video processor config) reaches the pick
-/// arithmetic as the double the model's reference processor computes
-/// with. The expected picks are the reference formulas evaluated in
-/// double precision; every case picks differently once the rate is
-/// narrowed to binary32 and widened back (20 frames at 3 fps sampled at
-/// 0.3: `[0, 10]` instead of the reference's `[0, 11]`).
+/// Rates binary32 cannot hold (0.3, 0.7, 0.9, 3.3 a second, from a request or a checkpoint's
+/// config) are computed as doubles, as the reference does. Every case picks differently once the
+/// rate is narrowed to binary32 and widened back (20 frames at 3 fps sampled at 0.3: `[0, 10]`,
+/// not `[0, 11]`).
 #[test]
 fn a_rate_binary32_cannot_hold_picks_the_references_frames() {
     let loader_then_rate = |max_frames| FrameSampling::UpToThenRate {
@@ -231,11 +226,9 @@ fn a_rate_binary32_cannot_hold_picks_the_references_frames() {
     }
 }
 
-/// A clip the loader keeps whole is resampled by the GLM-5-Next reference
-/// processor's `sample_frames`; the expected picks are transformers' own
-/// for each clip (`total_frames`, `fps`, sampling rate). A longer clip
-/// keeps the loader's picks, and a clip shorter than one sampling
-/// interval, which the reference refuses, keeps the loader's frames.
+/// A clip the loader keeps whole is resampled as the GLM-5-Next reference's `sample_frames` does
+/// (picks are transformers' own); a longer clip, or one shorter than an interval, keeps the
+/// loader's.
 #[test]
 fn up_to_then_rate_resamples_a_clip_the_loader_kept_whole() {
     let cases: &[(usize, f64, f64, &[usize])] = &[
@@ -323,10 +316,8 @@ fn rate_walk_cfg(sample_fps: f64, max_frames: usize) -> VideoFetchConfig {
     }
 }
 
-/// The GLM-5 family's own loader rule: the expected picks are the engine's
-/// own sampler's for each clip (`total_frames`, `fps`, rate, cap), each
-/// distinct pick once as its read hands them on. The first three are the
-/// clips measured against the engine's own server.
+/// The GLM-5 family's loader rule: the expected picks are the engine's own sampler's, each distinct
+/// pick once as its read hands them on. The first three clips were measured against its server.
 #[test]
 fn rate_walk_picks_what_the_familys_loader_picks() {
     let cases: &[(usize, f64, f64, usize, &[usize])] = &[
@@ -421,10 +412,9 @@ fn rate_walk_picks_what_the_familys_loader_picks() {
     assert!(!FrameSampling::Interval.follows_the_loader());
 }
 
-/// Under the stepped-groups rule a container that states a rate but no
-/// frame count is told to state its count, not to lengthen the clip; a
-/// counted clip too short for one temporal group keeps the group sentence,
-/// and a clip the rule samples passes.
+/// Stepped-groups rule: a clip with a rate and no frame count is told to state its count, not to
+/// lengthen the clip; a counted clip under one temporal group keeps the group sentence; a sampled
+/// clip passes.
 #[test]
 fn a_rate_without_a_frame_count_names_the_missing_count() {
     let probed = |fps, frames| VideoMetadata {
@@ -508,11 +498,9 @@ fn managed_rounded_spread_reserves_pick_records_with_or_without_a_rate() {
     }
 }
 
-/// Under the rounded even spread a container that states a rate and a
-/// stream count but no claim its loader would read (a format duration under
-/// one frame) is refused before any decode, as the engine's loader, holding
-/// a count of zero, hands its processor no frame rather than the stream's
-/// count; the default loader's rule reads its first frame alone there, a
+/// Rounded even spread: a clip with a rate and stream count but no claim its loader would read (a
+/// format duration under one frame) is refused before decode, as the engine's loader, holding a
+/// count of zero, hands its processor no frame (the default loader reads the first frame alone); a
 /// claimed clip passes, and the processor-side spread is never refused.
 #[test]
 fn a_container_claiming_no_frames_is_refused_under_the_rounded_spread_as_its_loader_reads_nothing()
@@ -555,9 +543,8 @@ fn a_container_claiming_no_frames_is_refused_under_the_rounded_spread_as_its_loa
     assert_eq!(refused_by_the_familys_rule(probed(Some(90)), rounded), None);
 }
 
-/// A clip the family's rule picks nothing of is refused before any
-/// decode, with the clip's numbers in the reason; a clip it samples, a
-/// clip whose rate the probe did not state, and any other rule pass.
+/// A clip the family's rule picks nothing of is refused before decode, with the clip's numbers in
+/// the reason; a sampled clip, a clip whose rate the probe did not state, and any other rule pass.
 #[test]
 fn a_clip_the_rate_walk_picks_nothing_of_is_refused_before_the_decode() {
     let probed = |fps, frames| VideoMetadata {
@@ -604,17 +591,15 @@ fn up_to_cfg(max_frames: usize) -> VideoFetchConfig {
     }
 }
 
-/// A rate stated for the engine's loader bounds the budget sampler: the
-/// loader takes the smaller of its count and `floor(duration x rate)`, one
-/// frame at least, and spreads them as it spreads the budget.
+/// A rate stated for the engine's loader bounds the budget sampler: the loader takes the smaller of
+/// its count and `floor(duration x rate)`, one frame at least, spread as it spreads the budget.
 #[test]
 fn a_stated_loader_rate_bounds_the_budget_sampler() {
     let cfg = VideoFetchConfig {
         loader_fps: Some(1.0),
         ..up_to_cfg(32)
     };
-    // 300 frames at 30 a second are 10 seconds: 10 frames, not the 32 of the
-    // budget.
+    // 300 frames at 30 a second are 10 seconds: 10 frames, not the 32 of the budget.
     let ten = vec![0, 33, 66, 99, 132, 166, 199, 232, 265, 299];
     assert_eq!(sampled_frame_indices(300, 30.0, cfg), ten);
     assert_eq!(loader_frames(300, 300, 30.0, cfg), (300, ten));
@@ -626,9 +611,8 @@ fn a_stated_loader_rate_bounds_the_budget_sampler() {
     assert_eq!(sampled_frame_indices(300, 30.0, up_to_cfg(32)).len(), 32);
 }
 
-/// The loader reads a clip whose own rate is unknown as zero seconds long:
-/// under a stated rate it takes one frame, the first; with no rate stated
-/// the budget stands.
+/// The loader reads a clip of unknown rate as zero seconds long: under a stated rate it takes the
+/// first frame; with no rate stated the budget stands.
 #[test]
 fn a_stated_loader_rate_leaves_a_clip_of_unknown_rate_its_first_frame() {
     let stated = VideoFetchConfig {
@@ -680,12 +664,10 @@ fn budgeted_probe_charges_loader_picks_at_an_unknown_rate() {
     }
 }
 
-/// A probe that states no frame rate: the budget rule reads the clip as the
-/// engine's loader does, zero seconds long, so a stated loader rate leaves
-/// its first frame alone and the bare budget spreads as over a clip that
-/// states a rate; every other rule but the rounded even spread builds no
-/// selection of it, the other loader rules included, and the clip takes the
-/// generic filter as before.
+/// A probe that states no frame rate: the budget rule reads the clip as zero seconds long, as the
+/// engine's loader does, so a stated loader rate leaves its first frame alone and the bare budget
+/// spreads as for a clip with a rate. Every other rule but the rounded even spread, the other
+/// loader rules included, builds no selection of it, and the clip takes the generic filter.
 #[test]
 fn a_probe_that_states_no_rate_is_sampled_by_the_budget_rule_alone() {
     let no_rate = metadata(None, Some(300));
@@ -735,11 +717,10 @@ fn a_probe_that_states_no_rate_is_sampled_by_the_budget_rule_alone() {
     }
 }
 
-/// A probe that states a frame count and no rate under the rounded even
-/// spread: the family's loader reads such a clip at 24 frames a second, so
-/// the selection is the one of a clip that states 24, picks and rate of the
-/// prompt's times alike; a probe that states neither builds no selection and
-/// the clip takes the generic filter as before.
+/// A probe that states a frame count and no rate under the rounded even spread: the family's loader
+/// reads such a clip at 24 frames a second, so the selection is that of a clip stating 24, picks
+/// and prompt rate alike; a probe that states neither builds no selection and the clip takes the
+/// generic filter.
 #[test]
 fn a_counted_clip_of_unknown_rate_is_spread_at_24_frames_a_second() {
     let cfg = VideoFetchConfig {
@@ -777,11 +758,9 @@ fn a_loader_rate_of_zero_or_below_states_none() {
     }
 }
 
-/// The loader holds a stated rate to no range: one outside the range a part's
-/// own rate is held to counts frames all the same, `floor(duration x rate)`
-/// under the budget. A clip of 60 seconds and 1,800 frames at a rate of 0.1
-/// gives 6 frames, and one of 2 seconds and 60 frames at a rate of 10 gives
-/// 20, each spread as the budget rule spreads that count.
+/// The loader holds a stated rate to no range: one outside the range a part's own rate is held to
+/// still counts `floor(duration x rate)` frames under the budget, spread as the budget rule spreads
+/// that count.
 #[test]
 fn a_loader_rate_outside_a_parts_range_counts_frames_all_the_same() {
     for (total, rate, count) in [(1800, 0.1, 6), (60, 10.0, 20)] {
@@ -789,7 +768,7 @@ fn a_loader_rate_outside_a_parts_range_counts_frames_all_the_same() {
             loader_fps: Some(rate),
             ..up_to_cfg(32)
         };
-        // No loader rate: the budget alone, the 32 frames such a request got before.
+        // No loader rate: the budget alone, 32 frames.
         let bare = sampled_frame_indices(total, 30.0, up_to_cfg(32));
         assert_eq!(bare.len(), 32, "{rate}");
         let picks = sampled_frame_indices(total, 30.0, cfg);
@@ -869,10 +848,9 @@ fn up_to_sampling_takes_every_frame_or_spreads_the_budget() {
     assert_eq!(sampled_frame_indices(0, 30.0, up_to_cfg(32)), vec![0]);
 }
 
-/// A budget under the clip's length is spread with numpy's two roundings
-/// (`i x step`, then truncation), not the exact quotient: at 31 frames and
-/// 23 picks, `11 x (30 / 22)` falls just short of 15 in float64, so the
-/// loader's position 11 is frame 14.
+/// A budget under the clip's length is spread with numpy's two roundings (`i x step`, then
+/// truncation), not the exact quotient: at 31 frames and 23 picks `11 x (30 / 22)` falls just short
+/// of 15 in float64, so position 11 is frame 14.
 #[test]
 fn a_short_budget_is_spread_with_numpys_roundings() {
     let picks = vec![
@@ -893,10 +871,9 @@ fn a_short_budget_is_spread_with_numpys_roundings() {
     );
 }
 
-/// Past the list cutoff those picks are described, not listed: 403 frames
-/// under a budget of 201 are `i x (402 / 200)` truncated (position 100 is
-/// frame 200, not 201), and the last step falls just short of frame 402,
-/// which numpy takes all the same.
+/// Past the list cutoff, 403 frames under a budget of 201: position 100 is frame 200, not 201
+/// (`i x (402 / 200)` truncated), and the last step falls just short of frame 402, which numpy
+/// takes all the same.
 #[test]
 fn a_budget_past_the_list_cutoff_is_described_with_numpys_roundings() {
     let selection = FrameSelection::from_metadata(metadata(Some(30.0), Some(403)), up_to_cfg(201))
@@ -923,10 +900,9 @@ fn a_budget_past_the_list_cutoff_is_described_with_numpys_roundings() {
     assert_eq!(picked, listed);
 }
 
-/// Every budget past the list cutoff is described, also where the stride is
-/// under 2: there a pick truncation moved one frame down sits more than half
-/// a step below its own, so the truncated spread finds its step by `ceil`
-/// (295 frames under a budget of 162, 337 under 185).
+/// Every budget past the list cutoff is described, also where the stride is under 2: there a pick
+/// truncation moved one frame down sits more than half a step below its own, so the step is found
+/// by `ceil` (295 frames under a budget of 162, 337 under 185).
 #[test]
 fn every_budget_past_the_list_cutoff_is_described() {
     for total in 102..=340 {
@@ -972,10 +948,8 @@ fn the_loader_sizes_a_clip_by_what_it_can_see() {
     assert_eq!(loader_frame_indices(60, 0, 32), Vec::<usize>::new());
 }
 
-/// The connector's bounds, however tight or wide, leave the walk's picks
-/// alone: a budget of 10 frames does not thin a 100 s clip, the 768 default
-/// does not thin a 30 minute one, and the four-frame minimum does not pad a
-/// two-frame clip; an empty clip has no picks.
+/// A budget of 10 frames does not thin a 100 s clip, the 768 default does not thin a 30 minute one,
+/// and the four-frame minimum does not pad a two-frame clip; an empty clip has no picks.
 #[test]
 fn interval_sampling_ignores_the_frame_budget_and_the_minimum() {
     let tight = VideoFetchConfig {
@@ -1232,10 +1206,9 @@ fn up_to_selection_follows_the_container_claim_and_the_stream_length() {
     let even = FrameSelection::from_metadata(metadata(Some(30.0), Some(60)), self::cfg())
         .expect("frame rate and count");
     assert_eq!(even.sized_to_visible(40, self::cfg()), Resized::Unchanged);
-    // The rounded even spread follows its loader like the budgeted rules: the
-    // container's claim cut to the stream where that runs two or more frames
-    // shorter, a claim one frame too long kept with the pick past the end
-    // left out, and a decode that shows the stream shorter resized the
+    // The rounded even spread follows its loader like the budgeted rules: the container's claim cut
+    // to the stream where that runs two or more frames shorter, a claim one frame too long kept
+    // with the pick past the end left out, and a decode that shows the stream shorter resized the
     // loader's way.
     let rounded = VideoFetchConfig {
         sampling: FrameSampling::EvenRounded,
@@ -1334,15 +1307,13 @@ fn a_long_selection_is_described_rather_than_listed() {
     }
 }
 
-/// A long interval selection is described, not listed, while its stride is
-/// stable: its picks are a fixed stride from the first frame plus the clip's
-/// last frame, so the filter is the spread of its own frames plus one
-/// trailing term, a string of constant size (what [`PICK_RECORD_BYTES`]
-/// counts on for these clips). A stride that sits by a whole number (a
-/// request rate of 1.999600079984003 at 30 fps, a container rate of
-/// 30.003000300030003 at 1 fps) flips between two values and is listed
-/// instead; that path is priced in the same constant and bounded by the
-/// argument length, a known limit.
+/// A long interval selection is described, not listed, while its stride is stable: its picks are a
+/// fixed stride from the first frame plus the clip's last frame, so the filter is the spread of its
+/// own frames plus one trailing term, a string of constant size (what [`PICK_RECORD_BYTES`] counts
+/// on for these clips). A stride that sits by a whole number (a request rate of 1.999600079984003
+/// at 30 fps, a container rate of 30.003000300030003 at 1 fps) flips between two values and is
+/// listed instead; that path is priced in the same constant and bounded by the argument length, a
+/// known limit.
 #[test]
 fn a_long_interval_selection_is_described_in_constant_size_at_a_stable_stride() {
     let interval = VideoFetchConfig {
@@ -1369,11 +1340,9 @@ fn a_long_interval_selection_is_described_in_constant_size_at_a_stable_stride() 
     }
 }
 
-/// The selection run through ffmpeg itself, where it is installed: a
-/// synthetic clip longer than the list cutoff, the filter as the crate
-/// builds it in both of its shapes (the described spread and the explicit
-/// list), the frames ffmpeg hands back read as the source indices they
-/// carry, so the frames picked are the Rust selection's.
+/// The selection run through ffmpeg, where installed: a synthetic clip longer than the list cutoff,
+/// the filter in both shapes (described spread, explicit list), the frames read as the source
+/// indices they carry, so the frames picked are the Rust selection's.
 #[tokio::test]
 async fn the_selection_picks_the_same_frames_through_ffmpeg() {
     use std::process::{Command as Sync, Stdio};
@@ -1384,9 +1353,8 @@ async fn the_selection_picks_the_same_frames_through_ffmpeg() {
     let total = 900usize;
     let fps = 30.0;
     let path = dir.path().join("clip.mkv");
-    // Frame i carries i in its pixels: sixteen 4x4 blocks, white where
-    // the bit is set, black elsewhere, kept exact by a lossless codec
-    // every ffmpeg build carries, so a decoded frame names its own index.
+    // Frame i carries i in its pixels (sixteen 4x4 blocks, white where the bit is set), kept exact
+    // by a lossless codec every ffmpeg build carries, so a decoded frame names its own index.
     let side = 16usize;
     let mut raw = Vec::with_capacity(total * side * side * 3);
     for index in 0..total {
@@ -1470,9 +1438,9 @@ async fn the_selection_picks_the_same_frames_through_ffmpeg() {
         (0..total).collect::<Vec<_>>(),
         "the clip's frames decode to their own indices, in order"
     );
-    // The loader's spread, an exact rate spread, and a rate whose picks
-    // end on the clip's last frame (the spread plus one explicit term):
-    // all three are the described form, and all three go through ffmpeg.
+    // The loader's spread, an exact rate spread, and a rate whose picks end on the clip's last
+    // frame (the spread plus one explicit term): all three are described, and all go through
+    // ffmpeg.
     for (label, config, extra_terms) in [
         ("loader spread", up_to_cfg(300), 0),
         (
@@ -1578,9 +1546,8 @@ pub(super) fn mp4_payload(bytes: &[u8], kinds: &[[u8; 4]]) -> (usize, usize) {
     (start, end)
 }
 
-/// Writes `width` into the first track's first sample entry, the muxer's
-/// stated size the container reader reports: a clip whose stated size is
-/// not the decoder's.
+/// Writes `width` into the first track's first sample entry, the muxer's stated size the container
+/// reader reports, so the clip's stated size is not the decoder's.
 fn narrow_first_sample_entry(path: &Path, width: u16) {
     use std::fs as std_fs;
     let mut bytes = std_fs::read(path).expect("clip bytes");
@@ -1596,10 +1563,9 @@ fn narrow_first_sample_entry(path: &Path, width: u16) {
     std_fs::write(path, bytes).expect("clip rewritten");
 }
 
-/// Writes a 90-degree display rotation into the first track's header
-/// matrix, the way a phone stores a portrait recording: the rotation lives
-/// in the container, the coded size stays what it was. Written by hand
-/// because not every ffmpeg build turns a `rotate` tag into the matrix.
+/// Writes a 90-degree display rotation into the first track's header matrix, as a phone stores a
+/// portrait recording: the coded size stays. Written by hand because not every ffmpeg build turns a
+/// `rotate` tag into the matrix.
 fn rotate_first_track(path: &Path) {
     use std::fs as std_fs;
     let mut bytes = std_fs::read(path).expect("clip bytes");
@@ -1649,11 +1615,9 @@ fn small_clip(dir: &Path, name: &str) -> Option<PathBuf> {
     Some(path)
 }
 
-/// A clip stored with a 90-degree display rotation (the portrait phone
-/// shape) through both runners, where the tools are installed: the headed
-/// decode autorotates and hands back the transposed size, which the size
-/// check accepts on the first decode; the raw runner, without
-/// autorotation, frames the coded size.
+/// A clip stored with a 90-degree display rotation through both runners, where the tools are
+/// installed: the headed decode autorotates and returns the transposed size, which the size check
+/// accepts on the first decode; the raw runner, without autorotation, frames the coded size.
 #[tokio::test]
 async fn a_rotated_clip_decodes_through_both_runners() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -1682,10 +1646,9 @@ async fn a_rotated_clip_decodes_through_both_runners() {
     assert_eq!((raw.frames[0].width, raw.frames[0].height), (64, 48));
 }
 
-/// A clip whose sample entry states half its width: the container path
-/// reports that size, the headed decode fails on the frames' real size,
-/// the probe is read, and the second headed decode returns the frames at
-/// the probe's size.
+/// A clip whose sample entry states half its width: the container path reports that size, the
+/// headed decode fails on the frames' real size, the probe is read, and the second headed decode
+/// returns the frames at the probe's size.
 #[tokio::test]
 async fn a_container_size_the_decoder_disagrees_with_is_re_read_from_the_probe() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -1935,10 +1898,9 @@ fn a_nearest_frame_tie_is_described_to_even() {
     );
 }
 
-/// Every nearest-frame spread over the term limit is described, ties
-/// included: a sweep over the clip lengths from 51 s to 400 s at the
-/// common frame rates (every length at 24 fps, every 13th at the others),
-/// where the half-away-from-zero form left about one clip in five listed.
+/// Every nearest-frame spread over the term limit is described, ties included: a sweep over clip
+/// lengths from 51 s to 400 s at the common frame rates (every length at 24 fps, every 13th at the
+/// others).
 #[test]
 fn every_nearest_frame_spread_over_the_term_limit_is_described() {
     let rounded = VideoFetchConfig {
@@ -1996,9 +1958,8 @@ fn every_nearest_frame_spread_over_the_term_limit_is_described() {
     assert!(checked_cut > 8_000, "{checked_cut} cut selections checked");
 }
 
-/// A selection with no even spread in it (gaps alternating 4 and 2) keeps
-/// the explicit list; one that is its own even spread plus a trailing
-/// frame, which the picker's whole-stream spread misses, is described by
+/// A selection with no even spread in it (gaps alternating 4 and 2) keeps the explicit list; one
+/// that is its own even spread plus a trailing frame the whole-stream spread misses is described by
 /// that spread, bounded to its last frame, plus the frame.
 #[test]
 fn a_selection_the_formula_misses_keeps_the_explicit_list() {
@@ -2044,12 +2005,10 @@ fn a_frame_count_the_container_made_up_still_builds_a_filter() {
     );
 }
 
-/// An interval walk no spread describes (two picks a second less a hair, at
-/// 30 fps: strides of 15 and 16) is stated as the walk itself, in constant
-/// size whatever the clip's length, the first frame named outright (not
-/// through the start value of `prev_selected_n`, which differs between
-/// ffmpeg builds) and the clip's last frame named when the walk kept it; a
-/// walk a spread describes keeps the spread.
+/// An interval walk no spread describes (two picks a second less a hair, at 30 fps: strides of 15
+/// and 16) is stated as the walk itself, of constant size: the first frame named outright (not
+/// through the start value of `prev_selected_n`, which differs between ffmpeg builds), the clip's
+/// last frame named when the walk kept it; a walk a spread describes keeps the spread.
 #[test]
 fn an_interval_walk_no_spread_describes_is_stated_as_the_walk() {
     let rate = 1.999_600_079_984_003;
@@ -2081,7 +2040,7 @@ fn an_interval_walk_no_spread_describes_is_stated_as_the_walk() {
         .select_filter()
         .expect("described")
         .starts_with(r"select='eq(n\,floor("));
-    // Under the term cutoff the picks are listed as before.
+    // Under the term cutoff the picks are listed.
     let few = FrameSelection::from_metadata(metadata(Some(30.0), Some(900)), interval_cfg(rate))
         .expect("frame rate and count are known");
     assert!(few.unique_count() <= FFMPEG_MAX_SELECT_TERMS);
@@ -2095,11 +2054,10 @@ fn an_interval_walk_no_spread_describes_is_stated_as_the_walk() {
     assert!(unmarked.interval_walk_filter().is_none());
 }
 
-/// A list longer than the decoder can be given is refused before it is
-/// built, with its own error naming the picks, the list's length and the
-/// bound; a list under the bound is built, past 64 KiB as under it. No rule
-/// builds such a list today (the interval walk is stated as itself), so the
-/// selection is built by hand from the walk's picks.
+/// A list longer than the decoder can be given is refused before it is built, with its own error
+/// naming the picks, the list's length and the bound; a list under the bound is built, past 64 KiB
+/// as under it. No rule builds such a list, so the selection is built by hand from the walk's
+/// picks.
 #[test]
 fn a_listed_selection_longer_than_the_decoder_can_be_given_is_refused() {
     let rate = 1.999_600_079_984_003;
@@ -2168,11 +2126,10 @@ fn expanding_selected_frames_repeats_them_to_match_the_indices() {
     assert!(selection.expand(vec!['a', 'b', 'c']).is_err());
 }
 
-/// A stated release of 5.1 or later takes the current flag, and so does a
-/// build that states no release: a git snapshot (the static downloads), a
-/// dated build, an empty banner, unless its `libavcodec` line is older than
-/// release 5.1's (59.37). A stated release before 5.1 takes the flag those
-/// builds know, and so does a snapshot with that older library line.
+/// A stated release of 5.1 or later takes the current flag, and so does a build that states none
+/// (git snapshot, dated build, empty banner) unless its `libavcodec` line is older than release
+/// 5.1's (59.37). An older stated release, or a snapshot with that older library line, takes the
+/// flag those builds know.
 #[test]
 fn passthrough_flag_follows_the_ffmpeg_version() {
     // A static snapshot build's `-version` output: banner and library lines.
@@ -2313,22 +2270,19 @@ fn ffprobe_without_a_frame_rate_reports_nothing() {
     assert_eq!(info.total_frames, None);
 }
 
-/// A probe that states no size keeps the clip's frames and duration, so
-/// the clip gets its selection, and goes straight to the headed PNG
-/// runner: the selection's frames come back, each at its own size, and
-/// the decode ends at the last pick rather than resampling every source
-/// frame. Skipped when ffmpeg or ffprobe is not on PATH.
+/// A probe that states no size keeps the clip's frames and duration, so the clip gets its selection
+/// and goes straight to the headed PNG runner: the selection's frames come back, each at its own
+/// size, and the decode ends at the last pick rather than resampling every source frame. Skipped
+/// when ffmpeg or ffprobe is not on PATH.
 #[tokio::test]
 async fn a_probe_that_states_no_size_goes_straight_to_the_png_runner() {
     unsized_clip_decodes(24, 4).await;
 }
 
-/// The same clip behind a probe that states no size and twice the frames
-/// the stream holds (an estimate, as such probes' durations are): the
-/// PNG runner comes back short of the selection, and the recovery a
-/// sized clip gets runs for this one too: the decoded count is probed,
-/// the selection sized to it, and the frames come back. Skipped when
-/// ffmpeg or ffprobe is not on PATH.
+/// The same clip behind a probe that states no size and twice the frames the stream holds (an
+/// estimate, as such probes' durations are): the PNG runner comes back short, and the recovery a
+/// sized clip gets runs too: the decoded count is probed, the selection sized to it, and the frames
+/// come back. Skipped when ffmpeg or ffprobe is not on PATH.
 #[tokio::test]
 async fn a_probe_that_states_no_size_and_too_many_frames_recovers_as_a_sized_clip_does() {
     unsized_clip_decodes(48, 4).await;
@@ -2379,14 +2333,11 @@ async fn unsized_clip_decodes(probed_frames: usize, expected: usize) {
     assert_eq!((frames[0].width(), frames[0].height()), (64, 48));
 }
 
-/// A clip that states a frame count and no rate, under the rounded even
-/// spread, whose selection a budget refuses: the probe states the small
-/// clip's size and length and `claimed` frames. With a stated rate of 24 the
-/// budget `refused` tells ends the decode before a decoder starts, which
-/// needs no tools and no clip. With no rate the same picks are an
-/// assumption: the driver then decodes the clip without a selection and
-/// answers with those frames, four of them at this length. That decode is
-/// skipped where the tools are not installed.
+/// A clip that states a frame count and no rate, under the rounded even spread, whose selection a
+/// budget refuses: the probe states the small clip's size, length and `claimed` frames. With a
+/// stated rate of 24 the budget `refused` tells ends the decode before a decoder starts. With no
+/// rate the same picks are an assumption: the driver decodes the clip without a selection and
+/// answers with those frames, four at this length (skipped where the tools are not installed).
 async fn a_refused_selection_of_an_assumed_rate_is_decoded_without_one(
     claimed: usize,
     cfg: VideoFetchConfig,
@@ -2523,11 +2474,9 @@ async fn an_absent_clip_decoded_within_a_budget(
     (decoded, passes)
 }
 
-/// A clip that states a frame count and no rate, whose selection fails for no
-/// budget and whose decode without a selection a budget then refuses: that
-/// decode ran once, and its refusal ends the clip. The clip is not there, so
-/// the selection fails with or without the tools; the pass without a
-/// selection answers by the switch.
+/// A clip that states a frame count and no rate, whose selection fails for no budget and whose
+/// decode without a selection a budget then refuses: that decode ran once, and its refusal ends the
+/// clip. The clip is not there, so the selection fails with or without the tools.
 #[tokio::test]
 async fn a_budget_that_refuses_the_decode_without_a_selection_ends_the_clip_after_one_pass() {
     let (decoded, passes) =
@@ -2548,11 +2497,10 @@ async fn a_budget_that_refuses_the_decode_without_a_selection_ends_the_clip_afte
     assert_eq!(passes, 1, "the passes without a selection");
 }
 
-/// A clip that states a frame count and no rate, whose selection the work cap
-/// refuses before a decoder starts: the decode without a selection then runs
-/// once, and what it answers ends the clip. The clip is not there, so no tool
-/// is needed; the pass without a selection answers by the switch, and the
-/// refusal read is that pass's, not the cap's.
+/// A clip that states a frame count and no rate, whose selection the work cap refuses before a
+/// decoder starts: the decode without a selection then runs once, and what it answers ends the
+/// clip. The clip is not there, so no tool is needed; the refusal read is that pass's, not the
+/// cap's.
 #[tokio::test]
 async fn a_work_cap_refusal_at_an_assumed_rate_runs_one_pass_without_a_selection() {
     // A quarter more frames of 64x48 than the cap holds, as in the case of
@@ -2596,11 +2544,9 @@ fn the_budget_rule_assumes_no_rate_for_a_clip_that_states_none() {
     );
 }
 
-/// A clip that states a frame count and no rate, whose selection a byte
-/// budget refuses: a refusal by memory ends the decode by rule, at an assumed
-/// rate too, so no pass without a selection runs and the refusal read is the
-/// budget's. The clip is not there, so no tool is needed; a pass without a
-/// selection would answer by the switch and be counted.
+/// A clip that states a frame count and no rate, whose selection a byte budget refuses: a refusal
+/// by memory ends the decode by rule, at an assumed rate too, so no pass without a selection runs
+/// and the refusal read is the budget's. The clip is not there, so no tool is needed.
 #[tokio::test]
 async fn a_memory_refusal_at_an_assumed_rate_runs_no_pass_without_a_selection() {
     // Room for the pick records of the selection and for no frame.

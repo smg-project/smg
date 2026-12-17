@@ -1,6 +1,6 @@
-//! A rotation behind a whole pass over the records a decision wrote whole:
-//! the set it turns, the key the set is turned by, and which picker is
-//! asked for a turn of it.
+//! After a whole pass, the built-in rotation uses the rows the pass kept. The list key
+//! supplied by `decide` must match the key computed over the same rows after `PoolRecords::write`
+//! so both entry points advance one rotation.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -19,7 +19,6 @@ use crate::{
     },
 };
 
-/// Every target of a decision, by position and id; none for a shed.
 fn targets(decision: &Decision) -> Vec<(u32, WorkerId)> {
     decision.pick().map_or_else(Vec::new, |pick| {
         pick.targets
@@ -29,9 +28,7 @@ fn targets(decision: &Decision) -> Vec<(u32, WorkerId)> {
     })
 }
 
-/// A scorer of a host's own build that says nothing of itself: every
-/// default of the trait, and one score for every row. A rotation behind
-/// it is decided by the whole pass over every record.
+/// This host scorer uses the trait defaults and forces a whole pass before rotation.
 #[derive(Debug)]
 struct Level;
 
@@ -48,17 +45,7 @@ impl Scorer for Level {
     }
 }
 
-/// The crate's own rotation behind a whole pass turns the set of the rows
-/// the pass kept, by a key of those rows. Where [`decide`] wrote the list's
-/// every record and the pass kept them all, the pass takes the key the list
-/// made once; over rows no front spoke of ([`PoolRecords::write`], then the
-/// engine) the rotation makes the key of the rows. It is one key: an engine
-/// asked at the two entries by turns takes the turns of one rotation, which
-/// are the turns of an engine made alike that is asked over written rows
-/// alone. With a worker that is not ready the front says the list's key all
-/// the same and the pass, which kept a part of the list, does not read it:
-/// the rotation makes the key of the rows kept, and the two entries still
-/// turn one set.
+/// When the pass filters out an unready worker, the rotation needs the survivors' key.
 #[test]
 fn a_rotation_behind_a_whole_pass_takes_one_sets_turns_at_either_entry() {
     let mut catalog = StageRegistry::builtin();
@@ -74,9 +61,7 @@ fn a_rotation_behind_a_whole_pass_takes_one_sets_turns_at_either_entry() {
         AppliedSpec::validate_in(&document, &catalog, &[]).expect("the catalog holds the scorer")
     };
     for not_ready in [None, Some(2)] {
-        // Two engines made alike, so a rotation turns alike.
         let (both, written) = (applied(), applied());
-        // A document's build says that its stage table made the pickers.
         assert!(both.engine().turns_a_set() && written.engine().turns_a_set());
         let workers = fleet(8);
         if let Some(at) = not_ready {
@@ -119,20 +104,14 @@ fn a_rotation_behind_a_whole_pass_takes_one_sets_turns_at_either_entry() {
     }
 }
 
-/// How often a [`Wrapped`] picker was asked for a pick over rows and for a
-/// turn among a set.
 #[derive(Debug, Default)]
 struct Asked {
     pick: AtomicUsize,
     among: AtomicUsize,
 }
 
-/// A host's picker round the crate's public rotation, which answers the
-/// rotation's name: its `pick` is the rotation's. It states the two words
-/// of the trait the rotation states where `words` says so, and every other
-/// word of the trait is the default's. Its turn among a set is the
-/// rotation's only where `among` says so: else it answers as the trait's
-/// default does, the first. It counts what it is asked.
+/// A host picker can share the rotation's name and `pick` while `pick_among` returns the
+/// trait default of the first row. `words` controls both `picks_alone` and `takes_turns`.
 #[derive(Debug)]
 struct Wrapped {
     rotation: RoundRobin,
@@ -180,9 +159,6 @@ impl Picker for Wrapped {
     }
 }
 
-/// An engine built in code, as a host builds one: one profile of the
-/// engine's own three filters, a host's scorer and a [`Wrapped`] picker,
-/// bound to every model. The counts are the picker's.
 fn built_in_code(words: bool, among: bool) -> (Engine, Arc<Asked>) {
     let asked = Arc::new(Asked::default());
     let picker = Wrapped {
@@ -205,9 +181,7 @@ fn built_in_code(words: bool, among: bool) -> (Engine, Arc<Asked>) {
     (engine, asked)
 }
 
-/// An engine built in code says nothing of who reads the age of a row's
-/// report ([`Engine::reads_report_age`]): its host's stages may, and a
-/// front's decision under it stamps every row as a caller's write does.
+/// For an engine built in code, host stages may read report age, so the front stamps every row.
 #[test]
 fn an_engine_built_in_code_stamps_a_reports_age() {
     let (engine, _) = built_in_code(false, false);
@@ -217,9 +191,6 @@ fn an_engine_built_in_code_stamps_a_reports_age() {
     assert!(front.stamps());
 }
 
-/// The two words a decision's reads keep in one byte stand apart
-/// ([`RowWords`]): each reads back as it was said, whatever the other, and
-/// the reads are a byte no wider than a count of sessions alone took.
 #[test]
 fn the_two_words_on_a_row_read_back_as_they_were_said() {
     for sessions in [false, true] {
@@ -231,10 +202,6 @@ fn the_two_words_on_a_row_read_back_as_they_were_said() {
     assert_eq!(size_of::<RowWords>(), size_of::<bool>());
 }
 
-/// The worker each of `turns` decisions of `engine` leads with, by its
-/// place in a list of eight workers, asked at the front that writes the
-/// list's every record ([`decide`]). The workers are all ready but the one
-/// at `not_ready`.
 fn leads_at_the_front(engine: &Engine, turns: usize, not_ready: Option<usize>) -> Vec<u32> {
     let workers = fleet(8);
     if let Some(at) = not_ready {
@@ -252,19 +219,10 @@ fn leads_at_the_front(engine: &Engine, turns: usize, not_ready: Option<usize>) -
         .collect()
 }
 
-/// Whether each lead stands one place behind the one before it, round a
-/// list of eight: the turns of a rotation over the whole list.
 fn turns_the_list(leads: &[u32]) -> bool {
     leads.windows(2).all(|pair| pair[1] == (pair[0] + 1) % 8)
 }
 
-/// A host's picker that answers the rotation's name and forwards `pick`
-/// alone is asked for its `pick` over the rows a decision wrote whole, as
-/// over any rows: an engine built in code holds whatever picker its host
-/// handed it, and a name says nothing of what a picker answers when it is
-/// asked for a turn among a set. Its requests take the turns of its
-/// rotation, and none of them is placed by that other answer, which is the
-/// default's: the first row.
 #[test]
 fn a_hosts_picker_of_the_rotations_name_is_asked_for_its_pick_at_the_front() {
     let (engine, asked) = built_in_code(false, false);
@@ -278,14 +236,7 @@ fn a_hosts_picker_of_the_rotations_name_is_asked_for_its_pick_at_the_front() {
     );
 }
 
-/// The reach of the turn by the list's key, held by what a picker is asked.
-/// In an engine whose builder says a catalog made its pickers
-/// ([`Engine::made_by_a_catalog`], the word of a document's build), a whole
-/// pass that kept every row of a list its front wrote whole asks the picker
-/// for one turn among the set and never for a `pick`, and the requests take
-/// the turns of the rotation. With a worker that is not ready the pass kept
-/// a part of the list and asks for the `pick`, as it asks every picker of
-/// an engine that was told nothing.
+/// A catalog rotation uses the list key only if the front wrote and the pass kept every row.
 #[test]
 fn a_whole_pass_of_a_catalogs_rotation_asks_one_turn_among_the_list_written_whole() {
     let (mut engine, asked) = built_in_code(true, true);
@@ -299,10 +250,7 @@ fn a_whole_pass_of_a_catalogs_rotation_asks_one_turn_among_the_list_written_whol
     assert_eq!(asked.pick.load(Ordering::Relaxed), 24);
 }
 
-/// The same picker with the two words of the trait the rotation states
-/// ([`Picker::takes_turns`], [`Picker::picks_alone`]) and no turn among a
-/// set of its own: the words do not say that its turn among a set is the
-/// turn its `pick` takes, so it too is asked for its `pick`.
+/// Even with the rotation's name and both flags, a host's `pick_among` may differ from `pick`.
 #[test]
 fn a_hosts_picker_that_states_the_rotations_words_is_asked_for_its_pick_at_the_front() {
     let (engine, asked) = built_in_code(true, false);

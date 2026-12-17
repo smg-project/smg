@@ -3,6 +3,8 @@ use super::LeastStated;
 use super::{DemandFacts, Demands, References, RouteSupport, UnmetDemand};
 use crate::engine::view::Role;
 
+mod held_runtime;
+
 /// A request that demands nothing is met by every worker, and one that
 /// demands a runtime by the workers that registered its number alone: a
 /// worker that states no runtime meets no demand for one.

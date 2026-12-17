@@ -1,9 +1,7 @@
-//! The multimodal payloads of the wrapped requests: the per-wire multimodal
-//! data structs, the tensors they carry (inline bytes or a shared-memory
-//! segment), the tensor-to-proto conversions and the RDMA export. Moved out
-//! of `proto_wrapper.rs` as is; the request wrappers build them from the
-//! parent and the shared-memory module unlinks what they stage. The two
-//! multimodal-router helpers are read through the parent's imports.
+//! Multimodal request tensors can travel inline, in shared memory or over RDMA.
+//! For vLLM and TokenSpeed, resolve SHM settings per request before conversion so `into_proto`
+//! need not reread configuration or the environment. Eligibility depends on mode and, in `auto`,
+//! worker locality. The `shm` module handles unlinking.
 
 use std::{collections::HashMap, time::Instant};
 
@@ -20,34 +18,23 @@ use super::{
     log_mm_timing_enabled, mm_rdma_exporter, shm::write_tokenspeed_shm, VLLM_MROPE_GRID_KEYS,
 };
 
-/// How a streaming response's per-token payloads (token ids, sampled
-/// logprobs, token counts) relate across the responses of one stream.
-///
-/// This is a property of the response *shape*, not of the engine behind it: a
-/// TokenSpeed worker reached over ZMQ emits vLLM-shaped responses and so
-/// carries `Delta` semantics, while the same engine reached over gRPC carries
-/// `Cumulative`. Response-side accumulation must key on this, never on the
-/// engine variant.
+/// Response shape determines whether to add or replace token IDs, sampled logprobs and counts.
+/// TokenSpeed sends vLLM-shaped deltas over ZMQ and cumulative totals over gRPC.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChunkSemantics {
-    /// Each chunk carries only what is new since the previous one, so the
-    /// consumer accumulates; the terminal `Complete` repeats the totals.
+    /// Accumulate each chunk's new values. The terminal `Complete` repeats the totals.
     Delta,
-    /// Each chunk carries the run's totals so far, so the consumer replaces;
-    /// the terminal `Complete` is authoritative.
+    /// Replace totals with each chunk's running totals. The terminal `Complete` is authoritative.
     Cumulative,
 }
 
 impl ChunkSemantics {
-    /// Whether chunks must be accumulated rather than replaced.
     pub fn is_delta(self) -> bool {
         matches!(self, Self::Delta)
     }
 }
 
-/// Backend-neutral encode->prefill bootstrap info for one multimodal item.
-///
-/// Backend wrappers translate this into their own proto shape when supported.
+/// Encode-to-prefill bootstrap data for one item on wires that support it.
 #[derive(Clone, Debug)]
 pub(crate) struct EncodeItemBootstrapInfo {
     pub item_index: u32,
@@ -56,17 +43,7 @@ pub(crate) struct EncodeItemBootstrapInfo {
     pub bootstrap_room: i64,
 }
 
-// =====================
-// Multimodal Data
-// =====================
-
-/// Backend-specific multimodal data produced by the assembly stage.
-///
-/// Each variant carries only the fields its backend needs:
-/// - SGLang: preprocessed vision tensor + model-specific tensors + patch-only placeholders
-/// - vLLM: preprocessed vision tensor + model-specific tensors + structural placeholders + hashes + field keys
-/// - TRT-LLM: raw image bytes only (preprocessing handled server-side)
-/// - TokenSpeed: encoder_input + model_specific_tensors + patch-only placeholders
+/// The assembly stage prepares tensors for each backend except TRT-LLM, which processes raw images.
 #[derive(Debug)]
 pub enum MultimodalData {
     Sglang(SglangMultimodalData),
@@ -114,7 +91,6 @@ impl VllmMultimodalData {
     }
 }
 
-/// SGLang multimodal data: preprocessed tensors with patch-only placeholders.
 #[derive(Debug)]
 pub struct SglangMultimodalData {
     pub extra_batches: Vec<SglangMultimodalData>,
@@ -130,7 +106,6 @@ pub struct SglangMultimodalData {
     pub mm_placeholders: Vec<(u32, u32)>,
 }
 
-/// vLLM multimodal data: preprocessed tensors with hashing and field layout metadata.
 #[derive(Debug)]
 pub struct VllmMultimodalData {
     pub pixel_values: WireBytes,
@@ -146,29 +121,20 @@ pub struct VllmMultimodalData {
     pub flat_keys: HashMap<String, String>,
     /// Tensor keys that should remain on CPU (`keep_on_cpu=True` in vLLM).
     pub keep_on_cpu_keys: Vec<String>,
-    /// Wire key for the primary tensor when the model's forward does not take
-    /// `pixel_values` (`None` keeps the default name).
+    /// Override the model's primary input key. `None` keeps the default `pixel_values`.
     pub encoder_input_key: Option<String>,
-    /// Input modality (image/video). Selects the video modality
-    /// (`pixel_values_videos` / `video_grid_thw`) on the servicer side.
+    /// Image or video. Video selects `pixel_values_videos` and `video_grid_thw` on the servicer.
     pub modality: common::Modality,
-    /// Resolved per-request SHM transport decision + size threshold (bytes),
-    /// computed upstream (transport mode / worker locality / config). `into_proto`
-    /// uses these to place each tensor inline or in /dev/shm without re-reading
-    /// config or the environment.
+    /// Apply the request's `shm_min_bytes` threshold to each eligible tensor.
     pub shm_enabled: bool,
     pub shm_min_bytes: usize,
-    /// Whether `pixel_values` may use the RDMA lane. Gated on the worker being able
-    /// to pull, so SMG never emits a `remote` payload a worker would reject.
+    /// Only `pixel_values` may use RDMA, and only if the worker can pull remote tensors.
     pub rdma_enabled: bool,
-    /// The other modalities of a mixed request (a video batch next to an
-    /// image batch), each assembled the same way; they travel in the
-    /// request's `extra_mm_inputs`.
+    /// Other modalities in a mixed request travel in `extra_mm_inputs`.
     pub extra_batches: Vec<VllmMultimodalData>,
 }
 
-/// TRT-LLM multimodal data: raw image bytes only, each image's file as the
-/// frame holds it (shared, not copied).
+/// Share each raw image file with its frame without copying.
 #[derive(Debug)]
 pub struct TrtllmMultimodalData {
     pub image_data: Vec<Bytes>,
@@ -178,13 +144,9 @@ pub struct TrtllmMultimodalData {
 #[derive(Debug)]
 pub struct TokenSpeedMultimodalData {
     pub items: Vec<TokenSpeedMultimodalItem>,
-    /// Resolved per-request decision: may large multimodal tensors use the SHM
-    /// transport? Computed upstream from the transport mode and (for `auto`)
-    /// worker locality, so `into_proto` does not re-read the environment.
     pub shm_enabled: bool,
-    /// Resolved per-request SHM size threshold (bytes): tensors smaller than this
-    /// stay inline even when `shm_enabled`. Computed upstream (worker override →
-    /// router config → env → default) so `into_proto` does not re-read the env.
+    /// SHM threshold in bytes. Worker overrides take precedence over router configuration,
+    /// then the environment, then the default. Smaller inline tensors skip SHM.
     pub shm_min_bytes: usize,
 }
 
@@ -205,7 +167,6 @@ pub enum TokenSpeedModality {
     Video,
 }
 
-/// Raw tensor bytes with shape and dtype metadata.
 #[derive(Debug, Clone)]
 pub struct TensorBytes {
     pub data: Vec<u8>,
@@ -213,9 +174,7 @@ pub struct TensorBytes {
     pub dtype: String,
 }
 
-/// TokenSpeed tensor with an explicit payload transport. Inline, SHM, and
-/// remote descriptors all converge here before becoming generated proto fields,
-/// so stages do not need to mutate `TensorData` oneofs directly.
+/// Stages choose storage here without editing the generated `TensorData` oneof.
 #[derive(Debug, Clone)]
 pub struct TokenSpeedTensor {
     pub storage: TokenSpeedTensorStorage,
@@ -285,7 +244,6 @@ impl SglangMultimodalData {
         (self.into_proto(), extras)
     }
 
-    /// Convert one modality batch to SGLang proto MultimodalInputs.
     pub(super) fn into_proto(self) -> sglang::MultimodalInputs {
         let model_specific_tensors = self
             .model_specific_tensors
@@ -339,11 +297,9 @@ impl VllmMultimodalData {
         (self.into_proto(), extras)
     }
 
-    /// Convert one batch to a vLLM proto MultimodalInputs.
     pub(super) fn into_proto(self) -> vllm::MultimodalInputs {
         let shm_enabled = self.shm_enabled;
         let shm_min_bytes = self.shm_min_bytes;
-        // RDMA only for pixel_values (see TokenSpeed item conversion).
         let pixel_rdma = if self.rdma_enabled {
             mm_rdma_exporter().map(|exporter| MmRdmaExport {
                 exporter,
@@ -356,8 +312,7 @@ impl VllmMultimodalData {
             .model_specific_tensors
             .into_iter()
             .map(|(k, v)| {
-                // Grid tensors are a few ints and must survive the PD decode
-                // clone's inline-only retention: never route them via SHM.
+                // Keep all M-RoPE grids inline. The PD decode clone drops SHM grid tensors.
                 let via_shm = shm_enabled && !VLLM_MROPE_GRID_KEYS.contains(&k.as_str());
                 let payload = vllm_tensor_payload(v.data.into(), via_shm, shm_min_bytes, None);
                 (
@@ -402,7 +357,6 @@ impl VllmMultimodalData {
 }
 
 impl TrtllmMultimodalData {
-    /// Convert to TRT-LLM proto MultimodalInput.
     pub fn into_proto(self) -> trtllm::MultimodalInput {
         trtllm::MultimodalInput {
             image_data: self.image_data,
@@ -411,9 +365,8 @@ impl TrtllmMultimodalData {
 }
 
 impl TokenSpeedMultimodalData {
-    /// Convert to TokenSpeed proto MultimodalInputs. `rdma_enabled` stages each
-    /// inline encoder_input over RDMA with a random slot key (the general path); EPD
-    /// passes `false` since it stages explicitly with `bootstrap_room` first.
+    /// With `rdma_enabled`, try RDMA for each inline `encoder_input` with a random slot key.
+    /// EPD passes `false` because it stages with `bootstrap_room` first.
     pub fn into_proto(self, rdma_enabled: bool) -> tokenspeed::MultimodalInputs {
         let shm_enabled = self.shm_enabled;
         let shm_min_bytes = self.shm_min_bytes;
@@ -444,8 +397,7 @@ impl TokenSpeedMultimodalItem {
             .map(|(offset, length)| tokenspeed::PlaceholderRange { offset, length })
             .collect::<Vec<_>>();
 
-        // No RDMA for the small model-specific side tensors: keeps the fixed slot
-        // pool for the pixel-heavy encoder_input.
+        // Exclude model-specific tensors from RDMA to reserve the fixed slots for encoder inputs.
         let model_specific_tensors = self
             .model_specific_tensors
             .into_iter()
@@ -491,7 +443,6 @@ fn tokenspeed_tensor_to_proto(
         dtype,
     } = value;
     let payload = match storage {
-        // Inline storage: RDMA/SHM/inline is resolved (and metered) here.
         TokenSpeedTensorStorage::Inline(data) => {
             tokenspeed_tensor_payload(data, shm_enabled, shm_min_bytes, rdma)
         }
@@ -532,16 +483,13 @@ pub(super) fn tensor_bytes_to_tokenspeed(
     }
 }
 
-/// Transport decision for one multimodal tensor; each backend maps it onto its
-/// own `TensorData` oneof.
 enum MmTensorPayload {
     Inline(WireBytes),
     Shm(common::ShmHandle),
     Remote(common::RemoteTensorHandle),
 }
 
-/// A request to stage one tensor over RDMA. `slot_key` tags the descriptor: the
-/// general path mints a random key, EPD uses the load-bearing `bootstrap_room`.
+/// The RDMA descriptor carries `slot_key` to identify the staged tensor.
 #[derive(Clone, Copy)]
 struct MmRdmaExport<'a> {
     exporter: &'a RdmaExporter,
@@ -567,8 +515,7 @@ fn export_rdma_tensor(
         })
 }
 
-/// Stage an inline TokenSpeed encoder input over RDMA under an explicit `slot_key`
-/// (EPD uses `bootstrap_room`). Non-inline tensors pass through untouched.
+/// Try RDMA with the supplied slot key. Non-inline tensors pass through unchanged.
 pub(crate) fn stage_tokenspeed_tensor_rdma(
     exporter: &RdmaExporter,
     slot_key: i64,

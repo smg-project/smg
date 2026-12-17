@@ -1,17 +1,10 @@
-//! The cases of a call whose term ended ahead of its write: a drain, a
-//! connect signal and a change in place write nothing, the replica's own
-//! drain is refused as not leading, and the holder's two public entries
-//! write under no term.
+//! For control and replica writes here, the store must still lead the term that admitted
+//! the call. The holder's public connect and drain methods serve hosts without a term.
 
 use super::*;
 
-/// A drain goes with the word of the term its call was admitted under.
-/// Here the fence names the term and the store takes the next one ahead
-/// of the write, as a call finds it that waited for a lock through the
-/// end of its term. The drain writes no status, on the object or in the
-/// table, and the call answers that the replica does not lead, never
-/// that the row moved. Under the term the log leads, the same drain is
-/// written.
+/// A lock wait can outlast the term. The drain must report lost leadership as distinct from
+/// a revision conflict.
 #[test]
 fn a_drain_whose_call_lost_its_term_writes_nothing_and_is_refused_as_not_leading() {
     let (store, door) = door();
@@ -56,13 +49,7 @@ fn a_drain_whose_call_lost_its_term_writes_nothing_and_is_refused_as_not_leading
     );
 }
 
-/// A connect signal goes with the word of its call's term too. This
-/// registration loses its lead as its own write lands, so the signal
-/// for its row, whose checks are off, writes nothing: the row stays
-/// pending on the object and in the table, and the call that waits
-/// answers it so. The registration sent again states equal facts and
-/// writes no row. Under a term the log leads it sends the signal: the
-/// row is ready under its id, at the revision it stood at.
+/// The term can end between registration and the connect signal, even for a waiting caller.
 #[test]
 fn a_connect_signal_whose_call_lost_its_term_leaves_the_row_pending() {
     let waits = proto::RegisterWorkerRequest {
@@ -83,9 +70,7 @@ fn a_connect_signal_whose_call_lost_its_term_leaves_the_row_pending() {
         (pending, pending)
     );
     assert_eq!(store.epoch(), 1, "the registration's write alone");
-    // The registration sent again finds the row unmoved, and its signal
-    // has the word of its own term. The log leads a later term now: a
-    // call admitted under the one that ended sends nothing.
+    // An equal retry can return the existing row even if its own term prevents the signal.
     MemoryStore::set_term(store.as_ref(), TERM + 2);
     let again = proto::RegisterWorkerRequest {
         wait_ready: true,
@@ -99,9 +84,7 @@ fn a_connect_signal_whose_call_lost_its_term_leaves_the_row_pending() {
         (status(door.objects.told_row(&store, id)), store.epoch()),
         (pending, 1)
     );
-    // One admitted under the term the log leads sends the signal, and
-    // as it waits it answers the row behind it: ready, with no row
-    // written and no life made.
+    // Under the current term the retry can change status without rewriting the row.
     let told = door
         .register(&operator(), under(TERM + 2), &again)
         .expect("unmoved");
@@ -122,20 +105,13 @@ fn a_connect_signal_whose_call_lost_its_term_leaves_the_row_pending() {
         (2, 1),
         "the status alone"
     );
-    // Sent once more it finds the row ready and writes nothing.
     let once_more = door
         .register(&operator(), under(TERM + 2), &again)
         .expect("unmoved");
     assert_eq!((row_of(&once_more), store.epoch()), (ready, 2));
 }
 
-/// A registration that changes its row in place asks no term of its own
-/// ahead of its write: the write's telling asks it. The log leads a later
-/// term, and a call admitted under the one that ended would relabel the
-/// waiting row. Its write is refused as not leading, and the row stands
-/// as it stood: no label, pending, at its revision. The same registration
-/// under the term the log leads changes the row in place and sends its
-/// signal.
+/// This single-row upsert relies on the term check at the in-place write, with no precheck.
 #[test]
 fn a_change_in_place_whose_call_lost_its_term_writes_nothing() {
     let (store, door, _) = lost_its_lead_at(0, &ask(unchecked(URL), Mode::Add));
@@ -165,9 +141,6 @@ fn a_change_in_place_whose_call_lost_its_term_writes_nothing() {
     );
 }
 
-/// The replica's own drain asks its turn's term, as a control call's
-/// does. Where the term ended ahead of the write, the drain writes
-/// nothing and is refused as a turn that does not lead.
 #[test]
 fn a_replicas_own_drain_whose_term_ended_is_refused_as_not_leading() {
     let (store, door) = door();
@@ -198,11 +171,6 @@ fn a_replicas_own_drain_whose_term_ended_is_refused_as_not_leading() {
     );
 }
 
-/// The holder's two public entries hand a word that always holds, as
-/// before the door handed its own: a host with no term to end calls
-/// them, and they write whatever a log leads. Over a log that left the
-/// term, the door's two write nothing under it, and the public two
-/// write.
 #[test]
 fn the_holders_public_connect_signal_and_drain_write_under_no_term() {
     let (store, door) = door();

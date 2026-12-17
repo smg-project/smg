@@ -1,39 +1,18 @@
-//! Two cells whose host keeps an index of cache events.
+//! In `indexed`, a block unrelated to any prompt makes the cache-event index authoritative
+//! for token IDs. The host lends no tree and no worker stream feeds the index. Turns neither
+//! read nor update the sent-prefix record. Only other profile stages can send a conversation
+//! back to its worker.
 //!
-//! The index of the cell named `indexed` holds one block, for the list's
-//! first worker and of no prompt, and the host lends no tree. A turn hands
-//! token ids, so the index names it alone: the engine's record of sent
-//! prefixes is neither read nor written, and a worker the index holds
-//! nothing for is named nothing. No worker's stream feeds the index here.
-//! So no turn finds its conversation in it, and a turn goes back to its
-//! worker by the profile's other stages alone.
+//! Read `return_rate` over a short run or with `--publish-ms 5`. Reports are published once
+//! by default. Without a holder, load stages can send every turn of a long run to the same
+//! worker and make the return rate look like conversation affinity.
 //!
-//! The bench publishes its load reports once, unless `--publish-ms` says
-//! how often. Where nothing names a turn's worker, the load stages then
-//! send every turn of a long run to one worker. That reads as a return and
-//! is no memory of a conversation: read this cell's `return_rate` under
-//! `--publish-ms 5`, or over a short run.
+//! `held` preloads the index (see `conversations::held`). With full conversations, a turn
+//! finds its worker to the depth of the prompt and, up to the cap, other holders of the head.
+//! Finish all stores before the first request so table sizes and matches stay independent
+//! of timing and picks.
 //!
-//! The index of the cell named `held` is filled behind its engine, ahead of
-//! the list's first request, as the workers' streams of events would have
-//! filled it ([`hold`]): every conversation of the run whole, each for one
-//! worker, round the list, a worker's first one from the head the prompts
-//! share and a later one behind the head it holds; then the head alone for a
-//! worker no conversation reached. Nothing is stored once a request is
-//! asked, so the engine reads the same sizes in every table of the list,
-//! the first one too, and what a turn is named moves neither with the clock
-//! nor with the picks. The index names a turn the worker that holds its
-//! conversation, as deep as its prompt, and, up to the cap, workers that
-//! hold the head alone, which every worker does whatever the run's
-//! decisions.
-//!
-//! Two cells over one prompt keep the `indexed` cell's index and lend trees
-//! beside it. The host of the cell named `beside` lends its token tree and
-//! its string tree, as a gateway does. The host of the cell named `served`
-//! holds no text: it lends a token tree alone, a page two ids, and names a
-//! turn stated as text in it by windows, as the crate's controller names a
-//! served request. A turn of token ids is the index's on both. A turn
-//! stated as text is decided inside the tree its host names it in.
+//! `beside` and `served` use the one-block index for token IDs. Text uses the host's tree.
 
 use std::sync::{Arc, OnceLock};
 
@@ -46,7 +25,6 @@ use smg_grand_central::engine::{CacheIndex, CacheIndexes, InProcess, Phase};
 
 use super::{mix, worded, RING};
 
-/// The host's index of cache events, one for every model.
 struct Keeps(Arc<ChainIndex>);
 
 impl CacheIndexes for Keeps {
@@ -59,8 +37,7 @@ impl CacheIndexes for Keeps {
     }
 }
 
-/// The index of the cell named `indexed`: one block, stored for the list's
-/// first worker as its event stream would store it.
+/// Seed the first worker's block as a cache event.
 fn one_block() -> Arc<ChainIndex> {
     let index = ChainIndex::new();
     let first = index.intern_worker(&super::address(0)).expect("a number");
@@ -74,16 +51,10 @@ fn one_block() -> Arc<ChainIndex> {
     Arc::new(index)
 }
 
-/// What the cell makes behind its engine: the host's index, with one block
-/// stored for the list's first worker as its event stream would store it.
 pub(super) fn keeps(engine: &InProcess) {
     engine.affinity().set_indexes(Arc::new(Keeps(one_block())));
 }
 
-/// The host of the cells named `beside` and `served`: the index of the cell
-/// named `indexed`, and the host's own trees of the prompts it sent beside
-/// it. A host that holds a request's text keeps both trees. One that holds
-/// none keeps a token tree alone.
 struct Beside {
     index: Arc<ChainIndex>,
     tokens: Arc<TokenTree>,
@@ -108,26 +79,18 @@ impl CacheIndexes for Beside {
     }
 }
 
-/// What the cell named `beside` makes behind its engine: a host's index
-/// that holds a block, and both of its trees beside it, the token tree's
-/// page the document's block.
+/// `beside` lends both trees like the gateway, with one spec block per token-tree page.
 pub(super) fn lends_both(engine: &InProcess) {
     let page = engine.spec().block_size().max(1) as usize;
     lends(engine, page, Some(Arc::new(StringTree::new())));
 }
 
-/// What the cell named `served` makes behind its engine: a host's index
-/// that holds a block, and a token tree alone beside it, a page two ids.
-/// The host holds no text, and names a turn stated as text in that tree
-/// ([`worded::names_windows`]).
+/// `served` keeps no text. Like the controller it maps text to windows in the token tree.
 pub(super) fn lends_tokens(engine: &InProcess) {
     worded::names_windows();
     lends(engine, worded::PAGE, None);
 }
 
-/// The host that keeps the one-block index and lends a token tree of
-/// `page` ids a page beside it, with `text`, its string tree, where it
-/// keeps one.
 fn lends(engine: &InProcess, page: usize, text: Option<Arc<StringTree>>) {
     let host = Beside {
         index: one_block(),
@@ -137,21 +100,15 @@ fn lends(engine: &InProcess, page: usize, text: Option<Arc<StringTree>>) {
     engine.affinity().set_indexes(Arc::new(host));
 }
 
-/// What the host of the cell named `held` keeps beside its index: for each
-/// worker of the list its number there and the map of the blocks stored for
-/// it, and the tokens of one block.
+/// Each worker's block map is paired with its index number. `block` is measured in tokens.
 struct Held {
     index: Arc<ChainIndex>,
     workers: Vec<(u32, Mutex<ChainBlockMap>)>,
     block: usize,
 }
 
-/// The index of the cell named `held`: made behind its engine ([`holds`]),
-/// filled ahead of the list's first request ([`hold`]).
 static HELD: OnceLock<Held> = OnceLock::new();
 
-/// What the cell named `held` makes behind its engine: the host's index,
-/// made for the list's length, with a number for every worker of the list.
 pub(super) fn holds(engine: &InProcess) {
     let list = RING.get().expect("the run's list");
     let index = Arc::new(ChainIndex::with_max_workers(list.0.len()));
@@ -169,14 +126,10 @@ pub(super) fn holds(engine: &InProcess) {
     engine.affinity().set_indexes(Arc::new(Keeps(index)));
 }
 
-/// Stores the prompt `full` for the list's worker at `place`, counted round
-/// the list, as that worker's stream would have stored it: each block named
-/// by the hash of its tokens and by one of the prompt up to it, behind the
-/// last block of the prompt the worker holds already, which is the head's
-/// once the worker holds the head; a prompt the worker holds whole stores
-/// nothing. An index declines a block it has no room for: the run stops here
-/// then, ahead of its callers, which would wait at their start for one that
-/// stopped alone.
+/// Model a worker stream by extending its known prefix, including the shared head when
+/// present. The sequence hash identifies the prefix through a block, the content hash just
+/// that block. Fail on index exhaustion before starting callers, since one caller stopping
+/// alone would strand the others at the barrier.
 pub(super) fn hold(place: usize, full: &[u32]) {
     let held = HELD.get().expect("the cell's index");
     let (number, map) = &held.workers[place % held.workers.len()];

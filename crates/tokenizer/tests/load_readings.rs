@@ -137,9 +137,9 @@ fn the_blocking_entry_does_not_read_the_split_pattern_key_of_a_local_tiktoken_fo
     assert!(loaded.is_ok(), "{:?}", loaded.err());
 }
 
-/// The file entries of the crate, which the Go binding and the mock worker
-/// call, load a `tokenizer.json` beside a template file that does not
-/// compile, as released.
+/// The file entries of the crate, which the mock worker calls, load a
+/// `tokenizer.json` beside a template file that does not compile, as
+/// released.
 #[test]
 fn a_tokenizer_json_loads_by_its_file_entries_beside_a_template_file_that_does_not_compile() {
     let dir = tokenizer_json_dir("{% if %}");

@@ -261,7 +261,7 @@ With no session key, the ring uses the client's key from `x-forwarded-for`, or `
 If its owner is overloaded, a client key moves to the next free worker on the ring.
 With neither key, every eligible worker scores the same and `best` picks one at random.
 
-If every worker is overloaded, the binding steers client and keyless requests to a worker with the fewest requests in flight.
+If every worker is overloaded, the ring places client and keyless requests among them.
 
 [The request's key](policy-spec.md#the-requests-key) has the rules of each source.
 

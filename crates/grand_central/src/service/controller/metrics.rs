@@ -29,19 +29,24 @@ use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle, Prometheu
 use parking_lot::Mutex;
 use smg_worker::{
     identity::basic::Worker,
+    kv_events::{
+        port::ResyncReason, KvBatchDisposition, KvGapOutcome, KV_RESYNC_REASONS, KV_STREAM_ERRORS,
+    },
     load::{
         counts::{FailureTotals, PollTotals},
         state::LoadReceiver,
     },
     metrics::{intern_model_label, writers::registered_engine_role},
     metrics_labels::{CB_FAILURE, CB_SUCCESS},
-    registry::WorkerRegistry,
+    registry::{WorkerId as ObjectId, WorkerRegistry},
     worker::WorkerType,
 };
 use tokio::task::{self, JoinHandle};
 
 use super::{
-    decision_slots::{DecideCounter, DecideStats, ANSWER_TIME_BOUNDS},
+    decision_slots::{
+        DecideCounter, DecideStats, ANSWER_TIME_BOUNDS, MATCH_RATIO_BUCKETS, MATCH_RATIO_SCALE,
+    },
     policy::generations::Generations,
     readiness::{Sample, State},
     settings::Mismatches,
@@ -53,7 +58,7 @@ use crate::{
         POLICY_FAULTS_HELP, POLICY_FAULT_KINDS,
     },
     store::{MemoryStore, StoreStats},
-    worker_host::Members,
+    worker_host::{Members, Objects},
 };
 
 /// `1` for the controller's state (`starting`, `leader`, `syncing`,
@@ -81,6 +86,10 @@ pub(crate) const REPLICATION_LAG_SECONDS: &str = "smg_grand_central_replication_
 /// so the count is the standby's.
 pub(crate) const REPLICATION_RESTORES_ASKED_TOTAL: &str =
     "smg_grand_central_replication_restores_asked_total";
+/// This replica's takes of a lease another replica wrote, by `synced`: its
+/// standby's sync as of first seeing that record or its loss, read at the take.
+/// A replica that runs no standby counts as not synced. A take of a lease nobody held, or of its own, is not counted.
+pub(crate) const LEASE_TAKEOVERS_TOTAL: &str = "smg_grand_central_lease_takeovers_total";
 /// Load polls by the arbitration's decision (`mode`: `poll`, `fallback`,
 /// `suppressed`; a suppressed one made no call): one for each worker on a
 /// connection, each time the arbitration decides for it. That can be more
@@ -165,6 +174,10 @@ pub(crate) const DECIDE_BUDGET_OUTLASTED_TOTAL: &str =
 /// last clock read before the answer, by `outcome` (`decision`, `busy`). A
 /// request answered before it reaches a decider is not in it.
 pub(crate) const DECIDE_SECONDS: &str = "smg_grand_central_decide_seconds";
+/// A histogram of the chosen worker's cached prefix overlap ratio (`0..1`) for
+/// decisions that state one, matching the gateway's series. Absent until the
+/// first decision states an overlap.
+pub(crate) const CACHE_AWARE_MATCH_RATIO: &str = "smg_cache_aware_match_ratio";
 /// Members whose engine family or zone the standing generation's list does
 /// not name, by `list` (`engines`, `zones`). Such a member is admitted and
 /// reads position 0 in that field. A generation with no list counts none.
@@ -225,6 +238,24 @@ pub(crate) const ENGINE_RUNNING_REQUESTS: &str = "smg_engine_running_requests";
 pub(crate) const ENGINE_WAITING_REQUESTS: &str = "smg_engine_waiting_requests";
 /// Overloaded workers per model label, including zero, even without a load report.
 pub(crate) const WORKERS_OVERLOADED: &str = "smg_workers_overloaded";
+/// Blocks the controller's KV index holds for each indexed worker.
+pub(crate) const KV_INDEX_BLOCKS: &str = "smg_kv_index_blocks";
+/// Distinct blocks the controller's KV index holds per model.
+pub(crate) const KV_INDEX_ENTRIES: &str = "smg_kv_index_entries";
+/// KV event batches processed for each worker, by disposition.
+pub(crate) const KV_EVENT_BATCHES_TOTAL: &str = "smg_kv_event_batches_total";
+/// KV event rank resyncs for each worker, by reason.
+pub(crate) const KV_EVENT_RESYNCS_TOTAL: &str = "smg_kv_event_resyncs_total";
+/// KV event sequence gaps for each worker, by outcome.
+pub(crate) const KV_EVENT_GAPS_TOTAL: &str = "smg_kv_event_gaps_total";
+/// KV event batches skipped and not replayed, per worker.
+pub(crate) const KV_EVENT_MISSED_BATCHES_TOTAL: &str = "smg_kv_event_missed_batches_total";
+/// KV event stream failures after connect, by worker and gRPC status code.
+pub(crate) const KV_EVENT_STREAM_ERRORS_TOTAL: &str = "smg_kv_event_stream_errors_total";
+/// Degraded KV event ranks per indexed worker.
+pub(crate) const KV_EVENT_DEGRADED_RANKS: &str = "smg_kv_event_degraded_ranks";
+/// 1 while a worker's backend answers UNIMPLEMENTED to SubscribeKvEvents.
+pub(crate) const KV_EVENTS_UNAVAILABLE: &str = "smg_kv_events_unavailable";
 
 const SCRAPES_WAITING: usize = 32;
 
@@ -243,6 +274,8 @@ pub(crate) struct Metrics {
     mismatch_gauge: Gauge,
     /// The restores this replica asked of its leader, from that sample too.
     restores: Counter,
+    /// The lease's takeovers, `synced="false"` first, from that sample too.
+    takeovers: [Counter; 2],
     loads: LoadCounters,
     /// The health probes by worker type and result, in the order of
     /// [`ProbeTotals`]. Each joins the recorder at its first count, so a
@@ -267,6 +300,7 @@ pub(crate) struct Metrics {
     /// The spec's series and the generations it reads, once bound.
     spec: OnceLock<SpecSeries>,
     held_loads: OnceLock<HeldLoads>,
+    held_kv: OnceLock<HeldKv>,
 }
 
 struct HeldLoads {
@@ -321,14 +355,7 @@ impl HeldLoads {
                 *running += f64::from(row.num_running_reqs);
                 *waiting += f64::from(row.num_waiting_reqs);
             }
-            // Redaction can give distinct registrations the same address.
-            let url = worker.redacted_url();
-            let address: Arc<str> = if url == worker.url() {
-                url.into()
-            } else {
-                format!("{url} [{}]", id.as_str()).into()
-            };
-            let address = literal_label("worker", address);
+            let address = worker_label(&id, worker.as_ref());
             let role =
                 Label::from_static_parts("role", registered_engine_role(*worker.worker_type()));
             for (rank, (running, waiting)) in ranks {
@@ -350,6 +377,178 @@ impl HeldLoads {
             );
         }
     }
+}
+
+struct HeldKv {
+    objects: Arc<Objects<Members>>,
+}
+
+impl HeldKv {
+    fn render(&self, page: &mut String) {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let gauges = [
+            (
+                KV_INDEX_BLOCKS,
+                "Blocks the index holds for a worker, as the index counts them; set when a KV event batch is applied, when the worker's state is reset and when the worker is removed",
+            ),
+            (
+                KV_INDEX_ENTRIES,
+                "Distinct entries in the KV index, by model: distinct blocks on a chain",
+            ),
+            (
+                KV_EVENT_DEGRADED_RANKS,
+                "KV event ranks whose index may be stale after an unreplayed gap, by worker",
+            ),
+            (
+                KV_EVENTS_UNAVAILABLE,
+                "1 while a worker's backend serves no KV events (SubscribeKvEvents answered UNIMPLEMENTED: the engine's publisher is off), 0 once the worker leaves, by worker. Cache-aware routing is blind to such a worker's cache",
+            ),
+        ];
+        for (name, description) in gauges {
+            recorder.describe_gauge(KeyName::from_const_str(name), None, description.into());
+        }
+        let counters = [
+            (
+                KV_EVENT_BATCHES_TOTAL,
+                "KV event batches by worker and disposition (applied, stale, snapshot, load_only, other_rank, not_indexed: a batch of events on a stream opened for load records alone, or one whose rank fits no rank)",
+            ),
+            (
+                KV_EVENT_RESYNCS_TOTAL,
+                "KV event rank resyncs by worker and reason (out_of_range, data_loss, publisher_restart, gap_cleared, snapshot)",
+            ),
+            (
+                KV_EVENT_GAPS_TOTAL,
+                "KV event sequence gaps by worker and outcome (replay_requested, unrecovered_kept, unrecovered_cleared)",
+            ),
+            (
+                KV_EVENT_MISSED_BATCHES_TOTAL,
+                "KV event batches the publisher skipped and could not replay, by worker",
+            ),
+            (
+                KV_EVENT_STREAM_ERRORS_TOTAL,
+                "KV event streams that failed after connecting, by worker and error (the gRPC status code: out_of_range, unavailable, data_loss, ...)",
+            ),
+        ];
+        for (name, description) in counters {
+            recorder.describe_counter(KeyName::from_const_str(name), None, description.into());
+        }
+        let metadata = Metadata::new(module_path!(), Level::INFO, Some(module_path!()));
+        let set_gauge = |name: &'static str, labels: Vec<Label>, value: f64| {
+            recorder
+                .register_gauge(&Key::from_parts(name, labels), &metadata)
+                .set(value);
+        };
+        let set_counter = |name: &'static str, labels: Vec<Label>, value: u64| {
+            recorder
+                .register_counter(&Key::from_parts(name, labels), &metadata)
+                .absolute(value);
+        };
+        let lanes = self.objects.kv_tables().map(|tables| {
+            let mut entries = BTreeMap::<Label, usize>::new();
+            for (model, count) in tables.index_entries() {
+                let label = literal_label("model", intern_model_label(&model));
+                *entries.entry(label).or_default() += count;
+            }
+            for (model, count) in entries {
+                set_gauge(KV_INDEX_ENTRIES, vec![model], count as f64);
+            }
+            tables.lane_metrics()
+        });
+        for (id, worker) in self.objects.registry().get_all_with_ids() {
+            let lane = lanes.as_ref().and_then(|lanes| {
+                let standing = self.objects.standing_of(&id, &worker)?;
+                lanes.get(&standing.row).copied()
+            });
+            let totals = worker.runtime_state().and_then(|rt| rt.kv_event_totals());
+            if lane.is_none() && totals.is_none() {
+                continue;
+            }
+            let address = worker_label(&id, worker.as_ref());
+            if let Some((blocks, degraded)) = lane {
+                set_gauge(KV_INDEX_BLOCKS, vec![address.clone()], blocks as f64);
+                set_gauge(
+                    KV_EVENT_DEGRADED_RANKS,
+                    vec![address.clone()],
+                    f64::from(u8::from(degraded)),
+                );
+            }
+            let Some(totals) = totals else {
+                continue;
+            };
+            let seeded = totals.events_subscribed;
+            if seeded || totals.unavailable {
+                set_gauge(
+                    KV_EVENTS_UNAVAILABLE,
+                    vec![address.clone()],
+                    f64::from(u8::from(totals.unavailable)),
+                );
+            }
+            for (disposition, count) in KvBatchDisposition::ALL.into_iter().zip(totals.batches) {
+                if count > 0 {
+                    set_counter(
+                        KV_EVENT_BATCHES_TOTAL,
+                        vec![
+                            address.clone(),
+                            Label::from_static_parts("disposition", disposition.as_str()),
+                        ],
+                        count,
+                    );
+                }
+            }
+            for (reason, count) in KV_RESYNC_REASONS.into_iter().zip(totals.resyncs) {
+                if count > 0 || (seeded && reason != ResyncReason::SnapshotAbandoned) {
+                    set_counter(
+                        KV_EVENT_RESYNCS_TOTAL,
+                        vec![
+                            address.clone(),
+                            Label::from_static_parts("reason", reason.as_str()),
+                        ],
+                        count,
+                    );
+                }
+            }
+            for (outcome, count) in KvGapOutcome::ALL.into_iter().zip(totals.gaps) {
+                if count > 0 || seeded {
+                    set_counter(
+                        KV_EVENT_GAPS_TOTAL,
+                        vec![
+                            address.clone(),
+                            Label::from_static_parts("outcome", outcome.as_str()),
+                        ],
+                        count,
+                    );
+                }
+            }
+            if totals.missed_batches > 0 || seeded {
+                set_counter(
+                    KV_EVENT_MISSED_BATCHES_TOTAL,
+                    vec![address.clone()],
+                    totals.missed_batches,
+                );
+            }
+            for (error, count) in KV_STREAM_ERRORS.into_iter().zip(totals.stream_errors) {
+                if count > 0 {
+                    set_counter(
+                        KV_EVENT_STREAM_ERRORS_TOTAL,
+                        vec![address.clone(), Label::from_static_parts("error", error)],
+                        count,
+                    );
+                }
+            }
+        }
+        page.push_str(&recorder.handle().render());
+    }
+}
+
+fn worker_label(id: &ObjectId, worker: &dyn Worker) -> Label {
+    // Redaction can give distinct registrations the same address.
+    let url = worker.redacted_url();
+    let address: Arc<str> = if url == worker.url() {
+        url.into()
+    } else {
+        format!("{url} [{}]", id.as_str()).into()
+    };
+    literal_label("worker", address)
 }
 
 fn model_labels(worker: &dyn Worker) -> BTreeSet<Label> {
@@ -547,6 +746,11 @@ impl Metrics {
             "Restores from a snapshot this replica asked of its leader after an event that did not land".into(),
         );
         recorder.describe_counter(
+            KeyName::from_const_str(LEASE_TAKEOVERS_TOTAL),
+            None,
+            "Takes of the lease from another replica by this replica, by its standby's sync as of first seeing that replica's record or its loss, read at the take; a replica that runs no standby counts as not synced; a take of a lease nobody held, or of its own, is not counted".into(),
+        );
+        recorder.describe_counter(
             KeyName::from_const_str(LOAD_POLLS_TOTAL),
             None,
             "Load polls by the arbitration's decision (poll, fallback, suppressed), one for each worker on a connection each time the arbitration decides for it".into(),
@@ -655,6 +859,8 @@ impl Metrics {
                 &metadata,
             )
         };
+        let takeovers =
+            ["false", "true"].map(|synced| counter(LEASE_TAKEOVERS_TOTAL, "synced", synced));
         let loads = LoadCounters {
             polls: ["poll", "fallback", "suppressed"]
                 .map(|mode| counter(LOAD_POLLS_TOTAL, "mode", mode)),
@@ -715,6 +921,7 @@ impl Metrics {
             mismatches,
             mismatch_gauge,
             restores,
+            takeovers,
             loads,
             probes: Default::default(),
             decides,
@@ -727,6 +934,7 @@ impl Metrics {
             recorder,
             spec: OnceLock::new(),
             held_loads: OnceLock::new(),
+            held_kv: OnceLock::new(),
         };
         metrics.set_state(State::Starting);
         metrics
@@ -785,6 +993,10 @@ impl Metrics {
         let _ = self.held_loads.set(HeldLoads { registry, loads });
     }
 
+    pub(super) fn worker_kv(&self, objects: Arc<Objects<Members>>) {
+        let _ = self.held_kv.set(HeldKv { objects });
+    }
+
     /// Sets [`REPLICATION_OFF`]: `off` where this replica is under a shared
     /// lease and follows no leader. Written once, at the serve's start.
     pub(crate) fn replication_off(&self, off: bool) {
@@ -829,6 +1041,9 @@ impl Metrics {
         self.lag
             .set(sample.lag.map_or(0.0, |lag| lag.as_secs_f64()));
         self.restores.absolute(sample.restores);
+        for (counter, count) in self.takeovers.iter().zip(sample.takeovers) {
+            counter.absolute(count);
+        }
         self.observe_loads(loads);
         self.observe_probes(&loads.probes);
         if let Some(spec) = self.spec.get() {
@@ -845,7 +1060,11 @@ impl Metrics {
         self.observe_store(store().into(), &mut one);
         let mut page = self.handle.render();
         write_decide_seconds(decides, &mut page);
+        write_match_ratio(decides, &mut page);
         if let Some(held) = self.held_loads.get() {
+            held.render(&mut page);
+        }
+        if let Some(held) = self.held_kv.get() {
             held.render(&mut page);
         }
         page
@@ -1019,6 +1238,33 @@ fn write_decide_seconds(counts: &DecideStats, page: &mut String) {
         let _ = writeln!(page, "{name}_sum{{outcome=\"{outcome}\"}} {seconds}");
         let _ = writeln!(page, "{name}_count{{outcome=\"{outcome}\"}} {under}");
     }
+}
+
+const MATCH_RATIO_BOUNDS: [&str; MATCH_RATIO_BUCKETS - 1] = [
+    "0", "0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "1",
+];
+
+/// Emits `smg_cache_aware_match_ratio` once at least one decision states an overlap.
+fn write_match_ratio(counts: &DecideStats, page: &mut String) {
+    let (buckets, scaled) = counts.match_ratios();
+    if buckets.iter().sum::<u64>() == 0 {
+        return;
+    }
+    let name = CACHE_AWARE_MATCH_RATIO;
+    let help = "Share of the request's blocks that the policy engine's pick states the chosen worker holds (0..1), one observation per decision that states a share, under selection=\"engine\"";
+    let _ = writeln!(page, "\n# HELP {name} {help}\n# TYPE {name} histogram");
+    let bounds = MATCH_RATIO_BOUNDS.iter().copied().chain(["+Inf"]);
+    let mut under = 0_u64;
+    for (bound, count) in bounds.zip(buckets) {
+        under += count;
+        let _ = writeln!(
+            page,
+            "{name}_bucket{{selection=\"engine\",le=\"{bound}\"}} {under}"
+        );
+    }
+    let sum = scaled as f64 / MATCH_RATIO_SCALE as f64;
+    let _ = writeln!(page, "{name}_sum{{selection=\"engine\"}} {sum}");
+    let _ = writeln!(page, "{name}_count{{selection=\"engine\"}} {under}");
 }
 
 #[cfg(test)]

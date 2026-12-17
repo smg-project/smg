@@ -1,16 +1,5 @@
-//! JWT validation for control plane authentication.
-//!
-//! Supports:
-//! - RS256, RS384, RS512 (RSA)
-//! - ES256, ES384 (ECDSA)
-//! - Audience and issuer validation
-//! - Expiry and not-before validation with a shared leeway
-//! - Role extraction from claims
-//!
-//! Security features:
-//! - Algorithm verification (token alg must match key algorithm)
-//! - Optional JTI tracking for replay protection
-//! - SSRF protection via JWKS provider
+//! Control plane JWT validation with optional replay protection.
+//! The JWKS provider checks endpoint URLs for SSRF.
 
 use std::{
     collections::HashMap,
@@ -33,8 +22,7 @@ use crate::{
 /// Default size for JTI cache (number of tokens to track)
 const DEFAULT_JTI_CACHE_SIZE: usize = 10_000;
 
-/// The key algorithms a token may be signed with; a token is decoded with its
-/// key's algorithm alone.
+/// Decode each token with its key's algorithm alone.
 const SUPPORTED_ALGORITHMS: [Algorithm; 5] = [
     Algorithm::RS256,
     Algorithm::RS384,
@@ -43,7 +31,6 @@ const SUPPORTED_ALGORITHMS: [Algorithm; 5] = [
     Algorithm::ES384,
 ];
 
-/// Error types for JWT validation.
 #[derive(Debug, thiserror::Error)]
 pub enum JwtValidatorError {
     #[error("Invalid token format")]
@@ -80,7 +67,6 @@ pub enum JwtValidatorError {
     TokenReplay(String),
 }
 
-/// Standard JWT claims we extract.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct StandardClaims {
     /// Subject (user ID)
@@ -89,11 +75,10 @@ pub(crate) struct StandardClaims {
     /// Issuer
     pub iss: Option<String>,
 
-    /// Audience (can be string or array)
     #[serde(default)]
     pub aud: Audience,
 
-    /// Expiration time
+    /// Expiration in Unix seconds.
     pub exp: Option<u64>,
 
     /// Issued at
@@ -105,21 +90,17 @@ pub(crate) struct StandardClaims {
     /// JWT ID
     pub jti: Option<String>,
 
-    /// Email (common claim)
     pub email: Option<String>,
 
-    /// Name (common claim)
     pub name: Option<String>,
 
     /// Preferred username (OIDC claim)
     pub preferred_username: Option<String>,
 
-    /// All other claims
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
 }
 
-/// Audience claim can be a single string or an array.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(untagged)]
 pub(crate) enum Audience {
@@ -146,54 +127,40 @@ impl Audience {
     }
 }
 
-/// Validated token with extracted claims and role.
 #[derive(Debug, Clone)]
 pub struct ValidatedToken {
-    /// Subject (user ID)
+    /// Uses `sub`, then email, then preferred username, falling back to `unknown`.
     pub subject: String,
 
-    /// Issuer
     pub issuer: String,
 
-    /// Assigned role
     pub role: Role,
 
-    /// Email if present
     pub email: Option<String>,
 
     /// Display name if present
     pub name: Option<String>,
 }
 
-/// JTI (JWT ID) cache entry with expiration tracking.
 struct JtiCacheEntry {
-    /// When the token expires (for cleanup)
     expires_at: Instant,
 }
 
-/// JWT validator with JWKS integration.
 pub struct JwtValidator {
-    /// JWKS provider for key fetching
     jwks_provider: Arc<JwksProvider>,
 
-    /// JWT configuration
     config: JwtConfig,
 
-    /// The validation settings per accepted key algorithm: the shared
-    /// settings (audience, issuer, leeway, `nbf`) with the one algorithm a
-    /// token's key requires, built once so a token's check copies nothing.
+    /// Build settings once per algorithm so validation can borrow them without copying.
     validations: Vec<(Algorithm, Validation)>,
 
-    /// JTI cache for replay protection (optional)
-    /// Maps JTI -> expiration time
+    /// Maps JWT IDs to cache entry expiration times for replay protection.
     jti_cache: Option<Mutex<LruCache<String, JtiCacheEntry>>>,
 
-    /// Whether to enable JTI replay protection
     enable_jti_check: bool,
 }
 
 impl JwtValidator {
-    /// Create a new JWT validator with optional JTI replay protection.
     pub(crate) fn new_with_options(
         config: JwtConfig,
         jwks_provider: Arc<JwksProvider>,
@@ -201,27 +168,20 @@ impl JwtValidator {
     ) -> Self {
         let mut shared = Validation::default();
 
-        // `exp`, `iss` and `aud` are required: jsonwebtoken checks the issuer
-        // and the audience set below only when the token carries the claim,
-        // so a token that left either out would skip its check.
+        // Require both `iss` and `aud` because jsonwebtoken skips the corresponding
+        // check for each missing claim.
         shared.set_required_spec_claims(&["exp", "iss", "aud"]);
 
-        // Set audience
         shared.set_audience(&[&config.audience]);
 
-        // Set issuer
         shared.set_issuer(&[&config.issuer]);
 
-        // Set leeway for clock skew
         shared.leeway = config.leeway_secs;
 
-        // Enforce `nbf`: jsonwebtoken leaves it off by default, which let a token
-        // minted for a future window through. Same leeway as `exp`; a token
-        // without the claim is still accepted.
+        // jsonwebtoken leaves `nbf` validation off by default. Keep the claim optional
+        // but enforce it when present, with the same clock skew tolerance as `exp`.
         shared.validate_nbf = true;
 
-        // One settings value per accepted algorithm, so a token's check borrows
-        // the one its key requires instead of copying the shared settings.
         let validations = SUPPORTED_ALGORITHMS
             .iter()
             .map(|&algorithm| {
@@ -247,12 +207,12 @@ impl JwtValidator {
         }
     }
 
-    /// Create a new JWT validator using OIDC discovery.
+    /// Disables replay checks. Uses OIDC discovery unless `jwks_uri` is set.
     pub async fn from_config(config: JwtConfig) -> Result<Self, JwtValidatorError> {
         Self::from_config_with_options(config, false).await
     }
 
-    /// Create a new JWT validator with optional JTI replay protection.
+    /// Enable replay protection with `enable_jti_check` for tokens carrying a `jti`.
     pub async fn from_config_with_options(
         config: JwtConfig,
         enable_jti_check: bool,
@@ -272,9 +232,7 @@ impl JwtValidator {
         ))
     }
 
-    /// Validate a JWT token and extract claims.
     pub async fn validate(&self, token: &str) -> Result<ValidatedToken, JwtValidatorError> {
-        // Decode header to get kid and algorithm
         let header = decode_header(token)?;
         let kid = header.kid.ok_or(JwtValidatorError::MissingKid)?;
         let token_algorithm = header.alg;
@@ -284,19 +242,14 @@ impl JwtValidator {
             kid, token_algorithm
         );
 
-        // Get the signing key: the cached set's entry, its parsed form built
-        // when the set was fetched, borrowed for this check. The key's
-        // algorithm comes first (the parsed form's, or the conversion's for a
-        // key this validator cannot use), so the mismatch check below keeps
-        // its place before the key's conversion, as it had.
         let key = self.jwks_provider.get_key(&kid).await?;
         let key_algorithm = match &key.parsed {
             Some(parsed) => parsed.algorithm,
             None => jwks::key_algorithm(&key.jwk)?,
         };
 
-        // SECURITY: Verify token algorithm matches key algorithm
-        // This prevents algorithm confusion attacks
+        // Prevent algorithm confusion. Even for an unparsed key, report a mismatch
+        // before attempting to build the decoding key here.
         if token_algorithm != key_algorithm {
             warn!(
                 "Algorithm mismatch: token uses {:?} but key requires {:?}",
@@ -308,8 +261,6 @@ impl JwtValidator {
             });
         }
 
-        // The decoding key: the parsed form's, or built here for a key without
-        // one (the conversion's error, after the mismatch check, as before).
         let fresh;
         let decoding_key = match &key.parsed {
             Some(parsed) => &parsed.decoding_key,
@@ -319,7 +270,6 @@ impl JwtValidator {
             }
         };
 
-        // Decode and validate the token with the settings of its key's algorithm
         let validation = self
             .validations
             .iter()
@@ -330,14 +280,12 @@ impl JwtValidator {
 
         let claims = token_data.claims;
 
-        // Check JTI for replay protection if enabled
         if self.enable_jti_check {
             if let Some(jti) = &claims.jti {
                 self.check_jti_replay(jti, &claims)?;
             }
         }
 
-        // Extract subject
         let subject = claims
             .sub
             .clone()
@@ -345,13 +293,11 @@ impl JwtValidator {
             .or_else(|| claims.preferred_username.clone())
             .unwrap_or_else(|| "unknown".to_string());
 
-        // Extract issuer
         let issuer = claims
             .iss
             .clone()
             .unwrap_or_else(|| self.config.issuer.clone());
 
-        // Extract role
         let role = self.extract_role(&claims);
 
         debug!(
@@ -368,7 +314,6 @@ impl JwtValidator {
         })
     }
 
-    /// Check if a JTI has been used before (replay protection).
     fn check_jti_replay(
         &self,
         jti: &str,
@@ -382,19 +327,14 @@ impl JwtValidator {
 
         let now = Instant::now();
 
-        // Check if JTI exists and is still valid
         if let Some(entry) = cache.get(jti) {
             if entry.expires_at > now {
-                // Token is still valid but JTI was already used
                 return Err(JwtValidatorError::TokenReplay(jti.to_string()));
             }
-            // Entry expired, remove it
             cache.pop(jti);
         }
 
-        // Calculate expiration time from claims
         let expires_at = if let Some(exp) = claims.exp {
-            // exp is Unix timestamp
             let exp_duration = Duration::from_secs(exp);
             let now_unix = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -403,25 +343,21 @@ impl JwtValidator {
             if exp_duration > now_unix {
                 now + (exp_duration - now_unix)
             } else {
-                // Already expired, but we still track it briefly
+                // Track the ID briefly even if `exp` has passed.
                 now + Duration::from_secs(60)
             }
         } else {
-            // No exp claim, use default TTL
+            // Default to one hour without `exp`.
             now + Duration::from_secs(3600)
         };
 
-        // Record this JTI
         cache.put(jti.to_string(), JtiCacheEntry { expires_at });
 
         Ok(())
     }
 
-    /// Extract role from claims using configured role claim and mapping. The
-    /// alternate claims stand in for an absent role claim only behind a role
-    /// mapping, where only the names it holds count.
+    /// See [`JwtConfig::role_claim`] for when alternate claims apply.
     fn extract_role(&self, claims: &StandardClaims) -> Role {
-        // Try to get the role claim value
         let role_value = claims.extra.get(&self.config.role_claim);
 
         let role_strings: Vec<String> = match role_value {
@@ -431,7 +367,6 @@ impl JwtValidator {
                 .filter_map(|v| v.as_str().map(String::from))
                 .collect(),
             None if !self.config.role_mapping.is_empty() => {
-                // Try alternate claim names
                 let alternates = ["role", "roles", "groups", "group"];
                 let mut found = Vec::new();
                 for alt in alternates {
@@ -449,27 +384,22 @@ impl JwtValidator {
             _ => Vec::new(),
         };
 
-        // If no role mapping configured, check for direct "admin" or "user" values
         if self.config.role_mapping.is_empty() {
             for role_str in &role_strings {
                 if let Ok(role) = role_str.parse::<Role>() {
                     return role;
                 }
             }
-            // Default to User if no explicit role found
             warn!("No role found in JWT claims, defaulting to User");
             return Role::User;
         }
 
-        // Use role mapping
         for role_str in &role_strings {
             if let Some(role) = self.config.role_mapping.get(role_str) {
                 return *role;
             }
         }
 
-        // Check if any mapped role is admin - if so, we need explicit mapping
-        // Otherwise default to User for safety
         warn!(
             "No matching role mapping found for {:?}, defaulting to User",
             role_strings
@@ -477,14 +407,12 @@ impl JwtValidator {
         Role::User
     }
 
-    /// Get a reference to the JWT config.
     pub fn config(&self) -> &JwtConfig {
         &self.config
     }
 }
 
-/// A loopback JWKS and signed tokens for the tests of the validator and of
-/// the middleware that runs it.
+/// Loopback JWKS and signed tokens shared by validator and middleware tests.
 #[cfg(test)]
 #[path = "../tests/unit/jwt/test_support.rs"]
 pub(crate) mod test_support;

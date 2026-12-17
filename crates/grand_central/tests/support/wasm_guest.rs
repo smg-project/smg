@@ -1,148 +1,97 @@
-//! The test guests of the WebAssembly plugin host: two small policies
-//! written as WebAssembly text, assembled and wrapped into components of the
-//! committed `smg:policy` worlds at test time (no binary fixture, no cross
-//! target). Both pick the candidate with the fewest requests in flight; a
-//! mode byte in `init`'s config makes one misbehave on purpose, so the
-//! host's failure rules can be proven.
-//!
-//! The record guest reads the canonical ABI layout of the constructor's
-//! arguments, and both guests write the layout of `score`'s result;
-//! [`check_canonical_layout`] holds their offsets against wit-parser's own
-//! size computation, so a change to the WIT fails here by name before it
-//! fails inside the guest.
+//! Tests assemble record and packed `smg:policy` components from WebAssembly text without a
+//! binary fixture or cross target. Both favor fewer requests in flight by default.
+//! [`check_canonical_layout`] compares the guest offsets with wit-parser's layout for the
+//! committed WIT so a mismatch can be traced to the field without running the guest.
 
 use std::path::PathBuf;
 
 use wit_component::{ComponentEncoder, StringEncoding};
 use wit_parser::{Int, PackageId, Resolve, SizeAlign, Type, TypeDefKind};
 
-/// `init` modes, by the first config byte.
+/// The first `init` config byte selects a mode. Tests can block the guest thread in a log call.
+/// In counting modes, `pick` uses the instance's `observe` count as a row index. Dispatches
+/// also increment the counts in `COUNT_KINDS` and `COUNT_LEFT`.
 pub mod mode {
-    /// The honest policy.
     pub const LEAST_IN_FLIGHT: u8 = 0;
-    /// `filter` traps.
     pub const TRAP_IN_FILTER: u8 = 1;
     /// `score` spins until the fuel runs out.
     pub const SPIN_IN_SCORE: u8 = 2;
     /// `filter` declines as not applicable.
     pub const DECLINE_FILTER: u8 = 3;
-    /// `filter` names a position past the pool.
     pub const FILTER_OUT_OF_RANGE: u8 = 4;
-    /// `score` answers NaN.
     pub const NAN_SCORE: u8 = 5;
-    /// `filter` keeps the even positions only.
     pub const KEEP_EVEN: u8 = 6;
-    /// `pick` names a filtered-out row.
+    /// `pick` returns the first dropped position, or the list length if none was dropped.
     pub const PICK_FILTERED_OUT: u8 = 7;
-    /// `pick` declines.
     pub const DECLINE_PICK: u8 = 8;
     /// `score` declines as not applicable.
     pub const DECLINE_SCORE: u8 = 25;
-    /// `filter` names a position twice.
     pub const FILTER_DUPLICATE: u8 = 9;
-    /// `filter` grows the linear memory by 32 MiB first.
+    /// `filter` first requests 32 MiB of linear memory.
     pub const GROW_32_MIB: u8 = 10;
     /// `filter`, `score` and `pick` each burn a fixed loop first.
     pub const BURN_IN_STAGES: u8 = 11;
     /// `pick` draws `random-u64` into a counter first.
     pub const DRAW_IN_PICK: u8 = 12;
-    /// `filter` grows the table past the host's cap first.
+    /// `filter` first tries to grow the table past the host's cap.
     pub const GROW_TABLE: u8 = 13;
-    /// `score` fills the whole memory (grown to the cap) in a loop: fuel
-    /// prices each fill by its size, so the loop is long on the clock and
-    /// cheap in fuel only under a calibration that underprices it.
+    /// `score` repeatedly fills memory grown to the cap. Fuel scales with fill size, so this
+    /// slow loop is cheap in fuel only if the calibration underprices fills.
     pub const FILL_IN_SCORE: u8 = 14;
-    /// `filter` traps when the decision has four candidates: the decode side
-    /// of a pair of three prefills and four decodes.
+    /// Trap in `filter` on four candidates to single out decode in a 3-prefill, 4-decode pair.
     pub const TRAP_ON_FOUR_CANDIDATES: u8 = 15;
-    /// `filter` fills the whole memory eight hundred times and returns, then `score`
-    /// fills it in a loop: a long call that answers, then an endless one.
+    /// `filter` fills all memory 800 times and returns, then `score` fills it endlessly.
     pub const FILL_IN_FILTER_THEN_FILL: u8 = 16;
-    /// The constructor burns a fixed amount of fuel: a decision's opens spend
-    /// before any stage runs.
+    /// The constructor burns a fixed amount of fuel before any stage runs.
     pub const BURN_IN_CONSTRUCTOR: u8 = 17;
-    /// The destructor makes fifty host calls: long on the clock,
-    /// cheap in fuel.
+    /// Fifty host calls take time but little fuel.
     pub const SLOW_DESTRUCTOR: u8 = 18;
-    /// The lifecycle export traps.
     pub const TRAP_IN_OBSERVE: u8 = 19;
-    /// The destructor fills its memory without end: the clock ends it where
-    /// the calibration underprices a fill, its fuel elsewhere.
+    /// The clock stops the endless fills if calibration underprices them. Otherwise fuel runs out.
     pub const FILL_IN_DESTRUCTOR: u8 = 20;
     /// `init` burns eight fixed loops: heavier than a small decision budget.
     pub const BURN_IN_INIT: u8 = 21;
-    /// The decision's constructor spins without end.
     pub const SPIN_IN_CONSTRUCTOR: u8 = 22;
     /// The pick spins without end: the third stage, behind two cheap ones.
     pub const SPIN_IN_PICK: u8 = 23;
-    /// The decision's constructor traps.
     pub const TRAP_IN_CONSTRUCTOR: u8 = 24;
-    /// `score` writes a log line first: a host call a test can hold the
-    /// thread in. On three candidates it traps after the line: a call a test
-    /// can hold that then fails by itself.
+    /// `score` logs first, then traps if there are three candidates.
     pub const LOG_IN_SCORE: u8 = 26;
-    /// The destructor writes a log line, then loops once: a host call a test
-    /// can hold the thread in, and a check of the clock after it.
+    /// The destructor logs, then loops once to check the clock after the host call.
     pub const LOG_IN_DESTRUCTOR: u8 = 27;
-    /// `score` writes a log line first and `pick` burns a fixed loop first:
-    /// a call a test can hold the thread in, then one that needs a burn's
-    /// fuel.
+    /// `score` logs first. `pick` starts with a fixed loop that needs fuel.
     pub const LOG_THEN_BURN: u8 = 28;
-    /// `score` writes a log line, then declines as not applicable: a call a
-    /// test can hold that then declines.
+    /// `score` logs, then declines as not applicable.
     pub const LOG_THEN_DECLINE: u8 = 29;
-    /// `filter` fills the whole memory eight times and returns, then `score`
-    /// fills it in a loop: a call of milliseconds that answers, then an
-    /// endless one.
+    /// Like `FILL_IN_FILTER_THEN_FILL`, with eight fills in `filter` for a millisecond-scale call.
     pub const FILL_BRIEFLY_THEN_FILL: u8 = 30;
-    /// `observe` counts the dispatches told to its instance and `pick`
-    /// names the row at that count: what one instance heard, read from a
-    /// decision made on it.
     pub const COUNT_DISPATCHES: u8 = 31;
-    /// `observe` counts the members the feed told its instance (a snapshot's
-    /// length, one up an addition, one down a removal) and `pick` names the
-    /// row at that count.
+    /// A snapshot sets the count to its length. Add one per addition and subtract one per removal.
     pub const COUNT_MEMBERS: u8 = 32;
-    /// As `COUNT_MEMBERS`, and `observe` traps on a snapshot of five
-    /// members: a telling that faults one instance and not the next.
+    /// Like `COUNT_MEMBERS`, but a five-member snapshot traps only the instance that receives it.
     pub const TRAP_ON_FIVE_MEMBERS: u8 = 33;
-    /// As `TRAP_ON_FIVE_MEMBERS`, and the destructor writes a log line as
-    /// `LOG_IN_DESTRUCTOR` does: a close a test can stop, on a guest whose
-    /// telling can fault.
+    /// Combine `TRAP_ON_FIVE_MEMBERS` with `LOG_IN_DESTRUCTOR` so a test can pause close.
     pub const TRAP_ON_FIVE_AND_LOG_IN_DESTRUCTOR: u8 = 37;
-    /// `observe` counts members as `COUNT_MEMBERS` does and, at a dispatch,
-    /// keeps the count as it stood then; `pick` names the row at that count:
-    /// whether a change told ahead of a dispatch was heard ahead of it.
+    /// Save the `COUNT_MEMBERS` tally at dispatch to test whether earlier changes arrived first.
     pub const MEMBERS_AT_A_DISPATCH: u8 = 34;
-    /// `observe` counts one up a relabelling and two up a resize, and `pick`
-    /// names the row at that count: the kinds one instance heard.
+    /// Count one per relabelling and two per resize.
     pub const COUNT_KINDS: u8 = 35;
-    /// `observe` counts the names of a `left` word (it traps where the
-    /// worker's id is not 100 or the first name does not begin with `m`) and
-    /// one more up a relabelling that follows one, and `pick` names the row
-    /// at that count: a word heard once, with its id and its names, ahead of
-    /// its relabelling.
+    /// Count the names in `left` and add one for the next relabelling after `left`.
+    /// Trap on `left` unless the worker ID is 100 and the first name starts with `m`.
     pub const COUNT_LEFT: u8 = 36;
-    /// `score` answers the fixture's tie band beside its scores, and none on
-    /// a decision whose clock reads zero.
+    /// `score` includes the fixture's tie band (default 0.25) unless the decision clock reads zero.
     pub const SCORE_BAND: u8 = 38;
-    /// `score` answers a tie band that is no number.
     pub const NAN_BAND: u8 = SCORE_BAND + 1;
-    /// `score` answers a tie band above one.
     pub const ABOVE_ONE_BAND: u8 = NAN_BAND + 1;
-    /// `score` writes a log line, then spins: a call a test can hold the
-    /// thread in, which then runs until its fuel or its bound ends it.
+    /// `score` logs, then spins until it runs out of fuel or reaches its time limit.
     pub const LOG_THEN_SPIN: u8 = ABOVE_ONE_BAND + 1;
-    /// A second config byte: `init` asks the host's live clock once. An
-    /// answer of zero lets it go on, of one makes it refuse, of two spin
-    /// without end, of three trap at once.
+    /// A nonzero second byte makes `init` read the live clock once. A reading of zero lets it
+    /// continue, one makes it refuse, two makes it spin indefinitely and three traps immediately.
     pub const INIT_ASKS_THE_CLOCK: u8 = 1;
-    /// `init` fails.
     pub const REFUSE_INIT: u8 = 255;
 }
 
-/// The counters the guests add to (declared by the test's spec in this
-/// order).
+/// The test spec must declare guest counters in this order.
 pub mod counter {
     /// One per `observe` call.
     pub const OBSERVED: u32 = 0;
@@ -156,36 +105,26 @@ pub mod counter {
     pub const OBSERVE_SESSION: u32 = 4;
     /// `random-u64` as drawn in `pick` under `DRAW_IN_PICK`.
     pub const PICK_RANDOM: u32 = 5;
-    /// The block hashes each request handed a guest of
-    /// [`hash_counting_guests`](super::hash_counting_guests), summed.
+    /// Total request block hashes seen by [`super::hash_counting_guests`].
     pub const HASHES: u32 = 6;
 }
 
-/// The canonical ABI layout the record guest reads, the constructor's
-/// arguments as one record of (request, list<candidate>, pool), and the one
-/// both guests write, `score`'s result.
+/// Canonical ABI sizes and offsets in bytes for the record constructor and both guests' `score`
+/// results. The record guest takes one pointer to the request, 4-byte-aligned candidate list
+/// and pool in a single record. Each list stores a pointer then a length.
 pub mod canonical {
-    /// Offset of the candidate list's pointer in the arguments.
     pub const ARGS_CANDIDATES_PTR: usize = 136;
-    /// Offset of the candidate list's length in the arguments.
     pub const ARGS_CANDIDATES_LEN: usize = 140;
-    /// Offset of the length of the request's `block-hashes` list in the
-    /// arguments: the request is their first field.
+    /// Offset of the request's `block-hashes` list length in the argument record.
     pub const ARGS_HASHES_LEN: usize = 52;
-    /// Size of one `candidate` record in guest memory.
     pub const CANDIDATE_SIZE: usize = 120;
-    /// Offset of `in-flight` within a `candidate`.
     pub const CANDIDATE_IN_FLIGHT: usize = 20;
 
-    /// Size of a `score-answer`.
     pub const SCORE_ANSWER_SIZE: usize = 16;
-    /// Offset of `scores` within a `score-answer`: a pointer, then a length.
     pub const SCORE_ANSWER_SCORES: usize = 0;
-    /// Offset of `tie-band` within a `score-answer`.
     pub const SCORE_ANSWER_BAND: usize = 8;
-    /// Offset of the answer, or of the decline, within `score`'s result.
+    /// Offset of either the score answer or the decline.
     pub const SCORE_RESULT_PAYLOAD: usize = 4;
-    /// Offset of the band's value within `tie-band`.
     pub const SCORE_BAND_PAYLOAD: usize = 4;
 }
 
@@ -193,7 +132,6 @@ fn contracts_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("contracts")
 }
 
-/// The committed package, resolved.
 pub fn resolve() -> (Resolve, PackageId) {
     let mut resolve = Resolve::new();
     let (package, _sources) = resolve
@@ -202,8 +140,6 @@ pub fn resolve() -> (Resolve, PackageId) {
     (resolve, package)
 }
 
-/// Holds the guests' offsets against wit-parser's size computation of the
-/// committed WIT.
 pub fn check_canonical_layout() {
     let (resolve, package) = resolve();
     let mut sizes = SizeAlign::default();
@@ -212,7 +148,6 @@ pub fn check_canonical_layout() {
     let type_named = |name: &str| resolve.interfaces[types].types[name];
     let record_offsets = |name: &str| -> Vec<(String, usize)> {
         let TypeDefKind::Record(record) = &resolve.types[type_named(name)].kind else {
-            // A non-record has no fields: the asserts below fail on the gap.
             return Vec::new();
         };
         sizes
@@ -236,7 +171,6 @@ pub fn check_canonical_layout() {
         "{candidate:?}"
     );
     let request_size = sizes.size(&Type::Id(type_named("request")));
-    // The arguments record: request, then the list (align 4), then the pool.
     let list_at = request_size.size_wasm32().next_multiple_of(4);
     assert_eq!(list_at, canonical::ARGS_CANDIDATES_PTR);
     assert_eq!(list_at + 4, canonical::ARGS_CANDIDATES_LEN);
@@ -246,7 +180,6 @@ pub fn check_canonical_layout() {
         .find(|(n, _)| n == "block-hashes")
         .map(|(_, o)| *o)
         .expect("request has block-hashes");
-    // A list is a pointer, then its length.
     assert_eq!(hashes + 4, canonical::ARGS_HASHES_LEN, "{request:?}");
 
     let score_answer = Type::Id(type_named("score-answer"));
@@ -282,9 +215,8 @@ pub fn component(world: &str, wat_text: &str) -> Vec<u8> {
     component_in(&resolve, package, world, wat_text)
 }
 
-/// A guest of `world` built against the world as `smg:policy@1.2.0` named
-/// it. Its shapes are today's, so nothing but the version sets it apart from
-/// today's guest of that world: a host that loads it reads no floor.
+/// Change only the version to `smg:policy@1.2.0` to test the host's minimum version check
+/// with matching types.
 pub fn older_minor_guest(world: &str) -> Vec<u8> {
     let committed = contracts_dir().join("smg-policy.wit");
     let text = std::fs::read_to_string(committed).expect("the committed WIT reads");
@@ -301,7 +233,6 @@ pub fn older_minor_guest(world: &str) -> Vec<u8> {
     component_in(&resolve, package, world, &wat_text)
 }
 
-/// Assembles `wat_text` and wraps it as a component of `world` in `package`.
 fn component_in(resolve: &Resolve, package: PackageId, world: &str, wat_text: &str) -> Vec<u8> {
     let mut module = wat::parse_str(wat_text).expect("the guest assembles");
     let world = resolve
@@ -317,12 +248,10 @@ fn component_in(resolve: &Resolve, package: PackageId, world: &str, wat_text: &s
         .expect("the component encodes")
 }
 
-/// A guest of the record world.
 pub fn record_guest() -> Vec<u8> {
     component("policy", &guest_wat(Guest::Record))
 }
 
-/// A guest of the packed world.
 pub fn packed_guest() -> Vec<u8> {
     component("policy-packed", &guest_wat(Guest::Packed))
 }
@@ -341,10 +270,8 @@ pub fn guests_with_band(band: f32) -> [(&'static str, Vec<u8>); 2] {
     ]
 }
 
-/// Both guests with a constructor that first tells the host, through the
-/// counter [`counter::HASHES`], how many block hashes the request handed
-/// it: the record guest reads the list's length in its arguments, the
-/// packed guest its request block's hash-count. Each by its world's name.
+/// Each constructor first adds the request's block hash count to [`counter::HASHES`].
+/// Read the list length in the record guest or a `u16` at byte 48 of the packed request.
 pub fn hash_counting_guests() -> [(&'static str, Vec<u8>); 2] {
     let counting = |guest: Guest, read: &str| {
         let constructed = "    (call $on_construct)\n";
@@ -364,7 +291,6 @@ pub fn hash_counting_guests() -> [(&'static str, Vec<u8>); 2] {
         "(i32.load offset={} (local.get $args))",
         canonical::ARGS_HASHES_LEN
     );
-    // The packed request block holds its hash-count at 48, a u16.
     let packed = "(i32.load16_u offset=48 (local.get $rptr))";
     [
         (
@@ -385,8 +311,7 @@ pub fn wasi_importing_guest() -> Vec<u8> {
         "(import \"wasi:clocks/monotonic-clock@0.2.0\" \"now\" (func $wasi_now (result i64)))\n  (memory (export \"memory\") 4)",
         1,
     );
-    // The embedded world must name the import for the encoder to accept it:
-    // a world of our own with the WASI import added.
+    // The encoder requires the embedded world to declare the WASI import.
     let mut module = wat::parse_str(&text).expect("the guest assembles");
     let (mut resolve, package) = resolve();
     let wasi_text = "package wasi:clocks@0.2.0;\ninterface monotonic-clock { now: func() -> u64; }";
@@ -417,9 +342,6 @@ enum Guest {
     Packed,
 }
 
-/// The guest's text for one world. The two differ in the interface they
-/// export, the constructor's shape and where a candidate's in-flight count
-/// sits.
 fn guest_wat(guest: Guest) -> String {
     guest_wat_with_band(guest, 0.25)
 }
@@ -430,7 +352,6 @@ fn guest_wat_with_band(guest: Guest, band: f32) -> String {
             "smg:policy/plugin@1.3.0",
             canonical::CANDIDATE_SIZE,
             canonical::CANDIDATE_IN_FLIGHT,
-            // One pointer to the arguments record: the list sits at +136.
             format!(
                 r#"(func (export "smg:policy/plugin@1.3.0#[constructor]decision") (param $args i32) (result i32)
     (local $rep i32)
@@ -447,8 +368,7 @@ fn guest_wat_with_band(guest: Guest, band: f32) -> String {
             "smg:policy/plugin-packed@1.3.0",
             104,
             8,
-            // Seven flat params: request (ptr, len), candidates (ptr, len),
-            // count, pool (ptr, len).
+            // Request, candidates, count, pool. Each buffer takes a pointer and a length.
             r#"(func (export "smg:policy/plugin-packed@1.3.0#[constructor]decision") (param $rptr i32) (param $rlen i32) (param $cptr i32) (param $cand_len i32) (param $count i32) (param $pptr i32) (param $plen i32) (result i32)
     (local $rep i32)
     (local.set $rep (call $alloc (i32.const 8) (i32.const 4)))
@@ -861,8 +781,7 @@ fn guest_wat_with_band(guest: Guest, band: f32) -> String {
     )
 }
 
-/// The record guest with four tables: more than the host allows one
-/// instance.
+/// Four tables exceed the host's per-instance limit.
 pub fn four_table_guest() -> Vec<u8> {
     let wat = guest_wat(Guest::Record).replacen(
         "(table $t 1 funcref)",
@@ -872,8 +791,7 @@ pub fn four_table_guest() -> Vec<u8> {
     component("policy", &wat)
 }
 
-/// The record guest with a second linear memory: more than the host allows
-/// one instance.
+/// A second linear memory exceeds the host's per-instance limit.
 pub fn two_memory_guest() -> Vec<u8> {
     let wat = guest_wat(Guest::Record).replacen(
         "(memory (export \"memory\") 4)",

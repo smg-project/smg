@@ -482,7 +482,7 @@ fn a_standby_behind_the_saved_term_or_unable_to_read_it_is_out_of_sync() -> Resu
         let tell = Arc::clone(&told);
         let read = Arc::clone(&told);
         standby.tells_take(move |lease| *tell.lock() = lease.map(|(_, term)| term));
-        standby.unsynced_at(move |_| *read.lock() != Some(1));
+        standby.unsynced_at(move |_| Some(*read.lock() != Some(1)));
         assert_eq!(leader.tick(now)?, TickOutcome::Acquired { term: 1 });
         assert_eq!(standby.tick(now)?, following);
         assert_eq!(leader.tick(opens)?, TickOutcome::Renewed { term: 1 });
@@ -551,7 +551,7 @@ fn a_named_release_seen_while_the_saved_term_is_unreadable_is_taken_once_it_read
         let told = Arc::new(Mutex::new(None));
         let tell = Arc::clone(&told);
         standby.tells_take(move |lease| *tell.lock() = lease.map(|(_, term)| term));
-        standby.unsynced_at(move |_| *told.lock() != Some(1));
+        standby.unsynced_at(move |_| Some(*told.lock() != Some(1)));
         assert_eq!(leader.tick(start)?, TickOutcome::Acquired { term: 1 });
         assert_eq!(leader.tick(seen)?, TickOutcome::Renewed { term: 1 });
         let step = standby.tick(seen)?;

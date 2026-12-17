@@ -1,9 +1,13 @@
+mod credentials;
+#[cfg(feature = "engine-port")]
+mod policy;
+
 use std::{
     future::{poll_fn, Future},
     io,
     pin::Pin,
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     task::{Context, Poll},
@@ -11,6 +15,7 @@ use std::{
 };
 
 use http_body::Frame;
+use smg_worker::worker::EngineDial;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, DuplexStream},
     net::{TcpListener, TcpStream},
@@ -19,14 +24,15 @@ use tokio::{
 use tonic::codegen::{http, Body as _, Bytes, Service};
 
 use super::{
+    bearer,
     connection::{
         drive, open, spent_clock_waker, Connection, End, CLOCK_POLLS, CONNECTION_WINDOW,
         KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, STREAM_WINDOW,
     },
     dial_failure_without_peer, is_keep_alive_timeout, is_transport_failure,
-    normalize_grpc_endpoint, testing, BoxError, Channel, RecvBody, Shared, DEFAULT_CONNECT_TIMEOUT,
+    normalize_grpc_endpoint, testing, BoxError, Channel, RecvBody, DEFAULT_CONNECT_TIMEOUT,
 };
-use crate::{tokenspeed_proto, TokenSpeedSchedulerClient};
+use crate::{tokenspeed_proto, NoopTraceInjector, TokenSpeedSchedulerClient};
 
 #[test]
 fn default_connect_timeout_is_below_the_kernel_syn_ceiling() {
@@ -177,7 +183,6 @@ where
     .await
 }
 
-/// `channel_over` with the keep-alive of the test's choice.
 async fn channel_over_with<IO>(
     io: IO,
     stream_window: u32,
@@ -198,15 +203,14 @@ where
     tokio::spawn(async move {
         let _ = drive(driver, pings, interval, timeout, &ended).await;
     });
-    Channel {
-        shared: Arc::new(Shared {
-            origin: "http://unused.invalid".parse().expect("uri"),
-            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
-            live: Mutex::new(Some(Connection { requests, end })),
-            dial: tokio::sync::Mutex::new(None),
-            dials: AtomicU64::new(0),
-        }),
-    }
+    let channel = Channel::unconnected("http://unused.invalid", DEFAULT_CONNECT_TIMEOUT)
+        .expect("a plain origin");
+    *channel
+        .shared
+        .live
+        .lock()
+        .expect("the test channel's connection lock") = Some(Connection { requests, end });
+    channel
 }
 
 /// A gRPC request on `path` with `body`.
@@ -453,6 +457,117 @@ async fn the_authority_on_the_wire_is_the_host_and_port_without_the_userinfo() {
     plain.health_check().await.expect("the peer answers OK");
     assert_eq!(peer.authorities(), [host_port.clone(), host_port]);
     peer.stop().await;
+}
+
+// --- the worker's API key ----------------------------------------------
+
+/// A loopback gRPC peer that answers OK and keeps the headers of every
+/// request, as h2's server decoded them from the HEADERS frame.
+async fn header_peer() -> (String, Arc<Mutex<Vec<http::HeaderMap>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a loopback port");
+    let url = format!(
+        "http://{}",
+        listener.local_addr().expect("the bound address")
+    );
+    let heard = Arc::new(Mutex::new(Vec::new()));
+    let kept = Arc::clone(&heard);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test-only peer, ended with the test's runtime"
+    )]
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let kept = Arc::clone(&kept);
+            #[expect(clippy::disallowed_methods, reason = "test-only peer connection")]
+            tokio::spawn(serve_grpc_ok(stream, move |request| {
+                kept.lock()
+                    .expect("the heard headers")
+                    .push(request.headers().clone());
+            }));
+        }
+    });
+    (url, heard)
+}
+
+/// A channel dialled with a worker's API key sends it on every call as
+/// `authorization: Bearer KEY`, the form an HTTP worker's key takes. A
+/// channel with no key sends the headers it sent before: the keyed call's
+/// headers are the bare call's and that one.
+#[tokio::test]
+async fn a_keyed_channel_sends_the_key_on_every_call_and_a_bare_one_sends_none() {
+    let (url, heard) = header_peer().await;
+    let dial = EngineDial::default().with_api_key("made-up-key");
+    let keyed = TokenSpeedSchedulerClient::connect_with(&url, Arc::new(NoopTraceInjector), &dial)
+        .await
+        .expect("the peer accepts the dial");
+    keyed.health_check().await.expect("the peer answers OK");
+    keyed.health_check().await.expect("the peer answers OK");
+    let bare = TokenSpeedSchedulerClient::connect(&url)
+        .await
+        .expect("the peer accepts the dial");
+    bare.health_check().await.expect("the peer answers OK");
+
+    let heard = heard.lock().expect("the heard headers").clone();
+    let [first, second, plain] = heard.as_slice() else {
+        panic!("three requests, heard {}", heard.len());
+    };
+    for keyed in [first, second] {
+        let key = keyed
+            .get(http::header::AUTHORIZATION)
+            .expect("the key rides the call");
+        assert_eq!(key, "Bearer made-up-key");
+        let mut less = keyed.clone();
+        less.remove(http::header::AUTHORIZATION);
+        assert_eq!(&less, plain);
+    }
+    assert!(
+        plain.get(http::header::AUTHORIZATION).is_none(),
+        "{plain:?}"
+    );
+}
+
+/// Marking the header sensitive keeps it out of the h2 index and debug output.
+#[test]
+fn the_key_is_made_once_a_channel_and_marked_sensitive() {
+    let channel = |key| {
+        let dial = EngineDial::for_key(key);
+        Channel::unconnected_with("grpc://127.0.0.1:1", DEFAULT_CONNECT_TIMEOUT, &dial)
+    };
+    let keyed = channel(Some("made-up-key")).expect("valid key");
+    let made = keyed.shared.authorization.as_ref().expect("key's header");
+    assert!(made.is_sensitive());
+    assert!(!format!("{made:?}").contains("made-up-key"), "{made:?}");
+    for key in [None, Some("")] {
+        let bare = channel(key).expect("anonymous");
+        assert!(bare.shared.authorization.is_none());
+    }
+    for key in [
+        "made-up-key ",
+        "made-up-key\t",
+        "made-up\nkey",
+        "made-up\u{7f}",
+    ] {
+        let refused = channel(Some(key)).err().expect("invalid header");
+        assert!(!refused.to_string().contains("made-up"));
+    }
+}
+
+/// Beneath the dial's own rule, the header's maker refuses a key that is no
+/// valid header value (a space or tab at its end, a line break), in words
+/// that hold no part of it.
+#[test]
+fn the_header_maker_refuses_a_key_that_is_no_header_value_in_words_without_it() {
+    for key in ["made-up-key ", "made-up-key\t", "made-up\nkey"] {
+        let Err(refused) = bearer(key) else {
+            panic!("a key that is no header value was taken");
+        };
+        let text = format!("{refused} {refused:?}");
+        assert!(!text.contains("made-up"), "{text}");
+        assert!(text.contains("API key"), "{text}");
+    }
 }
 
 /// A request body that fails on its first frame (an encoder refusing a

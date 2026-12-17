@@ -1,22 +1,8 @@
-//! A placed request that its controller puts out, over the gRPC stage. The
-//! controller's spec holds every band up to zero behind one send, and its
-//! queue of the bands -99 to 0 holds the right (`can_preempt`). A request
-//! that states no class is of the band zero, and one of the class `bulk`,
-//! the band -100, is its victim. The controller lists a request at the word
-//! of its send, and names its lease to the gateway that holds it where an
-//! arrival puts it out. The gateway's handler runs its route under a watch
-//! ([`watched`]), which takes the wait of a request that the controller's
-//! answer placed.
-//!
-//! Put out ahead of its first byte, a request reads the 503 of its own
-//! code, with the header that tells a preemption from an overload and the
-//! hint of one second: a single request, and a pair. The controller's page
-//! counts the request once, by its band and by the arrival's, and the
-//! arrival is placed at its turn.
-//!
-//! A request whose first byte went is named in vain: a lost try. It ends
-//! whole, the controller's page counts no request put out, and the arrival
-//! is placed behind that end.
+//! For controller placements, [`watched`] listens for the controller to name the request's
+//! lease. Preemption before the first byte ends the work and gives up the lease. The 503
+//! carries a one-second retry hint and `X-SMG-Preempted` to distinguish it from overload.
+//! After the first byte, preemption fails. The controller counts no preemption and the
+//! arrival waits for the running request to finish.
 
 use std::cell::Cell;
 
@@ -34,17 +20,13 @@ use crate::{
     },
 };
 
-/// The series of the requests that an arrival put out, up to its labels.
 const PUT_OUT_ROWS: &str = "smg_policy_admission_preempted_total{";
 
-/// How long a case watches a request before it says that the request
-/// waits.
+/// Observation window after the controller counts the arrival as held.
 const HELD: Duration = Duration::from_millis(300);
 
-/// The spec of the cases, a pair's where `pair`: the load limit of
-/// [`holding_spec`], one send, under the three queues of [`banded_spec`],
-/// with the right on the queue of the bands -99 to 0. The queue of the
-/// band -100 lies under it.
+/// One send fills the limit for bands up to 0. The queue for -99 through 0 can preempt
+/// `bulk` (-100) before its first byte. An arrival without a class defaults to band 0.
 fn with_the_right(pair: bool) -> PolicySpec {
     let banded = serde_json::to_value(banded_spec(serde_json::json!({})));
     let mut banded = banded.expect("the spec's text");
@@ -57,33 +39,23 @@ fn with_the_right(pair: bool) -> PolicySpec {
     serde_json::from_value(text).expect("a spec whose upper queue holds the right")
 }
 
-/// A gateway under a served controller, as a case's steps hold it.
 struct Bed {
     app: AppContext,
-    /// The gateway's stage, of the case's mode.
     stage: WorkerSelectionStage,
-    /// The controller's control listener, which tells the leases on file.
     control: SocketAddr,
-    /// The controller's admin listener, whose page tells the series that
-    /// its engine keeps.
     admin: SocketAddr,
-    /// The sides of a request's lease: a single request's one, a pair's
-    /// two.
     sides: usize,
 }
 
 impl Bed {
-    /// Waits until the controller's file holds one lease with each side
-    /// dispatched ([`dispatched_whole`]): the controller heard the sends of
-    /// the request that runs, and so listed it.
+    /// The controller lists a request for preemption on dispatch. Wait for one lease with all
+    /// sides dispatched before starting the arrival.
     async fn heard_the_sends(&self) {
         let whole = dispatched_whole(self.sides);
         leases_the_controller_holds(self.control, "the request's sends", whole).await;
     }
 
-    /// One read of the controller's admin page: what it counts in the
-    /// series family `family`, under every label of `labels`
-    /// ([`counted_in`]).
+    /// Sum the rows matching every supplied label in one read of the controller's metrics.
     async fn counted(&self, family: &str, labels: &[&str]) -> u64 {
         let client = http_client_builder().no_proxy().build();
         let page = client.expect("a client");
@@ -93,11 +65,7 @@ impl Bed {
     }
 }
 
-/// Runs `steps` on a gateway under a controller that serves
-/// [`with_the_right`] and is told the workers of `mode` at `urls`: one
-/// regular gRPC worker of [`MODEL`], or a prefill and a decode. The
-/// gateway's stage is of `mode` ([`stage_at`]). The controller serves
-/// beside the steps, and stops behind them.
+/// Supply prefill then decode URLs for a pair. A regular request uses only the first URL.
 async fn on_a_bed<F: Future<Output = ()>>(
     mode: WorkerSelectionMode,
     urls: [&str; 2],
@@ -147,14 +115,9 @@ async fn on_a_bed<F: Future<Output = ()>>(
     served.expect("the controller stops clean");
 }
 
-/// What a request keeps behind its stage's turn: its context, and its
-/// sends as the dispatch behind the stage says them ([`say_sent`]).
 type Kept = (RequestContext, (Option<PrefillLoadGuard>, LoadGuards));
 
-/// One turn of the bed's stage for a generate request of [`MODEL`] under
-/// the priority header `class`, with its sends said: `None` where the
-/// stage placed nothing. The controller lists a request at the word of its
-/// send, so an arrival names no request that said none.
+/// Keep the context and dispatch guards alive so the arrival finds the limit full.
 async fn sent_turn(bed: &Bed, class: Option<&'static str>) -> Option<Kept> {
     let mut ctx = accepted_now(&bed.app);
     ctx.input.headers = class.map(headers_asking);
@@ -163,21 +126,11 @@ async fn sent_turn(bed: &Bed, class: Option<&'static str>) -> Option<Kept> {
     Some((ctx, sent))
 }
 
-/// Whether `request` still waits, by one poll of it.
 fn waits<F: Future + Unpin>(request: &mut F) -> bool {
     request.now_or_never().is_none()
 }
 
-/// A gateway under a served controller puts a placed request out ahead of
-/// its first byte. A request of the class `bulk` is placed under a watch,
-/// says its sends and hears no byte of its workers. A request that states
-/// no class finds the load limit full. Its queue holds the right, so the
-/// controller names the first request's lease to the gateway, and the
-/// request waits on. The watch answers 503 under `policy_preempted`, with
-/// `Retry-After: 1` and `X-SMG-Preempted: true`, and ends its work: the
-/// lease ends as given up ahead of its first byte. The controller's page
-/// counts one request put out, of the band -100 by the band zero, and the
-/// arrival is placed at its turn.
+/// The arrival must wait for the watch to end the victim's work before taking its place.
 async fn a_placed_request_is_put_out_ahead_of_its_first_byte(bed: Bed) {
     let sent = Cell::new(false);
     let work = async {
@@ -238,16 +191,7 @@ async fn a_pair_its_controller_names_is_put_out_ahead_of_its_first_byte() {
     Box::pin(on_a_bed(mode, urls, steps)).await;
 }
 
-/// A request whose first byte went is named in vain, and ends whole: a lost
-/// try. A request of the class `bulk` is placed under a watch, says its
-/// send and comes to work that no later ask takes back ([`committed`]): its
-/// wait is told the first byte. A request that states no class finds the
-/// load limit full and takes the controller's ticket: the controller's page
-/// counts it as held. The first request is the one that such an arrival
-/// puts out, as the cases above hold, and here nobody is put out: both
-/// requests wait on. The first request's worker then answers it, and the
-/// watch hands that answer on. The controller's page counts no request put
-/// out, and the arrival is placed behind that end.
+/// `committed()` marks the first byte for the watch before the worker answers.
 async fn a_request_whose_first_byte_went_ends_whole(bed: Bed) {
     let sent = Cell::new(false);
     let (answer, answered) = oneshot::channel::<()>();

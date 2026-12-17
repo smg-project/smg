@@ -1,0 +1,17 @@
+# The canary next decides a request whose x-canary header is blue or green.
+# Its round robin takes the workers in turn; stable's passthrough keeps to
+# the first healthy worker.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-canary]
+profiles:
+  stable:
+    pick: passthrough
+  next:
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    profile: stable
+    canary:
+      profile: next
+      header: { name: x-canary, values: [blue, green] }

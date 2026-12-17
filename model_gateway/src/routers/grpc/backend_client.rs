@@ -41,7 +41,7 @@ use smg_grpc_client::{
 use smg_worker::{
     connection::engine::{
         AdminAnswer, ConnectorDefault, EngineConnection, EngineConnector, FailedConnects,
-        HealthAnswer, LoadSource, ZmqLink,
+        HealthAnswer, LoadRecordStream, LoadSource, ZmqLink,
     },
     identity::{
         basic::{RuntimeType, Worker},
@@ -49,6 +49,7 @@ use smg_worker::{
         endpoint::Endpoint,
         error::{WorkerError, WorkerResult},
     },
+    worker::EngineDial,
 };
 use tokio::sync::OnceCell;
 
@@ -451,7 +452,10 @@ impl EngineConnection for BackendClient {
     async fn get_loads(&self) -> Result<WorkerLoadResponse, tonic::Status> {
         match self {
             Self::Grpc(client) => client.get_loads().await,
-            Self::Zmq(client) => Ok(client.get_loads_by_rank()),
+            Self::Zmq(client) => {
+                super::zmq_loads::ensure_alive(client)?;
+                Ok(client.get_loads_by_rank())
+            }
         }
     }
 
@@ -526,16 +530,21 @@ impl EngineConnection for BackendClient {
         }
     }
 
-    /// The worker's load records alone, no events; `Unimplemented` over ZMQ
-    /// (the engine pushes its scheduler stats on that wire already).
-    async fn subscribe_load_records(
+    /// Load records over gRPC or from the native output cache.
+    async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
+        self.subscribe_load_records_for(None).await
+    }
+
+    async fn subscribe_load_records_for(
         &self,
-    ) -> Result<tonic::Streaming<common_proto::KvEventBatch>, tonic::Status> {
+        dp_rank: Option<usize>,
+    ) -> Result<LoadRecordStream, tonic::Status> {
         match self {
-            Self::Grpc(client) => client.subscribe_load_records().await,
-            Self::Zmq(_) => Err(tonic::Status::unimplemented(
-                "SubscribeKvEvents not supported over ZMQ",
-            )),
+            Self::Grpc(client) => client
+                .subscribe_load_records()
+                .await
+                .map(|stream| Box::pin(stream) as LoadRecordStream),
+            Self::Zmq(client) => super::zmq_loads::records(client, dp_rank),
         }
     }
 }
@@ -574,7 +583,17 @@ impl EngineConnector for BackendConnector {
         base_url: &str,
         runtime: RuntimeType,
     ) -> Result<Arc<dyn EngineConnection>, String> {
-        let client = connect_stock_grpc(base_url, runtime).await?;
+        self.connect_grpc_with(base_url, runtime, &EngineDial::default())
+            .await
+    }
+
+    async fn connect_grpc_with(
+        &self,
+        base_url: &str,
+        runtime: RuntimeType,
+        dial: &EngineDial,
+    ) -> Result<Arc<dyn EngineConnection>, String> {
+        let client = connect_stock_grpc(base_url, runtime, dial).await?;
         Ok(Arc::new(client))
     }
 
@@ -634,10 +653,15 @@ fn check_every_rank_is_pinnable(client: &BackendClient) -> Result<(), String> {
 }
 
 /// Connect the gateway's client to the gRPC server of an engine of
-/// `runtime` at `base_url`: the stock connector's connect, and the one
-/// that makes a front's back.
-async fn connect_stock_grpc(base_url: &str, runtime: RuntimeType) -> Result<BackendClient, String> {
-    match GrpcClient::connect(base_url, &runtime.to_string()).await {
+/// `runtime` at `base_url`, sending the worker's key of `dial` on every
+/// call: the stock connector's connect, and the one that makes a front's
+/// back.
+async fn connect_stock_grpc(
+    base_url: &str,
+    runtime: RuntimeType,
+    dial: &EngineDial,
+) -> Result<BackendClient, String> {
+    match GrpcClient::connect_with(base_url, &runtime.to_string(), dial).await {
         Ok(client) => Ok(BackendClient::Grpc(client)),
         Err(e) => Err(e.to_string()),
     }
@@ -665,12 +689,14 @@ pub struct Fronted {
 enum Back {
     /// The host handed it over.
     Handed(Arc<BackendClient>),
-    /// The gateway makes it at the first request, for the address and the
-    /// runtime the host's connect was asked. The cell holds the client, or
-    /// `None` for an engine that does not speak the gateway's wire.
+    /// The gateway makes it at the first request, for the address, the
+    /// runtime and the worker's key the host's connect was asked. The cell
+    /// holds the client, or `None` for an engine that does not speak the
+    /// gateway's wire.
     Made {
         base_url: String,
         runtime: RuntimeType,
+        dial: EngineDial,
         client: OnceCell<Option<Arc<BackendClient>>>,
         failed: FailedConnects,
     },
@@ -692,12 +718,18 @@ impl Fronted {
     }
 
     /// The gateway's own front around `front`, the connection a host made
-    /// for the engine of `runtime` at `base_url`. Its back is made at the
-    /// first request.
-    fn around(front: Arc<dyn EngineConnection>, base_url: &str, runtime: RuntimeType) -> Self {
+    /// for the engine of `runtime` at `base_url` with `dial`. Its back is
+    /// made at the first request, with the same dial.
+    fn around(
+        front: Arc<dyn EngineConnection>,
+        base_url: &str,
+        runtime: RuntimeType,
+        dial: &EngineDial,
+    ) -> Self {
         let back = Back::Made {
             base_url: base_url.to_string(),
             runtime,
+            dial: dial.clone(),
             client: OnceCell::new(),
             failed: FailedConnects::default(),
         };
@@ -730,6 +762,7 @@ impl Fronted {
         let Back::Made {
             base_url,
             runtime,
+            dial,
             client,
             failed,
         } = &self.back
@@ -746,7 +779,7 @@ impl Fronted {
                 tracing::warn!(worker_url = %url, %runtime, "The gateway's client has no wire for the runtime behind a host's connection");
                 return Ok(None);
             }
-            let stock = match connect_stock_grpc(base_url, *runtime).await {
+            let stock = match connect_stock_grpc(base_url, *runtime, dial).await {
                 Ok(stock) => stock,
                 Err(reason) => return Err(failed.record(reason)),
             };
@@ -806,8 +839,7 @@ async fn asked<T>(ask: impl Future<Output = Result<T, tonic::Status>>) -> Asked 
     }
 }
 
-// Every call of the worker runtime goes to the front, the two provided
-// ones too: a front's own answer always stands.
+// Forward the worker runtime's calls to the host, including provided methods.
 #[async_trait]
 impl EngineConnection for Fronted {
     fn carries_admin_calls(&self) -> bool {
@@ -861,10 +893,15 @@ impl EngineConnection for Fronted {
         self.front.subscribe_kv_events(start_seq).await
     }
 
-    async fn subscribe_load_records(
-        &self,
-    ) -> Result<tonic::Streaming<common_proto::KvEventBatch>, tonic::Status> {
+    async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
         self.front.subscribe_load_records().await
+    }
+
+    async fn subscribe_load_records_for(
+        &self,
+        dp_rank: Option<usize>,
+    ) -> Result<LoadRecordStream, tonic::Status> {
+        self.front.subscribe_load_records_for(dp_rank).await
     }
 }
 
@@ -878,6 +915,21 @@ impl EngineConnection for Fronted {
 /// with a default body reads that default here until it is forwarded.
 #[derive(Debug)]
 pub(crate) struct Fronting(Arc<dyn EngineConnector>);
+
+/// `made`, a connection a host's connector made, behind a front of the
+/// gateway's, unless it is the gateway's client or a front already.
+fn fronted(
+    made: Arc<dyn EngineConnection>,
+    base_url: &str,
+    runtime: RuntimeType,
+    dial: &EngineDial,
+) -> Arc<dyn EngineConnection> {
+    let any: &dyn Any = made.as_ref();
+    if any.is::<BackendClient>() || any.is::<Fronted>() {
+        return made;
+    }
+    Arc::new(Fronted::around(made, base_url, runtime, dial))
+}
 
 impl Fronting {
     /// `host` wrapped, once, where the gateway's context takes it.
@@ -894,11 +946,17 @@ impl EngineConnector for Fronting {
         runtime: RuntimeType,
     ) -> Result<Arc<dyn EngineConnection>, String> {
         let made = self.0.connect_grpc(base_url, runtime).await?;
-        let any: &dyn Any = made.as_ref();
-        if any.is::<BackendClient>() || any.is::<Fronted>() {
-            return Ok(made);
-        }
-        Ok(Arc::new(Fronted::around(made, base_url, runtime)))
+        Ok(fronted(made, base_url, runtime, &EngineDial::default()))
+    }
+
+    async fn connect_grpc_with(
+        &self,
+        base_url: &str,
+        runtime: RuntimeType,
+        dial: &EngineDial,
+    ) -> Result<Arc<dyn EngineConnection>, String> {
+        let made = self.0.connect_grpc_with(base_url, runtime, dial).await?;
+        Ok(fronted(made, base_url, runtime, dial))
     }
 
     async fn connect_zmq(&self, link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
@@ -1060,25 +1118,25 @@ pub(crate) async fn send_tokenspeed_encode_frame(
 }
 
 /// Hand an encode request to a gRPC encode worker over its cached encoder
-/// channel. The worker acknowledges after shipping the embedding to the
-/// prefill side; a request it did not accept is an error.
+/// channel, which sends the worker's API key of `dial` on every call. The
+/// worker acknowledges after shipping the embedding to the prefill side; a
+/// request it did not accept is an error.
 pub(crate) async fn send_tokenspeed_encode_rpc(
-    endpoint: String,
+    endpoint: &str,
+    dial: EngineDial,
     request: tokenspeed_encoder::EncodeRequest,
     count: CountAtSend,
 ) -> Result<(), String> {
-    // The endpoint is the worker's registered address. A failure's text is
-    // the dispatch's error line: it names the address masked, rendered only
-    // when a send fails.
-    let shown = || Endpoint::redacted_url(&endpoint);
+    // Format the masked dial address only on failure.
+    let shown = || Endpoint::redacted_url(endpoint);
     count.count();
-    let client = TokenSpeedEncoderClient::connect_cached(&endpoint)
+    let client = TokenSpeedEncoderClient::connect_cached_with(endpoint, &dial)
         .await
         .map_err(|e| format!("connect to encode worker {} failed: {e}", shown()))?;
     let response = client
         .encode(request)
         .await
-        .map_err(|e| format!("encode RPC to {} failed: {}", shown(), e.message()))?;
+        .map_err(|e| format!("encode RPC to {} failed: {}", shown(), e.client_message()))?;
     if !response.accepted {
         return Err(format!(
             "encode worker {} did not accept the request",
@@ -1351,7 +1409,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::routers::grpc::test_engine::mock_engine;
+    use crate::routers::grpc::test_engine::{mock_engine, mock_engine_asking};
 
     /// A connected worker's client is read from its slot: the acquisition
     /// after the connect, and the two readers that never connect, hand out
@@ -1439,6 +1497,91 @@ mod tests {
             );
         }
         assert!(connected_backend_client(&worker).is_none());
+    }
+
+    /// A worker the gateway builds sends its API key on every call of its
+    /// connection, the request path's client included: an engine that asks
+    /// for the key answers it, and refuses the same worker without it.
+    #[tokio::test]
+    async fn a_worker_the_gateway_builds_sends_its_api_key_on_every_call() {
+        const KEY: &str = "made-up-key";
+        let (url, engine) = mock_engine_asking("m", KEY).await;
+        let url = url.replacen("http://", "grpc://", 1);
+        for key in [Some(KEY), None] {
+            let mut builder = BasicWorkerBuilder::new(&url)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::TokenSpeed)
+                .health_config(no_health_check());
+            if let Some(key) = key {
+                builder = builder.api_key(key);
+            }
+            let worker = builder.build();
+            let client = get_backend_client(&worker).await.unwrap().unwrap();
+            let answer = client.health_check().await.map_err(|status| status.code());
+            match key {
+                Some(_) => assert!(answer.expect("the keyed call is served").healthy),
+                None => assert_eq!(answer.err(), Some(tonic::Code::Unauthenticated)),
+            }
+        }
+        engine.abort();
+    }
+
+    /// A host's connector that keeps the API key each keyed gRPC connect
+    /// brought, and makes a connection of its own.
+    #[derive(Debug, Default)]
+    struct TakesKeys(std::sync::Mutex<Vec<Option<String>>>);
+
+    #[async_trait]
+    impl EngineConnector for TakesKeys {
+        async fn connect_grpc(
+            &self,
+            base_url: &str,
+            runtime: RuntimeType,
+        ) -> Result<Arc<dyn EngineConnection>, String> {
+            Hosts.connect_grpc(base_url, runtime).await
+        }
+
+        async fn connect_grpc_with(
+            &self,
+            base_url: &str,
+            runtime: RuntimeType,
+            dial: &EngineDial,
+        ) -> Result<Arc<dyn EngineConnection>, String> {
+            let key = dial.api_key().map(str::to_owned);
+            self.0.lock().expect("the keys").push(key);
+            Hosts.connect_grpc(base_url, runtime).await
+        }
+
+        async fn connect_zmq(&self, link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+            Hosts.connect_zmq(link).await
+        }
+
+        async fn dial_grpc(&self, base_url: &str, timeout: Duration) -> Result<(), String> {
+            Hosts.dial_grpc(base_url, timeout).await
+        }
+    }
+
+    /// The gateway's wrap hands a worker's key to the host's connector, and
+    /// the client it makes behind the host's connection sends it too.
+    #[tokio::test]
+    async fn the_wrap_hands_the_workers_key_to_the_host_and_to_its_own_client() {
+        const KEY: &str = "made-up-key";
+        let (url, engine) = mock_engine_asking("m", KEY).await;
+        let url = url.replacen("http://", "grpc://", 1);
+        let host = Arc::new(TakesKeys::default());
+        let worker = BasicWorkerBuilder::new(&url)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .health_config(no_health_check())
+            .api_key(KEY)
+            .engine_connector(Fronting::around(host.clone()))
+            .build();
+
+        let client = get_backend_client(&worker).await.unwrap().unwrap();
+        assert_eq!(*host.0.lock().expect("the keys"), [Some(KEY.to_owned())]);
+        let answer = client.health_check().await;
+        assert!(answer.expect("the back's keyed call is served").healthy);
+        engine.abort();
     }
 
     /// A host's connector that makes a connection of its own for each gRPC
@@ -1896,23 +2039,31 @@ mod tests {
             NoEngine.subscribe_kv_events(start_seq).await
         }
 
-        async fn subscribe_load_records(
-            &self,
-        ) -> Result<tonic::Streaming<common_proto::KvEventBatch>, tonic::Status> {
+        async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
             self.tell("subscribe_load_records");
+            NoEngine.subscribe_load_records().await
+        }
+
+        async fn subscribe_load_records_for(
+            &self,
+            dp_rank: Option<usize>,
+        ) -> Result<LoadRecordStream, tonic::Status> {
+            assert_eq!(dp_rank, Some(1));
+            self.tell("subscribe_load_records_for");
             NoEngine.subscribe_load_records().await
         }
     }
 
-    /// Each of the worker runtime's thirteen calls on a front reaches the
-    /// host's connection, the two provided ones as themselves. A call the
+    /// Each call on a front reaches the host's connection. A call the
     /// trait gains later with a default body is not forwarded until the
     /// front forwards it: this case is its guard.
     #[tokio::test]
     async fn each_call_on_a_front_reaches_the_hosts_connection() {
         let told = Arc::new(Told::default());
         let host: Arc<dyn EngineConnection> = told.clone();
-        let fronted = Fronted::around(host, "grpc://engine:50051", RuntimeType::TokenSpeed);
+        let dial = EngineDial::default();
+        let url = "grpc://engine:50051";
+        let fronted = Fronted::around(host, url, RuntimeType::TokenSpeed, &dial);
 
         fronted.carries_admin_calls();
         fronted.is_alive();
@@ -1927,6 +2078,7 @@ mod tests {
         fronted.kv_engine_id().await.ok();
         fronted.subscribe_kv_events(0).await.ok();
         fronted.subscribe_load_records().await.ok();
+        fronted.subscribe_load_records_for(Some(1)).await.ok();
         assert_eq!(
             *told.0.lock().expect("the record"),
             [
@@ -1943,6 +2095,7 @@ mod tests {
                 "kv_engine_id",
                 "subscribe_kv_events",
                 "subscribe_load_records",
+                "subscribe_load_records_for",
             ]
         );
     }
@@ -2049,13 +2202,11 @@ mod tests {
         let this_file = package.join("src/routers/grpc/backend_client.rs");
         let mut sources = Vec::new();
         sources_under(package, &mut sources);
-        for binding in ["golang", "python"] {
-            for folder in ["src", "tests"] {
-                sources_under(
-                    &package.join("../bindings").join(binding).join(folder),
-                    &mut sources,
-                );
-            }
+        for folder in ["src", "tests"] {
+            sources_under(
+                &package.join("../bindings/python").join(folder),
+                &mut sources,
+            );
         }
         assert!(
             sources.contains(&this_file),
@@ -2066,8 +2217,6 @@ mod tests {
             "integration/tests/api_tests.rs",
             "benches/access_log.rs",
             "test_harness/src/lib.rs",
-            "../bindings/golang/src/lib.rs",
-            "../bindings/golang/tests/unit/tests.rs",
             "../bindings/python/src/lib.rs",
         ] {
             assert!(

@@ -9,10 +9,11 @@ use smg_worker::{
 
 use super::{
     Generations, LoadTotals, MemoryStore, Metrics, ProbeTotals, Scraped, StoreStats,
-    MEMBERS_OUTSIDE_LIST, POLICY_FAULTS_HELP, POLICY_FAULTS_TOTAL, POLICY_SHADOW_DECISIONS_HELP,
-    POLICY_SHADOW_DECISIONS_TOTAL, REPLICATION_LAG_SECONDS, REPLICATION_OFF,
-    REPLICATION_RESTORES_ASKED_TOTAL, REPLICATION_SYNCED, SPEC_APPLY_TOTAL, SPEC_FILE_DIFFERS,
-    SPEC_GENERATION, SPEC_STORE_REFUSED, START_TIME_SECONDS, STATE, WORKER_HEALTH_CHECKS_TOTAL,
+    LEASE_TAKEOVERS_TOTAL, MEMBERS_OUTSIDE_LIST, POLICY_FAULTS_HELP, POLICY_FAULTS_TOTAL,
+    POLICY_SHADOW_DECISIONS_HELP, POLICY_SHADOW_DECISIONS_TOTAL, REPLICATION_LAG_SECONDS,
+    REPLICATION_OFF, REPLICATION_RESTORES_ASKED_TOTAL, REPLICATION_SYNCED, SPEC_APPLY_TOTAL,
+    SPEC_FILE_DIFFERS, SPEC_GENERATION, SPEC_STORE_REFUSED, START_TIME_SECONDS, STATE,
+    WORKER_HEALTH_CHECKS_TOTAL,
 };
 use crate::{
     document::spec::{AppliedSpec, PolicySpec, ShadowSpec},
@@ -772,6 +773,7 @@ fn a_scrape_tells_whether_this_replicas_spec_file_differs_from_its_leaders() {
             lag: None,
             synced: state == State::Follower,
             restores: 0,
+            takeovers: [0; 2],
         };
         let rendered = metrics.render(
             sample,
@@ -847,6 +849,7 @@ fn a_standby_at_the_last_number_tells_a_file_that_differs() {
             lag: None,
             synced: true,
             restores: 0,
+            takeovers: [0; 2],
         },
         &LoadTotals::default(),
         &DecideStats::default(),
@@ -866,6 +869,7 @@ fn a_scrape_tells_the_standbys_sync_and_its_lag_from_one_sample() {
                 lag,
                 synced,
                 restores: 0,
+                takeovers: [0; 2],
             },
             &LoadTotals::default(),
             &DecideStats::default(),
@@ -962,6 +966,39 @@ fn a_scrape_tells_the_restores_this_replica_asked_of_its_leader() {
         StoreStats::default,
     );
     assert!(rendered.contains("# TYPE smg_grand_central_replication_restores_asked_total counter"));
+}
+
+#[test]
+fn a_scrape_tells_the_lease_takeovers_by_whether_the_standby_was_synced() {
+    let metrics = Metrics::new();
+    let scrape = |takeovers| {
+        let rendered = metrics.render(
+            || Sample {
+                takeovers,
+                ..Sample::from(State::Leader)
+            },
+            &LoadTotals::default(),
+            &DecideStats::default(),
+            StoreStats::default,
+        );
+        ["false", "true"].map(|synced| {
+            line(
+                &rendered,
+                LEASE_TAKEOVERS_TOTAL,
+                &format!("synced=\"{synced}\""),
+            )
+        })
+    };
+    let read = |synced: &str, count: u64| {
+        Some(format!(
+            "smg_grand_central_lease_takeovers_total{{synced=\"{synced}\"}} {count}"
+        ))
+    };
+    // Both series are there before any takeover.
+    assert_eq!(scrape([0, 0]), [read("false", 0), read("true", 0)]);
+    assert_eq!(scrape([2, 1]), [read("false", 2), read("true", 1)]);
+    // A scrape tells the loop's own count: it is set, never added.
+    assert_eq!(scrape([2, 1]), [read("false", 2), read("true", 1)]);
 }
 
 /// The `random` preset as generation `generation`, with a twin of its
@@ -1705,5 +1742,278 @@ mod worker_loads {
             "three descriptions, three types and three series: {own:?}"
         );
         assert_eq!(of(&rendered), own);
+    }
+}
+
+mod worker_kv {
+    use std::sync::Arc;
+
+    use metrics_exporter_prometheus::PrometheusBuilder;
+    use smg_worker::{
+        kv_events::{
+            port::{BatchFacts, ResyncReason},
+            KvBatchDisposition, KvGapOutcome,
+        },
+        metrics::writers::{describe_series, Metrics as WorkerSeries},
+        registry::WorkerRegistry,
+    };
+
+    use super::super::{
+        Metrics, KV_EVENTS_UNAVAILABLE, KV_EVENT_BATCHES_TOTAL, KV_EVENT_DEGRADED_RANKS,
+        KV_EVENT_GAPS_TOTAL, KV_EVENT_MISSED_BATCHES_TOTAL, KV_EVENT_RESYNCS_TOTAL,
+        KV_EVENT_STREAM_ERRORS_TOTAL, KV_INDEX_BLOCKS, KV_INDEX_ENTRIES,
+    };
+    use crate::{
+        engine::{Role, WireModes},
+        service::controller::{decision_slots::DecideStats, metrics::LoadTotals, readiness::State},
+        store::{MemoryStore, Registrant, Signals, StoreStats, WorkerFacts},
+        worker_host::{KvTables, Members, Objects},
+    };
+
+    const KV_FAMILIES: [&str; 9] = [
+        KV_EVENTS_UNAVAILABLE,
+        KV_EVENT_BATCHES_TOTAL,
+        KV_EVENT_DEGRADED_RANKS,
+        KV_EVENT_GAPS_TOTAL,
+        KV_EVENT_MISSED_BATCHES_TOTAL,
+        KV_EVENT_RESYNCS_TOTAL,
+        KV_EVENT_STREAM_ERRORS_TOTAL,
+        KV_INDEX_BLOCKS,
+        KV_INDEX_ENTRIES,
+    ];
+
+    fn scrape(metrics: &Metrics) -> String {
+        metrics.render(
+            || State::Leader,
+            &LoadTotals::default(),
+            &DecideStats::default(),
+            StoreStats::default,
+        )
+    }
+
+    fn kv_samples(page: &str) -> Vec<&str> {
+        let mut lines: Vec<_> = page
+            .lines()
+            .filter(|line| KV_FAMILIES.iter().any(|&name| line.starts_with(name)))
+            .collect();
+        lines.sort_unstable();
+        lines
+    }
+
+    fn events_facts(url: &str, model: &str, events: bool) -> WorkerFacts {
+        WorkerFacts {
+            key: url.to_owned(),
+            engine: url.to_owned(),
+            incarnation: 1,
+            role: Role::Single,
+            wire_modes: WireModes::GRPC,
+            models: vec![model.to_owned()],
+            dp_size: 1,
+            signals: Signals {
+                events,
+                ..Signals::default()
+            },
+            ..WorkerFacts::default()
+        }
+    }
+
+    /// Match the gateway's KV series names, descriptions, types and label order.
+    #[test]
+    fn the_kv_series_read_as_the_worker_crates_own_writes() {
+        let store = MemoryStore::new();
+        let tables = Arc::new(KvTables::default());
+        let registry = Arc::new(WorkerRegistry::<Members>::new());
+        let objects =
+            Arc::new(Objects::new(Arc::clone(&registry)).with_kv_tables(Arc::clone(&tables)));
+        let url = "grpc://w:1";
+        let row = objects
+            .upsert(&store, events_facts(url, "m", true), Registrant::Control)
+            .expect("upsert")
+            .id();
+        let worker = registry.get_by_url(url).expect("registered");
+        let rt = worker.runtime_state().expect("runtime");
+        rt.init_kv_event_stats(true);
+        rt.set_kv_events_unavailable(true);
+        rt.record_kv_event_batch(KvBatchDisposition::Applied);
+        rt.record_kv_event_resync(ResyncReason::OutOfRange);
+        rt.record_kv_event_gap(KvGapOutcome::UnrecoveredKept, 3);
+        rt.record_kv_event_stream_error(tonic::Code::Unavailable);
+
+        // Store two distinct blocks and trigger an unrecovered kept gap to degrade the lane.
+        let blocks = [
+            kv_index::StoredBlock {
+                seq_hash: kv_index::SequenceHash(10),
+                content_hash: kv_index::ContentHash(100),
+            },
+            kv_index::StoredBlock {
+                seq_hash: kv_index::SequenceHash(11),
+                content_hash: kv_index::ContentHash(101),
+            },
+        ];
+        tables.admit_through(
+            row,
+            0,
+            BatchFacts {
+                sequence: 1,
+                clears: false,
+                snapshot: None,
+            },
+            &mut |lane| {
+                let mut map = std::mem::take(lane.map());
+                lane.stored(&blocks, None, &mut map).expect("store");
+                *lane.map() = map;
+            },
+        );
+        // Gap replay_requested then unrecovered_kept (missed 3) -> degraded = true.
+        tables.admit_through(
+            row,
+            0,
+            BatchFacts {
+                sequence: 5,
+                clears: false,
+                snapshot: None,
+            },
+            &mut |_| {},
+        );
+        tables.admit_through(
+            row,
+            0,
+            BatchFacts {
+                sequence: 5,
+                clears: false,
+                snapshot: None,
+            },
+            &mut |_| {},
+        );
+
+        let metrics = Metrics::new();
+        metrics.worker_kv(Arc::clone(&objects));
+        let rendered = scrape(&metrics);
+
+        let recorder = PrometheusBuilder::new().build_recorder();
+        metrics::with_local_recorder(&recorder, || {
+            describe_series();
+            WorkerSeries::init_kv_event_series(url);
+            WorkerSeries::set_kv_events_unavailable(url, true);
+            WorkerSeries::record_kv_event_batch(url, "applied");
+            WorkerSeries::record_kv_event_resync(url, "out_of_range");
+            WorkerSeries::record_kv_event_gap(url, "unrecovered_kept", 3);
+            WorkerSeries::record_kv_event_stream_error(url, "unavailable");
+            WorkerSeries::set_kv_event_degraded_ranks(url, 1);
+            WorkerSeries::set_kv_index_blocks(url, 2);
+            WorkerSeries::set_kv_index_size("m", 2, 2);
+        });
+        let of = |text: &str| {
+            let mut lines: Vec<String> = text
+                .lines()
+                .filter(|line| {
+                    KV_FAMILIES.iter().any(|name| {
+                        line.contains(&format!("{name} ")) || line.contains(&format!("{name}{{"))
+                    })
+                })
+                .map(str::to_owned)
+                .collect();
+            lines.sort();
+            lines
+        };
+        assert_eq!(of(&rendered), of(&recorder.handle().render()));
+
+        // Removing the worker drops every KV series on the next scrape.
+        let revision = objects.read_row(row).expect("row").revision;
+        objects.remove(&store, row, revision).expect("removed");
+        let after = scrape(&metrics);
+        assert!(kv_samples(&after).is_empty(), "{after}");
+    }
+
+    #[test]
+    fn a_loads_only_stream_exports_load_only_batches_without_seeding_event_integrity_series() {
+        let store = MemoryStore::new();
+        let tables = Arc::new(KvTables::default());
+        let registry = Arc::new(WorkerRegistry::<Members>::new());
+        let objects = Arc::new(Objects::new(Arc::clone(&registry)).with_kv_tables(tables));
+        let url = "grpc://loads-only:1";
+        objects
+            .upsert(&store, events_facts(url, "m", false), Registrant::Control)
+            .expect("upsert");
+        let worker = registry.get_by_url(url).expect("registered");
+        let rt = worker.runtime_state().expect("runtime");
+        rt.init_kv_event_stats(false);
+        rt.record_kv_event_batch(KvBatchDisposition::LoadOnly);
+        rt.record_kv_event_batch(KvBatchDisposition::LoadOnly);
+
+        let metrics = Metrics::new();
+        metrics.worker_kv(objects);
+        assert_eq!(
+            kv_samples(&scrape(&metrics)),
+            [
+                r#"smg_kv_event_batches_total{worker="grpc://loads-only:1",disposition="load_only"} 2"#
+            ]
+        );
+    }
+
+    #[test]
+    fn dp_ranks_export_per_rank_index_gauges_and_rank_zero_stream_counters() {
+        let store = MemoryStore::new();
+        let tables = Arc::new(KvTables::default());
+        let registry = Arc::new(WorkerRegistry::<Members>::new());
+        let objects =
+            Arc::new(Objects::new(Arc::clone(&registry)).with_kv_tables(Arc::clone(&tables)));
+        let engine = "grpc://dp:1";
+        let mut rows = Vec::new();
+        for dp_rank in 0..2u16 {
+            let mut facts = events_facts(&format!("{engine}@{dp_rank}"), "m", true);
+            facts.engine = engine.to_owned();
+            facts.dp_rank = dp_rank;
+            facts.dp_size = 2;
+            rows.push(
+                objects
+                    .upsert(&store, facts, Registrant::Control)
+                    .expect("upsert")
+                    .id(),
+            );
+        }
+        let rank0 = registry.get_by_url("grpc://dp:1@0").expect("rank 0");
+        let rt0 = rank0.runtime_state().expect("runtime");
+        rt0.init_kv_event_stats(true);
+        rt0.record_kv_event_gap(KvGapOutcome::UnrecoveredKept, 2);
+
+        // Degrade rank 1's lane and store a block on rank 1 only.
+        let block = [kv_index::StoredBlock {
+            seq_hash: kv_index::SequenceHash(20),
+            content_hash: kv_index::ContentHash(200),
+        }];
+        for seq in [1, 4, 4] {
+            tables.admit_through(
+                rows[1],
+                1,
+                BatchFacts {
+                    sequence: seq,
+                    clears: false,
+                    snapshot: None,
+                },
+                &mut |lane| {
+                    if seq == 1 {
+                        let mut map = std::mem::take(lane.map());
+                        lane.stored(&block, None, &mut map).expect("store");
+                        *lane.map() = map;
+                    }
+                },
+            );
+        }
+
+        let metrics = Metrics::new();
+        metrics.worker_kv(objects);
+        let page = scrape(&metrics);
+        let lines = kv_samples(&page);
+        assert!(lines.contains(&r#"smg_kv_index_blocks{worker="grpc://dp:1@0"} 0"#));
+        assert!(lines.contains(&r#"smg_kv_index_blocks{worker="grpc://dp:1@1"} 1"#));
+        assert!(lines.contains(&r#"smg_kv_event_degraded_ranks{worker="grpc://dp:1@0"} 0"#));
+        assert!(lines.contains(&r#"smg_kv_event_degraded_ranks{worker="grpc://dp:1@1"} 1"#));
+        assert!(lines.contains(
+            &r#"smg_kv_event_gaps_total{worker="grpc://dp:1@0",outcome="unrecovered_kept"} 1"#
+        ));
+        assert!(!lines
+            .iter()
+            .any(|line| line.starts_with(KV_EVENT_GAPS_TOTAL) && line.contains("grpc://dp:1@1")));
     }
 }

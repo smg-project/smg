@@ -1,22 +1,13 @@
-//! Integration tests for tenant rate limiting wired into the gRPC router
-//! (`routers/grpc/common/stages/rate_limit.rs`), verified end-to-end against
-//! a real (mock) gRPC backend rather than by driving `RateLimitReserveStage`
-//! in isolation.
+//! Direct `RouterTrait` calls bypass HTTP middleware. Each call must supply its own
+//! `TenantRequestMeta` for the same tenant via `fresh_tenant`.
 //!
-//! Calls `RouterTrait` methods directly, mirroring `routers/grpc/router.rs`'s own `tests`
-//! module (`tests/unit/routers/grpc/router/tests.rs`), rather than going
-//! through the full HTTP app. No middleware runs on a direct call, so every
-//! call passes a `TenantRequestMeta` built here (`fresh_tenant`) in place of
-//! the one the tenant-resolution middleware attaches to a request.
+//! In the six-token cases, the gateway reserves two tokens. Settling the engine's five
+//! leaves one, too little for a second reservation. The estimate alone would leave four.
+//! Generate and transcription settle both prompt and completion tokens, as chat does.
 //!
-//! Determinism relies on `mock-worker`'s canned (non-`realistic`) gRPC mode:
-//! it always reports `prompt_tokens: 1` in its final response regardless of
-//! the real input length, while `completion_tokens` is exactly the
-//! configured `output_tokens`. Reserve-time debits use the gateway's own
-//! tokenization (via `MockTokenizer`'s tiny fixed vocab); settle-time trueup
-//! uses the backend's reported usage. Choosing a token budget between those
-//! two numbers proves settle actually ran with real backend-reported usage,
-//! not just the initial reserve estimate.
+//! Generate and Completion cover the impossible-budget case for the `RateLimitReserveStage`
+//! they share with Chat and Messages. PD dispatch uses the same reservation and settlement
+//! rules but needs separate prefill and decode workers.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -68,15 +59,13 @@ use uuid::Uuid;
 
 use crate::common;
 
-/// "Hello world" through `MockTokenizer`'s fixed vocab ("Hello"=1, "world"=2)
-/// tokenizes to exactly 2 ids -- the gateway's reserve-time estimate.
+/// `MockTokenizer` counts only known words. Both words here count toward the reserve.
 const PROMPT_TEXT: &str = "Hello world";
 const ESTIMATED_INPUT_TOKENS: u32 = 2;
 const MODEL: &str = "tenant-rl-test-model";
 
-/// Spawn a real (mock) gRPC worker in-process, canned mode: always reports
-/// `prompt_tokens: 1` and `completion_tokens: output_tokens`, regardless of
-/// what was actually sent.
+/// The canned worker's final reply reports one prompt token regardless of input
+/// and exactly `output_tokens` completion tokens.
 async fn start_mock_grpc_worker(output_tokens: u32) -> u16 {
     serve_canned_worker(Canned {
         model: MODEL,
@@ -86,11 +75,8 @@ async fn start_mock_grpc_worker(output_tokens: u32) -> u16 {
     .await
 }
 
-/// The tenant's budget of a test, the one the policy's other limit never
-/// decides: `Tokens` is the tokens per minute under 1000 requests per
-/// minute, `Requests` the requests per minute under a token budget nothing
-/// here can spend, `KeptRequests` the requests per minute on a backend that
-/// keeps every charge id it admitted ([`KeepingBackend`]).
+/// `Tokens` and `Requests` isolate one per-minute limit by keeping the other out of reach.
+/// `KeptRequests` tests the request budget with [`KeepingBackend`] instead of the in-memory policy.
 #[derive(Clone, Copy)]
 enum Budget {
     Tokens(u32),
@@ -99,8 +85,6 @@ enum Budget {
 }
 
 impl Budget {
-    /// The policy YAML of the in-memory backend; none for a backend of the
-    /// test's own.
     fn policy_yaml(self) -> Option<String> {
         let (tokens_per_minute, requests_per_minute) = match self {
             Budget::Tokens(tokens) => (tokens, 1000),
@@ -113,8 +97,6 @@ impl Budget {
         ))
     }
 
-    /// The manager over a backend of the test's own; none for the in-memory
-    /// backend [`router_config`] configures.
     fn rate_limit_manager(self) -> Option<Arc<RateLimitManager>> {
         match self {
             Budget::KeptRequests(requests) => Some(Arc::new(RateLimitManager::new(Arc::new(
@@ -125,11 +107,8 @@ impl Budget {
     }
 }
 
-/// A backend that keeps every charge id it admitted, resolved or not, as a
-/// backend with a durable idempotency record would: a repeated id is
-/// admitted again without a debit, and only a new id counts against the
-/// tenant's budget of `requests`; a settlement, a close or an abandon
-/// changes nothing here.
+/// Model durable idempotency. Repeated charge IDs are admitted without another debit,
+/// even after settlement, close or abandonment.
 struct KeepingBackend {
     requests: u32,
     seen: Mutex<HashSet<Uuid>>,
@@ -172,11 +151,8 @@ impl RateLimitBackend for KeepingBackend {
     async fn abandon(&self, _request_charge_id: Uuid) {}
 }
 
-/// The router configuration of these tests: tenant rate limiting against a
-/// tiny in-memory [`Budget`] when one is given, none otherwise. Returns the
-/// config and its backing tempdir (must outlive the call -- the YAML is read
-/// synchronously during router construction, but keeping it bound for the
-/// caller's whole test avoids any doubt about timing).
+/// Keep the temporary directory alive through router construction, which reads the
+/// in-memory policy YAML synchronously.
 #[expect(
     clippy::unwrap_used,
     reason = "test helper - panicking on failure is intentional"
@@ -205,8 +181,6 @@ fn router_config(budget: Option<Budget>) -> (RouterConfig, Option<tempfile::Temp
     (builder.build_unchecked(), dir)
 }
 
-/// A real gRPC router over `worker`, serving `model` with `tokenizer`, under
-/// [`router_config`].
 async fn build_router_over(
     budget: Option<Budget>,
     worker: Arc<dyn Worker>,
@@ -218,8 +192,6 @@ async fn build_router_over(
     (grpc_router(&app_context, vec![worker]).await, dir)
 }
 
-/// Build a real gRPC router with tenant rate limiting configured against a
-/// tiny in-memory budget, and a real mock gRPC worker registered.
 async fn build_router(
     budget: Option<Budget>,
     grpc_port: u16,
@@ -244,8 +216,6 @@ fn generate_request() -> GenerateRequest {
     generate_request_for(MODEL, PROMPT_TEXT)
 }
 
-/// A generate request of `text` to `model`; the reserve estimate is the
-/// number of `text`'s words the mock vocabulary knows.
 #[expect(
     clippy::unwrap_used,
     reason = "test helper - panicking on failure is intentional"
@@ -276,12 +246,7 @@ fn fresh_tenant() -> TenantRequestMeta {
     TenantRequestMeta::new(TenantKey::new("integration-test-tenant"))
 }
 
-/// A denial with a finite wait (the request *could* eventually fit, just
-/// not right now) must carry `Retry-After`. A fresh bucket always starts
-/// full, so a finite-wait denial requires a prior request to have already
-/// consumed some of the budget -- unlike the "can never fit, no matter how
-/// long you wait" case (see `impossible_request_denies_without_retry_after`
-/// below), which can be hit on the very first request.
+/// A fresh bucket starts full, so a denial with a finite wait requires a prior debit.
 #[tokio::test]
 async fn denial_returns_429_with_retry_after() {
     let grpc_port = start_mock_grpc_worker(4).await;
@@ -293,10 +258,6 @@ async fn denial_returns_429_with_retry_after() {
         .await;
     assert_eq!(first.status(), http::StatusCode::OK);
 
-    // Same budget arithmetic as the settle test below: after settling the
-    // first request's real usage, only 1 token remains -- not enough for a
-    // second 2-token reserve, but well within the 6-token capacity, so this
-    // is a genuine "wait and retry" denial, not an impossible one.
     let second = router
         .route_generate(None, &fresh_tenant(), request, MODEL)
         .await;
@@ -307,14 +268,10 @@ async fn denial_returns_429_with_retry_after() {
     );
 }
 
-/// A request whose estimated cost exceeds the tenant's *total* budget can
-/// never be admitted, no matter how long the client waits -- the backend's
-/// `u64::MAX` "never" sentinel must not leak into the HTTP response as a
-/// literal ~584-billion-year `Retry-After` value.
+/// If the estimate exceeds capacity, the backend's `u64::MAX` means no wait can help.
 #[tokio::test]
 async fn impossible_request_denies_without_retry_after() {
     let grpc_port = start_mock_grpc_worker(4).await;
-    // 1 token/minute can never admit this request's 2-token reserve, ever.
     let (router, _dir) = build_router(Some(Budget::Tokens(1)), grpc_port).await;
 
     let request = generate_request();
@@ -329,18 +286,6 @@ async fn impossible_request_denies_without_retry_after() {
     );
 }
 
-/// Proves settle_success runs with the backend's real reported usage, not
-/// just the reserve-time estimate. Canned mock backend always reports
-/// prompt_tokens=1 and completion_tokens=OUTPUT_TOKENS regardless of what
-/// was actually sent, so real settled usage (1 + OUTPUT_TOKENS) is provably
-/// larger than the reserve-time estimate alone (ESTIMATED_INPUT_TOKENS).
-///
-/// Budget=6: request 1 reserves 2 (estimate), settles to a true cost of
-/// 1+4=5 (trueup delta +3), leaving 1 token remaining. Request 2 needs to
-/// reserve another 2 estimated tokens -- only 1 remains, so it's denied. If
-/// settle had never run (a regression back to "just reserve, no trueup"),
-/// only 2 tokens would ever have been spent, leaving 4 remaining, and
-/// request 2 (needing 2) would have been admitted instead.
 #[tokio::test]
 async fn non_streaming_settle_uses_real_usage_not_just_the_estimate() {
     const OUTPUT_TOKENS: u32 = 4;
@@ -370,8 +315,6 @@ async fn non_streaming_settle_uses_real_usage_not_just_the_estimate() {
     );
 }
 
-/// With tenant rate limiting disabled entirely, requests must behave exactly
-/// as they did before this feature existed -- no interference.
 #[tokio::test]
 async fn feature_disabled_is_a_no_op() {
     let grpc_port = start_mock_grpc_worker(4).await;
@@ -385,24 +328,6 @@ async fn feature_disabled_is_a_no_op() {
     assert_eq!(response.status(), http::StatusCode::OK);
 }
 
-/// `RateLimitReserveStage` is inserted identically into the Chat, Messages,
-/// Completion, and Generate pipelines (`pipeline.rs::build()`), and the
-/// tests above already prove the mechanism end-to-end (real reserve, real
-/// settle, real denial with/without `Retry-After`) through Generate. This
-/// mirrors that same impossible-budget proof through Completion, to confirm
-/// the stage is actually live on a second wired pipeline too, not just
-/// constructed and never reached.
-///
-/// Chat and Messages are not covered the same way here. `MockTokenizer`
-/// (`crates/tokenizer/src/mock.rs`) renders a minimal `role: content`
-/// template, so a `route_chat` mirror of this case would reach the reserve
-/// stage; the mechanics it would exercise are the ones Completion already
-/// proves. PD dispatch is also not covered: it needs a distinct
-/// prefill+decode worker pair -- a larger harness investment than this
-/// suite carries for its other cases, and the underlying reserve/settle
-/// mechanics it'd exercise are identical to what's already proven above
-/// and in the pipeline's own `tests/rate_limit_reserve.rs` (which drives
-/// `RateLimitReserveStage` directly rather than through a real backend).
 #[tokio::test]
 async fn completion_denial_reaches_the_client() {
     let grpc_port = start_mock_grpc_worker(4).await;
@@ -420,13 +345,8 @@ async fn completion_denial_reaches_the_client() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Embeddings, classification and transcription take the same reservation.
-// ---------------------------------------------------------------------------
+// Successful embeddings and classification settle only the engine's reported prompt tokens.
 
-/// An engine on the vLLM wire whose `Embed` answers every request with a
-/// two-dimensional vector and reports `prompt_tokens` -- or fails it with
-/// INTERNAL when `fail` is set. The generate side is unused.
 #[derive(Clone)]
 struct EmbedEngine {
     prompt_tokens: u32,
@@ -450,7 +370,6 @@ impl VllmAnswers for EmbedEngine {
     }
 }
 
-/// A router over one [`EmbedEngine`] serving [`MODEL`] on the vLLM wire.
 async fn build_embed_router(
     budget: Option<Budget>,
     engine: EmbedEngine,
@@ -496,16 +415,11 @@ fn classify_request() -> ClassifyRequest {
     .unwrap()
 }
 
-/// The model id of the transcription cases: a name the one transcription
-/// family recognises, served by the canned mock worker (a transcription is a
-/// chat-shaped generation to the engine).
+/// The name must select the transcription family, which sends a chat-shaped generation.
 const ASR_MODEL: &str = "qwen3-asr-tenant-rl-test-model";
 
-/// A router over the canned mock worker serving [`ASR_MODEL`]. Its mock
-/// tokenizer renders media as template text, so the audio turn needs no
-/// media processing and the rendered prompt's tokens are the words of the
-/// caller's prompt: "Hello world" = the 2-token reserve estimate again. The
-/// canned answer's ids (100 up) are given words, so the transcript is text.
+/// With `TemplateText`, the mock skips media processing and counts only the caller's prompt.
+/// Map the canned token IDs (100 and up) to words so the transcript decodes to text.
 async fn build_transcription_router(
     budget: Option<Budget>,
     output_tokens: u32,
@@ -537,7 +451,6 @@ async fn build_transcription_router(
     build_router_over(budget, Arc::new(worker), ASR_MODEL, Arc::new(tokenizer)).await
 }
 
-/// The status of `response` and, for the failure message, its body.
 async fn status_and_body(response: axum::response::Response) -> (http::StatusCode, String) {
     let status = response.status();
     let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
@@ -546,8 +459,6 @@ async fn status_and_body(response: axum::response::Response) -> (http::StatusCod
     (status, String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// One transcription of a few bytes of audio, with [`PROMPT_TEXT`] as the
-/// caller's prompt.
 async fn transcribe(router: &dyn RouterTrait) -> axum::response::Response {
     let request = TranscriptionRequest {
         model: ASR_MODEL.to_string(),
@@ -564,8 +475,6 @@ async fn transcribe(router: &dyn RouterTrait) -> axum::response::Response {
         .await
 }
 
-/// The impossible-budget proof of `completion_denial_reaches_the_client`
-/// through the embeddings endpoint: the reserve stage is live on it.
 #[tokio::test]
 async fn embeddings_denial_reaches_the_client() {
     let (router, _dir) = build_embed_router(
@@ -587,7 +496,6 @@ async fn embeddings_denial_reaches_the_client() {
     );
 }
 
-/// The same through the classification endpoint.
 #[tokio::test]
 async fn classify_denial_reaches_the_client() {
     let (router, _dir) = build_embed_router(
@@ -609,7 +517,6 @@ async fn classify_denial_reaches_the_client() {
     );
 }
 
-/// The same through the transcription endpoint.
 #[tokio::test]
 async fn transcription_denial_reaches_the_client() {
     let (router, _dir) = build_transcription_router(Some(Budget::Tokens(1)), 4).await;
@@ -622,11 +529,6 @@ async fn transcription_denial_reaches_the_client() {
     );
 }
 
-/// An embeddings answer settles the prompt count the engine reports, as a
-/// generate answer settles its usage. Budget 6: the request reserves its
-/// 2-token estimate and settles to the engine's 5, leaving 1; the second
-/// request's 2-token reserve is denied. Had the settlement not run, 4 would
-/// remain and the second request would be admitted.
 #[tokio::test]
 async fn embeddings_settle_the_engine_prompt_count() {
     let (router, _dir) = build_embed_router(
@@ -653,7 +555,6 @@ async fn embeddings_settle_the_engine_prompt_count() {
     );
 }
 
-/// The same settlement through the classification endpoint.
 #[tokio::test]
 async fn classify_settles_the_engine_prompt_count() {
     let (router, _dir) = build_embed_router(
@@ -680,10 +581,6 @@ async fn classify_settles_the_engine_prompt_count() {
     );
 }
 
-/// A transcription settles the engine's counts of its generation, as a chat
-/// answer does: the canned worker reports prompt_tokens 1 and 4 completion
-/// tokens, so budget 6 holds the first request (reserve 2, settle 5, 1 left)
-/// and refuses the second.
 #[tokio::test]
 async fn transcription_settles_the_engine_counts() {
     let (router, _dir) = build_transcription_router(Some(Budget::Tokens(6)), 4).await;
@@ -699,10 +596,7 @@ async fn transcription_settles_the_engine_counts() {
     );
 }
 
-/// An embeddings request the engine fails keeps its reservation's debit, as
-/// a failed chat request does (the router closes the reservation unsettled).
-/// Budget 3: the failed request's 2-token estimate stays debited, so the
-/// second request's 2-token reserve is denied; a refund would admit it.
+/// As in chat, an engine error closes the reservation unsettled. A refund would admit request two.
 #[tokio::test]
 async fn a_failed_embeddings_request_keeps_its_reservation_debit() {
     let (router, _dir) = build_embed_router(
@@ -733,12 +627,9 @@ async fn a_failed_embeddings_request_keeps_its_reservation_debit() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// The Responses iterations take the same reservation, one per iteration.
-// ---------------------------------------------------------------------------
+// Each Responses iteration draws on the same tenant budget as chat, streamed or not.
 
-/// A chat request of [`PROMPT_TEXT`]: through the mock tokenizer's
-/// `role: content` template, the 2-token reserve estimate again.
+/// The mock `role: content` template adds no known words to the two-token prompt.
 #[expect(
     clippy::unwrap_used,
     reason = "test helper - panicking on failure is intentional"
@@ -752,8 +643,6 @@ fn chat_request() -> ChatCompletionRequest {
     .unwrap()
 }
 
-/// A Responses request of [`PROMPT_TEXT`] to `model` with `tools` (a mock
-/// MCP server's, or none), streamed or not, never stored.
 #[expect(
     clippy::unwrap_used,
     reason = "test helper - panicking on failure is intentional"
@@ -770,8 +659,7 @@ fn responses_request(model: &str, stream: bool, tools: Value) -> ResponsesReques
     .unwrap()
 }
 
-/// One Responses request through `router`, within the test's patience: its
-/// status and body (the final object, or the whole SSE stream).
+/// For streamed replies, check the full SSE body for the final answer.
 #[expect(
     clippy::expect_used,
     reason = "test helper - panicking on failure is intentional"
@@ -790,24 +678,16 @@ async fn responses(
     status_and_body(response).await
 }
 
-/// The model of the tool-loop cases, served by the scripted engine.
 const TOOL_LOOP_MODEL: &str = "tenant-rl-tool-loop-model";
 
-/// The answer the scripted engine's tokens decode to once a tool result is
-/// in the prompt: the loop's second and last iteration.
 const FINAL_ANSWER: &str = "Final answer after tools";
 
-/// Twelve words the mock vocabulary knows: a generate request of this text
-/// reserves a 12-token estimate.
+/// The probe must reserve 12 tokens under the mock vocabulary.
 const PROBE_TEXT: &str = "Hello world Hello world Hello world Hello world Hello world Hello world";
 
-/// A router over a scripted engine whose every generation is `output_tokens`
-/// tokens decoded as one `brave_web_search` call (and as [`FINAL_ANSWER`]
-/// once a tool result is in the prompt), with a mock MCP server that
-/// executes the call: a Responses request with the server's tools runs two
-/// iterations, the call and then the answer. The engine reports
-/// `prompt_tokens: 1` and `completion_tokens: output_tokens` per generation.
-/// The caller stops the MCP server.
+/// With MCP tools, the scripted engine's tokens decode to one `brave_web_search` call,
+/// then to [`FINAL_ANSWER`] once the result is in the prompt. Each generation reports
+/// one prompt token and `output_tokens` completion tokens. The caller must stop the MCP server.
 #[expect(
     clippy::expect_used,
     reason = "test helper - panicking on failure is intentional"
@@ -864,7 +744,6 @@ async fn build_tool_loop_router(
     (router, dir, mcp)
 }
 
-/// The tools of a Responses request that runs the tool loop over `mcp`.
 fn mcp_tools(mcp: &MockMCPServer) -> Value {
     json!([{
         "type": "mcp",
@@ -874,10 +753,6 @@ fn mcp_tools(mcp: &MockMCPServer) -> Value {
     }])
 }
 
-/// A Responses request counts against the tenant's request budget as a chat
-/// request does: two chat requests spend a budget of two, and the third
-/// request is refused whether it is a chat or a Responses request, streamed
-/// or not (the denial, a finite wait, carries `Retry-After`).
 #[tokio::test]
 async fn responses_take_the_tenant_request_budget_as_chat_does() {
     for stream in [false, true] {
@@ -910,9 +785,6 @@ async fn responses_take_the_tenant_request_budget_as_chat_does() {
     }
 }
 
-/// A Responses tool loop takes one reservation per iteration: its two
-/// iterations (the call, then the answer) spend a request budget of two, so
-/// the tenant's next request is refused; a budget of three has one left.
 #[tokio::test]
 async fn a_responses_tool_loop_reserves_once_per_iteration() {
     for stream in [false, true] {
@@ -956,11 +828,7 @@ async fn a_responses_tool_loop_reserves_once_per_iteration() {
     }
 }
 
-/// The same on a backend that keeps its resolved charge ids
-/// ([`KeepingBackend`]): under one charge id for the whole loop the second
-/// iteration would be admitted free and the probe would fit; each iteration
-/// reserves under a charge id of its own, so the loop spends the budget of
-/// two and the probe is refused, streamed or not.
+/// With [`KeepingBackend`], reusing the ID would make iteration two free and let the probe fit.
 #[tokio::test]
 async fn a_responses_tool_loop_reserves_under_a_charge_id_per_iteration() {
     for stream in [false, true] {
@@ -995,13 +863,7 @@ async fn a_responses_tool_loop_reserves_under_a_charge_id_per_iteration() {
     }
 }
 
-/// Each iteration of a Responses tool loop settles its reservation with the
-/// engine's counts, as a chat request does. The engine reports 1 prompt and
-/// 20 completion tokens per generation: the loop's two iterations spend 42
-/// of a token budget of 44 and the 12-token probe is refused; one generation
-/// alone leaves 23 and the probe fits. Had an iteration reserved nothing, or
-/// settled its 2-token estimate instead of the engine's 21, the probe would
-/// fit after the loop as well.
+/// The probe would fit if either iteration skipped its debit or paid only its two-token estimate.
 #[tokio::test]
 async fn a_responses_tool_loop_settles_each_iteration_with_the_engine_counts() {
     for stream in [false, true] {
@@ -1034,7 +896,6 @@ async fn a_responses_tool_loop_settles_each_iteration_with_the_engine_counts() {
         );
     }
 
-    // The control: one settled generation leaves 23 of 44, the probe fits.
     let (router, _dir, mut mcp) = build_tool_loop_router(Some(Budget::Tokens(44)), 20).await;
     mcp.stop().await;
     let first = router
@@ -1061,8 +922,6 @@ async fn a_responses_tool_loop_settles_each_iteration_with_the_engine_counts() {
     );
 }
 
-/// Without a tenant policy a Responses request is served as before, the tool
-/// loop included.
 #[tokio::test]
 async fn responses_without_a_tenant_policy_are_unchanged() {
     for stream in [false, true] {

@@ -927,3 +927,5 @@ async fn inference_pool_uses_create_only_for_new_endpoint_and_upsert_for_owned_u
     assert_eq!(spec.url, "http://10.0.0.10:8000");
     assert_eq!(*mode, WorkerRegistrationMode::Upsert);
 }
+
+mod found_passes;

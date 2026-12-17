@@ -1,13 +1,12 @@
-//! The cases of a keyed request on a lent ring under the engine's own call:
-//! its first ask is named the ring's first worker alone, and the worker
-//! the call ends on is the one the ring's walk of four ends on.
+//! For these keyed requests on a lent ring, the first ask normally names just the owner.
+//! A miss triggers another decision with four targets. A spec with a shadow gets four on
+//! every ask. Placement must agree with the first usable worker in a walk of four.
 
 use std::cell::Cell;
 
 use super::*;
 use crate::engine::records::RECORDS_WRITTEN;
 
-/// The keys of the cases.
 const KEYS: [&str; 6] = ["talk-1", "talk-2", "talk-3", "talk-4", "talk-5", "talk-6"];
 
 /// The order the cases' ring names the list's sixteen workers in.
@@ -21,23 +20,18 @@ fn ringed() -> (Arc<[Arc<dyn Worker>]>, Lent) {
     (list, ring)
 }
 
-/// The places of the first `count` workers the ring reaches from where
-/// `key` stands, in the ring's order.
+/// List indices in ring order, starting at the key.
 fn reached_by(ring: &Lent, key: &str, count: usize) -> Vec<u32> {
     let from = (ring.position(key) % 16) as usize;
     let around = ORDER.iter().cycle().skip(from).take(count);
     around.map(|&at| at as u32).collect()
 }
 
-/// The places of the four workers the ring reaches from where `key`
-/// stands, in the ring's order.
 fn reached(ring: &Lent, key: &str) -> Vec<u32> {
     reached_by(ring, key, 4)
 }
 
-/// The places the decision of one ask of `request` names under `engine`,
-/// best first: the ask of a call that spent `spent` asks ahead of it and
-/// missed no worker.
+/// `spent` counts prior asks without marking any worker as missed.
 fn named(engine: &'static InProcess, request: &PlaceRequest<'_>, spent: usize) -> Vec<u32> {
     let call = Call {
         spent: Cell::new(spent),
@@ -46,8 +40,7 @@ fn named(engine: &'static InProcess, request: &PlaceRequest<'_>, spent: usize) -
     named_by(engine, request, &call)
 }
 
-/// The places the decision of `call`'s next ask of `request` names under
-/// `engine`, best first.
+/// The next decision's target positions, best first.
 fn named_by(engine: &'static InProcess, request: &PlaceRequest<'_>, call: &Call) -> Vec<u32> {
     let made = Made::asked(engine.loaded(), request, call);
     let mut whole = None;
@@ -59,13 +52,7 @@ fn named_by(engine: &'static InProcess, request: &PlaceRequest<'_>, call: &Call)
     targets.map(|target| target.position).collect()
 }
 
-/// A keyed request's first ask under the engine's own call is named the
-/// first worker its caller's ring reaches from the key, alone: the call
-/// sends to it or decides again, and reads no target behind it. An ask
-/// behind a miss is named the four the ring reaches. So is the first ask
-/// of a request that states a rule of its route, which may refuse the
-/// first of every decision, and every ask under a document that names a
-/// shadow. The request is placed on the ring's first worker.
+/// A route rule may reject every first choice, so even the first ask gets four targets.
 #[test]
 fn a_keyed_requests_first_ask_is_named_its_rings_first_worker_alone() {
     let engine = hosted(preset("consistent_hashing"));
@@ -107,12 +94,7 @@ fn a_keyed_requests_first_ask_is_named_its_rings_first_worker_alone() {
     }
 }
 
-/// Behind a first worker the call cannot send to, a keyed request ends on
-/// the worker the ring's walk of four ends on. A worker whose circuit is
-/// open when the call comes to it is passed, and the request goes to the
-/// next worker the ring reaches. A worker its route's rule refuses is
-/// passed the same way. A worker that is not ready when the decision reads
-/// it is never named.
+/// `healthy` filters at decision time. The call skips workers with open circuits or route refusals.
 #[test]
 fn a_keyed_request_ends_where_the_rings_walk_ends_behind_a_first_worker_it_cannot_send_to() {
     let engine = hosted(preset("consistent_hashing"));
@@ -148,8 +130,7 @@ fn a_keyed_request_ends_where_the_rings_walk_ends_behind_a_first_worker_it_canno
     }
 }
 
-/// The ring's preset without its `healthy` filter: a worker that is not
-/// ready stays a row the ring's walk hands out.
+/// Without `healthy`, the walk can name unready workers the call cannot use.
 fn unfiltered() -> &'static InProcess {
     let mut document = PolicySpec::preset("consistent_hashing").expect("a built-in preset");
     document.generation = 1;
@@ -168,19 +149,7 @@ fn rows_read(ask: impl FnOnce()) -> u32 {
     RECORDS_WRITTEN.with(Cell::get)
 }
 
-/// What a first worker the call cannot send to costs, under a document
-/// with no health filter and a ring whose first worker for the key is not
-/// ready. The first ask is named that worker alone and reads its one row.
-/// The call cannot send to it, gives the decision up and asks again: the
-/// second ask is told the worker and is named the four behind it, by five
-/// rows. Two decisions and six rows. A request that states a rule of its
-/// route is decided as before: one decision names the four from the first
-/// worker by four rows. Both end on the worker behind the first.
-///
-/// Under a document that keeps its health filter the decision reads a
-/// worker's state and names no worker that is not ready: the second
-/// decision is then paid where a worker's state turns between that read
-/// and the call's own.
+/// With `healthy`, losing readiness between decision and send can still cost a second decision.
 #[test]
 fn a_first_worker_the_call_cannot_send_to_costs_one_decision_more() {
     let engine = unfiltered();
@@ -230,12 +199,8 @@ fn a_first_worker_the_call_cannot_send_to_costs_one_decision_more() {
     }
 }
 
-/// The rank on its ring, from the key, of the worker a keyed request is
-/// placed on where the ring's first `down` workers from the key are not
-/// ready, and `None` where the call ends with no worker for the request.
-/// Under a document with no health filter each decision names such
-/// workers, and the call cannot send to them. `ruled` is a request that
-/// states a rule of its route, one that takes every worker.
+/// Zero-based rank from the key, or `None` for `NoWorkers`. The first `down` workers are
+/// unready. `ruled` adds a route rule that accepts every worker.
 fn rank_placed(engine: &'static InProcess, key: &str, down: usize, ruled: bool) -> Option<usize> {
     let (list, ring) = ringed();
     let members = PublishedList::new(Arc::clone(&list));
@@ -266,12 +231,6 @@ fn rank_placed(engine: &'static InProcess, key: &str, down: usize, ruled: bool) 
     }
 }
 
-/// A first ask that is named one worker alone spends none of the call's
-/// three asks. Behind nine workers the call cannot send to, a keyed
-/// request is placed on the tenth, where three asks of four place it:
-/// the one worker of the first ask, and four of each ask behind it. A
-/// request is placed on the first worker the call can send to, wherever
-/// that worker stands among the first ten.
 #[test]
 fn a_keyed_request_behind_nine_workers_it_cannot_send_to_is_placed_on_the_tenth() {
     let engine = unfiltered();
@@ -283,13 +242,7 @@ fn a_keyed_request_behind_nine_workers_it_cannot_send_to_is_placed_on_the_tenth(
     }
 }
 
-/// The reach of a keyed request's call: the one worker its first ask
-/// names and three asks of four behind it, thirteen workers. Behind twelve
-/// the call cannot send to the request is placed on the thirteenth, and
-/// behind thirteen it is not placed: the fourteenth is not reached. A
-/// request that states a rule of its route is named four by each of its
-/// three asks, as before: it is placed on the twelfth and not on the
-/// thirteenth.
+/// Without `healthy`, the owner alone leaves three asks of four. A rule limits the reach to 12.
 #[test]
 fn a_keyed_requests_call_reaches_thirteen_workers_and_no_more() {
     let engine = unfiltered();
@@ -307,19 +260,13 @@ fn a_keyed_requests_call_reaches_thirteen_workers_and_no_more() {
     }
 }
 
-/// The asks of a call none of whose decisions takes a target: three, and
-/// one more behind a first ask that was named one target alone and missed
-/// one worker. The word is taken back where that ask missed four: the walk
-/// so named left its request to the whole decision, which named four, and
-/// the ask is one of the three. An ask that was not so named is one of the
-/// three whatever it missed.
+/// Only a first ask marked `alone` can be free. Four misses mean a full decision spent an ask.
 #[test]
 fn a_first_ask_named_one_target_alone_is_none_of_the_calls_three() {
     fn miss<'a>(call: &mut Call, asks: &Cell<usize>) -> Result<Placement<'a>, Unplaced> {
         asks.set(asks.get() + 1);
         call.again(|call| miss(call, asks))
     }
-    // The asks of a call whose first ask missed `missed` workers.
     let asks = |alone: bool, missed: u64| {
         let mut call = Call::default();
         call.alone.set(alone);

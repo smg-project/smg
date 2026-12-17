@@ -19,9 +19,7 @@ use crate::{error::McpResult, inventory::ToolEntry};
 type McpClient = RunningService<RoleClient, ()>;
 type EvictionCallback = Arc<dyn Fn(&PoolKey) + Send + Sync>;
 
-/// Key for connection pool entries (URL + auth hash + tenant ID).
-///
-/// Credentials are hashed, not stored as plaintext.
+/// Store token and header credentials as a hash only.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PoolKey {
     pub url: String,
@@ -91,9 +89,8 @@ impl PoolKey {
     }
 }
 
-/// Where a pooled connection's tool listing stands: not returned yet (the
-/// connection is pooled before its opener lists, so a hit meanwhile lists
-/// for itself), made, or failed with the server's message.
+/// The opener pools the connection before listing tools, so a `Pending` hit lists for itself.
+/// `Failed` carries the server's message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Listing {
     Pending,
@@ -101,14 +98,12 @@ pub(crate) enum Listing {
     Failed(String),
 }
 
-/// Cached MCP connection.
+/// The listing and tools leave the pool with the connection.
 #[derive(Clone)]
 pub(crate) struct CachedConnection {
     pub client: Arc<McpClient>,
-    /// The connection's tool listing. It leaves the pool with the connection.
     pub listing: Listing,
-    /// The tools the connection listed with its own credentials and tenant;
-    /// none until it lists. They leave the pool with the connection.
+    /// Empty until listed with this connection's credentials and tenant.
     pub tools: Arc<[ToolEntry]>,
 }
 
@@ -122,20 +117,14 @@ impl CachedConnection {
     }
 }
 
-/// Outcome of a URL-scoped pooled-connection lookup.
-///
-/// Execution must never reuse a connection authenticated for a different caller.
-/// When a single URL is pooled under more than one [`PoolKey`] — i.e. the same
-/// server reached with different credentials or tenants — the lookup returns
-/// [`UrlLookup::Ambiguous`] so the caller fails closed instead of resolving to an
-/// arbitrary entry.
+/// Several keys for one URL yield `Ambiguous`. Callers must fail closed to avoid
+/// executing with another caller's credentials or tenant.
 pub(crate) enum UrlLookup {
     Found(Arc<McpClient>),
     NotFound,
     Ambiguous,
 }
 
-/// How many pooled keys share a given URL (credential/tenant-agnostic).
 #[derive(Debug, PartialEq, Eq)]
 enum UrlMatch {
     None,
@@ -143,9 +132,6 @@ enum UrlMatch {
     Ambiguous,
 }
 
-/// Classify how many pooled keys match `url`. Two or more matches means the URL
-/// is reachable under different credentials/tenants and therefore cannot be
-/// resolved to a single connection safely.
 fn classify_url_match<'a>(keys: impl Iterator<Item = &'a PoolKey>, url: &str) -> UrlMatch {
     let mut count = 0usize;
     for key in keys {
@@ -198,11 +184,9 @@ impl McpConnectionPool {
         }
     }
 
-    /// Sets the callback that is run with the key of an evicted connection.
-    ///
-    /// The callback runs only when the eviction leaves no earlier pooled
-    /// connection to that key's URL. The connection whose arrival caused the
-    /// eviction does not count as one.
+    /// The callback runs under the pool lock and may clear URL-wide state. It gets the evicted
+    /// key only when no earlier pooled connection to that URL remains. The incoming connection
+    /// doesn't count because it hasn't listed any tools.
     pub fn set_eviction_callback<F>(&mut self, callback: F)
     where
         F: Fn(&PoolKey) + Send + Sync + 'static,
@@ -210,7 +194,6 @@ impl McpConnectionPool {
         self.eviction_callback = Some(Arc::new(callback));
     }
 
-    /// Get existing connection or create via `connect_fn`.
     pub async fn get_or_create<F, Fut>(
         &self,
         key: PoolKey,
@@ -234,18 +217,13 @@ impl McpConnectionPool {
         let cached = CachedConnection::new(Arc::clone(&client_arc));
         {
             let mut connections = self.connections.lock();
-            // Another connect may have pooled this key while this one was
-            // connecting: its connection stands, and this one is dropped.
+            // Keep any connection pooled for this key while we awaited `connect_fn`; drop ours.
             if let Some(pooled) = connections.get(&key) {
                 return Ok(Arc::clone(&pooled.client));
             }
             match connections.push(key, cached) {
                 Some((evicted_key, _)) => {
-                    // Eviction: count stays the same (replaced one entry).
-                    // The callback clears what stands under the URL, so it runs
-                    // only once no connection pooled before this one holds that
-                    // URL. The connection just added does not count: it has
-                    // listed nothing yet.
+                    // Replacement leaves the count unchanged. See `set_eviction_callback`.
                     if let Some(callback) = &self.eviction_callback {
                         let url_still_held = connections.iter().any(|(pooled, held)| {
                             !Arc::ptr_eq(&held.client, &client_arc) && pooled.url == evicted_key.url
@@ -256,7 +234,6 @@ impl McpConnectionPool {
                     }
                 }
                 None => {
-                    // New entry without eviction: count increases.
                     self.connection_count.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -286,15 +263,9 @@ impl McpConnectionPool {
         }
     }
 
-    /// Record where `client`'s tool listing stands and, for a successful
-    /// listing, the tools it listed.
-    /// The record is the listing connection's: a key the pool no longer
-    /// holds, or holds for a connection pooled since (the lister evicted
-    /// during its listing), is left alone. `store` puts the listed tools into
-    /// the inventory and runs under the pool's lock for that same connection
-    /// alone: the tools of a connection the pool holds no more stay out, since
-    /// nothing would clear them. Answers whether that connection was still
-    /// pooled (whether `store` ran).
+    /// Record the listing outcome and, on success, its tools only if `key` still holds this
+    /// exact `client`. Return whether `store` ran. It writes the listed tools to the inventory
+    /// under the pool lock so an evicted client cannot add tools that nothing would clear.
     pub(crate) fn set_listing(
         &self,
         key: &PoolKey,
@@ -311,9 +282,7 @@ impl McpConnectionPool {
             return false;
         };
         store();
-        // A failed listing (a caller that came while the opener was still
-        // listing) leaves what an earlier listing of this connection
-        // recorded, as the inventory leaves it.
+        // On failure keep this connection's earlier tools, as the inventory does.
         if listing == Listing::Listed {
             cached.tools = tools;
         }
@@ -321,8 +290,7 @@ impl McpConnectionPool {
         true
     }
 
-    /// The tools the connection pooled under `key` listed; `None` for a key
-    /// the pool does not hold. No promotion.
+    /// Read without LRU promotion. `None` means the key is absent.
     pub(crate) fn listed_tools(&self, key: &PoolKey) -> Option<Arc<[ToolEntry]>> {
         self.connections
             .lock()
@@ -330,9 +298,8 @@ impl McpConnectionPool {
             .map(|cached| Arc::clone(&cached.tools))
     }
 
-    /// Takes `client` out of the pool when `key` still holds that very
-    /// connection, as an eviction does: the count goes down, and the callback
-    /// runs once no pooled connection holds the key's URL.
+    /// Remove the connection and decrement the count only if `key` still holds this `client`.
+    /// See [`Self::set_eviction_callback`] for when the callback runs.
     pub(crate) fn remove(&self, key: &PoolKey, client: &Arc<McpClient>) {
         let mut connections = self.connections.lock();
         if connections
@@ -350,9 +317,7 @@ impl McpConnectionPool {
         }
     }
 
-    /// Whether the connection under `key` is pooled with its tools listed
-    /// (a plain hit); false for a pending or failed listing and for a key the
-    /// pool does not hold. No promotion.
+    /// Without LRU promotion, return false for absent keys and pending or failed listings.
     pub(crate) fn is_listed(&self, key: &PoolKey) -> bool {
         matches!(
             self.connections.lock().peek(key),
@@ -380,16 +345,9 @@ impl McpConnectionPool {
         self.connections.lock().contains(key)
     }
 
-    /// Look up a connection by URL, failing closed when the URL is ambiguous.
-    ///
-    /// For a caller that holds the server URL alone; tool execution holds the
-    /// full [`PoolKey`]. If exactly one pooled connection matches the URL it is
-    /// returned; if several do (same server, different credentials or tenants)
-    /// the result is [`UrlLookup::Ambiguous`] so the caller never reuses another
-    /// caller's authenticated connection. Callers that hold the full key should
-    /// prefer [`get()`](Self::get) for an O(1), unambiguous lookup.
-    ///
-    /// **O(n)** — linear scan under the lock (n ≤ `max_connections`).
+    /// For URL-only callers. Returns a connection only for a unique match (see [`UrlLookup`]).
+    /// O(n) under the lock, where n ≤ `max_connections`. With a full [`PoolKey`], as in tool
+    /// execution, prefer [`Self::get`] for an unambiguous O(1) lookup.
     pub(crate) fn get_unique_by_url(&self, url: &str) -> UrlLookup {
         let connections = self.connections.lock();
         match classify_url_match(connections.iter().map(|(key, _)| key), url) {
@@ -420,7 +378,6 @@ impl Default for McpConnectionPool {
     }
 }
 
-/// Connection pool statistics
 #[derive(Debug, Clone)]
 pub struct PoolStats {
     pub total_connections: usize,

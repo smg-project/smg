@@ -1,11 +1,4 @@
-//! A pair's decision by each side's draw, as the records' own
-//! ([`PoolRecords::decide_pair_drawn`]), with the inputs of one side
-//! beside its records ([`DrawnWorkers`]).
-//!
-//! The decision reads both lists' fixed rows and writes a row as a
-//! single's draw does ([`Singly`]): private items of the parent module,
-//! which this child reads as they are. Nothing of the parent is widened
-//! for it.
+//! Pair decisions by draw use both lists' fixed rows and the same row writer as single draws.
 
 use std::sync::{atomic::Ordering, Arc};
 
@@ -19,14 +12,11 @@ use crate::engine::{
     RefusedPlaces,
 };
 
-/// When a pair gives up after a gate refusal, its prefill list uses the whole pass
-/// for a tenth of a second on the decision clock. This limits repeated attempts
-/// to ten per second apart from draws already in flight. A quieter list may
-/// still pay for a failed draw on every request.
+/// After a draw fails with a gate refusal, a 100 ms pause on the decision clock limits
+/// repeat attempts on that prefill list to ten per second, except for draws in flight.
 const NO_DRAW_BEHIND_A_REFUSAL_MICROS: u64 = 100_000;
 
-/// One list's workers, how to read them and the stamp that asks the host
-/// whether it admits a drawn place.
+/// The stamp asks the host whether it admits a drawn place.
 type DrawnWorkers<'a> = (
     &'a [Arc<dyn Worker>],
     &'a Live<'a>,
@@ -43,18 +33,12 @@ impl PoolRecords {
         }
     }
 
-    /// Whether a pair over these two lists is asked by its draws now:
-    /// the word a pair's decision asks second, behind the engine's one
-    /// byte ([`Engine::pairs_drawn`]) and ahead of the road to its draws
-    /// ([`Self::decide_pair_drawn`]). The engine's own word comes first,
-    /// of the kind of decision, the lists' sizes, the request and the
-    /// lists' classes ([`Engine::pairs_drawn_over`]). One load checks the
-    /// prefill list's pause ([`Self::refused_draw`]) against the request's own
-    /// instant. The decision stamped it already, so this reads no clock.
-    /// A decision told no is the whole pass's, pick for pick, and writes nothing shared.
+    /// After [`Engine::pairs_drawn`], check eligibility with [`Engine::pairs_drawn_over`]
+    /// before checking the prefill pause against the request's timestamp. A quiet list may
+    /// still pay for a failed draw on every request. A false result leaves the whole pass
+    /// unchanged and writes no shared state.
     ///
-    /// Out of line: no value of it lives in the pair's own function,
-    /// which keeps a list's stamp loop in registers.
+    /// Keep this out of line so the caller's stamp loop can stay in registers.
     #[cfg(feature = "in-process")]
     #[inline(never)]
     pub(crate) fn pair_drawn_now(
@@ -69,18 +53,10 @@ impl PoolRecords {
             && facts.now_micros >= prefills.no_draw_before.load(Ordering::Relaxed)
     }
 
-    /// [`Self::pair_drawn_now`] checked the classes. The caller ruled out
-    /// constraints beyond the two lists. Check ranks, binding and availability
-    /// before asking the host. Each draw writes only the rows it names.
-    /// At rest those rows carry no worker veto. A host call can change that,
-    /// so recheck both lists before accepting the pick.
-    ///
-    /// Read the decision only on success. The whole pass needs to know if
-    /// either side retried a rank, even when no gate was asked.
-    ///
-    /// One copy a kind of decision ([`Self::pair_drawn_in`]), both in this
-    /// function's own frame and chosen here by the one flag: the flag
-    /// that sent a decision whose records rest to the whole pass before.
+    /// The caller must check classes via [`Self::pair_drawn_now`] and rule out constraints
+    /// beyond the two lists. Each draw writes only the rows it names. Read the decision only
+    /// on success. On failure the whole pass needs to know whether either side retried a rank,
+    /// even if no gate was asked.
     #[cfg(feature = "in-process")]
     pub(crate) fn decide_pair_drawn<'a>(
         engine: &Engine,
@@ -99,11 +75,10 @@ impl PoolRecords {
         }
     }
 
-    /// [`Self::decide_pair_drawn`] in one kind of decision. `RESTS` is one
-    /// whose records rest: the engine's question is asked for the pair
-    /// whose draws are their passes' ([`Engine::pair_drawn_for`]). The
-    /// other kind reads its records whole, and asks its lists ahead of the
-    /// host. Both kinds ask their lists behind the host's answers.
+    /// At rest, the draw must match the whole pass. The rest test checked both lists, so
+    /// writers need no list states and drawn rows carry no worker veto. When reading records
+    /// in full, check both lists before calling the host. In either case the call may change
+    /// availability, so recheck both lists before accepting the pick.
     #[cfg(feature = "in-process")]
     #[inline(always)]
     fn pair_drawn_in<'a, const RESTS: bool>(
@@ -121,23 +96,14 @@ impl PoolRecords {
             return Err(PairFallback::NoRetry);
         }
         let unsaid = prefills.facts(prefill_live, false);
-        // The engine's question takes the kind of decision: a pair whose
-        // draws are their passes' is asked where these records rest.
         let sizes = [prefills.len(), decodes.len()];
         let Some(drawn) = engine.pair_drawn_for::<RESTS>(facts, &unsaid, sizes, cx) else {
             return Err(PairFallback::NoRetry);
         };
-        // Whether both lists stand under the process's word as it reads
-        // now: one load each where no published state moved since a list
-        // was last asked.
         let stand = || {
             let word = published_word();
             prefills.stands(prefill_workers, word) && decodes.stands(decode_workers, word)
         };
-        // A pair read whole asks its lists first: a list with a worker that
-        // is not available leaves here before the host is asked, and its
-        // whole pass asks the host itself. A pair at rest was asked them by
-        // its rest test.
         if !RESTS && !stand() {
             return Err(PairFallback::NoRetry);
         }
@@ -148,9 +114,6 @@ impl PoolRecords {
         if decode_rows.len() < decodes.len() {
             decode_rows.resize(decodes.len(), Candidate::default());
         }
-        // The kind of decision is this copy's own, so neither writer asks
-        // it again: a pair at rest takes no states of its lists, and each
-        // record of either kind is written without the question.
         let (prefill_singly, decode_singly) = if RESTS {
             (
                 Singly::rested(prefills, prefill_workers, prefill_live),
@@ -162,9 +125,8 @@ impl PoolRecords {
                 Singly::new(decodes, decode_workers, decode_live),
             )
         };
-        // Only an eligible draw may ask the host. A rejected draw might
-        // otherwise leave the pass relying on availability read before the call.
-        // The stamp asks once per drawn place. Only its side's filters can veto it.
+        // Check eligibility (ranks, binding, availability) first to avoid stale reads on fallback.
+        // Ask the host once per drawn place. Only that side's filters can veto it.
         let mut write_prefill = |fixed: &Candidate, row: &mut Candidate| {
             prefill_singly.write_as::<RESTS>(fixed, row);
             prefill_stamp(row);

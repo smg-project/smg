@@ -1,0 +1,42 @@
+shows: A burst of eight at once under a budget of five passes five, and after a wait past the refill the next burst of eight passes five again.
+
+workers:
+  - name: a
+
+script:
+  - send: { as: first, count: 8, at_once: true }
+  # Five seconds refill the five spent at one a second.
+  - wait: { ms: 5500 }
+  - send: { as: refilled, count: 8, at_once: true }
+
+expect:
+  # Each burst lasts well under a second, so no request of it refills.
+  - answers:
+      of: first
+      status: { 200: 5, 429: 3 }
+      worker: { a: 5 }
+  - answers:
+      of: first
+      only: 429
+      status: 429
+      code: policy_rate_limit_exceeded
+      headers:
+        retry-after: "1"
+  - answers:
+      of: refilled
+      status: { 200: 5, 429: 3 }
+      worker: { a: 5 }
+  - answers:
+      of: refilled
+      only: 429
+      status: 429
+      code: policy_rate_limit_exceeded
+  - received: { a: 10 }
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: five, result: passed }
+      is: 10
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: five, result: refused, amount: requests }
+      is: 6

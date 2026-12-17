@@ -364,6 +364,73 @@ fn a_member_transition_line_names_the_member_its_status_the_version_and_the_caus
     );
 }
 
+#[test]
+fn a_pod_trace_reads_back_each_socket_and_name_as_written() {
+    let sockets = vec!["10.1.0.1:7100".to_owned(), String::new()];
+    let names = vec!["blue\nwest".to_owned(), "r 1".to_owned()];
+    let written = PodTrace {
+        sockets: sockets.clone(),
+        names: names.clone(),
+    }
+    .bytes();
+    let read = PodTrace::read(&written).map(|trace| (trace.sockets, trace.names));
+    assert_eq!(read, Some((sockets, names)));
+}
+
+/// Each row: a claim, and its pods and discoveries after `r1`, queued at `QUEUED`, takes `AT`.
+#[test]
+fn a_promoted_pod_takes_its_claims_confirmed_since_it_waited_and_unties_the_rest() {
+    const AT: &str = "10.1.0.2:7100";
+    const QUEUED: u64 = 10;
+    let texts =
+        |names: &[&str]| -> Vec<String> { names.iter().copied().map(str::to_owned).collect() };
+    let claim = |socket: &str, mark: u64, pods: &[&str], under: &[&str]| NameClaim {
+        socket: socket.to_owned(),
+        mark,
+        pods: texts(pods),
+        under: texts(under).into_iter().map(|name| (name, 0)).collect(),
+    };
+    let table = [
+        (
+            "confirmed-after",
+            claim(AT, QUEUED + 1, &[], &["r1"]),
+            Some((texts(&["r1"]), texts(&["r1"]))),
+        ),
+        (
+            "confirmed-before",
+            claim(AT, QUEUED - 1, &[], &["r1"]),
+            None,
+        ),
+        (
+            "also-another-discovery",
+            claim(AT, QUEUED - 1, &[], &["r1", "r9"]),
+            Some((texts(&[]), texts(&["r9"]))),
+        ),
+        (
+            "at-another-socket",
+            claim("10.1.0.5:7100", QUEUED - 1, &[], &["r1"]),
+            Some((texts(&[]), texts(&["r1"]))),
+        ),
+        (
+            "held-by-a-pod",
+            claim(AT, QUEUED - 1, &["r9"], &["r1"]),
+            Some((texts(&["r9"]), texts(&["r1"]))),
+        ),
+    ];
+    let mut own = node_state("this-gateway", SocketAddr::from(([10, 1, 0, 3], 7100)));
+    for (member, before, _) in &table {
+        before.write(&mut own, member);
+    }
+    NameClaim::adopt(&mut own, "r1", AT, QUEUED);
+    for (member, _, after) in table {
+        let held = NameClaim::of(&own, member).map(|claim| {
+            let discoveries: Vec<String> = claim.under.into_iter().map(|(name, _)| name).collect();
+            (claim.pods, discoveries)
+        });
+        assert_eq!(held, after, "{member}");
+    }
+}
+
 fn node_state(name: &str, addr: SocketAddr) -> NodeState {
     NodeState {
         name: name.to_string(),
@@ -848,7 +915,7 @@ async fn a_relay_uses_the_new_socket_only_while_the_pod_is_ready() {
     assert_eq!(caller.read()["C"].address, addr_c.to_string());
     assert_eq!(handler_b.state.read()["C"], leave);
 
-    members.pod_not_ready("C");
+    members.pod_not_ready_at("C", None);
     let refused = relay
         .ping_server(request())
         .await

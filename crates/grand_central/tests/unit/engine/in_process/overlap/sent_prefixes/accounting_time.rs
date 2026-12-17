@@ -1,20 +1,15 @@
-//! The record read inside an accounting time and with none: an equal
-//! prompt and one that shares its first blocks, a spill, the stamp a write
-//! and a kept write move, a request hashed by its text, a pair's side,
-//! the profile's sample, and a model whose index holds no block.
+//! For these profiles, timed accounting applies only to token hashes with a positive
+//! `accounting_ttl_ms`, a tree index and at least one indexed event block. The deadline is
+//! inclusive. After expiry the index alone decides these single requests hashed by token IDs.
 
 use super::*;
 
-/// A prompt that shares the first `shared` blocks of the prompt counted
-/// from `first` and goes on with `more` blocks of its own.
+/// `shared` and `more` count prefix and suffix blocks respectively.
 fn sibling(first: u32, shared: u32, more: u32) -> PromptHashes {
     hashed(&[tokens(first, shared), tokens(first + 500_000, more)].concat())
 }
 
-/// With no accounting time, and with one of zero, the model's index
-/// decides a single request alone where it holds a block: the record of
-/// sent prefixes is neither read nor written, and the preset keeps its
-/// sample. To the letter of the engine before the time was built.
+/// With a nonempty index, zero and omission both disable record reads and writes for this request.
 #[test]
 fn with_no_accounting_time_the_index_decides_alone_and_the_record_stands_empty() {
     let asked = prompt(1_000, 4);
@@ -30,11 +25,8 @@ fn with_no_accounting_time_the_index_decides_alone_and_the_record_stands_empty()
     }
 }
 
-/// Under an accounting time a placement the engines have not reported
-/// names its worker: an equal prompt inside the time is named the first
-/// one's worker at the whole depth, where the index holds none of the
-/// prompt. Each send arms the time again, and behind the time the index
-/// decides alone as it does with no time.
+/// Resending the same prompt to the same worker within the accounting time renews the last
+/// block's timestamp even when the index holds none of the prompt.
 #[test]
 fn under_an_accounting_time_an_equal_prompt_names_the_first_ones_worker() {
     let bed = accounting_bed(Some(200));
@@ -43,11 +35,8 @@ fn under_an_accounting_time_an_equal_prompt_names_the_first_ones_worker() {
     bed.decide(&request(&asked, 7, NOW), Some(2));
     assert_eq!(recorded_blocks(&bed), 4);
     assert_eq!(bed.holders(&asked, NOW + 100 * MS), [(2, 0, 4)]);
-    // The time's last millisecond, and the first behind it.
     assert_eq!(bed.holders(&asked, NOW + 200 * MS), [(2, 0, 4)]);
     assert!(bed.holders(&asked, NOW + 201 * MS).is_empty());
-    // A second send inside the time arms it again: the write ends at the
-    // prompt's last block and moves its stamp.
     let named = bed.decide(&request(&asked, 7, NOW + 150 * MS), Some(2));
     assert_eq!(named.expect("rows").holders, [(2, 0, 4)]);
     assert_eq!(bed.holders(&asked, NOW + 350 * MS), [(2, 0, 4)]);
@@ -55,9 +44,6 @@ fn under_an_accounting_time_an_equal_prompt_names_the_first_ones_worker() {
     assert_eq!(bed.affinity.left_out(), 0);
 }
 
-/// Prompts that share their first blocks and differ behind them: under an
-/// accounting time each names the first one's worker at the blocks they
-/// share, and a prompt that shares none names nobody.
 #[test]
 fn under_an_accounting_time_a_prompt_names_the_worker_at_the_blocks_it_shares() {
     let bed = accounting_bed(Some(200));
@@ -71,8 +57,7 @@ fn under_an_accounting_time_a_prompt_names_the_worker_at_the_blocks_it_shares() 
         [(2, 0, 1)]
     );
     assert!(bed.holders(&prompt(7_000, 6), NOW + 50 * MS).is_empty());
-    // The index names its own holder beside the record's: a worker both
-    // name stands once, with both counts.
+    // A worker named by both sources gets one row carrying both counts.
     let (affinity, _, index) = hosted(true);
     let whole = prompt(1_000, 6);
     let index = index.expect("the index");
@@ -85,15 +70,11 @@ fn under_an_accounting_time_a_prompt_names_the_worker_at_the_blocks_it_shares() 
         [(0, 2, 0), (2, 1, 6)],
         "the index's two holders, and the worker sent the prompt"
     );
-    // Behind the time the index's holders stand alone: today's answer.
     assert_eq!(bed.holders(&whole, NOW + 201 * MS), [(0, 2, 0), (2, 1, 0)]);
 }
 
-/// The spill: a worker newly sent blocks that another worker holds. The
-/// write adds the worker to each block that stood and moves the block's
-/// stamp, so a prompt that shares those blocks alone names the new worker.
-/// One stamp names the block's whole group: the worker sent the blocks
-/// long before is named beside it.
+/// A spill adds the new worker to each shared block. Refreshing the block's one timestamp
+/// can make earlier workers in that group visible again.
 #[test]
 fn under_an_accounting_time_a_spill_names_the_new_worker_over_blocks_that_stood() {
     let bed = accounting_bed(Some(200));
@@ -103,7 +84,6 @@ fn under_an_accounting_time_a_spill_names_the_new_worker_over_blocks_that_stood(
         bed.holders(&prompt(1_000, 4), later).is_empty(),
         "the first placement lies behind the time"
     );
-    // A longer prompt over the same four blocks goes to another worker.
     bed.decide(&request(&prompt(1_000, 6), 7, later), Some(3));
     let shares_four = sibling(1_000, 4, 2);
     assert_eq!(
@@ -113,31 +93,23 @@ fn under_an_accounting_time_a_spill_names_the_new_worker_over_blocks_that_stood(
     assert!(bed.holders(&shares_four, later + 201 * MS).is_empty());
 }
 
-/// A worker sent a longer prompt over a prefix it was sent before: the
-/// write starts behind the last block the worker holds and moves that
-/// block's stamp, one store a write. A prompt that shares the older part
-/// alone then names the worker by it. A shallower block keeps its older
-/// stamp: a prompt that shares less names nobody once that has run out.
+/// When a worker gets a longer prompt within the deadline, the write starts after its last
+/// held block. One store refreshes that block's timestamp. Shallower blocks keep their deadlines.
 #[test]
 fn under_an_accounting_time_a_write_stamps_the_block_it_starts_behind() {
     let bed = accounting_bed(Some(200));
     bed.decide(&request(&prompt(1_000, 4), 7, NOW), Some(1));
-    // Inside the time the worker is named at four blocks, and the longer
-    // prompt's write starts behind them.
     let named = bed.decide(&request(&prompt(1_000, 6), 7, NOW + 150 * MS), Some(1));
     assert_eq!(named.expect("rows").holders, [(1, 0, 4)]);
     assert_eq!(recorded_blocks(&bed), 6);
     let (four, two) = (sibling(1_000, 4, 2), sibling(1_000, 2, 4));
-    // The fourth block was stamped by the second write, the second block
-    // by the first alone.
     assert_eq!(bed.holders(&four, NOW + 300 * MS), [(1, 0, 4)]);
     assert!(bed.holders(&two, NOW + 300 * MS).is_empty());
     assert_eq!(bed.holders(&two, NOW + 200 * MS), [(1, 0, 2)]);
 }
 
-/// A write its thread keeps behind a held lock speaks to that thread by
-/// the stamp of its own pick, and is written with it: a placement that
-/// waited is never read as newer than its pick.
+/// A write deferred by the record lock keeps the pick's timestamp both for the thread's own
+/// reads and when the write reaches the record.
 #[test]
 fn under_an_accounting_time_a_kept_write_speaks_by_its_picks_instant() {
     let bed = accounting_bed(Some(200));
@@ -148,7 +120,6 @@ fn under_an_accounting_time_a_kept_write_speaks_by_its_picks_instant() {
     bed.affinity.while_held(|| {
         bed.decide(&request(&asked, 7, NOW), Some(2));
         assert_eq!(recorded_blocks(&bed), 4, "the write is kept, not made");
-        // The thread reads what it wrote, inside the time and not behind.
         assert_eq!(bed.holders(&asked, NOW + 100 * MS), [(2, 0, 4)]);
         assert!(bed.holders(&asked, NOW + 201 * MS).is_empty());
     });
@@ -160,16 +131,11 @@ fn under_an_accounting_time_a_kept_write_speaks_by_its_picks_instant() {
     assert_eq!(bed.affinity.left_out(), 0);
 }
 
-/// A write its thread kept moves no later stamp back. A prompt is picked
-/// for one worker while the record's lock is held, so its write is kept.
-/// A hundred milliseconds on the prompt is picked for another worker:
-/// that write stands with its own stamp, and the kept one is written on
-/// behind it with the stamp of its own pick. Both workers are then named
-/// by the later stamp, to its last millisecond.
+/// For the same prompt, the newer pick writes first. Its timestamp applies to both workers
+/// even after the thread flushes the older write.
 #[test]
 fn under_an_accounting_time_a_kept_write_moves_no_later_stamp_back() {
     let bed = accounting_bed(Some(200));
-    // A first pick makes the model's record, which a reader then holds.
     bed.decide(&request(&prompt(7_000, 4), 7, NOW), Some(0));
     let asked = prompt(1_000, 4);
     bed.affinity.while_held(|| {
@@ -191,10 +157,7 @@ fn under_an_accounting_time_a_kept_write_moves_no_later_stamp_back() {
     assert_eq!(bed.affinity.left_out(), 0);
 }
 
-/// A request hashed by its text reads no time. Under a tree index its
-/// naming is named nobody by the record and its pick writes nothing,
-/// under a time as with none: the record names a reader under a time for
-/// a request hashed by token blocks alone.
+/// Text hashes use no accounting time. In tree mode these picks neither read nor write the record.
 #[test]
 fn under_an_accounting_time_a_request_hashed_by_its_text_is_named_nobody() {
     let said = text(1_000, 4);
@@ -209,14 +172,8 @@ fn under_an_accounting_time_a_request_hashed_by_its_text_is_named_nobody() {
     }
 }
 
-/// A pair's side reads under its own profile's accounting time, over the
-/// column its host fills. The index holds a block of another prompt for
-/// the first two prefills, so it speaks for them. With no time a pick of
-/// the second prefill writes nothing, and the side's column holds nobody.
-/// Under a time the pick is written with its instant: the column holds
-/// that worker while the send is inside the time, and behind the time the
-/// index's answer stands. The classic policy books each side's dispatch
-/// under its accounting too.
+/// The host-filled column uses the side's own accounting time. This indexed prefill records a
+/// send only with a positive time. Classic also accounts for each side's dispatch.
 #[test]
 fn under_an_accounting_time_a_pairs_side_reads_what_it_sent_inside_the_time() {
     use crate::document::spec::{Bounds, ScoreSpec};
@@ -264,11 +221,8 @@ fn under_an_accounting_time_a_pairs_side_reads_what_it_sent_inside_the_time() {
     }
 }
 
-/// Under an accounting time the prefix stage says that it weighs every
-/// holder: a placement the engines have not reported may be deeper than
-/// every holder a sample's cap names. The stage answers row by row as it
-/// did, so the profile keeps its sample, and a decision is named each
-/// holder, the record's beside the index's.
+/// An unreported placement may be deeper than any sampled holder. Row-by-row scoring keeps
+/// the profile's sample while exposing all holders from both sources.
 #[test]
 fn under_an_accounting_time_the_profile_keeps_its_sample_and_is_named_every_holder() {
     let timed = accounted(Some(200));
@@ -286,8 +240,7 @@ fn under_an_accounting_time_the_profile_keeps_its_sample_and_is_named_every_hold
     };
     let table = standing.as_deref().expect("the list's table");
     assert_eq!(table.reader, Reader(200));
-    // A hash index reads no time: the classic policy books no dispatch on
-    // that road. The index decides alone there, as with no time.
+    // Hash mode ignores the time. Here the index decides alone. Classic skips dispatch accounting.
     let (affinity, _, index) = hosted(true);
     store(
         &index.expect("the index"),
@@ -305,8 +258,6 @@ fn under_an_accounting_time_the_profile_keeps_its_sample_and_is_named_every_hold
     assert_eq!(table.reader, Reader::EVENTS);
 }
 
-/// A model whose index of cache events holds no block reads no time: no
-/// table of it reads under one, whatever its document writes.
 #[test]
 fn a_model_whose_index_holds_no_block_reads_no_accounting_time() {
     let (affinity, _, _) = hosted(true);

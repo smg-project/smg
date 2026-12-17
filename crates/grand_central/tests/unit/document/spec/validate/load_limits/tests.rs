@@ -1,5 +1,4 @@
-//! The cases of what the validator builds of the admissions that are on,
-//! and of what it notes as not in this build.
+//! `Admitted::holds()` reports whether any admission keeps bookings. Only `enforce` holds requests.
 
 use serde_json::{json, Value};
 
@@ -12,8 +11,7 @@ use crate::{
     stages::registry::StageRegistry,
 };
 
-/// `document` under the generation 1, whose first binding names the
-/// admission `batch`: on, under `count-only`, with `load_limits`.
+/// The scheduler defaults to `count-only`.
 fn admitting(mut document: PolicySpec, load_limits: Value) -> PolicySpec {
     let written = json!({
         "load_limits": load_limits,
@@ -29,7 +27,6 @@ fn admitting(mut document: PolicySpec, load_limits: Value) -> PolicySpec {
     document
 }
 
-/// `document` with the scheduler of each of its admissions under `enforce`.
 fn enforcing(mut document: PolicySpec) -> PolicySpec {
     for admission in document.admissions.values_mut() {
         let scheduler = admission.scheduler.as_mut().expect("a scheduler");
@@ -42,18 +39,16 @@ fn single() -> PolicySpec {
     PolicySpec::preset("round_robin").expect("a built-in preset")
 }
 
-/// A load limit that counts sends, each worker holding four.
+/// The limit applies per worker.
 fn sends() -> Value {
     json!({ "single": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }] })
 }
 
-/// What a host that holds a binding's labels is answered for `document`.
 fn validated(document: &PolicySpec) -> Result<AppliedSpec, SpecError> {
     let catalog = StageRegistry::builtin().holding_labels();
     AppliedSpec::validate_in(document, &catalog, &[])
 }
 
-/// The path of what this build lacks under `document`, and its name.
 fn lacks(document: &PolicySpec) -> (String, &'static str) {
     match validated(document) {
         Err(SpecError::NotInBuild { path, what }) => (path, what),
@@ -62,11 +57,7 @@ fn lacks(document: &PolicySpec) -> (String, &'static str) {
     }
 }
 
-/// An admission that is on under `count-only` validates, and the engine
-/// keeps its load limits. The document then asks its host what the load
-/// limits read: the load reports, since a report ends the sends a load
-/// limit counts, and each request's size where a load limit prices the
-/// sends by their tokens.
+/// A worker's report can clear sends to it. Counting sent tokens also requires the prompt size.
 #[test]
 fn a_count_only_admission_validates_and_asks_its_host_what_its_load_limits_read() {
     let mut plain = single();
@@ -85,9 +76,7 @@ fn a_count_only_admission_validates_and_asks_its_host_what_its_load_limits_read(
     assert!(sized.needs().loads && sized.needs().prompt_size);
 }
 
-/// An admission that no binding names is off, and builds nothing: the
-/// engine keeps no load limit and the document asks nothing more of its
-/// host. Under `enforce` too it validates under any host.
+/// Unbound admissions still undergo shape checks but require no host support for `enforce`.
 #[test]
 fn an_admission_that_no_binding_names_is_off_and_builds_nothing() {
     let mut unnamed = admitting(single(), sends());
@@ -102,10 +91,6 @@ fn an_admission_that_no_binding_names_is_off_and_builds_nothing() {
     }
 }
 
-/// An admission in `enforce` is built under a host that holds requests:
-/// the engine keeps the words of its hold, and says that it holds. A
-/// `share` under 1 is built with it: the step that holds requests reads
-/// one. Under `count-only` the engine holds nothing.
 #[test]
 fn an_admission_in_enforce_is_built_under_a_host_that_holds_requests() {
     let on = admitting(single(), sends());
@@ -122,12 +107,7 @@ fn an_admission_in_enforce_is_built_under_a_host_that_holds_requests() {
     assert!(admitted.is_some_and(|admitted| admitted.holds()));
 }
 
-/// An admission on a binding of the plan `epd` is taken under `count-only`.
-/// Its load limits read the workers of the prefill and decode roles,
-/// as a pair's do, and the engine keeps them. One that holds requests is
-/// taken under a host that holds requests, and the engine keeps the words
-/// of its hold. A host that holds none is refused `enforce` by the
-/// scheduler's `mode`, as under any plan.
+/// These `epd` limits apply to the prefill and decode workers just as in `pd-pair`.
 #[test]
 fn an_epd_bindings_admission_holds_requests_under_a_host_that_holds_them() {
     let presets = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin");
@@ -148,8 +128,7 @@ fn an_epd_bindings_admission_holds_requests_under_a_host_that_holds_them() {
     let admitted = held.engine().admitted().expect("an admission is on");
     assert!(admitted.has_load_limits() && admitted.holds());
 
-    // A host that holds no request is refused `enforce` by the
-    // scheduler's `mode`, as under any plan.
+    // On every plan, a bound `enforce` scheduler requires a host that can hold requests.
     let Err(refused) = validated(&enforce) else {
         panic!("a host that holds no request takes `enforce`");
     };
@@ -159,10 +138,6 @@ fn an_epd_bindings_admission_holds_requests_under_a_host_that_holds_them() {
     assert_eq!(path, "admissions.batch.scheduler.mode");
 }
 
-/// A load limit of the `encode` side is taken on a binding of the plan `epd`
-/// where its sum reads what the encoders report: such a load limit only gates.
-/// The document then asks its host for the load reports. A `sent.` metric in
-/// such a load limit is noted at `metrics`, with what this build does not run.
 #[test]
 fn a_load_limit_of_the_encode_side_is_taken_where_it_reads_reports() {
     let presets = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin");
@@ -178,15 +153,10 @@ fn a_load_limit_of_the_encode_side_is_taken_where_it_reads_reports() {
     assert!(taken.needs().loads, "a load limit reads the reports");
 }
 
-/// A load limit that names a signal, among its metrics or as its limit, is
-/// built. No stage of the document reads a signal, so it asks its host no
-/// cells beside a decision's rows: a load limit's values come with the load
-/// reports, which the document asks already. So does a document whose load
-/// limit names signals alone: the shape check holds every admission with
-/// load limits to one load limit that counts the engine's own sends, and
-/// that load limit asks the reports.
+/// Reports supply the limits' signals. No stage here reads signals, so no extra cells are needed.
 #[test]
 fn a_load_limit_that_names_a_signal_is_built() {
+    // Even with a signal-only limit, the scheduler needs a limit with a `sent.` metric.
     let declare = |mut document: PolicySpec| {
         let held = SignalSpec {
             unit: "tokens".into(),
@@ -211,12 +181,6 @@ fn a_load_limit_that_names_a_signal_is_built() {
     }
 }
 
-/// What this build does not run of an admission that is on is refused by
-/// its path, as a thing that is not in this build: a load limit of the `encode`
-/// role that names a `sent.` metric, and two bindings whose profiles
-/// keep two counts of sends on one side. A `share` under 1 beside
-/// `count-only` is taken, and a binding that lists labels keeps its
-/// admission.
 #[test]
 fn what_this_build_does_not_run_of_an_admission_is_noted_by_its_path() {
     let on = admitting(single(), sends());
@@ -226,8 +190,7 @@ fn what_this_build_does_not_run_of_an_admission_is_noted_by_its_path() {
         "prefill": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
         "encode": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
     });
-    // A load limit of the `encode` side only gates: no count takes an encoder's
-    // send, so a `sent.` metric is refused at `metrics`.
+    // Encode limits only gate on reports. Load limits have no count of encoder sends.
     let three_sided = admitting(presets.expect("presets"), sides);
     assert_eq!(
         lacks(&three_sided),
@@ -237,11 +200,8 @@ fn what_this_build_does_not_run_of_an_admission_is_noted_by_its_path() {
         )
     );
 
-    // A share under 1 is a part of the room between a host's own sends
-    // and what the reports state. The one judge of both modes reads it,
-    // so the document is taken under `count-only`: its admission keeps a
-    // booking, and the engine says so where the document is applied. At
-    // the whole share it keeps none.
+    // Both modes count local sends in full against the host's share of the capacity left
+    // after reported load. Applying a fixed share below 1 requires a booking even in `count-only`.
     let mut shared = on.clone();
     for admission in shared.admissions.values_mut() {
         admission.share = 0.5;
@@ -254,17 +214,16 @@ fn what_this_build_does_not_run_of_an_admission_is_noted_by_its_path() {
     assert!(books(&shared), "count-only at a share under 1");
     assert!(!books(&on), "count-only at the whole share");
 
-    // A binding that lists labels keeps its admission: the load limits
-    // count the workers that the labels keep.
+    // Load limits count only workers matching the binding's labels.
     let mut labelled = on;
     labelled.view.labels = vec!["tier=gold".to_owned()];
     labelled.bindings[0].labels = vec!["tier=gold".to_owned()];
     let built = validated(&labelled).expect("in this build");
     assert!(built.engine().admitted().is_some());
 
-    // A second binding of the admission, for another model, whose profile
-    // ends a send at another time: the load limit reads the first one's count.
-    // A profile states that time where a stage of it reads the count.
+    // Bindings of one scheduled admission share the first binding's send count per side.
+    // Even across models, `sent_ttl_ms` and `sent_report_delay_ms` must match on shared sides.
+    // A profile can set either only if one of its stages reads the count.
     let presets = PolicySpec::preset("least_load").expect("a built-in preset");
     let mut two = admitting(presets, sends());
     let mut slow = two.profiles["least_load"].clone();
@@ -276,16 +235,12 @@ fn what_this_build_does_not_run_of_an_admission_is_noted_by_its_path() {
     two.bindings.insert(0, second);
     let at = "bindings[1].admission".to_owned();
     assert_eq!(lacks(&two), (at, SECOND_TALLY));
-    // The same two under one time keep one count.
     for profile in two.profiles.values_mut() {
         profile.sent_ttl_ms = Some(9_000);
     }
     assert!(validated(&two).is_ok());
 }
 
-/// `document` under the generation 1, whose first binding names the
-/// admission `batch`: on, with no load limit, under `limits` and the share
-/// `share`.
 fn limiting(mut document: PolicySpec, limits: Value, share: f64) -> PolicySpec {
     let written = json!({ "rate_limits": limits, "share": share });
     let admission: Admission = serde_json::from_value(written).expect("a well-formed admission");
@@ -295,15 +250,7 @@ fn limiting(mut document: PolicySpec, limits: Value, share: f64) -> PolicySpec {
     document
 }
 
-/// An admission that states rate limits and no load limit is turned on with
-/// its rate limits alone. The engine keeps them and no load limit, so the
-/// document asks its host no report and no band, and the engine leases no
-/// send for a load limit. The admission's `share` scales each budget: what
-/// a load limit lacks under a share is noted of no admission without a load
-/// limit. Beside a sessions rule that keeps its picks from the profile the
-/// admissions keep no count of their own: a limit counts no send. A limit
-/// of tokens asks each request's size, and a limit by tenant each request's
-/// tenant.
+/// Rate limits alone need no reports or priority. The share scales each budget here.
 #[test]
 fn an_admission_with_no_load_limit_is_turned_on_with_its_rate_limits_alone() {
     let requests = json!([{ "by": "admission", "requests_per_minute": 8 }]);
@@ -350,10 +297,7 @@ fn an_admission_with_no_load_limit_is_turned_on_with_its_rate_limits_alone() {
         "a limit by tenant reads each request's tenant"
     );
 
-    // A load limit that counts sends asks a count of the admissions' own, for
-    // the picks a sessions rule keeps from the profile. A rate limit counts no
-    // send: an admission with no load limit keeps no such count, under such a
-    // rule too.
+    // Rate limits count no sends, so even `untold` picks need no separate send count here.
     let requests = json!([{ "by": "admission", "requests_per_minute": 8 }]);
     let mut kept = limiting(single(), requests, 1.0);
     let rule = json!({ "sticky_header": "x-session-id", "rule_placed": "untold" });
@@ -371,15 +315,10 @@ fn an_admission_with_no_load_limit_is_turned_on_with_its_rate_limits_alone() {
     );
 }
 
-/// A limit that states its seconds of burst is built with buckets of that
-/// part of each budget, under the admission's `share` too. One that states
-/// sixty, or none, is built with buckets of the whole budget. A budget for
-/// one kind of token takes the same seconds: the word is laid behind the
-/// kinds, whose budgets start with whole buckets.
+/// Apply `burst_s` after adding token kinds, whose buckets start at the full 60-second default.
 #[test]
 fn a_limit_is_built_with_its_documents_seconds_of_burst() {
-    // Six hundred a minute at a share of a half: three hundred, five of
-    // them a second. A request of the kind's rows is one token.
+    // At half share, each second of burst covers five requests or five one-token charges here.
     let rows = [
         (json!({ "requests_per_minute": 600, "burst_s": 2 }), 0, 10),
         (json!({ "requests_per_minute": 600, "burst_s": 60 }), 0, 300),
@@ -403,10 +342,7 @@ fn a_limit_is_built_with_its_documents_seconds_of_burst() {
     }
 }
 
-/// An admission of load limits and rate limits is turned on with both: the
-/// engine keeps its load limits as before, and its rate limits beside them.
-/// A rate limit under the plan `epd` is taken as a load limit is: an encode
-/// request is charged at its first decision, as its pair is.
+/// Under `epd`, an encode request's rate charge is due at its first decision, as for a pair.
 #[test]
 fn an_admission_of_load_limits_and_rate_limits_is_turned_on_with_both() {
     let mut both = admitting(single(), sends());
@@ -434,13 +370,11 @@ fn an_admission_of_load_limits_and_rate_limits_is_turned_on_with_both() {
     assert!(admitted.is_some_and(|admitted| admitted.has_limits() && !admitted.has_load_limits()));
 }
 
-/// A sessions rule that keeps its picks from the profile tells no count of
-/// sends of them. A load limit that counts sends reads the admissions' own
-/// count of them beside its side's: one count a pool, whatever the bindings
-/// say of such a rule. So a spec that drops the rule keeps the count, and a
-/// pick an earlier spec kept has a count to land in at its send.
+/// A pick hidden from the profile by an `untold` rule may be sent after the spec drops that rule.
 #[test]
 fn a_load_limit_that_counts_sends_builds_the_admissions_own_count_of_them() {
+    // Add the `untold` count to the side's count. Keep one per pool, TTL and report delay
+    // even without the rule. It counts whole prompts because no stage supplied a cache estimate.
     let keeps = |mut document: PolicySpec, binding: usize| {
         let rule = json!({ "sticky_header": "x-session-id", "rule_placed": "untold" });
         document.view.headers = vec!["x-session-id".to_owned()];
@@ -469,7 +403,6 @@ fn a_load_limit_that_counts_sends_builds_the_admissions_own_count_of_them() {
         1,
         "no rule keeps a pick, and the count stands"
     );
-    // A pair's two pools keep a count each.
     let presets = PolicySpec::pair_presets("round_robin", "round_robin");
     let sides = json!({
         "prefill": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }],
@@ -479,17 +412,13 @@ fn a_load_limit_that_counts_sends_builds_the_admissions_own_count_of_them() {
     assert_eq!(own_counts(&keeps(pair, 0)), 2, "one count a pool");
 }
 
-/// A load limit that names the tokens left to prefill has the engine keep a
-/// count of its side's sends under a floor: the mean prefill of the
-/// profile that the side's first binding names, and that parameter's
-/// default where the profile writes none. The load limits size a request and a
-/// send by it. The document asks its host for the load reports and for
-/// each request's size, as a load limit that prices its sends by their tokens
-/// does, and its sends are told with what their workers hold. A load limit of
-/// `sent.tokens` sizes nothing.
+/// The admission's first binding sets the `single` or `prefill` floor via that side's profile.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_load_limit_of_the_tokens_left_to_prefill_is_built_with_its_sides_floor() {
+    // For `sent.uncached_tokens`, estimate the remainder for requests and subtract the
+    // worker's cached tokens for sends. Apply the `mean_prefill_tokens` floor (default 1,024)
+    // to both, then cap at the prompt size.
     let left = || json!({ "single": [{ "limit": 4000, "metrics": [{ "name": "sent.uncached_tokens" }] }] });
     let load_limits_of = |applied: &AppliedSpec| {
         let admitted = applied.engine().admitted();
@@ -533,13 +462,7 @@ fn a_load_limit_of_the_tokens_left_to_prefill_is_built_with_its_sides_floor() {
     assert!(!whole.engine().credits_a_remainder());
 }
 
-/// A pair's load limits take the name on either side. On the prefills the
-/// engine keeps the side's count under the floor of the profile that the
-/// first binding names for that side, and the load limits size a request
-/// and a prefill's send by it. A decode worker prefills nothing: on the
-/// decodes the name reads the side's whole tokens, one count with
-/// `sent.tokens`, so load limits that name it there alone size nothing and
-/// credit no remainder.
+/// On decode, `sent.uncached_tokens` shares the `sent.tokens` count because decode does no prefill.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_pairs_load_limit_of_the_tokens_left_to_prefill_is_built_by_its_side() {

@@ -1,0 +1,16 @@
+# A budget of 5 requests a minute for the whole admission, enforced. The
+# bucket starts full: 5 requests, then one more every 12 seconds.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    pick: round-robin
+admissions:
+  rpm:
+    rate_limits:
+      - by: admission
+        requests_per_minute: 5
+        mode: enforce
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: rpm

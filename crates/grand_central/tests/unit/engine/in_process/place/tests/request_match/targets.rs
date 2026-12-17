@@ -1,7 +1,6 @@
-//! A request reads the view's target source under the binding it finds
-//! by its model or its own facts. The number holds it under the plain
-//! ring. Beside a match by estimated uncached tokens the whole prompt
-//! finds the binding that says whether the number holds.
+//! The model or request facts select the binding that determines whether a target number
+//! applies. For uncached-token matches this lookup uses the whole prompt. A number binds
+//! only on the plain ring. Round-robin still uses the estimate even with the target header.
 
 use super::{sessions::Host, *};
 use crate::engine::{decision::TARGET_WORKER, in_process::task::tests::url};
@@ -9,8 +8,6 @@ use crate::engine::{decision::TARGET_WORKER, in_process::task::tests::url};
 /// The header [`NUMBERED`] names as its target source.
 pub(super) const TARGET: &str = "x-smg-target-worker";
 
-/// A routing key that reads `x-talk`, with [`TARGET`] as its target
-/// source.
 pub(super) const NUMBERED: &str = concat!(
     r#","routing_key":{"sources":[{"header":"x-talk"},"#,
     r#"{"header":"x-smg-target-worker","target":true}]}"#
@@ -19,8 +16,6 @@ pub(super) const NUMBERED: &str = concat!(
 /// A prompt the document's first binding takes.
 const LONG: &[u32] = &[7; 8];
 
-/// Why a long prompt that names `number` is not placed by `engine` over a
-/// list of four workers: `None` where it is placed.
 fn unplaced(engine: &'static InProcess, number: &str) -> Option<Unplaced> {
     let members = PublishedList::new(pool(4));
     let headers = [(TARGET, number)];
@@ -35,10 +30,7 @@ fn unplaced(engine: &'static InProcess, number: &str) -> Option<Unplaced> {
     engine.place(&request).err()
 }
 
-/// Both bindings use the plain ring. A prompt of either size goes to
-/// the worker its number names. Without the number its key has one
-/// owner. The decision records the binding that took the request.
-/// A number past the list sheds it under the target's name.
+/// On the plain ring a number overrides the key's owner. An out-of-range number causes a shed.
 #[test]
 fn a_number_is_read_under_either_binding_that_takes_the_request() {
     let (engine, _) = matching(r#""prompt_tokens":{"min":8}"#, ["ring"; 2]);
@@ -68,8 +60,6 @@ fn a_number_is_read_under_either_binding_that_takes_the_request() {
     assert!(missed, "{past:?}");
 }
 
-/// The first binding matches `matcher` and the second takes the rest.
-/// Both read the view's target source under their own profiles.
 fn matching(matcher: &str, [first, rest]: [&str; 2]) -> (&'static InProcess, Arc<ChainIndex>) {
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,"explain":{{"sample":1}},
@@ -93,10 +83,7 @@ fn matching(matcher: &str, [first, rest]: [&str; 2]) -> (&'static InProcess, Arc
     (hosted(engine), index)
 }
 
-/// Two models read one target header. The ring's requests go to the
-/// workers they name, and each placement names its request's routing key.
-/// The other model takes turns with the same headers: one pick decides
-/// its place, so no request is made and its placement names no key.
+/// Here round-robin picks without building a request, so the placement carries no key.
 #[test]
 fn the_models_binding_decides_whether_the_number_holds_its_request() {
     let (engine, _) = matching(r#""model":"ring-model""#, ["ring", "round_robin"]);
@@ -120,7 +107,6 @@ fn the_models_binding_decides_whether_the_number_holds_its_request() {
     assert!(overriding::rotates(&turns), "{turns:?}");
 }
 
-/// A request of `tokens` over `members` that carries `headers`.
 fn asked<'a>(
     members: &'a PublishedList,
     tokens: &'a [u32],
@@ -147,12 +133,7 @@ fn stated(engine: &'static InProcess, request: &PlaceRequest<'_>) -> (u32, u32) 
     (ahead, made.make(spec).facts.uncached_tokens())
 }
 
-/// Under the plain ring a request that names its worker takes no
-/// estimate. A worker holds the first 800 of a prompt's 1,600 tokens.
-/// Without a number the 800 uncached tokens decide the binding. With a
-/// number each statement of the call gives the whole prompt, and the
-/// decision records the binding it finds. A lower bound on the first
-/// binding takes the whole prompt. An upper bound takes the estimate.
+/// The bounds separate the 1,600 tokens counted with a target from the 800 estimated without one.
 #[test]
 fn a_numbered_request_is_matched_by_its_whole_prompt_beside_an_estimate() {
     let long: Vec<u32> = (0..1_600).collect();
@@ -162,8 +143,6 @@ fn a_numbered_request_is_matched_by_its_whole_prompt_beside_an_estimate() {
         let list = pool(4);
         let members = PublishedList::new(Arc::clone(&list));
         prompt_entry::stores(engine, &index, list[3].as_ref(), &long[..800]);
-        // The worker that takes a request, and the binding its kept record
-        // names.
         let sent = |id: &str, headers: &dyn HeaderRead| {
             let request = asked(&members, &long, id, headers);
             let placement = engine.place(&request).expect("a placement");
@@ -189,9 +168,6 @@ fn a_numbered_request_is_matched_by_its_whole_prompt_beside_an_estimate() {
     }
 }
 
-/// Under the rotation a request with the target header takes its
-/// estimate. With or without the header the 800 uncached tokens give
-/// the request to the second binding.
 #[test]
 fn a_request_under_the_rotation_takes_its_estimate_with_the_target_header() {
     let (engine, index) = matching(r#""uncached_tokens":{"min":1200}"#, ["round_robin"; 2]);

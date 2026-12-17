@@ -1,19 +1,11 @@
-//! The cost of one decision under the `prefix_hash` preset for a request
-//! keyed by its prompt's prefix, at 8, 64 and 512 candidates: its key's
-//! owner takes it (`owner`), and its key's owner is past the bounded-load
-//! rule, so the fewest requests in flight take it (`passed_over`). The two
-//! `levels_` paths are the same two under the boundaries 64 and 256 tokens:
-//! the prompt is keyed at 256, its deepest, and a passed owner hands it to
-//! the owner at 64 before the fewest requests take it. `owner_after_join`
-//! is `owner` over a ring that learned its lowest healthy row last, as
-//! after a worker joins. Ids:
-//! `engine/prefix_hash/<path>/<n>`. The fleet is the one the
-//! `decision` bench decides over, whose `engine/decide/prefix_hash/<n>`
-//! ids time the preset for a request with nothing to hash. The request
-//! carries the 64 block hashes of a prompt of 1,024 tokens, and the decision
-//! runs with a fresh seed per iteration. The pull-request gate builds its
-//! base side with this file: a build that refuses the boundaries times
-//! neither `levels_` path.
+//! `engine/prefix_hash/<path>/<n>` times a decision keyed by the prompt prefix.
+//! Compare `engine/decide/prefix_hash/<n>` on the same fleet with nothing to hash.
+//!
+//! - `owner` keeps the key. In `passed_over` the owner exceeds the load bound,
+//!   so the candidate with the fewest requests in flight wins.
+//! - In `levels_owner` the 256-token owner keeps the key. In `levels_passed_over` it
+//!   exceeds the bound, so the 64-token owner takes the key before the least-requests fallback.
+//! - `owner_after_join` measures `owner` after the lowest healthy row joins last.
 #![expect(
     clippy::expect_used,
     reason = "a bench's setup has no caller to answer; a preset that fails to validate is a bug the unit tests catch"
@@ -34,13 +26,10 @@ use smg_grand_central::{
 
 const SIZES: [usize; 3] = [8, 64, 512];
 
-/// The blocks of sixteen tokens a prompt cut at the shallower boundary, 64
-/// tokens, carries.
+/// The 64-token boundary in blocks of 16 tokens.
 const SHALLOW_BLOCKS: usize = 4;
 
-/// The block hashes of a prompt of 1,024 tokens in blocks of sixteen. The
-/// key folds the first sixteen, through the last whole block at or under
-/// 256 tokens.
+/// The 1,024-token prompt has 64 hashes. The 256-token key folds the first 16 whole blocks.
 fn prompt() -> Vec<u64> {
     (1..=64u64)
         .map(|block| block.wrapping_mul(0x9e37_79b9_7f4a_7c15))
@@ -64,7 +53,6 @@ fn pool_of(view: &[Candidate]) -> PoolFacts<'static> {
     pool
 }
 
-/// The row the prompt is placed on over `view`.
 fn placed(engine: &Engine, view: &[Candidate], hashes: &[u64]) -> usize {
     let decision = engine.decide(
         &facts(hashes, 1),
@@ -77,9 +65,7 @@ fn placed(engine: &Engine, view: &[Candidate], hashes: &[u64]) -> usize {
     pick.targets.first().expect("a target").position as usize
 }
 
-/// The row that owns the prompt's key: the one the prompt is placed on over
-/// an idle copy of `view`. The view's own loads leave that row under its
-/// bound, so it takes the prompt over the view as it stands too.
+/// Idle placement identifies the owner. The fleet's initial loads must keep it within its bound.
 fn owner_of(engine: &Engine, view: &[Candidate], hashes: &[u64]) -> usize {
     let mut idle = view.to_vec();
     for row in &mut idle {
@@ -94,8 +80,7 @@ fn owner_of(engine: &Engine, view: &[Candidate], hashes: &[u64]) -> usize {
     owner
 }
 
-/// The preset under the boundaries 64 and 256 tokens; none where the build
-/// refuses them, as the gate's base side does before the boundary levels.
+/// The gate also builds on base. Skip both `levels_` cases if the build rejects the boundaries.
 fn levelled() -> Option<Engine> {
     let mut spec = PolicySpec::preset("prefix_hash").expect("a preset of this build");
     spec.view.boundaries = vec![64, 256];
@@ -132,11 +117,7 @@ fn paths(c: &mut Criterion) {
     let mut group = c.benchmark_group("engine/prefix_hash");
     let hashes = prompt();
     for &n in &SIZES {
-        // An engine a size and a form: the ring learns its members from
-        // the view. The owner keeps its key over the fleet's loads; then the
-        // same owner holds a thousand requests and is passed over. Under the
-        // boundaries the passed key lands on the shallower boundary's owner,
-        // the row the prompt cut at that boundary is placed on.
+        // Use a fresh engine per size and configuration because the ring learns from the view.
         for (engine, kept, passed, levels) in [
             (
                 Some(engine_of("prefix_hash")),
@@ -166,8 +147,6 @@ fn paths(c: &mut Criterion) {
             }
             decide_over(&mut group, passed, &engine, &view, &hashes);
         }
-        // A ring that learned its lowest row last: the engine first decides
-        // over the fleet without that row.
         let engine = engine_of("prefix_hash");
         let mut view = Vec::with_capacity(n);
         build_view(&fleet(n), &mut view);

@@ -684,16 +684,47 @@ fn write_image_wire_in_bands(
     band: &mut [u8],
     tasks: usize,
 ) -> Result<(), TransformError> {
-    if splits_short_rows(params.patch) {
+    if writer.uses_bf16_affine_twin(params.patch, params.temporal, band.len()) {
+        write_image_wire_in_bands_twin14(rgb, geometry, params, writer, band, tasks)
+    } else if splits_short_rows(params.patch) {
         write_image_wire_in_bands_short_rows(rgb, geometry, params, writer, band, tasks)
     } else {
-        write_image_wire_in_bands_of::<false>(rgb, geometry, params, writer, band, tasks)
+        write_image_wire_in_bands_of::<false, _>(rgb, geometry, params, writer, band, tasks)
     }
+}
+
+/// Out-of-line patch-14 temporal-2 bfloat16 band writer fusing both temporal
+/// copies in one vector pass, leaving other patch sizes and dtypes on the
+/// unchanged base paths.
+#[inline(never)]
+fn write_image_wire_in_bands_twin14(
+    rgb: &[u8],
+    geometry: Geometry,
+    params: Params,
+    writer: &WireWriter,
+    band: &mut [u8],
+    tasks: usize,
+) -> Result<(), TransformError> {
+    write_image_wire_in_bands_of::<true, _>(
+        rgb,
+        geometry,
+        Params {
+            patch: 14,
+            temporal: 2,
+            ..params
+        },
+        &TwinBf16(writer),
+        band,
+        tasks,
+    )
 }
 
 /// [`write_image_wire_in_bands_of`] with the short split, never inlined:
 /// [`write_image_wire_in_bands`] keeps only a call to it beside the band
-/// writer that every other patch side runs.
+/// writer that every other patch side runs. Dispatches 16-bit table-only
+/// writers (`float16`, or `bfloat16` without a vector formula) once per image
+/// into [`write_image_wire_in_bands_short_half_table`] so the table strip loop
+/// does not share register pressure with the inlined vector `bfloat16` writer.
 #[inline(never)]
 fn write_image_wire_in_bands_short_rows(
     rgb: &[u8],
@@ -703,7 +734,126 @@ fn write_image_wire_in_bands_short_rows(
     band: &mut [u8],
     tasks: usize,
 ) -> Result<(), TransformError> {
-    write_image_wire_in_bands_of::<true>(rgb, geometry, params, writer, band, tasks)
+    if let Some(tables) = half_table_only(writer) {
+        return write_image_wire_in_bands_short_half_table(
+            rgb, geometry, params, tables, band, tasks,
+        );
+    }
+    write_image_wire_in_bands_of::<true, _>(rgb, geometry, params, writer, band, tasks)
+}
+
+#[cfg(test)]
+thread_local! {
+    static TOOK_SHORT_HALF_TABLE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Returns the three 16-bit channel lookup tables when `writer` converts
+/// pixels purely through 16-bit tables (`float16`, or `bfloat16` without a
+/// vector formula).
+fn half_table_only(writer: &WireWriter) -> Option<&[[u16; 256]; 3]> {
+    match writer {
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        WireWriter::Half {
+            tables,
+            formula: None,
+        } => Some(tables),
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        WireWriter::Half { tables } => Some(tables),
+        _ => None,
+    }
+}
+
+/// Strip writer parameterizing [`write_image_wire_in_bands_of`] and
+/// [`write_wire_blocks`] so the band split, scratch reserve, shape error, edge
+/// strips, and temporal copies live in one frame while each writer
+/// monomorphizes its own inner strip loop.
+trait RunWriter: Sync {
+    const TWIN_BF16: bool = false;
+    fn element_size(&self) -> usize;
+    fn write_run(&self, dst: &mut [u8], src: &[u8], channel: usize);
+    /// Reached only when `Self::TWIN_BF16` is true (`write_wire_blocks`); `TwinBf16`, the sole such writer, overrides it.
+    #[inline(always)]
+    fn write_run_twin(&self, first: &mut [u8], copies: &mut [u8], src: &[u8], channel: usize) {
+        self.write_run(first, src, channel);
+        for copy in copies.chunks_exact_mut(first.len()) {
+            copy.copy_from_slice(first);
+        }
+    }
+}
+
+impl RunWriter for WireWriter {
+    #[inline(always)]
+    fn element_size(&self) -> usize {
+        WireWriter::element_size(self)
+    }
+
+    #[inline(always)]
+    fn write_run(&self, dst: &mut [u8], src: &[u8], channel: usize) {
+        WireWriter::write_run(self, dst, src, channel);
+    }
+}
+
+/// Patch-14 temporal-2 `bfloat16` affine twin writer: monomorphizing
+/// [`write_image_wire_in_bands_of`] over this type fuses both temporal copies
+/// without touching [`WireWriter`] or [`HalfTables`].
+struct TwinBf16<'a>(&'a WireWriter);
+
+impl RunWriter for TwinBf16<'_> {
+    const TWIN_BF16: bool = true;
+
+    #[inline(always)]
+    fn element_size(&self) -> usize {
+        2
+    }
+
+    #[inline(always)]
+    fn write_run(&self, dst: &mut [u8], src: &[u8], channel: usize) {
+        self.0.write_run(dst, src, channel);
+    }
+
+    #[inline(always)]
+    fn write_run_twin(&self, first: &mut [u8], second: &mut [u8], src: &[u8], channel: usize) {
+        self.0.write_run_twin(first, second, src, channel);
+    }
+}
+
+/// 16-bit table-only strip writer (`float16`, or `bfloat16` without a vector
+/// formula): monomorphizing [`write_image_wire_in_bands_of`] over this type
+/// keeps the table strip loop free of `WireWriter`'s inlined vector `bfloat16`
+/// live set.
+struct HalfTables<'a>(&'a [[u16; 256]; 3]);
+
+impl RunWriter for HalfTables<'_> {
+    #[inline(always)]
+    fn element_size(&self) -> usize {
+        2
+    }
+
+    #[inline(always)]
+    fn write_run(&self, dst: &mut [u8], src: &[u8], channel: usize) {
+        debug_assert_eq!(dst.len(), src.len() * self.element_size());
+        let table = &self.0[channel];
+        for (d, &v) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src) {
+            *d = table[usize::from(v)].to_le_bytes();
+        }
+    }
+}
+
+/// Out-of-line short-row (`splits_short_rows`) band writer specialized for
+/// 16-bit table-only wires (`float16` / non-formula `bfloat16`), keeping the
+/// table strip loop's live set out of the vector `bfloat16` writer's closure.
+#[inline(never)]
+fn write_image_wire_in_bands_short_half_table(
+    rgb: &[u8],
+    geometry: Geometry,
+    params: Params,
+    tables: &[[u16; 256]; 3],
+    band: &mut [u8],
+    tasks: usize,
+) -> Result<(), TransformError> {
+    #[cfg(test)]
+    TOOK_SHORT_HALF_TABLE.set(TOOK_SHORT_HALF_TABLE.get() + 1);
+    write_image_wire_in_bands_of::<true, _>(rgb, geometry, params, &HalfTables(tables), band, tasks)
 }
 
 /// [`write_image_wire`] in `tasks` bands of whole merged blocks, one task
@@ -711,11 +861,11 @@ fn write_image_wire_in_bands_short_rows(
 /// the config's patch) is reserved here, fallibly and before any band is
 /// dispatched, so a refused reserve is the crate's refusal rather than an
 /// abort inside a task.
-fn write_image_wire_in_bands_of<const SHORT_ROWS: bool>(
+fn write_image_wire_in_bands_of<const SHORT_ROWS: bool, W: RunWriter>(
     rgb: &[u8],
     geometry: Geometry,
     params: Params,
-    writer: &WireWriter,
+    writer: &W,
     band: &mut [u8],
     tasks: usize,
 ) -> Result<(), TransformError> {
@@ -748,7 +898,7 @@ fn write_image_wire_in_bands_of<const SHORT_ROWS: bool>(
         Ok::<_, TransformError>(planes)
     };
     let write_blocks = |first_block: usize, band: &mut [u8], planes: &mut [u8]| {
-        write_wire_blocks::<SHORT_ROWS>(
+        write_wire_blocks::<SHORT_ROWS, W>(
             rgb,
             geometry.content,
             params,
@@ -780,11 +930,12 @@ fn write_image_wire_in_bands_of<const SHORT_ROWS: bool>(
 /// Whether a whole sub-patch of `patch` pixels a side goes to
 /// [`RgbSplitter::split_rows_short`] (sides eight to fifteen, GLM's fourteen
 /// among them) rather than [`RgbSplitter::split_rows`]. On x86-64 with AVX2
-/// the short form takes each row's one or two eight-pixel steps in place,
-/// where `split_rows` enters the split of one run once a row; on every other
-/// target (AArch64, x86-64 without AVX2) both are a split call a row. The
-/// planes are the same bytes on every target.
-fn splits_short_rows(patch: usize) -> bool {
+/// the short form takes one sixteen-pixel step a row at fourteen whenever 48
+/// bytes remain from the row's start (and one or two eight-pixel steps
+/// otherwise) in place, where `split_rows` enters the split of one run once a
+/// row; on every other target (AArch64, x86-64 without AVX2) both are a split
+/// call a row. The planes are the same bytes on every target.
+pub(super) fn splits_short_rows(patch: usize) -> bool {
     (rgb_runs::SHORT_RUN..rgb_runs::WHOLE_RUN).contains(&patch)
 }
 
@@ -798,11 +949,11 @@ fn splits_short_rows(patch: usize) -> bool {
     clippy::too_many_arguments,
     reason = "one band of an image's wire: the bytes, their size, the layout, the writer, the band and its scratch"
 )]
-fn write_wire_blocks<const SHORT_ROWS: bool>(
+fn write_wire_blocks<const SHORT_ROWS: bool, W: RunWriter>(
     rgb: &[u8],
     (content_h, content_w): (usize, usize),
     params: Params,
-    writer: &WireWriter,
+    writer: &W,
     (block_cols, first_block): (usize, usize),
     band: &mut [u8],
     block_bytes: usize,
@@ -829,13 +980,22 @@ fn write_wire_blocks<const SHORT_ROWS: bool>(
             let (red, rest) = planes.split_at_mut(plane);
             let (green, blue) = rest.split_at_mut(plane);
             if run == patch && rows == patch {
-                // The patch's rows lie a content row apart.
+                // The patch's rows lie a content row apart; leaving the rest of
+                // the frame in view on SHORT_ROWS lets the last row of a 14-pixel
+                // patch take the 16-pixel step except at the bottom-right corner.
                 let first = top * content_w + left;
-                let end = first + (patch - 1) * content_w + patch;
-                let source = &rgb[first * 3..end * 3];
                 if SHORT_ROWS {
-                    splitter.split_rows_short(source, content_w, red, green, blue, patch);
+                    splitter.split_rows_short(
+                        &rgb[first * 3..],
+                        content_w,
+                        red,
+                        green,
+                        blue,
+                        patch,
+                    );
                 } else {
+                    let end = first + (patch - 1) * content_w + patch;
+                    let source = &rgb[first * 3..end * 3];
                     splitter.split_rows(source, content_w, red, green, blue, patch);
                 }
             } else {
@@ -860,9 +1020,13 @@ fn write_wire_blocks<const SHORT_ROWS: bool>(
                 .enumerate()
             {
                 let (first, copies) = words.split_at_mut(plane_bytes);
-                writer.write_run(first, source, channel);
-                for copy in copies.chunks_exact_mut(plane_bytes) {
-                    copy.copy_from_slice(first);
+                if W::TWIN_BF16 {
+                    writer.write_run_twin(first, copies, source, channel);
+                } else {
+                    writer.write_run(first, source, channel);
+                    for copy in copies.chunks_exact_mut(plane_bytes) {
+                        copy.copy_from_slice(first);
+                    }
                 }
             }
         }
@@ -1625,17 +1789,60 @@ mod tests {
         let rgb = prepare(&image, geometry, processor.pixels.filter, true).unwrap();
         let (grid_h, grid_w) = params.patch_grid(geometry);
         let blocks = grid_h / params.merge * (grid_w / params.merge);
-        let expected = processor
+        let two_pass = processor.preprocess(&[&image]).unwrap().encoder_input;
+        for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float16] {
+            let expected = two_pass.clone().into_bytes_as(dtype).unwrap();
+            let writer = WireWriter::new(&processor.pixels.norm, dtype).unwrap();
+            for tasks in [1, 2, 3, 8, blocks + 1] {
+                TOOK_SHORT_HALF_TABLE.set(0);
+                let mut wire = vec![0xA5; expected.len()];
+                write_image_wire_in_bands(&rgb, geometry, params, &writer, &mut wire, tasks)
+                    .unwrap();
+                assert!(wire == expected, "{dtype} {tasks} bands");
+                if dtype == EncoderDtype::Float16 {
+                    assert_eq!(TOOK_SHORT_HALF_TABLE.get(), 1, "f16 {tasks} bands");
+                }
+            }
+        }
+        // Formula-less bfloat16 norm exercises the same short half-table
+        // band split for every `tasks` value (including `tasks > 1`).
+        let no_formula_cfg = PreProcessorConfig::from_json(
+            r#"{"do_rescale":false,"image_mean":[-256.0,-256.0,-256.0],"image_std":[1.0,1.0,1.0]}"#,
+        )
+        .unwrap();
+        let no_formula =
+            Glm53FlashProcessor::from_config_for(&no_formula_cfg, Modality::Image).unwrap();
+        let (nf_params, nf_geometry) = no_formula.image_geometry(173, 149).unwrap();
+        let nf_rgb = prepare(&image, nf_geometry, no_formula.pixels.filter, true).unwrap();
+        let (nf_gh, nf_gw) = nf_params.patch_grid(nf_geometry);
+        let nf_blocks = nf_gh / nf_params.merge * (nf_gw / nf_params.merge);
+        let nf_expected = no_formula
             .preprocess(&[&image])
             .unwrap()
             .encoder_input
             .into_bytes_as(EncoderDtype::BFloat16)
             .unwrap();
-        let writer = WireWriter::new(&processor.pixels.norm, EncoderDtype::BFloat16).unwrap();
-        for tasks in [1, 2, 3, 8, blocks + 1] {
-            let mut wire = vec![0xA5; expected.len()];
-            write_image_wire_in_bands(&rgb, geometry, params, &writer, &mut wire, tasks).unwrap();
-            assert!(wire == expected, "{tasks} bands");
+        let nf_writer = WireWriter::new(&no_formula.pixels.norm, EncoderDtype::BFloat16).unwrap();
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        assert!(matches!(nf_writer, WireWriter::Half { formula: None, .. }));
+        for tasks in [1, 2, 3, 8, nf_blocks + 1] {
+            TOOK_SHORT_HALF_TABLE.set(0);
+            let mut wire = vec![0xA5; nf_expected.len()];
+            write_image_wire_in_bands(
+                &nf_rgb,
+                nf_geometry,
+                nf_params,
+                &nf_writer,
+                &mut wire,
+                tasks,
+            )
+            .unwrap();
+            assert!(wire == nf_expected, "formula-less bf16 {tasks} bands");
+            assert_eq!(
+                TOOK_SHORT_HALF_TABLE.get(),
+                1,
+                "formula-less bf16 {tasks} bands"
+            );
         }
     }
 
@@ -1686,6 +1893,8 @@ mod tests {
     #[test]
     fn an_image_takes_the_split_its_patch_side_chooses() {
         use crate::vision::rgb_runs::split_counts;
+        let kernels = cfg!(all(target_arch = "x86_64", not(target_feature = "avx2")))
+            && RgbSplitter::detect().is_vector();
         for patch in 0..=20 {
             assert_eq!(
                 splits_short_rows(patch),
@@ -1734,31 +1943,51 @@ mod tests {
             let (grid_h, grid_w) = params.patch_grid(geometry);
             assert_eq!(grid_h * grid_w, whole, "{label}: sub-patches");
             let rgb = prepare(&image, geometry, processor.pixels.filter, false).unwrap();
-            let writer = WireWriter::new(&processor.pixels.norm, EncoderDtype::BFloat16).unwrap();
             let len = 2 * canvas_elements(params, geometry).unwrap();
-            let mut one_task = vec![0; len];
-            let before = split_counts();
-            write_image_wire_in_bands(&rgb, geometry, params, &writer, &mut one_task, 1).unwrap();
-            let after = split_counts();
-            assert_eq!(
-                (after.short - before.short, after.whole - before.whole),
-                expected,
-                "{label}: (short, whole) splits of the band writer"
-            );
-            let mut wire = vec![0; len];
-            write_image_wire_in_bands_of::<false>(&rgb, geometry, params, &writer, &mut wire, 1)
-                .unwrap();
-            assert!(wire == one_task, "{label}: the short split's bytes");
-            let blocks = whole / 4;
-            assert_eq!(blocks, 15, "{label}: merged blocks");
-            for tasks in [2, 4, 8] {
-                let band_blocks = blocks.div_ceil(tasks);
-                assert_eq!(blocks.div_ceil(band_blocks), tasks, "{label}: bands");
-                assert_ne!(blocks % band_blocks, 0, "{label}: a short last band");
-                wire.fill(0);
-                write_image_wire_in_bands(&rgb, geometry, params, &writer, &mut wire, tasks)
+            for dtype in [EncoderDtype::BFloat16, EncoderDtype::Float16] {
+                let writer = WireWriter::new(&processor.pixels.norm, dtype).unwrap();
+                let mut one_task = vec![0xA5; len];
+                let before = split_counts();
+                write_image_wire_in_bands(&rgb, geometry, params, &writer, &mut one_task, 1)
                     .unwrap();
-                assert!(wire == one_task, "{label} {tasks} bands");
+                let after = split_counts();
+                assert_eq!(
+                    (after.short - before.short, after.whole - before.whole),
+                    expected,
+                    "{label} {dtype}: (short, whole) splits of the band writer"
+                );
+                if kernels && (8..16).contains(&patch) {
+                    // At patch 14 the 140x84 content leaves only the bottom-right
+                    // sub-patch's final row with fewer than 48 bytes (2 steps);
+                    // slicing at each sub-patch's last pixel would take 120 steps.
+                    let expected_steps = if patch == 14 {
+                        2
+                    } else {
+                        whole * patch * if patch > 8 { 2 } else { 1 }
+                    };
+                    assert_eq!(
+                        after.eight_steps - before.eight_steps,
+                        expected_steps,
+                        "{label} {dtype}: in-place eight-pixel steps of the band writer"
+                    );
+                }
+                let mut wire = vec![0xA5; len];
+                write_image_wire_in_bands_of::<false, _>(
+                    &rgb, geometry, params, &writer, &mut wire, 1,
+                )
+                .unwrap();
+                assert!(wire == one_task, "{label} {dtype}: the short split's bytes");
+                let blocks = whole / 4;
+                assert_eq!(blocks, 15, "{label}: merged blocks");
+                for tasks in [2, 4, 8] {
+                    let band_blocks = blocks.div_ceil(tasks);
+                    assert_eq!(blocks.div_ceil(band_blocks), tasks, "{label}: bands");
+                    assert_ne!(blocks % band_blocks, 0, "{label}: a short last band");
+                    wire.fill(0xA5);
+                    write_image_wire_in_bands(&rgb, geometry, params, &writer, &mut wire, tasks)
+                        .unwrap();
+                    assert!(wire == one_task, "{label} {dtype} {tasks} bands");
+                }
             }
         }
     }
@@ -2511,6 +2740,179 @@ mod tests {
             .is_err());
     }
 
+    /// Pins the out-of-line short-row 16-bit table writer (`float16` and
+    /// formula-less `bfloat16` on patch sides `8..16`) for exact parity against
+    /// two-pass `preprocess` across `preprocess_wire` and direct
+    /// `write_image_wire_in_bands` writes into exact-length dirty (`0xA5`)
+    /// buffers (single and multi-band), partial-edge strips, and temporal
+    /// counts `1..=3`, and verifies `bfloat16` (with formula), `float32`,
+    /// `uint8`, and patch-16 stay off the table-only path.
+    #[test]
+    fn short_rows_half_table_wire_matches_float_path_across_dirty_buffers_and_edges() {
+        for (resize, patch, temporal, w, h) in [
+            (true, 14usize, 2usize, 1u32, 1u32),
+            (true, 14, 2, 1, 45),
+            (true, 14, 2, 45, 1),
+            (true, 14, 2, 29, 27),
+            (false, 14, 1, 56, 56),
+            (false, 14, 2, 28, 28),
+            (false, 14, 3, 56, 56),
+            (false, 14, 2, 560, 560),
+            (false, 16, 2, 64, 64),
+        ] {
+            let cfg = PreProcessorConfig::from_json(&format!(
+                r#"{{"do_resize":{resize},"patch_size":{patch},"merge_size":2,"temporal_patch_size":{temporal},"patch_expand_factor":1,"min_pixels":1,"max_pixels":4194304}}"#
+            ))
+            .unwrap();
+            let proc = Glm53FlashProcessor::from_config_for(&cfg, Modality::Image).unwrap();
+            let img = crate::test_support::lcg_rgb_image(
+                w,
+                h,
+                (patch * 97 + temporal * 13 + w as usize) as u32,
+            );
+            let ref_out = proc.preprocess(&[&img]).unwrap();
+            let (params, geometry) = proc.image_geometry(w, h).unwrap();
+            let rgb = prepare(&img, geometry, proc.pixels.filter, resize).unwrap();
+
+            for dtype in [
+                EncoderDtype::Float16,
+                EncoderDtype::BFloat16,
+                EncoderDtype::Float32,
+                EncoderDtype::Uint8,
+            ] {
+                TOOK_SHORT_HALF_TABLE.set(0);
+                let actual = proc.preprocess_wire(&[&img], dtype);
+                let took = TOOK_SHORT_HALF_TABLE.get();
+                match dtype {
+                    EncoderDtype::Float16 => {
+                        assert_eq!(
+                            took,
+                            usize::from(splits_short_rows(patch)),
+                            "patch={patch} {w}x{h} f16 took={took}"
+                        );
+                    }
+                    EncoderDtype::Float32 | EncoderDtype::Uint8 => {
+                        assert_eq!(
+                            took, 0,
+                            "patch={patch} {w}x{h} {dtype} must not take f16 table"
+                        );
+                    }
+                    EncoderDtype::BFloat16 => {
+                        // Read from the writer's own variant: `half_table_only`
+                        // is the dispatch under test and must not supply its
+                        // own expectation.
+                        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+                        let has_formula = matches!(
+                            WireWriter::new(&proc.pixels.norm, EncoderDtype::BFloat16),
+                            Some(WireWriter::Half {
+                                formula: Some(_),
+                                ..
+                            })
+                        );
+                        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+                        let has_formula = false;
+                        assert_eq!(
+                            took,
+                            usize::from(!has_formula && splits_short_rows(patch)),
+                            "patch={patch} {w}x{h} bf16 has_formula={has_formula} took={took}"
+                        );
+                    }
+                }
+                if dtype == EncoderDtype::Uint8 {
+                    assert!(actual.is_none(), "uint8 has no one-pass wire");
+                    continue;
+                }
+                let wire_bytes = actual
+                    .expect("float dtype writes one-pass wire")
+                    .unwrap()
+                    .encoder_input
+                    .into_bytes_as(dtype)
+                    .unwrap();
+                let ref_bytes = ref_out.encoder_input.clone().into_bytes_as(dtype).unwrap();
+                // `assert!` and not `assert_eq!`: a failure must not print two
+                // multi-megabyte wires.
+                assert!(
+                    wire_bytes == ref_bytes,
+                    "patch={patch} t={temporal} {w}x{h} {dtype}"
+                );
+                // Pass exact-length `0xA5` buffers directly so release builds
+                // cannot mask unwritten edge or trailing strips with zero-fill.
+                let writer = WireWriter::new(&proc.pixels.norm, dtype).unwrap();
+                for tasks in [1usize, 2, 3] {
+                    let mut dirty = vec![0xA5_u8; ref_bytes.len()];
+                    write_image_wire_in_bands(&rgb, geometry, params, &writer, &mut dirty, tasks)
+                        .unwrap();
+                    assert!(
+                        dirty == ref_bytes,
+                        "dirty 0xA5 band write patch={patch} t={temporal} {w}x{h} {dtype} tasks={tasks}"
+                    );
+                }
+            }
+        }
+
+        // A `bfloat16` norm whose table contains exact round-to-nearest-even
+        // ties (`(1.0 - (-256.0)) / 1.0 = 257.0 = 0x4380_8000` rounds down to
+        // `0x4380` in the table, whereas the half-up vector formulas produce
+        // `0x4381`) defeats both `Affine` and `ThreeOp` on every target, so the
+        // formula-less `bfloat16` arm of `half_table_only` is exercised on CI.
+        for (patch, w, h) in [(14usize, 56u32, 56u32), (16, 64, 64)] {
+            let cfg = PreProcessorConfig::from_json(&format!(
+                r#"{{"do_resize":false,"do_rescale":false,"patch_size":{patch},"merge_size":2,"temporal_patch_size":2,"patch_expand_factor":1,"min_pixels":1,"max_pixels":4194304,"image_mean":[-256.0,-256.0,-256.0],"image_std":[1.0,1.0,1.0]}}"#
+            ))
+            .unwrap();
+            let proc = Glm53FlashProcessor::from_config_for(&cfg, Modality::Image).unwrap();
+            let writer = WireWriter::new(&proc.pixels.norm, EncoderDtype::BFloat16).unwrap();
+            #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+            assert!(
+                matches!(writer, WireWriter::Half { formula: None, .. }),
+                "patch={patch}: norm must defeat the bfloat16 vector formula"
+            );
+            let img = crate::test_support::lcg_rgb_image(w, h, (patch * 131 + 7) as u32);
+            let ref_bytes = proc
+                .preprocess(&[&img])
+                .unwrap()
+                .encoder_input
+                .into_bytes_as(EncoderDtype::BFloat16)
+                .unwrap();
+
+            TOOK_SHORT_HALF_TABLE.set(0);
+            let wire_bytes = proc
+                .preprocess_wire(&[&img], EncoderDtype::BFloat16)
+                .expect("bfloat16 writes one-pass wire")
+                .unwrap()
+                .encoder_input
+                .into_bytes_as(EncoderDtype::BFloat16)
+                .unwrap();
+            let took = TOOK_SHORT_HALF_TABLE.get();
+            assert_eq!(
+                took,
+                usize::from(splits_short_rows(patch)),
+                "patch={patch} {w}x{h} formula-less bf16 took={took}"
+            );
+            assert!(
+                wire_bytes == ref_bytes,
+                "patch={patch} {w}x{h} formula-less bf16 bytes differ"
+            );
+            let (params, geometry) = proc.image_geometry(w, h).unwrap();
+            let rgb = prepare(&img, geometry, proc.pixels.filter, false).unwrap();
+            for tasks in [1usize, 2, 3] {
+                TOOK_SHORT_HALF_TABLE.set(0);
+                let mut dirty = vec![0xA5_u8; ref_bytes.len()];
+                write_image_wire_in_bands(&rgb, geometry, params, &writer, &mut dirty, tasks)
+                    .unwrap();
+                assert_eq!(
+                    TOOK_SHORT_HALF_TABLE.get(),
+                    usize::from(splits_short_rows(patch)),
+                    "patch={patch} formula-less bf16 tasks={tasks}"
+                );
+                assert!(
+                    dirty == ref_bytes,
+                    "dirty 0xA5 patch={patch} {w}x{h} formula-less bf16 tasks={tasks}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn an_image_is_counted_and_sized_over_its_whole_temporal_patch() {
         // The token count and the element count of an image read the canvas
@@ -2524,5 +2926,279 @@ mod tests {
         assert!(processor.image_input_elements(5_600, 5_600).is_none());
         assert!(processor.calculate_num_tokens(560, 560).is_ok());
         assert!(processor.image_input_elements(560, 560).is_some());
+    }
+
+    /// Patch-14 temporal-2 bfloat16 twin wire matches the base band writer and
+    /// two-pass float output into dirty (`0xA5`) buffers across boundary patch
+    /// sizes (`13, 14, 15, 16`), temporal counts (`1, 2, 3`), partial-edge
+    /// strips (`1x1`, `1x45`, `45x1`, `29x27`), multi-band tasks, all four wire
+    /// dtypes, and zero-row / zero-column refusals.
+    #[test]
+    fn patch14_temporal2_bf16_twin_wire_matches_reference_across_dirty_buffers_and_boundaries() {
+        for (patch, temporal) in [(13, 2), (14, 1), (14, 2), (14, 3), (15, 2), (16, 2)] {
+            let cfg_direct = PreProcessorConfig::from_json(&format!(
+                r#"{{"do_resize":false,"patch_size":{patch},"merge_size":2,"temporal_patch_size":{temporal},"patch_expand_factor":1,"min_pixels":1,"max_pixels":4194304}}"#
+            ))
+            .unwrap();
+            let direct =
+                Glm53FlashProcessor::from_config_for(&cfg_direct, Modality::Image).unwrap();
+            let (w, h) = (4 * patch as u32, 4 * patch as u32);
+            let image = crate::test_support::lcg_rgb_image(w, h, (patch * 13 + temporal) as u32);
+            let label = format!("patch={patch} t={temporal} {w}x{h}");
+            assert_the_one_pass_wire_is_the_written_bytes(&direct, &[&image], &label);
+            let (params, geometry) = direct.image_geometry(w, h).unwrap();
+            let (grid_h, grid_w) = params.patch_grid(geometry);
+            let writer = WireWriter::new(&direct.pixels.norm, EncoderDtype::BFloat16).unwrap();
+            let len = grid_h * grid_w * params.features() * writer.element_size();
+            let rgb = image.as_rgb8().unwrap().as_raw();
+            let mut baseline = vec![0x5Au8; len];
+            write_image_wire_in_bands_of::<false, _>(
+                rgb,
+                geometry,
+                params,
+                &writer,
+                &mut baseline,
+                1,
+            )
+            .unwrap();
+            for tasks in [1, 2, 4] {
+                let mut dirty = vec![0xA5u8; len];
+                write_image_wire_in_bands(rgb, geometry, params, &writer, &mut dirty, tasks)
+                    .unwrap();
+                assert_eq!(dirty, baseline, "dirty {label} tasks={tasks}");
+            }
+            let cfg_resize = PreProcessorConfig::from_json(&format!(
+                r#"{{"do_resize":true,"patch_size":{patch},"merge_size":2,"temporal_patch_size":{temporal},"min_pixels":1,"max_pixels":4194304}}"#
+            ))
+            .unwrap();
+            let resized =
+                Glm53FlashProcessor::from_config_for(&cfg_resize, Modality::Image).unwrap();
+            for (sw, sh) in [(1u32, 1u32), (1, 45), (45, 1), (29, 27)] {
+                let strip = crate::test_support::lcg_rgb_image(sw, sh, sw * 31 + sh);
+                let slabel = format!("resize patch={patch} t={temporal} {sw}x{sh}");
+                assert_the_one_pass_wire_is_the_written_bytes(&resized, &[&strip], &slabel);
+            }
+        }
+        let default_proc = Glm53FlashProcessor::new();
+        for (w, h) in [(0u32, 0u32), (0, 28), (28, 0)] {
+            let empty = DynamicImage::new_rgb8(w, h);
+            assert!(default_proc.preprocess(&[&empty]).is_err());
+            assert!(default_proc
+                .preprocess_wire(&[&empty], EncoderDtype::BFloat16)
+                .unwrap()
+                .is_err());
+        }
+    }
+
+    /// Pins [`WireWriter::BF16_AFFINE_TWIN_MAX_WIRE_BYTES`]: an image strictly
+    /// under the bound (`1344x1036`, `16,708,608 B`) takes the fused twin road,
+    /// while one strictly over it (`1568x896`, `16,859,136 B`) stays on the
+    /// streaming base road; both write bit-identical bytes into dirty (`0xA5`)
+    /// buffers.
+    #[test]
+    fn patch14_temporal2_bf16_twin_wire_respects_size_bound() {
+        use crate::pixel_convert::twin14_probe;
+
+        let cfg = PreProcessorConfig::from_json(
+            r#"{"do_resize":false,"patch_size":14,"merge_size":2,"temporal_patch_size":2,"patch_expand_factor":1,"min_pixels":1,"max_pixels":16777216}"#,
+        )
+        .unwrap();
+        let proc = Glm53FlashProcessor::from_config_for(&cfg, Modality::Image).unwrap();
+        let writer = WireWriter::new(&proc.pixels.norm, EncoderDtype::BFloat16).unwrap();
+        let has_twin = writer.has_bf16_affine_twin();
+        assert_eq!(
+            writer.uses_bf16_affine_twin(14, 2, WireWriter::BF16_AFFINE_TWIN_MAX_WIRE_BYTES),
+            has_twin
+        );
+        assert!(!writer.uses_bf16_affine_twin(
+            14,
+            2,
+            WireWriter::BF16_AFFINE_TWIN_MAX_WIRE_BYTES + 1
+        ));
+
+        for (w, h, expect_twin) in [(1344u32, 1036u32, has_twin), (1568u32, 896u32, false)] {
+            let image = crate::test_support::lcg_rgb_image(w, h, w * 7 + h);
+            let (params, geometry) = proc.image_geometry(w, h).unwrap();
+            let (grid_h, grid_w) = params.patch_grid(geometry);
+            let len = grid_h * grid_w * params.features() * writer.element_size();
+            assert_eq!(
+                len <= WireWriter::BF16_AFFINE_TWIN_MAX_WIRE_BYTES,
+                w == 1344,
+                "{w}x{h} wire={len}"
+            );
+            let rgb = image.as_rgb8().unwrap().as_raw();
+            let mut baseline = vec![0x5Au8; len];
+            write_image_wire_in_bands_of::<true, _>(
+                rgb,
+                geometry,
+                params,
+                &writer,
+                &mut baseline,
+                1,
+            )
+            .unwrap();
+            let before = twin14_probe::count();
+            let mut dirty = vec![0xA5u8; len];
+            write_image_wire_in_bands(rgb, geometry, params, &writer, &mut dirty, 1).unwrap();
+            let calls = twin14_probe::count() - before;
+            let expected_calls = if expect_twin { grid_h * grid_w * 3 } else { 0 };
+            assert_eq!(
+                calls, expected_calls,
+                "road mismatch for {w}x{h} (wire={len})"
+            );
+            assert_eq!(dirty, baseline, "bytes mismatch for {w}x{h}");
+        }
+    }
+
+    /// Derives the largest `glm53_flash` picture at or under the literal
+    /// 16 MiB bound (`1,783` merged `28x28` blocks = `28x49,924`,
+    /// `16,774,464 B`) and the smallest over it (`1,784` blocks =
+    /// `224x6,244`, `16,783,872 B`), pins the constant to `16 << 20`, and
+    /// verifies the bound is applied per picture rather than per batch.
+    #[test]
+    fn patch14_temporal2_bf16_twin_wire_bound_to_block_and_per_image_batch() {
+        use crate::pixel_convert::twin14_probe;
+
+        const TWIN_MAX_WIRE_BYTES: usize = 16 << 20;
+        const CHANNELS_PER_BLOCK: usize = 2 * 2 * 3;
+        assert_eq!(
+            WireWriter::BF16_AFFINE_TWIN_MAX_WIRE_BYTES,
+            TWIN_MAX_WIRE_BYTES
+        );
+
+        let cfg = PreProcessorConfig::from_json(
+            r#"{"do_resize":true,"patch_size":14,"merge_size":2,"temporal_patch_size":2,"patch_expand_factor":1,"min_image_tokens":16,"max_image_tokens":8000,"image_mean":[0.48145466,0.4578275,0.40821073],"image_std":[0.26862954,0.26130258,0.27577711]}"#,
+        )
+        .unwrap();
+        let proc = Glm53FlashProcessor::from_config_for(&cfg, Modality::Image).unwrap();
+        let params = proc.params_for(Modality::Image).unwrap();
+        let writer = WireWriter::new(&proc.pixels.norm, EncoderDtype::BFloat16).unwrap();
+        let has_twin = writer.has_bf16_affine_twin();
+        assert_eq!(
+            writer.uses_bf16_affine_twin(14, 2, TWIN_MAX_WIRE_BYTES),
+            has_twin
+        );
+        assert!(!writer.uses_bf16_affine_twin(14, 2, TWIN_MAX_WIRE_BYTES + 1));
+
+        let block_bytes = params.merge * params.merge * params.features() * writer.element_size();
+        assert_eq!(block_bytes, 9_408);
+        let max_blocks = TWIN_MAX_WIRE_BYTES / block_bytes;
+        let most_square = |blocks: usize| -> (u32, u32) {
+            let mut bw = (blocks as f64).sqrt() as usize;
+            while !blocks.is_multiple_of(bw) {
+                bw -= 1;
+            }
+            let bh = blocks / bw;
+            ((bw * params.factor) as u32, (bh * params.factor) as u32)
+        };
+        let (under_w, under_h) = most_square(max_blocks);
+        let (over_w, over_h) = most_square(max_blocks + 1);
+        assert_eq!((under_w, under_h), (28, 49_924));
+        assert_eq!((over_w, over_h), (224, 6_244));
+
+        let under_img = crate::test_support::lcg_rgb_image(under_w, under_h, 11);
+        let over_img = crate::test_support::lcg_rgb_image(over_w, over_h, 23);
+        for (label, img, expect_bytes, expect_twin) in [
+            (
+                "glm53_flash largest <= 16 MiB",
+                &under_img,
+                max_blocks * block_bytes,
+                usize::from(has_twin) * max_blocks * CHANNELS_PER_BLOCK,
+            ),
+            (
+                "glm53_flash smallest > 16 MiB",
+                &over_img,
+                (max_blocks + 1) * block_bytes,
+                0,
+            ),
+        ] {
+            let want = proc
+                .preprocess(&[img])
+                .unwrap()
+                .encoder_input
+                .write_as(EncoderDtype::BFloat16);
+            assert_eq!(want.len(), expect_bytes, "{label}");
+            let (calls, got) = execution::on_caller(|| {
+                let before = twin14_probe::count();
+                let wire = proc
+                    .preprocess_wire(&[img], EncoderDtype::BFloat16)
+                    .unwrap()
+                    .unwrap();
+                (
+                    twin14_probe::count() - before,
+                    wire.encoder_input.write_as(EncoderDtype::BFloat16),
+                )
+            });
+            assert_eq!(calls, expect_twin, "road mismatch for {label}");
+            assert_eq!(got, want, "bytes mismatch for {label}");
+        }
+
+        // Batch 1: two pictures each under 16 MiB (9,633,792 B) whose sum
+        // exceeds 16 MiB (19,267,584 B) -> both take the twin road.
+        let half_side = 32 * params.factor as u32;
+        let half_bytes = 32 * 32 * block_bytes;
+        assert!(half_bytes <= TWIN_MAX_WIRE_BYTES);
+        assert!(2 * half_bytes > TWIN_MAX_WIRE_BYTES);
+        let half_a = crate::test_support::lcg_rgb_image(half_side, half_side, 31);
+        let half_b = crate::test_support::lcg_rgb_image(half_side, half_side, 47);
+        let want_all_under = proc
+            .preprocess(&[&half_a, &half_b])
+            .unwrap()
+            .encoder_input
+            .write_as(EncoderDtype::BFloat16);
+        assert_eq!(want_all_under.len(), 2 * half_bytes);
+        let (calls_all_under, got_all_under) = execution::on_caller(|| {
+            let before = twin14_probe::count();
+            let wire = proc
+                .preprocess_wire(&[&half_a, &half_b], EncoderDtype::BFloat16)
+                .unwrap()
+                .unwrap();
+            (
+                twin14_probe::count() - before,
+                wire.encoder_input.write_as(EncoderDtype::BFloat16),
+            )
+        });
+        assert_eq!(
+            calls_all_under,
+            2 * 32 * 32 * CHANNELS_PER_BLOCK * usize::from(has_twin),
+            "batch of under-bound pictures must dispatch per picture, not by batch total"
+        );
+        assert_eq!(got_all_under, want_all_under);
+
+        // Batch 2: one picture over 16 MiB and two small pictures under it ->
+        // only the two under-bound pictures take the twin road.
+        let small_a = crate::test_support::lcg_rgb_image(
+            4 * params.factor as u32,
+            4 * params.factor as u32,
+            53,
+        );
+        let small_b = crate::test_support::lcg_rgb_image(
+            5 * params.factor as u32,
+            4 * params.factor as u32,
+            59,
+        );
+        let mixed = [&small_a, &over_img, &small_b];
+        let want_mixed = proc
+            .preprocess(&mixed)
+            .unwrap()
+            .encoder_input
+            .write_as(EncoderDtype::BFloat16);
+        let (calls_mixed, got_mixed) = execution::on_caller(|| {
+            let before = twin14_probe::count();
+            let wire = proc
+                .preprocess_wire(&mixed, EncoderDtype::BFloat16)
+                .unwrap()
+                .unwrap();
+            (
+                twin14_probe::count() - before,
+                wire.encoder_input.write_as(EncoderDtype::BFloat16),
+            )
+        });
+        assert_eq!(
+            calls_mixed,
+            (4 * 4 + 5 * 4) * CHANNELS_PER_BLOCK * usize::from(has_twin),
+            "mixed batch must take twin road only for the two under-bound pictures"
+        );
+        assert_eq!(got_mixed, want_mixed);
     }
 }

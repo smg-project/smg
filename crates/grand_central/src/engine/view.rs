@@ -194,8 +194,24 @@ pub enum SignalSource {
     Scrape,
     /// A gateway relaying a host-local worker's reports.
     Relay,
-    /// The poll a servicer falls back to when its stream stops.
+    /// A polled load answer: an engine's native load route, gRPC or ZMQ
+    /// `GetLoads`, or a host's `LoadSource` (and for a streaming worker, the
+    /// fallback poll when its stream goes quiet).
     Poll,
+}
+
+/// The signal source of a worker load report.
+#[cfg(any(feature = "in-process", feature = "worker-host"))]
+impl From<smg_worker::worker::LoadReportSource> for SignalSource {
+    fn from(source: smg_worker::worker::LoadReportSource) -> Self {
+        use smg_worker::worker::LoadReportSource;
+        match source {
+            LoadReportSource::None => Self::None,
+            LoadReportSource::Events => Self::Events,
+            LoadReportSource::Scrape => Self::Scrape,
+            LoadReportSource::Poll => Self::Poll,
+        }
+    }
 }
 
 /// The pool's overload regime, as the host reads it per decision.
@@ -329,9 +345,8 @@ pub fn permille(ratio: f64) -> u16 {
 /// floor of one, the one conversion every threshold stated as a ratio
 /// takes. At no permille a host's load monitor reads every worker with a
 /// report as over the threshold, an idle one too, so a valid threshold
-/// that would round to none is held as one. A worker's registration is
-/// its one caller.
-#[cfg(feature = "worker-host")]
+/// that would round to none is held as one. A worker's registration and
+/// the gateway's overload threshold as a load limit take it.
 pub(crate) fn threshold_permille(usage: f64) -> u16 {
     permille(usage).max(1)
 }

@@ -14,7 +14,7 @@ use tonic::Status;
 use super::{embed, generate, State};
 use crate::{
     health_probe::{self, Verdict},
-    load_report::{mean, rank_entries, rank_entry, RankFigures},
+    load_report::{mean, rank_entries_verified, rank_entry_with_status, RankFigures},
     proto_json::{insert_capacity, struct_from_json},
     servicer::{proto_token_ids, RequestOrigin},
 };
@@ -245,11 +245,11 @@ pub(super) fn server_info(state: &State) -> sg::GetServerInfoResponse {
 /// hit rate this wire's load tail does not carry, each rank's own. The
 /// `include` sections have no source on this wire.
 pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<sg::GetLoadsResponse, Status> {
-    let client = state.shared.engine()?;
+    let client = state.shared.loads_engine()?;
     let kv_capacity = state.shared.kv_capacity_tokens();
     let ranks = state.shared.rank_count(state.model.data_parallel_size);
-    let (loads, aggregate) = rank_entries(
-        client.get_loads().loads,
+    let (loads, aggregate, dp_rank_count_verified) = rank_entries_verified(
+        client.get_loads(),
         kv_capacity,
         ranks,
         dp_rank,
@@ -272,6 +272,7 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<sg::GetLoadsR
         dp_rank_count: i32::try_from(loads.len()).unwrap_or(i32::MAX),
         loads,
         aggregate: Some(aggregate),
+        dp_rank_count_verified,
     })
 }
 
@@ -280,10 +281,13 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<sg::GetLoadsR
 /// rank's estimate only, for the record the relay attaches to every batch
 /// and tick. `None` names the answer's first entry, rank 0 (a connected
 /// engine makes it a rank); a rank past the connected ones has no entry.
-pub(super) fn rank_load(state: &State, dp_rank: Option<i32>) -> Option<sg::SchedulerLoad> {
+pub(super) fn rank_load_with_status(
+    state: &State,
+    dp_rank: Option<i32>,
+) -> Option<(sg::SchedulerLoad, bool)> {
     let client = state.shared.engine().ok()?;
     let kv_capacity = state.shared.kv_capacity_tokens();
-    rank_entry(
+    rank_entry_with_status(
         |index| client.rank_load(index),
         kv_capacity,
         state.shared.rank_count(state.model.data_parallel_size),
@@ -309,6 +313,7 @@ fn reported_entry(
         .estimate(load.dp_rank, load.num_waiting_reqs);
     sg::SchedulerLoad {
         dp_rank: figures.dp_rank,
+        is_placeholder: false,
         num_running_reqs: figures.running,
         num_waiting_reqs: figures.waiting,
         num_total_reqs: figures.total,
@@ -330,6 +335,7 @@ fn reported_entry(
 fn unreported_entry(state: &State, dp_rank: i32, max_total_num_tokens: i32) -> sg::SchedulerLoad {
     let estimate = state.shared.loads.estimate(dp_rank, i32::MAX);
     sg::SchedulerLoad {
+        is_placeholder: true,
         dp_rank,
         max_running_requests: state.rank_window(dp_rank),
         max_total_num_tokens,

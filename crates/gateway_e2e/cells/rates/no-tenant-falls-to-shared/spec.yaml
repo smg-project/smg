@@ -1,0 +1,20 @@
+# Two limits of one admission, both enforced: 2 requests a minute for
+# each tenant, and 4 a minute for every request together. A refusal
+# says which by its Retry-After: 30 seconds a request, or 15.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    pick: round-robin
+admissions:
+  rpm:
+    rate_limits:
+      - shared: false
+        requests_per_minute: 2
+        mode: enforce
+      - shared: true
+        requests_per_minute: 4
+        mode: enforce
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: rpm

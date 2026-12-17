@@ -44,11 +44,17 @@ struct Cli {
 enum Cmd {
     /// Run cells, each on a gateway and mock workers of its own
     Run(RunCmd),
-    /// Check policy documents and routing flags without starting workers
+    /// Check policy documents, controller refusals, and routing flags
     Documents {
         /// Gateway binary (defaults to `smg` beside this program)
         #[arg(long)]
         gateway_bin: Option<PathBuf>,
+        /// Controller binary (defaults to `smg-grand-central` beside this program)
+        #[arg(long)]
+        controller_bin: Option<PathBuf>,
+        /// Mock worker binary (defaults to `mock-worker` beside this program)
+        #[arg(long)]
+        mock_worker_bin: Option<PathBuf>,
         /// Run folder, new or empty, kept after the run (defaults to a private
         /// temporary folder, removed when every case passed)
         #[arg(long)]
@@ -84,6 +90,10 @@ struct RunCmd {
     /// The mock worker binary (default: `mock-worker` beside this program)
     #[arg(long)]
     mock_worker_bin: Option<PathBuf>,
+
+    /// The controller binary (default: `smg-grand-central` beside this program)
+    #[arg(long)]
+    controller_bin: Option<PathBuf>,
 
     /// The run folder, for each cell's logs and what it saw (default: a new
     /// private folder under the system's temporary folder, removed when every
@@ -132,14 +142,25 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Cmd::Coverage(args) => coverage(args),
         Cmd::Documents {
             gateway_bin,
+            controller_bin,
+            mock_worker_bin,
             out,
             jobs,
             names,
         } => {
-            let gateway = program(gateway_bin, "smg")?;
+            let exe = env::current_exe().context("finding this program's own folder")?;
+            let programs = documents::Programs {
+                gateway: program(gateway_bin.as_deref(), "smg")?,
+                controller: Some(
+                    controller_bin.unwrap_or_else(|| exe.with_file_name("smg-grand-central")),
+                ),
+                mock_worker: Some(
+                    mock_worker_bin.unwrap_or_else(|| exe.with_file_name("mock-worker")),
+                ),
+            };
             let runtime = Builder::new_current_thread().enable_all().build()?;
             let (out, made, outcomes) =
-                runtime.block_on(documents::run(&gateway, &names, out.as_deref(), jobs))?;
+                runtime.block_on(documents::run_with(&programs, &names, out.as_deref(), jobs))?;
             let code = report(&outcomes);
             match suite::close_run_folder(&out, made, &outcomes) {
                 Ok(Some(line)) => println!("{line}"),
@@ -188,10 +209,7 @@ fn load(root: &Path, names: &[String]) -> Result<Vec<Loaded>> {
 
 fn run_cells(args: RunCmd) -> Result<ExitCode> {
     let cells = load(&args.cells.cells, &args.names)?;
-    let programs = Programs {
-        gateway: program(args.gateway_bin, "smg")?,
-        mock_worker: program(args.mock_worker_bin, "mock-worker")?,
-    };
+    let programs = programs(&args, &cells)?;
     let (out, made) = match args.out {
         Some(out) => (out, None),
         None => {
@@ -234,11 +252,24 @@ fn run_cells(args: RunCmd) -> Result<ExitCode> {
     Ok(code)
 }
 
+/// The programs a run of `cells` starts. A run of no cell under a controller
+/// looks for no controller program.
+fn programs(args: &RunCmd, cells: &[Loaded]) -> Result<Programs> {
+    let controlled =
+        (cells.iter()).any(|cell| suite::named(cell, &args.names) && cell.cell.states_controller());
+    let controller = || program(args.controller_bin.as_deref(), "smg-grand-central");
+    Ok(Programs {
+        gateway: program(args.gateway_bin.as_deref(), "smg")?,
+        mock_worker: program(args.mock_worker_bin.as_deref(), "mock-worker")?,
+        controller: controlled.then(controller).transpose()?,
+    })
+}
+
 /// A program's path: the one named, or the default beside this program.
 /// Either must be a file, and is handed on by its whole path.
-fn program(named: Option<PathBuf>, default: &str) -> Result<PathBuf> {
+fn program(named: Option<&Path>, default: &str) -> Result<PathBuf> {
     let path = match named {
-        Some(path) => path,
+        Some(path) => path.to_path_buf(),
         None => env::current_exe()
             .context("finding this program's own folder")?
             .with_file_name(default),
@@ -280,3 +311,7 @@ fn counted(cells: usize) -> String {
         format!("{cells} cells")
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/cli/tests.rs"]
+mod tests;

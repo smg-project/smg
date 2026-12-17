@@ -185,10 +185,11 @@ impl Engine {
         present: impl Fn() -> bool,
         stated: impl Stated,
     ) {
-        let Some(first) = self.sent_credits.first() else {
+        if self.sent_credits.is_empty() && !self.tells_load_limits() {
             return;
-        };
+        }
         if self.one_whole_count {
+            let first = &self.sent_credits[0];
             // The common document, one count that counts every send whole, runs in line. The
             // flag may be stale to no and never to yes: a yes over another list would tell one
             // count and skip the rest.
@@ -541,10 +542,11 @@ impl Engine {
     /// counts every send whole is told in line, as that dispatch tells it.
     #[cfg(feature = "in-process")]
     pub(crate) fn sent(&self, sent: RankSend, present: impl Fn() -> bool) {
-        let Some(first) = self.sent_credits.first() else {
+        if self.sent_credits.is_empty() && !self.tells_load_limits() {
             return;
-        };
+        }
         if self.one_whole_count {
+            let first = &self.sent_credits[0];
             debug_assert!(
                 self.sent_credits.len() == 1 && !first.credits_remainder(),
                 "one count, and it counts every send whole"

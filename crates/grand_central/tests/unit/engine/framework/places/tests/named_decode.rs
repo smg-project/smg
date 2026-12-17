@@ -1,7 +1,5 @@
-//! The cases of a decode a pair's request names by a number
-//! ([`Constraints::target_worker`]): the number is counted among the decode
-//! side's places, behind the one prefill a decision picks, in every pass
-//! of that side and in no other set.
+//! `Constraints::target_worker` counts only decode places compatible with the chosen prefill,
+//! in decode list order. A miss sheds the pair without trying another prefill.
 
 use super::*;
 use crate::{
@@ -12,8 +10,6 @@ use crate::{
     },
 };
 
-/// The stock pair of a round robin prefill beside a hash ring decode.
-/// `shed` writes the binding's word for a pool that is all vetoed.
 fn pair_engine(shed: bool) -> Engine {
     let mut spec = PolicySpec::pair_presets("round_robin", "consistent_hashing").expect("presets");
     if shed {
@@ -25,8 +21,7 @@ fn pair_engine(shed: bool) -> Engine {
     spec.validate().expect("the presets build")
 }
 
-/// A ready row at `position` in the pair class `class`: classes pair by
-/// their number under no table.
+/// Without a pairing table, classes pair by number.
 fn classed(position: u32, class: u32) -> Candidate {
     Candidate {
         pair_class: class,
@@ -34,8 +29,6 @@ fn classed(position: u32, class: u32) -> Candidate {
     }
 }
 
-/// A decode side held to `places` whose request names the decode at
-/// `number` among them.
 fn naming(places: &[u32], number: u32) -> Constraints<'_> {
     Constraints {
         target_worker: Some(number),
@@ -43,8 +36,6 @@ fn naming(places: &[u32], number: u32) -> Constraints<'_> {
     }
 }
 
-/// The pair `engine` decides over the two pools, the decode side under
-/// `decode_cx`.
 fn decide_pair(
     engine: &Engine,
     prefills: &[Candidate],
@@ -68,8 +59,7 @@ fn decide_pair(
     )
 }
 
-/// The pair a pick names, its one target: the prefill's place, then the
-/// decode's.
+/// Returns the prefill and decode positions in that order.
 fn pair_of(decision: &Decision) -> (u32, u32) {
     let pick = decision.pick().expect("a pick");
     assert_eq!(pick.targets.len(), 1, "a named decode is the one target");
@@ -78,7 +68,6 @@ fn pair_of(decision: &Decision) -> (u32, u32) {
     (target.position, decode)
 }
 
-/// The reason and the stage of a shed.
 fn shed_of(decision: &Decision) -> (ShedReason, &'static str) {
     match decision {
         Decision::Shed(shed) => (shed.reason, shed.emptied_by),
@@ -86,16 +75,10 @@ fn shed_of(decision: &Decision) -> (ShedReason, &'static str) {
     }
 }
 
-/// The number counts, in the decode list's order, the decode side's places
-/// that the chosen prefill's class pairs with, and the pair's decode is
-/// the one it reaches. A place of another class is not counted, and a row
-/// outside the places is not either. A number past them sheds the pair
-/// with no endpoint under `target-worker`.
 #[test]
 fn a_number_is_counted_among_the_places_the_picks_class_keeps() {
     let engine = pair_engine(false);
     let prefills = [classed(0, 1)];
-    // Decodes 0, 2 and 3 pair with the prefill, and decode 1 does not.
     let decodes = [classed(0, 1), classed(1, 2), classed(2, 1), classed(3, 1)];
     let at = |places: &[u32], number: u32| {
         decide_pair(&engine, &prefills, &decodes, &naming(places, number))
@@ -111,10 +94,6 @@ fn a_number_is_counted_among_the_places_the_picks_class_keeps() {
     assert_eq!(shed_of(&at(&every, u32::MAX)), missed);
 }
 
-/// A number that reaches no partner of the prefill picked sheds the pair,
-/// though the next prefill of the pick has a partner at that number: the
-/// partners of no other prefill are asked. Prefill 0 pairs with one decode
-/// and prefill 1 with two, and the prefill's profile takes its turns.
 #[test]
 fn a_number_is_counted_behind_one_prefill_and_no_other() {
     let engine = pair_engine(false);
@@ -138,14 +117,7 @@ fn a_number_is_counted_behind_one_prefill_and_no_other() {
     assert!(placed > 0 && missed > 0, "{placed} placed, {missed} shed");
 }
 
-/// The decode a number reaches is the decode side's one row in every pass.
-/// One with no free room is taken, and one the request tried is handed
-/// again: a soft filter steps aside where it would leave nobody. One over
-/// its thresholds is put to the binding's rule for a pool that is all
-/// vetoed, which sees that one row: where the rule steers it is taken with
-/// the veto lifted, and where the rule sheds the pair is shed under
-/// `target-worker`. The other decode, which stands, is never the answer.
-/// The decode decided again answers a decode that is not ready so too.
+/// Soft filters yield if they would empty the pool. The all-vetoed rule sees only the named row.
 #[test]
 fn the_decode_a_number_reaches_is_the_sides_one_row_in_every_pass() {
     let prefills = [classed(0, 1)];
@@ -207,11 +179,7 @@ fn the_decode_a_number_reaches_is_the_sides_one_row_in_every_pass() {
     assert_eq!(shed_of(&called), (ShedReason::NoEndpoints, TARGET_WORKER));
 }
 
-/// A number stands beside the decode side's places: a pair's decision that
-/// states one beside none is declined under `target-worker`, under a
-/// decode side that places by a routing value too, and so is the decode
-/// decided again. A decision that states none beside no places answers as
-/// it did.
+/// Both pair and later decode calls need decode places for a target number, even with a key.
 #[test]
 fn a_number_beside_no_places_is_declined_at_the_pair_entries() {
     let engine = pair_engine(false);
@@ -264,9 +232,6 @@ fn a_number_beside_no_places_is_declined_at_the_pair_entries() {
     }
 }
 
-/// No other set reads the number: under every preset a single request's
-/// decision that states one answers as the same decision that states none,
-/// held to places or not.
 #[test]
 fn a_single_requests_decision_reads_no_number() {
     let rows = pool(8);

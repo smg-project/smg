@@ -63,6 +63,7 @@ pub mod body_policy;
 pub(crate) mod decisions;
 pub use smg_external_router::header_utils;
 pub(crate) mod kv_transfer;
+pub(crate) mod lora;
 pub use smg_external_router::{mcp_utils, openai_bridge};
 pub mod overload;
 pub(crate) mod pair_classes;

@@ -58,6 +58,12 @@ A supplied spec's record carries none.
 - Where its answer states the part of the request's tokens that came from a cache, the host states that part too: `RequestEnd::add_cached_tokens`, or `SharedEnd::add_cached_tokens`.
   It is a part of the request's tokens, and a zero says that the whole counts as uncached.
 
+- A host that streams states when it dispatched and when it read the first output token: `RequestEnd::state_ttft`, or `SharedEnd::state_ttft`.
+  The dispatch stated is no earlier than the side's send: the outcome's span runs from that send.
+
+- The least stated time to a first token stands, and the request's end falls no earlier than that token's read.
+  Under a controller, a cancelled end that states one is not counted as put out.
+
 - Of a pick with no lease the host owes the engine no word.
   It reads the target from the decision (`DecisionGuard::decision`), since `DecisionGuard::take` answers `None` for such a pick.
 
@@ -260,8 +266,8 @@ A host that keeps one `InProcess` for its life gives it a later spec with `InPro
   The spec's load limits read the newest at the task's next step: the next publication, or the next upkeep.
 
 - The task tells a new snapshot to a spec's load limits first, and keeps it then.
-  Load limits over a list of workers first named between the two read the snapshot before until the next publication.
-  A spec that stands has this window at every publication.
+  When a list joins, admission compares the request's snapshot, the task's publication and the pool's records.
+  It uses each worker's latest publication, including withdrawals.
 
 - An engine whose task was never spawned keeps no snapshot, and reads no report but one its request gives (`RequestMaker::loads`).
 

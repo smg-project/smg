@@ -1,8 +1,6 @@
 //! The log: the last replicated writes of one store, each at its position
 //! and under its term, in one ring and one order of positions.
 
-#[cfg(feature = "controller")]
-use std::thread::{self, ThreadId};
 use std::{
     collections::{vec_deque, VecDeque},
     fmt, mem,
@@ -11,8 +9,15 @@ use std::{
         Arc,
     },
 };
+#[cfg(feature = "controller")]
+use std::{
+    sync::OnceLock,
+    thread::{self, ThreadId},
+};
 
 use parking_lot::Mutex;
+#[cfg(feature = "controller")]
+use parking_lot::RwLock;
 
 use crate::{
     engine::view::WorkerId,
@@ -50,6 +55,13 @@ pub enum Event {
     /// A generation applied, by its number; told to no watch. The log holds the number, never the
     /// spec the generation runs from.
     Generation { generation: u64 },
+    /// One limit in the generation's list of active limits. Only the sender keeps its rows.
+    RateLimits {
+        /// The policy generation at the sample.
+        generation: u64,
+        /// Zero-based across admissions, in policy order.
+        limit: usize,
+    },
 }
 
 /// An event at its place in the history.
@@ -99,6 +111,14 @@ struct Kept {
     /// restart's. The ring let go every number from it up to the floor's ([`Log::passed`]).
     #[cfg(feature = "controller")]
     since: u64,
+    /// Last copy or policy since limits first applied or a snapshot's cut, even if removed
+    /// before sampling. A policy after the removal counts too: only the latest one carries a
+    /// document.
+    #[cfg(feature = "controller")]
+    spending: Option<u64>,
+    /// Last copy or policy with limits since a snapshot's cut.
+    #[cfg(feature = "controller")]
+    limited: Option<u64>,
 }
 
 impl Kept {
@@ -108,6 +128,10 @@ impl Kept {
             floor: Position::default(),
             #[cfg(feature = "controller")]
             since: 0,
+            #[cfg(feature = "controller")]
+            spending: None,
+            #[cfg(feature = "controller")]
+            limited: None,
         }
     }
 
@@ -141,6 +165,21 @@ impl Kept {
         })
     }
 
+    #[cfg(feature = "controller")]
+    fn record_spending(&mut self, entry: &Entry, limited: impl FnOnce(u64) -> bool) {
+        let limits = match entry.event {
+            Event::RateLimits { .. } => true,
+            Event::Generation { generation } => limited(generation),
+            _ => return,
+        };
+        if limits {
+            self.limited = Some(entry.at.seq);
+        }
+        if limits || self.spending.is_some() {
+            self.spending = Some(entry.at.seq);
+        }
+    }
+
     /// Appends, letting the oldest go at `capacity`.
     fn push(&mut self, capacity: usize, entry: Entry) {
         if self.events.len() >= capacity {
@@ -152,12 +191,23 @@ impl Kept {
         self.events.push_back(entry);
     }
 
-    fn restart(&mut self, at: Position) {
+    fn start(&mut self, at: Position) {
         self.events.clear();
         self.floor = at;
         #[cfg(feature = "controller")]
         {
             self.since = at.seq;
+            self.spending = None;
+            self.limited = None;
+        }
+    }
+
+    /// Limits may have stood before the cut in entries this ring never held.
+    fn restart(&mut self, at: Position) {
+        self.start(at);
+        #[cfg(feature = "controller")]
+        {
+            self.spending = Some(at.seq);
         }
     }
 }
@@ -250,12 +300,15 @@ impl Ring {
             seq: first,
             term: 0,
         };
-        self.watched.restart(at);
+        self.watched.start(at);
         self.head = at;
         self.first = at;
         self.unnamed = self.unnamed.max(first);
     }
 }
+
+#[cfg(feature = "controller")]
+type LimitReader = Box<dyn Fn(u64) -> bool + Send + Sync>;
 
 /// The log of one store: its last replicated writes ([`Event`]) in one ring and one order of
 /// positions. A reader keeps its place for as long as the ring holds what follows it.
@@ -293,6 +346,10 @@ pub struct Log {
     told_at: AtomicU64,
     /// The highest term the store's own take started here ([`Journal::led`]).
     led: AtomicU64,
+    #[cfg(feature = "controller")]
+    promotion: RwLock<()>,
+    #[cfg(feature = "controller")]
+    has_limits: OnceLock<LimitReader>,
 }
 
 // The layout the log's doc states: the lock is the first field, and on a
@@ -300,13 +357,15 @@ pub struct Log {
 const _: () = {
     assert!(mem::offset_of!(Log, ring) == 0);
     #[cfg(target_pointer_width = "64")]
-    assert!(
-        size_of::<Log>()
-            == size_of::<Mutex<Ring>>()
-                + 4 * size_of::<AtomicU64>()
-                + size_of::<usize>()
-                + size_of::<Option<Box<dyn Fn() + Send + Sync>>>()
-    );
+    {
+        let fields = size_of::<Mutex<Ring>>()
+            + 4 * size_of::<AtomicU64>()
+            + size_of::<usize>()
+            + size_of::<Option<Box<dyn Fn() + Send + Sync>>>();
+        #[cfg(feature = "controller")]
+        let fields = fields + size_of::<RwLock<()>>() + size_of::<OnceLock<LimitReader>>();
+        assert!(size_of::<Log>() == fields);
+    }
 };
 
 impl fmt::Debug for Log {
@@ -347,6 +406,10 @@ impl Log {
             moves: AtomicU64::new(0),
             told_at: AtomicU64::new(0),
             led: AtomicU64::new(0),
+            #[cfg(feature = "controller")]
+            promotion: RwLock::new(()),
+            #[cfg(feature = "controller")]
+            has_limits: OnceLock::new(),
         }
     }
 
@@ -395,6 +458,22 @@ impl Log {
     /// a cut of the rows stands: the rows are as that write left them.
     pub fn head(&self) -> Position {
         self.ring.lock().head
+    }
+
+    /// Bind one store. The reader runs under the ring lock and must take no other lock.
+    #[cfg(feature = "controller")]
+    pub(crate) fn track_limits(&self, has_limits: impl Fn(u64) -> bool + Send + Sync + 'static) {
+        let _ = self.has_limits.set(Box::new(has_limits));
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn spending_through(&self) -> Option<u64> {
+        self.ring.lock().watched.spending
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn limited_through(&self) -> Option<u64> {
+        self.ring.lock().watched.limited
     }
 
     /// The earliest place a reader continues from: every event after it is
@@ -691,7 +770,12 @@ impl Log {
 
     fn append(&self, ring: &mut Ring, at: Position, event: Event) {
         ring.head = at;
-        ring.watched.push(self.watched, Entry { at, event });
+        let entry = Entry { at, event };
+        #[cfg(feature = "controller")]
+        ring.watched.record_spending(&entry, |generation| {
+            self.has_limits.get().is_some_and(|read| read(generation))
+        });
+        ring.watched.push(self.watched, entry);
         self.moved(ring);
     }
 
@@ -716,6 +800,50 @@ impl Log {
         if self.told_at.fetch_max(moves, Ordering::AcqRel) < moves {
             told();
         }
+    }
+
+    /// Publish a sample in one turn so no reader sees a head inside its baseline.
+    /// `leads` reads the fence under the lock: a release leaves the log leading.
+    #[cfg(feature = "controller")]
+    pub(crate) fn publish_limits(
+        &self,
+        term: u64,
+        generation: u64,
+        limits: &[usize],
+        leads: impl FnOnce() -> bool,
+    ) -> Option<u64> {
+        let mut ring = self.ring.lock();
+        self.leads_in(&ring, term).ok()?;
+        if !leads() {
+            return None;
+        }
+        ring.adopting = None;
+        let first = ring.head.seq + 1;
+        for (&limit, seq) in limits.iter().zip(first..) {
+            self.append(
+                &mut ring,
+                Position { seq, term },
+                Event::RateLimits { generation, limit },
+            );
+        }
+        drop(ring);
+        self.tell();
+        Some(first)
+    }
+
+    /// Keep a new take out of cleanup without holding the journal over callbacks.
+    /// A take holds every lease file, so cleanup may only try those locks.
+    #[cfg(feature = "controller")]
+    pub(crate) fn finish_before_take(&self, led: u64, finish: impl FnOnce() -> bool) -> bool {
+        let _guard = self.promotion.read();
+        self.led.load(Ordering::Relaxed) == led && finish()
+    }
+
+    /// A take between restoring the rows and installing the counters wins.
+    #[cfg(feature = "controller")]
+    pub(crate) fn restore_limits(&self, at: Position, install: impl FnOnce() -> bool) -> bool {
+        let ring = self.ring.lock();
+        !ring.leads && ring.head == at && install()
     }
 
     /// A standby's application of the leader's event at `at`: while the returned guard stands, the
@@ -842,13 +970,32 @@ impl AdoptionGuard<'_> {
     /// store keeps no load row. The listener is told at its end, under no
     /// lock of the log.
     pub fn mark(&self) {
+        self.record(Event::Term, || true);
+    }
+
+    #[cfg(any(feature = "controller", test))]
+    pub(crate) fn rate_limits(
+        &self,
+        generation: u64,
+        limit: usize,
+        install: impl FnOnce() -> bool,
+    ) -> bool {
+        self.record(Event::RateLimits { generation, limit }, install)
+    }
+
+    fn record(&self, event: Event, install: impl FnOnce() -> bool) -> bool {
         let mut ring = self.log.ring.lock();
-        if let Some(at) = self.pending(&mut ring) {
-            self.log.follow(&mut ring, at);
-            self.log.append(&mut ring, at, Event::Term);
+        let Some(at) = self.pending(&mut ring) else {
+            return false;
+        };
+        if !install() {
+            return false;
         }
+        self.log.follow(&mut ring, at);
+        self.log.append(&mut ring, at, event);
         drop(ring);
         self.log.tell();
+        true
     }
 
     /// The place this guard asked for, taken from the log: none once a
@@ -932,6 +1079,8 @@ impl Journal for Log {
     }
 
     fn term_rose(&self, term: u64) {
+        #[cfg(feature = "controller")]
+        let _guard = self.promotion.write();
         let mut ring = self.ring.lock();
         if term <= self.term.load(Ordering::Relaxed) {
             return;

@@ -1,21 +1,9 @@
-//! The dials of the membership protocol: one gRPC channel per peer address,
-//! shared by the probes, the relayed probes and the status broadcasts.
+//! Probes, relayed probes, status broadcasts and the sync stream share a gRPC channel
+//! per peer address. Reuse avoids a TCP handshake and, under mTLS, TLS setup per probe.
+//! A channel reconnects after failure, including when a peer restarts at the same address.
 //!
-//! Before, every one of them built an endpoint, connected and let the
-//! connection go: a TCP handshake per probe, and under mTLS a TLS handshake
-//! and four reads of the key material (the CA twice, the certificate, the
-//! key) besides a client configuration built and dropped on the spot; a
-//! member paid that once a second for the life of the process, more under
-//! suspicion and at every status change. A [`Channel`] connects on its first
-//! request and reconnects by itself after a failure, so one per peer address
-//! carries every dial to that peer, and a peer that restarts on its address
-//! answers again through the same channel. The sync stream to a peer runs
-//! on the same channel: a stream is one long request, and the request
-//! deadline bounds the wait for its response head only, not the frames
-//! after it, so a pair of members holds one connection per direction. The
-//! stream and the probes then share the connection's flow-control window
-//! on the accepting side, which is why the listener gives a connection more
-//! credit than one stream may hold (see the service's server builder).
+//! A pair of members shares one connection per direction. The listener gives the connection
+//! more flow-control credit than one stream can hold so the sync stream leaves room for probes.
 
 use std::{collections::HashMap, net::SocketAddr, str::FromStr, sync::Arc, time::Duration};
 
@@ -33,25 +21,16 @@ use crate::{
     transport::limits::MAX_MESSAGE_SIZE,
 };
 
-/// How long a dial waits for its connection.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long a dial waits for the peer's answer once its connection is up
-/// (the connect has [`CONNECT_TIMEOUT`] of its own; the wait in the
-/// channel's queue behind other dials to the same address is unbounded).
+/// Bounds the wait for response headers, excluding later stream frames.
+/// Connection setup has its own timeout. Queueing behind calls to the same address is unbounded.
 const RPC_TIMEOUT: Duration = Duration::from_secs(10);
-/// How often a kept channel pings its peer over HTTP/2, idle or not, and
-/// how long it waits for the pong: a peer gone without closing its socket
-/// (a dead host, a route that stopped) is found within two of these, and
-/// the channel redials on the next request instead of waiting out
-/// [`RPC_TIMEOUT`] on a half-open connection until the kernel gives up.
+/// HTTP/2 ping interval and pong timeout, even when idle. If a peer disappears without
+/// closing its socket, two intervals suffice to detect it and the next request redials.
 const KEEP_ALIVE: Duration = Duration::from_secs(5);
 
-/// The node's dials: its TLS identity when the mesh has one, and the channel
-/// it keeps per peer address.
 pub(crate) struct Dialer {
     mtls_manager: Option<Arc<MTLSManager>>,
-    /// A channel reconnects by itself, so an entry lives as long as its
-    /// address is a member's; [`Self::retain`] drops the rest.
     channels: Mutex<HashMap<SocketAddr, Channel>>,
 }
 
@@ -65,8 +44,7 @@ impl std::fmt::Debug for Dialer {
 }
 
 impl Dialer {
-    /// A dialer presenting the identity `mtls_manager` holds, or dialing in
-    /// the clear without one.
+    /// Presents the manager's mTLS identity or uses cleartext if no manager was supplied.
     pub(crate) fn new(mtls_manager: Option<Arc<MTLSManager>>) -> Arc<Self> {
         Arc::new(Self {
             mtls_manager,
@@ -79,8 +57,6 @@ impl Dialer {
         self.mtls_manager.as_ref()
     }
 
-    /// A `PingServer` call to `peer_node` carrying `payload` (a probe, a
-    /// relayed probe or a status broadcast), and the peer's answer.
     pub(crate) async fn ping(
         &self,
         peer_node: &NodeState,
@@ -104,10 +80,8 @@ impl Dialer {
         Ok(response.into_inner())
     }
 
-    /// The channel to `addr`: the one kept, or a new one that connects on
-    /// its first request. Two dials racing for a new address keep the first
-    /// channel made, so an address never has two. The dials in this module
-    /// and the sync stream to the peer at `addr` share it.
+    /// A new channel connects on its first request. Racing dials for the same
+    /// address keep the first channel inserted in the cache.
     pub(crate) async fn channel(
         &self,
         peer_name: &str,
@@ -120,10 +94,8 @@ impl Dialer {
         Ok(self.channels.lock().entry(addr).or_insert(channel).clone())
     }
 
-    /// The endpoint for `addr`: the connect and request deadlines, and under
-    /// mTLS the node's identity with the peer's address as the server name
-    /// (`peer_name` when the URL has no host, which a socket address always
-    /// has).
+    /// For mTLS, derive the server name from the URL host. The `peer_name` fallback
+    /// applies only to hostless URLs, which a socket address cannot produce.
     async fn endpoint(&self, peer_name: &str, addr: SocketAddr) -> Result<Endpoint, tonic::Status> {
         let scheme = if self.mtls_manager.is_some() {
             "https"
@@ -164,13 +136,11 @@ impl Dialer {
         Ok(endpoint)
     }
 
-    /// Drops the channels of every address `keep` refuses: the members that
-    /// left the table.
+    /// Pass a membership check as `keep` to evict channels for departed peers.
     pub(crate) fn retain(&self, keep: impl Fn(&SocketAddr) -> bool) {
         self.channels.lock().retain(|addr, _| keep(addr));
     }
 
-    /// How many peer addresses have a channel.
     #[cfg(test)]
     pub(crate) fn channel_count(&self) -> usize {
         self.channels.lock().len()

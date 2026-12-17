@@ -41,13 +41,16 @@ use tokio::{
 use tracing::{debug, error, info, warn};
 
 use crate::{
-    connection::engine::NO_ENGINE_CONNECTOR,
+    connection::{engine::NO_ENGINE_CONNECTOR, http_client::STALE_POOL_TLS_POLICY},
     health::{
         liveness,
         port::{HealthSink, ProbeAnswer},
     },
     identity::{
-        basic::{try_http_client, ConnectionMode, RuntimeType, Worker, WorkerType, WorkerTypeExt},
+        basic::{
+            is_tls_policy_current, try_http_client, ConnectionMode, RuntimeType, Worker,
+            WorkerType, WorkerTypeExt,
+        },
         endpoint::{grpc_base_url, Endpoint},
         error::WorkerResult,
     },
@@ -66,8 +69,9 @@ use crate::{
     runtime::WorkerRuntime,
     settings::UnhealthyRemovalScope,
     worker::{
-        EngineAggregateMetricsSnapshot, FlushCacheResult, HealthCheckConfig, ProfileOptions,
-        ProfileResult, SchedulerLoadSnapshot, WorkerLoadResponse, WorkerStatus,
+        EngineAggregateMetricsSnapshot, EngineDial, FlushCacheResult, HealthCheckConfig,
+        LoadReportSource, ProfileOptions, ProfileResult, SchedulerLoadSnapshot, WorkerLoadResponse,
+        WorkerStatus,
     },
 };
 
@@ -1510,18 +1514,29 @@ fn engine_id_may_be_stale(launched_status: WorkerStatus, worker: &dyn Worker) ->
 /// rather than a tolerated gap: the caller must tell a read that did not
 /// complete (retry later) from an engine that reports no id (nothing to
 /// retry).
+///
+/// The call carries the worker's key. Check plaintext permission before
+/// the dial and again before the RPC in case the policy changed.
 async fn read_kv_engine_id(worker: &dyn Worker) -> Result<Option<String>, String> {
+    let policy_current = || {
+        is_tls_policy_current(worker)
+            .then_some(())
+            .ok_or_else(|| STALE_POOL_TLS_POLICY.to_string())
+    };
+    policy_current()?;
     let connected = match worker.engine_connector() {
         Some(connector) => {
             let runtime = worker.metadata().spec.runtime_type;
+            let dial = EngineDial::for_worker(worker)?;
             connector
-                .connect_grpc(&grpc_base_url(worker.base_url()), runtime)
+                .connect_grpc_with(&grpc_base_url(worker.base_url()), runtime, &dial)
                 .await
         }
         None => Err(NO_ENGINE_CONNECTOR.to_string()),
     };
-    connected
-        .map_err(|e| format!("Failed to connect to gRPC: {e}"))?
+    let connection = connected.map_err(|e| format!("Failed to connect to gRPC: {e}"))?;
+    policy_current()?;
+    connection
         .kv_engine_id()
         .await
         .map_err(|e| format!("Failed to fetch gRPC server info: {e}"))
@@ -2145,7 +2160,8 @@ impl WorkerManager {
     ///
     /// Workers the monitor has no load for are left out rather than reported
     /// as idle, so a gateway that has not polled yet answers with an empty
-    /// `loads` array.
+    /// `loads` array. A withdrawn rank lists no row but still counts in
+    /// `dp_rank_count`, so the answer reads as short of a rank.
     ///
     /// A rank names its worker by the masked address: the route is public,
     /// and a registered address may carry a password or a token.
@@ -2162,7 +2178,7 @@ impl WorkerManager {
         let mut workers = worker_registry.get_all();
         workers.sort_by(|a, b| a.url().cmp(b.url()));
 
-        let mut loads = Vec::new();
+        let (mut loads, mut rank_count) = (Vec::new(), 0);
         for worker in workers {
             if model_id.is_some_and(|model| !worker.supports_model(model)) {
                 continue;
@@ -2171,7 +2187,10 @@ impl WorkerManager {
                 continue;
             };
             let worker_type = worker.worker_type().to_string();
-            loads.extend(report.loads.iter().map(|rank| SchedulerLoadSnapshot {
+            rank_count += usize::try_from(report.dp_rank_count)
+                .unwrap_or(0)
+                .max(report.loads.len());
+            loads.extend(report.current_ranks().map(|rank| SchedulerLoadSnapshot {
                 worker: Some(worker.redacted_url().to_string()),
                 worker_type: Some(worker_type.clone()),
                 ..rank.clone()
@@ -2181,10 +2200,12 @@ impl WorkerManager {
         WorkerLoadResponse {
             timestamp: Utc::now().to_rfc3339(),
             version: version.to_string(),
-            dp_rank_count: loads.len() as i32,
+            dp_rank_count: i32::try_from(rank_count).unwrap_or(i32::MAX),
             aggregate: EngineAggregateMetricsSnapshot::from_ranks(&loads),
             loads,
             sampled_at: None,
+            dp_rank_count_unverified: false,
+            source: LoadReportSource::Poll,
         }
     }
 
