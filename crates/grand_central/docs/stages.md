@@ -225,7 +225,11 @@ Other roles without a live rate drain at the eligible compared peers' mean rate,
 
 - Where that share is over `threshold`, every worker the match names is a holder, though the match is under one block.
 
-The cache-aware scorer sequence (`warmup-slice`, `prefix-affinity`, `kv-pressure`, `least-load`) also lets an eligible idle peer take a hit. A holder with no gateway-local requests in flight yields only when its complete backend report shows more waiting uncached tokens than both the retained prefix's token price and 1,024 tokens. The peer must have no local requests and no backend running or queued requests, according to its complete report. Missing or partial reports do not trigger this rule. Other scorer sequences do not opt into this rule by reading load reports for another purpose.
+The cache-aware scorer sequence (`warmup-slice`, `prefix-affinity`, `kv-pressure`, `least-load`) also lets an eligible idle peer take a hit.
+A holder with no gateway-local requests in flight yields only when its complete backend report shows more waiting uncached tokens than both the retained prefix's token price and 1,024 tokens.
+The peer must have no local requests and no backend running or queued requests, according to its complete report.
+Missing or partial reports do not trigger this rule.
+Other scorer sequences do not opt into this rule by reading load reports for another purpose.
 
 Under a `decay` above zero a holder's backlog takes from its match:
 

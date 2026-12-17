@@ -5702,11 +5702,7 @@ fn drawn_spill_load(
         let row = &candidates[i as usize];
         let local = facts.in_flight(row);
         sum += u64::from(local);
-        idle |= !idle
-            && local == 0
-            && cutoff
-                .load(row)
-                .is_some_and(crate::engine::view::LoadRow::queue_idle);
+        idle |= !idle && local == 0 && cutoff.load(row).is_some_and(|load| load.queue_idle());
     }
     (sum as f32 / kept.len().max(1) as f32, idle)
 }
@@ -5848,6 +5844,10 @@ fn taken_up(
 /// target handed out: the filters kept no holder of a full naming. The
 /// word is a parameter of the type, so the order of any other draw is the
 /// code it was.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the draw's inputs and buffers plus the cutoff shared with the scorers"
+)]
 #[inline(never)]
 fn order_joined<const AGAIN: bool>(
     profile: &Profile,

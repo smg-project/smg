@@ -347,22 +347,14 @@ fn gates_of(p: &ProfileSpec, view: &ViewSpec) -> Gates {
 /// The load-aware scoring composition used by the cache-aware preset.
 /// Match the built-ins, not the profile name: pairs and serialized
 /// documents may use the same composition under another name.
-fn has_backend_queue(score: &[ScoreSpec], from: StageInputs<'_>) -> bool {
-    let typed = |entry: &ScoreSpec| match entry {
-        ScoreSpec::Params(stage) => Some(stage.clone()),
-        ScoreSpec::Name(name) if matches!(from.catalog.find_scorer(name), Some(Found::Typed)) => {
-            ScoreStage::by_name(name)
-        }
-        _ => None,
-    };
-    matches!(
-        score,
-        [warmup, prefix, kv, load]
-            if matches!(typed(warmup), Some(ScoreStage::WarmupSlice(_)))
-                && matches!(typed(prefix), Some(ScoreStage::PrefixAffinity(_)))
-                && matches!(typed(kv), Some(ScoreStage::KvPressure(_)))
-                && matches!(typed(load), Some(ScoreStage::LeastLoad(_)))
-    )
+fn has_backend_queue(score: &[ScoreSpec]) -> bool {
+    // Built-in names are reserved. Only scored() may invoke a registered factory.
+    score.iter().map(ScoreSpec::name).eq([
+        "warmup-slice",
+        "prefix-affinity",
+        "kv-pressure",
+        "least-load",
+    ])
 }
 
 /// The least a send to a holder counts in the profile's count of sends
@@ -1206,7 +1198,7 @@ pub(super) fn check_profile(
         };
         filters.push(filter);
     }
-    let backend_queue = has_backend_queue(&p.score, from);
+    let backend_queue = has_backend_queue(&p.score);
     let mut scorers = Vec::with_capacity(p.score.len());
     let mut by_key = false;
     let mut kv_gate = None;

@@ -452,6 +452,19 @@ fn dropped_as<T: ?Sized, F>(found: Option<Found<T, F>>) -> Option<&'static str> 
     }
 }
 
+#[test]
+fn checking_for_the_cache_aware_sequence_builds_a_custom_scorer_once() {
+    let mut catalog = StageRegistry::builtin();
+    let built = Arc::new(AtomicUsize::new(0));
+    by_way(2, &mut catalog, "counted", &built).expect("a free name");
+    let before = built.load(Ordering::Relaxed);
+    let document = spec(
+        r#"{"score":["warmup-slice","prefix-affinity","kv-pressure","counted"],"pick":"best"}"#,
+    );
+    document.validate_in(&catalog, &[]).expect("valid profile");
+    assert_eq!(built.load(Ordering::Relaxed) - before, 1);
+}
+
 /// Even a plain build discarded for a name mismatch gets one `name` call per lookup.
 #[test]
 fn the_lookup_asks_a_plain_factorys_build_its_name_once() {

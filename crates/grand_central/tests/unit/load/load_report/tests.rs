@@ -669,6 +669,8 @@ fn a_partially_measured_queue_is_not_a_baseline() {
     report.loads[1].worker = Some("another-upstream-worker".to_owned());
     assert_eq!(queue(&report), None);
     report.loads[1].worker = None;
+    report.loads[1].num_waiting_uncached_tokens = 4096;
+    assert_eq!(queue(&report), None, "tokens without a queued request");
     report.loads[1].num_waiting_uncached_tokens = -1;
     assert_eq!(queue(&report), None);
 }

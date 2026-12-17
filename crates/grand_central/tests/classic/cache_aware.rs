@@ -670,7 +670,7 @@ mod accounted {
                 loads: LoadSnapshot::from_loads_for_test(Vec::new()),
                 feed: watched.then(|| {
                     TestFeed::attached_to(|receiver| {
-                        engine.set_loads(receiver.expect("the report receiver"))
+                        engine.set_loads(receiver.expect("the report receiver"));
                     })
                 }),
                 block_size,

@@ -78,8 +78,8 @@ pub(crate) fn sampled_row(
                 && rank.num_running_reqs >= 0
                 && rank.num_waiting_reqs >= 0
                 && rank.num_waiting_uncached_tokens >= 0
-                // Zero work with a nonempty queue can mean an omitted metric.
-                && (rank.num_waiting_uncached_tokens > 0 || rank.num_waiting_reqs == 0);
+                // A missing count or token measurement can appear as zero.
+                && (rank.num_waiting_uncached_tokens > 0) == (rank.num_waiting_reqs > 0);
             queue_ordered &= last_rank < id;
             last_rank = id;
             if (0..64).contains(&id) {

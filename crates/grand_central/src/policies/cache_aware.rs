@@ -702,6 +702,10 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
     /// `reads` hands the first pass its reader. Each row's entry is read once: its match rides the
     /// row's slot, bit for bit, to the pass that scores. Returns the band and the count of rows
     /// written the ceiling, which [`Scorer::score_front`] reads; other entries drop it.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the scoring inputs plus separate readers for affinity and age-limited loads"
+    )]
     #[inline(always)]
     fn rank<R: FnMut(u32) -> AffinityFacts>(
         &self,
@@ -956,6 +960,10 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
     /// its whole blocks, and scores `1.0` under the spill gate at the match's price. One pass,
     /// reading no row's entry. Rows are found as in [`Self::rank_drawn`] behind a draw, else by a
     /// walk beside the kept rows; `FRONT` as there.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the drawn scoring inputs plus the tree match shared by its holders"
+    )]
     #[inline(never)]
     fn rank_tree<const FRONT: bool>(
         &self,
