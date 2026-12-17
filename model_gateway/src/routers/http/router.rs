@@ -11927,13 +11927,13 @@ mod tests {
 
     #[tokio::test]
     async fn route_responses_normalizes_deepseek_ultra_effort_to_max_and_rejects_aliased_zai() {
-        let captured = Arc::new(parking_lot::Mutex::new(None::<Value>));
+        let captured = Arc::new(parking_lot::Mutex::new(None::<(String, Value)>));
         let seen = Arc::clone(&captured);
-        let app =
-            axum::Router::new().fallback(axum::routing::post(move |Json(payload): Json<Value>| {
+        let app = axum::Router::new().fallback(axum::routing::post(
+            move |uri: http::Uri, Json(payload): Json<Value>| {
                 let seen = Arc::clone(&seen);
                 async move {
-                    *seen.lock() = Some(payload);
+                    *seen.lock() = Some((uri.path().to_owned(), payload));
                     (
                         StatusCode::OK,
                         [(CONTENT_TYPE, "application/json")],
@@ -11946,7 +11946,8 @@ mod tests {
                         .to_string(),
                     )
                 }
-            }));
+            },
+        ));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         #[expect(
@@ -11987,7 +11988,15 @@ mod tests {
         );
         let tenant = TenantRequestMeta::new(TenantKey::new("test-ultra"));
 
-        for alias in ["ds-alias", "deepseek-v4-pro", "shadowed-ds-fast"] {
+        for (alias, expected_path, expected_model) in [
+            (
+                "ds-alias",
+                "/v1/responses",
+                "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+            ),
+            ("deepseek-v4-pro", "/local/v1/responses", "local"),
+            ("shadowed-ds-fast", "/shadowed/v1/responses", shadowed_ds),
+        ] {
             let ds_req: ResponsesRequest = serde_json::from_value(serde_json::json!({
                 "model": alias,
                 "input": "hello",
@@ -11996,10 +12005,12 @@ mod tests {
             .unwrap();
             let response = router.route_responses(None, &tenant, ds_req, alias).await;
             assert_eq!(response.status(), StatusCode::OK, "{alias}");
-            let forwarded = captured
+            let (path, forwarded) = captured
                 .lock()
                 .take()
                 .unwrap_or_else(|| panic!("{alias} must reach upstream"));
+            assert_eq!(path, expected_path, "{alias}");
+            assert_eq!(forwarded["model"], expected_model, "{alias}: {forwarded}");
             assert_eq!(
                 forwarded["reasoning"]["effort"], "max",
                 "{alias}: {forwarded}"
@@ -12016,10 +12027,12 @@ mod tests {
             .route_responses(None, &tenant, zai_allowed, "opaque-glm")
             .await;
         assert_eq!(ok_zai.status(), StatusCode::OK);
-        let forwarded_zai = captured
+        let (zai_path, forwarded_zai) = captured
             .lock()
             .take()
             .expect("allowed Z.ai request must reach upstream recorder");
+        assert_eq!(zai_path, "/zai/v1/responses");
+        assert_eq!(forwarded_zai["model"], "zai-org/GLM-5.3", "{forwarded_zai}");
         assert_eq!(
             forwarded_zai["reasoning"]["effort"], "high",
             "{forwarded_zai}"

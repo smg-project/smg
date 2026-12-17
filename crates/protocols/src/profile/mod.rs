@@ -198,12 +198,31 @@ impl ProviderProfile {
 
     /// Provider profile for a request whose client model name resolved to
     /// `canonical_model_id` in the worker registry. Checks the canonical id
-    /// first without following shadowed `--model-alias` entries, falling back
-    /// to `client_model_id` when the canonical id carries no vendor profile
+    /// first without following shadowed `--model-alias` entries; when the
+    /// canonical id carries no vendor profile, trusts a registered
+    /// `--model-alias` only if its `served` target equals `canonical_model_id`,
+    /// otherwise falls back to segment-based detection on `client_model_id`
     /// (for example, a vendor-named worker-card alias over a generic id).
     pub fn for_resolved_model(canonical_model_id: &str, client_model_id: &str) -> Self {
         match Self::for_canonical_model(canonical_model_id) {
-            Self::Generic => Self::for_model(client_model_id),
+            Self::Generic => {
+                let registered = registry()
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(client_model_id)
+                    .and_then(|registered| match registered {
+                        Registered::Alias {
+                            served, profile, ..
+                        } if served.as_ref() == canonical_model_id => Some(*profile),
+                        Registered::Contract { profile, .. }
+                            if client_model_id == canonical_model_id =>
+                        {
+                            Some(*profile)
+                        }
+                        _ => None,
+                    });
+                registered.unwrap_or_else(|| Self::from_model_segments(client_model_id))
+            }
             profile => profile,
         }
     }
@@ -1491,6 +1510,25 @@ mod tests {
         assert_eq!(
             ProviderProfile::for_resolved_model("zai-org/GLM-5.3", "opaque-glm"),
             ProviderProfile::Zai
+        );
+
+        // Shadowed opaque worker id and alias handoff to a generic worker must
+        // not inherit the stale configured --model-alias profile.
+        let opaque_shadowed = "resolved-model-test/fast";
+        let handed_off = "resolved-model-test/handoff-fast";
+        ProviderProfile::register_model_aliases([
+            (opaque_shadowed, "deepseek-v4-pro"),
+            (handed_off, "deepseek-v4-pro"),
+        ]);
+        assert_eq!(
+            ProviderProfile::for_resolved_model(opaque_shadowed, opaque_shadowed),
+            ProviderProfile::Generic,
+            "opaque worker id shadowing a configured alias must stay Generic"
+        );
+        assert_eq!(
+            ProviderProfile::for_resolved_model("local", handed_off),
+            ProviderProfile::Generic,
+            "alias handed off to a generic worker must not inherit the stale configured alias profile"
         );
     }
 }

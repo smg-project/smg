@@ -13974,14 +13974,14 @@ mod tests {
 
     #[tokio::test]
     async fn route_responses_pd_normalizes_deepseek_ultra_effort_to_max_and_rejects_aliased_zai() {
-        let prefill_seen = Arc::new(parking_lot::Mutex::new(None::<Value>));
-        let decode_seen = Arc::new(parking_lot::Mutex::new(None::<Value>));
-        let spawn_stub = |slot: Arc<parking_lot::Mutex<Option<Value>>>| async move {
+        let prefill_seen = Arc::new(parking_lot::Mutex::new(None::<(String, Value)>));
+        let decode_seen = Arc::new(parking_lot::Mutex::new(None::<(String, Value)>));
+        let spawn_stub = |slot: Arc<parking_lot::Mutex<Option<(String, Value)>>>| async move {
             let app = axum::Router::new().fallback(axum::routing::post(
-                move |axum::Json(payload): axum::Json<Value>| {
+                move |uri: http::Uri, axum::Json(payload): axum::Json<Value>| {
                     let slot = Arc::clone(&slot);
                     async move {
-                        *slot.lock() = Some(payload);
+                        *slot.lock() = Some((uri.path().to_owned(), payload));
                         (
                             StatusCode::OK,
                             [(CONTENT_TYPE, "application/json")],
@@ -14059,7 +14059,14 @@ mod tests {
         ));
 
         let tenant = TenantRequestMeta::new(TenantKey::new("test-pd-ultra"));
-        for alias in ["ds-pd-alias", "deepseek-v4-pro"] {
+        for (alias, expected_path, expected_model) in [
+            (
+                "ds-pd-alias",
+                "/v1/responses",
+                "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+            ),
+            ("deepseek-v4-pro", "/local/v1/responses", "local-pd"),
+        ] {
             let ds_req: ResponsesRequest = serde_json::from_value(serde_json::json!({
                 "model": alias,
                 "input": "hello",
@@ -14069,10 +14076,12 @@ mod tests {
             let response = router.route_responses(None, &tenant, ds_req, alias).await;
             assert_eq!(response.status(), StatusCode::OK, "{alias}");
             for (side, slot) in [("prefill", &prefill_seen), ("decode", &decode_seen)] {
-                let body = slot
+                let (path, body) = slot
                     .lock()
                     .take()
                     .unwrap_or_else(|| panic!("{alias} {side} must receive normalized request"));
+                assert_eq!(path, expected_path, "{alias} {side}");
+                assert_eq!(body["model"], expected_model, "{alias} {side}: {body}");
                 assert_eq!(body["reasoning"]["effort"], "max", "{alias} {side}: {body}");
             }
         }
@@ -14088,10 +14097,12 @@ mod tests {
             .await;
         assert_eq!(ok_zai.status(), StatusCode::OK);
         for (side, slot) in [("prefill", &prefill_seen), ("decode", &decode_seen)] {
-            let body = slot
+            let (path, body) = slot
                 .lock()
                 .take()
                 .unwrap_or_else(|| panic!("allowed Z.ai request must reach {side} recorder"));
+            assert_eq!(path, "/zai/v1/responses", "{side}");
+            assert_eq!(body["model"], "zai-org/GLM-5.3", "{side}: {body}");
             assert_eq!(body["reasoning"]["effort"], "high", "{side}: {body}");
         }
 
