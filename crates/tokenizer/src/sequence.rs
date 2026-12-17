@@ -117,8 +117,11 @@ pub struct Sequence {
 
     /// Whether to skip special tokens when decoding
     skip_special_tokens: bool,
-    /// The backend's own per-stream decoder, when it has one. Then
-    /// `token_ids`, `prefix_index` and `cached_prefix` stay unused.
+    /// The per-stream decoder, when there is one: the backend's own
+    /// (`Incremental`), or the crate's direct byte-fallback stream
+    /// (`Other(ColdByteFallback(Some(_)))`); `Other(ColdByteFallback(None))`
+    /// takes the window road. When a stream decoder is installed, `token_ids`
+    /// (apart from any seed), `prefix_index` and `cached_prefix` stay unused.
     incremental: DecoderSlot,
     eager_stop_matching: bool,
     /// Whether the sequence began from seed tokens: its window then holds
@@ -291,11 +294,15 @@ impl Sequence {
     ///
     /// When the tokenizer provides an [`IncrementalDecoder`] (HuggingFace
     /// tokenizers with a plain `ByteLevel` decoder: Qwen, Llama 3, GPT-2 style
-    /// vocabularies; every tiktoken vocabulary), the token goes through it and
-    /// `token_ids()` / `text()` do not track a decode window. Otherwise this delegates to
-    /// `Decoder::decode_step`: HuggingFace's native `step_decode_stream` for
-    /// its other decoders, the default double-decode algorithm for the rest;
-    /// both drain the retained ids and cache the prefix internally.
+    /// vocabularies; every tiktoken vocabulary), or when `Sequence` installs
+    /// the direct `ByteFallbackStream` for SentencePiece byte-fallback chains
+    /// (Gemma 3, Gemma 4, Llama 2) on eligible vocabularies and seeds, the
+    /// token goes through that stream decoder and `token_ids()` / `text()` do
+    /// not track a decode window (retaining only any seed). Otherwise this
+    /// delegates to `Decoder::decode_step`: HuggingFace's native
+    /// `step_decode_stream` for its remaining decoders, the default
+    /// double-decode algorithm for the rest; both drain the retained ids and
+    /// cache the prefix internally.
     #[inline]
     pub fn append_token(&mut self, token_id: TokenIdType) -> Result<String> {
         if let DecoderSlot::Incremental(decoder) = &mut self.incremental {
@@ -496,9 +503,10 @@ impl Sequence {
     }
 
     /// Get the current token ids in the buffer (sliding window, not full history).
-    /// When a direct stream decoder (`sequence_decoder` or byte-fallback direct
-    /// stream) is installed, this retains only any seed tokens across
-    /// `append_token*` and `finish()` (empty when unseeded, cleared by `clear()`).
+    /// When a direct stream decoder is installed — either the tokenizer's
+    /// [`IncrementalDecoder`] or `ByteFallbackStream` on eligible vocabularies —
+    /// this retains only any seed tokens across `append_token*` and `finish()`
+    /// (empty when unseeded, cleared by `clear()`).
     #[inline]
     pub fn token_ids(&self) -> &[TokenIdType] {
         &self.token_ids
@@ -508,10 +516,11 @@ impl Sequence {
     ///
     /// WARNING: after `append_token()` calls, this only decodes the sliding
     /// window (retained tokens), not the full sequence history. When a direct
-    /// stream decoder (`sequence_decoder` or byte-fallback direct stream) is
-    /// installed, this decodes only any retained seed tokens (empty when
-    /// unseeded) across `append_token*` and `finish()`. Use the incremental
-    /// return values from `append_token()` to build the full text.
+    /// stream decoder is installed — either the tokenizer's
+    /// [`IncrementalDecoder`] or `ByteFallbackStream` on eligible vocabularies —
+    /// this decodes only any retained seed tokens (empty when unseeded) across
+    /// `append_token*` and `finish()`. Use the incremental return values from
+    /// `append_token()` to build the full text.
     pub fn text(&self) -> Result<String> {
         self.tokenizer
             .decode(&self.token_ids, self.skip_special_tokens)
