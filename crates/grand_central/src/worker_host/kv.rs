@@ -3,8 +3,8 @@
 //!
 //! A data-parallel engine is one row a rank, with one events stream, its rank 0 row's. A batch
 //! names its rank and is written to the rank's row, which the adapter asks the holder for. A
-//! stream's reset, new connection and removal reach every row it writes; a reset or new connection
-//! in flight as a row moves to another stream can land behind that stream's clear.
+//! stream's reset, new connection and removal reach every row it still writes, skipping any row
+//! whose state has been released to another stream or a removal.
 //!
 //! One stream writes a row, and only while its feed's record ([`Feed`]) stands. A row moves between
 //! streams in one hold of the rows' lock, its old state released and its lane cleared there, so it
@@ -434,14 +434,23 @@ impl KvAdapter {
         }
     }
 
-    /// The rows `id`'s stream writes now, read in one hold of the lock:
-    /// its own first, unless another stream took it, then the rows of
-    /// other ranks.
-    fn written_by(&self, id: WorkerId) -> Vec<WorkerId> {
+    /// The rows `id`'s stream writes now alongside their apply states, read in
+    /// one hold of the lock: its own first, unless another stream took it or it
+    /// has left, then the rows of other ranks.
+    fn written_by(&self, id: WorkerId) -> Vec<(WorkerId, Arc<AppliedCell>)> {
         let rows = self.rows.lock();
-        let own = rows.written.get(&id).is_none_or(|own| own.stream == id);
-        let fed = rows.fed.get(&id).into_iter().flatten().copied();
-        own.then_some(id).into_iter().chain(fed).collect()
+        let own = rows
+            .written
+            .get(&id)
+            .filter(|own| own.stream == id && !own.leaving)
+            .map(|own| (id, Arc::clone(&own.applied)));
+        let fed = rows.fed.get(&id).into_iter().flatten().filter_map(|&row| {
+            rows.written
+                .get(&row)
+                .filter(|written| written.stream == id && !written.leaving)
+                .map(|written| (row, Arc::clone(&written.applied)))
+        });
+        own.into_iter().chain(fed).collect()
     }
 
     /// The blocks the rows `id`'s stream writes held behind their last
@@ -1057,7 +1066,11 @@ impl KvEventSink for KvAdapter {
     }
 
     fn reconnected(&self, id: WorkerId) {
-        for row in self.written_by(id) {
+        for (row, applied) in self.written_by(id) {
+            let locked = applied.state.lock();
+            if locked.released {
+                continue;
+            }
             self.tables.reconnected(row);
         }
     }
@@ -1068,23 +1081,41 @@ impl KvEventSink for KvAdapter {
         let feed = self.feeds.lock().get(&id).cloned();
         let mut missed = 0;
         match rank {
-            // One rank's reset goes to the row `routed` names for it, whichever stream writes
+            // One rank's reset goes to the row `routed` names for it while this stream still owns
             // it; a rank with no row holds nothing to reset.
             Some(rank) => {
                 if let Some(row) = self.routed(id, rank) {
-                    missed = self.tables.resync(row, Some(rank), reason);
+                    let applied = self
+                        .rows
+                        .lock()
+                        .written
+                        .get(&row)
+                        .filter(|written| written.stream == id && !written.leaving)
+                        .map(|written| Arc::clone(&written.applied));
+                    if let Some(applied) = applied {
+                        let locked = applied.state.lock();
+                        if !locked.released {
+                            missed = self.tables.resync(row, Some(rank), reason);
+                        }
+                    }
                 }
             }
-            // The stream's reset reaches every row it writes, its own
-            // first.
+            // Hold each row's state lock through `tables.resync` so a delayed reset cannot consume
+            // a pending gap written by another stream that claimed the row in between.
             None => {
-                for row in self.written_by(id) {
+                for (row, applied) in self.written_by(id) {
+                    let locked = applied.state.lock();
+                    if locked.released {
+                        continue;
+                    }
                     missed += self.tables.resync(row, None, reason);
                 }
             }
         }
         if let Some(feed) = feed {
-            if missed > 0 {
+            // A snapshot carries the state a pending replay would have; match the gateway's sink,
+            // which drops any pending replay uncounted on Snapshot.
+            if missed > 0 && reason != ResyncReason::Snapshot {
                 Metrics::record_kv_event_missed_batches(&feed.url, missed);
                 if let Some(runtime) = &feed.runtime {
                     runtime.record_kv_event_missed_batches(missed);

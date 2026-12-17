@@ -17,7 +17,11 @@ impl Series {
     }
 
     fn read(&self, name: &str, labels: &[&str]) -> Option<f64> {
-        let worker = format!("worker=\"{URL}\"");
+        self.read_for(URL, name, labels)
+    }
+
+    fn read_for(&self, worker_url: &str, name: &str, labels: &[&str]) -> Option<f64> {
+        let worker = format!("worker=\"{worker_url}\"");
         let open = format!("{name}{{");
         self.handle.render().lines().find_map(|line| {
             let (series, value) = line.rsplit_once(' ')?;
@@ -554,7 +558,141 @@ fn a_refused_replay_and_restart_count_pending_gap_as_missed_once() {
             Some(8.0)
         );
         assert_eq!(rt.kv_event_totals().expect("stats").missed_batches, 8);
+
+        // A Snapshot resync delivers the state a pending replay would have: missed count stays 8.
+        assert_eq!(
+            sink.admit(f.row, 0, facts(1), &wide(16, 32)),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            sink.admit(f.row, 0, facts(5), &wide(17, 32)),
+            BatchOutcome::Gap {
+                expected: 2,
+                received: 5
+            }
+        );
+        sink.resync(f.row, None, ResyncReason::Snapshot);
+        assert_eq!(
+            series.read("smg_kv_event_missed_batches_total", &[]),
+            Some(8.0)
+        );
+        assert_eq!(rt.kv_event_totals().expect("stats").missed_batches, 8);
     });
+}
+
+/// A delayed stream-wide reset skips any rank row another stream has already claimed, so it
+/// neither clears the new owner's cursor nor charges the new owner's pending gap to the old worker.
+#[test]
+fn a_delayed_resync_skips_a_rank_claimed_by_another_stream() {
+    use super::ranks::{rank_facts, Ranked, OTHER, UPPER};
+
+    let series = Series::new();
+    let f = Ranked::new();
+    let upper = f.upper();
+    let other = f.other(OTHER);
+    let rt_a = f
+        .host
+        .objects
+        .registry()
+        .get_by_url(URL)
+        .expect("engine A worker")
+        .runtime_state()
+        .expect("engine A runtime");
+    let rt_b = f
+        .host
+        .objects
+        .registry()
+        .get_by_url(OTHER)
+        .expect("engine B worker")
+        .runtime_state()
+        .expect("engine B runtime");
+    rt_a.init_kv_event_stats(true);
+    rt_b.init_kv_event_stats(true);
+
+    // Engine A claims rank 0 and rank 1, then layout reassigns rank 1 to engine B.
+    assert_eq!(
+        f.sink.admit(f.lower, 0, facts(1), &wide(1, 32)),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        f.sink.admit(f.lower, 1, facts(1), &wide(2, 32)),
+        BatchOutcome::Applied
+    );
+    assert_eq!(f.write(rank_facts(UPPER, OTHER, 1)), upper);
+
+    let cell_a0 = Arc::clone(
+        &f.sink
+            .rows
+            .lock()
+            .written
+            .get(&f.lower)
+            .expect("engine A rank-0 state")
+            .applied,
+    );
+    let (entered, at_body) = mpsc::channel();
+    let (release, held) = mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        let release = release;
+        let tables = &f.tables;
+        let lower = f.lower;
+        scope.spawn(move || {
+            let outcome = tables.admit_through(lower, 0, facts(2), &mut |_| {
+                entered.send(()).expect("test waits for rank-0 lane lock");
+                let _ = held.recv();
+            });
+            assert_eq!(outcome, BatchOutcome::Applied);
+        });
+        at_body.recv().expect("rank-0 lane lock is held");
+
+        // Engine A starts a stream-wide reset; it snapshots its rows and blocks on rank 0's lane.
+        let reset = scope.spawn(|| {
+            metrics::with_local_recorder(&series.recorder, || {
+                f.sink.resync(f.lower, None, ResyncReason::OutOfRange);
+            });
+        });
+        // Rank 0's state lock is held through `tables.resync`, so `try_lock().is_none()` proves
+        // `written_by` already snapshotted both rows and `resync` is parked on rank 0's lane lock.
+        assert!(within(|| cell_a0.try_lock().is_none()));
+
+        // While A is parked on rank 0, engine B claims rank 1 and opens a pending gap (3..6).
+        metrics::with_local_recorder(&series.recorder, || {
+            assert_eq!(
+                f.sink.admit(other, 1, facts(2), &wide(3, 32)),
+                BatchOutcome::Applied
+            );
+            assert_eq!(
+                f.sink.admit(other, 1, facts(6), &wide(4, 32)),
+                BatchOutcome::Gap {
+                    expected: 3,
+                    received: 6
+                }
+            );
+        });
+
+        drop(release);
+        reset.join().expect("engine A resync finishes");
+    });
+
+    assert_eq!(
+        series.read_for(URL, "smg_kv_event_missed_batches_total", &[]),
+        None
+    );
+    assert_eq!(rt_a.kv_event_totals().expect("stats").missed_batches, 0);
+    assert_eq!(f.tables.indexed_blocks(upper, 1), 1);
+    let cursor_b = f.sink.cursor(other, 1).expect("engine B rank-1 cursor");
+    assert_eq!(cursor_b.applied, 2);
+    assert!(cursor_b.replay_pending);
+
+    // Engine B's own reset still counts its 3 missed batches under B, not A.
+    metrics::with_local_recorder(&series.recorder, || {
+        f.sink.resync(other, None, ResyncReason::OutOfRange);
+    });
+    assert_eq!(
+        series.read_for(OTHER, "smg_kv_event_missed_batches_total", &[]),
+        Some(3.0)
+    );
+    assert_eq!(rt_b.kv_event_totals().expect("stats").missed_batches, 3);
+    assert_eq!(rt_a.kv_event_totals().expect("stats").missed_batches, 0);
 }
 
 /// `KvAdapter::admit_under` records unrecovered kept/cleared gaps, restart and gap-cleared
