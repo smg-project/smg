@@ -786,6 +786,83 @@ async fn a_grpc_replay_cannot_restore_only_one_side_of_a_redistribution() {
     check_window(&monitor, &worker, 20);
 }
 
+#[tokio::test]
+async fn a_grpc_replay_of_a_discarded_reduction_still_limits_a_peer_increase() {
+    let (monitor, worker) = window_worker();
+    let at = Instant::now() - Duration::from_secs(1);
+    push_window(&monitor, &worker, at, 100, &[16, 4]);
+    check_window(&monitor, &worker, 20);
+    monitor.apply_pushed_load(&worker, 0, &window_record(2, 4, 0), at);
+    poll_window(&monitor, &worker, 2, &[]);
+    push_window(&monitor, &worker, at, 0, &[4, 16]);
+    check_window(&monitor, &worker, 20);
+}
+
+#[tokio::test]
+async fn a_grpc_replay_cannot_restore_a_limit_after_a_discarded_zero() {
+    let (monitor, worker) = window_worker();
+    let at = Instant::now() - Duration::from_secs(1);
+    push_window(&monitor, &worker, at, 100, &[4, 4]);
+    check_window(&monitor, &worker, 8);
+    monitor.apply_pushed_load(&worker, 0, &window_record(2, 0, 0), at);
+    check_window(&monitor, &worker, 8);
+    monitor.apply_pushed_load(&worker, 0, &window_record(2, 0, 0), at);
+    poll_window(&monitor, &worker, 2, &[]);
+    monitor.apply_pushed_load(&worker, 1, &window_record(2, 16, 0), at);
+    check_window(&monitor, &worker, 8);
+}
+
+#[tokio::test]
+async fn a_grpc_replay_discarded_by_a_poll_cannot_narrow_a_partial_increase() {
+    let (monitor, worker) = window_worker();
+    let at = Instant::now() - Duration::from_secs(1);
+    push_window(&monitor, &worker, at, 100, &[8]);
+    check_window(&monitor, &worker, 8);
+    monitor.apply_pushed_load(&worker, 1, &window_record(3, 16, 0), at);
+    monitor.flush_pushed();
+    monitor.apply_pushed_load(&worker, 1, &window_record(2, 4, 50), at);
+    poll_window(&monitor, &worker, 2, &[]);
+    monitor.apply_pushed_load(&worker, 0, &window_record(2, 4, 0), at);
+    check_window(&monitor, &worker, 8);
+}
+
+#[tokio::test]
+async fn a_grpc_replay_cannot_restore_an_unpublished_first_push() {
+    let (monitor, worker) = window_worker();
+    let at = Instant::now() - Duration::from_secs(1);
+    monitor.apply_pushed_load(&worker, 1, &window_record(2, 4, 0), at);
+    monitor.flush_pushed();
+    monitor.apply_pushed_load(&worker, 0, &window_record(2, 16, 0), at);
+    poll_window(&monitor, &worker, 2, &[]);
+    monitor.apply_pushed_load(&worker, 0, &window_record(1, 4, 50), at);
+    check_window(&monitor, &worker, 8);
+}
+
+#[tokio::test]
+async fn a_grpc_replay_keeps_its_baseline_when_the_peer_returns_from_a_poll() {
+    let (monitor, worker) = window_worker();
+    let at = Instant::now() - Duration::from_secs(1);
+    push_window(&monitor, &worker, at, 50, &[16, 4]);
+    push_window(&monitor, &worker, at, 100, &[4, 4]);
+    check_window(&monitor, &worker, 8);
+    poll_window(&monitor, &worker, 2, &[(1, 4)]);
+    monitor.apply_pushed_load(&worker, 1, &window_record(2, 4, 0), at);
+    monitor.apply_pushed_load(&worker, 0, &window_record(2, 12, 150), at);
+    check_window(&monitor, &worker, 8);
+}
+
+#[tokio::test]
+async fn a_grpc_replay_tying_a_deferred_redistribution_keeps_covered_changes() {
+    let (monitor, worker) = window_worker();
+    let at = Instant::now();
+    push_window(&monitor, &worker, at, 50, &[4, 16]);
+    monitor.apply_pushed_load(&worker, 0, &window_record(3, 4, 25), at);
+    push_window(&monitor, &worker, at, 100, &[16, 4]);
+    check_window(&monitor, &worker, 20);
+    monitor.apply_pushed_load(&worker, 0, &window_record(2, 4, 0), at);
+    check_window(&monitor, &worker, 20);
+}
+
 /// A lower total cannot promote a stale increase on just one rank.
 #[tokio::test]
 async fn a_grpc_replay_does_not_promote_a_stale_limit_in_a_lower_total() {
