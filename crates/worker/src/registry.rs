@@ -26,7 +26,7 @@ use tokio::sync::{broadcast, mpsc, Notify};
 use uuid::Uuid;
 
 use self::overload_edge::{CountedModels, EdgeHeld};
-pub use self::snapshot::{InferencePoolCounts, RoutingPool, RoutingSnapshot};
+pub use self::snapshot::{InferencePoolCounts, RoutingPool, RoutingSnapshot, ServedAs};
 use crate::{
     connection::engine::EngineConnector,
     health::circuit_breaker::CircuitState,
@@ -109,6 +109,16 @@ pub trait Generation: std::fmt::Debug + Send + Sync + 'static {
     /// Only the worker crate's routing projection reads members here.
     /// Take no lock and call nothing of the registry.
     fn of(members: Arc<[Arc<dyn Worker>]>) -> Self;
+
+    /// Build the fleet's value, the one [`WorkerRegistry::global_generation`]
+    /// answers. What a host keeps across every member, it builds here and
+    /// not for each model's generation.
+    fn of_fleet(members: Arc<[Arc<dyn Worker>]>) -> Self
+    where
+        Self: Sized,
+    {
+        Self::of(members)
+    }
 
     /// The generation's members, as [`Self::of`] took them.
     fn members(&self) -> &Arc<[Arc<dyn Worker>]>;
@@ -2217,19 +2227,18 @@ impl<G: Generation> WorkerRegistry<G> {
     ///
     /// Returns whether the cards changed. Emits no events.
     pub fn refresh_models(&self, worker: &Arc<dyn Worker>, models: Vec<ModelCard>) -> bool {
-        if worker.models() == models {
-            return false;
-        }
         let empty = {
             let mut edge = self.hold_overload_edge();
-            if !self.is_current_handle(worker) {
-                return false;
-            }
             // A fleet build reads the cards twice, for its count and its
             // value, under the publication lock: they change under it too.
+            // Publish before releasing so a reader that sees the cards already
+            // set also sees them in the fleet snapshot.
             let publication = self.global_routing_update.lock();
+            if !self.is_current_handle(worker) || worker.models() == models {
+                return false;
+            }
             worker.set_models(models);
-            drop(publication);
+            self.publish_global(publication);
             worker
                 .is_overloaded()
                 .then(|| self.update_overload_counts(&mut edge, worker, true))
@@ -2245,7 +2254,6 @@ impl<G: Generation> WorkerRegistry<G> {
             }
         }
         drop(previous);
-        self.publish_global(self.global_routing_update.lock());
         true
     }
 
@@ -2896,7 +2904,9 @@ impl<G: Generation> WorkerRegistry<G> {
         update.shown = models_shown_by(&members);
         let models = update.shown.len();
         self.fleet_models.fetch_max(models, Ordering::Relaxed);
-        let previous = self.global_routing_snapshot.swap(Arc::new(G::of(members)));
+        let previous = self
+            .global_routing_snapshot
+            .swap(Arc::new(G::of_fleet(members)));
         self.fleet_models.store(models, Ordering::Relaxed);
         self.unpublished_body_edit.store(false, Ordering::SeqCst);
         update.changed = false;
