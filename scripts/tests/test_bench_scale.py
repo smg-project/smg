@@ -899,3 +899,126 @@ def test_report_only_two_sided_missing_pr_id_fails(mod, tmp_path, capsys):
     assert (
         "FAIL metric=instructions_per_decision id=engine/decide/a/512 reason=missing_on_pr" in out
     )
+
+
+def test_explicit_size_and_regex_filtering_preserves_missing_size_gate(mod, tmp_path, capsys):
+    missing_size = tmp_path / "missing_size.json"
+    missing_size.write_text(
+        json.dumps(
+            {
+                "sizes": [8, 64, 512],
+                "counts": {
+                    "pr": {
+                        "engine/decide/least_load/8": [_batches(1000), _batches(1000)],
+                        "engine/decide/least_load/64": [_batches(8000), _batches(8000)],
+                        "engine/decide/least_load/512": [_batches(64000), _batches(64000)],
+                        "engine/decide/all_vetoed/8": [_batches(1200), _batches(1200)],
+                        "engine/decide/all_vetoed/64": [_batches(9000), _batches(9000)],
+                        "engine/decide/manual_keyed_hit/8": [_batches(500), _batches(500)],
+                        "engine/decide/bucket_prefill_joined/512": [
+                            _batches(5000),
+                            _batches(5000),
+                        ],
+                    }
+                },
+            }
+        )
+    )
+    assert (
+        mod.main(["--from-json", str(missing_size), "--sizes", "64,512", "--max-ratio", "1.0"]) == 1
+    )
+    out = capsys.readouterr().out
+    assert (
+        "FAIL metric=instructions_a_candidate id=engine/decide/all_vetoed "
+        "reason=missing_size missing=512 max_ratio=1.0000"
+    ) in out
+    assert "FAIL metric=instructions_a_candidate id=engine/decide/bucket_prefill_joined" not in out
+
+    # Requesting sizes 8,64 where all_vetoed has both sizes still passes, and single-size rows pass.
+    assert (
+        mod.main(["--from-json", str(missing_size), "--sizes", "8,64", "--max-ratio", "1.0"]) == 0
+    )
+    capsys.readouterr()
+
+    # Narrowing a multi-size family to one size via --filter also fails --max-ratio.
+    assert (
+        mod.main(
+            [
+                "--from-json",
+                str(missing_size),
+                "--filter",
+                r"least_load|all_vetoed/64$",
+                "--max-ratio",
+                "1.0",
+            ]
+        )
+        == 1
+    )
+    filter_out = capsys.readouterr().out
+    assert (
+        "FAIL metric=instructions_a_candidate id=engine/decide/all_vetoed "
+        "reason=missing_size missing=512 max_ratio=1.0000"
+    ) in filter_out
+
+    # Live --sizes 64,512 fails the incomplete multi-size family and preserves it in --out-json.
+    bench = _fake_bench(
+        tmp_path / "decision",
+        [
+            "engine/decide/least_load/8",
+            "engine/decide/least_load/64",
+            "engine/decide/least_load/512",
+            "engine/decide/all_vetoed/8",
+            "engine/decide/all_vetoed/64",
+            "engine/decide/bucket_prefill_joined/512",
+        ],
+    )
+    costs = {
+        "engine/decide/least_load/64": 8000,
+        "engine/decide/least_load/512": 64000,
+        "engine/decide/all_vetoed/64": 9000,
+        "engine/decide/bucket_prefill_joined/512": 5000,
+    }
+
+    def fake_counter(binary, work, cwd, gates, extra_args, bench_id, cpu, bound):
+        return {"batches": _batches(costs[bench_id])}
+
+    recorded = tmp_path / "live_64_512.json"
+    args = mod.parse_args(
+        [
+            "--bin",
+            f"decision={bench}",
+            "--sizes",
+            "64,512",
+            "--repeats",
+            "2",
+            "--out-json",
+            str(recorded),
+            "--max-ratio",
+            "1.0",
+        ]
+    )
+    assert mod.run(args, counter=fake_counter) == 1
+    live_out = capsys.readouterr().out
+    assert (
+        "FAIL metric=instructions_a_candidate id=engine/decide/all_vetoed "
+        "reason=missing_size missing=512 max_ratio=1.0000"
+    ) in live_out
+    assert (
+        "FAIL metric=instructions_a_candidate id=engine/decide/bucket_prefill_joined"
+        not in live_out
+    )
+
+    assert mod.main(["--from-json", str(recorded), "--max-ratio", "1.0"]) == 1
+    assert capsys.readouterr().out == live_out
+
+    bad_multi = tmp_path / "bad_multi.json"
+    bad_multi.write_text(
+        json.dumps(
+            {
+                "sizes": [64, 512],
+                "multi_size_families": [""],
+                "counts": {"pr": {"engine/decide/a/64": [_batches(1000)]}},
+            }
+        )
+    )
+    assert mod.main(["--from-json", str(bad_multi)]) == 2

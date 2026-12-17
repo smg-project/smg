@@ -21,6 +21,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -260,10 +261,20 @@ def ratio_pair(sizes: tuple[int, ...]) -> tuple[int, int] | None:
     return (ordered[-2], ordered[-1]) if len(ordered) >= 2 else None
 
 
+def _multi_size_families(bench_ids: Iterable[str]) -> set[str]:
+    sizes_by_family: dict[str, set[int]] = {}
+    for bench_id in bench_ids:
+        parsed = split_bench_id(bench_id)
+        if parsed is not None:
+            sizes_by_family.setdefault(parsed[0], set()).add(parsed[1])
+    return {family for family, found in sizes_by_family.items() if len(found) >= 2}
+
+
 def build_scale_rows(
     raw_counts: dict[str, list[list[int]]],
     sizes: tuple[int, ...] = DEFAULT_SIZES,
     base_counts: dict[str, list[list[int]]] | None = None,
+    multi_size_families: set[str] | frozenset[str] = frozenset(),
 ) -> list[ScaleRow]:
     """Group sized counts by family and compute per-candidate 512/64 ratios and spreads."""
     if not sizes:
@@ -289,7 +300,11 @@ def build_scale_rows(
                 ratio = (by_size[large].median / large) / (by_size[small].median / small)
         spreads = [s.spread for s in by_size.values() if s.spread is not None]
         expected = bool(
-            pair and pair[0] in base_sizes.get(family, ()) and pair[1] in base_sizes.get(family, ())
+            pair
+            and (
+                family in multi_size_families
+                or (pair[0] in base_sizes.get(family, ()) and pair[1] in base_sizes.get(family, ()))
+            )
         )
         rows.append(ScaleRow(family, by_size, ratio, max(spreads) if spreads else None, expected))
     return rows
@@ -513,7 +528,7 @@ def parse_bin_specs(specs: list[str]) -> dict[str, Path]:
 
 def load_json_payload(
     path: Path, default_sizes: tuple[int, ...]
-) -> tuple[tuple[int, ...], dict[str, dict[str, list[list[int]]]]]:
+) -> tuple[tuple[int, ...], dict[str, dict[str, list[list[int]]]], set[str]]:
     payload = json.loads(path.read_text())
     if not isinstance(payload, dict) or not isinstance(payload.get("counts"), dict):
         raise ValueError(f"{path}: expected JSON object with 'counts'")
@@ -526,6 +541,15 @@ def load_json_payload(
         sizes = tuple(raw_sizes)
     else:
         sizes = default_sizes
+    if "multi_size_families" in payload:
+        raw_multi = payload["multi_size_families"]
+        if not isinstance(raw_multi, list) or any(
+            not isinstance(family, str) or not family for family in raw_multi
+        ):
+            raise ValueError(f"{path}: 'multi_size_families' must be a list of non-empty strings")
+        multi_size = set(raw_multi)
+    else:
+        multi_size = set()
     counts = payload["counts"]
     unknown = set(counts) - {"base", "pr"}
     if unknown:
@@ -545,7 +569,7 @@ def load_json_payload(
             if not isinstance(runs, list) or not runs:
                 raise ValueError(f"{path}: {bench_id} ({side}) has no runs")
             raw[side][bench_id] = [_validate_batches(f"{bench_id} ({side})", b) for b in runs]
-    return sizes, raw
+    return sizes, raw, multi_size
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
@@ -669,12 +693,15 @@ def run(args: argparse.Namespace, counter=count_once) -> int:
             )
         ):
             raise ValueError("--from-json cannot be combined with live-run or --list flags")
-        file_sizes, raw = load_json_payload(Path(args.from_json), DEFAULT_SIZES)
+        file_sizes, raw, saved_multi_size = load_json_payload(Path(args.from_json), DEFAULT_SIZES)
         sizes = explicit_sizes if explicit_sizes is not None else file_sizes
         if args.max_change is not None and "base" not in raw:
             raise ValueError("--max-change requires a base side in --from-json")
         if args.max_ratio is not None and ratio_pair(sizes) is None:
             raise ValueError("--max-ratio requires at least two pool sizes")
+        multi_size_families = saved_multi_size | _multi_size_families(
+            bench_id for side_counts in raw.values() for bench_id in side_counts
+        )
         if explicit_sizes:
             wanted = set(explicit_sizes)
             raw = {
@@ -713,12 +740,17 @@ def run(args: argparse.Namespace, counter=count_once) -> int:
         try:
             targets, binaries_by_side = resolve_binaries(args, cwd, work_root)
             plan: list[tuple[str, str, tuple[str, ...]]] = []
+            unfiltered_ids: list[str] = []
             for target in targets:
-                listed = {
-                    side: filter_decide_ids(
-                        target, list_bench_ids(bins[target], cwd), sizes, args.filter
-                    )
+                target_listed = {
+                    side: filter_decide_ids(target, list_bench_ids(bins[target], cwd), ())
                     for side, bins in binaries_by_side.items()
+                }
+                for side_ids in target_listed.values():
+                    unfiltered_ids.extend(side_ids)
+                listed = {
+                    side: filter_decide_ids(target, side_ids, sizes, args.filter)
+                    for side, side_ids in target_listed.items()
                 }
                 base_ids = listed.get("base", [])
                 pr_ids = listed["pr"]
@@ -733,6 +765,7 @@ def run(args: argparse.Namespace, counter=count_once) -> int:
             if not plan:
                 raise RuntimeError("no matching bench ids found")
             _check_unique_plan_ids(plan)
+            multi_size_families = _multi_size_families(unfiltered_ids)
             if args.list:
                 for target, bench_id, _ in plan:
                     print(f"{target} {bench_id}", flush=True)
@@ -760,15 +793,23 @@ def run(args: argparse.Namespace, counter=count_once) -> int:
             if created_work_dir and not keep_work_dir:
                 shutil.rmtree(work_root, ignore_errors=True)
         if args.out_json:
+            retained_families = {
+                parsed[0]
+                for side_counts in raw.values()
+                for bench_id in side_counts
+                if (parsed := split_bench_id(bench_id)) is not None
+            }
+            payload: dict[str, object] = {"sizes": list(sizes), "counts": raw}
+            saved_multi = sorted(multi_size_families & retained_families)
+            if saved_multi:
+                payload["multi_size_families"] = saved_multi
             out_path = Path(args.out_json)
             out_path.parent.mkdir(parents=True, exist_ok=True)
-            out_path.write_text(
-                json.dumps({"sizes": list(sizes), "counts": raw}, indent=1, sort_keys=True) + "\n"
-            )
+            out_path.write_text(json.dumps(payload, indent=1, sort_keys=True) + "\n")
 
     base_counts = raw.get("base")
     compare_rows = build_compare_rows(base_counts, raw["pr"]) if base_counts is not None else []
-    scale_rows = build_scale_rows(raw["pr"], sizes, base_counts)
+    scale_rows = build_scale_rows(raw["pr"], sizes, base_counts, multi_size_families)
     single_rows = build_single_rows(raw["pr"], sizes)
     for line in format_report(scale_rows, sizes, compare_rows, single_rows):
         print(line, flush=True)
