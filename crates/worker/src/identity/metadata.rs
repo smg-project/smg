@@ -15,7 +15,7 @@ use crate::{
     pd::pairing::PdPairing,
     worker::{
         ConnectionMode, ConstrainedDecoding, EngineDial, GrammarStart, HealthCheckConfig,
-        ProviderType, TagVocabulary, WorkerSpec, WorkerUpdateRequest,
+        ProviderType, TagVocabulary, WorkerSpec, WorkerType, WorkerUpdateRequest,
     },
     UNKNOWN_MODEL_ID,
 };
@@ -91,6 +91,46 @@ pub struct WorkerMetadata {
     /// a pair placement asks the decode workers of the model for it on every
     /// request, so nothing on a request path looks a label up.
     pub running_window: Option<u16>,
+    /// Effective bootstrap port for PD/EPD mode: the explicitly configured
+    /// `spec.bootstrap_port`, else a non-zero `disaggregation_bootstrap_port`
+    /// label on `Prefill` / `Encode` workers. Resolved once at construction so
+    /// `spec.bootstrap_port` stays strictly the operator-configured value and
+    /// label refreshes pick up port changes automatically.
+    pub bootstrap_port: Option<u16>,
+}
+
+/// Engine/operator label carrying a worker's KV/embedding disaggregation
+/// bootstrap port (`--disaggregation-bootstrap-port`).
+pub const DISAGGREGATION_BOOTSTRAP_PORT_LABEL: &str = "disaggregation_bootstrap_port";
+
+/// Parse a `disaggregation_bootstrap_port` label value as a non-zero `u16`.
+pub fn parse_bootstrap_port_label(raw: &str) -> Option<u16> {
+    raw.trim().parse::<u16>().ok().filter(|&port| port != 0)
+}
+
+/// Resolve the effective bootstrap port for `spec`: an explicitly configured
+/// `spec.bootstrap_port` always wins; otherwise `Prefill` and `Encode` workers
+/// adopt a valid `disaggregation_bootstrap_port` label and warn on malformed
+/// engine reports.
+pub fn resolved_bootstrap_port(spec: &WorkerSpec, worker: &str) -> Option<u16> {
+    if let Some(port) = spec.bootstrap_port {
+        return Some(port);
+    }
+    if !matches!(spec.worker_type, WorkerType::Prefill | WorkerType::Encode) {
+        return None;
+    }
+    let raw = spec.labels.get(DISAGGREGATION_BOOTSTRAP_PORT_LABEL)?;
+    let port = parse_bootstrap_port_label(raw);
+    if port.is_none() {
+        tracing::warn!(
+            %worker,
+            label = DISAGGREGATION_BOOTSTRAP_PORT_LABEL,
+            value = %raw.chars().take(32).collect::<String>(),
+            bytes = raw.len(),
+            "skipped a bootstrap-port label that is not a valid port (1..=65535)"
+        );
+    }
+    port
 }
 
 /// A worker's constrained-decoding labels as the routers read them, parsed
@@ -275,7 +315,33 @@ impl WorkerMetadata {
 
     /// Get the bootstrap port for PD mode.
     pub fn bootstrap_port(&self) -> Option<u16> {
-        self.spec.bootstrap_port
+        self.bootstrap_port
+    }
+
+    /// Bootstrap port owned by the operator rather than discovered from the
+    /// engine: an explicit `spec.bootstrap_port`, else a `Prefill` / `Encode`
+    /// `disaggregation_bootstrap_port` label that differs from the value
+    /// discovery reported (so manifest export preserves operator overrides
+    /// without pinning engine-discovered ports).
+    pub fn operator_bootstrap_port(&self) -> Option<u16> {
+        if let Some(port) = self.spec.bootstrap_port {
+            return Some(port);
+        }
+        if !matches!(
+            self.spec.worker_type,
+            WorkerType::Prefill | WorkerType::Encode
+        ) {
+            return None;
+        }
+        let raw = self.spec.labels.get(DISAGGREGATION_BOOTSTRAP_PORT_LABEL)?;
+        if self
+            .discovered_labels
+            .get(DISAGGREGATION_BOOTSTRAP_PORT_LABEL)
+            == Some(raw)
+        {
+            return None;
+        }
+        parse_bootstrap_port_label(raw)
     }
 
     /// The rank-free base used for requests. The worker's `url()` keeps the registry key.
