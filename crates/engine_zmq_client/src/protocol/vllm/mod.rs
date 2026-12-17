@@ -292,6 +292,7 @@ impl EngineProtocol for VllmProtocol {
                     .unwrap_or_default(),
                 load: batch.scheduler_stats.map(EngineLoad::from),
                 kv_transfer: batch.kv_transfer,
+                cache_hits: batch.cache_hits,
                 wave: None,
                 utility: None,
             }),

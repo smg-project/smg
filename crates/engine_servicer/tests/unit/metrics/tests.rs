@@ -4,6 +4,8 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
+use engine_zmq_client::protocol::cache_hits::{CacheHitSource, CacheHits};
+
 use super::*;
 use crate::testing::http_get;
 
@@ -15,6 +17,7 @@ fn identity(ranks: usize) -> Identity {
         max_model_len: 100,
         matches_string_stops: true,
         processes_media: true,
+        reports_cache_hits: true,
     }
 }
 
@@ -371,6 +374,47 @@ fn ranks_have_their_own_series_and_an_unannounced_one_lands_under_other() {
     assert_eq!(stops("1"), Some(2.0));
     assert_eq!(stops("other"), Some(2.0));
     assert_eq!(metrics.generation_tokens_total(), 5);
+}
+
+/// On a wire whose engine reports the split, each rank counts what it is
+/// given, its other sources at zero; an unannounced engine index lands under
+/// `other`. Without the split there is no such family, and counts given to
+/// it are dropped.
+#[test]
+fn cached_prompt_tokens_count_by_source_on_a_wire_that_reports_them() {
+    let metrics = ServicerMetrics::new(&identity(2), true).unwrap();
+    let cached = |body: &str, rank: &str, source: &str| {
+        sample(
+            body,
+            names::PROMPT_TOKENS_CACHED_BY_SOURCE_TOTAL,
+            &format!("model=\"served\",rank=\"{rank}\",source=\"{source}\""),
+        )
+    };
+    let step = CacheHits::default()
+        .with(CacheHitSource::Device, 64)
+        .with(CacheHitSource::Disk, 16);
+    metrics.cache_hits(1, &step);
+    metrics.cache_hits(1, &step);
+    metrics.cache_hits(7, &CacheHits::default().with(CacheHitSource::P2p, 8));
+    let body = metrics.render(snapshot());
+    assert_eq!(cached(&body, "1", "device"), Some(128.0));
+    assert_eq!(cached(&body, "1", "disk"), Some(32.0));
+    assert_eq!(cached(&body, "1", "host"), Some(0.0));
+    assert_eq!(cached(&body, "0", "device"), Some(0.0));
+    assert_eq!(cached(&body, "other", "p2p"), Some(8.0));
+
+    let without = ServicerMetrics::new(
+        &Identity {
+            reports_cache_hits: false,
+            ..identity(1)
+        },
+        true,
+    )
+    .unwrap();
+    without.cache_hits(0, &step);
+    assert!(!without
+        .render(snapshot())
+        .contains(names::PROMPT_TOKENS_CACHED_BY_SOURCE_TOTAL));
 }
 
 #[test]

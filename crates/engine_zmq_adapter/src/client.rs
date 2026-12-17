@@ -19,6 +19,7 @@ use engine_zmq_client::{
     connect_handshake,
     connector::{Client, EngineCoreClient, SglangClient, TokenSpeedClient, TrtllmClient},
     protocol::{
+        cache_hits::CacheHits,
         handshake::{EngineCoreReadyResponse, REQUEST_KIND_ENCODE},
         kv_transfer::KvTransferStats,
         sglang::{request::SglangRequest, takes_dispatch_notices, SglangProtocol},
@@ -2438,6 +2439,30 @@ impl ZmqEngineClient {
             ZmqBackend::TokenSpeed(client) => client.take_kv_transfer(),
             ZmqBackend::Sglang(client) => client.take_kv_transfer(),
             ZmqBackend::Trtllm(client) => client.take_kv_transfer(),
+        }
+    }
+
+    /// Sum the cached prompt tokens by source the engines report from now on,
+    /// for [`Self::take_cache_hits`] ([`Client::keep_cache_hits`]): the taker
+    /// asks once; a client nobody drains sums none.
+    pub fn keep_cache_hits(&self) {
+        match &self.backend {
+            ZmqBackend::Vllm(client) => client.keep_cache_hits(),
+            ZmqBackend::TokenSpeed(client) => client.keep_cache_hits(),
+            ZmqBackend::Sglang(client) => client.keep_cache_hits(),
+            ZmqBackend::Trtllm(client) => client.keep_cache_hits(),
+        }
+    }
+
+    /// The cached prompt tokens by source every rank reported since the last
+    /// call ([`Client::take_cache_hits`]), by engine index; empty for an
+    /// engine family whose wire carries none or a client that never asked.
+    pub fn take_cache_hits(&self) -> Vec<(u32, CacheHits)> {
+        match &self.backend {
+            ZmqBackend::Vllm(client) => client.take_cache_hits(),
+            ZmqBackend::TokenSpeed(client) => client.take_cache_hits(),
+            ZmqBackend::Sglang(client) => client.take_cache_hits(),
+            ZmqBackend::Trtllm(client) => client.take_cache_hits(),
         }
     }
 

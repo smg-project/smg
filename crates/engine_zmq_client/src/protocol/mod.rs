@@ -14,12 +14,15 @@ use std::time::Duration;
 
 use bytes::Bytes;
 
-use self::{handshake::EngineCoreReadyResponse, kv_transfer::KvTransferStats};
+use self::{
+    cache_hits::CacheHits, handshake::EngineCoreReadyResponse, kv_transfer::KvTransferStats,
+};
 use crate::{
     codec::{FrameStr, OpaqueValue},
     Result,
 };
 
+pub mod cache_hits;
 pub mod control;
 pub mod handshake;
 pub mod kv_transfer;
@@ -144,6 +147,10 @@ pub struct EngineBatch<O> {
     /// when the protocol carries them and the connector recorded any (`None`
     /// on every other tick, which is most of them: hence boxed).
     pub kv_transfer: Option<Box<KvTransferStats>>,
+    /// The prompt tokens the tick's admissions found cached, by the cache
+    /// tier that served them, when the protocol carries them and any were
+    /// (`None` on every other tick, which is most of them: hence boxed).
+    pub cache_hits: Option<Box<CacheHits>>,
     /// Wave-control notification from a lockstep engine group (`None` on every
     /// ordinary tick).
     pub wave: Option<WaveEvent>,
@@ -159,6 +166,7 @@ impl<O> Default for EngineBatch<O> {
             finished_request_ids: Vec::new(),
             load: None,
             kv_transfer: None,
+            cache_hits: None,
             wave: None,
             utility: None,
         }

@@ -247,6 +247,7 @@ impl EngineProtocol for TokenSpeedProtocol {
             finished_request_ids,
             load,
             kv_transfer: None,
+            cache_hits: None,
             wave: None,
             utility: None,
         })

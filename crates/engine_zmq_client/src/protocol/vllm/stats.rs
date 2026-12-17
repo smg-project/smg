@@ -34,9 +34,10 @@ pub struct PrefillStats {
 /// `num_running_reqs` / `num_waiting_reqs` are SMG's per-rank DP load signal —
 /// fresher than any polled `GetLoads`, and the reason the connector consumes
 /// these instead of the reference's client-side load balancer. The engine's
-/// map carries more: the connector's KV-transfer samples ride boxed beside
-/// these (`RequestBatchOutputs::kv_transfer`); nothing on the receiving side
-/// reads the rest (prefix-cache and connector-cache hit counts, eviction
+/// map carries more: the connector's KV-transfer samples and the two cache
+/// records' hits by source ride boxed beside these
+/// (`RequestBatchOutputs::kv_transfer`, `RequestBatchOutputs::cache_hits`);
+/// nothing on the receiving side reads the rest (query counts, eviction
 /// samples, speculative-decoding, graph and performance stats), so the decoder
 /// skips it and the load rides the batch unboxed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]

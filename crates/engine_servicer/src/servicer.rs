@@ -426,6 +426,19 @@ impl Shared {
             state: Some(self.lifecycle_state()),
         }
     }
+
+    /// Add the cached prompt tokens by source the engine reported since the
+    /// last call to their counters: a scrape takes them before it renders,
+    /// so the series are as fresh as the scrape. Nothing before the engine
+    /// connects, nor from a client that sums none (one never asked to, or a
+    /// wire that carries no split).
+    pub(crate) fn take_cache_hits(&self) {
+        if let Some(client) = self.engine.client.get() {
+            for (engine_index, hits) in client.take_cache_hits() {
+                self.metrics.cache_hits(engine_index, &hits);
+            }
+        }
+    }
 }
 
 /// A running servicer's server: the gRPC listener on its runtime thread and
@@ -518,7 +531,11 @@ impl Server {
                     Arc::new(move || {
                         probe
                             .upgrade()
-                            .map(|state| state.shared().snapshot())
+                            .map(|state| {
+                                let shared = state.shared();
+                                shared.take_cache_hits();
+                                shared.snapshot()
+                            })
                             .unwrap_or_default()
                     }),
                 )

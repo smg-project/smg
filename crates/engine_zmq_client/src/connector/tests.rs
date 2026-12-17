@@ -11,6 +11,7 @@ use crate::{
         IpcNamespace, MockEngine,
     },
     protocol::{
+        cache_hits::{CacheHitSource, CacheHits},
         handshake::EngineCoreReadyResponse,
         kv_transfer::KvTransferStats,
         vllm::{
@@ -6585,6 +6586,72 @@ async fn kv_transfer_samples_fold_for_a_taker_until_taken() {
     assert_eq!(*engine_index, 0);
     assert_eq!(stats.samples("transfer_duration"), Some(&[0.1, 0.3][..]));
     assert!(client.take_kv_transfer().is_empty(), "taken once");
+}
+
+/// The prompt tokens found cached, by source, are kept for a taker only,
+/// sum per engine until taken, and a take leaves nothing behind.
+#[tokio::test]
+async fn cache_hits_sum_for_a_taker_until_taken() {
+    let (client, mut engine, _ns) = connect().await;
+    let step = |running: u64, hits: Option<CacheHits>| {
+        EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+            engine_index: 0,
+            scheduler_stats: Some(SchedulerStats {
+                num_running_reqs: running,
+                ..Default::default()
+            }),
+            cache_hits: hits.map(Box::new),
+            ..Default::default()
+        })
+    };
+    async fn routed(client: &EngineCoreClient, running: u64) {
+        let deadline = Instant::now() + TIMEOUT;
+        while client.engine_load(0).map(|load| load.num_running) != Some(running) {
+            assert!(
+                Instant::now() < deadline,
+                "the step with {running} running never arrived"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+    let admitted = CacheHits::default()
+        .with(CacheHitSource::Device, 64)
+        .with(CacheHitSource::Host, 32);
+    // Nobody asked: the hits are not kept.
+    engine
+        .send_output(vec![Bytes::from(
+            encode_msgpack(&step(5, Some(admitted))).unwrap(),
+        )])
+        .await
+        .unwrap();
+    routed(&client, 5).await;
+    assert!(
+        client.take_cache_hits().is_empty(),
+        "without a taker nothing is kept"
+    );
+    // A taker asked: the hits sum until taken, once; a step without
+    // hits adds nothing.
+    client.keep_cache_hits();
+    let disk = CacheHits::default().with(CacheHitSource::Disk, 16);
+    for outputs in [step(6, Some(admitted)), step(7, None), step(8, Some(disk))] {
+        engine
+            .send_output(vec![Bytes::from(encode_msgpack(&outputs).unwrap())])
+            .await
+            .unwrap();
+    }
+    routed(&client, 8).await;
+    let taken = client.take_cache_hits();
+    assert_eq!(
+        taken,
+        vec![(
+            0,
+            CacheHits::default()
+                .with(CacheHitSource::Device, 64)
+                .with(CacheHitSource::Host, 32)
+                .with(CacheHitSource::Disk, 16)
+        )]
+    );
+    assert!(client.take_cache_hits().is_empty(), "taken once");
 }
 
 /// Reservation is atomic at the boundary, and overflow cannot wrap usage.

@@ -1,6 +1,8 @@
 //! Prometheus metrics of a servicer, whichever engine it serves: the
 //! `smg_servicer_*` families, observed at the points the request path
-//! already passes, and the `GET /metrics` listener that renders them.
+//! already passes (the cached prompt tokens by source excepted: taken from
+//! the engine client at each scrape), and the `GET /metrics` listener that
+//! renders them.
 //!
 //! The recorder is this module's own instance, never the process-global one:
 //! a process that hosts a servicer beside another metrics user (the Python
@@ -45,6 +47,7 @@ use axum::{
     routing::get,
     Router,
 };
+use engine_zmq_client::protocol::cache_hits::{CacheHitSource, CacheHits};
 use futures::FutureExt;
 use metrics::{Counter, Gauge, Histogram, Key, KeyName, Label, Level, Metadata, Recorder};
 use metrics_exporter_prometheus::{Matcher, PrometheusBuilder, PrometheusHandle};
@@ -273,6 +276,10 @@ pub(crate) struct Identity {
     /// path): the three media families are registered only then, so a wire
     /// that measures no media exports no media series.
     pub(crate) processes_media: bool,
+    /// Whether the engine reports its cached prompt tokens by the cache tier
+    /// that served them (vLLM): the by-source family is registered only
+    /// then.
+    pub(crate) reports_cache_hits: bool,
 }
 
 /// The handles of one data-parallel rank.
@@ -280,6 +287,9 @@ struct RankHandles {
     requests_total: [Counter; FinishReason::ALL.len()],
     prompt_tokens: Counter,
     prompt_tokens_cached: Counter,
+    /// One counter per [`CacheHitSource`], in its order; `None` on a wire
+    /// whose engine reports no split.
+    prompt_tokens_cached_by_source: Option<[Counter; CacheHitSource::ALL.len()]>,
     generation_tokens: Counter,
     string_stops: Option<Counter>,
     time_to_first_token: Histogram,
@@ -383,7 +393,7 @@ impl Registrar {
             .describe_histogram(KeyName::from_const_str(name), None, help.into());
     }
 
-    fn rank(&self, rank: &str, string_stops: bool) -> RankHandles {
+    fn rank(&self, rank: &str, string_stops: bool, cache_hits: bool) -> RankHandles {
         let labels: &[(&'static str, &str)] = &[("rank", rank)];
         RankHandles {
             requests_total: FinishReason::ALL.map(|reason| {
@@ -394,6 +404,14 @@ impl Registrar {
             }),
             prompt_tokens: self.counter(names::PROMPT_TOKENS_TOTAL, labels),
             prompt_tokens_cached: self.counter(names::PROMPT_TOKENS_CACHED_TOTAL, labels),
+            prompt_tokens_cached_by_source: cache_hits.then(|| {
+                CacheHitSource::ALL.map(|source| {
+                    self.counter(
+                        names::PROMPT_TOKENS_CACHED_BY_SOURCE_TOTAL,
+                        &[("rank", rank), ("source", source.label())],
+                    )
+                })
+            }),
             generation_tokens: self.counter(names::GENERATION_TOKENS_TOTAL, labels),
             string_stops: string_stops.then(|| self.counter(names::STRING_STOPS_TOTAL, labels)),
             time_to_first_token: self.histogram(names::TIME_TO_FIRST_TOKEN_SECONDS, labels),
@@ -417,6 +435,8 @@ pub(crate) mod names {
     pub(crate) const REQUEST_ERRORS_TOTAL: &str = "smg_servicer_request_errors_total";
     pub(crate) const PROMPT_TOKENS_TOTAL: &str = "smg_servicer_prompt_tokens_total";
     pub(crate) const PROMPT_TOKENS_CACHED_TOTAL: &str = "smg_servicer_prompt_tokens_cached_total";
+    pub(crate) const PROMPT_TOKENS_CACHED_BY_SOURCE_TOTAL: &str =
+        "smg_servicer_prompt_tokens_cached_by_source_total";
     pub(crate) const GENERATION_TOKENS_TOTAL: &str = "smg_servicer_generation_tokens_total";
     pub(crate) const STRING_STOPS_TOTAL: &str = "smg_servicer_string_stops_total";
     pub(crate) const TIME_TO_FIRST_TOKEN_SECONDS: &str = "smg_servicer_time_to_first_token_seconds";
@@ -571,9 +591,12 @@ impl ServicerMetrics {
         let recorded = self.recorded.as_ref()?;
         Some(recorded.ranks.get(slot).unwrap_or_else(|| {
             recorded.other_rank.get_or_init(|| {
-                recorded
-                    .registrar
-                    .rank("other", recorded.ranks[0].string_stops.is_some())
+                let first = &recorded.ranks[0];
+                recorded.registrar.rank(
+                    "other",
+                    first.string_stops.is_some(),
+                    first.prompt_tokens_cached_by_source.is_some(),
+                )
             })
         }))
     }
@@ -670,6 +693,22 @@ impl ServicerMetrics {
             .and_then(|recorded| recorded.media_outcomes.as_ref())
         {
             handles[outcome as usize].increment(1);
+        }
+    }
+
+    /// The prompt tokens a rank's engine reported cached, by source, since the
+    /// last scrape: added to the rank's counters as the scrape takes them,
+    /// off the request path. Nothing without a listener or on a wire whose
+    /// engine reports no split.
+    pub(crate) fn cache_hits(&self, engine_index: u32, hits: &CacheHits) {
+        let Some(counters) = self
+            .rank_handles(self.slot(Some(engine_index)))
+            .and_then(|handles| handles.prompt_tokens_cached_by_source.as_ref())
+        else {
+            return;
+        };
+        for (source, tokens) in hits.iter() {
+            counters[source as usize].increment(tokens);
         }
     }
 
@@ -842,7 +881,13 @@ impl Recorded {
         };
         describe(&registrar);
         let ranks = (0..ranks)
-            .map(|rank| registrar.rank(&rank.to_string(), identity.matches_string_stops))
+            .map(|rank| {
+                registrar.rank(
+                    &rank.to_string(),
+                    identity.matches_string_stops,
+                    identity.reports_cache_hits,
+                )
+            })
             .collect();
         let refused = Refusal::ALL.map(|refusal| {
             registrar.counter(
@@ -957,6 +1002,13 @@ fn describe(registrar: &Registrar) {
     registrar.describe_counter(
         names::PROMPT_TOKENS_CACHED_TOTAL,
         "Prompt tokens the engine served from its prefix cache.",
+    );
+    registrar.describe_counter(
+        names::PROMPT_TOKENS_CACHED_BY_SOURCE_TOTAL,
+        "Prompt tokens found cached at admission, by the cache tier that supplied them, as \
+         vLLM's vllm:prompt_tokens_cached_by_source: device, host, disk, p2p or \
+         external_unspecified (no tier named, one this servicer does not know, or a vLLM \
+         before 0.32).",
     );
     registrar.describe_counter(
         names::GENERATION_TOKENS_TOTAL,

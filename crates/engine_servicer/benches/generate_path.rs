@@ -23,6 +23,12 @@
 //! the wire: the same closed loop over that wire's servicer, proto and mock
 //! engine, so a change to what the four share is read on each of them.
 //!
+//! `GENERATE_PATH_VLLM_STATS=none|local|connector` (none by default) has the
+//! vLLM mock report vLLM's whole scheduler-stats map with every step, as the
+//! engine does with stats logging on: its prefix-cache record (`local`), or
+//! that and a KV connector's record split by tier (`connector`), with hits on
+//! the steps that admit a request.
+//!
 //! Run: `cargo bench -p engine-servicer --bench generate_path`.
 #![allow(
     clippy::expect_used,
@@ -153,6 +159,131 @@ impl Wire {
     }
 }
 
+/// The scheduler stats the vLLM mock reports with every step
+/// (`GENERATE_PATH_VLLM_STATS`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VllmStats {
+    /// No stats map, the bed's shape before this knob.
+    None,
+    /// The map with the engine's own prefix-cache record.
+    Local,
+    /// The map with a KV connector's record too, its hits split by tier.
+    Connector,
+}
+
+impl VllmStats {
+    /// `GENERATE_PATH_VLLM_STATS`, none by default; an unknown name fails the
+    /// run by name.
+    fn from_env() -> Self {
+        match std::env::var("GENERATE_PATH_VLLM_STATS").as_deref() {
+            Err(_) | Ok("none") => Self::None,
+            Ok("local") => Self::Local,
+            Ok("connector") => Self::Connector,
+            Ok(other) => {
+                panic!("generate_path: GENERATE_PATH_VLLM_STATS={other}: none, local or connector")
+            }
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Local => "local",
+            Self::Connector => "connector",
+        }
+    }
+
+    /// The encoded map for a step that admits a request and for one that does
+    /// not, key for key as vLLM 0.35's `MsgpackEncoder` writes
+    /// `SchedulerStats(num_running_reqs=1, kv_cache_usage=0.25,
+    /// prefix_cache_stats=..., connector_prefix_cache_stats=...)` with the
+    /// records filled through `PrefixCacheStats.record`: 16 of 48 prompt
+    /// tokens found locally, and 24 of 32 by the connector (16 from host, 8
+    /// from disk).
+    fn maps(self) -> Option<StatsMaps> {
+        use rmpv::Value;
+        let record = |requests: u64, queries: u64, hits: u64, by_source: &[(&str, u64)]| {
+            Value::Map(vec![
+                ("reset".into(), false.into()),
+                ("requests".into(), requests.into()),
+                ("queries".into(), queries.into()),
+                ("hits".into(), hits.into()),
+                ("preempted_requests".into(), 0.into()),
+                ("preempted_queries".into(), 0.into()),
+                ("preempted_hits".into(), 0.into()),
+                (
+                    "hits_by_source".into(),
+                    Value::Map(
+                        by_source
+                            .iter()
+                            .map(|(source, tokens)| ((*source).into(), (*tokens).into()))
+                            .collect(),
+                    ),
+                ),
+            ])
+        };
+        let map = |admits: bool| {
+            let local = if admits {
+                record(1, 48, 16, &[])
+            } else {
+                record(0, 0, 0, &[])
+            };
+            let connector = match (self, admits) {
+                (Self::Connector, true) => record(1, 32, 24, &[("host", 16), ("disk", 8)]),
+                (Self::Connector, false) => record(0, 0, 0, &[]),
+                _ => Value::Nil,
+            };
+            let map = Value::Map(vec![
+                ("num_running_reqs".into(), 1.into()),
+                ("num_waiting_reqs".into(), 0.into()),
+                ("num_skipped_waiting_reqs".into(), 0.into()),
+                ("num_preempted_reqs".into(), 0.into()),
+                ("num_kv_fetch_reqs_by_stage".into(), Value::Map(Vec::new())),
+                ("step_counter".into(), 0.into()),
+                ("current_wave".into(), 0.into()),
+                ("kv_cache_usage".into(), Value::F64(0.25)),
+                ("iteration_records".into(), Value::Array(Vec::new())),
+                ("queued_workload".into(), Value::Nil),
+                ("prefix_cache_stats".into(), local),
+                ("connector_prefix_cache_stats".into(), connector),
+                ("kv_cache_eviction_events".into(), Value::Array(Vec::new())),
+                ("spec_decoding_stats".into(), Value::Nil),
+                ("kv_connector_stats".into(), Value::Nil),
+                ("ec_connector_stats".into(), Value::Nil),
+                ("waiting_lora_adapters".into(), Value::Map(Vec::new())),
+                ("running_lora_adapters".into(), Value::Map(Vec::new())),
+                ("cudagraph_stats".into(), Value::Nil),
+                ("perf_stats".into(), Value::Nil),
+            ]);
+            let mut encoded = Vec::new();
+            rmpv::encode::write_value(&mut encoded, &map).expect("the stats map encodes");
+            encoded
+        };
+        (self != Self::None).then(|| StatsMaps {
+            admits: map(true),
+            steps: map(false),
+        })
+    }
+}
+
+/// The encoded stats maps the vLLM mock splices into its steps.
+struct StatsMaps {
+    /// For a step that admits a request.
+    admits: Vec<u8>,
+    /// For every other step.
+    steps: Vec<u8>,
+}
+
+/// `encoded`, a vLLM output envelope this crate wrote without scheduler
+/// stats, with `stats` in their slot: the nil before the envelope's fixed
+/// tail (the timestamp, an f64; the utility output; the finished requests,
+/// `finished` bytes as written; the two wave fields).
+fn with_stats(encoded: &[u8], stats: &[u8], finished: usize) -> Vec<u8> {
+    let slot = encoded.len() - (9 + 1 + finished + 1 + 1) - 1;
+    assert_eq!(encoded[slot], 0xc0, "the envelope's stats slot is nil");
+    [&encoded[..slot], stats, &encoded[slot + 1..]].concat()
+}
+
 const DEFAULT_TOKENS: u32 = 64;
 
 fn env_u64(name: &str) -> Option<u64> {
@@ -190,8 +321,8 @@ fn streams_per_loop() -> Vec<u64> {
 /// wire's output shape with the next token of every running request
 /// (`tokens` tokens each, a `length` finish on the last). A reader task takes
 /// the adds off the socket, so the stepper never waits for one while requests
-/// run.
-async fn answer_adds(wire: Wire, engine: MockEngine, tokens: u32) {
+/// run. On the vLLM wire, `stats` rides every step.
+async fn answer_adds(wire: Wire, engine: MockEngine, tokens: u32, stats: Option<StatsMaps>) {
     let (mut input, mut output) = engine.split();
     let (adds, mut added) = mpsc::unbounded_channel::<String>();
     #[expect(
@@ -235,7 +366,7 @@ async fn answer_adds(wire: Wire, engine: MockEngine, tokens: u32) {
             *sent += 1;
         }
         if output
-            .send_frames(step_frames(wire, &running, tokens))
+            .send_frames(step_frames(wire, &running, tokens, stats.as_ref()))
             .await
             .is_err()
         {
@@ -286,8 +417,14 @@ async fn next_add_rid(wire: Wire, input: &mut MockEngineInput) -> Option<Option<
 
 /// One step's message in the wire's output shape: the token every running
 /// request got this step (its `sent`th), a `length` finish where it was the
-/// last of the `tokens`.
-fn step_frames(wire: Wire, running: &[(String, u32)], tokens: u32) -> Vec<Bytes> {
+/// last of the `tokens`; on the vLLM wire, `stats` beside them, the
+/// admitting map on a step that carries a request's first token.
+fn step_frames(
+    wire: Wire,
+    running: &[(String, u32)],
+    tokens: u32,
+    stats: Option<&StatsMaps>,
+) -> Vec<Bytes> {
     let count = running.len();
     let rids: Vec<String> = running.iter().map(|(rid, _)| rid.clone()).collect();
     let output_ids: Vec<Vec<u32>> = running.iter().map(|(_, sent)| vec![sent + 9]).collect();
@@ -309,7 +446,12 @@ fn step_frames(wire: Wire, running: &[(String, u32)], tokens: u32) -> Vec<Bytes>
                 .filter(|(_, sent)| *sent == tokens)
                 .map(|(rid, _)| rid.clone())
                 .collect();
-            encode_msgpack(&EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+            let finished_len = if finished.is_empty() {
+                1
+            } else {
+                encode_msgpack(&finished).expect("a set encodes").len()
+            };
+            let encoded = encode_msgpack(&EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
                 engine_index: 0,
                 outputs: running
                     .iter()
@@ -322,7 +464,18 @@ fn step_frames(wire: Wire, running: &[(String, u32)], tokens: u32) -> Vec<Bytes>
                     .collect(),
                 finished_requests: (!finished.is_empty()).then_some(finished),
                 ..Default::default()
-            }))
+            }));
+            match (encoded, stats) {
+                (Ok(encoded), Some(stats)) => {
+                    let map = if running.iter().any(|(_, sent)| *sent == 1) {
+                        &stats.admits
+                    } else {
+                        &stats.steps
+                    };
+                    Ok(with_stats(&encoded, map, finished_len))
+                }
+                (encoded, _) => encoded,
+            }
         }
         Wire::Sglang | Wire::Trtllm => encode_msgpack(&BatchTokenIDSlimOutput {
             rids: rids.into_iter().map(Into::into).collect(),
@@ -648,7 +801,7 @@ struct Bed {
 }
 
 impl Bed {
-    async fn start(wire: Wire, tokens: u32, metrics: bool) -> Self {
+    async fn start(wire: Wire, tokens: u32, metrics: bool, stats: VllmStats) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let handshake = format!("ipc://{}", dir.path().join("handshake").display());
         let servicer = ServicerConfig {
@@ -676,7 +829,7 @@ impl Bed {
             clippy::disallowed_methods,
             reason = "the mock engine answers until the bench's runtime drops"
         )]
-        let _mock = tokio::spawn(answer_adds(wire, engine, tokens));
+        let _mock = tokio::spawn(answer_adds(wire, engine, tokens, stats.maps()));
         let channel = Channel::from_shared(format!("http://{}", server.address()))
             .unwrap()
             .connect()
@@ -751,7 +904,8 @@ fn counted_run(runtime: &tokio::runtime::Runtime, requests: u64) {
     let streams = streams_per_loop()[0];
     let scrape_every = env_u64("GENERATE_PATH_SCRAPE_EVERY").unwrap_or(0);
     let wire = Wire::from_env();
-    let bed = runtime.block_on(Bed::start(wire, tokens, metrics));
+    let stats = VllmStats::from_env();
+    let bed = runtime.block_on(Bed::start(wire, tokens, metrics, stats));
     let started = Instant::now();
     let mut received = 0u64;
     let mut scrapes = Vec::new();
@@ -782,8 +936,9 @@ fn counted_run(runtime: &tokio::runtime::Runtime, requests: u64) {
     }
     eprintln!(
         "generate_path: {requests} requests x {tokens} tokens, {streams} at once, on the {} wire, \
-         metrics {}: {received} tokens in {:.3} s ({:.1} us per request)",
+         stats {}, metrics {}: {received} tokens in {:.3} s ({:.1} us per request)",
         bed.wire.name(),
+        stats.name(),
         if metrics { "on" } else { "off" },
         elapsed.as_secs_f64(),
         elapsed.as_secs_f64() * 1e6 / requests as f64
@@ -831,16 +986,18 @@ fn bench_generate_path(c: &mut Criterion) {
     let tokens = tokens_per_request();
     let metrics = metrics_on();
     let wire = Wire::from_env();
-    let bed = runtime.block_on(Bed::start(wire, tokens, metrics));
+    let stats = VllmStats::from_env();
+    let bed = runtime.block_on(Bed::start(wire, tokens, metrics, stats));
     let mut group = c.benchmark_group("generate_path");
     // Every row names its stream count. The mock answers in steps since the
     // rows of several streams came, so the one-stream row is a new series
     // too: `request_<tokens>_tokens_metrics_<label>` ended with the mock that
     // pushed from one task. The vLLM rows carry no wire suffix, the other
     // wires' rows carry theirs.
-    let suffix = match wire {
-        Wire::Vllm => String::new(),
-        other => format!("_{}", other.name()),
+    let suffix = match (wire, stats) {
+        (Wire::Vllm, VllmStats::None) => String::new(),
+        (Wire::Vllm, stats) => format!("_stats_{}", stats.name()),
+        (other, _) => format!("_{}", other.name()),
     };
     let metrics_label = if metrics { "on" } else { "off" };
     for streams in streams_per_loop() {

@@ -12,6 +12,7 @@ fn shared() -> Shared {
             max_model_len: 8,
             matches_string_stops: false,
             processes_media: false,
+            reports_cache_hits: false,
         },
         false,
     )

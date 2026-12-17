@@ -410,6 +410,22 @@ variable) is refused under it the same way. A planned warm-up's own requests
 go through the request path and are counted like any other, so the first
 scrapes include them.
 
+On vLLM, `smg_servicer_prompt_tokens_cached_by_source_total` (label `source`)
+counts the prompt tokens the engine found cached when it admitted a request, by
+the cache tier that supplied them, as vLLM's own
+`vllm:prompt_tokens_cached_by_source` does. `device` is the engine's own prefix
+cache; a KV connector (`--kv-transfer-config`) names the other tiers. As of
+vLLM 0.35, `OffloadingConnector` reports `host` for its CPU tier, `disk` for a
+file-system tier and `p2p` for a peer tier; `SimpleCPUOffloadConnector` reports
+`host` or `disk`; NIXL, Mooncake and MoRI-IO report `p2p` (another instance,
+under disaggregated prefill). `external_unspecified` takes a connector that
+names no tier, a tier this servicer does not know (logged once, by name), and
+every connector hit of a vLLM before 0.32. The family needs the engine's
+statistics, so it is absent under `--disable-log-stats`. It counts at admission
+and leaves out a preempted request's re-admission, as vLLM does, so it need not
+match `smg_servicer_prompt_tokens_cached_total`, which counts at each request's
+first output. Each scrape adds what the engine reported since the one before.
+
 ```bash
 vllm serve Qwen/Qwen3-0.6B --grpc --port 50051 --metrics-port 29100
 curl -s http://127.0.0.1:29100/metrics | grep smg_servicer_requests_total
