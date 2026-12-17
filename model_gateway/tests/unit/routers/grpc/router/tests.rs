@@ -2725,6 +2725,40 @@ async fn a_streamed_regular_response_persists_under_the_request_s_storage_contex
     );
 }
 
+#[tokio::test]
+async fn route_responses_rejects_ultra_effort_for_card_only_zai_alias() {
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let port = spawn_engine(vec![100]).await;
+    register_worker(
+        &ctx,
+        &format!("grpc://127.0.0.1:{port}"),
+        WorkerType::Regular,
+        ModelCard::new("zai-org/GLM-5.3").with_alias("opaque-glm"),
+    );
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+    let tenant_meta = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let body: ResponsesRequest = serde_json::from_value(json!({
+        "model": "opaque-glm",
+        "input": "hi",
+        "reasoning": { "effort": "ultra" }
+    }))
+    .expect("responses request");
+
+    let response = router
+        .route_responses(None, &tenant_meta, body, "opaque-glm")
+        .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("error body");
+    let err: serde_json::Value = serde_json::from_slice(&bytes).expect("json error");
+    assert_eq!(
+        err["error"]["code"], "reasoning_effort_not_allowed",
+        "{err}"
+    );
+    assert_eq!(err["error"]["param"], "reasoning.effort", "{err}");
+}
+
 /// The router is built at start-up, outside any request: the storage context
 /// its Responses contexts store is `None` by construction, not a read of
 /// whatever task-local happens to cover the constructor. Every Responses

@@ -16,6 +16,7 @@ use std::collections::{HashMap, HashSet};
 use axum::response::Response;
 use openai_protocol::{
     common::ToolReference,
+    profile::ProviderProfile,
     responses::{
         generate_id, validate_response_tools_at, AgentMessageContentPart, NamespaceTool,
         ResponseContentPart, ResponseInput, ResponseInputOutputItem, ResponseTool,
@@ -108,6 +109,25 @@ pub(crate) fn format_agent_message_text(
     }
     out.push_str(&body);
     Ok(out)
+}
+
+/// Reject Responses `reasoning.effort` values that the resolved canonical model's
+/// provider profile does not accept (for example, `ultra` on OpenAI or Z.ai
+/// models reached through a worker-card alias that bypassed request-time
+/// validation).
+pub(crate) fn reject_unsupported_responses_effort(
+    canonical_model_id: &str,
+    request: &ResponsesRequest,
+) -> Option<Response> {
+    let effort = request.reasoning.as_ref().and_then(|r| r.effort)?;
+    (!ProviderProfile::for_model(canonical_model_id).allows_responses_reasoning_effort(effort))
+        .then(|| {
+            error::bad_request_param(
+                "reasoning_effort_not_allowed",
+                "reasoning.effort",
+                "reasoning.effort 'ultra' is not supported for this model",
+            )
+        })
 }
 
 /// Requests that need no lowering return without allocating.

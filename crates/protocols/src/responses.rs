@@ -27,7 +27,7 @@ use super::{
 };
 use crate::{
     builders::ResponsesResponseBuilder,
-    common::{deserialize_null_as_empty_map, invalid},
+    common::{deserialize_null_as_empty_map, invalid, invalid_at},
     profile::{is_openai_vendor_model, ProviderProfile},
     validated::Normalizable,
 };
@@ -5053,16 +5053,14 @@ fn validate_responses_cross_parameters(request: &ResponsesRequest) -> Result<(),
 
     // `ultra` is a provider extension (DeepSeek aliases it to `max`), not an
     // OpenAI or Z.ai Responses tier.
-    if request.reasoning.as_ref().and_then(|r| r.effort) == Some(ReasoningEffort::Ultra)
-        && matches!(
-            ProviderProfile::for_model(&request.model),
-            ProviderProfile::OpenAi | ProviderProfile::Zai
-        )
-    {
-        return Err(invalid(
-            "reasoning_effort_not_allowed",
-            "reasoning.effort 'ultra' is not supported for this model",
-        ));
+    if let Some(effort) = request.reasoning.as_ref().and_then(|r| r.effort) {
+        if !ProviderProfile::for_model(&request.model).allows_responses_reasoning_effort(effort) {
+            return Err(invalid_at(
+                "reasoning.effort",
+                "reasoning_effort_not_allowed",
+                "reasoning.effort 'ultra' is not supported for this model",
+            ));
+        }
     }
 
     // 5. `background: true` with `store: false` is a valid pair, as in the
@@ -7131,8 +7129,32 @@ mod tests {
                 "reasoning": { "effort": "ultra" }
             }))
             .unwrap();
-            assert!(req.validate().is_err(), "{model} should reject ultra");
+            let err = req
+                .validate()
+                .expect_err(&format!("{model} should reject ultra"));
+            let errs = err.field_errors();
+            let schema_errs = errs.get("__all__").expect("schema-level error");
+            assert_eq!(schema_errs[0].code, "reasoning_effort_not_allowed");
+            assert_eq!(
+                schema_errs[0].params.get("field").and_then(|v| v.as_str()),
+                Some("reasoning.effort"),
+                "{model} should report reasoning.effort as error.param"
+            );
         }
+
+        // DeepSeek Responses HTTP normalization maps vendor aliases (`ultra` -> `max`, etc.).
+        let mut deepseek_req: ResponsesRequest = serde_json::from_value(serde_json::json!({
+            "model": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+            "input": "hello",
+            "reasoning": { "effort": "ultra" }
+        }))
+        .unwrap();
+        ProviderProfile::for_model(&deepseek_req.model)
+            .normalize_responses_for_upstream(&mut deepseek_req);
+        assert_eq!(
+            deepseek_req.reasoning.as_ref().and_then(|r| r.effort),
+            Some(ReasoningEffort::Max)
+        );
     }
 
     /// The routing text of a Responses request: a text input as is; the

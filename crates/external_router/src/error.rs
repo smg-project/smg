@@ -60,6 +60,14 @@ pub fn bad_request(code: impl Into<String>, message: impl Into<String>) -> Respo
     create_error(StatusCode::BAD_REQUEST, code, message)
 }
 
+pub fn bad_request_param(
+    code: impl Into<String>,
+    param: impl Into<String>,
+    message: impl Into<String>,
+) -> Response {
+    create_error_with_param(StatusCode::BAD_REQUEST, code, Some(param.into()), message)
+}
+
 pub fn not_found(code: impl Into<String>, message: impl Into<String>) -> Response {
     create_error(StatusCode::NOT_FOUND, code, message)
 }
@@ -113,6 +121,15 @@ pub fn create_error(
     code: impl Into<String>,
     message: impl Into<String>,
 ) -> Response {
+    create_error_with_param(status, code, None, message)
+}
+
+fn create_error_with_param(
+    status: StatusCode,
+    code: impl Into<String>,
+    param: Option<String>,
+    message: impl Into<String>,
+) -> Response {
     let code_str = code.into();
     let message_str = message.into();
 
@@ -123,7 +140,7 @@ pub fn create_error(
                 error_type: error_type_for_status(status),
                 code: &code_str,
                 message: &message_str,
-                param: None,
+                param,
             },
         }),
     )

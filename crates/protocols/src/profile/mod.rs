@@ -29,6 +29,7 @@ use crate::{
     chat::{thinking_from_reasoning_effort, ChatCompletionRequest, ChatMessage},
     common::{invalid, Tool},
     ext::retain_if,
+    responses::{ReasoningEffort, ResponsesRequest},
 };
 
 /// What the configured model aliases record for a name. An alias is resolved
@@ -507,6 +508,28 @@ impl ProviderProfile {
             | ProviderProfile::OpenAi
             | ProviderProfile::Generic => {}
         }
+    }
+
+    /// Normalize a typed Responses request for an HTTP upstream that renders
+    /// the prompt itself (e.g. DeepSeek's `ultra` -> `max` alias).
+    pub fn normalize_responses_for_upstream(self, req: &mut ResponsesRequest) {
+        match self {
+            ProviderProfile::DeepSeek => deepseek::alias_responses_effort_for_upstream(req),
+            ProviderProfile::Kimi
+            | ProviderProfile::Minimax
+            | ProviderProfile::Zai
+            | ProviderProfile::OpenAi
+            | ProviderProfile::Generic => {}
+        }
+    }
+
+    /// Whether this provider profile accepts `effort` on the Responses API.
+    /// `ultra` is a provider extension (DeepSeek aliases it to `max`), not an
+    /// OpenAI or Z.ai Responses tier.
+    #[must_use]
+    pub const fn allows_responses_reasoning_effort(self, effort: ReasoningEffort) -> bool {
+        !(matches!(effort, ReasoningEffort::Ultra)
+            && matches!(self, ProviderProfile::OpenAi | ProviderProfile::Zai))
     }
 
     /// The call id of a tool result the assistant turn right before it did

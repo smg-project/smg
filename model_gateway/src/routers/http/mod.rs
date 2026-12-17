@@ -14,7 +14,9 @@ pub(crate) mod test_support;
 pub(crate) mod usage;
 
 use axum::response::Response;
-use openai_protocol::{chat::ChatCompletionRequest, profile::ProviderProfile};
+use openai_protocol::{
+    chat::ChatCompletionRequest, profile::ProviderProfile, responses::ResponsesRequest,
+};
 use serde_json::Value;
 
 use crate::routers::error;
@@ -31,6 +33,13 @@ use crate::routers::error;
 pub(crate) fn chat_for_upstream(mut body: ChatCompletionRequest) -> ChatCompletionRequest {
     ProviderProfile::for_model(&body.model).normalize_chat_for_upstream(&mut body);
     body
+}
+
+/// Normalize a typed Responses request for an HTTP upstream that renders the
+/// prompt itself (mirroring [`chat_for_upstream`], using the resolved canonical
+/// model ID so worker-card aliases select the same provider profile).
+pub(crate) fn responses_for_upstream(body: &mut ResponsesRequest, canonical_model_id: &str) {
+    ProviderProfile::for_model(canonical_model_id).normalize_responses_for_upstream(body);
 }
 
 /// Rewrite the `model` field of an outbound request body.

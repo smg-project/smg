@@ -2498,6 +2498,28 @@ mod tests {
         )
     }
 
+    #[tokio::test]
+    async fn responses_ultra_effort_refusal_reports_reasoning_effort_param() {
+        for model in ["gpt-4o", "zai-org/GLM-5.3"] {
+            let body = serde_json::json!({
+                "model": model,
+                "input": "hello",
+                "reasoning": { "effort": "ultra" }
+            })
+            .to_string();
+            let (status, json) = rejected::<ResponsesRequest>(&body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{model}: {json}");
+            assert_eq!(
+                json["error"]["code"], "reasoning_effort_not_allowed",
+                "{model}: {json}"
+            );
+            assert_eq!(
+                json["error"]["param"], "reasoning.effort",
+                "{model}: {json}"
+            );
+        }
+    }
+
     /// A rule checked across fields names its field, which the envelope
     /// reports as `param`; a rule over the whole request that names none
     /// keeps `param` null; neither prints the key the validator crate files

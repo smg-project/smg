@@ -56,6 +56,7 @@ use crate::{
     routers::{
         common::{
             json_response, placement,
+            responses_compat::reject_unsupported_responses_effort,
             snapshot::{RoutingPool, WorkerRegistry, WorkerRegistryExt},
         },
         error,
@@ -457,6 +458,9 @@ impl GrpcRouter {
         let canonical_model_id =
             canonicalize_responses_request(&self.worker_registry, &mut body, model_id);
         let model_id = canonical_model_id.as_ref();
+        if let Some(error_response) = reject_unsupported_responses_effort(model_id, &body) {
+            return error_response;
+        }
 
         // `background: true` answers the queued object at once and runs the
         // work behind the response id; with the mode switched off such a

@@ -90,7 +90,9 @@ use crate::{
                 PrefillAhead, PrefillSelectionContext,
             },
             request_lease::{ReleasePoint, RequestLease, RoutingDerivatives},
-            responses_compat::lower_responses_request_for_local_backend,
+            responses_compat::{
+                lower_responses_request_for_local_backend, reject_unsupported_responses_effort,
+            },
             retry::{
                 is_request_timeout, is_retryable_response, request_timeout_response, RetryExecutor,
             },
@@ -4432,9 +4434,15 @@ impl RouterTrait for PDRouter {
         mut body: ResponsesRequest,
         model_id: &str,
     ) -> Response {
+        let resolved_model = self.worker_registry.resolve_model_alias(model_id);
+        let canonical_model = resolved_model.as_deref().unwrap_or(model_id);
+        if let Some(response) = reject_unsupported_responses_effort(canonical_model, &body) {
+            return response;
+        }
         if let Err(response) = lower_responses_request_for_local_backend(&mut body) {
             return response;
         }
+        super::responses_for_upstream(&mut body, canonical_model);
         self.route_pd(headers, Some(tenant_meta), tenant_meta, body, model_id)
             .await
     }
@@ -13907,6 +13915,120 @@ mod tests {
         assert_eq!((prefill.load(), decode.load()), (1, 1));
         drop(setup);
         assert_eq!((prefill.load(), decode.load()), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn route_responses_pd_normalizes_deepseek_ultra_effort_to_max_and_rejects_aliased_zai() {
+        let prefill_seen = Arc::new(parking_lot::Mutex::new(None::<Value>));
+        let decode_seen = Arc::new(parking_lot::Mutex::new(None::<Value>));
+        let spawn_stub = |slot: Arc<parking_lot::Mutex<Option<Value>>>| async move {
+            let app = axum::Router::new().route(
+                "/v1/responses",
+                axum::routing::post(move |axum::Json(payload): axum::Json<Value>| {
+                    let slot = Arc::clone(&slot);
+                    async move {
+                        *slot.lock() = Some(payload);
+                        (
+                            StatusCode::OK,
+                            [(CONTENT_TYPE, "application/json")],
+                            serde_json::json!({
+                                "id": "resp_pd_ultra",
+                                "object": "response",
+                                "status": "completed",
+                                "output": []
+                            })
+                            .to_string(),
+                        )
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test stub server lives for the duration of the test process"
+            )]
+            tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            format!("http://{addr}")
+        };
+        let prefill_url = spawn_stub(Arc::clone(&prefill_seen)).await;
+        let decode_url = spawn_stub(Arc::clone(&decode_seen)).await;
+
+        let router = single_attempt_router();
+        let ds_card =
+            ModelCard::new("deepseek-ai/DeepSeek-V4.1-Flash-1214").with_alias("ds-pd-alias");
+        let zai_card = ModelCard::new("zai-org/GLM-5.3").with_alias("opaque-glm-pd");
+        router.worker_registry.register_or_replace(Arc::new(
+            BasicWorkerBuilder::new(prefill_url.clone())
+                .worker_type(WorkerType::Prefill)
+                .status(smg_worker::worker::WorkerStatus::Ready)
+                .model(ds_card.clone())
+                .build(),
+        ));
+        router.worker_registry.register_or_replace(Arc::new(
+            BasicWorkerBuilder::new(decode_url.clone())
+                .worker_type(WorkerType::Decode)
+                .status(smg_worker::worker::WorkerStatus::Ready)
+                .model(ds_card)
+                .build(),
+        ));
+        router.worker_registry.register_or_replace(Arc::new(
+            BasicWorkerBuilder::new(format!("{prefill_url}/zai"))
+                .worker_type(WorkerType::Prefill)
+                .status(smg_worker::worker::WorkerStatus::Ready)
+                .model(zai_card.clone())
+                .build(),
+        ));
+        router.worker_registry.register_or_replace(Arc::new(
+            BasicWorkerBuilder::new(format!("{decode_url}/zai"))
+                .worker_type(WorkerType::Decode)
+                .status(smg_worker::worker::WorkerStatus::Ready)
+                .model(zai_card)
+                .build(),
+        ));
+
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-pd-ultra"));
+        let ds_req: ResponsesRequest = serde_json::from_value(serde_json::json!({
+            "model": "ds-pd-alias",
+            "input": "hello",
+            "reasoning": { "effort": "ultra" }
+        }))
+        .unwrap();
+        let response = router
+            .route_responses(None, &tenant, ds_req, "ds-pd-alias")
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        for (side, slot) in [("prefill", &prefill_seen), ("decode", &decode_seen)] {
+            let body = slot
+                .lock()
+                .take()
+                .unwrap_or_else(|| panic!("{side} must receive normalized request"));
+            assert_eq!(body["reasoning"]["effort"], "max", "{side}: {body}");
+        }
+
+        let zai_req: ResponsesRequest = serde_json::from_value(serde_json::json!({
+            "model": "opaque-glm-pd",
+            "input": "hello",
+            "reasoning": { "effort": "ultra" }
+        }))
+        .unwrap();
+        let refused = router
+            .route_responses(None, &tenant, zai_req, "opaque-glm-pd")
+            .await;
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(refused.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let err: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            err["error"]["code"], "reasoning_effort_not_allowed",
+            "{err}"
+        );
+        assert_eq!(err["error"]["param"], "reasoning.effort", "{err}");
+        assert!(prefill_seen.lock().is_none());
+        assert!(decode_seen.lock().is_none());
     }
 
     mod grand_central;

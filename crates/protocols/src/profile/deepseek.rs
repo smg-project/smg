@@ -38,6 +38,7 @@ use serde_json::Value;
 use crate::{
     chat::{ChatCompletionRequest, ThinkingType},
     common::invalid,
+    responses::{ReasoningEffort, ResponsesRequest},
 };
 
 const V41_MODELS: [&str; 3] = [
@@ -109,6 +110,22 @@ pub(super) fn alias_effort_for_upstream(req: &mut ChatCompletionRequest) {
     for effort in super::effort_fields(req) {
         if let Some(level) = vendor_alias(effort) {
             *effort = level.into();
+        }
+    }
+}
+
+/// Normalize Responses API `reasoning.effort` aliases to DeepSeek's native levels
+/// before forwarding a typed Responses request to an HTTP upstream that renders
+/// the prompt itself.
+pub(super) fn alias_responses_effort_for_upstream(req: &mut ResponsesRequest) {
+    if let Some(reasoning) = req.reasoning.as_mut() {
+        if let Some(effort) = reasoning.effort {
+            reasoning.effort = Some(match effort {
+                ReasoningEffort::Minimal => ReasoningEffort::Low,
+                ReasoningEffort::Medium | ReasoningEffort::Xhigh => ReasoningEffort::High,
+                ReasoningEffort::Ultra => ReasoningEffort::Max,
+                other => other,
+            });
         }
     }
 }

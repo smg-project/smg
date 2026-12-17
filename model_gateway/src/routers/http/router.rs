@@ -98,7 +98,9 @@ use crate::{
                 ws::handle_realtime_ws, RealtimeLabels, RealtimeRegistry,
             },
             request_lease::{ReleasePoint, RequestLease, RoutingDerivatives},
-            responses_compat::lower_responses_request_for_local_backend,
+            responses_compat::{
+                lower_responses_request_for_local_backend, reject_unsupported_responses_effort,
+            },
             retry::{
                 is_request_timeout, is_retryable_response, is_retryable_status, mark_non_retryable,
                 request_timeout_response, RetryExecutor,
@@ -4341,9 +4343,15 @@ impl RouterTrait for Router {
         mut body: ResponsesRequest,
         model_id: &str,
     ) -> Response {
+        let resolved_model = self.worker_registry.resolve_model_alias(model_id);
+        let canonical_model = resolved_model.as_deref().unwrap_or(model_id);
+        if let Some(response) = reject_unsupported_responses_effort(canonical_model, &body) {
+            return response;
+        }
         if let Err(response) = lower_responses_request_for_local_backend(&mut body) {
             return response;
         }
+        super::responses_for_upstream(&mut body, canonical_model);
         self.route_typed_request(headers, Some(tenant_meta), body, "/v1/responses", model_id)
             .await
     }
@@ -11876,6 +11884,100 @@ mod tests {
         assert!(
             captured.lock().is_none(),
             "encrypted agent_message must not be forwarded upstream"
+        );
+    }
+
+    #[tokio::test]
+    async fn route_responses_normalizes_deepseek_ultra_effort_to_max_and_rejects_aliased_zai() {
+        let captured = Arc::new(parking_lot::Mutex::new(None::<Value>));
+        let seen = Arc::clone(&captured);
+        let app = axum::Router::new().route(
+            "/v1/responses",
+            axum::routing::post(move |Json(payload): Json<Value>| {
+                let seen = Arc::clone(&seen);
+                async move {
+                    *seen.lock() = Some(payload);
+                    (
+                        StatusCode::OK,
+                        [(CONTENT_TYPE, "application/json")],
+                        serde_json::json!({
+                            "id": "resp_ds_ultra",
+                            "object": "response",
+                            "status": "completed",
+                            "output": []
+                        })
+                        .to_string(),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test stub server lives for the duration of the test process"
+        )]
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let url = format!("http://{addr}");
+        let ds_worker = BasicWorkerBuilder::new(url.clone())
+            .worker_type(WorkerType::Regular)
+            .status(smg_worker::worker::WorkerStatus::Ready)
+            .model(ModelCard::new("deepseek-ai/DeepSeek-V4.1-Flash-1214").with_alias("ds-alias"))
+            .build();
+        let zai_worker = BasicWorkerBuilder::new(format!("{url}/zai"))
+            .worker_type(WorkerType::Regular)
+            .status(smg_worker::worker::WorkerStatus::Ready)
+            .model(ModelCard::new("zai-org/GLM-5.3").with_alias("opaque-glm"))
+            .build();
+        let router = streaming_router(
+            least_load_policy(),
+            1024 * 1024,
+            vec![ds_worker, zai_worker],
+        );
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-ultra"));
+
+        let ds_req: ResponsesRequest = serde_json::from_value(serde_json::json!({
+            "model": "ds-alias",
+            "input": "hello",
+            "reasoning": { "effort": "ultra" }
+        }))
+        .unwrap();
+        let response = router
+            .route_responses(None, &tenant, ds_req, "ds-alias")
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let forwarded = captured
+            .lock()
+            .take()
+            .expect("upstream /v1/responses must receive normalized DeepSeek request");
+        assert_eq!(forwarded["reasoning"]["effort"], "max", "{forwarded}");
+
+        let zai_req: ResponsesRequest = serde_json::from_value(serde_json::json!({
+            "model": "opaque-glm",
+            "input": "hello",
+            "reasoning": { "effort": "ultra" }
+        }))
+        .unwrap();
+        let refused = router
+            .route_responses(None, &tenant, zai_req, "opaque-glm")
+            .await;
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        let body = http_body_util::BodyExt::collect(refused.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let err: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            err["error"]["code"], "reasoning_effort_not_allowed",
+            "{err}"
+        );
+        assert_eq!(err["error"]["param"], "reasoning.effort", "{err}");
+        assert!(
+            captured.lock().is_none(),
+            "refused alias must not reach upstream"
         );
     }
 }
