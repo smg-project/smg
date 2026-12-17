@@ -2784,6 +2784,19 @@ pub(crate) mod tests {
             ) -> Result<String> {
                 self.inner.decode(token_ids, skip_special_tokens)
             }
+            fn finish_decode(
+                &self,
+                token_ids: &mut Vec<TokenIdType>,
+                cached_prefix: &mut String,
+                prefix_index: &mut usize,
+                _skip_special_tokens: bool,
+            ) -> Result<DecodeStep> {
+                self.finish_calls.fetch_add(1, Ordering::SeqCst);
+                token_ids.clear();
+                cached_prefix.clear();
+                *prefix_index = 0;
+                Ok(DecodeStep::default())
+            }
             fn finish_unseeded_decode(
                 &self,
                 token_ids: &mut Vec<TokenIdType>,
