@@ -1,7 +1,7 @@
 //! Marker strings, and the hold-back that keeps a half-arrived marker out of the content.
 //!
 //! A format recognises a model's output by marker strings (`<think>`, `</tool_call>`). A marker can
-//! arrive split across chunks, so [`Scanner`] holds back text that ends in the beginning of a
+//! arrive split across chunks, so [`Scanner`] holds back only the tail that may begin a
 //! marker, and releases everything else as soon as it is certain.
 //!
 //! - The scanner knows nothing about what the markers mean; the format does.

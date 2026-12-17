@@ -708,10 +708,11 @@ impl Prefix {
         }
     }
 
-    /// A string broken at `at` (the backslash of an escape that is not the half the other needs, or
-    /// the character after a high surrogate that is no backslash): the bytes stop being a prefix
-    /// there. At the top the error is the value's own, and nothing of the value counts; the
-    /// assemblers say so where they choose it ([`Self::held_from`]).
+    /// A string broken at `at` (a surrogate escape without its other half: the backslash of the
+    /// escape that is not the half the other needs, or the character after a high surrogate that
+    /// is no backslash): the bytes stop being a prefix there. At the top the error is the value's
+    /// own, and nothing of the value counts; the assemblers say so where they choose it
+    /// ([`Self::held_from`]).
     fn string_broken(&mut self, at: usize) {
         self.refuse(if self.open.is_empty() { 0 } else { at });
     }

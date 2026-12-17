@@ -55,7 +55,8 @@ pub struct Assembler {
     /// stream leaves of an open list is refused, never text.
     forced: bool,
     /// Whether text followed the lone object or the list's `]`: every byte after is the model's
-    /// prose, whitespace included. Before it, held whitespace is the template's wrapping.
+    /// prose, whitespace included. Before it, held whitespace is the template's wrapping unless
+    /// text follows.
     prose_after: bool,
     /// Whether text between objects was released since the `[` or the last object; if so, held
     /// wrapping is the model's and leaves with the next piece ([`release_between`]); else the

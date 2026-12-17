@@ -1,7 +1,8 @@
 //! A call written as its tool's name, a marker, then JSON: the events of one such call, from the
 //! bytes after the table's opener. What the JSON is, is the assembler's parameter ([`After`]):
 //!
-//! - **The call's object** ([`After::Object`]), which names the function again. Inkling:
+//! - **The call's object** ([`After::Object`]), which names the function again. Inkling, on one
+//!   line (broken here after the marker):
 //!
 //!   ```text
 //!   <|message_model|>get_weather<|content_invoke_tool_json|>

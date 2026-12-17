@@ -107,8 +107,9 @@ impl Fragments {
     /// it a valid JSON prefix as a fragment of the call at `index`. Returns where the sent bytes
     /// end, the held ones excluded; `None` when every byte was accounted for already.
     /// While `open`, bytes the judge may still go back to (a word being spelled, `nu`; an escape;
-    /// the whitespace before a top-level value) are held, since a fragment cannot be taken back:
-    /// [`Self::send_held`] sends them. A string where the value should be streams as written
+    /// the whitespace before a top-level value) are held, since a fragment cannot be taken back.
+    /// They go once later bytes settle them, when `open` is false, or by [`Self::send_held`] when
+    /// no more bytes can come. A string where the value should be streams as written
     /// (`Prefix::held_from`). A fragment keeps the model's bytes, but for a raw control character
     /// inside a string, written as its escape ([`Prefix::escaped`]); `source` keeps the byte.
     /// Where the bytes stop being a JSON prefix, one `Malformed { InvalidArguments }` event of no
