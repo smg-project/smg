@@ -1511,7 +1511,7 @@ impl PushedFile {
 
     fn take_queued(
         &mut self,
-        state: &LoadState<impl Generation>,
+        monitor: &WorkerMonitor<impl Generation>,
         timestamp: &mut Option<String>,
     ) -> Option<LoadOutcome> {
         self.queued = false;
@@ -1519,9 +1519,6 @@ impl PushedFile {
             return None;
         }
         let correction_only = !self.samples.iter().any(|sample| sample.unpublished);
-        for sample in &mut self.samples {
-            sample.unpublished = false;
-        }
         if self.series_held {
             for at in 0..self.report.loads.len() {
                 self.write_rank_series(at, self.pusher.model_id());
@@ -1531,7 +1528,8 @@ impl PushedFile {
         // A late correction can be newer than the token counts on a
         // copied push. Preserve the poll's queues and pressure clock.
         if correction_only {
-            if let Some(published) = state
+            if let Some(published) = monitor
+                .load_state
                 .snapshot()
                 .get(self.pusher.url())
                 .filter(|p| rank_mask(p) & !rank_mask(&self.report) != 0)
@@ -1549,46 +1547,54 @@ impl PushedFile {
                         row.kept_total_tokens_age_ms = source.kept_total_tokens_age_ms;
                     }
                 }
+                let rows = load.loads.len();
+                monitor.floor_rank_count(&self.pusher, Some(self), &mut load, rows, false);
                 return Some(LoadOutcome::report(Arc::new(load)));
             }
         }
         let mut load = self.report.clone();
-        // Only a subsequent push can complete this staggered window.
-        // The poll itself still reports exactly its own limits.
-        if !correction_only
-            && load.lists_every_rank()
-            && self.samples.iter().any(|s| s.sparse_limit.is_some())
+        let rows = load.loads.len();
+        if let Some(interval) = self
+            .samples
+            .iter()
+            .filter_map(|s| s.sparse_limit.map(|l| l.interval))
+            .min()
+            .filter(|_| load.lists_every_rank() && self.width.conflict.is_none())
         {
             let now = self
                 .last_push_receipt
                 .unwrap_or_else(Instant::now)
                 .max(tokio::time::Instant::now().into_std());
-            let rows = load.loads.len();
             let version = self.samples[0].version;
-            if self
-                .samples
-                .iter()
-                .all(|s| s.belongs_to(version) && !s.rejected && !s.verdict_excluded)
-                && self.width.conflict.is_none()
-                && self.invalidated_ranks(rows, true) == 0
-            {
+            // A correction may replay an already published window, but
+            // must not assemble a new one from a partial publication.
+            let snapshot = correction_only.then(|| monitor.load_state.snapshot());
+            let already_published = |row: &SchedulerLoadSnapshot, slots| {
+                snapshot
+                    .as_ref()
+                    .and_then(|s| s.report_for_worker(&self.pusher))
+                    .is_some_and(|(p, ..)| {
+                        p.loads.iter().any(|r| {
+                            r.dp_rank == row.dp_rank
+                                && r.sampled_at == row.sampled_at
+                                && r.max_running_requests == slots
+                        })
+                    })
+            };
+            if self.samples.iter().zip(&load.loads).all(|(s, row)| {
+                s.belongs_to(version)
+                    && s.batch_limit(row, &self.width, rows, now, interval)
+                        .is_some_and(|slots| !correction_only || already_published(row, slots))
+            }) {
                 for (s, row) in self.samples.iter().zip(&mut load.loads) {
-                    if let Some((limit, until)) = s.sparse_limit {
-                        if now < until
-                            && s.advertised.is_some_and(|(n, at)| {
-                                n == rows
-                                    && !self.width.retired(row.dp_rank, at)
-                                    && self
-                                        .width
-                                        .last_exclusion(row.dp_rank)
-                                        .is_none_or(|end| at > end)
-                            })
-                        {
-                            row.max_running_requests = limit;
-                        }
+                    if let Some(limit) = s.sparse_limit {
+                        row.max_running_requests = limit.slots;
                     }
                 }
             }
+        }
+        for sample in &mut self.samples {
+            sample.unpublished = false;
         }
         self.stamp(&mut load, timestamp);
         if *self.pusher.connection_mode() == ConnectionMode::Zmq {
@@ -1597,6 +1603,9 @@ impl PushedFile {
             let mut samples = self.samples.iter();
             load.loads
                 .retain(|_| samples.next().is_some_and(|s| !s.verdict_excluded));
+            if load.loads.is_empty() {
+                return None;
+            }
             load.sampled_at = load.loads.iter().filter_map(|r| r.sampled_at).min();
         }
         Some(LoadOutcome::report(Arc::new(load)))
@@ -1731,6 +1740,15 @@ impl CountTime {
     }
 }
 
+/// Admission evidence only. Neither a poll nor a correction renews the sample.
+#[derive(Clone, Copy)]
+struct SparseLimit {
+    slots: i32,
+    sampled: Instant,
+    interval: Duration,
+    width: usize,
+}
+
 /// A push can omit either fixed token count. Its age then dates back to
 /// the push or poll that supplied it, measured from this rank's sample
 /// instant regardless of when another rank reported.
@@ -1758,7 +1776,7 @@ struct RankSample {
     advertised: Option<(usize, Instant)>,
     /// A sparse reply replaced the pressure but supplied no limit.
     /// Save the pushed limit only until its original sample expires.
-    sparse_limit: Option<(i32, Instant)>,
+    sparse_limit: Option<SparseLimit>,
     /// The rank's last push is in no publication yet.
     unpublished: bool,
     used: Option<CountTime>,
@@ -1779,10 +1797,77 @@ struct RankSample {
     /// Whether this push or native observation contributed to a versioned
     /// clear. Repeated reads carry the value. Remote polls use None.
     push_clear_counted: Option<bool>,
+    /// The stream advanced without a new pressure reading. A token
+    /// correction can do this without invalidating rank membership.
+    receipt_only: bool,
     width: RowWidth,
 }
 
 impl RankSample {
+    fn limit_for_sparse_poll(
+        &self,
+        row: &SchedulerLoadSnapshot,
+        anchor: &WidthAnchor,
+        width: usize,
+        interval: Duration,
+    ) -> Option<SparseLimit> {
+        if let Some(saved) = self.sparse_limit {
+            return (saved.width == width).then_some(saved);
+        }
+        let sampled = self.pushed_sample_at?;
+        // A legacy limit can complete a known set without attesting it.
+        let legacy = matches!(self.width, RowWidth::Unknown(_))
+            && anchor.confirmed_mask & rank_bit(row.dp_rank) != 0
+            && anchor.confirmed_mask.count_ones() as usize == width;
+        (row.max_running_requests > 0
+            && !row.is_placeholder
+            && (legacy || self.advertised == Some((width, sampled))))
+        .then_some(SparseLimit {
+            slots: row.max_running_requests,
+            sampled,
+            interval,
+            width,
+        })
+    }
+
+    // Polls and flushes can both consume the last push of a batch.
+    // A flushed peer must still be fresh, even if its pressure cannot vote.
+    fn batch_limit(
+        &self,
+        row: &SchedulerLoadSnapshot,
+        anchor: &WidthAnchor,
+        width: usize,
+        now: Instant,
+        interval: Duration,
+    ) -> Option<i32> {
+        if row.is_placeholder || self.rejected {
+            return None;
+        }
+        let (slots, at, fresh) = if let Some(saved) = self.sparse_limit {
+            if saved.width != width || anchor.retired(row.dp_rank, saved.sampled) {
+                return None;
+            }
+            (
+                saved.slots,
+                saved.sampled,
+                now.saturating_duration_since(saved.sampled) < interval.min(saved.interval),
+            )
+        } else {
+            let at = self.pushed_sample_at?;
+            (
+                row.max_running_requests,
+                at,
+                self.unpublished || now.saturating_duration_since(at) < interval,
+            )
+        };
+        (slots > 0
+            && fresh
+            && anchor
+                .last_exclusion(row.dp_rank)
+                .is_none_or(|end| at > end))
+        .then_some(slots)
+    }
+
     fn confirmation_timing(&self) -> Option<(Instant, usize, Instant)> {
         self.delayed.or_else(|| {
             let (width, at) = self.explicit_width?;
@@ -1941,6 +2026,7 @@ impl RankSample {
             timing_floor: self.timing_floor,
             delayed: None,
             push_clear_counted: None,
+            receipt_only: false,
             width,
         }
     }
@@ -1964,6 +2050,7 @@ impl RankSample {
         self.sparse_limit = None;
         self.rejected = false;
         self.push_clear_counted = Some(false);
+        self.receipt_only = false;
         self.width = width;
         let kept = entry.kept;
         let used = kept.contains(LoadTelemetry::USED_TOKENS);
@@ -2606,6 +2693,16 @@ impl<G: Generation> WorkerMonitor<G> {
         let s = &mut file.samples[at];
         let count_only =
             corrected && stated.is_none_or(|n| n > 0 && n == report.dp_rank_count as usize);
+        if let Some(n) = stated.filter(|_| count_only) {
+            // A matching count is still independent evidence when the
+            // accepted readings had no explicit width of their own.
+            let floor = match &mut s.width {
+                RowWidth::Unknown(n) | RowWidth::Unverified(n) => n,
+                RowWidth::Verified { pushed_floor, .. } => pushed_floor,
+            };
+            *floor = (*floor).max(n);
+        }
+        s.receipt_only |= keep_live;
         if keep_live && !count_only {
             // Ordering pressure against a poll must not discard the
             // first usable width advertisement after a cold start.
@@ -2684,6 +2781,7 @@ impl<G: Generation> WorkerMonitor<G> {
             let accepted = s.received;
             s.date(row, (sampled_at, received_at), version, width);
             if replay {
+                s.width = RowWidth::Unverified(prev.max(s.width.pushed_floor()));
                 s.received = accepted;
                 s.rejected = true;
             }
@@ -2937,9 +3035,11 @@ impl<G: Generation> WorkerMonitor<G> {
             );
             // A full current listing can corroborate an earlier expansion
             // before KV profiling. Only a complete poll can retract it.
-            if width.complete
-                || (load.verified_dp_rank_count().is_some()
-                    && load.loads.len() >= anchor.coverage.floor())
+            if width.retraction
+                || (!load.loads.iter().any(|row| row.is_placeholder)
+                    && (width.complete
+                        || (load.verified_dp_rank_count().is_some()
+                            && load.loads.len() >= anchor.coverage.floor())))
             {
                 anchor.pending = false;
             } else if !width.pinned && width.polled > load.loads.len() {
@@ -2955,6 +3055,9 @@ impl<G: Generation> WorkerMonitor<G> {
             || a.floor_at.is_some()
             || a.polled_mask != 0
             || a.barrier.is_some()
+            // Even an unverified pinned cache read can cast a vote.
+            // Keep its owner until the stream can claim that observation.
+            || (worker.dp_rank().is_some() && *worker.connection_mode() == ConnectionMode::Zmq)
         {
             polled.insert(worker.url().to_string(), (Arc::downgrade(worker), anchor));
         }
@@ -3150,9 +3253,10 @@ impl<G: Generation> WorkerMonitor<G> {
                 None => (local.newer.contains(rank), local.leaving.contains(rank)),
             };
             let rejected = newer && sample.rejected;
-            // A rejected receipt dates stream liveness only. Classify
+            // A late heartbeat dates stream liveness only. Classify
             // both freshness and departure using the accepted reading.
-            if (sample.rejected || native) && host.is_none() {
+            let receipt_only = sample.rejected || sample.receipt_only;
+            if (receipt_only || native) && host.is_none() {
                 let fresh = sample.received.is_some_and(|at| at >= asked);
                 return (
                     fresh,
@@ -3161,7 +3265,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 );
             }
             (
-                newer && (!sample.rejected || sample.received.is_some_and(|at| at >= asked)),
+                newer && (!receipt_only || sample.received.is_some_and(|at| at >= asked)),
                 leaving,
                 rejected,
             )
@@ -3288,11 +3392,30 @@ impl<G: Generation> WorkerMonitor<G> {
                 // Only a separately declared width can corroborate them.
                 && anchor.coverage.expected == queued_width
                 && anchor.coverage.observed & !rank_mask(&file.report) == 0);
+        // A zero-capacity reply can understate the width. Keep a
+        // staggered limit only for the independently corroborated set.
+        let limit_width = if unprofiled_omission && matches_listing {
+            queued_width
+        } else {
+            poll_target
+        };
         let batch_at = file
             .last_push_receipt
             .unwrap_or(asked)
             .max(received)
             .max(asked);
+        // A shorter polling interval also applies to omitted peers. Once
+        // expired, a saved limit cannot return when the interval grows.
+        if !stale {
+            for sample in &mut file.samples {
+                if let Some(saved) = &mut sample.sparse_limit {
+                    saved.interval = saved.interval.min(interval);
+                    if batch_at.saturating_duration_since(saved.sampled) >= saved.interval {
+                        sample.sparse_limit = None;
+                    }
+                }
+            }
+        }
         let queued_window = (partial || unprofiled_omission)
             && width.mask != 0
             && !stale
@@ -3304,14 +3427,8 @@ impl<G: Generation> WorkerMonitor<G> {
                     return true;
                 }
                 s.belongs_to(version)
-                    && row.max_running_requests > 0
-                    && !row.is_placeholder
-                    && s.pushed_sample_at.is_some_and(|at| {
-                        (s.unpublished || batch_at.saturating_duration_since(at) < interval)
-                            && anchor
-                                .last_exclusion(row.dp_rank)
-                                .is_none_or(|end| at > end)
-                    })
+                    && s.batch_limit(row, &anchor, queued_width, batch_at, interval)
+                        .is_some()
             })
             && file.invalidated_ranks(queued_width, true) & !retiring == 0
             && load.loads.iter().all(|r| r.max_running_requests == 0);
@@ -3325,6 +3442,7 @@ impl<G: Generation> WorkerMonitor<G> {
         let mut oldest_copied = received;
         let mut refreshed = false;
         let mut excluded = false;
+        let mut restored_voter = false;
         // A versioned writer must not count the same pushes twice. Keep
         // the previous decision across pruning so we can detect a change.
         let thresholds = file.pusher.metadata().overload;
@@ -3334,6 +3452,9 @@ impl<G: Generation> WorkerMonitor<G> {
         file.retain_rows(|row, sample| {
             let rank = &row.dp_rank;
             let (newer, leaving, rejected) = status(rank, sample);
+            let batch_slots = sample
+                .sparse_limit
+                .map_or(row.max_running_requests, |l| l.slots);
             let slot = load.loads.iter().position(|r| r.dp_rank == row.dp_rank);
             // A delayed receipt cannot add a retired rank back into a
             // verified listing. A newer push can still contradict the poll.
@@ -3355,6 +3476,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 })
                 && sample.belongs_to(version)
             {
+                restored_voter |= sample.verdict_excluded;
                 sample.verdict_excluded = false;
                 sample.width = row_width(sample.width);
             }
@@ -3540,30 +3662,21 @@ impl<G: Generation> WorkerMonitor<G> {
                             polled_row.kept_total_tokens_age_ms = age_at(&mut next.total, true, at);
                         }
                     }
-                    let slots = row.max_running_requests;
-                    if partial
+                    if (partial || unprofiled_omission)
                         && !stale
                         && !sample.rejected
-                        && !sample.verdict_excluded
                         && !polled_row.is_placeholder
                         && polled_row.max_running_requests == 0
                         && sample.belongs_to(version)
-                        && sample.advertised_width() == poll_target
                     {
                         next.sparse_limit = sample
-                            .sparse_limit
-                            .or_else(|| {
-                                let at = sample.pushed_sample_at?;
-                                let until = at.checked_add(interval)?;
-                                (slots > 0 && sample.advertised == Some((poll_target, at)))
-                                    .then_some((slots, until))
-                            })
-                            .filter(|&(_, until)| batch_at < until);
+                            .limit_for_sparse_poll(row, &anchor, limit_width, interval)
+                            .filter(|l| batch_at.saturating_duration_since(l.sampled) < l.interval);
                     }
                     row.clone_from(polled_row);
                     row.sampled_at.get_or_insert(received);
                     if queued_window {
-                        polled_row.max_running_requests = slots;
+                        polled_row.max_running_requests = batch_slots;
                     }
                     replaced_push |= newer || sample.rejected;
                     // Even a matching advertisement can corroborate a
@@ -3656,8 +3769,11 @@ impl<G: Generation> WorkerMonitor<G> {
                 load.loads[i].clone_from(row);
             } else {
                 let at = load.loads.iter().position(|r| r.dp_rank > row.dp_rank);
-                load.loads
-                    .insert(at.unwrap_or(load.loads.len()), row.clone());
+                let mut outgoing = row.clone();
+                if queued_window {
+                    outgoing.max_running_requests = batch_slots;
+                }
+                load.loads.insert(at.unwrap_or(load.loads.len()), outgoing);
             }
             pushed += 1;
             true
@@ -3700,6 +3816,10 @@ impl<G: Generation> WorkerMonitor<G> {
             file.retain_rows(|row, _| width.mask & rank_bit(row.dp_rank) != 0);
         }
         let departed = file.report.loads.len() < on_file;
+        if departed && dated != 0 && dated == width.mask {
+            // A push-only departure can predate the first poll anchor.
+            file.width.retire_before(asked);
+        }
         // An undersized poll can attest its own rows without retiring the
         // omitted ones. Include only ranks still on file after remapping.
         let ranks = ranks | rank_mask(&file.report);
@@ -3761,9 +3881,9 @@ impl<G: Generation> WorkerMonitor<G> {
             }
         }
         let rejudge = if version.is_none() {
-            excluded || retired_voter || departed
+            excluded || restored_voter || retired_voter || departed
         } else {
-            (retired_voter || departed)
+            (restored_voter || retired_voter || departed)
                 && pushed + copied_pressure == load.loads.len()
                 && prior_verdict.is_some_and(|before| {
                     before
@@ -3803,7 +3923,11 @@ impl<G: Generation> WorkerMonitor<G> {
             }
         }
         // A discarded push cannot date the surviving pressure rows.
-        if pushed > 0 || copied_pressure > 0 {
+        // Replaying the same gRPC pushes keeps their publication cutoff.
+        let replay = !native && pushed == on_file && pushed == load.loads.len();
+        if replay && pushed > 0 {
+            load.sampled_at = report.sampled_at;
+        } else if pushed > 0 || copied_pressure > 0 {
             load.sampled_at = load.loads.iter().filter_map(|row| row.sampled_at).min();
         }
         // A rejected receipt can flush the file again. An omitted,
@@ -4263,7 +4387,7 @@ impl<G: Generation> WorkerMonitor<G> {
             .get_mut(worker.url())
             .filter(|f| f.queued && f.pushed_by(worker))?;
         self.unqueue(file);
-        file.take_queued(&self.load_state, timestamp)
+        file.take_queued(self, timestamp)
     }
 
     /// A join takes its own queued push under the same lock as the flusher.
@@ -4306,7 +4430,7 @@ impl<G: Generation> WorkerMonitor<G> {
             if file.series_held && !self.load_state.is_current_incarnation(worker) {
                 return true;
             }
-            if let Some(report) = file.take_queued(&self.load_state, &mut timestamp) {
+            if let Some(report) = file.take_queued(self, &mut timestamp) {
                 fresh.push((Arc::clone(worker), report));
             }
             false
