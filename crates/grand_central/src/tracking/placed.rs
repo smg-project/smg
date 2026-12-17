@@ -12,7 +12,7 @@
 
 #[cfg(feature = "follower")]
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::{any::Any, fmt, ops::Deref, sync::Arc};
+use std::{any::Any, fmt, ops::Deref, sync::Arc, time::Instant};
 
 use parking_lot::{Mutex, MutexGuard};
 use smg_worker::identity::basic::{GuardKept, RuntimeType, Worker, WorkerLoadGuard};
@@ -337,6 +337,23 @@ impl RequestEnd {
         self.0.add_cached_tokens(tokens_cached);
     }
 
+    /// The answer this handle's holder read gave its first output token at
+    /// `read_at`, to a dispatch at `dispatched_at`: the time to a first token
+    /// of the outcome the engine hears ([`Outcome::ttft_micros`]). A host
+    /// that streams states it ahead of its end's report. `dispatched_at` is
+    /// no earlier than the side's send, which is where the outcome's span
+    /// runs from. The least time stated stands, at least one microsecond and
+    /// saturating at `u32::MAX`. A zero span states none; an end carrying a
+    /// stated time falls no earlier than `read_at`.
+    /// An end with no outcome reported, a client that left, is a cancel
+    /// that carries it and none of the stated tokens.
+    ///
+    /// An empty handle pays its one test, and nothing is stated for it.
+    #[inline]
+    pub fn state_ttft(&self, dispatched_at: Instant, read_at: Instant) {
+        self.0.state_ttft(dispatched_at, read_at);
+    }
+
     /// Whether the handle is empty. A reader that would hold something for
     /// its report alone asks first, and holds nothing for an empty handle.
     #[inline]
@@ -363,25 +380,35 @@ impl RequestEnd {
     }
 }
 
+struct SharedState {
+    end: RequestEnd,
+    ttft: RequestEnd,
+    open: usize,
+}
+
 /// One request's end as several readers of its answers tell it: the streams
 /// of a batch, which is one placement. The first failure one of them meets
 /// takes the handle, told or not, so it stands against whatever a sibling
 /// meets behind it. A good end takes the handle for the last reader alone:
 /// the request ended well once every reader's stream did, and a stream
 /// dropped unread leaves the request untold, as a client that left does.
-pub struct SharedEnd(Mutex<(RequestEnd, usize)>);
+pub struct SharedEnd(Mutex<SharedState>);
 
 impl SharedEnd {
     /// `end` for the readers of one request's answers. Each reader takes
     /// its share by [`Self::reader`].
     pub fn among(end: RequestEnd) -> Arc<Self> {
-        Arc::new(Self(Mutex::new((end, 0))))
+        Arc::new(Self(Mutex::new(SharedState {
+            ttft: end.clone(),
+            end,
+            open: 0,
+        })))
     }
 
     /// One more reader's share of the end. The readers counted are the
     /// ones that tell: a good end waits on each of them and on no other.
     pub fn reader(self: &Arc<Self>) -> Arc<Self> {
-        self.0.lock().1 += 1;
+        self.0.lock().open += 1;
         Arc::clone(self)
     }
 
@@ -390,7 +417,7 @@ impl SharedEnd {
     /// readers still share. A part stated behind the handle's taking is
     /// dropped: a reader's failure took the request's end with it.
     pub fn add_tokens(&self, tokens_in: u32, tokens_out: u32) {
-        self.0.lock().0.add_tokens(tokens_in, tokens_out);
+        self.0.lock().end.add_tokens(tokens_in, tokens_out);
     }
 
     /// One reader's part of the request's cached tokens, stated ahead of
@@ -398,7 +425,16 @@ impl SharedEnd {
     /// two counts is ([`Self::add_tokens`]). A part stated behind the
     /// handle's taking is dropped.
     pub fn add_cached_tokens(&self, tokens_cached: u32) {
-        self.0.lock().0.add_cached_tokens(tokens_cached);
+        self.0.lock().end.add_cached_tokens(tokens_cached);
+    }
+
+    /// One reader's time to the request's first token, stated ahead of its
+    /// own end ([`RequestEnd::state_ttft`]): `dispatched_at` is no earlier
+    /// than the side's send, and the least time its readers state stands
+    /// while any reader stays open, even behind a sibling's failure taking
+    /// the handle. Once every reader has ended, a later time is dropped.
+    pub fn state_ttft(&self, dispatched_at: Instant, read_at: Instant) {
+        self.0.lock().ttft.state_ttft(dispatched_at, read_at);
     }
 
     /// The handle for a reader that met its end, `failed` or good: the
@@ -408,10 +444,13 @@ impl SharedEnd {
     /// behind it is not told either: the request failed, whichever failure
     /// its client is handed.
     pub fn take(&self, failed: bool) -> RequestEnd {
-        let (end, open) = &mut *self.0.lock();
-        *open = open.saturating_sub(1);
-        if failed || *open == 0 {
-            std::mem::take(end)
+        let mut state = self.0.lock();
+        state.open = state.open.saturating_sub(1);
+        if state.open == 0 {
+            state.ttft = RequestEnd::default();
+        }
+        if failed || state.open == 0 {
+            std::mem::take(&mut state.end)
         } else {
             RequestEnd::default()
         }
