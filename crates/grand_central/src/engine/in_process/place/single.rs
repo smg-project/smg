@@ -34,7 +34,7 @@ use crate::{
             call::{Call, ASKED_AGAIN},
             lists::LentList,
             made::{ready, Made},
-            request::{matched_of, plain_of, ByKeptName, PlaceRequest},
+            request::{matched_of, plain_of, plain_single, ByKeptName, PlaceRequest},
             single::Ahead,
             unplaced::Unplaced,
             Loaded, RuledBehind,
@@ -148,8 +148,8 @@ pub(super) fn place_ahead<'a>(
     list: LentList<'_>,
 ) -> Result<Placement<'a>, Unplaced> {
     debug_assert!(request.admits.is_none(), "a rule is asked of a decision");
-    let Some(plain) = plain_of(request, &[], None) else {
-        return not_plain(engine, request, Some(list), &mut Call::default());
+    let Some(plain) = plain_single(request) else {
+        return not_plain_ahead(engine, request, list);
     };
     let began = (request.budget_micros != 0).then(Instant::now);
     let pick = engine.caught(|| {
@@ -179,6 +179,16 @@ pub(super) fn place_ahead<'a>(
     let worker = worker_picked(engine, Some(list), pick).ok_or(Unplaced::NoWorkers)?;
     let label = engine.label_at(pick.profile);
     Ok(Placement::alone(Arc::clone(worker), label))
+}
+
+#[cold]
+#[inline(never)]
+fn not_plain_ahead<'a>(
+    engine: Loaded<'static, '_>,
+    request: &PlaceRequest<'a>,
+    list: LentList<'_>,
+) -> Result<Placement<'a>, Unplaced> {
+    not_plain(engine, request, Some(list), &mut Call::default())
 }
 
 /// The first ask of a call for a single request over `list` under [`SingleFirst::Owing`]: the

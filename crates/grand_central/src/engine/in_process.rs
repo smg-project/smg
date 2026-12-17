@@ -131,12 +131,14 @@ use crate::{
     document::spec::{AppliedSpec, Pairing},
     fresh_seed,
     policies::round_robin::RoundRobin,
+    stages::pickers::drawn_again,
     store::GatewayId,
     tracking::{
         lease::{EventKind, LeaseId, Membership, Said, Side},
         placement::Followed,
         rank_credit::RankSend,
     },
+    Draw,
 };
 
 static APPLIED: AtomicU64 = AtomicU64::new(0);
@@ -1519,8 +1521,7 @@ impl Loaded<'_, '_> {
         members: &PoolMembers,
         admits: impl Fn(RoutingState) -> bool + Copy,
     ) -> Option<usize> {
-        let picker = self.picker_of(profile)?;
-        pick_by::<false>(picker, members, admits, |_| ())
+        self.pick_for::<false>(profile, members, admits)
     }
 
     /// Every miss must lead to a whole decision under the same rule. [`among_recorded`] may skip a
@@ -1535,10 +1536,98 @@ impl Loaded<'_, '_> {
         members: &PoolMembers,
         admits: impl Fn(RoutingState) -> bool + Copy,
     ) -> Option<usize> {
+        self.pick_for::<true>(profile, members, admits)
+    }
+
+    /// Catalog-built pickers run inline to avoid double dynamic dispatch; others fall back to [`pick_by`].
+    #[inline(always)]
+    fn pick_for<const AHEAD: bool>(
+        self,
+        profile: AloneProfile,
+        members: &PoolMembers,
+        admits: impl Fn(RoutingState) -> bool + Copy,
+    ) -> Option<usize> {
+        let engine = self.document.spec.engine();
+        let workers: &[Arc<dyn Worker>] = &members.workers;
+        match engine.own_picker(profile.0) {
+            Some(OwnPicker::InOrder) => {
+                let (first, rest) = workers.split_first()?;
+                if admits(first.routing_state()) {
+                    Some(0)
+                } else {
+                    pick_in_order_rest(rest, admits)
+                }
+            }
+            Some(OwnPicker::Turns) => {
+                if !workers.is_empty() {
+                    let turn =
+                        members.rotation.0.fetch_add(1, Ordering::Relaxed) as usize % workers.len();
+                    if workers
+                        .get(turn)
+                        .is_some_and(|worker| admits(worker.routing_state()))
+                    {
+                        return Some(turn);
+                    }
+                }
+                self.pick_missed::<AHEAD>(profile, members, admits)
+            }
+            Some(OwnPicker::Draws) => {
+                if !workers.is_empty() {
+                    let mut draw = Draw::new(fresh_seed());
+                    let first = draw.below(workers.len());
+                    if workers
+                        .get(first)
+                        .is_some_and(|worker| admits(worker.routing_state()))
+                    {
+                        return Some(first);
+                    }
+                    if let Some(at) = drawn_again(draw, workers.len(), &mut |at| {
+                        workers
+                            .get(at)
+                            .is_some_and(|worker| admits(worker.routing_state()))
+                    }) {
+                        return Some(at);
+                    }
+                }
+                self.pick_missed::<AHEAD>(profile, members, admits)
+            }
+            None => self.pick_other::<AHEAD>(profile, members, admits),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn pick_missed<const AHEAD: bool>(
+        self,
+        profile: AloneProfile,
+        members: &PoolMembers,
+        admits: impl Fn(RoutingState) -> bool + Copy,
+    ) -> Option<usize> {
+        let picker = self.picker_of(profile)?;
+        let picked = among_recorded::<AHEAD>(picker, members, admits);
+        if AHEAD && picked.is_none() {
+            let pool = PoolWord {
+                rows: members.workers.len(),
+                word: &members.rotation.0,
+            };
+            hand_turn_back(self.document.spec.engine(), profile, &pool);
+        }
+        picked
+    }
+
+    #[inline(never)]
+    fn pick_other<const AHEAD: bool>(
+        self,
+        profile: AloneProfile,
+        members: &PoolMembers,
+        admits: impl Fn(RoutingState) -> bool + Copy,
+    ) -> Option<usize> {
         let picker = self.picker_of(profile)?;
         let engine = self.document.spec.engine();
-        pick_by::<true>(picker, members, admits, |pool| {
-            hand_turn_back(engine, profile, pool);
+        pick_by::<AHEAD>(picker, members, admits, |pool| {
+            if AHEAD {
+                hand_turn_back(engine, profile, pool);
+            }
         })
     }
 
@@ -2912,6 +3001,17 @@ fn pick_alone_by(
             .get(at)
             .is_some_and(|worker| admits(worker.routing_state()))
     })
+}
+
+#[cold]
+#[inline(never)]
+fn pick_in_order_rest(
+    rest: &[Arc<dyn Worker>],
+    admits: impl Fn(RoutingState) -> bool,
+) -> Option<usize> {
+    rest.iter()
+        .position(|worker| admits(worker.routing_state()))
+        .map(|at| at + 1)
 }
 
 /// `kept_nobody` receives the original pool only after a miss including any fallback.

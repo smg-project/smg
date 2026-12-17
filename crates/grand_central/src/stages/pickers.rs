@@ -489,7 +489,11 @@ pub(crate) fn draw_alone(
 
 /// Continue [`draw_alone`]'s stream after its first refusal, counting that draw toward the bound.
 #[inline(never)]
-fn drawn_again(mut draw: Draw, rows: usize, keep: &mut dyn FnMut(usize) -> bool) -> Option<usize> {
+pub(crate) fn drawn_again(
+    mut draw: Draw,
+    rows: usize,
+    keep: &mut dyn FnMut(usize) -> bool,
+) -> Option<usize> {
     (1..DRAW_BOUND)
         .map(|_| draw.below(rows))
         .find(|&at| keep(at))

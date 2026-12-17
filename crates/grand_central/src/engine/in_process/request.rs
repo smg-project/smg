@@ -642,6 +642,16 @@ pub(super) fn plain_of(
     (first && !asks_more).then(|| request.plain_facts())
 }
 
+#[inline]
+pub(super) fn plain_single(request: &PlaceRequest<'_>) -> Option<Plain> {
+    debug_assert!(
+        matches!(request.lists, WorkerLists::Single(_)) && request.encode.is_none(),
+        "plain_single is only called for single requests without encode items"
+    );
+    (request.attempt == 0 && request.tried.is_empty() && request.demands.is_none())
+        .then(|| request.plain_facts())
+}
+
 /// On a one-pick retry the route rule checks up to `MAX_TARGETS` eligible candidates,
 /// skipping tried workers when filtered. Recheck the pick. A refusal then acts like
 /// one on the first attempt. With a rule and an in-order picker avoiding tried workers,

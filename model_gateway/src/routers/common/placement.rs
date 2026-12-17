@@ -1226,7 +1226,7 @@ fn single_by_engine<const COUNTED: bool>(
     stated: impl FnOnce() -> Stated,
 ) -> Result<Placed, SingleMiss> {
     let snapshot = registry.get_routing_snapshot(model_id);
-    single_of_by_engine::<COUNTED>(
+    single_over_by_engine::<COUNTED>(
         engine, policies, model_id, &snapshot, pool, wire, inputs, stated, Unasked,
     )
 }
@@ -1250,6 +1250,27 @@ fn single_by_engine<const COUNTED: bool>(
     reason = "the placement's own arguments, the engine it asks and what the request states for it"
 )]
 fn single_of_by_engine<'k, const COUNTED: bool>(
+    engine: &'static InProcess,
+    policies: &PolicyRegistry,
+    model_id: &str,
+    snapshot: &ModelWorkerSnapshot,
+    pool: RoutingPool,
+    wire: Option<WireConstraint>,
+    inputs: PlacementInputs<'_>,
+    stated: impl FnOnce() -> Stated,
+    answer: impl Into<Option<AskedSingle<'k>>>,
+) -> Result<Placed, SingleMiss> {
+    single_over_by_engine::<COUNTED>(
+        engine, policies, model_id, snapshot, pool, wire, inputs, stated, answer,
+    )
+}
+
+#[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the placement's own arguments, the engine it asks and what the request states for it"
+)]
+fn single_over_by_engine<'k, const COUNTED: bool>(
     engine: &'static InProcess,
     policies: &PolicyRegistry,
     model_id: &str,
