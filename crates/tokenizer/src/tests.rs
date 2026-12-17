@@ -891,7 +891,10 @@ fn byte_fallback_invalid_run_keeps_the_decode_window_bounded() {
     // 日本語 (three characters) streamed before the invalid byte, then one
     // replacement character per remaining byte, then x.
     assert_eq!(chars, 3 + (2_000 - 9) + 1);
-    assert!(max_window <= 16, "held window grew to {max_window} tokens");
+    assert!(
+        max_window > 0 && max_window <= 16,
+        "held window must be active and bounded, got {max_window} tokens"
+    );
 }
 
 /// One stream through the client stop decoder with special tokens skipped:
@@ -954,8 +957,8 @@ fn skipped_special_among_bytes_does_not_hide_a_lost_run() {
         assert_eq!(text, tokenizer.decode(&ids, true).unwrap(), "{name}");
         assert_eq!(mismatches, 0, "{name}");
         assert!(
-            max_window <= 16,
-            "{name}: held window grew to {max_window} tokens"
+            max_window > 0 && max_window <= 16,
+            "{name}: held window must be active and bounded, got {max_window} tokens"
         );
         assert!(
             rendered <= 8 * ids.len() as u64,
@@ -1646,7 +1649,7 @@ fn byte_fallback_lost_run_stays_a_small_window_behind_a_skipped_special_token() 
     };
     let plain = read(false);
     assert!(
-        plain.1 <= 8 && plain.2 <= 64,
+        plain.1 > 0 && plain.1 <= 8 && plain.2 <= 64,
         "the run without the token: {plain:?}"
     );
     assert_eq!(
@@ -2190,7 +2193,7 @@ fn assert_run_render_budget(
                 "{case}: direct stream should perform no window renders"
             );
         } else {
-            // `ByteFallbackFast` skips plain/skipped/unknown runs with 0
+            // `ByteFallbackStream` skips plain/skipped/unknown runs with 0
             // window renders and delegates U+FFFD runs to the bounded window.
             assert!(
                 rendered <= 8 * ids.len() as u64,

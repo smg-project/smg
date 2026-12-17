@@ -1965,4 +1965,299 @@ pub(crate) mod tests {
         assert_eq!(d17, " world");
         assert_eq!(d17, w17);
     }
+
+    #[test]
+    fn strip_lone_space_empty_piece_and_adversarial_vocab_classes_match_window() {
+        use crate::{
+            huggingface::HuggingFaceTokenizer,
+            sequence::Sequence as Seq,
+            stop::{StopSequenceConfig, StopSequenceDecoder},
+            token_text::tests::ForwardingTokenizer,
+            traits::Tokenizer as TokenizerTrait,
+            SequenceDecoderOutput,
+        };
+
+        let build_adv = |strip: bool| -> Arc<dyn TokenizerTrait> {
+            let pieces = [
+                "<unk>",
+                "<s>",
+                "</s>",
+                "x",
+                "\u{2581}hello",
+                "\u{2581}world",
+                " ",
+                "\u{2581}",
+                "  ",
+                "\u{2581}\u{2581}",
+                "\u{2581} ",
+                "",
+                "<empty_sp>",
+                "\u{2581}x\u{FFFD}",
+                "\u{FFFD}",
+                "<bad\u{FFFD}>",
+                "<0x20>",
+                "<0x41>",
+                "<0xE6>",
+                "<0x97>",
+                "<0xA5>",
+                "<0xFF>",
+                "<0xff>",
+                "<0x42>",
+            ];
+            let mut vocab = Vocab::default();
+            for (id, p) in pieces.iter().enumerate() {
+                vocab.insert((*p).to_string(), id as u32);
+            }
+            let model = BPE::builder()
+                .vocab_and_merges(vocab, Merges::new())
+                .byte_fallback(true)
+                .unk_token("<unk>".into())
+                .build()
+                .expect("model");
+            let mut hf = HfTokenizer::new(model);
+            let mut chain: Vec<DecoderWrapper> = vec![
+                Replace::new("\u{2581}", " ").expect("replace").into(),
+                ByteFallback::new().into(),
+                Fuse::new().into(),
+            ];
+            if strip {
+                chain.push(Strip::new(' ', 1, 0).into());
+            }
+            hf.with_decoder(Some(Sequence::new(chain)));
+            hf.add_special_tokens([
+                AddedToken::from("<s>", true),
+                AddedToken::from("</s>", true),
+                AddedToken::from("<bad\u{FFFD}>", true),
+                AddedToken::from("<0x42>", true),
+                AddedToken::from("", true),
+            ])
+            .expect("specials");
+            let _ = hf.add_tokens([
+                AddedToken::from("x", false),
+                AddedToken::from("\u{2581}", false),
+            ]);
+            Arc::new(HuggingFaceTokenizer::from_tokenizer(hf))
+        };
+
+        let direct = build_adv(true);
+        let window = ForwardingTokenizer::window_only(Arc::clone(&direct));
+        // "x"(3), "\u{2581}"(7), non-special ""(11), four <0xFF>(21), <0xE6>(18), finish -> 5 U+FFFD.
+        let empty_after_space = [3u32, 7, 11, 21, 21, 21, 21, 18];
+        let mut sd = Seq::new_with_options(Arc::clone(&direct), true);
+        let mut sw = Seq::new_with_options(Arc::clone(&window), true);
+        let mut d_all = String::new();
+        let mut w_all = String::new();
+        for &id in &empty_after_space {
+            let ds = sd.append_token(id).unwrap();
+            let ws = sw.append_token(id).unwrap();
+            assert_eq!(ds, ws, "step mismatch on id={id}");
+            d_all.push_str(&ds);
+            w_all.push_str(&ws);
+        }
+        d_all.push_str(&sd.finish().unwrap());
+        w_all.push_str(&sw.finish().unwrap());
+        assert_eq!(d_all, "x \u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}");
+        assert_eq!(d_all, w_all);
+        assert_eq!(sd.prefix_mismatches(), sw.prefix_mismatches());
+
+        // With 20 <0xFF> bytes behind the empty piece, the live window stays bounded (<= 16)
+        // and sequence_window_len() reports a nonzero peak.
+        let mut long_empty_after_space = vec![3u32, 7, 11];
+        long_empty_after_space.extend(std::iter::repeat_n(21u32, 20));
+        long_empty_after_space.push(18);
+        let mut dec =
+            StopSequenceDecoder::new(Arc::clone(&direct), StopSequenceConfig::default(), true);
+        let mut peak = 0usize;
+        let mut dec_out = String::new();
+        for &id in &long_empty_after_space {
+            if let SequenceDecoderOutput::Text(t) = dec.process_token(id).unwrap() {
+                dec_out.push_str(&t);
+            }
+            peak = peak.max(dec.sequence_window_len());
+        }
+        if let SequenceDecoderOutput::Text(t) = dec.finish().unwrap() {
+            dec_out.push_str(&t);
+        }
+        assert!(peak > 0 && peak <= 16, "live window peak={peak}");
+        assert_eq!(dec_out, format!("x {}", "\u{FFFD}".repeat(21)));
+
+        // Named adversarial cases: lone space after <0xFF> (unseeded and seeded), skipped special
+        // byte behind lone space, <0x20> under Strip, double strip chars, empty special, dup ids.
+        let named_cases: Vec<(Vec<u32>, Vec<u32>)> = vec![
+            (vec![], vec![21, 7, 11, 21, 21, 21, 21, 18]),
+            (vec![21, 7], vec![11, 21, 21, 21, 21, 18]),
+            (vec![], vec![3, 7, 23, 22, 21, 21, 18]),
+            (vec![], vec![3, 16, 21, 21, 21, 21, 18]),
+            (vec![], vec![8, 9, 10, 12, 6, 7, 11, 16, 17]),
+            (vec![], vec![18, 19, 20, 22, 21, 11, 15, 999]),
+        ];
+        for strip in [false, true] {
+            let d_tok = build_adv(strip);
+            let w_tok = ForwardingTokenizer::window_only(Arc::clone(&d_tok));
+            for skip in [false, true] {
+                for (seed, tail) in &named_cases {
+                    let mut sd = if seed.is_empty() {
+                        Seq::new_with_options(Arc::clone(&d_tok), skip)
+                    } else {
+                        Seq::with_tokens_and_options(Arc::clone(&d_tok), seed.clone(), skip)
+                    };
+                    let mut sw = if seed.is_empty() {
+                        Seq::new_with_options(Arc::clone(&w_tok), skip)
+                    } else {
+                        Seq::with_tokens_and_options(Arc::clone(&w_tok), seed.clone(), skip)
+                    };
+                    for &id in tail {
+                        assert_eq!(
+                            sd.append_token(id).unwrap(),
+                            sw.append_token(id).unwrap(),
+                            "strip={strip} skip={skip} seed={seed:?} tail={tail:?} id={id}"
+                        );
+                        assert_eq!(sd.prefix_mismatches(), sw.prefix_mismatches());
+                    }
+                    assert_eq!(sd.finish().unwrap(), sw.finish().unwrap());
+                    assert_eq!(sd.prefix_mismatches(), sw.prefix_mismatches());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unboxed_byte_fallback_stream_preserves_mismatches_and_window_len_across_moves() {
+        use crate::{huggingface::HuggingFaceTokenizer, traits::Tokenizer as TokenizerTrait};
+
+        let hf = HuggingFaceTokenizer::from_tokenizer(synthetic(true));
+        let table = Arc::clone(hf.byte_fallback_pieces().expect("piece table"));
+        let tok: Arc<dyn TokenizerTrait> = Arc::new(hf);
+
+        let mut stream = ByteFallbackStream::new(table, tok, true, false, None);
+        let mut out = String::new();
+        // Valid 3-byte char (`<0xE6><0x97><0xA5>` = 日) collapsed by invalid `<0xFF>` + plain `"b"`.
+        for &id in &[4u32, 8, 9, 10, 14] {
+            let _ = stream.step_into(id, &mut out).unwrap();
+        }
+        assert!(stream.window_len() > 0);
+        let _ = stream.step_into(18, &mut out).unwrap();
+        assert_eq!(stream.prefix_mismatches(), 1);
+
+        // Move by value on the stack and then into a Box: counts remain intact without globals.
+        let moved = stream;
+        assert_eq!(moved.prefix_mismatches(), 1);
+        let mut boxed = Box::new(moved);
+        assert_eq!(boxed.prefix_mismatches(), 1);
+        let _ = boxed.step_into(8, &mut out).unwrap();
+        assert!(boxed.window_len() > 0);
+        boxed.reset();
+        assert_eq!(boxed.prefix_mismatches(), 0);
+        assert_eq!(boxed.window_len(), 0);
+    }
+
+    #[test]
+    fn empty_piece_guard_alone_declines_direct_stream_and_matches_reviewers_case() {
+        use crate::{
+            huggingface::HuggingFaceTokenizer, sequence::Sequence as Seq,
+            token_text::tests::ForwardingTokenizer, traits::Tokenizer as TokenizerTrait,
+        };
+
+        let pieces = ["<unk>", "<s>", "x", "\u{2581}", "", "<0xE6>", "<0xFF>"];
+        let mut vocab = Vocab::default();
+        for (id, piece) in pieces.iter().enumerate() {
+            vocab.insert((*piece).to_string(), id as u32);
+        }
+        let model = BPE::builder()
+            .vocab_and_merges(vocab, Merges::new())
+            .byte_fallback(true)
+            .unk_token("<unk>".into())
+            .build()
+            .expect("model");
+        let mut hf = HfTokenizer::new(model);
+        hf.with_decoder(Some(Sequence::new(vec![
+            Replace::new("\u{2581}", " ").expect("replace").into(),
+            ByteFallback::new().into(),
+            Fuse::new().into(),
+            Strip::new(' ', 1, 0).into(),
+        ])));
+        hf.add_special_tokens([AddedToken::from("<s>", true)])
+            .expect("specials");
+        let tok = HuggingFaceTokenizer::from_tokenizer(hf);
+        let table = tok.byte_fallback_pieces().expect("piece table");
+        assert!(table.has_empty_piece);
+        assert!(!table.has_special_byte);
+        assert!(!table.supports_direct_stream());
+
+        let direct: Arc<dyn TokenizerTrait> = Arc::new(tok);
+        let window = ForwardingTokenizer::window_only(Arc::clone(&direct));
+        let ids = [2u32, 3, 4, 6, 6, 6, 6, 5]; // "x", "\u{2581}", "", <0xFF>x4, <0xE6>
+        let mut sd = Seq::new_with_options(Arc::clone(&direct), true);
+        let mut sw = Seq::new_with_options(Arc::clone(&window), true);
+        let mut d_all = String::new();
+        let mut w_all = String::new();
+        for &id in &ids {
+            let ds = sd.append_token(id).unwrap();
+            let ws = sw.append_token(id).unwrap();
+            assert_eq!(ds, ws);
+            d_all.push_str(&ds);
+            w_all.push_str(&ws);
+        }
+        d_all.push_str(&sd.finish().unwrap());
+        w_all.push_str(&sw.finish().unwrap());
+        assert_eq!(d_all, "x \u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}");
+        assert_eq!(d_all, w_all);
+        assert_eq!(sd.prefix_mismatches(), sw.prefix_mismatches());
+    }
+
+    #[test]
+    fn special_byte_guard_alone_declines_direct_stream_and_matches_window() {
+        use crate::{
+            huggingface::HuggingFaceTokenizer, sequence::Sequence as Seq,
+            token_text::tests::ForwardingTokenizer, traits::Tokenizer as TokenizerTrait,
+        };
+
+        let pieces = ["<unk>", "<s>", "x", "\u{2581}", "<0xE6>", "<0xFF>"];
+        let mut vocab = Vocab::default();
+        for (id, piece) in pieces.iter().enumerate() {
+            vocab.insert((*piece).to_string(), id as u32);
+        }
+        let model = BPE::builder()
+            .vocab_and_merges(vocab, Merges::new())
+            .byte_fallback(true)
+            .unk_token("<unk>".into())
+            .build()
+            .expect("model");
+        let mut hf = HfTokenizer::new(model);
+        hf.with_decoder(Some(Sequence::new(vec![
+            Replace::new("\u{2581}", " ").expect("replace").into(),
+            ByteFallback::new().into(),
+            Fuse::new().into(),
+            Strip::new(' ', 1, 0).into(),
+        ])));
+        hf.add_special_tokens([
+            AddedToken::from("<s>", true),
+            AddedToken::from("<0x42>", true),
+        ])
+        .expect("specials");
+        let tok = HuggingFaceTokenizer::from_tokenizer(hf);
+        let table = tok.byte_fallback_pieces().expect("piece table");
+        assert!(!table.has_empty_piece);
+        assert!(table.has_special_byte);
+        assert!(!table.supports_direct_stream());
+
+        let direct: Arc<dyn TokenizerTrait> = Arc::new(tok);
+        let window = ForwardingTokenizer::window_only(Arc::clone(&direct));
+        let sp_byte_id = direct.token_to_id("<0x42>").expect("special byte id");
+        for skip in [false, true] {
+            for ids in [
+                vec![2u32, sp_byte_id, 5, 2],
+                vec![2u32, 3, sp_byte_id, 5, 4],
+            ] {
+                let mut sd = Seq::new_with_options(Arc::clone(&direct), skip);
+                let mut sw = Seq::new_with_options(Arc::clone(&window), skip);
+                for &id in &ids {
+                    assert_eq!(sd.append_token(id).unwrap(), sw.append_token(id).unwrap());
+                    assert_eq!(sd.prefix_mismatches(), sw.prefix_mismatches());
+                }
+                assert_eq!(sd.finish().unwrap(), sw.finish().unwrap());
+                assert_eq!(sd.prefix_mismatches(), sw.prefix_mismatches());
+            }
+        }
+    }
 }
