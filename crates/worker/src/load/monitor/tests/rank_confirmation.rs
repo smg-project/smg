@@ -2190,6 +2190,7 @@ async fn rank_width_a_placeholder_poll_preserves_a_complete_queued_window() {
         if peer < ms {
             let report = published_report(&monitor, w.url());
             assert!(report.loads[1].is_placeholder);
+            assert!(!report.lists_every_rank());
             assert_eq!(report.verified_dp_rank_count(), None);
         }
     }
@@ -2245,4 +2246,100 @@ async fn rank_width_a_replay_cannot_latch_confirmation_on_a_legacy_stream() {
     }
     monitor.flush_pushed();
     assert_eq!(mode(1200), PollMode::Suppressed);
+}
+
+#[tokio::test(start_paused = true)]
+async fn rank_width_an_empty_follow_up_cannot_reuse_the_same_batch() {
+    let (monitor, w) = rank_monitor("grpc://empty-follow-up:9000");
+    let t = tokio::time::Instant::now().into_std();
+    let at = |ms| t + Duration::from_millis(ms);
+    let mode = |ms| monitor.poll_mode_for(&w, at(ms), Duration::from_secs(1));
+    monitor.apply_pushed_load(&w, 1, &rank_push(2, 4), at(995));
+    monitor.apply_pushed_load(&w, 0, &rank_push(2, 4), at(1010));
+    polled_between(
+        &monitor,
+        &w,
+        (at(1000), at(1020)),
+        poll_response(&[(0, 0)], 2, true),
+    );
+    assert_eq!(mode(1050), PollMode::Fallback);
+    polled_between(
+        &monitor,
+        &w,
+        (at(1100), at(1120)),
+        poll_response(&[], 2, true),
+    );
+    assert_eq!(mode(1150), PollMode::Fallback);
+    polled_between(
+        &monitor,
+        &w,
+        (at(1200), at(1220)),
+        poll_response(&[(0, 0), (1, 0)], 2, false),
+    );
+    assert_eq!(mode(1250), PollMode::Suppressed);
+}
+
+#[tokio::test]
+async fn rank_width_a_departure_beside_a_placeholder_records_the_surviving_batch() {
+    let (monitor, w) = rank_monitor("grpc://placeholder-departure:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    let mut full = poll_with_slots(&[(0, 1000), (1, 1000), (2, 1000)], 3, 8);
+    full.dp_rank_count_unverified = true;
+    polled_at(&monitor, &w, t, full);
+    assert_eq!(w.max_running_requests(), Some(24));
+    let mut live = pushed(1);
+    live.snapshot.max_running_requests = 4;
+    for rank in [0, 1, 2] {
+        monitor.apply_pushed_load(&w, rank, &live, at(995));
+    }
+    let mut reply = poll_response(&[(0, 1000), (1, 1000)], 2, true);
+    reply.loads[1].is_placeholder = true;
+    polled_between(&monitor, &w, (at(1000), at(1010)), reply);
+    let report = published_report(&monitor, w.url());
+    assert!(!report.loads.iter().any(|r| r.dp_rank == 2));
+    assert!(!report.lists_every_rank());
+    assert_eq!(w.max_running_requests(), Some(8));
+}
+
+#[tokio::test]
+async fn rank_width_a_placeholder_cannot_authorize_a_pre_join_limit() {
+    for legacy in [false, true] {
+        let (monitor, w) = rank_monitor("grpc://pre-join-placeholder:9000");
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        let mut prior = poll_with_slots(&[(0, 1000)], 1, 4);
+        prior.dp_rank_count_unverified = legacy;
+        polled_at(&monitor, &w, at(1000), prior);
+        let mut live = pushed(1);
+        live.snapshot.max_running_requests = 4;
+        monitor.apply_pushed_load(&w, 0, &live, at(1995));
+        live.age = Duration::from_millis(1100);
+        live.snapshot.max_running_requests = 16;
+        monitor.apply_pushed_load(&w, 1, &live, at(1995));
+        let mut reply = poll_response(&[(0, 0), (1, 0)], 2, true);
+        reply.loads[1].is_placeholder = true;
+        polled_between(&monitor, &w, (at(2000), at(2010)), reply);
+        assert_eq!(w.max_running_requests(), Some(4));
+    }
+}
+
+#[tokio::test]
+async fn rank_width_a_flushed_peer_can_expire_during_the_poll() {
+    let (mut monitor, w) = rank_monitor("grpc://expired-during-poll:9000");
+    Arc::get_mut(&mut monitor).unwrap().default_interval = Duration::from_secs(1);
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    monitor.apply_pushed_load(&w, 0, &rank_push(2, 0), t);
+    monitor.apply_pushed_load(&w, 1, &rank_push(2, 16), at(500));
+    monitor.flush_pushed();
+    let before = w.max_running_requests();
+    monitor.apply_pushed_load(&w, 0, &rank_push(2, 4), at(2495));
+    polled_between(
+        &monitor,
+        &w,
+        (at(1100), at(2505)),
+        poll_response(&[(0, 0)], 1, true),
+    );
+    assert_eq!(w.max_running_requests(), before);
 }

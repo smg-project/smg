@@ -617,6 +617,9 @@ struct WidthAnchor {
     /// Last complete listing. A legacy reply can update these IDs
     /// without certifying a width in `polled`.
     polled_mask: u64,
+    /// Time of that exact listing, including unverified legacy replies.
+    /// A partial follow-up can advance floor_at without changing the set.
+    listed_at: Option<Instant>,
     /// Last membership confirmed by a poll or unanimous pushes. A
     /// complete but unverified poll cannot by itself retire a voter.
     confirmed_mask: u64,
@@ -850,6 +853,7 @@ impl WidthAnchor {
                 self.confirm_members(w.mask, asked);
             }
             self.polled_mask = w.mask;
+            self.listed_at = Some(received);
             self.conflict.take().is_some() || remapped
         };
         // A profiled legacy poll may shrink the width back to a previously
@@ -868,6 +872,7 @@ impl WidthAnchor {
         if let Some(v) = accepted {
             self.polled = Some((v, asked, received));
             self.polled_mask = w.mask;
+            self.listed_at = Some(received);
         } else {
             load.dp_rank_count_unverified |= verified.is_some();
             if changed {
@@ -1280,7 +1285,7 @@ impl PushedFile {
     }
 
     /// Recompute `dp_rank_count` and `dp_rank_count_unverified` fail-closed.
-    fn refresh_verification(&mut self) {
+    fn refresh_verification(&mut self, fresh_push: bool) {
         let (rows, pinned) = (self.report.loads.len(), self.pusher.dp_rank().is_some());
         let (mut observed, mut unanimous, mut blocked) = (0, rows > 0, false);
         let mut advertised = 0;
@@ -1369,7 +1374,11 @@ impl PushedFile {
                     if !pinned {
                         self.width.confirm_members(rank_mask(&self.report), first);
                     }
-                    self.confirmation = Confirmation::default();
+                    // A partial poll may retain exactly the same rows.
+                    // Only new evidence can discharge a pending follow-up.
+                    if fresh_push {
+                        self.confirmation = Confirmation::default();
+                    }
                 }
             }
         }
@@ -2419,7 +2428,7 @@ impl<G: Generation> WorkerMonitor<G> {
             sample.timing_floor = Some(sampled_at);
         }
         report.timestamp.clear();
-        file.refresh_verification();
+        file.refresh_verification(!keep_live && !retired);
         file.next_completion = NEXT_POLL_COMPLETION.load(Ordering::Relaxed);
         file.last_push_receipt = file.last_push_receipt.max(Some(received_at));
         let report = &file.report;
@@ -2628,8 +2637,7 @@ impl<G: Generation> WorkerMonitor<G> {
 
     /// Floor the merged count at the expanded row count, retained rows, learned
     /// width (including fallback unions) and widest outstanding push. An outgoing
-    /// placeholder keeps the report partial unless a queued batch supplies
-    /// every slot. The placeholder still prevents width verification.
+    /// placeholder keeps the report partial even if all limits are known.
     /// That extra slot is temporary and never becomes a learned rank.
     fn floor_rank_count(
         &self,
@@ -2676,10 +2684,19 @@ impl<G: Generation> WorkerMonitor<G> {
                 f.exceeds_conflict_width(load.loads.len())
                     || f.invalidated_ranks(load.loads.len(), true) & rank_mask(load) != 0
             });
-            if overfull
-                || invalidated
-                || (!queued_window && load.loads.iter().any(|row| row.is_placeholder))
+            let placeholder = load.loads.iter().any(|row| row.is_placeholder);
+            // Admission can consume all the queued limits, but routing
+            // must still see that this poll lacks a pressure reading.
+            if placeholder
+                && queued_window
+                && !invalidated
+                && !overfull
+                && min_count <= load.loads.len()
+                && self.load_state.is_current_incarnation(worker)
             {
+                worker.record_running_window(load);
+            }
+            if overfull || invalidated || placeholder {
                 min_count = min_count.max(load.loads.len().saturating_add(1));
             }
         }
@@ -2922,6 +2939,11 @@ impl<G: Generation> WorkerMonitor<G> {
                 // Only a separately declared width can corroborate them.
                 && anchor.coverage.expected == queued_width
                 && anchor.coverage.observed & !rank_mask(&file.report) == 0);
+        let batch_at = file
+            .last_push_receipt
+            .unwrap_or(asked)
+            .max(received)
+            .max(asked);
         let queued_window = (partial || unprofiled_omission)
             && width.mask != 0
             && !stale
@@ -2929,12 +2951,15 @@ impl<G: Generation> WorkerMonitor<G> {
             && (file.report.lists_every_rank() || matches_listing)
             && rank_mask(load) & !rank_mask(&file.report) == 0
             && file.invalidated_ranks(file.samples.len(), true) == 0
-            && file.samples.iter().all(|s| {
-                // A peer may have flushed just before the last member
-                // arrived. Its live pushed limit still completes the batch.
+            && file.samples.iter().zip(&file.report.loads).all(|(s, row)| {
                 s.belongs_to(version)
                     && s.pushed_sample_at.is_some_and(|at| {
-                        s.unpublished || asked.saturating_duration_since(at) < interval
+                        // The poll can outlast a previously flushed peer.
+                        // A placeholder cannot attest an older join.
+                        (s.unpublished || batch_at.saturating_duration_since(at) < interval)
+                            && (anchor.polled_mask == 0
+                                || anchor.polled_mask & rank_bit(row.dp_rank) != 0
+                                || anchor.listed_at.is_some_and(|end| at > end))
                     })
             })
             && file
@@ -3326,7 +3351,7 @@ impl<G: Generation> WorkerMonitor<G> {
                         != classic_sink::overload_vote(thresholds, &file.for_verdict(load, version))
                 })
         };
-        file.refresh_verification();
+        file.refresh_verification(false);
         let report = &file.report;
         if departed {
             if let Some(classic) = &self.classic {
@@ -3360,7 +3385,7 @@ impl<G: Generation> WorkerMonitor<G> {
             stale,
             pushed,
             replaced_push,
-            queued_window: queued_window && load.loads.len() == queued_width,
+            queued_window: queued_window && (load.loads.len() == queued_width || width.complete),
             copied_pressure,
             rejudge,
         }
