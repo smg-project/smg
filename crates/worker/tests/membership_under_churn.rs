@@ -111,6 +111,27 @@ const CLAIMS: [&str; 7] = [
     "a call ran",
 ];
 
+/// What occurs in a round: the checks' claims are read from these.
+#[derive(Clone, Copy)]
+enum Occurrence {
+    Write,
+    Upsert,
+    /// A removal that returned a worker.
+    Removal,
+    /// A write that started while another was on its URL.
+    Meeting,
+    /// A move of the pair's worker.
+    Move,
+    /// The model `EMPTIED` laid and emptied.
+    Emptied,
+    Read,
+    /// A read that saw its model change.
+    ChangedRead,
+    Event,
+}
+
+const OCCURRENCES: usize = 9;
+
 /// splitmix64.
 struct Rng(u64);
 
@@ -141,7 +162,6 @@ struct Events {
     /// Whether the subscriber fell behind this round.
     lagged_round: bool,
     lagged: u64,
-    seen: u64,
 }
 
 /// The membership a check found and the round it opened: a reader holds
@@ -170,24 +190,16 @@ struct Shared {
     /// subscriber answers in `drained_round` once it read every event.
     quiet_round: AtomicUsize,
     drained_round: AtomicUsize,
-    /// The round the writers write in.
+    /// The round the writers write in; 0 is the setup.
     round: AtomicUsize,
     /// The last round a write of each URL started in.
     touched: Vec<AtomicUsize>,
     view: RwLock<Arc<View>>,
     next_life: AtomicU64,
-    /// Times writer 0 moved the worker of the pair.
-    moves: AtomicU64,
-    /// Times writer 1 laid and removed the worker of `EMPTIED`.
-    emptied: AtomicU64,
     /// Writers on a URL.
     on_url: Vec<AtomicUsize>,
-    meetings: AtomicU64,
-    changed_reads: AtomicU64,
-    reads: AtomicU64,
-    writes: AtomicU64,
-    removals: AtomicU64,
-    upserts: AtomicU64,
+    /// What occurred, by round and kind.
+    occurred: Vec<[AtomicU64; OCCURRENCES]>,
     slowest_call_us: AtomicU64,
     failed: [AtomicU64; 7],
     notes: Mutex<Vec<String>>,
@@ -197,7 +209,8 @@ struct Shared {
 }
 
 impl Shared {
-    fn new() -> Self {
+    /// Counts occurrences up to round `last_round`.
+    fn new(last_round: usize) -> Self {
         Self {
             registry: WorkerRegistry::new(),
             urls: (0..=EMPTIED_URL)
@@ -211,19 +224,12 @@ impl Shared {
             parked: AtomicUsize::new(0),
             quiet_round: AtomicUsize::new(0),
             drained_round: AtomicUsize::new(0),
-            round: AtomicUsize::new(1),
+            round: AtomicUsize::new(0),
             touched: (0..=EMPTIED_URL).map(|_| AtomicUsize::new(0)).collect(),
             view: RwLock::new(Arc::new(View::default())),
             next_life: AtomicU64::new(0),
-            moves: AtomicU64::new(0),
-            emptied: AtomicU64::new(0),
             on_url: (0..URLS).map(|_| AtomicUsize::new(0)).collect(),
-            meetings: AtomicU64::new(0),
-            changed_reads: AtomicU64::new(0),
-            reads: AtomicU64::new(0),
-            writes: AtomicU64::new(0),
-            removals: AtomicU64::new(0),
-            upserts: AtomicU64::new(0),
+            occurred: (0..=last_round).map(|_| Default::default()).collect(),
             slowest_call_us: AtomicU64::new(0),
             failed: Default::default(),
             notes: Mutex::new(Vec::new()),
@@ -238,6 +244,27 @@ impl Shared {
                 .lock()
                 .push(format!("{}: {what}", &CHECKS[check][..2]));
         }
+    }
+
+    /// Counts `what` to `round`, the round it occurred in: a write's round,
+    /// or the round of the view a read was held against. A count that lands
+    /// after its round was checked counts to no round's claims.
+    fn count(&self, what: Occurrence, round: usize) {
+        self.occurred[round][what as usize].fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn counts_of(&self, round: usize) -> Counts {
+        Counts(
+            self.occurred[round]
+                .each_ref()
+                .map(|n| n.load(Ordering::SeqCst)),
+        )
+    }
+
+    fn total(&self, what: Occurrence) -> u64 {
+        (0..self.occurred.len())
+            .map(|round| self.counts_of(round).of(what))
+            .sum()
     }
 
     fn timed<T>(&self, call: impl FnOnce() -> T) -> T {
@@ -306,11 +333,11 @@ fn url_of(worker: &Arc<dyn Worker>) -> Option<usize> {
 }
 
 /// Promise 3 on what a removal returned; whether it returned a worker.
-fn removed(shared: &Shared, gone: Option<Arc<dyn Worker>>) -> bool {
+fn removed(shared: &Shared, round: usize, gone: Option<Arc<dyn Worker>>) -> bool {
     let Some(gone) = gone else {
         return false;
     };
-    shared.removals.fetch_add(1, Ordering::Relaxed);
+    shared.count(Occurrence::Removal, round);
     if gone.is_available() {
         shared.broke(3, format!("{} is routable after its removal", gone.url()));
     }
@@ -325,12 +352,13 @@ fn write(shared: &Shared, me: usize, rng: &mut Rng) {
         rng.below(URLS)
     };
     let model = if rare { RARE } else { rng.below(MODELS) };
+    let round = shared.round.load(Ordering::SeqCst);
     // Before any write: a reader that finds the URL untouched after its
     // read knows the URL's worker stood through it.
-    shared.touched[url].store(shared.round.load(Ordering::SeqCst), Ordering::SeqCst);
+    shared.touched[url].store(round, Ordering::SeqCst);
     let standing = shared.registry.get_by_url(&shared.urls[url]);
     if shared.on_url[url].fetch_add(1, Ordering::SeqCst) > 0 {
-        shared.meetings.fetch_add(1, Ordering::Relaxed);
+        shared.count(Occurrence::Meeting, round);
     }
     let registry = &shared.registry;
     let address = shared.urls[url].as_str();
@@ -349,7 +377,7 @@ fn write(shared: &Shared, me: usize, rng: &mut Rng) {
                 2 => registry.register_or_replace_starting_anew(worker, false),
                 _ => registry.register_or_replace_starting_anew(worker, true),
             });
-            shared.upserts.fetch_add(1, Ordering::Relaxed);
+            shared.count(Occurrence::Upsert, round);
             if let Some(life) = life {
                 shared.upserted[me].lock().push(life);
             }
@@ -362,23 +390,28 @@ fn write(shared: &Shared, me: usize, rng: &mut Rng) {
         }
         28 => {
             if let Some(id) = registry.get_id_by_url(address) {
-                removed(shared, shared.timed(|| registry.remove(&id)));
+                removed(shared, round, shared.timed(|| registry.remove(&id)));
             }
         }
         29 | 30 => {
             if let (Some(victim), Some(id)) = (&standing, registry.get_id_by_url(address)) {
                 removed(
                     shared,
+                    round,
                     shared.timed(|| registry.remove_if(&id, |w| Arc::ptr_eq(w, victim))),
                 );
             }
         }
         _ => {
-            removed(shared, shared.timed(|| registry.remove_by_url(address)));
+            removed(
+                shared,
+                round,
+                shared.timed(|| registry.remove_by_url(address)),
+            );
         }
     }
     shared.on_url[url].fetch_sub(1, Ordering::SeqCst);
-    shared.writes.fetch_add(1, Ordering::Relaxed);
+    shared.count(Occurrence::Write, round);
 }
 
 /// Moves the worker of the pair from the URL of the pair at `at` to the
@@ -397,16 +430,20 @@ fn move_pair(shared: &Shared, at: &mut Option<usize>) {
     let registry = &shared.registry;
     let left = at.map(|from| {
         let address = shared.urls[PAIR[from]].as_str();
-        let left = removed(shared, shared.timed(|| registry.remove_by_url(address)));
+        let left = removed(
+            shared,
+            round,
+            shared.timed(|| registry.remove_by_url(address)),
+        );
         if !left {
             shared.broke(1, format!("the worker of the pair did not leave {address}"));
         }
-        shared.writes.fetch_add(1, Ordering::Relaxed);
+        shared.count(Occurrence::Write, round);
         left
     });
     let entered = shared.timed(|| registry.register(worker));
     if left == Some(true) && entered.is_some() {
-        shared.moves.fetch_add(1, Ordering::SeqCst);
+        shared.count(Occurrence::Move, round);
     }
     if entered.is_none() {
         shared.broke(
@@ -417,7 +454,7 @@ fn move_pair(shared: &Shared, at: &mut Option<usize>) {
             ),
         );
     }
-    shared.writes.fetch_add(1, Ordering::Relaxed);
+    shared.count(Occurrence::Write, round);
     *at = Some(to);
 }
 
@@ -426,20 +463,26 @@ fn move_pair(shared: &Shared, at: &mut Option<usize>) {
 /// promise 4.
 fn empty_model(shared: &Shared) {
     let worker = shared.worker(EMPTIED_URL, EMPTIED);
-    shared.touched[EMPTIED_URL].store(shared.round.load(Ordering::SeqCst), Ordering::SeqCst);
+    let round = shared.round.load(Ordering::SeqCst);
+    shared.touched[EMPTIED_URL].store(round, Ordering::SeqCst);
     let registry = &shared.registry;
     let address = shared.urls[EMPTIED_URL].as_str();
     let laid = shared.timed(|| registry.register(worker));
-    let gone = removed(shared, shared.timed(|| registry.remove_by_url(address)));
+    let gone = removed(
+        shared,
+        round,
+        shared.timed(|| registry.remove_by_url(address)),
+    );
     if laid.is_some() && gone {
-        shared.emptied.fetch_add(1, Ordering::SeqCst);
+        shared.count(Occurrence::Emptied, round);
     } else {
         shared.broke(
             4,
             format!("{address} did not take and give back a worker of model-{EMPTIED:02}"),
         );
     }
-    shared.writes.fetch_add(2, Ordering::Relaxed);
+    shared.count(Occurrence::Write, round);
+    shared.count(Occurrence::Write, round);
 }
 
 fn writer(shared: &Shared, me: usize, seed: u64) {
@@ -584,7 +627,7 @@ fn reader(shared: &Shared, seed: u64) {
         };
         let name = shared.models[model].as_str();
         if read_model(shared, &view, model, || registry.get_by_model(name)) {
-            shared.changed_reads.fetch_add(1, Ordering::Relaxed);
+            shared.count(Occurrence::ChangedRead, view.round);
         }
         if read.is_multiple_of(32) {
             let global = shared.timed(|| registry.global_generation());
@@ -597,7 +640,7 @@ fn reader(shared: &Shared, seed: u64) {
             }
         }
         read += 1;
-        shared.reads.fetch_add(1, Ordering::Relaxed);
+        shared.count(Occurrence::Read, view.round);
     }
 }
 
@@ -679,9 +722,9 @@ fn subscriber(shared: &Shared, mut events: Receiver<WorkerEvent>) {
         let quiet = shared.quiet_round.load(Ordering::SeqCst);
         match events.try_recv() {
             Ok(event) => {
-                let mut state = shared.events.lock();
-                state.seen += 1;
-                take_event(shared, &mut state, event);
+                // The round's events are read before the next round opens.
+                shared.count(Occurrence::Event, shared.round.load(Ordering::SeqCst));
+                take_event(shared, &mut shared.events.lock(), event);
             }
             Err(TryRecvError::Lagged(missed)) => {
                 let mut state = shared.events.lock();
@@ -887,46 +930,43 @@ fn check_round(shared: &Shared, next_round: usize) -> Checked {
     }
 }
 
-/// The counters a round's claims are read from.
-#[derive(Clone, Copy, Default)]
-struct Counts {
-    meetings: u64,
-    changed_reads: u64,
-    moves: u64,
-    removals: u64,
-    emptied: u64,
-    writes: u64,
-    upserts: u64,
-    reads: u64,
-    seen: u64,
+/// How a round's check went.
+#[derive(Clone, Copy, PartialEq)]
+enum Checkpoint {
+    /// The writers did not park or the subscriber did not read the events:
+    /// no check ran.
+    Unsettled,
+    /// The check ran, and the subscriber fell behind in the round.
+    Lagged,
+    /// The check ran, and every event of the round was read.
+    Complete,
 }
 
+/// What occurred in one round, by kind.
+#[derive(Clone, Copy)]
+struct Counts([u64; OCCURRENCES]);
+
 impl Counts {
-    fn of(shared: &Shared) -> Self {
-        Self {
-            meetings: shared.meetings.load(Ordering::SeqCst),
-            changed_reads: shared.changed_reads.load(Ordering::SeqCst),
-            moves: shared.moves.load(Ordering::SeqCst),
-            removals: shared.removals.load(Ordering::SeqCst),
-            emptied: shared.emptied.load(Ordering::SeqCst),
-            writes: shared.writes.load(Ordering::SeqCst),
-            upserts: shared.upserts.load(Ordering::SeqCst),
-            reads: shared.reads.load(Ordering::SeqCst),
-            seen: shared.events.lock().seen,
-        }
+    fn of(self, what: Occurrence) -> u64 {
+        self.0[what as usize]
     }
 
-    /// Whether all that each check claims occurred between `self` and
-    /// `now`: the one place a round is counted to a check.
-    fn claims(self, now: Self, complete: bool) -> [bool; 7] {
+    /// Whether each check counts the round: its check ran and all it claims
+    /// occurred in it. The one place a round is counted to a check.
+    fn claims(self, checkpoint: Checkpoint) -> [bool; 7] {
+        if checkpoint == Checkpoint::Unsettled {
+            return [false; 7];
+        }
+        let complete = checkpoint == Checkpoint::Complete;
+        let occurred = |what| self.of(what) > 0;
         [
-            complete && now.upserts > self.upserts,
-            now.changed_reads > self.changed_reads && now.moves > self.moves,
-            now.meetings > self.meetings,
-            now.removals > self.removals,
-            now.emptied > self.emptied,
-            complete && now.seen > self.seen,
-            now.writes + now.reads > self.writes + self.reads,
+            complete && occurred(Occurrence::Upsert),
+            occurred(Occurrence::ChangedRead) && occurred(Occurrence::Move),
+            occurred(Occurrence::Meeting),
+            occurred(Occurrence::Removal),
+            occurred(Occurrence::Emptied),
+            complete && occurred(Occurrence::Event),
+            occurred(Occurrence::Write) || occurred(Occurrence::Read),
         ]
     }
 }
@@ -952,7 +992,10 @@ fn churn(seed: u64, run_for: Duration, run: usize, runs: usize) -> Run {
          pair's two and the emptied model's one, \
          {WRITERS} writers, {READERS} readers, {run_for:?}"
     );
-    let shared = Arc::new(Shared::new());
+    // Every round sleeps a whole `ROUND`, and the writers go on into the
+    // round after the last.
+    let last_round = run_for.as_nanos().div_ceil(ROUND.as_nanos()) as usize + 1;
+    let shared = Arc::new(Shared::new(last_round));
 
     let events = shared.registry.subscribe_events();
     for url in 0..WORKERS {
@@ -976,8 +1019,9 @@ fn churn(seed: u64, run_for: Duration, run: usize, runs: usize) -> Run {
     // start once it read them all, so that the first round does not start
     // behind.
     shared.wait_for("the subscriber did not read the registrations", || {
-        shared.events.lock().seen >= WORKERS as u64
+        shared.counts_of(0).of(Occurrence::Event) >= WORKERS as u64
     });
+    shared.round.store(1, Ordering::SeqCst);
     let mut seeds = Rng(seed);
     for me in 0..WRITERS {
         let shared = Arc::clone(&shared);
@@ -995,7 +1039,6 @@ fn churn(seed: u64, run_for: Duration, run: usize, runs: usize) -> Run {
     let mut counted = [0_usize; 7];
     let mut first_broken = [None; 7];
     let mut complete_rounds = 0;
-    let mut counts = Counts::of(&shared);
     let deadline = Instant::now() + run_for;
     while Instant::now() < deadline {
         let failed_before: Vec<u64> = shared
@@ -1014,19 +1057,19 @@ fn churn(seed: u64, run_for: Duration, run: usize, runs: usize) -> Run {
                 shared.drained_round.load(Ordering::SeqCst) >= rounds
             })
         };
-        let mut complete = false;
+        let mut checkpoint = Checkpoint::Unsettled;
         if settled {
             let checked = check_round(&shared, rounds + 1);
-            complete = checked.complete;
+            checkpoint = if checked.complete {
+                complete_rounds += 1;
+                Checkpoint::Complete
+            } else {
+                Checkpoint::Lagged
+            };
             live_at_last_check = checked.live;
             *shared.view.write() = Arc::new(checked.view);
         }
-        if complete {
-            complete_rounds += 1;
-        }
-        let now = Counts::of(&shared);
-        let claims = counts.claims(now, complete);
-        counts = now;
+        let claims = shared.counts_of(rounds).claims(checkpoint);
         for (check, failed) in shared.failed.iter().enumerate() {
             if claims[check] {
                 counted[check] += 1;
@@ -1075,15 +1118,15 @@ fn churn(seed: u64, run_for: Duration, run: usize, runs: usize) -> Run {
          of the pair {}; models emptied {}; events read {}, missed {} (rounds with every event \
          read: {complete_rounds}); slowest call {} us; live workers at the last check \
          {live_at_last_check}",
-        shared.writes.load(Ordering::SeqCst),
-        shared.upserts.load(Ordering::SeqCst),
-        shared.removals.load(Ordering::SeqCst),
-        shared.reads.load(Ordering::SeqCst),
-        shared.meetings.load(Ordering::SeqCst),
-        shared.changed_reads.load(Ordering::SeqCst),
-        shared.moves.load(Ordering::SeqCst),
-        shared.emptied.load(Ordering::SeqCst),
-        state.seen,
+        shared.total(Occurrence::Write),
+        shared.total(Occurrence::Upsert),
+        shared.total(Occurrence::Removal),
+        shared.total(Occurrence::Read),
+        shared.total(Occurrence::Meeting),
+        shared.total(Occurrence::ChangedRead),
+        shared.total(Occurrence::Move),
+        shared.total(Occurrence::Emptied),
+        shared.total(Occurrence::Event),
         state.lagged,
         shared.slowest_call_us.load(Ordering::SeqCst),
     );
@@ -1127,8 +1170,8 @@ fn churn(seed: u64, run_for: Duration, run: usize, runs: usize) -> Run {
             .iter()
             .map(|failed| failed.load(Ordering::SeqCst))
             .sum(),
-        interleaved: shared.meetings.load(Ordering::SeqCst) > 0
-            && shared.changed_reads.load(Ordering::SeqCst) > 0,
+        interleaved: shared.total(Occurrence::Meeting) > 0
+            && shared.total(Occurrence::ChangedRead) > 0,
     }
 }
 
@@ -1214,7 +1257,7 @@ fn a_read_sees_a_change_only_where_its_model_changed_during_it() {
         (Some((4, Some(4))), false),
     ];
     for (write, saw) in rows {
-        let shared = Shared::new();
+        let shared = Shared::new(0);
         for url in [3, 4] {
             assert!(shared.registry.register(shared.worker(url, url)).is_some());
         }
@@ -1236,48 +1279,54 @@ fn a_read_sees_a_change_only_where_its_model_changed_during_it() {
     }
 }
 
-/// A check counts a round only where all it claims occurred in it.
+/// A check counts a round only where its check ran and all it claims occurred in it.
 #[test]
-fn a_check_counts_a_round_only_where_all_it_claims_occurred() {
-    let before = Counts::default();
-    let after = Counts {
-        meetings: 1,
-        changed_reads: 1,
-        moves: 1,
-        removals: 1,
-        emptied: 1,
-        writes: 1,
-        upserts: 1,
-        reads: 1,
-        seen: 1,
-    };
-    assert_eq!(before.claims(after, true), [true; 7]);
-    let incomplete = before.claims(after, false);
-    assert_eq!(incomplete, [false, true, true, true, true, false, true]);
+fn a_check_counts_a_round_only_where_its_check_ran_and_all_it_claims_occurred() {
+    let all = Counts([1; OCCURRENCES]);
+    assert_eq!(all.claims(Checkpoint::Complete), [true; 7]);
+    let lagged = [false, true, true, true, true, false, true];
+    assert_eq!(all.claims(Checkpoint::Lagged), lagged);
+    assert_eq!(all.claims(Checkpoint::Unsettled), [false; 7]);
     // (what did not occur in the round, the checks that then do not count it)
-    let rows: [(fn(&mut Counts), &[usize]); 9] = [
-        (|now| now.upserts = 0, &[0]),
-        (|now| now.changed_reads = 0, &[1]),
-        (|now| now.moves = 0, &[1]),
-        (|now| now.meetings = 0, &[2]),
-        (|now| now.removals = 0, &[3]),
-        (|now| now.emptied = 0, &[4]),
-        (|now| now.seen = 0, &[5]),
-        (|now| now.writes = 0, &[]),
-        (
-            |now| {
-                now.writes = 0;
-                now.reads = 0;
-            },
-            &[6],
-        ),
+    let rows: [(&[Occurrence], &[usize]); 9] = [
+        (&[Occurrence::Upsert], &[0]),
+        (&[Occurrence::ChangedRead], &[1]),
+        (&[Occurrence::Move], &[1]),
+        (&[Occurrence::Meeting], &[2]),
+        (&[Occurrence::Removal], &[3]),
+        (&[Occurrence::Emptied], &[4]),
+        (&[Occurrence::Event], &[5]),
+        (&[Occurrence::Write], &[]),
+        (&[Occurrence::Write, Occurrence::Read], &[6]),
     ];
-    for (row, (held_back, uncounted)) in rows.into_iter().enumerate() {
-        let mut now = after;
-        held_back(&mut now);
+    for (row, (absent, uncounted)) in rows.into_iter().enumerate() {
+        let mut round = all;
+        for &what in absent {
+            round.0[what as usize] = 0;
+        }
         let meant: Vec<bool> = (0..CHECKS.len())
             .map(|check| !uncounted.contains(&check))
             .collect();
-        assert_eq!(before.claims(now, true).to_vec(), meant, "row {row}");
+        assert_eq!(
+            round.claims(Checkpoint::Complete).to_vec(),
+            meant,
+            "row {row}"
+        );
     }
+}
+
+/// A count goes to the round it occurred in, also where it lands in another.
+#[test]
+fn a_count_goes_to_the_round_it_occurred_in() {
+    let shared = Shared::new(2);
+    // Writer 1 empties a model as round 1 opens, before the first look.
+    shared.round.store(1, Ordering::SeqCst);
+    shared.count(Occurrence::Emptied, 1);
+    // A read of round 1 that saw its model change lands during round 2.
+    shared.round.store(2, Ordering::SeqCst);
+    shared.count(Occurrence::Move, 2);
+    shared.count(Occurrence::ChangedRead, 1);
+    assert_eq!(shared.counts_of(1).of(Occurrence::Emptied), 1);
+    assert_eq!(shared.counts_of(1).of(Occurrence::ChangedRead), 1);
+    assert!(!shared.counts_of(2).claims(Checkpoint::Complete)[1]);
 }
