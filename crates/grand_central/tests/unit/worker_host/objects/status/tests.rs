@@ -404,12 +404,10 @@ fn probe_now(leader: &Leader, passed: bool) -> ProbeAnswer {
 }
 
 /// Another worker's next life starts its admission anew. A worker turns
-/// ready at its second passing probe, and two more are counted while it
+/// ready at its first passing probe, and further passes are counted while it
 /// stands ready. Its key's next life is another worker, which starts
-/// pending. A probe launched at the old life is judged stale: the
-/// replacement moved the revision. The next life's first passing probe
-/// leaves it pending, and its second readies it: the passes counted for
-/// the life before it are not its own.
+/// pending with zero counts. A probe launched at the old life is judged
+/// stale, and the next life's own first passing probe readies it.
 #[test]
 fn another_workers_next_life_counts_its_probes_anew() {
     let leader = Leader::with(3, 2);
@@ -419,8 +417,8 @@ fn another_workers_next_life_counts_its_probes_anew() {
     assert_eq!(leader.statuses().1, Some(ObjectStatus::Ready));
     another_worker(&leader, 3, 2);
     assert_eq!(leader.probe(true), ProbeAnswer::Stale, "of the old life");
+    assert_eq!(counts(&leader), (0, 0, 0), "counts reset for the next life");
     let pending = ObjectStatus::Pending;
-    assert_eq!(probe_now(&leader, true), ProbeAnswer::Stood(pending));
     let readied = ProbeAnswer::Moved {
         old: pending,
         new: ObjectStatus::Ready,
@@ -500,12 +498,10 @@ fn counts(leader: &Leader) -> (usize, usize, usize) {
 
 /// A probe of the old life that passes between a next life's two writes,
 /// the store's and the registry's, is not counted for the next life.
-/// Under a success threshold of two the standing object is ready, and it
-/// counts the pass where it stands. The registry's write hands that count
-/// on with the running state and, in the same hold of the object's lock,
-/// counts the next life's probes anew and lays pending. So the next
-/// life's first passing probe leaves it pending, and its second readies
-/// it.
+/// The standing object is ready and counts the pass where it stands. The
+/// registry's write hands that count on with the running state and, in the
+/// same hold of the object's lock, resets the next life's counts and lays
+/// pending. The next life's own first passing probe readies it.
 #[test]
 fn a_pass_of_the_old_life_between_a_next_lifes_two_writes_is_not_counted_for_it() {
     let leader = Leader::with(3, 2);
@@ -517,7 +513,6 @@ fn a_pass_of_the_old_life_between_a_next_lifes_two_writes_is_not_counted_for_it(
     assert_eq!(passed, ProbeAnswer::Stood(ready), "counted where it stood");
     assert_eq!(leader.statuses(), both(WorkerStatus::Pending));
     assert_eq!(counts(&leader), (0, 0, 0), "behind the replacement");
-    assert_eq!(probe_now(&leader, true), ProbeAnswer::Stood(pending));
     let readied = ProbeAnswer::Moved {
         old: pending,
         new: ready,

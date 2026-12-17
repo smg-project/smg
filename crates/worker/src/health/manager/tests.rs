@@ -2360,18 +2360,10 @@ fn a_failed_workers_removal_follows_the_scope() {
 }
 
 #[test]
-fn test_state_machine_pending_to_ready_after_success_threshold() {
+fn test_state_machine_pending_to_ready_on_first_success() {
     let worker = make_worker("http://w:1", 2, 3);
     assert_eq!(worker.status(), WorkerStatus::Pending);
 
-    // First success: not yet promoted (1 < 2)
-    assert_eq!(
-        compute_next_status(&worker, worker.runtime_state().as_deref(), true, &cfg(2, 3)),
-        None
-    );
-    assert_eq!(worker.status(), WorkerStatus::Pending);
-
-    // Second success: promoted Pending → Ready
     let next = compute_next_status(&worker, worker.runtime_state().as_deref(), true, &cfg(2, 3));
     assert_eq!(next, Some(WorkerStatus::Ready));
 }
@@ -2484,23 +2476,19 @@ fn test_state_machine_pending_to_failed_after_max_pending_probes() {
 }
 
 #[test]
-fn test_state_machine_pending_to_failed_on_success_when_cap_exceeded() {
-    // Flapping pattern: a Pending worker that flaps F,S,F,S,... and
-    // never reaches success_threshold should still hit max_pending_probes.
+fn test_state_machine_pending_promotes_on_success_after_prior_failures() {
     let worker = make_worker("http://w:1", 2, 3);
-
-    // Simulate 30 attempts with the counter, then call compute on success.
     for _ in 0..30 {
         worker
             .runtime_state()
             .unwrap()
             .total_pending_probes_increment();
     }
-    // Even on success, the cap fires.
     assert_eq!(
         compute_next_status(&worker, worker.runtime_state().as_deref(), true, &cfg(2, 3)),
-        Some(WorkerStatus::Failed)
+        Some(WorkerStatus::Ready)
     );
+    assert_eq!(worker.runtime_state().unwrap().total_pending_probes(), 0);
 }
 
 /// A worker that keeps no state has no probe counted on it, so the Pending

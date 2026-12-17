@@ -148,14 +148,36 @@ fn a_probe_short_of_its_threshold_answers_the_status_that_stands() {
     );
     replica.assert_statuses(Some(RowStatus::Pending), ObjectStatus::Pending);
     assert_eq!(
-        adapter.probe_outcome(&replica.id, true, replica.revision, ObjectStatus::Ready),
-        ProbeAnswer::Stood(ObjectStatus::Pending)
-    );
-    replica.assert_statuses(Some(RowStatus::Pending), ObjectStatus::Pending);
-    assert_eq!(
         adapter.probe_outcome(&replica.id, true, replica.revision, ObjectStatus::Pending),
         ProbeAnswer::Moved {
             old: ObjectStatus::Pending,
+            new: ObjectStatus::Ready,
+        }
+    );
+    replica.assert_statuses(Some(RowStatus::Ready), ObjectStatus::Ready);
+    for _ in 0..2 {
+        assert_eq!(
+            adapter.probe_outcome(&replica.id, false, replica.revision, ObjectStatus::Ready),
+            ProbeAnswer::Stood(ObjectStatus::Ready)
+        );
+    }
+    assert_eq!(
+        adapter.probe_outcome(&replica.id, false, replica.revision, ObjectStatus::Ready),
+        ProbeAnswer::Moved {
+            old: ObjectStatus::Ready,
+            new: ObjectStatus::NotReady,
+        }
+    );
+    replica.assert_statuses(Some(RowStatus::NotReady), ObjectStatus::NotReady);
+    assert_eq!(
+        adapter.probe_outcome(&replica.id, true, replica.revision, ObjectStatus::NotReady),
+        ProbeAnswer::Stood(ObjectStatus::NotReady)
+    );
+    replica.assert_statuses(Some(RowStatus::NotReady), ObjectStatus::NotReady);
+    assert_eq!(
+        adapter.probe_outcome(&replica.id, true, replica.revision, ObjectStatus::NotReady),
+        ProbeAnswer::Moved {
+            old: ObjectStatus::NotReady,
             new: ObjectStatus::Ready,
         }
     );
@@ -224,26 +246,37 @@ fn a_status_whose_term_ended_at_the_stores_lock_writes_nothing() {
             1,
         )
     };
-    let pass = |adapter: &HealthAdapter<Members>| {
-        adapter.probe_outcome(&replica.id, true, replica.revision, ObjectStatus::Pending)
-    };
     let standing = replica.adapter();
-    assert_eq!(pass(&standing), ProbeAnswer::Stood(ObjectStatus::Pending));
+    assert_eq!(
+        standing.probe_outcome(&replica.id, true, replica.revision, ObjectStatus::Pending),
+        ProbeAnswer::Moved {
+            old: ObjectStatus::Pending,
+            new: ObjectStatus::Ready,
+        }
+    );
+    for _ in 0..3 {
+        let _ = standing.probe_outcome(&replica.id, false, replica.revision, ObjectStatus::Ready);
+    }
+    replica.assert_statuses(Some(RowStatus::NotReady), ObjectStatus::NotReady);
+    let pass = |adapter: &HealthAdapter<Members>| {
+        adapter.probe_outcome(&replica.id, true, replica.revision, ObjectStatus::NotReady)
+    };
+    assert_eq!(pass(&standing), ProbeAnswer::Stood(ObjectStatus::NotReady));
     let epoch = replica.store.epoch();
     assert_eq!(pass(&turning()), ProbeAnswer::Stale);
     assert_eq!(turning().connected(&replica.id, replica.revision), None);
-    replica.assert_statuses(Some(RowStatus::Pending), ObjectStatus::Pending);
+    replica.assert_statuses(Some(RowStatus::NotReady), ObjectStatus::NotReady);
     assert_eq!(
         replica.store.epoch(),
         epoch,
         "a refused status moved the store"
     );
     // The move that was taken back owes its two passes again.
-    assert_eq!(pass(&standing), ProbeAnswer::Stood(ObjectStatus::Pending));
+    assert_eq!(pass(&standing), ProbeAnswer::Stood(ObjectStatus::NotReady));
     assert_eq!(
         pass(&standing),
         ProbeAnswer::Moved {
-            old: ObjectStatus::Pending,
+            old: ObjectStatus::NotReady,
             new: ObjectStatus::Ready,
         }
     );

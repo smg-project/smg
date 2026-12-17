@@ -94,7 +94,7 @@ A request for a model that still has no worker once the list has settled is refu
 
 The list has settled once workers have registered again, none still waits for its health checks, and nothing has changed for 5 seconds.
 A worker that discovery registered waits for none: it is ready when its registration ends.
-A worker that a call registered waits for two passed checks, about a minute by default.
+A worker that a call registered is probed at once and is ready as soon as that check passes.
 After 120 seconds the list counts as settled in any case.
 
 ## 3. Point a gateway at the controller

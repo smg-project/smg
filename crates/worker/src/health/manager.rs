@@ -1735,7 +1735,7 @@ impl<G: Generation> HealthSink for WorkerRegistry<G> {
 /// a transition is needed, `None` if the worker stays in its current state.
 ///
 /// State machine rules:
-///   - Pending → Ready on `success_threshold` consecutive successes
+///   - Pending → Ready on the first passing probe
 ///   - Pending → Failed on `max_pending_probes` (10 × failure_threshold) total
 ///   - NotReady → Ready on `success_threshold` consecutive successes
 ///   - NotReady → Failed on `liveness_failure_threshold` (3 × failure_threshold)
@@ -1764,30 +1764,22 @@ fn compute_next_status(
             state.consecutive_failures_reset();
         }
         let successes = state.map_or(0, WorkerRuntime::consecutive_successes_increment);
+        let needed = if current_status == WorkerStatus::Pending {
+            1
+        } else {
+            success_threshold
+        };
 
         if matches!(
             current_status,
             WorkerStatus::Pending | WorkerStatus::NotReady | WorkerStatus::Failed
-        ) && successes >= success_threshold
+        ) && successes >= needed
         {
             if let Some(state) = state {
                 state.consecutive_successes_reset();
                 state.total_pending_probes_reset();
             }
             return Some(WorkerStatus::Ready);
-        }
-
-        // Even on a successful probe, enforce the Pending cap. A worker
-        // that flaps F,S,F,S,... never reaches success_threshold and would
-        // otherwise grow `total_pending_probes` without bound.
-        if current_status == WorkerStatus::Pending
-            && state.map_or(0, WorkerRuntime::total_pending_probes) >= max_pending_probes
-        {
-            if let Some(state) = state {
-                state.consecutive_successes_reset();
-                state.consecutive_failures_reset();
-            }
-            return Some(WorkerStatus::Failed);
         }
 
         None
