@@ -43,10 +43,9 @@ use self::{
     gateway::Gateway,
     topology::{Topology, WorkerPlace},
 };
-pub(crate) use self::{gateway::owned_flags as gateway_flags, run_folder::own_run_folder};
 pub use self::{gateway::Load, worker::Worker};
 pub(crate) use self::{
-    gateway::LOAD_READ_MS,
+    gateway::{owned_flags as gateway_flags, LOAD_READ_MS},
     ports::{Ports, HANDED},
     run_folder::own_run_folder,
     worker::{lists as worker_lists, name_of_url, post_load},

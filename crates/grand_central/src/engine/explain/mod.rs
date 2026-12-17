@@ -92,12 +92,7 @@ impl DecisionRecord {
         let Some(at) = trace.made_under() else {
             return Some(names);
         };
-        let named = || {
-            let named = engine.profiles().get(usize::from(at));
-            let named = named.filter(|_| binding.plan == Plan::Single);
-            named.map(|profile| &**profile)
-        };
-        if let Some(profile) = engine.profile_under(binding, at).or_else(named) {
+        if let Some(profile) = engine.profile_under(binding, at) {
             names.profile.clone_from(&profile.name);
             profile.picker.name().clone_into(&mut names.picker);
             names.filters = profile
