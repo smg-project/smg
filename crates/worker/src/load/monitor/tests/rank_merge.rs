@@ -1571,6 +1571,7 @@ async fn rank_width_a_swap_keeps_missing_and_corrected_usage_distinct() {
         monitor.flush_pushed();
         let report = published_report(&monitor, w.url());
         let row = &report.loads[0];
+        assert_eq!(report.loads[1].dp_rank, 2);
         assert_eq!(row.num_used_tokens, 900);
         assert_eq!(row.kept_used_tokens_age_ms, Some(2));
         assert_eq!(row.sampled_at, Some(at(1048)));
@@ -1671,4 +1672,160 @@ async fn rank_width_a_cold_handshake_dates_capacity_but_invalidates_usage() {
     assert_eq!(row.kept_total_tokens_age_ms, Some(50));
     assert!(row.kept.contains(LoadTelemetry::USED_TOKENS));
     assert_eq!(row.kept_used_tokens_age_ms, None);
+}
+
+#[tokio::test]
+async fn rank_width_retraction_retires_pressure_copied_at_expansion() {
+    let (monitor, w) = versioned_monitor();
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    versioned_poll(&monitor, &w, t, poll_with_slots(&[(0, 1000)], 1, 4));
+    monitor.apply_pushed_load(&w, 1, &rank_push(3, 4).token_usage(0.9), at(1010));
+    monitor.merge_poll(
+        &mut monitor.pushed_reports.lock(),
+        &mut [(
+            Arc::clone(&w),
+            Some(poll_with_slots(&[(0, 1000), (1, 1000), (2, 1000)], 3, 4)),
+        )],
+        (at(1000), at(1005)),
+        Some((1, 1)),
+        &FxHashMap::default(),
+    );
+    monitor.apply_pushed_load(&w, 2, &rank_push(3, 4).token_usage(0.0), at(1011));
+    monitor.apply_pushed_load(&w, 0, &rank_push(3, 4).token_usage(0.2), at(1040));
+    assert!(!w.is_overloaded());
+    versioned_poll(&monitor, &w, at(1008), WorkerLoadResponse::default());
+    assert!(!w.is_overloaded());
+}
+
+#[tokio::test]
+async fn rank_width_a_delayed_advertisement_cannot_reverse_a_conflict() {
+    let (monitor, w) = versioned_monitor();
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    for rank in [0, 1] {
+        monitor.apply_pushed_load(&w, rank, &rank_push(2, 4), t);
+    }
+    monitor.flush_pushed();
+    versioned_poll(&monitor, &w, at(1000), poll_response(&[(0, 0)], 1, false));
+    let mut old = rank_push(2, 4);
+    old.age = Duration::from_millis(180);
+    monitor.apply_pushed_load(&w, 0, &old, at(1100));
+    monitor.apply_pushed_load(&w, 2, &rank_push(2, 4), at(1500));
+    monitor.apply_pushed_load(&w, 1, &rank_push(2, 4).with_requests(1, 8), at(2010));
+    versioned_poll(
+        &monitor,
+        &w,
+        at(2000),
+        poll_response(&[(0, 0), (2, 0)], 2, false),
+    );
+    assert!(w.is_overloaded());
+}
+
+#[tokio::test]
+async fn rank_width_restart_rejects_counts_from_an_old_poll() {
+    let (monitor, w) = rank_monitor("grpc://cold-swap:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    polled_at(
+        &monitor,
+        &w,
+        t,
+        poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4),
+    );
+    let cold = pushed(0).dp_rank_count(0).used_tokens(0).total_tokens(1000);
+    monitor.apply_pushed_load(&w, 0, &cold, at(1510));
+    monitor.apply_pushed_load(&w, 0, &pushed(1), at(1520));
+    let mut old = pushed(0);
+    old.age = Duration::from_millis(100);
+    monitor.apply_pushed_load(&w, 0, &old, at(1530));
+    let mut reply = poll_with_slots(&[(0, 2000), (2, 2000)], 2, 4);
+    reply.loads[0].num_used_tokens = 1800;
+    polled_between(&monitor, &w, (at(1000), at(1060)), reply);
+    let report = published_report(&monitor, w.url());
+    let row = &report.loads[0];
+    assert_eq!(row.max_total_num_tokens, 1000);
+    assert_eq!(row.kept_used_tokens_age_ms, None);
+    assert!(row.kept.contains(LoadTelemetry::USED_TOKENS));
+}
+
+#[tokio::test]
+async fn rank_width_a_polled_restart_rejects_pre_restart_usage() {
+    let (monitor, w) = rank_monitor("grpc://cold-poll:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    monitor.apply_pushed_load(&w, 0, &rank_push(1, 4), t);
+    let mut poll = poll_with_slots(&[(0, 1000)], 1, 4);
+    poll.loads[0].is_placeholder = true;
+    polled_at(&monitor, &w, at(500), poll);
+    monitor.apply_pushed_load(&w, 0, &rank_push(1, 4), at(620));
+    let mut old = pushed(1).used_tokens(3000).total_tokens(4000);
+    old.age = Duration::from_millis(230);
+    monitor.apply_pushed_load(&w, 0, &old, at(650));
+    monitor.flush_pushed();
+    let report = published_report(&monitor, w.url());
+    let row = &report.loads[0];
+    assert_eq!(row.max_total_num_tokens, 1000);
+    assert_eq!(row.kept_used_tokens_age_ms, None);
+    assert!(row.kept.contains(LoadTelemetry::USED_TOKENS));
+}
+
+#[tokio::test]
+async fn rank_width_a_cold_record_publishes_no_measured_usage() {
+    for states_counts in [true, false] {
+        let (monitor, w) = rank_monitor("grpc://cold-publication:9000");
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        let warm = rank_push(1, 4).used_tokens(900).total_tokens(4000);
+        monitor.apply_pushed_load(&w, 0, &warm, at(30));
+        let mut cold = pushed(0).dp_rank_count(0);
+        if states_counts {
+            cold = cold.used_tokens(0).total_tokens(1000);
+        }
+        monitor.apply_pushed_load(&w, 0, &cold, at(120));
+        monitor.flush_pushed();
+        let report = published_report(&monitor, w.url());
+        let row = &report.loads[0];
+        // Neither the cold zero nor a pre-restart count reads as measured.
+        assert!(
+            row.kept.contains(LoadTelemetry::USED_TOKENS),
+            "{states_counts}"
+        );
+        assert_eq!(row.kept_used_tokens_age_ms, None, "{states_counts}");
+        // Only a capacity the cold record states itself stays current.
+        assert_eq!(row.kept_total_tokens_age_ms, None, "{states_counts}");
+        assert_eq!(
+            row.kept.contains(LoadTelemetry::TOTAL_TOKENS),
+            !states_counts,
+            "{states_counts}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn rank_width_an_unprofiled_poll_keeps_the_restart_floor() {
+    let (monitor, w) = rank_monitor("grpc://cold-unprofiled:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    let warm = rank_push(1, 4).used_tokens(900).total_tokens(4000);
+    monitor.apply_pushed_load(&w, 0, &warm, at(30));
+    let cold = pushed(0).dp_rank_count(0).used_tokens(0).total_tokens(1000);
+    monitor.apply_pushed_load(&w, 0, &cold, at(120));
+    // An unprofiled poll replaces the cold row without measuring counts.
+    polled_between(
+        &monitor,
+        &w,
+        (at(200), at(210)),
+        poll_with_slots(&[(0, 0)], 1, 4),
+    );
+    monitor.apply_pushed_load(&w, 0, &rank_push(1, 4), at(250));
+    // A pre-restart heartbeat sampled at 60 ms arrives late.
+    let mut old = rank_push(1, 4).used_tokens(900).total_tokens(4000);
+    old.age = Duration::from_millis(200);
+    monitor.apply_pushed_load(&w, 0, &old, at(280));
+    monitor.flush_pushed();
+    assert_ne!(
+        published_report(&monitor, w.url()).loads[0].num_used_tokens,
+        900
+    );
 }
