@@ -451,6 +451,7 @@ struct ProbeCompletion {
     probe_result: WorkerResult<()>,
 }
 
+#[derive(Debug)]
 struct RemovalCandidate {
     worker_id: WorkerId,
     url: String,
@@ -479,7 +480,7 @@ enum ProbeSlot {
     /// the worker: the schedule never holds it (a reconcile stays
     /// side-effect-free, and a slot would queue the removal at its due
     /// time). Without the flag, and for a worker the removal skips (a mesh
-    /// import is owner-managed: [`should_remove_failed`]), a Failed worker
+    /// import is owner-managed: [`removable_on_failure`]), a Failed worker
     /// keeps its slot: the probe is the only way an engine that comes back
     /// on the same address rejoins.
     Removal,
@@ -488,7 +489,7 @@ enum ProbeSlot {
 impl ProbeSlot {
     /// The slot of a worker at `status`; `removable` is the registry's word
     /// on whether a removal would take this worker
-    /// ([`should_remove_failed`]). A Failed worker under removal is `Removal`
+    /// ([`removable_on_failure`]). A Failed worker under removal is `Removal`
     /// whatever its health settings, so the connect signal can ask this to
     /// recognise a last poll's contact (the order only shows there: a worker
     /// with its checks disabled never holds a deadline).
@@ -937,8 +938,22 @@ async fn run_health_loop<G: Generation>(
             }
             event = events_rx.recv() => {
                 tell_liveness_at_event(&event, &registry, sink.as_ref());
-                if apply_registry_event(event, &registry, &mut next_check, &config).is_break() {
-                    break;
+                match apply_registry_event(event, &registry, &mut next_check, &config) {
+                    ControlFlow::Break(()) => break,
+                    ControlFlow::Continue(Some(removal)) => {
+                        if let Some(jq) = removal_queue.as_deref() {
+                            submit_removal_job(
+                                &registry,
+                                &removal.worker_id,
+                                &removal.url,
+                                removal.expected_revision,
+                                jq,
+                                config.remove_unhealthy,
+                            )
+                            .await;
+                        }
+                    }
+                    ControlFlow::Continue(None) => {}
                 }
             }
             () = shutdown.notified() => {
@@ -953,23 +968,20 @@ async fn run_health_loop<G: Generation>(
 }
 
 /// Keeps the schedule in step with the registry: a registered or replaced
-/// worker is probed at once, so is one whose status moves into a probed state
-/// while the schedule holds no deadline for it, a removed one leaves the
-/// schedule, and a lagged subscription rebuilds it from a fresh snapshot.
+/// worker is probed at once, a replaced worker that is Failed within the
+/// removal scope leaves the schedule and is returned for removal at its
+/// current revision, a worker whose status moves into a probed state while the
+/// schedule holds no deadline for it is probed at once, a removed one leaves
+/// the schedule, and a lagged subscription rebuilds it from a fresh snapshot.
 /// `Break` when the registry is gone and the loop has nothing left to serve.
 fn apply_registry_event<G: Generation>(
     event: Result<WorkerEvent, broadcast::error::RecvError>,
     registry: &Arc<WorkerRegistry<G>>,
     next_check: &mut HashMap<WorkerId, tokio::time::Instant>,
     config: &WorkerManagerConfig,
-) -> ControlFlow<()> {
+) -> ControlFlow<(), Option<RemovalCandidate>> {
     match event {
-        Ok(WorkerEvent::Registered { worker_id, worker })
-        | Ok(WorkerEvent::Replaced {
-            worker_id,
-            new: worker,
-            ..
-        }) => {
+        Ok(WorkerEvent::Registered { worker_id, worker }) => {
             let slot = ProbeSlot::of_worker(
                 registry,
                 &worker_id,
@@ -984,6 +996,33 @@ fn apply_registry_event<G: Generation>(
                 tokio::time::Instant::now(),
                 true,
             );
+        }
+        Ok(WorkerEvent::Replaced { worker_id, .. }) => {
+            let Some(ProbeSnapshot {
+                worker,
+                status,
+                revision,
+                origin,
+            }) = registry.snapshot_for_probe(&worker_id)
+            else {
+                next_check.remove(&worker_id);
+                return ControlFlow::Continue(None);
+            };
+            let slot = ProbeSlot::of_snapshot(worker.as_ref(), status, origin, config);
+            schedule_at(
+                next_check,
+                worker_id.clone(),
+                slot,
+                tokio::time::Instant::now(),
+                true,
+            );
+            if slot == ProbeSlot::Removal {
+                return ControlFlow::Continue(Some(RemovalCandidate {
+                    worker_id,
+                    url: worker.base_url().to_string(),
+                    expected_revision: revision,
+                }));
+            }
         }
         Ok(WorkerEvent::Removed { worker_id, .. }) => {
             next_check.remove(&worker_id);
@@ -1024,7 +1063,7 @@ fn apply_registry_event<G: Generation>(
             return ControlFlow::Break(());
         }
     }
-    ControlFlow::Continue(())
+    ControlFlow::Continue(None)
 }
 
 /// Side-effect-free startup reconcile: rebuild the schedule from the
@@ -1845,7 +1884,9 @@ fn compute_next_status(
     }
 }
 
-/// Whether removing `worker_id`, once Failed, is within `scope`.
+/// Whether a Failed worker of `origin` is within the removal `scope`;
+/// `is_discovered` (read only under `DiscoveryOwned`) says whether a
+/// discovery provider registered it.
 ///
 /// Failed mesh-imported workers stay registered (demoted, unroutable) under
 /// every scope: they are owner-managed, and a local removal only
@@ -1870,6 +1911,7 @@ fn removable_on_failure(
     }
 }
 
+/// [`removable_on_failure`] for `worker_id` as the registry holds it now.
 fn should_remove_failed<G: Generation>(
     registry: &Arc<WorkerRegistry<G>>,
     worker_id: &WorkerId,

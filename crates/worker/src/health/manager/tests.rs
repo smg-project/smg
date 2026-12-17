@@ -3424,22 +3424,25 @@ async fn a_replacement_during_probe_queue_is_not_admitted_by_the_replaced_worker
 }
 
 /// A Failed mesh import claimed as local after `snapshot_for_probe` must not
-/// queue a stale removal carrying the pre-claim revision.
+/// queue a stale removal carrying the pre-claim revision; processing the
+/// resulting `Replaced` event and stale probe completion queues exactly one
+/// removal at the claimed revision.
 #[tokio::test]
 async fn a_failed_mesh_import_claimed_during_probe_queue_is_not_queued_for_stale_removal() {
     let registry = Arc::new(WorkerRegistry::new());
+    let url = "http://remote:1";
     registry.on_remote_worker_state(&crate::registry::RemoteWorkerState {
         worker_id: "peer-w1".to_string(),
         model_id: "m".to_string(),
-        url: "http://remote:1".to_string(),
+        url: url.to_string(),
         health: true,
         version: 1,
         spec: vec![],
     });
-    let worker_id = registry.get_id_by_url("http://remote:1").unwrap();
+    let worker_id = registry.get_id_by_url(url).unwrap();
 
     let old = Arc::new(ReplacedDuringProbeQueue {
-        inner: BasicWorkerBuilder::new("http://remote:1")
+        inner: BasicWorkerBuilder::new(url)
             .worker_type(WorkerType::Regular)
             .connection_mode(ConnectionMode::Http)
             .health_config(cfg(2, 3))
@@ -3453,9 +3456,10 @@ async fn a_failed_mesh_import_claimed_during_probe_queue_is_not_queued_for_stale
     assert_eq!(registry.origin_of(&worker_id), Some(WorkerOrigin::Mesh));
     old.set_status(WorkerStatus::Failed);
     let old_revision = old.revision();
+    let mut events = registry.subscribe_events();
 
     let replacement: Arc<dyn Worker> = Arc::new(
-        BasicWorkerBuilder::new("http://remote:1")
+        BasicWorkerBuilder::new(url)
             .worker_type(WorkerType::Regular)
             .connection_mode(ConnectionMode::Http)
             .health_config(cfg(2, 3))
@@ -3500,21 +3504,111 @@ async fn a_failed_mesh_import_claimed_during_probe_queue_is_not_queued_for_stale
     assert_eq!(replacement.status(), WorkerStatus::Failed);
     assert!(replacement.revision() > old_revision);
 
-    // Once the claim is visible in the snapshot, queuing removal carries the
-    // claimed worker's current revision.
-    in_flight.clear();
-    next_check.insert(worker_id.clone(), now);
-    let removals = queue_due_probes(
-        &registry,
-        &config,
-        &mut next_check,
-        &mut in_flight,
-        &mut probes,
-        now,
+    let jobs = RecordedJobs::default();
+    let event = events
+        .try_recv()
+        .expect("claiming local ownership emits a Replaced event");
+    assert!(matches!(event, WorkerEvent::Replaced { .. }));
+    match apply_registry_event(Ok(event), &registry, &mut next_check, &config) {
+        ControlFlow::Continue(Some(removal)) => {
+            submit_removal_job(
+                &registry,
+                &removal.worker_id,
+                &removal.url,
+                removal.expected_revision,
+                &jobs,
+                config.remove_unhealthy,
+            )
+            .await;
+        }
+        other => panic!("expected Replaced to schedule a removal, got {other:?}"),
+    }
+    assert!(
+        events.try_recv().is_err(),
+        "no further registry events were emitted"
     );
-    assert_eq!(removals.len(), 1);
-    assert_eq!(removals[0].expected_revision, replacement.revision());
     assert!(!next_check.contains_key(&worker_id));
+
+    let completion = probes.next().await.expect("the pre-claim probe completes");
+    assert_eq!(completion.expected_revision, old_revision);
+    in_flight.remove(&completion.worker_id);
+    let answer = apply_probe_completion(
+        &registry,
+        &*registry,
+        completion,
+        Some((&jobs, config.remove_unhealthy)),
+        None,
+    )
+    .await;
+    assert_eq!(answer, ProbeAnswer::Stale);
+    assert!(in_flight.is_empty());
+    assert!(!next_check.contains_key(&worker_id));
+
+    let expected = (
+        url.to_owned(),
+        worker_id.as_str().to_owned(),
+        replacement.revision(),
+        WorkerJobAsker::Health,
+    );
+    assert_eq!(*jobs.0.lock(), [expected]);
+}
+
+/// Claiming local ownership of a Failed mesh import under `AllLocal` removes it
+/// at the claimed revision when the health loop processes the `Replaced` event.
+#[tokio::test]
+async fn a_failed_mesh_import_claimed_as_local_is_removed_by_the_health_loop() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let url = "http://remote:2";
+    registry.on_remote_worker_state(&crate::registry::RemoteWorkerState {
+        worker_id: "peer-w2".to_string(),
+        model_id: "m".to_string(),
+        url: url.to_string(),
+        health: true,
+        version: 1,
+        spec: vec![],
+    });
+    let worker_id = registry.get_id_by_url(url).unwrap();
+    let old = registry.get(&worker_id).unwrap();
+    old.set_status(WorkerStatus::Failed);
+    let old_revision = old.revision();
+
+    let jobs = Arc::new(RecordedJobs::default());
+    let mut manager = WorkerManager::maybe_start(
+        Arc::clone(&registry),
+        config_removing(UnhealthyRemovalScope::AllLocal),
+        Some(jobs.clone()),
+        true,
+        false,
+    )
+    .expect("health checks are on");
+
+    let replacement: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .health_config(cfg(2, 3))
+            .build(),
+    );
+    assert!(
+        registry.replace_claiming_local(&worker_id, Arc::clone(&replacement), old_revision),
+        "claiming local ownership at old_revision succeeds"
+    );
+
+    wait_until(
+        tokio::time::Instant::now() + Duration::from_secs(2),
+        "the health loop did not queue removal for a Failed mesh import claimed as local",
+        || !jobs.0.lock().is_empty(),
+    )
+    .await;
+    manager.shutdown().await;
+
+    let expected = (
+        url.to_owned(),
+        worker_id.as_str().to_owned(),
+        replacement.revision(),
+        WorkerJobAsker::Health,
+    );
+    assert_eq!(*jobs.0.lock(), [expected]);
 }
 
 /// Spawn a loopback HTTP server stubbing the engine admin endpoints,
