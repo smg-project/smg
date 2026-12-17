@@ -360,11 +360,11 @@ fn tool_use_id(id: &str) -> String {
     }
 }
 
-/// The `input` for a call's joined argument fragments: the JSON value they form. When they form
-/// none and the parser said so, the value their complete members make ([`Prefix::closed`]), or `{}`
-/// where nothing is complete (a call closed without arguments, a first value cut short) or no value
-/// holds the closure (the parser's word stands). `Err` is the reader's refusal, in its words, when
-/// they are one whole JSON text that no value holds, whether or not the parser said so.
+/// The `input` for a call's joined argument fragments: the JSON value they form. When they are no
+/// whole JSON and the parser said so, the value their complete members make ([`Prefix::closed`]),
+/// or `{}` where nothing is complete (a call closed without arguments, a first value cut short) or
+/// no value holds the closure (the parser's word stands). `Err` is the reader's refusal, in its
+/// words, when they are one whole JSON text that no value holds, whether or not the parser said so.
 fn input(arguments: &str) -> Result<Value, String> {
     match serde_json::from_str(arguments) {
         Ok(value) => Ok(value),
