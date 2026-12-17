@@ -38,10 +38,7 @@ use std::{
 };
 
 use llm_tokenizer::{
-    chat_template::ThinkingKeyName,
-    create_tokenizer,
-    traits::{ChatRenderer, Tokenizer},
-    MockTokenizer,
+    chat_template::ThinkingKeyName, create_tokenizer, traits::Tokenizer, MockTokenizer,
 };
 use openai_protocol::{
     chat::ChatCompletionRequest, profile::ProviderProfile, validated::Normalizable,
@@ -355,6 +352,13 @@ const KNOWN_DIFFERENCES: &[(&str, &str)] = &[
         "the request names the tool result and the template writes that name in front of \
          it; the gateway's tool message carries no name (crates/protocols/src/chat.rs), so \
          the template writes none",
+    ),
+    (
+        "nanowhale-100m-base/render/*",
+        "a DeepSeek V4-architecture checkpoint whose own chat template writes DeepSeek-V3's \
+         turns; the reference is that template's render, while the gateway renders the \
+         checkpoint with the V4 encoder, as the architecture picks the renderer in vLLM's \
+         and SGLang's servers (smg-project/smg#12504)",
     ),
     (
         "nvidia-nemotronlabs-ai-for-media-sports-basketball/render/thinking-history-with-reasoning-content",
@@ -1775,18 +1779,8 @@ fn load_tokenizer(slug: &str, manifest: &Manifest) -> Result<(Arc<dyn Tokenizer>
         .to_str()
         .ok_or_else(|| format!("tokenizer path {} is not UTF-8", dir.display()))?
         .to_string();
-    let mut tok =
+    let tok =
         create_tokenizer(&dir).map_err(|e| format!("the tokenizer at {dir} does not load: {e}"))?;
-    // A DeepSeek V4-architecture checkpoint whose own template writes
-    // DeepSeek-V3's turns: the reference is the template's render, which
-    // `--chat-renderer template` serves (smg-project/smg#12504); `auto` renders
-    // it with the V4 encoder.
-    if slug == "nanowhale-100m-base" {
-        Arc::get_mut(&mut tok)
-            .ok_or("a fresh load is shared")?
-            .select_chat_renderer(ChatRenderer::Template)
-            .map_err(|e| format!("{slug}: --chat-renderer template: {e:#}"))?;
-    }
     Ok((tok, dir))
 }
 

@@ -32,6 +32,14 @@ fn engine_binds(document: &PolicySpec) -> Option<[bool; 3]> {
     Some(decisions.map(|decision| !unbound(&decision)))
 }
 
+/// A build without the in-process engine refuses admissions.
+fn unlimited() -> RoutingSettings {
+    RoutingSettings {
+        worker_overload_protection: false,
+        ..RoutingSettings::default()
+    }
+}
+
 /// What the document's own rule says of the same three families.
 fn document_binds(document: &PolicySpec) -> [bool; 3] {
     [PlanName::Single, PlanName::PdPair, PlanName::Epd].map(|family| document.binds(family))
@@ -101,7 +109,7 @@ fn a_document_binds_the_families_the_engine_finds_a_binding_for() {
                         policy: main.clone(),
                         connection_mode,
                         enable_igw,
-                        ..RoutingSettings::default()
+                        ..unlimited()
                     };
                     let row = format!("{name}, {mode:?}, {connection_mode:?}, many {enable_igw}");
                     let document = settings.policy_document();
@@ -130,7 +138,7 @@ fn a_document_binds_the_families_the_engine_finds_a_binding_for() {
             mode: unnamed_hashed(),
             policy: unsaid.clone(),
             enable_igw,
-            ..RoutingSettings::default()
+            ..unlimited()
         };
         let document = settings.policy_document().expect("the pair's own document");
         assert_eq!(document_binds(&document), [false, true, false]);

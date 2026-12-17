@@ -13,7 +13,8 @@ import signal
 import sys
 import threading
 import uuid
-from collections.abc import AsyncGenerator
+import weakref
+from collections.abc import AsyncGenerator, Callable
 from contextlib import aclosing
 from traceback import format_exc as get_exception_traceback
 from typing import Any
@@ -43,6 +44,7 @@ from sglang.srt.utils import get_or_create_event_loop, kill_process_tree
 from sglang.srt.utils.network import get_zmq_socket
 
 from smg_grpc_servicer.sglang.compat import SchedulerOutputAdapter, get_disaggregation_types
+from smg_grpc_servicer.sglang.utils import grammar_abort, scheduler_abort
 from smg_grpc_servicer.trace_context import trace_headers
 
 DisaggregationMode, _ = get_disaggregation_types()
@@ -195,6 +197,23 @@ class GrpcReqState:
     is_session_request: bool = False
 
 
+def _ends_the_request(response: dict) -> bool:
+    """Whether a sub-request's output fails the whole request: each output
+    ``Generate`` ends the call on (an error, the grammar's abort, the
+    scheduler's own abort)."""
+    return (
+        "error" in response
+        or grammar_abort(response) is not None
+        or scheduler_abort(response) is not None
+    )
+
+
+#: A step run on a request just before it is sent to the scheduler, given the
+#: request and its state; what it returns runs once the request is on the
+#: socket, ahead of anything sent after it.
+BeforeSend = Callable[[Any, GrpcReqState], Callable[[], None] | None]
+
+
 class GrpcRequestManager:
     """
     Manages gRPC request lifecycle, mimicking TokenizerManager's orchestration
@@ -341,6 +360,8 @@ class GrpcRequestManager:
         obj: TokenizedGenerateReqInput,
         request_id: str | None = None,
         grpc_context: grpc.aio.ServicerContext | None = None,
+        *,
+        before_send: BeforeSend | None = None,
     ) -> AsyncGenerator[dict | list[dict], None]:
         """
         Submit a generation request to the scheduler with n>1 parallel sampling support.
@@ -348,6 +369,11 @@ class GrpcRequestManager:
         This method implements the same two-phase approach as tokenizer_manager.py:
         1. Phase 1: Send prefix caching request (max_new_tokens=0)
         2. Phase 2: Send n generation requests that reuse the cached prefix
+
+        ``before_send`` runs on each request the scheduler receives (the
+        prefix and every choice among them, each under its own id), with its
+        state, just before the send; the callable it returns runs once the
+        request is on the socket.
 
         Yields individual responses for streaming, or aggregated responses for non-streaming.
         """
@@ -359,7 +385,7 @@ class GrpcRequestManager:
             # has the request's state released before its close returns,
             # not when the garbage collector finalizes the abandoned handler.
             async with aclosing(
-                self._handle_single_request(obj, request_id, grpc_context)
+                self._handle_single_request(obj, request_id, grpc_context, before_send=before_send)
             ) as responses:
                 async for response in responses:
                     yield response
@@ -381,12 +407,23 @@ class GrpcRequestManager:
         prefix_obj.sampling_params.max_new_tokens = 0  # Prefill-only
         prefix_obj.sampling_params.n = 1  # Don't replicate prefix request
 
-        # Send prefix caching request and consume response
-        async for _ in self._handle_single_request(
-            prefix_obj, f"{base_request_id}-prefix", grpc_context, log_metrics=False
-        ):
-            # Consume prefix response (usually just one chunk with finish_reason)
-            pass
+        # Send the prefix caching request and consume its response. A prefix
+        # the engine refused (its media could not be encoded, say) ends the
+        # request with that error before any choice is sent, as the engine's
+        # own frontend does.
+        async with aclosing(
+            self._handle_single_request(
+                prefix_obj,
+                f"{base_request_id}-prefix",
+                grpc_context,
+                log_metrics=False,
+                before_send=before_send,
+            )
+        ) as prefix_responses:
+            async for response in prefix_responses:
+                if _ends_the_request(response):
+                    yield response
+                    return
 
         logger.debug(f"Phase 1 completed: Prefix cached for {base_request_id}")
 
@@ -405,7 +442,11 @@ class GrpcRequestManager:
             request_ids.append(gen_request_id)
 
             # Start generation request
-            generators.append(self._handle_single_request(gen_obj, gen_request_id, grpc_context))
+            generators.append(
+                self._handle_single_request(
+                    gen_obj, gen_request_id, grpc_context, before_send=before_send
+                )
+            )
 
         # Handle response aggregation
         is_stream = getattr(obj, "stream", False)
@@ -413,10 +454,16 @@ class GrpcRequestManager:
         if not is_stream:
             # Non-streaming: collect all responses and return as batch
             logger.debug(f"Non-streaming mode: collecting {n} responses")
+            # A failed choice fails the request: the choices after it are not
+            # sent, and its error is the one the caller gets.
             responses = []
             for generator in generators:
-                async for response in generator:
-                    responses.append(response)
+                async with aclosing(generator) as choice:
+                    async for response in choice:
+                        responses.append(response)
+                        if _ends_the_request(response):
+                            yield responses
+                            return
             yield responses  # Return all responses as a batch
         else:
             # Streaming mode: multiplex responses with index for ordering
@@ -511,6 +558,7 @@ class GrpcRequestManager:
         grpc_context: grpc.aio.ServicerContext | None = None,
         *,
         log_metrics: bool = True,
+        before_send: BeforeSend | None = None,
     ):
         """Handle a single request - core implementation without n>1 logic."""
         # Generate request ID if not provided
@@ -532,7 +580,12 @@ class GrpcRequestManager:
         try:
             # Send to scheduler - let exceptions bubble up to grpc_server.py
             state.time_stats.set_api_server_dispatch_time()
-            await self._send_to_scheduler(obj)
+            release = before_send(obj, state) if before_send is not None else None
+            try:
+                await self.send_for_request(obj, state)
+            finally:
+                if release is not None:
+                    release()
             state.time_stats.set_api_server_dispatch_finish_time()
 
             is_stream = getattr(obj, "stream", False)
@@ -1233,10 +1286,51 @@ class GrpcRequestManager:
 
         logger.debug(f"Handled abort request for {recv_obj.rid}")
 
+    async def send_for_request(
+        self, obj: Any, state: GrpcReqState, finished_reason: dict | None = None
+    ) -> None:
+        """Hand ``obj`` to the scheduler on behalf of the request ``state``
+        tracks, without waiting on the socket: it sends in order, so whatever
+        is sent later follows ``obj``, and a stalled socket holds up no
+        consumer, abort or cancel. A send the socket refuses at once raises
+        here. One it fails later aborts the request with ``finished_reason`` or
+        the socket's error, only if ``state`` still holds the id when the abort
+        runs; until then the send holds no reference to ``state``."""
+        sent = await self._send_to_scheduler(obj)
+        if sent is None:
+            return
+        if sent.done():
+            if not sent.cancelled() and (error := sent.exception()) is not None:
+                raise error
+            return
+        rid, kind, owner = obj.rid, type(obj).__name__, weakref.ref(state)
+
+        def abort_if_failed(sent: asyncio.Future) -> None:
+            error = None if sent.cancelled() else sent.exception()
+            if error is None:
+                return
+            logger.error(f"Failed to send {kind} of {rid} to the scheduler: {error}")
+            reason = finished_reason or {"type": "abort", "message": str(error)}
+            abort = asyncio.get_running_loop().create_task(self._abort_if_owned(rid, owner, reason))
+            self.asyncio_tasks.add(abort)
+            abort.add_done_callback(self.asyncio_tasks.discard)
+
+        sent.add_done_callback(abort_if_failed)
+
+    async def _abort_if_owned(self, rid: str, owner: weakref.ref, finished_reason: dict) -> None:
+        """Abort ``rid`` while the request ``owner`` refers to still holds it
+        and runs; a later request under the same id is left alone."""
+        state = owner()
+        # abort_request finds the request by id before it first yields, so
+        # this check still holds when it does.
+        if state is not None and self.rid_to_state.get(rid) is state and not state.finished:
+            await self.abort_request(rid, finished_reason=finished_reason)
+
     async def _send_to_scheduler(self, obj):
-        """Send an object to the scheduler via ZMQ."""
+        """Send an object to the scheduler via ZMQ. Returns the socket's send
+        future without waiting on it: the socket keeps its sends in order."""
         try:
-            self.send_to_scheduler.send_pyobj(obj)
+            return self.send_to_scheduler.send_pyobj(obj)
         except Exception as e:
             logger.error(f"Failed to send to scheduler: {e}")
             raise

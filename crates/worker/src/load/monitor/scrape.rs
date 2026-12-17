@@ -134,6 +134,9 @@ pub(super) fn sglang(text: &str) -> Option<SchedulerLoadSnapshot> {
 pub(super) fn single_rank(snapshot: SchedulerLoadSnapshot) -> WorkerLoadResponse {
     WorkerLoadResponse {
         dp_rank_count: 1,
+        // `/metrics` aggregates all DP ranks into one synthetic row, so its
+        // `dp_rank_count: 1` is not an authoritative managed scheduler width.
+        dp_rank_count_unverified: true,
         loads: vec![snapshot],
         ..Default::default()
     }
@@ -278,5 +281,13 @@ sglang:utilization{model="llama"} 0.9
         assert!(vllm(first).is_none());
         let second = "sglang:num_running_reqs 2\nsglang:token_usage NaN\n";
         assert!(sglang(second).is_none());
+    }
+
+    #[test]
+    fn scraped_metrics_snapshots_mark_rank_coverage_unverified() {
+        let body = "vllm:num_requests_running 2.0\nvllm:kv_cache_usage_perc 0.4\n";
+        let resp = single_rank(vllm(body).expect("valid vllm metrics"));
+        assert!(resp.dp_rank_count_unverified);
+        assert_eq!(resp.verified_dp_rank_count(), None);
     }
 }

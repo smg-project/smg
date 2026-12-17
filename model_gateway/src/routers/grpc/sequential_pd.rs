@@ -876,6 +876,7 @@ pub(crate) async fn execute_sequential_pd(
     (prefill_guard, count): (PrefillLoadGuard, CountAtSend),
     ledger: &AttemptLedger,
     behind: Option<DecodeBehindPrefill<'_>>,
+    batch_dispatched_at: Option<Instant>,
 ) -> Result<ExecutionResult, Response> {
     let runtime = workers
         .disaggregated_runtime_type()
@@ -1008,8 +1009,15 @@ pub(crate) async fn execute_sequential_pd(
     if let (Some(guards), Some(decode)) = (guards, workers.decode()) {
         guards.map_decode(|ahead| decode.sent(ahead));
     }
-    let (decode_stream, decode_sent) =
-        sequential_decode_side(&sides, &plan, decode_request, decode_client, handed_off).await?;
+    let (decode_stream, decode_sent) = sequential_decode_side(
+        &sides,
+        &plan,
+        decode_request,
+        decode_client,
+        handed_off,
+        batch_dispatched_at,
+    )
+    .await?;
     // Decode established: record the success-only PD metrics here.
     Metrics::record_pd_kv_connector_mode(kv_connector_label);
     Metrics::record_pd_prefill_duration(
@@ -1218,6 +1226,16 @@ pub(crate) async fn sequential_prefill_side(
                     &e,
                 );
                 account_pd_side_failure(metrics_labels::WORKER_PREFILL, &e);
+                // The worker refused the request's constraint: the request's
+                // 400, not the worker's failure, so a warning, as at the call.
+                if let Some(response) = e.constraint_refusal_response() {
+                    warn!(
+                        function = "execute_sequential_pd",
+                        error = %e,
+                        "Prefill stream: the worker refused the request's constraint"
+                    );
+                    return Err(response);
+                }
                 error!(function = "execute_sequential_pd", error = %e, "Prefill stream error");
                 let mut response =
                     PdSide::Prefill.answer(SidePhase::Stream, e.http_status(), e.message());
@@ -1379,6 +1397,7 @@ async fn sequential_decode_side(
     decode_request: ProtoGenerateRequest,
     mut decode_client: BackendClient,
     handed_off: bool,
+    batch_dispatched_at: Option<Instant>,
 ) -> Result<(ProtoStream, Instant), Response> {
     let workers = sides.workers;
     // Send request to decode
@@ -1449,8 +1468,10 @@ async fn sequential_decode_side(
         Some(bound) => decode_stream.defer_abort_within(bound),
         None => decode_stream.defer_abort_until_first_item(),
     };
+    let ttft_from = batch_dispatched_at.unwrap_or(decode_sent);
     let mut decode_stream = match &decode_worker {
-        Some(worker) => decode_stream.tracked_decode_side(Arc::clone(worker)),
+        Some(worker) => decode_stream
+            .tracked_decode_side(Arc::clone(worker), plan.streaming.then_some(ttft_from)),
         None => decode_stream,
     };
     // Without a bound nothing is pulled ahead and the side counts as answered,
@@ -1603,7 +1624,7 @@ mod tests {
         let workers = tokenspeed_pair();
         let decode = Arc::clone(workers.decode_worker().expect("a pair"));
         let mut stream = ProtoStream::Fanout(FanoutStream::new(Vec::new()))
-            .tracked_decode_side(Arc::clone(&decode));
+            .tracked_decode_side(Arc::clone(&decode), None);
         let first = first_decode_response_within(
             &mut stream,
             Some(three_second_decode_bound()),

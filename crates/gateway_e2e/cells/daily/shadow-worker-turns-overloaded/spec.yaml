@@ -1,6 +1,12 @@
 # The live profile reads no load and takes both workers in turn; its
-# shadow, twin, filters out an overloaded worker.
+# shadow, twin, filters out a worker at the load limit of 8 waiting
+# requests.
 apiVersion: smg.policy/v1
+admissions:
+  worker_load:
+    load_limits:
+      single:
+        - { limit: 8, metrics: [{ name: load.queued }] }
 profiles:
   live:
     pick: round-robin
@@ -10,4 +16,5 @@ profiles:
 bindings:
   - match: { model: "*" }
     profile: live
+    admission: worker_load
     shadow: twin

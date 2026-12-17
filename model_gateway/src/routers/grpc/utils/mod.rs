@@ -24,9 +24,9 @@ pub(crate) use chat_utils::process_content_format_with_order;
 pub(crate) use chat_utils::{
     completion_finish_reason, decode_blocking_in_batch, decode_ids_blocking, encode_blocking,
     encode_blocking_in_batch, encode_prompt_blocking, encode_texts_blocking,
-    missing_tokenizer_response, parse_finish_reason, render_chat_blocking, resolve_tokenizer,
-    send_error_sse, validate_chat_template_content_parts, CallIdFamily, CallTurns, InPlaceBudget,
-    MediaListing, PromptError,
+    missing_tokenizer_response, parse_finish_reason, render_chat_blocking, request_as_rendered_for,
+    resolve_tokenizer, send_error_sse, validate_chat_template_content_parts, CallIdFamily,
+    CallTurns, InPlaceBudget, MediaListing, PromptError,
 };
 pub use chat_utils::{
     create_stop_decoder, process_chat_messages, process_chat_messages_with_encoding,
@@ -39,19 +39,17 @@ pub(crate) use logprobs::{
     convert_generate_output_logprobs, convert_proto_to_completion_logprobs,
     convert_proto_to_openai_logprobs, has_entries, requested_alternatives, token_decoder,
 };
-pub use message_utils::{process_messages_with_encoding, template_tools};
+pub use message_utils::{listed_tools, process_messages_with_encoding, template_tools};
 pub(crate) use metrics::{
     error_reason_for_response, error_type_for_response, error_type_from_status, mark_error_reason,
     route_to_endpoint,
 };
-#[cfg(test)]
-pub(crate) use parsers::messages_reasoning_starts_in_prefill;
 /// The format names of the worker cards and the configured gateway.
 pub(crate) use parsers::ParserResolver;
-// `pub` (not `pub(crate)`) so the Go bindings can reuse the gateway's arming
-// predicates instead of duplicating them: the rendered one where they render,
-// the request-based guess where they do not.
-pub use parsers::{chat_reasoning_starts_in_prefill, chat_reasoning_starts_in_rendered_prefill};
+#[cfg(test)]
+pub(crate) use parsers::{
+    chat_reasoning_starts_in_rendered_prefill, messages_reasoning_starts_in_prefill,
+};
 pub(crate) use parsers::{
     chat_reasoning_starts_in_rendered_prefill_for, messages_reasoning_starts_in_prefill_for,
     messages_user_thinking_for, resolve_user_thinking, ModelNames, Names, TagVocabulary,

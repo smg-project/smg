@@ -8,7 +8,7 @@ The [README](../README.md) shows a whole cell, and how to write and run one.
 | Word | What it is |
 |---|---|
 | `shows` | What the cell shows, in one sentence. |
-| `gateway.args` | Words added to the gateway's command line. |
+| `gateway.args` | Words added to the gateway's command line, starting with a flag. A flag the harness sets itself is refused. |
 | `workers` | The mock workers, each a process of its own that speaks HTTP. |
 | `workers[].name` | The cell's own name of the worker: small letters, digits and dashes. No worker is named `n`, which is the placeholder of a request's number. Nor is one named `since`, `until`, `each` or `fleet`, the words a map of counts by worker holds beside the names. |
 | `workers[].args` | Words added to that mock worker's command line: how the worker behaves. The mock worker's README lists them. A flag of an address, a port or a count of listeners is the harness's and refused. |
@@ -16,11 +16,11 @@ The [README](../README.md) shows a whole cell, and how to write and run one.
 | `workers[].role` | `single`, `prefill`, `decode` or `encode`: the part of a request the worker serves. Unwritten, `single`. Not supported yet. |
 | `workers[].ranks` | The worker's data-parallel ranks, 2 and up. Not supported yet. |
 | `workers[].provider` | `openai`: the worker is registered as an external provider. Not supported yet. |
-| `workers[].joins` | `at-start` or `later`: `later` starts and registers the worker at a `join` step. Not supported yet. |
+| `workers[].joins` | `at-start` or `later`: `later` starts and registers the worker at a `join` step, for in-process HTTP workers. Unwritten, `at-start`. Under `controller` or over gRPC, `later` is not supported yet. |
 | `controller.replicas` | The names of the controller's replicas, the first one leading at the start. One replica runs: the leader, a process of its own. A second is not supported yet. See [the controller bed](deployment.md). |
 | `controller.copies` | `false`: the standbys copy nothing of the leader. Unwritten, they do. Not supported yet. |
 | `controller.dial` | The replica the gateways dial. Unwritten, the last one. Not supported yet. |
-| `gateways` | The gateways' names, each a process of its own. Unwritten, one gateway named `gateway`. |
+| `gateways` | The gateways' names, each a process of its own. Unwritten, one gateway named `gateway`. No gateway or controller replica is named `each`. |
 | `not_under` | Cases the cell is not run in: each names values of `mode`, `wire` and `gateways`, and a `why`. Not supported yet. |
 | `script` | The traffic, step by step. |
 | `expect` | The expected answers. |
@@ -38,14 +38,14 @@ The harness reads the gateway's worker list with no credential, so such a gatewa
 
 ## The steps of `script`
 
-Each step is a map of one key: `send`, `wait`, `until` or `state_load`, or one of the keys of the last table of this section, which are not supported yet.
+Each step is a map of one key: `send`, `wait`, `until`, `state_load`, `join`, `leave`, `restart` or `spec`, or one of the keys of the last table of this section, which are not supported yet.
 
 **`send`** sends requests.
 
 | Word | What it is | Unwritten |
 |---|---|---|
 | `as` | The name the expected answers call these requests by. | Required |
-| `to` | A worker's name: the requests go to that worker itself, past the gateway. | The gateway |
+| `to` | A worker's name: the requests go to that worker itself, past the gateway. Refused with `via` or as `null`. | The gateway |
 | `count` | How many requests. | `1` |
 | `at_once` | `true`: the requests leave together. The requests of an open send always leave together. | Each leaves when the one before it was answered. |
 | `open` | `true`: the requests stay open, and no answer is read. The script goes on when the workers have counted them. | The script waits for every answer. |
@@ -54,19 +54,20 @@ Each step is a map of one key: `send`, `wait`, `until` or `state_load`, or one o
 | `headers` | Headers of each request. | None |
 | `prompt_tokens` | The prompt's size in tokens, for the chat the harness writes. | A prompt of one word |
 | `body` | The body of each request. A `null` that is written is sent as `null`. | A short chat for the model `mock-model` |
-| `via` | The gateway the requests go to, by name: one that `gateways` names. The name is checked; the send itself is not supported yet. | The first gateway |
+| `via` | The gateway the requests go to, by name: one that `gateways` names. Refused with `to` or as `null`. | The first gateway |
 | `cancel` | `{ after_ms }` or `{ after_events }`: when the client drops each request. Not supported yet. | |
 | `ends` | A list of `{ status, code }`: outcomes with which an open request may end by itself. Not supported yet. | |
 
 `at_once` may also be a number, the most requests in flight at once; that is not supported yet.
 
-A send states `body` or `prompt_tokens`, not both.
+A send states `body` or `prompt_tokens`, not both, and `to` or `via`, not both.
 
 A held request reaches a worker when the gateway lets it, at any later step.
 So the `until` behind a held send first waits for the count of requests held, `smg_policy_admission_requests_total{result="held"}` over every admission, to rise by the send's requests since before the send.
+Its `metric.of` names the same gateway as the send's `via` (both default to the first gateway), and never `each`.
 It then waits for the value it names, read on pages scraped after that rise: the gateway writes the held gauge before the counts, so the page that shows the rise may show no queue yet.
 That count only rises, so a request that leaves the hold as another comes does not hide the new one.
-And nothing behind a held send reads a worker's count: an open send that is not held, a send to a worker itself, and a `received` entry are refused there.
+And nothing behind a held send reads a worker's count: an open send that is not held, a send to a worker itself, a `restart`, and a `received` entry are refused there.
 A request is decided and placed before its answer and before a worker counts it, so the script's end orders what `expect` reads, except for a held request.
 A held request can be placed after the script's end, and its placement moves the body path, the pick, the send to a worker, a ticket's end and the held gauge.
 So behind a held send, `expect` reads only the counters a decision moves and nothing later does, `COUNTED_AT_DECISION` in `src/metrics.rs`, and an `until` reads every other series.
@@ -94,7 +95,7 @@ A cell reads the refusals it expects with a send that is not open.
 **`wait`** pauses the script: `wait: { ms: 200 }`.
 
 **`until`** pauses the script until a condition holds, and fails the cell when it does not hold in time.
-The condition is one of `report_read`, a load report the gateway has read, and `metric`, a series of the gateway's metrics page.
+The condition is one of `report_read`, a load report the gateway has read, and `metric`, a series of a program's metrics page.
 
 | Word | What it is | Unwritten |
 |---|---|---|
@@ -109,7 +110,7 @@ The condition is one of `report_read`, a load report the gateway has read, and `
 | `metric` | A series, written as an entry `metric` of `expect` is: `{ name: smg_policy_admission_held, labels: { admission: gate }, is: 8 }`. | Not asked |
 | `within_ms` | How long the script waits. | `10000` |
 
-A `report_read` of one worker names `running`, `waiting` or both.
+A `report_read` of one worker names `running`, `waiting` or both, and is refused under `controller` or with more than one gateway.
 `gateway_reads`, its old name, is read as `report_read`.
 An open request that fails while an `until` waits fails the step.
 
@@ -118,19 +119,37 @@ The `load` is the body of the mock worker's `POST /admin/load/{name}`, which its
 The harness fills `{name}` with the name the worker's process goes by, which is not the cell's name of the worker.
 A `rank` beside the `load`, the rank of a worker with data-parallel ranks, is not supported yet.
 
+**`join`** starts a worker declared `joins: later` and registers it on every gateway via `POST /workers`, waiting until every gateway lists it as healthy: `join: b`.
+At least one worker must start at the start, every `joins: later` worker must be joined once, and no earlier step may reference it.
+Refused under `controller` and over gRPC.
+
+**`leave`** removes a worker from every gateway via `DELETE /workers/{id}` and waits until none lists it: `leave: b`.
+The worker's process keeps running so its received count stays readable.
+A worker leaves once, and no later `until.report_read` may name it.
+Refused under `controller` and over gRPC.
+
+**`restart`** ends a running worker process and starts it again on the same ports, preserving its earlier received count: `restart: a`.
+If the worker is listed, the step waits until every gateway lists it as healthy.
+Restarting a gateway or controller, or restarting under `controller` or over gRPC, is not supported yet.
+
+**`spec`** replaces the gateway's watched `spec.yaml` with another file of the cell's folder, and waits for the gateway to take or refuse it: `spec: { file: spec-2.yaml }`.
+`file` is a plain file name in the cell's folder (not `cell.yaml`), read when the cell loads, up to 128 KiB.
+A step whose file matches the spec already in force (by bytes, or as YAML ignoring comments, key order, valid `generation` integers, empty optional top-level sections, and the `view.engines` alias for `view.runtimes`) is refused at load: the gateway neither applies nor refuses an unchanged spec.
+Unwritten, `refused` is `false`: the step waits for `smg_policy_spec_generation` and `smg_policy_spec_apply_total{result="applied"}` to rise, and fails at once if `rejected` rises.
+With `refused: true`, the step waits for `smg_policy_spec_apply_total{result="rejected"}` to rise while `smg_policy_spec_generation` and `applied` stay unchanged, and fails at once if either moves.
+An open request that fails while the step waits fails the step.
+The step fails too where the gateway has neither taken nor refused the file within ten seconds.
+`spec` under `controller` or with more than one gateway is not supported yet.
+
 **These steps are not supported yet.**
 
 | Step | What it is |
 |---|---|
 | `mark` | A name: a point of the script that the expected answers read from or to. |
-| `join` | A worker declared `joins: later`, started and registered. |
-| `leave` | A worker taken off the gateway's list. Its process keeps running. |
-| `restart` | A process, by name, ended and started again on the same ports. |
 | `pause`, `resume` | A process, by name, stopped and let go on. |
 | `kill` | A process, by name, or `{ process, at }` with `at` `after-renewal` or `before-renewal` for a controller replica. |
 | `health` | `{ worker, serving }`: the worker's health route answers as stated. |
 | `reports` | `{ worker, muted }`: whether the worker sends load reports. |
-| `spec` | `{ file, refused }`: the policy spec replaced by another file of the cell's folder. |
 | `load` | `{ as, rate }` and a send's `via`, `path`, `headers`, `prompt_tokens` and `body`: requests at `rate` a second, in the background. |
 | `load_rate` | `{ of, rate }`: a load's new rate. |
 | `end_load` | A load, by name: it stops, and its requests are answered. |
@@ -173,14 +192,14 @@ A worker counts generation requests alone.
 `since` and `until` beside the counts, marks between which the counts are read, are not supported yet.
 Nor are `each`, the count of each worker alone, and `fleet`, the workers' count together.
 
-**`metric`** holds one series of the gateway's metrics page, read when the script has ended.
+**`metric`** holds one series of a program's metrics page, read when the script has ended.
 
 | Word | What it is |
 |---|---|
 | `name` | The series' name. |
 | `labels` | Labels a sample must carry. The samples that carry them all are added up. |
 | `is`, `min`, `max` | The value itself, the least value, the greatest value. One at least. |
-| `of` | The program whose page is read, or `each` gateway alone. Not supported yet. |
+| `of` | The gateway or controller replica whose page is read, or `each` gateway alone. Refused as `null`. Unwritten, the first gateway. |
 | `since`, `until` | Marks: the value is read at `until`, and a rise from `since`. Not supported yet. |
 | `rose` | A count, or a map of `min` and `max`: how much the value rose between the marks. Not supported yet. |
 

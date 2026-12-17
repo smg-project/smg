@@ -1,13 +1,9 @@
-//! Runtime overrides for what a gRPC worker reports about itself, keyed by
-//! its port: whether it answers its health check as serving and the info it
-//! reports (`server_args` entries the gateway flattens into worker labels,
-//! and the model's `supports_vision`), set through the admin API
-//! (`/admin/serving/{port}`, `/admin/info/{port}`); and whether its model
-//! and server info RPCs answer, refuse as not implemented or fail, set in
-//! process only (no admin route reaches `set_model_info` and
-//! `set_server_info`). A bed uses the admin routes to change an engine's
-//! reported settings between two health transitions, as a restarted or
-//! late-loading engine does.
+//! Runtime overrides for what a gRPC worker reports about itself, keyed by its port:
+//! - whether its health check answers as serving, and the info it reports (`server_args`
+//!   entries the gateway flattens into worker labels, and the model's `supports_vision`),
+//!   set through the admin API (`/admin/serving/{port}`, `/admin/info/{port}`);
+//! - whether its model and server info RPCs answer, refuse as not implemented or fail, set
+//!   in process only (no admin route reaches `set_model_info` and `set_server_info`).
 
 use std::{
     collections::BTreeMap,
@@ -153,8 +149,7 @@ impl WorkerOverrides {
 
 static OVERRIDES: OnceLock<Mutex<BTreeMap<u16, Arc<WorkerOverrides>>>> = OnceLock::new();
 
-/// The overrides of the worker on `port` (created serving, with no info, on
-/// first use).
+/// The overrides of the worker on `port` (created serving, with no info, on first use).
 pub fn for_port(port: u16) -> Arc<WorkerOverrides> {
     let map = OVERRIDES.get_or_init(|| Mutex::new(BTreeMap::new()));
     let mut map = map.lock().unwrap_or_else(PoisonError::into_inner);
@@ -164,13 +159,10 @@ pub fn for_port(port: u16) -> Arc<WorkerOverrides> {
     )
 }
 
-/// Fresh overrides for a worker about to serve on `port`, in place of any
-/// that a finished worker on the same port left. A test that binds port 0
-/// can be handed a port an earlier test's worker served on, and would
-/// otherwise inherit that worker's answers (a failing model info, a patched
-/// info, a health check answering not serving). Take them after binding and
-/// before the worker serves, so the worker and its caller hold the same
-/// overrides.
+/// Fresh overrides for a worker about to serve on `port`, replacing any a finished worker on
+/// that port left: a test that binds port 0 can be handed a port an earlier worker served on.
+/// Take them after binding and before the worker serves, so the worker and its caller hold
+/// the same overrides.
 pub fn fresh_for_port(port: u16) -> Arc<WorkerOverrides> {
     let map = OVERRIDES.get_or_init(|| Mutex::new(BTreeMap::new()));
     let mut map = map.lock().unwrap_or_else(PoisonError::into_inner);
@@ -179,9 +171,8 @@ pub fn fresh_for_port(port: u16) -> Arc<WorkerOverrides> {
     fresh
 }
 
-/// The reported info as the `server_args` struct of a server-info answer: a
-/// list and an object go out as a list and a struct of their members, as an
-/// engine servicer sends its server args.
+/// The reported info as the `server_args` struct of a server-info answer: a list and an object
+/// go out as a list and a struct of their members, as an engine servicer sends its server args.
 pub fn server_args(info: &BTreeMap<String, Value>) -> prost_types::Struct {
     prost_types::Struct {
         fields: info
@@ -244,9 +235,8 @@ mod tests {
         );
     }
 
-    /// A list and an object of the reported info go out as a list and a
-    /// struct of their members, as an engine servicer sends its server args,
-    /// not as one string of their JSON text.
+    /// A list and an object go out as a list and a struct of their members, as an engine
+    /// servicer sends its server args, not as one string of JSON text.
     #[test]
     fn a_list_and_an_object_of_the_info_keep_their_kinds() {
         use prost_types::value::Kind;
@@ -286,9 +276,8 @@ mod tests {
         assert_eq!(server_args(&overrides.info()).fields, expected);
     }
 
-    /// A worker on a port that an earlier worker served on starts from fresh
-    /// overrides, not from the answers that worker was left with, and shares
-    /// them with whoever asks for the port's overrides after it.
+    /// A worker on a port an earlier worker served on starts from fresh overrides, shared
+    /// with whoever asks for that port's overrides after it.
     #[test]
     fn a_reused_port_starts_from_fresh_overrides() {
         let stale = for_port(65_002);

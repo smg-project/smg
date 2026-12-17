@@ -773,9 +773,10 @@ fn a_prepared_set_keeps_its_key_sorted_form_once() {
 /// A checkpoint's processor template renders the requests that declare no
 /// tools and the configuration's templates the ones that do, as the
 /// engine's server resolves them; the content format answers for the
-/// template selected. One equal to the default template, or one without
-/// a default template to differ from, is not kept; a replacement template
-/// drops it.
+/// template selected. One equal to the default template, or one beside a
+/// configuration without any template, is not kept; one beside a
+/// configuration that names only a `tool_use` template is its default; a
+/// replacement template drops it.
 #[test]
 fn a_checkpoint_s_processor_template_renders_a_request_without_tools() {
     let default = "default:{{ messages[0]['content'] }}";
@@ -829,15 +830,148 @@ fn a_checkpoint_s_processor_template_renders_a_request_without_tools() {
         "default:Hi"
     );
 
-    let without_default = ChatTemplateState::from_checkpoint(
+    // Beside a configuration that names only a `tool_use` template, the
+    // processor's is the default: a request without tools renders through
+    // it, one with tools through `tool_use`. One that does not compile
+    // leaves the configuration's template as it is: none for a request
+    // without tools. Beside a configuration without any template it is not
+    // kept.
+    let processor_plain = "processor:{{ messages[0]['content'] }}";
+    let tool_use_only = || ConfigChatTemplates {
+        default: None,
+        tool_use: Some("tool_use:{{ tools | length }}".to_string()),
+    };
+    let without_default =
+        ChatTemplateState::from_checkpoint(tool_use_only(), Some(processor_plain.to_string()))
+            .unwrap();
+    assert!(format!("{without_default:?}").contains("has_processor: false"));
+    assert_eq!(
+        without_default
+            .apply(&messages, ChatTemplateParams::default())
+            .unwrap(),
+        "processor:Hi"
+    );
+    assert_eq!(
+        without_default.apply(&messages, with_tools()).unwrap(),
+        "tool_use:1"
+    );
+    let without_any = ChatTemplateState::from_checkpoint(
         ConfigChatTemplates::default(),
         Some(processor.to_string()),
     )
     .unwrap();
-    assert!(format!("{without_default:?}").contains("has_processor: false"));
-    assert!(without_default
+    assert!(format!("{without_any:?}").contains("has_processor: false"));
+    assert!(without_any
         .apply(&messages, ChatTemplateParams::default())
         .is_err());
+    let broken_without_default =
+        ChatTemplateState::from_checkpoint(tool_use_only(), Some("{{".to_string())).unwrap();
+    assert!(broken_without_default
+        .apply(&messages, ChatTemplateParams::default())
+        .is_err());
+    assert_eq!(
+        broken_without_default
+            .apply(&messages, with_tools())
+            .unwrap(),
+        "tool_use:1"
+    );
+    assert!(ChatTemplateState::from_checkpoint(tool_use_only(), None)
+        .unwrap()
+        .apply(&messages, ChatTemplateParams::default())
+        .is_err());
+
+    // Taken as the default, the processor's template prepares every
+    // request, so it is taken only when it agrees with `tool_use` on how a
+    // request's thinking is prepared and read (here: a toggle `tool_use`
+    // has none of) and on how a history tool call's arguments are written
+    // (here: `tool_use` concatenates them, the processor's quotes them
+    // again); one that disagrees is not used either.
+    let thinking_processor =
+        "processor:{% if enable_thinking %}<think>{% endif %}{{ messages[0]['content'] }}";
+    let disagreeing_on_thinking =
+        ChatTemplateState::from_checkpoint(tool_use_only(), Some(thinking_processor.to_string()))
+            .unwrap();
+    assert!(disagreeing_on_thinking
+        .apply(&messages, ChatTemplateParams::default())
+        .is_err());
+    assert_eq!(
+        disagreeing_on_thinking
+            .apply(&messages, with_tools())
+            .unwrap(),
+        "tool_use:1"
+    );
+    let arguments_concatenated = "{% for m in messages %}{% for c in m.tool_calls or [] %}\
+                                  {{ 'args=' + c.function.arguments }}{% endfor %}{% endfor %}";
+    let concatenating_tool_use = || ConfigChatTemplates {
+        default: None,
+        tool_use: Some(arguments_concatenated.to_string()),
+    };
+    let quoting = ChatTemplateState::from_checkpoint(
+        concatenating_tool_use(),
+        Some(
+            "{% for m in messages %}{% for c in m.tool_calls or [] %}\
+             {{ c.function.arguments | tojson }}{% endfor %}{% endfor %}"
+                .to_string(),
+        ),
+    )
+    .unwrap();
+    assert!(quoting.raw_tool_call_arguments());
+    assert!(quoting
+        .apply(&messages, ChatTemplateParams::default())
+        .is_err());
+    let concatenating_too = ChatTemplateState::from_checkpoint(
+        concatenating_tool_use(),
+        Some(format!("processor:{arguments_concatenated}")),
+    )
+    .unwrap();
+    assert!(concatenating_too.raw_tool_call_arguments());
+    assert!(concatenating_too
+        .apply(&messages, ChatTemplateParams::default())
+        .is_ok());
+
+    // One that agrees prepares requests of both shapes by its answers,
+    // where the configuration alone answered none (no toggle): a request
+    // with tools is prepared for the switch both templates read. The
+    // content format still follows the template selected.
+    let switching_processor = format!("{{% if enable_thinking %}}<think>{{% endif %}}{processor}");
+    let switching_tool_use = ConfigChatTemplates {
+        default: None,
+        tool_use: Some(
+            "{% if enable_thinking %}<think>{% endif %}tool_use:\
+             {% if tools %}{{ tools | length }}{% endif %}"
+                .to_string(),
+        ),
+    };
+    let switching_alone = ChatTemplateState::from_checkpoint(
+        ConfigChatTemplates {
+            default: None,
+            tool_use: switching_tool_use.tool_use.clone(),
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(switching_alone.thinking_toggle(), ThinkingToggle::None);
+    let switching =
+        ChatTemplateState::from_checkpoint(switching_tool_use, Some(switching_processor.clone()))
+            .unwrap();
+    let processor_alone = ChatTemplateState::new(Some(switching_processor)).unwrap();
+    assert_ne!(processor_alone.thinking_toggle(), ThinkingToggle::None);
+    assert_eq!(
+        switching.thinking_toggle(),
+        processor_alone.thinking_toggle()
+    );
+    assert_eq!(
+        switching.thinking_key_name(),
+        processor_alone.thinking_key_name()
+    );
+    assert_eq!(
+        switching.content_format_for_tools(false),
+        ChatTemplateContentFormat::OpenAI
+    );
+    assert_eq!(
+        switching.content_format_for_tools(true),
+        ChatTemplateContentFormat::String
+    );
 
     // A processor template that disagrees with the default one on how a
     // request's thinking is prepared (here: a toggle the default has

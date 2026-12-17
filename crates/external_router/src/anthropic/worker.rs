@@ -1,8 +1,6 @@
-//! HTTP transport layer for Anthropic router
-//!
-//! Contains the core primitives for building requests, sending them,
-//! and processing responses. These functions are composed by the
-//! streaming and non-streaming processors.
+//! Anthropic HTTP transport shared by streaming and non-streaming requests.
+//! Send and body read errors can include the request URL. Strip it before formatting
+//! those errors for clients or logs, and mask the worker URL in log fields.
 
 use std::{
     collections::HashMap,
@@ -27,7 +25,6 @@ use crate::{
     worker::{redacted_url, ExternalWorker},
 };
 
-/// Build the target URL and propagated headers for a worker request.
 pub(crate) fn build_request(
     worker: &dyn ExternalWorker,
     headers: Option<&HeaderMap>,
@@ -38,11 +35,9 @@ pub(crate) fn build_request(
     (url, propagated)
 }
 
-/// The headers a worker request carries: the caller's propagated ones, and,
-/// when the caller sent neither `authorization` nor `x-api-key` (a gateway
-/// key ends at the gateway's auth middleware), the worker's configured key
-/// as `x-api-key` with the API version the provider requires, as the
-/// provider's own header rule applies it.
+/// Gateway keys stop at the auth middleware. If neither `authorization` nor `x-api-key`
+/// is forwarded, try the configured key as `x-api-key`. When adding it, supply Anthropic's
+/// required version only if the caller omitted `anthropic-version`.
 fn propagated_headers(headers: Option<&HeaderMap>, configured_key: Option<&String>) -> HeaderMap {
     let mut propagated = HeaderMap::new();
     if let Some(input_headers) = headers {
@@ -63,10 +58,8 @@ fn propagated_headers(headers: Option<&HeaderMap>, configured_key: Option<&Strin
     propagated
 }
 
-/// Sends the HTTP request to the worker. A send that fails below HTTP is
-/// counted against the model before it becomes the caller's answer: a timeout
-/// under `timeout`/`deadline` with the 504, any other transport failure under
-/// `backend_error`/`transport_disconnect` with the 502.
+/// Count transport failures against the model before replying. Timeouts map to 504
+/// (`timeout`/`deadline`), other send failures to 502 (`backend_error`/`transport_disconnect`).
 pub(crate) async fn send_request(
     http_client: &reqwest::Client,
     url: &str,
@@ -89,8 +82,6 @@ pub(crate) async fn send_request(
             Ok(response)
         }
         Err(e) => {
-            // The client's text ends with the request URL: the line names the
-            // worker masked, and the answer names no address.
             let e = e.without_url();
             warn!(url = %redacted_url(url), error = %e, "Request to worker failed");
 
@@ -171,16 +162,11 @@ pub(crate) async fn parse_response(
     }
 }
 
-/// Relay a successful non-streaming answer as the provider wrote it, for the
-/// plain path, which reads nothing of it. The body must be a JSON object: one
-/// that is not is the 502 `parse_error`, as when the answer was read typed. A
-/// body that stops coming is sorted as a send that fails (`send_request`): the
-/// request's timeout running out mid-body is the 504 under
-/// `timeout`/`deadline`, any other read failure the 502 under
-/// `backend_error`/`transport_disconnect`. The answer's usage counts go to the
-/// token metrics, and its bytes leave under the upstream's status and content
-/// type, so a key or a block this build does not model reaches the client as
-/// sent.
+/// On the plain non-streaming path, relay successful responses byte for byte so unknown
+/// fields and blocks survive. Keep the upstream status and content type (default
+/// `application/json`) and count usage for token metrics. A body that isn't a JSON object
+/// yields the same 502 `parse_error` as a decoding failure in [`parse_response`].
+/// Body read failures, including mid-body timeouts, use [`send_request`]'s status and labels.
 pub(crate) async fn relay_response(
     response: reqwest::Response,
     model_id: &str,
@@ -191,8 +177,6 @@ pub(crate) async fn relay_response(
     let body = match response.bytes().await {
         Ok(body) => body,
         Err(e) => {
-            // The client's text ends with the request URL; the answers name
-            // no address.
             let e = e.without_url();
             warn!(model = %model_id, error = %e, "Reading the response body failed");
             if e.is_timeout() {
@@ -213,9 +197,7 @@ pub(crate) async fn relay_response(
             return error::bad_gateway("request_failed", format!("Request failed: {e}"));
         }
     };
-    // The top-level keys alone, each value left as written: a map refuses an
-    // answer that is no JSON object, and the rest of the document is scanned
-    // past, not built.
+    // Borrow raw values so checking the top-level object needn't build the nested JSON.
     let answer = match serde_json::from_slice::<HashMap<String, &RawValue>>(&body) {
         Ok(answer) => answer,
         Err(e) => {
@@ -290,9 +272,7 @@ pub(crate) async fn handle_error_response(
             format!("Backend returned error: {status}")
         }
     };
-    // The provider's own words go to the operator's log; the caller gets the
-    // body with the provider's account identifiers (the operator's, not the
-    // caller's) removed.
+    // Log the preview before sanitizing the reply. Provider account IDs belong to the operator.
     warn!(
         model = %model_id,
         status = %status,
@@ -310,10 +290,6 @@ pub(crate) async fn handle_error_response(
 
     (status, body).into_response()
 }
-
-// ============================================================================
-// Metrics Helpers
-// ============================================================================
 
 pub(crate) fn record_router_request(model_id: &str, streaming: bool) {
     Metrics::record_router_request(
@@ -358,8 +334,7 @@ fn record_success_metrics(
     );
 }
 
-/// Records a failed Messages request: its duration, then the error under
-/// `kind` and `reason`, with the route's fixed labels.
+/// Record duration before the error, using the fixed Messages labels for both.
 pub(crate) fn record_failure_metrics(
     model_id: &str,
     start_time: Instant,
@@ -385,8 +360,7 @@ pub(crate) fn record_failure_metrics(
     );
 }
 
-/// What a test reads back from a local recorder: the series a failed request
-/// was counted under.
+/// Tests use a local recorder to check which series counted a failure.
 #[cfg(test)]
 #[path = "../../tests/unit/anthropic/worker/probe.rs"]
 pub(crate) mod probe;

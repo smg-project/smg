@@ -154,7 +154,7 @@ const STANDBY_REGIME: &str =
 
 /// The longest a `StepDown` waits for a standby to hold the log's head: a
 /// `wait_ms` above it is refused by the field's name.
-const STEP_DOWN_WAIT: Duration = Duration::from_secs(30);
+pub(super) const STEP_DOWN_WAIT: Duration = Duration::from_secs(30);
 
 /// The refusal of a `StepDown` whose successor's name no standby can
 /// state ([`names_a_standby`]). It does not say the name back.
@@ -1967,17 +1967,13 @@ impl GrandCentral for Service {
         self.check_scope(Call::Replicate)?;
         let standby = ReplicaIdentity::from_request(&request)?;
         let term = self.leading(Instant::now())?;
-        self.shared
+        let shared = &self.shared;
+        shared
             .replication
-            .replicate(
-                &self.shared.floors,
-                term,
-                &standby,
-                request.into_inner(),
-                |hello| self.shared.compare_replica(hello),
-            )
+            .replicate(&shared.floors, term, &standby, request, |hello| {
+                shared.compare_replica(hello)
+            })
             .await
-            .map(Response::new)
     }
 }
 

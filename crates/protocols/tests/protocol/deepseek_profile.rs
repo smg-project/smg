@@ -80,7 +80,6 @@ fn deepseek_effort_aliases_preserve_thinking_and_normalize_levels() {
 #[test]
 fn deepseek_rejects_unsupported_thinking_and_effort() {
     for extra in [
-        json!({"thinking": {"type": "adaptive"}}),
         json!({"reasoning_effort": "turbo"}),
         json!({"thinking": {"effort": "turbo"}, "reasoning_effort": "high"}),
     ] {
@@ -166,6 +165,38 @@ fn deepseek_projects_one_thinking_decision_for_validation_and_rendering() {
                 serde_json::to_value(&req).unwrap(),
                 once,
                 "normalization must be idempotent"
+            );
+        }
+    }
+}
+
+/// `thinking.type: adaptive` reads as `enabled`, as DeepSeek's API reads it
+/// (measured 2026-12-16 on deepseek-v4-pro and deepseek-flash: each effort
+/// renders the prompt of `enabled` with that effort, and `none` keeps
+/// thinking on): it validates and normalizes to the request `enabled`
+/// gives, winning over the effort's `none` as `enabled` does.
+#[test]
+fn deepseek_reads_adaptive_thinking_as_enabled_as_its_api_does() {
+    for model in ["deepseek-v4-pro", "deepseek-ai/DeepSeek-V4.1-Flash"] {
+        for effort in [None, Some("none"), Some("low"), Some("high"), Some("max")] {
+            let mut extra = json!({"model": model});
+            if let Some(effort) = effort {
+                extra["reasoning_effort"] = json!(effort);
+            }
+            let normalized = |thinking: &str| {
+                let mut extra = extra.clone();
+                extra["thinking"] = json!({"type": thinking});
+                let req = request(extra);
+                assert!(req.validate().is_ok(), "{thinking} {effort:?}");
+                serde_json::to_value(&req).unwrap()
+            };
+            let adaptive = normalized("adaptive");
+            assert_eq!(adaptive, normalized("enabled"), "{model} {effort:?}");
+            assert_eq!(adaptive["thinking"], json!({"type": "enabled"}));
+            assert_eq!(
+                adaptive["chat_template_kwargs"]["thinking"],
+                json!(true),
+                "{model} {effort:?}"
             );
         }
     }
@@ -557,5 +588,85 @@ fn deepseek_sampling_and_length_fields_leave_the_profile_as_the_client_wrote_the
             extra["model"] = json!(model);
             assert!(request(extra.clone()).validate().is_err(), "{extra}");
         }
+    }
+}
+
+/// DeepSeek's prompt lists only the tools a `tool_choice` lets the model
+/// call: none under `none`, the named tool alone, an `allowed_tools` subset;
+/// every declared tool under `auto`, `required` and no choice. Other
+/// profiles leave the list to the gateway, and a request without tools has
+/// nothing to narrow.
+#[test]
+fn deepseek_prompt_lists_only_the_tools_the_choice_lets_the_model_call() {
+    let tools = request(json!({"tools": [
+        {"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {}}}},
+        {"type": "function", "function": {"name": "get_time", "parameters": {"type": "object", "properties": {}}}}
+    ]}))
+    .tools
+    .expect("tools")
+    .to_vec();
+    let choice = |value: Value| {
+        request(json!({"tools": [
+            {"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {}}}},
+            {"type": "function", "function": {"name": "get_time", "parameters": {"type": "object", "properties": {}}}}
+        ], "tool_choice": value}))
+        .tool_choice
+        .expect("tool_choice")
+    };
+    let names = |listed: Option<Vec<openai_protocol::common::Tool>>| {
+        listed.map(|tools| {
+            tools
+                .into_iter()
+                .map(|tool| tool.function.name)
+                .collect::<Vec<_>>()
+        })
+    };
+    let deepseek = ProviderProfile::DeepSeek;
+
+    assert_eq!(
+        names(deepseek.prompt_tools(&tools, Some(&choice(json!("none"))))),
+        Some(vec![])
+    );
+    assert_eq!(
+        names(deepseek.prompt_tools(
+            &tools,
+            Some(&choice(
+                json!({"type": "function", "function": {"name": "get_time"}})
+            ))
+        )),
+        Some(vec!["get_time".to_string()])
+    );
+    assert_eq!(
+        names(deepseek.prompt_tools(
+            &tools,
+            Some(&choice(json!({
+                "type": "allowed_tools", "mode": "auto",
+                "tools": [{"type": "function", "name": "get_weather"}]
+            })))
+        )),
+        Some(vec!["get_weather".to_string()])
+    );
+    for every in [json!("auto"), json!("required")] {
+        assert_eq!(
+            names(deepseek.prompt_tools(&tools, Some(&choice(every.clone())))),
+            None,
+            "{every}"
+        );
+    }
+    assert_eq!(names(deepseek.prompt_tools(&tools, None)), None);
+    assert_eq!(
+        names(deepseek.prompt_tools(&[], Some(&choice(json!("none"))))),
+        None
+    );
+    for other in [
+        ProviderProfile::Generic,
+        ProviderProfile::Kimi,
+        ProviderProfile::Minimax,
+    ] {
+        assert_eq!(
+            names(other.prompt_tools(&tools, Some(&choice(json!("none"))))),
+            None,
+            "{other:?}"
+        );
     }
 }
