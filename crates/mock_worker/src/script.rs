@@ -1280,8 +1280,10 @@ impl Store {
     /// The answers for the `n` choices of `worker`'s next request whose prompt has `key`, asks
     /// `ask` beyond it (`None`: a wire that does not say) and reads `prompt_text` (`None`: unread,
     /// no answer filed under a text is looked at), taken under this one lock in the order of the
-    /// module header. `None` and `Err` as for [`take_per_choice`] (an `Err` leaves the queues as
-    /// they were).
+    /// module header: one queued answer per choice, then the one answer filed under a text the
+    /// prompt holds fills every remaining choice, else the keyed answers do (the one under the
+    /// prompt's key, else the recorded ones under the prompt and the ask, in turn). `None` and
+    /// `Err` as for [`take_per_choice`] (an `Err` leaves the queues as they were).
     fn take_n(
         &mut self,
         worker: &str,
@@ -1775,12 +1777,12 @@ pub const CHOICES_LIMIT: usize = 128;
 
 /// [`take`] for every choice of a request that samples `n` times and whose prompt reads
 /// `prompt_text` (the text wire's own; `None` leaves the answers filed under a text alone), under
-/// the store's one lock: one scripted answer per choice, looked for in the order of the module
-/// header. `None` when nothing is scripted for the first choice: the request takes the worker's
-/// other mode, as a request for one choice does, whatever `n`. An `Err` when `n` is above
-/// [`CHOICES_LIMIT`], or when the queues hold some of the choices but not all and nothing fills
-/// the rest, the queues left as they were either way: a test learns what it stated instead of
-/// reading a canned choice.
+/// the store's one lock: one queued answer per choice in the order of the module header, then the
+/// answer filed under a text the prompt holds or keyed by the prompt for the rest. `None` when
+/// nothing is scripted for the first choice: the request takes the worker's other mode, as a
+/// request for one choice does, whatever `n`. An `Err` when `n` is above [`CHOICES_LIMIT`], or
+/// when the queues hold some of the choices but not all and nothing fills the rest, the queues
+/// left as they were either way: a test learns what it stated instead of reading a canned choice.
 pub fn take_per_choice(
     worker: &str,
     prompt_ids: &[u32],
@@ -2760,8 +2762,8 @@ mod tests {
     }
 
     /// A table walks the pool from an entry's first place on, wrapping, the entry first, up to `k`,
-    /// the same at every ask; an absent entry walks from the pool's start; a short pool gives what
-    /// it holds.
+    /// the same at every ask; an absent entry walks from the pool's start; a pool of fewer distinct
+    /// entries than `k` gives what it holds.
     #[test]
     fn a_table_walks_the_pool_from_an_entrys_first_place() {
         let pool = [3, 1, 3, 2, 1, 4];
