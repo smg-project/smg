@@ -84,10 +84,8 @@ fn taken(config: &RouterConfig) {
 /// What a refusal by a prefill cap says makes the pair wait.
 const CAP_SET: &str = "here --prefill-max-inflight-requests-per-worker sets a prefill cap.";
 
-/// A prefill cap beside both switches is refused under the switch's field,
-/// by the cap's flag. The whole validator answers in the same words: the
-/// rule stands ahead of the prefill admission's own refusal of a cap beside
-/// the scheduler.
+/// A prefill cap beside both switches is refused under the switch's field by the cap's flag, in the
+/// whole validator too: the rule stands ahead of the prefill admission's own refusal.
 #[test]
 fn a_prefill_cap_beside_both_switches_is_refused_by_the_caps_flag() {
     let config = RouterConfig {
@@ -107,9 +105,8 @@ fn a_prefill_cap_beside_both_switches_is_refused_by_the_caps_flag() {
 const DECODES_WAIT: &str =
     "here the decode admission holds a dispatch for --pd-admission-wait-secs,";
 
-/// The decode admission holds a pair's dispatch over gRPC and over ZMQ.
-/// Beside both switches each is refused, by the admission's name, with no
-/// cap set.
+/// The decode admission holds a pair's dispatch over gRPC and over ZMQ: beside both switches each
+/// is refused, by the admission's name, with no cap set.
 #[test]
 fn the_decode_admission_of_a_pair_beside_both_switches_is_refused() {
     for connection_mode in [ConnectionMode::Grpc, ConnectionMode::Zmq] {
@@ -121,9 +118,8 @@ fn the_decode_admission_of_a_pair_beside_both_switches_is_refused() {
     }
 }
 
-/// A pair with an encode side is a pair: its dispatch waits on the same
-/// decode admission, and beside both switches it is refused the same way.
-/// With a prefill cap it is refused by the cap's flag.
+/// A pair with an encode side waits on the same decode admission, so beside both switches it is
+/// refused the same way, by the cap's flag with a prefill cap.
 #[test]
 fn a_pair_with_encoders_beside_both_switches_is_refused() {
     let config = both_switches(pair_with_encoders(), ConnectionMode::Grpc);
@@ -137,15 +133,8 @@ fn a_pair_with_encoders_beside_both_switches_is_refused() {
     assert!(reason.contains(CAP_SET), "{reason}");
 }
 
-/// A gateway of many routers plans a pair in every mode, and its decode
-/// admission holds a dispatch over HTTP too. With both switches it is
-/// refused in the regular mode and in the pair mode.
-///
-/// Its pair routers hold a pair in a prefill cap's queue in the regular
-/// mode too. Beside a decode admission that holds, the refusal names that
-/// admission: the prefill admission refuses a cap in that mode by itself.
-/// Where the decode admission holds nobody the cap is the one wait, and the
-/// refusal names the cap.
+/// A gateway of many routers plans a pair in every mode, and its decode admission holds a dispatch
+/// over HTTP too: with both switches it is refused in the regular mode and in the pair mode.
 #[test]
 fn a_gateway_of_many_routers_with_both_switches_is_refused() {
     for mode in [single_workers(), pair()] {
@@ -156,6 +145,9 @@ fn a_gateway_of_many_routers_with_both_switches_is_refused() {
         let reason = refusal(&config);
         assert!(reason.contains(DECODES_WAIT), "{reason}");
     }
+    // In the regular mode its pair routers hold a pair in a prefill cap's queue too. Beside a
+    // decode admission that holds, the refusal names that admission (the prefill admission refuses
+    // a cap in that mode by itself); where it holds nobody the cap is the one wait and is named.
     let capped = RouterConfig {
         enable_igw: true,
         prefill_max_inflight_requests_per_worker: 2,
@@ -175,9 +167,8 @@ fn a_gateway_of_many_routers_with_both_switches_is_refused() {
     }
 }
 
-/// A gateway that follows a controller takes both switches, as it did: the
-/// controller's spec binds there, and the rule reads nothing. The three
-/// flag sets that are refused with no controller all pass it.
+/// A gateway that follows a controller takes both switches: the controller's spec binds there and
+/// the rule reads nothing. The three flag sets refused with no controller all pass it.
 #[test]
 fn a_gateway_under_a_controller_takes_both_switches() {
     let cap = RouterConfig {
@@ -199,8 +190,7 @@ fn a_gateway_under_a_controller_takes_both_switches() {
     }
 }
 
-/// A gateway of single workers takes both switches, as it did: its flags
-/// plan no pair.
+/// A gateway of single workers takes both switches: its flags plan no pair.
 #[test]
 fn single_workers_take_both_switches() {
     for connection_mode in [ConnectionMode::Http, ConnectionMode::Grpc] {
@@ -210,9 +200,8 @@ fn single_workers_take_both_switches() {
     }
 }
 
-/// A pair that cannot wait takes both switches. Over gRPC the decode
-/// admission is disabled. Over HTTP on one router no decode admission runs.
-/// A gateway of many routers disables it too. None sets a prefill cap.
+/// A pair that cannot wait takes both switches: the decode admission is disabled over gRPC and on a
+/// gateway of many routers, and none runs over HTTP on one router. No prefill cap is set.
 #[test]
 fn a_pair_with_no_cap_and_no_decode_admission_takes_both_switches() {
     let disabled = RouterConfig {
@@ -230,10 +219,8 @@ fn a_pair_with_no_cap_and_no_decode_admission_takes_both_switches() {
     }
 }
 
-/// A decode admission with no wait holds nobody: at a full window it
-/// refuses the dispatch at once, and the scheduler is the one hold. A pair
-/// over gRPC and a gateway of many routers take both switches there, as
-/// they did, and the whole validator takes the pair.
+/// A decode admission with no wait holds nobody (a full window refuses at once), so the scheduler
+/// is the one hold and a pair over gRPC and a gateway of many routers take both switches.
 #[test]
 fn a_decode_admission_that_never_waits_takes_both_switches() {
     let pair_over_grpc = RouterConfig {
@@ -256,10 +243,8 @@ fn a_decode_admission_that_never_waits_takes_both_switches() {
     assert!(refusal(&waits).contains(DECODES_WAIT));
 }
 
-/// With Grand Central off the rule reads nothing, and every flag set
-/// answers as it did. A prefill cap beside the scheduler keeps the prefill
-/// admission's own refusal, and the decode admission stands beside the
-/// scheduler.
+/// With Grand Central off the rule reads nothing: a prefill cap beside the scheduler keeps the
+/// prefill admission's own refusal, and the decode admission stands beside the scheduler.
 #[test]
 fn with_grand_central_off_every_flag_set_answers_as_it_did() {
     let cap = RouterConfig {
@@ -321,11 +306,8 @@ fn beside_a_loaded_policy_spec_the_rule_reads_nothing() {
     taken(&by_its_path);
 }
 
-/// A path whose document was never loaded leaves the flags' document in
-/// force: a configuration that no builder made holds the path alone. The
-/// rule reads it as a gateway that supplies no spec, so a start that is
-/// handed such a configuration unvalidated is refused the switch too. The
-/// whole validator names the path's own fault first.
+/// A path with no loaded document (a configuration no builder made) leaves the flags' document in
+/// force: the rule reads it as no spec, so an unvalidated start is refused too.
 #[test]
 fn a_path_whose_document_was_never_loaded_runs_the_flags_document() {
     let path_alone = RouterConfig {
@@ -343,9 +325,8 @@ fn a_path_whose_document_was_never_loaded_runs_the_flags_document() {
     );
 }
 
-/// A gateway whose every router is one provider's is placed for by no
-/// routing policy: Grand Central decides nothing there, and both switches
-/// stand.
+/// A gateway whose every router is one provider's is placed for by no routing policy: Grand Central
+/// decides nothing there, and both switches stand.
 #[test]
 fn a_providers_mode_alone_takes_both_switches() {
     let config = both_switches(

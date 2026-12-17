@@ -7,9 +7,8 @@
 use super::*;
 use crate::config::types::{DiscoveryConfig, KubernetesDiscoveryConfig};
 
-/// A spec of one admission a binding. Each of `admissions` is a name, a
-/// mode and a cap, and the binding that names it matches the model of that
-/// name.
+/// A spec of one admission a binding. Each of `admissions` is a name, a mode and a cap, and the
+/// binding that names it matches the model of that name.
 fn holding(admissions: &[(&str, &str, u16)]) -> PolicySpec {
     let section = |&(name, mode, cap): &(&str, &str, u16)| {
         format!(
@@ -56,11 +55,8 @@ fn hosted(scheduler: bool, in_flight: i32, spec: &PolicySpec) -> Result<(), Spec
     config.hosted_policy(spec, &stages).map(|_| ())
 }
 
-/// An admission under `enforce` is refused while the priority scheduler is
-/// on, at its `mode`: a request waits for its class in one hold alone. The
-/// table's judge says so at the start, and the refusal reads as one
-/// sentence. An admission that only logs holds nothing and passes the
-/// judge, and with the scheduler off so does one under `enforce`.
+/// An admission under `enforce` is refused at its `mode` while the priority scheduler is on, as a
+/// request waits for its class in one hold alone. One that only logs passes.
 #[test]
 fn an_admission_under_enforce_is_refused_beside_the_priority_scheduler() {
     let spec = holding(&[("batch", "enforce", 8)]);
@@ -77,16 +73,8 @@ fn an_admission_under_enforce_is_refused_beside_the_priority_scheduler() {
     assert_eq!(RouterConfig::holds_fit(&spec, None, None), Ok(()));
 }
 
-/// The caps of the admissions under `enforce` stay under the bound on
-/// requests in flight: a held request keeps its place there. The admission
-/// at which their sum reaches the bound is refused at its scheduler's
-/// `size`, in the order of their names. A cap that the spec leaves out
-/// is no word of its file: the refusal's value says `unset`, and the sum
-/// of the queues' sizes. A cap that the spec writes is the value as it is
-/// written. A cap of an admission that only
-/// logs is never counted, and with no bound no cap is refused. An
-/// admission with no scheduler, one of rate limits alone, adds nothing to
-/// the sum.
+/// Caps under `enforce` stay under the bound on requests in flight: the admission where their sum
+/// reaches it is refused at its `size`, in name order. Admissions that only log add none.
 #[test]
 fn the_caps_under_enforce_stay_under_the_bound_on_requests_in_flight() {
     let fits = holding(&[("a", "enforce", 8), ("b", "enforce", 7)]);
@@ -123,17 +111,8 @@ fn the_caps_under_enforce_stay_under_the_bound_on_requests_in_flight() {
     assert_eq!(RouterConfig::holds_fit(&wide, None, None), Ok(()));
 }
 
-/// A gateway under a controller keeps a hold as one under none does: its
-/// table says that it holds requests, and a spec under `enforce` is taken
-/// there. Beside the priority scheduler the table does not say the word,
-/// and the judge refuses `enforce` at its `mode` in the scheduler's words,
-/// with a controller's address and with none. The first of those rows is
-/// a host's own table that says the word itself: it keeps the word, so the
-/// judge alone stands between its spec and a hold. Under a controller a
-/// cap is the whole fleet's, so one that reaches this gateway's bound on
-/// requests in flight is taken: the same spec is refused at its
-/// scheduler's `size` under no controller. An admission that only logs
-/// passes beside the scheduler.
+/// Under a controller's address `enforce` and a cap reaching `max_concurrent_requests` are taken
+/// (caps are the fleet's); beside the priority scheduler `enforce` is refused, address or none.
 #[test]
 fn an_admission_under_enforce_is_taken_under_a_controllers_address() {
     let spec = |mode: &str| -> PolicySpec {
@@ -161,6 +140,8 @@ fn an_admission_under_enforce_is_taken_under_a_controllers_address() {
     let enforce = spec("enforce");
     assert_eq!(under(false, 0, None, &enforce), Ok(()));
     let refusal = refused("batch", "scheduler.mode", "enforce", BESIDE_SCHEDULER);
+    // A host's own table that says `holding_requests` itself keeps it, so the judge alone stands
+    // between its spec and a hold.
     let says = StageRegistry::builtin().holding_requests();
     assert_eq!(under(true, 0, Some(says), &enforce), refusal);
     assert_eq!(under(true, 0, None, &enforce), refusal);
@@ -172,10 +153,8 @@ fn an_admission_under_enforce_is_taken_under_a_controllers_address() {
     assert_eq!(under(true, 0, None, &spec("count-only")), Ok(()));
 }
 
-/// The room a gateway under a controller keeps for the requests that wait
-/// on a ticket: one fewer than its bound on requests in flight, and none
-/// beside the priority scheduler. Nothing is counted against with the
-/// bound off, and with no controller, where the judge holds the caps.
+/// Room under a controller for requests that wait on a ticket: one fewer than the bound on requests
+/// in flight, zero beside the priority scheduler, `None` with the bound off or no controller.
 #[test]
 fn a_gateway_under_a_controller_keeps_room_for_fewer_waits_than_its_bound() {
     let room = |address: bool, scheduler: bool, in_flight: i32| {
@@ -191,12 +170,12 @@ fn a_gateway_under_a_controller_keeps_room_for_fewer_waits_than_its_bound() {
     assert_eq!(room(true, false, 1), Some(0));
     assert_eq!(room(true, true, 256), Some(0));
     assert_eq!(room(true, false, 0), None);
+    // With no controller the judge holds the caps.
     assert_eq!(room(false, false, 256), None);
     assert_eq!(room(false, true, 256), None);
 }
 
 /// Only a gateway whose router settings name a watch promises a count.
-///
 #[test]
 fn a_share_of_auto_is_taken_by_every_gateway() {
     let sharing = |share: &str| -> PolicySpec {
@@ -284,8 +263,7 @@ fn sent_in_flight_validates_in_process_and_is_rejected_under_a_controller() {
         "controller-backed gateway rejects sent.in_flight"
     );
 
-    // Even when a caller passes a custom registry that already enables
-    // `counting_worker_load`, `stage_table` clears it under a controller.
+    // `stage_table` clears a pre-enabled `counting_worker_load` under a controller.
     let pre_enabled = StageRegistry::builtin().counting_worker_load();
     let remote_from_own = remote.stage_table(Some(pre_enabled));
     assert!(

@@ -43,10 +43,8 @@ fn refusal(config: &RouterConfig) -> String {
     }
 }
 
-/// A configuration that holds no address meets none of the address's
-/// refusals: the switch off, a worker URL and a discovery provider all
-/// stand as they did. None of them names a root of the dial, with the
-/// switch off or on: the root's rule reads nothing where none is given.
+/// A configuration with no address and no root of the dial meets none of their refusals: the switch
+/// off, a worker URL and a discovery provider all stand, with the switch off or on.
 #[test]
 fn a_configuration_with_no_address_meets_none_of_its_refusals() {
     for config in [
@@ -76,9 +74,8 @@ fn a_configuration_with_no_address_meets_none_of_its_refusals() {
     .expect("a listed worker stands as before");
 }
 
-/// The gateway decides over the list it follows with its own engine: an
-/// address beside the switch off is refused, and the refusal names the
-/// switch. The validator's whole pass refuses it too.
+/// The gateway decides over the list it follows with its own engine: an address beside the switch
+/// off is refused, and the refusal names the switch. The validator's whole pass refuses it too.
 #[test]
 fn an_address_needs_grand_central_on() {
     let off = RouterConfig {
@@ -91,9 +88,8 @@ fn an_address_needs_grand_central_on() {
     assert!(whole.to_string().contains(&reason), "{whole}");
 }
 
-/// A gateway whose every router is one provider's places by no routing
-/// policy, so the switch moves nothing there and no engine starts: an
-/// address is refused by the mode's name.
+/// A gateway whose every router is one provider's places by no routing policy, so the switch moves
+/// nothing there and no engine starts: an address is refused by the mode's name.
 #[test]
 fn an_address_under_a_providers_mode_is_refused_by_the_modes_name() {
     let provider = RouterConfig {
@@ -106,10 +102,8 @@ fn an_address_under_a_providers_mode_is_refused_by_the_modes_name() {
     assert!(reason.contains("mode = openai"), "{reason}");
 }
 
-/// The root of the dial (`--grand-central-ca-cert-path`) proves a
-/// controller's certificate: one given with no address is refused under its
-/// own field, with the path as it was written, and the refusal names the
-/// address's flag. The validator's whole pass refuses it too.
+/// A root of the dial (`--grand-central-ca-cert-path`) given with no address is refused under its
+/// own field, path as written, naming the address's flag; the whole validator refuses it too.
 #[test]
 fn a_root_needs_a_controllers_address() {
     let alone = RouterConfig {
@@ -134,17 +128,14 @@ fn a_root_needs_a_controllers_address() {
     assert!(whole.to_string().contains(&reason), "{whole}");
 }
 
-/// On a target that is neither Linux nor macOS the validator refuses a
-/// controller's address ahead of what the cases below read. So each of
-/// them stands on those two targets.
+/// On a target that is neither Linux nor macOS the validator refuses a controller's address ahead
+/// of what the cases below read, so each of them stands on those two targets.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod followed_here {
     use super::*;
 
-    /// The address is a host and a port, as a listener's is written: no
-    /// scheme, no path, no user, a port from 1 to 65535, and brackets
-    /// around an IPv6 address. Each end of the port's range is taken, and
-    /// the validator's whole pass takes a configuration under an address.
+    /// The address is a host and a port, as a listener's is written: no scheme, path or user, port
+    /// 1 to 65535 (both ends taken), brackets around IPv6. The whole validator takes it.
     #[test]
     fn an_address_is_a_host_and_a_port() {
         for address in [
@@ -239,9 +230,8 @@ mod followed_here {
         );
     }
 
-    /// The validator reads no file. Under an address it takes a root's path
-    /// as it was written, one that names no file among them: the gateway's
-    /// start reads the file, and refuses one it cannot use.
+    /// The validator reads no file: under an address a root's path is taken as written, even one
+    /// that names no file. The gateway's start reads the file and refuses one it cannot use.
     #[test]
     fn a_root_under_an_address_is_taken_unread() {
         let rooted = RouterConfig {
@@ -336,9 +326,8 @@ fn an_address_is_serialized_where_it_is_set_and_reads_back() {
 /// A change that takes one setting of the configuration off its default.
 type Change = fn(&mut RouterConfig);
 
-/// Each setting the address's warning watches, under the name the warning
-/// gives it, with a change that takes it off its default. The name is the
-/// field's own path, so one line states both.
+/// Each setting the address's warning watches, under the name the warning gives it (the field's own
+/// path), with a change that takes it off its default.
 fn watched() -> [(&'static str, Change); 19] {
     macro_rules! changes {
         ($($($field:ident).+ = $value:expr;)*) => {
@@ -381,9 +370,8 @@ fn named(config: &RouterConfig) -> Vec<&'static str> {
         .collect()
 }
 
-/// With no controller's address the warning says nothing, whatever the
-/// configuration states: here every watched setting at once, with Grand
-/// Central off and with it on.
+/// With no controller's address the warning says nothing, whatever the configuration states: every
+/// watched setting at once, with Grand Central off and with it on.
 #[test]
 fn a_configuration_with_no_address_is_warned_of_no_setting() {
     for grand_central in [false, true] {
@@ -411,10 +399,8 @@ fn an_address_beside_no_watched_setting_is_warned_of_nothing() {
     );
 }
 
-/// Each watched setting, stated alone under an address, is named and no
-/// other is: so each change does move its setting off the default, and
-/// none of the nineteen passes for nothing. All of them stated at once are
-/// all named.
+/// Each watched setting, stated alone under an address, is named and no other, so each change does
+/// move its setting off the default. All of them stated at once are all named.
 #[test]
 fn each_setting_stated_under_an_address_is_named_and_no_other() {
     let mut all = under(ADDRESS);
@@ -427,17 +413,16 @@ fn each_setting_stated_under_an_address_is_named_and_no_other() {
     assert_eq!(named(&all), watched().map(|(name, _)| name));
 }
 
-/// Three settings outside the list are named by no warning, stated alone
-/// or beside a listed one. The wedge bound reaches a followed worker: the
-/// stages of a prefill and decode pair read it at each request.
-/// `upstream_http2` tunes the client that dials a worker. The key guards
-/// the gateway's own routes: a gateway that states it and no listed
-/// setting is warned of nothing.
+/// Three settings outside the list are named by no warning, stated alone or beside a listed one. A
+/// gateway that states the key and no listed setting is warned of nothing.
 #[test]
 fn a_setting_outside_the_list_is_named_by_no_warning() {
     let mut config = under(ADDRESS);
+    // Read at each request by a prefill and decode pair's stages: it reaches a followed worker.
     config.worker_wedge_secs = 30;
+    // Tunes the client that dials a worker.
     config.upstream_http2 = true;
+    // Guards the gateway's own routes only.
     config.api_key = Some("the-gateways-key".to_owned());
     assert_eq!(
         ConfigValidator::grand_central_address_scope_warning(&config),
@@ -452,12 +437,8 @@ fn a_setting_outside_the_list_is_named_by_no_warning() {
     );
 }
 
-/// The breaker's five settings reach a followed worker: the gateway hands
-/// its holder of followed workers the breaker settings a worker it
-/// registers takes, with the off switch inside them. So each of the five,
-/// stated alone under an address, changes those settings and is named by
-/// no warning. All five beside a listed setting leave that one named
-/// alone, in a warning with no word of a breaker.
+/// The breaker's five settings reach a followed worker, off switch included: each alone under an
+/// address is named by no warning, and all five beside a listed setting leave only that one named.
 #[test]
 fn a_breaker_setting_stated_under_an_address_is_named_by_no_warning() {
     let breaker: [Change; 5] = [
@@ -489,13 +470,8 @@ fn a_breaker_setting_stated_under_an_address_is_named_by_no_warning() {
     assert!(!warning.contains("breaker"), "{warning}");
 }
 
-/// The warning names a setting by its path in the configuration, in the
-/// order of its list. It says where the settings do not reach, and never
-/// that one does nothing. Its last sentence says that a followed worker is
-/// dialed with no client certificate and no key of the gateway, each by
-/// its flag, and that the key still guards the gateway's own routes. The
-/// key stands in that sentence alone: it is no listed setting. The warning
-/// prints no value.
+/// The warning names settings by path, in list order, says where they do not reach (not that one
+/// does nothing) and prints no value; the key is in its last sentence alone (no listed setting).
 #[test]
 fn the_warning_says_that_the_settings_reach_no_followed_worker() {
     let mut config = under(ADDRESS);
