@@ -6,8 +6,10 @@ import importlib.util
 import json
 import math
 import os
+import signal
 import stat
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -60,20 +62,40 @@ flags = {"--pair": "false", "--encode": "false"}
 i = 0
 while i < len(args):
     if args[i] == "--no-drop":
-        flags["--no-drop"] = "true"
-        i += 1
-    else:
+        if i + 1 < len(args) and args[i + 1] in ("true", "false"):
+            flags["--no-drop"] = args[i + 1]
+            i += 2
+        else:
+            flags["--no-drop"] = "true"
+            i += 1
+    elif args[i].startswith("--") and i + 1 < len(args):
         flags[args[i]] = args[i + 1]
         i += 2
+    else:
+        print(f"unexpected positional arg: {args[i]}", file=sys.stderr)
+        sys.exit(101)
 path_name, policy = flags["--path"], flags["--policy"]
 decisions = int(flags["--decisions"])
 entry = cfg.get(f"{policy}:{path_name}", cfg.get(path_name, {}))
+if pid_file := os.environ.get("FAKE_BENCH_PID_FILE"):
+    Path(pid_file).write_text(str(os.getpid()))
 if "sleep" in entry:
     time.sleep(entry["sleep"])
 if "exit" in entry:
     print("simulated panic: refused cell", file=sys.stderr)
     sys.exit(entry["exit"])
 route_word = "Grpc" if flags["--route"] == "grpc" else "Http"
+if "alloc_bytes_raw" in entry:
+    ab_total_field = entry.get("alloc_bytes_total_raw", entry["alloc_bytes_raw"])
+    ab_per_field = entry["alloc_bytes_raw"]
+elif "alloc_bytes_total" in entry:
+    ab_total = int(entry["alloc_bytes_total"])
+    ab_total_field = str(ab_total)
+    ab_per_field = f"{ab_total / decisions:.2f}"
+else:
+    ab_per = float(entry.get("alloc_bytes", 0.0))
+    ab_total_field = str(int(round(ab_per * decisions)))
+    ab_per_field = f"{ab_per:.2f}"
 fields = {
     "path": path_name,
     "route": route_word,
@@ -83,9 +105,10 @@ fields = {
     "reports": flags["--reports"],
     "pair": flags["--pair"],
     "encode": flags["--encode"],
-    "alloc_bytes_per_decision": entry.get("alloc_bytes_raw", f"{entry.get('alloc_bytes', 0.0):.2f}"),
+    "alloc_bytes": ab_total_field,
+    "alloc_bytes_per_decision": ab_per_field,
     "decisions": str(entry.get("printed_decisions", decisions)),
-    "ns_per_decision": "123.4",
+    "ns_per_decision": str(entry.get("ns_per_decision", "123.4")),
 }
 fields.update(entry.get("override_fields", {}))
 print(" ".join(f"{k}={v}" for k, v in fields.items()))
@@ -120,7 +143,11 @@ proc = subprocess.run(cmd)
 cfg = json.loads(Path(os.environ["FAKE_TOOL_CFG"]).read_text())
 path_name = cmd[cmd.index("--path") + 1]
 decisions = int(cmd[cmd.index("--decisions") + 1])
-total = int(cfg[path_name].get("base", 1_000_000) + cfg[path_name]["per"] * decisions)
+overrides = cfg[path_name].get("by_decisions", {})
+if str(decisions) in overrides:
+    total = int(overrides[str(decisions)])
+else:
+    total = int(cfg[path_name].get("base", 1_000_000) + cfg[path_name]["per"] * decisions)
 csv = f"{total},,instructions:u,50000,100.00,,\\n"
 if out_file:
     out_file.write_text(csv)
@@ -219,14 +246,15 @@ def test_counter_parsers_and_per_decision_reject_bad_inputs(mod):
 
     assert mod.per_decision("perf", 20_000, 60_000, 100_000_000, 300_000_000) == 5000.0
     assert mod.per_decision("jemalloc", 20_000, 60_000, 58_923, 58_920) == 0.0
-    assert mod.per_decision("alloc-bytes", 20_000, 60_000, 60.83, 46.44) == pytest.approx(
-        39.25, abs=0.01
+    assert mod.per_decision("alloc-bytes", 20_000, 60_000, 1_216_600, 2_786_400) == pytest.approx(
+        39.245
     )
     for bad in (
         ("perf", 50_000, 50_000),
         ("valgrind", 50_000, 40_000),
         ("jemalloc", 60_000, 59_000),
-        ("alloc-bytes", 100.0, 10.0),
+        ("alloc-bytes", 2_000_000.0, 600_000.0),
+        ("alloc-bytes", -100.0, 100.0),
         ("alloc-bytes", math.nan, math.nan),
         ("perf", math.inf, 100.0),
     ):
@@ -872,3 +900,371 @@ def test_cli_self_compare_swapped_paths_cargo_target_dir_and_bad_flags(
         ["--paths", "classic,bogus"],
     ):
         assert mod.main(["--bin", str(bench), "--counters", "jemalloc", *bad_args]) == 2
+
+
+# ---------------------------------------------------------------- review-round regressions
+
+
+def test_per_decision_preserves_unrounded_allocation_slopes_and_raw_alloc_bytes(
+    mod, tmp_path, monkeypatch, capsys
+):
+    # Jemalloc: 400 vs 416 extra requests over 40k decisions must not round to the same 0.010.
+    je_a = mod.per_decision("jemalloc", 20_000, 60_000, 1_000, 1_400)
+    je_b = mod.per_decision("jemalloc", 20_000, 60_000, 1_000, 1_416)
+    assert je_a == pytest.approx(0.01)
+    assert je_b == pytest.approx(0.0104)
+    assert mod.ratio_of(je_a, je_b) == pytest.approx(1.04)
+
+    # CLI alloc-bytes: constant 320 B in both runs prints 0.02 and 0.01 per decision,
+    # but raw alloc_bytes=320 yields 0.0 delta and passes against a zero baseline.
+    bench = _make_fake_bench(tmp_path / "decision_paths")
+    bench_cfg = tmp_path / "bench.json"
+    bench_cfg.write_text(
+        json.dumps(
+            {
+                "least_load:classic": {"alloc_bytes": 135.0},
+                "classic": {"alloc_bytes_total": 0},
+                "engine": {"alloc_bytes_total": 320},
+            }
+        )
+    )
+    monkeypatch.setenv("FAKE_BENCH_CFG", str(bench_cfg))
+    monkeypatch.setenv("FAKE_BENCH_LOG", str(tmp_path / "bench.log"))
+    rc = mod.main(
+        [
+            "--bin",
+            str(bench),
+            "--out",
+            str(tmp_path / "out_const_320"),
+            "--routes",
+            "grpc",
+            "--policies",
+            "round_robin",
+            "--sizes",
+            "8",
+            "--reports",
+            "true",
+            "--kinds",
+            "single",
+            "--repeats",
+            "2",
+            "--counters",
+            "alloc-bytes",
+            "--max-ratio",
+            "1.00",
+        ]
+    )
+    assert rc == 0
+    assert "ratio=1.0000" in capsys.readouterr().out
+
+
+def test_per_decision_symmetric_near_zero_floor(mod):
+    # Noise below the symmetric floor reads 0.0 on both sides instead of flipping ratio to inf.
+    assert mod.per_decision("jemalloc", 20_000, 60_000, 1_000, 1_024) == 0.0
+    assert mod.per_decision("alloc-bytes", 20_000, 60_000, 0, 1_000) == 0.0
+    # Real allocations above the floor stay unrounded.
+    assert mod.per_decision("alloc-bytes", 20_000, 60_000, 4_000, 8_160) == pytest.approx(0.104)
+
+
+def test_zero_instruction_count_rejected_in_run_once_and_per_decision(
+    mod, tmp_path, monkeypatch, capsys
+):
+    with pytest.raises(RuntimeError, match="non-positive"):
+        mod.per_decision("perf", 20_000, 60_000, 0.0, 60_000_000.0)
+    with pytest.raises(RuntimeError, match="non-positive"):
+        mod.per_decision("valgrind", 20_000, 60_000, 0.0, 60_000_000.0)
+
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    _make_fake_perf(tools)
+    bench = _make_fake_bench(tmp_path / "decision_paths")
+    bench_cfg = tmp_path / "bench.json"
+    bench_cfg.write_text(json.dumps({"classic": {}, "engine": {}}))
+    tool_cfg = tmp_path / "tool.json"
+    tool_cfg.write_text(
+        json.dumps(
+            {
+                "classic": {"per": 1000, "by_decisions": {"20000": 0}},
+                "engine": {"per": 1200},
+            }
+        )
+    )
+    monkeypatch.setenv("PATH", f"{tools}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("FAKE_BENCH_CFG", str(bench_cfg))
+    monkeypatch.setenv("FAKE_BENCH_LOG", str(tmp_path / "bench.log"))
+    monkeypatch.setenv("FAKE_TOOL_CFG", str(tool_cfg))
+
+    rc = mod.main(
+        [
+            "--bin",
+            str(bench),
+            "--out",
+            str(tmp_path / "out_zero_short"),
+            "--routes",
+            "grpc",
+            "--policies",
+            "round_robin",
+            "--sizes",
+            "8",
+            "--reports",
+            "true",
+            "--kinds",
+            "single",
+            "--repeats",
+            "1",
+            "--counters",
+            "perf",
+            "--max-ratio",
+            "1.00",
+        ]
+    )
+    assert rc == 2
+    assert "non-positive" in capsys.readouterr().err
+
+
+def test_verdict_infinite_spread_overlapped_reports_suspect(mod):
+    side_a = [0.0, 0.0, 0.001]
+    side_b = [0.0, 0.0, 0.0]
+    row = mod.CellResult(
+        "inf_spread",
+        side_a,
+        side_b,
+        0.0,
+        0.0,
+        mod.ratio_of(0.0, 0.0),
+        mod.spread_of(side_a, side_b),
+        {},
+    )
+    assert math.isinf(row.spread)
+    assert mod.verdict_of(row, 0.9) == "suspect"
+
+
+def test_results_json_labels_reversed_self_and_records_bench_args(mod, tmp_path, monkeypatch):
+    bench = _make_fake_bench(tmp_path / "decision_paths")
+    bench_cfg = tmp_path / "bench.json"
+    bench_cfg.write_text(
+        json.dumps(
+            {
+                "classic": {"je_per_decision": 2, "ns_per_decision": "111.1"},
+                "engine": {"je_per_decision": 4, "ns_per_decision": "222.2"},
+            }
+        )
+    )
+    monkeypatch.setenv("FAKE_BENCH_CFG", str(bench_cfg))
+    monkeypatch.setenv("FAKE_BENCH_LOG", str(tmp_path / "bench.log"))
+
+    out_rev = tmp_path / "out_rev"
+    rc_rev = mod.main(
+        [
+            "--bin",
+            str(bench),
+            "--out",
+            str(out_rev),
+            "--routes",
+            "grpc",
+            "--policies",
+            "round_robin",
+            "--sizes",
+            "8",
+            "--reports",
+            "true",
+            "--kinds",
+            "single",
+            "--paths",
+            "engine,classic",
+            "--repeats",
+            "1",
+            "--counters",
+            "jemalloc",
+            "--max-ratio",
+            "1.00",
+            "--bench-arg=--grow",
+            "--bench-arg=64",
+        ]
+    )
+    assert rc_rev == 0
+    rec_rev = json.loads((out_rev / "results.json").read_text())
+    assert rec_rev["bench_args"] == ["--grow", "64"]
+    assert rec_rev["max_ratio"] == 1.0
+    row_rev = rec_rev["rows"][0]
+    assert row_rev["engine"] == 4.0
+    assert row_rev["classic"] == 2.0
+    assert row_rev["context"] == {"engine_ns": [222.2], "classic_ns": [111.1]}
+
+    out_self = tmp_path / "out_self"
+    rc_self = mod.main(
+        [
+            "--bin",
+            str(bench),
+            "--out",
+            str(out_self),
+            "--routes",
+            "grpc",
+            "--policies",
+            "round_robin",
+            "--sizes",
+            "8",
+            "--reports",
+            "true",
+            "--kinds",
+            "single",
+            "--paths",
+            "classic,classic",
+            "--repeats",
+            "1",
+            "--counters",
+            "jemalloc",
+        ]
+    )
+    assert rc_self == 0
+    row_self = json.loads((out_self / "results.json").read_text())["rows"][0]
+    assert row_self["classic_a"] == 2.0
+    assert row_self["classic_b"] == 2.0
+    assert "engine" not in row_self
+    assert row_self["context"] == {"classic_a_ns": [111.1], "classic_b_ns": [111.1]}
+
+
+def test_bench_arg_cannot_override_no_drop_with_positional_false(
+    mod, tmp_path, monkeypatch, capsys
+):
+    cell = mod.CellSpec("grpc", "round_robin", 8, True, "single")
+    args = cell.bench_args("classic", 20_000, no_drop=True, extra=["false"])
+    idx = args.index("--no-drop")
+    assert args[idx : idx + 2] == ["--no-drop", "true"]
+
+    bench = _make_fake_bench(tmp_path / "decision_paths")
+    bench_cfg = tmp_path / "bench.json"
+    bench_cfg.write_text(json.dumps({"classic": {}, "engine": {}}))
+    monkeypatch.setenv("FAKE_BENCH_CFG", str(bench_cfg))
+    monkeypatch.setenv("FAKE_BENCH_LOG", str(tmp_path / "bench.log"))
+
+    rc = mod.main(
+        [
+            "--bin",
+            str(bench),
+            "--out",
+            str(tmp_path / "out_pos_false"),
+            "--routes",
+            "grpc",
+            "--policies",
+            "round_robin",
+            "--sizes",
+            "8",
+            "--reports",
+            "true",
+            "--kinds",
+            "single",
+            "--repeats",
+            "1",
+            "--counters",
+            "jemalloc",
+            "--bench-arg=false",
+        ]
+    )
+    assert rc == 2
+    assert "flag" in capsys.readouterr().err
+
+
+def test_valgrind_counter_prefix_preserves_whitespace_path(mod, tmp_path, monkeypatch):
+    log = Path("/tmp/bench results/x.valgrind.log")
+    prefix = mod._counter_prefix("valgrind", log)
+    assert f"--log-file={log}" in prefix
+
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    _make_fake_valgrind(tools)
+    bench = _make_fake_bench(tmp_path / "decision_paths")
+    bench_cfg = tmp_path / "bench.json"
+    bench_cfg.write_text(json.dumps({"classic": {}, "engine": {}}))
+    tool_cfg = tmp_path / "tool.json"
+    tool_cfg.write_text(json.dumps({"classic": {"per": 2500}, "engine": {"per": 2400}}))
+    monkeypatch.setenv("PATH", str(tools))
+    monkeypatch.setenv("FAKE_BENCH_CFG", str(bench_cfg))
+    monkeypatch.setenv("FAKE_BENCH_LOG", str(tmp_path / "bench.log"))
+    monkeypatch.setenv("FAKE_TOOL_CFG", str(tool_cfg))
+
+    rc = mod.main(
+        [
+            "--bin",
+            str(bench),
+            "--out",
+            str(tmp_path / "bench results"),
+            "--routes",
+            "grpc",
+            "--policies",
+            "round_robin",
+            "--sizes",
+            "8",
+            "--reports",
+            "true",
+            "--kinds",
+            "single",
+            "--repeats",
+            "1",
+            "--counters",
+            "valgrind",
+        ]
+    )
+    assert rc == 0
+
+
+def test_perf_timeout_kills_grandchild_process_group(mod, tmp_path, monkeypatch):
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    _make_fake_perf(tools)
+    bench = _make_fake_bench(tmp_path / "decision_paths")
+    bench_cfg = tmp_path / "bench.json"
+    bench_cfg.write_text(json.dumps({"classic": {"sleep": 5.0}, "engine": {}}))
+    pid_file = tmp_path / "grandchild.pid"
+    tool_cfg = tmp_path / "tool.json"
+    tool_cfg.write_text(json.dumps({"classic": {"per": 1000}, "engine": {"per": 1000}}))
+
+    monkeypatch.setenv("PATH", f"{tools}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("FAKE_BENCH_CFG", str(bench_cfg))
+    monkeypatch.setenv("FAKE_BENCH_LOG", str(tmp_path / "bench.log"))
+    monkeypatch.setenv("FAKE_BENCH_PID_FILE", str(pid_file))
+    monkeypatch.setenv("FAKE_TOOL_CFG", str(tool_cfg))
+
+    rc = mod.main(
+        [
+            "--bin",
+            str(bench),
+            "--out",
+            str(tmp_path / "out_perf_to"),
+            "--routes",
+            "grpc",
+            "--policies",
+            "round_robin",
+            "--sizes",
+            "8",
+            "--reports",
+            "true",
+            "--kinds",
+            "single",
+            "--repeats",
+            "1",
+            "--counters",
+            "perf",
+            "--timeout",
+            "0.25",
+        ]
+    )
+    assert rc == 2
+    assert pid_file.exists()
+    grandchild = int(pid_file.read_text().strip())
+    alive = True
+    try:
+        for _ in range(10):
+            try:
+                os.kill(grandchild, 0)
+            except ProcessLookupError:
+                alive = False
+                break
+            time.sleep(0.02)
+        assert not alive, f"grandchild pid {grandchild} survived perf timeout"
+    finally:
+        if alive:
+            try:
+                os.kill(grandchild, signal.SIGKILL)
+            except ProcessLookupError:
+                pass

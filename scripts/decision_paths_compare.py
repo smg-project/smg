@@ -17,10 +17,11 @@ import math
 import os
 import re
 import shutil
+import signal
 import statistics
 import subprocess
 import sys
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -70,7 +71,7 @@ class CellSpec:
         ).split()
         if self.kind in ("pair", "encode"):
             args.extend((f"--{self.kind}", "true"))
-        return [*args, *(["--no-drop"] if no_drop else []), *extra]
+        return [*args, *(["--no-drop", "true"] if no_drop else []), *extra]
 
 
 @dataclass(frozen=True)
@@ -87,8 +88,8 @@ class CellResult:
     cell_id: str
     side_a: list[float]
     side_b: list[float]
-    classic: float
-    engine: float
+    median_a: float
+    median_b: float
     ratio: float
     spread: float
     context: dict[str, list[float]]
@@ -157,20 +158,26 @@ def per_decision(counter: str, short_n: int, long_n: int, short_v: float, long_v
         raise ValueError(f"long count ({long_n}) must exceed short count ({short_n})")
     if not (math.isfinite(short_v) and math.isfinite(long_v)):
         raise RuntimeError(f"non-finite {counter} reading ({short_v}, {long_v})")
-    if counter == "alloc-bytes":
-        delta = (long_v * long_n - short_v * short_n) / more
-        if not math.isfinite(delta) or delta <= -ALLOC_BYTES_ZERO_EPS:
-            raise RuntimeError(f"invalid alloc-bytes delta ({delta:.2f} B/decision)")
-        return 0.0 if delta < 0.0 else round(delta, 2)
     delta = (long_v - short_v) / more
     if counter in ("perf", "valgrind"):
+        if short_v <= 0.0 or long_v <= 0.0:
+            raise RuntimeError(f"non-positive {counter} instruction total ({short_v}, {long_v})")
         if not math.isfinite(delta) or delta <= 0.0:
             raise RuntimeError(f"non-positive instruction delta ({delta:.2f}/decision)")
         return delta
+    if counter == "alloc-bytes":
+        if (
+            short_v < 0.0
+            or long_v < 0.0
+            or not math.isfinite(delta)
+            or delta <= -ALLOC_BYTES_ZERO_EPS
+        ):
+            raise RuntimeError(f"invalid alloc-bytes delta ({delta:.2f} B/decision)")
+        return 0.0 if delta < ALLOC_BYTES_ZERO_EPS else delta
     if counter == "jemalloc":
-        if not math.isfinite(delta) or delta <= -JEMALLOC_ZERO_EPS:
+        if short_v < 0.0 or long_v < 0.0 or not math.isfinite(delta) or delta <= -JEMALLOC_ZERO_EPS:
             raise RuntimeError(f"negative jemalloc delta ({delta:.4f} calls/decision)")
-        return 0.0 if (rounded := round(max(0.0, delta), 3)) == 0.0 else rounded
+        return 0.0 if delta < JEMALLOC_ZERO_EPS else delta
     raise ValueError(f"unknown counter {counter!r}")
 
 
@@ -183,7 +190,13 @@ def _counter_prefix(counter: str, count_file: Path | None) -> list[str]:
         ]
     if counter == "valgrind":
         log = f"--log-file={count_file}" if count_file else "--log-fd=2"
-        return f"valgrind --tool=cachegrind --cache-sim=no {log} --cachegrind-out-file=/dev/null".split()
+        return [
+            "valgrind",
+            "--tool=cachegrind",
+            "--cache-sim=no",
+            log,
+            "--cachegrind-out-file=/dev/null",
+        ]
     return []
 
 
@@ -245,21 +258,33 @@ def run_once(
     env = dict(os.environ, DEBUGINFOD_URLS="")
     if cfg.counter == "jemalloc":
         env["_RJEM_MALLOC_CONF"] = JEMALLOC_CONF
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=cfg.timeout)
-    except subprocess.TimeoutExpired:
-        raise RuntimeError(
-            f"{cell.cell_id} ({path}, n={decisions}) timed out ({cfg.timeout:g} s)"
-        ) from None
+    with subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+        start_new_session=True,
+    ) as proc:
+        try:
+            stdout, stderr = proc.communicate(timeout=cfg.timeout)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            proc.communicate()
+            raise RuntimeError(
+                f"{cell.cell_id} ({path}, n={decisions}) timed out ({cfg.timeout:g} s)"
+            ) from None
+        returncode = proc.returncode
     out_p, err_p = log_stem.with_suffix(".stdout"), log_stem.with_suffix(".stderr")
-    out_p.write_text(proc.stdout)
-    err_p.write_text(proc.stderr)
-    if proc.returncode != 0:
-        tail = " | ".join(proc.stderr.splitlines()[-4:])
+    out_p.write_text(stdout)
+    err_p.write_text(stderr)
+    if returncode != 0:
+        tail = " | ".join(stderr.splitlines()[-4:])
         raise RuntimeError(
-            f"{cell.cell_id} ({path}, n={decisions}) exit {proc.returncode}: {tail} ({err_p})"
+            f"{cell.cell_id} ({path}, n={decisions}) exit {returncode}: {tail} ({err_p})"
         )
-    lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    lines = [line.strip() for line in stdout.splitlines() if line.strip()]
     words = dict(tok.split("=", 1) for tok in lines[-1].split() if "=" in tok) if lines else {}
     wants = (
         f"path={path} route={cell.route} policy={cell.policy} workers={cell.workers} callers=1 "
@@ -276,23 +301,21 @@ def run_once(
     if cfg.counter in ("perf", "valgrind"):
         assert count_file is not None
         parser = parse_perf_instructions if cfg.counter == "perf" else parse_valgrind_instructions
-        if (value := parser(count_file.read_text())) is None:
-            raise RuntimeError(f"{cfg.counter} wrote no instruction count ({count_file})")
+        value = parser(count_file.read_text())
+        if value is None or not math.isfinite(value) or value <= 0.0:
+            raise RuntimeError(
+                f"{cfg.counter} wrote non-positive instruction count {value!r} ({count_file})"
+            )
         return value, words
     if cfg.counter == "jemalloc":
-        if (requests := parse_jemalloc_requests(proc.stderr)) is None:
+        if (requests := parse_jemalloc_requests(stderr)) is None:
             raise RuntimeError(f"jemalloc statistics unreadable ({err_p})")
         return float(requests), words
     if cfg.counter == "alloc-bytes":
-        raw, value = words.get("alloc_bytes_per_decision"), math.nan
-        if raw is not None:
-            with contextlib.suppress(ValueError):
-                value = float(raw)
-        if not math.isfinite(value) or value < 0.0:
-            raise RuntimeError(
-                f"alloc_bytes_per_decision={raw!r} invalid; need jemalloc-stats ({out_p})"
-            )
-        return value, words
+        raw = words.get("alloc_bytes")
+        if raw is None or not (raw.isascii() and raw.isdigit()):
+            raise RuntimeError(f"alloc_bytes={raw!r} invalid; need jemalloc-stats ({out_p})")
+        return float(int(raw)), words
     raise ValueError(f"unknown counter {cfg.counter!r}")
 
 
@@ -307,19 +330,27 @@ def spread_of(side_a: list[float], side_b: list[float]) -> float:
     return math.inf if raw is None else raw
 
 
+def side_labels(paths: tuple[str, str]) -> tuple[str, str]:
+    return (f"{paths[0]}_a", f"{paths[1]}_b") if paths[0] == paths[1] else paths
+
+
 def verdict_of(row: CellResult, max_ratio: float | None) -> str:
     if not row.side_a or not row.side_b:
         raise ValueError(f"{row.cell_id}: missing side readings")
     if max_ratio is None:
         return ""
-    if not all(math.isfinite(v) for v in (*row.side_a, *row.side_b, row.classic, row.engine)):
+    if (
+        not all(math.isfinite(v) for v in (*row.side_a, *row.side_b, row.median_a, row.median_b))
+        or math.isnan(row.ratio)
+        or math.isnan(row.spread)
+    ):
         raise ValueError(f"{row.cell_id}: non-finite reading")
     if math.isinf(row.ratio):
         return "fail"
     if row.ratio <= max_ratio:
         return "pass"
     separated = min(row.side_b) > max_ratio * max(row.side_a)
-    beyond = math.isinf(row.spread) or (row.ratio - max_ratio) / max_ratio > row.spread
+    beyond = (row.ratio - max_ratio) / max_ratio > row.spread
     return "fail" if (separated or beyond) else "suspect"
 
 
@@ -335,13 +366,13 @@ def format_row(
     verdict: str = "",
 ) -> str:
     prec = 3 if counter == "jemalloc" else 2
-    left, right = (f"{paths[0]}_a", f"{paths[1]}_b") if paths[0] == paths[1] else paths
+    left, right = side_labels(paths)
     r = "inf" if math.isinf(row.ratio) else f"{row.ratio:.4f}"
     s = "inf" if math.isinf(row.spread) else f"{row.spread:.4f}"
     tail = f" verdict={verdict}" if verdict else ""
     return (
         f"RESULT metric={metric} cell={row.cell_id} "
-        f"{left}={row.classic:.{prec}f} {right}={row.engine:.{prec}f} ratio={r} spread={s}{tail}"
+        f"{left}={row.median_a:.{prec}f} {right}={row.median_b:.{prec}f} ratio={r} spread={s}{tail}"
     )
 
 
@@ -404,6 +435,8 @@ def main(argv: list[str]) -> int:
             raise ValueError("--max-ratio must be finite and above zero")
         if args.repeats < 1 or args.timeout <= 0 or not math.isfinite(args.timeout):
             raise ValueError("--repeats must be >= 1 and --timeout finite and > 0")
+        if args.bench_arg and not args.bench_arg[0].startswith("-"):
+            raise ValueError(f"--bench-arg must start with a flag, got {args.bench_arg[0]!r}")
         for arg in args.bench_arg:
             if (flag := arg.split("=", 1)[0]) in OWNED_FLAGS:
                 raise ValueError(f"--bench-arg cannot override matrix-owned flag {flag!r}")
@@ -443,6 +476,7 @@ def main(argv: list[str]) -> int:
             if not math.isfinite(val) or val <= 0.0:
                 raise RuntimeError(f"alloc-bytes probe read {val}; rebuild with jemalloc-stats")
         results_path = out / "results.json"
+        left_label, right_label = side_labels(paths)
         record: dict = {
             "binary": str(binary),
             "counter": counter,
@@ -452,6 +486,8 @@ def main(argv: list[str]) -> int:
             "counts": [short_n, long_n],
             "repeats": args.repeats,
             "no_drop": cfg.no_drop,
+            "max_ratio": args.max_ratio,
+            "bench_args": list(cfg.extra),
             "rows": [],
         }
         rows: list[CellResult] = []
@@ -467,13 +503,19 @@ def main(argv: list[str]) -> int:
                 if "ns_per_decision" in w:
                     ns_ctx[idx].append(float(w["ns_per_decision"]))
             cm, em = statistics.median(sides[0]), statistics.median(sides[1])
-            ctx = {"classic_ns": ns_ctx[0], "engine_ns": ns_ctx[1]}
+            ctx = {f"{left_label}_ns": ns_ctx[0], f"{right_label}_ns": ns_ctx[1]}
             r, s = ratio_of(cm, em), spread_of(sides[0], sides[1])
             row = CellResult(cell.cell_id, sides[0], sides[1], cm, em, r, s, ctx)
             rows.append(row)
             entry = {
-                k: ("inf" if isinstance(v, float) and math.isinf(v) else v)
-                for k, v in asdict(row).items()
+                "cell_id": row.cell_id,
+                "side_a": row.side_a,
+                "side_b": row.side_b,
+                left_label: row.median_a,
+                right_label: row.median_b,
+                "ratio": "inf" if math.isinf(row.ratio) else row.ratio,
+                "spread": "inf" if math.isinf(row.spread) else row.spread,
+                "context": row.context,
             }
             if verdict := verdict_of(row, args.max_ratio):
                 entry["verdict"] = verdict

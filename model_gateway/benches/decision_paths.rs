@@ -1324,12 +1324,15 @@ fn main() {
     );
     let per_second = total as f64 / wall.as_secs_f64();
     let nanos = busy.as_nanos() as f64 / total as f64;
-    let allocated_each = allocated.into_inner() as f64 / total as f64;
-    let allocated_field = if allocated_tracked.into_inner() && allocated_each.is_finite() {
-        format!("{allocated_each:.2}")
-    } else {
-        "unavailable".to_owned()
-    };
+    let allocated_total = allocated.into_inner();
+    let allocated_tracked = allocated_tracked.into_inner();
+    let allocated_each = allocated_total as f64 / total as f64;
+    let (allocated_bytes_field, allocated_field) =
+        if allocated_tracked && allocated_each.is_finite() {
+            (allocated_total.to_string(), format!("{allocated_each:.2}"))
+        } else {
+            ("unavailable".to_owned(), "unavailable".to_owned())
+        };
     let (turns, returned) = (turns.into_inner(), returned.into_inner());
     let return_rate = if turns == 0 {
         0.0
@@ -1363,7 +1366,7 @@ fn main() {
         println!("override=true");
     }
     println!(
-        "path={} route={:?} policy={} workers={} callers={} reports={} not_ready={} ready={} overloaded={} models={} pair={} encode_side={} encode={} end={} keys={} prompts={} grow={} turns={} returned={} return_rate={:.4} publish_ms={} publications={} alloc_bytes_per_decision={} decisions={} wall_s={:.3} decisions_per_s={:.0} ns_per_decision={:.1}",
+        "path={} route={:?} policy={} workers={} callers={} reports={} not_ready={} ready={} overloaded={} models={} pair={} encode_side={} encode={} end={} keys={} prompts={} grow={} turns={} returned={} return_rate={:.4} publish_ms={} publications={} alloc_bytes={} alloc_bytes_per_decision={} decisions={} wall_s={:.3} decisions_per_s={:.0} ns_per_decision={:.1}",
         cell.path,
         cell.route,
         cell.policy,
@@ -1377,8 +1380,7 @@ fn main() {
         cell.pair,
         cell.encode_side,
         cell.encode,
-        cell
-            .end
+        cell.end
             .map_or_else(|| "dropped".to_owned(), |end| format!("{end:?}").to_lowercase()),
         cell.keys,
         cell.prompts,
@@ -1388,6 +1390,7 @@ fn main() {
         return_rate,
         cell.publish_ms,
         publications.into_inner(),
+        allocated_bytes_field,
         allocated_field,
         total,
         wall.as_secs_f64(),
