@@ -3676,3 +3676,74 @@ fn no_removal_step_retries_without_end() {
         );
     }
 }
+
+/// Three attempts of the 300-second tokenizer registration step.
+#[test]
+fn a_tokenizer_job_waits_for_the_bound_of_every_step() {
+    assert_eq!(tokenizer_registration_wait(), Duration::from_secs(3 * 300));
+}
+
+/// A tokenizer registration workflow taking 700s (e.g. serialized behind another load)
+/// must not fail early at 600s or prematurely record `tokenizer_load_failed`.
+#[tokio::test(start_paused = true)]
+async fn a_tokenizer_job_waits_for_a_run_that_ends_past_six_hundred_seconds() {
+    use openai_protocol::{model_card::ModelCard, worker::WorkerType};
+    use smg_worker::{
+        identity::basic::ConnectionMode, test_support::no_health_check, worker::WorkerStatus,
+    };
+    use wfaas::{FunctionStep, StepDefinition, StepResult, WorkflowContext};
+
+    use crate::{
+        routers::grpc::backend_client::BasicWorkerBuilder, workflow::TokenizerWorkflowData,
+    };
+
+    let context = create_test_app_context();
+    let worker = BasicWorkerBuilder::new("grpc://127.0.0.1:31050")
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .model(ModelCard::new("m"))
+        .health_config(no_health_check())
+        .status(WorkerStatus::Ready)
+        .build();
+    context.worker_registry.register(Arc::new(worker)).unwrap();
+
+    let engines = WorkflowEngines::new(&context.router_config);
+    let load = FunctionStep::new(|_: &mut WorkflowContext<TokenizerWorkflowData>| {
+        Box::pin(async {
+            tokio::time::sleep(Duration::from_secs(700)).await;
+            Ok(StepResult::Success)
+        })
+    });
+    engines
+        .tokenizer
+        .register_workflow(
+            WorkflowDefinition::new("tokenizer_registration", "Slow serialized load").add_step(
+                StepDefinition::new("load_tokenizer", "Load Tokenizer", Arc::new(load))
+                    .with_timeout(Duration::from_secs(900)),
+            ),
+        )
+        .unwrap();
+    context.workflow_engines.set(engines).unwrap();
+
+    let job = Job::AddTokenizer {
+        config: Box::new(TokenizerConfigRequest {
+            id: "tok-slow".to_string(),
+            name: "m".to_string(),
+            source: "m".to_string(),
+            chat_template_path: None,
+            cache_config: None,
+            fail_on_duplicate: false,
+            for_worker: true,
+        }),
+    };
+    context.tokenizer_load_failures.load_started("m");
+
+    let started = tokio::time::Instant::now();
+    let end = execute_job(&job, &context, &DashSet::new(), None).await;
+    assert_eq!(
+        end,
+        Ok("tok-slow completed successfully via workflow".to_string())
+    );
+    assert!(started.elapsed() >= Duration::from_secs(700));
+    assert_eq!(context.tokenizer_load_failures.get("m"), None);
+}
