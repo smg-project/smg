@@ -1025,8 +1025,9 @@ mod tests {
         );
     }
 
-    /// A TokenSpeed server info keeps the scheduler entries the gateway reads as labels (shared
-    /// memory namespace, cache trace epochs) and the constrained decoding policy, no other.
+    /// The info file keeps the TokenSpeed scheduler entries the gateway reads as labels (shared
+    /// memory namespace, cache trace epochs) and the constrained decoding policy, and no
+    /// scheduler entry nobody reads: the labels read as the engine's.
     #[tokio::test]
     async fn a_scheduler_entry_the_gateway_reads_stays_in_the_info_file() {
         use prost_types::value::Kind;
