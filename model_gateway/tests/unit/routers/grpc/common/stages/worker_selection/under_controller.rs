@@ -554,7 +554,10 @@ async fn select(
     headers: Option<&HeaderMap>,
 ) -> Result<Selected, StatusCode> {
     let selected = select_held(stage, items, demand, headers).await;
-    selected.map(|(selected, _let_go)| selected)
+    selected.map(|(selected, (_, mut ahead))| {
+        ahead.take_count().count();
+        selected
+    })
 }
 
 /// What a selection holds once it is admitted: the request's workers, and
@@ -3157,7 +3160,12 @@ async fn turned(
     let (executed, by_controller) = turn_counted(stage, &mut ctx).await;
     match executed {
         Ok(()) => {
-            assert!(ctx.state.workers.is_some(), "the stage placed it");
+            let workers = ctx.state.workers.as_ref().expect("the stage placed it");
+            if let Some(mut guard) = ctx.state.pd_prefill_guard.take() {
+                guard.take_count().count();
+            } else {
+                workers.take_count().count();
+            }
             Ok(by_controller)
         }
         Err(refusal) => {
