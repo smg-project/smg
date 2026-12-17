@@ -240,7 +240,7 @@ impl ShardedChainIndex {
         let first = hash_of(first);
         let mut walked = 0;
         for (shard, index) in self.shards.iter().enumerate() {
-            // No run at the shard's root starts with the first block: one probe skips the shard.
+            // If no root run starts with the first block, the shard holds none of the request.
             let Some(entry) = index.head_entry(first) else {
                 continue;
             };

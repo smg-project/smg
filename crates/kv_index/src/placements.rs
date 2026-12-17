@@ -146,14 +146,16 @@ impl ModelPlacements {
             .map(|entry| Arc::clone(entry.value()))
     }
 
-    /// `model_id`'s map, made if the model has none. Only the owner calls this;
-    /// a write makes a missing map ([`Self::record`]), and a read makes none.
+    /// `model_id`'s map, made if the model has none, for its owner to lend.
+    /// Only the owner calls this; a write makes a missing map
+    /// ([`Self::record`]), and a read makes none.
     pub fn get_or_new(&self, model_id: &str) -> Arc<PlacementMap> {
         self.get(model_id).unwrap_or_else(|| {
             Arc::clone(self.maps.entry(model_id.to_string()).or_default().value())
         })
     }
 
+    /// Whether no model has a map.
     pub fn is_empty(&self) -> bool {
         self.maps.is_empty()
     }
