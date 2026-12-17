@@ -7,7 +7,10 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{
-    de::{DeserializeSeed, Error, IgnoredAny, MapAccess, SeqAccess, Visitor},
+    de::{
+        value::MapAccessDeserializer, DeserializeSeed, Error, IgnoredAny, MapAccess, SeqAccess,
+        Visitor,
+    },
     ser::SerializeMap,
     Deserialize, Deserializer, Serialize, Serializer,
 };
@@ -169,10 +172,10 @@ impl CacheHits {
 /// (`PrefixCacheStats`, a dataclass, so a map), as far as the count by source
 /// reads it: the hits of the step's admissions and, on the connector's record
 /// from 0.32 on, those hits by tier. The rest of the map is skipped. The two
-/// fields read whatever shape they arrive in ([`Field`]): they are metrics,
-/// so a newer engine that changes them costs these counts, never the step's
-/// outputs, which a decode error would fail with them. The record itself must
-/// stay a map, as the load beside it must.
+/// fields, and the record itself, read whatever shape they arrive in
+/// ([`Field`]): they are metrics, so a newer engine that changes them costs
+/// these counts, never the step's outputs and load, which a decode error
+/// would fail with them. A record that is no map counts as none.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct WireCacheStats {
     #[serde(default, deserialize_with = "Field::count")]
@@ -199,7 +202,7 @@ impl WireCacheStats {
 /// tokens. The decoded scheduler stats, which every engine message carries
 /// and moves, keep the count alone.
 pub(crate) fn local_hits<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
-    Ok(Option::<WireCacheStats>::deserialize(deserializer)?.map_or(0, |record| record.hits))
+    Ok(Field::record(deserializer)?.map_or(0, |record| record.hits))
 }
 
 /// `connector_prefix_cache_stats` as its hits by tier, boxed, and none when
@@ -207,7 +210,7 @@ pub(crate) fn local_hits<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u
 pub(crate) fn connector_hits<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Box<CacheHits>>, D::Error> {
-    Ok(Option::<WireCacheStats>::deserialize(deserializer)?
+    Ok(Field::record(deserializer)?
         .map(WireCacheStats::by_source)
         .filter(|hits| !hits.is_empty())
         .map(Box::new))
@@ -225,11 +228,12 @@ impl Serialize for CacheHits {
     }
 }
 
-/// A value of a cache record, whatever its shape, read for its place
-/// ([`Place`]): a count, a tier's name (a key of the split), the split
-/// (`hits_by_source`, a map from tier names to counts, read straight into the
-/// counts: no key is kept), or anything else, skipped whole.
+/// A cache record or one of its values, whatever its shape, read for its
+/// place ([`Place`]): the record (a map), a count, a tier's name (a key of the
+/// split), the split (`hits_by_source`, a map from tier names to counts, read
+/// straight into the counts: no key is kept), or anything else, skipped whole.
 enum Field {
+    Record(WireCacheStats),
     Count(u64),
     Tier(CacheHitSource),
     Split(CacheHits),
@@ -237,6 +241,16 @@ enum Field {
 }
 
 impl Field {
+    /// One of the two cache records: a map, or none.
+    fn record<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<WireCacheStats>, D::Error> {
+        Ok(match Place::Record.deserialize(deserializer)? {
+            Self::Record(record) => Some(record),
+            _ => None,
+        })
+    }
+
     /// `hits`: a count, or nothing.
     fn count<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
         Ok(match Place::Value.deserialize(deserializer)? {
@@ -256,10 +270,12 @@ impl Field {
 }
 
 /// Where a [`Field`] stands, which decides what its shape may mean: only a
-/// key of the split names a tier, and only `hits_by_source` is read as a
-/// split. A string or a map anywhere else is skipped.
+/// key of the split names a tier, and only a record or `hits_by_source` is
+/// read as a map. A string or a map anywhere else is skipped.
 #[derive(Clone, Copy, PartialEq)]
 enum Place {
+    /// `prefix_cache_stats` or `connector_prefix_cache_stats`.
+    Record,
     /// `hits_by_source`.
     Split,
     /// A key of the split.
@@ -299,11 +315,17 @@ impl<'de> Visitor<'de> for Place {
         })
     }
 
-    /// The split: each tier's tokens under its name. A key that is no name
-    /// counts as an unknown tier's, and a value that is no count is skipped.
+    /// A record, or the split: each tier's tokens under its name. A key that
+    /// is no name counts as an unknown tier's, and a value that is no count is
+    /// skipped.
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Field, A::Error> {
-        if self != Self::Split {
-            return IgnoredAny.visit_map(map).map(|_| Field::Other);
+        match self {
+            Self::Record => {
+                return WireCacheStats::deserialize(MapAccessDeserializer::new(map))
+                    .map(Field::Record)
+            }
+            Self::Split => {}
+            Self::Key | Self::Value => return IgnoredAny.visit_map(map).map(|_| Field::Other),
         }
         let mut hits = CacheHits::default();
         while let Some((tier, tokens)) = map.next_entry_seed(Self::Key, Self::Value)? {
@@ -351,7 +373,10 @@ mod tests {
     use crate::{
         codec::{encode_msgpack, hex},
         protocol::vllm::{
-            output::{decode_engine_core_outputs, EngineCoreOutputs, RequestBatchOutputs},
+            output::{
+                decode_engine_core_outputs, EngineCoreOutput, EngineCoreOutputs,
+                RequestBatchOutputs,
+            },
             stats::SchedulerStats,
         },
     };
@@ -525,6 +550,82 @@ mod tests {
             batch.scheduler_stats.map(|stats| stats.num_running_reqs),
             Some(3)
         );
+    }
+
+    /// A cache record of a shape this client does not expect costs only its
+    /// own counts, never the step: with either record sent as any shape but a
+    /// map, the batch's generated tokens and load decode as sent, and the
+    /// other record still counts.
+    #[test]
+    fn a_record_of_an_unexpected_shape_still_decodes_its_step() {
+        use rmpv::Value;
+
+        let sent = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+            outputs: vec![EngineCoreOutput {
+                request_id: "r".to_string().into(),
+                new_token_ids: vec![7],
+                ..Default::default()
+            }],
+            scheduler_stats: Some(SchedulerStats {
+                num_running_reqs: 1,
+                ..Default::default()
+            }),
+            cache_hits: Some(Box::new(counts([64, 32, 0, 0, 0]))),
+            ..Default::default()
+        });
+        let bytes = encode_msgpack(&sent).unwrap();
+        let message = rmpv::decode::read_value(&mut bytes.as_slice()).unwrap();
+        for (record, left) in [
+            ("prefix_cache_stats", counts([0, 32, 0, 0, 0])),
+            ("connector_prefix_cache_stats", counts([64, 0, 0, 0, 0])),
+        ] {
+            for shape in [
+                Value::Nil,
+                Value::from(false),
+                Value::from(1u64),
+                Value::from(-1i64),
+                Value::from(1.5f64),
+                Value::from("hits"),
+                Value::Binary(vec![1]),
+                Value::Array(vec![Value::from(64u64)]),
+                Value::Ext(1, vec![1]),
+            ] {
+                let mut reshaped = message.clone();
+                let Value::Array(fields) = &mut reshaped else {
+                    panic!("the batch is an array")
+                };
+                let Value::Map(stats) = &mut fields[2] else {
+                    panic!("the scheduler stats are a map")
+                };
+                let value = stats
+                    .iter_mut()
+                    .find_map(|(key, value)| (key.as_str() == Some(record)).then_some(value))
+                    .expect("the mock sends both records");
+                *value = shape.clone();
+                let mut bytes = Vec::new();
+                rmpv::encode::write_value(&mut bytes, &reshaped).unwrap();
+                let batch = decode_engine_core_outputs(&[Bytes::from(bytes)])
+                    .unwrap_or_else(|error| panic!("{shape} as {record}: {error}"))
+                    .into_request_batch()
+                    .expect("a request batch");
+                let tokens: Vec<_> = batch
+                    .outputs
+                    .iter()
+                    .map(|output| (output.request_id.as_ref(), output.new_token_ids.clone()))
+                    .collect();
+                assert_eq!(tokens, [("r", vec![7])], "{shape} as {record}");
+                assert_eq!(
+                    batch.scheduler_stats.map(|stats| stats.num_running_reqs),
+                    Some(1),
+                    "{shape} as {record}"
+                );
+                assert_eq!(
+                    batch.cache_hits.as_deref(),
+                    Some(&left),
+                    "{shape} as {record}"
+                );
+            }
+        }
     }
 
     /// Every shape msgpack carries reads as no count wherever a record holds

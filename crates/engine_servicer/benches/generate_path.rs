@@ -446,7 +446,9 @@ fn step_frames(
                 .filter(|(_, sent)| *sent == tokens)
                 .map(|(rid, _)| rid.clone())
                 .collect();
-            let finished_len = if finished.is_empty() {
+            // Only a stats map needs the set's written length; the default
+            // run writes the set once, as on `main`.
+            let finished_len = if stats.is_none() || finished.is_empty() {
                 1
             } else {
                 encode_msgpack(&finished).expect("a set encodes").len()
