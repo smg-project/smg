@@ -246,6 +246,7 @@ enum Subscribed {
 }
 
 /// How a stream was drained.
+#[cfg(test)]
 enum Drained {
     /// The stream ended as `result` says; `applied` is whether the sink took
     /// a batch of it.
@@ -623,45 +624,32 @@ impl Rounds {
             SUBSCRIBE_DEADLINE,
         )
         .await;
-        let stream = match subscribed {
+        let (stream, needs_primary_confirm) = match subscribed {
             Subscribed::Stream(stream) => {
                 // On an isolated channel with a pending transport failure or
                 // `Unreachable` veto, stream response headers alone do not
-                // prove the primary channel or engine link is healthy (for
-                // example, a `loads_only` stream succeeds before a servicer's
-                // engine handshake completes). Confirm primary reachability
-                // before accepting the stream or clearing the veto.
-                let confirmed_contact = if backend_client.isolates_kv_events()
-                    && Self::has_pending_primary_failure(sub.worker)
-                {
-                    match Self::probe_primary_reachability(
-                        sub.worker,
-                        backend_client.as_ref(),
-                        "kv reconnect",
-                        shutdown_rx,
-                    )
-                    .await
-                    {
-                        PrimaryProbeOutcome::Shutdown => return Round::Shutdown,
-                        PrimaryProbeOutcome::Reachable => true,
-                        PrimaryProbeOutcome::Failed => {
-                            warn!(
-                                worker_url = %Endpoint::redacted_str(worker_url),
-                                delay_ms = backoff.delay_ms(),
-                                "KV event stream opened while primary confirmation failed, retrying"
-                            );
-                            return Round::Backoff;
-                        }
-                        PrimaryProbeOutcome::Inconclusive { .. } => false,
-                    }
-                } else {
+                // prove the primary channel or engine link is up (a
+                // `loads_only` stream succeeds before a servicer's engine
+                // handshake completes). Do not record contact on headers alone;
+                // instead drive primary `get_loads()` confirmation concurrently
+                // with draining the stream so:
+                // - genuine load records or applied KV batches count as contact
+                //   immediately without waiting behind a slow `get_loads()`;
+                // - a confirmed primary/engine-link failure drops the premature
+                //   stream and backs off while preserving the veto and open
+                //   circuit breaker;
+                // - an inconclusive probe keeps the stream open and retries
+                //   with bounded backoff until confirmation succeeds, genuine
+                //   contact arrives, or the worker shuts down.
+                let needs_primary_confirm = backend_client.isolates_kv_events()
+                    && Self::has_pending_primary_failure(sub.worker);
+                if !needs_primary_confirm {
                     liveness::on_contact(sub.worker);
-                    true
-                };
+                }
                 info!(
                     worker_url = %Endpoint::redacted_str(worker_url),
                     start_seq,
-                    confirmed_contact,
+                    pending_primary_confirm = needs_primary_confirm,
                     "KV event stream connected"
                 );
                 Metrics::record_kv_event_subscription(worker_url);
@@ -672,7 +660,7 @@ impl Rounds {
                 if let Role::Index { sink, id } = sub.role {
                     sink.reconnected(id);
                 }
-                stream
+                (stream, needs_primary_confirm)
             }
             Subscribed::Contacted => return Round::Again,
             Subscribed::Shutdown => return Round::Shutdown,
@@ -767,11 +755,32 @@ impl Rounds {
 
         // The count and next index of a relay snapshot this stream is inside.
         let mut snapshot = None;
-        let (result, applied) =
-            match Self::drain_stream(sub, stream, &mut snapshot, shutdown_rx).await {
-                Drained::Ended { result, applied } => (result, applied),
-                Drained::Shutdown => return Round::Shutdown,
-            };
+        let confirm_failed = async {
+            if needs_primary_confirm {
+                Self::watch_primary_until_confirmed(sub.worker, backend_client.as_ref(), sub.wake)
+                    .await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        let (result, applied) = tokio::select! {
+            biased;
+            _ = &mut *shutdown_rx => return Round::Shutdown,
+            () = confirm_failed => {
+                if snapshot.is_some() {
+                    if let Role::Index { sink, id } = sub.role {
+                        sink.resync(id, None, ResyncReason::SnapshotAbandoned);
+                    }
+                }
+                warn!(
+                    worker_url = %Endpoint::redacted_str(worker_url),
+                    delay_ms = backoff.delay_ms(),
+                    "Primary confirmation failed while isolated KV stream was open, reconnecting"
+                );
+                return Round::Backoff;
+            }
+            ended = Self::drain_stream_body(sub, stream, &mut snapshot) => ended,
+        };
         if applied && !matches!(&result, StreamResult::MalformedSnapshot(_)) {
             // The stream worked: its failure starts the backoff over.
             backoff.reset();
@@ -901,17 +910,13 @@ impl Rounds {
     ///   `Unavailable` or `Internal`, a local send-policy refusal, or a decode
     ///   failure) or a timeout leaves worker liveness unchanged and returns
     ///   `Inconclusive`.
-    async fn probe_primary_reachability(
+    /// Single `get_loads()` primary confirmation probe under `SUBSCRIBE_DEADLINE`.
+    async fn probe_primary_once(
         worker: &Arc<dyn Worker>,
         backend_client: &dyn EngineConnection,
         what: &'static str,
-        shutdown_rx: &mut oneshot::Receiver<()>,
     ) -> PrimaryProbeOutcome {
-        let probe = tokio::select! {
-            res = tokio::time::timeout(SUBSCRIBE_DEADLINE, backend_client.get_loads()) => res,
-            _ = &mut *shutdown_rx => return PrimaryProbeOutcome::Shutdown,
-        };
-        match probe {
+        match tokio::time::timeout(SUBSCRIBE_DEADLINE, backend_client.get_loads()).await {
             Ok(Ok(_)) => {
                 liveness::on_contact(worker);
                 PrimaryProbeOutcome::Reachable
@@ -944,6 +949,88 @@ impl Rounds {
                 PrimaryProbeOutcome::Inconclusive { timed_out: true }
             }
         }
+    }
+
+    async fn probe_primary_reachability(
+        worker: &Arc<dyn Worker>,
+        backend_client: &dyn EngineConnection,
+        what: &'static str,
+        shutdown_rx: &mut oneshot::Receiver<()>,
+    ) -> PrimaryProbeOutcome {
+        tokio::select! {
+            outcome = Self::probe_primary_once(worker, backend_client, what) => outcome,
+            _ = &mut *shutdown_rx => PrimaryProbeOutcome::Shutdown,
+        }
+    }
+
+    /// Race `fut` against `has_pending_primary_failure(worker)` clearing via
+    /// `wake`. Returns `None` once the failure/veto clears (without spinning on
+    /// stale or unrelated permits), or `Some(out)` when `fut` completes first.
+    async fn until_primary_failure_clears<T>(
+        worker: &Arc<dyn Worker>,
+        wake: Option<&Arc<tokio::sync::Notify>>,
+        fut: impl std::future::Future<Output = T>,
+    ) -> Option<T> {
+        tokio::pin!(fut);
+        loop {
+            if !Self::has_pending_primary_failure(worker) {
+                return None;
+            }
+            tokio::select! {
+                biased;
+                out = &mut fut => return Some(out),
+                () = async {
+                    match wake {
+                        Some(n) => n.notified().await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {}
+            }
+        }
+    }
+
+    /// Concurrently confirm primary reachability while an isolated stream
+    /// drains with a pending failure or `Unreachable` veto.
+    ///
+    /// Resolves (`()`) **only** when primary confirmation returns `Failed`,
+    /// signalling the caller to abort the premature stream and retry with
+    /// backoff. On `Reachable` or when genuine stream/primary contact clears
+    /// the failure, pends forever so the stream continues draining; on
+    /// `Inconclusive`, retries with bounded exponential backoff while the
+    /// failure or veto remains.
+    async fn watch_primary_until_confirmed(
+        worker: &Arc<dyn Worker>,
+        backend_client: &dyn EngineConnection,
+        wake: Option<&Arc<tokio::sync::Notify>>,
+    ) {
+        let mut retry = Backoff::new();
+        while let Some(outcome) = Self::until_primary_failure_clears(
+            worker,
+            wake,
+            Self::probe_primary_once(worker, backend_client, "kv reconnect"),
+        )
+        .await
+        {
+            match outcome {
+                PrimaryProbeOutcome::Reachable => break,
+                PrimaryProbeOutcome::Failed => return,
+                PrimaryProbeOutcome::Inconclusive { .. } => {
+                    if Self::until_primary_failure_clears(
+                        worker,
+                        wake,
+                        tokio::time::sleep(retry.delay()),
+                    )
+                    .await
+                    .is_none()
+                    {
+                        break;
+                    }
+                    retry.grow();
+                }
+                PrimaryProbeOutcome::Shutdown => std::future::pending::<()>().await,
+            }
+        }
+        std::future::pending::<()>().await;
     }
 
     /// Report a KV-subscription transport error to worker-wide liveness.
@@ -1018,12 +1105,11 @@ impl Rounds {
     /// forwarded and its events, if any, dropped. `snapshot` is left at the
     /// opening count and next index of a relay snapshot the stream ended inside.
     /// The worker's removal ends the stream at once.
-    async fn drain_stream<S: KvEventSink<Batch = KvEventBatch>>(
+    async fn drain_stream_body<S: KvEventSink<Batch = KvEventBatch>>(
         sub: &WorkerSubscription<'_, S>,
         stream: impl futures::Stream<Item = Result<KvEventBatch, tonic::Status>> + Unpin,
         snapshot: &mut Option<SnapshotProgress>,
-        shutdown_rx: &mut oneshot::Receiver<()>,
-    ) -> Drained {
+    ) -> (StreamResult, bool) {
         let mut applied = false;
         let on_load =
             |batch: &KvEventBatch, load: &EngineLoad| Self::forward_record(sub, batch, load);
@@ -1033,22 +1119,38 @@ impl Rounds {
                     applied = true;
                     liveness::on_contact(sub.worker);
                 };
-                tokio::select! {
-                    result = Self::process_stream(
-                        stream, sub.worker_url, sink, id, snapshot, on_batch, on_load,
-                    ) => result,
-                    _ = &mut *shutdown_rx => return Drained::Shutdown,
-                }
+                Self::process_stream(
+                    stream,
+                    sub.worker_url,
+                    sink,
+                    id,
+                    snapshot,
+                    on_batch,
+                    on_load,
+                )
+                .await
             }
             Role::Loads => {
                 let on_batch = |_: &KvEventBatch| applied = true;
-                tokio::select! {
-                    result = Self::process_records(stream, sub.worker_url, on_batch, on_load) => result,
-                    _ = &mut *shutdown_rx => return Drained::Shutdown,
-                }
+                Self::process_records(stream, sub.worker_url, on_batch, on_load).await
             }
         };
-        Drained::Ended { result, applied }
+        (result, applied)
+    }
+
+    #[cfg(test)]
+    async fn drain_stream<S: KvEventSink<Batch = KvEventBatch>>(
+        sub: &WorkerSubscription<'_, S>,
+        stream: impl futures::Stream<Item = Result<KvEventBatch, tonic::Status>> + Unpin,
+        snapshot: &mut Option<SnapshotProgress>,
+        shutdown_rx: &mut oneshot::Receiver<()>,
+    ) -> Drained {
+        tokio::select! {
+            (result, applied) = Self::drain_stream_body(sub, stream, snapshot) => {
+                Drained::Ended { result, applied }
+            }
+            _ = &mut *shutdown_rx => Drained::Shutdown,
+        }
     }
 
     /// Drain a loads-only stream: every record to `on_load`; a batch of
@@ -3374,16 +3476,23 @@ mod tests {
         );
     }
 
-    /// A `loads_only` stream succeeds before a servicer's engine handshake
-    /// completes (`rpc.rs`), so receiving response headers on an isolated
-    /// `Role::Loads` reconnect while the worker is `Unreachable` (or has a
-    /// pending transport failure) must confirm primary reachability before
-    /// clearing the veto or resetting an open circuit breaker.
+    /// Concurrent primary confirmation on isolated stream reconnect:
+    /// 1. When primary `get_loads()` fails with tagged engine-link `Unavailable`,
+    ///    the stream is dropped before a record can clear the `Unreachable` veto
+    ///    or reset the open circuit breaker.
+    /// 2. When primary `get_loads()` is slow (e.g. 1.5 s) while a genuine load
+    ///    record arrives immediately on the stream, draining runs concurrently
+    ///    and lifts the pending failure/veto at once without waiting for
+    ///    `get_loads()`.
+    /// 3. When the stream stays open and idle while `get_loads()` is initially
+    ///    inconclusive (e.g. `AppInternal`), confirmation retries with bounded
+    ///    backoff until `get_loads()` succeeds, clearing the veto and resetting
+    ///    the breaker while keeping the stream open.
     #[tokio::test]
     async fn isolated_loads_only_reconnect_preserves_veto_and_breaker_while_engine_link_is_down() {
         use std::{
             collections::HashMap,
-            sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+            sync::atomic::{AtomicU8, AtomicUsize, Ordering},
         };
 
         use tonic::Status;
@@ -3397,8 +3506,22 @@ mod tests {
             worker::{ProfileOptions, WorkerLoadResponse},
         };
 
+        #[repr(u8)]
+        enum ProbeBehavior {
+            EngineDown = 0,
+            SlowThenOk = 1,
+            InconclusiveOnceThenOk = 2,
+        }
+
+        #[repr(u8)]
+        enum StreamBehavior {
+            OneRecordThenEnd = 0,
+            IdleForever = 1,
+        }
+
         struct LoadsReconnectEngine {
-            engine_ready: Arc<AtomicBool>,
+            probe_mode: Arc<AtomicU8>,
+            stream_mode: Arc<AtomicU8>,
             load_calls: Arc<AtomicUsize>,
         }
 
@@ -3420,16 +3543,27 @@ mod tests {
                 Err(Status::unimplemented("unused"))
             }
             async fn get_loads(&self) -> Result<WorkerLoadResponse, Status> {
-                self.load_calls.fetch_add(1, Ordering::Relaxed);
-                if self.engine_ready.load(Ordering::Relaxed) {
-                    Ok(WorkerLoadResponse::default())
-                } else {
-                    let mut status = Status::unavailable("engine is still connecting");
-                    status.metadata_mut().insert(
-                        ENGINE_UNAVAILABLE_METADATA_KEY,
-                        tonic::metadata::MetadataValue::from_static("1"),
-                    );
-                    Err(status)
+                let call = self.load_calls.fetch_add(1, Ordering::Relaxed) + 1;
+                match self.probe_mode.load(Ordering::Relaxed) {
+                    x if x == ProbeBehavior::EngineDown as u8 => {
+                        let mut status = Status::unavailable("engine is still connecting");
+                        status.metadata_mut().insert(
+                            ENGINE_UNAVAILABLE_METADATA_KEY,
+                            tonic::metadata::MetadataValue::from_static("1"),
+                        );
+                        Err(status)
+                    }
+                    x if x == ProbeBehavior::SlowThenOk as u8 => {
+                        tokio::time::sleep(Duration::from_millis(1_500)).await;
+                        Ok(WorkerLoadResponse::default())
+                    }
+                    _ => {
+                        if call == 1 {
+                            Err(Status::internal("transient scheduler error"))
+                        } else {
+                            Ok(WorkerLoadResponse::default())
+                        }
+                    }
                 }
             }
             async fn flush_cache(&self, _: f32) -> Result<AdminAnswer, Status> {
@@ -3454,12 +3588,38 @@ mod tests {
                 Err(Status::unimplemented("unused"))
             }
             async fn subscribe_load_records(&self) -> Result<LoadRecordStream, Status> {
-                // Succeeds immediately even before the engine handshake finishes.
-                Ok(Box::pin(futures::stream::empty()))
+                if self.stream_mode.load(Ordering::Relaxed) == StreamBehavior::IdleForever as u8 {
+                    return Ok(Box::pin(futures::stream::pending()));
+                }
+                let batch = KvEventBatch {
+                    sequence_number: 0,
+                    dp_rank: Some(0),
+                    events: Vec::new(),
+                    load: Some(EngineLoad {
+                        running_requests: 1,
+                        load_only: true,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                Ok(Box::pin(futures::stream::iter(vec![Ok(batch)])))
             }
         }
 
-        let engine_ready = Arc::new(AtomicBool::new(false));
+        let arm_outage = |worker: &Arc<dyn Worker>| {
+            for _ in 0..8 {
+                worker.record_circuit_breaker_outcome(false);
+            }
+            assert!(!worker.circuit_breaker_can_execute());
+            liveness::on_contact_failed(worker, "prior engine-link outage");
+            worker
+                .runtime_state()
+                .expect("runtime state")
+                .set_stall(Some(StallReason::Unreachable));
+        };
+
+        let probe_mode = Arc::new(AtomicU8::new(ProbeBehavior::EngineDown as u8));
+        let stream_mode = Arc::new(AtomicU8::new(StreamBehavior::OneRecordThenEnd as u8));
         let load_calls = Arc::new(AtomicUsize::new(0));
         let worker: Arc<dyn Worker> = Arc::new(
             BasicWorkerBuilder::new("grpc://loads-reconnect:8000")
@@ -3467,23 +3627,12 @@ mod tests {
                 .connection_mode(ConnectionMode::Grpc)
                 .circuit_breaker_config(CircuitBreakerConfig::default())
                 .engine_connection(LoadsReconnectEngine {
-                    engine_ready: Arc::clone(&engine_ready),
+                    probe_mode: Arc::clone(&probe_mode),
+                    stream_mode: Arc::clone(&stream_mode),
                     load_calls: Arc::clone(&load_calls),
                 })
                 .build(),
         );
-        // Simulate an active outage: open circuit breaker, pending transport
-        // failure, and `Unreachable` veto.
-        for _ in 0..8 {
-            worker.record_circuit_breaker_outcome(false);
-        }
-        assert!(!worker.circuit_breaker_can_execute());
-        liveness::on_contact_failed(&worker, "prior engine-link outage");
-        worker
-            .runtime_state()
-            .expect("runtime state")
-            .set_stall(Some(StallReason::Unreachable));
-
         let wake = worker.runtime_state().map(|s| s.contact_wake());
         let sub = WorkerSubscription {
             worker: &worker,
@@ -3496,58 +3645,112 @@ mod tests {
         let mut backoff = Backoff::new();
         let (_tx, mut rx) = oneshot::channel::<()>();
 
-        // 1. Engine link still down: `loads_only` stream opens, but primary
-        //    confirmation fails with the tagged engine-link `Unavailable`.
-        //    Veto, pending flag, and open circuit breaker must stay intact.
+        // 1. Engine link still down: `loads_only` stream opens (even with a
+        //    queued item), but immediate primary confirmation fails with the
+        //    tagged engine-link `Unavailable`. The stream is aborted before
+        //    draining, keeping veto, pending flag, and open breaker intact.
+        arm_outage(&worker);
         let round = Rounds::subscription_round(&sub, &mut backoff, &mut rx).await;
         assert!(matches!(round, Round::Backoff));
         assert_eq!(load_calls.load(Ordering::Relaxed), 1);
         assert_eq!(
             worker.stall_reason(),
             Some(StallReason::Unreachable),
-            "loads_only headers must not clear Unreachable while engine link is down"
+            "failed primary confirmation must preserve Unreachable veto"
         );
         assert!(
             !worker.circuit_breaker_can_execute(),
-            "loads_only headers must not reset an open circuit breaker while engine link is down"
+            "failed primary confirmation must preserve open circuit breaker"
         );
         assert!(
             worker
                 .runtime_state()
                 .expect("runtime state")
                 .transport_failure_pending(),
-            "pending transport failure must remain armed while engine link is down"
+            "failed primary confirmation must preserve pending transport failure"
         );
 
-        // 2. Engine handshake completes: primary confirmation succeeds, clearing
-        //    the veto and resetting the circuit breaker before draining.
-        engine_ready.store(true, Ordering::Relaxed);
+        // 2. Slow primary `get_loads()` (1.5 s) while a genuine load record
+        //    arrives immediately: concurrent draining processes the record at
+        //    once and clears the pending failure/veto without blocking behind
+        //    `get_loads()`.
+        probe_mode.store(ProbeBehavior::SlowThenOk as u8, Ordering::Relaxed);
+        let start = Instant::now();
         let round = Rounds::subscription_round(&sub, &mut backoff, &mut rx).await;
         assert!(matches!(round, Round::Backoff));
-        assert_eq!(load_calls.load(Ordering::Relaxed), 2);
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "genuine load record must not wait behind a slow primary get_loads (elapsed={:?})",
+            start.elapsed()
+        );
         assert_eq!(
             worker.stall_reason(),
             None,
-            "confirmed primary recovery must clear Unreachable veto"
+            "genuine load record must clear Unreachable veto immediately"
         );
         assert!(
             worker.circuit_breaker_can_execute(),
-            "confirmed primary recovery must reset the circuit breaker"
+            "genuine load record must reset the circuit breaker"
         );
         assert!(
             !worker
                 .runtime_state()
                 .expect("runtime state")
                 .transport_failure_pending(),
-            "confirmed primary recovery must clear pending transport failure"
+            "genuine load record must clear pending transport failure"
         );
+
+        // 3. Idle stream (no batches/records yet) with an initially
+        //    inconclusive primary probe: confirmation retries with bounded
+        //    backoff while the stream stays open, clearing the veto and
+        //    resetting the breaker once primary `get_loads()` succeeds.
+        arm_outage(&worker);
+        load_calls.store(0, Ordering::Relaxed);
+        probe_mode.store(
+            ProbeBehavior::InconclusiveOnceThenOk as u8,
+            Ordering::Relaxed,
+        );
+        stream_mode.store(StreamBehavior::IdleForever as u8, Ordering::Relaxed);
+        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+        let worker_poll = Arc::clone(&worker);
+        let calls_poll = Arc::clone(&load_calls);
+        let (round, ()) = tokio::join!(
+            Rounds::subscription_round(&sub, &mut backoff, &mut shutdown_rx),
+            async move {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while worker_poll.stall_reason().is_some() || calls_poll.load(Ordering::Relaxed) < 2
+                {
+                    assert!(
+                        Instant::now() < deadline,
+                        "inconclusive primary probe must retry and recover an idle stream"
+                    );
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                let _ = shutdown_tx.send(());
+            }
+        );
+        assert!(
+            matches!(round, Round::Shutdown),
+            "idle stream must stay open through inconclusive retry until shutdown"
+        );
+        assert!(
+            load_calls.load(Ordering::Relaxed) >= 2,
+            "inconclusive probe must retry primary confirmation"
+        );
+        assert_eq!(worker.stall_reason(), None);
+        assert!(worker.circuit_breaker_can_execute());
+        assert!(!worker
+            .runtime_state()
+            .expect("runtime state")
+            .transport_failure_pending());
     }
 
     /// When a servicer without a KV publisher finishes its engine handshake,
     /// `SubscribeKvEvents` transitions from tagged `Unavailable` to
     /// `Unimplemented`. Exiting with `Round::Unsupported` must reconfirm the
-    /// primary first so a recovered worker is not left with a pending failure
-    /// or `Unreachable` veto.
+    /// primary first — both during the pending-failure grace period (before
+    /// veto) and after an `Unreachable` veto — while keeping the failure armed
+    /// if the primary is still failing.
     #[tokio::test]
     async fn isolated_unimplemented_reconfirms_primary_and_clears_pending_startup_failure() {
         use std::{
@@ -3561,6 +3764,7 @@ mod tests {
             connection::engine::{
                 AdminAnswer, HealthAnswer, PrimaryErrorOrigin, ENGINE_UNAVAILABLE_METADATA_KEY,
             },
+            health::circuit_breaker::CircuitBreakerConfig,
             identity::basic::{ConnectionMode, WorkerType},
             worker::{ProfileOptions, WorkerLoadResponse},
         };
@@ -3636,85 +3840,156 @@ mod tests {
             }
         }
 
-        let kv_disabled = Arc::new(AtomicBool::new(false));
-        let primary_ready = Arc::new(AtomicBool::new(false));
-        let load_calls = Arc::new(AtomicUsize::new(0));
-        let worker: Arc<dyn Worker> = Arc::new(
-            BasicWorkerBuilder::new("grpc://startup-no-kv:8000")
-                .worker_type(WorkerType::Regular)
-                .connection_mode(ConnectionMode::Grpc)
-                .engine_connection(StartupDisabledKvEngine {
-                    kv_disabled: Arc::clone(&kv_disabled),
-                    primary_ready: Arc::clone(&primary_ready),
-                    load_calls: Arc::clone(&load_calls),
-                })
-                .build(),
-        );
-        let sink = Arc::new(Said::default());
-        let wake = worker.runtime_state().map(|s| s.contact_wake());
-        let sub = WorkerSubscription {
-            worker: &worker,
-            worker_url: "grpc://startup-no-kv:8000",
-            model_id: "m",
-            role: Role::Index {
-                sink: sink.as_ref(),
-                id: 1,
-            },
-            load_sink: None,
-            wake: wake.as_ref(),
+        let make_fixture = |url: &'static str| {
+            let kv_disabled = Arc::new(AtomicBool::new(false));
+            let primary_ready = Arc::new(AtomicBool::new(false));
+            let load_calls = Arc::new(AtomicUsize::new(0));
+            let worker: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .worker_type(WorkerType::Regular)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .circuit_breaker_config(CircuitBreakerConfig::default())
+                    .engine_connection(StartupDisabledKvEngine {
+                        kv_disabled: Arc::clone(&kv_disabled),
+                        primary_ready: Arc::clone(&primary_ready),
+                        load_calls: Arc::clone(&load_calls),
+                    })
+                    .build(),
+            );
+            (worker, kv_disabled, primary_ready, load_calls)
         };
-        let mut backoff = Backoff::new();
-        let (_tx, mut rx) = oneshot::channel::<()>();
+        let sink = Arc::new(Said::default());
 
-        // 1. Startup round while engine is still connecting: arms
-        //    `transport_failure_pending`.
-        let round = Rounds::subscription_round(&sub, &mut backoff, &mut rx).await;
-        assert!(matches!(round, Round::Backoff));
-        assert_eq!(load_calls.load(Ordering::Relaxed), 1);
-        assert!(
+        // Scenario A: first `Unimplemented` arrives during the pending-failure
+        // grace period (before `Unreachable` veto) once the handshake finishes.
+        {
+            let (worker, kv_disabled, primary_ready, load_calls) =
+                make_fixture("grpc://startup-no-kv-grace:8000");
+            let wake = worker.runtime_state().map(|s| s.contact_wake());
+            let sub = WorkerSubscription {
+                worker: &worker,
+                worker_url: "grpc://startup-no-kv-grace:8000",
+                model_id: "m",
+                role: Role::Index {
+                    sink: sink.as_ref(),
+                    id: 1,
+                },
+                load_sink: None,
+                wake: wake.as_ref(),
+            };
+            let mut backoff = Backoff::new();
+            let (_tx, mut rx) = oneshot::channel::<()>();
+
+            let round = Rounds::subscription_round(&sub, &mut backoff, &mut rx).await;
+            assert!(matches!(round, Round::Backoff));
+            assert_eq!(load_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(worker.stall_reason(), None);
+            assert!(
+                worker
+                    .runtime_state()
+                    .expect("runtime state")
+                    .transport_failure_pending(),
+                "tagged startup Unavailable must arm transport_failure_pending"
+            );
+
+            kv_disabled.store(true, Ordering::Relaxed);
+            primary_ready.store(true, Ordering::Relaxed);
+            let round = Rounds::subscription_round(&sub, &mut backoff, &mut rx).await;
+            assert!(matches!(round, Round::Unsupported));
+            assert_eq!(load_calls.load(Ordering::Relaxed), 2);
+            assert!(
+                !worker
+                    .runtime_state()
+                    .expect("runtime state")
+                    .transport_failure_pending(),
+                "first Unimplemented after handshake recovery must clear pending startup failure"
+            );
+            assert_eq!(worker.stall_reason(), None);
+        }
+
+        // Scenario B: first `Unimplemented` arrives after an `Unreachable` veto
+        // and open circuit breaker once the handshake finishes.
+        {
+            let (worker, kv_disabled, primary_ready, load_calls) =
+                make_fixture("grpc://startup-no-kv-vetoed:8000");
+            let wake = worker.runtime_state().map(|s| s.contact_wake());
+            let sub = WorkerSubscription {
+                worker: &worker,
+                worker_url: "grpc://startup-no-kv-vetoed:8000",
+                model_id: "m",
+                role: Role::Index {
+                    sink: sink.as_ref(),
+                    id: 2,
+                },
+                load_sink: None,
+                wake: wake.as_ref(),
+            };
+            let mut backoff = Backoff::new();
+            let (_tx, mut rx) = oneshot::channel::<()>();
+
+            let round = Rounds::subscription_round(&sub, &mut backoff, &mut rx).await;
+            assert!(matches!(round, Round::Backoff));
+            for _ in 0..8 {
+                worker.record_circuit_breaker_outcome(false);
+            }
             worker
                 .runtime_state()
                 .expect("runtime state")
-                .transport_failure_pending(),
-            "tagged startup Unavailable must arm transport_failure_pending"
-        );
+                .set_stall(Some(StallReason::Unreachable));
 
-        // 2. If `Unimplemented` arrives while the primary is STILL failing,
-        //    the pending failure stays armed.
-        kv_disabled.store(true, Ordering::Relaxed);
-        let round = Rounds::subscription_round(&sub, &mut backoff, &mut rx).await;
-        assert!(matches!(round, Round::Unsupported));
-        assert_eq!(load_calls.load(Ordering::Relaxed), 2);
-        assert!(
-            worker
+            kv_disabled.store(true, Ordering::Relaxed);
+            primary_ready.store(true, Ordering::Relaxed);
+            let round = Rounds::subscription_round(&sub, &mut backoff, &mut rx).await;
+            assert!(matches!(round, Round::Unsupported));
+            assert_eq!(load_calls.load(Ordering::Relaxed), 2);
+            assert!(!worker
                 .runtime_state()
                 .expect("runtime state")
-                .transport_failure_pending(),
-            "pending failure must stay armed if primary reconfirmation still fails"
-        );
+                .transport_failure_pending());
+            assert_eq!(
+                worker.stall_reason(),
+                None,
+                "first Unimplemented after handshake recovery must clear Unreachable veto"
+            );
+            assert!(
+                worker.circuit_breaker_can_execute(),
+                "first Unimplemented after handshake recovery must reset open breaker"
+            );
+        }
 
-        // 3. Handshake completes without a KV publisher: primary `get_loads()`
-        //    now succeeds and `Unimplemented` reconfirms the primary, clearing
-        //    both `transport_failure_pending` and any `Unreachable` veto.
-        worker
-            .runtime_state()
-            .expect("runtime state")
-            .set_stall(Some(StallReason::Unreachable));
-        primary_ready.store(true, Ordering::Relaxed);
-        let round = Rounds::subscription_round(&sub, &mut backoff, &mut rx).await;
-        assert!(matches!(round, Round::Unsupported));
-        assert_eq!(load_calls.load(Ordering::Relaxed), 3);
-        assert!(
-            !worker
-                .runtime_state()
-                .expect("runtime state")
-                .transport_failure_pending(),
-            "Unimplemented after handshake recovery must clear transport_failure_pending"
-        );
-        assert_eq!(
-            worker.stall_reason(),
-            None,
-            "Unimplemented after handshake recovery must clear Unreachable veto"
-        );
+        // Scenario C: if `Unimplemented` arrives while the primary is still
+        // failing, the pending failure stays armed.
+        {
+            let (worker, kv_disabled, _primary_ready, load_calls) =
+                make_fixture("grpc://startup-no-kv-still-down:8000");
+            let wake = worker.runtime_state().map(|s| s.contact_wake());
+            let sub = WorkerSubscription {
+                worker: &worker,
+                worker_url: "grpc://startup-no-kv-still-down:8000",
+                model_id: "m",
+                role: Role::Index {
+                    sink: sink.as_ref(),
+                    id: 3,
+                },
+                load_sink: None,
+                wake: wake.as_ref(),
+            };
+            let mut backoff = Backoff::new();
+            let (_tx, mut rx) = oneshot::channel::<()>();
+
+            let round = Rounds::subscription_round(&sub, &mut backoff, &mut rx).await;
+            assert!(matches!(round, Round::Backoff));
+            kv_disabled.store(true, Ordering::Relaxed);
+            let round = Rounds::subscription_round(&sub, &mut backoff, &mut rx).await;
+            assert!(matches!(round, Round::Unsupported));
+            assert_eq!(load_calls.load(Ordering::Relaxed), 2);
+            assert!(
+                worker
+                    .runtime_state()
+                    .expect("runtime state")
+                    .transport_failure_pending(),
+                "pending failure must stay armed if primary reconfirmation still fails"
+            );
+        }
     }
 }
