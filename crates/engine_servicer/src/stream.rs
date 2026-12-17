@@ -158,8 +158,8 @@ impl<C: Stream + Unpin> Stream for Choices<C> {
 pub(crate) struct RequestStream<C: Choice, H = ()> {
     choices: Choices<C>,
     cancel: oneshot::Receiver<CancelReason>,
-    /// Set once aborted: the terminal `Complete` of every choice still open then,
-    /// yielded before the stream ends.
+    /// Set once cancelled: the terminals to yield before the stream ends, one per choice not
+    /// yet ended on an abort, only those the choices already held on a shutdown.
     aborted: Option<VecDeque<C::Response>>,
     /// The status a shutdown ends the stream with once `aborted` is drained, when it cut
     /// a choice still open; `None` ends it plainly.
