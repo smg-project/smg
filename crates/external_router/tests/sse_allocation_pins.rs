@@ -1,7 +1,5 @@
-//! What the SSE encoder allocates per frame, pinned at today's counts, so the
-//! next change that adds a copy or a block per frame fails a test rather than
-//! moving a bench inside its noise. A separate executable, so it can declare
-//! the counting allocator the pins need.
+//! Allocation pins for the SSE encoder, per frame: a change that adds a copy or a block per
+//! frame fails a test. A separate executable, so it can declare the counting allocator.
 #![expect(
     clippy::print_stderr,
     reason = "the count a pin reads is printed for the Numbers table"
@@ -16,7 +14,7 @@ use smg_external_router::sse::SseEncoder;
 #[global_allocator]
 static GLOBAL: Counting = Counting;
 
-/// What `work` returns, and the allocation calls this thread made during it.
+/// What `work` returns, with the allocation calls this thread made during it.
 fn allocations_during<T>(work: impl FnOnce() -> T) -> (T, usize) {
     let before = calls();
     let out = work();
@@ -41,9 +39,7 @@ fn terminal() -> serde_json::Value {
     serde_json::json!({"type": "response.completed", "text": "x".repeat(40 * 1024)})
 }
 
-/// Ten delta frames after the first are cut from the encoder's block: no
-/// allocation per frame (the first frame's split promotes the block once,
-/// the frames after it share that block until it is used up).
+/// Ten delta frames after the first are cut from the encoder's block: no allocation.
 #[test]
 fn delta_frames_are_cut_from_one_block() {
     let mut enc = SseEncoder::new();
@@ -61,11 +57,8 @@ fn delta_frames_are_cut_from_one_block() {
     assert_eq!(allocations, 0, "allocation calls for ten delta frames");
 }
 
-/// Ten delta frames after the first delta that follows a large frame, every
-/// frame still held: no allocation. The first delta took a block of the large
-/// frame's size; the deltas after it are cut from that block's tail (a
-/// reservation keyed on the largest frame seen took a fresh block of that
-/// size for every one of them).
+/// Ten delta frames after the first delta that follows a large frame, every frame still held:
+/// no allocation: the deltas are cut from the tail of the first delta's block.
 #[test]
 fn delta_frames_after_a_large_frame_are_cut_from_one_block() {
     let mut enc = SseEncoder::new();
@@ -86,15 +79,9 @@ fn delta_frames_after_a_large_frame_are_cut_from_one_block() {
     );
 }
 
-/// A large frame after a large frame, the first one still held, is written
-/// into one block: that block and the split's shared header, nothing grown
-/// or copied by doublings. The second frame wraps the first (the way a
-/// stream's `content_part.done` wraps its `output_text.done`), so it is a
-/// little longer than the length the reservation is keyed on: the block's
-/// headroom takes the growth (a block of exactly the last frame's length
-/// doubled with a copy on the first byte past it, three calls). The first
-/// large frame of an encoder grows as a `Vec` does; a base encoder paid one
-/// allocation and one whole-frame copy per frame on top.
+/// A large frame after a large one still held is written into one block: two calls (the block
+/// and the split's shared header), no doubling or copy. The second frame wraps the first, so it
+/// is a little longer than the length the reservation is keyed on; the block's headroom takes it.
 #[test]
 fn a_longer_frame_after_a_large_frame_takes_one_block() {
     let mut enc = SseEncoder::new();
@@ -119,15 +106,10 @@ fn a_longer_frame_after_a_large_frame_takes_one_block() {
     );
 }
 
-/// A frame after large frames that nothing holds any more (a stream paused
-/// long enough for the channel to write and drop them: a tool list's done
-/// event before the model's first token) takes their block back whole: no
-/// allocation. The second frame, a little longer than the first, is written
-/// into a fresh block of exactly the first one's length and a block more
-/// (`bytes` gives a fresh block no more than asked, floored at the encoder's
-/// first block), so it leaves that block a tail under a block: a reservation
-/// of a block more on that tail reallocated the dead block, one call, where
-/// taking it back costs none.
+/// A frame after large frames that nothing holds any more (the channel wrote and dropped them)
+/// takes their block back whole: no allocation. The second frame is a little longer than the
+/// first, so it leaves a tail under a block; a reservation on that tail would reallocate the
+/// dead block.
 #[test]
 fn a_frame_after_dropped_large_frames_takes_their_block_back() {
     let mut enc = SseEncoder::new();
