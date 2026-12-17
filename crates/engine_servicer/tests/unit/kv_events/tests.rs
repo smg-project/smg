@@ -1387,6 +1387,7 @@ fn restart_rules_read_the_same_on_every_wire() {
         started_at: Some(0),
         unknown_before: 0,
         cleared: false,
+        flushed_at: None,
         replayed_ahead: None,
     };
     let restart = |reason| Admission::Restart { reason, last: 500 };
@@ -4717,4 +4718,104 @@ fn fallback_refusal_reason_guards_unroutable_and_ephemeral_port_zero_endpoints()
     assert!(
         fallback_refusal_reason("tcp://*:5557", "", EndpointLocality::LoopbackTcp, 2).is_some()
     );
+}
+
+/// `clear_cache` clears every rank, stays idempotent while idle, and keeps sequence order.
+#[tokio::test]
+async fn clear_cache_clears_all_ranks_is_idempotent_and_continues_live() {
+    let mut lab = start_rank_lab(2, 100).await;
+    let mut stream = lab.subscribe(0).expect("live");
+    lab.relay.clear_cache();
+    assert!(
+        timeout(Duration::from_millis(50), stream.next())
+            .await
+            .is_err(),
+        "no clear before any batch was relayed"
+    );
+
+    lab.prime().await;
+    lab.publish(0, 1, &store_payload(1.0, &[10], None)).await;
+    lab.publish(0, 2, &store_payload(2.0, &[20], Some(10)))
+        .await;
+    lab.publish(1, 1, &store_payload(1.0, &[100], None)).await;
+    wait_relayed(&lab.relay, 5).await;
+    assert_eq!(tagged(&mut stream, 5).await.len(), 5);
+    assert_eq!(lab.relay.live_ranks(), 2);
+
+    lab.relay.clear_cache();
+    assert_eq!(lab.relay.live_ranks(), 0);
+    let first = read(&mut stream).await;
+    let second = read(&mut stream).await;
+    assert_eq!((first.dp_rank, first.sequence_number), (Some(0), 2));
+    assert_eq!(
+        first.snapshot,
+        Some(common::KvSnapshotChunk {
+            index: 0,
+            count: 2,
+            blocks: 0,
+            unknown_before: 0,
+        })
+    );
+    assert!(is_cleared(&first.events[0]));
+    assert_eq!((second.dp_rank, second.sequence_number), (Some(1), 1));
+    assert_eq!(
+        second.snapshot,
+        Some(common::KvSnapshotChunk {
+            index: 1,
+            count: 2,
+            blocks: 0,
+            unknown_before: 0,
+        })
+    );
+    assert!(is_cleared(&second.events[0]));
+
+    lab.relay.clear_cache();
+    assert!(
+        timeout(Duration::from_millis(50), stream.next())
+            .await
+            .is_err(),
+        "a repeated flush while idle emits nothing"
+    );
+
+    lab.publish(0, 3, &store_payload(3.0, &[30], None)).await;
+    lab.publish(1, 2, &store_payload(2.0, &[101], None)).await;
+    let mut live = tagged(&mut stream, 2).await;
+    live.sort_unstable();
+    assert_eq!(live, vec![(Some(0), 3), (Some(1), 2)]);
+}
+
+/// Pre-flush resume cursors return `OUT_OF_RANGE` and lagged streams return `DATA_LOSS`.
+#[tokio::test]
+async fn clear_cache_rejects_pre_flush_cursors_and_lagged_subscribers_across_flush() {
+    LIVE_CHANNEL_FOR_TEST.with(|capacity| capacity.set(4));
+    let mut lab = start_rank_lab(1, 100).await;
+    LIVE_CHANNEL_FOR_TEST.with(|capacity| capacity.set(LIVE_CHANNEL));
+
+    lab.prime().await;
+    lab.publish(0, 1, &store_payload(1.0, &[10], None)).await;
+    wait_relayed(&lab.relay, 2).await;
+    let mut lagged = lab.subscribe(0).expect("live");
+    assert_eq!(tagged(&mut lagged, 2).await.len(), 2);
+
+    lab.relay.clear_cache();
+    for seq in 2..=6 {
+        lab.publish(0, seq, &store_payload(seq as f64, &[seq as i64 * 10], None))
+            .await;
+    }
+    wait_relayed(&lab.relay, 7).await;
+
+    let err = lab
+        .subscribe(1)
+        .err()
+        .expect("cursor at flush sequence is refused");
+    assert_eq!(err.code(), tonic::Code::OutOfRange);
+
+    let mut resumed = lab.subscribe(2).expect("post-flush cursor resumes");
+    assert_eq!(
+        tagged(&mut resumed, 4).await,
+        vec![(Some(0), 3), (Some(0), 4), (Some(0), 5), (Some(0), 6)]
+    );
+
+    let status = read_error(&mut lagged).await;
+    assert_eq!(status.code(), tonic::Code::DataLoss);
 }

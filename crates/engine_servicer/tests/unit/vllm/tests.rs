@@ -3954,6 +3954,191 @@ mod flush_cache {
                 .is_err()
         );
     }
+
+    async fn next_event_batch(
+        stream: &mut tonic::Streaming<common::KvEventBatch>,
+    ) -> common::KvEventBatch {
+        loop {
+            let batch = next_batch(stream).await;
+            if !batch.load.as_ref().is_some_and(|load| load.load_only) {
+                return batch;
+            }
+        }
+    }
+
+    /// `FlushCache` clears live and post-flush KV subscribers without another engine step.
+    #[tokio::test]
+    async fn flush_cache_clears_kv_event_subscribers_without_another_engine_step() {
+        use zeromq::prelude::*;
+
+        use crate::testing::{bound_publisher, relay_takes_the_first_two_batches};
+
+        let (mut publisher, endpoint) = bound_publisher().await;
+        let mut model = model_info();
+        model.kv_events_endpoint = endpoint;
+        model.kv_events_topic = "kv".to_string();
+        let mut h = harness(model, None).await;
+        let relay = h
+            .server
+            .state
+            .shared
+            .kv_relay()
+            .expect("a relay for the publisher");
+        relay_takes_the_first_two_batches(&mut publisher, &relay).await;
+
+        let mut live = h
+            .client
+            .subscribe_kv_events(common::SubscribeKvEventsRequest::default())
+            .await
+            .expect("live subscribe")
+            .into_inner();
+        assert_eq!(next_event_batch(&mut live).await.sequence_number, 0);
+        assert_eq!(next_event_batch(&mut live).await.sequence_number, 1);
+
+        // Flush succeeds while the engine publishes no ZMQ KV event.
+        let (response, ()) = tokio::join!(h.client.flush_cache(request(0.0)), async {
+            let call = recv_utility(&mut h.engine_in).await;
+            assert_eq!(call.method, RESET_CALL);
+            h.engine_out
+                .send_utility_reply(0, call.call_id, Ok(OpaqueValue::from(true)))
+                .await
+                .unwrap();
+        });
+        assert!(response.expect("flush").into_inner().success);
+
+        let cleared = tokio::time::timeout(Duration::from_secs(2), next_event_batch(&mut live))
+            .await
+            .expect("live subscriber receives an immediate clear without another engine step");
+        assert_eq!(cleared.sequence_number, 1);
+        assert_eq!(cleared.dp_rank, Some(0));
+        assert_eq!(
+            cleared.snapshot,
+            Some(common::KvSnapshotChunk {
+                index: 0,
+                count: 1,
+                blocks: 0,
+                unknown_before: 0,
+            })
+        );
+        assert!(
+            cleared
+                .events
+                .iter()
+                .any(|e| matches!(e.data, Some(common::kv_cache_event::Data::Cleared(_)))),
+            "clear batch carries AllBlocksCleared: {cleared:?}"
+        );
+        assert!(
+            !cleared
+                .events
+                .iter()
+                .any(|e| matches!(e.data, Some(common::kv_cache_event::Data::Stored(_)))),
+            "clear batch carries no stored blocks: {cleared:?}"
+        );
+
+        // A subscriber connecting after the flush (e.g. after startup warm-up)
+        // receives a zero-block snapshot rather than the pre-flush batches.
+        let mut after = h
+            .client
+            .subscribe_kv_events(common::SubscribeKvEventsRequest::default())
+            .await
+            .expect("post-flush subscribe")
+            .into_inner();
+        let snap = next_event_batch(&mut after).await;
+        assert_eq!(snap.sequence_number, 1);
+        assert_eq!(snap.dp_rank, Some(0));
+        assert_eq!(
+            snap.snapshot,
+            Some(common::KvSnapshotChunk {
+                index: 0,
+                count: 1,
+                blocks: 0,
+                unknown_before: 0,
+            })
+        );
+        assert!(snap
+            .events
+            .iter()
+            .any(|e| matches!(e.data, Some(common::kv_cache_event::Data::Cleared(_)))));
+        assert!(!snap
+            .events
+            .iter()
+            .any(|e| matches!(e.data, Some(common::kv_cache_event::Data::Stored(_)))));
+
+        // A subscriber trying to resume at a pre-flush cursor is refused so it
+        // clears and resubscribes from zero.
+        let err = h
+            .client
+            .subscribe_kv_events(common::SubscribeKvEventsRequest {
+                start_sequence_number: 1,
+                ..Default::default()
+            })
+            .await
+            .map(|_| ())
+            .expect_err("pre-flush cursor must be refused");
+        assert_eq!(err.code(), Code::OutOfRange);
+
+        // The next engine step continues seamlessly at sequence 2.
+        publisher
+            .send(kv_events::golden::frame(
+                b"kv",
+                2,
+                &kv_events::golden::bytes(kv_events::golden::BATCH2),
+            ))
+            .await
+            .expect("publish seq 2");
+        assert_eq!(next_event_batch(&mut live).await.sequence_number, 2);
+        assert_eq!(next_event_batch(&mut after).await.sequence_number, 2);
+
+        drop(live);
+        drop(after);
+        h.server.stop(Duration::from_secs(5)).expect("clean stop");
+    }
+
+    /// A refused `FlushCache` (`false`) leaves the KV-event relay untouched.
+    #[tokio::test]
+    async fn refused_flush_cache_does_not_clear_kv_event_subscribers() {
+        use crate::testing::{bound_publisher, relay_takes_the_first_two_batches};
+
+        let (mut publisher, endpoint) = bound_publisher().await;
+        let mut model = model_info();
+        model.kv_events_endpoint = endpoint;
+        model.kv_events_topic = "kv".to_string();
+        let mut h = harness(model, None).await;
+        let relay = h
+            .server
+            .state
+            .shared
+            .kv_relay()
+            .expect("a relay for the publisher");
+        relay_takes_the_first_two_batches(&mut publisher, &relay).await;
+
+        let mut live = h
+            .client
+            .subscribe_kv_events(common::SubscribeKvEventsRequest::default())
+            .await
+            .expect("live subscribe")
+            .into_inner();
+        assert_eq!(next_event_batch(&mut live).await.sequence_number, 0);
+        assert_eq!(next_event_batch(&mut live).await.sequence_number, 1);
+
+        let (response, ()) = tokio::join!(h.client.flush_cache(request(0.0)), async {
+            let call = recv_utility(&mut h.engine_in).await;
+            h.engine_out
+                .send_utility_reply(0, call.call_id, Ok(OpaqueValue::from(false)))
+                .await
+                .unwrap();
+        });
+        assert!(!response.expect("refusal").into_inner().success);
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), next_event_batch(&mut live))
+                .await
+                .is_err(),
+            "refused flush must not emit a clear"
+        );
+        drop(live);
+        h.server.stop(Duration::from_secs(5)).expect("clean stop");
+    }
 }
 
 // ---- Embed ----

@@ -60,7 +60,12 @@ pub(super) async fn flush_cache(
             return Err(timed_out());
         }
         match engine.reset_prefix_cache(budget).await {
-            Ok(true) => return Ok(response(true, "Local KV prefix cache flushed successfully")),
+            Ok(true) => {
+                if let Some(relay) = state.shared.kv_relay() {
+                    relay.clear_cache();
+                }
+                return Ok(response(true, "Local KV prefix cache flushed successfully"));
+            }
             Ok(false) if immediate => {
                 return Ok(response(
                     false,

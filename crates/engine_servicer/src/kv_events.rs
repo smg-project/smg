@@ -1083,6 +1083,7 @@ struct RankRecord {
     /// `AllBlocksCleared`: nothing from before it is live, so the sequences
     /// before the record no longer matter to a snapshot.
     cleared: bool,
+    flushed_at: Option<u64>,
     /// What a replay relayed past the last live batch: the publisher's live
     /// copies of those sequences may still be queued on the socket (the
     /// start replay pages on to the engine's newest batch while the socket
@@ -1220,6 +1221,7 @@ impl RankRecord {
             started_at: None,
             unknown_before: 0,
             cleared: false,
+            flushed_at: None,
             replayed_ahead: None,
         }
     }
@@ -1311,6 +1313,7 @@ impl Shared {
         record.started_at = None;
         record.unknown_before = 0;
         record.cleared = false;
+        record.flushed_at = None;
         record.replayed_ahead = None;
         self.state.clear_rank(dp_rank);
         self.counts.publisher_restarts += 1;
@@ -1339,7 +1342,7 @@ impl Shared {
             && self
                 .ranks
                 .iter()
-                .all(|record| record.history.is_empty() || record.history.complete_from_start())
+                .all(|record| record.cursor.is_none() || record.history.complete_from_start())
     }
 
     fn window(&self) -> usize {
@@ -1376,6 +1379,7 @@ fn lock(shared: &parking_lot::Mutex<Shared>) -> MutexGuard<'_, Shared> {
 #[derive(Clone)]
 enum Live {
     Batch(Arc<LiveBatch>),
+    Cleared(Arc<[common::KvEventBatch]>),
     Restart { generation: u64 },
 }
 
@@ -1652,6 +1656,72 @@ impl KvEventRelay {
         }
     }
 
+    /// Clear every rank's live blocks and history after a confirmed cache flush
+    /// and push an empty snapshot stamped at each active rank's current cursor.
+    pub(crate) fn clear_cache(&self) {
+        let mut shared = lock(&self.shared);
+        let already_flushed = shared
+            .ranks
+            .iter()
+            .all(|record| record.cursor.is_none() || record.flushed_at == record.cursor);
+        if already_flushed {
+            return;
+        }
+        let Shared {
+            ranks,
+            state,
+            generation,
+            ..
+        } = &mut *shared;
+        let blocks = state.blocks();
+        let mut cuts = Vec::new();
+        for (source, record) in self.config.sources.iter().zip(ranks) {
+            record.history.clear();
+            state.clear_rank(Some(source.rank));
+            if let Some(through) = record.cursor {
+                record.cleared = true;
+                record.flushed_at = Some(through);
+                cuts.push((Some(source.rank), through));
+            }
+        }
+        *generation += 1;
+        let count = u32::try_from(cuts.len()).unwrap_or(u32::MAX);
+        let timestamp = unix_seconds();
+        let chunks: Arc<[common::KvEventBatch]> = cuts
+            .into_iter()
+            .enumerate()
+            .map(|(index, (dp_rank, sequence_number))| common::KvEventBatch {
+                sequence_number,
+                timestamp,
+                events: vec![common::KvCacheEvent {
+                    event_id: 0,
+                    data: Some(common::kv_cache_event::Data::Cleared(
+                        common::KvCacheCleared::default(),
+                    )),
+                }],
+                dp_rank,
+                snapshot: Some(common::KvSnapshotChunk {
+                    index: u32::try_from(index).unwrap_or(u32::MAX),
+                    count,
+                    blocks: 0,
+                    unknown_before: 0,
+                }),
+                load: None,
+            })
+            .collect();
+        let subscribers = self.live.receiver_count();
+        if subscribers > 0 {
+            let _ = self.live.send(Live::Cleared(chunks));
+        }
+        info!(
+            endpoint = %self.config.label(),
+            blocks,
+            ranks = count,
+            subscribers,
+            "KV event relay cleared after cache flush"
+        );
+    }
+
     /// Handle one `SubscribeKvEvents` call: the windows after the cursor, or
     /// a state snapshot, then live events; see the module docs for the
     /// cursor rules.
@@ -1781,6 +1851,16 @@ impl KvEventRelay {
                         "SubscribeKvEvents: the relay has no publisher to resume from",
                     ));
                 };
+                if let Some(flushed_at) = record.flushed_at.filter(|&at| cursor <= at) {
+                    shared.counts.out_of_range += 1;
+                    let message = format!(
+                        "SubscribeKvEvents: the cache of {label} was flushed at sequence \
+                         {flushed_at}, at or after cursor {cursor}; resubscribe from zero for a \
+                         state snapshot"
+                    );
+                    info!(counts = ?shared.counts, "{message}");
+                    return Err(Status::out_of_range(message));
+                }
                 match record.history.after(cursor) {
                     Ok(batches) => {
                         let last_sent = BTreeMap::from([(Some(source.rank), cursor)]);
@@ -1862,6 +1942,7 @@ impl KvEventRelay {
         let subscriber = Subscriber {
             snapshot,
             replay: replay.into(),
+            cleared: VecDeque::new(),
             rx,
             sent,
             ranks: self
@@ -1931,8 +2012,11 @@ impl KvEventRelay {
         for (source, record) in self.config.sources.iter().zip(&shared.ranks) {
             let since = match build.cuts.get(&Some(source.rank)) {
                 Some(cut) if cut.unknown_before != record.unknown_before() => return None,
+                Some(cut) if record.cursor == Some(cut.through) && record.history.is_empty() => {
+                    Vec::new()
+                }
                 Some(cut) => record.history.after(cut.through).ok()?,
-                None if record.history.is_empty() => Vec::new(),
+                None if record.cursor.is_none() => Vec::new(),
                 None if record.history.complete_from_start() => record.history.all(),
                 None => return None,
             };
@@ -2140,6 +2224,7 @@ type Item = Result<common::KvEventBatch, Status>;
 struct Subscriber {
     snapshot: SnapshotPhase,
     replay: VecDeque<EncodedBatch>,
+    cleared: VecDeque<common::KvEventBatch>,
     rx: broadcast::Receiver<Live>,
     /// Per rank, the last sequence sent (or the cursor the subscriber came
     /// with): what a live batch is a duplicate of.
@@ -2344,6 +2429,10 @@ impl Subscriber {
                 self.sent.insert(batch.dp_rank, batch.sequence_number);
                 return Some(Ok(self.stamped(batch)));
             }
+            if let Some(batch) = self.cleared.pop_front() {
+                self.sent.insert(batch.dp_rank, batch.sequence_number);
+                return Some(Ok(self.stamped(batch)));
+            }
             let waited = if self.source.is_some() {
                 let next_tick = self.next_tick;
                 tokio::select! {
@@ -2384,6 +2473,10 @@ impl Subscriber {
                     self.sent.insert(live.rank, live.sequence);
                     return Some(Ok(self.stamped(batch)));
                 }
+                Ok(Live::Cleared(chunks)) => {
+                    self.cleared.extend(chunks.iter().cloned());
+                    continue;
+                }
                 Ok(Live::Restart { generation }) => {
                     self.done = true;
                     return Some(Err(Status::data_loss(format!(
@@ -2405,8 +2498,11 @@ impl Subscriber {
                         let mut refilled = Ok(());
                         for (rank, record) in self.ranks.iter().zip(&shared.ranks) {
                             let owed = match self.sent.get(&Some(*rank)) {
+                                Some(&last) if record.flushed_at.is_some_and(|at| last <= at) => {
+                                    Err(Window::Empty)
+                                }
                                 Some(&last) => record.history.after(last),
-                                None if record.history.is_empty() => Ok(Vec::new()),
+                                None if record.cursor.is_none() => Ok(Vec::new()),
                                 None if record.history.complete_from_start() => {
                                     Ok(record.history.all())
                                 }
