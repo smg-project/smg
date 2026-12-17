@@ -15,6 +15,7 @@ import yaml
 WORKFLOWS = Path(__file__).resolve().parents[2] / ".github" / "workflows"
 BENCHMARKS = sorted(WORKFLOWS.glob("benchmark-*.yml"))
 VERDICT = "./.github/workflows/_comment-only.yml"
+DEFAULT_RUNNER = "ubuntu-latest"
 
 
 def jobs_of(workflow: Path) -> dict[str, dict]:
@@ -43,10 +44,13 @@ def test_there_are_benchmark_workflows_to_hold() -> None:
 @pytest.mark.parametrize("workflow", BENCHMARKS, ids=lambda path: path.name)
 def test_every_job_of_a_benchmark_waits_for_the_verdict(workflow: Path) -> None:
     jobs = jobs_of(workflow)
-    assert jobs.pop("comment-only") == {"uses": VERDICT}
+    verdict = jobs.pop("comment-only")
+    assert verdict["uses"] == VERDICT
     gated = {name for name, job in jobs.items() if job.get("needs") == "comment-only"}
     assert gated
     for name in gated:
+        # The verdict queues on the pool its benchmark uses, never on one the benchmark did not.
+        assert verdict.get("with", {}).get("runs-on", DEFAULT_RUNNER) == jobs[name]["runs-on"]
         condition = jobs[name]["if"]
         assert not starts(condition, verdict="true")
         assert starts(condition, verdict="false")
@@ -67,7 +71,9 @@ def test_the_verdict_is_given_on_pull_requests_alone() -> None:
     # PyYAML reads the bare key `on` as the boolean true.
     call = document[True]["workflow_call"]
     assert call["outputs"]["comment-only"]["value"] == "${{ jobs.classify.outputs.comment-only }}"
+    assert call["inputs"]["runs-on"]["default"] == DEFAULT_RUNNER
     classify = document["jobs"]["classify"]
+    assert classify["runs-on"] == "${{ inputs.runs-on }}"
     assert classify["if"].startswith("github.event_name == 'pull_request' && (")
     assert classify["outputs"] == {"comment-only": "${{ steps.comment-only.outputs.comment-only }}"}
 

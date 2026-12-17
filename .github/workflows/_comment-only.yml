@@ -9,6 +9,11 @@ name: Classify a comment-only pull request
 # comment-only push has to measure the code change it replaced.
 on:
   workflow_call:
+    inputs:
+      runs-on:
+        description: "The runner for the verdict: a benchmark on its own pool passes that pool's label"
+        type: string
+        default: ubuntu-latest
     outputs:
       comment-only:
         description: "'true' when the pull request edits nothing but comments"
@@ -23,7 +28,7 @@ jobs:
     if: >-
       github.event_name == 'pull_request'
       && (github.repository == 'smg-project/smg' || vars.SMG_RUN_BENCHMARKS == 'true')
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runs-on }}
     timeout-minutes: 5
     outputs:
       comment-only: ${{ steps.comment-only.outputs.comment-only }}

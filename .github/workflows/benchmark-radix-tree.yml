@@ -42,6 +42,8 @@ permissions:
 jobs:
   comment-only:
     uses: ./.github/workflows/_comment-only.yml
+    with:
+      runs-on: ${{ vars.SMG_RUNNER_CPU || 'k8s-runner-cpu' }}
 
   benchmark:
     name: Radix Tree (Cache-Aware Routing)
