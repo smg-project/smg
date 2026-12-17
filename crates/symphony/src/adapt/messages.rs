@@ -1,50 +1,28 @@
 //! Messages: parser events as the content blocks of one assistant message.
 //!
-//! [`output`] folds a whole event sequence into the message's `content` blocks and its
-//! `stop_reason`. It is pure like [`chat::message`](super::chat::message) and
-//! [`responses::output`](super::responses::output): call ids ride on the events, the stop reason is
-//! decided from the `Finish` event alone, and nothing is remembered between calls. The driver wraps
-//! the blocks in the message envelope (id, model, usage) and, when its stop decoder matched a stop
-//! sequence, sets `stop_sequence` and that reason, since the events carry neither. A `tool_use`
-//! block's `input` is the call's argument fragments parsed as one JSON value. Fragments that are no
-//! whole JSON text, which the parser said in a `Malformed` event (the output cut inside the
-//! arguments, or the model wrote something else after a prefix a strict reader accepts), give the
-//! value their complete members make (`Prefix::closed`): the prefix the readers sent, cut back to
-//! the last member complete at every level and closed, which is the value a client's partial JSON
-//! reader ends with from the stream's deltas; `{}` where nothing of it is complete, and for a call
-//! the model closed without arguments. Fragments that are one whole JSON text no `input` value
-//! holds get `{}` too, and nothing in the events says so: [`Output::refused`] names each such call
-//! with the reader's reason, so that the driver decides what the client gets rather than hand over
-//! `{}` for arguments the model wrote. Whole by its syntax is what a reader that keeps no value
-//! takes; what no value holds is a number outside the range a reader keeps, a surrogate escape
-//! without its other half, or nesting past the value reader's limit. The crate's own readers refuse
-//! the last two as they arrive and say so, so from them the set is the numbers.
+//! [`output`] folds a whole event sequence into `content` blocks and a `stop_reason`. Like
+//! [`chat::message`](super::chat::message) and [`responses::output`](super::responses::output) it
+//! is pure: call ids ride on the events and nothing is remembered between calls. The driver adds
+//! the envelope and, when its stop decoder matched a stop sequence, `stop_sequence` and that
+//! reason; the events carry neither.
 //!
-//! [`Stream`] is the streaming half, the content-block machine: one block is open at a time, and
-//! each parser event becomes the `content_block_start`, `content_block_delta` and
-//! `content_block_stop` events a client expects, the block index advancing by one per block. A
-//! `thinking` block opens at the first reasoning text and closes when the region ends; a `text`
-//! block opens at the first content; a `tool_use` block opens at `ToolCallStart` with an empty
-//! `input` and closes at `ToolCallEnd`, and its `input_json_delta`s stop at a `Malformed {
-//! InvalidArguments }` event of no bytes (the fragments after it are the model's bytes as written
-//! and go nowhere), so the joined `partial_json` is the prefix a strict reader accepted, which a
-//! client's partial JSON reader closes into the value its complete members make, the fold's
-//! `input` for the call; a block closes when text of another kind arrives.
-//! Whitespace-only text that arrives with no text block open is held: it leads the text block when
-//! text with substance follows, and is let go when a block of another kind starts or the stream
-//! ends, so the template's separators between blocks open no block of their own. `Finish` closes
-//! the open block and hands the stop reason back for the driver's `message_delta`, which also
-//! carries the usage and the stop sequence the events do not have; `message_start`, `ping` and
-//! `message_stop` are the driver's as well. For an output with one reasoning region, then text,
-//! then calls, with nothing but calls after the first call and each call's events together, the
-//! stream's blocks are the ones [`output`] folds from the same events. Otherwise the two differ:
-//! the stream keeps the order the model wrote the blocks in, gives each reasoning region a thinking
-//! block of its own, lets go of the whitespace between blocks, and makes text of a fragment whose
-//! call's block another block has closed; the fold gathers each kind into one block, gives every
-//! fragment to its call, and once its text has substance keeps every run of whitespace in it, the
-//! separators after a call included.
+//! A `tool_use` block's `input` is its argument fragments as one JSON value:
+//! - no whole JSON text, which the parser said in a `Malformed` event (output cut inside the
+//!   arguments, or other text after a prefix a strict reader accepts): the value their complete
+//!   members make (`Prefix::closed`), as a client's partial JSON reader ends with from the deltas;
+//!   `{}` where nothing is complete or it has no arguments.
+//! - one whole JSON text by syntax no `input` value holds (a number outside the range a reader
+//!   keeps, a surrogate escape without its other half, nesting past the reader's limit): `{}`, and
+//!   no event says so; [`Output::refused`] names the call with the reader's reason. The crate's own
+//!   readers refuse the last two as they arrive.
 //!
-//! Notes on what this module decides, and on what it leaves open: `docs/adapters.md`.
+//! [`Stream`] is the streaming half: one block open at a time. A `tool_use` block's
+//! `input_json_delta`s stop at a `Malformed { InvalidArguments }` event of no bytes, so the joined
+//! `partial_json` is the prefix a strict reader accepted. Whitespace-only text with no text block
+//! open is held: it leads the next text with substance and is let go when another kind of block
+//! starts or the stream ends. Stream and fold give the same blocks only for one reasoning region,
+//! then text, then calls, each call's events together. Otherwise the stream keeps the model's order
+//! and the fold gathers each kind into one block. More: `docs/adapters.md`.
 
 use std::mem;
 
@@ -69,12 +47,8 @@ pub struct Output {
     pub content: Vec<ContentBlock>,
     /// The stop reason decided from the `Finish` event; none when the sequence has not finished.
     pub stop_reason: Option<StopReason>,
-    /// The calls whose argument fragments are one whole JSON text that no `input` value holds (a
-    /// number outside the range a reader keeps; a surrogate escape without its other half or
-    /// nesting past the value reader's limit, which the crate's readers refuse before they get
-    /// here), in the order the calls started: their block carries `{}`, and no `Malformed` event
-    /// says so, since the text is JSON by its syntax. Empty when every block carries its call's
-    /// arguments, or the parser said they are none.
+    /// The calls whose arguments are one whole JSON text that no `input` value holds, in start
+    /// order: their block carries `{}`, and no `Malformed` event says so.
     pub refused: Vec<RefusedInput>,
 }
 
@@ -138,29 +112,24 @@ pub fn output<'a, 'd: 'a>(events: impl IntoIterator<Item = &'a Event<'d>>) -> Ou
 
 /// The streaming half: parser events as `content_block_*` events, one block open at a time.
 ///
-/// One per message, like the parser that feeds it. Feed every event in order; the machine opens,
-/// continues and closes blocks as the module doc describes and numbers them from zero. `Finish`
-/// closes the open block and returns the stop reason for the driver's `message_delta`.
+/// One per message, like the parser that feeds it. Feed every event in order; blocks are numbered
+/// from zero. `Finish` closes the open block and returns the stop reason for the driver's
+/// `message_delta`.
 #[derive(Clone, Debug, Default)]
 pub struct Stream {
-    /// The open block, if any.
     open: Option<Block>,
     /// The index of the open block, or of the next block to open.
     index: u32,
     /// Whitespace-only text that arrived with no text block open, waiting for text with substance.
     held: String,
-    /// Whether the open `tool_use` block's arguments stopped being JSON (a `Malformed {
-    /// InvalidArguments }` event of no bytes while it was open): its later fragments are not
-    /// sent, so the joined `partial_json` stays the prefix the readers accepted, which a client's
-    /// partial JSON reader closes into the value its complete members make, as the fold does for
-    /// the call ([`input`]).
+    /// Set when a `Malformed { InvalidArguments }` event of no bytes arrives in an open `tool_use`
+    /// block; its later fragments are not sent.
     refused: bool,
-    /// The request's `thinking.display` is `omitted`: the thinking blocks open and close as the
-    /// public API's do and carry no text.
+    /// The request's `thinking.display` is `omitted`: thinking blocks open and close but carry no
+    /// text.
     thinking_text_withheld: bool,
 }
 
-/// The kind of block that is open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Block {
     Thinking,
@@ -177,8 +146,8 @@ impl Stream {
         Self::default()
     }
 
-    /// The machine of a request whose `thinking.display` is `omitted`: a thinking block opens,
-    /// carries one empty `thinking_delta` before its signature, and closes; its text is withheld.
+    /// For a request whose `thinking.display` is `omitted`: a thinking block opens, carries one
+    /// empty `thinking_delta` before its signature, and closes; its text is withheld.
     pub fn withholding_thinking_text(mut self) -> Self {
         self.thinking_text_withheld = true;
         self
@@ -234,15 +203,15 @@ impl Stream {
         None
     }
 
-    /// Ends the stream's blocks: stops the open block, if any, and lets held whitespace go. For a
-    /// stream that ends without `Finish`; `feed` does this itself at `Finish`.
+    /// Stops the open block, if any, and lets held whitespace go. For a stream that ends without
+    /// `Finish`; `feed` does this itself at `Finish`.
     pub fn close(&mut self, out: &mut Vec<MessageStreamEvent>) {
         self.stop_open(out);
         self.held.clear();
     }
 
-    /// Stops the open block, if any, so that the next block gets the next index; a thinking block
-    /// closes with its signature first ([`MessageStreamEvent::thinking_block_close`]).
+    /// Stops the open block, if any, so the next block gets the next index; a thinking block closes
+    /// with its signature first ([`MessageStreamEvent::thinking_block_close`]).
     fn stop_open(&mut self, out: &mut Vec<MessageStreamEvent>) {
         match self.open.take() {
             None => return,
@@ -258,8 +227,8 @@ impl Stream {
         self.refused = false;
     }
 
-    /// Reasoning text into the open thinking block, opened first when another kind of block or none
-    /// is open; under a withheld display the block opens and the text stays out.
+    /// Reasoning text into the thinking block, opened first if needed; under a withheld display the
+    /// block opens and the text stays out.
     fn reasoning(&mut self, text: &str, out: &mut Vec<MessageStreamEvent>) {
         if text.is_empty() {
             return;
@@ -285,9 +254,7 @@ impl Stream {
 
     /// A fragment of call `call`'s arguments into its open `tool_use` block; text when the call has
     /// no open block, so that no byte is lost; nothing once the block's arguments stopped being
-    /// JSON (a client's partial JSON reader takes a prefix cut short, not a token that is no JSON;
-    /// it closes the prefix into the value its complete members make, as the fold does for the
-    /// call).
+    /// JSON (a client's partial JSON reader takes a prefix cut short, not a token that is no JSON).
     fn arguments(&mut self, call: u32, json: &str, out: &mut Vec<MessageStreamEvent>) {
         if json.is_empty() {
             return;
@@ -307,9 +274,8 @@ impl Stream {
         });
     }
 
-    /// Text into the open text block, opened first when another kind of block or none is open.
-    /// Whitespace-only text with no text block open is held for the text with substance that may
-    /// follow it.
+    /// Text into the text block, opened first if needed. Whitespace-only text with no text block
+    /// open is held for the text with substance that may follow it.
     fn text(&mut self, text: &str, out: &mut Vec<MessageStreamEvent>) {
         if text.is_empty() {
             return;
@@ -340,18 +306,17 @@ impl Stream {
 
     /// The index of the open text block when `text` would go into it as exactly one `text_delta`
     /// with its bytes unchanged and nothing else: the text block is open, no whitespace is held and
-    /// `text` is not empty. [`Self::feed`] of that content changes no state of the machine, so a
-    /// caller that writes the delta itself from the borrowed text (the gateway's Messages stream
-    /// writes the frame) skips `feed` for it and loses nothing. `None` in every other state: a
-    /// block to open or close, held whitespace to lead the text, or nothing to send; `feed` runs.
+    /// `text` is not empty. [`Self::feed`] of that content then changes no state, so a caller that
+    /// writes the delta itself from the borrowed text may skip `feed`. `None` in every other state;
+    /// `feed` runs.
     pub fn direct_text_index(&self, text: &str) -> Option<u32> {
         (self.open == Some(Block::Text) && self.held.is_empty() && !text.is_empty())
             .then_some(self.index)
     }
 
     /// Makes `block` the open block: nothing when it already is, otherwise the open block is closed
-    /// and `content_block` starts at the next index. Held whitespace is let go when the block is
-    /// not a text block.
+    /// and `content_block` starts at the next index. Held whitespace is let go unless `block` is
+    /// text.
     fn start(
         &mut self,
         block: Block,
@@ -393,16 +358,11 @@ fn tool_use_id(id: &str) -> String {
     }
 }
 
-/// The `input` for a call's joined argument fragments: the JSON value they form; when they form
-/// none and the parser said so (the output cut inside the arguments, or arguments that stopped
-/// being JSON, whose bytes from the break on are the model's as written), the value their complete
-/// members make, the prefix a strict reader accepts cut back to the last complete member at every
-/// level and closed ([`Prefix::closed`]), which is the value a client's partial JSON reader ends
-/// with from the fragments the stream sent, and `{}` where nothing of it is complete (a call
-/// closed without arguments, a first value cut short) or no value holds the closure (the parser's
-/// word stands); and the reader's refusal, in its words, when they are one whole JSON text that no
-/// value holds (a number outside the range a reader keeps, a surrogate escape without its other
-/// half, nesting past the value reader's limit), which nothing else says.
+/// The `input` for a call's joined argument fragments: the JSON value they form. When they form
+/// none and the parser said so, the value their complete members make ([`Prefix::closed`]), or `{}`
+/// where nothing is complete (a call closed without arguments, a first value cut short) or no value
+/// holds the closure (the parser's word stands). `Err` is the reader's refusal, in its words, when
+/// they are one whole JSON text that no value holds; nothing else says so.
 fn input(arguments: &str) -> Result<Value, String> {
     match serde_json::from_str(arguments) {
         Ok(value) => Ok(value),
@@ -565,11 +525,8 @@ mod tests {
         output(&events)
     }
 
-    /// Arguments that are no whole JSON value: the `input` is the value their complete members
-    /// make, the prefix a strict reader accepts cut back to the last complete member at every
-    /// level and closed, as a client's partial JSON reader ends with it from the stream; `{}`
-    /// where nothing of them is complete, and for a call closed without arguments. The parser's
-    /// word stands: none of these is named as refused.
+    /// Arguments that are no whole JSON value: `input` is the value their complete members make
+    /// (`{}` where none is complete); none is named as refused.
     #[test]
     fn arguments_that_are_no_whole_json_value_give_the_value_their_complete_members_make() {
         let inputs = |fragments: &[&str]| {
@@ -624,12 +581,8 @@ mod tests {
         );
     }
 
-    /// Arguments that are JSON by their syntax and that no `input` value holds: the block carries
-    /// `{}`, as for arguments that are none, and the output names the call with the reader's
-    /// reason, since no event says so; the stream carries the text as the model wrote it. Three
-    /// kinds of text are such: a number outside the range a reader keeps, a surrogate escape
-    /// without its other half, and nesting past the value reader's limit (the crate's readers
-    /// refuse the last two as they arrive, so from them only the numbers get here).
+    /// Arguments that are JSON by syntax but no `input` value holds: the block carries `{}`, the
+    /// output names the call, the stream carries the text as written.
     #[test]
     fn arguments_no_input_value_holds_are_named_as_refused_with_the_readers_reason() {
         let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
@@ -652,8 +605,8 @@ mod tests {
                 Some(StopReason::MaxTokens),
                 "{text}: the stop reason is the finish's, as for every output"
             );
-            // The same arguments in two fragments and in two calls: each call is named once, in
-            // the order the calls started, with its own arguments.
+            // The same arguments in two fragments and in two calls: each call is named once, in the
+            // order the calls started, with its own arguments.
             let (head, tail) = text.split_at(4);
             let mut events = vec![
                 call(0, "f"),
@@ -700,12 +653,8 @@ mod tests {
         }
     }
 
-    /// The stream of a call whose arguments stop being JSON: the fragments before the break are
-    /// `input_json_delta`s, the break (a `Malformed { InvalidArguments }` event of no bytes) ends
-    /// them, and the fragments after it go nowhere, since a client's partial JSON reader takes a
-    /// prefix cut short but not a token that is no JSON: it closes the prefix into the value its
-    /// complete members make, which is the fold's `input` for the call, so a streaming client and
-    /// a whole-message client end with the same call. The next call's block streams whole again.
+    /// A call whose arguments stop being JSON: fragments before the break are `input_json_delta`s,
+    /// later ones go nowhere; the next call's block streams whole.
     #[test]
     fn arguments_that_stop_being_json_stream_the_prefix_and_nothing_after_the_break() {
         let events = [
@@ -927,8 +876,7 @@ mod tests {
     }
 
     /// A thinking block closes as the public API closes one: a `signature_delta` just before its
-    /// stop; with the text withheld (`thinking.display: omitted`) the block carries one empty
-    /// `thinking_delta` before the signature and none of its text.
+    /// stop; with the text withheld it carries one empty `thinking_delta` first.
     #[test]
     fn a_thinking_block_closes_with_its_signature_and_a_withheld_one_with_an_empty_delta_first() {
         let events = [
@@ -1206,10 +1154,9 @@ mod tests {
         );
     }
 
-    /// The blocks a client assembles from the stream: the text and thinking deltas joined, and a
-    /// `tool_use` block's `input` read from its joined `input_json_delta`s by a partial JSON
-    /// reader that keeps complete members only ([`Prefix::closed`]), `{}` where nothing of them is
-    /// complete.
+    /// The blocks a client assembles from the stream: text and thinking deltas joined, and a
+    /// `tool_use` `input` read from its `input_json_delta`s by a reader that keeps complete members
+    /// ([`Prefix::closed`]).
     fn client_blocks(out: &[MessageStreamEvent]) -> Vec<Value> {
         let mut blocks: Vec<Value> = Vec::new();
         let mut inputs: Vec<String> = Vec::new();
@@ -1283,8 +1230,7 @@ mod tests {
         ];
         let (out, stop) = stream(&events);
         // A client's partial JSON reader closes a block's joined deltas into the value their
-        // complete members make: the call the output cut ends as `{"zone": "CET"}` for it, and
-        // the fold gives the call the same.
+        // complete members make: `{"zone": "CET"}` for the cut call, as in the fold.
         let blocks = client_blocks(&out);
         let folded = output(&events);
         assert_eq!(wire(&folded.content)[3]["input"], json!({"zone": "CET"}));
@@ -1292,12 +1238,8 @@ mod tests {
         assert_eq!(stop, folded.stop_reason);
     }
 
-    /// The recorded output of a call whose arguments stop being JSON, through the table arriving
-    /// in two pieces at every cut and ended at every byte. In two pieces: the fold gives the same
-    /// blocks as for the whole, the stream's `tool_use` block carries the prefix a strict reader
-    /// accepts and nothing after the break, the blocks a client assembles from the stream are the
-    /// fold's, and the stop reasons agree. Ended at the byte: the `input` a client closes from the
-    /// stream is the fold's, and the stop reasons agree.
+    /// A call whose arguments stop being JSON, in two pieces at every cut and ended at every byte:
+    /// the fold, the client-assembled stream blocks and the stop reasons agree.
     #[test]
     fn the_stream_and_the_fold_agree_on_a_call_whose_arguments_stop_being_json_at_every_cut() {
         const OUTPUT: &str = concat!(
@@ -1370,14 +1312,13 @@ mod tests {
         assert!(cuts > 100, "{cuts} cuts");
     }
 
-    /// The events of `output` read by the Qwen3 table through an engine of its own, as the gateway
-    /// reads each request.
+    /// The events of `output` read by the Qwen3 table through an engine of its own.
     fn parsed(output: &str) -> Vec<Event<'static>> {
         parsed_in(&[output], EngineFinish::Stop)
     }
 
-    /// The events of an output that arrives in `pieces`, read by the Qwen3 table through an engine
-    /// of its own and ended by `finish`.
+    /// The events of an output that arrives in `pieces`, read by Qwen3 through its own engine,
+    /// ended by `finish`.
     fn parsed_in(pieces: &[&str], finish: EngineFinish) -> Vec<Event<'static>> {
         let mut engine = Engine::new(qwen3(CallSyntax::Json), Declared::default());
         let mut out = Events::new();
@@ -1407,9 +1348,9 @@ mod tests {
 
     #[test]
     fn two_turns_of_two_calls_carry_four_distinct_tool_use_ids_the_stream_and_the_fold_agree_on() {
-        // A client keeps its `tool_use` blocks and `tool_result`s by id across the conversation:
-        // no id of one turn may come back in the next, and the stream must name the block as the
-        // folded message does.
+        // A client keeps its `tool_use` blocks and `tool_result`s by id across the conversation: no
+        // id of one turn may come back in the next, and the stream must name the block as the fold
+        // does.
         let mut seen: Vec<String> = Vec::new();
         for turn in 0..2 {
             let events = parsed(TWO_CALLS);
@@ -1447,10 +1388,8 @@ mod tests {
         assert_eq!(seen.len(), 4, "{seen:?}");
     }
 
-    /// `direct_text_index` is `Some` exactly in the state where feeding the content pushes one
-    /// `text_delta` with the text unchanged and nothing else, in every state the machine takes:
-    /// nothing open, whitespace held with nothing open, a thinking block open, a `tool_use` block
-    /// open, a text block open; for a text, a whitespace-only text and the empty text.
+    /// `direct_text_index` is `Some` exactly where feeding the content pushes one unchanged
+    /// `text_delta` and nothing else, in every machine state, for text, whitespace and empty text.
     #[test]
     fn direct_text_index_agrees_with_feed_in_every_state() {
         fn one_text_delta(out: &[MessageStreamEvent], text: &str) -> Option<u32> {
