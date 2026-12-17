@@ -36,7 +36,6 @@ use tokio::{
     time::{sleep, timeout_at},
 };
 
-pub(crate) use self::run_folder::own_run_folder;
 #[cfg(test)]
 pub(crate) use self::run_folder::RUN_MARKER;
 use self::{
@@ -45,6 +44,7 @@ use self::{
     ports::{Ports, HANDED},
     topology::{Topology, WorkerPlace},
 };
+pub(crate) use self::{gateway::owned_flags as gateway_flags, run_folder::own_run_folder};
 pub use self::{gateway::Load, worker::Worker};
 use crate::{
     cell::{self, Loaded, SPEC_FILE},
