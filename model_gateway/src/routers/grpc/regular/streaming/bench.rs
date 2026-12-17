@@ -1,12 +1,11 @@
-//! The stream state machines under a benchmark. A chat, completion, generate
-//! or Messages stream is driven the way the streaming tests drive theirs:
-//! over an engine stream of pre-encoded gRPC frames decoded by the client's
-//! own codec (no socket under it), writing to the bounded SSE channel a
-//! client reads from, with the bytes written as the result. The gRPC router
-//! module re-exports `EngineScript`, `StreamBench` and `ForcedChat`, the face
+//! The stream state machines under a benchmark. Chat, completion, generate and Messages streams
+//! are driven as the streaming tests drive them: an engine stream of pre-encoded gRPC frames,
+//! decoded by the client's own codec (no socket under the stream), written to the bounded SSE
+//! channel a client reads from. The result is the bytes written.
+//!
+//! The gRPC router module re-exports `EngineScript`, `StreamBench` and `ForcedChat` to
 //! `benches/stream_state_machines.rs`, `benches/forced_call_stream.rs` and
-//! `benches/symphony_messages_stream.rs` see; the module is compiled for the
-//! crate's test targets only.
+//! `benches/symphony_messages_stream.rs`. Compiled for the crate's test targets only.
 
 #![expect(
     clippy::expect_used,
@@ -56,22 +55,19 @@ use crate::routers::{
     },
 };
 
-/// The model the requests name.
 const MODEL: &str = "bench-model";
-/// The completion request's prompt (echoed by no scenario here).
 const COMPLETION_PROMPT: &str = "Say hello";
 
-/// The engine's side of one request, pre-encoded: one gRPC data frame per
-/// message, a chunk of one token per character of the text and the `stop`
-/// completion after them, read again for every iteration.
+/// The engine's side of one request, pre-encoded as one gRPC data frame per message: a
+/// one-token chunk per character, then the `stop` completion. Read again every iteration.
 pub struct EngineScript {
     frames: Vec<Bytes>,
     tokens: usize,
 }
 
 impl EngineScript {
-    /// One chunk per character of `text` (a character is a token under the
-    /// character tokenizer), then the completion of choice 0.
+    /// One chunk per character of `text` (a token under the character tokenizer), then the
+    /// completion of choice 0.
     pub fn single_tokens(text: &str) -> Self {
         let tokens = text.chars().count();
         let mut frames: Vec<Bytes> = text
@@ -82,9 +78,8 @@ impl EngineScript {
         Self { frames, tokens }
     }
 
-    /// [`Self::single_tokens`] with each chunk carrying its token's logprobs:
-    /// the sampled logprob and `candidates` ranked alternatives, the shape of
-    /// a logprobs stream's chunk on the wire.
+    /// [`Self::single_tokens`] with each chunk carrying its token's logprobs: the sampled
+    /// logprob and `candidates` ranked alternatives.
     pub fn single_tokens_with_logprobs(text: &str, candidates: u32) -> Self {
         let tokens = text.chars().count();
         let mut frames: Vec<Bytes> = text
@@ -100,8 +95,7 @@ impl EngineScript {
         self.tokens
     }
 
-    /// One reading of the script: its data frames, then the trailers that
-    /// end the stream as the engine ends a finished request.
+    /// One reading of the script: its data frames, then the trailers that end the stream.
     fn reading(&self) -> impl Stream<Item = Result<Frame<Bytes>, tonic::Status>> + Send + 'static {
         stream::iter(self.frames.clone())
             .map(|frame| Ok(Frame::data(frame)))
@@ -121,8 +115,8 @@ fn chunk(id: u32) -> proto::GenerateResponse {
     }
 }
 
-/// [`chunk`] with the token's logprobs: the sampled logprob and `candidates`
-/// ranked alternatives (the ids after the token's, one value each).
+/// [`chunk`] with the token's logprob and `candidates` ranked alternatives (the ids after
+/// the token's, one value each).
 fn chunk_with_logprobs(id: u32, candidates: u32) -> proto::GenerateResponse {
     let value = |k: u32| -0.5 - f32::from(u8::try_from(k).unwrap_or(u8::MAX));
     proto::GenerateResponse {
@@ -173,10 +167,9 @@ fn trailers_frame() -> Frame<Bytes> {
     Frame::trailers(trailers)
 }
 
-/// A chat request whose `tool_choice` forces a call, read as the gateway reads
-/// it under the JSON schema of a forced call: the
-/// request, its model's table and the prompt's tail, and the response's spec
-/// with the reader the gateway assigns (`assign_for`, the regular router's).
+/// A chat request whose `tool_choice` forces a call, with its model's table, the prompt's
+/// tail, the forced-call JSON schema, and the response spec carrying the reader that
+/// `assign_for` (the regular router's) assigns.
 pub struct ForcedChat {
     request: ChatCompletionRequest,
     table: Table,
@@ -186,15 +179,14 @@ pub struct ForcedChat {
 }
 
 impl ForcedChat {
-    /// The request on a model whose table reads a thought (Qwen3), the
-    /// reasoning separated: `tool_choice` names the declared function when
-    /// `named` and requires a call otherwise.
+    /// The request on a model whose table reads a thought (Qwen3), reasoning separated.
+    /// `tool_choice` names the declared function when `named`, else requires a call.
     pub fn on_a_thought_table(named: bool) -> Self {
         Self::new(Table::Qwen3, "<|im_start|>assistant\n", named, true)
     }
 
-    /// The same request on a model whose table reads no thought (Llama 4),
-    /// which separates none.
+    /// The same request on a model whose table reads no thought (Llama 4); no reasoning is
+    /// separated.
     pub fn on_a_plain_table(named: bool) -> Self {
         Self::new(
             Table::Llama4,
@@ -222,8 +214,7 @@ impl ForcedChat {
             }}]
         }))
         .expect("a chat request");
-        // The named function's parameter schema,
-        // or the root of a required call's list.
+        // Named: the function's parameter schema. Required: the root of the call list.
         let schema = if named {
             r#"{"type":"object","properties":{"q":{"type":"string"}}}"#
         } else {
@@ -240,8 +231,8 @@ impl ForcedChat {
         forced
     }
 
-    /// The gateway's assignment of the response's reader, which request
-    /// building asks once per request: whether a table reads the response.
+    /// Whether the gateway assigns this model's table as the response's reader; request
+    /// building asks once per request.
     pub fn assign(&self) -> bool {
         self.assignment().table() == self.table.name()
     }
@@ -273,7 +264,6 @@ pub struct StreamBench {
 }
 
 impl StreamBench {
-    /// Start the peer and build the drivers.
     pub async fn start() -> Self {
         let (url, peer) = loopback_peer().await;
         let client = VllmEngineClient::connect(&url)
@@ -304,9 +294,8 @@ impl StreamBench {
         };
         let mut chat_symphony = chat;
         chat_symphony.symphony = qwen3_assignment();
-        // The plain chat stream asking for the tokens' logprobs with five
-        // candidates each: no tools and no reasoning split, so every token
-        // goes out as a bare text delta carrying them.
+        // Logprobs with five candidates each; no tools and no reasoning split, so every
+        // token goes out as a bare text delta.
         let logprobs_request: ChatCompletionRequest = serde_json::from_value(json!({
             "model": MODEL,
             "messages": [{"role": "user", "content": "Hello"}],
@@ -316,8 +305,7 @@ impl StreamBench {
         }))
         .expect("a chat request with logprobs");
         let chat_logprobs = ChatResponseSpec::from(&logprobs_request);
-        // The same stream under Symphony's Qwen3 table: every token goes out
-        // as a text event of the step, which carries its logprobs.
+        // Under Symphony's Qwen3 table every token goes out as a text event of the step.
         let mut chat_symphony_logprobs = chat_logprobs.clone();
         chat_symphony_logprobs.symphony = qwen3_assignment();
         let completion_request: CompletionRequest = serde_json::from_value(json!({
@@ -360,21 +348,20 @@ impl StreamBench {
         self.chat_under(&self.chat_symphony, script).await
     }
 
-    /// The response stream of a chat request that forces a call, under the
-    /// reader the gateway assigns it: the bytes written.
+    /// A chat stream of a request that forces a call, under the reader the gateway assigns:
+    /// the bytes written.
     pub async fn chat_forced(&self, forced: &ForcedChat, script: &EngineScript) -> usize {
         self.chat_under(&forced.spec, script).await
     }
 
-    /// A plain chat stream asking for the tokens' logprobs with five
-    /// candidates each (a script of [`EngineScript::single_tokens_with_logprobs`]):
-    /// the bytes written.
+    /// A plain chat stream asking for logprobs with five candidates each (script from
+    /// [`EngineScript::single_tokens_with_logprobs`]): the bytes written.
     pub async fn chat_logprobs(&self, script: &EngineScript) -> usize {
         self.chat_under(&self.chat_logprobs, script).await
     }
 
-    /// [`Self::chat_logprobs`] under Symphony's Qwen3 table (the step writer's
-    /// path): the bytes written.
+    /// [`Self::chat_logprobs`] under Symphony's Qwen3 table (the step writer's path): the
+    /// bytes written.
     pub async fn chat_symphony_logprobs(&self, script: &EngineScript) -> usize {
         self.chat_under(&self.chat_symphony_logprobs, script).await
     }
@@ -466,14 +453,12 @@ impl StreamBench {
         bytes
     }
 
-    /// A plain Messages stream with thinking requested:
-    /// the bytes written.
+    /// A plain Messages stream with thinking requested: the bytes written.
     pub async fn messages(&self, script: &EngineScript) -> usize {
         self.messages_under(&self.messages, script).await
     }
 
-    /// A Messages stream with thinking requested, under Symphony's Qwen3
-    /// table: the bytes written.
+    /// [`Self::messages`] under Symphony's Qwen3 table: the bytes written.
     pub async fn messages_symphony(&self, script: &EngineScript) -> usize {
         self.messages_under(&self.messages_symphony, script).await
     }
@@ -502,9 +487,8 @@ impl StreamBench {
         bytes
     }
 
-    /// The engine stream of one reading of `script`: decoded by the client's
-    /// codec from the pre-encoded frames, owned against the peer and never
-    /// dispatched to it, so dropping it aborts nothing.
+    /// The engine stream of one reading of `script`, decoded by the client's codec. It is
+    /// never dispatched to the peer, so dropping it aborts nothing.
     fn engine_stream(&self, script: &EngineScript) -> ProtoStream {
         let mut codec =
             SizedProstCodec::<proto::GenerateResponse, Box<proto::GenerateResponse>>::default();
@@ -527,7 +511,6 @@ impl Drop for StreamBench {
     }
 }
 
-/// The dispatch of a benchmark request.
 fn dispatch(request_id: &str) -> DispatchMetadata {
     DispatchMetadata {
         request_id: request_id.to_string(),
@@ -547,9 +530,8 @@ async fn drain(mut rx: SseReceiver) -> usize {
     bytes
 }
 
-/// A loopback peer speaking HTTP/2 with no service behind it: what the
-/// client connects to, so the engine streams have an owner. It serves until
-/// the bench drops it.
+/// A loopback HTTP/2 peer with no service behind it, for the client to connect to. It
+/// serves until the bench drops it.
 #[expect(
     clippy::disallowed_methods,
     reason = "the peer's task is aborted with the bench that owns it; nothing waits for it"

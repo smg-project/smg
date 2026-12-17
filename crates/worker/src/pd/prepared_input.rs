@@ -1,15 +1,12 @@
-//! The prepared-input capability of a worker: what an encoder, a prefill or
-//! a decode worker reports of the contract under which the encoder prepares
-//! a request's media for the pair, and the rules by which three such
-//! workers form one pipeline.
+//! The prepared-input capability of a worker: what an encoder, a prefill or a decode worker
+//! reports of the contract under which the encoder prepares a request's media for the pair,
+//! and the rules by which three such workers form one pipeline.
 //!
-//! The capability arrives as one worker label ([`CAPABILITY_LABEL`]), a JSON
-//! object the worker's servicer writes. It holds facts of one worker (a
-//! role, a bootstrap address, a receive endpoint), so it is no part of the
-//! pairing descriptor, whose equality groups the prefill workers of a pair
-//! index. A worker holds it beside that descriptor, parsed once when the
-//! worker is built, and `Worker::prepared_input` reads it: nothing on a
-//! request path parses the label.
+//! The capability arrives as one worker label ([`CAPABILITY_LABEL`]), a JSON object the
+//! worker's servicer writes. It holds facts of one worker (a role, a bootstrap address, a
+//! receive endpoint), so it is no part of the pairing descriptor, whose equality groups the
+//! prefill workers of a pair index. A worker holds it beside that descriptor, parsed once when
+//! the worker is built; `Worker::prepared_input` reads it, so no request path parses the label.
 
 use std::collections::HashMap;
 
@@ -45,11 +42,10 @@ pub fn is_valid_topology(tp_size: u32, topology_contract: &str) -> bool {
     )
 }
 
-/// What one worker reports of its side of a prepared-input pipeline: the
-/// fields of the capability message its servicer writes into
-/// [`CAPABILITY_LABEL`], under the same names and types and in the same
-/// order. It is made from a label by [`Self::parse`] and [`Self::of`] and is
-/// non-exhaustive, so a field the message gains later breaks no reader.
+/// What one worker reports of its side of a prepared-input pipeline: the fields of the
+/// capability message its servicer writes into [`CAPABILITY_LABEL`], under the same names,
+/// types and order. Made from a label by [`Self::parse`] and [`Self::of`]; non-exhaustive, so
+/// a field the message gains later breaks no reader.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 #[non_exhaustive]
@@ -99,10 +95,9 @@ impl PreparedInputCapability {
         Self::parse(labels.get(CAPABILITY_LABEL)?)
     }
 
-    /// Whether this capability and `other` share the common prepared-input
-    /// contracts: contract [`VERSION`], [`LAYOUT`], a known topology on each
-    /// side, one model revision, one processor contract, and one embedding
-    /// element type.
+    /// Whether this capability and `other` share the prepared-input contracts: [`VERSION`],
+    /// [`LAYOUT`], a known topology on each side, one model revision, one processor contract
+    /// and one embedding element type.
     fn contracts_align(&self, other: &Self) -> bool {
         self.version == VERSION
             && other.version == VERSION
@@ -115,12 +110,11 @@ impl PreparedInputCapability {
             && self.embedding_dtype == other.embedding_dtype
     }
 
-    /// Whether this capability, an encoder's, and that of a `worker` on the
-    /// side `expected_worker_role` (`prefill` or `decode`) agree: the
-    /// version and the layout this crate pairs, a known topology and the
-    /// named role on each side, one model revision, one processor contract
-    /// and one embedding type, and one embedding backend unless the worker
-    /// is a decode.
+    /// Whether this capability, an encoder's, and that of a `worker` on the side
+    /// `expected_worker_role` (`prefill` or `decode`) agree: the named role on each side, the
+    /// version and layout this crate pairs, a known topology on each side, one model revision,
+    /// processor contract and embedding type, and one embedding backend unless the worker is a
+    /// decode.
     pub fn serves(&self, worker: &Self, expected_worker_role: &str) -> bool {
         self.role == "encoder"
             && worker.role == expected_worker_role

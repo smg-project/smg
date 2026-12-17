@@ -715,9 +715,9 @@ impl<G: Generation> Objects<G> {
     /// list is held back and tried again where one the host registers is. A row states no breaker
     /// settings.
     ///
-    /// Without them objects take the worker crate's default (the stock controller hands none): five
-    /// failures in a row, each within 60 seconds of the one before, open a breaker for 30 seconds,
-    /// and two successes in a row close it.
+    /// Without them objects take the worker crate's default (the stock controller hands none): ten
+    /// failures in a row, each within 120 seconds of the one before, open a breaker for 60 seconds,
+    /// and three successes in a row close it.
     ///
     /// An object laid in a standing object's place is built with the same settings, so it keeps
     /// that object's breaker: its failure count and its open window.
