@@ -674,13 +674,17 @@ impl WidthAnchor {
         }
     }
 
+    /// The newest change that invalidated earlier readings of this rank.
+    fn cutoff(&self, rank: i32) -> Option<Instant> {
+        self.retired_before.max(
+            self.rank_cutoffs
+                .as_ref()
+                .and_then(|dates| *dates.get(rank as usize)?),
+        )
+    }
+
     fn retired(&self, rank: i32, at: Instant) -> bool {
-        self.retired_before.is_some_and(|r| at < r)
-            || self.rank_cutoffs.as_ref().is_some_and(|dates| {
-                dates
-                    .get(rank as usize)
-                    .is_some_and(|start| start.is_some_and(|t| at < t))
-            })
+        self.cutoff(rank).is_some_and(|start| at < start)
     }
 
     /// A poll started before a membership change cannot attest the new set.
@@ -1393,6 +1397,9 @@ struct RankSample {
     unpublished: bool,
     used: Option<CountTime>,
     total: Option<CountTime>,
+    /// Oldest boundary a delayed count must clear, even if the
+    /// current reading carries no corresponding measurement.
+    count_floor: Option<Instant>,
     verdict_excluded: bool,
     /// A retired or out-of-order push left the live reading intact.
     /// Keep unpinned capacity partial until a fresh push or poll confirms it.
@@ -1413,6 +1420,9 @@ impl RankSample {
         fields: LoadTelemetry,
         at: Instant,
     ) {
+        if row.is_placeholder || self.count_floor.is_some_and(|floor| at <= floor) {
+            return;
+        }
         // A poll can carry pushed pressure without accepting its
         // capacity. Count corrections follow that pressure's clock.
         let Some(current) = self
@@ -1532,6 +1542,7 @@ impl RankSample {
             unpublished: false,
             used: measured,
             total: measured,
+            count_floor: self.count_floor,
             verdict_excluded: false,
             rejected: false,
             push_clear_counted: None,
@@ -1564,9 +1575,16 @@ impl RankSample {
         entry.kept_used_tokens_age_ms = age_at(&mut self.used, used, at);
         entry.kept_total_tokens_age_ms = age_at(&mut self.total, total, at);
         if entry.is_placeholder {
-            // A cold record has no measured counters to transfer.
+            // Handshake capacity is real. The cold usage zero is not
+            // a measurement, and pre-restart counts must stay out.
+            self.count_floor = self.count_floor.max(Some(at));
             self.used = None;
-            self.total = None;
+            entry.kept.insert(LoadTelemetry::USED_TOKENS);
+            entry.kept_used_tokens_age_ms = None;
+            if total || entry.max_total_num_tokens <= 0 {
+                self.total = None;
+                entry.kept_total_tokens_age_ms = None;
+            }
         }
     }
 }
@@ -2643,6 +2661,9 @@ impl<G: Generation> WorkerMonitor<G> {
                     );
                     if keep_pressure {
                         next.push_clear_counted = sample.push_clear_counted;
+                        next.count_floor = next
+                            .count_floor
+                            .max(pressure_cutoff.checked_sub(PUSHED_ONE_WAY_MARGIN));
                         // The pressure and the two token counts can come
                         // from different records. Check each sample against
                         // the same cutoff before copying it across a swap.
@@ -2807,7 +2828,10 @@ impl<G: Generation> WorkerMonitor<G> {
         let mut retired_voter = false;
         for (row, sample) in file.report.loads.iter().zip(&mut file.samples) {
             if sample.pushed_sample_at.is_some_and(|at| {
-                file.width.retired(row.dp_rank, at) && !anchor.retired(row.dp_rank, at)
+                // The transport allowance can leave pressure live after
+                // capacity expires. Only a newer cutoff can retire it.
+                file.width.cutoff(row.dp_rank) > anchor.cutoff(row.dp_rank)
+                    && file.width.retired(row.dp_rank, at)
             }) {
                 retired_voter |= sample.counts_for_verdict(version);
                 sample.verdict_excluded = true;

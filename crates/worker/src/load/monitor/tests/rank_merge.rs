@@ -1557,6 +1557,15 @@ async fn rank_width_a_swap_keeps_missing_and_corrected_usage_distinct() {
         assert!(row.kept.contains(LoadTelemetry::USED_TOKENS));
         assert_eq!(row.kept_used_tokens_age_ms, measured.then_some(6));
         let mut late = rank_push(2, 16).used_tokens(900);
+        // This sample predates the swap reply even with the transport margin.
+        late.age = Duration::from_millis(34);
+        monitor.apply_pushed_load(&w, 0, &late, at(1074));
+        monitor.flush_pushed();
+        let report = published_report(&monitor, w.url());
+        assert_eq!(
+            report.loads[0].kept_used_tokens_age_ms,
+            measured.then_some(6)
+        );
         late.age = Duration::from_millis(9);
         monitor.apply_pushed_load(&w, 0, &late, at(1075));
         monitor.flush_pushed();
@@ -1616,4 +1625,50 @@ async fn rank_width_a_late_poll_cannot_redate_counts_to_newer_pressure() {
     let row = &report.loads[0];
     assert_eq!(row.sampled_at, Some(at(1500)));
     assert_eq!(row.kept_total_tokens_age_ms, Some(440));
+    assert_eq!(row.kept_used_tokens_age_ms, Some(440));
+}
+
+#[tokio::test]
+async fn rank_width_a_retraction_retires_live_pressure_even_after_capacity_expired() {
+    let (monitor, w) = versioned_monitor();
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    versioned_poll(&monitor, &w, t, poll_with_slots(&[(0, 1000)], 1, 4));
+    monitor.merge_poll(
+        &mut monitor.pushed_reports.lock(),
+        &mut [(
+            Arc::clone(&w),
+            Some(poll_with_slots(&[(0, 1000), (1, 1000)], 2, 4)),
+        )],
+        (at(1000), at(1005)),
+        Some((1, 1)),
+        &FxHashMap::default(),
+    );
+    let mut idle = rank_push(2, 4).token_usage(0.0);
+    idle.age = Duration::from_secs(1);
+    monitor.apply_pushed_load(&w, 1, &idle, at(2010));
+    monitor.apply_pushed_load(&w, 0, &rank_push(2, 4).token_usage(0.9), at(2040));
+    assert!(!w.is_overloaded());
+    versioned_poll(&monitor, &w, at(2000), WorkerLoadResponse::default());
+    assert!(w.is_overloaded());
+}
+
+#[tokio::test]
+async fn rank_width_a_cold_handshake_dates_capacity_but_invalidates_usage() {
+    let (monitor, w) = rank_monitor("grpc://cold-capacity:9000");
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    let cold = pushed(0).dp_rank_count(0).used_tokens(0).total_tokens(1000);
+    monitor.apply_pushed_load(&w, 0, &cold, at(100));
+    monitor.apply_pushed_load(&w, 0, &rank_push(1, 4), at(150));
+    let mut old = pushed(1).used_tokens(900).total_tokens(4000);
+    old.age = Duration::from_millis(100);
+    monitor.apply_pushed_load(&w, 0, &old, at(180));
+    monitor.flush_pushed();
+    let report = published_report(&monitor, w.url());
+    let row = &report.loads[0];
+    assert_eq!(row.max_total_num_tokens, 1000);
+    assert_eq!(row.kept_total_tokens_age_ms, Some(50));
+    assert!(row.kept.contains(LoadTelemetry::USED_TOKENS));
+    assert_eq!(row.kept_used_tokens_age_ms, None);
 }
