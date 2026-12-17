@@ -5,8 +5,11 @@
 //! - [`RowRevision`] and facts the object cannot represent stay beside it for `Objects::row_of`.
 //!   An in-place replacement can inherit running state and status.
 //! - [`object()`] builds from a row. [`facts()`] reads a worker over a standing row or defaults.
-//!   Decisions read zone, priority, running limits and encode offers from rows. `Objects::lent`
-//!   lends vision and demand facts with each list. Collectors use the row id for signals and reach.
+//!   Decisions read zone, priority, running limits and encode offers from rows. A row's
+//!   `max_running` also supplies a fallback running window where neither a window label nor a load
+//!   report names one.
+//!   `Objects::lent` lends vision and demand facts with each list. Collectors use the row id
+//!   for signals and reach.
 //! - Connect, drain and [`HealthAdapter`] report the object's status to the store. Writing the
 //!   store's status table alone does not move the object. Both registration paths preserve an
 //!   omitted KV engine id within the same life if row bounds permit (`keep_engine_id`).

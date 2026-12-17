@@ -9,6 +9,7 @@
 use std::{
     collections::{BTreeMap, VecDeque},
     fmt,
+    num::NonZeroU16,
     sync::{
         atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering},
         Arc, Weak,
@@ -18,7 +19,7 @@ use std::{
 
 use arc_swap::ArcSwapOption;
 use parking_lot::Mutex;
-use tokio::sync::Notify;
+use tokio::{sync::Notify, task::AbortHandle};
 
 /// Observer notified immediately after a worker's live in-flight load counter
 /// rises or falls ([`WorkerRuntime::register_load_observer`]).
@@ -287,6 +288,13 @@ pub struct WorkerRuntime {
     /// registry of its own: the order lives and dies with the worker, and a
     /// same-URL replacement inherits it with them.
     pd_queue: Mutex<PdQueue>,
+    /// Current incumbent's effective running window (`u16`, 0 = none) in the
+    /// low 16 bits, tagged with the owning replacement generation in the high
+    /// 48 bits, so waiters on a superseded handle read a narrowed window.
+    pd_window: AtomicU64,
+    /// Serializes `smg_pd_admission_window` writes and tracks the active
+    /// move-publisher task handle, fenced by the same generation as `pd_window`.
+    pd_window_publisher: Mutex<PdWindowPublisher>,
     processed_counter: AtomicUsize,
     worker_routing_key_load: WorkerRoutingKeyLoad,
     revision: AtomicU64,
@@ -796,6 +804,14 @@ impl PdQueue {
     }
 }
 
+#[derive(Debug, Default)]
+struct PdWindowPublisher {
+    generation: u64,
+    task: Option<AbortHandle>,
+}
+
+const PD_WINDOW_GEN_MASK: u64 = (1u64 << 48) - 1;
+
 impl WorkerRuntime {
     pub fn new(url: &str, initial_status: WorkerStatus) -> Self {
         Self {
@@ -813,6 +829,8 @@ impl WorkerRuntime {
             pd_admitted: AtomicUsize::new(0),
             pd_waiting_rooms: AtomicUsize::new(0),
             pd_queue: Mutex::new(PdQueue::default()),
+            pd_window: AtomicU64::new(0),
+            pd_window_publisher: Mutex::new(PdWindowPublisher::default()),
             processed_counter: AtomicUsize::new(0),
             worker_routing_key_load: WorkerRoutingKeyLoad::new(url),
             revision: AtomicU64::new(0),
@@ -1494,6 +1512,108 @@ impl WorkerRuntime {
         for wake in wakes {
             wake.notify_one();
         }
+    }
+
+    fn wake_all_pd(&self) {
+        let wakes: Vec<Arc<Notify>> = self
+            .pd_queue
+            .lock()
+            .waiting
+            .iter()
+            .map(|waiting| Arc::clone(&waiting.wake))
+            .collect();
+        for wake in wakes {
+            wake.notify_one();
+        }
+    }
+
+    /// Effective running window of the current worker sharing this runtime.
+    pub fn pd_window(&self) -> Option<u16> {
+        NonZeroU16::new(self.pd_window.load(Ordering::Acquire) as u16).map(NonZeroU16::get)
+    }
+
+    /// Transfer ownership of the shared PD window and gauge publisher to a
+    /// same-URL replacement, aborting any previous move publisher.
+    pub fn adopt_pd_window(&self, window: Option<u16>) -> u64 {
+        let mut publisher = self.pd_window_publisher.lock();
+        if let Some(task) = publisher.task.take() {
+            task.abort();
+        }
+        let next_gen = (publisher.generation + 1) & PD_WINDOW_GEN_MASK;
+        publisher.generation = next_gen;
+        let next = (next_gen << 16) | u64::from(window.unwrap_or(0));
+        let prev = self.pd_window.swap(next, Ordering::AcqRel);
+        drop(publisher);
+        if (prev as u16) != (next as u16) {
+            self.wake_all_pd();
+        }
+        next_gen
+    }
+
+    /// Update the shared PD window from a load report for `expected_gen`.
+    /// Stale updates from a superseded generation are ignored.
+    pub fn update_pd_window(&self, expected_gen: u64, window: u16) {
+        let next = (expected_gen << 16) | u64::from(window);
+        let mut prev = self.pd_window.load(Ordering::Acquire);
+        loop {
+            if (prev >> 16) != expected_gen || prev == next {
+                return;
+            }
+            match self.pd_window.compare_exchange_weak(
+                prev,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    self.wake_all_pd();
+                    return;
+                }
+                Err(observed) => prev = observed,
+            }
+        }
+    }
+
+    /// Stop any active PD window move publisher belonging to `expected_gen`
+    /// and advance the generation so late writes from it cannot land.
+    pub fn stop_pd_window_publisher(&self, expected_gen: u64) {
+        let mut publisher = self.pd_window_publisher.lock();
+        if publisher.generation == expected_gen {
+            if let Some(task) = publisher.task.take() {
+                task.abort();
+            }
+            publisher.generation = (publisher.generation + 1) & PD_WINDOW_GEN_MASK;
+        }
+    }
+
+    /// Run `publish` under the PD window publish lock if `expected_gen` still
+    /// owns this runtime, replacing any earlier publisher task handle.
+    pub fn publish_pd_window<R>(
+        &self,
+        expected_gen: u64,
+        publish: impl FnOnce() -> (R, Option<AbortHandle>),
+    ) -> Option<R> {
+        let mut publisher = self.pd_window_publisher.lock();
+        if publisher.generation != expected_gen {
+            return None;
+        }
+        if let Some(old) = publisher.task.take() {
+            old.abort();
+        }
+        let (result, task) = publish();
+        publisher.task = task;
+        Some(result)
+    }
+
+    /// Run `publish` under the PD window publish lock if `expected_gen` still
+    /// owns this runtime, leaving the active publisher task registered.
+    pub fn publish_pd_window_move(&self, expected_gen: u64, publish: impl FnOnce()) -> bool {
+        let publisher = self.pd_window_publisher.lock();
+        if publisher.generation != expected_gen {
+            return false;
+        }
+        publish();
+        true
     }
 
     /// Join the admission queue at the back, needing `rooms`; the place comes

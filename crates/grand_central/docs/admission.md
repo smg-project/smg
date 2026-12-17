@@ -452,10 +452,9 @@ The scheduler uses only those that count sends.
   The use ratio omits them from both sums.
   A limit using a load metric still needs a valid measurement to count the worker toward queue capacity.
 
-- **A window that a controller is given as a field alone binds late.**
-  A load limit asks the worker for its label, in a gateway and in a controller.
-  A worker that is registered at a controller with `max_running` and no such label states no window until its first fresh report, and again while its report is stale.
-  Write the window as a label to bind the worker from its registration on.
+- **A controller row's `max_running` binds from registration on.**
+  Where no fresh report or window label names a window, the worker carries `max_running`, saturated to 65,535.
+  A window label stands over `max_running`.
 
 - **A label states one number for the whole worker.**
   A report states the sum of its ranks' windows, and a label is read as written.

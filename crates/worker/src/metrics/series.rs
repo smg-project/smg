@@ -134,6 +134,14 @@ pub fn run_upkeep() {
     }
 }
 
+/// Drop one named per-worker gauge for `url` from the installed store while
+/// the worker remains registered (e.g. a same-URL role change).
+pub fn remove_gauge(name: &str, url: &str) {
+    if let Some(series) = INSTALLED.get() {
+        series.remove_gauge(name, url);
+    }
+}
+
 /// What the store keeps of an address besides its series: the workers that
 /// served it and may still write for it, and whether its registration was
 /// removed.
@@ -247,6 +255,12 @@ impl WorkerSeries {
         self.distributions
             .lock()
             .retain(|key, _| !keyed_to(key, url));
+    }
+
+    /// Drop one named per-worker gauge for `url` without retiring the address.
+    pub fn remove_gauge(&self, name: &str, url: &str) {
+        self.registry
+            .retain_gauges(|key, _| !(key.name() == name && keyed_to(key, url)));
     }
 
     fn describe(&self, name: &KeyName, description: &SharedString) {

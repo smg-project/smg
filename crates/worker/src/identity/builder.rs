@@ -10,7 +10,7 @@ use super::{
     },
     endpoint::Endpoint,
     metadata::{resolved_bootstrap_port, DecodingLabels, WorkerKeyCheck},
-    running_window::running_window,
+    running_window::{running_window, ReportedWindow},
 };
 use crate::{
     connection::{
@@ -106,6 +106,8 @@ pub struct BasicWorkerBuilder<D = NoConnector> {
     /// The labels discovery read from the engine, recorded on the worker so a
     /// later refresh replaces exactly these; empty when none were discovered.
     discovered_labels: HashMap<String, String>,
+    /// Fallback running window used when no label names one.
+    running_window: Option<u16>,
 }
 
 impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
@@ -140,6 +142,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             connect_signal_tx: None,
             overload_defaults: OverloadThresholds::default(),
             discovered_labels: HashMap::new(),
+            running_window: None,
         }
     }
 
@@ -162,6 +165,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         let metadata = worker.metadata();
         let mut builder = Self::from_spec((*metadata.spec).clone())
             .http2(worker.http2())
+            .running_window(metadata.running_window_fallback)
             .discovered_labels((*metadata.discovered_labels).clone())
             .health_config(metadata.health_config.clone())
             .health_endpoint(metadata.health_endpoint.clone())
@@ -252,6 +256,12 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
     /// Set labels for worker identification
     pub fn labels(mut self, labels: HashMap<String, String>) -> Self {
         self.spec.labels = labels;
+        self
+    }
+
+    /// Set a fallback running window used when no window label names one.
+    pub fn running_window(mut self, window: Option<u16>) -> Self {
+        self.running_window = window.filter(|&w| w > 0);
         self
     }
 
@@ -496,7 +506,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
     /// enters a registry ([`Worker::publish_series`]). A worker that is built
     /// and never enters leaves the series of its address as they stood.
     pub fn build(mut self) -> BasicWorker {
-        use std::sync::atomic::AtomicBool;
+        use std::sync::atomic::{AtomicBool, AtomicU64};
 
         use tokio::sync::OnceCell;
 
@@ -522,6 +532,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             overload: OverloadThresholds::resolve(&self.spec.overload, self.overload_defaults),
             pd_pairing: PdPairing::derive(&self.spec),
             running_window: running_window(&self.spec.labels, &redacted_url),
+            running_window_fallback: self.running_window,
             bootstrap_port: resolved_bootstrap_port(&self.spec, &redacted_url),
             redacted_url,
             decoding: DecodingLabels::of(&self.spec),
@@ -586,6 +597,10 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         let resilience = self.resilience.unwrap_or_default();
 
         let metric_handles = Arc::new(WorkerHandles::new(metadata.spec.url.as_str()));
+        let runtime = WorkerRuntime::new(&metadata.spec.url, initial_status);
+        if let Some(window) = metadata.running_window.or(metadata.running_window_fallback) {
+            runtime.update_pd_window(0, window);
+        }
 
         BasicWorker {
             grpc_dial: Default::default(),
@@ -595,7 +610,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
                 metadata.spec.kv_engine_id.clone().map(Arc::new),
             )),
             kv_engine_id_unconfirmed: Arc::new(AtomicBool::new(false)),
-            runtime: ArcSwap::from_pointee(WorkerRuntime::new(&metadata.spec.url, initial_status)),
+            runtime: ArcSwap::from_pointee(runtime),
             circuit_breaker: ArcSwap::from_pointee(CircuitBreaker::with_config_and_label(
                 self.circuit_breaker_config,
                 metadata.spec.url.clone(),
@@ -608,7 +623,8 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             zmq_connect_started: Arc::new(AtomicBool::new(false)),
             zmq_connect_abort: Arc::new(ArcSwapOption::empty()),
             superseded: AtomicBool::new(false),
-            reported_window: Default::default(),
+            pd_window_gen: AtomicU64::new(0),
+            reported_window: ReportedWindow::new(self.running_window.unwrap_or(0)),
             connect_signal_tx: self.connect_signal_tx,
             models_override: Arc::new(ArcSwap::from_pointee(WorkerModels::Wildcard)),
             http_client,
@@ -1380,5 +1396,73 @@ mod tests {
             .connection_mode(ConnectionMode::Zmq)
             .build();
         assert_eq!(tcp.base_url(), "tcp://127.0.0.1:5555/");
+    }
+
+    /// A fallback running window applies when no label names one; a valid label wins and zero is ignored.
+    #[test]
+    fn running_window_fallback_applies_without_label() {
+        let fallback = BasicWorkerBuilder::new("grpc://w:50051")
+            .running_window(Some(64))
+            .build();
+        assert_eq!(fallback.max_running_requests(), Some(64));
+
+        let label_wins = BasicWorkerBuilder::new("grpc://w:50051")
+            .label("max_running_requests", "32")
+            .running_window(Some(64))
+            .build();
+        assert_eq!(label_wins.max_running_requests(), Some(32));
+
+        let zero = BasicWorkerBuilder::new("grpc://w:50051")
+            .running_window(Some(0))
+            .build();
+        assert_eq!(zero.max_running_requests(), None);
+    }
+
+    /// A load report overrides a fallback running window and notifies receivers on moves.
+    #[test]
+    fn running_window_load_report_overrides_fallback() {
+        use crate::worker::{SchedulerLoadSnapshot, WorkerLoadResponse};
+
+        let worker = BasicWorkerBuilder::new("grpc://w:50051")
+            .running_window(Some(4))
+            .build();
+        let mut moves = worker
+            .running_window_moves()
+            .expect("unlabelled worker with fallback still follows load reports");
+        assert_eq!(worker.max_running_requests(), Some(4));
+
+        let report = WorkerLoadResponse {
+            dp_rank_count: 1,
+            loads: vec![SchedulerLoadSnapshot {
+                max_running_requests: 8,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        worker.record_running_window(&report);
+        assert_eq!(worker.max_running_requests(), Some(8));
+        assert_eq!(*moves.borrow_and_update(), 8);
+    }
+
+    /// `carrying()` keeps a fallback running window without promoting a removed label into it.
+    #[test]
+    fn carrying_preserves_running_window_fallback_without_leaking_label() {
+        let with_fallback: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://w:50051")
+                .running_window(Some(64))
+                .build(),
+        );
+        let carried = BasicWorkerBuilder::carrying(&with_fallback).build();
+        assert_eq!(carried.max_running_requests(), Some(64));
+
+        let labelled: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://w:50051")
+                .label("max_running_requests", "32")
+                .build(),
+        );
+        let unlabelled = BasicWorkerBuilder::carrying(&labelled)
+            .labels(HashMap::new())
+            .build();
+        assert_eq!(unlabelled.max_running_requests(), None);
     }
 }

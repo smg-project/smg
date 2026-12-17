@@ -233,7 +233,13 @@ fn running_window(
     });
     let reported = fresh.map(|(row, _)| row.max_running);
     let reported = reported.filter(|&window| window != 0);
-    reported.or_else(|| worker.metadata().running_window.map(u32::from))
+    reported.or_else(|| {
+        let metadata = worker.metadata();
+        metadata
+            .running_window
+            .or(metadata.running_window_fallback)
+            .map(u32::from)
+    })
 }
 
 /// Whole sends and remaining tokens use separate counts. For text the latter uses bytes

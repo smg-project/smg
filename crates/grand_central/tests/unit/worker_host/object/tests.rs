@@ -276,12 +276,22 @@ fn a_rows_card_carries_the_parsers_its_labels_name() {
     assert_eq!(card.reasoning_parser, None);
 }
 
-/// A row that states the window by its fact alone states none until a report of the worker does.
+/// A row's running window follows label -> load report -> `facts.max_running`.
 #[test]
-fn an_object_states_the_running_window_that_its_rows_labels_name() {
+fn an_object_states_the_running_window_from_its_rows_label_or_max_running() {
+    use smg_worker::worker::{SchedulerLoadSnapshot, WorkerLoadResponse};
+
+    let report = WorkerLoadResponse {
+        dp_rank_count: 1,
+        loads: vec![SchedulerLoadSnapshot {
+            max_running_requests: 12,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
     let window = ("max_running_requests".to_string(), "4".to_string());
     let labelled = object(&row(WorkerFacts {
-        labels: BTreeMap::from([window]),
+        labels: BTreeMap::from([window.clone()]),
         ..at(URL)
     }));
     assert_eq!(labelled.max_running_requests(), Some(4));
@@ -289,7 +299,27 @@ fn an_object_states_the_running_window_that_its_rows_labels_name() {
         max_running: Some(4),
         ..at(URL)
     }));
-    assert_eq!(by_its_fact.max_running_requests(), None);
+    assert_eq!(by_its_fact.max_running_requests(), Some(4));
+    assert!(by_its_fact.running_window_moves().is_some());
+    by_its_fact.record_running_window(&report);
+    assert_eq!(by_its_fact.max_running_requests(), Some(12));
+    let label_wins = object(&row(WorkerFacts {
+        labels: BTreeMap::from([window]),
+        max_running: Some(8),
+        ..at(URL)
+    }));
+    label_wins.record_running_window(&report);
+    assert_eq!(label_wins.max_running_requests(), Some(4));
+    let zero = object(&row(WorkerFacts {
+        max_running: Some(0),
+        ..at(URL)
+    }));
+    assert_eq!(zero.max_running_requests(), None);
+    let saturated = object(&row(WorkerFacts {
+        max_running: Some(70_000),
+        ..at(URL)
+    }));
+    assert_eq!(saturated.max_running_requests(), Some(u16::MAX));
 }
 
 /// What a row's cards cost is held to a number, whatever its labels say. A

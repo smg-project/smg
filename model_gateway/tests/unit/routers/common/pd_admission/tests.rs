@@ -626,6 +626,44 @@ fn the_gauge_follows_the_window_of_a_rebuilt_decode() {
     assert!(line.ends_with(" 8"), "{line}");
 }
 
+/// A superseded decode worker's pending load-move notification cannot
+/// overwrite a fixed-window replacement's `smg_pd_admission_window` gauge.
+#[test]
+fn superseded_publishers_pending_move_does_not_overwrite_fixed_replacement() {
+    use crate::{
+        observability::metrics::test_support::render_with_recorder,
+        routers::common::snapshot::WorkerRegistry,
+    };
+
+    let url = "grpc://127.0.0.1:9912";
+    let registry = WorkerRegistry::new();
+    let old = decode_worker(url, None);
+    let id = registry.register(Arc::clone(&old)).expect("register old");
+    let replacement = decode_worker(url, Some(4));
+
+    let rendered = render_with_recorder(|| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime");
+        runtime.block_on(async {
+            announce_decode_window(old.as_ref());
+            // Queue a wake on `old`'s publisher before yielding, then replace
+            // and publish the fixed window before any yield runs `old`'s task.
+            old.record_running_window(&stating(16));
+            assert!(registry.replace(&id, Arc::clone(&replacement)));
+            follow_rebuilt_decode_window(replacement.as_ref());
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+        });
+    });
+    let line = rendered
+        .lines()
+        .find(|line| line.starts_with("smg_pd_admission_window{") && line.contains(":9912\""))
+        .unwrap_or_else(|| panic!("no window gauge:\n{rendered}"));
+    assert!(line.ends_with(" 4"), "{line}");
+}
+
 /// Only decode workers carry the gate's window; a prefill worker without
 /// one is not announced.
 #[test]
