@@ -9,7 +9,7 @@ use super::{
         ZmqRankDiscovery,
     },
     endpoint::Endpoint,
-    metadata::{DecodingLabels, WorkerKeyCheck},
+    metadata::{resolved_bootstrap_port, DecodingLabels, WorkerKeyCheck},
     running_window::running_window,
 };
 use crate::{
@@ -522,6 +522,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             overload: OverloadThresholds::resolve(&self.spec.overload, self.overload_defaults),
             pd_pairing: PdPairing::derive(&self.spec),
             running_window: running_window(&self.spec.labels, &redacted_url),
+            bootstrap_port: resolved_bootstrap_port(&self.spec, &redacted_url),
             redacted_url,
             decoding: DecodingLabels::of(&self.spec),
             spec: Arc::new(self.spec),
