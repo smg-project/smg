@@ -385,7 +385,7 @@ fn between_two_lists_a_starved_ticket_keeps_its_place_in_the_order() {
     let (tickets, now) = (Tickets::default(), Instant::now());
     let low = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
     let high = held(tickets.admit(&asked(-10, 2), spec.pool(), &spec, now));
-    // Two places stand free on the room's count: no turn books one there.
+    // Two places stand free on the room's count: no turn books one while unlisted.
     spec.pool().free.set(2);
     spec.pool().unlisted.set(true);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
@@ -393,9 +393,23 @@ fn between_two_lists_a_starved_ticket_keeps_its_place_in_the_order() {
     assert_eq!(stands(&tickets, low), None, "the starved ticket waits");
     assert_eq!(spec.pool().booked.get(), 0, "nothing is booked");
 
+    // Once listed with one place free, the starved ticket books ahead of `high`.
+    spec.pool().free.set(1);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now + AGE);
     assert_eq!(stands(&tickets, low), Some(Wait::Now), "the next list");
     assert_eq!(spec.pool().booked.get(), 1);
+    let high_again = Asked {
+        ticket: Some(high),
+        ..asked(-10, 2)
+    };
+    assert!(matches!(
+        tickets.admit(&high_again, spec.pool(), &spec, now + AGE),
+        Admitted::Held {
+            id,
+            filed: false,
+            ..
+        } if id == high
+    ));
 }
 
 /// The pass starts again behind each starved turn: the entry's next

@@ -874,3 +874,83 @@ fn a_deferred_seek_displaced_by_a_higher_band_ticket_stays_deferred_until_head_a
         "canceling the higher-priority newcomer must restore the displaced head's deferred eviction"
     );
 }
+
+/// A deferred preemption check that races an unlisted wake keeps `Seek::Deferred`
+/// and runs once the unbook hold clears and the ticket returns to waiting.
+#[test]
+fn a_deferred_seek_racing_an_unlisted_wake_survives_and_evicts() {
+    use std::rc::Rc;
+
+    let spec = Rc::new(Spec::of(0));
+    let tickets = Rc::new(Tickets::default());
+    let now = Instant::now();
+
+    spec.pool().unbooking.set(true);
+    let head = held(tickets.admit(&asked(-10, 1), spec.pool(), &*spec, now));
+
+    let spec_hook = Rc::clone(&spec);
+    let tickets_hook = Rc::clone(&tickets);
+    at_the_seek_deferred(move || {
+        spec_hook.pool().unlisted.set(true);
+        tickets_hook.sweep(&*spec_hook, now);
+    });
+    tickets.sought(head, spec.pool(), -10, now);
+    assert_eq!(stands(&tickets, head), Some(Wait::Now));
+
+    spec.pool().unbooking.set(false);
+    let again = Asked {
+        ticket: Some(head),
+        ..asked(-10, 1)
+    };
+    let answer = tickets.admit(&again, spec.pool(), &*spec, now);
+    assert!(matches!(
+        answer,
+        Admitted::Held {
+            id,
+            filed: false,
+            ..
+        } if id == head
+    ));
+    tickets.reported(&*spec, now);
+    assert_eq!(
+        *spec.pool().seekers.borrow(),
+        [-10],
+        "deferred seek must not stay stranded in Seek::Claimed after an unlisted wake"
+    );
+}
+
+/// Rearming a put-back ticket after an unlisted wake keeps host ownership across
+/// waiter replacement so dropping `Preemptible` does not discard the live ticket.
+#[test]
+fn a_rearmed_asked_ticket_keeps_host_ownership_against_give_up_untaken() {
+    let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
+    let id = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+
+    spec.pool().unlisted.set(true);
+    tickets.sweep(&spec, now);
+    assert_eq!(stands(&tickets, id), Some(Wait::Now));
+
+    let waiter = tickets.waiter(id).expect("ticket on file");
+    waiter.take();
+    drop(waiter);
+
+    let again = Asked {
+        ticket: Some(id),
+        ..asked(-100, 1)
+    };
+    let answer = tickets.admit(&again, spec.pool(), &spec, now);
+    assert!(matches!(
+        answer,
+        Admitted::Held {
+            id: held_id,
+            filed: false,
+            ..
+        } if held_id == id
+    ));
+
+    assert!(tickets.give_up_untaken(id, &spec, now));
+    assert!(
+        tickets.waiter(id).is_some(),
+        "rearmed ticket must keep host ownership when give_up_untaken runs"
+    );
+}

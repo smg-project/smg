@@ -35,7 +35,7 @@ use rustc_hash::FxHashMap;
 
 use super::{
     order::{Asks, Chooses, Key, Look, Move, Order, REACH},
-    Room, Stands, Ticket,
+    Room, Ticket,
 };
 
 /// One tenant's waiting tickets of one band, by their numbers: the order
@@ -422,7 +422,7 @@ impl Chooses for TenantFair {
         };
         self.at += 1;
         self.after = place;
-        let waits = |ticket: &&mut Ticket| ticket.stands == Stands::Waiting && ticket.band == band;
+        let waits = |ticket: &&mut Ticket| ticket.stands.in_order() && ticket.band == band;
         let Some(ticket) = tickets.get_mut(&id).filter(waits) else {
             // The ring is read again from the line's own place: what was
             // read ahead stands behind a line that just changed.

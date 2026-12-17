@@ -486,7 +486,7 @@ const ARRIVED: u64 = 1 << 61;
 const PUT_BACK: u64 = 1;
 
 /// What a put-back's ticket states in place of the spec that charged its request
-/// ([`Tickets::turned_under`]) where a good end trued the charge up before the filing
+/// ([`Tickets::local_charged`]) where a good end trued the charge up before the filing
 /// ([`Tickets::trued`]). No spec bears the number, and the limits' step makes the turn no word
 /// of a charge, so the second run settles nothing.
 pub(crate) const TRUED_UP: u64 = u64::MAX;
@@ -817,8 +817,8 @@ impl Turned {
     }
 
     /// Removes the turn at `place`: its ticket left the file.
-    fn left(&self, place: Place) {
-        self.tickets.lock().remove(&place);
+    fn left(&self, place: Place) -> bool {
+        self.tickets.lock().remove(&place)
     }
 
     /// Notifies again. A replaced session woken by it takes nothing; the newer session takes
@@ -834,11 +834,20 @@ impl Turned {
 enum Stands {
     /// Waiting in its order.
     Waiting,
+    /// Woken at the instant to lend a worker list while keeping its place in its order.
+    Asked(Instant),
     /// Granted at the instant. If the turn booked, the number of the room it booked on
     /// ([`Room::number`]): the booking is handed to its request or released on that room only.
     Turned(Instant, Option<u64>),
     /// Ended by the close; the host sees it at its wait.
     Closed,
+}
+
+impl Stands {
+    #[inline(always)]
+    const fn in_order(self) -> bool {
+        matches!(self, Self::Waiting | Self::Asked(_))
+    }
 }
 
 /// What a ticket's end still has to count.
@@ -927,12 +936,17 @@ struct Ticket {
     /// The tokens the limits charged its request as cached when the ticket was issued
     /// ([`Tickets::charged_cached`]); 0 without an estimate. A put-back's ticket keeps its request's first
     /// charge where that run ended good with no count before the filing. Read at the turn
-    /// ([`Tickets::turned_charged`]).
+    /// ([`Tickets::local_charged`]).
     charged_cached: u32,
     waiter: Arc<Waiter>,
 }
 
 impl Ticket {
+    fn ask(&mut self, now: Instant) {
+        self.stands = Stands::Asked(now);
+        self.waiter.end(NOW);
+    }
+
     fn turn(&mut self, now: Instant, booked: Option<u64>) {
         self.stands = Stands::Turned(now, booked);
         self.waiter.end(NOW);
@@ -958,6 +972,7 @@ impl Ticket {
     fn stale_since(&self) -> Instant {
         match self.stands {
             Stands::Turned(at, _) => at,
+            Stands::Asked(at) => at.min(self.waiter.deadline),
             Stands::Waiting | Stands::Closed => self.waiter.deadline,
         }
     }
@@ -966,7 +981,7 @@ impl Ticket {
     fn waited(&self, until: Instant) -> Duration {
         let until = match self.stands {
             Stands::Turned(at, _) => at,
-            Stands::Waiting | Stands::Closed => until,
+            Stands::Waiting | Stands::Asked(_) | Stands::Closed => until,
         };
         until.saturating_duration_since(self.issued)
     }
@@ -1025,10 +1040,10 @@ impl Ticket {
         }
     }
 
-    /// Where ticket `id` is listed for its gateway's session ([`Turned`]); `None` until its turn.
+    /// Where ticket `id` is listed for its gateway's session ([`Turned`]); `None` until woken.
     fn place(&self, id: u64) -> Option<Place> {
         match self.stands {
-            Stands::Turned(at, _) => Some((at, Reverse(self.band), id)),
+            Stands::Turned(at, _) | Stands::Asked(at) => Some((at, Reverse(self.band), id)),
             Stands::Waiting | Stands::Closed => None,
         }
     }
@@ -1122,8 +1137,8 @@ impl File {
     ///
     /// - Over a pool with no worker every ticket gets its turn with nothing booked: its
     ///   request is shed.
-    /// - Where a pool has no worker list ([`Room::unlisted`]), one ticket gets its turn with
-    ///   nothing booked, so its request asks for one; the rest wait.
+    /// - Where a pool has no worker list ([`Room::unlisted`]), one waiting ticket wakes while
+    ///   keeping its place in the order, so its request lends the list and is judged against it.
     /// - With `ages` ([`BandEntries::ages`]) and turns that book, starved tickets go first
     ///   ([`Self::starved`]), and the non-`fifo` orders run their passes there. If that pass
     ///   gave out the order's every turn, this returns at once ([`Self::turns_ahead`]). The
@@ -1171,7 +1186,12 @@ impl File {
     ) {
         let unstaffed = room.unstaffed();
         let unlisted = !unstaffed && !order.is_empty() && room.unlisted();
-        if ages && !unstaffed && !unlisted && !order.is_empty() {
+        if unlisted {
+            Self::ask_list(tickets, told, order, now);
+            room.waits(!order.is_empty());
+            return;
+        }
+        if ages && !unstaffed && !order.is_empty() {
             let waiting = (&mut *order, &mut *waiting);
             if Self::starved::<true>(tickets, told, waiting, room, now) {
                 return;
@@ -1179,29 +1199,42 @@ impl File {
         }
         if order.keeps_by_size() {
             let waiting = (&mut *order, &mut *waiting);
-            return Self::turns_by_size(tickets, told, waiting, room, (unstaffed, unlisted), now);
+            return Self::turns_by_size(tickets, told, waiting, room, unstaffed, now);
         }
         while let Some(&(_, id)) = order.first() {
-            let mut turned = false;
             let mut filed = tickets.get_mut(&id);
             if let Some(ticket) = filed.as_deref_mut() {
-                let free = unstaffed || unlisted;
-                let booked = !free && room.book(ticket.part, ticket.pools, Some(ticket.band));
-                if !free && !booked {
+                let booked = !unstaffed && room.book(ticket.part, ticket.pools, Some(ticket.band));
+                if !unstaffed && !booked {
                     break;
                 }
-                ticket.turn(now, booked.then(|| room.number()));
-                Self::tell(told, ticket, id);
-                turned = true;
+                Self::grant(told, ticket, id, now, booked.then(|| room.number()));
             }
             // No ticket waits by size here: tested before the loop.
             order.leave_first_unsized(filed.as_deref());
             *waiting = waiting.saturating_sub(1);
-            if unlisted && turned {
-                break;
-            }
         }
         room.waits(!order.is_empty());
+    }
+
+    /// Wakes the first waiting ticket in `order` to lend a worker list while keeping its place.
+    #[cold]
+    #[inline(never)]
+    fn ask_list(
+        tickets: &mut FxHashMap<u64, Ticket>,
+        told: &mut FxHashMap<GatewayId, Arc<Turned>>,
+        order: &Order,
+        now: Instant,
+    ) {
+        for &(_, id) in order.range(..) {
+            if let Some(ticket) = tickets.get_mut(&id) {
+                if ticket.stands == Stands::Waiting {
+                    ticket.ask(now);
+                    Self::tell(told, ticket, id);
+                    return;
+                }
+            }
+        }
     }
 
     /// The loop of [`Self::wake`] for an order that also keeps tickets by size: each ticket
@@ -1221,27 +1254,20 @@ impl File {
         told: &mut FxHashMap<GatewayId, Arc<Turned>>,
         (order, waiting): (&mut Order, &mut u32),
         room: &dyn Room,
-        (unstaffed, unlisted): (bool, bool),
+        unstaffed: bool,
         now: Instant,
     ) {
-        let free = unstaffed || unlisted;
         while let Some(&(_, id)) = order.first() {
-            let mut turned = false;
             let mut filed = tickets.get_mut(&id);
             if let Some(ticket) = filed.as_deref_mut() {
-                let booked = !free && room.book(ticket.part, ticket.pools, Some(ticket.band));
-                if !free && !booked {
+                let booked = !unstaffed && room.book(ticket.part, ticket.pools, Some(ticket.band));
+                if !unstaffed && !booked {
                     break;
                 }
-                ticket.turn(now, booked.then(|| room.number()));
-                Self::tell(told, ticket, id);
-                turned = true;
+                Self::grant(told, ticket, id, now, booked.then(|| room.number()));
             }
             order.leave_first(filed.as_deref());
             *waiting = waiting.saturating_sub(1);
-            if unlisted && turned {
-                break;
-            }
         }
         room.waits(!order.is_empty());
     }
@@ -1308,8 +1334,7 @@ impl File {
                 }
                 ticket.counts = Counts::Aged;
                 ticket.starved = true;
-                ticket.turn(now, Some(room.number()));
-                Self::tell(turned, ticket, id);
+                Self::grant(turned, ticket, id, now, Some(room.number()));
                 order.leave(&(band, id), ticket);
                 *waiting = waiting.saturating_sub(1);
                 true
@@ -1445,7 +1470,7 @@ impl File {
         let Some(ticket) = self.tickets.get_mut(&id) else {
             return false;
         };
-        if ticket.stands != Stands::Waiting || ticket.seek != Seek::Claimed {
+        if !ticket.stands.in_order() || ticket.seek != Seek::Claimed {
             return false;
         }
         ticket.seek = Seek::Deferred;
@@ -1581,8 +1606,7 @@ impl File {
             if !room.book(ticket.part, ticket.pools, Some(ticket.band)) {
                 break;
             }
-            ticket.turn(now, Some(room.number()));
-            Self::tell(turned, ticket, id);
+            Self::grant(turned, ticket, id, now, Some(room.number()));
             order.leave_first(Some(ticket));
             *waiting = waiting.saturating_sub(1);
         }
@@ -1648,8 +1672,7 @@ impl File {
                 }
                 break;
             }
-            ticket.turn(now, Some(room.number()));
-            Self::tell(turned, ticket, id);
+            Self::grant(turned, ticket, id, now, Some(room.number()));
             order.leave_first(Some(ticket));
             *waiting = waiting.saturating_sub(1);
         }
@@ -1766,8 +1789,7 @@ impl File {
             };
             let booked = room.book(ticket.part, ticket.pools, Some(band));
             if booked {
-                ticket.turn(now, Some(room.number()));
-                Self::tell(turned, ticket, at.1);
+                Self::grant(turned, ticket, at.1, now, Some(room.number()));
                 order.leave(&at, ticket);
                 *waiting = waiting.saturating_sub(1);
             }
@@ -1913,6 +1935,54 @@ impl File {
         });
     }
 
+    /// Moves `ticket` to `Turned`, clearing any prior remote listing before listing the turn.
+    #[inline(always)]
+    fn grant(
+        turned: &mut FxHashMap<GatewayId, Arc<Turned>>,
+        ticket: &mut Ticket,
+        id: u64,
+        now: Instant,
+        booked: Option<u64>,
+    ) {
+        Self::untell(turned, ticket, id);
+        ticket.turn(now, booked);
+        Self::tell(turned, ticket, id);
+    }
+
+    /// Removes `ticket` from its remote gateway's turn list; returns whether an entry stood there.
+    #[inline(always)]
+    fn untell(turned: &FxHashMap<GatewayId, Arc<Turned>>, ticket: &Ticket, id: u64) -> bool {
+        if ticket.gateway != GatewayId::LOCAL {
+            if let Some(place) = ticket.place(id) {
+                if let Some(list) = turned.get(&ticket.gateway) {
+                    return list.left(place);
+                }
+            }
+        }
+        false
+    }
+
+    /// Restores an unlisted-pool wake that received no turn to `Waiting` with a fresh waiter,
+    /// keeping its deadline, queue order, and host ownership.
+    #[cold]
+    #[inline(never)]
+    fn rearm_asked(&mut self, id: u64, room: &dyn Room) {
+        if let Some(ticket) = self.tickets.get_mut(&id) {
+            Self::untell(&self.turned, ticket, id);
+            ticket.stands = Stands::Waiting;
+            let waiter = self.spare_waiters.take(Waiter {
+                end: AtomicU32::new(0),
+                wake: Notify::new(),
+                deadline: ticket.waiter.deadline,
+                seed: ticket.waiter.seed,
+                terms: room.terms(),
+                taken: AtomicBool::new(true),
+            });
+            let old = std::mem::replace(&mut ticket.waiter, waiter);
+            self.spare_waiters.keep(old);
+        }
+    }
+
     /// Lists `ticket`, number `id`, just granted, for its gateway's session. A local ticket is
     /// listed nowhere.
     // Always inlined: with a second caller it went out of line, and every turn paid for the
@@ -1947,7 +2017,7 @@ impl File {
     fn leave(&mut self, id: u64) -> Option<(Ticket, bool)> {
         let ticket = self.tickets.remove(&id)?;
         let mut emptied = false;
-        if ticket.stands == Stands::Waiting {
+        if ticket.stands.in_order() {
             if let Some(held) = self.held.get_mut(&*ticket.admission) {
                 if let Some(order) = held.orders.get_mut(&*ticket.model) {
                     order.leave(&(Reverse(ticket.band), id), &ticket);
@@ -1955,11 +2025,8 @@ impl File {
                 }
                 held.waiting = held.waiting.saturating_sub(1);
             }
-        } else if let Some(place) = ticket.place(id) {
-            if let Some(turned) = self.turned.get(&ticket.gateway) {
-                turned.left(place);
-            }
         }
+        Self::untell(&self.turned, &ticket, id);
         Some((ticket, emptied))
     }
 
@@ -2094,8 +2161,9 @@ impl File {
     /// and no order is woken for a turn no ticket is left to take.
     #[cfg(any(test, feature = "controller"))]
     fn leave_all<R: Rooms>(&mut self, rooms: &R, now: Instant) {
-        for ticket in self.tickets.values_mut() {
-            if ticket.stands == Stands::Waiting {
+        for (&id, ticket) in &mut self.tickets {
+            if ticket.stands.in_order() {
+                Self::untell(&self.turned, ticket, id);
                 ticket.stands = Stands::Closed;
             }
         }
@@ -2299,7 +2367,7 @@ impl Pushing<'_> {
     /// for the push and passes no waiting ticket.
     pub(crate) fn tells(&self, rooms: &impl Rooms) {
         for ticket in self.0.tickets.values() {
-            if ticket.stands != Stands::Waiting {
+            if !ticket.stands.in_order() {
                 continue;
             }
             let room = rooms.room(&ticket.admission, &ticket.model, ticket.pools);
@@ -2426,6 +2494,21 @@ impl Tickets {
         let listable = asked.ticket.is_none() || paid.as_ref().is_some_and(|paid| !paid.starved());
         let mut deferred_left = None;
         match stated {
+            Some((id, true, true, deadline, Stands::Asked(_))) => {
+                let lent = rooms.number();
+                file.rearm_asked(id, room);
+                let seeker = file.claim_deferred_seek(id, lent, room, now);
+                drop(locked);
+                if let Some(seeker) = seeker {
+                    self.seek_with(id, lent, room, seeker, now);
+                }
+                let left = deadline.saturating_duration_since(now);
+                return Admitted::Held {
+                    id,
+                    max_wait_micros: u32::try_from(left.as_micros()).unwrap_or(u32::MAX),
+                    filed: false,
+                };
+            }
             Some((id, true, true, deadline, Stands::Waiting)) => {
                 let left = deadline.saturating_duration_since(now);
                 return Admitted::Held {
@@ -2932,7 +3015,7 @@ impl Tickets {
     /// **Who charged it.** The ticket states the document whose limits
     /// charged the request, as any ticket does: its turn's word gives back
     /// where that document is in force, and takes alone under any other
-    /// ([`Self::turned_under`]). That is the document that issued the
+    /// ([`Self::local_charged`]). That is the document that issued the
     /// ticket the request first waited on ([`Carried::under`]). A request
     /// that passed with no ticket was charged by the document that lent
     /// the load limits that listed it. Where the document in force lends
@@ -3106,8 +3189,8 @@ impl Tickets {
                         rooms.unheld(admission, ticket.stated, end, waited);
                         ticket.counts = Counts::Nothing;
                     }
-                    if ticket.stands == Stands::Waiting {
-                        ticket.turn(now, None);
+                    if ticket.stands.in_order() {
+                        File::grant(&mut file.turned, ticket, id, now, None);
                         if let Some(held) = file.held.get_mut(admission) {
                             if let Some(order) = held.orders.get_mut(back.model) {
                                 order.leave(&(Reverse(ticket.band), id), ticket);
@@ -3197,8 +3280,9 @@ impl Tickets {
                 }
                 fence(Ordering::Acquire);
                 match ticket.stands {
-                    Stands::Waiting => true,
-                    Stands::Turned(..) => !ticket.waiter.taken.load(Ordering::Acquire),
+                    Stands::Waiting | Stands::Turned(..) | Stands::Asked(..) => {
+                        !ticket.waiter.taken.load(Ordering::Acquire)
+                    }
                     Stands::Closed => false,
                 }
             };
@@ -3232,7 +3316,27 @@ impl Tickets {
         room.filter(|_| ticket.gateway == gateway && ticket.counts == Counts::Aged)
     }
 
+    /// A granted ticket, or an unlisted-pool wake still under `admission`, was charged on issue.
+    pub(crate) fn local_charged(
+        &self,
+        id: u64,
+        admission: &str,
+        model: &str,
+        pools: u8,
+    ) -> Option<(u64, u32)> {
+        let file = self.file.lock();
+        let ticket = file.tickets.get(&id)?;
+        let stands = match ticket.stands {
+            Stands::Turned(..) => true,
+            Stands::Asked(..) => *ticket.admission == *admission,
+            Stands::Waiting | Stands::Closed => false,
+        };
+        let own = stands && *ticket.model == *model && ticket.pools == pools;
+        own.then_some((ticket.under, ticket.charged_cached))
+    }
+
     /// A granted ticket was charged on issue, even if the spec has changed.
+    #[cfg(test)]
     pub(crate) fn turned_for(&self, id: u64, model: &str, pools: u8) -> bool {
         self.turned_under(id, model, pools).is_some()
     }
@@ -3242,6 +3346,7 @@ impl Tickets {
     /// up both ways. After a spec change the end only charges use beyond the request's size and
     /// gives nothing back: a limit may have started to count tokens since the charge.
     /// A put-back's ticket whose charge was trued up states [`TRUED_UP`]: its turn takes no word.
+    #[cfg(test)]
     pub(crate) fn turned_under(&self, id: u64, model: &str, pools: u8) -> Option<u64> {
         self.turned_charged(id, model, pools)
             .map(|(under, _)| under)
@@ -3250,6 +3355,7 @@ impl Tickets {
     /// [`Self::turned_under`], with the tokens the limits charged the request as cached
     /// ([`Self::charged_cached`]), so the turn's end corrects each input budget by what the
     /// request was charged.
+    #[cfg(test)]
     pub(crate) fn turned_charged(&self, id: u64, model: &str, pools: u8) -> Option<(u64, u32)> {
         let file = self.file.lock();
         let ticket = file.tickets.get(&id)?;
@@ -3262,7 +3368,7 @@ impl Tickets {
     /// Records on ticket `id` the `cached` tokens the limits charged its request as cached,
     /// where the decision that issued it charged by an estimate, or by a put-back's filing for a
     /// run that ended good with no count before it. Read at the turn
-    /// ([`Self::turned_charged`]). Ignored for a ticket no longer on file.
+    /// ([`Self::local_charged`]). Ignored for a ticket no longer on file.
     pub(crate) fn charged_cached(&self, id: u64, cached: u32) {
         let mut file = self.file.lock();
         if let Some(ticket) = file.tickets.get_mut(&id) {
@@ -3297,7 +3403,7 @@ impl Tickets {
     }
 
     /// [`Self::own_for`], returning the number of the spec that issued the ticket, as
-    /// [`Self::turned_under`] does for a ticket the engine's own call carried, and the word of
+    /// [`Self::local_charged`] does for a ticket the engine's own call carried, and the word of
     /// the ask that filed it. The thread keeps what it found for the request's filing ([`found`]).
     pub(crate) fn own_under(
         &self,
@@ -3318,7 +3424,7 @@ impl Tickets {
         let plan = *ticket.model == *model && ticket.pools == pools;
         let stands = match ticket.stands {
             Stands::Turned(..) => true,
-            Stands::Waiting => *ticket.admission == *admission,
+            Stands::Waiting | Stands::Asked(..) => *ticket.admission == *admission,
             Stands::Closed => false,
         };
         let own = (ticket.gateway == gateway && plan && stands)
@@ -3522,7 +3628,7 @@ impl Tickets {
         let first = !file.closed;
         file.closed = true;
         let mut ended = 0;
-        for ticket in file.tickets.values_mut() {
+        for (&id, ticket) in &mut file.tickets {
             if ticket.stands == Stands::Closed {
                 continue;
             }
@@ -3536,7 +3642,8 @@ impl Tickets {
                 None => {}
             }
             ticket.counts = Counts::Nothing;
-            if ticket.stands == Stands::Waiting {
+            if ticket.stands.in_order() {
+                File::untell(&file.turned, ticket, id);
                 let terms = room.map_or(ticket.waiter.terms, |room| room.terms());
                 let hint = u32::from(terms.hint(ticket.waiter.seed));
                 ticket.stands = Stands::Closed;
@@ -3567,8 +3674,8 @@ impl Tickets {
     /// still queues its stated band for its model; the new load limits then decide its turn.
     /// If the spec gives the band another queue, a waiting ticket is refiled there by its
     /// arrival ([`Order::refiled`]). The new load limits count no worker until a request asks
-    /// for the model's list, so one such ticket per pass gets its turn with nothing booked, and
-    /// its request asks for the list ([`Room::unlisted`]). Any other waiting ticket gets its
+    /// for the model's list, so one such ticket per pass wakes while keeping its place to lend
+    /// the list and be judged against it ([`Room::unlisted`]). Any other waiting ticket gets its
     /// turn at once, with nothing booked: the new spec decides its request without holding it.
     /// A turn booked under the old spec keeps naming the old room, so its booking is never
     /// released on, or handed over from, the new load limits ([`Stands::Turned`]). Orders are
@@ -3600,10 +3707,14 @@ impl Tickets {
                 // queue: a ticket that waits is filed under that one, and
                 // stands there by its arrival.
                 let queue = room.entries().queue_of(ticket.stated);
-                if queue != ticket.band && ticket.stands == Stands::Waiting {
+                if queue != ticket.band && ticket.stands.in_order() {
+                    let listed = File::untell(&file.turned, ticket, id);
                     let order = moves.entry((ticket.admission.clone(), ticket.model.clone()));
                     order.or_default().push((ticket.band, id, queue));
                     ticket.band = queue;
+                    if listed {
+                        File::tell(&mut file.turned, ticket, id);
+                    }
                 }
                 continue;
             }
@@ -3612,9 +3723,8 @@ impl Tickets {
                 rooms.unheld(&ticket.admission, ticket.stated, end, waited);
                 ticket.counts = Counts::Nothing;
             }
-            if ticket.stands == Stands::Waiting {
-                ticket.turn(now, None);
-                File::tell(&mut file.turned, ticket, id);
+            if ticket.stands.in_order() {
+                File::grant(&mut file.turned, ticket, id, now, None);
             }
         }
         for ((admission, model), moves) in moves {
@@ -3640,6 +3750,8 @@ impl Tickets {
     /// A load report landed, so capacity may have opened: every order with a ticket is woken
     /// on the room in force. An empty file is read and left.
     pub(crate) fn reported(&self, rooms: &impl Rooms, now: Instant) {
+        #[cfg(test)]
+        tests::run_at_the_file();
         let deferred = {
             let mut file = self.file.lock();
             if file.tickets.is_empty() {
@@ -3674,13 +3786,14 @@ impl Tickets {
             let mut deferred = Vec::new();
             for id in gone {
                 if let Some((ticket, emptied)) = file.leave(id) {
-                    let end = match ticket.stands {
-                        Stands::Turned(..) => TicketEnd::Abandoned,
-                        Stands::Waiting | Stands::Closed => TicketEnd::Waited,
+                    let (end, until) = match ticket.stands {
+                        Stands::Turned(..) => (TicketEnd::Abandoned, ticket.waiter.deadline),
+                        Stands::Asked(at) => (TicketEnd::Abandoned, at.min(ticket.waiter.deadline)),
+                        Stands::Waiting | Stands::Closed => {
+                            (TicketEnd::Waited, ticket.waiter.deadline)
+                        }
                     };
-                    if let Some(seek) =
-                        file.left(&ticket, emptied, (end, ticket.waiter.deadline), rooms, now)
-                    {
+                    if let Some(seek) = file.left(&ticket, emptied, (end, until), rooms, now) {
                         if !deferred
                             .iter()
                             .any(|DeferredSeek(d_id, _, _)| *d_id == seek.0)

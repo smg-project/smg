@@ -1,12 +1,26 @@
 //! The cases of a load limit that reads a reported value across a pushed
 //! spec, fed by the engine's own task.
 
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex,
+    },
+    time::Duration,
+};
 
 use smg_worker::{load::state::one_rank_load_reqs_only, worker::WorkerLoadResponse};
+use tokio::{task::yield_now, time::advance};
 
 use super::*;
-use crate::engine::in_process::task::tests::{monitor, spawned};
+use crate::{
+    engine::{
+        in_process::task::tests::{monitor, spawned},
+        RequestHold,
+    },
+    tracking::Placement,
+};
 
 /// One report a worker of the list, sampled now: the worker at each place
 /// states that many running requests.
@@ -25,16 +39,61 @@ fn stating(runs: &[i32]) -> HashMap<String, WorkerLoadResponse> {
 }
 
 /// The cases' load limit: what each worker reports as running, and what
+/// this host sent it since. `limit` requests a worker.
+fn running_and_sent_of(limit: u32) -> Value {
+    let metrics = json!([{ "name": "sent.requests" }, { "name": "load.running" }]);
+    json!({ "single": [{ "limit": limit, "metrics": metrics }] })
+}
+
+/// The cases' load limit: what each worker reports as running, and what
 /// this host sent it since. Two requests a worker.
 fn running_and_sent() -> Value {
-    let metrics = json!([{ "name": "sent.requests" }, { "name": "load.running" }]);
-    json!({ "single": [{ "limit": 2, "metrics": metrics }] })
+    running_and_sent_of(2)
 }
 
 /// `document` whose reports stay fresh for a minute.
 fn fresh(mut document: PolicySpec) -> PolicySpec {
     document.view.max_report_age_ms = Some(60_000);
     document
+}
+
+fn holding_limit(number: u64, limit: u32) -> PolicySpec {
+    let queues = json!([{ "priority": -1, "size": 8, "timeout_ms": 60_000 }]);
+    fresh(queued(
+        holding(stock("round_robin"), number, running_and_sent_of(limit), 8),
+        queues,
+    ))
+}
+
+async fn settle() {
+    for _ in 0..8 {
+        yield_now().await;
+    }
+}
+
+/// Drives one request through `RequestHold` until it places, as a gateway route does.
+async fn place_with_hold(
+    engine: &'static InProcess,
+    lists: Arc<Mutex<Arc<PublishedList>>>,
+    placed: Arc<AtomicUsize>,
+) -> Placement<'static> {
+    let mut hold = RequestHold::default();
+    loop {
+        let attempt = {
+            let members = Arc::clone(&lists.lock().expect("list lock"));
+            let req = request(-100, 0, hold.stated(), WorkerLists::Single(members.lent()));
+            engine.place(&req).map(Placement::kept)
+        };
+        match attempt {
+            Ok(placement) => {
+                placed.fetch_add(1, Ordering::SeqCst);
+                return placement;
+            }
+            Err(miss) => RequestHold::keep(Some(&hold), engine, &miss),
+        }
+        let turn = hold.turn().expect("held on ticket");
+        hold = turn.await.expect("ticket did not time out or close");
+    }
 }
 
 /// A request right behind a pushed spec is judged on the last report. The
@@ -134,4 +193,282 @@ async fn behind_a_spec_that_read_no_report_a_request_is_judged_on_the_last_repor
     );
     drop((behind, more, feed));
     task.abort();
+}
+
+/// Lowering a load limit in a pushed spec releases no held request past the new limit.
+#[tokio::test(start_paused = true)]
+async fn a_lowered_load_limit_in_a_pushed_spec_releases_no_held_request() {
+    let engine = hosted(&holding_limit(1, 2));
+    let list = pool(1);
+    let lists = Arc::new(Mutex::new(Arc::new(PublishedList::new(Arc::clone(&list)))));
+    let (feed, channel) = monitor(&stating(&[0]));
+    engine.set_loads(channel);
+    let task = spawned(engine.run()).await;
+    {
+        let members = Arc::clone(&lists.lock().expect("list lock"));
+        let prime = request(-100, 0, None, WorkerLists::Single(members.lent()));
+        drop(engine.place(&prime).expect("prime places"));
+    }
+
+    feed.publish(&stating(&[2]));
+    settle().await;
+
+    let placed = Arc::new(AtomicUsize::new(0));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the case holds the task's handle and joins or aborts it"
+    )]
+    let first = tokio::spawn(place_with_hold(
+        engine,
+        Arc::clone(&lists),
+        Arc::clone(&placed),
+    ));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the case holds the task's handle and joins or aborts it"
+    )]
+    let second = tokio::spawn(place_with_hold(
+        engine,
+        Arc::clone(&lists),
+        Arc::clone(&placed),
+    ));
+    settle().await;
+    assert_eq!(placed.load(Ordering::SeqCst), 0);
+    assert_eq!(counted(engine, AdmissionResult::Held), 2);
+
+    // Lower the limit from 2 to 1 while 2 requests are running.
+    engine
+        .apply(validated(&holding_limit(2, 1)))
+        .expect("a number above the standing");
+    for _ in 0..2 {
+        advance(Duration::from_secs(1)).await;
+        settle().await;
+    }
+    assert_eq!(
+        placed.load(Ordering::SeqCst),
+        0,
+        "lowering the limit must not release a held request"
+    );
+    assert_eq!(
+        counted(engine, AdmissionResult::Held),
+        2,
+        "re-holding after lending the worker list must not double-count"
+    );
+
+    // Dropping load from 2 to 1 still meets the new limit of 1.
+    feed.publish(&stating(&[1]));
+    advance(Duration::from_secs(1)).await;
+    settle().await;
+    assert_eq!(
+        placed.load(Ordering::SeqCst),
+        0,
+        "load 1 still meets lowered limit 1"
+    );
+
+    // Dropping load to 0 opens one place under limit 1.
+    feed.publish(&stating(&[0]));
+    settle().await;
+    let one = first.await.expect("first places at load 0");
+    settle().await;
+    assert_eq!(placed.load(Ordering::SeqCst), 1);
+    assert!(
+        !second.is_finished(),
+        "second waits while first holds the one place"
+    );
+
+    drop(one);
+    settle().await;
+    let two = second.await.expect("second places after first ends");
+    drop((two, feed));
+    task.abort();
+}
+
+/// Raising a load limit in a pushed spec releases held requests only up to the new limit.
+#[tokio::test(start_paused = true)]
+async fn a_raised_load_limit_in_a_pushed_spec_releases_only_up_to_the_new_limit() {
+    let engine = hosted(&holding_limit(1, 2));
+    let list = pool(1);
+    let lists = Arc::new(Mutex::new(Arc::new(PublishedList::new(Arc::clone(&list)))));
+    let (feed, channel) = monitor(&stating(&[0]));
+    engine.set_loads(channel);
+    let task = spawned(engine.run()).await;
+    {
+        let members = Arc::clone(&lists.lock().expect("list lock"));
+        let prime = request(-100, 0, None, WorkerLists::Single(members.lent()));
+        drop(engine.place(&prime).expect("prime places"));
+    }
+
+    feed.publish(&stating(&[2]));
+    settle().await;
+
+    let placed = Arc::new(AtomicUsize::new(0));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the case holds the task's handle and joins or aborts it"
+    )]
+    let first = tokio::spawn(place_with_hold(
+        engine,
+        Arc::clone(&lists),
+        Arc::clone(&placed),
+    ));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the case holds the task's handle and joins or aborts it"
+    )]
+    let second = tokio::spawn(place_with_hold(
+        engine,
+        Arc::clone(&lists),
+        Arc::clone(&placed),
+    ));
+    settle().await;
+    assert_eq!(placed.load(Ordering::SeqCst), 0);
+
+    // Raise the limit from 2 to 3: only one place opens beside the 2 running.
+    engine
+        .apply(validated(&holding_limit(2, 3)))
+        .expect("a number above the standing");
+    advance(Duration::from_secs(1)).await;
+    settle().await;
+    let one = first.await.expect("first takes the one opened place");
+    settle().await;
+    assert_eq!(
+        placed.load(Ordering::SeqCst),
+        1,
+        "only one held request fits under limit 3 with 2 running"
+    );
+    assert!(!second.is_finished(), "second stays held at limit 3");
+
+    drop(one);
+    settle().await;
+    let two = second.await.expect("second places after first ends");
+    drop((two, feed));
+    task.abort();
+}
+
+/// Replacing the host's worker list while at capacity releases no held request past the limit.
+#[tokio::test(start_paused = true)]
+async fn a_replaced_worker_list_releases_no_held_request_past_the_limit() {
+    let engine = hosted(&holding_limit(1, 2));
+    let first_list = pool(1);
+    let next_list: Arc<[Arc<dyn Worker>]> = first_list.iter().cloned().collect();
+    let lists = Arc::new(Mutex::new(Arc::new(PublishedList::new(first_list))));
+    let (feed, channel) = monitor(&stating(&[0]));
+    engine.set_loads(channel);
+    let task = spawned(engine.run()).await;
+    {
+        let members = Arc::clone(&lists.lock().expect("list lock"));
+        let prime = request(-100, 0, None, WorkerLists::Single(members.lent()));
+        drop(engine.place(&prime).expect("prime places"));
+    }
+
+    feed.publish(&stating(&[2]));
+    settle().await;
+
+    let placed = Arc::new(AtomicUsize::new(0));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the case holds the task's handle and joins or aborts it"
+    )]
+    let first = tokio::spawn(place_with_hold(
+        engine,
+        Arc::clone(&lists),
+        Arc::clone(&placed),
+    ));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the case holds the task's handle and joins or aborts it"
+    )]
+    let second = tokio::spawn(place_with_hold(
+        engine,
+        Arc::clone(&lists),
+        Arc::clone(&placed),
+    ));
+    settle().await;
+    assert_eq!(placed.load(Ordering::SeqCst), 0);
+
+    *lists.lock().expect("list lock") = Arc::new(PublishedList::new(next_list));
+    for _ in 0..2 {
+        advance(Duration::from_secs(1)).await;
+        settle().await;
+    }
+    assert_eq!(
+        placed.load(Ordering::SeqCst),
+        0,
+        "replacing the worker list must not release a held request"
+    );
+
+    feed.publish(&stating(&[1]));
+    settle().await;
+    let one = first.await.expect("first places once load falls below 2");
+    settle().await;
+    assert_eq!(placed.load(Ordering::SeqCst), 1);
+    assert!(!second.is_finished(), "second waits at limit 2");
+
+    drop(one);
+    settle().await;
+    let two = second.await.expect("second places after first ends");
+    drop((two, feed));
+    task.abort();
+}
+
+/// Staffing an empty replacement worker list wakes waiting tickets unbooked so they shed.
+#[test]
+fn staffing_an_empty_replacement_list_wakes_asked_tickets_to_shed() {
+    use smg_worker::load::state::LoadSnapshot;
+
+    use crate::engine::{decision::ShedReason, Unplaced};
+
+    let snapshot = |runs: &[i32], at: Instant| {
+        let mut map = HashMap::new();
+        for (i, &r) in runs.iter().enumerate() {
+            let mut report = WorkerLoadResponse {
+                sampled_at: Some(at),
+                ..one_rank_load_reqs_only(0, 0.0, 0.0)
+            };
+            report.loads[0].num_running_reqs = r;
+            map.insert(url(i), report);
+        }
+        LoadSnapshot::from_loads_for_test(map.into_iter().collect())
+    };
+
+    let engine = hosted(&holding_limit(1, 1));
+    let members = PublishedList::new(pool(1));
+    let t0 = Instant::now();
+    engine.reported(&snapshot(&[1], t0), t0);
+
+    let first = {
+        let req = request(-100, 0, None, WorkerLists::Single(members.lent()));
+        let Err(Unplaced::Held(ticket)) = engine.place(&req).map(|_| ()) else {
+            panic!("first request must be held at limit 1 with 1 running");
+        };
+        ticket
+    };
+    let second = {
+        let req = request(-100, 0, None, WorkerLists::Single(members.lent()));
+        let Err(Unplaced::Held(ticket)) = engine.place(&req).map(|_| ()) else {
+            panic!("second request must be held");
+        };
+        ticket
+    };
+
+    drop(members);
+    let empty = PublishedList::new(pool(0));
+    engine.sweep(t0 + Duration::from_secs(1));
+
+    let req1 = request(-100, 0, Some(first), WorkerLists::Single(empty.lent()));
+    assert!(matches!(
+        engine.place(&req1).map(|_| ()),
+        Err(Unplaced::Shed {
+            reason: ShedReason::NoEndpoints,
+            ..
+        })
+    ));
+    let req2 = request(-100, 0, Some(second), WorkerLists::Single(empty.lent()));
+    assert!(matches!(
+        engine.place(&req2).map(|_| ()),
+        Err(Unplaced::Shed {
+            reason: ShedReason::NoEndpoints,
+            ..
+        })
+    ));
 }

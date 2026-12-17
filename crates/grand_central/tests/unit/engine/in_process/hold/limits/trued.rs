@@ -236,13 +236,13 @@ async fn a_put_back_of_a_ticket_that_waited_across_a_push_is_given_nothing_back(
     assert_ne!(Rooms::number(&*engine.in_force()), issued_under);
     drop(fitted);
 
-    // The new load limits count no workers until a request asks for a list. The first turn
-    // therefore books nothing and leaves no listing. Its request lets the next turn book room.
+    // The new load limits count no workers until a request lends a list. The woken request
+    // supplies the list and takes a booked turn on the new limits.
     engine.sweep(Instant::now());
     assert_eq!(engine.turn(opens).await, Turn::Now);
-    let (opened, unlisted) = place(-100, 5, Some(opens));
-    assert!(unlisted.is_none(), "a turn with nothing booked");
-    drop(opened.expect("its turn came"));
+    let (opened, opened_wait) = place(-100, 5, Some(opens));
+    assert!(opened_wait.is_some(), "the turn books on the new limits");
+    drop((opened.expect("its turn came"), opened_wait));
     engine.sweep(Instant::now());
     assert_eq!(engine.turn(ticket).await, Turn::Now);
     let (turned, turned_wait) = place(-100, 20, Some(ticket));

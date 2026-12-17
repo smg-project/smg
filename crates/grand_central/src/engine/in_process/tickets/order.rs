@@ -17,7 +17,7 @@ use std::{
 
 use rustc_hash::FxHashMap;
 
-use super::{smallest_first::BySize, tenant_fair::Rings, Asked, Room, Stands, Ticket};
+use super::{smallest_first::BySize, tenant_fair::Rings, Asked, Room, Ticket};
 use crate::engine::framework::admission::Part;
 
 /// A waiting ticket's place in its model's order: its band, the higher
@@ -334,7 +334,7 @@ impl Order {
         let mut by_size = self.by_size.as_deref_mut();
         self.arrivals.retain(|key| {
             let ticket = tickets.get(&key.1);
-            let waits = ticket.is_some_and(|ticket| ticket.stands == Stands::Waiting);
+            let waits = ticket.is_some_and(|ticket| ticket.stands.in_order());
             if !waits {
                 Self::left(key, ticket);
                 if let Some(by_size) = by_size.as_deref_mut() {
