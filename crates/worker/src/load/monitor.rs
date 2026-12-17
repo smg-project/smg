@@ -134,8 +134,8 @@ use crate::{
     runtime::WorkerRuntime,
     value_bounds,
     worker::{
-        LoadRecord, LoadTelemetry, RuntimeType, SchedulerLoadSnapshot, WorkerGroupKey,
-        WorkerLoadResponse, WorkerStatus,
+        LoadRecord, LoadReportSource, LoadTelemetry, RuntimeType, SchedulerLoadSnapshot,
+        WorkerGroupKey, WorkerLoadResponse, WorkerStatus,
     },
 };
 
@@ -736,6 +736,7 @@ impl PushedFile {
         Self {
             report: WorkerLoadResponse {
                 dp_rank_count_unverified: true,
+                source: LoadReportSource::Events,
                 ..WorkerLoadResponse::default()
             },
             coverage,
@@ -825,6 +826,7 @@ impl PushedFile {
         "pushed".clone_into(&mut load.version);
         load.sampled_at = self.report.sampled_at;
         load.aggregate = None;
+        load.source = LoadReportSource::Events;
     }
 
     // When a rank leaves, remove its sample at the same index.
@@ -3000,6 +3002,7 @@ impl<G: Generation> WorkerMonitor<G> {
             sampled_at: loads[0].sampled_at.or(answer.sampled_at),
             loads,
             aggregate: None,
+            source: answer.source,
         })
     }
 
@@ -3130,6 +3133,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 // Native HTTP `/v1/loads` and `/loads` JSON responses do not carry
                 // a `dp_rank_count_verified` field, so keep them unverified.
                 response.dp_rank_count_unverified = true;
+                response.source = LoadReportSource::Poll;
                 NativeLoads::Available(response)
             }
             // Not a load response.
@@ -3297,10 +3301,11 @@ impl<G: Generation> WorkerMonitor<G> {
         // poll that times out is a slow worker, not a dead one: the keepalive
         // on the connection is what reports those.
         match tokio::time::timeout(LOAD_POLL_DEADLINE, backend_client.get_loads()).await {
-            Ok(Ok(load)) => {
+            Ok(Ok(mut load)) => {
                 for member in members {
                     liveness::on_contact(member);
                 }
+                load.source = LoadReportSource::Poll;
                 Ok(load)
             }
             Ok(Err(e)) => {
@@ -3336,7 +3341,10 @@ impl<G: Generation> WorkerMonitor<G> {
         source: &dyn LoadSource,
     ) -> Result<WorkerLoadResponse, FetchFailure> {
         match tokio::time::timeout(LOAD_POLL_DEADLINE, source.get_loads()).await {
-            Ok(Ok(load)) => Ok(load),
+            Ok(Ok(mut load)) => {
+                load.source = LoadReportSource::Poll;
+                Ok(load)
+            }
             Ok(Err(e)) => {
                 debug!(
                     "the host's load source failed for {}: {e}",

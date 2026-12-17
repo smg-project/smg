@@ -23,7 +23,7 @@ pub struct Members {
     pairs: pairs::PairSets,
     /// Derived on first use for decisions over the encoder and prefill lists.
     #[cfg(feature = "in-process")]
-    encode: OnceLock<EncodeColumns>,
+    encode: OnceLock<Box<EncodeColumns>>,
     #[cfg(feature = "in-process")]
     by_role: OnceLock<Cut>,
 }

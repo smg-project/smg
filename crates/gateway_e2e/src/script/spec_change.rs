@@ -13,7 +13,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-use super::{beside_open, page_beside, POLL};
+use super::{beside_open, page_beside, SpecEdit, POLL};
 use crate::{
     bed::Bed,
     cell::SpecChange,
@@ -33,43 +33,68 @@ struct SpecState {
 
 pub(super) async fn run(
     change: &SpecChange,
+    step_index: usize,
+    started: Instant,
     bed: &mut Bed,
     client: &Client,
     open: &mut JoinSet<Result<()>>,
-) -> Result<()> {
-    run_within(change, SPEC_TIMEOUT, bed, client, open).await
+) -> Result<Option<SpecEdit>> {
+    run_within(change, step_index, SPEC_TIMEOUT, started, bed, client, open).await
 }
 
 async fn run_within(
     change: &SpecChange,
+    step_index: usize,
     within: Duration,
+    started: Instant,
     bed: &mut Bed,
     client: &Client,
     open: &mut JoinSet<Result<()>>,
-) -> Result<()> {
-    let before = spec_state(&page_beside(open, client, bed, None).await?)?;
+) -> Result<Option<SpecEdit>> {
+    let before_page = page_beside(open, client, bed, None).await?;
+    let before_at = started.elapsed();
+    let before = spec_state(&before_page)?;
     bed.replace_spec(&change.file)?;
-    wait_for_change(change, before, within, bed, client, open).await
+    let (after_page, after_at) =
+        wait_for_change(change, before, within, started, bed, client, open).await?;
+    Ok((!change.refused).then_some(SpecEdit {
+        step_index,
+        before_page,
+        before_at,
+        after_page,
+        after_at,
+    }))
 }
 
 async fn wait_for_change(
     change: &SpecChange,
     before: SpecState,
     within: Duration,
+    started: Instant,
     bed: &mut Bed,
     client: &Client,
     open: &mut JoinSet<Result<()>>,
-) -> Result<()> {
+) -> Result<(Vec<Sample>, Duration)> {
     let deadline = Instant::now() + within;
     let mut last = before;
+    let mut confirmed: Option<f64> = None;
     let reads = async {
         loop {
+            let poll_started = started.elapsed();
             let page = page_beside(open, client, bed, None).await?;
             let now = spec_state(&page)?;
             last = now;
             if verdict(change, before, now)? && Instant::now() < deadline {
-                return Ok::<(), anyhow::Error>(());
+                if change.refused || confirmed == Some(now.generation) {
+                    return Ok::<(Vec<Sample>, Duration), anyhow::Error>((page, poll_started));
+                }
+                // `render_series` reads admissions before the generation, so take a fresh timed
+                // scrape once the new generation and `applied` count are already visible.
+                confirmed = Some(now.generation);
+                bed.all_alive()?;
+                continue;
             }
+            confirmed = None;
             bed.all_alive()?;
             beside_open(open, sleep(POLL)).await?;
         }

@@ -20,7 +20,10 @@ use crate::{
         decision::Decision,
         framework::{DRAW_FROM, WRITTEN_PAIR_FROM},
         sticky_sessions::SessionVerdict,
-        view::{fingerprint, AffinityHolder, AffinityRows, Constraints, Phase, RequestFacts},
+        view::{
+            fingerprint, AffinityHolder, AffinityRows, Constraints, Phase, RequestFacts,
+            SignalSource,
+        },
     },
 };
 
@@ -522,6 +525,88 @@ fn a_record_carries_its_workers_report_dated_on_the_decisions_clock() {
         assert_eq!(u64::from(load.report_age_ms), age);
         assert!((40..10_000).contains(&load.report_age_ms));
     }
+}
+
+#[tokio::test]
+async fn a_pushed_load_record_states_events_as_its_source() {
+    use smg_worker::{
+        common_proto::EngineLoad,
+        model_card::ModelCard,
+        test_support::{
+            BasicWorkerBuilder as WorkerBuilder, LoadReaders, WorkerMonitor, WorkerRegistry,
+        },
+        worker::{ConnectionMode, LoadReportSource},
+    };
+
+    let spec = applied("least_load");
+    let clock = DecisionClock::new();
+    let worker: Arc<dyn Worker> = Arc::new(
+        WorkerBuilder::new("grpc://pushed-0:50051")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new(MODEL))
+            .health_config(no_health_check())
+            .build(),
+    );
+    let registry = Arc::new(WorkerRegistry::new());
+    registry
+        .register(Arc::clone(&worker))
+        .expect("a free address");
+    let monitor = Arc::new(WorkerMonitor::new(
+        registry,
+        Arc::new(LoadReaders::Aware),
+        1,
+        false,
+        false,
+    ));
+    let record = EngineLoad {
+        running_requests: 2,
+        waiting_requests: 3,
+        ..EngineLoad::default()
+    };
+    let now = Instant::now();
+    monitor.apply_pushed_load(&worker, 0, &record, now);
+    monitor.flush_pushed_for_test();
+    let loads = monitor.load_snapshot();
+    monitor.stop().await;
+
+    let workers = vec![worker];
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+    let mut rows = Vec::new();
+    let live = Live::at(spec.engine(), &clock, Instant::now(), Some(&loads), None);
+    let (written, facts) = pool.write(&workers, &live, &mut rows);
+    assert!(facts.reported);
+    let load = written[0].load.expect("a pushed report");
+    assert_eq!((load.running, load.queued), (2, 3));
+    assert_eq!(load.source, SignalSource::Events);
+
+    // Source comes from the written report, not from the worker's transport or version string.
+    let mut scraped = one_rank_load(10, 0.2, 500.0);
+    scraped.source = LoadReportSource::Scrape;
+    let mut polled_with_pushed_version = one_rank_load(20, 0.3, 500.0);
+    polled_with_pushed_version.version = "pushed".to_owned();
+    let other_workers = fleet(2);
+    let other_pool = PoolRecords::new(&other_workers, &spec, &clock);
+    let other_loads = LoadSnapshot::from_loads_for_test(vec![
+        (url(0), scraped),
+        (url(1), polled_with_pushed_version),
+    ]);
+    let other_live = Live::at(
+        spec.engine(),
+        &clock,
+        Instant::now(),
+        Some(&other_loads),
+        None,
+    );
+    let (other_written, _) = other_pool.write(&other_workers, &other_live, &mut rows);
+    assert_eq!(
+        other_written[0].load.expect("scraped").source,
+        SignalSource::Scrape
+    );
+    assert_eq!(
+        other_written[1].load.expect("polled").source,
+        SignalSource::Poll
+    );
 }
 
 #[test]
