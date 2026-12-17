@@ -4,16 +4,18 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ops::Range,
     time::Duration,
 };
 
+use reqwest::header::HeaderValue;
 use serde_json::Value;
 
 use super::{bound_admissions, counted, CHAT};
 use crate::{
-    cell::{Cell, SendStep, Step},
+    cell::{Cell, Loaded, SendStep, Step},
     metrics::{self, Sample},
-    script::{send::request_body, Seen},
+    script::{send::request_body, Seen, SpecEdit},
 };
 
 const RATE_LIMIT_REQUESTS: &str = "smg_policy_admission_rate_limit_requests_total";
@@ -130,8 +132,40 @@ fn max_admitted_gateway(capacity: u64, rate_per_sec: u64, window_secs: f64) -> u
         .floor() as u64
 }
 
+/// Checks policy and gateway request rate limits for a loaded cell, using the
+/// startup spec for standalone request-ID restatement and per-edit intervals
+/// across any accepted `spec` steps.
+pub(crate) fn check_loaded(
+    cell: &Loaded,
+    seen: &Seen,
+    gateways: &[(&str, &[Sample])],
+    window: Duration,
+    controller: Option<(&str, &[Sample])>,
+    fill: &dyn Fn(&str, u32) -> String,
+) -> Vec<String> {
+    let initial_spec = match serde_yaml::from_slice::<Value>(&cell.spec_text) {
+        Ok(spec) => spec,
+        Err(error) => {
+            return vec![format!(
+                "rate limit: could not read the cell's startup spec: {error}"
+            )];
+        }
+    };
+    check_with_specs(
+        &cell.cell,
+        &initial_spec,
+        &cell.specs,
+        seen,
+        gateways,
+        window,
+        controller,
+        fill,
+    )
+}
+
 /// Checks policy and gateway request rate limits against the metrics page(s)
-/// and every sliding window of routed answers.
+/// and every sliding window of routed answers for a single spec.
+#[cfg(test)]
 pub(crate) fn check(
     cell: &Cell,
     spec: &Value,
@@ -141,54 +175,271 @@ pub(crate) fn check(
     controller: Option<(&str, &[Sample])>,
     fill: &dyn Fn(&str, u32) -> String,
 ) -> Vec<String> {
+    check_with_specs(
+        cell,
+        spec,
+        &BTreeMap::new(),
+        seen,
+        gateways,
+        window,
+        controller,
+        fill,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "checks policy intervals and gateway rate limits across gateways and controller"
+)]
+fn check_with_specs(
+    cell: &Cell,
+    initial_spec: &Value,
+    edit_specs: &BTreeMap<String, Vec<u8>>,
+    seen: &Seen,
+    gateways: &[(&str, &[Sample])],
+    window: Duration,
+    controller: Option<(&str, &[Sample])>,
+    fill: &dyn Fn(&str, u32) -> String,
+) -> Vec<String> {
     let mut findings = Vec::new();
-    let policy_limits = policy_rate_limits(spec);
+    let accepted_edits: Vec<(usize, &str)> = cell
+        .script
+        .iter()
+        .enumerate()
+        .filter_map(|(index, step)| match step {
+            Step::Spec(change) if !change.refused => Some((index, change.file.as_str())),
+            _ => None,
+        })
+        .collect();
     let gw_limit = gateway_rate_limit(&cell.gateway.args);
-    if policy_limits.is_empty() && gw_limit.is_none() {
+    let tenant_cfg = TenantConfig::new(&cell.gateway.args, initial_spec);
+    if accepted_edits.is_empty() {
+        let policy_limits = policy_rate_limits(initial_spec);
+        if policy_limits.is_empty() && gw_limit.is_none() {
+            return findings;
+        }
+        let all_steps = 0..cell.script.len();
+        let traffic = script_traffic(cell, all_steps.clone(), &tenant_cfg, fill);
+        let (combined, by_gateway) = routed_intervals(cell, all_steps, seen, &tenant_cfg, fill);
+        for limit in &policy_limits {
+            check_policy_limit(
+                limit,
+                gateways,
+                window,
+                controller,
+                &traffic,
+                &combined,
+                &by_gateway,
+                &mut findings,
+            );
+        }
+        if let Some(gw) = gw_limit {
+            check_gateway_limits(
+                gw,
+                gateways,
+                window,
+                seen,
+                &traffic,
+                &by_gateway,
+                &mut findings,
+            );
+        }
         return findings;
     }
-    let tenant_cfg = TenantConfig::new(&cell.gateway.args, spec);
-    let traffic = script_traffic(cell, &tenant_cfg, fill);
-    let (combined, by_gateway) = routed_intervals(cell, seen, &tenant_cfg, fill);
-    for limit in &policy_limits {
-        check_policy_limit(
-            limit,
+
+    check_edited_policy_intervals(
+        cell,
+        initial_spec,
+        edit_specs,
+        &accepted_edits,
+        seen,
+        gateways,
+        window,
+        controller,
+        &tenant_cfg,
+        fill,
+        &mut findings,
+    );
+    if let Some(gw) = gw_limit {
+        let all_steps = 0..cell.script.len();
+        let traffic = script_traffic(cell, all_steps.clone(), &tenant_cfg, fill);
+        let (_, by_gateway) = routed_intervals(cell, all_steps, seen, &tenant_cfg, fill);
+        check_gateway_limits(
+            gw,
             gateways,
             window,
-            controller,
+            seen,
             &traffic,
-            &combined,
             &by_gateway,
             &mut findings,
         );
     }
-    if let Some(gw) = gw_limit {
-        let many = gateways.len() > 1;
-        let any_placed = seen.received.values().any(|&count| count > 0);
-        for &(gw_name, gw_page) in gateways {
-            let prefix = if many {
-                format!("`{gw_name}`: ")
-            } else {
-                String::new()
-            };
-            let routed = by_gateway
-                .get(gw_name)
-                .map_or(&[][..], |entry| entry.all.as_slice());
-            let placed_here = !routed.is_empty()
-                || traffic.open_placed.contains(gw_name)
-                || (!many && any_placed);
-            check_gateway_limit(
-                gw,
-                gw_page,
-                window,
-                placed_here,
-                routed,
-                &prefix,
-                &mut findings,
-            );
+    findings
+}
+
+fn check_gateway_limits(
+    gw: GatewayRateLimit,
+    gateways: &[(&str, &[Sample])],
+    window: Duration,
+    seen: &Seen,
+    traffic: &ScriptTraffic,
+    by_gateway: &BTreeMap<String, Routed>,
+    findings: &mut Vec<String>,
+) {
+    let many = gateways.len() > 1;
+    let any_placed = seen.received.values().any(|&count| count > 0);
+    for &(gw_name, gw_page) in gateways {
+        let prefix = if many {
+            format!("`{gw_name}`: ")
+        } else {
+            String::new()
+        };
+        let routed = by_gateway
+            .get(gw_name)
+            .map_or(&[][..], |entry| entry.all.as_slice());
+        let placed_here =
+            !routed.is_empty() || traffic.open_placed.contains(gw_name) || (!many && any_placed);
+        check_gateway_limit(gw, gw_page, window, placed_here, routed, &prefix, findings);
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "checks policy rate-limit deltas and windows across each live spec interval"
+)]
+fn check_edited_policy_intervals(
+    cell: &Cell,
+    initial_spec: &Value,
+    edit_specs: &BTreeMap<String, Vec<u8>>,
+    accepted_edits: &[(usize, &str)],
+    seen: &Seen,
+    gateways: &[(&str, &[Sample])],
+    window: Duration,
+    controller: Option<(&str, &[Sample])>,
+    tenant_cfg: &TenantConfig<'_>,
+    fill: &dyn Fn(&str, u32) -> String,
+    findings: &mut Vec<String>,
+) {
+    let mut parsed_specs = Vec::with_capacity(accepted_edits.len());
+    for &(step_index, file) in accepted_edits {
+        let Some(bytes) = edit_specs.get(file) else {
+            findings.push(format!(
+                "rate limit: spec `{file}` for step {} was not loaded",
+                step_index + 1
+            ));
+            return;
+        };
+        match serde_yaml::from_slice::<Value>(bytes) {
+            Ok(spec) => parsed_specs.push(spec),
+            Err(error) => {
+                findings.push(format!(
+                    "rate limit: could not read spec `{file}` for step {}: {error}",
+                    step_index + 1
+                ));
+                return;
+            }
         }
     }
-    findings
+    let has_policy_limits = !policy_rate_limits(initial_spec).is_empty()
+        || parsed_specs
+            .iter()
+            .any(|spec| !policy_rate_limits(spec).is_empty());
+    if !has_policy_limits {
+        return;
+    }
+    if controller.is_some() || gateways.len() != 1 {
+        findings
+            .push("rate limit: live spec edits require a single standalone gateway".to_string());
+        return;
+    }
+    let mut edits: Vec<&SpecEdit> = Vec::with_capacity(accepted_edits.len());
+    for &(step_index, file) in accepted_edits {
+        let Some(edit) = seen
+            .spec_edits
+            .iter()
+            .find(|edit| edit.step_index == step_index)
+        else {
+            findings.push(format!(
+                "rate limit: missing metrics snapshot for accepted spec step {} (`{file}`)",
+                step_index + 1
+            ));
+            return;
+        };
+        edits.push(edit);
+    }
+
+    let (gw_name, final_gw_page) = gateways[0];
+    let empty = Routed::default();
+    let count = edits.len();
+    for interval_index in 0..=count {
+        let spec = if interval_index == 0 {
+            initial_spec
+        } else {
+            &parsed_specs[interval_index - 1]
+        };
+        let limits = policy_rate_limits(spec);
+        if limits.is_empty() {
+            continue;
+        }
+        let step_start = if interval_index == 0 {
+            0
+        } else {
+            edits[interval_index - 1].step_index + 1
+        };
+        let step_end = if interval_index == count {
+            cell.script.len()
+        } else {
+            edits[interval_index].step_index
+        };
+        let start_page =
+            (interval_index > 0).then(|| edits[interval_index - 1].after_page.as_slice());
+        let start_at = if interval_index == 0 {
+            Duration::ZERO
+        } else {
+            edits[interval_index - 1].after_at
+        };
+        let (end_page, end_at) = if interval_index == count {
+            (final_gw_page, window)
+        } else {
+            (
+                edits[interval_index].before_page.as_slice(),
+                edits[interval_index].before_at,
+            )
+        };
+        let interval_window = end_at.saturating_sub(start_at);
+        let steps = step_start..step_end;
+        let traffic = script_traffic(cell, steps.clone(), tenant_cfg, fill);
+        let (_, by_gateway) = routed_intervals(cell, steps, seen, tenant_cfg, fill);
+        let tenants = traffic
+            .by_gateway_tenants
+            .get(gw_name)
+            .map_or(0, BTreeSet::len) as u64;
+        let routed = by_gateway.get(gw_name).unwrap_or(&empty);
+        for limit in &limits {
+            let gw_share = match limit.share.resolve(end_page) {
+                Ok(share) => Some(share),
+                Err(err) => {
+                    push_unique(findings, err);
+                    None
+                }
+            };
+            check_policy_metric(
+                limit,
+                start_page,
+                end_page,
+                gw_share,
+                interval_window,
+                tenants,
+                "",
+                findings,
+            );
+            if limit.all_bindings {
+                if let Some(share) = gw_share {
+                    check_policy_windows(limit, start_page, end_page, share, routed, "", findings);
+                }
+            }
+        }
+    }
 }
 
 fn policy_rate_limits(spec: &Value) -> Vec<PolicyRateLimit> {
@@ -318,6 +569,7 @@ fn check_policy_limit(
             let ctl_prefix = format!("`{ctl_name}`: ");
             check_policy_metric(
                 limit,
+                None,
                 ctl_page,
                 Some(1.0),
                 window,
@@ -338,6 +590,7 @@ fn check_policy_limit(
                 };
                 check_policy_metric(
                     limit,
+                    None,
                     gw_page,
                     gw_share,
                     window,
@@ -352,12 +605,14 @@ fn check_policy_limit(
             }
             if limit.all_bindings {
                 if all_gw_zero {
-                    check_policy_windows(limit, ctl_page, 1.0, combined, "", findings);
+                    check_policy_windows(limit, None, ctl_page, 1.0, combined, "", findings);
                 } else if reported_zero_admissions(ctl_page, limit) {
                     for (gw_name, gw_page, gw_share, prefix) in gw_resolved {
                         if let Some(share) = gw_share {
                             let routed = by_gateway.get(gw_name).unwrap_or(&empty);
-                            check_policy_windows(limit, gw_page, share, routed, &prefix, findings);
+                            check_policy_windows(
+                                limit, None, gw_page, share, routed, &prefix, findings,
+                            );
                         }
                     }
                 }
@@ -375,6 +630,7 @@ fn check_policy_limit(
                 };
                 check_policy_metric(
                     limit,
+                    None,
                     gw_page,
                     gw_share,
                     window,
@@ -385,7 +641,9 @@ fn check_policy_limit(
                 if limit.all_bindings {
                     if let Some(share) = gw_share {
                         let routed = by_gateway.get(gw_name).unwrap_or(&empty);
-                        check_policy_windows(limit, gw_page, share, routed, &prefix, findings);
+                        check_policy_windows(
+                            limit, None, gw_page, share, routed, &prefix, findings,
+                        );
                     }
                 }
             }
@@ -399,20 +657,98 @@ fn push_unique(findings: &mut Vec<String>, message: String) {
     }
 }
 
-fn zero_uncounted(page: &[Sample], limit: &PolicyRateLimit) -> bool {
-    ["no-tenant", "past-bound"]
-        .into_iter()
-        .all(|result| rate_limit_metric(page, &limit.admission, limit.index, result) == Some(0.0))
+fn zero_uncounted(
+    start_page: Option<&[Sample]>,
+    end_page: &[Sample],
+    limit: &PolicyRateLimit,
+) -> bool {
+    ["no-tenant", "past-bound"].into_iter().all(|result| {
+        let Some(end) = rate_limit_metric(end_page, &limit.admission, limit.index, result) else {
+            return false;
+        };
+        let start = match start_page {
+            Some(page) => {
+                let Some(value) = rate_limit_metric(page, &limit.admission, limit.index, result)
+                else {
+                    return false;
+                };
+                value
+            }
+            None => 0.0,
+        };
+        end.is_finite() && start.is_finite() && end == start
+    })
 }
 
 fn reported_zero_admissions(page: &[Sample], limit: &PolicyRateLimit) -> bool {
     rate_limit_metric(page, &limit.admission, limit.index, "passed") == Some(0.0)
-        && zero_uncounted(page, limit)
+        && zero_uncounted(None, page, limit)
+}
+
+fn rate_limit_delta(
+    start_page: Option<&[Sample]>,
+    end_page: &[Sample],
+    limit: &PolicyRateLimit,
+    result: &str,
+    prefix: &str,
+    findings: &mut Vec<String>,
+) -> Option<f64> {
+    let end = match rate_limit_metric(end_page, &limit.admission, limit.index, result) {
+        None => {
+            findings.push(format!(
+                "{prefix}rate limit: the page shows no `{RATE_LIMIT_REQUESTS}` {result} row for \
+                 admission `{}` rate_limit `{}`",
+                limit.admission, limit.index
+            ));
+            return None;
+        }
+        Some(count) if !count.is_finite() => {
+            findings.push(format!(
+                "{prefix}rate limit: admission `{}` rate_limit `{}` {result} {count}, which is not \
+                 finite",
+                limit.admission, limit.index
+            ));
+            return None;
+        }
+        Some(count) => count,
+    };
+    let Some(start_page) = start_page else {
+        return Some(end);
+    };
+    let start = match rate_limit_metric(start_page, &limit.admission, limit.index, result) {
+        None => {
+            findings.push(format!(
+                "{prefix}rate limit: the spec-edit snapshot shows no `{RATE_LIMIT_REQUESTS}` \
+                 {result} row for admission `{}` rate_limit `{}`",
+                limit.admission, limit.index
+            ));
+            return None;
+        }
+        Some(count) if !count.is_finite() => {
+            findings.push(format!(
+                "{prefix}rate limit: admission `{}` rate_limit `{}` {result} {count} at spec \
+                 edit, which is not finite",
+                limit.admission, limit.index
+            ));
+            return None;
+        }
+        Some(count) => count,
+    };
+    if end < start {
+        findings.push(format!(
+            "{prefix}rate limit: admission `{}` rate_limit `{}` {result} decreased from {start} \
+             to {end}",
+            limit.admission, limit.index
+        ));
+        return None;
+    }
+    Some(end - start)
 }
 
 fn check_policy_windows(
     limit: &PolicyRateLimit,
-    deciding_page: &[Sample],
+    start_page: Option<&[Sample]>,
+    end_page: &[Sample],
     deciding_share: f64,
     routed: &Routed,
     prefix: &str,
@@ -433,7 +769,7 @@ fn check_policy_windows(
         }
         return;
     }
-    if !zero_uncounted(deciding_page, limit) {
+    if !zero_uncounted(start_page, end_page, limit) {
         return;
     }
     for (tenant, intervals) in &routed.by_tenant {
@@ -451,9 +787,14 @@ fn check_policy_windows(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "checks policy rate-limit counter delta and uncounted rows over an interval"
+)]
 fn check_policy_metric(
     limit: &PolicyRateLimit,
-    page: &[Sample],
+    start_page: Option<&[Sample]>,
+    end_page: &[Sample],
     share: Option<f64>,
     window: Duration,
     tenants: u64,
@@ -461,36 +802,12 @@ fn check_policy_metric(
     findings: &mut Vec<String>,
 ) {
     for result in ["no-tenant", "past-bound"] {
-        match rate_limit_metric(page, &limit.admission, limit.index, result) {
-            None => findings.push(format!(
-                "{prefix}rate limit: the page shows no `{RATE_LIMIT_REQUESTS}` {result} row for \
-                 admission `{}` rate_limit `{}`",
-                limit.admission, limit.index
-            )),
-            Some(count) if !count.is_finite() => findings.push(format!(
-                "{prefix}rate limit: admission `{}` rate_limit `{}` {result} {count}, which \
-                 is not finite",
-                limit.admission, limit.index
-            )),
-            Some(_) => {}
-        }
+        let _ = rate_limit_delta(start_page, end_page, limit, result, prefix, findings);
     }
-    let Some(passed) = rate_limit_metric(page, &limit.admission, limit.index, "passed") else {
-        findings.push(format!(
-            "{prefix}rate limit: the page shows no `{RATE_LIMIT_REQUESTS}` passed row for \
-             admission `{}` rate_limit `{}`",
-            limit.admission, limit.index
-        ));
+    let Some(passed) = rate_limit_delta(start_page, end_page, limit, "passed", prefix, findings)
+    else {
         return;
     };
-    if !passed.is_finite() {
-        findings.push(format!(
-            "{prefix}rate limit: admission `{}` rate_limit `{}` passed {passed}, which is not \
-             finite",
-            limit.admission, limit.index
-        ));
-        return;
-    }
     let Some(share) = share else {
         return;
     };
@@ -580,14 +897,17 @@ fn rate_limit_metric(page: &[Sample], admission: &str, index: usize, result: &st
 
 fn script_traffic(
     cell: &Cell,
+    steps: Range<usize>,
     tenant_cfg: &TenantConfig<'_>,
     fill: &dyn Fn(&str, u32) -> String,
 ) -> ScriptTraffic {
     let gateways = cell.gateway_names();
     let default = gateways.first().map(String::as_str);
     let mut traffic = ScriptTraffic::default();
-    for (step_index, step) in cell.script.iter().enumerate() {
-        let Step::Send(send) = step else { continue };
+    for step_index in steps {
+        let Step::Send(send) = &cell.script[step_index] else {
+            continue;
+        };
         if send.to.is_some() || send.count == 0 {
             continue;
         }
@@ -617,6 +937,7 @@ fn script_traffic(
 
 fn routed_intervals(
     cell: &Cell,
+    steps: Range<usize>,
     seen: &Seen,
     tenant_cfg: &TenantConfig<'_>,
     fill: &dyn Fn(&str, u32) -> String,
@@ -625,8 +946,10 @@ fn routed_intervals(
     let default = gateways.first().map(String::as_str);
     let mut combined = Routed::default();
     let mut by_gateway: BTreeMap<String, Routed> = BTreeMap::new();
-    for (step_index, step) in cell.script.iter().enumerate() {
-        let Step::Send(send) = step else { continue };
+    for step_index in steps {
+        let Step::Send(send) = &cell.script[step_index] else {
+            continue;
+        };
         if send.to.is_some() || send.open {
             continue;
         }
@@ -684,14 +1007,15 @@ fn request_tenant(
     }
     match effective_header(send, header, via, number, fill) {
         Some(EffectiveHeader::DefaultHost(gw)) => format!("default-host:{gw}"),
-        Some(EffectiveHeader::Value(value)) => {
-            let trimmed = value.trim();
-            if trimmed.is_empty() {
-                "ip".to_string()
-            } else {
-                format!("header:{trimmed}")
-            }
-        }
+        // Mirrors `extract_trusted_tenant_id` in `model_gateway/src/middleware/tenant_resolution.rs`:
+        // non-ASCII values fail `HeaderValue::to_str()` and fall back to IP.
+        Some(EffectiveHeader::Value(value)) => HeaderValue::from_bytes(value.as_bytes())
+            .ok()
+            .and_then(|header_value| {
+                let trimmed = header_value.to_str().ok()?.trim();
+                (!trimmed.is_empty()).then(|| format!("header:{trimmed}"))
+            })
+            .unwrap_or_else(|| "ip".to_string()),
         None => "ip".to_string(),
     }
 }

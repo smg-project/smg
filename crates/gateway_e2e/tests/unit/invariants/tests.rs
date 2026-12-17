@@ -2291,3 +2291,476 @@ expect: [{ answers: { of: one, status: 200 } }]
         vec!["the rules could not read the cell's spec: its final spec file was not loaded"]
     );
 }
+
+#[tokio::test]
+async fn live_spec_edit_checks_rate_limits_per_interval() {
+    use crate::bed::tests::{metrics_of, writing};
+    let http_page = |body: &'static str| {
+        writing(move |_| {
+            format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\n\
+                 connection: close\r\n\r\n{body}",
+                body.len()
+            )
+        })
+    };
+    let before_spec = br#"
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    pick: round-robin
+admissions:
+  rpm:
+    rate_limits:
+      - shared: true
+        requests_per_minute: 2
+        mode: enforce
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: rpm
+"#;
+    let lower_spec = br#"
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    pick: round-robin
+admissions:
+  rpm:
+    rate_limits:
+      - shared: true
+        requests_per_minute: 1
+        mode: enforce
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: rpm
+"#;
+    let cell = rate_cell(
+        "",
+        "  - send: { as: before, count: 2 }\n  - spec: { file: lower.yaml }\n  - send: { as: after, count: 1 }",
+        "  - answers: { of: before, status: 200 }\n  - answers: { of: after, status: 429 }",
+    );
+    let loaded = Loaded {
+        name: "spec/lower-rpm".to_string(),
+        dir: PathBuf::new(),
+        cell,
+        spec_text: before_spec.to_vec(),
+        specs: BTreeMap::from([("lower.yaml".to_string(), lower_spec.to_vec())]),
+    };
+    let page_body = concat!(
+        "smg_policy_hosts 0\n",
+        "smg_worker_requests_active{worker=\"http://127.0.0.1:1\"} 0\n",
+        "smg_http_responses_total{path=\"/v1/chat/completions\",status_code=\"200\"} 2\n",
+        "smg_http_responses_total{path=\"/v1/chat/completions\",status_code=\"429\"} 1\n",
+        "smg_policy_admission_rate_limit_requests_total{admission=\"rpm\",rate_limit=\"0\",result=\"passed\"} 2\n",
+        "smg_policy_admission_rate_limit_requests_total{admission=\"rpm\",rate_limit=\"0\",result=\"no-tenant\"} 0\n",
+        "smg_policy_admission_rate_limit_requests_total{admission=\"rpm\",rate_limit=\"0\",result=\"past-bound\"} 0\n",
+    );
+    let before_page = metrics::parse(concat!(
+        "smg_policy_hosts 0\n",
+        "smg_policy_admission_rate_limit_requests_total{admission=\"rpm\",rate_limit=\"0\",result=\"passed\"} 2\n",
+        "smg_policy_admission_rate_limit_requests_total{admission=\"rpm\",rate_limit=\"0\",result=\"no-tenant\"} 0\n",
+        "smg_policy_admission_rate_limit_requests_total{admission=\"rpm\",rate_limit=\"0\",result=\"past-bound\"} 0\n",
+    ));
+    let mut bed = bed_of(&[]);
+    *metrics_of(&mut bed) = format!("{}/metrics", http_page(page_body));
+    let edit = script::SpecEdit {
+        step_index: 1,
+        before_page: before_page.clone(),
+        before_at: Duration::from_millis(60),
+        after_page: before_page,
+        after_at: Duration::from_millis(100),
+    };
+    let seen = Seen {
+        answers: BTreeMap::from([
+            (
+                "before".to_string(),
+                vec![
+                    timed_answer(Some("a"), 10, 40),
+                    timed_answer(Some("a"), 20, 50),
+                ],
+            ),
+            ("after".to_string(), vec![timed_answer(None, 200, 220)]),
+        ]),
+        metrics: metrics::parse(page_body),
+        gateways: vec!["gateway".to_string()],
+        duration: Duration::from_millis(300),
+        spec_edits: vec![edit.clone()],
+        ..Seen::default()
+    };
+    let client = http::client().unwrap();
+    let findings = check(&loaded, &seen, &bed, &client).await;
+    assert!(
+        findings.is_empty(),
+        "two legal pre-edit admissions at 2 RPM followed by reduction to 1 RPM should pass: {findings:?}"
+    );
+
+    // Two post-edit admissions under the lowered 1 RPM limit trip both delta and window checks.
+    let fill = |text: &str, _: u32| text.to_string();
+    let over_after_page = metrics::parse(concat!(
+        "smg_policy_hosts 0\n",
+        "smg_policy_admission_rate_limit_requests_total{admission=\"rpm\",rate_limit=\"0\",result=\"passed\"} 4\n",
+        "smg_policy_admission_rate_limit_requests_total{admission=\"rpm\",rate_limit=\"0\",result=\"no-tenant\"} 0\n",
+        "smg_policy_admission_rate_limit_requests_total{admission=\"rpm\",rate_limit=\"0\",result=\"past-bound\"} 0\n",
+    ));
+    let over_after_seen = Seen {
+        answers: BTreeMap::from([
+            (
+                "before".to_string(),
+                vec![
+                    timed_answer(Some("a"), 10, 40),
+                    timed_answer(Some("a"), 20, 50),
+                ],
+            ),
+            (
+                "after".to_string(),
+                vec![
+                    timed_answer(Some("a"), 150, 170),
+                    timed_answer(Some("a"), 160, 180),
+                ],
+            ),
+        ]),
+        spec_edits: vec![edit],
+        ..Seen::default()
+    };
+    let findings = rate_limit::check_loaded(
+        &loaded,
+        &over_after_seen,
+        &[("gateway", &over_after_page)],
+        Duration::from_millis(300),
+        None,
+        &fill,
+    );
+    assert_eq!(findings.len(), 2, "{findings:?}");
+    assert!(
+        findings[0].contains("passed 2") && findings[0].contains("above the limit's 1"),
+        "{findings:?}"
+    );
+    assert!(
+        findings[1].contains("routed 2 requests")
+            && findings[1].contains("above the window limit of 1"),
+        "{findings:?}"
+    );
+
+    // Pre-edit violation is still caught even when the edit raises the limit.
+    let higher_spec = br#"
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    pick: round-robin
+admissions:
+  rpm:
+    rate_limits:
+      - shared: true
+        requests_per_minute: 10
+        mode: enforce
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: rpm
+"#;
+    let raised = Loaded {
+        specs: BTreeMap::from([("lower.yaml".to_string(), higher_spec.to_vec())]),
+        ..loaded.clone()
+    };
+    let over_before_page = metrics::parse(concat!(
+        "smg_policy_hosts 0\n",
+        "smg_policy_admission_rate_limit_requests_total{admission=\"rpm\",rate_limit=\"0\",result=\"passed\"} 3\n",
+        "smg_policy_admission_rate_limit_requests_total{admission=\"rpm\",rate_limit=\"0\",result=\"no-tenant\"} 0\n",
+        "smg_policy_admission_rate_limit_requests_total{admission=\"rpm\",rate_limit=\"0\",result=\"past-bound\"} 0\n",
+    ));
+    let raised_seen = Seen {
+        answers: BTreeMap::from([(
+            "before".to_string(),
+            vec![
+                timed_answer(Some("a"), 10, 40),
+                timed_answer(Some("a"), 20, 50),
+                timed_answer(Some("a"), 30, 55),
+            ],
+        )]),
+        spec_edits: vec![script::SpecEdit {
+            step_index: 1,
+            before_page: over_before_page.clone(),
+            before_at: Duration::from_millis(60),
+            after_page: over_before_page.clone(),
+            after_at: Duration::from_millis(100),
+        }],
+        ..Seen::default()
+    };
+    let findings = rate_limit::check_loaded(
+        &raised,
+        &raised_seen,
+        &[("gateway", &over_before_page)],
+        Duration::from_millis(300),
+        None,
+        &fill,
+    );
+    assert_eq!(findings.len(), 2, "{findings:?}");
+    assert!(findings[0].contains("passed 3"), "{findings:?}");
+    assert!(findings[1].contains("routed 3 requests"), "{findings:?}");
+
+    // A missing SpecEdit snapshot is reported as a finding rather than silently skipped.
+    let missing_edit = rate_limit::check_loaded(
+        &loaded,
+        &Seen::default(),
+        &[("gateway", &over_after_page)],
+        Duration::from_millis(300),
+        None,
+        &fill,
+    );
+    assert_eq!(missing_edit.len(), 1, "{missing_edit:?}");
+    assert!(
+        missing_edit[0].contains("missing metrics snapshot"),
+        "{missing_edit:?}"
+    );
+}
+
+#[tokio::test]
+async fn live_spec_edit_disabling_sampling_keeps_startup_request_id_restatement() {
+    use crate::bed::tests::{metrics_of, writing};
+    let http_page = |body: &'static str| {
+        writing(move |_| {
+            format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\n\
+                 connection: close\r\n\r\n{body}",
+                body.len()
+            )
+        })
+    };
+    let startup_spec = br#"
+apiVersion: smg.policy/v1
+explain:
+  sample: 1
+profiles:
+  default:
+    pick: round-robin
+admissions:
+  rpm:
+    rate_limits:
+      - by: tenant
+        requests_per_minute: 1
+        mode: enforce
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: rpm
+"#;
+    let no_sample_spec = br#"
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    pick: round-robin
+admissions:
+  rpm:
+    rate_limits:
+      - by: tenant
+        requests_per_minute: 1
+        mode: enforce
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: rpm
+"#;
+    let cell = rate_cell(
+        "gateway: { args: [--trust-tenant-header, --tenant-header-name, x-smg-request-id] }",
+        "  - spec: { file: no-sample.yaml }\n  - send: { as: a, count: 1, headers: { x-request-id: req-a } }\n  - send: { as: b, count: 1, headers: { x-request-id: req-b } }",
+        "  - answers: { of: a, status: 200 }\n  - answers: { of: b, status: 200 }",
+    );
+    let loaded = Loaded {
+        name: "spec/drop-sample".to_string(),
+        dir: PathBuf::new(),
+        cell,
+        spec_text: startup_spec.to_vec(),
+        specs: BTreeMap::from([("no-sample.yaml".to_string(), no_sample_spec.to_vec())]),
+    };
+    let zero_page = metrics::parse(concat!(
+        "smg_policy_hosts 0\n",
+        "smg_policy_admission_rate_limit_requests_total{admission=\"rpm\",rate_limit=\"0\",result=\"passed\"} 0\n",
+        "smg_policy_admission_rate_limit_requests_total{admission=\"rpm\",rate_limit=\"0\",result=\"no-tenant\"} 0\n",
+        "smg_policy_admission_rate_limit_requests_total{admission=\"rpm\",rate_limit=\"0\",result=\"past-bound\"} 0\n",
+    ));
+    let page_body = concat!(
+        "smg_policy_hosts 0\n",
+        "smg_http_responses_total{path=\"/v1/chat/completions\",status_code=\"200\"} 2\n",
+        "smg_policy_admission_rate_limit_requests_total{admission=\"rpm\",rate_limit=\"0\",result=\"passed\"} 2\n",
+        "smg_policy_admission_rate_limit_requests_total{admission=\"rpm\",rate_limit=\"0\",result=\"no-tenant\"} 0\n",
+        "smg_policy_admission_rate_limit_requests_total{admission=\"rpm\",rate_limit=\"0\",result=\"past-bound\"} 0\n",
+    );
+    let mut bed = bed_of(&[]);
+    *metrics_of(&mut bed) = format!("{}/metrics", http_page(page_body));
+    let edit = script::SpecEdit {
+        step_index: 0,
+        before_page: zero_page.clone(),
+        before_at: Duration::from_millis(10),
+        after_page: zero_page,
+        after_at: Duration::from_millis(50),
+    };
+    let seen = Seen {
+        answers: BTreeMap::from([
+            ("a".to_string(), vec![timed_answer(Some("a"), 100, 120)]),
+            ("b".to_string(), vec![timed_answer(Some("a"), 110, 130)]),
+        ]),
+        metrics: metrics::parse(page_body),
+        gateways: vec!["gateway".to_string()],
+        duration: Duration::from_millis(200),
+        spec_edits: vec![edit.clone()],
+        ..Seen::default()
+    };
+    let client = http::client().unwrap();
+    let findings = check(&loaded, &seen, &bed, &client).await;
+    assert!(
+        findings.is_empty(),
+        "standalone gateway keeps startup request-id restatement after sampling is disabled: {findings:?}"
+    );
+
+    // Two requests sharing the same inbound request ID after disabling sampling still trip 1 RPM.
+    let same_id = Loaded {
+        cell: rate_cell(
+            "gateway: { args: [--trust-tenant-header, --tenant-header-name, x-smg-request-id] }",
+            "  - spec: { file: no-sample.yaml }\n  - send: { as: both, count: 2, headers: { x-request-id: req-a } }",
+            "  - answers: { of: both, status: 200 }",
+        ),
+        ..loaded
+    };
+    let fill = |text: &str, _: u32| text.to_string();
+    let same_seen = Seen {
+        answers: BTreeMap::from([(
+            "both".to_string(),
+            vec![
+                timed_answer(Some("a"), 100, 120),
+                timed_answer(Some("a"), 110, 130),
+            ],
+        )]),
+        spec_edits: vec![edit],
+        ..Seen::default()
+    };
+    let findings = rate_limit::check_loaded(
+        &same_id,
+        &same_seen,
+        &[("gateway", &metrics::parse(page_body))],
+        Duration::from_millis(200),
+        None,
+        &fill,
+    );
+    assert_eq!(findings.len(), 2, "{findings:?}");
+    assert!(
+        findings[0].contains("passed 2") && findings[0].contains("at most 1 tenant(s)"),
+        "{findings:?}"
+    );
+    assert!(
+        findings[1].contains("for tenant `header:req-a`"),
+        "{findings:?}"
+    );
+}
+
+#[test]
+fn non_ascii_direct_tenant_header_falls_back_to_ip_without_hiding_request_id_presence() {
+    let spec = json!({
+        "admissions": {
+            "rpm": {
+                "rate_limits": [
+                    { "by": "tenant", "requests_per_minute": 1, "mode": "enforce" },
+                ],
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "default", "admission": "rpm" }],
+    });
+    let fill = |text: &str, _: u32| text.to_string();
+    let window = Duration::from_secs(1);
+    let mut page = vec![sample("smg_policy_hosts", &[], 0.0)];
+    page.extend(rl_rows("rpm", "0", 2.0));
+
+    // Default `content-type` wins request-ID selection; direct tenant header `blue\u{00a0}` fails
+    // `HeaderValue::to_str()` and falls back to IP, staying separate from `blue`.
+    let distinct = rate_cell(
+        "gateway: { args: [--trust-tenant-header, --request-id-headers, content-type, x-smg-tenant-id] }",
+        "  - send: { as: ascii, count: 1, headers: { x-smg-tenant-id: blue } }\n  - send: { as: nbsp, count: 1, headers: { x-smg-tenant-id: \"blue\\u00a0\" } }",
+        "  - answers: { of: ascii, status: 200 }\n  - answers: { of: nbsp, status: 200 }",
+    );
+    let seen = Seen {
+        answers: BTreeMap::from([
+            ("ascii".to_string(), vec![timed_answer(Some("a"), 0, 20)]),
+            ("nbsp".to_string(), vec![timed_answer(Some("a"), 10, 30)]),
+        ]),
+        ..Seen::default()
+    };
+    let findings = rate_limit::check(
+        &distinct,
+        &spec,
+        &seen,
+        &[("gateway", &page)],
+        window,
+        None,
+        &fill,
+    );
+    assert!(
+        findings.is_empty(),
+        "non-ASCII tenant header falls back to IP and must not merge with ASCII `blue`: {findings:?}"
+    );
+
+    // Non-ASCII direct tenant header and absent tenant header both fall back to `ip` and trip 1 RPM.
+    let both_ip = rate_cell(
+        "gateway: { args: [--trust-tenant-header] }",
+        "  - send: { as: nbsp, count: 1, headers: { x-smg-tenant-id: \"blue\\u00a0\" } }\n  - send: { as: none, count: 1 }",
+        "  - answers: { of: nbsp, status: 200 }\n  - answers: { of: none, status: 200 }",
+    );
+    let both_ip_seen = Seen {
+        answers: BTreeMap::from([
+            ("nbsp".to_string(), vec![timed_answer(Some("a"), 0, 20)]),
+            ("none".to_string(), vec![timed_answer(Some("a"), 10, 30)]),
+        ]),
+        ..Seen::default()
+    };
+    let findings = rate_limit::check(
+        &both_ip,
+        &spec,
+        &both_ip_seen,
+        &[("gateway", &page)],
+        window,
+        None,
+        &fill,
+    );
+    assert_eq!(findings.len(), 2, "{findings:?}");
+    assert!(
+        findings[0].contains("passed 2") && findings[0].contains("at most 1 tenant(s)"),
+        "{findings:?}"
+    );
+    assert!(findings[1].contains("for tenant `ip`"), "{findings:?}");
+
+    // An unreadable request-ID header still counts as present and wins ID selection, leaving
+    // `x-smg-tenant-id: blue` untouched so two requests share `header:blue`.
+    let unreadable_id = rate_cell(
+        "gateway: { args: [--trust-tenant-header, --request-id-headers, x-request-id, x-smg-tenant-id] }",
+        "  - send: { as: both, count: 2, headers: { x-request-id: \"bad\\u00a0\", x-smg-tenant-id: blue } }",
+        "  - answers: { of: both, status: 200 }",
+    );
+    let unreadable_seen = Seen {
+        answers: BTreeMap::from([(
+            "both".to_string(),
+            vec![
+                timed_answer(Some("a"), 0, 20),
+                timed_answer(Some("a"), 10, 30),
+            ],
+        )]),
+        ..Seen::default()
+    };
+    let findings = rate_limit::check(
+        &unreadable_id,
+        &spec,
+        &unreadable_seen,
+        &[("gateway", &page)],
+        window,
+        None,
+        &fill,
+    );
+    assert_eq!(findings.len(), 2, "{findings:?}");
+    assert!(
+        findings[0].contains("passed 2") && findings[0].contains("at most 1 tenant(s)"),
+        "{findings:?}"
+    );
+    assert!(
+        findings[1].contains("for tenant `header:blue`"),
+        "{findings:?}"
+    );
+}

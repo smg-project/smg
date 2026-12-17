@@ -86,6 +86,21 @@ impl Answer {
     }
 }
 
+/// Gateway metrics snapshots captured around an accepted `spec` step.
+#[derive(Debug, Clone)]
+pub struct SpecEdit {
+    /// Index of the accepted `Step::Spec` in `cell.script`.
+    pub step_index: usize,
+    /// Gateway metrics scraped just before replacing the spec file.
+    pub before_page: Vec<Sample>,
+    /// Monotonic offset from the script's start after `before_page` was scraped.
+    pub before_at: Duration,
+    /// Gateway metrics scraped once the new spec took effect.
+    pub after_page: Vec<Sample>,
+    /// Monotonic offset from the script's start before `after_page` was scraped.
+    pub after_at: Duration,
+}
+
 /// What a cell's run saw.
 #[derive(Debug, Default, Serialize)]
 pub struct Seen {
@@ -111,6 +126,9 @@ pub struct Seen {
     /// Elapsed monotonic time from the script's start through the metrics scrapes.
     #[serde(skip)]
     pub duration: Duration,
+    /// Snapshots captured around each accepted `spec` step, in script order.
+    #[serde(skip)]
+    pub spec_edits: Vec<SpecEdit>,
 }
 
 impl Seen {
@@ -147,9 +165,14 @@ pub async fn run(cell: &Cell, bed: &mut Bed, client: &Client) -> Result<Seen> {
             }
             Step::Wait(wait) => sleep(Duration::from_millis(wait.ms)).await,
             Step::StateLoad(state) => state_load::run(state, bed, client).await.with_context(at)?,
-            Step::Spec(spec) => spec_change::run(spec, bed, client, &mut open)
-                .await
-                .with_context(at)?,
+            Step::Spec(spec) => {
+                if let Some(edit) = spec_change::run(spec, index, started, bed, client, &mut open)
+                    .await
+                    .with_context(at)?
+                {
+                    seen.spec_edits.push(edit);
+                }
+            }
             Step::Until(until) => {
                 until::run(until, &mut held, bed, client, &mut open)
                     .await

@@ -59,15 +59,28 @@ async fn an_accepted_spec_publishes_its_bytes_and_waits_for_next_generation_and_
     };
     let client = http::client().unwrap();
     let mut open = JoinSet::new();
-    run_within(
+    let edit = run_within(
         &change,
+        3,
         Duration::from_secs(5),
+        Instant::now(),
         &mut bed,
         &client,
         &mut open,
     )
     .await
-    .unwrap();
+    .unwrap()
+    .expect("accepted spec change records before/after snapshots");
+    assert_eq!(edit.step_index, 3);
+    assert_eq!(
+        metrics::sum(&edit.before_page, SPEC_GENERATION, &BTreeMap::new()),
+        Some(1.0)
+    );
+    assert_eq!(
+        metrics::sum(&edit.after_page, SPEC_GENERATION, &BTreeMap::new()),
+        Some(2.0)
+    );
+    assert!(edit.after_at >= edit.before_at);
     assert_eq!(fs::read(dir.path().join(SPEC_FILE)).unwrap(), b"new spec\n");
     assert!(reads.load(Ordering::SeqCst) >= 4);
 }
@@ -97,15 +110,18 @@ async fn a_refused_spec_waits_for_rejected_while_generation_and_applied_hold() {
     };
     let client = http::client().unwrap();
     let mut open = JoinSet::new();
-    run_within(
+    let edit = run_within(
         &change,
+        1,
         Duration::from_secs(5),
+        Instant::now(),
         &mut bed,
         &client,
         &mut open,
     )
     .await
     .unwrap();
+    assert!(edit.is_none());
     assert_eq!(
         fs::read(dir.path().join(SPEC_FILE)).unwrap(),
         b"broken: [\n"
@@ -135,7 +151,9 @@ async fn an_unexpected_refusal_or_apply_fails_immediately() {
     };
     let error = run_within(
         &accept,
+        0,
         Duration::from_secs(5),
+        Instant::now(),
         &mut bed,
         &client,
         &mut open,
@@ -162,7 +180,9 @@ async fn an_unexpected_refusal_or_apply_fails_immediately() {
     };
     let error = run_within(
         &refuse,
+        0,
         Duration::from_secs(5),
+        Instant::now(),
         &mut bed,
         &client,
         &mut open,
@@ -192,7 +212,9 @@ async fn a_spec_change_fails_on_timeout_missing_metrics_and_failed_open_request(
     let mut open = JoinSet::new();
     let error = run_within(
         &change,
+        0,
         Duration::from_millis(150),
+        Instant::now(),
         &mut bed,
         &client,
         &mut open,
@@ -212,7 +234,9 @@ async fn a_spec_change_fails_on_timeout_missing_metrics_and_failed_open_request(
     with_spec(&mut bed, dir.path().to_path_buf(), "spec-2.yaml", b"new\n");
     let error = run_within(
         &change,
+        0,
         Duration::from_secs(1),
+        Instant::now(),
         &mut bed,
         &client,
         &mut open,
@@ -228,7 +252,9 @@ async fn a_spec_change_fails_on_timeout_missing_metrics_and_failed_open_request(
     open.spawn(async { Err(anyhow!("`held`: open request 1 ended with status 503")) });
     let error = run_within(
         &change,
+        0,
         Duration::from_secs(5),
+        Instant::now(),
         &mut bed,
         &client,
         &mut open,

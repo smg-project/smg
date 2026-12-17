@@ -44,6 +44,7 @@ Because each request was charged between its own `sent_at` and `ended_at`, the o
 | Gateway `--max-concurrent-requests C` with `--rate-limit-tokens-per-second R` (both positive) | `smg_http_rate_limit_total{result="allowed"}` (required on each gateway with routed answers or non-held open sends under legacy admission) and routed answers. | `floor(C + R * dt)`. |
 
 Token-only limits are not checked by a universal window cap: output tokens settle at response end, and HTTP input estimates true up at response end, so concurrent requests can legitimately overshoot and leave debt.
+Across accepted live `spec` edits, the harness captures gateway metrics before and after each edit and checks policy counter deltas and routed windows per interval against the spec in force for that interval, while standalone request-ID restatement follows the startup spec and `--rate-limit-tokens-per-second` stays checked over the full run.
 The unit tests `policy_rate_limit_metric_over_window_and_missing_series_are_findings`, `policy_rate_limit_burst_inside_long_run_trips_sliding_window`, `per_tenant_rate_limit_sliding_window_isolates_tenants_and_respects_uncounted` and `gateway_token_rate_limit_metric_and_sliding_window_catch_excess` trip it.
 
 ## Metrics add up

@@ -108,9 +108,8 @@ pub async fn check(cell: &Loaded, seen: &Seen, bed: &Bed, client: &Client) -> Ve
         .controller_name()
         .map(|name| (name, seen.page(name).unwrap_or(&[])));
     let fill = |text: &str, number: u32| script::fill(text, Some(number), bed);
-    findings.extend(rate_limit::check(
-        &cell.cell,
-        &spec,
+    findings.extend(rate_limit::check_loaded(
+        cell,
         seen,
         &gateways,
         seen.duration,
