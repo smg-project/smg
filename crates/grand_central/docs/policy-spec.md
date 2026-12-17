@@ -219,7 +219,7 @@ Other readers follow their own rules:
 
 - A host-registered stage that reads `row.load` itself sees the report at any age.
 
-- Overload verdicts can still reflect older reports.
+- Load limits on `load.` metrics respect `max_report_age_ms`, while a standalone controller's worker thresholds can still reflect older reports.
 
 - Plugins interpret report age themselves.
 
@@ -707,8 +707,8 @@ A queue states what the scheduler keeps for the priorities it holds:
 
 - With only reports or signals, leave out `scheduler`.
 
-- A load limit that reads a `load.` name needs `view.max_report_age_ms`.
-  One that reads a signal needs that signal's `max_age_ms`.
+- A `load.` metric reads the latest record at any age unless you set `view.max_report_age_ms`.
+  A load limit that reads a signal needs that signal's `max_age_ms`.
 
 - A load limit whose `limit` is a signal counts no worker whose value reads zero or less, as `has-room` gives such a worker no room.
 
@@ -1056,7 +1056,7 @@ An entry that states neither only lists its tenant.
 A request's priority band is a signed 32-bit number.
 The engine keeps a priority table under a spec that states a priority or reads one.
 A spec states one where an entry of `tenants` writes `priority` or `max_priority`, or where `view.priority` differs from its defaults.
-A spec reads one where a binding uses `match.priority` or names an admission that states a load limit.
+A spec reads one where a binding uses `match.priority`, an admission queues requests, or a load-limited spec runs a plugin or a host-added stage, or on a gateway with `--grand-central-address`.
 Under any other spec a request keeps the number its host states.
 
 With the table, the engine takes the first number stated in this order.
@@ -1791,12 +1791,13 @@ The second binding takes none of them.
 
 ### Overload
 
-A binding's `overload` block switches the default overload thresholds on or off.
-It also says what a decision does when the overload veto refuses every usable worker.
+A binding's `overload` block switches a standalone controller's default overload thresholds on or off.
+A gateway drops thresholds at local registration and judges overload by its spec's load limits.
+The block also says what a decision does when the overload veto refuses every usable worker.
 
 | Field | Default | Meaning |
 |---|---|---|
-| `enabled` | `true` | Whether the host's default thresholds veto a worker. The switch does not touch a worker's own thresholds. |
+| `enabled` | `true` | Controls a standalone controller's default thresholds. The gateway ignores it for load decisions and names every supplied switch in one startup warning. |
 | `shed_when_all_vetoed` | `false` | `true` sheds a request where the overload veto refuses every usable worker. `has-capacity` with `refuse_when_all_overloaded` says the same on the profile. |
 
 A binding with no block takes the defaults; a block reads as in `overload: { shed_when_all_vetoed: true }`.
@@ -1822,15 +1823,16 @@ A spec that names a number under `waiting_requests` or `token_usage` is refused 
 
 **Where a worker's thresholds come from.**
 
-- A worker's registration states its thresholds.
+- A gateway warns and drops a worker's own thresholds on local registration and update.
+  With protection on, it writes each configured threshold as a load limit for every role.
 
-- A threshold the registration leaves out takes its program's default.
-  That is 8 queued requests and 0.8 usage, in a gateway or a standalone controller that sets no others.
+- At a standalone controller, a worker's registration states its thresholds.
+
+- A threshold the registration leaves out takes the controller's default.
+  That is 8 queued requests and 0.8 usage where it sets no others.
 
 - A worker of the `external` runtime takes no default when it registers.
-  A standalone controller judges it by its registration's thresholds alone, and a gateway registers it with no threshold.
-
-- A gateway's update of a worker's properties builds the worker again with the gateway's default, an external worker too.
+  A standalone controller judges it by its registration's thresholds alone.
 
 **What the load monitor judges.**
 
@@ -1843,18 +1845,15 @@ A spec that names a number under `waiting_requests` or `token_usage` is refused 
 - A worker whose default moves reads not overloaded until a load report judges it again.
 
 **One switch for a process.**
-A host builds its workers with one default set of thresholds, so a spec's bindings say the switch once.
+A standalone controller builds its workers with one default set of thresholds, so a spec's bindings say the switch once.
 
 | Host | What it reads | What it refuses |
 |---|---|---|
-| A gateway that runs the spec in its own process | The switch and the shed word, from the spec it starts with. | At its start, a spec whose bindings differ on either word. |
+| A gateway that runs the spec in its own process | The shed word, from the spec it starts with. The switch has no reader there. | At its start, a spec whose bindings differ on the shed word. |
 | A gateway under a controller | The shed word, from each spec its controller pushes. The switch has no reader there. | No pushed spec. Where the bindings differ on the shed word, its routes steer. |
 | A standalone controller | The switch, on its worker objects, at each spec that takes force. | A spec whose bindings differ on the switch, by the path of the first binding that differs from the first. |
 
-- With `enabled: false` a gateway builds its workers with no default threshold, whatever its two threshold options say.
-
-- A gateway whose two thresholds are both set to none has no default threshold.
-  Its start refuses a spec whose block is on, which would switch nothing on, and takes one whose bindings switch the block off.
+- A gateway refuses either threshold flag beside a supplied spec.
 
 - A controller refuses bindings that differ at its start, at an apply, a dry run and a rollback, and where a standby is told a spec by its leader.
 
