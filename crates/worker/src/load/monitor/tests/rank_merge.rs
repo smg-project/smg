@@ -1402,7 +1402,11 @@ async fn rank_width_confirmation_needs_agreement_in_the_current_generation() {
     monitor.apply_pushed_load(&w, 0, &rank_push(2, 4), at(1010));
     versioned_poll(&monitor, &w, at(1000), poll_response(&[(0, 0)], 2, true));
     assert_eq!(mode(1060), PollMode::Fallback);
-    generation.store(2, Ordering::Relaxed);
+    // Advance the policy after receipt captures generation 1.
+    let mut racing = rank_push(2, 4);
+    racing.before_lock = Some(Arc::new(move || generation.store(2, Ordering::Relaxed)));
+    monitor.apply_pushed_load(&w, 0, &racing, at(1070));
+    assert_eq!(mode(1075), PollMode::Fallback);
     monitor.apply_pushed_load(&w, 0, &rank_push(2, 4), at(1080));
     assert_eq!(mode(1090), PollMode::Fallback);
     monitor.apply_pushed_load(&w, 1, &rank_push(2, 4), at(1100));
@@ -2339,21 +2343,19 @@ async fn rank_width_a_versioned_poll_counts_a_native_clear_once() {
 
 #[tokio::test(start_paused = true)]
 async fn rank_width_pre_push_confirmation_tracks_width_independently_of_known_ids() {
-    for complete in [true, false] {
+    for (complete, ids) in [(true, 0), (true, 3), (false, 2)] {
         let generation = Arc::new(AtomicUsize::new(1));
         let (monitor, w) = counting_monitor(Arc::default(), generation.clone());
         let t = tokio::time::Instant::now().into_std();
         let at = |ms| t + Duration::from_millis(ms);
-        if !complete {
-            // Both IDs are known, but no poll has announced width two.
-            for rank in [0, 1] {
-                versioned_poll(
-                    &monitor,
-                    &w,
-                    at(100 * rank as u64),
-                    poll_response(&[(rank, 0)], 1, true),
-                );
-            }
+        // Speculative IDs need not match the first verified listing.
+        for rank in 0..ids {
+            versioned_poll(
+                &monitor,
+                &w,
+                at(50 * rank as u64),
+                poll_response(&[(rank, 0)], 1, true),
+            );
         }
         generation.store(2, Ordering::Relaxed);
         versioned_poll(
@@ -2436,25 +2438,9 @@ async fn rank_width_a_native_replay_must_vote_in_a_new_generation() {
     let mut busy = poll_response(&[(0, 0)], 1, false);
     busy.loads[0].num_waiting_reqs = 8;
     busy.loads[0].sampled_at = Some(t);
-    let run = monitor.polls.lock().run;
     generation.store(2, Ordering::Relaxed);
-    let publish = |ms, version| {
-        monitor.publish_polled(
-            run,
-            w.model_id(),
-            std::slice::from_ref(&w),
-            vec![PollAnswer {
-                received: at(ms + 10),
-                ..PollAnswer::new(
-                    at(ms),
-                    monitor.interval(),
-                    Some((1, version)),
-                    vec![(w.clone(), Some(busy.clone()))],
-                )
-            }],
-        )
-    };
-    assert!(publish(10, 1));
+    let publish = |ms, version| publish_native(&monitor, &w, at(ms), version, Some(busy.clone()));
+    publish(10, 1);
     assert!(!w.is_overloaded());
     monitor.apply_load_observation(
         &w,
@@ -2466,7 +2452,7 @@ async fn rank_width_a_native_replay_must_vote_in_a_new_generation() {
             revision: 0,
         }),
     );
-    assert!(publish(40, 2));
+    publish(40, 2);
     assert!(w.is_overloaded());
 }
 
@@ -2500,4 +2486,142 @@ async fn rank_width_a_polled_native_clear_counts_after_a_veto_leaves() {
         assert_eq!(clears.load(Ordering::Relaxed), 1);
         assert!(!w.is_overloaded());
     }
+}
+
+#[tokio::test]
+async fn rank_width_only_a_stream_copy_suppresses_a_repeated_native_poll() {
+    for streaming in [false, true] {
+        let clears = Arc::new(AtomicUsize::new(0));
+        let (monitor, w) = counting_monitor_for(
+            clears.clone(),
+            Arc::new(AtomicUsize::new(1)),
+            ConnectionMode::Zmq,
+        );
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        let mut both = poll_response(&[(0, 0), (1, 0)], 2, false);
+        both.loads[0].sampled_at = Some(at(50));
+        both.loads[1].sampled_at = Some(at(51));
+        if streaming {
+            monitor.apply_pushed_load(&w, 0, &rank_push(2, 4).with_requests(0, 8), t);
+        }
+        // A poll-only writer can require consecutive idle readings to lift a veto.
+        let count = if streaming { 1 } else { 2 };
+        for (asked, expected) in [(60, 1), (140, count)] {
+            publish_native(&monitor, &w, at(asked), 1, Some(both.clone()));
+            assert_eq!(
+                monitor.pushed_reports.lock().contains_key(w.url()),
+                streaming
+            );
+            assert_eq!(clears.load(Ordering::Relaxed), expected);
+        }
+
+        // The stream's placeholder abstains. Its departure cannot make the
+        // surviving rank's already counted reading vote a second time.
+        let mut queued = PushedRecord::default().dp_rank_count(0);
+        queued.snapshot.num_waiting_uncached_tokens = 1;
+        monitor.apply_load_observation(
+            &w,
+            1,
+            &queued,
+            at(212),
+            Some(LoadObservation {
+                sampled_at: at(210),
+                revision: 0,
+            }),
+        );
+        assert_eq!(clears.load(Ordering::Relaxed), count);
+        both.loads.pop();
+        both.dp_rank_count = 1;
+        versioned_poll(&monitor, &w, at(220), both);
+        assert_eq!(clears.load(Ordering::Relaxed), count);
+    }
+}
+
+fn publish_native(
+    monitor: &WorkerMonitor,
+    w: &Arc<dyn Worker>,
+    at: Instant,
+    generation: u64,
+    reply: Option<WorkerLoadResponse>,
+) {
+    let run = monitor.polls.lock().run;
+    assert!(monitor.publish_polled(
+        run,
+        w.model_id(),
+        std::slice::from_ref(w),
+        vec![PollAnswer {
+            received: at + Duration::from_millis(10),
+            ..PollAnswer::new(
+                at,
+                monitor.interval(),
+                Some((1, generation)),
+                vec![(w.clone(), reply)]
+            )
+        }]
+    ));
+}
+
+#[tokio::test]
+async fn rank_width_a_policy_change_cannot_reverse_a_native_correction() {
+    let generation = Arc::new(AtomicUsize::new(1));
+    let clears = Arc::new(AtomicUsize::new(0));
+    let (monitor, w) =
+        counting_monitor_for(clears.clone(), generation.clone(), ConnectionMode::Zmq);
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    let mut idle = poll_response(&[(0, 0)], 1, false);
+    idle.sampled_at = Some(t);
+    idle.loads[0].sampled_at = Some(t);
+    idle.loads[0].native_revision = 1;
+    publish_native(&monitor, &w, at(10), 1, Some(idle));
+    generation.store(2, Ordering::Relaxed);
+    for (revision, waiting, expected) in [(0, 8, 1), (1, 0, 2), (1, 0, 2)] {
+        monitor.apply_load_observation(
+            &w,
+            0,
+            &rank_push(1, 4).with_requests(0, waiting),
+            at(40),
+            Some(LoadObservation {
+                sampled_at: t,
+                revision,
+            }),
+        );
+        assert!(!w.is_overloaded());
+        assert_eq!(clears.load(Ordering::Relaxed), expected);
+    }
+    let mut stale = pushed(1).with_requests(1, 8);
+    stale.age = Duration::from_millis(70);
+    monitor.apply_pushed_load(&w, 0, &stale, at(60));
+    monitor.flush_pushed();
+    assert_eq!(published_report(&monitor, w.url()).sampled_at, Some(t));
+}
+
+#[tokio::test]
+async fn rank_width_a_failed_initial_poll_cannot_supply_an_idle_peer() {
+    let (monitor, w) = counting_monitor_for(
+        Arc::default(),
+        Arc::new(AtomicUsize::new(1)),
+        ConnectionMode::Zmq,
+    );
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    let mut both = poll_response(&[(0, 0), (1, 0)], 2, false);
+    for row in &mut both.loads {
+        row.sampled_at = Some(t);
+    }
+    publish_native(&monitor, &w, at(10), 1, Some(both));
+    publish_native(&monitor, &w, at(30), 1, None);
+    let hot = rank_push(2, 4).with_requests(0, 0).token_usage(0.9);
+    monitor.apply_load_observation(
+        &w,
+        0,
+        &hot,
+        at(60),
+        Some(LoadObservation {
+            sampled_at: at(50),
+            revision: 0,
+        }),
+    );
+    assert!(w.is_overloaded());
 }

@@ -80,6 +80,7 @@ impl LoadRecord for Unread {
 /// client crate (`crates/grpc_client/src/engine_load.rs`).
 #[derive(Clone)]
 pub(super) struct PushedRecord {
+    pub(super) before_lock: Option<Arc<dyn Fn() + Send + Sync>>,
     pub(super) age: Duration,
     pub(super) telemetry: LoadTelemetry,
     pub(super) snapshot: SchedulerLoadSnapshot,
@@ -92,6 +93,7 @@ pub(super) struct PushedRecord {
 impl Default for PushedRecord {
     fn default() -> Self {
         Self {
+            before_lock: None,
             age: Duration::ZERO,
             telemetry: LoadTelemetry::empty(),
             snapshot: SchedulerLoadSnapshot::default(),
@@ -190,6 +192,9 @@ impl PushedRecord {
 
 impl LoadRecord for PushedRecord {
     fn age(&self) -> Duration {
+        if let Some(f) = &self.before_lock {
+            f();
+        }
         self.age
     }
 
