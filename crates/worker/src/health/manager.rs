@@ -776,6 +776,9 @@ async fn run_health_loop<G: Generation>(
     };
     let mut probes: ProbeFutures = FuturesUnordered::new();
     let mut in_flight: HashSet<WorkerId> = HashSet::new();
+    // Deduplicates pending health removals by `(worker_id, expected_revision)`
+    // across `queue_due_probes`, `Replaced`, and probe completions.
+    let mut pending_removals: HashMap<WorkerId, u64> = HashMap::new();
 
     // The sink is told every worker's liveness once at the start. A host
     // that starts a loop for each term of its lead writes what its objects
@@ -794,13 +797,12 @@ async fn run_health_loop<G: Generation>(
         );
         for removal in removals {
             if let Some(jq) = removal_queue.as_deref() {
-                submit_removal_job(
+                submit_removal_once(
                     &registry,
-                    &removal.worker_id,
-                    &removal.url,
-                    removal.expected_revision,
+                    &removal,
                     jq,
                     config.remove_unhealthy,
+                    &mut pending_removals,
                 )
                 .await;
             }
@@ -828,6 +830,7 @@ async fn run_health_loop<G: Generation>(
             Some(completion) = probes.next(), if !probes.is_empty() => {
                 let worker_id = completion.worker_id.clone();
                 let worker = Arc::clone(&completion.worker);
+                let expected_revision = completion.expected_revision;
                 let probe_ok = completion.probe_result.is_ok();
                 in_flight.remove(&worker_id);
                 match apply_probe_completion(
@@ -854,6 +857,11 @@ async fn run_health_loop<G: Generation>(
                         ) == ProbeSlot::Removal
                         {
                             next_check.remove(&worker_id);
+                            if removal_queue.is_some() {
+                                pending_removals.insert(worker_id, expected_revision);
+                            }
+                        } else if new != WorkerStatus::Failed {
+                            pending_removals.remove(&worker_id);
                         }
                     }
                     // A demoted worker's probe passed short of its success
@@ -938,17 +946,22 @@ async fn run_health_loop<G: Generation>(
             }
             event = events_rx.recv() => {
                 tell_liveness_at_event(&event, &registry, sink.as_ref());
-                match apply_registry_event(event, &registry, &mut next_check, &config) {
+                match apply_registry_event(
+                    event,
+                    &registry,
+                    &mut next_check,
+                    &mut pending_removals,
+                    &config,
+                ) {
                     ControlFlow::Break(()) => break,
                     ControlFlow::Continue(Some(removal)) => {
                         if let Some(jq) = removal_queue.as_deref() {
-                            submit_removal_job(
+                            submit_removal_once(
                                 &registry,
-                                &removal.worker_id,
-                                &removal.url,
-                                removal.expected_revision,
+                                &removal,
                                 jq,
                                 config.remove_unhealthy,
+                                &mut pending_removals,
                             )
                             .await;
                         }
@@ -978,17 +991,23 @@ fn apply_registry_event<G: Generation>(
     event: Result<WorkerEvent, broadcast::error::RecvError>,
     registry: &Arc<WorkerRegistry<G>>,
     next_check: &mut HashMap<WorkerId, tokio::time::Instant>,
+    pending_removals: &mut HashMap<WorkerId, u64>,
     config: &WorkerManagerConfig,
 ) -> ControlFlow<(), Option<RemovalCandidate>> {
     match event {
-        Ok(WorkerEvent::Registered { worker_id, worker }) => {
-            let slot = ProbeSlot::of_worker(
-                registry,
-                &worker_id,
-                worker.as_ref(),
-                worker.status(),
-                config,
-            );
+        Ok(WorkerEvent::Registered { worker_id, .. }) => {
+            pending_removals.remove(&worker_id);
+            let Some(ProbeSnapshot {
+                worker,
+                status,
+                origin,
+                ..
+            }) = registry.snapshot_for_probe(&worker_id)
+            else {
+                next_check.remove(&worker_id);
+                return ControlFlow::Continue(None);
+            };
+            let slot = ProbeSlot::of_snapshot(worker.as_ref(), status, origin, config);
             schedule_at(
                 next_check,
                 worker_id,
@@ -1006,6 +1025,7 @@ fn apply_registry_event<G: Generation>(
             }) = registry.snapshot_for_probe(&worker_id)
             else {
                 next_check.remove(&worker_id);
+                pending_removals.remove(&worker_id);
                 return ControlFlow::Continue(None);
             };
             let slot = ProbeSlot::of_snapshot(worker.as_ref(), status, origin, config);
@@ -1023,39 +1043,50 @@ fn apply_registry_event<G: Generation>(
                     expected_revision: revision,
                 }));
             }
+            pending_removals.remove(&worker_id);
         }
         Ok(WorkerEvent::Removed { worker_id, .. }) => {
             next_check.remove(&worker_id);
+            pending_removals.remove(&worker_id);
         }
         // The loop's own transitions and a contact's promotion find their
         // deadline in place. Another writer's finds none when the worker last
         // read a state without a slot (`Draining`, or `Failed` with its
         // removal due): a transition out of it puts back in service a worker
         // the schedule no longer holds.
-        Ok(WorkerEvent::StatusChanged { worker_id, .. })
-            if !next_check.contains_key(&worker_id) =>
-        {
-            if let Some(worker) = registry.get(&worker_id) {
-                let slot = ProbeSlot::of_worker(
-                    registry,
-                    &worker_id,
-                    worker.as_ref(),
-                    worker.status(),
-                    config,
-                );
-                schedule_at(
-                    next_check,
-                    worker_id,
-                    slot,
-                    tokio::time::Instant::now(),
-                    true,
-                );
+        Ok(WorkerEvent::StatusChanged {
+            worker_id,
+            new_status,
+            ..
+        }) => {
+            if new_status != WorkerStatus::Failed {
+                pending_removals.remove(&worker_id);
+            }
+            if !next_check.contains_key(&worker_id) {
+                if let Some(ProbeSnapshot {
+                    worker,
+                    status,
+                    origin,
+                    ..
+                }) = registry.snapshot_for_probe(&worker_id)
+                {
+                    let slot = ProbeSlot::of_snapshot(worker.as_ref(), status, origin, config);
+                    schedule_at(
+                        next_check,
+                        worker_id,
+                        slot,
+                        tokio::time::Instant::now(),
+                        true,
+                    );
+                } else {
+                    pending_removals.remove(&worker_id);
+                }
             }
         }
-        Ok(WorkerEvent::StatusChanged { .. }) => {}
         Err(broadcast::error::RecvError::Lagged(n)) => {
             warn!("WorkerManager lagged {n} events; rebuilding schedule from registry");
             next_check.clear();
+            pending_removals.clear();
             reconcile_from_registry(registry, next_check, config);
         }
         Err(broadcast::error::RecvError::Closed) => {
@@ -1928,6 +1959,30 @@ fn should_remove_failed<G: Generation>(
     })
 }
 
+async fn submit_removal_once<G: Generation>(
+    registry: &Arc<WorkerRegistry<G>>,
+    removal: &RemovalCandidate,
+    job_queue: &dyn WorkerJobs,
+    scope: UnhealthyRemovalScope,
+    pending_removals: &mut HashMap<WorkerId, u64>,
+) {
+    if pending_removals.get(&removal.worker_id) == Some(&removal.expected_revision) {
+        return;
+    }
+    if submit_removal_job(
+        registry,
+        &removal.worker_id,
+        &removal.url,
+        removal.expected_revision,
+        job_queue,
+        scope,
+    )
+    .await
+    {
+        pending_removals.insert(removal.worker_id.clone(), removal.expected_revision);
+    }
+}
+
 async fn submit_removal_job<G: Generation>(
     registry: &Arc<WorkerRegistry<G>>,
     worker_id: &WorkerId,
@@ -1935,7 +1990,7 @@ async fn submit_removal_job<G: Generation>(
     expected_revision: u64,
     job_queue: &dyn WorkerJobs,
     scope: UnhealthyRemovalScope,
-) {
+) -> bool {
     if !should_remove_failed(registry, worker_id, scope) {
         debug!(
             worker_id = %worker_id.as_str(),
@@ -1943,7 +1998,7 @@ async fn submit_removal_job<G: Generation>(
             "skipping removal of a failed worker outside the removal scope \
              (mesh-imported, or not discovered under the discovery default)"
         );
-        return;
+        return false;
     }
     let url = worker_url.to_string();
     warn!(
@@ -1952,7 +2007,7 @@ async fn submit_removal_job<G: Generation>(
         expected_revision,
         "Removing failed worker from registry"
     );
-    if let Err(e) = job_queue
+    match job_queue
         .remove_worker(
             url.clone(),
             worker_id,
@@ -1961,7 +2016,11 @@ async fn submit_removal_job<G: Generation>(
         )
         .await
     {
-        say_removal_refused(&url, &e);
+        Ok(()) => true,
+        Err(e) => {
+            say_removal_refused(&url, &e);
+            false
+        }
     }
 }
 

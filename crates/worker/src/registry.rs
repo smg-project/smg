@@ -1411,21 +1411,23 @@ impl<G: Generation> WorkerRegistry<G> {
     /// Holds the per-worker mutation lock for the duration of the
     /// underlying `register` or `replace` call.
     pub fn register_or_replace(&self, worker: Arc<dyn Worker>) -> WorkerId {
-        self.upsert(worker, false, false)
+        self.upsert(worker, ReplacementStatus::Inherit)
     }
 
     /// [`Self::register_or_replace`] for a registration of the URL: over a
-    /// worker that reads `Draining` the replacement reads `Pending`. The
-    /// mark is a removal's, written for the worker that stood there. It is
-    /// cleared under the per-worker mutation lock, ahead of the
-    /// [`WorkerEvent::Replaced`] event (the worker in it reads `Pending`),
-    /// and no `StatusChanged` is published. The worker is then admitted as
-    /// any new worker is, and a removal pinned to the worker it replaced
-    /// leaves it. Every other writer leaves a draining worker as it is: an
-    /// update, an import and [`Self::register_or_replace`] keep the mark and
-    /// go with the removal.
+    /// worker that reads `Draining` the replacement reads `Pending`, and over
+    /// a `Failed` worker it resets probe counters and takes the new worker's
+    /// admission status when that is not `Failed`. Both are written under the
+    /// per-worker mutation lock ahead of [`WorkerEvent::Replaced`], with no
+    /// `StatusChanged` event, so the worker is admitted as any new worker is
+    /// and a removal pinned to the worker it replaced leaves it. Every other
+    /// writer leaves a draining worker as it is: an update, an import and
+    /// [`Self::register_or_replace`] keep the mark and go with the removal.
     pub fn register_or_replace_clearing_drain(&self, worker: Arc<dyn Worker>) -> WorkerId {
-        self.upsert(worker, true, false)
+        self.upsert(
+            worker,
+            ReplacementStatus::AdmitRegistration { clear_drain: true },
+        )
     }
 
     /// [`Self::register_or_replace`] for a registration of the URL as
@@ -1444,14 +1446,13 @@ impl<G: Generation> WorkerRegistry<G> {
         worker: Arc<dyn Worker>,
         clear_drain: bool,
     ) -> WorkerId {
-        self.upsert(worker, clear_drain, true)
+        self.upsert(worker, ReplacementStatus::StartAnew { clear_drain })
     }
 
     /// The upsert behind [`Self::register_or_replace`],
     /// [`Self::register_or_replace_clearing_drain`] and
-    /// [`Self::register_or_replace_starting_anew`]: the last two pass
-    /// `clear_drain`, and the last alone passes `anew`.
-    fn upsert(&self, worker: Arc<dyn Worker>, clear_drain: bool, anew: bool) -> WorkerId {
+    /// [`Self::register_or_replace_starting_anew`].
+    fn upsert(&self, worker: Arc<dyn Worker>, status_policy: ReplacementStatus) -> WorkerId {
         // Try to create first — succeeds for fresh URLs and pre-reserved IDs
         // (where url_to_id has an entry but workers does not).
         if let Some(id) = self.register(worker.clone()) {
@@ -1476,8 +1477,7 @@ impl<G: Generation> WorkerRegistry<G> {
                 Some(WorkerOrigin::Local),
                 None,
                 None,
-                clear_drain,
-                anew,
+                status_policy,
             ) {
                 tracing::warn!(
                     "register_or_replace: worker {} was removed during replace",
@@ -1498,7 +1498,7 @@ impl<G: Generation> WorkerRegistry<G> {
                     .get(&existing_id)
                     .is_some_and(|standing| standing.url() != worker.url());
                 if !another_url_stands {
-                    return self.upsert(worker, clear_drain, anew);
+                    return self.upsert(worker, status_policy);
                 }
             }
             return existing_id;
@@ -1511,7 +1511,7 @@ impl<G: Generation> WorkerRegistry<G> {
         // takes one more removal by another caller.
         #[cfg(any(test, feature = "test-util"))]
         self.pause_upsert();
-        self.upsert(worker, clear_drain, anew)
+        self.upsert(worker, status_policy)
     }
 
     /// Test support for the interleaving proofs of [`Self::upsert`]: takes
@@ -1568,13 +1568,18 @@ impl<G: Generation> WorkerRegistry<G> {
     /// - the worker is still at `expected_revision` — a second `PUT` that
     ///   finished first makes the older, slower one fail instead of silently
     ///   restoring the older specification.
+    /// When the replacement disables health checks, its status is moved to
+    /// `Ready` (unless `Draining`) under the same mutation lock before
+    /// [`WorkerEvent::Replaced`] is published, so a claimed `Failed` worker
+    /// with checks disabled is never scheduled for removal.
     pub fn replace_claiming_local(
         &self,
         worker_id: &WorkerId,
         new_worker: Arc<dyn Worker>,
         expected_revision: u64,
     ) -> bool {
-        self.replace_inner(
+        self.replace_as(
+            Replacement::Carry,
             worker_id,
             new_worker,
             Some(WorkerOrigin::Local),
@@ -1583,6 +1588,9 @@ impl<G: Generation> WorkerRegistry<G> {
                 refuse_draining: false,
             }),
             None,
+            ReplacementStatus::Carry {
+                ready_if_unprobed: true,
+            },
         )
     }
 
@@ -1590,7 +1598,9 @@ impl<G: Generation> WorkerRegistry<G> {
     /// also returns `false` when the worker reads `Draining`, checked under
     /// the same lock. A removal's mark leaves the revision as it is, so a
     /// `PUT` answered before the mark would otherwise write its replacement
-    /// onto a worker that is leaving.
+    /// onto a worker that is leaving. Over a `Failed` worker it resets probe
+    /// counters and takes the new worker's admission status ahead of
+    /// [`WorkerEvent::Replaced`].
     pub fn replace_claiming_local_unless_draining(
         &self,
         worker_id: &WorkerId,
@@ -1607,8 +1617,7 @@ impl<G: Generation> WorkerRegistry<G> {
                 refuse_draining: true,
             }),
             None,
-            false,
-            false,
+            ReplacementStatus::AdmitRegistration { clear_drain: false },
         )
     }
 
@@ -1629,8 +1638,7 @@ impl<G: Generation> WorkerRegistry<G> {
             promote_origin,
             expected,
             import,
-            false,
-            false,
+            ReplacementStatus::Inherit,
         )
     }
 
@@ -1651,14 +1659,8 @@ impl<G: Generation> WorkerRegistry<G> {
     /// the replacement. `replacement` tells the settle of the models' retry
     /// settings whether a registration resolved the worker: a rebuild that
     /// carries an import on stays an import there, whatever origin it is
-    /// promoted to. `clear_drain` is
-    /// [`Self::register_or_replace_clearing_drain`]'s: every other
-    /// replacement (an update, an import, [`Self::register_or_replace`])
-    /// keeps a removal's `Draining` mark and goes with that removal, while a
-    /// registration of the URL starts `Pending` and is admitted as any new
-    /// worker is. `anew` is [`Self::register_or_replace_starting_anew`]'s:
-    /// the replacement's probe counters are reset and it reads `Pending`
-    /// unless it reads `Draining`, under the same lock and with no event.
+    /// promoted to. `status_policy` controls how the inherited lifecycle
+    /// status is adjusted under the lock ahead of [`WorkerEvent::Replaced`].
     #[expect(
         clippy::too_many_arguments,
         reason = "the one core of every replacement: each argument is one choice of its caller"
@@ -1671,8 +1673,7 @@ impl<G: Generation> WorkerRegistry<G> {
         promote_origin: Option<WorkerOrigin>,
         expected: Option<Expected>,
         import: Option<ImportRecord>,
-        clear_drain: bool,
-        anew: bool,
+        status_policy: ReplacementStatus,
     ) -> bool {
         // Serialize concurrent replacements for the same worker ID.
         // Lock is held only during the in-memory diff (no I/O, microseconds).
@@ -1748,6 +1749,8 @@ impl<G: Generation> WorkerRegistry<G> {
         // and a flag carried onto a possibly different model set would leak
         // its counter. The next poll re-derives the verdict for the URL.
         let entering = Some(Arc::clone(&new_worker));
+        let intended_status = new_worker.status();
+        let health_check_disabled = new_worker.metadata().health_config.disable_health_check;
         self.leave_with_flag_lowered(worker_id, Some(&old_worker), entering, || {
             if !new_worker.inherit_shared_state_from(&*old_worker) {
                 tracing::warn!(
@@ -1756,26 +1759,43 @@ impl<G: Generation> WorkerRegistry<G> {
                     "replace() did not preserve shared mutable worker state"
                 );
             }
-            // A registration of the URL as another worker is admitted anew: no
-            // probe counted for the worker replaced counts for it, and it reads
-            // `Pending` where that worker was not draining. No event, as for the
-            // mark below.
-            if anew {
+            let reset_probes = || {
                 if let Some(state) = new_worker.runtime_state() {
                     state.consecutive_failures_reset();
                     state.consecutive_successes_reset();
                     state.total_pending_probes_reset();
                 }
-                if new_worker.status() != WorkerStatus::Draining {
-                    new_worker.set_status(WorkerStatus::Pending);
+            };
+            // Status adjustments happen here under the per-worker mutation lock
+            // ahead of `WorkerEvent::Replaced` (with no separate `StatusChanged`
+            // event), so subscribers observe the replacement's intended status.
+            match status_policy {
+                ReplacementStatus::Inherit => {}
+                ReplacementStatus::StartAnew { clear_drain } => {
+                    reset_probes();
+                    if clear_drain || new_worker.status() != WorkerStatus::Draining {
+                        new_worker.set_status(WorkerStatus::Pending);
+                    }
                 }
-            }
-            // The status is shared with the worker replaced. No event: the
-            // `Replaced` event that follows is the one subscribers act on, and
-            // the health manager schedules the replacement by the status it
-            // reads then.
-            if clear_drain && new_worker.status() == WorkerStatus::Draining {
-                new_worker.set_status(WorkerStatus::Pending);
+                ReplacementStatus::AdmitRegistration { clear_drain } => {
+                    if clear_drain && new_worker.status() == WorkerStatus::Draining {
+                        new_worker.set_status(WorkerStatus::Pending);
+                    } else if new_worker.status() == WorkerStatus::Failed
+                        && intended_status != WorkerStatus::Failed
+                    {
+                        reset_probes();
+                        new_worker.set_status(intended_status);
+                    }
+                }
+                ReplacementStatus::Carry { ready_if_unprobed } => {
+                    if ready_if_unprobed
+                        && health_check_disabled
+                        && new_worker.status() != WorkerStatus::Draining
+                    {
+                        reset_probes();
+                        new_worker.set_status(WorkerStatus::Ready);
+                    }
+                }
             }
         });
 
@@ -3274,6 +3294,22 @@ enum Replacement {
     Registration,
     /// A rebuild that carries the replaced worker's settings on.
     Carry,
+}
+
+/// How [`WorkerRegistry::replace_as`] adjusts the inherited lifecycle status
+/// under the per-worker mutation lock before publishing `WorkerEvent::Replaced`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReplacementStatus {
+    /// Keep the replaced worker's status as-is.
+    Inherit,
+    /// Registration replacement (`Upsert`, `PUT`): clear `Draining` when asked,
+    /// and reset `Failed` to the new worker's admission status when not `Failed`.
+    AdmitRegistration { clear_drain: bool },
+    /// Reset probe counters and start `Pending` (clearing `Draining` when asked).
+    StartAnew { clear_drain: bool },
+    /// Metadata/settings carry (`PATCH`): keep the replaced worker's status,
+    /// forcing `Ready` (unless `Draining`) when health checks are disabled.
+    Carry { ready_if_unprobed: bool },
 }
 
 /// What a replacement asks of the worker it replaces, tested under the

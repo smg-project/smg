@@ -1633,9 +1633,17 @@ fn a_worker_activated_over_a_draining_registration_is_probed_at_once() {
     let registry = Arc::new(WorkerRegistry::new());
     let config = test_config();
     let mut events = registry.subscribe_events();
+    let mut pending_removals = HashMap::new();
     let mut apply_events = |next_check: &mut HashMap<WorkerId, tokio::time::Instant>| {
         while let Ok(event) = events.try_recv() {
-            assert!(apply_registry_event(Ok(event), &registry, next_check, &config).is_continue());
+            assert!(apply_registry_event(
+                Ok(event),
+                &registry,
+                next_check,
+                &mut pending_removals,
+                &config,
+            )
+            .is_continue());
         }
     };
     let mut next_check = HashMap::new();
@@ -3505,19 +3513,25 @@ async fn a_failed_mesh_import_claimed_during_probe_queue_is_not_queued_for_stale
     assert!(replacement.revision() > old_revision);
 
     let jobs = RecordedJobs::default();
+    let mut pending_removals = HashMap::new();
     let event = events
         .try_recv()
         .expect("claiming local ownership emits a Replaced event");
     assert!(matches!(event, WorkerEvent::Replaced { .. }));
-    match apply_registry_event(Ok(event), &registry, &mut next_check, &config) {
+    match apply_registry_event(
+        Ok(event),
+        &registry,
+        &mut next_check,
+        &mut pending_removals,
+        &config,
+    ) {
         ControlFlow::Continue(Some(removal)) => {
-            submit_removal_job(
+            submit_removal_once(
                 &registry,
-                &removal.worker_id,
-                &removal.url,
-                removal.expected_revision,
+                &removal,
                 &jobs,
                 config.remove_unhealthy,
+                &mut pending_removals,
             )
             .await;
         }
@@ -3609,6 +3623,511 @@ async fn a_failed_mesh_import_claimed_as_local_is_removed_by_the_health_loop() {
         WorkerJobAsker::Health,
     );
     assert_eq!(*jobs.0.lock(), [expected]);
+}
+
+/// A `PUT` claiming a Failed mesh import under `AllLocal` resets the status
+/// under the replacement lock before publishing `Replaced`, so the health loop
+/// never queues a removal for the worker that activation is about to mark Ready.
+#[tokio::test]
+async fn a_put_claiming_a_failed_mesh_import_is_not_removed_by_the_health_loop() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let url = "http://remote:3";
+    registry.on_remote_worker_state(&crate::registry::RemoteWorkerState {
+        worker_id: "peer-w3".to_string(),
+        model_id: "m".to_string(),
+        url: url.to_string(),
+        health: true,
+        version: 1,
+        spec: vec![],
+    });
+    let worker_id = registry.get_id_by_url(url).unwrap();
+    let old = registry.get(&worker_id).unwrap();
+    old.set_status(WorkerStatus::Failed);
+    let old_revision = old.revision();
+
+    let jobs = Arc::new(RecordedJobs::default());
+    let mut manager = WorkerManager::maybe_start(
+        Arc::clone(&registry),
+        config_removing(UnhealthyRemovalScope::AllLocal),
+        Some(jobs.clone()),
+        true,
+        false,
+    )
+    .expect("health checks are on");
+
+    let replacement: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .health_config(cfg(2, 3))
+            .build(),
+    );
+    assert!(
+        registry.replace_claiming_local_unless_draining(
+            &worker_id,
+            Arc::clone(&replacement),
+            old_revision,
+        ),
+        "PUT claim at old_revision succeeds"
+    );
+    assert_eq!(
+        replacement.status(),
+        WorkerStatus::Pending,
+        "PUT claim over Failed must publish Pending before activation"
+    );
+    assert!(
+        registry
+            .apply_if_revision(&worker_id, replacement.revision(), |_| {
+                ((), Some(WorkerStatus::Ready))
+            })
+            .is_some(),
+        "activation marks the replacement Ready"
+    );
+
+    // Register and claim a sentinel Failed import so FIFO delivery guarantees
+    // the PUT's Replaced and StatusChanged events have already been processed.
+    let sentinel_url = "http://remote:3-sentinel";
+    registry.on_remote_worker_state(&crate::registry::RemoteWorkerState {
+        worker_id: "peer-w3-sentinel".to_string(),
+        model_id: "m".to_string(),
+        url: sentinel_url.to_string(),
+        health: true,
+        version: 1,
+        spec: vec![],
+    });
+    let sentinel_id = registry.get_id_by_url(sentinel_url).unwrap();
+    let sentinel_old = registry.get(&sentinel_id).unwrap();
+    sentinel_old.set_status(WorkerStatus::Failed);
+    let sentinel_rev = sentinel_old.revision();
+    let sentinel_new: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(sentinel_url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .health_config(cfg(2, 3))
+            .build(),
+    );
+    assert!(registry.replace_claiming_local(&sentinel_id, sentinel_new, sentinel_rev));
+
+    wait_until(
+        tokio::time::Instant::now() + Duration::from_secs(2),
+        "sentinel removal did not reach the job queue",
+        || {
+            jobs.0
+                .lock()
+                .iter()
+                .any(|(recorded_url, ..)| recorded_url == sentinel_url)
+        },
+    )
+    .await;
+    manager.shutdown().await;
+
+    assert!(
+        !jobs
+            .0
+            .lock()
+            .iter()
+            .any(|(recorded_url, ..)| recorded_url == url),
+        "PUT replacement must not be queued for health removal: {:?}",
+        *jobs.0.lock()
+    );
+}
+
+/// An `Upsert` (`register_or_replace_clearing_drain`) claiming a Failed mesh
+/// import under `AllLocal` must not be queued for health removal before or
+/// after activation marks it Ready.
+#[tokio::test]
+async fn an_upsert_claiming_a_failed_mesh_import_is_not_removed_by_the_health_loop() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let url = "http://remote:4";
+    registry.on_remote_worker_state(&crate::registry::RemoteWorkerState {
+        worker_id: "peer-w4".to_string(),
+        model_id: "m".to_string(),
+        url: url.to_string(),
+        health: true,
+        version: 1,
+        spec: vec![],
+    });
+    let worker_id = registry.get_id_by_url(url).unwrap();
+    registry
+        .get(&worker_id)
+        .unwrap()
+        .set_status(WorkerStatus::Failed);
+
+    let jobs = Arc::new(RecordedJobs::default());
+    let mut manager = WorkerManager::maybe_start(
+        Arc::clone(&registry),
+        config_removing(UnhealthyRemovalScope::AllLocal),
+        Some(jobs.clone()),
+        true,
+        false,
+    )
+    .expect("health checks are on");
+
+    let replacement: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .health_config(cfg(2, 3))
+            .build(),
+    );
+    let upserted_id = registry.register_or_replace_clearing_drain(Arc::clone(&replacement));
+    assert_eq!(upserted_id, worker_id);
+    assert_eq!(
+        replacement.status(),
+        WorkerStatus::Pending,
+        "Upsert over Failed must publish Pending before activation"
+    );
+    assert!(
+        registry
+            .transition_status(&worker_id, WorkerStatus::Ready)
+            .is_some(),
+        "activation marks the upserted replacement Ready"
+    );
+
+    let sentinel_url = "http://remote:4-sentinel";
+    registry.on_remote_worker_state(&crate::registry::RemoteWorkerState {
+        worker_id: "peer-w4-sentinel".to_string(),
+        model_id: "m".to_string(),
+        url: sentinel_url.to_string(),
+        health: true,
+        version: 1,
+        spec: vec![],
+    });
+    let sentinel_id = registry.get_id_by_url(sentinel_url).unwrap();
+    let sentinel_old = registry.get(&sentinel_id).unwrap();
+    sentinel_old.set_status(WorkerStatus::Failed);
+    let sentinel_rev = sentinel_old.revision();
+    let sentinel_new: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(sentinel_url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .health_config(cfg(2, 3))
+            .build(),
+    );
+    assert!(registry.replace_claiming_local(&sentinel_id, sentinel_new, sentinel_rev));
+
+    wait_until(
+        tokio::time::Instant::now() + Duration::from_secs(2),
+        "sentinel removal did not reach the job queue",
+        || {
+            jobs.0
+                .lock()
+                .iter()
+                .any(|(recorded_url, ..)| recorded_url == sentinel_url)
+        },
+    )
+    .await;
+    manager.shutdown().await;
+
+    assert!(
+        !jobs
+            .0
+            .lock()
+            .iter()
+            .any(|(recorded_url, ..)| recorded_url == url),
+        "Upsert replacement must not be queued for health removal: {:?}",
+        *jobs.0.lock()
+    );
+}
+
+/// A `PATCH` disabling health checks on a Failed mesh import under `AllLocal`
+/// establishes Ready under the replacement lock before `Replaced` is announced,
+/// so no removal is queued, while a Draining worker keeps its Draining status.
+#[tokio::test]
+async fn a_patch_disabling_health_checks_on_a_failed_mesh_import_is_not_removed() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let url = "http://remote:5";
+    registry.on_remote_worker_state(&crate::registry::RemoteWorkerState {
+        worker_id: "peer-w5".to_string(),
+        model_id: "m".to_string(),
+        url: url.to_string(),
+        health: true,
+        version: 1,
+        spec: vec![],
+    });
+    let worker_id = registry.get_id_by_url(url).unwrap();
+    let old = registry.get(&worker_id).unwrap();
+    old.set_status(WorkerStatus::Failed);
+    let old_revision = old.revision();
+
+    let jobs = Arc::new(RecordedJobs::default());
+    let mut manager = WorkerManager::maybe_start(
+        Arc::clone(&registry),
+        config_removing(UnhealthyRemovalScope::AllLocal),
+        Some(jobs.clone()),
+        true,
+        false,
+    )
+    .expect("health checks are on");
+
+    let replacement: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..cfg(2, 3)
+            })
+            .build(),
+    );
+    assert!(registry.replace_claiming_local(&worker_id, Arc::clone(&replacement), old_revision));
+    assert_eq!(
+        replacement.status(),
+        WorkerStatus::Ready,
+        "PATCH disabling health checks must set Ready under the replacement lock"
+    );
+
+    // Draining must still stand even when health checks are disabled.
+    let draining_url = "http://local:5-draining";
+    let draining_old: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(draining_url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .health_config(cfg(2, 3))
+            .build(),
+    );
+    let draining_id = registry.register(draining_old.clone()).unwrap();
+    registry.transition_status(&draining_id, WorkerStatus::Draining);
+    let draining_new: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(draining_url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..cfg(2, 3)
+            })
+            .build(),
+    );
+    assert!(registry.replace_claiming_local(
+        &draining_id,
+        Arc::clone(&draining_new),
+        draining_old.revision(),
+    ));
+    assert_eq!(
+        draining_new.status(),
+        WorkerStatus::Draining,
+        "PATCH disabling health checks must not clear Draining"
+    );
+
+    let sentinel_url = "http://remote:5-sentinel";
+    registry.on_remote_worker_state(&crate::registry::RemoteWorkerState {
+        worker_id: "peer-w5-sentinel".to_string(),
+        model_id: "m".to_string(),
+        url: sentinel_url.to_string(),
+        health: true,
+        version: 1,
+        spec: vec![],
+    });
+    let sentinel_id = registry.get_id_by_url(sentinel_url).unwrap();
+    let sentinel_old = registry.get(&sentinel_id).unwrap();
+    sentinel_old.set_status(WorkerStatus::Failed);
+    let sentinel_rev = sentinel_old.revision();
+    let sentinel_new: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(sentinel_url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .health_config(cfg(2, 3))
+            .build(),
+    );
+    assert!(registry.replace_claiming_local(&sentinel_id, sentinel_new, sentinel_rev));
+
+    wait_until(
+        tokio::time::Instant::now() + Duration::from_secs(2),
+        "sentinel removal did not reach the job queue",
+        || {
+            jobs.0
+                .lock()
+                .iter()
+                .any(|(recorded_url, ..)| recorded_url == sentinel_url)
+        },
+    )
+    .await;
+    manager.shutdown().await;
+
+    assert!(
+        !jobs
+            .0
+            .lock()
+            .iter()
+            .any(|(recorded_url, ..)| recorded_url == url),
+        "PATCH disabling health checks must not queue removal: {:?}",
+        *jobs.0.lock()
+    );
+}
+
+/// If a Failed mesh import is claimed just before a due snapshot (zero first
+/// deadline), `queue_due_probes` and the buffered `Replaced` event must not
+/// submit the same `(worker_id, revision)` removal twice.
+#[tokio::test]
+async fn a_claim_before_due_snapshot_submits_only_one_removal() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let url = "http://remote:6";
+    registry.on_remote_worker_state(&crate::registry::RemoteWorkerState {
+        worker_id: "peer-w6".to_string(),
+        model_id: "m".to_string(),
+        url: url.to_string(),
+        health: true,
+        version: 1,
+        spec: vec![],
+    });
+    let worker_id = registry.get_id_by_url(url).unwrap();
+    let old = registry.get(&worker_id).unwrap();
+    old.set_status(WorkerStatus::Failed);
+    let old_revision = old.revision();
+
+    let jobs = Arc::new(RecordedJobs::default());
+    let mut manager = WorkerManager::start_with_sink_due(
+        Arc::clone(&registry),
+        Arc::clone(&registry) as Arc<dyn HealthSink>,
+        config_removing(UnhealthyRemovalScope::AllLocal),
+        Some(jobs.clone()),
+        |_| Some(Duration::ZERO),
+    );
+
+    // Claim before the spawned health loop runs its first turn so both
+    // `queue_due_probes` (due at zero) and the buffered `Replaced` event
+    // observe the claimed revision.
+    let replacement: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .health_config(cfg(2, 3))
+            .build(),
+    );
+    assert!(registry.replace_claiming_local(&worker_id, Arc::clone(&replacement), old_revision));
+
+    // Enqueue a sentinel claim after the first claim so FIFO event delivery
+    // proves the first `Replaced` event has already been processed.
+    let sentinel_url = "http://remote:6-sentinel";
+    registry.on_remote_worker_state(&crate::registry::RemoteWorkerState {
+        worker_id: "peer-w6-sentinel".to_string(),
+        model_id: "m".to_string(),
+        url: sentinel_url.to_string(),
+        health: true,
+        version: 1,
+        spec: vec![],
+    });
+    let sentinel_id = registry.get_id_by_url(sentinel_url).unwrap();
+    let sentinel_old = registry.get(&sentinel_id).unwrap();
+    sentinel_old.set_status(WorkerStatus::Failed);
+    let sentinel_rev = sentinel_old.revision();
+    let sentinel_new: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(sentinel_url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .health_config(cfg(2, 3))
+            .build(),
+    );
+    assert!(registry.replace_claiming_local(&sentinel_id, sentinel_new, sentinel_rev));
+
+    wait_until(
+        tokio::time::Instant::now() + Duration::from_secs(2),
+        "sentinel removal did not reach the job queue",
+        || {
+            jobs.0
+                .lock()
+                .iter()
+                .any(|(recorded_url, ..)| recorded_url == sentinel_url)
+        },
+    )
+    .await;
+    manager.shutdown().await;
+
+    let matching: Vec<_> = jobs
+        .0
+        .lock()
+        .iter()
+        .filter(|(recorded_url, ..)| recorded_url == url)
+        .cloned()
+        .collect();
+    let expected = (
+        url.to_owned(),
+        worker_id.as_str().to_owned(),
+        replacement.revision(),
+        WorkerJobAsker::Health,
+    );
+    assert_eq!(
+        matching,
+        [expected],
+        "expected exactly one removal for the claimed worker"
+    );
+}
+
+/// A `Registered` event processed after the worker has already been removed
+/// must not leave a phantom deadline in `next_check`, and `Registered`,
+/// `Removed`, and `StatusChanged` never submit a removal job.
+#[test]
+fn other_registry_events_do_not_queue_removal_or_schedule_removed_workers() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let config = config_removing(UnhealthyRemovalScope::AllLocal);
+    let mut events = registry.subscribe_events();
+    let mut next_check = HashMap::new();
+    let mut pending_removals = HashMap::new();
+
+    let url = "http://local:7";
+    let worker_id = registry
+        .register(probed_worker(url, ConnectionMode::Http))
+        .unwrap();
+    let registered_event = events.try_recv().expect("Registered event");
+    assert!(matches!(registered_event, WorkerEvent::Registered { .. }));
+
+    // Remove the worker before the loop processes `Registered`.
+    registry.remove(&worker_id);
+    let removed_event = events.try_recv().expect("Removed event");
+    assert!(matches!(removed_event, WorkerEvent::Removed { .. }));
+
+    let outcome = apply_registry_event(
+        Ok(registered_event),
+        &registry,
+        &mut next_check,
+        &mut pending_removals,
+        &config,
+    );
+    assert!(matches!(outcome, ControlFlow::Continue(None)));
+    assert!(
+        !next_check.contains_key(&worker_id),
+        "Registered for an already-removed worker must not insert a deadline"
+    );
+
+    pending_removals.insert(worker_id.clone(), 1);
+    let outcome = apply_registry_event(
+        Ok(removed_event),
+        &registry,
+        &mut next_check,
+        &mut pending_removals,
+        &config,
+    );
+    assert!(matches!(outcome, ControlFlow::Continue(None)));
+    assert!(!next_check.contains_key(&worker_id));
+    assert!(!pending_removals.contains_key(&worker_id));
+
+    // A Failed -> Ready StatusChanged re-arms the schedule and clears any
+    // pending removal without queuing a removal.
+    let url2 = "http://local:8";
+    let worker_id2 = registry
+        .register(probed_worker(url2, ConnectionMode::Http))
+        .unwrap();
+    let _ = events.try_recv();
+    registry.transition_status(&worker_id2, WorkerStatus::Failed);
+    let _ = events.try_recv();
+    pending_removals.insert(worker_id2.clone(), 0);
+    registry.transition_status(&worker_id2, WorkerStatus::Ready);
+    let status_event = events.try_recv().expect("StatusChanged event");
+    assert!(matches!(status_event, WorkerEvent::StatusChanged { .. }));
+
+    let outcome = apply_registry_event(
+        Ok(status_event),
+        &registry,
+        &mut next_check,
+        &mut pending_removals,
+        &config,
+    );
+    assert!(matches!(outcome, ControlFlow::Continue(None)));
+    assert!(
+        next_check.contains_key(&worker_id2),
+        "StatusChanged to Ready must re-arm the schedule"
+    );
+    assert!(!pending_removals.contains_key(&worker_id2));
 }
 
 /// Spawn a loopback HTTP server stubbing the engine admin endpoints,
