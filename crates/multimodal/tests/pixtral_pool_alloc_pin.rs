@@ -25,7 +25,7 @@ use llm_multimodal::{
 #[global_allocator]
 static GLOBAL: Counting = Counting;
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(target_os = "linux")]
 fn pool_threads() -> std::io::Result<usize> {
     use llm_multimodal::vision::execution::POOL_THREAD_NAME_PREFIX;
     std::fs::read_dir("/proc/self/task")?.try_fold(0, |count, task| {
@@ -48,7 +48,7 @@ fn pixtral_one_pass_batch_under_eight_thread_pool_stays_within_two_pass_peak() {
     // lazy 8-thread pool before any measured window begins.
     let warm = DynamicImage::ImageRgb8(RgbImage::new(2048, 1536));
     drop(processor.preprocess(&[&warm]).expect("warm pool"));
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(target_os = "linux")]
     assert_eq!(
         pool_threads().expect("read Linux pool threads"),
         8,
