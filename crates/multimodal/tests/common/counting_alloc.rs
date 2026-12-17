@@ -25,6 +25,24 @@ pub static BYTES: AtomicUsize = AtomicUsize::new(0);
 /// Calls of [`LARGE`] bytes or more so far.
 pub static LARGE_CALLS: AtomicUsize = AtomicUsize::new(0);
 
+/// Bytes of buffers of [`LARGE`] bytes or more currently held across all threads.
+pub static PROCESS_HELD_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// High-water mark of [`PROCESS_HELD_BYTES`] across all threads since the last reset.
+pub static PROCESS_PEAK_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// Resets [`PROCESS_PEAK_BYTES`] to the current process-wide held bytes and returns that baseline.
+pub fn reset_process_peak() -> usize {
+    let cur = PROCESS_HELD_BYTES.load(Ordering::SeqCst);
+    PROCESS_PEAK_BYTES.store(cur, Ordering::SeqCst);
+    cur
+}
+
+/// Returns the peak process-wide large-buffer bytes observed since [`reset_process_peak`].
+pub fn process_peak_bytes() -> usize {
+    PROCESS_PEAK_BYTES.load(Ordering::SeqCst)
+}
+
 thread_local! {
     /// What the calling thread alone has allocated so far: its calls, its bytes and its
     /// calls of [`LARGE`] bytes or more. The counters above take every thread of the
@@ -148,6 +166,20 @@ fn hold(size: usize, taken: bool) {
         };
         held.set([now, most.max(now)]);
     });
+    if taken {
+        let now = PROCESS_HELD_BYTES.fetch_add(size, Ordering::Relaxed) + size;
+        let _ = PROCESS_PEAK_BYTES.fetch_max(now, Ordering::Relaxed);
+    } else {
+        let mut cur = PROCESS_HELD_BYTES.load(Ordering::Relaxed);
+        while let Err(next) = PROCESS_HELD_BYTES.compare_exchange_weak(
+            cur,
+            cur.saturating_sub(size),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            cur = next;
+        }
+    }
 }
 
 /// The allocator: the system allocator, counted. A refused request counts as a call
