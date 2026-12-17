@@ -232,9 +232,10 @@ impl WorkerSource for StubWorkers {
 /// A loopback address nothing answers at, refused while this value lives (the shape of the gRPC
 /// client's `channel::testing::RefusedEndpoint`).
 ///
-/// The socket is bound and never listening: the stack refuses every connection, and the port
-/// stays taken so no other test's `bind("127.0.0.1:0")` draws it. (A dropped listener would give
-/// the port back to a neighbouring test's stub.)
+/// The socket is bound and never listening, so the port stays taken and no other test's
+/// `bind("127.0.0.1:0")` draws it. (A dropped listener would give the port back to a neighbouring
+/// test's stub.) Linux refuses every connection to it at once. macOS drops the SYN of a port
+/// bound and not listening, so a connect there fails only at its timeout.
 /// Keep the value in a named binding: a `_` pattern or a temporary drops it.
 #[must_use = "the address is refused only while this value lives"]
 pub(crate) struct RefusedAddress {
@@ -269,23 +270,28 @@ impl RefusedAddress {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        io::ErrorKind,
-        net::{TcpListener, TcpStream},
-    };
+    use std::{io::ErrorKind, net::TcpListener};
 
     use super::RefusedAddress;
 
-    /// A connection to the address is refused at once, and no other bind
-    /// takes the port while the value lives.
+    /// No other bind takes the port while the value lives.
     #[test]
-    fn the_address_refuses_connections_and_keeps_its_port() {
+    fn the_address_keeps_its_port() {
         let refused = RefusedAddress::reserve();
-        let error = TcpStream::connect(refused.addr()).expect_err("nothing answers there");
-        assert_eq!(error.kind(), ErrorKind::ConnectionRefused, "{error}");
         let taken = TcpListener::bind(refused.addr()).expect_err("the port is held");
         assert_eq!(taken.kind(), ErrorKind::AddrInUse, "{taken}");
         assert_eq!(refused.addr().port(), refused.port());
+    }
+
+    /// A connection to the address is refused at once. Linux only: macOS drops
+    /// the SYN, and the connect runs into its timeout.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_address_refuses_connections() {
+        let refused = RefusedAddress::reserve();
+        let error =
+            std::net::TcpStream::connect(refused.addr()).expect_err("nothing answers there");
+        assert_eq!(error.kind(), ErrorKind::ConnectionRefused, "{error}");
     }
 }
 
