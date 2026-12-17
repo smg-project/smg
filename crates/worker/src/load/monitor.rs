@@ -594,12 +594,58 @@ type PolledRankWidth = (Weak<dyn Worker>, RankCoverage);
 struct RankCoverage {
     expected: usize,
     observed: u64,
+    // A partial report can add a constraint to admission, but only
+    // a verified, profiled poll can release it. Routing still sees
+    // the ordinary merged report and its original sample times.
+    window_width: usize,
+    window_since: Option<Instant>,
 }
 
 impl RankCoverage {
+    fn observe_window(&mut self, poll: &PolledWidth, asked: Instant, confirmed: bool) {
+        if self.window_since.is_some_and(|t| asked < t) {
+            return;
+        }
+        if confirmed && poll.verified && poll.complete {
+            self.window_since = Some(asked);
+            self.window_width = poll.polled;
+        } else {
+            self.window_width = self.window_width.max(poll.polled);
+        }
+    }
+
     /// Count global rank IDs, including those seen only on a previous poll.
     fn floor(self) -> usize {
         self.expected.max(self.observed.count_ones() as usize)
+    }
+
+    fn allows_window(
+        &self,
+        worker: &Arc<dyn Worker>,
+        load: &WorkerLoadResponse,
+        interval: Duration,
+        file: Option<&PushedFile>,
+    ) -> bool {
+        if *worker.connection_mode() != ConnectionMode::Grpc
+            || worker.dp_rank().is_some()
+            || !load.ranks_are_dp_ranks()
+        {
+            return true;
+        }
+        let now = tokio::time::Instant::now().into_std();
+        let now = now.max(load.sampled_at.unwrap_or(now));
+        let interval = group_interval(std::slice::from_ref(worker), interval);
+        load.loads.len() >= self.window_width
+            && (load.dp_rank_count <= 0 || load.dp_rank_count as usize == load.loads.len())
+            && file.is_none_or(PushedFile::current_limits)
+            && rank_mask(load).count_ones() as usize == load.loads.len()
+            && load.loads.iter().all(|row| {
+                !row.is_placeholder
+                    && row.sampled_at.or(load.sampled_at).is_some_and(|at| {
+                        self.window_since.is_none_or(|start| at >= start)
+                            && now.saturating_duration_since(at) < interval
+                    })
+            })
     }
 
     /// An attested listing replaces speculative IDs even before KV profiling.
@@ -677,6 +723,13 @@ fn floor_declared_rank_count(worker: &Arc<dyn Worker>, load: &mut WorkerLoadResp
             }
         }
     }
+}
+
+/// A merged report can provide token counts without a current running window.
+#[derive(Clone, Copy, Default)]
+struct PollCapacity {
+    tokens: bool,
+    window: bool,
 }
 
 /// What merging a poll's answer into a pushed file did to the answer.
@@ -787,7 +840,24 @@ impl PushedFile {
         }
     }
 
-    fn take_queued(&mut self, timestamp: &mut Option<String>) -> Option<LoadOutcome> {
+    // Pressure corrections keep their normal merge semantics. A replay
+    // that changes a limit cannot establish a fresh running window.
+    fn current_limits(&self) -> bool {
+        self.samples
+            .iter()
+            .zip(&self.report.loads)
+            .all(|(sample, row)| {
+                sample.window_sample.is_none_or(|(time, slots)| {
+                    row.sampled_at == Some(time) && row.max_running_requests == slots
+                })
+            })
+    }
+
+    fn take_queued(
+        &mut self,
+        timestamp: &mut Option<String>,
+        interval: Duration,
+    ) -> Option<LoadOutcome> {
         self.queued = false;
         if self.report.loads.is_empty() {
             return None;
@@ -810,7 +880,10 @@ impl PushedFile {
                 .max(self.pushed_dp_ranks(load.loads.len())),
         )
         .unwrap_or(i32::MAX);
-        Some(LoadOutcome::report(Arc::new(load)))
+        let update = self
+            .coverage
+            .allows_window(&self.pusher, &load, interval, Some(self));
+        Some(LoadOutcome::report(Arc::new(load)).with_window(update))
     }
 
     fn stamp(&mut self, load: &mut WorkerLoadResponse, timestamp: &mut Option<String>) {
@@ -914,6 +987,8 @@ struct RankSample {
     /// Latest positive `dp_rank_count` advertised by this rank's push on an
     /// unpinned worker (`0` for pinned, legacy, or confirmed poll-laid rows).
     pushed_width: usize,
+    /// Only the first limit at the newest sample time can set capacity.
+    window_sample: Option<(Instant, i32)>,
 }
 
 impl RankSample {
@@ -940,6 +1015,7 @@ impl RankSample {
             total: Some(at),
             verdict_excluded: false,
             pushed_width,
+            window_sample: None,
         }
     }
 
@@ -951,6 +1027,9 @@ impl RankSample {
     ) {
         self.version = version;
         self.received = Some(received);
+        if self.window_sample.is_none_or(|(time, _)| at > time) {
+            self.window_sample = Some((at, entry.max_running_requests));
+        }
         self.unpublished = true;
         self.verdict_excluded = false;
         let kept = entry.kept;
@@ -1422,6 +1501,7 @@ impl<G: Generation> WorkerMonitor<G> {
                     report.loads[at].is_placeholder = width == 0;
                     if width > 0 {
                         stated.pushed_width = width as usize;
+                        file.coverage.window_width = file.coverage.window_width.max(width as usize);
                     }
                 }
             }
@@ -1558,7 +1638,12 @@ impl<G: Generation> WorkerMonitor<G> {
     }
 
     /// Preserve the same rank evidence before and after the first push.
-    fn note_polled_width(&self, worker: &Arc<dyn Worker>, load: &WorkerLoadResponse) {
+    fn note_polled_width(
+        &self,
+        worker: &Arc<dyn Worker>,
+        load: &WorkerLoadResponse,
+        asked: Instant,
+    ) {
         if worker.dp_rank().is_some() || !self.worker_registry.is_current_handle(worker) {
             return;
         }
@@ -1568,10 +1653,12 @@ impl<G: Generation> WorkerMonitor<G> {
             .get_mut(worker.url())
             .filter(|(w, _)| same_worker_weak(w, worker))
         {
+            coverage.observe_window(&width, asked, true);
             coverage.observe(&width, width.ranks, width.complete, width.verified);
             return;
         }
         let mut coverage = RankCoverage::default();
+        coverage.observe_window(&width, asked, true);
         coverage.observe(&width, width.ranks, width.complete, width.verified);
         if coverage.expected > 1 || coverage.observed != 0 {
             polled.insert(worker.url().to_string(), (Arc::downgrade(worker), coverage));
@@ -1582,13 +1669,16 @@ impl<G: Generation> WorkerMonitor<G> {
     /// width (including fallback unions) and widest outstanding push. An outgoing
     /// placeholder needs one more than the row count to keep the report partial.
     /// That extra slot is temporary and never becomes a learned rank.
+    /// Return whether the unpadded observations may update admission.
     fn floor_rank_count(
         &self,
         worker: &Arc<dyn Worker>,
         file: Option<&PushedFile>,
         load: &mut WorkerLoadResponse,
         polled_rows: usize,
-    ) {
+        asked: Instant,
+    ) -> bool {
+        let mut window = true;
         let is_grpc = *worker.connection_mode() == ConnectionMode::Grpc;
         let mut min_count = if load.loads.len() > polled_rows {
             load.loads.len()
@@ -1599,19 +1689,24 @@ impl<G: Generation> WorkerMonitor<G> {
             && load.ranks_are_dp_ranks()
             && carries_per_rank_telemetry(is_grpc, load)
         {
-            let learned = match file {
-                Some(file) => file
-                    .coverage
-                    .floor()
-                    .max(file.advertised_pushed_dp_ranks())
-                    .max(file.report.loads.len()),
+            let coverage = match file {
+                Some(file) => file.coverage,
                 None => self
                     .polled_dp_ranks
                     .lock()
                     .get(worker.url())
                     .filter(|(w, _)| same_worker_weak(w, worker))
-                    .map_or(0, |(_, coverage)| coverage.floor()),
+                    .map(|(_, c)| *c)
+                    .unwrap_or_default(),
             };
+            window = coverage.window_since.is_none_or(|t| asked >= t)
+                && coverage.allows_window(worker, load, self.interval(), file);
+            let mut learned = coverage.floor();
+            if let Some(file) = file {
+                learned = learned
+                    .max(file.advertised_pushed_dp_ranks())
+                    .max(file.report.loads.len());
+            }
             min_count = min_count.max(learned);
             // A legacy idle row and a cold placeholder can have identical gauges.
             if load.loads.iter().any(|row| row.is_placeholder) {
@@ -1625,6 +1720,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 load.dp_rank_count_unverified = true;
             }
         }
+        window
     }
 
     /// As in a tick, the sink and the file reconcile under one lock. Returns
@@ -1654,7 +1750,7 @@ impl<G: Generation> WorkerMonitor<G> {
                     .pushed
             }
             (None, Some(worker)) => {
-                self.note_polled_width(worker, &load);
+                self.note_polled_width(worker, &load, polled_at);
                 0
             }
             (None, None) => 0,
@@ -1767,6 +1863,8 @@ impl<G: Generation> WorkerMonitor<G> {
                 rank_mask(load)
             };
             let reset_width = !stale_version && (width.complete || departed);
+            file.coverage
+                .observe_window(&width, asked, verified && pushed == 0);
             file.coverage.observe(&width, ranks, reset_width, remapped);
         }
         let pushed_floor = file.pushed_dp_ranks(retained);
@@ -1907,7 +2005,7 @@ impl<G: Generation> WorkerMonitor<G> {
             let times = (answer.asked, answer.received);
             let capacity =
                 self.merge_poll(&mut reports, &mut engine, times, answer.version, &failures);
-            for ((worker, response), carries_capacity) in engine.into_iter().zip(capacity) {
+            for ((worker, response), capacity) in engine.into_iter().zip(capacity) {
                 let Some(load) = response else {
                     let push = self.queued_report(&mut reports, &worker, &mut timestamp);
                     let outcome = push.map_or(LoadOutcome::Failed, LoadOutcome::retired);
@@ -1931,12 +2029,13 @@ impl<G: Generation> WorkerMonitor<G> {
                     }
                 }
                 let load = Arc::new(load);
-                let mut report = LoadOutcome::report(Arc::clone(&load));
+                let mut report =
+                    LoadOutcome::report(Arc::clone(&load)).with_window(capacity.window);
                 if failures.contains_key(&Arc::as_ptr(&worker).addr()) {
                     report = report.retired();
                 }
                 outcomes.push((Arc::clone(&worker), report));
-                group_loads.push((worker, load, carries_capacity));
+                group_loads.push((worker, load, capacity.tokens));
             }
         }
         debug!(
@@ -1981,6 +2080,9 @@ impl<G: Generation> WorkerMonitor<G> {
         let times = (polled_at, Instant::now());
         let mut reports = self.pushed_reports.lock();
         self.merge_poll(&mut reports, engine, times, version, &FxHashMap::default())
+            .into_iter()
+            .map(|c| c.tokens)
+            .collect()
     }
 
     // A host can reenter here. The gateway applies failures under the reports lock.
@@ -2005,9 +2107,9 @@ impl<G: Generation> WorkerMonitor<G> {
         (asked, received): (Instant, Instant),
         version: Option<(u64, u64)>,
         retired: &FxHashMap<usize, u64>,
-    ) -> Vec<bool> {
+    ) -> Vec<PollCapacity> {
         if self.classic.is_none() && engine.iter().all(|(_, response)| response.is_none()) {
-            return vec![false; engine.len()];
+            return vec![PollCapacity::default(); engine.len()];
         }
         for (worker, response) in &mut *engine {
             if let Some(load) = response.as_mut() {
@@ -2050,7 +2152,8 @@ impl<G: Generation> WorkerMonitor<G> {
             if let Some(load) = response {
                 // A gateway rollup repeats rank numbers across downstream workers.
                 let ranks = load.ranks_are_dp_ranks();
-                capacity.push(ranks && load.has_absolute_token_data());
+                let tokens = ranks && load.has_absolute_token_data();
+                let mut window = true;
                 let sampled_at = *load.sampled_at.get_or_insert(received);
                 if ranks {
                     let polled_rows = load.loads.len();
@@ -2067,14 +2170,21 @@ impl<G: Generation> WorkerMonitor<G> {
                                 file.stamp(load, &mut timestamp);
                             }
                         }
-                        None => self.note_polled_width(worker, load),
+                        None => self.note_polled_width(worker, load, asked),
                     }
                     if !load.loads.is_empty() {
-                        self.floor_rank_count(worker, file.as_deref(), load, polled_rows);
+                        window = self.floor_rank_count(
+                            worker,
+                            file.as_deref(),
+                            load,
+                            polled_rows,
+                            asked,
+                        );
                     }
                 }
+                capacity.push(PollCapacity { tokens, window });
             } else {
-                capacity.push(false);
+                capacity.push(PollCapacity::default());
             }
             let Some(load) = response.as_ref().filter(|load| !load.loads.is_empty()) else {
                 if let Some(classic) = &self.classic {
@@ -2147,7 +2257,7 @@ impl<G: Generation> WorkerMonitor<G> {
             .get_mut(worker.url())
             .filter(|f| f.queued && f.pushed_by(worker))?;
         self.unqueue(file);
-        file.take_queued(timestamp)
+        file.take_queued(timestamp, self.interval())
     }
 
     /// A join takes its own queued push under the same lock as the flusher.
@@ -2190,7 +2300,7 @@ impl<G: Generation> WorkerMonitor<G> {
             if file.series_held && !self.load_state.is_current_incarnation(worker) {
                 return true;
             }
-            if let Some(report) = file.take_queued(&mut timestamp) {
+            if let Some(report) = file.take_queued(&mut timestamp, self.interval()) {
                 fresh.push((Arc::clone(worker), report));
             }
             false

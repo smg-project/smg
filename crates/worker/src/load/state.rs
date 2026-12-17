@@ -86,6 +86,13 @@ impl LoadOutcome {
         Self::Report(Reading::new(load, sampled_at, SampleState::Live))
     }
 
+    pub(super) fn with_window(mut self, update: bool) -> Self {
+        if let Self::Report(sample) = &mut self {
+            sample.update_window = update;
+        }
+        self
+    }
+
     /// A failure can reach the publisher ahead of a buffered report.
     pub(super) fn retired(mut self) -> Self {
         if let Self::Report(sample) = &mut self {
@@ -114,6 +121,7 @@ pub(super) struct Reading {
     local_at_sample: Option<usize>,
     state: SampleState,
     busy: bool,
+    update_window: bool,
 }
 
 impl Reading {
@@ -130,6 +138,7 @@ impl Reading {
             local_at_sample: None,
             state,
             busy,
+            update_window: true,
         }
     }
 
@@ -596,7 +605,9 @@ impl<G: Generation> LoadState<G> {
                     Some(Reading::new(idle, now, SampleState::Starting))
                 }
                 LoadOutcome::Report(mut report) => {
-                    worker.record_running_window(&report.load);
+                    if report.update_window {
+                        worker.record_running_window(&report.load);
+                    }
                     let earlier = snapshot
                         .entries
                         .get(url)

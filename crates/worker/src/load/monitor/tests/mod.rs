@@ -78,6 +78,7 @@ impl LoadRecord for Unread {
 #[derive(Clone)]
 pub(super) struct PushedRecord {
     pub(super) age: Duration,
+    pub(super) width: Option<u32>,
     pub(super) telemetry: LoadTelemetry,
     pub(super) snapshot: SchedulerLoadSnapshot,
     pub(super) engine_silence: Option<Duration>,
@@ -89,6 +90,7 @@ impl Default for PushedRecord {
     fn default() -> Self {
         Self {
             age: Duration::ZERO,
+            width: None,
             telemetry: LoadTelemetry::empty(),
             snapshot: SchedulerLoadSnapshot::default(),
             engine_silence: None,
@@ -178,6 +180,10 @@ impl PushedRecord {
 }
 
 impl LoadRecord for PushedRecord {
+    fn dp_rank_count(&self) -> Option<u32> {
+        self.width
+    }
+
     fn age(&self) -> Duration {
         self.age
     }
@@ -4818,4 +4824,147 @@ async fn a_reset_says_forget_for_a_lost_pusher_and_then_the_reset() {
         *sink.said.lock(),
         vec![Said::Forget("http://w:1".to_string(), true), Said::Reset]
     );
+}
+
+fn admission_worker() -> (Arc<WorkerMonitor>, Arc<dyn Worker>) {
+    let (registry, monitor) = build_monitor();
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://admission:9000")
+            .connection_mode(ConnectionMode::Grpc)
+            .build(),
+    );
+    worker.set_status(WorkerStatus::Ready);
+    registry.register(worker.clone()).unwrap();
+    (monitor, worker)
+}
+
+fn admission_poll(rows: i32, width: i32, slots: i32) -> WorkerLoadResponse {
+    WorkerLoadResponse {
+        dp_rank_count: width,
+        loads: (0..rows)
+            .map(|dp_rank| SchedulerLoadSnapshot {
+                dp_rank,
+                max_total_num_tokens: 1000,
+                max_running_requests: slots,
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn admission_window_a_delayed_push_cannot_undo_a_confirmed_shrink() {
+    let (monitor, w) = admission_worker();
+    polled(&monitor, &w, admission_poll(3, 3, 4));
+    assert_eq!(w.max_running_requests(), Some(12));
+    polled(&monitor, &w, admission_poll(2, 2, 4));
+    assert_eq!(w.max_running_requests(), Some(8));
+    let at = Instant::now() + Duration::from_millis(100);
+    let mut row = pushed(1);
+    row.snapshot.max_running_requests = 4;
+    monitor.apply_pushed_load(&w, 0, &row, at);
+    row.age = Duration::from_millis(200);
+    row.snapshot.max_running_requests = 16;
+    monitor.apply_pushed_load(&w, 1, &row, at);
+    monitor.flush_pushed();
+    assert_eq!(w.max_running_requests(), Some(8));
+    row.age = Duration::ZERO;
+    monitor.apply_pushed_load(&w, 1, &row, at + Duration::from_millis(10));
+    monitor.flush_pushed();
+    assert_eq!(w.max_running_requests(), Some(20));
+}
+
+#[tokio::test]
+async fn admission_window_only_a_trusted_listing_can_lower_the_rank_count() {
+    let (monitor, w) = admission_worker();
+    polled(&monitor, &w, admission_poll(3, 3, 4));
+    let mut partial = admission_poll(2, 2, 16);
+    partial.dp_rank_count_unverified = true;
+    for reply in [partial, admission_poll(3, 2, 16)] {
+        polled(&monitor, &w, reply);
+        assert_eq!(w.max_running_requests(), Some(12));
+    }
+    polled(&monitor, &w, admission_poll(2, 2, 4));
+    assert_eq!(w.max_running_requests(), Some(8));
+}
+
+#[tokio::test]
+async fn admission_window_a_narrow_push_cannot_erase_a_missing_peer() {
+    let (monitor, w) = admission_worker();
+    let t = Instant::now() - Duration::from_secs(1);
+    let mut row = pushed(1);
+    row.width = Some(2);
+    row.snapshot.max_running_requests = 4;
+    for rank in [0, 1] {
+        monitor.apply_pushed_load(&w, rank, &row, t);
+    }
+    monitor.flush_pushed();
+    assert_eq!(w.max_running_requests(), Some(8));
+    row.snapshot.max_running_requests = 16;
+    for (ms, width) in [(100, 3), (200, 2)] {
+        row.width = Some(width);
+        monitor.apply_pushed_load(&w, 0, &row, t + Duration::from_millis(ms));
+        monitor.flush_pushed();
+        assert_eq!(w.max_running_requests(), Some(8));
+    }
+    polled(&monitor, &w, admission_poll(2, 2, 3));
+    assert_eq!(w.max_running_requests(), Some(6));
+}
+
+#[tokio::test]
+async fn admission_window_an_expired_peer_cannot_complete_a_fresh_push() {
+    let (monitor, w) = admission_worker();
+    let t = Instant::now();
+    let mut row = pushed(1);
+    row.width = Some(2);
+    row.snapshot.max_running_requests = 4;
+    for rank in [0, 1] {
+        monitor.apply_pushed_load(&w, rank, &row, t);
+    }
+    monitor.flush_pushed();
+    let next = t + monitor.interval() + Duration::from_millis(100);
+    row.snapshot.max_running_requests = 16;
+    monitor.apply_pushed_load(&w, 1, &row, next);
+    monitor.flush_pushed();
+    assert_eq!(w.max_running_requests(), Some(8));
+    monitor.apply_pushed_load(&w, 0, &row, next);
+    monitor.flush_pushed();
+    assert_eq!(w.max_running_requests(), Some(32));
+}
+
+#[tokio::test]
+async fn admission_window_a_replayed_rank_cannot_raise_its_limit() {
+    let (monitor, w) = admission_worker();
+    let t = Instant::now();
+    let mut row = pushed(1);
+    row.snapshot.max_running_requests = 4;
+    monitor.apply_pushed_load(&w, 0, &row, t);
+    monitor.flush_pushed();
+    row.snapshot.max_running_requests = 16;
+    for age in [120, 100] {
+        row.age = Duration::from_millis(age);
+        monitor.apply_pushed_load(&w, 0, &row, t + Duration::from_millis(100));
+        monitor.flush_pushed();
+        assert_eq!(w.max_running_requests(), Some(4));
+    }
+    row.age = Duration::ZERO;
+    monitor.apply_pushed_load(&w, 0, &row, t + Duration::from_millis(200));
+    monitor.flush_pushed();
+    assert_eq!(w.max_running_requests(), Some(16));
+}
+
+#[tokio::test]
+async fn admission_window_a_late_poll_cannot_reopen_a_retired_rank() {
+    let (monitor, w) = admission_worker();
+    let previous = Instant::now() - Duration::from_millis(100);
+    polled(&monitor, &w, admission_poll(2, 2, 4));
+    let answer = PollAnswer::new(
+        previous,
+        None,
+        vec![(w.clone(), Some(admission_poll(3, 3, 4)))],
+    );
+    let run = monitor.polls.lock().run;
+    assert!(monitor.publish_polled(run, w.model_id(), std::slice::from_ref(&w), vec![answer]));
+    assert_eq!(w.max_running_requests(), Some(8));
 }
