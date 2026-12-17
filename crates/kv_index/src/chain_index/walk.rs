@@ -598,30 +598,13 @@ impl<B: FnMut(u32) -> u32> Deepest<'_, B> {
             let index = mask.trailing_zeros() as usize;
             let base = (index * 64) as u32;
             let mut word = self.groups[cut_idx].words[index];
-            if room >= 4 {
-                let mut bits = [0u8; 64];
-                let mut len = 0usize;
-                while word != 0 {
-                    bits[len] = word.trailing_zeros() as u8;
-                    word &= word - 1;
-                    len += 1;
-                }
-                for _ in 0..room.min(len) {
-                    let at = self.draw(len as u32) as usize;
-                    len -= 1;
-                    let bit = bits[at];
-                    bits[at] = bits[len];
-                    self.kept.push((base + u32::from(bit), score));
-                }
-            } else {
-                let mut remaining = count;
-                for _ in 0..room {
-                    let at = self.draw(remaining);
-                    let bit = select(word, at);
-                    word &= !(1u64 << bit);
-                    remaining -= 1;
-                    self.kept.push((base + bit, score));
-                }
+            let mut remaining = count;
+            for _ in 0..room {
+                let at = self.draw(remaining);
+                let bit = select(word, at);
+                word &= !(1u64 << bit);
+                remaining -= 1;
+                self.kept.push((base + bit, score));
             }
             return;
         }

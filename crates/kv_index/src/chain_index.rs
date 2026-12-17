@@ -120,6 +120,7 @@ use slab::*;
 /// (over 12 million distinct first-block prefixes at the default 8 MiB chunk)
 /// and spreads root child-table writes across 64 locks.
 const ROOT_SHARDS: u32 = 64;
+const _: () = assert!(ROOT_SHARDS.is_power_of_two() && ROOT_SHARDS <= u64::BITS);
 const ROOT: u32 = 0;
 
 #[inline]
@@ -816,21 +817,31 @@ impl ChainIndex {
             run.begin_update();
             run.wait_inflight();
             let table = run.children.load(Ordering::Relaxed);
-            let grown = if table == NONE {
-                self.arena.alloc_table(MIN_TABLE_SLOTS)
-            } else {
-                self.arena.table_grown(table)
-            };
-            let Some(grown) = grown else {
+            if table == NONE {
+                // Populate the fresh table with its first child before publishing `run.children`
+                // and `root_nonempty`, so `is_empty()` never reports non-empty ahead of the first
+                // child being searchable.
+                let Some(fresh) = self.arena.table_from(&[(key, child, generation)]) else {
+                    run.end_update();
+                    return Err(AtCap);
+                };
+                run.children.store(fresh, Ordering::Relaxed);
+                if is_root(run_id) {
+                    self.root_nonempty
+                        .fetch_or(1u64 << run_id, Ordering::Release);
+                }
+                run.end_update();
+                return Ok(None);
+            }
+            let Some(grown) = self.arena.table_grown(table) else {
                 // The run is at its fan-out cap, or the arena at its end: the store is declined.
                 // The largest table is rebuilt at its size once an eighth of it is tombstones
                 // (the growth that would have taken them never comes), so a probe for an absent
                 // child keeps ending at an empty slot, at one rebuild per eighth of the table in
                 // stores, not one per store; with no words left for the rebuild it waits.
-                let compacted = (table != NONE
-                    && self.arena.table_dead(table) * 8 >= self.arena.table_slots(table))
-                .then(|| self.arena.table_compacted(table))
-                .flatten();
+                let compacted = (self.arena.table_dead(table) * 8 >= self.arena.table_slots(table))
+                    .then(|| self.arena.table_compacted(table))
+                    .flatten();
                 if let Some(compacted) = compacted {
                     run.children.store(compacted, Ordering::Relaxed);
                     run.end_update();
@@ -841,10 +852,6 @@ impl ChainIndex {
                 return Err(AtCap);
             };
             run.children.store(grown, Ordering::Relaxed);
-            if table == NONE && is_root(run_id) {
-                self.root_nonempty
-                    .fetch_or(1u64 << run_id, Ordering::Release);
-            }
             run.end_update();
             self.arena.free_table(table);
         }

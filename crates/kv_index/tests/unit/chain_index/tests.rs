@@ -470,9 +470,19 @@ fn root_shards_hold_beyond_a_single_child_table_cap() {
     let w = index.intern_worker("w").expect("id");
     let mut mw = ChainBlockMap::default();
     let mut stored = Vec::new();
-    // 200 distinct roots is >16x a single table's 12-child limit, well within 64 * 12 = 768.
-    for i in 0..200usize {
-        let b = blocks_of(&[content(77, i)]);
+    let mut per_shard = [0usize; ROOT_SHARDS as usize];
+    // 200 distinct roots is >16x a single table's 12-child limit; cap per-shard occupancy at 8
+    // so the test stays deterministic under every random `child_key_xor`.
+    let mut next_i = 0usize;
+    while stored.len() < 200 {
+        let hash = content(77, next_i);
+        next_i += 1;
+        let shard = index.root_for(hash.0) as usize;
+        if per_shard[shard] >= 8 {
+            continue;
+        }
+        per_shard[shard] += 1;
+        let b = blocks_of(&[hash]);
         index
             .apply_stored(w, &b, None, &mut mw)
             .expect("sharded root fits 200 distinct first blocks");
@@ -770,22 +780,24 @@ fn a_child_home_slot_does_not_follow_from_its_hash_alone() {
 fn a_keyed_index_spreads_its_children(index: &ChainIndex, firsts: &[ContentHash]) {
     let w = index.intern_worker("w").expect("id");
     let mut map = ChainBlockMap::default();
+    let parent = content(99, 0);
+    // Hang all 512 children off one non-root run so they land in a single 1,024-slot child table,
+    // exercising the full low 10-bit spread of `child_key`.
     for &first in firsts {
         index
-            .apply_stored(w, &blocks_of(&[first]), None, &mut map)
-            .expect("a first block");
+            .apply_stored(w, &blocks_of(&[parent, first]), None, &mut map)
+            .expect("a child block");
     }
-    let mut homes: FxHashSet<(u32, u64)> = FxHashSet::default();
-    for root_id in 0..ROOT_SHARDS {
-        let table = index.slab.run(root_id).children.load(Ordering::Acquire);
-        if table == NONE {
-            continue;
-        }
-        let mask = index.arena.table_slots(table) as u64 - 1;
-        for (key, _, _) in index.arena.table_entries(table) {
-            homes.insert((root_id, key & mask));
-        }
-    }
+    let (parent_run, _) = index.head_entry(parent.0).expect("parent run");
+    let table = index.slab.run(parent_run).children.load(Ordering::Acquire);
+    assert_ne!(table, NONE);
+    let mask = index.arena.table_slots(table) as u64 - 1;
+    let homes: FxHashSet<u64> = index
+        .arena
+        .table_entries(table)
+        .into_iter()
+        .map(|(key, _, _)| key & mask)
+        .collect();
     assert!(
         homes.len() * 2 > firsts.len(),
         "{} homes for {} children",
@@ -793,7 +805,7 @@ fn a_keyed_index_spreads_its_children(index: &ChainIndex, firsts: &[ContentHash]
         firsts.len()
     );
     for &first in firsts {
-        assert_eq!(scores(index, &[first]), vec![(w, 1)]);
+        assert_eq!(scores(index, &[parent, first]), vec![(w, 2)]);
     }
 }
 
@@ -1763,6 +1775,46 @@ fn a_score_the_cap_cuts_is_drawn_by_position_each_worker_as_likely() {
         least >= Some(&25) && most <= Some(&90),
         "{least:?} to {most:?}"
     );
+}
+
+#[test]
+fn a_single_word_cut_score_is_drawn_by_position_each_worker_as_likely() {
+    let (index, chain) = fleet(64, 8, |_| 8);
+    // Deterministic lowest-position check: always drawing index 0 yields the lowest worker ids.
+    for cap in [3usize, 16] {
+        let mut kept = Vec::new();
+        index.deepest_into(&chain, |h| h.0, &EVERY, cap, |_| 0, &mut kept);
+        let ids: Vec<u32> = kept.iter().map(|&(w, _)| w).collect();
+        assert_eq!(ids, (0..cap as u32).collect::<Vec<_>>());
+    }
+    // Uniformity across all 64 workers in a single coverage word at both small and large caps.
+    for cap in [3usize, 16] {
+        let mut picked = [0u32; 64];
+        for seed in 0..2_000u64 {
+            let (kept, asked) = deepest(&index, &chain, &EVERY, cap, seed);
+            assert_eq!(
+                (kept.len(), asked),
+                (cap, cap as u32),
+                "cap {cap} seed {seed}"
+            );
+            assert!(
+                kept.windows(2).all(|pair| pair[0].0 < pair[1].0),
+                "{kept:?}"
+            );
+            for (worker, score) in kept {
+                assert_eq!(score, 8);
+                picked[worker as usize] += 1;
+            }
+        }
+        let expected = 2_000 * cap / 64;
+        let low = (expected / 2) as u32;
+        let high = (expected * 3 / 2 + 20) as u32;
+        let (least, most) = (picked.iter().min(), picked.iter().max());
+        assert!(
+            least >= Some(&low) && most <= Some(&high),
+            "cap {cap}: {least:?} to {most:?} (expected ~{expected})"
+        );
+    }
 }
 
 /// The branchless `select` helper matches a naive bit scan across every bit position of
