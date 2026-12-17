@@ -107,6 +107,7 @@ from smg_grpc_servicer.rust_lifecycle import (  # noqa: F401
 )
 from smg_grpc_servicer.sglang import GRAMMAR_ATTRIBUTION_ENV, METRICS_HOST_ENV, METRICS_PORT_ENV
 from smg_grpc_servicer.sglang.compat import (
+    declare_server_args,
     kv_events_supports_bind,
     parse_kv_bind,
     redact_engine_secrets,
@@ -638,12 +639,15 @@ def read_prefill_step_setting(environ: Mapping[str, str] | None = None) -> str:
         raise ServicerConfigError(str(error)) from None
 
 
-def default_kv_events_json(endpoint: str) -> str:
+def default_kv_events_json(endpoint: str, replay_endpoint: str | None = None) -> str:
     """What a launcher without --kv-events-config gets under the Rust servicer,
     as SGLang's server args carry it (JSON text): the ZMQ publisher at
-    ``endpoint``, with SGLang's own defaults for the rest (the topic; no
-    replay socket)."""
-    return json.dumps({"publisher": "zmq", "endpoint": endpoint})
+    ``endpoint`` and optional replay ROUTER at ``replay_endpoint``, with
+    SGLang's own defaults for the rest (the topic and replay buffer)."""
+    config: dict[str, str] = {"publisher": "zmq", "endpoint": endpoint}
+    if replay_endpoint:
+        config["replay_endpoint"] = replay_endpoint
+    return json.dumps(config)
 
 
 def resolve_servicer_impl(args: Any = None, environ: Mapping[str, str] | None = None) -> str:
@@ -806,6 +810,11 @@ def server_facts(server_args: Any, model_config: Any | None = None) -> dict[str,
         args_dict["attn_dp_size"] = resolved_args.attn_dp_size
     if resolved_args.enable_dp_attention != raw_args.enable_dp_attention:
         args_dict["enable_dp_attention"] = resolved_args.enable_dp_attention
+    if (
+        resolved_args.kv_events_config != raw_args.kv_events_config
+        and resolved_args.kv_events_config is not None
+    ):
+        args_dict["kv_events_config"] = _json_safe(resolved_args.kv_events_config)
     kv_events_endpoint, kv_events_replay_endpoint, kv_events_topic = kv_events_publisher(
         server_args
     )
@@ -832,7 +841,7 @@ def kv_events_publisher(server_args: Any) -> tuple[str, str, str]:
     replay endpoint when SGLang runs no replay socket. The Rust servicer relays
     this publisher on ``SubscribeKvEvents`` and asks the replay socket for gaps
     and for the batches published before its subscription joined."""
-    raw = EngineConfigView(server_args).server_args.kv_events_config
+    raw = EngineConfigView(resolved_server_args(server_args)).server_args.kv_events_config
     if not raw:
         return "", "", ""
     try:
@@ -846,6 +855,16 @@ def kv_events_publisher(server_args: Any) -> tuple[str, str, str]:
         str(config.get("replay_endpoint") or ""),
         str(config.get("topic") or ""),
     )
+
+
+def _set_kv_events_config(server_args: Any, config: str) -> bool:
+    try:
+        server_args.kv_events_config = config
+        return True
+    except AttributeError:
+        if not getattr(server_args, "_resolution_finished", False):
+            return False
+    return declare_server_args(server_args, "smg_grpc_servicer.sglang", kv_events_config=config)
 
 
 def default_kv_events_config(
@@ -862,9 +881,13 @@ def default_kv_events_config(
     scheduler (each publishes at the port after its predecessor's), clear of
     the gRPC port and of ``exclude``, applied to the server args before the
     facts and the schedulers are built from them. When ``skip_multinode`` is
-    set (the Rust servicer path), multi-node DP launches leave automatic
-    publishing off unless ``--kv-events-config`` is passed explicitly because
-    remote nodes cannot see a port probed on the leader."""
+    set, multi-node DP launches leave automatic publishing off unless
+    ``--kv-events-config`` is passed explicitly because remote nodes cannot
+    see a port probed on the leader."""
+    resolved = resolved_server_args(server_args)
+    given = getattr(resolved, "kv_events_config", None)
+    if given is not None and given != "":
+        return None
     unless = (
         (lambda: "multi-node data-parallel scheduler ranks run on separate hosts")
         if (skip_multinode and _is_multinode_dp_args(server_args))
@@ -875,9 +898,11 @@ def default_kv_events_config(
         default_kv_events_json,
         env_name=KV_EVENTS_ENV,
         environ=environ,
-        ranks=EngineConfigView(resolved_server_args(server_args)).server_args.scheduler_count,
+        ranks=EngineConfigView(resolved).server_args.scheduler_count,
         unless=unless,
         exclude=exclude,
+        assign=_set_kv_events_config,
+        replay=True,
     )
 
 
@@ -1070,19 +1095,9 @@ def refuse_epd_disaggregation(server_args: Any) -> None:
             "entrypoint runs that role on its own encoder server, not on a servicer"
         )
     if args.language_only:
-        from smg_grpc_servicer.sglang.rust_encode import (
-            SCHEDULER_RECEIVE_BACKENDS,
-            resolve_encoder_transfer_backend,
-        )
+        from smg_grpc_servicer.sglang.rust_encode import refuse_a_frontend_receiver
 
-        backend = resolve_encoder_transfer_backend(server_args)
-        if backend not in SCHEDULER_RECEIVE_BACKENDS:
-            raise ServicerConfigError(
-                f"The Rust servicer does not serve a language-only worker on the "
-                f"{backend!r} encoder transfer backend (the frontend receives and processes "
-                "the embeddings itself there); use one of "
-                f"{', '.join(SCHEDULER_RECEIVE_BACKENDS)}"
-            )
+        refuse_a_frontend_receiver(server_args, "Rust")
     if (
         args.disaggregation_mode == "prefill"
         and args.scheduler_count > 1

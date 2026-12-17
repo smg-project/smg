@@ -55,10 +55,16 @@ use crate::{
     tenant::TenantKey,
 };
 
-async fn under_spec(workers: Vec<BasicWorker>, shedding: bool, document: &PolicySpec) -> Router {
+/// A router over `workers` with no engine yet.
+fn unplaced(workers: Vec<BasicWorker>, shedding: bool) -> Router {
     let mut router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, workers);
     router.retry_config.max_retries = 1;
     router.worker_registry.set_overload_shed(shedding);
+    router
+}
+
+async fn under_spec(workers: Vec<BasicWorker>, shedding: bool, document: &PolicySpec) -> Router {
+    let router = unplaced(workers, shedding);
     let engine = engine_under(&router.worker_registry, document);
     router.policy_registry.set_engine(engine);
     tokio::task::yield_now().await;
@@ -69,6 +75,42 @@ fn overload_all(router: &Router) {
     for worker in router.worker_registry.get_all() {
         assert!(router.worker_registry.set_worker_overloaded(&worker, true));
     }
+}
+
+/// Starts `router`'s engine under `document` with each worker at 8 waiting requests, the flags'
+/// queue limit, so the load limits of the flags' spec find every worker overloaded.
+async fn at_queue_limit(router: &Router, document: &PolicySpec) {
+    assert!(
+        router.policy_registry.engine().is_none(),
+        "the registry takes one engine: a second is not placing"
+    );
+    let workers = router.worker_registry.get_all();
+    let queued = workers
+        .iter()
+        .map(|worker| {
+            (
+                worker.url().to_owned(),
+                one_rank_load_reqs_only(8, 0.0, 0.0),
+            )
+        })
+        .collect();
+    let (feed, loads) = watch::channel(LoadSnapshot::from_loads_for_test(queued));
+    let config = RouterConfig::default();
+    let spec = config.hosted_policy(document, &config.stage_table(None));
+    let members = Arc::clone(&router.worker_registry);
+    let data = WorkerData::of(members, Some(loads), None);
+    let (engine, task) = InProcess::start(spec.expect("a valid policy"), data);
+    let mut task = Box::pin(task);
+    assert!(futures::poll!(&mut task).is_pending());
+    router.policy_registry.set_engine(engine);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "A case's engine: its task ends with the case's runtime"
+    )]
+    let _upkeep = tokio::spawn(async move {
+        let _feed = feed;
+        task.await;
+    });
 }
 
 fn health_only() -> PolicySpec {
@@ -120,8 +162,9 @@ async fn overloaded_fleet(
     first_go.notify_one();
     second_go.notify_one();
     let workers = vec![worker_of(&first, "m"), worker_of(&second, "m")];
-    let router = under_spec(workers, shedding, document).await;
+    let router = unplaced(workers, shedding);
     overload_all(&router);
+    at_queue_limit(&router, document).await;
     (router, [first_taken, second_taken])
 }
 
@@ -341,6 +384,11 @@ async fn saturation_is_judged_by_the_binding_even_when_the_pool_has_unflagged_wo
             }}});
             spec["bindings"][0]["admission"] = json!("batch");
         } else {
+            // The flags' spec judges its workers by the load limits it writes,
+            // over a worker's own flag. This case reads the flag, so the
+            // binding names no load limit.
+            spec["admissions"] = json!({});
+            spec["bindings"][0]["admission"] = json!(null);
             let gold = registry.get_by_url(&first).expect("gold worker");
             assert!(registry.set_worker_overloaded(&gold, true));
         }
@@ -636,10 +684,11 @@ async fn an_overload_shed_requires_a_routable_worker_in_the_requested_pool() {
                 .build(),
             pool_member(&busy, "ml/busy").build(),
         ];
-        let mut router = under_spec(workers, true, &document).await;
+        let mut router = unplaced(workers, true);
         router.retry_config.max_retries = 2;
         let router = Arc::new(router);
         overload_all(&router);
+        at_queue_limit(&router, &document).await;
         assert_pool_refusal(&router, "empty", EMPTY_POOL).await;
         assert_eq!(engine_rows(&router, excluded), 2, "one shed per request");
         for (pool, code) in [("down", NO_AVAILABLE_WORKERS_CODE), ("busy", SHED.1)] {

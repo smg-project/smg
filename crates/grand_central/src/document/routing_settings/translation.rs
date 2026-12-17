@@ -12,12 +12,14 @@ use super::{
 };
 use crate::{
     document::spec::{
-        Assignment, BindingSpec, BoundedLoadParams, BucketParams, ConsistentHashParams, IndexKind,
-        IndexSpec, KeySourceSpec, KvPressureParams, LeastLoadParams, OverloadSpec, PolicySpec,
-        PrefixAffinityParams, ProfileNames, ProfileSpec, Recovery, RoutingKeySpec, RulePlaced,
-        ScoreSpec, ScoreStage, SessionsSpec, SpecError, SpillParams, ViewSpec, WarmupSliceParams,
-        MANUAL_SESSION_HEADER, MAX_HEADERS, MAX_KEY_SOURCES,
+        Admission, AdmissionLoadLimit, Assignment, BindingSpec, BoundedLoadParams, BucketParams,
+        ConsistentHashParams, IndexKind, IndexSpec, KeySourceSpec, KvPressureParams,
+        LeastLoadParams, OverloadSpec, PolicySpec, PrefixAffinityParams, ProfileNames, ProfileSpec,
+        Recovery, RoutingKeySpec, RulePlaced, ScoreSpec, ScoreStage, SessionsSpec, SpecError,
+        SpillParams, ViewSpec, WarmupSliceParams, MANUAL_SESSION_HEADER, MAX_HEADERS,
+        MAX_KEY_SOURCES,
     },
+    engine::view::threshold_permille,
     policies::{
         bucket,
         cache_aware::{
@@ -193,8 +195,9 @@ pub(super) fn written_from((planned, bindings): &Planned<'_>, document: &PolicyS
     bindings.len() == document.bindings.len() && leads(planned) == leads(document)
 }
 
-/// Apply the settings without labels. As in [`written_with`], `lends_rings` means
-/// the host lends its ring to every request placed by a ring
+/// Apply the settings without labels. The overload switch and shed word land on every
+/// binding, and the thresholds as load limits of each binding's roles. As in
+/// [`written_with`], `lends_rings` means the host lends its ring to every request placed by a ring
 /// ([`StageRegistry::lending_rings`](crate::stages::StageRegistry::lending_rings)).
 pub(super) fn written<'a>(
     config: &'a RoutingSettings,
@@ -442,10 +445,11 @@ pub(super) fn written_with<'a>(
         }
     }
     document.view.routing_key = key.list.filter(|_| key.in_view);
-    let overload = overload(config);
-    for binding in &mut document.bindings {
-        binding.overload.clone_from(&overload);
-    }
+    write_overload_limits(
+        &mut document,
+        config.overload_thresholds(),
+        config.worker_overload_shed,
+    );
     Ok(document)
 }
 
@@ -1365,16 +1369,49 @@ fn override_rule(config: &RoutingSettings) -> Result<SessionsSpec, RoutingSettin
     })
 }
 
-/// Omit the block when the switch and shed setting match their defaults.
-/// Thresholds stay with the gateway as worker defaults that registration can override.
-/// Each absent threshold disables its signal. With both absent, disable the block.
-fn overload(config: &RoutingSettings) -> Option<OverloadSpec> {
-    let waiting = config.worker_overload_waiting_requests;
-    let usage = config.worker_overload_token_usage;
-    let written = OverloadSpec {
-        enabled: config.worker_overload_protection && (waiting.is_some() || usage.is_some()),
-        shed_when_all_vetoed: config.worker_overload_shed,
+/// Share one admission per plan or disable the standalone controller's default thresholds.
+fn write_overload_limits(
+    document: &mut PolicySpec,
+    (waiting, usage): (Option<usize>, Option<f64>),
+    shed: bool,
+) {
+    let limits: Vec<AdmissionLoadLimit> = [
+        waiting.map(|waiting| {
+            let waiting = u32::try_from(waiting).unwrap_or(u32::MAX);
+            AdmissionLoadLimit::for_threshold("load.queued", f64::from(waiting))
+        }),
+        usage.map(|usage| {
+            let permille = threshold_permille(usage);
+            AdmissionLoadLimit::for_threshold("load.active_kv_permille", f64::from(permille))
+        }),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let overload = OverloadSpec {
+        enabled: !limits.is_empty(),
+        shed_when_all_vetoed: shed,
         ..OverloadSpec::default()
     };
-    unless(written, OverloadSpec::default())
+    let overload = unless(overload, OverloadSpec::default());
+    for binding in &mut document.bindings {
+        binding.overload.clone_from(&overload);
+        if limits.is_empty() {
+            continue;
+        }
+        let plan = binding.plan.unwrap_or_default();
+        let name = format!("worker_load_{}", plan.name().replace('-', "_"));
+        let roles = plan
+            .sides()
+            .iter()
+            .map(|role| ((*role).to_owned(), limits.clone()));
+        document
+            .admissions
+            .entry(name.clone())
+            .or_insert_with(|| Admission {
+                load_limits: roles.collect(),
+                ..Admission::default()
+            });
+        binding.admission = Some(name);
+    }
 }

@@ -10227,6 +10227,7 @@ fn which_walks_ask_by_the_folded_forms() {
         for walk in 0..Walks::COUNT {
             total.units[walk] += counted.units[walk];
             total.folded_reads[walk] += counted.folded_reads[walk];
+            total.split_reads[walk] += counted.split_reads[walk];
             total.folded_compares[walk] += counted.folded_compares[walk];
         }
     }
@@ -10249,5 +10250,157 @@ fn which_walks_ask_by_the_folded_forms() {
     assert!(
         total.folded_reads[Walks::UNCASED_ASKED_AHEAD] > 0,
         "the uncased walk that asks ahead reads by the folded form: {total:?}"
+    );
+    for walk in 0..Walks::COUNT {
+        if walk != Walks::CHAIN {
+            assert_eq!(
+                total.split_reads[walk], 0,
+                "only the chain walk takes in_window_split (walk {walk}): {total:?}"
+            );
+        }
+    }
+}
+
+/// Pins all four `chain::Scanner` loop entries (`pieces_by_blocks::<true>`,
+/// `pieces_by_blocks::<false>`, `pieces_as::<true>`, and `pieces_as::<false>`),
+/// their reader choice (`in_window` vs `in_window_split`), every `WindowKey`
+/// arm (`Hit`, `Long` `>= 16` bytes, `Edge`), and reference ID parity against
+/// `tokenizers`.
+#[test]
+fn chain_walk_splits_window_long_and_edge_keys() {
+    let mut state = 0x5C0F_E000_0000_1257u64;
+    let chain_shape = shapes()
+        .into_iter()
+        .find(|shape| shape.name == "three-splits")
+        .expect("three-splits chain shape");
+    let tokenizer = tokenizer_of(&chain_shape, &mut state);
+    let native = seeded(&tokenizer);
+
+    let encode_and_check = |text: &str| {
+        let expected = tokenizer
+            .encode(text, false)
+            .expect("reference encode")
+            .get_ids()
+            .to_vec();
+        Walks::reset();
+        for _ in 0..2 {
+            let got = native
+                .encode_with(Some(tokenizer.get_model()), text, false, false)
+                .expect("native encode");
+            assert_eq!(got, expected, "reference ID mismatch on len={}", text.len());
+        }
+        Walks::counted()
+    };
+
+    // 1. Non-ASCII template prose (`pieces_as::<false>`, once per encode) with
+    //    a >= 16-byte word (`Long`), short pieces (`Hit`), and tail (`Edge`).
+    let hebrew = format!(
+        "{} supercalifragilistic hi",
+        "שלום עולם בדיקה של טקסט בעברית ".repeat(8)
+    );
+    let he_counts = encode_and_check(&hebrew);
+    assert_eq!(
+        (
+            he_counts.chain_block_words,
+            he_counts.chain_block_non_words,
+            he_counts.chain_as_words,
+            he_counts.chain_as_non_words,
+        ),
+        (0, 0, 0, 2),
+        "non-ASCII template prose must run pieces_as::<false> only: {he_counts:?}"
+    );
+    assert!(
+        he_counts.split_hits[Walks::CHAIN] > 0
+            && he_counts.split_longs[Walks::CHAIN] > 0
+            && he_counts.split_edges[Walks::CHAIN] > 0
+            && he_counts.folded_compares[Walks::CHAIN] > 0,
+        "non-ASCII template prose must exercise Hit/Long/Edge + folded compare: {he_counts:?}"
+    );
+
+    // 2. Short ASCII word-scan units (`pieces_as::<true>`, once per encode):
+    //    `"hello"` (pure `Edge`) and a short unit with a >= 16-byte word
+    //    (`Hit`, `Long`, `Edge`).
+    let hello_counts = encode_and_check("hello");
+    assert_eq!(
+        (
+            hello_counts.chain_block_words,
+            hello_counts.chain_block_non_words,
+            hello_counts.chain_as_words,
+            hello_counts.chain_as_non_words,
+        ),
+        (0, 0, 2, 0),
+        "short 5-byte ASCII unit must run pieces_as::<true> only: {hello_counts:?}"
+    );
+    assert!(
+        hello_counts.split_edges[Walks::CHAIN] > 0 && hello_counts.split_hits[Walks::CHAIN] == 0,
+        "short 5-byte unit must take Edge via in_window_split: {hello_counts:?}"
+    );
+    let short_long_counts = encode_and_check("one two supercalifragilistic ok");
+    assert_eq!(
+        (
+            short_long_counts.chain_block_words,
+            short_long_counts.chain_block_non_words,
+            short_long_counts.chain_as_words,
+            short_long_counts.chain_as_non_words,
+        ),
+        (0, 0, 2, 0),
+        "short ASCII unit under block threshold must run pieces_as::<true> only: {short_long_counts:?}"
+    );
+    assert!(
+        short_long_counts.split_hits[Walks::CHAIN] > 0
+            && short_long_counts.split_longs[Walks::CHAIN] > 0
+            && short_long_counts.split_edges[Walks::CHAIN] > 0
+            && short_long_counts.folded_compares[Walks::CHAIN] > 0,
+        "short ASCII unit must exercise Hit/Long/Edge via in_window_split: {short_long_counts:?}"
+    );
+
+    // 3. Non-word block path (`pieces_by_blocks::<false>`, once per encode):
+    //    6,656-byte late-ASCII fixture (Cyrillic head -> `words == false`,
+    //    ASCII tail accepted by `by_blocks`, and the Cyrillic head plus first
+    //    `word` form a 4,100-byte `Long` run).
+    let late = format!(
+        "{}{}",
+        "я".repeat(block::SAMPLE / 2),
+        "word ".repeat(block::MIN_BYTES)
+    );
+    assert!(late.len() >= block::SAMPLE);
+    let late_counts = encode_and_check(&late);
+    assert_eq!(
+        (
+            late_counts.chain_block_words,
+            late_counts.chain_block_non_words,
+            late_counts.chain_as_words,
+            late_counts.chain_as_non_words,
+        ),
+        (0, 2, 0, 0),
+        "late-ASCII non-word unit must run pieces_by_blocks::<false> once per encode: {late_counts:?}"
+    );
+    assert!(
+        late_counts.split_hits[Walks::CHAIN] > 0
+            && late_counts.split_longs[Walks::CHAIN] > 0
+            && late_counts.split_edges[Walks::CHAIN] > 0
+            && late_counts.folded_compares[Walks::CHAIN] > 0,
+        "late-ASCII non-word block unit must exercise Hit/Long/Edge via in_window_split: {late_counts:?}"
+    );
+
+    // 4. Long ASCII block-words input (`pieces_by_blocks::<true>`, once per
+    //    encode) stays on `ShortPieceKey::in_window` (`split_reads == 0`).
+    let long_ascii = "Plain words and longer vocabulary runs for block scanning. ".repeat(16);
+    let block_counts = encode_and_check(&long_ascii);
+    assert_eq!(
+        (
+            block_counts.chain_block_words,
+            block_counts.chain_block_non_words,
+            block_counts.chain_as_words,
+            block_counts.chain_as_non_words,
+        ),
+        (2, 0, 0, 0),
+        "long ASCII unit over block threshold must run pieces_by_blocks::<true> only: {block_counts:?}"
+    );
+    assert!(
+        block_counts.folded_reads[Walks::CHAIN] > 0
+            && block_counts.split_reads[Walks::CHAIN] == 0
+            && block_counts.folded_compares[Walks::CHAIN] > 0,
+        "block-words chain walk must keep in_window (not in_window_split): {block_counts:?}"
     );
 }
