@@ -2112,3 +2112,27 @@ async fn rank_width_a_returning_rank_cannot_rewind_its_timing_floor() {
         PollMode::Fallback
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn rank_width_an_empty_partial_listing_still_needs_confirmation() {
+    let (monitor, w) = rank_monitor("grpc://empty-partial:9000");
+    let t = tokio::time::Instant::now().into_std();
+    let at = |ms| t + Duration::from_millis(ms);
+    monitor.apply_pushed_load(&w, 0, &pushed(1), at(100));
+    monitor.flush_pushed();
+    let mut replay = pushed(1);
+    replay.age = Duration::from_millis(1000);
+    monitor.apply_pushed_load(&w, 0, &replay, at(1010));
+    polled_between(
+        &monitor,
+        &w,
+        (at(1000), at(1030)),
+        poll_response(&[], 2, true),
+    );
+    monitor.apply_pushed_load(&w, 0, &pushed(1), at(1100));
+    monitor.flush_pushed();
+    assert_eq!(
+        monitor.poll_mode_for(&w, at(1200), Duration::from_secs(1)),
+        PollMode::Fallback
+    );
+}

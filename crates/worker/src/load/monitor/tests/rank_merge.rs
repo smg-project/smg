@@ -1380,11 +1380,11 @@ async fn rank_width_copied_pressure_cannot_backdate_the_placeholder_cutoff() {
     assert!(!w.is_overloaded());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn rank_width_an_old_generation_cannot_end_a_pending_confirmation() {
     for pending in [false, true] {
         let (monitor, w) = versioned_monitor();
-        let t = Instant::now();
+        let t = tokio::time::Instant::now().into_std();
         let at = |ms| t + Duration::from_millis(ms);
         let mode = |ms| monitor.poll_mode_for(&w, at(ms), Duration::from_secs(1));
         if pending {
@@ -1733,11 +1733,11 @@ async fn rank_width_a_cold_handshake_dates_capacity_but_invalidates_usage() {
     assert_eq!(row.kept_used_tokens_age_ms, None);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn rank_width_a_legacy_reply_must_match_the_live_generation() {
     let generation = Arc::new(AtomicUsize::new(1));
     let (monitor, w) = counting_monitor(Arc::default(), generation.clone());
-    let t = Instant::now();
+    let t = tokio::time::Instant::now().into_std();
     let at = |ms| t + Duration::from_millis(ms);
     let mode = |ms| monitor.poll_mode_for(&w, at(ms), Duration::from_secs(1));
     monitor.apply_pushed_load(&w, 0, &pushed(1), at(1030));
@@ -1756,10 +1756,10 @@ async fn rank_width_a_legacy_reply_must_match_the_live_generation() {
     assert_eq!(mode(1410), PollMode::Fallback);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn rank_width_a_stale_listing_can_add_a_rank_to_confirm() {
     let (monitor, w) = versioned_monitor();
-    let t = Instant::now();
+    let t = tokio::time::Instant::now().into_std();
     let at = |ms| t + Duration::from_millis(ms);
     versioned_poll(&monitor, &w, t, poll_with_slots(&[(0, 1000)], 1, 16));
     monitor.apply_pushed_load(&w, 0, &pushed(1), at(1030));
@@ -1787,7 +1787,7 @@ async fn rank_width_a_stale_listing_can_add_a_rank_to_confirm() {
 async fn rank_width_a_new_policy_cannot_reuse_delayed_progress() {
     let generation = Arc::new(AtomicUsize::new(1));
     let (monitor, w) = counting_monitor(Arc::default(), generation.clone());
-    let t = Instant::now();
+    let t = tokio::time::Instant::now().into_std();
     let at = |ms| t + Duration::from_millis(ms);
     for rank in [0, 1] {
         monitor.apply_pushed_load(&w, rank, &rank_push(2, 4), at(100));
@@ -1815,11 +1815,11 @@ async fn rank_width_a_new_policy_cannot_reuse_delayed_progress() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn rank_width_a_stale_shrink_leaves_a_rank_to_confirm() {
     let generation = Arc::new(AtomicUsize::new(1));
     let (monitor, w) = counting_monitor(Arc::default(), generation.clone());
-    let t = Instant::now();
+    let t = tokio::time::Instant::now().into_std();
     let at = |ms| t + Duration::from_millis(ms);
     versioned_poll(
         &monitor,
@@ -1839,4 +1839,33 @@ async fn rank_width_a_stale_shrink_leaves_a_rank_to_confirm() {
         monitor.poll_mode_for(&w, at(2200), Duration::from_secs(1)),
         PollMode::Fallback
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn rank_width_progress_credit_expires_with_the_policy() {
+    let generation = Arc::new(AtomicUsize::new(1));
+    let (monitor, w) = counting_monitor(Arc::default(), generation.clone());
+    let t = tokio::time::Instant::now().into_std();
+    let at = |ms| t + Duration::from_millis(ms);
+    versioned_poll(&monitor, &w, t, poll_with_slots(&[(0, 1000)], 1, 16));
+    for (ms, age) in [(100, 3080), (1100, 1080), (2100, 2079)] {
+        let mut slow = rank_push(2, 4);
+        slow.age = Duration::from_millis(age);
+        for rank in [0, 1] {
+            monitor.apply_pushed_load(&w, rank, &slow, at(ms));
+        }
+        monitor.flush_pushed();
+        let mode = monitor.poll_mode_for(&w, at(ms + 10), Duration::from_secs(1));
+        assert_eq!(
+            mode,
+            if ms == 2100 {
+                PollMode::Fallback
+            } else {
+                PollMode::Suppressed
+            }
+        );
+        if ms == 1100 {
+            generation.store(2, Ordering::Relaxed);
+        }
+    }
 }

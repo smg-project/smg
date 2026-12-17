@@ -558,6 +558,7 @@ struct Confirmation {
 /// that lagging pushes have caught up.
 #[derive(Clone, Copy)]
 struct SampleProgress {
+    version: Option<(u64, u64)>,
     checked_at: Instant,
     deferred: bool,
     surplus: Duration,
@@ -1232,6 +1233,7 @@ impl PushedFile {
         let mut defer = true;
         let mut surplus = Duration::ZERO;
         if let Some(SampleProgress {
+            version: previous_version,
             checked_at,
             deferred,
             surplus: previous_surplus,
@@ -1243,7 +1245,7 @@ impl PushedFile {
                 return false;
             };
             if latest_receipt == last_receipt {
-                return deferred && elapsed < interval;
+                return previous_version == version && deferred && elapsed < interval;
             }
             // Different ranks can supply the oldest sample each tick.
             // Require the oldest sample to advance at least half as fast
@@ -1254,7 +1256,13 @@ impl PushedFile {
             // An unusable batch cannot move the comparison forward.
             // Charge at most one interval when the stream resumes.
             let elapsed = elapsed.min(interval);
-            let available = previous_surplus.saturating_add(progress);
+            // The sample clock spans policies, but only progress
+            // earned under the current policy can pay for a delay.
+            let available = if previous_version == version {
+                previous_surplus.saturating_add(progress)
+            } else {
+                progress
+            };
             defer = !progress.is_zero() && available >= elapsed / 2;
             if defer {
                 surplus = available
@@ -1267,6 +1275,7 @@ impl PushedFile {
         // advertisement alone cannot discharge it.
         self.confirmation.required = true;
         self.confirmation.progress = Some(SampleProgress {
+            version,
             checked_at: now,
             deferred: defer,
             surplus,
@@ -3492,6 +3501,10 @@ impl<G: Generation> WorkerMonitor<G> {
                     }
                     if !load.loads.is_empty() {
                         self.floor_rank_count(worker, file.as_deref(), load, polled_rows);
+                    }
+                    // A zero-row partial reply can still consume the
+                    // only racing receipt. A zero-width retraction cannot.
+                    if !load.loads.is_empty() || load.dp_rank_count > 0 {
                         if let Some(file) = file.as_deref_mut() {
                             // A full legacy listing satisfies the one-shot
                             // follow-up without certifying a width. Preserve
