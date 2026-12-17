@@ -1614,6 +1614,18 @@ fn an_unread_rule_on_a_held_value_declares_nothing_optional() {
             true,
         ),
         (
+            json!({"required": ["x", "z"], "additionalProperties": {"maxItems": 0},
+                   "patternProperties": {"^x+$": {"minItems": 1}},
+                   "allOf": [{"properties": {"z": true}}]}),
+            true,
+        ),
+        (
+            json!({"required": ["x", "z"], "additionalProperties": {"maxItems": 0},
+                   "patternProperties": {"^x+$": {"minItems": 1}},
+                   "allOf": [{"properties": {"z": {"type": "string"}}}]}),
+            true,
+        ),
+        (
             json!({"required": ["x", "z"], "patternProperties": {"^x+$": {"minItems": 1}}}),
             false,
         ),
@@ -1671,6 +1683,51 @@ fn only_what_the_walk_cannot_read_unsettles_a_declaration() {
             "a twice negated true beside an unevaluated reader",
             head(json!({"minProperties": 1, "unevaluatedProperties": false,
                         "allOf": [{"not": {"not": true}}]})),
+            Verdict::Endless,
+        ),
+        (
+            "a twice negated true beside a conjunct that forbids every name",
+            head(json!({"allOf": [{"not": {"not": true}}, {"unevaluatedProperties": false}]})),
+            Verdict::Finite,
+        ),
+        (
+            "a conjunct forbidding the names it does not evaluate",
+            head(json!({"allOf": [{"unevaluatedProperties": false}]})),
+            Verdict::Finite,
+        ),
+        (
+            "an unevaluated reader beside the declaration",
+            head(json!({"unevaluatedProperties": false})),
+            Verdict::Endless,
+        ),
+        (
+            "an unevaluated reader whose own branch may evaluate the name",
+            head(json!({"allOf": [{"unevaluatedProperties": false,
+                                   "anyOf": [{"properties": {"head": true}}]}]})),
+            Verdict::Endless,
+        ),
+        (
+            "an unevaluated reader in a draft that does not define it",
+            head(json!({"$schema": "http://json-schema.org/draft-07/schema#",
+                        "allOf": [{"unevaluatedProperties": false}]})),
+            Verdict::Endless,
+        ),
+        (
+            "a conditional that always holds and requires the endless name",
+            head(json!({"if": true, "then": {"required": ["head"]}})),
+            Verdict::Endless,
+        ),
+        (
+            "a conditional that never holds and requires the endless name",
+            head(json!({"if": false, "else": {"required": ["head"]}})),
+            Verdict::Endless,
+        ),
+        (
+            "a required self-reference negated twice beside a title",
+            json!({"type": "object", "required": ["x"],
+                   "properties": {"x": {"not": {"title": "t", "not": {"$ref": "#"}}},
+                                  "y": {"$ref": "#/aux"}},
+                   "aux": {"unevaluatedItems": false}}),
             Verdict::Endless,
         ),
         (

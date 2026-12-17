@@ -420,6 +420,16 @@ impl Dialect {
         })
     }
 
+    fn asks_nothing(self, schema: &Value) -> bool {
+        match schema {
+            Value::Bool(holds) => *holds,
+            Value::Object(keywords) => {
+                !keywords.contains_key("type") && self.asserted(keywords).next().is_none()
+            }
+            _ => false,
+        }
+    }
+
     /// Ignored siblings cannot introduce resources or constrain a value.
     fn local_keywords(self, schema: &Keywords) -> Option<&Keywords> {
         let ignore =
@@ -554,11 +564,18 @@ fn reference_or_annotation(key: &str) -> bool {
     reference(key) || annotation(key)
 }
 
+/// The schema a `not` of a `not` negates, beside which the inner negation
+/// asserts nothing. A negation with its own `$id` would move the base of
+/// what it negates.
 fn negated_twice(negation: &Value) -> Option<&Value> {
-    negation
+    let negation = negation
         .as_object()
-        .filter(|map| map.len() == 1)?
-        .get("not")
+        .filter(|map| !map.contains_key("$id"))?;
+    let mut asserted = negation.iter().filter(|(key, _)| !annotation(key));
+    match (asserted.next(), asserted.next()) {
+        (Some((key, negated)), None) if key == "not" => Some(negated),
+        _ => None,
+    }
 }
 
 /// The schema a part's `not` of a `not` holds, and whether it applies no
@@ -633,17 +650,10 @@ fn sole_conjunct(schema: &Keywords, annotations_read: bool) -> Option<&Value> {
                 _ => None,
             }
         }
-        // A negation with its own `$id` would move the base of what it negates.
-        (Some((key, outer @ Value::Object(negation))), None)
-            if key == "not" && !negation.contains_key("$id") =>
-        {
-            let mut asserted = negation.iter().filter(|(key, _)| !annotation(key));
-            match (asserted.next(), asserted.next()) {
-                (Some((key, negated)), None) if key == "not" && !annotations_read => Some(negated),
-                (Some((key, _)), None) if key == "not" => twice_negated(outer),
-                _ => None,
-            }
+        (Some((key, negation)), None) if key == "not" && annotations_read => {
+            twice_negated(negation)
         }
+        (Some((key, negation)), None) if key == "not" => negated_twice(negation),
         _ => None,
     }
 }
@@ -971,9 +981,34 @@ fn limits_names(part: &Keywords, dialect: Dialect) -> bool {
     })
 }
 
-fn additional(part: &Keywords) -> Option<&Value> {
+/// Whether every value meets a condition, or none does.
+fn decided_condition(condition: &Value) -> Option<bool> {
+    match condition {
+        Value::Bool(holds) => Some(*holds),
+        Value::Object(keywords) if keywords.is_empty() => Some(true),
+        _ => None,
+    }
+}
+
+/// The schema a part holds of the names its own `properties` and patterns
+/// leave. Where no subschema of the part applies in place to evaluate more
+/// names, `unevaluatedProperties` is that schema as `additionalProperties` is.
+fn additional(part: &Keywords, dialect: Dialect) -> Option<&Value> {
+    let unevaluated = || {
+        let in_place = part.keys().any(|key| applies_in_place(key));
+        let read = !dialect.ignores_ref_siblings() && !in_place;
+        part.get("unevaluatedProperties").filter(|_| read)
+    };
     part.get("additionalProperties")
+        .or_else(unevaluated)
         .filter(|v| !matches!(v, Value::Bool(true)))
+}
+
+/// A negation is left out: it passes on no annotation.
+fn applies_in_place(key: &str) -> bool {
+    reference(key)
+        || matches!(key, "allOf" | "anyOf" | "oneOf" | "dependentSchemas")
+        || matches!(key, "if" | "then" | "else")
 }
 
 /// The last slot covers the interchangeable tail.
@@ -1294,15 +1329,22 @@ impl<'a> SchemaGraph<'a> {
             let (targets, local) = self.reference_and_keywords(schema)?;
             pending.extend(targets.into_iter().flatten());
             let Some(part) = local else { continue };
-            // The walk reads no `if`, so its `then` or `else` may rule out what the value declares.
-            if self.dialect.defines("if") && part.contains_key("if") {
+            // A condition every value meets, or none does, applies one branch
+            // as a conjunct. The walk reads no other `if`, so its `then` or
+            // `else` may rule out what the value declares.
+            if let Some(condition) = part.get("if").filter(|_| self.dialect.defines("if")) {
                 let dialect = self.dialect;
                 let narrows = |word| {
                     part.get(word)
                         .is_some_and(|b| !only_raises_a_length(b, dialect))
                 };
-                if narrows("then") || narrows("else") {
-                    self.nodes[index].unsettled_miss = true;
+                match decided_condition(condition) {
+                    Some(true) => pending.extend(part.get("then")),
+                    Some(false) => pending.extend(part.get("else")),
+                    None if narrows("then") || narrows("else") => {
+                        self.nodes[index].unsettled_miss = true;
+                    }
+                    None => {}
                 }
             }
             parts.push(part);
@@ -2379,7 +2421,7 @@ impl<'a> SchemaGraph<'a> {
                 object.fields.entry(field).or_default().push(schema);
             }
             if patterns(part).is_some()
-                || additional(part).is_some()
+                || additional(part, self.dialect).is_some()
                 || limits_names(part, self.dialect)
             {
                 object.rules.push(part);
@@ -2511,10 +2553,12 @@ impl<'a> SchemaGraph<'a> {
             let mut unsettled_value = false;
             let mut unread = Vec::new();
             if !self.read_rules(&name, &mut schemas, rules, &mut unread)? {
-                // Narrowed beside what else the name holds, its value may hold nothing.
-                let alone = schemas.is_empty() && excluded.is_empty();
-                match self.unread_rule(id, rules, &unread)? {
-                    UnreadRule::MayNarrowValue if alone => unsettled_value = true,
+                let effect = self.unread_rule(id, rules, &unread)?;
+                let possible = matches!(effect, UnreadRule::MayNarrowValue)
+                    && excluded.is_empty()
+                    && self.stays_possible(&schemas, &unread)?;
+                match effect {
+                    UnreadRule::MayNarrowValue if possible => unsettled_value = true,
                     UnreadRule::MayNarrowValue | UnreadRule::MayForbidName => {
                         self.nodes[owner].unsettled_miss = true;
                     }
@@ -2533,7 +2577,10 @@ impl<'a> SchemaGraph<'a> {
         if read_default || rules.is_empty() {
             extra = 0;
         } else if !has_patterns && extra > fields.len() as u64 {
-            let defaults: Vec<_> = rules.iter().filter_map(|rule| additional(rule)).collect();
+            let defaults: Vec<_> = rules
+                .iter()
+                .filter_map(|rule| additional(rule, self.dialect))
+                .collect();
             let child = self.id(&defaults, ANY, &[])?;
             self.nodes[owner].needs.push(child);
             extra = 0;
@@ -2592,7 +2639,7 @@ impl<'a> SchemaGraph<'a> {
     /// and groups only narrow this count of each name alone.
     fn name_count(&mut self, owner: usize, object: &mut ObjectFields<'a>) -> WalkResult {
         let closed: Vec<_> = (object.rules.iter().copied())
-            .filter(|rule| matches!(additional(rule), Some(Value::Bool(false))))
+            .filter(|rule| matches!(additional(rule, self.dialect), Some(Value::Bool(false))))
             .collect();
         // A literal `propertyNames` admits only the names every list holds.
         let mut lists = Vec::new();
@@ -2644,7 +2691,9 @@ impl<'a> SchemaGraph<'a> {
             }
         } else {
             let rules = object.rules.iter();
-            let defaults: Vec<_> = rules.filter_map(|rule| additional(rule)).collect();
+            let defaults: Vec<_> = rules
+                .filter_map(|rule| additional(rule, self.dialect))
+                .collect();
             if !defaults.iter().any(|s| matches!(s, Value::Bool(false))) {
                 choices.push((self.id(&defaults, ANY, &[])?, object.minimum));
             }
@@ -3013,6 +3062,25 @@ impl<'a> SchemaGraph<'a> {
         Ok(found)
     }
 
+    /// Whether a value stays possible beside the unread rules that may narrow
+    /// it: its schemas ask nothing, or allow a kind every rule lets through.
+    fn stays_possible(&mut self, schemas: &[&'a Value], unread: &[&'a Value]) -> WalkResult<bool> {
+        if schemas
+            .iter()
+            .all(|schema| self.dialect.asks_nothing(schema))
+        {
+            return Ok(true);
+        }
+        let mut kinds = ANY;
+        for &schema in schemas {
+            kinds &= self.named_bounds(schema)?.kinds.possible;
+        }
+        for &schema in unread {
+            kinds &= self.named_bounds(schema)?.kinds.guaranteed;
+        }
+        Ok(kinds != 0)
+    }
+
     /// Only declarations and patterns in this part exempt a name from its fallback.
     fn apply_rules(
         &mut self,
@@ -3060,10 +3128,10 @@ impl<'a> SchemaGraph<'a> {
                 covered = true;
             }
             if unread.len() > unread_before && !surely_covered {
-                unread.extend(additional(rule));
+                unread.extend(additional(rule, self.dialect));
             }
             if !covered {
-                schemas.extend(additional(rule));
+                schemas.extend(additional(rule, self.dialect));
             }
         }
         Ok(certain)
