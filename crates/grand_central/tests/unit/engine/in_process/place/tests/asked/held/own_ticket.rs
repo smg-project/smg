@@ -1,17 +1,11 @@
-//! The host's own ticket: which first ask waits on it, its cap, its word, its
-//! asks again, the answer in its place, the tickets let go it stays out of,
-//! and a limit's refusal under a number of the mint.
+//! On an unanswered first ask that the host's spec holds for retry, the host waits for controller
+//! placement regardless of the admission's load limits. The host ticket stays local and receives
+//! no turn from the controller.
 
 use super::*;
 use crate::document::spec::TenantSpec;
 
-/// A request of a band the host's own document holds is not placed by the
-/// host where its first ask gets no answer: only its controller places
-/// it. It waits on a ticket of the host's own, whatever the admission's
-/// load limits read. No controller tells that ticket's turn. Behind a refusal
-/// that names no time it would ask again a second on, which is the
-/// admission's longest wait here: it ends there, with the admission's
-/// retry hint, and no word of it crosses the wire.
+/// Without a retry time, the one-second retry coincides with the admission's maximum wait here.
 #[tokio::test(start_paused = true)]
 async fn a_first_ask_with_no_answer_waits_on_the_hosts_own_ticket() {
     let mut peer = Peer::speaking(8, 3);
@@ -30,12 +24,6 @@ async fn a_first_ask_with_no_answer_waits_on_the_hosts_own_ticket() {
     assert_eq!(host.engine.turn(ticket).await, Turn::Now, "on file no more");
 }
 
-/// The admission's cap bounds the host's own tickets, and the host's
-/// close ends them. A request over the cap is shed under the admission's
-/// name, until a ticket given up frees its place. One behind the close
-/// is shed under the close's name. The close's line counts the tickets
-/// it ended, and the controller is told of none. Each of the two sheds is
-/// the host's own answer: its page counts each once, by reason and name.
 #[tokio::test(start_paused = true)]
 async fn the_hosts_own_tickets_keep_the_admissions_cap_and_end_at_its_close() {
     // A window for each ask of the case: an ask with no credit sends none.
@@ -56,7 +44,6 @@ async fn the_hosts_own_tickets_keep_the_admissions_cap_and_end_at_its_close() {
     let full = shed(ShedReason::FlowLimit, ADMISSION);
     let refused = unanswered(&host, &mut peer, &request).await;
     assert_eq!(refused.err(), Some(full));
-    // A ticket given up frees its place under the cap.
     host.engine.give_up(waits[7], ReleaseReason::ClientGone);
     waits[7] = own_ticket(&host, &mut peer, &request).await;
 
@@ -70,7 +57,6 @@ async fn the_hosts_own_tickets_keep_the_admissions_cap_and_end_at_its_close() {
     let declined = shed(ShedReason::PolicyDeclined, ADMISSION_CLOSED);
     let refused = unanswered(&host, &mut peer, &request).await;
     assert_eq!(refused.err(), Some(declined));
-    // The host answered both sheds itself, and counts each once.
     let sheds = [
         r#"smg_policy_sheds_total{reason="flow-limit",name="admission"} 1"#,
         r#"smg_policy_sheds_total{reason="policy-declined",name="admission-closed"} 1"#,
@@ -78,9 +64,7 @@ async fn the_hosts_own_tickets_keep_the_admissions_cap_and_end_at_its_close() {
     assert_eq!(shed_rows(host.engine), sheds);
 }
 
-/// The host decides by itself a request its own document does not hold:
-/// one of a band outside the admission's, one asked again behind a send
-/// that failed, and one its host states as asked again at one attempt.
+/// A failed-send retry and `asked_again` on the first attempt both bypass the host ticket.
 #[tokio::test(start_paused = true)]
 async fn a_request_the_hosts_document_does_not_hold_is_decided_by_the_host() {
     let mut peer = Peer::speaking(8, 3);
@@ -105,23 +89,18 @@ async fn a_request_the_hosts_document_does_not_hold_is_decided_by_the_host() {
     }
 }
 
-/// Under a document that states a tenant's highest band (`tenants`) the
-/// host's own ticket reads the band cut to it. A request that states a
-/// band above the admission's is held as one of the band it is cut to: it
-/// waits on the host's own ticket, and the host counts it once. Its frame
-/// states the band as the host stated it: the controller cuts it by its
-/// own document.
+/// Send the original priority so the controller can apply its own tenant limit.
 #[tokio::test(start_paused = true)]
 async fn the_hosts_own_ticket_reads_a_band_cut_to_its_tenants_highest() {
     let mut document = admitting("enforce");
     let highest = TenantSpec {
         max_priority: Some(TOP),
+        ..TenantSpec::default()
     };
     document.tenants.insert("*".to_owned(), highest);
     document.generation = 1;
     let catalog = StageRegistry::builtin()
         .stating_tenants()
-        .stating_priorities()
         .holding_requests();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     let engine = InProcess::new(applied.expect("the document validates"));
@@ -135,7 +114,7 @@ async fn the_hosts_own_ticket_reads_a_band_cut_to_its_tenants_highest() {
     let busy = Answer::Busy(proto::Busy::default());
     let (sent, asked) = host.asked_beside(&mut peer, &above, busy, None).await;
     let stated = sent.facts.expect("the request's facts").priority;
-    assert_eq!(stated, TOP + 1, "the band as the host stated it");
+    assert_eq!(stated, TOP + 1, "the band that the request asks");
     let answered = asked.place(&above).map(|_| ());
     let Err(Unplaced::Held(ticket)) = answered else {
         panic!("the host's own document holds the cut band: {answered:?}");
@@ -147,8 +126,6 @@ async fn the_hosts_own_ticket_reads_a_band_cut_to_its_tenants_highest() {
     assert!(page.contains(counted), "counted once, by the host: {page}");
 }
 
-/// An admission under `count-only` holds no request. The host decides by
-/// itself a first ask of its band that got no answer.
 #[tokio::test(start_paused = true)]
 async fn a_first_ask_under_a_count_only_admission_is_decided_by_the_host() {
     let mut peer = Peer::speaking(8, 3);
@@ -160,9 +137,7 @@ async fn a_first_ask_under_a_count_only_admission_is_decided_by_the_host() {
     assert!(host.decided_itself(&placement));
 }
 
-/// A model whose bindings do not all name the admission is the host's to
-/// decide. A second binding of the model, for the bands above the
-/// admission's, names none.
+/// A host ticket requires all the model's bindings to name the admission.
 #[tokio::test(start_paused = true)]
 async fn a_first_ask_of_a_model_whose_bindings_differ_is_decided_by_the_host() {
     let mut document = admitting("enforce");
@@ -182,40 +157,30 @@ async fn a_first_ask_of_a_model_whose_bindings_differ_is_decided_by_the_host() {
     assert!(host.decided_itself(&placement));
 }
 
-/// The word the call reads ahead of the host's own ticket: set where
-/// the host holds requests and an admission of its document holds under
-/// `enforce`, and under no other document. It turns where a document is
-/// put in force.
+/// `holds_own` requires a host that can hold requests and an enforcing admission that holds them.
 #[test]
 fn the_word_on_the_hosts_own_ticket_follows_the_document_in_force() {
     let engine = holding(true);
     assert!(engine.holds_own(), "an admission under enforce");
     assert!(!holding(false).holds_own(), "no admission");
     assert!(!holds(admitting("count-only")).holds_own(), "count-only");
-    // A host that holds no request takes no admission under `enforce`:
-    // the validator refuses one. Its document reads the word unset.
+    // Validation rejects an enforcing admission if the host cannot hold requests.
     let mut stock = admitting("count-only");
     stock.generation = 1;
-    let catalog = StageRegistry::builtin().stating_priorities();
+    let catalog = StageRegistry::builtin();
     let stock = AppliedSpec::validate_in(&stock, &catalog, &[]);
     let stock = InProcess::new(stock.expect("the document validates"));
     assert!(!stock.holds_own(), "a host that holds no request");
     let mut next = admitting("count-only");
     next.generation = 2;
-    let catalog = StageRegistry::builtin()
-        .stating_priorities()
-        .holding_requests();
+    let catalog = StageRegistry::builtin().holding_requests();
     let next = AppliedSpec::validate_in(&next, &catalog, &[]);
     let applied = engine.apply(next.expect("the document validates"));
     applied.expect("a number above the standing one");
     assert!(!engine.holds_own(), "behind a document under count-only");
 }
 
-/// A controller's answer to an ask that states the host's own ticket
-/// takes that ticket's place. Its queue waits no longer than the host's
-/// own ticket had left, and its pick is placed. The host's own ticket is
-/// on file no more in both. A host that gives its own ticket up says no
-/// word to its controller.
+/// A replacement queue inherits at most the host ticket's remaining wait.
 #[tokio::test(start_paused = true)]
 async fn a_controllers_answer_takes_the_place_of_the_hosts_own_ticket() {
     let mut peer = Peer::speaking(8, 3);
@@ -260,12 +225,8 @@ async fn a_controllers_answer_takes_the_place_of_the_hosts_own_ticket() {
     assert_eq!(host.engine.turn(own).await, Turn::Now, "on file no more");
 }
 
-/// The host's own ticket asks again as a ticket its request kept. Behind
-/// a refusal that names a retry time its wait ends at that time, as a
-/// turn does. The ask that follows states no ticket, and waits for its
-/// answer as long as the ticket has left, whatever shorter wait its host
-/// states. So a pick that comes behind the host's own wait is taken and
-/// placed, and the ticket is on file no more.
+/// A refusal's retry time acts as a turn here. The next ask uses the remaining ticket time even
+/// when the host specifies a shorter nonzero wait.
 #[tokio::test(start_paused = true)]
 async fn the_hosts_own_ticket_asks_again_and_takes_a_late_answer() {
     let mut peer = Peer::speaking(8, 3);
@@ -319,25 +280,18 @@ async fn the_hosts_own_ticket_asks_again_and_takes_a_late_answer() {
     assert!(silent(&mut peer), "no word of the host's own ticket");
 }
 
-/// The four ways a ticket of the host's own ends.
 #[derive(Clone, Copy, Debug)]
 enum OwnEnd {
-    /// Its host gives it up.
     GivenUp,
     /// A ticket of its controller takes its place.
     Replaced,
     /// The upkeep drops it behind its longest wait.
     Swept,
-    /// The host's close ends it.
     Closed,
 }
 
-/// Whether the link still remembers the controller's ticket [`TICKET`]
-/// as let go, behind a ticket of the host's own that ends as `end`. The
-/// link remembers 1,024 tickets it let go, and [`TICKET`] is the oldest:
-/// one more would push it out. A turn that crosses its word would then
-/// take a place among the 1,024 turns the link keeps, and one turn more
-/// would end the session.
+/// `TICKET` is the oldest of 1,024 released tickets. If a host ticket displaced it, its late turn
+/// would occupy one of 1,024 turn slots and the last extra turn would end the session.
 async fn remembered_behind(end: OwnEnd) -> bool {
     let mut peer = Peer::speaking(8, 3);
     peer.read_hello().await;
@@ -370,11 +324,7 @@ async fn remembered_behind(end: OwnEnd) -> bool {
     host.link.stands()
 }
 
-/// A ticket of the host's own takes no place among the tickets its link
-/// remembers as let go, however it ends. No controller tells its turn,
-/// so no turn crosses its end, and the link keeps that memory for its
-/// controller's tickets: a turn that crosses the word of the oldest one
-/// is kept for nobody still.
+/// Only controller tickets need space for turns that race with release.
 #[tokio::test(start_paused = true)]
 async fn the_hosts_own_ticket_takes_no_place_among_the_tickets_let_go() {
     let ends = [
@@ -395,22 +345,17 @@ async fn the_hosts_own_ticket_takes_no_place_among_the_tickets_let_go() {
     );
 }
 
-/// A limit's refusal names its amount in the cell the host lent, where
-/// the host's own engine decides a request under a number of the mint.
-/// The engine is handed a request made for that number, which lends the
-/// host's cell as the host's own does: the host reads the amount beside
-/// the typed refusal, as it does for any request it placed itself.
+/// A request rebuilt with a minted number must borrow the host's refusal cell so the host can read
+/// the amount alongside the typed refusal.
 #[tokio::test(start_paused = true)]
 async fn a_limits_refusal_under_a_number_of_the_mint_names_its_amount_in_the_hosts_cell() {
     let mut peer = Peer::speaking(8, 3);
     peer.read_hello().await;
-    // One request a minute, enforced: the first arrival takes it.
     let mut limited = admitting("enforce");
     let limit = json!([{ "by": "admission", "requests_per_minute": 1, "mode": "enforce" }]);
     let batch = limited.admissions.get_mut("batch").expect("the admission");
     batch.rate_limits = serde_json::from_value(limit).expect("a limit");
     let host = Host::of(holds(limited), 2, &peer);
-    // One cell of the host's, lent on every request it makes.
     let kept = Cell::new(None);
     let lending = || PlaceRequest {
         refusal_amount_kept: Some(&kept),
@@ -427,12 +372,9 @@ async fn a_limits_refusal_under_a_number_of_the_mint_names_its_amount_in_the_hos
         .expect("the limit's one request");
     assert_eq!(request.refusal_amount(), None, "no limit refused it");
 
-    // The host's own ticket, then its controller's queue in that place.
     let again = stating(own_ticket(&host, &mut peer, &request).await);
     let (_, asked) = host.asked(&mut peer, &again, queued(TICKET)).await;
     let again = stating(kept_by(asked.place(&again)));
-    // Under a wait of zero nothing is asked: the host's own engine decides
-    // the request under a number of the mint, and its limit has no room.
     let unasked = host
         .engine
         .place_asked(&host.link, &host.objects, &again, Duration::ZERO);

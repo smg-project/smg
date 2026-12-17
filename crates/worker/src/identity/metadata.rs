@@ -6,13 +6,16 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use crate::{
     health::overload::OverloadThresholds,
-    identity::error::{WorkerError, WorkerResult},
+    identity::{
+        endpoint::Scheme,
+        error::{WorkerError, WorkerResult},
+    },
     model_card::ModelCard,
     model_type::{Endpoint, ModelType},
     pd::pairing::PdPairing,
     worker::{
-        ConstrainedDecoding, GrammarStart, HealthCheckConfig, ProviderType, TagVocabulary,
-        WorkerSpec,
+        ConnectionMode, ConstrainedDecoding, EngineDial, GrammarStart, HealthCheckConfig,
+        ProviderType, TagVocabulary, WorkerSpec, WorkerType, WorkerUpdateRequest,
     },
     UNKNOWN_MODEL_ID,
 };
@@ -37,8 +40,8 @@ pub struct WorkerMetadata {
     /// (`WorkerSpec::redacted_url`): a rank is read out of the address its
     /// spec ranks alone. In any other, an `@` and digits at the end are a
     /// userinfo before a host, which is masked, or bytes of an IPC path.
-    /// Computed once at construction (the worker builder, the Go binding's
-    /// worker); nothing on a request path parses the URL.
+    /// Computed once at construction (the worker builder); nothing on a
+    /// request path parses the URL.
     pub redacted_url: String,
     /// Resolved health check config (router defaults + per-worker overrides).
     /// This is the concrete config used at runtime; `spec.health` only stores
@@ -83,11 +86,51 @@ pub struct WorkerMetadata {
     /// of the model on every request, so nothing on a request path looks a
     /// label up.
     pub decoding: DecodingLabels,
-    /// The running window the labels name (`basic::running_window`), parsed
-    /// once at construction: a pair placement asks the decode workers of the
-    /// model for it on every request, so nothing on a request path looks a
-    /// label up.
+    /// The running window the labels name
+    /// (`running_window::running_window`), parsed once at construction: a
+    /// pair placement asks the decode workers of the model for it on every
+    /// request, so nothing on a request path looks a label up.
     pub running_window: Option<u16>,
+    /// Effective bootstrap port for PD/EPD mode: the explicitly configured
+    /// `spec.bootstrap_port`, else a non-zero `disaggregation_bootstrap_port`
+    /// label on `Prefill` / `Encode` workers. Resolved once at construction so
+    /// `spec.bootstrap_port` stays strictly the operator-configured value and
+    /// label refreshes pick up port changes automatically.
+    pub bootstrap_port: Option<u16>,
+}
+
+/// Engine/operator label carrying a worker's KV/embedding disaggregation
+/// bootstrap port (`--disaggregation-bootstrap-port`).
+pub const DISAGGREGATION_BOOTSTRAP_PORT_LABEL: &str = "disaggregation_bootstrap_port";
+
+/// Parse a `disaggregation_bootstrap_port` label value as a non-zero `u16`.
+pub fn parse_bootstrap_port_label(raw: &str) -> Option<u16> {
+    raw.trim().parse::<u16>().ok().filter(|&port| port != 0)
+}
+
+/// Resolve the effective bootstrap port for `spec`: an explicitly configured
+/// `spec.bootstrap_port` always wins; otherwise `Prefill` and `Encode` workers
+/// adopt a valid `disaggregation_bootstrap_port` label and warn on malformed
+/// engine reports.
+pub fn resolved_bootstrap_port(spec: &WorkerSpec, worker: &str) -> Option<u16> {
+    if let Some(port) = spec.bootstrap_port {
+        return Some(port);
+    }
+    if !matches!(spec.worker_type, WorkerType::Prefill | WorkerType::Encode) {
+        return None;
+    }
+    let raw = spec.labels.get(DISAGGREGATION_BOOTSTRAP_PORT_LABEL)?;
+    let port = parse_bootstrap_port_label(raw);
+    if port.is_none() {
+        tracing::warn!(
+            %worker,
+            label = DISAGGREGATION_BOOTSTRAP_PORT_LABEL,
+            value = %raw.chars().take(32).collect::<String>(),
+            bytes = raw.len(),
+            "skipped a bootstrap-port label that is not a valid port (1..=65535)"
+        );
+    }
+    port
 }
 
 /// A worker's constrained-decoding labels as the routers read them, parsed
@@ -120,6 +163,147 @@ impl DecodingLabels {
     }
 }
 
+/// Why a keyed gRPC worker that asks for TLS is refused.
+pub const KEYED_GRPC_NEEDS_TLS: &str =
+    "the gRPC worker channel does not support authenticated TLS.";
+
+/// A keyed gRPC worker must explicitly select the plaintext worker channel.
+pub const KEYED_GRPC_NEEDS_EXPLICIT_URL: &str =
+    "a keyed gRPC worker needs an explicit grpc:// URL. The worker channel sends the key in clear text.";
+
+pub(crate) const UNSENT_KEY: &str = "the worker's API key cannot travel in a gRPC header";
+
+#[derive(Clone, Default)]
+pub(crate) struct WorkerKeyCheck {
+    original: Option<Arc<str>>,
+    refusal: Option<&'static str>,
+}
+
+impl WorkerKeyCheck {
+    pub(crate) fn discovered_at(address: &str) -> Self {
+        Self {
+            original: Some(Arc::from(address)),
+            refusal: None,
+        }
+    }
+
+    pub(crate) fn validate(&mut self, spec: &mut WorkerSpec) {
+        // A withheld discovery key leaves only its refusal until a caller supplies a new key.
+        let Some(key) = spec.api_key.as_deref() else {
+            return;
+        };
+        let mode = spec.key_transport();
+        self.refusal = self.check(spec, mode, key).err();
+        if (mode == ConnectionMode::Grpc && key.is_empty())
+            || (self.original.is_some() && self.refusal.is_some())
+        {
+            spec.api_key = None;
+        }
+    }
+
+    pub(crate) fn check(
+        &self,
+        spec: &WorkerSpec,
+        mode: ConnectionMode,
+        key: &str,
+    ) -> Result<(), &'static str> {
+        if mode == ConnectionMode::Grpc && key.is_empty() {
+            return Ok(());
+        }
+        if let Some(original) = &self.original {
+            check_worker_key(original, Some(mode), true)?;
+        }
+        check_worker_key(&spec.url, Some(mode), true)?;
+        if let (ConnectionMode::Grpc, Some(base)) = (mode, &spec.dp_base_url) {
+            check_worker_key(base, Some(mode), true)?;
+        }
+        check_grpc_header(Some(mode), Some(key))
+    }
+
+    pub(crate) fn result(&self) -> Result<(), &'static str> {
+        self.refusal.map_or(Ok(()), Err)
+    }
+}
+
+impl ConnectionMode {
+    /// A gRPC worker with a local key cannot be advertised to hosts that receive no credentials.
+    pub fn requires_local_grpc_key(self, key: Option<&str>) -> bool {
+        self == Self::Grpc && key.is_some_and(|key| !key.is_empty())
+    }
+}
+
+impl EngineDial {
+    /// Check the original address before adding a scheme. A malformed key cannot authorize an anonymous probe.
+    pub fn check_grpc(&self, url: &str) -> Result<(), &'static str> {
+        if self.key_unsent() {
+            return Err(UNSENT_KEY);
+        }
+        check_worker_key(url, Some(ConnectionMode::Grpc), self.api_key().is_some())
+    }
+}
+
+fn check_grpc_header(mode: Option<ConnectionMode>, key: Option<&str>) -> Result<(), &'static str> {
+    let Some(key) = key else {
+        return Ok(());
+    };
+    if matches!(mode, None | Some(ConnectionMode::Grpc)) && EngineDial::header_rejects(key) {
+        return Err(UNSENT_KEY);
+    }
+    Ok(())
+}
+
+impl WorkerUpdateRequest {
+    /// A bare group can select gRPC ranks even when its plain registration uses HTTP.
+    pub fn check_grpc_key(&self, url: &str) -> Result<(), &'static str> {
+        let mode = ConnectionMode::from_url(url);
+        check_grpc_header(mode, self.api_key.as_deref())
+    }
+}
+
+/// Check the address and the worker's transport before sending a key.
+pub fn check_worker_key(
+    url: &str,
+    mode: Option<ConnectionMode>,
+    has_key: bool,
+) -> Result<(), &'static str> {
+    if !has_key {
+        return Ok(());
+    }
+    if url.starts_with("grpc://") {
+        return match mode {
+            None | Some(ConnectionMode::Grpc) => Ok(()),
+            _ => Err("a grpc:// URL requires gRPC to send the API key."),
+        };
+    }
+    match (Scheme::split_from(url), mode) {
+        (Some((Scheme::Grpcs, _)), _) | (Some((Scheme::Https, _)), Some(ConnectionMode::Grpc)) => {
+            Err(KEYED_GRPC_NEEDS_TLS)
+        }
+        (Some((Scheme::Grpc, _)), _) | (_, Some(ConnectionMode::Grpc)) => {
+            Err(KEYED_GRPC_NEEDS_EXPLICIT_URL)
+        }
+        _ => Ok(()),
+    }
+}
+
+impl WorkerSpec {
+    // A registration spec defaults to HTTP before connection detection.
+    pub(crate) fn key_transport(&self) -> ConnectionMode {
+        if self.url.starts_with("grpc://") {
+            ConnectionMode::Grpc
+        } else {
+            self.connection_mode
+        }
+    }
+
+    /// Check the transport and header before queuing, probing or reusing a connection.
+    pub fn check_key(&self) -> Result<(), &'static str> {
+        self.api_key.as_deref().map_or(Ok(()), |key| {
+            WorkerKeyCheck::default().check(self, self.key_transport(), key)
+        })
+    }
+}
+
 impl WorkerMetadata {
     // ── Identity / transport ────────────────────────────────────────
 
@@ -131,13 +315,36 @@ impl WorkerMetadata {
 
     /// Get the bootstrap port for PD mode.
     pub fn bootstrap_port(&self) -> Option<u16> {
-        self.spec.bootstrap_port
+        self.bootstrap_port
     }
 
-    /// The base URL without any DP rank suffix and, for an `http://` or
-    /// `https://` base, without a trailing slash: every route joins to it with
-    /// one slash, however the URL was registered. A socket address stays as
-    /// given. The worker's `url()` keeps the registered form, the registry's key.
+    /// Bootstrap port owned by the operator rather than discovered from the
+    /// engine: an explicit `spec.bootstrap_port`, else a `Prefill` / `Encode`
+    /// `disaggregation_bootstrap_port` label that differs from the value
+    /// discovery reported (so manifest export preserves operator overrides
+    /// without pinning engine-discovered ports).
+    pub fn operator_bootstrap_port(&self) -> Option<u16> {
+        if let Some(port) = self.spec.bootstrap_port {
+            return Some(port);
+        }
+        if !matches!(
+            self.spec.worker_type,
+            WorkerType::Prefill | WorkerType::Encode
+        ) {
+            return None;
+        }
+        let raw = self.spec.labels.get(DISAGGREGATION_BOOTSTRAP_PORT_LABEL)?;
+        if self
+            .discovered_labels
+            .get(DISAGGREGATION_BOOTSTRAP_PORT_LABEL)
+            == Some(raw)
+        {
+            return None;
+        }
+        parse_bootstrap_port_label(raw)
+    }
+
+    /// The rank-free base used for requests. The worker's `url()` keeps the registry key.
     pub fn base_url(&self) -> &str {
         join_base(
             self.spec
@@ -282,16 +489,41 @@ impl WorkerMetadata {
     }
 }
 
-/// The form of a URL a route is joined to: an `http://` or `https://` base
-/// without its trailing slash, so both joins in use, `{base}/{route}` and
-/// `{base}{route}`, read one slash whether the URL was registered as
-/// `http://h:8000` or `http://h:8000/`. Any other address (`ipc://`, `tcp://`,
-/// `grpc://`) is not a base routes join to and stays as given: the ZMQ
-/// adapter hashes the exact path for its handshake port and socket files.
+/// Trim trailing slashes only from an HTTP path. A slash in a query can be
+/// part of a token, and the ZMQ adapter hashes the exact socket path.
 pub fn join_base(url: &str) -> &str {
-    if url.starts_with("http://") || url.starts_with("https://") {
+    if url.ends_with('/')
+        && (url.starts_with("http://") || url.starts_with("https://"))
+        && !url.contains(['?', '#'])
+    {
         url.trim_end_matches('/')
     } else {
         url
     }
+}
+
+/// Join a worker route to the path. Keep the worker's query before any
+/// route parameters and leave the fragment off the wire.
+pub fn http_route_url(base: &str, route: &str) -> String {
+    let route = route.strip_prefix('/').unwrap_or(route);
+    let route = route.split_once('#').map_or(route, |(path, _)| path);
+    let mut url = String::with_capacity(base.len() + 1 + route.len());
+    let (prefix, suffix) = base.split_at(base.find(['?', '#']).unwrap_or(base.len()));
+    url.push_str(prefix.trim_end_matches('/'));
+    url.push('/');
+    if !suffix.starts_with('?') {
+        url.push_str(route);
+        return url;
+    }
+    let query = suffix.split_once('#').map_or(suffix, |(query, _)| query);
+    let (path, params) = route.split_once('?').unwrap_or((route, ""));
+    url.push_str(path);
+    url.push_str(query);
+    if !params.is_empty() {
+        if query != "?" {
+            url.push('&');
+        }
+        url.push_str(params);
+    }
+    url
 }

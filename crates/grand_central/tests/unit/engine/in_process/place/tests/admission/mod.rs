@@ -1,7 +1,11 @@
-//! The cases of the worker a call may be sent to: one that is ready and
-//! that the route's own rule admits. They hold where a retry is placed,
-//! how a call decides again past the targets it could not send to, three
-//! decisions at most, and which workers its later decisions are held to.
+//! A send requires a ready worker. Any route rule must also admit that worker.
+//! A call gets at most three decisions. Try a whole decision's targets best first.
+//! If none can take the request, give up any lease by name before deciding again.
+//! With `not-tried`, skip missed and tried workers while alternatives remain.
+//! Without a route rule, later decisions have no admission hold.
+//! Classic selection applies the rule before the policy and has no pick to undo.
+//! After finding nobody available it tries once more if an accepted worker comes free.
+//! Even if all workers are vetoed, fallback still needs a ready worker whose breaker allows it.
 
 use super::*;
 use crate::{
@@ -16,9 +20,7 @@ mod later_decisions;
 mod ruled_turns;
 mod takes_no_worker;
 
-/// A worker can be sent to while it is ready and its circuit breaker lets
-/// requests through: either one alone holds a send back. The overload veto
-/// does not: the decision that picked the worker read it.
+/// The decision checks overload. Send readiness checks status and the circuit breaker.
 #[test]
 fn a_worker_is_ready_by_its_status_and_its_breaker() {
     let list = pool(2);
@@ -45,9 +47,7 @@ fn a_worker_is_ready_by_its_status_and_its_breaker() {
     );
 }
 
-/// A picker that places the worker at place 0 of its list by itself, takes
-/// no word of a lease, and marks that worker not ready behind the read that
-/// found it eligible.
+/// This picker hears no lease events. It marks worker 0 unready just after the eligibility check.
 #[derive(Debug)]
 struct Turns(Arc<dyn Worker>);
 
@@ -87,12 +87,8 @@ impl Picker for Turns {
     }
 }
 
-/// Under a document whose session table alone takes a word on a lease, a
-/// plain request's place is the whole answer on the pick's one read of its
-/// worker, as under a document that takes no word: where its picker turned
-/// its worker behind the pick, the request is placed on that worker all
-/// the same, and no lease takes an id. So it is where the call asks the
-/// request's key first, and where a decision is asked at once.
+/// When only the session table hears leases, a plain request needs one worker read,
+/// whether the call asks for the key first or goes straight to a decision.
 #[test]
 fn a_place_under_a_table_that_alone_takes_a_word_stands_where_its_worker_turned() {
     for ahead in [true, false] {
@@ -128,10 +124,7 @@ fn a_place_under_a_table_that_alone_takes_a_word_stands_where_its_worker_turned(
     }
 }
 
-/// Under a document that keeps a sample and takes no word on a lease, a
-/// plain request's place is the whole answer: where its picker turned its
-/// worker behind the pick, the request is placed on that worker all the
-/// same, and no lease takes an id.
+/// Sampling alone requires neither a second worker read nor a lease ID for a plain request.
 #[test]
 fn a_place_under_a_document_that_takes_no_word_stands_where_its_worker_turned() {
     let list = pool(2);
@@ -160,14 +153,8 @@ fn a_place_under_a_document_that_takes_no_word_stands_where_its_worker_turned() 
     assert_eq!(ids, LeaseId::OWN, "no id taken");
 }
 
-/// A retry states the worker it tried: it is decided whole and placed on
-/// another worker of its list.
-///
-/// The engine leaves out the one worker a retry names, by its id. The
-/// classic router leaves out every rank at that worker's base address,
-/// which the ranks of a data-parallel worker share
-/// (`model_gateway/src/routers/common/placement.rs:1174-1179`, used at
-/// `:568`). Over workers of one rank each, as here, the two agree.
+/// With one rank per worker, excluding the tried ID agrees with classic selection,
+/// which checks all ranks by base address. Round robin decides this retry whole.
 #[test]
 fn a_retry_is_placed_past_the_worker_it_tried() {
     let engine = hosted(preset("round_robin"));
@@ -186,20 +173,8 @@ fn a_retry_is_placed_past_the_worker_it_tried() {
     }
 }
 
-/// A retry whose tried worker has left its list names no worker of it and
-/// states its number alone. It takes no turn of the list: the first
-/// attempts between such retries take the list's workers one after the
-/// other, and the retries go round every worker of the list, at every
-/// size.
-///
-/// The classic router gives a request that tried a worker an untried list
-/// of its own, whether or not that worker is still listed
-/// (`model_gateway/src/routers/common/placement.rs:1256-1269`), and its
-/// policy takes a list's turn for a list named whole alone (`:1277`,
-/// `model_gateway/src/policies/round_robin.rs:145`). The gateway states the
-/// number as the count of the workers a request tried and names the ones
-/// still listed (`model_gateway/src/routers/common/place_request.rs:33-44`,
-/// `:94`).
+/// The gateway counts tried engines even if they left, but names only listed workers.
+/// Classic gives this retry a separate list so it cannot advance the original rotation.
 #[test]
 fn a_retry_whose_tried_worker_left_the_list_takes_no_turn_of_it() {
     for workers in [4, DRAW_FROM, 64] {
@@ -216,9 +191,7 @@ fn a_retry_whose_tried_worker_left_the_list_takes_no_turn_of_it() {
             let taken = |worker: &Arc<dyn Worker>| Arc::ptr_eq(worker, &placement.worker);
             list.iter().position(taken).expect("a worker of the list")
         };
-        // As many first attempts as turn the list once for each worker but
-        // one, and a retry behind each: the retries go a whole number of
-        // times round the list.
+        // Use complete retry rounds so each worker must get the same share.
         let requests = workers * (workers - 1);
         let (mut firsts, mut retries) = (Vec::new(), vec![0_usize; workers]);
         for _ in 0..requests {
@@ -234,17 +207,7 @@ fn a_retry_whose_tried_worker_left_the_list_takes_no_turn_of_it() {
     }
 }
 
-/// A whole decision's targets are asked best first, and the first that can
-/// be sent to is taken: ready, and let through by its circuit breaker. The
-/// lease issued on the pick's first target says its dispatch on the target
-/// taken, under that target's index.
-///
-/// The classic router sends to no other worker either. Its selection keeps
-/// a worker that is available
-/// (`model_gateway/src/routers/common/placement.rs:536-539`, over
-/// `crates/worker/src/identity/basic.rs:438-443`), and where every worker
-/// of a pool is vetoed it still takes one that is ready with its circuit
-/// closed (`model_gateway/src/routers/common/overload.rs:59-61`, `:145`).
+/// Issue the lease on the first target and record dispatch at the index actually taken.
 #[test]
 fn the_first_target_that_can_be_sent_to_is_taken() {
     let (engine, heard) = in_order(false);
@@ -271,16 +234,8 @@ fn the_first_target_that_can_be_sent_to_is_taken() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// Where none of a decision's targets can be sent to, the lease its pick
-/// was issued is given up by name at once, and the call decides again.
-/// Over a list that holds no other worker the next decision names the same
-/// workers, and after three decisions, each given up by name, the request
-/// has no worker. Under a document none of whose stages takes a word, no
-/// lease was issued and nothing is said.
-///
-/// The classic router answers no worker there too: its selection misses
-/// where no candidate is available
-/// (`model_gateway/src/routers/common/placement.rs:471-472`).
+/// With no alternative the next decision can repeat the targets. If no stage hears
+/// leases, there is no lease to issue or give up.
 #[test]
 fn a_decision_no_target_of_which_can_be_sent_to_is_given_up_by_name() {
     let (engine, heard) = in_order(false);
@@ -308,17 +263,6 @@ fn a_decision_no_target_of_which_can_be_sent_to_is_given_up_by_name() {
     assert_eq!((quiet.faults(), quiet.unheard()), (0, 0));
 }
 
-/// Where no target of a decision can be sent to, the call decides again and
-/// leaves those targets out: the second decision names the workers behind
-/// the first one's, the third the workers behind the second's, and the
-/// first target that can be sent to is taken. A decision that takes no
-/// target is given up by name before the next is made. A worker the
-/// request's failed attempt was sent to is left out beside them.
-///
-/// The classic router has no pick to take back: it narrows a request's
-/// workers to the available ones ahead of its policy
-/// (`model_gateway/src/routers/common/placement.rs:536-539`, `:549-553`),
-/// and runs its selection once more where a worker came free (`:457-482`).
 #[test]
 fn a_call_decides_again_past_the_targets_it_could_not_send_to() {
     let (engine, heard) = in_order(false);
@@ -339,7 +283,6 @@ fn a_call_decides_again_past_the_targets_it_could_not_send_to() {
     drop(placement);
     heard.lock().clear();
 
-    // A retry that tried the ninth worker is placed on the tenth.
     let tried = [id(8)];
     let retry = PlaceRequest {
         attempt: 1,
@@ -356,15 +299,6 @@ fn a_call_decides_again_past_the_targets_it_could_not_send_to() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// A call makes three decisions at most, and those of a request that
-/// states no rule are held to no worker. Over a list none of whose first
-/// twelve workers can be sent to, the three decisions name them four by
-/// four, each is given up by name, and the request has no worker. No fourth
-/// decision names the workers behind them.
-///
-/// The classic router bounds its selection too: one pass, and one more
-/// where a worker came free
-/// (`model_gateway/src/routers/common/placement.rs:457-482`).
 #[test]
 fn a_call_makes_three_decisions_at_most() {
     let (engine, heard) = in_order(false);
@@ -383,18 +317,8 @@ fn a_call_makes_three_decisions_at_most() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// Under a picker that keeps no order, the route's own rule is asked of
-/// the worker picked: a request whose first pick it admits pays one call
-/// of it, on the worker the request is placed on, and the list is not
-/// asked. A picker that takes turns asks the list first
-/// ([`a_rule_that_takes_every_worker_takes_the_lists_turn`]): the picker
-/// of the request's own profile, and not one of a profile that stands
-/// beside it in the document.
-///
-/// The classic router asks a request's rule of the candidates ahead of its
-/// policy (`accepted_by` in
-/// `model_gateway/src/routers/common/placement.rs`). Both send to no
-/// worker the rule refuses.
+/// The request's own profile determines whether to check the list before picking.
+/// Here an accepted first pick costs one rule call even beside a turn-taking profile.
 #[test]
 fn the_routes_rule_is_asked_of_the_pick_alone_while_it_admits_it() {
     let engines = [
@@ -422,24 +346,10 @@ fn the_routes_rule_is_asked_of_the_pick_alone_while_it_admits_it() {
     }
 }
 
-/// No request is placed on a worker the route's rule refuses. Behind the
-/// first pick it refuses, the rule is asked of every worker of the list
-/// once, in the list's order, and the call's next decision is held to the
-/// workers it takes. That holds for a whole decision's targets, whose walk
-/// asks the rule of a worker that is ready and of no other: the worker the
-/// request is placed on is asked once more, as the pick it is. A place's
-/// worker under `passthrough` is passed over with no second decision: the
-/// rule is asked on of the list in its order, of each worker once, as far
-/// as the first one it takes that is eligible.
-///
-/// The classic router sends to no worker its request's rule refuses either:
-/// it narrows the candidates by the rule ahead of its policy
-/// (`model_gateway/src/routers/common/placement.rs:504-509`).
 #[test]
 fn a_worker_the_routes_rule_refuses_is_passed_over() {
-    // A place: the list's first worker is the pick of every plain request,
-    // and the rule takes the sixth alone. The rule is asked of the place
-    // and then of each worker behind it, once, as far as the sixth.
+    // After a refusal, passthrough continues in order to the first eligible worker
+    // the rule accepts, without a second decision.
     let engine = hosted(preset("passthrough"));
     let list = pool(6);
     let members = PublishedList::new(Arc::clone(&list));
@@ -459,8 +369,7 @@ fn a_worker_the_routes_rule_refuses_is_passed_over() {
     let calls: Vec<_> = (0..6).map(id).collect();
     assert_eq!(*asked.borrow(), calls);
 
-    // A whole decision: the first worker is not ready, and the rule takes
-    // the sixth alone.
+    // Only ready targets face the rule here. If none pass, check the list, then recheck the pick.
     let (engine, heard) = in_order(false);
     let list = pool(8);
     list[0].set_status(WorkerStatus::NotReady);
@@ -487,26 +396,14 @@ fn a_worker_the_routes_rule_refuses_is_passed_over() {
     assert_eq!(heard.lock().as_slice(), said);
 }
 
-/// A plain single request under `bucket` is one pick, which names one
-/// target and no alternate. No request is lost by that. A request whose
-/// route's rule refuses the target is decided again inside its call, held
-/// to the workers the rule takes, as a whole decision none of whose
-/// targets can be sent to is. And a retry names the worker it tried, so
-/// it is decided whole, where `not-tried` leaves that worker out while
-/// another is left.
-///
-/// The classic router's retry does the same: the engines its request
-/// tried step aside while another candidate is available
-/// (`model_gateway/src/routers/common/placement.rs:1918-1938` at main
-/// `79ddc1b0e`).
+/// A plain bucket pick has no alternate. After refusal, decide again if the rule
+/// admits any workers. A retry naming a tried worker gets a whole decision.
 #[test]
 fn a_bucket_single_whose_one_target_cannot_be_sent_to_goes_to_another_worker() {
     let engine = hosted(preset("bucket"));
     let list = pool(6);
     let members = PublishedList::new(Arc::clone(&list));
     let id = |at: usize| worker_id(list[at].as_ref());
-    // The rule takes the sixth worker alone: wherever the pick's draw
-    // lands, the request goes to the sixth.
     let sixth = id(5);
     let admits = |worker: &dyn Worker| worker_id(worker) == sixth;
     let ruled = PlaceRequest {
@@ -517,7 +414,6 @@ fn a_bucket_single_whose_one_target_cannot_be_sent_to_goes_to_another_worker() {
         let placement = engine.place(&ruled).expect("a placement");
         assert!(Arc::ptr_eq(&placement.worker, &list[5]));
     }
-    // A retry that tried the third worker: no draw lands on it again.
     let tried = [id(2)];
     let retry = PlaceRequest {
         attempt: 1,
@@ -531,8 +427,6 @@ fn a_bucket_single_whose_one_target_cannot_be_sent_to_goes_to_another_worker() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// The place in `list` of the worker one request of `engine` is placed on,
-/// under `admits`, its route's rule, where it states one.
 fn placed_by(
     engine: &'static InProcess,
     list: &[Arc<dyn Worker>],
@@ -549,8 +443,6 @@ fn placed_by(
         .expect("a worker of the list")
 }
 
-/// [`placed_by`] for a request with no rule, or for one whose route's rule
-/// refuses the worker at `refused` and no other.
 fn placed_under(
     engine: &'static InProcess,
     list: &[Arc<dyn Worker>],
@@ -563,11 +455,9 @@ fn placed_under(
     placed_by(engine, list, members, rule)
 }
 
-/// A maker of fresh engines, each hosted for as long as the cases run.
 type Fresh = fn() -> &'static InProcess;
 
-/// The preset `name` with one more profile beside its own, which no
-/// binding names: the preset `other`'s.
+/// The second profile has no binding, so only the first can govern a request.
 fn beside(name: &str, other: &str) -> &'static InProcess {
     let mut document = PolicySpec::preset(name).expect("a built-in preset");
     document.generation = 1;
@@ -578,13 +468,8 @@ fn beside(name: &str, other: &str) -> &'static InProcess {
     hosted(engine_of(&document))
 }
 
-/// Round robin's roads, each by a name and a maker of fresh engines: the
-/// preset as it ships, whose plain request is a place, the preset with
-/// `least-load` behind its picker, which a whole decision decides, the
-/// preset beside a profile whose picker keeps no order, and the preset
-/// with the scorer that only scores behind its picker. The rotation reads
-/// no score, so that scorer is left unasked and the plain request is a
-/// place again.
+/// Round robin ignores scores. A score-only stage like this least-cost scorer can
+/// therefore be skipped, while least-load requires a whole decision.
 fn turning() -> [(&'static str, Fresh); 4] {
     fn scoring() -> InProcess {
         let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
@@ -634,16 +519,7 @@ fn turning() -> [(&'static str, Fresh); 4] {
     ]
 }
 
-/// A rule that takes every worker narrows nothing: its request takes the
-/// list's own turn, as one with no rule does. Six such requests over three
-/// workers go where six requests with no rule go on a fresh engine of the
-/// same shape, in the list's order, twice round, and the list's counter
-/// moves once a request. Each pays four calls of its rule: the list's
-/// three workers in the list's order, then the pick.
-///
-/// The gateway's classic selection answers so: a rule that refuses nobody
-/// leaves its candidates as they were drawn, and the list keeps its name
-/// (`select_pass` in `model_gateway/src/routers/common/placement.rs`).
+/// As in classic selection, accepting everyone preserves the list's identity and rotation.
 #[test]
 fn a_rule_that_takes_every_worker_takes_the_lists_turn() {
     for (road, fresh) in turning() {
@@ -661,8 +537,7 @@ fn a_rule_that_takes_every_worker_takes_the_lists_turn() {
         let six: Vec<usize> = (0..6)
             .map(|_| placed_by(engine, &list, &members, Some(&everyone)))
             .collect();
-        // The turns of a request with no rule, on a twin engine: the two
-        // lists are their engines' first, and draw one start.
+        // Each engine must see its list first so both draw the same starting turn.
         let twin = fresh();
         let twins = pool(3);
         let lent = PublishedList::new(Arc::clone(&twins));

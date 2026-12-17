@@ -1,69 +1,28 @@
-//! The multimodal baseline of record: SMG's media pipeline stage by stage over the
-//! classes of a manifest (image formats and sizes, a batch, video, audio), one item at a
-//! time or on several threads at once, with the digests that make a run comparable
-//! with the reference processor's output on the same files.
-//!
-//! The entry point is `scripts/bench/multimodal/mm_baseline.py`: it resolves the classes
-//! manifest against a corpus directory, runs this example at each thread count, runs
-//! the reference processor on the same files and writes the table. By hand:
+//! Time the gateway's router-side media stages by class. `scripts/bench/multimodal/mm_baseline.py`
+//! resolves the corpus manifest and compares runs at each thread count with the reference
+//! processor on the same files.
 //!
 //! ```text
 //! cargo run --release -p llm-multimodal --example mm_baseline -- \
 //!     --manifest resolved.json --out crate.jsonl --threads 1 --repeats 20
 //! ```
 //!
-//! The manifest is a JSON object `{"classes": [...]}`. A class has `name`, `kind`
-//! (`image`, `batch`, `video` or `audio`), `model_id` (the id the registry resolves the
-//! family from), `config_dir` (the checkpoint's `config.json` and preprocessor configs)
-//! and `files` (absolute paths, one per item of the request). Every stage runs as the
-//! gateway runs it on the router placement: the header read and the decode of every
-//! frame (`ImageFrame::decode_all`), the processor's one-pass write over the frames'
-//! own decoded pixels, borrowed as the gateway borrows them, in the destination's dtype
-//! (bf16 unless `--wire` says otherwise; the two-pass path where a processor has no
-//! one-pass write),
-//! and the move of the wire bytes (`into_bytes_as`); the wire then returns to the buffer
-//! pool as a sent payload returns it (`recycled_bytes`), so a run measures the pool's
-//! steady state rather than a fresh zeroed buffer per iteration. The pool is
-//! process-wide and bounded, so per-class numbers are read one class per process
-//! (`--only`, or a one-class manifest): in a multi-class run a later class inherits
-//! the pool the classes before it filled, and its row depends on their order. The
-//! pool keeps at most its bound of buffers, so at a thread count whose wires exceed
-//! it some iterations take a fresh buffer, as the gateway's requests do under the
-//! same concurrency: the row reports that steady state, and at a low `--repeats`
-//! its averaged columns and its p90 carry each thread's first cold take (the median
-//! only at `--repeats 1`).
-//! The move of the wire bytes runs on a thread of its own, one beside each worker, as
-//! the gateway runs it where a backend's wire is assembled on a runtime worker, a
-//! thread that never preprocesses: a float tensor's storage is dropped there and does
-//! not return to the scratch pool of the thread that made it. Where a backend's wire is
-//! assembled on the blocking pool, the write can land on a thread that also
-//! preprocesses, and that thread's pool keeps the storage: such a backend lies between
-//! the two modes. `--write-thread same` runs the move on the worker itself, where the
-//! storage always returns to that pool and the next iteration takes it warm. In the
-//! default mode the serialize stage includes the hand-over to that thread and back.
-//! Video decodes through the media connector under the family's own sampling rule;
-//! audio through the in-process decoder.
+//! Each class in `{"classes": [...]}` needs `name`, `kind` (`image`, `batch`, `video` or `audio`),
+//! `model_id`, checkpoint `config_dir` and absolute `files` paths, one per request item.
+//! Images use a one-pass write in the `--wire` dtype (default bf16) when available, otherwise
+//! two passes. Video uses the media connector with family sampling. Audio decodes in process.
 //!
-//! The harness runs the gateway's allocator: jemalloc with the options the `smg`
-//! executable and both bindings export, so a cell reads the page-return policy
-//! production runs. Under the system allocator the large transient buffers of a 1080p
-//! image (about 20 MB on the torch-exact path) went back to the OS after every image
-//! and were faulted in again on the next, which charged a kernel for that policy
-//! rather than for its own work.
+//! Measure one class per process (`--only` or a single-class manifest). Recycling wire buffers
+//! as after a send warms a bounded process-wide pool, so earlier classes can affect later rows.
+//! Concurrent wires beyond its capacity can require fresh buffers, as in the gateway.
+//! Cold starts can skew averages and p90 at low repeat counts. Only at one repeat does the
+//! median cover first iterations alone. See `WriteThread` for `--write-thread` effects.
 //!
-//! The output is JSON Lines. The first line, `{"kind":"meta",...}`, names the
-//! architecture, the core count, the decoders found at runtime (TurboJPEG, libwebp),
-//! the crate's preprocessing pool, the vector-kernel paths this build takes and the
-//! allocator. Then one
-//! `{"kind":"row",...}` per class: the per-item latency of every stage (median and p90
-//! over all threads' iterations), the wall time, the throughput, the process CPU time
-//! per item (every thread and the pool included), the byte counts (encoded, decoded,
-//! wire), the output shape and grid, and the digests: `rgb_sha256` of the first item's
-//! decoded RGB bytes, `f32_sha256` of the two-pass float32 write (what the reference
-//! processor produces), `wire_sha256` of the one-pass wire bytes and whether they equal
-//! the two-pass write in the same dtype. A class that fails gets `error` instead, and
-//! the run goes on. The last line on standard error is
-//! `BASELINE_DONE classes=<n> ok=<n> err=<n>`.
+//! JSON Lines starts with `meta` (host, available decoders, pool, vector kernels and allocator).
+//! Each successful class gets a `row` with stage medians and p90 over all threads' iterations,
+//! wall time, throughput, process CPU time per item, bytes, shape, grid and digests (see `Facts`).
+//! A failed class gets an `error` row and the run continues. The final stderr line on completion
+//! is `BASELINE_DONE classes=<n> ok=<n> err=<n>`.
 
 #![expect(
     clippy::print_stdout,
@@ -81,6 +40,7 @@ use std::{
     num::NonZeroUsize,
     path::{Path, PathBuf},
     process::ExitCode,
+    slice,
     sync::{mpsc, Arc, Barrier},
     thread,
     time::Instant,
@@ -89,12 +49,15 @@ use std::{
 use bytes::Bytes;
 use image::{DynamicImage, ImageReader};
 use llm_multimodal::{
-    audio::{decode_audio_mono_f32, Qwen3AudioProcessor},
+    audio::{decode_audio_mono_f32, AudioPreProcessor},
     buffer_pool::{recycle, recycled_bytes},
     encoder_inputs::{EncoderDtype, EncoderInput, ModelSpecificValue, PreprocessedEncoderInputs},
     jpeg_turbo, parallelism,
     registry::{ModelMetadata, ModelRegistry, Tokenizer},
-    types::{ImageDetail, ImageFrame, ImageSize, ImageSource, Modality, TransparencyPolicy},
+    types::{
+        AudioClip, AudioSource, ImageDetail, ImageFrame, ImageSize, ImageSource, Modality,
+        TransparencyPolicy,
+    },
     vision::{PreProcessorConfig, VideoClipOptions, VisionPreProcessor},
     webp_native, MediaConnector, MediaConnectorConfig, MediaSource, Parallelism, TransformError,
     VideoClip, VideoFetchConfig,
@@ -106,9 +69,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
 
-// The gateway's allocator and its options (`SERVER_MALLOC_CONF` in the
-// gateway's metrics module, the bytes the `smg` executable and both bindings
-// export; this crate sits below the gateway, so the string is repeated here).
+// This crate sits below the gateway. Match its SERVER_MALLOC_CONF (smg and both bindings)
+// so page returns and faults on large transient buffers reflect production allocator policy.
 #[cfg(all(not(target_env = "msvc"), not(target_env = "musl")))]
 #[global_allocator]
 static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
@@ -122,7 +84,6 @@ static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemall
 pub static MALLOC_CONF: &[u8; 100] =
     b"background_thread:true,dirty_decay_ms:10000,muzzy_decay_ms:0,narenas:16,oversize_threshold:33554432\0";
 
-/// The allocator this build runs, for the meta line.
 fn allocator() -> &'static str {
     if cfg!(all(not(target_env = "msvc"), not(target_env = "musl"))) {
         "jemalloc"
@@ -131,16 +92,13 @@ fn allocator() -> &'static str {
     }
 }
 
-/// The options exported to jemalloc, the bytes themselves without the NUL
-/// (`None` where jemalloc is not built in). The environment's
-/// `_RJEM_MALLOC_CONF`, read after them and winning per key, is recorded
-/// beside them so a results file names both inputs.
+/// Exported options without the trailing NUL. Record `_RJEM_MALLOC_CONF` separately in
+/// `meta` because jemalloc reads it later and it wins per key.
 #[cfg(all(not(target_env = "msvc"), not(target_env = "musl")))]
 fn allocator_conf() -> Option<&'static str> {
     std::str::from_utf8(&MALLOC_CONF[..MALLOC_CONF.len() - 1]).ok()
 }
 
-/// See the jemalloc form above: nothing is exported on this target.
 #[cfg(not(all(not(target_env = "msvc"), not(target_env = "musl"))))]
 fn allocator_conf() -> Option<&'static str> {
     None
@@ -159,7 +117,6 @@ const USAGE: &str = "mm_baseline: SMG's media pipeline per class, stage by stage
     \x20 --only <a,b,...>    run these classes only\n\
     \x20 --help              this text";
 
-/// A fault in the run's setup, reported on standard error with a non-zero exit status.
 type Fault = Box<dyn Error>;
 
 #[derive(Deserialize)]
@@ -255,8 +212,7 @@ impl Options {
     }
 }
 
-/// The registry resolves a family from the model id and `config.json` alone here; no
-/// token of the vocabulary is read.
+/// Family lookup here needs only the model ID and `config.json`, without a vocabulary.
 struct NoTokenizer;
 
 impl Tokenizer for NoTokenizer {
@@ -298,7 +254,6 @@ impl ModelConfigs {
     }
 }
 
-/// One class, prepared: its processor and the bytes of its files.
 enum Work {
     Images {
         processor: Arc<dyn VisionPreProcessor>,
@@ -311,22 +266,22 @@ enum Work {
         bytes: Vec<u8>,
     },
     Audio {
-        processor: Arc<Qwen3AudioProcessor>,
+        processor: Arc<dyn AudioPreProcessor>,
         bytes: Bytes,
     },
 }
 
-/// The thread an iteration's consuming write runs on.
+/// A gateway blocking-pool writer may also preprocess and reuse float storage, so its
+/// behavior can fall between these two modes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WriteThread {
-    /// A thread that only writes, as the gateway's runtime workers do: a float
-    /// tensor's storage is dropped there.
+    /// Default. Serialization includes a round trip to a dedicated writer per worker.
+    /// Like a runtime worker, it never preprocesses. Float storage may go to the shared shelf.
     Other,
-    /// The worker that preprocessed: the storage returns to its scratch pool.
+    /// The preprocessing worker writes, allowing its next iteration to reuse scratch storage.
     Same,
 }
 
-/// A thread that runs one worker's consuming writes and never preprocesses.
 struct Writer {
     inputs: mpsc::Sender<(EncoderInput, EncoderDtype)>,
     written: mpsc::Receiver<Result<Vec<u8>, String>>,
@@ -356,7 +311,6 @@ impl Writer {
     }
 }
 
-/// The per-item stage times of one iteration, in milliseconds, with the byte counts.
 #[derive(Clone, Copy, Default)]
 struct Sample {
     decode_ms: f64,
@@ -372,7 +326,8 @@ impl Sample {
     }
 }
 
-/// What one class reports besides its timings.
+/// For images, compare wire bytes against the two-pass write in the requested dtype.
+/// Reference checks use the first image's decoded RGB digest and the two-pass f32 digest.
 struct Facts {
     shape: Vec<usize>,
     grid: Vec<i64>,
@@ -384,7 +339,7 @@ struct Facts {
     wire_sha256: String,
     one_pass_equals_two_pass: Option<bool>,
     video_frames: Option<usize>,
-    /// A clip's `video_second_per_grid`, the time one temporal patch spans as the processor reports it.
+    /// Seconds per temporal patch, as reported by the processor.
     video_second_per_grid: Option<f32>,
 }
 
@@ -401,7 +356,6 @@ fn ms(since: Instant) -> f64 {
     since.elapsed().as_secs_f64() * 1000.0
 }
 
-/// SHA-256 of `bytes` as lowercase hex.
 fn sha256(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
@@ -415,9 +369,8 @@ fn process_cpu_ms() -> f64 {
     t.tv_sec as f64 * 1000.0 + t.tv_nsec as f64 / 1_000_000.0
 }
 
-/// The decoded frames of `files`, header read and decode included, as the gateway makes
-/// them for one request: the frames are built from the bytes and decoded together on the
-/// preprocessing pool; the processor then borrows their pixels.
+/// Decode time in ms includes headers and `ImageFrame::decode_all` (pool or caller thread).
+/// Borrow pixels from the decoded frames as the gateway's batch path does.
 fn decode_images(
     files: &[Bytes],
     transparency: TransparencyPolicy,
@@ -446,8 +399,18 @@ fn decode_images(
     Ok((frames, ms(started)))
 }
 
-/// The gateway's `preprocess_images`: the one-pass write in the wire's dtype when the
-/// processor has one, the two-pass path otherwise.
+fn decode_audio(runtime: &Runtime, bytes: &Bytes) -> Result<Arc<AudioClip>, String> {
+    let decoded = runtime
+        .block_on(decode_audio_mono_f32(bytes.clone()))
+        .map_err(|e| e.to_string())?;
+    Ok(Arc::new(AudioClip::new(
+        bytes.clone(),
+        decoded,
+        AudioSource::InlineBytes,
+        String::new(),
+    )))
+}
+
 fn preprocess(
     processor: &dyn VisionPreProcessor,
     images: &[&DynamicImage],
@@ -459,7 +422,6 @@ fn preprocess(
         .map_err(|e| e.to_string())
 }
 
-/// The gateway's video preprocessing of one decoded clip.
 fn preprocess_clip(
     processor: &dyn VisionPreProcessor,
     clip: &VideoClip,
@@ -495,7 +457,6 @@ fn clip_frame_count(clip: &VideoClip) -> usize {
     }
 }
 
-/// The image grid the processor reports, whichever integer tensor it uses for it.
 fn grid_of(inputs: &PreprocessedEncoderInputs) -> Vec<i64> {
     ["image_grid_thw", "video_grid_thw"]
         .iter()
@@ -509,7 +470,6 @@ fn grid_of(inputs: &PreprocessedEncoderInputs) -> Vec<i64> {
         .unwrap_or_default()
 }
 
-/// The time one temporal patch of a clip spans, as the processor reports it.
 fn second_per_grid_of(inputs: &PreprocessedEncoderInputs) -> Option<f32> {
     match inputs.model_specific.get("video_second_per_grid") {
         Some(ModelSpecificValue::Tensor { data, .. }) => data.first().copied(),
@@ -517,7 +477,6 @@ fn second_per_grid_of(inputs: &PreprocessedEncoderInputs) -> Option<f32> {
     }
 }
 
-/// One timed iteration of a class: the stage times and the wire bytes.
 fn iterate(
     work: &Work,
     wire: EncoderDtype,
@@ -530,7 +489,6 @@ fn iterate(
         Work::Images { processor, files } => {
             let (frames, decode_ms) = decode_images(files, transparency)?;
             sample.decode_ms = decode_ms;
-            // Borrowed from the frames' own cells, as the gateway's batch path borrows them.
             let images = frames
                 .iter()
                 .map(|frame| frame.image().map_err(|e| e.to_string()))
@@ -570,14 +528,12 @@ fn iterate(
         }
         Work::Audio { processor, bytes } => {
             let started = Instant::now();
-            let decoded = runtime
-                .block_on(decode_audio_mono_f32(bytes.clone()))
-                .map_err(|e| e.to_string())?;
+            let clip = decode_audio(runtime, bytes)?;
             sample.decode_ms = ms(started);
-            sample.decoded_bytes = decoded.samples.len() * size_of::<f32>();
+            sample.decoded_bytes = clip.decoded().samples.len() * size_of::<f32>();
             let started = Instant::now();
             let inputs = processor
-                .preprocess_decoded_clips(&[&decoded])
+                .preprocess(slice::from_ref(&clip))
                 .map_err(|e| e.to_string())?;
             sample.preprocess_ms = ms(started);
             (inputs, Instant::now())
@@ -592,8 +548,7 @@ fn iterate(
     Ok((sample, bytes))
 }
 
-/// The facts of a class that do not change between iterations: the shape, the grid and
-/// the digests, from one untimed pass on the main thread.
+/// The untimed main-thread pass collects class metadata and warms the pool before timing.
 fn facts(
     work: &Work,
     wire: EncoderDtype,
@@ -607,8 +562,6 @@ fn facts(
     };
     let (_, one_pass) = iterate(work, wire, transparency, runtime, None)?;
     let wire_sha256 = sha256(&one_pass);
-    // The warm-up's pooled buffers return to the pool as the timed loop's wire does,
-    // so the pool is warm before the timed loop starts.
     let facts = match work {
         Work::Images { processor, files } => {
             let (frames, _) = decode_images(files, transparency)?;
@@ -675,11 +628,9 @@ fn facts(
             facts
         }
         Work::Audio { processor, bytes } => {
-            let decoded = runtime
-                .block_on(decode_audio_mono_f32(bytes.clone()))
-                .map_err(|e| e.to_string())?;
+            let clip = decode_audio(runtime, bytes)?;
             let inputs = processor
-                .preprocess_decoded_clips(&[&decoded])
+                .preprocess(slice::from_ref(&clip))
                 .map_err(|e| e.to_string())?;
             let f32_bytes = inputs.encoder_input.write_as(EncoderDtype::Float32);
             let facts = Facts {
@@ -703,8 +654,6 @@ fn facts(
     Ok(facts)
 }
 
-/// Build the class's processor through the registry, as the gateway does, and read its
-/// files.
 fn prepare(class: &Class, connector: &Arc<MediaConnector>) -> Result<Work, Fault> {
     let configs = ModelConfigs::load(&class.config_dir)?;
     let registry = ModelRegistry::new();
@@ -735,8 +684,7 @@ fn prepare(class: &Class, connector: &Arc<MediaConnector>) -> Result<Work, Fault
             }
         }
         "video" => {
-            // The sampler reads the config the processor is built from, as the gateway
-            // does: the checkpoint's video config, else its shared one.
+            // Sampler and processor must share the video config or its shared fallback.
             let video_config = configs.video.as_ref().unwrap_or(&configs.image);
             let processor = spec
                 .vision_processor(&configs.config, video_config, Modality::Video)
@@ -757,18 +705,18 @@ fn prepare(class: &Class, connector: &Arc<MediaConnector>) -> Result<Work, Fault
             }
         }
         "audio" => {
-            // the crate arm runs the Qwen3 audio frontend: the families whose audio
-            // processor it is are named here, so another family's clip cannot run
-            // through it under that family's name
+            // These families use the flat config. Others may need processor_config.json,
+            // which the gateway reads but ModelConfigs skips.
             if !matches!(spec.name(), "qwen3_asr" | "qwen3_omni") {
                 return Err(format!("no audio arm for the {} family", spec.name()).into());
             }
+            let processor = spec
+                .audio_processor(&configs.config, &configs.image)
+                .map_err(|e| e.to_string())?
+                .ok_or("the family's spec builds no audio processor")?;
             let path = class.files.first().ok_or("an audio class names one file")?;
             Work::Audio {
-                processor: Arc::new(Qwen3AudioProcessor::from_configs(
-                    &configs.config,
-                    &configs.image,
-                )),
+                processor: Arc::from(processor),
                 bytes: Bytes::from(read(path)?),
             }
         }
@@ -794,8 +742,6 @@ fn stage_summary(samples: &[Sample], pick: fn(&Sample) -> f64) -> Value {
     })
 }
 
-/// Run one class on `threads` threads, `repeats` iterations each, after one warm-up
-/// iteration, and report the row.
 fn run_class(
     class: &Class,
     work: Arc<Work>,
@@ -827,7 +773,6 @@ fn run_class(
                 for _ in 0..repeats {
                     let (sample, bytes) =
                         iterate(&work, wire, transparency, &runtime, writer.as_ref())?;
-                    // The wire back to the pool, as a sent payload returns it.
                     drop(recycled_bytes(bytes));
                     samples.push(sample);
                 }
@@ -887,10 +832,8 @@ fn run_class(
     }))
 }
 
-/// The arm of the Pillow-exact passes (`vision/transforms.rs`) this host
-/// resizes through, decided as the crate decides it: the AVX-512 arm needs
-/// the five features its `detected` reads, else the AVX2 arm, else the
-/// portable rows (the only ones off x86-64).
+/// Keep feature checks and fallback order in sync with the Pillow-exact resize paths
+/// in `vision/transforms.rs`.
 fn resample_arm() -> &'static str {
     #[cfg(target_arch = "x86_64")]
     {

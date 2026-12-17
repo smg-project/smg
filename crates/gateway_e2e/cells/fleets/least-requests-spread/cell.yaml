@@ -1,0 +1,58 @@
+shows: Under a least-requests profile sixteen requests held in flight one after another spread over eight workers, two on each.
+
+workers:
+  # Each answers a request after six seconds: every request of the script
+  # stays in flight until the last has been placed.
+  - name: a
+    args: [--gen-ms, "6000"]
+  - name: b
+    args: [--gen-ms, "6000"]
+  - name: c
+    args: [--gen-ms, "6000"]
+  - name: d
+    args: [--gen-ms, "6000"]
+  - name: e
+    args: [--gen-ms, "6000"]
+  - name: f
+    args: [--gen-ms, "6000"]
+  - name: g
+    args: [--gen-ms, "6000"]
+  - name: h
+    args: [--gen-ms, "6000"]
+
+script:
+  # One open send a request: each step ends once a worker counted it, so
+  # each decision finds every request placed before it in flight.
+  - send: { as: r0, open: true }
+  - send: { as: r1, open: true }
+  - send: { as: r2, open: true }
+  - send: { as: r3, open: true }
+  - send: { as: r4, open: true }
+  - send: { as: r5, open: true }
+  - send: { as: r6, open: true }
+  - send: { as: r7, open: true }
+  - send: { as: r8, open: true }
+  - send: { as: r9, open: true }
+  - send: { as: r10, open: true }
+  - send: { as: r11, open: true }
+  - send: { as: r12, open: true }
+  - send: { as: r13, open: true }
+  - send: { as: r14, open: true }
+  - send: { as: r15, open: true }
+  # Every request has its answer before the script ends: none stays open.
+  - wait: { ms: 6500 }
+
+expect:
+  # The first eight find a worker with no request, and the next eight one
+  # with a single request. A pick by the list's order would send all
+  # sixteen to one worker.
+  - received: { a: 2, b: 2, c: 2, d: 2, e: 2, f: 2, g: 2, h: 2 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: default }
+      is: 16
+  # Open requests turn the retries off: the gateway streams the bodies unread.
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: streamed }
+      is: 16

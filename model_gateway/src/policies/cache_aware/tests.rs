@@ -469,7 +469,8 @@ fn all_healthy(workers: &[Arc<dyn Worker>]) -> Vec<usize> {
 }
 
 fn imbalanced(policy: &CacheAwarePolicy, workers: &[Arc<dyn Worker>]) -> bool {
-    policy.is_kv_imbalanced(workers, &all_healthy(workers))
+    let loads = policy.active_load_snapshot();
+    policy.is_kv_imbalanced(workers, &all_healthy(workers), loads.as_deref())
 }
 
 #[test]
@@ -899,7 +900,7 @@ fn string_tree_unique_hit_keeps_affinity_and_credits_expected_wait() {
     let cached = "alpha unique cached prompt";
     seed_string_tenants(&policy, &workers, cached, &["http://w1:8000"]);
     workers[1].increment_load();
-    update_expected_wait_loads(&policy, &workers, &[10_000, 0]);
+    update_expected_wait_loads(&policy, &workers, &[1_000, 0]);
 
     let hit = SelectWorkerInfo {
         request_text: Some(cached),
@@ -1021,7 +1022,7 @@ fn token_tree_unique_hit_keeps_affinity_and_credits_expected_wait() {
     let cached: Vec<u32> = (0..8).collect();
     seed_token_tenants(&policy, &workers, &cached, &["http://w1:8000"]);
     workers[1].increment_load();
-    update_expected_wait_loads(&policy, &workers, &[10_000, 0]);
+    update_expected_wait_loads(&policy, &workers, &[1_000, 0]);
 
     let hit = SelectWorkerInfo {
         tokens: Some(&cached),
@@ -1206,19 +1207,32 @@ fn token_tree_selection_records_branch_and_match_ratio_metrics() {
     let rendered = handle.render();
 
     for series in [
-        "smg_cache_aware_policy_branch_total{branch=\"tree_match\"} 1",
-        "smg_cache_aware_policy_branch_total{branch=\"expected_wait_fallback\"} 2",
-        "smg_cache_aware_match_ratio_bucket{le=\"0\"} 1",
-        "smg_cache_aware_match_ratio_bucket{le=\"0.1\"} 2",
-        "smg_cache_aware_match_ratio_bucket{le=\"0.9\"} 2",
-        "smg_cache_aware_match_ratio_bucket{le=\"1\"} 3",
-        "smg_cache_aware_match_ratio_count 3",
+        "smg_cache_aware_policy_branch_total{selection=\"cache-aware-default\",branch=\"tree_match\"} 1",
+        "smg_cache_aware_policy_branch_total{selection=\"cache-aware-default\",branch=\"expected_wait_fallback\"} 2",
+        "smg_cache_aware_match_ratio_bucket{selection=\"cache-aware-default\",le=\"0\"} 1",
+        "smg_cache_aware_match_ratio_bucket{selection=\"cache-aware-default\",le=\"0.1\"} 2",
+        "smg_cache_aware_match_ratio_bucket{selection=\"cache-aware-default\",le=\"0.9\"} 2",
+        "smg_cache_aware_match_ratio_bucket{selection=\"cache-aware-default\",le=\"1\"} 3",
+        "smg_cache_aware_match_ratio_count{selection=\"cache-aware-default\"} 3",
+        // The full hit goes to its holder, the novel prompt is a miss; the
+        // thin match's pick is either worker (a holder or not), one decision.
+        "smg_selection_decisions_total{selection=\"cache-aware-default\",outcome=\"miss\"} 1",
     ] {
         assert!(
             rendered.lines().any(|l| l == series),
             "{series} missing; rendered:\n{rendered}"
         );
     }
+    let decisions: u64 = rendered
+        .lines()
+        .filter(|line| line.starts_with("smg_selection_decisions_total{"))
+        .filter_map(|line| line.rsplit_once(' ')?.1.parse::<u64>().ok())
+        .sum();
+    assert_eq!(decisions, 3, "{rendered}");
+    assert!(
+        rendered.lines().any(|l| l.starts_with("smg_selection_decisions_total{selection=\"cache-aware-default\",outcome=\"deepest_holder\"}")),
+        "{rendered}"
+    );
 }
 
 #[test]
@@ -3097,12 +3111,14 @@ fn an_event_driven_decision_observes_its_match_ratio() {
     });
     let rendered = handle.render();
     for series in [
-        "smg_cache_aware_policy_branch_total{branch=\"event_hit\"} 1",
-        "smg_cache_aware_policy_branch_total{branch=\"event_miss\"} 1",
-        "smg_cache_aware_match_ratio_bucket{le=\"0\"} 1",
-        "smg_cache_aware_match_ratio_bucket{le=\"0.9\"} 1",
-        "smg_cache_aware_match_ratio_bucket{le=\"1\"} 2",
-        "smg_cache_aware_match_ratio_count 2",
+        "smg_cache_aware_policy_branch_total{selection=\"cache-aware-default\",branch=\"event_hit\"} 1",
+        "smg_cache_aware_policy_branch_total{selection=\"cache-aware-default\",branch=\"event_miss\"} 1",
+        "smg_cache_aware_match_ratio_bucket{selection=\"cache-aware-default\",le=\"0\"} 1",
+        "smg_cache_aware_match_ratio_bucket{selection=\"cache-aware-default\",le=\"0.9\"} 1",
+        "smg_cache_aware_match_ratio_bucket{selection=\"cache-aware-default\",le=\"1\"} 2",
+        "smg_cache_aware_match_ratio_count{selection=\"cache-aware-default\"} 2",
+        "smg_selection_decisions_total{selection=\"cache-aware-default\",outcome=\"deepest_holder\"} 1",
+        "smg_selection_decisions_total{selection=\"cache-aware-default\",outcome=\"miss\"} 1",
     ] {
         assert!(
             rendered.lines().any(|line| line == series),
@@ -3111,11 +3127,64 @@ fn an_event_driven_decision_observes_its_match_ratio() {
     }
 }
 
+/// A prefill or single-worker pick becomes the request's selection tag, for
+/// the worker it chose; a decode pick follows its prefill and neither tags
+/// the request nor counts a decision.
+#[tokio::test]
+async fn a_prefill_pick_tags_the_request_and_a_decode_pick_records_nothing() {
+    let (policy, workers) = initialised_pair();
+    update_expected_wait_loads(&policy, &workers, &[0, 0]);
+    let monitor = Arc::new(KvEventMonitor::new());
+    let indexer = setup_indexer_with_blocks("http://w1:8000", &[&[1, 2, 3, 4], &[5, 6, 7, 8]]);
+    monitor.indexers.insert("unknown".to_string(), indexer);
+    policy.set_kv_event_monitor(Some(monitor));
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let cached = [1, 2, 3, 4, 5, 6, 7, 8];
+    let pick = |role| {
+        metrics::with_local_recorder(&recorder, || {
+            let info = SelectWorkerInfo {
+                tokens: Some(&cached),
+                role,
+                ..Default::default()
+            };
+            policy.select_worker(&workers, &info).expect("a worker")
+        })
+    };
+    let (decode, prefill) = selection_tag::scope(async {
+        let decode = pick(WorkerRole::Decode);
+        let after_decode = selection_tag::class_for(workers[decode].as_ref());
+        let prefill = pick(WorkerRole::Prefill);
+        (
+            (decode, after_decode),
+            (prefill, selection_tag::class_for(workers[prefill].as_ref())),
+        )
+    })
+    .await;
+    assert_eq!(decode, (0, None), "the decode pick tags nothing");
+    let deepest = PickClass {
+        selection: cost::DEFAULT_POLICY,
+        outcome: selection_tag::DEEPEST_HOLDER,
+    };
+    assert_eq!(prefill, (0, Some(deepest)));
+    let rendered = handle.render();
+    let decisions: Vec<&str> = rendered
+        .lines()
+        .filter(|line| line.starts_with("smg_selection_decisions_total{"))
+        .collect();
+    assert_eq!(
+        decisions,
+        ["smg_selection_decisions_total{selection=\"cache-aware-default\",outcome=\"deepest_holder\"} 1"],
+        "{rendered}"
+    );
+}
+
 #[test]
 fn event_unique_hit_keeps_affinity_and_credits_expected_wait() {
     let (policy, workers) = initialised_pair();
     workers[1].increment_load();
-    update_expected_wait_loads(&policy, &workers, &[10_000, 0]);
+    update_expected_wait_loads(&policy, &workers, &[1_000, 0]);
 
     let monitor = Arc::new(KvEventMonitor::new());
     let indexer = setup_indexer_with_blocks("http://w1:8000", &[&[1, 2, 3, 4], &[5, 6, 7, 8]]);
@@ -3185,13 +3254,13 @@ fn a_worker_with_an_emptied_index_gets_the_warm_up_slice_whatever_its_age() {
     let rendered = handle.render();
     assert!(
         rendered.lines().any(|line| line
-            .starts_with("smg_cache_aware_policy_branch_total{branch=\"warmup_slice\"} ")),
+            .starts_with("smg_cache_aware_policy_branch_total{selection=\"cache-aware-default\",branch=\"warmup_slice\"} ")),
         "no warm-up slice decision in:\n{rendered}"
     );
     for series in [
-        format!("smg_cache_aware_match_ratio_bucket{{le=\"0\"}} {sliced}"),
-        String::from("smg_cache_aware_match_ratio_bucket{le=\"0.1\"} 8"),
-        String::from("smg_cache_aware_match_ratio_count 8"),
+        format!("smg_cache_aware_match_ratio_bucket{{selection=\"cache-aware-default\",le=\"0\"}} {sliced}"),
+        String::from("smg_cache_aware_match_ratio_bucket{selection=\"cache-aware-default\",le=\"0.1\"} 8"),
+        String::from("smg_cache_aware_match_ratio_count{selection=\"cache-aware-default\"} 8"),
     ] {
         assert!(
             rendered.lines().any(|line| line == series),
@@ -3439,17 +3508,17 @@ fn an_emptied_worker_gets_its_share_of_hits_until_it_refills() {
         "about forty requests of 64 blocks (seven heads of 60, then tails of 4) at one in eight: \
          {decisions} decisions, {received} received"
     );
-    // At the ratio the diversion stops: the hit counter runs on without a
-    // reset (w7 now holds the heads too and may win a tie as a holder,
-    // which is affinity, not a diversion).
-    let hits_before = policy.divert_hits.load(Ordering::Relaxed);
+    // A refresh can stop the hit counter. Only a diversion marks w7,
+    // even when it wins a tie as a holder after refilling.
+    assert_ne!(workers[7].divert_until_ms(), 0, "a hit was diverted to w7");
+    workers[7].note_diverted(0);
     for i in 0..32 {
         let tokens = request(decisions + i);
         route_tokens(&policy, &workers, &tokens);
     }
     assert_eq!(
-        policy.divert_hits.load(Ordering::Relaxed),
-        hits_before + 32,
+        workers[7].divert_until_ms(),
+        0,
         "no diversion once the worker is no longer thin"
     );
 }
@@ -4435,7 +4504,7 @@ fn hash_unique_hit_keeps_affinity_and_credits_expected_wait() {
         Instant::now(),
     );
     workers[1].increment_load();
-    update_expected_wait_loads(&policy, &workers, &[10_000, 0]);
+    update_expected_wait_loads(&policy, &workers, &[1_000, 0]);
 
     assert_eq!(route_tokens(&policy, &workers, &cached), 0);
     assert_only_final_worker_credited(&policy, &workers, 0, 16);
@@ -5798,7 +5867,7 @@ fn two_lists(held: [&[u32]; 8], busy: usize) -> (CacheAwarePolicy, Vec<Arc<dyn W
     let workers = make_workers(&refs);
     policy.init_workers(&workers);
     let mut queued = [0; 8];
-    queued[busy] = 10_000;
+    queued[busy] = 1_000;
     update_expected_wait_loads(&policy, &workers, &queued);
     let indexer = Arc::new(KvIndex::chain());
     for (i, url) in urls.iter().enumerate() {
@@ -5856,7 +5925,7 @@ fn a_second_models_pool_at_the_first_models_address_keeps_its_own_holder() {
     // misses it is placed by load on another.
     let both: Vec<Arc<dyn Worker>> = a.iter().chain(&b).cloned().collect();
     policy.init_workers(&both);
-    update_expected_wait_loads(&policy, &both, &[0, 0, 0, 0, 0, 10_000, 0, 0]);
+    update_expected_wait_loads(&policy, &both, &[0, 0, 0, 0, 0, 1_000, 0, 0]);
     // An index numbers its workers as their first batches arrive: here in
     // opposite orders. Worker 1 of each model holds the prompt.
     for (model, workers, order) in [("a", &a, [0, 1, 2, 3]), ("b", &b, [3, 2, 1, 0])] {
@@ -5986,7 +6055,7 @@ fn mixed_primaries() -> (CacheAwarePolicy, Vec<Arc<dyn Worker>>, [Vec<u32>; 2]) 
         .map(|(i, model)| ready_worker(&format!("http://w{i}:8000"), model))
         .collect();
     policy.init_workers(&workers);
-    update_expected_wait_loads(&policy, &workers, &[0, 0, 0, 10_000]);
+    update_expected_wait_loads(&policy, &workers, &[0, 0, 0, 1_000]);
     let prompts: [Vec<u32>; 2] = [(1..=16).collect(), (101..=116).collect()];
     let monitor = Arc::new(KvEventMonitor::new());
     for (model, members, holder, prompt) in
@@ -6153,7 +6222,7 @@ fn a_named_list_has_one_table_whatever_part_of_it_is_open() {
     } = fleet_with_holders(8);
     // Worker 5 reports a queue: only its own prompt's affinity places a
     // request on it.
-    update_expected_wait_loads(&policy, &workers, &[0, 0, 0, 0, 0, 10_000, 0, 0]);
+    update_expected_wait_loads(&policy, &workers, &[0, 0, 0, 0, 0, 1_000, 0, 0]);
     let list: Arc<[Arc<dyn Worker>]> = workers.into();
     for positions in [&[0, 1, 2][..], &[0, 3, 5, 7], &[0]] {
         assert_eq!(
@@ -6190,7 +6259,7 @@ fn a_holder_outside_the_open_set_is_skipped_not_misplaced() {
         heads,
         ..
     } = fleet_with_holders(8);
-    update_expected_wait_loads(&policy, &workers, &[0, 10_000, 0, 0, 0, 0, 0, 0]);
+    update_expected_wait_loads(&policy, &workers, &[0, 1_000, 0, 0, 0, 0, 0, 0]);
     let list: Arc<[Arc<dyn Worker>]> = workers.into();
     assert_eq!(
         route_named(&policy, &list, &[0, 1, 2], &heads[1]),
@@ -6597,7 +6666,7 @@ fn the_slice_through_standing_rows_books_no_count_of_a_handed_on_id() {
         &table,
         &case.indexer,
         &SelectWorkerInfo::default(),
-        0.0,
+        SpillPoolContext::dark(0.0),
     );
     let grown_behind = case.workers[2].warmup_growth(thin);
     assert_eq!(
@@ -6773,5 +6842,1034 @@ fn prefill_miss_uses_input_capacity_without_generation_rate_bias() {
                 Some(expected)
             );
         }
+    }
+}
+
+/// Build a single-rank backend load report with the given running count,
+/// waiting count and waiting uncached tokens.
+fn backend_queue_load(running: i32, waiting: i32, waiting_uncached: i32) -> WorkerLoadResponse {
+    WorkerLoadResponse {
+        dp_rank_count: 1,
+        loads: vec![SchedulerLoadSnapshot {
+            dp_rank: 0,
+            num_running_reqs: running,
+            num_waiting_reqs: waiting,
+            num_waiting_uncached_tokens: waiting_uncached,
+            gen_throughput: 1_000.0,
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+}
+
+fn backend_queue_load_at(
+    running: i32,
+    waiting: i32,
+    waiting_uncached: i32,
+    at: Instant,
+) -> WorkerLoadResponse {
+    let mut load = backend_queue_load(running, waiting, waiting_uncached);
+    load.sampled_at = Some(at);
+    load
+}
+
+fn rank_row(
+    worker: Option<&str>,
+    dp_rank: i32,
+    running: i32,
+    waiting: i32,
+    waiting_uncached: i32,
+    at: Instant,
+) -> SchedulerLoadSnapshot {
+    SchedulerLoadSnapshot {
+        worker: worker.map(str::to_string),
+        dp_rank,
+        num_running_reqs: running,
+        num_waiting_reqs: waiting,
+        num_waiting_uncached_tokens: waiting_uncached,
+        sampled_at: Some(at),
+        ..Default::default()
+    }
+}
+
+fn dp_report(
+    dp_rank_count: i32,
+    sampled_at: Instant,
+    loads: Vec<SchedulerLoadSnapshot>,
+) -> WorkerLoadResponse {
+    WorkerLoadResponse {
+        dp_rank_count,
+        sampled_at: Some(sampled_at),
+        loads,
+        ..Default::default()
+    }
+}
+
+struct SpillFixture {
+    policy: CacheAwarePolicy,
+    workers: Vec<Arc<dyn Worker>>,
+    feed: TestFeed,
+    prompt: Vec<u32>,
+    role: WorkerRole,
+}
+
+impl SpillFixture {
+    fn new(count: usize, role: WorkerRole, cached_len: usize, tail_len: usize) -> Self {
+        Self::with_config(count, role, cached_len, tail_len, launcher_defaults())
+    }
+
+    fn with_config(
+        count: usize,
+        role: WorkerRole,
+        cached_len: usize,
+        tail_len: usize,
+        config: CacheAwareConfig,
+    ) -> Self {
+        let worker_type = match role {
+            WorkerRole::Single => WorkerType::Regular,
+            WorkerRole::Prefill => WorkerType::Prefill,
+            WorkerRole::Decode => WorkerType::Decode,
+        };
+        let workers: Vec<Arc<dyn Worker>> = (0..count)
+            .map(|i| worker_of(&format!("http://p{i}:8000"), worker_type))
+            .collect();
+        let policy = CacheAwarePolicy::with_config(config);
+        let cached: Vec<u32> = (0..cached_len as u32).collect();
+        seed_token_tenants(&policy, &workers, &cached, &[workers[0].url()]);
+        let mut prompt = cached;
+        prompt.extend(100_000..100_000 + tail_len as u32);
+        let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
+        Self {
+            policy,
+            workers,
+            feed,
+            prompt,
+            role,
+        }
+    }
+
+    fn sampled_event_pool(count: usize, prompt_len: usize) -> Self {
+        let workers: Vec<Arc<dyn Worker>> = (0..count)
+            .map(|i| worker_of(&format!("http://p{i}:8000"), WorkerType::Prefill))
+            .collect();
+        let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+            block_size: 16,
+            ..launcher_defaults()
+        });
+        let prompt: Vec<u32> = (0..prompt_len as u32).collect();
+        let monitor = Arc::new(KvEventMonitor::new());
+        let indexer = Arc::new(KvIndex::chain());
+        let holder = indexer.intern_worker(workers[0].url()).unwrap();
+        store_blocks(&indexer, holder, &prompt, 16, 1);
+        monitor.indexers.insert(
+            normalize_model_key(workers[0].model_id()).to_string(),
+            indexer,
+        );
+        policy.set_kv_event_monitor(Some(monitor));
+        let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
+        Self {
+            policy,
+            workers,
+            feed,
+            prompt,
+            role: WorkerRole::Prefill,
+        }
+    }
+
+    fn info(&self) -> SelectWorkerInfo<'_> {
+        SelectWorkerInfo {
+            tokens: Some(&self.prompt),
+            role: self.role,
+            ..Default::default()
+        }
+    }
+
+    fn select(&self) -> Option<usize> {
+        self.policy.select_worker(&self.workers, &self.info())
+    }
+
+    fn add_load(&self, idx: usize, count: usize) {
+        for _ in 0..count {
+            self.workers[idx].increment_load();
+        }
+    }
+
+    fn load_map(
+        &self,
+        base: Option<WorkerLoadResponse>,
+        overrides: &[(usize, WorkerLoadResponse)],
+    ) -> HashMap<String, WorkerLoadResponse> {
+        let mut map: HashMap<String, WorkerLoadResponse> = match base {
+            Some(default) => self
+                .workers
+                .iter()
+                .map(|w| (w.url().to_string(), default.clone()))
+                .collect(),
+            None => HashMap::new(),
+        };
+        for (idx, load) in overrides {
+            map.insert(self.workers[*idx].url().to_string(), load.clone());
+        }
+        map
+    }
+
+    fn publish_all(&self, base: WorkerLoadResponse, overrides: &[(usize, WorkerLoadResponse)]) {
+        self.feed.publish(&self.load_map(Some(base), overrides));
+    }
+
+    fn publish_only(&self, entries: &[(usize, WorkerLoadResponse)]) {
+        self.feed.publish(&self.load_map(None, entries));
+    }
+
+    fn publish_all_with_workers(
+        &self,
+        base: WorkerLoadResponse,
+        overrides: &[(usize, WorkerLoadResponse)],
+    ) {
+        self.feed
+            .publish_with_workers(&self.workers, &self.load_map(Some(base), overrides));
+    }
+}
+
+#[test]
+fn backend_spill_gate_decisions() {
+    type Load = (i32, i32, i32);
+    let (prefill, decode, idle) = (WorkerRole::Prefill, WorkerRole::Decode, (0, 0, 0));
+
+    // Dark-fleet control: diluted local load=1 on a 12-worker pool stays under the gate
+    // both with an empty snapshot and with no load receiver wired.
+    let dark = SpillFixture::new(12, prefill, 256, 0);
+    dark.add_load(0, 1);
+    assert_eq!(dark.select(), Some(0), "empty snapshot stays on dark path");
+    dark.policy.set_load_receiver(None);
+    assert_eq!(
+        dark.select(),
+        Some(0),
+        "unwired receiver stays on dark path"
+    );
+
+    let run = |n,
+               role,
+               (cached, tail),
+               local: &[(usize, usize)],
+               base: Load,
+               over: &[(usize, Load)],
+               spill,
+               msg| {
+        let fx = SpillFixture::new(n, role, cached, tail);
+        for &(idx, delta) in local {
+            fx.add_load(idx, delta);
+        }
+        let map: Vec<_> = over
+            .iter()
+            .map(|&(i, (r, w, t))| (i, backend_queue_load(r, w, t)))
+            .collect();
+        fx.publish_all(backend_queue_load(base.0, base.1, base.2), &map);
+        let picked = fx.select().unwrap();
+        assert_eq!(picked != 0, spill, "{msg}: got worker {picked}");
+    };
+
+    run(
+        12,
+        prefill,
+        (256, 0),
+        &[(0, 1)],
+        idle,
+        &[(0, (5, 0, 0)), (1, (1, 0, 0)), (2, (1, 0, 0))],
+        true,
+        "multi-replica reported concurrency spills despite diluted local load",
+    );
+    run(
+        12,
+        prefill,
+        (4_096, 0),
+        &[(0, 1)],
+        idle,
+        &[(0, (1, 0, 0))],
+        false,
+        "no waiting queue below count floor holds affinity",
+    );
+    run(
+        12,
+        prefill,
+        (4_096, 0),
+        &[(0, 1)],
+        idle,
+        &[(0, (1, 1, 32_768))],
+        true,
+        "heavy waiting uncached tokens spill below four-request count floor",
+    );
+    run(
+        4,
+        prefill,
+        (512, 0),
+        &[],
+        idle,
+        &[(0, (1, 1, 0))],
+        false,
+        "reqs-only backend holds at one waiting request floor",
+    );
+    run(
+        4,
+        prefill,
+        (512, 0),
+        &[],
+        idle,
+        &[(0, (1, 2, 0))],
+        true,
+        "reqs-only backend spills past one waiting request",
+    );
+    run(
+        2,
+        prefill,
+        (65_536, 0),
+        &[],
+        idle,
+        &[(0, (1, 1, 4_096))],
+        false,
+        "deep 64K cached prefix resists smaller 4K waiting queue",
+    );
+    run(
+        2,
+        prefill,
+        (65_536, 0),
+        &[],
+        idle,
+        &[(0, (1, 2, 131_072))],
+        true,
+        "128K waiting queue spills past 64K cached prefix",
+    );
+    run(
+        4,
+        prefill,
+        (1_024, 0),
+        &[],
+        (2, 2, 32_768),
+        &[],
+        false,
+        "uniformly queueing pool keeps cache affinity",
+    );
+    run(
+        2,
+        decode,
+        (65_536, 0),
+        &[],
+        (4, 0, 0),
+        &[(0, (4, 2, 0))],
+        true,
+        "decode pick spills on backend queue regardless of held prefix",
+    );
+    run(
+        2,
+        prefill,
+        (256, 0),
+        &[],
+        idle,
+        &[(0, (0, 0, 8_192))],
+        true,
+        "positive waiting_uncached_tokens with waiting_reqs=0 still spills",
+    );
+    run(
+        12,
+        prefill,
+        (24_576, 1_024),
+        &[],
+        idle,
+        &[(0, (1, 5, 5_120))],
+        false,
+        "agentic 24K cached prefix resists short-tail waiting burst",
+    );
+    run(
+        12,
+        prefill,
+        (24_576, 1_024),
+        &[],
+        idle,
+        &[(0, (1, 3, 32_768))],
+        true,
+        "agentic 24K cached prefix spills when queued tokens exceed prefix",
+    );
+}
+
+#[test]
+fn freshness_partial_ranks_and_rollups_govern_spill_baselines() {
+    let now = Instant::now();
+    let stale_at = now - Duration::from_secs(10);
+    let backoff_at = now - Duration::from_secs(4);
+    let idle = backend_queue_load_at(0, 0, 0, now);
+    let check =
+        |r: &WorkerLoadResponse| fresh_rank_load(r, None, now, now, SPILL_REPORT_MAX_AGE, false);
+
+    let partial_idle_rollup = dp_report(
+        1,
+        now,
+        vec![rank_row(Some("http://downstream-0:8000"), 0, 0, 0, 0, now)],
+    );
+    let mixed_rollup = dp_report(
+        2,
+        now,
+        vec![
+            rank_row(Some("http://downstream-a:8000"), 0, 1, 2, 0, now),
+            rank_row(Some("http://downstream-b:8000"), 0, 0, 1, 1, now),
+        ],
+    );
+    let single_worker_two_ranks = dp_report(
+        2,
+        now,
+        vec![
+            rank_row(None, 0, 1, 1, 0, now),
+            rank_row(None, 1, 0, 1, 1, now),
+        ],
+    );
+
+    assert_eq!(
+        check(&WorkerLoadResponse::default()),
+        None,
+        "empty report must not fabricate zero-backlog floor"
+    );
+    assert!(
+        !check(&partial_idle_rollup)
+            .expect("rollup contributes lower-bound stats")
+            .all_fresh,
+        "rollup cannot confirm completeness"
+    );
+    assert_eq!(
+        check(&mixed_rollup).expect("mixed rollup").queued_tokens,
+        2 * u64::from(DEFAULT_MEAN_PREFILL_TOKENS) + 1
+    );
+    assert_eq!(
+        check(&single_worker_two_ranks)
+            .expect("two-rank report")
+            .queued_tokens,
+        1
+    );
+
+    let run = |count, entries: &[(usize, WorkerLoadResponse)], expect_spill, msg| {
+        let fx = SpillFixture::new(count, WorkerRole::Prefill, 512, 0);
+        fx.publish_only(entries);
+        let picked = fx.select().unwrap();
+        assert_eq!(picked != 0, expect_spill, "{msg}: got worker {picked}");
+    };
+
+    run(
+        3,
+        &[
+            (0, backend_queue_load_at(1, 1, 8_192, now)),
+            (1, backend_queue_load_at(1, 1, 8_192, now)),
+        ],
+        false,
+        "missing peer report does not drop queue baseline to zero",
+    );
+    run(
+        2,
+        &[
+            (0, backend_queue_load_at(2, 2, 16_384, stale_at)),
+            (1, backend_queue_load_at(0, 0, 0, stale_at)),
+        ],
+        false,
+        "stale reports older than 6s are ignored",
+    );
+    run(
+        2,
+        &[
+            (0, backend_queue_load_at(2, 2, 16_384, now)),
+            (1, backend_queue_load_at(0, 0, 0, backoff_at)),
+        ],
+        true,
+        "idle peer within 5s heartbeat backoff stays eligible as spill baseline",
+    );
+    run(
+        2,
+        &[
+            (0, backend_queue_load_at(32, 0, 0, now)),
+            (1, backend_queue_load_at(32, 0, 0, stale_at)),
+        ],
+        false,
+        "expired peer report does not drag down fresh-reporter mean",
+    );
+    run(
+        2,
+        &[
+            (
+                0,
+                dp_report(
+                    2,
+                    now,
+                    vec![
+                        rank_row(None, 0, 0, 0, 0, now),
+                        rank_row(None, 1, 4, 2, 32_768, stale_at),
+                    ],
+                ),
+            ),
+            (1, idle.clone()),
+        ],
+        false,
+        "stale busy DP rank does not stay alive behind a fresh idle rank",
+    );
+    run(
+        2,
+        &[
+            (
+                0,
+                dp_report(
+                    2,
+                    now,
+                    vec![
+                        rank_row(None, 0, 2, 2, 32_768, now),
+                        rank_row(None, 1, 0, 0, 0, stale_at),
+                    ],
+                ),
+            ),
+            (1, idle.clone()),
+        ],
+        true,
+        "fresh busy DP rank spills as lower bound despite stale sibling rank",
+    );
+    run(
+        2,
+        &[(0, mixed_rollup), (1, idle.clone())],
+        true,
+        "mixed multi-worker rollup spills when per-worker queue exceeds floor",
+    );
+    run(
+        2,
+        &[(0, single_worker_two_ranks), (1, idle)],
+        false,
+        "single-worker DP ranks keep affinity when summed tokens fit under floor",
+    );
+    run(
+        2,
+        &[
+            (0, backend_queue_load_at(2, 2, 32_768, now)),
+            (
+                1,
+                dp_report(
+                    4,
+                    now,
+                    vec![
+                        rank_row(None, 0, 0, 0, 0, now),
+                        rank_row(None, 1, 0, 0, 0, now),
+                    ],
+                ),
+            ),
+        ],
+        false,
+        "partial DP peer omitting ranks does not set pool min_backlog to zero",
+    );
+    run(
+        2,
+        &[
+            (0, backend_queue_load_at(0, 5, 5_000, now)),
+            (1, partial_idle_rollup),
+        ],
+        false,
+        "partial idle nested-gateway rollup never sets pool min_backlog to zero",
+    );
+}
+
+#[test]
+fn a_queued_holder_does_not_spill_onto_a_peer_hiding_in_transit_requests() {
+    let fx = SpillFixture::new(2, WorkerRole::Prefill, 512, 0);
+    // Peer 1 hides four in-transit requests (4,096 tokens > holder's 2,048 queued).
+    fx.add_load(1, 4);
+    fx.publish_all(
+        backend_queue_load(0, 0, 0),
+        &[(0, backend_queue_load(1, 1, 2_048))],
+    );
+    assert_eq!(
+        fx.select(),
+        Some(0),
+        "a peer's unaccounted local in-flight work floors the pool backlog baseline"
+    );
+}
+
+#[test]
+fn sampled_large_pool_spill_gate_respects_fresh_peer_reports() {
+    // Pool larger than 2 * FLEET_SAMPLE (32) exercises select_worker_sampled.
+    let fx = SpillFixture::sampled_event_pool(40, 1_024);
+
+    // Only holder 0 reports: unmeasured peers must not fabricate min_backlog=0.
+    fx.publish_only(&[(0, backend_queue_load(10, 2, 32_768))]);
+    for _ in 0..8 {
+        assert_eq!(
+            fx.select(),
+            Some(0),
+            "a sample with no fresh peer reports must not spill holder onto unmeasured peers"
+        );
+    }
+
+    // Once all 40 peers report idle, holder 0 keeps hits while idle and spills when queueing.
+    fx.publish_all(backend_queue_load(0, 0, 0), &[]);
+    assert_eq!(
+        fx.select(),
+        Some(0),
+        "idle holder wins cache hit before queueing"
+    );
+    fx.publish_all(
+        backend_queue_load(0, 0, 0),
+        &[(0, backend_queue_load(1, 2, 32_768))],
+    );
+    assert!(
+        fx.select().is_some_and(|idx| idx != 0),
+        "sampled large pools must spill a queueing holder using backend load reports"
+    );
+}
+
+#[test]
+fn completed_post_sample_requests_do_not_inflate_effective_load_or_backlog() {
+    // Part A: Completed post-sample requests drop out with live local load.
+    let fx = SpillFixture::new(12, WorkerRole::Prefill, 512, 0);
+    fx.add_load(0, 10);
+    fx.publish_all_with_workers(backend_queue_load(10, 0, 0), &[]);
+    for _ in 0..8 {
+        let picked = fx.select().unwrap();
+        assert_eq!(
+            picked, 0,
+            "completed post-sample requests must not spill a balanced holder"
+        );
+        fx.workers[picked].increment_load();
+        fx.workers[picked].decrement_load();
+    }
+    assert_eq!(fx.select(), Some(0), "holder concurrency stayed 10");
+
+    // Active post-sample local dispatches stack on top of reported concurrency and spill immediately.
+    let burst = SpillFixture::new(12, WorkerRole::Prefill, 512, 0);
+    burst.publish_all_with_workers(backend_queue_load(10, 0, 0), &[]);
+    let spilled = (0..10).any(|_| {
+        let picked = burst.select().unwrap();
+        burst.workers[picked].increment_load();
+        picked != 0
+    });
+    assert!(
+        spilled,
+        "active post-sample local growth must stack and spill before the next poll"
+    );
+
+    // Part B: A finished post-sample request on an idle peer leaves no phantom backlog.
+    let pair = SpillFixture::new(2, WorkerRole::Prefill, 512, 0);
+    pair.publish_all(
+        backend_queue_load(0, 0, 0),
+        &[(0, backend_queue_load(1, 1, 2_048))],
+    );
+    let big_prompt: Vec<u32> = (10_000..26_384).collect();
+    let big_info = SelectWorkerInfo {
+        tokens: Some(&big_prompt),
+        role: WorkerRole::Prefill,
+        ..Default::default()
+    };
+    assert_eq!(pair.policy.select_worker(&pair.workers, &big_info), Some(1));
+    assert_eq!(
+        pair.select(),
+        Some(1),
+        "a finished post-sample request on an idle peer must not block a queued holder from spilling"
+    );
+}
+
+#[test]
+fn delayed_report_completions_between_sample_and_publish_do_not_spill_balanced_holder() {
+    let fx = SpillFixture::new(12, WorkerRole::Prefill, 512, 0);
+    fx.workers[0].enable_load_timeline();
+    fx.add_load(0, 10);
+    std::thread::sleep(Duration::from_millis(2));
+    let sampled_at = Instant::now();
+    std::thread::sleep(Duration::from_millis(2));
+    for _ in 0..10 {
+        fx.workers[0].decrement_load();
+    }
+
+    fx.publish_all_with_workers(backend_queue_load_at(10, 0, 0, sampled_at), &[]);
+    assert_eq!(
+        fx.policy
+            .active_load_snapshot()
+            .and_then(|s| s.report_for_worker(&fx.workers[0]).map(|r| r.2)),
+        Some(Some(10)),
+        "reconciled baseline at sampled_at must be Some(10), not None"
+    );
+    fx.add_load(0, 10);
+    assert_eq!(
+        fx.select(),
+        Some(0),
+        "completions between sampled_at and publish followed by replacements must not double-count"
+    );
+
+    // Positive baseline suppresses replacement double-counting while still
+    // stacking net growth above the baseline onto reported concurrency.
+    let positive_baseline = FreshRankLoad {
+        running_reqs: 20,
+        waiting_reqs: 0,
+        queued_tokens: 0,
+        local_at_sample: Some(10),
+        all_fresh: true,
+    };
+    assert_eq!(positive_baseline.effective_load(10, 0.0), 20);
+    assert_eq!(positive_baseline.effective_load(15, 0.0), 25);
+}
+
+#[test]
+fn discounted_waiting_reqs_do_not_inflate_comparison_mean_for_overloaded_holder() {
+    // 1) Overloaded running holder (5 running + 7 short waits fitting in 16K prefix) must still spill.
+    let fx12 = SpillFixture::new(12, WorkerRole::Prefill, 16_384, 512);
+    fx12.publish_all(
+        backend_queue_load(0, 0, 0),
+        &[(0, backend_queue_load(5, 7, 3_584))],
+    );
+    assert!(
+        fx12.select().is_some_and(|idx| idx != 0),
+        "adding cached waiting requests to an overloaded holder must not shut off spilling"
+    );
+
+    // 2) Multi-replica holder (local=7, 2 running + 20 short waits <= 16K prefix) above 3 idle peers.
+    let fx4 = SpillFixture::new(4, WorkerRole::Prefill, 16_384, 512);
+    fx4.add_load(0, 7);
+    fx4.publish_all_with_workers(
+        backend_queue_load(0, 0, 0),
+        &[(0, backend_queue_load(2, 20, 10_240))],
+    );
+    assert!(
+        fx4.select().is_some_and(|idx| idx != 0),
+        "multi-replica holder with local=7 above idle peers must still spill under deep-prefix protection"
+    );
+
+    // 3) Partial report (all_fresh = false) must not omit waiting_reqs under deep-prefix protection.
+    let partial = FreshRankLoad {
+        running_reqs: 1,
+        waiting_reqs: 5,
+        queued_tokens: 5_120,
+        local_at_sample: None,
+        all_fresh: false,
+    };
+    assert_eq!(partial.effective_load(0, 24_576.0), 6);
+    assert_eq!(
+        FreshRankLoad {
+            all_fresh: true,
+            ..partial
+        }
+        .effective_load(0, 24_576.0),
+        1
+    );
+
+    // 4) Deep-prefix waiting-request protection keeps holder even at price=0, so
+    // enabling balance_prefix_margin_tokens must not over-count prefix_margin_held.
+    let priced_fx =
+        SpillFixture::with_config(12, WorkerRole::Prefill, 24_576, 1_024, priced_defaults());
+    priced_fx.publish_all(
+        backend_queue_load(0, 0, 0),
+        &[(0, backend_queue_load(1, 5, 5_120))],
+    );
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    assert_eq!(
+        metrics::with_local_recorder(&recorder, || priced_fx.select()),
+        Some(0)
+    );
+    assert!(
+        !handle
+            .render()
+            .contains("smg_cache_aware_prefix_margin_held_total"),
+        "deep-prefix waiting-request protection must not be counted as prefix_margin_held"
+    );
+}
+
+#[test]
+fn unsampled_holder_does_not_subtract_its_waiting_queue_from_sampled_peer_mean() {
+    let policy = CacheAwarePolicy::with_config(launcher_defaults());
+    let sampled: Vec<usize> = (0..16).collect();
+    let spill = SpillPoolContext {
+        loads: None,
+        avg_local_load: 0.0,
+        reported: Some(ReportedPoolSummary {
+            avg_load: 6.0,
+            count: 16,
+            min_backlog: 0,
+            all_reported: true,
+        }),
+        sampled_indices: Some(&sampled),
+    };
+    let holder_fresh = FreshRankLoad {
+        running_reqs: 6,
+        waiting_reqs: 96,
+        queued_tokens: 12_288,
+        local_at_sample: Some(0),
+        all_fresh: true,
+    };
+    assert!(
+        !policy.over_dual_count_gate(20, 0, Some(holder_fresh), spill, 16_384.0, 0.0),
+        "an unsampled holder must not subtract its discounted waiting_reqs from peers' sampled mean"
+    );
+}
+
+#[test]
+fn messages_with_distinct_images_spread_across_workers_and_keep_affinity() {
+    use std::collections::HashSet;
+
+    use openai_protocol::{common::GenerationRequest, messages::CreateMessageRequest};
+    use serde_json::json;
+
+    let make = |messages: serde_json::Value| -> CreateMessageRequest {
+        serde_json::from_value(json!({
+            "model": "claude-sonnet-4-5-20250929",
+            "max_tokens": 16,
+            "messages": messages,
+        }))
+        .unwrap()
+    };
+    let img = |id: usize| json!({"type": "image", "source": {"type": "url", "url": format!("https://example.com/img-{id}.png")}});
+
+    // 60 requests sharing one short prompt before distinct images spread across all 8 workers.
+    // Increment each chosen worker's in-flight load in waves of 8 so tie-breaking is deterministic
+    // while max - min load stays <= 1 (well below balance_abs_threshold = 32).
+    let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+        eviction_interval_secs: 0,
+        ..Default::default()
+    });
+    let workers = make_workers(&[
+        "http://w0:8000",
+        "http://w1:8000",
+        "http://w2:8000",
+        "http://w3:8000",
+        "http://w4:8000",
+        "http://w5:8000",
+        "http://w6:8000",
+        "http://w7:8000",
+    ]);
+    let mut seen_workers = HashSet::new();
+    let mut in_flight = Vec::with_capacity(8);
+    for i in 0..60 {
+        let req = make(json!([{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "describe what appears in this image."},
+                img(i)
+            ]
+        }]));
+        let key = req.routing_text();
+        let chosen = policy
+            .select_worker(
+                &workers,
+                &SelectWorkerInfo {
+                    request_text: Some(&key),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        seen_workers.insert(chosen);
+        workers[chosen].increment_load();
+        in_flight.push(chosen);
+        if in_flight.len() == workers.len() {
+            for idx in in_flight.drain(..) {
+                workers[idx].decrement_load();
+            }
+        }
+    }
+    for idx in in_flight.drain(..) {
+        workers[idx].decrement_load();
+    }
+    assert_eq!(seen_workers.len(), 8);
+
+    // Repeating an identical image request and appending a follow-up turn keep worker affinity.
+    let turn1 = make(json!([{
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "summarize this chart"},
+            img(999)
+        ]
+    }]));
+    let turn1_key = turn1.routing_text();
+    let first_worker = policy
+        .select_worker(
+            &workers,
+            &SelectWorkerInfo {
+                request_text: Some(&turn1_key),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let repeat_worker = policy
+        .select_worker(
+            &workers,
+            &SelectWorkerInfo {
+                request_text: Some(&turn1_key),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(repeat_worker, first_worker);
+
+    let turn2 = make(json!([
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "summarize this chart"},
+                img(999)
+            ]
+        },
+        {
+            "role": "assistant",
+            "content": "It shows quarterly revenue."
+        },
+        {
+            "role": "user",
+            "content": "Which quarter peaked?"
+        }
+    ]));
+    let turn2_key = turn2.routing_text();
+    let followup_worker = policy
+        .select_worker(
+            &workers,
+            &SelectWorkerInfo {
+                request_text: Some(&turn2_key),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(followup_worker, first_worker);
+}
+
+/// The class the request's selection tag holds for the worker `info` picks,
+/// with the decisions counter's lines.
+async fn picked_class(
+    policy: &CacheAwarePolicy,
+    workers: &[Arc<dyn Worker>],
+    info: &SelectWorkerInfo<'_>,
+) -> (usize, Option<&'static str>, Vec<String>) {
+    let recorder = PrometheusBuilder::new()
+        .set_buckets_for_metric(
+            Matcher::Full(String::from("smg_cache_aware_match_ratio")),
+            CACHE_AWARE_MATCH_RATIO_BUCKETS,
+        )
+        .unwrap()
+        .build_recorder();
+    let handle = recorder.handle();
+    let (idx, class) = selection_tag::scope(async {
+        let idx = metrics::with_local_recorder(&recorder, || {
+            policy.select_worker(workers, info).expect("a worker")
+        });
+        (idx, selection_tag::class_for(workers[idx].as_ref()))
+    })
+    .await;
+    let rendered = handle.render();
+    let lines = rendered
+        .lines()
+        .filter(|line| {
+            line.starts_with("smg_selection_decisions_total{")
+                || line.starts_with("smg_cache_aware_match_ratio_bucket{")
+        })
+        .map(str::to_owned)
+        .collect();
+    (idx, class.map(|class| class.outcome), lines)
+}
+
+/// An event decision whose deepest holder (`w1`, two blocks) is gated hot,
+/// so it spills to `w2`, which holds the first block or nothing.
+fn event_spill_off_the_deepest_holder(
+    config: CacheAwareConfig,
+    shallower: bool,
+) -> (CacheAwarePolicy, Vec<Arc<dyn Worker>>) {
+    let policy = CacheAwarePolicy::with_config(config);
+    let workers = make_workers(&["http://w1:8000", "http://w2:8000"]);
+    // avg = 50; w1 clears both gate margins (100 > 50 * 1.1, 100 > 50 + 32).
+    for _ in 0..100 {
+        workers[0].increment_load();
+    }
+    policy.init_workers(&workers);
+    let indexer = Arc::new(KvIndex::chain());
+    let deepest = indexer.intern_worker("http://w1:8000").unwrap();
+    let other = indexer.intern_worker("http://w2:8000").unwrap();
+    store_blocks(&indexer, deepest, &[1, 2, 3, 4, 5, 6, 7, 8], 4, 1);
+    if shallower {
+        store_blocks(&indexer, other, &[1, 2, 3, 4], 4, 1);
+    }
+    let monitor = Arc::new(KvEventMonitor::new());
+    monitor.indexers.insert("unknown".to_string(), indexer);
+    policy.set_kv_event_monitor(Some(monitor));
+    (policy, workers)
+}
+
+/// Whether a spill's outcome is `non_holder` or `not_deepest` turns on the
+/// gather alone: the default exact-maximum gather reads the deepest holders
+/// only, so a pick outside them has no depth of its own read, held or not;
+/// a gather of every worker (here, a selection temperature) reads each
+/// holder's depth, so a pick that holds nothing is a non-holder and one that
+/// holds a shorter prefix a shallower holder.
+#[tokio::test]
+async fn a_spill_is_classed_by_what_the_gather_read() {
+    let all_workers = CacheAwareConfig {
+        selection_temperature: 0.5,
+        ..test_config()
+    };
+    for (config, shallower, expected) in [
+        (test_config(), false, selection_tag::NOT_DEEPEST),
+        (test_config(), true, selection_tag::NOT_DEEPEST),
+        (all_workers.clone(), false, selection_tag::NON_HOLDER),
+        (all_workers, true, selection_tag::SHALLOWER_HOLDER),
+    ] {
+        let temperature = config.selection_temperature;
+        let (policy, workers) = event_spill_off_the_deepest_holder(config, shallower);
+        let tokens = [1, 2, 3, 4, 5, 6, 7, 8];
+        let info = SelectWorkerInfo {
+            tokens: Some(&tokens),
+            ..Default::default()
+        };
+        let (idx, outcome, lines) = picked_class(&policy, &workers, &info).await;
+        let case = format!("temperature {temperature}, w2 holds a block: {shallower}");
+        assert_eq!(idx, 1, "the hot deepest holder spills ({case})");
+        assert_eq!(outcome, Some(expected), "{case}");
+        let counted = format!(
+            "smg_selection_decisions_total{{selection=\"cache-aware-default\",\
+             outcome=\"{expected}\"}} 1"
+        );
+        assert!(lines.contains(&counted), "{case}: {lines:?}");
+    }
+}
+
+/// A tree decision reads the depth of the deepest match's tenants alone: a
+/// spill off them is `not_deepest`, as the tree never read the pick's own.
+#[tokio::test]
+async fn a_tree_spill_off_the_deepest_tenant_is_not_deepest() {
+    let policy = CacheAwarePolicy::with_config(test_config());
+    let workers = make_workers(&["http://w1:8000", "http://w2:8000"]);
+    let tokens: Vec<u32> = (0..32).collect();
+    seed_token_tenants(&policy, &workers, &tokens, &["http://w1:8000"]);
+    for _ in 0..100 {
+        workers[0].increment_load();
+    }
+    let info = SelectWorkerInfo {
+        tokens: Some(&tokens),
+        ..Default::default()
+    };
+    let (idx, outcome, _) = picked_class(&policy, &workers, &info).await;
+    assert_eq!(idx, 1, "the hot tenant spills");
+    assert_eq!(outcome, Some(selection_tag::NOT_DEEPEST));
+}
+
+/// The string tree reads a mixed-script prompt in UTF-8 bytes: 2,000 cached
+/// CJK chars (6,000 bytes) before 2,500 uncached ASCII ones is 6,000 of
+/// 8,500 bytes held (0.706; 0.444 in chars). The pick's class and the match
+/// ratio read the same match: its holder is the deepest holder, and the
+/// ratio lands between 0.7 and 0.8.
+#[tokio::test]
+async fn a_mixed_script_prompt_is_tagged_and_observed_in_bytes() {
+    let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+        cache_threshold: 0.5,
+        ..launcher_defaults()
+    });
+    let workers = make_workers(&["http://w1:8000", "http://w2:8000"]);
+    let prefix = "語".repeat(2_000);
+    seed_string_tenants(&policy, &workers, &prefix, &["http://w1:8000"]);
+    workers[0].increment_load();
+    let mixed = format!("{prefix}{}", "a".repeat(2_500));
+    let info = SelectWorkerInfo {
+        request_text: Some(&mixed),
+        ..Default::default()
+    };
+    let (idx, outcome, lines) = picked_class(&policy, &workers, &info).await;
+    assert_eq!(idx, 0, "the holder keeps the prompt");
+    assert_eq!(outcome, Some(selection_tag::DEEPEST_HOLDER));
+    for (edge, count) in [("0.7", 0), ("0.8", 1)] {
+        let bucket = format!(
+            "smg_cache_aware_match_ratio_bucket{{selection=\"cache-aware-default\",\
+             le=\"{edge}\"}} {count}"
+        );
+        assert!(lines.contains(&bucket), "{bucket} in {lines:?}");
     }
 }

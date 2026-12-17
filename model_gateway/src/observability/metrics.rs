@@ -32,15 +32,13 @@ use smg_worker::metrics::{
 
 use crate::{
     config::{ConfigError, ConfigResult},
+    policies::selection_tag::PickClass,
     routers::grpc::regular::symphony::telemetry as symphony_telemetry,
 };
 
-/// Per-thread caches of the handles the gateway's per-request records go
-/// through: the HTTP layer's, the stream-timing set's, the selection's, the
-/// cache-aware decision's, the index lookup's, the admission gauges' and the
-/// body path's. The worker's own caches are the worker module's
-/// (`smg_worker::metrics::writers`); the helpers and the installed flag are the
-/// worker crate's, so every writer records the same way.
+/// Per-thread handles for the gateway's per-request metrics. The worker
+/// keeps its own caches in `smg_worker::metrics::writers`. Both use the
+/// worker crate's helpers and installed flag.
 mod handles {
     use std::{
         cell::{OnceCell, RefCell},
@@ -59,21 +57,16 @@ mod handles {
         ByLabels, MAX_KEPT_PER_MAP,
     };
 
-    use super::{intern_model_label, intern_string};
+    use super::{intern_model_label, intern_string, PickClass};
 
-    /// Handles by the matched path (the only label a request computes: the
-    /// route template, the gateway's own, so these maps hash with FxHash).
+    /// Only the matched path is computed per request here. The gateway owns it, so we use FxHash.
     pub(super) type ByPath<H> = FxHashMap<String, H>;
-    /// Handles by method, then matched path.
     pub(super) type ByMethodAndPath<H> = FxHashMap<&'static str, ByPath<H>>;
-    /// Response counters by matched path, then status code, then error code.
-    /// The error-code level keeps the standard hasher: a worker's own error
-    /// code can reach it through the response middleware, so that key is not
-    /// one the gateway controls.
+    /// Key by matched path, status, then error code. Keep the standard hasher for error codes
+    /// because response middleware can pass through a worker's code.
     pub(super) type ByPathStatusAndError =
         FxHashMap<String, FxHashMap<u16, HashMap<String, Counter>>>;
 
-    /// The static labels of the stream-timing set.
     #[derive(Clone, Copy, PartialEq, Eq, Hash)]
     pub(super) struct StreamLabels {
         pub(super) router_type: &'static str,
@@ -81,7 +74,6 @@ mod handles {
         pub(super) endpoint: &'static str,
     }
 
-    /// The static labels of `smg_worker_selection_total`.
     #[derive(Clone, Copy, PartialEq, Eq, Hash)]
     pub(super) struct SelectionLabels {
         pub(super) worker_type: &'static str,
@@ -89,36 +81,22 @@ mod handles {
         pub(super) policy: &'static str,
     }
 
-    /// The handles of one label set of the stream-timing set, each built
-    /// the first time a stream has something for it, so the series that
-    /// exist are exactly the ones recorded to.
+    /// Create each series on its first observation so unused series stay absent.
     #[derive(Default)]
     pub(super) struct StreamHandles {
-        /// `smg_router_ttft_seconds`.
         pub(super) ttft: OnceCell<Histogram>,
-        /// `smg_router_dispatch_wait_seconds`.
         pub(super) dispatch_wait: OnceCell<Histogram>,
-        /// `smg_router_dispatch_wait_after_body_seconds`.
         pub(super) dispatch_wait_after_body: OnceCell<Histogram>,
-        /// `smg_router_tpot_seconds`.
         pub(super) tpot: OnceCell<Histogram>,
-        /// `smg_router_time_to_first_token_seconds`.
         pub(super) first_token: OnceCell<Histogram>,
-        /// `smg_router_request_time_per_output_token_seconds`.
         pub(super) per_output_token: OnceCell<Histogram>,
-        /// `smg_router_generation_duration_seconds`.
         pub(super) generation: OnceCell<Histogram>,
-        /// `smg_router_tokens_total{token_type="input"}`.
         pub(super) input_tokens: OnceCell<Counter>,
-        /// `smg_router_tokens_total{token_type="output"}`.
         pub(super) output_tokens: OnceCell<Counter>,
-        /// `smg_router_tokens_total{token_type="cached"}`.
         pub(super) cached_tokens: OnceCell<Counter>,
     }
 
-    /// The handles of one `(endpoint, tenant, model)` tuple for HTTP tenant
-    /// token accounting, each built lazily on first sight so optional or unused
-    /// series never materialize.
+    /// Like [`StreamHandles`], leave unused HTTP tenant series absent.
     #[derive(Default)]
     pub(super) struct TenantTokenHandles {
         pub(super) input_tokens: OnceCell<Counter>,
@@ -144,8 +122,7 @@ mod handles {
     type TenantModelHandles = HashMap<Arc<str>, TenantTokenHandles>;
     type EndpointTenantHandles = HashMap<Arc<str>, TenantModelHandles>;
 
-    /// Bounded per-thread cache of tenant token handles keyed by
-    /// `endpoint -> tenant -> model`.
+    /// Bound the per-thread cache by the number of `(endpoint, tenant, model)` tuples.
     #[derive(Default)]
     pub(super) struct TenantTokenCache {
         by_endpoint: FxHashMap<&'static str, EndpointTenantHandles>,
@@ -204,9 +181,8 @@ mod handles {
         }
     }
 
-    /// Uses the one handle of a series with no dynamic label: this thread's
-    /// kept handle, built on first use, or a key built per call when handles
-    /// are not kept.
+    /// For a series without dynamic labels, reuse the thread's first handle while caching is
+    /// on. Otherwise build one per call.
     pub(super) fn with_single<H>(
         kept: &'static LocalKey<RefCell<Option<H>>>,
         build: impl FnOnce() -> H,
@@ -219,11 +195,8 @@ mod handles {
         kept.with_borrow_mut(|slot| use_handle(slot.get_or_insert_with(build)));
     }
 
-    /// Uses the handle under a static label (or a tuple of them): this
-    /// thread's kept handle, built on the label's first sight, or a key
-    /// built per call when handles are not kept. A static label set is
-    /// finite, so the map needs no cap; its labels are the gateway's own
-    /// constants, so the map hashes with FxHash.
+    /// Use gateway constants or tuples of them. They are trusted keys for FxHash and form a
+    /// finite set, so the map needs no cap. Reuse handles per key as in [`with_single`].
     pub(super) fn with_static<K: Copy + Eq + Hash, H>(
         kept: &'static LocalKey<RefCell<FxHashMap<K, H>>>,
         label: K,
@@ -254,16 +227,20 @@ mod handles {
         pub(super) static WORKER_SELECTIONS: RefCell<ByLabels<SelectionLabels, Counter>> = RefCell::new(FxHashMap::default());
         /// `smg_mm_request_images` by source class, then the model.
         pub(super) static MM_REQUEST_IMAGES: RefCell<ByLabels<&'static str, Histogram>> = RefCell::new(FxHashMap::default());
-        /// `smg_cache_aware_policy_branch_total` by branch.
-        pub(super) static CACHE_AWARE_BRANCHES: RefCell<FxHashMap<&'static str, Counter>> = RefCell::new(FxHashMap::default());
+        /// `smg_cache_aware_policy_branch_total` by selection policy and branch.
+        pub(super) static CACHE_AWARE_BRANCHES: RefCell<FxHashMap<(&'static str, &'static str), Counter>> = RefCell::new(FxHashMap::default());
+        /// `smg_selection_decisions_total` by selection policy and outcome.
+        pub(super) static SELECTION_DECISIONS: RefCell<FxHashMap<PickClass, Counter>> = RefCell::new(FxHashMap::default());
+        /// `smg_selection_time_to_first_token_seconds` by selection policy and outcome, then the model.
+        pub(super) static SELECTION_TTFTS: RefCell<ByLabels<PickClass, Histogram>> = RefCell::new(FxHashMap::default());
         /// `smg_manual_policy_branch_total` by branch.
         pub(super) static MANUAL_BRANCHES: RefCell<FxHashMap<&'static str, Counter>> = RefCell::new(FxHashMap::default());
         /// `smg_consistent_hashing_policy_branch_total` by branch.
         pub(super) static CONSISTENT_HASHING_BRANCHES: RefCell<FxHashMap<&'static str, Counter>> = RefCell::new(FxHashMap::default());
         /// `smg_prefix_hash_policy_branch_total` by branch.
         pub(super) static PREFIX_HASH_BRANCHES: RefCell<FxHashMap<&'static str, Counter>> = RefCell::new(FxHashMap::default());
-        /// `smg_cache_aware_match_ratio`: one series.
-        pub(super) static CACHE_AWARE_MATCH_RATIO: RefCell<Option<Histogram>> = const { RefCell::new(None) };
+        /// `smg_cache_aware_match_ratio` by selection policy.
+        pub(super) static CACHE_AWARE_MATCH_RATIO: RefCell<FxHashMap<&'static str, Histogram>> = RefCell::new(FxHashMap::default());
         /// `smg_kv_index_lookup_seconds` by index.
         pub(super) static KV_INDEX_LOOKUPS: RefCell<FxHashMap<&'static str, Histogram>> = RefCell::new(FxHashMap::default());
         /// `smg_routing_key_source_total` by source.
@@ -274,15 +251,15 @@ mod handles {
         pub(super) static ADMISSION_INFLIGHT: RefCell<Option<Gauge>> = const { RefCell::new(None) };
         /// `smg_router_request_body_path_total` by path, then reason.
         pub(super) static REQUEST_BODY_PATHS: RefCell<FxHashMap<(&'static str, &'static str), Counter>> = RefCell::new(FxHashMap::default());
+        /// `smg_router_controller_ask_duration_seconds` by kind, then outcome.
+        pub(super) static CONTROLLER_ASKS: RefCell<FxHashMap<(&'static str, &'static str), Histogram>> = RefCell::new(FxHashMap::default());
         /// `smg_router_request_buffers_released_early_bytes_total`: one series.
         pub(super) static REQUEST_BUFFERS_RELEASED_EARLY: RefCell<Option<Counter>> = const { RefCell::new(None) };
         /// `smg_tenant_tokens_total` and `smg_tenant_token_usage_outcomes_total`.
         pub(super) static TENANT_TOKENS: RefCell<TenantTokenCache> = RefCell::new(TenantTokenCache::default());
     }
 
-    /// For tests: this thread's kept handles of the gateway's families,
-    /// dropped, and the installed flag given its say back. The worker's
-    /// module keeps its own handles and has its own reset.
+    /// Restore the installed flag's control on this thread. Reset worker handles separately.
     #[cfg(test)]
     pub(super) fn reset() {
         force_on_this_thread(None);
@@ -295,26 +272,24 @@ mod handles {
         WORKER_SELECTIONS.with_borrow_mut(HashMap::clear);
         MM_REQUEST_IMAGES.with_borrow_mut(HashMap::clear);
         CACHE_AWARE_BRANCHES.with_borrow_mut(HashMap::clear);
+        SELECTION_DECISIONS.with_borrow_mut(HashMap::clear);
+        SELECTION_TTFTS.with_borrow_mut(HashMap::clear);
         MANUAL_BRANCHES.with_borrow_mut(HashMap::clear);
         CONSISTENT_HASHING_BRANCHES.with_borrow_mut(HashMap::clear);
         PREFIX_HASH_BRANCHES.with_borrow_mut(HashMap::clear);
-        CACHE_AWARE_MATCH_RATIO.set(None);
+        CACHE_AWARE_MATCH_RATIO.with_borrow_mut(HashMap::clear);
         KV_INDEX_LOOKUPS.with_borrow_mut(HashMap::clear);
         ROUTING_KEY_SOURCES.with_borrow_mut(HashMap::clear);
         ADMISSION_QUEUE_DEPTH.set(None);
         ADMISSION_INFLIGHT.set(None);
         REQUEST_BODY_PATHS.with_borrow_mut(HashMap::clear);
+        CONTROLLER_ASKS.with_borrow_mut(HashMap::clear);
         REQUEST_BUFFERS_RELEASED_EARLY.set(None);
         TENANT_TOKENS.with_borrow_mut(TenantTokenCache::clear);
     }
 }
 
-// =============================================================================
-// STATIC STRING CONSTANTS
-// =============================================================================
-
-/// Static lookup table for common HTTP status codes to avoid allocations.
-/// Returns a static string for known codes, or None for unknown codes.
+/// Common status codes avoid allocation. Other codes return `None`.
 #[inline]
 pub fn status_code_to_static_str(code: u16) -> Option<&'static str> {
     // Using a match with explicit arms is faster than a lookup table for this size
@@ -337,7 +312,6 @@ pub fn status_code_to_static_str(code: u16) -> Option<&'static str> {
     }
 }
 
-/// Static HTTP method strings to avoid allocations on every request.
 pub(crate) mod http_methods {
     pub const GET: &str = "GET";
     pub const POST: &str = "POST";
@@ -348,7 +322,7 @@ pub(crate) mod http_methods {
     pub const OPTIONS: &str = "OPTIONS";
 }
 
-/// Convert HTTP method to static string. Returns the method as-is for unknown methods.
+/// Unrecognized methods map to `OTHER`.
 #[inline]
 pub fn method_to_static_str(method: &str) -> &'static str {
     match method {
@@ -390,12 +364,8 @@ impl Default for PrometheusConfig {
 }
 
 impl PrometheusConfig {
-    /// Refuses a duration bucket list the exporter would render wrongly: a
-    /// bound that is not a finite number above 0, or bounds that do not
-    /// ascend strictly (the `le` labels of every duration histogram would
-    /// come out of order). The one check for every construction path, so
-    /// the CLI and the Python binding refuse the same list with the same
-    /// words.
+    /// Use this check on every construction path so the CLI and Python report the same errors.
+    /// Require finite, positive bounds in strictly increasing order to preserve `le` ordering.
     pub fn validate_duration_buckets(buckets: &[f64]) -> ConfigResult<()> {
         if let Some(bad) = buckets.iter().find(|b| !b.is_finite() || **b <= 0.0) {
             return Err(ConfigError::invalid_value(
@@ -419,71 +389,48 @@ impl PrometheusConfig {
 /// `PrometheusBuilder::upkeep_timeout()` in `start_prometheus`.
 pub(crate) const UPKEEP_INTERVAL_SECS: u64 = 5 * 60;
 
-/// Histogram buckets for `smg_cache_aware_match_ratio`. The ratio is
-/// dimensionless (matched/input, 0..1), so it takes deciles instead of the
-/// duration buckets; `le="0"` isolates requests with no cached prefix at all.
+/// Deciles of matched/input (0..1). The zero bucket isolates requests with no cached prefix.
 pub(crate) const CACHE_AWARE_MATCH_RATIO_BUCKETS: &[f64] =
     &[0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0];
 
-/// Time to first token on edges that resolve it. The same observation as
-/// `smg_router_ttft_seconds`, which keeps the request-duration buckets (and
-/// so the `le` values recording rules were written against).
+/// Same observations as `smg_router_ttft_seconds` on buckets tuned for first-token latency.
 pub(crate) const TIME_TO_FIRST_TOKEN_SECONDS: &str = "smg_router_time_to_first_token_seconds";
-/// Per-request mean time per output token on edges that resolve it. The
-/// same observation as `smg_router_tpot_seconds`, which keeps the
-/// request-duration buckets; named like the servicer's per-request mean
-/// (`request_time_per_output_token`), as the per-interval gap is another
-/// family's quantity.
+/// The same first token, by the class of the cache-aware pick the answer came from, on the
+/// same edges. Named so that the `ttft_seconds` suffix matcher does not also claim it.
+pub(crate) const SELECTION_TIME_TO_FIRST_TOKEN_SECONDS: &str =
+    "smg_selection_time_to_first_token_seconds";
+/// Same per-request mean as `smg_router_tpot_seconds`. The name follows the servicer's
+/// `request_time_per_output_token` to distinguish it from the gap between individual tokens.
 pub(crate) const REQUEST_TIME_PER_OUTPUT_TOKEN_SECONDS: &str =
     "smg_router_request_time_per_output_token_seconds";
 
-/// The wait ahead of the dispatch an answer's clocks start at: from the
-/// request's entry at the edge to the answering attempt's RPC dispatch.
-/// Observed once per answer, streamed or collected, under the labels of
-/// `smg_router_ttft_seconds`. For a streamed answer the two add up to the
-/// time to first token from the request's receipt; a collected answer has no
-/// first token, so this family's count also holds the collected answers and
-/// is not the count of `smg_router_ttft_seconds`. A Responses tool loop
-/// observes one per turn, a later turn's from that turn's start.
+/// See [`StreamingMetricsParams::dispatch_wait`] for the clock and
+/// [`Metrics::record_streaming_metrics`] for which answers count.
 pub(crate) const DISPATCH_WAIT_SECONDS: &str = "smg_router_dispatch_wait_seconds";
 
-/// The dispatch wait without the upload of the request body: the
-/// observation of [`DISPATCH_WAIT_SECONDS`] (once per answer, the same
-/// labels, buckets and end) less the time the read of the body waited for
-/// the client, from the first read that found the body not yet there to
-/// where its reader let go of the body. What the gateway does for the
-/// request is in both, on either side of that read: authentication, the
-/// wait for an admission permit, the run of the WASM modules. A body that
-/// came whole, and a generation that read no body (a later turn of a tool
-/// loop), takes nothing off: its dispatch wait is observed here unchanged.
-/// A multipart upload is measured as any other body: its route stands
-/// outside the request-body deadline layer and takes the measure alone.
+/// Exclude the interval from the first pending body read until the reader releases the body.
+/// Multipart uploads use the same measure in the body timeout layer's stall-only mode.
 pub(crate) const DISPATCH_WAIT_AFTER_BODY_SECONDS: &str =
     "smg_router_dispatch_wait_after_body_seconds";
 
-/// Histogram buckets for `smg_router_time_to_first_token_seconds`: six per
-/// decade (1, 1.5, 2, 3, 5, 7.5) from 10 ms to 10 s, where a first-token
-/// objective lives, then coarser to two minutes; a first token later than that
-/// is a timeout class and lands in `+Inf`. The request-duration list has four
-/// edges between 50 ms and 500 ms; this one has seven.
+const CONTROLLER_ASK_DURATION_SECONDS: &str = "smg_router_controller_ask_duration_seconds";
+
+/// Six buckets per decade cover first-token objectives from 10 ms to 10 s. Coarser buckets
+/// extend to two minutes, beyond which first tokens fall in the `+Inf` timeout bucket.
 pub(crate) const TIME_TO_FIRST_TOKEN_BUCKETS: &[f64] = &[
     0.01, 0.015, 0.02, 0.03, 0.05, 0.075, 0.1, 0.15, 0.2, 0.3, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 5.0,
     7.5, 10.0, 20.0, 30.0, 60.0, 120.0,
 ];
 
-/// Histogram buckets for `smg_router_request_time_per_output_token_seconds`: six per
-/// decade (1, 1.5, 2, 3, 5, 7.5) from 1 ms to 1 s, where a per-token objective
-/// lives, then two edges for stalled decodes. The request-duration list has
-/// four edges between 5 ms and 50 ms; this one has seven.
+/// Six buckets per decade cover per-token objectives from 1 ms to 1 s. The last two bounds
+/// cover stalled decodes.
 pub(crate) const REQUEST_TIME_PER_OUTPUT_TOKEN_BUCKETS: &[f64] = &[
     0.001, 0.0015, 0.002, 0.003, 0.005, 0.0075, 0.01, 0.015, 0.02, 0.03, 0.05, 0.075, 0.1, 0.15,
     0.2, 0.3, 0.5, 0.75, 1.0, 2.5, 10.0,
 ];
 
-/// Histogram buckets for `smg_kv_index_lookup_seconds` and
-/// `smg_kv_event_apply_seconds`: a lookup takes microseconds and a batch
-/// apply tens of microseconds, below the request-latency buckets' first
-/// edge, so these double from half a microsecond to a quarter of a second.
+/// KV lookups take microseconds and batch applies tens of microseconds, below the first
+/// default request bucket. Bounds span about 0.5 µs to 0.25 s.
 pub(crate) const KV_INDEX_MICRO_BUCKETS: &[f64] = &[
     0.000_000_5,
     0.000_001,
@@ -505,32 +452,21 @@ pub(crate) const KV_INDEX_MICRO_BUCKETS: &[f64] = &[
     0.262_144,
 ];
 
-/// Histogram buckets for `smg_kv_event_lag_seconds`: the age of a KV event
-/// batch when it is applied, publisher clock to router clock. A batch is
-/// normally a few milliseconds old (publish interval plus transport), and
-/// seconds or more when a relay replays history or the router falls behind,
-/// so the edges run from a tenth of a millisecond to a minute. Without
-/// explicit buckets the recorder renders the family as a summary, whose
-/// per-worker quantiles cannot be aggregated across workers or windows.
+/// Batch age at apply spans publisher to router clocks. Publication and transport usually take
+/// a few milliseconds, but relay replay or router backlog can push lag to seconds or more.
 pub(crate) const KV_EVENT_LAG_BUCKETS: &[f64] = &[
     0.000_1, 0.000_25, 0.000_5, 0.001, 0.002_5, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5,
     5.0, 10.0, 30.0, 60.0,
 ];
 
-/// Histogram buckets for `smg_worker_retry_backoff_seconds`: the delay slept
-/// before a retried upstream call. The schedule is exponential with jitter,
-/// from the configured initial backoff (50 ms by default) to the configured
-/// maximum (30 s by default), so the edges run from ten milliseconds to a
-/// minute. Without explicit buckets the recorder renders the family as a
-/// summary, whose per-attempt quantiles cannot be aggregated across gateways
-/// or time windows.
+/// Sleep before an upstream retry follows exponential backoff with jitter. The initial delay
+/// and maximum are configurable and default to 50 ms and 30 s.
 pub(crate) const WORKER_RETRY_BACKOFF_BUCKETS: &[f64] = &[
     0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
 ];
 
-/// Buckets of the media pipeline's times (seconds): a processing stage or
-/// one fetch runs from well under a millisecond (a token expansion, inline
-/// bytes) to seconds (a video decode, a slow host).
+/// Stages and fetches range from sub-millisecond token expansion or inline data to seconds
+/// for video decoding or slow hosts.
 pub(crate) const MM_SECONDS_BUCKETS: &[f64] = &[
     0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0,
 ];
@@ -539,13 +475,11 @@ pub(crate) const MM_SECONDS_BUCKETS: &[f64] = &[
 pub(crate) const MM_MEDIA_PER_REQUEST_BUCKETS: &[f64] =
     &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 16.0, 32.0, 64.0];
 
-/// Buckets of the images a request carries: dense where most requests land,
-/// and starting at 0, the bucket a request without media is counted in.
+/// Dense around common image counts. See [`Metrics::record_mm_request_images`] for zero.
 pub(crate) const MM_REQUEST_IMAGES_BUCKETS: &[f64] = &[
     0.0, 1.0, 2.0, 3.0, 5.0, 8.0, 12.0, 20.0, 30.0, 50.0, 100.0, 200.0,
 ];
 
-/// The `modality` label of a media series.
 fn mm_modality_label(modality: llm_multimodal::Modality) -> &'static str {
     match modality {
         llm_multimodal::Modality::Image => "image",
@@ -555,79 +489,29 @@ fn mm_modality_label(modality: llm_multimodal::Modality) -> &'static str {
     }
 }
 
-/// Jemalloc's run-time options for a long-running gateway. Binaries that use
-/// [`crate::stock_allocator!`] and the Python and Go bindings export them as
-/// `_rjem_malloc_conf` next to their `#[global_allocator]`. The
-/// multimodal crate's baseline harness (`crates/multimodal/examples/mm_baseline.rs`)
-/// sits below this crate and repeats the bytes by hand; the test
-/// `the_multimodal_harness_repeats_the_malloc_conf` keeps that copy equal. With
-/// the allocator's defaults, a thread's freed pages decay back only when it
-/// allocates again, so after a traffic burst an idle gateway kept ~1.5 GB
-/// resident over ~270 MB of live objects (soak s2, ten hours). A background
-/// thread purges on schedule instead; dirty pages are returned after 10 s and
-/// muzzy pages at once.
+/// [`crate::stock_allocator!`] and the Python bindings export `_rjem_malloc_conf` beside
+/// the global allocator. Keep the copy in `crates/multimodal/examples/mm_baseline.rs` identical.
 ///
-/// jemalloc runs 16 arenas. Its default is four per CPU of the affinity mask
-/// (one on a single CPU) with every thread on an arena of its own, and each
-/// (arena, size class) pair keeps at least one partly used slab, a 64 KiB
-/// page on the aarch64 build: with ~240 threads on a many-core host a gateway
-/// holding 235 MB of live objects kept 1.6 GB of slabs (1.17 GB resident)
-/// under a steady multi-turn mix, and every new blocking-pool thread added a
-/// fresh set. With 16 arenas the same load and live heap took 0.4 GB of slabs
-/// (0.46 GB resident) at the same CPU per request; 4 arenas saved little more
-/// and cost 12 % CPU in arena contention. On a host with fewer than four CPUs
-/// the fixed count is more arenas than the default, a few mostly empty slabs.
+/// Where supported, background purging reclaims dirty pages after 10 s and muzzy pages at once.
+/// By default idle threads can retain pages until they allocate again. Each arena keeps at least
+/// one partly used slab per active size class (64 KiB on the aarch64 build). Sixteen arenas
+/// limit slab costs on many-core hosts without the extra contention seen at four. Below four CPUs
+/// this exceeds the default of four arenas per CPU in the affinity mask (one on a single CPU).
 ///
-/// Allocations of `oversize_threshold` bytes or more bypass the arenas'
-/// dirty-page cache: jemalloc serves them from a dedicated arena and returns
-/// their pages to the OS the moment they are freed, so the next one is
-/// faulted in page by page and zeroed by the kernel. Its default is 8 MiB.
-/// An image request's pixel tensor rides in one gRPC message, which the
-/// codec encodes into one contiguous buffer per call: 9 MiB for a 1024x768
-/// image in bfloat16, 24 MiB for 1920x1080, twice that in float32. Under the
-/// default every such request faulted the whole encode buffer in again
-/// (~2,300 minor faults for 1024x768); with the threshold at 32 MiB those
-/// buffers recycle through the dirty cache like everything else. On its own
-/// the setting takes a 1024x768 request from ~5,200 minor faults to ~3,000
-/// and 15 % less CPU: the request's zero-filled decoded frame and wire
-/// buffers still fault, because jemalloc purges a recycled dirty extent
-/// before it hands it out zeroed, so only a buffer that is not allocated per
-/// request stops faulting. With those buffers pooled across requests the
-/// same request takes 77 faults, a further 25 % less CPU than the pool alone
-/// (40 % less than with neither), for ~30 MB more peak resident memory at
-/// 8 threads. Messages of 32 MiB and more (float32 tensors of 1080p-class
-/// grids and larger) keep the default behaviour.
+/// At or above `oversize_threshold`, a dedicated arena returns pages to the OS on free. Raising
+/// the 8 MiB default to 32 MiB lets gRPC image buffers reuse dirty pages (9 and 24 MiB for
+/// 1024×768 and 1920×1080 bfloat16 images). Zero-filled frame and wire buffers still fault
+/// because jemalloc purges pages before zeroed reuse. Pooling them reduces repeated faults.
 ///
-/// The threshold keeps a tokenizer's load-time transients in the dirty cache
-/// as well, and the vocabulary's hash tables land inside them: for a
-/// vocabulary of 115k-229k tokens each table is 8.25 MiB in the 10 MiB class,
-/// its last 1.75 MiB a tail nothing writes (a 256k vocabulary's 16.5 MiB
-/// table sits in the 20 MiB class with a 3.5 MiB tail), and a tail that lands
-/// on a recycled extent an earlier transient wrote end to end stays resident
-/// for the life of the process. That is about 5 MB per loaded tokenizer on
-/// every text path, present before the first request and invisible in
-/// jemalloc's own resident count, which counts a live table's whole class
-/// whether its tail was written or not (RSS at idle after 10,000 chat
-/// requests on one binary: 129 MB under the default threshold, 134 MB at
-/// 32 MiB). No entry of this string separates the tables from the image
-/// buffers: a 1024x768 encode buffer is the same 10 MiB class in the same
-/// kind of arena. A shorter `dirty_decay_ms` leaves a live table's pages
-/// alone and purges an image buffer between requests; a threshold between
-/// the two values gives up the classes above it (a 1920x1080 image in
-/// bfloat16 is a 28 MiB-class message); an exact-class fit of dirty extents
-/// clears the tails and hands the image path fresh pages again (jemalloc
-/// merges freed large extents eagerly, and the merged run no longer fits its
-/// class). A deployment that serves text alone takes the default back with
-/// `_RJEM_MALLOC_CONF=oversize_threshold:8388608` and loses nothing.
-///
-/// This is jemalloc's application-provided `malloc_conf` string under the
-/// vendored build's `_rjem_` prefix; the `_RJEM_MALLOC_CONF` environment
-/// variable is read after it and overrides it entry by entry.
+/// Reusing dirty pages from tokenizer loading can keep unused vocabulary table tails resident
+/// for the process lifetime (about 5 MB per tokenizer). Jemalloc counts the whole size class
+/// either way. Shorter decay can purge image buffers between requests but cannot purge live tables.
+/// Both can use the 10 MiB class. A lower threshold costs reuse at and above it, and exact fits
+/// lose reuse when jemalloc merges extents. `_RJEM_MALLOC_CONF` overrides individual entries.
+/// For text alone, restore the default with `_RJEM_MALLOC_CONF=oversize_threshold:8388608`.
 pub const SERVER_MALLOC_CONF: &[u8; 100] =
     b"background_thread:true,dirty_decay_ms:10000,muzzy_decay_ms:0,narenas:16,oversize_threshold:33554432\0";
 
-/// The bytes of the one allocation that tells which allocator serves the
-/// process.
 #[cfg(all(
     feature = "jemalloc-stats",
     not(target_env = "msvc"),
@@ -635,14 +519,8 @@ pub const SERVER_MALLOC_CONF: &[u8; 100] =
 ))]
 const ALLOCATOR_PROBE_BYTES: usize = 4096;
 
-/// Whether this process's Rust allocations go through the library's
-/// jemalloc.
-///
-/// The gateway finds out and is not told: it makes one allocation and reads
-/// the allocator's own count of this thread's bytes before and after. A
-/// count that did not move means another allocator serves the process, and
-/// the statistics of the linked jemalloc are then not published. The answer
-/// is found once and kept.
+/// Probe once. If a Rust allocation leaves this thread's jemalloc byte count unchanged,
+/// another allocator serves the process and we skip publishing the linked jemalloc's stats.
 #[cfg(all(
     feature = "jemalloc-stats",
     not(target_env = "msvc"),
@@ -663,8 +541,6 @@ pub(crate) fn jemalloc_is_global() -> bool {
 }
 
 pub(crate) fn init_metrics() {
-    // What the Symphony tables read that was not content, reasoning or a call
-    // (`routers::grpc::regular::symphony::telemetry`).
     describe_counter!(
         symphony_telemetry::OUTPUTS,
         "Outputs a Symphony table read to their end, by table and outcome: clean, malformed (a call region the table gave up on, or a marker of the table where no row leads, kept as content; not such a marker in an output the request ran past the model's own end with ignore_eos, which counts as nothing), failed (the table refused the output and the request failed), empty (no text, reasoning or call: whitespace and framing alone, or nothing), unknown_tool (read whole, with a call to a function the request did not declare, delivered as the model named it), panicked (the gateway's reading of the output panicked, caught at the request's boundary; the request failed under reader_panicked)"
@@ -706,7 +582,6 @@ pub(crate) fn init_metrics() {
     ))]
     allocator_stats::describe();
 
-    // Layer 1: HTTP metrics
     describe_counter!(
         "smg_http_requests_total",
         "Total HTTP requests by method and path"
@@ -760,7 +635,6 @@ pub(crate) fn init_metrics() {
         "Requests currently holding an admission token"
     );
 
-    // Layer 2: Router metrics
     describe_counter!(
         "smg_router_requests_total",
         "Total routed requests by router_type, backend_type, connection_mode, model, endpoint, streaming; model is the served model's id, unknown for a request that names no model, or other for a model the gateway does not serve"
@@ -790,11 +664,6 @@ pub(crate) fn init_metrics() {
         "Per-request body-path decisions by path (streamed/buffered) and dominant reason"
     );
 
-    // Layer 2: Router inference metrics (gRPC only). The first-token and
-    // per-token families hold streamed answers alone: a collected answer is
-    // built from the drained stream and sees no first token. The dispatch
-    // wait needs no first token (it ends at the dispatch, where the
-    // first-token clock starts), so it holds collected answers as well.
     describe_histogram!(
         "smg_router_ttft_seconds",
         "Time to first token of streamed answers by router_type, backend_type, model, endpoint (gRPC only; a collected answer records no first token); the clock starts at the answering attempt's RPC dispatch (the prefill dispatch of a prefill-decode pair, after the encode call when encode pushes), so a refused attempt's wait and its backoff are in smg_router_request_duration_seconds, the backoff alone in smg_worker_retry_backoff_seconds, and the refused attempt counted by smg_worker_retries_total, not here"
@@ -806,6 +675,10 @@ pub(crate) fn init_metrics() {
     describe_histogram!(
         DISPATCH_WAIT_AFTER_BODY_SECONDS,
         "Dispatch wait without the upload of the request body, by router_type, backend_type, model, endpoint (gRPC only; observed wherever smg_router_dispatch_wait_seconds is, under the same labels and buckets): smg_router_dispatch_wait_seconds less the time the read of the request body waited for the client; authentication, the wait for an admission permit, the run of WASM modules, parsing, tokenizing, templating, worker selection, a refused attempt's wait and its backoff are in both; the body's upload is in smg_router_dispatch_wait_seconds alone; a body that came whole and a later turn of a Responses tool loop take nothing off and observe the same value in both; a multipart upload is measured as any other body"
+    );
+    describe_histogram!(
+        CONTROLLER_ASK_DURATION_SECONDS,
+        "Time from the start of a controller ask until the answer or the end of the wait, once per newly queued frame, by kind (pair or decode) and outcome (answered for a readable decision or Busy, unanswered for a timeout, cancellation, session loss or unreadable reply)"
     );
     describe_histogram!(
         "smg_router_tpot_seconds",
@@ -844,18 +717,6 @@ pub(crate) fn init_metrics() {
         "Output tokens the engine streamed for a choice after the gateway's own stop had ended that choice, read before the request was aborted (the tail generated for nobody; what the abort cuts on the engine side is never read, so never counted), by router_type, backend_type, model, endpoint (gRPC only)"
     );
 
-    // Layer 2: PD disaggregation metrics (signals only SMG can measure — it is the
-    // only component that observes both the prefill and decode sides of a request).
-    //
-    // The PD time to first token is split into phases the gateway bounds itself.
-    // Under sequential dispatch (the gRPC router relays the sides) the three
-    // phase families add up to `smg_pd_ttft_seconds` exactly:
-    //   prefill  smg_pd_prefill_duration_seconds    prefill dispatch -> prefill response drained
-    //   relay    smg_pd_kv_transfer_duration_seconds prefill drained -> decode dispatch (gateway work only)
-    //   decode   smg_pd_decode_ttft_seconds          decode dispatch -> first decode token
-    // The engines' own KV transfer runs inside the decode phase. Parallel
-    // dispatch sends both sides together: the decode phase is the whole TTFT and
-    // there is no relay phase.
     describe_histogram!(
         "smg_pd_prefill_duration_seconds",
         "PD prefill phase: prefill dispatch to the end of the prefill response, the prefill engine's queueing and compute included, by backend_type, model, runtime"
@@ -913,8 +774,6 @@ pub(crate) fn init_metrics() {
         "Running window the PD admission gate bounds a decode worker by; 0 when admission is off for that worker"
     );
 
-    // Layer 3: Worker metrics
-    // The worker's own series, described by the worker's module.
     describe_worker_series();
     describe_counter!(
         "smg_worker_selection_total",
@@ -941,10 +800,8 @@ pub(crate) fn init_metrics() {
     );
     describe_counter!(
         "smg_worker_overload_fallback_total",
-        "Requests placed although every worker they could use is overloaded and shedding is \
-         off, by stage: routed to the least-loaded worker, or, for a cache-aware prefill pool \
-         of a prefill/decode pair or a regular request that consistent_hashing places by \
-         its routing key, placed by that policy"
+        "Requests placed when every eligible worker in a pool is overloaded and shedding \
+         is off, by stage. A prefill/decode pair counts once"
     );
     describe_counter!(
         "smg_worker_liveness_fallback_total",
@@ -993,8 +850,28 @@ pub(crate) fn init_metrics() {
     );
     describe_counter!(
         "smg_cache_aware_policy_branch_total",
-        "Cache-aware tree-mode selection branch (tree_match, spill, expected_wait_fallback, \
-         first_healthy_fallback)"
+        "Cache-aware selection branch by selection policy: tree mode (tree_match, spill, \
+         expected_wait_fallback, first_healthy_fallback) and event mode (event_hit, event_miss, \
+         event_spill, warmup_slice, warmup_divert)"
+    );
+    describe_counter!(
+        "smg_selection_decisions_total",
+        "Prefill and single-worker picks a cache-aware decision made in tree or event mode, by \
+         selection policy and outcome against the deepest prefix a worker the decision \
+         read holds, as the tree or KV index held it at the decision (blocks the selection's \
+         accounting only predicts are not held): miss (no such worker holds one), \
+         deepest_holder, shallower_holder, non_holder (holds none, the decision having read \
+         every holder), not_deepest (not among the deepest holders the decision gathered, its \
+         own prefix unread: shorter, none, or as deep where the gather drew a sample of many \
+         tied holders); picks, not requests: a pick a later pass of the same request replaces \
+         is counted too"
+    );
+    describe_histogram!(
+        SELECTION_TIME_TO_FIRST_TOKEN_SECONDS,
+        "Time to first token of streamed answers by the selection policy and outcome of the \
+         prefill or single-worker pick they answered from, and the model smg_router_ttft_seconds \
+         labels them with (gRPC only; the clock of smg_router_ttft_seconds, on the buckets of \
+         smg_router_time_to_first_token_seconds)"
     );
     describe_counter!(
         "smg_cache_aware_prefix_margin_held_total",
@@ -1019,10 +896,10 @@ pub(crate) fn init_metrics() {
         "The predicted overlap of a cache-aware routing decision as a ratio (0..1), one observation per decision: in tree mode the best prefix match in the tree (matched/input units, whatever branch the decision took); in event mode the chosen worker's overlap in blocks over the request's blocks (0 where the chosen worker holds none: a miss, a spill, a warm-up placement). \
          With --grand-central on: the share of the request's blocks that the policy \
          engine's placement states the chosen worker holds, one observation per placement \
-         that states a share"
+         that states a share. By selection: the selection policy that decided, or engine where \
+         the policy engine placed the request"
     );
 
-    // Layer 3: Worker resilience metrics (retry)
     describe_counter!(
         "smg_worker_retries_total",
         "Total retry attempts by worker_type and endpoint"
@@ -1036,10 +913,8 @@ pub(crate) fn init_metrics() {
         "Retry backoff duration by attempt number"
     );
 
-    // Layer 4: Discovery metrics
     smg_service_discovery::describe_series();
 
-    // Layer 5: MCP metrics
     describe_counter!(
         "smg_mcp_tool_calls_total",
         "Total MCP tool invocations by model, tool_name, result"
@@ -1054,7 +929,6 @@ pub(crate) fn init_metrics() {
         "Tool loop iterations in Responses API by model"
     );
 
-    // Multimodal tensor transport (shm vs inline), labeled by runtime.
     describe_counter!(
         "smg_mm_tensors_total",
         "Multimodal tensors sent, by runtime and transport path (shm/inline)"
@@ -1106,9 +980,6 @@ pub(crate) fn init_metrics() {
         "smg_mm_inflight_bytes",
         "Bytes of preprocessed media the gateway holds in flight for engines, summed over every router of the process (a gateway in IGW mode builds three, each with the configured budget, so the gauge may read up to three budgets)"
     );
-    // The media pipeline per request, from the clock reads and counts it
-    // already makes: its stages' time, the items a request carries and its
-    // fetches.
     describe_histogram!(
         "smg_mm_processing_seconds",
         "Seconds a multimodal request spent in a processing stage (config_lookup, media_fetch_decode, preprocess, token_expand, total), by model; pool_queue is one observation per blocking task, the wait for a pool thread, so its count is tasks, not requests"
@@ -1146,11 +1017,9 @@ pub(crate) fn init_metrics() {
         "Message-thread turns on the Messages route, by op (create, continue) and outcome (stored: the answer is kept under its id; reissued: kept under a fresh id, the answer's id being a stored turn's; unstored: answered, not kept, a stream cut before its message_stop among them; not_found, mismatch: a continue refused before the model ran)"
     );
 
-    // Layer 0: Tokio runtime self-observability (event-loop canary + sampler).
     super::runtime_metrics::describe();
     super::history_metrics::describe();
 
-    // Initialize mesh metrics
     smg_mesh::init_mesh_metrics();
 
     // RL control plane metrics (emit only when the plane is enabled).
@@ -1162,15 +1031,11 @@ pub(crate) fn init_metrics() {
     scheduler_metrics::describe();
 }
 
-/// Publish the protection and retry families at zero.
-///
-/// These counters are otherwise created by their first event, so a fresh
-/// gateway exposes no series for them: dashboards cannot tell "never
-/// happened" from "not exported", `absent()` alerts fire on a healthy
-/// process, and `increase()` misses the first event after a restart. Every
-/// label value the recording paths can emit is enumerated here. Call once the
-/// recorder is installed (see [`start_prometheus`]); `absolute(0)` never
-/// lowers a counter, so calling it again is harmless.
+/// Call after recorder installation (see [`start_prometheus`]). Publish protection and retry
+/// counters at zero for every label the recording paths can emit. Without a baseline, dashboards
+/// cannot distinguish zero from missing data, `absent()` can fire on healthy gateways and
+/// `increase()` can miss the first event after restart. Repeating `absolute(0)` is harmless
+/// because it never lowers a counter.
 pub fn init_startup_series() {
     use metrics_labels::{
         ENDPOINT_AUDIO_TRANSCRIPTIONS, ENDPOINT_CHAT, ENDPOINT_COMPLETIONS, ENDPOINT_DECISIONS,
@@ -1179,20 +1044,16 @@ pub fn init_startup_series() {
     };
     use smg_worker::health::overload::{STAGE_DISPATCH, STAGE_PD_ADMISSION, STAGE_SELECTION};
 
-    // Shedding happens at every stage; the two fallbacks only while the
-    // candidate pool is assembled.
+    // All stages can shed. Both fallbacks apply only while assembling the candidate pool.
     for stage in [STAGE_SELECTION, STAGE_DISPATCH, STAGE_PD_ADMISSION] {
         counter!("smg_worker_overload_shed_total", "stage" => stage).absolute(0);
     }
     counter!("smg_worker_overload_fallback_total", "stage" => STAGE_SELECTION).absolute(0);
     counter!("smg_worker_liveness_fallback_total", "stage" => STAGE_SELECTION).absolute(0);
-    // The connection limit's refusals: a zero series from the first scrape,
-    // bound or no bound, so a dashboard reads nothing refused as a zero.
+    // Expose zero refusals from the first scrape even without a connection limit.
     counter!("smg_http_connections_rejected_total").absolute(0);
 
-    // The retrying dispatch loops label their endpoint through
-    // `route_to_endpoint`, whose values these are, for regular and
-    // prefill/decode workers.
+    // Keep retry endpoints in sync with `route_to_endpoint` for regular and PD workers.
     for worker_type in [WORKER_REGULAR, WORKER_PREFILL, WORKER_DECODE] {
         for endpoint in [
             ENDPOINT_CHAT,
@@ -1220,8 +1081,7 @@ pub fn init_startup_series() {
             .absolute(0);
         }
     }
-    // A histogram has no zero to set: registering the first attempt's series
-    // publishes the family with an empty distribution.
+    // Register the first attempt without a sample so the histogram starts empty.
     let _ = histogram!("smg_worker_retry_backoff_seconds", "attempt" => "1");
     super::heap_profile::init_series();
 }
@@ -1240,8 +1100,7 @@ pub(super) fn record_detokenize_activity() {
     }
 }
 
-/// Publish the encode path chosen per tokenizer load and the inputs that left
-/// the direct encoder, process-lifetime totals like the cache activity.
+/// Process-lifetime totals for encode paths chosen at load and inputs the direct encoder declined.
 pub(super) fn record_tokenizer_encode_activity() {
     for stats in encode_path_loads() {
         counter!("smg_tokenizer_encode_path_loads_total", "path" => stats.path.as_str())
@@ -1253,30 +1112,21 @@ pub(super) fn record_tokenizer_encode_activity() {
     }
 }
 
-/// What the scrapes so far published of Grand Central's shadow counts
-/// ([`record_policy_shadow_activity`]), under one lock.
 #[derive(Default)]
 pub(super) struct ShadowsPublished(Mutex<LastRead>);
 
-/// The number of the policy document the shadow counts were last read
-/// under, and each count as it was read then, by its binding's place, its
-/// side and its kind.
 #[derive(Default)]
 struct LastRead {
     document: u64,
     counts: HashMap<(u32, ShadowSide, ShadowKind), u64>,
 }
 
-/// Publish the shadow decisions `engine` counted, read at the scrape and on
-/// no request's path: every binding that names a shadow, by its place in the
-/// policy document, by the side the shadow is asked beside and by kind, as a
-/// zero series from the first scrape. Each count's growth since the last
-/// scrape is added, and a count read under another policy document is added
-/// whole: a document put in force later starts its counts at zero, and a
-/// series set to such a count would stand still until the new count passed
-/// the old one. What the document before it counted behind its last scrape
-/// is not published. The read and the adds are one turn of `published`'s
-/// lock, so two scrapes at once add a growth once.
+/// At scrape time only, publish shadow counts by binding position, side and kind, including
+/// zeros on the first scrape. The last binding row combines all positions from that row on.
+/// Hold the lock across the read and increments so concurrent scrapes add each delta once.
+/// A new policy document starts at zero. Add its counts in full or absolute counters would
+/// stall until they passed the previous values. The previous document's increments after its
+/// last scrape go unpublished.
 pub(super) fn record_policy_shadow_activity(engine: &InProcess, published: &ShadowsPublished) {
     let mut published = published.0.lock();
     let mut counts = Vec::new();
@@ -1300,13 +1150,10 @@ pub(super) fn record_policy_shadow_activity(engine: &InProcess, published: &Shad
     }
 }
 
-/// Publish the panics `engine` held and counted, read at the scrape and on
-/// no request's path: a decision's, a stage's at a lease event or a change
-/// of membership, and a step's of the engine's upkeep, each kind as a zero
-/// series from the first scrape. The three counts are the engine's own for
-/// its whole life, under every policy document, and nothing sets one back:
-/// each series is set to its count as read, with no record of the scrapes
-/// before, and of two scrapes at once the larger read stands.
+/// Scrape only. Publish caught panics in decisions, stage callbacks for lease or membership
+/// events, and upkeep steps, including zero counts on the first scrape. Counts never reset
+/// across policy documents during the engine's lifetime, so concurrent scrapes keep the higher
+/// value without tracking earlier reads.
 pub(super) fn record_policy_fault_activity(engine: &InProcess) {
     let held = [engine.faults(), engine.unheard(), engine.upkeep_faults()];
     for (kind, held) in POLICY_FAULT_KINDS.into_iter().zip(held) {
@@ -1314,19 +1161,11 @@ pub(super) fn record_policy_fault_activity(engine: &InProcess) {
     }
 }
 
-/// Show the size of `engine`'s session table under the gauge of the
-/// classic manual policy's cache, read at the scrape and on no request's
-/// path. It is the table's own count of the keys it holds. The table
-/// records a key where a sessions rule reads it to decide a request,
-/// placed or not, while it has room. A table that recorded none counts
-/// zero, and keys an earlier policy document's rule recorded stay to
-/// their end.
-///
-/// A gateway that started an engine makes no classic manual policy
-/// (`PolicyRegistry::for_engine`), so this is the gauge's one writer
-/// there. The gauge is set to the count as read, with no record of the
-/// scrapes before. Of two scrapes at once the later write stands, so
-/// one of them can show the count the other read.
+/// Scrape only. `PolicyRegistry::for_engine` creates no classic manual policy, so this is the
+/// sole writer of its cache gauge on gateways running the engine. A sessions rule records a key
+/// when it reads it for a decision if space permits, even without placement. Keys survive policy
+/// changes until their lifetime ends. An empty table reports zero. The last concurrent write
+/// wins, so a scrape may show another scrape's count.
 pub(super) fn record_policy_session_keys(engine: &InProcess) {
     let keys = engine.spec().engine().sessions().len();
     gauge!("smg_manual_policy_cache_entries").set(keys as f64);
@@ -1359,12 +1198,9 @@ pub fn start_prometheus(config: PrometheusConfig) -> PrometheusHandle {
     let recorder = builder.build_recorder();
     let handle = recorder.handle();
 
-    // Series labelled `worker` live in a store of their own so they can be
-    // dropped with their worker (see `smg_worker::metrics::series`); it renders
-    // histograms with the exporter's buckets and quantiles. Where a host asks
-    // it to (`keep_histograms`, as the gateway's start does), it also keeps the
-    // bucketed histograms with no `worker` label: they record in fixed cells
-    // and render after the exporter's text.
+    // Keep worker series removable with their worker and match the exporter's buckets and
+    // quantiles. If `keep_histograms` succeeds, bucketed histograms without a `worker` label
+    // also use the store's fixed cells and render after the exporter's text.
     let workers = Arc::new(WorkerSeries::new(DistributionBuilder::new(
         parse_quantiles(DEFAULT_SUMMARY_QUANTILES),
         None,
@@ -1384,10 +1220,8 @@ pub fn start_prometheus(config: PrometheusConfig) -> PrometheusHandle {
     ))]
     allocator_stats::start_reporting();
 
-    // Descriptions are kept by whichever recorder is current when they are
-    // registered. Before `set_global_recorder()` that is the no-op recorder, so
-    // the `describe_*!` calls must run after it or `/metrics` has `# TYPE`
-    // lines but no `# HELP` text.
+    // Register descriptions after `set_global_recorder` or the no-op recorder discards them,
+    // leaving `/metrics` with `# TYPE` lines but no `# HELP`.
     init_metrics();
 
     handle
@@ -1397,8 +1231,11 @@ pub fn start_prometheus(config: PrometheusConfig) -> PrometheusHandle {
 /// per-worker store (`PrometheusBuilder` keeps its own copy private).
 const DEFAULT_SUMMARY_QUANTILES: &[f64] = &[0.0, 0.5, 0.9, 0.95, 0.99, 0.999, 1.0];
 
-/// Histogram buckets by metric name. The exporter renders a histogram with
-/// these buckets for a matching name and a summary for any other name.
+/// Matched names render as histograms. Others yield summary quantiles, unsuitable for heatmaps
+/// or aggregation across workers, gateways or time windows. TTFT and TPOT keep request-duration
+/// buckets for recording rules that depend on `le`. Both dispatch waits share those buckets.
+/// `--prometheus-duration-buckets` overrides all four but leaves the dedicated first-token
+/// and per-output-token buckets alone.
 fn histogram_bucket_overrides(duration_buckets: Option<Vec<f64>>) -> HashMap<Matcher, Vec<f64>> {
     let duration_matcher = Matcher::Suffix(String::from("duration_seconds"));
     let duration_bucket: Vec<f64> = duration_buckets.unwrap_or_else(|| {
@@ -1409,61 +1246,33 @@ fn histogram_bucket_overrides(duration_buckets: Option<Vec<f64>>) -> HashMap<Mat
         ]
     });
 
-    // The event-loop canary needs its own buckets: its name does not end in
-    // `duration_seconds`, and the request-latency buckets above are far too
-    // coarse for 0-1s wake drift. Without explicit buckets the recorder would
-    // render it as a summary.
+    // Default request buckets are too coarse for 0–1 s of event-loop wake drift.
     let canary_matcher = Matcher::Full(super::runtime_metrics::EVENT_LOOP_DELAY_SECONDS.into());
 
-    // TTFT and TPOT (per-request mean inter-token latency) end in `_seconds`
-    // but NOT `duration_seconds`, so without explicit buckets the recorder
-    // renders them as summaries (quantile lines only) — not heatmap-able. They
-    // keep the request-latency buckets (0.001-7200s, an operator's list with
-    // them), so recording rules on their `le` values hold; the same
-    // observations on edges that resolve them are the two families below.
     let ttft_matcher = Matcher::Suffix(String::from("ttft_seconds"));
     let tpot_matcher = Matcher::Suffix(String::from("tpot_seconds"));
 
-    // The dispatch wait (edge entry to the answering attempt's dispatch) ends
-    // in `_wait_seconds`, not `duration_seconds`: matched by its full name, it
-    // keeps the request-latency buckets (an operator's list with them), as
-    // the TTFT it adds up with does.
     let dispatch_wait_matcher = Matcher::Full(String::from(DISPATCH_WAIT_SECONDS));
-    // The dispatch wait without the upload lies beside it, on
-    // the same edges.
     let dispatch_wait_after_body_matcher =
         Matcher::Full(String::from(DISPATCH_WAIT_AFTER_BODY_SECONDS));
 
-    // The first-token and per-output-token families: their own log-spaced
-    // edges, which `--prometheus-duration-buckets` does not replace.
     let first_token_matcher = Matcher::Full(String::from(TIME_TO_FIRST_TOKEN_SECONDS));
+    let selection_first_token_matcher =
+        Matcher::Full(String::from(SELECTION_TIME_TO_FIRST_TOKEN_SECONDS));
     let per_output_token_matcher =
         Matcher::Full(String::from(REQUEST_TIME_PER_OUTPUT_TOKEN_SECONDS));
 
-    // The cache-aware match ratio is a dimensionless 0..1 value: no `_seconds`
-    // matcher applies, so it also needs its own buckets or it renders as a
-    // summary.
     let match_ratio_matcher = Matcher::Full(String::from("smg_cache_aware_match_ratio"));
 
-    // The KV event lag is milliseconds to seconds, between the request
-    // buckets and the microsecond ones below: its own buckets, or the
-    // recorder renders it as a summary.
     let kv_lag_matcher = Matcher::Full(String::from(KV_EVENT_LAG_SECONDS));
 
-    // The KV index's lookup and apply times are microseconds: their own
-    // buckets, or the recorder renders them as summaries.
     let kv_lookup_matcher = Matcher::Full(String::from("smg_kv_index_lookup_seconds"));
     let kv_apply_matcher = Matcher::Full(String::from(KV_EVENT_APPLY_SECONDS));
 
-    // The retry backoff is tens of milliseconds to the configured maximum
-    // (seconds): its own buckets, or the recorder renders it as a summary.
     let retry_backoff_matcher = Matcher::Full(String::from("smg_worker_retry_backoff_seconds"));
 
-    // The malformed bytes of an output run from a marker's worth to a whole
-    // answer: their own buckets, or the recorder renders them as a summary.
+    // Malformed runs can span a single marker or a whole answer.
     let malformed_bytes_matcher = Matcher::Full(String::from(symphony_telemetry::MALFORMED_BYTES));
-    // The media pipeline's histograms (seconds, and items per request): their
-    // own buckets, or the recorder renders them as summaries.
     let mm_processing_matcher = Matcher::Full(String::from("smg_mm_processing_seconds"));
     let mm_fetch_matcher = Matcher::Full(String::from("smg_mm_media_fetch_seconds"));
     let mm_per_request_matcher = Matcher::Full(String::from("smg_mm_media_per_request"));
@@ -1476,6 +1285,10 @@ fn histogram_bucket_overrides(duration_buckets: Option<Vec<f64>>) -> HashMap<Mat
         (dispatch_wait_matcher, duration_bucket.clone()),
         (dispatch_wait_after_body_matcher, duration_bucket),
         (first_token_matcher, TIME_TO_FIRST_TOKEN_BUCKETS.to_vec()),
+        (
+            selection_first_token_matcher,
+            TIME_TO_FIRST_TOKEN_BUCKETS.to_vec(),
+        ),
         (
             per_output_token_matcher,
             REQUEST_TIME_PER_OUTPUT_TOKEN_BUCKETS.to_vec(),
@@ -1516,58 +1329,44 @@ fn histogram_bucket_overrides(duration_buckets: Option<Vec<f64>>) -> HashMap<Mat
 ))]
 pub(crate) mod allocator_stats;
 
-/// SMG Metrics helper struct for the new layered metrics architecture.
-///
-/// Design principles for low overhead:
-/// - Dynamic labels use string interning (single allocation per unique value)
-/// - Static labels use the metrics crate's internal caching
+/// Intern dynamic labels to share allocations. Static labels use the metrics crate's cache.
 pub struct Metrics;
 
-/// A streamed request the gateway aborted at the engine because its own
-/// stop had ended every choice for the client while the engine was still
-/// generating (see `smg_router_local_stop_aborts_total`).
+/// A gRPC stream aborted at the engine after the gateway's own stop ended every choice for
+/// the client while the engine was still generating.
 pub struct LocalStopAbort<'a> {
     pub router_type: &'static str,
     pub backend_type: &'static str,
     pub model_id: &'a str,
     pub endpoint: &'static str,
-    /// Output tokens the engine streamed for the stopped choices after their
-    /// stop, read before the abort.
+    /// Output tokens read before abort that the engine streamed past each choice's own stop.
     pub tail_tokens: u64,
 }
 
-/// Parameters for recording streaming metrics.
+/// See [`Metrics::record_streaming_metrics`] for when to report each gRPC answer.
 pub struct StreamingMetricsParams<'a> {
-    /// Router type label (e.g., "grpc", "http")
     pub router_type: &'static str,
-    /// Backend type label (e.g., "regular", "pd")
     pub backend_type: &'static str,
-    /// Model identifier (will be converted to owned String for metrics)
     pub model_id: &'a str,
-    /// Endpoint label (e.g., "chat", "generate")
     pub endpoint: &'static str,
-    /// Time to first token (None if no tokens were generated)
+    /// Time to first token. `None` for collected answers or streams without a first-token timestamp.
     pub ttft: Option<Duration>,
-    /// The request's wait ahead of the dispatch the answer's clocks run
-    /// from: its entry at the edge to that dispatch (for a later turn of a
-    /// tool loop, that turn's start to its dispatch). Recorded whenever it
-    /// is given, with or without `ttft`: a collected answer carries one and
-    /// no first token. None for a generation dispatched under no entry
-    /// stamp.
+    /// Edge entry to the answering attempt's RPC dispatch, or `None` without an entry stamp.
+    /// For later Responses tool turns, measure from the start of the turn.
     pub dispatch_wait: Option<Duration>,
-    /// The same wait less what the read of the request's body waited for
-    /// the client: given whenever `dispatch_wait` is, and equal to it for a
-    /// generation whose body came whole or that read none.
+    /// Supply with `dispatch_wait`, subtracting only time spent waiting for the client upload.
+    /// The waits are equal if the body arrived whole or the generation read no body.
     pub dispatch_wait_after_body: Option<Duration>,
-    /// Total generation time
     pub generation_duration: Duration,
     /// Input token count (None for endpoints that don't track this)
     pub input_tokens: Option<u64>,
     /// Prompt tokens the engine reported it served from its cache (None for
     /// endpoints that don't track this)
     pub cached_tokens: Option<u64>,
-    /// Output token count
     pub output_tokens: u64,
+    /// The class of the cache-aware pick the answer came from, when one
+    /// chose its worker: its first token is filed under it too.
+    pub selection: Option<PickClass>,
 }
 
 impl Metrics {
@@ -1642,9 +1441,7 @@ impl Metrics {
     pub fn record_mcp_tool_iteration(model_id: &str) {
         RouterMetrics::record_mcp_tool_iteration(model_id);
     }
-    /// Record an HTTP request.
-    /// Here we want a metric to directly reflect user's experience ("I am sending a request")
-    /// when viewing the router as a blackbox, and is bumped immediately when the request arrives.
+    /// Count arrivals immediately so the metric reflects when clients send requests.
     pub fn record_http_request(method: &'static str, path: &str) {
         let build = || {
             let path_interned = intern_string(path);
@@ -1670,8 +1467,6 @@ impl Metrics {
         });
     }
 
-    /// Record HTTP request duration.
-    /// For best performance, pass static strings for method.
     pub fn record_http_duration(method: &'static str, path: &str, duration: Duration) {
         let build = || {
             let path_interned = intern_string(path);
@@ -1698,9 +1493,7 @@ impl Metrics {
         });
     }
 
-    /// Set `smg_http_connections_active`: the count of HTTP requests in flight
-    /// at the edge layer (the callers pass the in-flight request tracker's
-    /// count), not of open connections.
+    /// Despite the name, pass the edge tracker's count of in-flight HTTP requests.
     pub fn set_http_connections_active(count: usize) {
         handles::with_single(
             &handles::HTTP_CONNECTIONS_ACTIVE,
@@ -1709,7 +1502,6 @@ impl Metrics {
         );
     }
 
-    /// Record HTTP response.
     pub fn record_http_response(path: &str, status_code: u16, error_code: &str) {
         let build = || {
             let path_interned = intern_string(path);
@@ -1738,8 +1530,7 @@ impl Metrics {
         });
     }
 
-    /// Record a connection closed by one of the HTTP edge's connection
-    /// timeouts (`header_read` or `idle`).
+    /// Count connections closed by the HTTP edge's `header_read` or `idle` timeout.
     pub fn record_http_connection_timeout(timeout: &'static str) {
         counter!(
             "smg_http_connection_timeouts_total",
@@ -1748,13 +1539,11 @@ impl Metrics {
         .increment(1);
     }
 
-    /// Record a connection closed at accept for arriving beyond the
-    /// connection limit.
+    /// Count connections closed at accept for exceeding the connection limit.
     pub fn record_http_connection_rejected() {
         counter!("smg_http_connections_rejected_total").increment(1);
     }
 
-    /// Record rate limit decision.
     pub fn record_http_rate_limit(result: &'static str) {
         handles::with_static(
             &handles::HTTP_RATE_LIMITS,
@@ -1764,7 +1553,6 @@ impl Metrics {
         );
     }
 
-    /// Track a request entering the admission queue.
     pub fn record_admission_queue_entered() {
         handles::with_single(
             &handles::ADMISSION_QUEUE_DEPTH,
@@ -1782,7 +1570,6 @@ impl Metrics {
         );
     }
 
-    /// Record a request rejected at admission.
     pub fn record_admission_rejected(reason: &'static str) {
         counter!(
             "smg_admission_queue_rejected_total",
@@ -1791,7 +1578,7 @@ impl Metrics {
         .increment(1);
     }
 
-    /// Track acquisition of an admission token.
+    /// Count one request per acquired admission permit, regardless of its token count.
     pub fn record_admission_inflight_acquired() {
         handles::with_single(
             &handles::ADMISSION_INFLIGHT,
@@ -1800,7 +1587,6 @@ impl Metrics {
         );
     }
 
-    /// Track release of an admission token.
     pub fn record_admission_inflight_released() {
         handles::with_single(
             &handles::ADMISSION_INFLIGHT,
@@ -1829,26 +1615,22 @@ impl Metrics {
         gauge!("smg_mm_webp_available").set(if available { 1.0 } else { 0.0 });
     }
 
-    /// The pixel cache's occupancy and eviction series, at zero: called when
-    /// the cache is built, so they are on the first scrape.
+    /// Call at pixel cache construction so occupancy and evictions appear on the first scrape.
     pub fn init_mm_pixel_cache_series() {
         counter!("smg_mm_pixel_cache_evictions_total").absolute(0);
         gauge!("smg_mm_pixel_cache_bytes").set(0.0);
         gauge!("smg_mm_pixel_cache_entries").set(0.0);
     }
 
-    /// The in-flight bytes gauge at zero: called when the media pipeline is
-    /// built, so it is on the first scrape.
+    /// Call at media pipeline construction so in-flight bytes appear on the first scrape.
     pub fn init_mm_inflight_series() {
         gauge!("smg_mm_inflight_bytes").set(0.0);
     }
 
-    /// A request's preprocessed media bytes from their reservation to their
-    /// release: with a budget the bytes the budget counts, without one the
-    /// count alone. The gauge moves by the bytes, so concurrent requests add
-    /// up, across every router of the process: a gateway in IGW mode builds
-    /// three gRPC routers, each with its own budget of the configured size, so
-    /// the one series may read up to three budgets while no router refuses.
+    /// Count preprocessed media bytes from reservation to release, even without a budget.
+    /// With a budget, count the bytes it charges. The gauge sums requests across all routers in
+    /// the process. In IGW mode three gRPC routers each have the configured budget, so the gauge
+    /// may reach three budgets without refusals.
     pub fn record_mm_inflight_reserved(bytes: usize) {
         gauge!("smg_mm_inflight_bytes").increment(bytes as f64);
     }
@@ -1857,9 +1639,8 @@ impl Metrics {
         gauge!("smg_mm_inflight_bytes").decrement(bytes as f64);
     }
 
-    /// One pixel cache lookup for `model_id`: a hit served the image's
-    /// preprocessed encoder input, a miss preprocessed it. Both series exist
-    /// from the model's first lookup, so a hit rate reads from the start.
+    /// Hits reuse preprocessed encoder input. Misses preprocess the image. Publish both counters
+    /// from the model's first lookup so the hit rate is available immediately.
     pub fn record_mm_pixel_cache_lookup(model_id: &str, hit: bool) {
         let model = intern_model_label(model_id);
         counter!("smg_mm_pixel_cache_hits_total", "model" => model.clone())
@@ -1876,17 +1657,15 @@ impl Metrics {
         .increment(1);
     }
 
-    /// The pixel cache after an insert: the entries it dropped to stay within
-    /// its budget, and what it holds now.
+    /// Pass evictions needed to meet the budget and the bytes and entries left after insertion.
     pub fn record_mm_pixel_cache_insert(evicted: u64, bytes: usize, entries: usize) {
         counter!("smg_mm_pixel_cache_evictions_total").increment(evicted);
         gauge!("smg_mm_pixel_cache_bytes").set(bytes as f64);
         gauge!("smg_mm_pixel_cache_entries").set(entries as f64);
     }
 
-    /// Count a Responses stream whose terminal event was `response.failed`.
-    ///
-    /// `reason` is a bounded label (`stream_error`, `server_error`, `other`).
+    /// For streams ending in `response.failed`, limit `reason` to `stream_error`, `server_error`
+    /// or `other`.
     pub fn record_responses_stream_failure(model_id: &str, reason: &'static str) {
         let model = intern_model_label(model_id);
         counter!(
@@ -1897,9 +1676,8 @@ impl Metrics {
         .increment(1);
     }
 
-    /// A `store: true` response whose record (`step` record: nothing is
-    /// stored) or conversation linking (`step` linking) was not written, by
-    /// `mode` (foreground, background).
+    /// For `store: true` in `foreground` or `background` mode, use `record` if the response
+    /// write failed. Use `linking` if the record was stored but its items were left unlinked.
     pub fn record_response_not_stored(mode: &'static str, step: &'static str) {
         counter!(
             "smg_responses_not_stored_total",
@@ -1909,12 +1687,11 @@ impl Metrics {
         .increment(1);
     }
 
-    /// A message-thread turn, by `op` (create, continue) and `outcome`:
-    /// `stored` (the answer is kept under its id), `reissued` (the answer's
-    /// id was a stored turn's: kept under a fresh id, in the answer too),
-    /// `unstored` (answered and not kept: a streamed answer, an error, an
-    /// answer the gateway could not read, a write the store refused),
-    /// `not_found` and `mismatch` (a continue refused before the model ran).
+    /// For `create` or `continue`, report the turn's outcome.
+    /// - `stored` keeps the answer's ID. On collision with a stored turn, `reissued` uses a
+    ///   fresh ID in both the store and the answer.
+    /// - `unstored` includes cut streams, errors, unreadable replies and refused writes.
+    /// - `not_found` and `mismatch` reject a continuation before the model runs.
     pub fn record_message_thread_turn(op: &'static str, outcome: &'static str) {
         counter!(
             "smg_messages_thread_turns_total",
@@ -1936,25 +1713,20 @@ impl Metrics {
         .increment(1);
     }
 
-    /// The interned label of `model_id`, for a handle that reports under it
-    /// (the media tracker's fetch observer).
     pub fn interned_model_label(model_id: &str) -> Arc<str> {
         intern_model_label(model_id)
     }
 
-    /// One processing stage of a multimodal request: `seconds` spent in
-    /// `stage` (`config_lookup`, `media_fetch_decode`, `preprocess`,
-    /// `token_expand`, `total`), the clock reads the timing log makes; and
-    /// `pool_queue`, one observation per blocking task, the time it waited
-    /// in the pool's queue before it ran.
+    /// Use the timing log's clock readings for `config_lookup`, `media_fetch_decode`,
+    /// `preprocess`, `token_expand` and `total`. For `pool_queue`, record the wait before
+    /// execution once per blocking task.
     pub fn record_mm_processing_stage(model_id: &str, stage: &'static str, seconds: f64) {
         let model = intern_model_label(model_id);
         histogram!("smg_mm_processing_seconds", "model" => model, "stage" => stage).record(seconds);
     }
 
-    /// The media a request carries of `modality`, counted once per request
-    /// before its limits are checked: `count` items, `by_source` of them per
-    /// source (`url`, `data_url`, `inline`; a zero is skipped).
+    /// Count each modality present once per generation request before checking limits. Split
+    /// `count` by `url`, `data_url` and `inline` in `by_source`. Zero source counts are skipped.
     pub fn record_mm_request_media(
         model_id: &str,
         modality: llm_multimodal::Modality,
@@ -1982,12 +1754,9 @@ impl Metrics {
         }
     }
 
-    /// The images one generation request carried, by the source class of its
-    /// media (`none`, `inline`, `remote`, `hybrid`, read over every
-    /// modality). Observed once per request that reaches media resolution, a
-    /// request without media included (`images` 0, class `none`), so the
-    /// family's count is the requests and its 0 bucket the ones without an
-    /// image.
+    /// Record once per generation request reaching media resolution. Classify sources across all
+    /// modalities (`none`, `inline`, `remote`, `hybrid`). No media means zero under `none`.
+    /// The zero bucket also includes requests carrying only other modalities.
     pub fn record_mm_request_images(model_id: &str, source_class: &'static str, images: usize) {
         let build = |model: Arc<str>| {
             histogram!(
@@ -2010,8 +1779,6 @@ impl Metrics {
         });
     }
 
-    /// One media fetch, as the tracker reports it: its time by outcome, and
-    /// the bytes it brought in.
     pub fn record_mm_fetch(model_id: &str, report: &llm_multimodal::FetchReport) {
         let model = intern_model_label(model_id);
         let modality = mm_modality_label(report.modality);
@@ -2035,10 +1802,6 @@ impl Metrics {
         }
     }
 
-    // ========================================================================
-    // Layer 2: Router metrics
-    // ========================================================================
-
     /// Record a single-shot resend after a pre-response transport failure.
     pub fn record_upstream_send_retry(router_type: &'static str) {
         counter!(
@@ -2046,6 +1809,14 @@ impl Metrics {
             "router_type" => router_type
         )
         .increment(1);
+    }
+
+    pub(crate) fn record_controller_ask(kind: &'static str, heard: bool, elapsed: Duration) {
+        let outcome = if heard { "answered" } else { "unanswered" };
+        let build =
+            || histogram!(CONTROLLER_ASK_DURATION_SECONDS, "kind" => kind, "outcome" => outcome);
+        let record = |h: &metrics::Histogram| h.record(elapsed.as_secs_f64());
+        handles::with_static(&handles::CONTROLLER_ASKS, (kind, outcome), build, record);
     }
 
     /// Record one per-request body-path decision with its dominant reason.
@@ -2064,8 +1835,7 @@ impl Metrics {
         );
     }
 
-    /// Record request buffers freed at dispatch (retries disabled), sized by
-    /// the serialized upstream body.
+    /// With retries disabled, measure buffers freed at dispatch by serialized upstream body size.
     pub fn record_request_buffers_released_early(bytes: usize) {
         handles::with_single(
             &handles::REQUEST_BUFFERS_RELEASED_EARLY,
@@ -2074,8 +1844,6 @@ impl Metrics {
         );
     }
 
-    /// Record upstream backend response.
-    /// Uses static strings for common status codes and interning for error_code.
     pub fn record_router_upstream_response(
         router_type: &'static str,
         status_code: u16,
@@ -2092,14 +1860,7 @@ impl Metrics {
         .increment(1);
     }
 
-    // ========================================================================
-    // Layer 2: Router inference metrics (gRPC only)
-    // ========================================================================
-
-    /// A request the gateway's own stop ended for the client while the
-    /// engine was still generating: aborted at the engine, with the tail it
-    /// had streamed past the stop. At most once per stream, so the handles
-    /// are not kept.
+    /// Record [`LocalStopAbort`] at most once per stream, so handles need no caching.
     pub fn record_local_stop_abort(abort: LocalStopAbort<'_>) {
         let LocalStopAbort {
             router_type,
@@ -2127,14 +1888,12 @@ impl Metrics {
         .increment(tail_tokens);
     }
 
-    /// Record an answer's token and latency families in a single batch call:
-    /// TTFT, TPOT, generation duration and the token counters, with the TPOT
-    /// computed here. A streamed answer records at its end; a collected one
-    /// when its response is built, with no TTFT (no first token is seen on
-    /// that path) and so no TPOT. The dispatch wait is recorded whenever the
-    /// answer carries one: it ends at the dispatch and needs no first token,
-    /// so its family counts the collected answers too, and a stream that
-    /// ends with no first token.
+    /// Record once per gRPC answer (once per Responses tool turn), at stream end or when building
+    /// a collected response. Collection exposes no first token, so it records no TTFT or TPOT.
+    /// Record supplied dispatch waits even for collected answers and streams without a first token.
+    /// Both waits end at dispatch and share TTFT's labels. They retain authentication, admission
+    /// wait and WASM execution in that interval. When a stream has both TTFT and `dispatch_wait`,
+    /// their sum gives time to first token from edge entry or the later tool turn's start.
     pub fn record_streaming_metrics(params: StreamingMetricsParams<'_>) {
         let StreamingMetricsParams {
             router_type,
@@ -2148,7 +1907,11 @@ impl Metrics {
             input_tokens,
             cached_tokens,
             output_tokens,
+            selection,
         } = params;
+        if let (Some(class), Some(ttft)) = (selection, ttft) {
+            Self::record_selection_first_token(model_id, class, ttft);
+        }
 
         // TPOT is only meaningful past the first token.
         let tpot = ttft.and_then(|ttft| {
@@ -2156,8 +1919,6 @@ impl Metrics {
                 .then(|| generation_duration.saturating_sub(ttft) / (output_tokens as u32 - 1))
         });
 
-        // The handles, built the first time a stream has something for
-        // each of them; the model label is interned once per build.
         let model = || intern_model_label(model_id);
         let duration_histogram = |name: &'static str| {
             histogram!(
@@ -2275,18 +2036,7 @@ impl Metrics {
         });
     }
 
-    // ========================================================================
-    // Layer 2: PD disaggregation metrics
-    //
-    // Per-request, engine-agnostic signals that no backend can self-report: SMG
-    // is the only component that sees both the prefill and decode sides. All
-    // durations come from a monotonic clock and are recorded once per request
-    // (never per retry attempt).
-    // ========================================================================
-
-    /// Record the PD prefill phase: prefill dispatch to the end of the prefill
-    /// response.
-    /// Uses string interning for model_id; runtime is a static label.
+    /// From prefill dispatch through draining its response. See [`Self::record_pd_ttft`].
     pub fn record_pd_prefill_duration(
         backend_type: &'static str,
         model_id: &str,
@@ -2303,11 +2053,9 @@ impl Metrics {
         .record(duration.as_secs_f64());
     }
 
-    /// Record the PD relay phase of sequential dispatch: the gateway's own gap
-    /// between the drained prefill response and the decode dispatch. The family
-    /// name predates the phase model and stays for compatibility; this is not
-    /// the engines' KV transfer, which runs inside the decode phase.
-    /// Uses string interning for model_id; runtime is a static label.
+    /// Sequential dispatch only. The name stays for compatibility. Measure just the gateway relay
+    /// from drained prefill response to decode dispatch. The engines' KV transfer falls within
+    /// [`Self::record_pd_decode_ttft`].
     pub fn record_pd_kv_transfer_duration(
         backend_type: &'static str,
         model_id: &str,
@@ -2324,11 +2072,8 @@ impl Metrics {
         .record(duration.as_secs_f64());
     }
 
-    /// Record the PD decode phase: decode dispatch to the first decode token.
-    /// Under sequential dispatch this is where the engines' KV transfer and the
-    /// decode scheduling show up; under parallel dispatch both sides go out
-    /// together and the value is the end-to-end TTFT.
-    /// Uses string interning for model_id; runtime is a static label.
+    /// From decode dispatch to the first decode token, including engine KV transfer and decode
+    /// scheduling under sequential dispatch. See [`Self::record_pd_ttft`] for parallel dispatch.
     pub fn record_pd_decode_ttft(
         backend_type: &'static str,
         model_id: &str,
@@ -2345,16 +2090,12 @@ impl Metrics {
         .record(duration.as_secs_f64());
     }
 
-    /// Record the PD time to first token: prefill dispatch to the first decode
-    /// token.
-    ///
-    /// `smg_router_ttft_seconds{backend_type="pd"}` shares the prefill-dispatch
-    /// anchor on the gRPC streaming paths (their stream base is the prefill
-    /// dispatch). This family adds the runtime label and is the total that the
-    /// phase families (`record_pd_prefill_duration`,
-    /// `record_pd_kv_transfer_duration`, `record_pd_decode_ttft`) add up to
-    /// under sequential dispatch.
-    /// Uses string interning for model_id; runtime is a static label.
+    /// Measure PD durations on a monotonic clock once per request, never per retry. Only the
+    /// gateway sees both sides. TTFT runs from prefill dispatch to the first decode token (the
+    /// decode response head on HTTP). On gRPC streams `smg_router_ttft_seconds{backend_type="pd"}`
+    /// shares that start. This family adds the runtime label.
+    /// Under sequential gRPC dispatch, prefill, relay and decode add up exactly to TTFT.
+    /// Parallel dispatch sends both sides together, so decode covers all of TTFT without a relay.
     pub fn record_pd_ttft(
         backend_type: &'static str,
         model_id: &str,
@@ -2400,9 +2141,8 @@ impl Metrics {
         counter!("smg_pd_admission_sheds_total").increment(1);
     }
 
-    /// Publish a decode worker's PD admission window: the running window the
-    /// gate claims rooms against, 0 when the engine reports none and the gate
-    /// abstains for that worker.
+    /// The PD gate claims slots against the decode worker's running window. When the engine
+    /// reports none, the gate abstains for that worker and the gauge reads zero.
     pub fn set_pd_admission_window(worker_url: &str, window: Option<u16>) {
         let worker = intern_string(worker_url);
         gauge!("smg_pd_admission_window", "worker" => worker).set(window.map_or(0.0, f64::from));
@@ -2423,7 +2163,6 @@ impl Metrics {
         gauge!("smg_pd_prefill_admission_queued").set(depth as f64);
     }
 
-    /// Record how long a request waited in the Prefill admission queue.
     pub fn record_pd_prefill_admission_wait(duration: Duration) {
         histogram!("smg_pd_prefill_admission_wait_seconds").record(duration.as_secs_f64());
     }
@@ -2437,11 +2176,6 @@ impl Metrics {
         .increment(1);
     }
 
-    // ========================================================================
-    // Layer 3: Worker metrics
-    // ========================================================================
-
-    /// Record worker selection
     pub fn record_worker_selection(
         worker_type: &'static str,
         connection_mode: &'static str,
@@ -2476,7 +2210,6 @@ impl Metrics {
         });
     }
 
-    /// Record worker error
     pub fn record_worker_error(
         worker_type: &'static str,
         connection_mode: &'static str,
@@ -2491,8 +2224,8 @@ impl Metrics {
         .increment(1);
     }
 
-    /// Record a request shed because every worker for the model is overloaded.
-    /// `stage` is "selection" or "dispatch".
+    /// Use `selection` for an overloaded pool, `dispatch` for an overloaded pick at dispatch and
+    /// `pd_admission` when the selected decode window could not admit the request in time.
     pub fn record_worker_overload_shed(stage: &'static str) {
         counter!(
             "smg_worker_overload_shed_total",
@@ -2501,11 +2234,7 @@ impl Metrics {
         .increment(1);
     }
 
-    /// Record a request placed although every worker it could use is
-    /// overloaded and shedding is off: steered to the least-loaded worker,
-    /// or, for a cache-aware prefill pool of a prefill/decode pair or a
-    /// regular request that consistent_hashing places by its routing key,
-    /// placed by that policy (which counts the pick as a selection too).
+    /// Count a request placed after lifting a pool's overload veto.
     pub fn record_worker_overload_fallback(stage: &'static str) {
         counter!(
             "smg_worker_overload_fallback_total",
@@ -2514,9 +2243,8 @@ impl Metrics {
         .increment(1);
     }
 
-    /// Record a request steered to the least-loaded ready worker because
-    /// every worker for the model is vetoed and the ready ones are vetoed by
-    /// the liveness tracker.
+    /// When all otherwise routable candidates are vetoed, count least-load fallbacks that cross
+    /// a liveness veto. A prefill/decode pair counts once.
     pub fn record_worker_liveness_fallback(stage: &'static str) {
         counter!(
             "smg_worker_liveness_fallback_total",
@@ -2525,7 +2253,6 @@ impl Metrics {
         .increment(1);
     }
 
-    /// Record manual policy execution branch for routing decisions
     pub fn record_worker_manual_policy_branch(branch: &'static str) {
         handles::with_static(
             &handles::MANUAL_BRANCHES,
@@ -2535,14 +2262,12 @@ impl Metrics {
         );
     }
 
-    /// A key the manual policy's map did not hold was inserted: the map's
-    /// size gauge moves up by one.
+    /// Count an insertion only if the manual policy map lacked the key.
     pub fn manual_policy_cache_entry_added() {
         gauge!("smg_manual_policy_cache_entries").increment(1.0);
     }
 
-    /// `count` entries left the manual policy's map (an eviction pass, or the
-    /// policy dropped with its map): the size gauge moves down by that many.
+    /// Include entries lost when the policy drops its map as well as those removed by eviction.
     pub fn manual_policy_cache_entries_evicted(count: usize) {
         gauge!("smg_manual_policy_cache_entries").decrement(count as f64);
     }
@@ -2581,25 +2306,72 @@ impl Metrics {
         gauge!("smg_cache_placement_entries", "model" => model).set(count as f64);
     }
 
-    /// Record cache-aware policy execution branch for tree-mode routing decisions
-    pub fn record_worker_cache_aware_policy_branch(branch: &'static str) {
+    /// Record cache-aware policy execution branch for tree-mode routing
+    /// decisions, under the selection policy that decided
+    pub fn record_worker_cache_aware_policy_branch(selection: &'static str, branch: &'static str) {
         handles::with_static(
             &handles::CACHE_AWARE_BRANCHES,
-            branch,
-            || counter!("smg_cache_aware_policy_branch_total", "branch" => branch),
+            (selection, branch),
+            || {
+                counter!(
+                    "smg_cache_aware_policy_branch_total",
+                    "selection" => selection,
+                    "branch" => branch
+                )
+            },
             |count| count.increment(1),
         );
     }
 
-    /// Record a cache-aware affinity pick that the spill gate's swing-sized
-    /// margin alone would have spilled, kept on its holder by the held
-    /// prefix's price
+    /// Count the class of a prefill or single-worker pick a cache-aware decision made.
+    pub fn record_selection_decision(class: PickClass) {
+        handles::with_static(
+            &handles::SELECTION_DECISIONS,
+            class,
+            || {
+                counter!(
+                    "smg_selection_decisions_total",
+                    "selection" => class.selection,
+                    "outcome" => class.outcome
+                )
+            },
+            |count| count.increment(1),
+        );
+    }
+
+    /// A streamed answer's time to first token, under the class of the pick it answered from
+    /// and the model `smg_router_ttft_seconds` files it under.
+    pub fn record_selection_first_token(model_id: &str, class: PickClass, ttft: Duration) {
+        let build = |model: Arc<str>| {
+            histogram!(
+                SELECTION_TIME_TO_FIRST_TOKEN_SECONDS,
+                "model" => model,
+                "selection" => class.selection,
+                "outcome" => class.outcome
+            )
+        };
+        let seconds = ttft.as_secs_f64();
+        if !handles::keep_handles() {
+            build(intern_model_label(model_id)).record(seconds);
+            return;
+        }
+        handles::SELECTION_TTFTS.with_borrow_mut(|by_class| {
+            handles::with_model_handle(
+                by_class.entry(class).or_default(),
+                model_id,
+                build,
+                |first_token| first_token.record(seconds),
+            );
+        });
+    }
+
+    /// The held prefix's price kept an affinity pick on its holder when the spill gate's
+    /// swing-sized margin alone would have spilled it.
     pub fn record_cache_aware_prefix_margin_held() {
         counter!("smg_cache_aware_prefix_margin_held_total").increment(1);
     }
 
-    /// Record bookings a policy released at the in-flight reconciliation
-    /// tick: dispatches whose completion never reached it.
+    /// Count bookings released at reconciliation because the policy never received completion.
     pub fn record_policy_inflight_reconciled(policy: &'static str, released: usize) {
         counter!(
             "smg_policy_inflight_reconciled_total",
@@ -2608,20 +2380,18 @@ impl Metrics {
         .increment(released as u64);
     }
 
-    /// Record the predicted overlap ratio (0..1) of a cache-aware routing
-    /// decision: the tree's best prefix match in tree mode, the chosen
-    /// worker's overlap over the request's blocks in event mode. Where
-    /// Grand Central decides, the share of the request's blocks that its
-    /// placement states the chosen worker holds.
-    pub fn record_cache_aware_match_ratio(ratio: f64) {
-        handles::with_single(
+    /// Predicted overlap (0..1) is the best prefix match in tree mode or the chosen worker's
+    /// share of request blocks in event mode. For Grand Central, use the share its placement
+    /// states the chosen worker holds. `selection` names the selection policy that decided.
+    pub fn record_cache_aware_match_ratio(selection: &'static str, ratio: f64) {
+        handles::with_static(
             &handles::CACHE_AWARE_MATCH_RATIO,
-            || histogram!("smg_cache_aware_match_ratio"),
+            selection,
+            || histogram!("smg_cache_aware_match_ratio", "selection" => selection),
             |ratios| ratios.record(ratio),
         );
     }
 
-    /// Record consistent hashing policy execution branch for routing decisions
     pub fn record_worker_consistent_hashing_policy_branch(branch: &'static str) {
         handles::with_static(
             &handles::CONSISTENT_HASHING_BRANCHES,
@@ -2631,7 +2401,6 @@ impl Metrics {
         );
     }
 
-    /// Record prefix hash policy execution branch for routing decisions
     pub fn record_worker_prefix_hash_policy_branch(branch: &'static str) {
         handles::with_static(
             &handles::PREFIX_HASH_BRANCHES,
@@ -2641,8 +2410,7 @@ impl Metrics {
         );
     }
 
-    /// Time of one index lookup on the routing path, recorded after the
-    /// lookup returned and outside any lock.
+    /// Record a routing index lookup after it returns, outside all locks.
     pub fn record_kv_index_lookup(index: &'static str, seconds: f64) {
         handles::with_static(
             &handles::KV_INDEX_LOOKUPS,
@@ -2657,21 +2425,12 @@ impl Metrics {
         gauge!("smg_log_dropped_lines", "sink" => sink).set(dropped as f64);
     }
 
-    // ========================================================================
-    // Layer 3: Worker resilience metrics (retry)
-    // ========================================================================
-
-    // ========================================================================
-    // Layer 5: MCP metrics
-    // ========================================================================
-
-    /// Set active MCP servers count
     pub fn set_mcp_servers_active(count: usize) {
         gauge!("smg_mcp_servers_active").set(count as f64);
     }
 
-    /// Record the token-usage reporting outcome for a selected HTTP response
-    /// served to a configured `tenant_api_keys` tenant.
+    /// Include unreported and interrupted outcomes for selected HTTP responses to configured
+    /// `tenant_api_keys` tenants, even without counts for [`Self::record_tenant_tokens`].
     pub fn record_tenant_usage_outcome(
         tenant_id: &str,
         model_id: &str,
@@ -2721,10 +2480,9 @@ impl Metrics {
         });
     }
 
-    /// Record worker-reported token counts for a selected HTTP response served
-    /// to a configured `tenant_api_keys` tenant. `cached_tokens` and
-    /// `cache_write_tokens` are subsets of `input_tokens`; omitted when the
-    /// protocol/response did not report them so absent stays distinct from zero.
+    /// Use worker counts for selected HTTP responses to configured `tenant_api_keys` tenants.
+    /// `cached_tokens` and `cache_write_tokens` are subsets of `input_tokens`. Pass `None` for
+    /// unreported counts to keep them distinct from reported zeros.
     pub fn record_tenant_tokens(
         tenant_id: &str,
         model_id: &str,
@@ -2795,7 +2553,6 @@ impl Metrics {
     }
 }
 
-/// Metrics helpers for tests elsewhere in the crate.
 #[cfg(test)]
 #[path = "../../tests/unit/observability/metrics/test_support.rs"]
 pub(crate) mod test_support;

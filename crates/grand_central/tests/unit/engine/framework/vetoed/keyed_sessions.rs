@@ -2,6 +2,7 @@
 //! that yields, the key's mark, a claim followed, and a pin at the rule's cap.
 
 use super::*;
+use crate::engine::view::LoadRow;
 
 /// A profile that places by the session key keeps a keyed request on
 /// its key's worker over the veto, where the binding steers: the owner
@@ -188,14 +189,20 @@ fn a_key_whose_owner_is_unusable_walks_the_ring() {
             ring[1],
             "not ready, shed {shed}"
         );
+        pool[ring[1] as usize].health.overloaded = true;
+        assert_eq!(
+            order(&decide(&engine, &request, &pool))[0],
+            if shed { ring[2] } else { ring[1] },
+            "owner down and its successor overloaded, shed {shed}"
+        );
     }
 }
 
 /// The lift is the mark's alone: a request with no key under the ring's
 /// profile, and a keyed request under a profile with no ring, meet the
-/// veto as every request does. A pool over on every worker goes to the
-/// fewest in flight, and a worker under its thresholds takes the request
-/// when there is one.
+/// veto as every request does. A pool over on every worker is placed past
+/// the veto, and a worker under its thresholds takes the request when
+/// there is one.
 #[test]
 fn a_request_the_ring_does_not_place_gets_no_lift() {
     for (preset, request) in [
@@ -205,7 +212,8 @@ fn a_request_the_ring_does_not_place_gets_no_lift() {
     ] {
         let engine = engine_of(preset, false);
         let mut pool = [over(0, 3), over(1, 1), over(2, 2), over(3, 4)];
-        assert_eq!(order(&decide(&engine, &request, &pool))[0], 1, "{preset}");
+        let steered = decide(&engine, &request, &pool);
+        assert_eq!(steered.trace().lifted, LiftedVeto::Overload, "{preset}");
         pool[3].health.overloaded = false;
         assert_eq!(
             order(&decide(&engine, &request, &pool)),
@@ -217,8 +225,8 @@ fn a_request_the_ring_does_not_place_gets_no_lift() {
 
 /// The lift is the single plan's: an encode item of the `epd` plan is
 /// keyed by its content hash, and under the ring's profile it meets the
-/// veto as every item does. Encoders over on every worker take it by
-/// the fewest in flight, whichever of them the ring names.
+/// veto as every item does. The one encoder under its thresholds takes
+/// it, whichever encoder the ring names.
 #[test]
 fn an_encode_item_under_the_ring_keeps_the_veto() {
     let engine = PolicySpec::epd_presets("consistent_hashing", "round_robin", "round_robin")
@@ -229,13 +237,15 @@ fn an_encode_item_under_the_ring_keeps_the_veto() {
     for worker in &mut pool {
         worker.ec_compatible = true;
     }
+    let mut under = pool;
+    under[3].health.overloaded = false;
     for key in ["k1", "k2", "k3", "k4"] {
         let item = RequestFacts {
             phase: Phase::Encode,
             session_key: Identity::plain(key),
             ..facts(1)
         };
-        assert_eq!(order(&decide(&engine, &item, &pool))[0], 1, "{key}");
+        assert_eq!(order(&decide(&engine, &item, &under))[0], 3, "{key}");
     }
 }
 
@@ -312,6 +322,30 @@ fn a_pin_over_its_thresholds_yields_and_the_rings_worker_takes_the_key() {
         ring[0],
         "the pin yields and the ring's worker takes the key"
     );
+}
+
+/// A pin's busy test is the overload bit, not the report: a fresh report
+/// of 9 queued and KV at 0.9 moves no session while the bit is clear.
+#[test]
+fn a_pin_stays_on_a_worker_whose_report_is_over_the_thresholds() {
+    let engine = ring_under_a_rule(Assignment::Delegate);
+    let mut pool = [free(0, 4), free(1, 4), free(2, 4), free(3, 4)];
+    let ring = ring_order(&engine_of("consistent_hashing", false), &keyed("k1"), &pool);
+    let (owner, next) = (ring[0] as usize, ring[1] as usize);
+    pool[owner].health.healthy = false;
+    assert_eq!(dispatched(&engine, &pool, 1_000), ring[1], "the pin");
+    pool[owner].health.healthy = true;
+    pool[next].load = Some(LoadRow {
+        running: 1,
+        queued: 9,
+        kv_usage_permille: 900,
+        active_kv_permille: 900,
+        ..LoadRow::default()
+    });
+    pool[next].load_sampled_at_micros = 2_000;
+    assert_eq!(dispatched(&engine, &pool, 2_000), ring[1], "the report");
+    pool[next].health.overloaded = true;
+    assert_eq!(dispatched(&engine, &pool, 2_500), ring[0], "the bit");
 }
 
 /// A pool over on every worker keeps no pin standing: the pin's test
@@ -672,19 +706,36 @@ fn ring_shaped(score: serde_json::Value, pick: serde_json::Value) -> Engine {
     spec.validate().expect("the document builds")
 }
 
-/// The mark is the plain ring's only where the ring alone decides the
-/// pick: the profile's only scorer, with no bound, under the picker that
-/// takes the best score. A ring under a bound, in its prefix form,
-/// beside another scorer, under a picker that turns or under one that
-/// samples takes no mark: a keyed request of such a profile meets the
-/// veto, and its key's worker over its thresholds is never its pick,
-/// though that worker holds the fewest requests.
 #[test]
-fn a_ring_that_does_not_decide_the_pick_alone_takes_no_mark() {
+fn v1_keeps_the_plain_rings_overloaded_owner_unless_disabled() {
     use serde_json::json;
     let plain = json!(["consistent-hash"]);
     let shapes = [
-        ("the preset's own shape", plain.clone(), json!("best"), true),
+        (
+            "explicit retention",
+            json!([{"consistent-hash": {"weight": 2, "session_key_keeps_overloaded_owner": true}}]),
+            json!("best"),
+            true,
+        ),
+        ("the bare ring", plain.clone(), json!("best"), true),
+        (
+            "an empty parameter map",
+            json!([{"consistent-hash": {}}]),
+            json!("best"),
+            true,
+        ),
+        (
+            "a weight alone",
+            json!([{"consistent-hash": {"weight": 2}}]),
+            json!("best"),
+            true,
+        ),
+        (
+            "explicit opt-out",
+            json!([{"consistent-hash": {"session_key_keeps_overloaded_owner": false}}]),
+            json!("best"),
+            false,
+        ),
         (
             "a bound",
             json!([{"consistent-hash": {"bounded_load": {"factor": 1.0, "abs_margin": 0}}}]),
@@ -710,9 +761,15 @@ fn a_ring_that_does_not_decide_the_pick_alone_takes_no_mark() {
             false,
         ),
         (
-            "a picker that samples",
-            plain,
+            "sampled best",
+            plain.clone(),
             json!({"best": {"sample": 8}}),
+            false,
+        ),
+        (
+            "zero temperature",
+            plain,
+            json!({"best-with-temperature": {"temperature": 0}}),
             false,
         ),
     ];

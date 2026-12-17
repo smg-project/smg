@@ -27,7 +27,7 @@ use super::{
 use crate::{
     document::{spec::AppliedSpec, DerivedKey},
     engine::{
-        decision::{Decision, Target, ADMITS},
+        decision::{Decision, LiftedVeto, ShedReason, Target, ADMITS},
         decision_engine::{AlonePick, DecisionRefused, RequestMaker},
         framework::{AloneAsks, HeldAhead, DRAW_FROM},
         in_process::{
@@ -567,7 +567,7 @@ fn charge_ahead_of_draw(
 /// ([`drawn_ahead`]): its place, or what its decision said where it named
 /// no worker, with the place's profile and the draw's instant.
 type Drawn = (
-    Result<Target, Unplaced>,
+    Result<(Target, LiftedVeto), Unplaced>,
     super::super::AloneProfile,
     Instant,
 );
@@ -681,9 +681,10 @@ fn drawn_unruled<'a>(
     let Some((first, profile, now)) = drawn.map_err(Unplaced::Refused)? else {
         return single(engine, request, Some(list), &mut Call::default());
     };
-    let target = first?;
+    let (target, lifted) = first?;
     let worker = list.workers.get(target.position as usize);
     let worker = worker.ok_or(Unplaced::NoWorkers)?;
+    request.note_lifted(lifted);
     let mut placement = Placement::alone(Arc::clone(worker), engine.label_at(profile.0));
     let rank = (target.id, target.dp_rank);
     placement.encoders = owing(engine, request, now, counted.get(), rank);
@@ -962,7 +963,9 @@ fn behind_key<'a>(
 /// - A pick the rule refuses under the crate's `passthrough`, where the rule is asked on
 ///   ([`asks_on`]), goes to the list's next eligible worker it takes, if one ([`asked_on`]).
 /// - Later asks of a ruled request are held to its rule's workers ([`hold_to_rule`]); a walk that
-///   takes no target tests once whether a rule is stated, in both `RULE` instances.
+///   takes no target tests once whether a rule is stated, in both `RULE` instances. So is the
+///   ask behind a shed as saturated, as a pair's is, where the rule refuses a worker: its
+///   decision judged the whole list.
 /// - `ASKED_AHEAD` (behind [`behind_pick`], [`behind_key`], [`behind_word`]): the decision is
 ///   given the whole budget and asks no pick for the place again ([`decide`]).
 fn ask_seeded<'a, const RULE: bool, const ASKED_AHEAD: bool, S>(
@@ -1094,6 +1097,7 @@ where
             // build copies it at each.
             match taken {
                 Ok(Some(mut placement)) => {
+                    request.note_lifted(decided.decision.trace().lifted);
                     placement.routing_key = key;
                     Ok(placement)
                 }
@@ -1101,6 +1105,19 @@ where
                     // The walk gave the decision up: a rule is asked of
                     // the list while the call holds none.
                     hold_to_rule(request, list, None, &mut call.admitted)?;
+                    call.again(|call| ask::<RULE, false>(engine, request, list, call))
+                }
+                Err(
+                    shed @ Unplaced::Shed {
+                        reason: ShedReason::Saturated,
+                        ..
+                    },
+                ) if RULE && call.admitted.is_none() => {
+                    hold_to_rule(request, list, None, &mut call.admitted)?;
+                    let held = call.admitted.as_deref().map_or(0, <[u32]>::len);
+                    if held == list.map_or(0, |list| list.workers.len()) {
+                        return Err(shed);
+                    }
                     call.again(|call| ask::<RULE, false>(engine, request, list, call))
                 }
                 Err(unplaced) => Err(unplaced),

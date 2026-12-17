@@ -1,11 +1,9 @@
-//! A thread's copy of a list's column from one decision to the next: what a
-//! copy that stands reads beside one made anew, when the column is copied
-//! again, and whose holders a copy that stands holds.
+//! A thread reuses its column for the same table and list length if time has not gone
+//! backwards, even across a side shown no rows. Each fill must undo the previous request's
+//! index and record writes to the copy and track only the rows it writes.
 
 use super::*;
 
-/// Fills `filled` for `facts`, at the prefills' phase, from the first
-/// `workers` of the bed's list.
 fn fill(
     bed: &Bed,
     workers: usize,
@@ -24,9 +22,6 @@ fn fill(
     )
 }
 
-/// What the first `workers` of the bed's list hold of `facts` by `copy`, a
-/// thread's copy as its fills before left it: entry for entry what a copy
-/// made anew for the same request holds.
 fn holds(
     bed: &Bed,
     workers: usize,
@@ -40,11 +35,7 @@ fn holds(
     held(copy.rows())
 }
 
-/// A copy that stands reads as one made anew at the same instant, entry
-/// for entry: over tables, list lengths, instants and holders drawn at
-/// random, ages near the largest among them, and a side shown no row now
-/// and then. A write is given the entry of a row that both the table's
-/// column and the list hold, and of no other row.
+/// Only rows present in both the table and the list are writable.
 #[test]
 fn a_copy_that_stands_reads_as_one_made_anew() {
     let mut state = 0x9e37_79b9_7f4a_7c15u64;
@@ -55,14 +46,11 @@ fn a_copy_that_stands_reads_as_one_made_anew() {
         (state >> 33) % below
     };
     let mut standing = Column::default();
-    // The table, the list's length and the instant of the fill before.
     let (mut serial, mut table) = (0u64, Vec::new());
     let (mut rows, mut later) = (0usize, 0u32);
-    // The rounds a copy made anew is due at, then the rounds it stands at.
     let mut reached = [0u32; 2];
     for round in 0..6_000u32 {
-        // One round in eight reads a table again: a quarter of the tables
-        // hold ages that an instant or two bring to the largest.
+        // Exercise admission ages near saturation in milliseconds.
         let read = round == 0 || next(8) == 0;
         if read {
             serial += 1;
@@ -80,13 +68,11 @@ fn a_copy_that_stands_reads_as_one_made_anew() {
                 })
                 .collect();
         }
-        // One round in six hands a list of another length than the table's.
         let asked = if next(6) == 0 {
             next(11) as usize
         } else {
             table.len()
         };
-        // One round in ten is asked at an earlier instant, three at the same.
         let at = match next(10) {
             0 => later.saturating_sub(1 + next(50) as u32),
             1..=3 => later,
@@ -101,7 +87,6 @@ fn a_copy_that_stands_reads_as_one_made_anew() {
         assert_eq!(standing.rows(), anew.rows(), "round {round}");
         assert_eq!(standing.rows().len(), asked, "round {round}");
 
-        // Up to three holders, rows past the list and the table among them.
         for _ in 0..next(4) {
             let (row, blocks) = (next(12) as u32, 1 + next(30) as u32);
             let held = (row as usize) < table.len().min(asked);
@@ -124,12 +109,6 @@ fn a_copy_that_stands_reads_as_one_made_anew() {
     assert!(reached.iter().all(|&rounds| rounds > 1_000), "{reached:?}");
 }
 
-/// A list's column is copied once a thread while its table stands: a
-/// decision over the same table, the same list and no earlier instant
-/// keeps the copy, whatever it asks, and so does a side shown no row
-/// between two of them. An earlier instant, a list of another length and
-/// a table read again copy the column anew. A mark that no fill writes
-/// tells a copy kept from one made anew.
 #[test]
 fn a_column_is_copied_once_a_thread_while_its_table_stands() {
     let (affinity, _, index) = hosted(true);
@@ -161,20 +140,16 @@ fn a_column_is_copied_once_a_thread_while_its_table_stands() {
     fill(&bed, 4, &at(6_000), &mut copy);
     assert!(marked(&copy), "behind a side shown no row");
 
-    // An earlier instant than the copy's ages stand at.
     fill(&bed, 4, &at(3_000), &mut copy);
     assert!(!marked(&copy), "an earlier instant");
     mark(&mut copy);
-    // A list of another length, by the table that stands.
     fill(&bed, 3, &at(3_000), &mut copy);
     assert_eq!(copy.rows().len(), 3);
     fill(&bed, 4, &at(3_000), &mut copy);
     assert!(!marked(&copy), "a list of another length");
     mark(&mut copy);
-    // The table read again, a second behind its read. The copy's ages are
-    // first brought back to the instant of that read, so the new table's
-    // own instant is no earlier than they stand at: the table's number
-    // alone tells that the copy is another table's.
+    // Reset the ages to the table's read time so only the new serial forces a copy
+    // when the table refreshes a second later.
     fill(&bed, 4, &at(2_000), &mut copy);
     assert!(!marked(&copy), "the instant of the table's read");
     mark(&mut copy);
@@ -182,17 +157,11 @@ fn a_column_is_copied_once_a_thread_while_its_table_stands() {
     assert!(!marked(&copy), "a table read again");
 }
 
-/// A copy that stands holds the holders of its own request alone: the rows
-/// written for the request before are put back, by the index's word and by
-/// the record's, and the copy notes the rows of its last fill alone. A list
-/// longer than its table's column reads its last workers as holding
-/// nothing, just admitted, at every instant.
 #[test]
 fn a_copy_that_stands_holds_its_own_requests_holders_alone() {
     let (first, second, third) = (prompt(1_000, 4), prompt(5_000, 3), prompt(9_000, 2));
     let nobody = [(0, 0); 4];
 
-    // By the index: two workers hold the first prompt, another the second.
     let (affinity, _, index) = hosted(true);
     let index = index.expect("the index");
     store(&index, 0, &hashes_of(&first)[..2]);
@@ -214,8 +183,7 @@ fn a_copy_that_stands_holds_its_own_requests_holders_alone() {
     assert!(copy.wrote.is_empty(), "nobody holds the third prompt");
     let later = request(&first, 7, NOW + 8_000);
     assert_eq!(holds(&bed, 4, &later, &mut copy), by_first);
-    // The table was read over four workers: a fifth holds nothing, just
-    // admitted, while the four grow older.
+    // Rows beyond the table always read as newly admitted with no holdings.
     for micros in [8_000, 20_000] {
         let later = request(&first, 7, NOW + micros);
         let longer = holds(&bed, 5, &later, &mut copy);
@@ -223,7 +191,6 @@ fn a_copy_that_stands_holds_its_own_requests_holders_alone() {
         assert_eq!(copy.rows()[4], AffinityFacts::default());
     }
 
-    // By the record: the worker a pick was written for holds the prompt.
     let (affinity, _, _) = hosted(false);
     let bed = Bed::new(affinity, paired(), 4);
     let mut copy = Column::default();

@@ -10,7 +10,7 @@ use super::*;
 use crate::{
     common_proto::KvEventBatch,
     connection::{
-        engine::{AdminAnswer, HealthAnswer},
+        engine::{AdminAnswer, HealthAnswer, LoadRecordStream},
         http_client::LazyHttpClient,
     },
     load::counts::{FailureTotals, PollTotals},
@@ -81,9 +81,7 @@ impl EngineConnection for Scripted {
         unscripted()
     }
 
-    async fn subscribe_load_records(
-        &self,
-    ) -> Result<tonic::Streaming<KvEventBatch>, tonic::Status> {
+    async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
         unscripted()
     }
 }
@@ -708,6 +706,65 @@ async fn a_tick_reads_the_next_worker_behind_one_with_no_client() {
         }
     );
     assert_eq!(page.probes.load(Ordering::SeqCst), 1, "the engine's route");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_poll_retracts_a_quiet_ranks_receipt_only_when_it_retracts_the_row() {
+    use tokio::time;
+
+    let interval = Duration::from_secs(10);
+    let key = WorkerGroupKey {
+        model_id: "a".to_owned(),
+        worker_type: WorkerType::Regular,
+        connection_mode: ConnectionMode::Grpc,
+    };
+    for (version, keep) in [((1, 2), true), ((2, 1), true), ((2, 2), false)] {
+        for listed in [0, 1] {
+            let (registry, monitor) = monitor_with_readers(LoadReaders::Blind);
+            let worker = connected(
+                "grpc://engine.invalid:50051",
+                scripted([Some(Ok(host_answer(2)))]),
+            );
+            worker.set_status(WorkerStatus::Ready);
+            registry.register(Arc::clone(&worker)).expect("registered");
+            let start = time::Instant::now().into_std();
+            let push =
+                |rank, at| monitor.apply_pushed_load(&worker, rank, &PushedRecord::default(), at);
+            push(1, start);
+            push(2, start);
+            let poll = |count, total, at, version| {
+                let mut answer = host_answer(count);
+                answer.dp_rank_count = total;
+                for row in &mut answer.loads {
+                    row.max_total_num_tokens = 100;
+                }
+                monitor.reconcile_poll(
+                    &mut [(Arc::clone(&worker), Some(answer))],
+                    at,
+                    Some(version),
+                );
+            };
+            // Another model's short poll refreshes rank 1 and says nothing about rank 2.
+            poll(2, 3, start + 2 * interval, (2, 2));
+            let asked = if keep { interval } else { 3 * interval };
+            poll(listed, listed, start + asked, version);
+            let tick = start + 4 * interval;
+            push(0, tick);
+            monitor.flush_pushed();
+            let snapshot = monitor.load_state.snapshot();
+            let report = snapshot.get(worker.url()).expect("the active rank pushed");
+            for (rank, present) in [(0, true), (1, keep), (2, false)] {
+                assert_eq!(report.loads.iter().any(|row| row.dp_rank == rank), present);
+                assert_eq!(monitor.has_receipt(worker.url(), rank), present);
+            }
+            poll_group_once(&monitor, &key, interval, tick).await;
+            let counts = monitor.poll_totals();
+            assert_eq!(
+                (counts.fallbacks, counts.suppressed),
+                if keep { (1, 0) } else { (0, 1) }
+            );
+        }
+    }
 }
 
 /// A group's tick counts each worker's poll decision where the group is on

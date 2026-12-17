@@ -1,5 +1,3 @@
-//! These cases follow a controller they start: a build that holds the
-//! controller runs them.
 #![cfg(feature = "controller")]
 
 use std::{
@@ -13,7 +11,10 @@ use std::{
 
 use axum::{extract::Request as HttpRequest, Router};
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
-use smg_worker::{health::circuit_breaker::CircuitState, registry::WorkerRegistry};
+use smg_worker::{
+    health::circuit_breaker::{CircuitBreakerConfig, CircuitState},
+    registry::WorkerRegistry,
+};
 use tokio::{
     net::TcpListener,
     sync::{mpsc, oneshot},
@@ -32,7 +33,13 @@ use super::{
     FIRST_RETRY, REDIRECTS,
 };
 use crate::{
-    document::operator::test_support::{Logged, RANDOM},
+    document::{
+        operator::{
+            test_support::{with_line, LEAST_LOAD, RANDOM},
+            Format,
+        },
+        spec::AppliedSpec,
+    },
     engine::view::WorkerId,
     service::{
         client::DecisionUnavailable,
@@ -45,7 +52,9 @@ use crate::{
         },
         protocol::{gateway_id, SESSION_REPLACED},
     },
+    stages::StageRegistry,
     store::{MemoryStore, Position, Reachability, WorkerFacts, WorkerStatus},
+    tests::logs::CapturedLogs,
     worker_host::{tests::stand, Members, Objects},
 };
 
@@ -56,26 +65,17 @@ mod redials;
 mod under_controller;
 
 fn settings(address: SocketAddr) -> WorkerFollowerSettings {
-    WorkerFollowerSettings {
-        address: address.to_string(),
-        tls: None,
-        gateway_id: "test-gateway".to_owned(),
-    }
+    WorkerFollowerSettings::of(address.to_string(), None, "test-gateway".to_owned())
 }
 
-/// What a keeper's owner found at its calls: the calls that found
-/// the worker objects standing, one object for each member the store
-/// holds and no other, and the calls that did not. With the holder
-/// that owner reads: it states the fleet the keeper laid.
+/// A settled callback finds one entry per store member and no extras.
 struct Calls {
     settled: AtomicUsize,
     missed: AtomicUsize,
     objects: Arc<Objects<Members>>,
 }
 
-/// A holder of its own over `store`, the call of an owner that lays
-/// nothing, and what that owner found at each call: a call that finds a
-/// member without its object is a miss.
+/// The owner only observes. The keeper must populate the holder before the callback.
 fn owner(
     store: &Arc<MemoryStore>,
 ) -> (
@@ -106,8 +106,6 @@ fn owner(
     (objects, call, calls)
 }
 
-/// A keeper of `settings` over `store` and a holder of its own, and what
-/// its owner found at each call.
 fn keeping(settings: WorkerFollowerSettings, store: &Arc<MemoryStore>) -> (LinkKeeper, Arc<Calls>) {
     let (objects, call, calls) = owner(store);
     let keeper = LinkKeeper::start(settings, Arc::clone(store), objects, call);
@@ -143,8 +141,7 @@ async fn register(control: &mut GrandCentralClient<Channel>, port: u16) -> proto
     row
 }
 
-/// The fleet `objects` states over `store`, which keeps no row its
-/// holder wrote: each row's id, its key and the status the log told.
+/// Read the holder's rows because the store keeps no copy of them.
 fn rows(objects: &Objects<Members>, store: &MemoryStore) -> Vec<(WorkerId, String, WorkerStatus)> {
     let (_, rows) = objects.all_rows(store);
     let mut rows: Vec<_> = rows
@@ -169,8 +166,7 @@ async fn until(what: &str, mut reached: impl FnMut() -> bool) {
 struct Serving {
     address: SocketAddr,
     control: GrandCentralClient<Channel>,
-    /// The controller's own store and its holder of worker objects: a
-    /// case's hand on a worker's health there.
+    /// Tests change worker health through the controller's own store and holder.
     store: Arc<MemoryStore>,
     workers: Arc<Objects<Members>>,
     stop: oneshot::Sender<()>,
@@ -182,9 +178,7 @@ impl Serving {
         Self::running(None).await
     }
 
-    /// [`Self::start`], with the controller running the policy document of
-    /// the file at `spec`, where one is named: it pushes that document to
-    /// each session.
+    /// With a spec file, the controller pushes its spec to each session.
     async fn running(spec: Option<&std::path::Path>) -> Self {
         time::timeout(WAIT, async {
             let mut controller = Controller::bind(valid()).await.unwrap();
@@ -233,9 +227,7 @@ impl Serving {
     }
 }
 
-/// A leader a replica names is dialed at once, and so is the leader that
-/// one names. A third in a row waits: replicas that name each other
-/// are not dialed in a loop.
+/// Limit immediate redirects so two replicas cannot send the keeper back and forth without delay.
 #[test]
 fn a_named_leader_is_followed_at_once_twice_and_then_waited_for() {
     let named = |leader: &str| DialError::from(Error::NotLeader(leader.to_owned()));
@@ -251,10 +243,7 @@ fn a_named_leader_is_followed_at_once_twice_and_then_waited_for() {
     assert_eq!(named_leader(&DialError::from(Error::NoCredit), 0), None);
 }
 
-/// The end of a session that a newer one under the gateway's name replaced
-/// is the controller's `ABORTED` in the controller's own words, as a dial
-/// answers it and as a link kept it. `ABORTED` in other words, those words
-/// under another code and an end that is no status are other ends.
+/// The controller also uses `ABORTED` for other ends, so the replacement message must match.
 #[test]
 fn a_replaced_session_is_told_by_the_controllers_code_and_its_words() {
     let ended = |status: Status| DialError::from(Error::Status(Box::new(status)));
@@ -275,10 +264,7 @@ fn the_retry_wait_doubles_from_a_quarter_second_to_five_seconds() {
     }
 }
 
-/// A stream that brought the watcher to no place is followed at once where
-/// its controller ended it by its own word to start again, one time. A
-/// second such stream in a row waits. So does one that lost its place
-/// another way, and one that ended with no word.
+/// Until a stream reaches a position, only the first explicit restart skips the wait.
 #[test]
 fn a_controllers_word_to_start_again_is_followed_at_once_one_time() {
     let word = Some(WatchPositionLost::Required);
@@ -294,9 +280,7 @@ fn a_controllers_word_to_start_again_is_followed_at_once_one_time() {
     );
 }
 
-/// A TLS file that cannot be read fails the dial under the name its user
-/// set it by, with the system's reason behind it: the line the retry's
-/// warning shows.
+/// For an unreadable TLS file the retry warning must include the setting, path and system error.
 #[tokio::test]
 async fn a_file_that_cannot_be_read_is_reported_under_its_setting() {
     let missing = tempfile::tempdir().unwrap().path().join("ca.pem");
@@ -319,7 +303,6 @@ async fn a_file_that_cannot_be_read_is_reported_under_its_setting() {
     assert_eq!(line, format!("reading --tls-ca-cert {path:?}: {reason}"));
 }
 
-/// An authority, with the PEM of its certificate.
 struct Authority {
     issuer: Issuer<'static, KeyPair>,
     pem: String,
@@ -353,9 +336,6 @@ impl Authority {
     }
 }
 
-/// A keeper dials under the TLS files of its settings: the controller's
-/// authority, and the gateway's own certificate and key. Its session and
-/// its watch stand over mutual TLS.
 #[tokio::test]
 async fn a_keeper_authenticates_with_the_configured_tls_files() {
     time::timeout(WAIT, async {
@@ -403,19 +383,13 @@ async fn a_keeper_authenticates_with_the_configured_tls_files() {
 /// A block that decodes and is no certificate.
 const NO_CERTIFICATE: &str = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
 
-/// The file at `path` as the root of a dial, under the name a host set it
-/// by.
 fn root_at(path: &std::path::Path) -> PemFile {
     PemFile::of("--root-file", path.to_str().unwrap().to_owned())
 }
 
-/// The files a host may name as the root of its dial, under `dir`, where
-/// `root` is an authority's certificate. Each stands with the words the
-/// check says of it behind its setting and its path, and a file a dial can
-/// use stands with none. They are a path nobody can read, a file of words,
-/// a block that decodes and is no certificate, a block cut short behind the
-/// root, the root, and the root beside a block that is no certificate. The
-/// block cut short is the root's first four lines again, with no end.
+/// Use an authority certificate for `root`. Each path comes with its expected error suffix
+/// or `None` if usable. A decodable non-certificate beside the root is harmless, but a
+/// truncated PEM block invalidates the file.
 fn root_files(dir: &std::path::Path, root: &str) -> Vec<(std::path::PathBuf, Option<String>)> {
     let missing = dir.join("missing.pem");
     let reason = std::fs::read(&missing).unwrap_err();
@@ -438,11 +412,7 @@ fn root_files(dir: &std::path::Path, root: &str) -> Vec<(std::path::PathBuf, Opt
     files
 }
 
-/// The check of a root file refuses each file no dial can use in words of
-/// the setting and the path, with the fault behind them: the system's
-/// reason for a path nobody can read, no certificate, or a block that does
-/// not decode. The words hold nothing of the file. It passes the root, and
-/// the root beside a block that is no certificate.
+/// The error must identify the fault without exposing file contents.
 #[test]
 fn the_check_of_a_root_file_refuses_in_words_of_its_setting_and_its_path() {
     let dir = tempfile::tempdir().unwrap();
@@ -455,17 +425,14 @@ fn the_check_of_a_root_file_refuses_in_words_of_its_setting_and_its_path() {
     }
 }
 
-/// A replica that leads under a certificate of `authority` that names
-/// `host` alone. It asks no certificate of its caller.
+/// The server certificate names `host` alone. The server requests no client certificate.
 async fn leading_as(authority: &Authority, host: &str) -> Leading {
     let (cert, key) = authority.issue_to(host, "controller");
     let tls = ServerTlsConfig::new().identity(Identity::from_pem(cert, key));
     Leading::under(Some(tls), |_| quiet()).await
 }
 
-/// A dial of `address` under `root` alone, as far as it gets: whether the
-/// keeper's own endpoint builds over the file, and whether it reaches the
-/// controller there, with the line of the failure where it does not.
+/// The flag reports whether the endpoint built, even if the subsequent connection failed.
 async fn dial(address: SocketAddr, root: &std::path::Path) -> (bool, Result<(), String>) {
     let settings = WorkerFollowerSettings {
         tls: Some(Tls::of(root_at(root), None)),
@@ -483,11 +450,8 @@ async fn dial(address: SocketAddr, root: &std::path::Path) -> (bool, Result<(), 
     }
 }
 
-/// The check passes the files under which a dial reaches its controller,
-/// and no other. The controller serves under a certificate of the
-/// authority whose root the files hold. A file with no certificate is the
-/// check's alone to refuse: the dial's own endpoint builds over it with an
-/// empty store, and proves no controller.
+/// A file with no certificate can still yield an endpoint with an empty trust store.
+/// The root check must reject it because the dial cannot verify the controller.
 #[tokio::test]
 async fn the_check_passes_the_root_files_a_dial_reaches_its_controller_under() {
     time::timeout(WAIT, async {
@@ -507,12 +471,7 @@ async fn the_check_passes_the_root_files_a_dial_reaches_its_controller_under() {
     .expect("six dials end within five seconds");
 }
 
-/// A dial holds its controller's certificate to the host of the address it
-/// dials. Two controllers serve under certificates of one authority, and
-/// both dials trust that authority's root. The dial reaches the controller
-/// whose certificate names the address's host, and not the one whose
-/// certificate names another host alone: its endpoint builds, and the dial
-/// fails at the certificate.
+/// Both controllers share a trusted issuer, isolating host verification during connection.
 #[tokio::test]
 async fn a_dial_reaches_no_controller_whose_certificate_lacks_the_dialed_host() {
     time::timeout(WAIT, async {
@@ -563,8 +522,7 @@ fn grpc<T: prost::Message>(
         .unwrap()
 }
 
-/// `messages` as a gRPC body carries them: a flag, a length and the
-/// message, each.
+/// Each gRPC message needs its own flag and length prefix.
 fn framed<T: prost::Message>(messages: impl IntoIterator<Item = T>) -> axum::body::Bytes {
     let mut bytes = Vec::new();
     for message in messages {
@@ -575,7 +533,6 @@ fn framed<T: prost::Message>(messages: impl IntoIterator<Item = T>) -> axum::bod
     bytes.into()
 }
 
-/// The trailers that end a gRPC response with `status`.
 fn ending(status: &'static str) -> http_body::Frame<axum::body::Bytes> {
     let mut trailers = http::HeaderMap::new();
     trailers.insert("grpc-status", http::HeaderValue::from_static(status));
@@ -594,13 +551,10 @@ fn snapshot(seq: u64, last: bool) -> proto::WorkerEvent {
     }
 }
 
-/// How many gateways the welcome of a leader played by hand states as
-/// present with it, the welcomed one among them.
+/// The count includes the gateway receiving the welcome.
 const WELCOMED_AMONG: u32 = 3;
 
-/// A welcome that echoes the session's principal, as a controller's does:
-/// the name a keeper of these cases states ([`settings`]). Its envelope
-/// states [`WELCOMED_AMONG`] gateways.
+/// The principal must echo the gateway name in `settings`.
 fn welcome() -> proto::ControllerFrame {
     let welcome = proto::Welcome {
         principal: Some(proto::Principal {
@@ -617,13 +571,10 @@ fn welcome() -> proto::ControllerFrame {
     }
 }
 
-/// A worker every gateway reaches, one the keeper's own gateway alone
-/// reaches, and one another gateway alone reaches.
 const ANYONES: &str = "grpc://10.0.0.1:8000";
 const OWN: &str = "grpc://10.0.0.2:8000";
 const THEIRS: &str = "grpc://10.0.0.3:8000";
 
-/// A watch's snapshot of those three rows, whole in one page.
 fn rows_by_reach() -> proto::WorkerEvent {
     let told = MemoryStore::new();
     let reached = [
@@ -649,11 +600,7 @@ fn rows_by_reach() -> proto::WorkerEvent {
     worker_wire::event(Event::Snapshot(page), 7, cut.epoch, 1)
 }
 
-/// A keeper's watcher tells its holder the gateway its link's welcome
-/// echoes, ahead of the watch. So the keeper's host holds no worker
-/// object for a row that names another gateway. It holds one for a row
-/// that names its own and for a row every gateway reaches, and its copy
-/// holds all three.
+/// The keeper passes the gateway identity from the welcome to the holder before opening the watch.
 #[tokio::test]
 async fn a_keeper_holds_no_object_for_a_row_that_names_another_gateway() {
     let mut leader = Leading::start(|turn| match turn {
@@ -676,8 +623,6 @@ async fn a_keeper_holds_no_object_for_a_row_that_names_another_gateway() {
     assert_eq!(calls.missed.load(Relaxed), 0, "each call found each row");
 }
 
-/// A keeper's link is there ahead of any session: with no controller to
-/// dial it states no welcome and no end, and leaves an ask to its host.
 #[tokio::test]
 async fn a_keepers_link_is_there_ahead_of_a_session_and_leaves_an_ask_to_its_host() {
     let socket = tokio::net::TcpSocket::new_v4().unwrap();
@@ -719,13 +664,77 @@ fn ask() -> proto::DecideRequest {
     }
 }
 
-/// Under a served controller the keeper's link and its watch are one
-/// session of the gateway's name. The watch's snapshot and a later change
-/// reach the store while that session stands, and the controller answers
-/// an ask on the link. The owner was called before the fleet was reported,
-/// and found the fleet's worker objects standing: it lays none itself. A
-/// stopped controller leaves the fleet as it was, and the keeper still
-/// reports it.
+#[tokio::test]
+async fn the_hello_settings_follow_the_readers_engine_after_a_spec_ack() {
+    let file = reads_pushes::spec_file(RANDOM);
+    let mut controller = Serving::running(Some(file.path())).await;
+    let engine = reads_pushes::engine_under(LEAST_LOAD);
+    let dial = settings(controller.address);
+    let endpoint = dial.endpoint(&dial.address).await.expect("a valid address");
+    let (mut keeper, _) = keeping(dial.clone(), &Arc::default());
+    keeper.read_pushes(
+        engine,
+        StageRegistry::builtin(),
+        Vec::new(),
+        move |_, spec| engine.apply(spec),
+    );
+    reads_pushes::answers(&mut controller, "the accepted push", |acks| {
+        acks == [reads_pushes::taken()]
+    })
+    .await;
+    let link = keeper.link().clone();
+    keeper.stop().await;
+    let logs = CapturedLogs::start();
+    link.redial(endpoint.clone(), &dial.gateway_id)
+        .await
+        .expect("a reconnect after the acknowledgement");
+    assert!(!logs.text().contains("settings differ"));
+    for (number, document) in [(3, LEAST_LOAD), (4, RANDOM)] {
+        let read = Format::Yaml
+            .read(&with_line(document, number))
+            .expect("a spec");
+        let spec = AppliedSpec::validate(&read).expect("the spec validates");
+        engine.apply(spec).expect("the number rises");
+        link.redial(endpoint.clone(), &dial.gateway_id)
+            .await
+            .expect("the controller welcomes the gateway");
+        let text = logs.text();
+        assert_eq!(text.matches("settings differ").count(), 1, "{text}");
+    }
+    drop(link);
+    controller.stop().await;
+}
+
+#[tokio::test]
+async fn the_first_hello_compares_the_gateways_breaker_and_not_its_start_spec() {
+    let file = reads_pushes::spec_file(RANDOM);
+    let controller = Serving::running(Some(file.path())).await;
+    let stock = CircuitBreakerConfig::default();
+    let mut changed = stock.clone();
+    changed.failure_threshold += 1;
+    for (document, breaker, warnings) in [
+        (RANDOM, stock.clone(), 0),
+        (LEAST_LOAD, stock, 0),
+        (RANDOM, changed, 1),
+    ] {
+        let logs = CapturedLogs::start();
+        let engine = reads_pushes::engine_under(document);
+        let dial = settings(controller.address).with_engine(engine);
+        let objects =
+            Objects::<Members>::new(Arc::new(WorkerRegistry::new())).with_circuit_breaker(breaker);
+        let mut keeper = LinkKeeper::start(dial, Arc::default(), Arc::new(objects), || {});
+        time::timeout(WAIT, keeper.first_snapshot.wait_for(|seen| *seen))
+            .await
+            .expect("the gateway follows despite a difference")
+            .expect("the watch stands");
+        let text = logs.text();
+        assert_eq!(text.matches("settings differ").count(), warnings, "{text}");
+        keeper.stop().await;
+    }
+    controller.stop().await;
+}
+
+/// The keeper must call the owner before reporting the first snapshot.
 #[tokio::test]
 async fn a_keeper_follows_the_fleet_on_the_one_session_its_link_asks_over() {
     let mut controller = Serving::start().await;
@@ -767,10 +776,6 @@ async fn a_keeper_follows_the_fleet_on_the_one_session_its_link_asks_over() {
     assert_eq!(calls.missed.load(Relaxed), 0, "each call found them");
 }
 
-/// A follower is a keeper under its older name. It takes the keeper's
-/// arguments, follows a served controller's worker list into its store,
-/// tells its first snapshot, and its stop returns. Its owner found the
-/// fleet's worker objects standing at each call.
 #[tokio::test]
 async fn a_follower_is_a_keeper_under_its_older_name() {
     let mut controller = Serving::start().await;
@@ -796,14 +801,8 @@ async fn a_follower_is_a_keeper_under_its_older_name() {
     controller.stop().await;
 }
 
-/// A keeper lifts its link's veto of the breaker's kind behind a status its
-/// watch lays. A served controller tells a worker ready, and a keeper whose
-/// host turned the saying on follows it. The breaker of the keeper's own
-/// object opens, the link says a veto of half a minute, and the controller
-/// counts it. The controller then tells the worker away and back. The lay
-/// of the return puts the breaker on trial, and the keeper says the lift
-/// behind it: the link holds the veto no more and the controller counts
-/// none, inside the veto's length.
+/// With breaker reporting enabled, the return to Ready puts the open breaker on trial.
+/// The controller must see the lift before the veto expires.
 #[tokio::test]
 async fn a_keeper_lifts_its_links_breaker_veto_behind_a_status_its_watch_lays() {
     const HALF_MINUTE: Duration = Duration::from_secs(30);
@@ -824,8 +823,7 @@ async fn a_keeper_lifts_its_links_breaker_veto_behind_a_status_its_watch_lays() 
     };
     until("the worker told ready", || ready().is_some()).await;
 
-    // Five failures in a row open the breaker, by the worker crate's
-    // default.
+    // Match the worker default used in `watcher::tests::opens`.
     let refused = ready().expect("the row's object");
     for _ in 0..5 {
         refused.record_circuit_breaker_outcome(false);
@@ -851,13 +849,8 @@ async fn a_keeper_lifts_its_links_breaker_veto_behind_a_status_its_watch_lays() 
     controller.stop().await;
 }
 
-/// A request in flight returns to a controller that starts anew. That run
-/// numbers its workers anew, so the page of the request's lease names a
-/// worker it lists under no id. The keeper told its link each worker's key
-/// behind the lays of its watch, and the link's page states that key
-/// beside the worker. The new run restores the lease on the worker it
-/// registered under the key: its `Welcome` counts one lease restored, and
-/// the lease books that worker there.
+/// The restarted controller renumbers the worker. To restore the lease, the link sends
+/// the key from the watch alongside the old worker ID on the lease page.
 #[tokio::test]
 async fn a_request_in_flight_returns_to_a_controller_started_anew_by_its_workers_key() {
     let file = reads_pushes::spec_file(RANDOM);
@@ -872,7 +865,6 @@ async fn a_request_in_flight_returns_to_a_controller_started_anew_by_its_workers
     let link = keeper.link().clone();
     until("the first snapshot", || keeper.has_first_snapshot()).await;
 
-    // A request takes its lease on the worker, and its dispatch is said.
     let mut request = ask();
     request.facts.as_mut().expect("its facts").budget_micros = 5_000_000;
     let asked = time::timeout(WAIT, link.ask(request, WAIT)).await.unwrap();
@@ -898,7 +890,6 @@ async fn a_request_in_flight_returns_to_a_controller_started_anew_by_its_workers
     first.stop().await;
     until("the session's end", || !link.stands()).await;
 
-    // A controller starts anew, and registers the worker under its key.
     let mut second = Serving::running(Some(file.path())).await;
     let again = time::timeout(WAIT, register(&mut second.control, 31016))
         .await
@@ -919,12 +910,10 @@ async fn a_request_in_flight_returns_to_a_controller_started_anew_by_its_workers
     second.stop().await;
 }
 
-/// The frames of a response the test keeps open: what it sends follows the
-/// response's first messages, and trailers end the response.
+/// Frames follow the initial messages. Send trailers to end the response.
 type Frames =
     mpsc::UnboundedSender<Result<http_body::Frame<axum::body::Bytes>, std::convert::Infallible>>;
 
-/// A response that starts with `messages` and stays open for its sender.
 fn held<T: prost::Message>(
     messages: impl IntoIterator<Item = T>,
 ) -> (Frames, axum::response::Response) {
@@ -948,7 +937,6 @@ fn leads() -> proto::LeaderInfo {
     }
 }
 
-/// The session's word that its replica does not lead and `leader` does.
 fn not_leader(leader: SocketAddr) -> proto::ControllerFrame {
     proto::ControllerFrame {
         term: 1,
@@ -964,14 +952,11 @@ fn not_leader(leader: SocketAddr) -> proto::ControllerFrame {
 
 type Served = JoinSet<Result<(), tonic::transport::Error>>;
 
-/// A replica that leads, played by hand for a keeper's link. It welcomes
-/// each session and keeps it open for the test to end, opens each decide
-/// stream and answers nothing on it, and answers each watch by its turn.
+/// The test controls when welcomed sessions end. Decide streams stay open without answers.
+/// `watch` selects each response by watch index.
 struct Leading {
     address: SocketAddr,
-    /// Each session's frames, as it opens.
     sessions: mpsc::UnboundedReceiver<Frames>,
-    /// Each watch's resume place, and the sessions opened by then.
     watches: mpsc::UnboundedReceiver<(u64, u64, usize)>,
     _served: Served,
 }
@@ -982,7 +967,6 @@ impl Leading {
         Self::under(None, watch).await
     }
 
-    /// [`Self::start`], under `tls` where one is given.
     async fn under(
         tls: Option<ServerTlsConfig>,
         watch: fn(usize) -> axum::response::Response,
@@ -1029,9 +1013,7 @@ impl Leading {
         served.spawn(
             server
                 .add_routes(Routes::from(routes))
-                // No delay, as a server that binds its own socket sets it:
-                // a small frame the test sends is not held until the one
-                // before is acknowledged.
+                // Match the server default so small frames need not wait for the prior frame's ACK.
                 .serve_with_incoming(TcpIncoming::from(socket).with_nodelay(Some(true))),
         );
         Self {
@@ -1042,8 +1024,7 @@ impl Leading {
         }
     }
 
-    /// The next watch the replica was asked: its resume place and the
-    /// sessions opened by then.
+    /// Returns the resume sequence, term and number of sessions opened by the time of the watch.
     async fn watch(&mut self) -> (u64, u64, usize) {
         time::timeout(WAIT, self.watches.recv())
             .await
@@ -1051,7 +1032,6 @@ impl Leading {
             .expect("the replica serves")
     }
 
-    /// The frames of the next session the replica welcomed.
     async fn session(&mut self) -> Frames {
         time::timeout(WAIT, self.sessions.recv())
             .await
@@ -1065,11 +1045,7 @@ fn quiet() -> axum::response::Response {
     grpc::<proto::WorkerEvent>([], "")
 }
 
-/// A session's end is the keeper's to dial again, on the link its owner
-/// holds. The leader a session's last frame names is dialed at once. A
-/// clean end waits, then dials the configured replica, whose own word of
-/// the leader is followed. Each next session's watch goes on after the
-/// place the watcher held, and the owner's link stands again.
+/// Here a redirect goes straight to the leader. A clean end waits before retrying the seed.
 #[tokio::test]
 async fn a_keeper_redials_its_link_in_place_and_resumes_the_watch() {
     let mut leader = Leading::start(|turn| match turn {
@@ -1077,7 +1053,6 @@ async fn a_keeper_redials_its_link_in_place_and_resumes_the_watch() {
         _ => quiet(),
     })
     .await;
-    // The configured replica does not lead: it names the leader at each hello.
     let seed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let seed_address = seed.local_addr().unwrap();
     let seeds = Arc::new(AtomicUsize::new(0));
@@ -1110,8 +1085,6 @@ async fn a_keeper_redials_its_link_in_place_and_resumes_the_watch() {
     assert!(link.stands());
     assert_eq!(seeds.load(Relaxed), 1);
 
-    // The session ends by its replica's word of a leader: that leader is
-    // dialed at once, with no hello at the configured replica.
     let first = leader.session().await;
     first
         .send(Ok(http_body::Frame::data(framed([not_leader(
@@ -1125,8 +1098,6 @@ async fn a_keeper_redials_its_link_in_place_and_resumes_the_watch() {
     );
     assert_eq!(seeds.load(Relaxed), 1);
 
-    // A clean end names no leader: the keeper waits, then dials as its
-    // settings say.
     let second = leader.session().await;
     let ended = time::Instant::now();
     second.send(Ok(ending("0"))).unwrap();
@@ -1142,22 +1113,13 @@ async fn a_keeper_redials_its_link_in_place_and_resumes_the_watch() {
     keeper.stop().await;
 }
 
-/// A watch that brought the watcher to no place opens again with no wait
-/// where its controller ended it by its own word to start again, whatever
-/// wait the streams before it left. A second such word in a row is
-/// followed behind that wait, whole, and a third behind the wait that the
-/// second left: the word is followed at once one time until a stream
-/// brings a place.
-///
-/// The clock is paused: it moves by the keeper's own waits alone, so the
-/// time between two opens is the wait the keeper took between them.
+/// With no position reached, the first restart order skips the accumulated wait without
+/// resetting it. The test assumes only keeper waits advance the paused clock.
 #[tokio::test(start_paused = true)]
 async fn a_watch_its_controller_tells_to_start_again_opens_again_at_once_one_time() {
     let mut leader = Leading::start(|turn| match turn {
-        // Three streams that end with no event: the wait stands at two
-        // seconds behind them.
+        // Three empty streams bring the next delay to two seconds.
         0..=2 => grpc::<proto::WorkerEvent>([], "0"),
-        // The controller's word, three times in a row.
         3..=5 => grpc([worker_wire::start_again(Position::default())], "0"),
         _ => quiet(),
     })
@@ -1180,9 +1142,6 @@ async fn a_watch_its_controller_tells_to_start_again_opens_again_at_once_one_tim
     keeper.stop().await;
 }
 
-/// A watch that fails while the session stands opens again on that
-/// session, behind the wait, after the place the watcher holds. The link
-/// is not dialed again for it: one hello stands for the gateway's name.
 #[tokio::test]
 async fn a_failed_watch_opens_again_on_the_session_that_stands() {
     let mut leader = Leading::start(|turn| match turn {
@@ -1215,30 +1174,15 @@ async fn a_failed_watch_opens_again_on_the_session_that_stands() {
     keeper.stop().await;
 }
 
-/// A watch that ends with no error opens again on the session that stands,
-/// from the place the watcher reached. A stream that brought it to no
-/// place opens again behind the wait, from the start. One that did opens
-/// again after its place. A place the controller holds no more is lost,
-/// and the watch starts over. A replica that names no leader is waited for
-/// and dialed again, and the retry's line names the address it dials.
+/// After a clean end, retry a partial snapshot after the delay. A completed snapshot lets
+/// the watcher resume on the same session unless the controller requests a new snapshot.
 #[tokio::test]
 async fn a_watch_that_ends_opens_again_from_the_place_it_reached() {
-    let lines = Logged::default();
-    let writer = lines.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    // A second subscriber stays registered beside it: with one alone a
-    // line is on or off by the thread that reaches it first.
-    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    let _kept = tracing::subscriber::set_default(subscriber);
+    let logs = CapturedLogs::start();
 
     time::timeout(WAIT, async {
         let mut leader = Leading::start(|turn| match turn {
-            // Half a snapshot, then the stream's clean end.
             0 => grpc([snapshot(1, false)], "0"),
-            // A whole snapshot, then the stream's clean end.
             1 => grpc([snapshot(2, true)], "0"),
             // The place is gone: the controller asks for a snapshot.
             2 => grpc(
@@ -1251,8 +1195,7 @@ async fn a_watch_that_ends_opens_again_from_the_place_it_reached() {
             _ => quiet(),
         })
         .await;
-        // The configured replica names no leader at its first hello, and
-        // the leader at each later one.
+        // With no leader named, the retry warning must still identify the dialed replica.
         let seed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let seed_address = seed.local_addr().unwrap();
         let seeds = Arc::new(AtomicUsize::new(0));
@@ -1310,8 +1253,7 @@ async fn a_watch_that_ends_opens_again_from_the_place_it_reached() {
     .await
     .expect("the watch opens again within five seconds");
 
-    let kept = lines.0.lock();
-    let text = String::from_utf8_lossy(&kept);
+    let text = logs.text();
     assert!(text.contains("Lost the controller's worker watch position"));
     let retries: Vec<_> = text
         .lines()
@@ -1325,27 +1267,12 @@ async fn a_watch_that_ends_opens_again_from_the_place_it_reached() {
     );
 }
 
-/// Two keepers state one name to a served controller. Each hello takes the
-/// place of the session before it, which the controller ends in its own
-/// words, and the keeper whose session ended says in its retry's warning
-/// that another gateway states its name: the standing line's words first,
-/// then the cause, with the name. A keeper alone under its name says no
-/// such line.
+/// On replacement, the warning must retain the retry prefix and include the cause and gateway name.
 #[tokio::test]
 async fn two_keepers_under_one_name_say_so_in_their_retry_warning() {
-    let lines = Logged::default();
-    let writer = lines.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    // A second subscriber stays registered beside it, as above.
-    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    let _kept = tracing::subscriber::set_default(subscriber);
-    // The warnings so far that name another gateway.
+    let logs = CapturedLogs::start();
     let said = || {
-        let kept = lines.0.lock();
-        let text = String::from_utf8_lossy(&kept);
+        let text = logs.text();
         let named = text
             .lines()
             .filter(|line| line.contains("another gateway states this gateway's name"));

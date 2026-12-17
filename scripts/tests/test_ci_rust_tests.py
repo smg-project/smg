@@ -227,6 +227,19 @@ class ShardTableTests(unittest.TestCase):
         # Only that file: the rest of the gateway changes no test of the shard.
         self.assertFalse(filter_matches(filters["rust-kv"], "model_gateway/src/lib.rs"))
 
+    def test_the_engine_filter_covers_the_schema_the_harness_coverage_test_reads(self):
+        # The harness's coverage test holds its known gaps file to Grand
+        # Central's spec schema, read from this file by path: a change there
+        # can change its result, so it runs the engine shard.
+        path = "crates/grand_central/policyspec.schema.json"
+        source = REPO / "crates" / "gateway_e2e" / "src" / "coverage.rs"
+        self.assertIn('"/../grand_central/policyspec.schema.json"', source.read_text())
+        filters = path_filters()
+        self.assertTrue(filter_matches(filters["rust-engine"], path), path)
+        # Only that file: the rest of Grand Central changes no test of the shard.
+        source = "crates/grand_central/src/lib.rs"
+        self.assertFalse(filter_matches(filters["rust-engine"], source))
+
     def test_the_kv_filter_covers_the_gate_files_the_grand_central_crates_page_test_reads(self):
         # Grand Central's page test holds its benchmarks page's table of
         # gates to the gate files, read from this folder by path: a change
@@ -251,7 +264,6 @@ class ShardTableTests(unittest.TestCase):
         filters = path_filters()
         for path in (
             "bindings/python/src/lib.rs",
-            "bindings/golang/src/lib.rs",
             "clients/rust/src/lib.rs",
             "examples/wasm/wasm-guest-storage-hook-passthrough/src/lib.rs",
             "deploy/helm/smg/templates/grafana-dashboard.yaml",
@@ -578,7 +590,10 @@ class ShardTableTests(unittest.TestCase):
         )
         gateway = [row for row in shard_table() if row["shard"].startswith("gateway-")]
         self.assertEqual([row["shard"] for row in gateway], ["gateway-unit", "gateway-integration"])
-        self.assertEqual(script("packages", "gateway-integration").split(), ["smg"])
+        self.assertEqual(
+            script("packages", "gateway-integration").split(),
+            ["smg", "smg-gateway-tests", "smg-test-harness"],
+        )
         # The plain run sets SMG_REQUIRE_* according to the tools the shard
         # installs. A tool-free shard keeps both runs on the same setup,
         # with SMG_TEST_GRAND_CENTRAL as the sole difference.
@@ -675,6 +690,63 @@ class RunModeTests(unittest.TestCase):
         self.assertEqual(len(calls), 2, done.stderr)
         self.assertEqual(done.returncode, 0, done.stderr)
 
+    @unittest.skipUnless(shutil.which("cargo"), "needs cargo for the workspace metadata")
+    def test_grand_central_rerun_skips_doctests(self):
+        real_cargo = shutil.which("cargo")
+        with tempfile.TemporaryDirectory() as tmp:
+            stubs = Path(tmp) / "bin"
+            stubs.mkdir()
+            calls = Path(tmp) / "calls"
+            calls.write_text("")
+            stub = stubs / "cargo"
+            stub.write_text(
+                "#!/usr/bin/env bash\n"
+                'if [ "${1:-}" = "metadata" ]; then exec "$REAL_CARGO" "$@"; fi\n'
+                'printf "%s\\n" "$*" >> "$CARGO_STUB_CALLS"\n'
+                "exit 0\n"
+            )
+            stub.chmod(0o755)
+            base_env = {
+                **{k: v for k, v in os.environ.items() if k != "SMG_TEST_GRAND_CENTRAL"},
+                "PATH": f"{stubs}:{os.environ['PATH']}",
+                "REAL_CARGO": real_cargo,
+                "CARGO_STUB_CALLS": str(calls),
+            }
+            plain = subprocess.run(
+                ["bash", str(SCRIPT), "run", "gateway-integration"],
+                capture_output=True,
+                text=True,
+                cwd=REPO,
+                env=base_env,
+            )
+            self.assertEqual(plain.returncode, 0, plain.stderr)
+            plain_calls = calls.read_text().splitlines()
+            self.assertTrue(any(" --doc " in f" {c} " for c in plain_calls), plain_calls)
+
+            calls.write_text("")
+            gc_off = subprocess.run(
+                ["bash", str(SCRIPT), "run", "gateway-integration"],
+                capture_output=True,
+                text=True,
+                cwd=REPO,
+                env={**base_env, "SMG_TEST_GRAND_CENTRAL": "off"},
+            )
+            self.assertEqual(gc_off.returncode, 0, gc_off.stderr)
+            self.assertEqual(calls.read_text().splitlines(), plain_calls)
+
+            calls.write_text("")
+            gc = subprocess.run(
+                ["bash", str(SCRIPT), "run", "gateway-integration"],
+                capture_output=True,
+                text=True,
+                cwd=REPO,
+                env={**base_env, "SMG_TEST_GRAND_CENTRAL": "on"},
+            )
+            self.assertEqual(gc.returncode, 0, gc.stderr)
+            gc_calls = calls.read_text().splitlines()
+            self.assertEqual(len(gc_calls), len(plain_calls) - 1, gc_calls)
+            self.assertFalse(any(" --doc " in f" {c} " for c in gc_calls), gc_calls)
+
 
 class SetupRustParallelismTests(unittest.TestCase):
     """`setup-rust` caps Cargo parallelism using cgroup limits as well as host RAM."""
@@ -739,8 +811,13 @@ class SetupRustParallelismTests(unittest.TestCase):
         )
         self.assertEqual(
             out,
-            {"CARGO_BUILD_JOBS": "4", "RUST_TEST_THREADS": "4"},
-            "16 GiB / 8 vCPU cgroup v2 pod on large host must cap both at 4",
+            {
+                "CARGO_BUILD_JOBS": "4",
+                "RUST_TEST_THREADS": "4",
+                "CARGO_PROFILE_TEST_DEBUG": "0",
+                "CARGO_PROFILE_TEST_SPLIT_DEBUGINFO": "off",
+            },
+            "16 GiB / 8 vCPU cgroup v2 pod on large host must cap parallelism and disable test debuginfo",
         )
 
     def test_cgroup_v1_memory_cap_bounds_parallelism_when_v2_absent(self):
@@ -755,8 +832,13 @@ class SetupRustParallelismTests(unittest.TestCase):
         )
         self.assertEqual(
             out,
-            {"CARGO_BUILD_JOBS": "4", "RUST_TEST_THREADS": "4"},
-            "16 GiB / 8 vCPU cgroup v1 pod must cap both at 4",
+            {
+                "CARGO_BUILD_JOBS": "4",
+                "RUST_TEST_THREADS": "4",
+                "CARGO_PROFILE_TEST_DEBUG": "0",
+                "CARGO_PROFILE_TEST_SPLIT_DEBUGINFO": "off",
+            },
+            "16 GiB / 8 vCPU cgroup v1 pod must cap parallelism and disable test debuginfo",
         )
 
     def test_hosted_4cpu_vm_and_unconstrained_hosts_are_not_throttled(self):
@@ -779,12 +861,16 @@ class SetupRustParallelismTests(unittest.TestCase):
             meminfo_kib=16 * 1024 * 1024,
             cpus=8,
             cg_files={},
-            extra_env={"CARGO_BUILD_JOBS": "2"},
+            extra_env={
+                "CARGO_BUILD_JOBS": "2",
+                "CARGO_PROFILE_TEST_DEBUG": "line-tables-only",
+                "CARGO_PROFILE_TEST_SPLIT_DEBUGINFO": "unpacked",
+            },
         )
         self.assertEqual(
             out,
             {"RUST_TEST_THREADS": "4"},
-            "pre-set CARGO_BUILD_JOBS must not be overwritten",
+            "pre-set CARGO_BUILD_JOBS and test debuginfo overrides must not be overwritten",
         )
 
 

@@ -1,6 +1,6 @@
 [package]
 name = "smg-grand-central"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Grand Central: the routing engine (a bounded view, a typed decision, a lifecycle, a filter, score and pick framework under one versioned spec) and the standalone controller's store, election, replication and gRPC API"
 license = "Apache-2.0"
@@ -443,6 +443,10 @@ path = "tests/replicas/failover.rs"
 required-features = ["client"]
 
 [[test]]
+name = "faults"
+required-features = ["controller"]
+
+[[test]]
 name = "fleet"
 path = "tests/controller/fleet.rs"
 required-features = ["client"]
@@ -583,6 +587,11 @@ harness = false
 [[bench]]
 name = "store_journal"
 harness = false
+
+[[bench]]
+name = "store_journal_parked"
+harness = false
+path = "benches/service/store_journal_parked.rs"
 
 [[bench]]
 name = "power_of_two"

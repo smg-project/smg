@@ -8,6 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use smg_worker::health::circuit_breaker::CircuitBreakerConfig;
 use tokio::time::timeout;
 use tokio_stream::StreamExt as _;
 
@@ -23,11 +24,15 @@ use crate::{
     engine::InProcess,
     service::{
         client::tests::Peer,
-        proto::{controller_frame, gateway_frame, SpecAck, SpecPush},
+        proto::{controller_frame, gateway_frame, Hello, SpecAck, SpecPush},
+        protocol::{settings_digest, SpecState},
     },
     stages::StageRegistry,
     store::StaleGeneration,
 };
+
+mod lost;
+mod redial;
 
 const WAIT: Duration = Duration::from_secs(5);
 /// A term at the floor of a peer's session.
@@ -220,6 +225,109 @@ async fn a_refused_push_is_answered_in_the_passs_own_words_and_the_document_stan
     assert_eq!(counted(&engine), (1, 1, 3), "the host asked no apply");
 }
 
+/// The hello the link states on its next session.
+async fn next_hello(peer: &mut Peer) -> Hello {
+    drop(peer.redial(1));
+    let hello = timeout(WAIT, peer.reports.next()).await.expect("a hello");
+    let Some(gateway_frame::Frame::Hello(hello)) = hello.and_then(|said| said.frame) else {
+        panic!("the first frame is a Hello");
+    };
+    hello
+}
+
+fn running(document: &str) -> Vec<u8> {
+    settings_digest(
+        SpecState::Running(digest_of(document)),
+        &CircuitBreakerConfig::default(),
+        &[],
+    )
+}
+
+#[tokio::test]
+async fn a_hello_after_a_refused_push_states_the_digest_of_the_document_that_stands() {
+    let engine = InProcess::new(validated(LEAST_LOAD, 1));
+    let catalog = stock();
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    let link = peer.link.clone();
+    link.state_breaker_settings(CircuitBreakerConfig::default());
+    let mut reading = pin!(apply_pushes(&link, &engine, &catalog, &[], |_, spec| {
+        engine.apply(spec)
+    }));
+    push(&peer, 7, RANDOM.as_bytes(), "yaml");
+    assert_eq!(answered(&mut peer, &mut reading).await, taken(7));
+    push(&peer, 8, NO_SUCH_PICKER.as_bytes(), "yaml");
+    assert!(!answered(&mut peer, &mut reading).await.accepted);
+
+    let hello = next_hello(&mut peer).await;
+    assert_eq!(hello.generation, 7);
+    assert_eq!(hello.settings_digest, running(RANDOM));
+}
+
+/// A host that refused its first push runs its own document, so its hello states that document
+/// and never matches a controller's digest for a peer that has applied nothing.
+#[tokio::test]
+async fn a_hello_after_a_refused_first_push_states_the_document_the_host_runs() {
+    let engine = InProcess::new(validated(LEAST_LOAD, 1));
+    let catalog = stock();
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    let link = peer.link.clone();
+    link.state_breaker_settings(CircuitBreakerConfig::default());
+    let mut reading = pin!(apply_pushes(&link, &engine, &catalog, &[], |_, spec| {
+        engine.apply(spec)
+    }));
+    push(&peer, 7, NO_SUCH_PICKER.as_bytes(), "yaml");
+    assert!(!answered(&mut peer, &mut reading).await.accepted);
+
+    let hello = next_hello(&mut peer).await;
+    assert_eq!(hello.generation, 0);
+    assert_eq!(hello.settings_digest, running(LEAST_LOAD));
+    let unapplied = settings_digest(SpecState::Unapplied, &CircuitBreakerConfig::default(), &[]);
+    assert_ne!(hello.settings_digest, unapplied);
+}
+
+/// A document the host puts in force itself after a push is the one its next hello states.
+#[tokio::test]
+async fn a_hello_states_a_document_the_host_applied_after_the_last_push() {
+    let engine = InProcess::new(validated(LEAST_LOAD, 1));
+    let catalog = stock();
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    let link = peer.link.clone();
+    link.state_breaker_settings(CircuitBreakerConfig::default());
+    let mut reading = pin!(apply_pushes(&link, &engine, &catalog, &[], |_, spec| {
+        engine.apply(spec)
+    }));
+    push(&peer, 7, RANDOM.as_bytes(), "yaml");
+    assert_eq!(answered(&mut peer, &mut reading).await, taken(7));
+    engine
+        .apply(validated(LEAST_LOAD, 9))
+        .expect("a later document is put in force");
+
+    let hello = next_hello(&mut peer).await;
+    assert_eq!(hello.settings_digest, running(LEAST_LOAD));
+}
+
+/// A link whose host never named its breaker settings states no digest, engine or not.
+#[tokio::test]
+async fn a_hello_states_no_digest_until_the_breaker_settings_are_named() {
+    let engine = InProcess::new(validated(LEAST_LOAD, 1));
+    let catalog = stock();
+    let mut peer = Peer::new(1);
+    peer.read_hello().await;
+    let link = peer.link.clone();
+    let mut reading = pin!(apply_pushes(&link, &engine, &catalog, &[], |_, spec| {
+        engine.apply(spec)
+    }));
+    push(&peer, 7, RANDOM.as_bytes(), "yaml");
+    assert_eq!(answered(&mut peer, &mut reading).await, taken(7));
+
+    assert!(next_hello(&mut peer).await.settings_digest.is_empty());
+    link.state_breaker_settings(CircuitBreakerConfig::default());
+    assert_eq!(next_hello(&mut peer).await.settings_digest, running(RANDOM));
+}
+
 /// A host's judge on the catalog a push is validated over
 /// ([`StageRegistry::judged_by`](crate::stages::StageRegistry::judged_by))
 /// is asked ahead of the validator. A pushed document the judge refuses
@@ -332,7 +440,7 @@ async fn pushed_under(catalog: Arc<StageRegistry>, text: &str) -> (SpecAck, usiz
 /// and the host that says no word puts that document in force too.
 #[tokio::test]
 async fn a_host_that_does_not_key_by_binding_holds_a_pushed_spec_to_one_key() {
-    use crate::document::{operator::test_support::Logged, spec::SpecError};
+    use crate::{document::spec::SpecError, tests::logs::CapturedLogs};
 
     const RULED: &str = "apiVersion: smg.policy/v1\nview:\n  headers: [x-talk]\n\
         profiles:\n  default:\n    filter: [healthy]\n    pick: random\n\
@@ -344,20 +452,11 @@ async fn a_host_that_does_not_key_by_binding_holds_a_pushed_spec_to_one_key() {
         same model";
     let one_key = format!("{RULED}  sessions: sticky\n");
 
-    // The lines this thread logs: each reader below is polled on it. A
-    // second subscriber stays registered beside the taker, so the line is
-    // on whichever thread reached it first.
-    let lines = Logged::default();
-    let writer = lines.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    let _taken = tracing::subscriber::set_default(subscriber);
+    // The lines this thread logs: each reader below is polled on it.
+    let logs = CapturedLogs::start();
     let warned = || {
-        let said = String::from_utf8(lines.0.lock().clone()).expect("the lines are text");
-        said.matches("a pushed policy spec is refused: the spec in force stays")
+        logs.text()
+            .matches("a pushed policy spec is refused: the spec in force stays")
             .count()
     };
 

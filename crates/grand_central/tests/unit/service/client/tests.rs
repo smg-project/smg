@@ -432,7 +432,7 @@ async fn a_welcome_under_the_floors_own_term_opens_the_session() {
     let (address, _serving) = answering(|| welcome_under(7)).await;
     let mut stub = stub(address).await;
     let opened = Session::open(&mut stub, "gateway-1", 7, ROOM).await;
-    assert!(matches!(opened, Ok((_, 7))), "{opened:?}");
+    assert!(matches!(opened, Ok((_, _, 7))), "{opened:?}");
 }
 
 #[tokio::test]
@@ -440,7 +440,7 @@ async fn a_welcome_under_a_term_above_the_floor_opens_the_session() {
     let (address, _serving) = answering(|| welcome_under(8)).await;
     let mut stub = stub(address).await;
     let opened = Session::open(&mut stub, "gateway-1", 7, ROOM).await;
-    assert!(matches!(opened, Ok((_, 8))), "{opened:?}");
+    assert!(matches!(opened, Ok((_, _, 8))), "{opened:?}");
 }
 
 #[test]
@@ -517,7 +517,7 @@ async fn a_frame_after_the_welcome_below_the_floor_is_refused() {
     })
     .await;
     let mut stub = stub(address).await;
-    let (mut session, _) = Session::open(&mut stub, "gateway-1", 7, ROOM)
+    let (mut session, ..) = Session::open(&mut stub, "gateway-1", 7, ROOM)
         .await
         .expect("the welcome opens the session");
     let mut floor = 7;
@@ -538,7 +538,7 @@ async fn a_frame_after_the_welcome_raises_the_floor_and_an_open_session_ends_the
     })
     .await;
     let mut stub = stub(address).await;
-    let (mut session, _) = Session::open(&mut stub, "gateway-1", 7, ROOM)
+    let (mut session, ..) = Session::open(&mut stub, "gateway-1", 7, ROOM)
         .await
         .expect("the welcome opens the session");
     let mut floor = 7;
@@ -553,7 +553,7 @@ async fn a_frame_after_the_welcome_raises_the_floor_and_an_open_session_ends_the
 async fn a_report_into_a_session_whose_peer_stopped_reading_ends_at_its_bound() {
     let (address, _serving) = answering(|| welcome_under(0)).await;
     let mut stub = stub(address).await;
-    let (mut session, _) = Session::open(&mut stub, "gateway-1", 0, ROOM)
+    let (mut session, ..) = Session::open(&mut stub, "gateway-1", 0, ROOM)
         .await
         .expect("the welcome opens the session");
     let mut floor = 0;
@@ -677,7 +677,7 @@ async fn an_ended_sessions_status_is_told_again_at_each_ask() {
     let (address, _serving) =
         ending(|| Err(Status::invalid_argument("the frame reads wrong"))).await;
     let mut stub = stub(address).await;
-    let (mut session, _) = Session::open(&mut stub, "gateway-1", 0, ROOM)
+    let (mut session, ..) = Session::open(&mut stub, "gateway-1", 0, ROOM)
         .await
         .expect("the welcome opens the session");
     let mut floor = 0;
@@ -708,7 +708,7 @@ async fn an_ended_sessions_status_is_told_again_at_each_ask() {
 async fn a_clean_end_is_told_as_an_ok_status_at_each_ask() {
     let (address, _serving) = ending(|| Ok(())).await;
     let mut stub = stub(address).await;
-    let (mut session, _) = Session::open(&mut stub, "gateway-1", 0, ROOM)
+    let (mut session, ..) = Session::open(&mut stub, "gateway-1", 0, ROOM)
         .await
         .expect("the welcome opens the session");
     let mut floor = 0;
@@ -728,10 +728,27 @@ async fn a_clean_end_is_told_as_an_ok_status_at_each_ask() {
 }
 
 #[tokio::test]
+async fn the_reference_client_sends_no_digest_for_settings_it_does_not_know() {
+    let (address, _serving, mut kept) = keeping().await;
+    let mut stub = stub(address).await;
+    let (_session, ..) = Session::open(&mut stub, "gateway-1", 0, ROOM)
+        .await
+        .expect("the welcome opens the session");
+    let first = timeout(ROOM, kept.recv())
+        .await
+        .expect("the peer reads the hello")
+        .expect("the session stands");
+    let Some(gateway_frame::Frame::Hello(hello)) = first.frame else {
+        panic!("the first frame must be a hello");
+    };
+    assert!(hello.settings_digest.is_empty());
+}
+
+#[tokio::test]
 async fn each_report_is_numbered_after_the_last_and_states_the_floor_of_its_minute() {
     let (address, _serving, mut kept) = keeping().await;
     let mut stub = stub(address).await;
-    let (mut session, _) = Session::open(&mut stub, "gateway-1", 0, ROOM)
+    let (mut session, ..) = Session::open(&mut stub, "gateway-1", 0, ROOM)
         .await
         .expect("the welcome opens the session");
     for mut floor in [0, 0, 9] {
@@ -760,7 +777,7 @@ async fn each_report_is_numbered_after_the_last_and_states_the_floor_of_its_minu
 async fn a_report_after_a_kept_end_is_refused_while_the_queue_still_takes_frames() {
     let (address, _serving, mut kept) = keeping().await;
     let mut stub = stub(address).await;
-    let (mut session, _) = Session::open(&mut stub, "gateway-1", 0, ROOM)
+    let (mut session, ..) = Session::open(&mut stub, "gateway-1", 0, ROOM)
         .await
         .expect("the welcome opens the session");
     // The minute after the end is read and before the connection drops
@@ -828,7 +845,7 @@ async fn a_report_reads_the_frames_that_came_behind_the_welcome() {
     })
     .await;
     let mut stub = stub(address).await;
-    let (mut session, _) = Session::open(&mut stub, "gateway-1", 7, ROOM)
+    let (mut session, ..) = Session::open(&mut stub, "gateway-1", 7, ROOM)
         .await
         .expect("the welcome opens the session");
     let mut floor = 7;
@@ -862,7 +879,7 @@ async fn a_report_that_reads_a_frame_below_the_floor_is_not_queued() {
     })
     .await;
     let mut stub = stub(address).await;
-    let (mut session, _) = Session::open(&mut stub, "gateway-1", 7, ROOM)
+    let (mut session, ..) = Session::open(&mut stub, "gateway-1", 7, ROOM)
         .await
         .expect("the welcome opens the session");
     let mut floor = 7;
@@ -1469,7 +1486,7 @@ async fn holding(
 ) -> (Client, JoinSet<Result<(), tonic::transport::Error>>) {
     let (address, serving) = answering(|| welcome_under(0)).await;
     let mut stub = stub(address).await;
-    let (session, _) = Session::open(&mut stub, "gateway-1", 0, ROOM)
+    let (session, welcome, _) = Session::open(&mut stub, "gateway-1", 0, ROOM)
         .await
         .expect("the welcome opens the session");
     let client = Client {
@@ -1477,6 +1494,7 @@ async fn holding(
         stub,
         wait,
         session,
+        welcome,
         decide: Some(stream),
         floor: 0,
         cut: 0,
@@ -1588,7 +1606,7 @@ async fn a_new_stream_opens_at_the_welcomes_window_and_its_answer_raises_the_cli
     // peer, at the window its welcome states.
     client.stub = stub;
     client.decide = None;
-    client.session.welcome.decide_window = 3;
+    client.welcome.decide_window = 3;
 
     let answer = client.decide(ask(b"a")).await;
     assert!(matches!(answer, Ok(Answer::Decision(..))), "{answer:?}");

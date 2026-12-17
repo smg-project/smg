@@ -24,8 +24,9 @@
 //!   nothing ([`MemoryStore::decides_nothing`]) until the list is proven: a
 //!   held watch that is cut and opened again finds the word as it left it.
 //! - **Proven**, for good: by the proof ([`MemoryStore::list_proof`], which
-//!   the watch's feed reads), or by the bound. Every reader holds the word
-//!   to the bound itself, so none waits on a task.
+//!   the watch's feed reads), by a leader's history followed over a row
+//!   ([`MemoryStore::leader_followed`]), or by the bound. Every reader
+//!   holds the word to the bound itself, so none waits on a task.
 //!
 //! One atomic holds the word. Where the list is proven a reader pays one
 //! load of it.
@@ -79,9 +80,13 @@ impl MemoryStore {
     /// again where a gateway states a term floor above its term, and where
     /// a renewal came late: that proves no row. The word stays unproven
     /// under its first bound, and a row that stands at such a take may be
-    /// this replica's own, of a fleet half registered.
+    /// this replica's own, of a fleet half registered. A leader followed
+    /// in between proves the list ([`Self::leader_followed`]).
     pub(crate) fn lead_taken(&self) {
-        let empty = self.workers.lock().rows.is_empty();
+        // Locked until the word is born: a leader's rows laid meanwhile are
+        // read here, or their lay reads the word born here.
+        let workers = self.workers.lock();
+        let empty = workers.rows.is_empty();
         let born = if empty { UNDATED << 1 } else { PROVEN };
         let _ = self
             .list_word
@@ -146,22 +151,41 @@ impl MemoryStore {
         word > PROVEN && word & HOLDING != 0 && self.micros(now) < word >> 1
     }
 
-    /// The store's epoch where the rows read proven: a row stands, and none
-    /// reads pending. A list of no row proves nothing: its registrations
-    /// are still to come. The epoch moves at every write of a row and of a
-    /// status, so a reader that finds it unmoved for a time knows that no
-    /// registration and no verdict landed in it.
+    /// An empty list may still be waiting for registrations. Once a row
+    /// stands and none is pending, only membership and status changes
+    /// restart the wait. Load alone says nothing about list stability.
     pub(crate) fn list_proof(&self) -> Option<u64> {
         let workers = self.workers.lock();
         let mut rows = workers.rows.values();
         let proven =
             !workers.rows.is_empty() && rows.all(|row| row.status() != WorkerStatus::Pending);
-        proven.then_some(workers.epoch)
+        proven.then_some(workers.list_epoch)
     }
 
     /// The list is proven, for good.
     pub(crate) fn list_proven(&self) {
         self.list_word.store(PROVEN, Relaxed);
+    }
+
+    /// The store followed a leader's event of `term`: a restore, a
+    /// followed membership change that landed, or a followed term start
+    /// that raised the term. It holds that leader's rows and their
+    /// statuses, so a row that stands proves the list, as at a first take.
+    /// Not where a write of the store's own stands at its journal's head
+    /// below `term`: it took the event's place or landed after it, and a
+    /// row may be that write's. One load where the word is not unproven.
+    pub(super) fn leader_followed(&self, term: u64) {
+        if self.list_word.load(Relaxed) <= PROVEN {
+            return;
+        }
+        // Under the membership lock, which every row's write holds while
+        // its journal places it: such a write stands at the head, under no
+        // term or a lower one.
+        let workers = self.workers.lock();
+        let head = self.journal.as_ref().map(|journal| journal.head());
+        if head.is_none_or(|head| head.term >= term) && !workers.rows.is_empty() {
+            self.list_proven();
+        }
     }
 }
 

@@ -23,11 +23,13 @@ use crate::{
 mod aged;
 mod bands;
 mod best_fit;
+mod earlier_lead;
 mod estimate;
 mod exits;
 mod gateways;
 mod host_calls;
 mod leader_terms;
+mod new_leader_full;
 mod order;
 mod pass;
 mod put_out;
@@ -91,6 +93,11 @@ fn wake(tickets: &Tickets, admission: &str, model: &str, room: &dyn Room, now: I
 thread_local! {
     /// A case's step, run once where this thread's request reaches the file's lock.
     static AT_THE_FILE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    /// A case's step, run once at entry to `LeftCleanup::drop`'s `room.unbook`.
+    static AT_THE_LEFT_CLEANUP_UNBOOK: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    /// A case's step, run once when `Tickets::seek_with` enters `PutOut::Deferred`
+    /// before acquiring `self.file`.
+    static AT_THE_SEEK_DEFERRED: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 }
 
 /// Runs and takes away the case's step: [`Tickets::admit`] calls it ahead
@@ -104,6 +111,30 @@ pub(super) fn run_at_the_file() {
 /// Runs `step` once, where this thread's next request reaches the file's lock.
 pub(in crate::engine::in_process) fn at_the_file(step: impl FnOnce() + 'static) {
     AT_THE_FILE.with(|at| *at.borrow_mut() = Some(Box::new(step)));
+}
+
+/// Runs and takes away the case's step at entry to `LeftCleanup::drop`'s `room.unbook`.
+pub(super) fn run_at_the_left_cleanup_unbook() {
+    if let Some(step) = AT_THE_LEFT_CLEANUP_UNBOOK.with(RefCell::take) {
+        step();
+    }
+}
+
+/// Runs `step` once at entry to `LeftCleanup::drop`'s `room.unbook`.
+pub(in crate::engine::in_process) fn at_the_left_cleanup_unbook(step: impl FnOnce() + 'static) {
+    AT_THE_LEFT_CLEANUP_UNBOOK.with(|at| *at.borrow_mut() = Some(Box::new(step)));
+}
+
+/// Runs and takes away the case's step on entering `PutOut::Deferred` before `self.file`.
+pub(super) fn run_at_the_seek_deferred() {
+    if let Some(step) = AT_THE_SEEK_DEFERRED.with(RefCell::take) {
+        step();
+    }
+}
+
+/// Runs `step` once when `Tickets::seek_with` enters `PutOut::Deferred` before `self.file`.
+pub(in crate::engine::in_process) fn at_the_seek_deferred(step: impl FnOnce() + 'static) {
+    AT_THE_SEEK_DEFERRED.with(|at| *at.borrow_mut() = Some(Box::new(step)));
 }
 
 /// The rooms the cases made so far: the next one's number.
@@ -157,6 +188,8 @@ struct Pool {
     /// ([`Room::sought`]): its request may be listed, and a request stands
     /// listed that it may put out. Both yes, but in the cases of one no.
     sought: Cell<(bool, bool)>,
+    /// Whether an unbook hold or stale refresh is active on this mock room.
+    unbooking: Cell<bool>,
 }
 
 impl Pool {
@@ -165,6 +198,7 @@ impl Pool {
             seekers: RefCell::default(),
             turns: RefCell::default(),
             sought: Cell::new((true, true)),
+            unbooking: Cell::new(false),
             free: Cell::new(free),
             booked: Cell::new(0),
             by_tokens: Cell::new(false),
@@ -198,8 +232,8 @@ impl Pool {
     /// the room less the reserves of the entries over the band, and no
     /// larger than the largest part the room takes. A load limit that
     /// counts tokens holds the part's own beside what is booked.
-    fn fits(&self, part: Part, band: i32) -> bool {
-        let level = self.entries.level_of(band);
+    fn fits(&self, part: Part, band: Option<i32>) -> bool {
+        let level = band.map_or(0, |band| self.entries.level_of(band));
         let ceiling = self.entries.ceiling_of(level, f64::from(self.free.get()));
         let room = if self.by_tokens.get() {
             f64::from(self.booked.get() + part.tokens) <= ceiling
@@ -215,7 +249,7 @@ impl Room for Pool {
         (self.floor..=self.top).contains(&band)
     }
 
-    fn book(&self, part: Part, _: u8, band: i32) -> bool {
+    fn book(&self, part: Part, _: u8, band: Option<i32>) -> bool {
         if self.loses.get() != 0 {
             self.loses.set(self.loses.get() - 1);
             return false;
@@ -232,7 +266,14 @@ impl Room for Pool {
             return false;
         }
         self.looks.set(self.looks.get() + 1);
-        self.fits(part, band)
+        self.fits(part, Some(band))
+    }
+
+    /// An arrival that passes puts its part on its worker at its pick: the
+    /// room's one load limit holds the part from here, as it holds a
+    /// turn's.
+    fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
+        self.book(part, pools, Some(band))
     }
 
     /// The room's one load limit: its ceiling for the band less what is
@@ -253,6 +294,10 @@ impl Room for Pool {
 
     fn unbook(&self, part: Part, _: u8) {
         self.booked.set(self.booked.get() - self.asks(part));
+    }
+
+    fn unbooking_closed(&self) -> bool {
+        self.unbooking.get()
     }
 
     fn unstaffed(&self) -> bool {
@@ -289,11 +334,19 @@ impl Room for Pool {
         false
     }
 
+    fn put_out_checked(&self, _: Part, _: u8, band: i32) -> PutOut {
+        if self.unbooking.get() {
+            return PutOut::Deferred;
+        }
+        self.seekers.borrow_mut().push(band);
+        PutOut::None
+    }
+
     fn sought(&self, _: i32) -> (bool, bool) {
         self.sought.get()
     }
 
-    fn took_turn(&self, _: Part, _: u8, band: i32, _: u64) {
+    fn took_turn(&self, _: Part, _: u8, band: i32, _: Carried) {
         self.turns.borrow_mut().push(band);
     }
 
@@ -421,7 +474,9 @@ fn a_request_passes_where_it_fits_and_takes_a_ticket_where_it_does_not() {
     assert_eq!(
         passed,
         Admitted::Arrived {
-            booked: Some((PART, 1))
+            booked: Some((PART, 1)),
+            returned: false,
+            listable: true,
         }
     );
     assert_eq!(spec.pool().booked.get(), 1);
@@ -486,7 +541,9 @@ fn a_new_arrival_passes_no_ticket_ahead_of_it() {
     assert_eq!(
         higher,
         Admitted::Arrived {
-            booked: Some((PART, 1))
+            booked: Some((PART, 1)),
+            returned: false,
+            listable: true,
         }
     );
     assert!(spec.pool().waits.get(), "tickets still wait");
@@ -521,6 +578,7 @@ fn a_full_hold_refuses_a_new_ticket_and_puts_none_out() {
             Admitted::Full {
                 retry_after_secs: hint,
                 band_alone: false,
+                returned: false,
             }
         );
     }
@@ -595,6 +653,8 @@ fn a_waiting_ticket_stated_under_another_model_is_given_up() {
     let fits = tickets.admit(&asked(-100, 2), spec.pool(), &spec, now);
     let passes = Admitted::Arrived {
         booked: Some((PART, 1)),
+        returned: false,
+        listable: true,
     };
     assert_eq!(fits, passes, "no ticket stands ahead in its order");
 }
@@ -614,7 +674,9 @@ fn a_host_that_holds_no_request_is_refused_where_it_would_take_a_ticket() {
     assert_eq!(
         fits,
         Admitted::Arrived {
-            booked: Some((PART, 1))
+            booked: Some((PART, 1)),
+            returned: false,
+            listable: true,
         }
     );
     let refused = tickets.admit(&unheld(2), spec.pool(), &spec, now);
@@ -623,6 +685,7 @@ fn a_host_that_holds_no_request_is_refused_where_it_would_take_a_ticket() {
         Admitted::Full {
             retry_after_secs: 4,
             band_alone: false,
+            returned: false,
         }
     );
     assert!(!spec.pool().waits.get(), "no ticket waits");
@@ -635,6 +698,7 @@ fn a_host_that_holds_no_request_is_refused_where_it_would_take_a_ticket() {
         Admitted::Full {
             retry_after_secs: 3,
             band_alone: false,
+            returned: false,
         }
     );
     assert!(spec.pool().waits.get(), "the one ticket still waits");
@@ -786,7 +850,9 @@ fn the_close_ends_every_waiting_ticket_and_issues_none_behind_it() {
     assert_eq!(
         tickets.admit(&asked(-100, 0), spec.pool(), &spec, now),
         Admitted::Arrived {
-            booked: Some((PART, 1))
+            booked: Some((PART, 1)),
+            returned: false,
+            listable: true,
         }
     );
     let turned = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
@@ -806,7 +872,8 @@ fn the_close_ends_every_waiting_ticket_and_issues_none_behind_it() {
     assert_eq!(
         refused,
         Admitted::Closed {
-            retry_after_secs: 3
+            retry_after_secs: 3,
+            returned: false,
         }
     );
     spec.pool().free.set(3);
@@ -814,7 +881,9 @@ fn the_close_ends_every_waiting_ticket_and_issues_none_behind_it() {
     assert_eq!(
         fits,
         Admitted::Arrived {
-            booked: Some((PART, 1))
+            booked: Some((PART, 1)),
+            returned: false,
+            listable: true,
         }
     );
     assert_eq!(tickets.close(&spec, now), None);
@@ -834,7 +903,14 @@ fn a_pool_with_no_worker_gives_every_ticket_its_turn() {
     assert_eq!(stands(&tickets, second), Some(Wait::Now));
     assert_eq!(spec.pool().booked.get(), 0);
     let arrival = tickets.admit(&asked(-100, 3), spec.pool(), &spec, now);
-    assert_eq!(arrival, Admitted::Arrived { booked: None });
+    assert_eq!(
+        arrival,
+        Admitted::Arrived {
+            booked: None,
+            returned: false,
+            listable: true,
+        }
+    );
 }
 
 /// One order a model: a pressed model's tickets stop no other model's. A
@@ -855,7 +931,9 @@ fn one_models_tickets_stop_no_other_models() {
     assert_eq!(
         tickets.admit(&elsewhere, room, &spec, now),
         Admitted::Arrived {
-            booked: Some((PART, 1))
+            booked: Some((PART, 1)),
+            returned: false,
+            listable: true,
         }
     );
     wake(&tickets, ADMISSION, other, room, now);
@@ -915,7 +993,9 @@ fn a_pushed_spec_keeps_a_ticket_by_its_admissions_name() {
     assert_eq!(
         tickets.admit(&asked(-100, 0), before.pool(), &before, now),
         Admitted::Arrived {
-            booked: Some((PART, 1))
+            booked: Some((PART, 1)),
+            returned: false,
+            listable: true,
         }
     );
     let turned = held(tickets.admit(&asked(-10, 1), before.pool(), &before, now));

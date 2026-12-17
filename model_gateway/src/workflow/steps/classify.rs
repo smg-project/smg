@@ -9,10 +9,10 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
-use openai_protocol::worker::{ProviderType, WorkerSpec};
+use openai_protocol::worker::{ConnectionMode, ProviderType, WorkerSpec};
 use reqwest::Client;
 use smg_worker::{
-    identity::{basic::RuntimeType, endpoint::Endpoint},
+    identity::{basic::RuntimeType, endpoint::Endpoint, metadata::http_route_url},
     inference_pool::is_inference_pool_spec,
     workflow::{http_base_url, try_grpc_reachable, try_http_reachable, WorkerKind, WorkflowHost},
 };
@@ -42,7 +42,7 @@ async fn probe_models_owned_by(
     api_key: Option<&str>,
 ) -> Option<String> {
     let base = http_base_url(url);
-    let models_url = format!("{base}/v1/models");
+    let models_url = http_route_url(&base, "/v1/models");
     let mut req = client
         .get(&models_url)
         .timeout(Duration::from_secs(timeout_secs));
@@ -70,10 +70,8 @@ async fn probe_models_owned_by(
     }
 }
 
-/// The kind a spec states with no probe: an explicit runtime says it, a
-/// discovery-owned `InferencePool` worker is always a cluster-local backend,
-/// and a spec that names no runtime at a known provider's URL is external.
-/// `None` for a spec the probes classify: it ends local whatever they answer.
+/// Only probe when the spec leaves the kind open. A gRPC or bare address
+/// with a key must skip the HTTP fallback to `/v1/models`.
 fn stated_kind(config: &WorkerSpec) -> Option<WorkerKind> {
     if config.runtime_type.is_specified() {
         return Some(if config.runtime_type == RuntimeType::External {
@@ -82,7 +80,14 @@ fn stated_kind(config: &WorkerSpec) -> Option<WorkerKind> {
             WorkerKind::Local
         });
     }
-    if is_inference_pool_spec(config) {
+    if is_inference_pool_spec(config)
+        || config.check_key().is_err()
+        || (config.api_key.is_some()
+            && matches!(
+                ConnectionMode::from_url(&config.url),
+                None | Some(ConnectionMode::Grpc)
+            ))
+    {
         return Some(WorkerKind::Local);
     }
     ProviderType::from_url(&config.url).map(|_| WorkerKind::External)

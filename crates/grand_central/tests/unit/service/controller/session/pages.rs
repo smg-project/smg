@@ -1,6 +1,11 @@
 //! The pages behind a gateway's hello: what a leader restores of them, and a stream that owes them.
 
+use std::{sync::mpsc::channel, thread};
+
+use tonic::codegen::tokio_stream::StreamExt as _;
+
 use super::*;
+use crate::service::controller::hello_pages::tests::counted;
 
 /// A `Hello` of the gateway on protocol 3 that counts `leases` on its
 /// pages.
@@ -90,6 +95,284 @@ async fn a_new_leader_restores_the_leases_its_gateways_pages_list_ahead_of_its_w
     assert_eq!(state(1), None, "its end found the lease");
     assert!(matches!(state(3), Some(LeaseState::Dispatched { .. })));
     assert_eq!(load(), 2);
+}
+
+async fn leader_with_worker() -> (Bed, WorkerId) {
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
+    bed.store.set_term(1);
+    let worker = ready(
+        &bed.store,
+        &bed.shared.objects,
+        "a",
+        "m",
+        Role::Single,
+        WireModes::HTTP,
+    );
+    (bed, worker)
+}
+
+async fn waiting_for_pages(leases: u32) -> (Bed, Driven, WorkerId) {
+    let (bed, worker) = leader_with_worker().await;
+    let mut session = Driven::over(&bed.shared);
+    session.hand(&counting(leases));
+    assert!(session.poll().is_pending());
+    (bed, session, worker)
+}
+
+fn dispatched_to(worker: WorkerId, id: u64) -> proto::LeaseAssertion {
+    proto::LeaseAssertion {
+        worker_id: worker.0,
+        dispatched: true,
+        ..single(id)
+    }
+}
+
+async fn after_first_batch(count: u32) -> (Bed, Driven, WorkerId) {
+    let (bed, mut session, worker) = waiting_for_pages(count).await;
+    let gateway = told(GATEWAY).gateway();
+    let listed = (1..=u64::from(count)).map(|id| dispatched_to(worker, id));
+    session.hand(&paged(0, listed.collect(), true));
+    let first_batch = async {
+        loop {
+            assert!(
+                session.poll().is_pending(),
+                "the first batch precedes Welcome"
+            );
+            if bed.store.live(gateway) > 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    timeout(HELLO_DEADLINE, first_batch)
+        .await
+        .expect("a first batch of leases");
+    (bed, session, worker)
+}
+
+fn retake(bed: &mut Bed) {
+    assert!(bed.elector.release().expect("the release"));
+    bed.step("", 1);
+    assert!(bed.store.finish_term(|| false));
+    bed.store.set_term(2);
+    bed.leads(2);
+}
+
+async fn aborted_before_welcome(mut session: Driven) {
+    let status = timeout(HELLO_DEADLINE, session.answers.next())
+        .await
+        .expect("the old session ends")
+        .expect("the stream returns a status")
+        .expect_err("no Welcome for an interrupted Hello");
+    assert_eq!(status.code(), Code::Aborted);
+}
+
+#[tokio::test]
+async fn a_new_term_interrupts_the_page_wait_even_if_no_more_frames_arrive() {
+    let (mut bed, mut session, _) = waiting_for_pages(1).await;
+    retake(&mut bed);
+    let answer = session.poll();
+    assert!(
+        matches!(&answer, Poll::Ready(Some(Err(status))) if status.code() == Code::Aborted),
+        "the election wake alone ends the old Hello: {answer:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_hello_waiting_for_its_last_page_cannot_restore_a_lease_in_a_later_term() {
+    let (mut bed, session, worker) = waiting_for_pages(1).await;
+    retake(&mut bed);
+    session.hand(&paged(1, vec![dispatched_to(worker, 1)], true));
+    aborted_before_welcome(session).await;
+    assert_eq!(bed.store.live(told(GATEWAY).gateway()), 0);
+}
+
+#[tokio::test]
+async fn a_hello_paused_between_batches_cannot_restore_a_lease_in_a_later_term() {
+    let (mut bed, session, worker) = after_first_batch(1_024).await;
+    let gateway = told(GATEWAY).gateway();
+    assert!(bed.store.live(gateway) < 1_024, "another batch still waits");
+    retake(&mut bed);
+    aborted_before_welcome(session).await;
+    assert_eq!(bed.store.live(gateway), 0);
+    let object = bed.shared.objects.object_of(worker).expect("the worker");
+    assert_eq!(object.load(), 0);
+
+    let mut current = open(bed.addr).await;
+    current.send(counting(1)).await;
+    current
+        .send(paged(2, vec![dispatched_to(worker, 1)], true))
+        .await;
+    assert!(matches!(
+        current.frame().await.frame,
+        Some(controller_frame::Frame::Welcome(welcome)) if welcome.leases_restored == 1
+    ));
+    assert_eq!(bed.store.live(gateway), 1);
+    assert_eq!(object.load(), 1);
+}
+
+#[tokio::test]
+async fn a_hello_that_loses_the_lead_between_batches_names_the_successor_and_stops() {
+    let (mut bed, session, _) = after_first_batch(1_024).await;
+    let gateway = told(GATEWAY).gateway();
+    let restored = bed.store.live(gateway);
+    assert!(restored < 1_024, "another batch still waits");
+    assert!(bed.elector.release().expect("the release"));
+    bed.step("controller-1@10.0.0.8:30100", 2);
+    let answers = session
+        .answers
+        .map(|answer| answer.map_err(|status| status.code()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        timeout(HELLO_DEADLINE, answers).await.expect("a redirect"),
+        [
+            Ok(not_leader(1, 2, "10.0.0.8:30100")),
+            Err(Code::FailedPrecondition)
+        ]
+    );
+    assert_eq!(bed.store.live(gateway), restored);
+}
+
+#[tokio::test]
+async fn a_complete_empty_hello_frees_the_worker_before_welcome_even_on_a_watched_file() {
+    let (bed, previous, worker) = after_first_batch(1).await;
+    let mut watch = bed.store.at_work();
+    assert_eq!(watch.look(), LookOutcome::Quiet);
+    let mut current = open(bed.addr).await;
+    current.send(counting_nothing(true, PROTOCOL_VERSION)).await;
+    assert!(matches!(
+        current.frame().await.frame,
+        Some(controller_frame::Frame::Welcome(welcome)) if welcome.leases_restored == 0
+    ));
+    assert!(bed.store.longest_on_file(1, None).0.is_empty());
+    assert_eq!(
+        bed.shared
+            .objects
+            .object_of(worker)
+            .expect("the worker")
+            .load(),
+        0
+    );
+    aborted_before_welcome(previous).await;
+}
+
+#[tokio::test]
+async fn an_empty_hello_reconciles_after_the_replaced_sessions_last_dispatch() {
+    let (bed, worker) = leader_with_worker().await;
+    let gateway = told(GATEWAY).gateway();
+    let now = Instant::now();
+    let seat = bed
+        .shared
+        .welcome(gateway, GATEWAY, 1, now)
+        .expect("a seat");
+    let hand = bed.shared.hand(gateway);
+    let mut pages = counted(1, 0);
+    pages
+        .page(&page(vec![dispatched_to(worker, 1)], true))
+        .expect("the last page");
+    let step = pages.steps().next().expect("one batch");
+    let mut replacement = Driven::over(&bed.shared);
+    replacement.hand(&counting_nothing(true, PROTOCOL_VERSION));
+    seat.restore_step(1, || {
+        assert!(replacement.poll().is_pending(), "the old batch still runs");
+        assert!(seat.replaced(), "the new session has taken the seat");
+        assert_eq!(hand.restored(step, now), 1);
+        assert_eq!(bed.store.live(gateway), 1);
+    })
+    .await
+    .expect("the old batch passed its seat check");
+    let answer = replacement
+        .answers
+        .next()
+        .await
+        .expect("a frame")
+        .expect("Welcome");
+    assert!(matches!(
+        answer.frame,
+        Some(controller_frame::Frame::Welcome(_))
+    ));
+    assert_eq!(bed.store.live(gateway), 0);
+    assert_eq!(
+        bed.shared
+            .objects
+            .object_of(worker)
+            .expect("the worker")
+            .load(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn an_empty_hello_releases_a_dispatch_still_queued_by_the_previous_session() {
+    let (bed, mut previous, worker) = waiting_for_pages(1).await;
+    let gateway = told(GATEWAY).gateway();
+    let mut replacement = Driven::over(&bed.shared);
+    thread::scope(|scope| {
+        let (working, started) = channel();
+        let (resume, paused) = channel::<()>();
+        let store = &bed.store;
+        scope.spawn(move || {
+            let _work = store.at_work();
+            working.send(()).expect("the decider starts");
+            let _ = paused.recv();
+        });
+        started
+            .recv_timeout(HELLO_DEADLINE)
+            .expect("the decider is busy");
+        previous.hand(&paged(1, vec![dispatched_to(worker, 1)], true));
+        assert!(previous.poll().is_pending());
+        assert_eq!(store.live(gateway), 0, "the dispatch is queued");
+        replacement.hand(&counting_nothing(true, PROTOCOL_VERSION));
+        assert!(
+            replacement.poll().is_pending(),
+            "the dispatch must apply first"
+        );
+        drop(resume);
+    });
+    assert_eq!(
+        bed.store.live(gateway),
+        1,
+        "the decider applied the dispatch"
+    );
+    let welcome = timeout(HELLO_DEADLINE, replacement.answers.next())
+        .await
+        .expect("the reconnect finishes")
+        .expect("a frame")
+        .expect("Welcome");
+    assert!(matches!(
+        welcome.frame,
+        Some(controller_frame::Frame::Welcome(_))
+    ));
+    assert_eq!(bed.store.live(gateway), 0);
+    aborted_before_welcome(previous).await;
+}
+
+#[tokio::test]
+async fn a_replaced_hello_ends_without_a_welcome_even_after_its_last_batch() {
+    for (term, count) in [(1, 1_024), (2, 1_024), (1, 1), (2, 1)] {
+        let (mut bed, old, _) = after_first_batch(count).await;
+        if term == 2 {
+            retake(&mut bed);
+        }
+        let mut current = open(bed.addr).await;
+        current.send(counting_nothing(true, PROTOCOL_VERSION)).await;
+        let answer = current.frame().await;
+        assert_eq!(answer.term, term);
+        assert!(matches!(
+            answer.frame,
+            Some(controller_frame::Frame::Welcome(_))
+        ));
+        aborted_before_welcome(old).await;
+        assert_eq!(bed.store.live(told(GATEWAY).gateway()), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_new_term_after_the_last_restore_batch_prevents_the_old_welcome() {
+    let (mut bed, session, _) = after_first_batch(1).await;
+    retake(&mut bed);
+    aborted_before_welcome(session).await;
 }
 
 /// A leader that took none of a gateway's decisions learns its session
@@ -573,6 +856,60 @@ async fn a_hello_that_states_all_and_counts_nothing_releases_what_its_gateway_le
     }
 }
 
+/// A gateway's next `Hello` lists no lease and does not say `resume`, as
+/// one whose link holds a ticket and handed a lost end back sends it: the
+/// leader keeps the dispatched lease, and its end behind the `Welcome`
+/// frees it.
+#[tokio::test]
+async fn a_lease_no_hello_lists_is_freed_by_its_end_behind_the_welcome() {
+    let mut bed = bed(PATIENT).await;
+    bed.leads(1);
+    bed.store.set_term(1);
+    let gateway = told(GATEWAY).gateway();
+    let objects = Arc::clone(&bed.shared.objects);
+    let served = ready(
+        &bed.store,
+        &objects,
+        "a",
+        "m",
+        Role::Single,
+        WireModes::HTTP,
+    );
+    let load = || objects.object_of(served).expect("its object").load();
+    let live = || MemoryStore::live(&bed.store, gateway);
+    let said = proto::LeaseAssertion {
+        worker_id: served.0,
+        dispatched: true,
+        ..single(1)
+    };
+
+    let mut first = open(bed.addr).await;
+    first.send(counting(1)).await;
+    first.send(paged(0, vec![said], true)).await;
+    let answer = first.frame().await;
+    assert!(
+        matches!(answer.frame, Some(controller_frame::Frame::Welcome(_))),
+        "{answer:?}"
+    );
+    drop(first);
+
+    let mut second = open(bed.addr).await;
+    second.send(counting_nothing(false, PROTOCOL_VERSION)).await;
+    let answer = second.frame().await;
+    assert!(
+        matches!(answer.frame, Some(controller_frame::Frame::Welcome(_))),
+        "{answer:?}"
+    );
+    assert_eq!((load(), live()), (1, 1), "the Hello keeps the lease");
+    second
+        .send(frame(1, Some(Frame::Completed(a_completed(1, served)))))
+        .await;
+    // A second Hello is refused by name: the end before it was read.
+    second.send(hello(GATEWAY)).await;
+    assert_eq!(second.status().await.0, Code::FailedPrecondition);
+    assert_eq!((load(), live()), (0, 0), "its end frees it");
+}
+
 /// A gateway that keeps running holds a pin and no lease, and its leader
 /// still holds a pair of it whose end the gateway's link never reported.
 /// The gateway's next `Hello` counts the pin, and its page lists it alone.
@@ -643,4 +980,21 @@ async fn a_hello_that_states_all_behind_pages_releases_the_pair_no_page_lists() 
         let stated = format!("the word is said: {whole}");
         assert_eq!((load(prefill), load(decode), live()), left, "{stated}");
     }
+}
+
+#[tokio::test]
+async fn a_replaced_session_writes_no_lease_frame() {
+    let (bed, _) = leader_with_worker().await;
+    let gateway = told(GATEWAY).gateway();
+    let now = Instant::now();
+    let previous = bed
+        .shared
+        .welcome(gateway, GATEWAY, 1, now)
+        .expect("a seat");
+    let current = bed
+        .shared
+        .welcome(gateway, GATEWAY, 1, now)
+        .expect("a second seat");
+    assert_eq!(current.if_seated(|| 1).await, Some(1));
+    assert_eq!(previous.if_seated(|| 1).await, None);
 }

@@ -70,6 +70,7 @@ fn fenced_written() -> (
         .expect("the default settings are in order");
     let (steps, stepped) = watch::channel(ElectionObservation::default());
     let (writer, lag) = Lag::new(BOUND);
+    writer.of_one_take();
     let (phase, readiness) = detached(elector.fence(), stepped, lag);
     (elector, phase, steps, readiness, writer)
 }
@@ -309,6 +310,17 @@ async fn a_waiter_is_woken_where_the_fences_window_ends_with_no_step() {
     );
 }
 
+#[test]
+fn a_sample_carries_the_takeovers_the_election_loop_counted() {
+    let (_elector, _phase, steps, reader, _writer) = fenced_written();
+    steps.send_replace(ElectionObservation {
+        takeovers: [2, 1],
+        ..ElectionObservation::default()
+    });
+    let (sample, _) = reader.sample_at(Instant::now());
+    assert_eq!(sample.takeovers, [2, 1]);
+}
+
 /// One release of the lease while the writer of the phase holds its
 /// lock, under two readers started there: a sample and the teller's read.
 /// A reader that read its fence ahead of the release does not pass its
@@ -394,6 +406,7 @@ fn a_follower_that_runs_a_standby_is_ready_only_while_it_is_synced() {
         lag,
         synced,
         restores: 0,
+        takeovers: [0; 2],
     };
 
     // No standby runs: a follower is ready, as before one existed.
@@ -464,6 +477,7 @@ fn a_standby_under_a_bound_its_clock_cannot_add_stays_ready_with_no_lapse_to_wak
     // The bound of the longest interval a host states: no clock holds a
     // frame's instant plus it.
     let (writer, lag) = Lag::new(Duration::from_secs(u64::MAX));
+    writer.of_one_take();
     writer.follow();
     let (_standing, stepped) = watch::channel(ElectionObservation::default());
     let (phase, readiness) = detached(elector.fence(), stepped, Arc::clone(&lag));
@@ -488,6 +502,7 @@ fn a_standby_under_a_bound_its_clock_cannot_add_stays_ready_with_no_lapse_to_wak
             lag: Some(behind),
             synced: true,
             restores: 0,
+            takeovers: [0; 2],
         };
         assert_eq!(readiness.sample_at(frame + behind), (ready, None));
     }
@@ -524,6 +539,7 @@ async fn a_waiter_looks_again_when_a_frame_ends_a_silence_and_when_the_sync_laps
     // The sync lapses by the clock alone, under a bound short enough
     // to wait out: the waiter is at the frame well inside it.
     let (writer, short) = Lag::new(Duration::from_millis(300));
+    writer.of_one_take();
     writer.follow();
     let (_standing, stepped) = watch::channel(ElectionObservation::default());
     let (phase, mut reader) = detached(elector.fence(), stepped, Arc::clone(&short));
@@ -637,7 +653,7 @@ fn a_handle_reads_the_logs_head_and_the_writes_behind_a_mark() {
     assert_eq!(readiness.log_after(mark, Log::BATCH, &mut out), Ok(()));
     let epochs = out.iter().filter_map(|entry| match entry.event {
         Event::Member { epoch, .. } | Event::Status { epoch, .. } => Some(epoch),
-        Event::Term | Event::Generation { .. } => None,
+        Event::Term | Event::Generation { .. } | Event::RateLimits { .. } => None,
     });
     assert_eq!(epochs.collect::<Vec<_>>(), [2, 3]);
     assert_eq!(out.last().map(|entry| entry.at), Some(readiness.log_head()));

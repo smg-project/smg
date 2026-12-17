@@ -1,0 +1,39 @@
+shows: A worker stated over the overload thresholds leaves the round-robin turn, and comes back into it once stated under them.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  - until:
+      report_read: { worker: a, running: 0, waiting: 0 }
+  - until:
+      report_read: { worker: b, running: 0, waiting: 0 }
+  # Decisions read a report a moment after the worker list shows it.
+  - wait: { ms: 200 }
+  - send: { as: both-under, count: 4 }
+  # Eight waiting requests reach the gateway's default threshold of
+  # --worker-overload-waiting-requests.
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
+  - until:
+      report_read: { worker: a, running: 1, waiting: 8 }
+  - until:
+      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 1 }
+  - wait: { ms: 200 }
+  - send: { as: a-over, count: 6 }
+  # A running count of 2 marks the report stated after the second phase.
+  - state_load: { worker: a, load: { num_running_reqs: 2, num_waiting_reqs: 0 } }
+  - until:
+      report_read: { worker: a, running: 2, waiting: 0 }
+  - until:
+      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 0 }
+  - wait: { ms: 200 }
+  - send: { as: a-back, count: 6 }
+
+expect:
+  - answers: { of: both-under, status: 200, worker: { a: 2, b: 2 }, in_turn: true }
+  # Round robin alone would send three of the six to a.
+  - answers: { of: a-over, status: 200, worker: { b: 6 } }
+  # A verdict that stuck would send these to b as well.
+  - answers: { of: a-back, status: 200, worker: { a: 3, b: 3 }, in_turn: true }
+  - received: { a: 5, b: 11 }

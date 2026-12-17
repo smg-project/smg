@@ -6,7 +6,7 @@
 //! (tests/unit/engine/in_process/tickets/tenant_fair/tests.rs).
 
 use super::*;
-use crate::engine::framework::admission::BandTerms;
+use crate::{document::spec::QueuePreemptible, engine::framework::admission::BandTerms};
 
 /// The age the cases' entries state: half a second.
 const AGE: Duration = Duration::from_millis(500);
@@ -48,7 +48,7 @@ fn putting_out(entries: &[((i32, i32), QueueOrder)], rights: &[bool]) -> Spec {
     let pool = Pool {
         entries: BandEntries::of(listed)
             .over(tops)
-            .putting_out(rights.iter().copied()),
+            .putting_out(rights.iter().map(|&right| (right, QueuePreemptible::Never))),
         largest: Cell::new(PART.tokens),
         terms: Terms {
             queue_size: 64,
@@ -1119,4 +1119,23 @@ fn the_close_takes_every_ticket_out_of_its_line() {
     );
     tickets.close(&spec, now);
     assert!(emptied(), "no ticket stands in a line behind the close");
+}
+
+/// A take of the lead leaves no line to a ticket whose turn came by arrival, which its line
+/// keeps: the next leader's turns go by the tickets it files.
+#[test]
+fn a_take_of_the_lead_leaves_no_line_of_a_ticket_it_dropped_at_its_turn() {
+    let (tickets, spec, now) = (Tickets::default(), fair(), Instant::now());
+    let [first, _] = filed(&tickets, &spec, now, [of_tenant(1, A), of_tenant(2, A)]);
+    spec.pool().unlisted.set(true);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    assert_eq!(stands(&tickets, first), Some(Wait::Now));
+    assert_eq!(
+        lined(&tickets),
+        Some(2),
+        "the turn's ticket still stands in its line"
+    );
+
+    assert!(tickets.lead_taken(&spec, 3 << LeaseId::MINTED_UNDER, now));
+    assert_eq!(lined(&tickets), None);
 }

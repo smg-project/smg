@@ -27,9 +27,13 @@
 
 pub mod bed;
 pub mod cell;
+pub mod coverage;
+pub mod documents;
 pub mod expect;
 mod files;
 pub mod http;
+pub mod invariants;
 pub mod metrics;
 pub mod script;
 pub mod suite;
+mod written;

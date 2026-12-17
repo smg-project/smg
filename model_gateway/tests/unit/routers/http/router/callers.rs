@@ -1,15 +1,6 @@
-//! The cases of a request's caller stated to Grand Central by this
-//! router's routes: the typed selection, the routes that charge no tenant,
-//! the transcription's selection and the streamed relay's. The spec in
-//! force gives one tenant a profile of its own, and the bands over
-//! `default` another.
-//!
-//! The cases of the module `under_controller` state a typed request's
-//! headers to a served controller. Under a spec whose two bindings name a
-//! sessions rule each, the controller places a chat by the key of the binding
-//! that takes it. Under a spec that binds the bands over `default` alone,
-//! it places a chat in such a band, and a chat of another band is bound to
-//! nothing.
+//! `callers_engine_on` gives one tenant its own profile. For other callers, bands above
+//! `default` select `high`. The routes here pass caller identity separately from charging.
+//! Without tenant metadata, transcription, streamed relay and realtime setup state no caller.
 
 use openai_protocol::model_card::ModelCard;
 use serde_json::json;
@@ -36,10 +27,7 @@ use crate::{
 
 const MODEL: &str = "m";
 
-/// A router over one worker that serves [`MODEL`] behind an upstream that
-/// answers 200 on `paths`, each request tried once. Grand Central decides
-/// its requests under the spec of [`callers_engine_on`]. With it, what the
-/// spec's profiles said.
+/// Try each request once so the profile record reflects one attempt.
 async fn router_over(paths: &[&str]) -> (Router, Said) {
     let (url, _hits) = fixed_status_upstream(paths, StatusCode::OK).await;
     let worker = BasicWorkerBuilder::new(&url)
@@ -57,15 +45,10 @@ fn caller(tenant: &str) -> TenantRequestMeta {
     TenantRequestMeta::new(TenantKey::new(tenant))
 }
 
-/// What the profiles said since the last read.
 fn said_since(said: &Said) -> Vec<&'static str> {
     std::mem::take(&mut *said.lock().expect("the profiles said"))
 }
 
-/// A typed request is decided by the binding its caller names. The
-/// tenant's own profile takes the requests of its tenant and no other's,
-/// and the bands' profile another tenant's request in a band over
-/// `default`.
 #[tokio::test]
 async fn a_typed_request_is_decided_by_the_binding_its_caller_names() {
     let (router, said) = router_over(&["/v1/chat/completions"]).await;
@@ -91,8 +74,6 @@ async fn a_typed_request_is_decided_by_the_binding_its_caller_names() {
     }
 }
 
-/// A route that charges no tenant states its request's caller all the
-/// same: each of the four hands the caller apart from the charge.
 #[tokio::test]
 async fn a_route_that_charges_no_tenant_states_its_caller() {
     let paths = [
@@ -136,8 +117,6 @@ async fn a_route_that_charges_no_tenant_states_its_caller() {
     }
 }
 
-/// A transcription's selection states its request's caller, and one whose
-/// route holds no meta states none.
 #[tokio::test]
 async fn a_transcription_is_decided_by_the_binding_its_caller_names() {
     let (router, said) = router_over(&[]).await;
@@ -151,9 +130,7 @@ async fn a_transcription_is_decided_by_the_binding_its_caller_names() {
     }
 }
 
-/// A streamed relay parses no body: it states the caller its tenant
-/// resolution left on the request, and a request that carries no meta
-/// states none. Each request here is streamed, not handed back.
+/// Streamed requests rely on tenant resolution because the relay parses no body.
 #[tokio::test]
 async fn a_streamed_request_states_the_caller_its_tenant_resolution_left() {
     let (url, _captured) = spawn_capture_stub("application/json", "{}").await;
@@ -178,10 +155,6 @@ async fn a_streamed_request_states_the_caller_its_tenant_resolution_left() {
     }
 }
 
-/// A router over one worker that advertises the `realtime` label, behind an
-/// upstream that answers a REST set-up. Grand Central decides its set-ups
-/// under the spec of [`callers_engine_on`]. With it, what the spec's
-/// profiles said.
 async fn realtime_router() -> (Router, Said) {
     let (url, _hits) = fixed_status_upstream(&["/v1/realtime/sessions"], StatusCode::OK).await;
     let worker = BasicWorkerBuilder::new(&url)
@@ -195,11 +168,7 @@ async fn realtime_router() -> (Router, Said) {
     (router, said)
 }
 
-/// A realtime session's set-up states its caller. The selection is handed
-/// the look-up of the caller's meta and makes it where the engine decides:
-/// the tenant's own profile takes its set-ups, the bands' profile another
-/// tenant's in a band over `default`, and a set-up that holds no meta states
-/// none.
+/// Selection looks up metadata at decision time and reads priority even when metadata is absent.
 #[tokio::test]
 async fn a_realtime_set_up_is_decided_by_the_binding_its_caller_names() {
     let (router, said) = realtime_router().await;
@@ -209,6 +178,7 @@ async fn a_realtime_set_up_is_decided_by_the_binding_its_caller_names() {
         (Some("auth:other"), None, "rest"),
         (None, None, "rest"),
         (Some("auth:other"), Some(&interactive), "high"),
+        (None, Some(&interactive), "high"),
     ] {
         let meta = tenant.map(caller);
         let handle = router.select_realtime_worker(MODEL, headers, || meta.as_ref());
@@ -217,9 +187,6 @@ async fn a_realtime_set_up_is_decided_by_the_binding_its_caller_names() {
     }
 }
 
-/// A set-up by a REST route hands on the meta its handler lent it, and one
-/// that was lent none states none: a session's set-up, a client secret's and
-/// a transcription session's alike.
 #[tokio::test]
 async fn a_rest_set_up_states_the_caller_its_handler_lent() {
     let (router, said) = realtime_router().await;
@@ -243,8 +210,7 @@ async fn a_rest_set_up_states_the_caller_its_handler_lent() {
     }
 }
 
-/// A WebRTC offer the SDP check takes: a session's four lines and its
-/// `sha-256` fingerprint, no media.
+/// The SDP check accepts a session and SHA-256 fingerprint without media.
 const OFFER: &str = concat!(
     "v=0\r\no=- 1 0 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\n",
     "a=fingerprint:sha-256 ",
@@ -252,8 +218,7 @@ const OFFER: &str = concat!(
     "10:11:12:13:14:15:16:17:18:19:1A:1B:1C:1D:1E:1F\r\n",
 );
 
-/// A set-up's request as the tenant's layer leaves it: `tenant`'s meta on it
-/// where there is one, and `body` as an SDP offer.
+/// Match the request extensions left by tenant resolution.
 fn set_up_request(tenant: Option<&str>, body: &'static str) -> Request<Body> {
     let offer = Request::builder().header("content-type", "application/sdp");
     let mut request = offer.body(Body::from(body)).unwrap();
@@ -263,9 +228,7 @@ fn set_up_request(tenant: Option<&str>, body: &'static str) -> Request<Body> {
     request
 }
 
-/// A set-up over a WebSocket looks its caller up on the request it came in,
-/// where the tenant's layer left the meta. It goes no further than its
-/// selection here: a set-up with no credentials is refused behind it.
+/// Here the WebSocket setup lacks credentials, so it fails after worker selection.
 #[tokio::test]
 async fn a_set_up_on_a_socket_states_the_caller_its_request_holds() {
     let (router, said) = realtime_router().await;
@@ -276,8 +239,7 @@ async fn a_set_up_on_a_socket_states_the_caller_its_request_holds() {
     }
 }
 
-/// A set-up by a WebRTC offer looks its caller up the same way, behind the
-/// check of its offer.
+/// WebRTC validates the offer before looking up the caller.
 #[tokio::test]
 async fn a_set_up_by_an_offer_states_the_caller_its_request_holds() {
     let (router, said) = realtime_router().await;
@@ -288,9 +250,6 @@ async fn a_set_up_by_an_offer_states_the_caller_its_request_holds() {
     }
 }
 
-/// A REST set-up's handler takes its caller's meta off the request to lend
-/// it on. The meta is the request's own, moved out: the request holds none
-/// behind it, and a request that carries none gives none.
 #[tokio::test]
 async fn a_handlers_taken_meta_leaves_the_request() {
     async fn handler(
@@ -316,8 +275,7 @@ async fn a_handlers_taken_meta_leaves_the_request() {
     }
 }
 
-/// The cases of a typed request whose headers its route states to a served
-/// controller. They stand on the two targets that build a controller.
+/// Only Linux and macOS build the controller.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod under_controller {
     use std::collections::BTreeSet;
@@ -326,23 +284,18 @@ mod under_controller {
     use smg_grand_central::document::PolicySpec;
 
     use super::{
-        super::realtime_under_controller::{gateway, gateway_of, tell, under_a_controller, Served},
+        super::realtime_under_controller::{gateway, tell, under_a_controller, Served},
         *,
     };
     use crate::{
         app_context::worker_follower_tests::{link, until, MODEL},
-        config::types::RouterConfig,
         observability::cache_trace,
     };
 
-    /// How long the wait for a controller's own answer may take: far more
-    /// than a busy machine needs.
+    /// Allow extra time for a controller placement on busy machines.
     const WITHIN: Duration = Duration::from_secs(20);
 
-    /// A spec whose two `single` bindings name a sessions rule each, told
-    /// apart by a header of the request. A chat under `x-tier: talk` is
-    /// keyed by the header `x-talk`, and every other chat by `x-chat`. Each
-    /// binding places by the hash ring over its key.
+    /// `x-tier: talk` keys the ring by `x-talk`. Other chats use `x-chat`.
     const KEYED: &str = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "view":{"headers":["x-tier","x-talk","x-chat"]},
         "profiles":{"ring":{"filter":["healthy"],"score":["consistent-hash"],"pick":"best"}},
@@ -353,9 +306,6 @@ mod under_controller {
              "profile":"ring","sessions":"talk"},
             {"match":{"model":"*"},"profile":"ring","sessions":"chat"}]}"#;
 
-    /// The headers of the chat `n` of a row: the row's value of `x-tier`
-    /// where it has one, one value under the header `kept`, the same for
-    /// the whole row, and a value of the chat's own under `varied`.
     fn stating(
         tier: Option<&'static str>,
         kept: &'static str,
@@ -372,10 +322,7 @@ mod under_controller {
         stated
     }
 
-    /// One chat of [`MODEL`] under `headers`, through the route: its
-    /// status, and the rows of its decision record. A row names the worker
-    /// a selection placed, and the policy `controller` for a controller's
-    /// placement.
+    /// For a placed chat, the selection row names the worker and `policy` identifies the placer.
     async fn traced_chat(router: &Router, headers: Option<&HeaderMap>) -> (StatusCode, Vec<Value>) {
         let written = json!({
             "model": MODEL,
@@ -389,9 +336,6 @@ mod under_controller {
         cache_trace::scope(true, traced).await
     }
 
-    /// One chat under `stated` ([`traced_chat`]): the worker that took it,
-    /// and whether its controller's answer placed it. The chat's one row
-    /// says both.
     async fn keyed_chat(router: &Router, stated: &HeaderMap) -> (String, bool) {
         let (_, rows) = traced_chat(router, Some(stated)).await;
         let [row] = rows.as_slice() else {
@@ -401,12 +345,8 @@ mod under_controller {
         (worker.to_owned(), row["policy"] == "controller")
     }
 
-    /// Asks chats through `chat` until the controller's answer places one,
-    /// [`WITHIN`] at most, and answers what that chat said. `chat` asks one
-    /// chat: what it said, and whether its controller's answer placed it.
-    /// An answer that comes behind the wait leaves its chat to the
-    /// gateway's own engine, which is no fault: the case asks again. A wait
-    /// that runs out says the last chat's answer.
+    /// `chat` must return one chat's result and whether the controller placed it. A late
+    /// answer leaves placement to the local engine, so try another chat.
     async fn the_controller_places<T, F>(chat: impl Fn() -> F) -> T
     where
         T: std::fmt::Debug,
@@ -428,15 +368,7 @@ mod under_controller {
         })
     }
 
-    /// Under a controller whose spec names a sessions rule on each of two
-    /// `single` bindings, beside a match on a header of the request, the
-    /// controller places a chat of the regular route by the key of the
-    /// chat's own binding. The gateway's ask states that key, read under
-    /// the binding's own header: the controller derives none. Every chat
-    /// carries a value under both key headers. Sixteen chats of one key
-    /// keep one worker, whatever the other header says, and sixteen keys
-    /// take more than one. Each counted chat is placed by the controller's
-    /// answer.
+    /// The gateway must supply the matching binding's key. The controller derives none.
     #[tokio::test]
     async fn a_controller_places_a_chat_by_the_key_of_its_own_binding() {
         let spec: PolicySpec = serde_json::from_str(KEYED).expect("a policy spec");
@@ -474,15 +406,13 @@ mod under_controller {
         under_a_controller(&spec, case).await;
     }
 
-    /// A spec whose one binding takes the chats of a band over `default`:
-    /// a chat of any other band is bound to nothing.
+    /// Only priorities above `default` have a binding.
     const BANDS: &str = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "tenants":{"*":{"max_priority":200}},
         "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
         "bindings":[{"match":{"model":"*","priority":{"min":1}},"profile":"p"}]}"#;
 
-    /// One chat under the priority header `class`, or under none
-    /// ([`traced_chat`]): its status, and where a selection placed it,
-    /// whether its controller's answer did.
+    /// The flag is absent without a worker and true for controller placement.
     async fn banded_chat(
         router: &Router,
         class: Option<&'static str>,
@@ -493,23 +423,8 @@ mod under_controller {
         (status, placed.map(|row| row["policy"] == "controller"))
     }
 
-    /// A chat under a controller is taken by the binding its caller's band
-    /// names. The controller's spec binds the bands over `default` alone
-    /// ([`BANDS`]), and the gateway takes that spec. Every tenant's highest
-    /// class is `system` at this gateway, so a chat under the priority
-    /// header `interactive` or `system` is in such a band. The route states
-    /// the band with its ask and the controller finds the binding by it:
-    /// the controller's own answer places such a chat.
-    ///
-    /// A chat under no priority header or under `bulk` is bound to nothing.
-    /// The route answers it the 501 of a model with no plan bound, and no
-    /// selection places it.
-    ///
-    /// An answer that comes behind the route's wait leaves its chat to the
-    /// gateway's own engine, which runs the same spec. So the case asks
-    /// until the controller's own answer places a chat
-    /// ([`the_controller_places`]), and a wait that runs out says the last
-    /// answer. What is bound holds whoever decides.
+    /// The gateway sends the band from the priority header. Both engines use `BANDS`, so even
+    /// on fallback a chat without a matching plan gets 501.
     #[tokio::test]
     async fn a_chat_under_a_controller_is_taken_by_the_binding_its_band_names() {
         let spec: PolicySpec = serde_json::from_str(BANDS).expect("a policy spec");
@@ -519,11 +434,7 @@ mod under_controller {
             let chats = ["/v1/chat/completions"];
             let (url, _hits) = fixed_status_upstream(&chats, StatusCode::OK).await;
             tell(&served, &url, false);
-            let config = RouterConfig {
-                priority_scheduler_default_max_class: "system".to_owned(),
-                ..RouterConfig::default()
-            };
-            let (app, router) = Box::pin(gateway_of(config, served.address, 1)).await;
+            let (app, router) = gateway(served.address, 1).await;
             let engine = app.policy_registry.engine().expect("the engine runs");
             let in_force = || engine.spec().digest() == Some(pushed);
             until("the controller's spec in force", in_force).await;

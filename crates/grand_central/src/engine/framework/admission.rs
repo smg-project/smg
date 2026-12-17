@@ -1,407 +1,156 @@
-//! An admission's load limits, as the engine keeps them.
+//! Placement reads all load limits. Only limits that read sends can hold a queue.
+//! A turn reserves room without naming a worker. The profile may pick one already over
+//! its mark. Its load rises by the part until later restates. Automatic load shares
+//! allow one pass across the gateway before the first host count.
 //!
-//! A load limit is the rule of `has-room` read over one pool: what the
-//! pool's workers hold, by the values a document names, against what they
-//! can hold. The engine keeps each load limit's use and ceiling for an
-//! admission and a model ([`LoadLimits`]) and restates them at four events:
+//! Reports, membership changes and upkeep restate workers. Between passes a pick books
+//! its part, dispatch transfers it to the sent count at the dispatched size, and an
+//! unsent release cancels it. The next restate reads dispatch credit net of tracked ends.
+//! A booking that outlives its member credits the current members (see [`Admitted::sent`]).
 //!
-//! - **A load report lands** ([`Admitted::reported`]). A report restates
-//!   its own worker's part alone.
-//! - **A send is counted** ([`Admitted::sent`]), on its request's road:
-//!   two adds a pool. It ends at its worker's next restate, where the
-//!   side's count of sends lets it go, or where its request has ended
-//!   and the count says so ([`DispatchCredit::send_ended`]).
-//!   The send of a pick that a sessions rule keeps from the profile is in
-//!   no side's count: the admissions keep a count of their own for it
-//!   ([`Admitted::untold_count`]), and a restate reads the two as one.
-//!   That count takes the pick's end where its request completes
-//!   ([`Admitted::untold_ended`]).
-//! - **A worker joins or leaves** ([`Admitted::staffed`]). A pool is the
-//!   workers of the lists that stand for its model and side: under
-//!   bindings that hold their workers to labels, those of them that carry
-//!   the labels. A worker that leaves takes its part and its capacity out
-//!   of the sums ahead of its sends.
-//! - **A report grows stale** ([`Admitted::swept`]), at the engine's
-//!   upkeep, once a second. That pass reads each worker's health too.
+//! Until both a spec and its number are published, a thread may enter under the old spec
+//! and keep sending updates to its engine until that entry ends. Kept counts share rows.
+//! `DispatchCredit::copy_told` copies ended sends and forwards later updates. Reading and
+//! marking each row under one lock hold ensures each update is copied or forwarded once.
+//! Each descendant applies its own cutoff even if an intermediate copy disappears.
+//! Entries under a spec without load limits name no teller and forward no updates.
+//! See [`Admitted::reads`] and [`Admitted::read_before`] for the effect on earlier sends.
 //!
-//! A load limit can name a signal, in its sum or as its capacity. A worker's
-//! named values come with its report, made by the crate's one conversion
-//! of a report ([`Held::read`]). So a value lands at its report's
-//! restate, and ends at the upkeep's pass by its signal's own age
-//! ([`LoadLimitRule::by_signals`]): no event of its own.
+//! Just before publication, `Engine::succeed_again` marks existing sends ended again for
+//! counts starting to track ends. A later send to the old engine can count one part high
+//! until that worker's next report or membership change. Copies without forwarding miss it.
 //!
-//! A request of a band the admission holds is judged against the load
-//! limits ([`LoadLimits::book`], or [`LoadLimits::fits`] under an admission
-//! that keeps no booking): one read of the latch, then each load limit's
-//! use and ceiling, as one restate left the two. No request walks a pool,
-//! and a request outside those bands reads nothing. Under `count-only` the
-//! engine counts what it would hold and holds no request. Under `enforce`
-//! it holds one, by the words of the admission's hold ([`Hold`]). A load
-//! limit's turn is written to the log by the restate that finds it
-//! ([`edges`]), and never by a request.
-//!
-//! **A send against a restate.** A send is told to the side's count of
-//! sends first and added here second, and a restate takes what was added
-//! here first and reads that count second. Here a send's part joins its
-//! pool's sum ahead of its member's, and a restate lessens the pool by
-//! what the member's sum held. So a send that races a restate is counted
-//! twice until its worker's next restate, and never left out.
-//!
-//! **A send against a worker that joins** is handed over by four steps.
-//! The send writes the count of sends and then reads the table of
-//! senders. The pass stores the table and then reads that count, at the
-//! member's first restate. All four are sequentially consistent, so one
-//! side finds the other's word: the send adds to the member's sums, or
-//! the member's first part states it.
-//!
-//! **A send that ends.** The side's count of sends holds a send until a
-//! report of its worker states it. A load limit lets it go sooner, where its
-//! request ends. The engine hears that end by the word of the request's
-//! lease, or by its placement's word where the send holds no lease, and
-//! tells each profile's count that took the send
-//! ([`DispatchCredit::send_ended`], [`DispatchCredit::sent_ended`]). The
-//! count keeps the ended sends of
-//! a rank on that rank's own row, beside its sends. So they go where the
-//! sends go: a push hands them on with the row, a row that a membership
-//! change drops takes them with it, and what the row's far bound lets go
-//! leaves them too. The count notes a membership change's instant beside
-//! its worker: the end of a send decided ahead of the change takes
-//! nothing of the row that stands for the worker behind it. An end moves
-//! no load limit's use. Each restate of the worker reads the row's sends less
-//! its ended ones ([`LoadLimitRule::part`]), at the upkeep's pass too. The
-//! count's release starts them anew, at the first read of a new report:
-//! it lets go the sends that report states, and their ends go with them.
-//! So between two reports a load limit reads what the last report states and
-//! the sends since it that are still in flight, and under a worker with
-//! no report the sends in flight. No count of sends changes its answer:
-//! a profile's stage reads every send until a report states it.
-//!
-//! A count with a time limit (`sent_ttl_ms`) takes no end: its load limit
-//! reads each send to that limit, as it did. A host that tells no end
-//! keeps that reading too. The send of a pick that a sessions rule
-//! keeps from the profile leaves its load limit as any send does: the
-//! admissions' own count took it, and takes its end.
-//!
-//! **A host's share.** A host books within its share of a load limit's
-//! room ([`LoadLimits::book`]), and the room is the ceiling less what the
-//! reports hold. A worker's part states the host's own sends beside its
-//! report's values, so each load limit keeps the sum of those sends apart
-//! ([`LoadLimitSums::whole_and_sent`]). A restate moves a send from what
-//! the host added since into that sum, and the send stays on the host's
-//! side of the rule: until a report states it, or its request ends. At
-//! the whole `share` the rule reads no such sum.
-//!
-//! **The store that tightens goes first.** A request is judged under no
-//! lock, while a restate writes. Where a change takes two stores of one
-//! load limit, a judgment between them reads the tighter state: more use, less
-//! ceiling, the latch closed. A request reads each load limit's room by itself,
-//! as the design reads them: it may read one load limit behind a worker's
-//! restate and another ahead of it. Every place that writes a load limit
-//! holds to the rule:
-//!
-//! - *A send is counted.* The use rises, and nothing else moves.
-//! - *A part is booked* ([`LoadLimits::book`]), under an admission that keeps
-//!   a booking ([`Hold::keeps`]). It is tried first, and a part that is
-//!   tried is in no load limit's use: it holds back the other bookings, and
-//!   marks no load limit. A part that holds is booked ahead of the end of its
-//!   try: the use rises there, and nothing else moves. A load limit it finds
-//!   at its ceiling is marked as a judgment marks it. A booked part's send
-//!   is counted first, and the part leaves behind it.
-//! - *A worker's part is restated*, by a report or by the upkeep. A
-//!   worker joins the sums or leaves them there too, as it turns ready
-//!   or its report grows stale. What the workers hold, their ceiling and
-//!   the host's own sends among what they hold are three words, written
-//!   whole ([`LoadLimitSums::whole`]). The sends that the new part states
-//!   leave the pool's sum behind it.
-//! - *A worker leaves its pool*, as its list falls. Its part and its
-//!   capacity leave as those words, and its sends leave behind them.
-//! - *A worker is replaced, or registers again at its address.* No sum
-//!   moves: the entry keeps its parts until its new object is restated.
-//! - *A load limit crosses, or its pool empties.* The sums move first, and
-//!   the pass sets the latch behind them. A request between the two finds
-//!   the load limit at its ceiling and does not fit it
-//!   ([`LoadLimits::book`]). Where the load limit counts a worker, the
-//!   request marks it crossed and closes the latch itself: its mark only
-//!   tightens. A pass writes neither word over a mark that set a load
-//!   limit's flag behind its read ([`LoadLimits::latched`]). It stores a
-//!   load limit's flag by an exchange from the value it read, and behind
-//!   its open it reads the flags once more and closes the latch where one
-//!   is set. Under queues that reserve a share, a load limit
-//!   crosses and clears for each level of bands by that level's own
-//!   ceiling: its flag and the latch keep one bit a level, and each bit is
-//!   marked, stored and opened so.
-//! - *A load limit reopens, or an empty pool counts its first worker.* The
-//!   sums move first, and the pass opens the latch behind them. A
-//!   request between the two reads the latch closed.
-//! - *A send lands behind its member's leaving.* A send reads the table
-//!   of senders and then adds its part, under no lock, and a leaving
-//!   waits for no send. The send may write a member's sums for as long
-//!   as it holds a table that names the member. The member and each such
-//!   table hold those sums ([`Since`]). When the last of them lets go,
-//!   the sums take what they hold out of the pool's. Until then the
-//!   pool's sum counts the send: the use reads high, and never low.
-//!
-//! **What stands as a bound.** None loses a count for good, and each
-//! names what ends it.
-//!
-//! - *Two load limits of one pool* are read one restate apart, as above. A
-//!   request may pass where it fits neither the state before a restate
-//!   nor the state behind it. The restate's last write ends it.
-//! - *A mark on a flag that is set already*, while a pass reopens that
-//!   load limit, is not seen. The next request that finds the load limit at its
-//!   ceiling lays it again.
-//! - *A load limit crossed by use whose last counted worker leaves the sums as
-//!   another joins them, in one pass.* Where the leaver is restated
-//!   first, the joiner ends the crossing as an empty pool's first worker
-//!   does. Where the joiner is, the crossing stands to its reopen mark.
-//! - *A list asked behind its successor*, where an address registered
-//!   again. The entry takes that list's object, the one that left. Where
-//!   that object is not ready, the address leaves both sums while the
-//!   list stands. The pass behind its fall gives the entry the standing
-//!   object. Where that pass is the upkeep's it reads no report, and the
-//!   worker is counted from the next snapshot.
-//! - *A list that falls between a pass's two reads of it* keeps its
-//!   members for that pass. The next whole pass lets them go.
-//! - *An end ahead of a report* is forgotten at the count's first
-//!   release through that report. A send the release leaves in the row,
-//!   one dated behind the report's sample or inside the count's report
-//!   delay, counts again from there until a later report states it: the
-//!   use reads high. So does a send whose worker's report was sampled
-//!   between its lease's issue and its dispatch: its end takes nothing.
-//!   Where no report follows, both stand to the worker's next membership
-//!   change.
-//! - *A send that a row's far bound let go* counts on across a report
-//!   that falls short of the newest such send, ended or not, until a
-//!   report reaches that send: the use reads high.
-//! - *A send decided ahead of a membership change that names its worker
-//!   and sent behind the change's removal of its rows*, as across a
-//!   leave and a return or a resize, is counted on the row that stands
-//!   again, and its end takes nothing there: the use reads one part
-//!   high, to the worker's next report or its next membership change.
-//! - *A push whose count reads its sends as ended.* Four pushes lay a load
-//!   limit's count so. One that turns the first load limit on, and one that
-//!   states a load limit again behind a document with none: no end reached
-//!   the count meanwhile, and which of its sends ended is known to nobody.
-//!   One that lifts the time limit of a load limit's count: a count under a
-//!   time limit took no end. One that states a load limit anew beside load
-//!   limits that stood, under a report delay that no standing count is read
-//!   under: that load limit read no count ahead of the push. Each of the
-//!   last two lays the count so only where the push leaves no whole count
-//!   under no time limit behind: a load limit's count goes on with one that
-//!   is left ([`Engine::keep_from`]). In those two the count's rows are a
-//!   copy that no count tells on: a word told to the engine that stood
-//!   behind the copy's read reaches none of them. A load limit's count of
-//!   whole sends stands under its time limit and its report delay alone:
-//!   the least a send to a holder counts is a setting of a profile's own
-//!   count, and of the count that a load limit's own term reads
-//!   ([`LoadLimitRule::left`]). A push that turns it moves no count of
-//!   whole sends. The term's count credits a remainder, so no count that is
-//!   left takes it on: under no time limit, a push that leaves no standing
-//!   count under its settings lays it so too. The count reads each
-//!   send as ended, and takes the ends of the next document's leases and
-//!   of the sends said under it with no lease, and of no other
-//!   ([`DispatchCredit::ends_from`]). A send under a lease that was decided
-//!   ahead of the push and sent behind it joins the ended sends at its
-//!   dispatch. A send that no lease states is recorded whole, whichever
-//!   document decided it. Said behind the push, it counts from its send to
-//!   its request's end, as a send decided behind the push does: its
-//!   placement tells that end while the document that counted it stands
-//!   ([`Engine::sent_ended`]). So a load
-//!   limit starts empty at such a push and reads the sends decided from it
-//!   on: the use reads low by each earlier send, until that send ends or a
-//!   release through its worker's next report. Under `enforce` such a load
-//!   limit may pass up to its ceiling beside the earlier sends until then.
-//!   The other read, each send the count holds until a report states it,
-//!   would keep a send whose end the count never takes: one that ended
-//!   ahead of the load limit, or whose end a copy missed. Under a worker
-//!   that reports nothing that send would stand until the worker leaves,
-//!   and a load limit of sends alone would hold its requests by it. The low
-//!   read ends with the last earlier send. A release through a report
-//!   starts the row's ended sends anew: it runs where the report is sampled
-//!   at least the count's report delay behind the oldest send the row
-//!   holds. An earlier send that it leaves in the row counts again from
-//!   there, past its own end, until a later report states it: the use reads
-//!   high. Under a worker with no report nothing starts anew. A count under
-//!   a time limit takes no end and reads none of its sends as ended: its
-//!   load limit starts with the sends it holds. Where the term's count is a
-//!   copy there, each send stands at the size the copied count gave it:
-//!   whole, where that count counts whole.
-//! - *A push that changes the report delay of a load limit's count alone*,
-//!   where both documents state a load limit and the count stands under no
-//!   time limit: the count goes on ([`Engine::keep_from`]), and the
-//!   load limit reads each earlier send until its end, by the next delay.
-//!   It goes on too where a profile that no load limit reads keeps the
-//!   settings before: that profile is built anew over a count of its
-//!   own, which takes a copy. A load limit that a later push states on that
-//!   copy reads its earlier sends as ended, as a load limit reads any copy.
-//!   A raised delay reads low by the sends that a read under the delay
-//!   before let go: those made between a report's sample less the next
-//!   delay and that sample less the delay before. The count let them
-//!   go ahead of the push, and a decision still running under the
-//!   document before lets go by its own delay once more. The end of
-//!   such a send takes nothing, and a report sampled the difference
-//!   later states it. A lowered delay opens nothing.
-//! - *A push that changes the report delay of one of two load limits on a
-//!   count*, or of both to two delays, under no time limit. The
-//!   standing count stays with the load limit whose settings stand, or goes
-//!   on with the first of the two: two counts of a document share no
-//!   rows under two delays. The other load limit's count takes a copy of
-//!   that count with its ended sends, and the count hands it each word
-//!   that the standing engine tells it from the copy's read on
-//!   ([`DispatchCredit::copy_told`]). A row is read and marked under
-//!   one hold of its locks: a word is in the copy or is handed on, and
-//!   never both. So the load limit reads each earlier send until its end, by
-//!   the next delay, and a raised delay reads low as above. A pick
-//!   that a sessions rule keeps from its profile stands outside: the
-//!   admissions' own count takes a copy under a changed delay, and no
-//!   word is handed on to it. A count hands a word to each count that
-//!   descends from it itself: a copy that fell between takes nothing
-//!   with it. Each count reckons a word by its own cutoff. An entry of
-//!   a document with no load limit names no teller and hands nothing on: its
-//!   send would be born ended in the copy, which reads the same
-//!   without it.
-//! - *A word that races the store of a push.* A thread may enter under
-//!   the document that stood until the push's document and its number
-//!   both stand, and an entry that read that document speaks to its
-//!   engine to the entry's end. A count that goes on with a standing
-//!   count is that count itself ([`Engine::keep_from`]): a word told
-//!   to either engine reaches the one set of rows, and a send's end
-//!   finds the row that counted it.
-//!   Under a load limit the push has a count that starts taking ends read
-//!   its sends as ended once more as its last step, ahead of the store
-//!   that puts its document in force ([`Engine::succeed_again`]). A
-//!   send told to the engine that stood behind that step counts on:
-//!   one part high, to its worker's next report or its next
-//!   membership change. A copy that is told on takes such a word from
-//!   the count it was read of. Any other copy's load limits read nothing of
-//!   it.
-//!   The admissions' own counts take over at that step too
-//!   ([`Admitted::succeed_untold`]). One under the settings the push
-//!   keeps reads and writes the standing own count's entries from the
-//!   push's first step on: a pick kept from its profile lands in the
-//!   one set of them, whichever engine is told it, and its end finds
-//!   its row. Where the push changes the count's settings, such a pick
-//!   told to the engine that stood behind this step lands in that
-//!   engine's count alone: the use reads low by it until its request
-//!   ends, and that end takes nothing of the next count.
-//! - *A send on the host's side twice.* Between a restate's new part and
-//!   its taking of the pool's sum, the share's rule reads a send in what
-//!   the host added since and in its worker's part: the host's side
-//!   reads high, for that instant.
-//! - *A send that the count lets go with no report*, by its time limit,
-//!   or at its far bound under a count that takes no end, leaves the
-//!   host's side at its worker's next restate and stands on neither
-//!   side of the share's rule. Under a count that takes ends, a send
-//!   that the far bound let go stays in the use and on the host's side
-//!   until its request ends, or as the item on such a send says.
-//!
-//! **An admission's rate limits.** An admission that states rate limits has
-//! them kept here too, apart from its load limits ([`Limited`]): one that
-//! states no load limit holds no request and keeps no load limit. A request
-//! is charged in the limits of its own binding's admission
-//! ([`Admitted::limits_of`]). The upkeep's pass drops the counters that
-//! have filled again and says what a limit has to say
-//! ([`Admitted::swept`]).
+//! Rate limits charge the admission of the request's binding independently of load limits.
+//! An admission with rate limits alone holds no requests. Use ratios sum workers at scrape time.
 
 use std::{
+    cell::{Cell, RefCell},
+    fmt, hint,
     sync::{
         atomic::{
-            AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize,
+            fence, AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicU8, AtomicUsize,
             Ordering::{Acquire, Relaxed, Release, SeqCst},
         },
-        Arc, Weak,
+        Arc, OnceLock, Weak,
     },
+    thread,
     time::{Duration, Instant},
 };
 
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 use rustc_hash::{FxHashMap, FxHashSet};
-use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot};
+use smg_worker::{
+    identity::basic::Worker,
+    load::state::LoadSnapshot,
+    runtime::{LoadObserverGuard, WorkerLoadObserver},
+};
 
 use super::{
-    limits::{self, Limit},
+    limits::{self, Limit, SLACK},
     Engine, ADMISSIONS, PUTS_OUT,
 };
 use crate::{
-    document::spec::RateLimitBy,
+    document::spec::{RateLimitBy, LOAD_LIMIT_MAX, LOAD_LIMIT_MIN},
     engine::{
         records::{
             object_stated, stated_rank, stated_ranks, stated_report, stated_role, stated_signals,
             DecisionClock,
         },
-        view::{Candidate, LoadRow, Phase, RequestFacts, Role, WorkerId},
+        view::{Candidate, LoadRow, Phase, RequestFacts, Role, SignalSource, WorkerId},
     },
-    load::signals::{SignalCell, SignalCells, SignalColumn, SignalTerm},
+    load::{
+        load_report::{report_samples, ReportSample},
+        signals::{SignalCell, SignalCells, SignalColumn, SignalTerm},
+    },
     stages::cost_terms::Coefficients,
-    tracking::dispatch_credit::{left, DispatchCredit, SentSettings},
+    tracking::{
+        dispatch_credit::{left, DispatchCredit, SentSettings},
+        rank_credit::SendSize,
+    },
 };
 
+mod bands;
 pub(crate) mod booked;
 pub(crate) mod edges;
 pub(crate) mod put_out;
+mod worker;
 
-pub(crate) use booked::{BandEntries, BandTerms, Hold, DECODES, ENCODERS, FIRST};
+pub(crate) use bands::{BandEntries, BandTerms, Hold};
+pub(crate) use booked::{FirstPass, DECODES, ENCODERS, FIRST};
+pub(crate) use worker::Verdicts;
 
-/// The bit of a model's latch that says a load limit is crossed
-/// ([`LoadLimits::book`]): for a band of the highest level, which reads a
-/// load limit's whole ceiling. A band under an entry's reserve reads the
-/// bit of its own level ([`crossed_for`]).
-const CROSSED: u32 = 1;
-/// The bit of a model's latch that says a ticket of the admission waits
-/// for the model ([`LoadLimits::waits`]): a request of a held band that reads
-/// it goes to the file of tickets, and passes no ticket there. It stands
-/// over the bits of the levels.
-const WAITS: u32 = 1 << BandEntries::LEVELS;
-/// The bit of a model's latch that says a queue of the admission's scheduler
-/// reserves room, or may put a placed request out
-/// ([`BandEntries::banded`]). It stands as long as the load limits do, over
-/// [`WAITS`]: the latch of such an admission is never zero, so its request
-/// is judged by its band behind the one word every request reads first
-/// ([`LoadLimits::open`]), and an admission that states neither pays no
-/// test for it there.
-const BANDED: u32 = WAITS << 1;
+/// Highest level (full mark). Bands under a reserve use their own bit in [`crossed_for`].
+const CROSSED: u64 = 1;
+/// A ticket waits for this model. Held bands seeing this bit must enter the queue
+/// without passing any waiting ticket.
+const WAITS: u64 = 1 << BandEntries::LEVELS;
+/// A reserve or permission to evict keeps this bit set for the lifetime of the limits,
+/// forcing a band check even when every level is open.
+const BANDED: u64 = WAITS << 1;
+const BEFORE_COUNT: u64 = BANDED << 1;
+/// Each publication advances the high bits, even a close over an already closed level.
+const REVISION: u64 = BEFORE_COUNT << 1;
 
-/// The bit that says a load limit is crossed for the bands of `level`
-/// ([`BandEntries::level_of`]), in the load limit's own flag and in its
-/// model's latch: by the level's own ceiling ([`BandEntries::ceiling_of`]).
-/// An admission that reserves nothing has the one level, of [`CROSSED`].
-const fn crossed_for(level: usize) -> u32 {
+/// Some pool lacks room at this level's mark. Without reserves only [`CROSSED`] applies.
+const fn crossed_for(level: usize) -> u64 {
     CROSSED << level
 }
 
-/// The bit of a pool's count of members that says no list of the pool
-/// stands ([`LoadLimits::unlisted`]): its host dropped the list that was
-/// asked, and no request was judged over the next one yet.
+/// No current list. See [`LoadLimits::staff`] for when this includes a never-asked pool.
 const UNLISTED: u32 = 1 << 31;
 
-/// How many load limits the engines of this process made so far: the next
-/// one's number ([`LoadLimits::number`]).
+/// Set at the level's crossing mark until the load clears its reopen mark (see
+/// [`LoadLimitRule::marks`]).
+const fn over_bit(rule: usize, level: usize) -> u64 {
+    1 << (rule * BandEntries::LEVELS + level)
+}
+
+/// [`over_bit`] of every load limit for the bands of the highest level:
+/// shifted by a level, the bits of that level.
+const OVER: u64 = {
+    let (mut bits, mut rule) = (0, 0);
+    while rule < put_out::RULES {
+        bits |= over_bit(rule, 0);
+        rule += 1;
+    }
+    bits
+};
+
+/// An uncounted worker has no room at any level checked against this rule.
+/// See [`LoadLimitRule::part`] for required inputs.
+const fn uncounted_bit(rule: usize) -> u64 {
+    1 << (put_out::RULES * BandEntries::LEVELS + rule)
+}
+
+/// Health excludes a worker from counts without changing its load verdict.
+const NOT_READY: u64 = uncounted_bit(put_out::RULES);
+const UNCOUNTED: u64 =
+    NOT_READY | (((1 << put_out::RULES) - 1) << (put_out::RULES * BandEntries::LEVELS));
+
+const _: () = assert!(put_out::RULES * (BandEntries::LEVELS + 1) < 64);
+
+const fn has_room(word: u64, level: usize) -> bool {
+    word & (UNCOUNTED | OVER << level) == 0
+}
+
 static MADE: AtomicU64 = AtomicU64::new(0);
 
-/// The bands a count is kept by, in the contract's order. A request of any
-/// other band is counted with the others of its kind.
+/// Contract order. All other bands share a final cell.
 const BANDS: [i32; 4] = [200, 100, 0, -100];
 
-/// How many pools a model's load limits may read: a plan's one pool or a pair's
-/// prefills, a pair's decodes, and the encoders of the plan `epd`
-/// ([`LoadLimitRule::pool`]).
+/// Pool 0 is single or prefill, 1 decode and 2 the `epd` encoders.
 pub(crate) const POOLS: usize = 3;
 
-/// What a request adds to a load limit's `sent.` terms: one request and its
-/// prompt's tokens, stated or estimated, as a count of sends takes them.
-/// A part is one request's, so it states no count of requests.
+/// One request with its stated or estimated prompt tokens.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Part {
     pub(crate) tokens: u32,
-    /// The tokens left to prefill, as load limits that read them book the part
-    /// ([`LoadLimits::sized`]): the request's estimate of them. Zero in a part
-    /// of any other load limits.
+    /// Estimated tokens left to prefill when sizing a booking, otherwise zero.
     pub(crate) uncached: u32,
 }
 
 impl Part {
-    /// The part of the request `facts` state.
     pub(crate) const fn of(facts: &RequestFacts<'_>) -> Self {
         Self {
             tokens: facts.prompt_size(),
@@ -410,155 +159,152 @@ impl Part {
     }
 }
 
-/// The tokens left to prefill beside the three sums of the load limits'
-/// first pool ([`LoadLimits::since`], [`LoadLimits::booked`],
-/// [`LoadLimits::tried`]): what a send and a booked part add under load
-/// limits that read them ([`LoadLimits::sized`]). Each stands where its sum
-/// of whole tokens stands, moves behind it and is read behind it. Under any
-/// other load limits the three stay at zero, and nobody reads them.
+/// Picks and sends add before reading the restate. Restates publish before reading the tally.
+/// Sequential consistency ensures at least one side sees the other's write.
 #[derive(Debug, Default)]
-struct LeftSums {
-    since: AtomicI64,
-    booked: AtomicI64,
-    tried: AtomicI64,
-}
-
-/// Requests and their tokens that requests add and a restate takes.
-#[derive(Debug, Default)]
-struct Sums {
+struct Tally {
     requests: AtomicI64,
     tokens: AtomicI64,
+    left: AtomicI64,
 }
 
-impl Sums {
-    /// Adds a send's part. The add releases what its thread wrote ahead
-    /// of it: a restate that takes the part out of a member's sums
-    /// ([`Self::take`]) finds it in the pool's, which took it first
-    /// ([`Admitted::sent`]).
-    fn add(&self, part: Part) {
-        self.requests.fetch_add(1, Release);
-        self.tokens.fetch_add(i64::from(part.tokens), Release);
+/// For 1–100 percent, preserve representable whole results exactly and stay within two
+/// floating-point steps otherwise. Above the exact integer range, reduce before multiplying.
+pub(crate) fn percent_of(value: f64, percent: u8) -> f64 {
+    // Two to the 53rd: every whole number under it is a double.
+    const EXACT: f64 = 9_007_199_254_740_992.0;
+    if percent == 100 {
+        return value;
     }
-
-    /// Takes what was added so far out of these sums, a member's. The
-    /// swap acquires what each add released.
-    fn take(&self) -> (i64, i64) {
-        (self.requests.swap(0, Acquire), self.tokens.swap(0, Acquire))
+    let product = value * f64::from(percent);
+    if product < EXACT {
+        return product / 100.0;
     }
-
-    /// Takes `taken`, what a member's sums held, out of these: its
-    /// pool's. The subtraction releases what its thread wrote ahead of
-    /// it: a read that finds the sum lessened finds the part that states
-    /// those sends ([`LoadLimits::used`]).
-    fn less(&self, (requests, tokens): (i64, i64)) {
-        self.requests.fetch_sub(requests, Release);
-        self.tokens.fetch_sub(tokens, Release);
+    let (mut shared, mut rest) = (100, percent);
+    while rest != 0 {
+        (shared, rest) = (rest, shared % rest);
     }
-
-    /// Takes `part` back out of the sums: a booking's end. It releases as
-    /// [`Self::less`] does: a read that finds a booked part gone finds
-    /// the send that was counted ahead of that end ([`LoadLimits::added`]).
-    fn end(&self, part: Part) {
-        self.less((1, i64::from(part.tokens)));
-    }
+    value / f64::from(100 / shared) * f64::from(percent / shared)
 }
 
-/// One load limit as its document writes it.
+/// All ceiling, level and mark tests treat a relative gap within `2^-40` as equality.
+/// Add `beside` without slack so a large offset cannot inflate the tolerance.
+const UNDER_SLACK: f64 = 2.0 - SLACK;
+
+/// Inclusive for request fit and reopening.
+pub(crate) fn fits(total: f64, bound: f64, beside: f64) -> bool {
+    total <= bound * SLACK + beside
+}
+
+/// Inclusive for crossing a ceiling or level.
+pub(crate) fn reaches(used: f64, bound: f64, beside: f64) -> bool {
+    used >= bound * UNDER_SLACK + beside
+}
+
+/// Strict for returning below a limit.
+pub(crate) fn under(used: f64, bound: f64, beside: f64) -> bool {
+    used < bound * UNDER_SLACK + beside
+}
+
+/// Per-worker alternative to a numeric `limit`.
+#[derive(Clone, Debug)]
+pub(crate) enum OwnLimit {
+    /// A capacity signal must be fresh and positive for the worker to count.
+    Signal(SignalColumn),
+    /// Maximum concurrent requests. Without a [`running_window`] the worker still counts
+    /// with no ceiling under this limit.
+    RunningWindow,
+}
+
+/// A fresh nonzero `load.max_running` takes precedence over ageless registration labels.
+/// `Worker::max_running_requests` can retain a window from a stale report.
+#[inline(never)]
+fn running_window(
+    worker: &dyn Worker,
+    report: Option<&(LoadRow, u64)>,
+    now_micros: u64,
+    max_age_micros: u64,
+) -> Option<u32> {
+    let fresh = report.filter(|(_, sampled_at_micros)| {
+        now_micros.saturating_sub(*sampled_at_micros) <= max_age_micros
+    });
+    let reported = fresh.map(|(row, _)| row.max_running);
+    let reported = reported.filter(|&window| window != 0);
+    reported.or_else(|| worker.metadata().running_window.map(u32::from))
+}
+
+/// Whole sends and remaining tokens use separate counts. For text the latter uses bytes
+/// divided by four less held tokens, subject to the floor and prompt size. The profile
+/// counts the full text. Untold picks have no stage estimate of held tokens and count whole
+/// even for `sent.uncached_tokens`. Changing the floor leaves whole counts intact.
 #[derive(Debug)]
 pub(crate) struct LoadLimitRule {
-    /// The pool the load limit reads: `0` the plan's one pool or a pair's
-    /// prefills, `1` a pair's decodes, `2` the encoders of the plan `epd`
-    /// ([`LoadLimits::ENCODERS`]). A load limit of the encoders only gates:
-    /// no count takes an encoder's send, so its sum names no `sent.` term,
-    /// no request books on it, and it reads what its workers report.
+    /// Labels use the spec role and the index within that role.
+    pub(crate) role: &'static str,
+    pub(crate) index: usize,
+    /// Encoders only gate on reports. They take no send credit or bookings (see [`POOLS`]).
     pub(crate) pool: usize,
-    /// The coefficients of `used`, as `has-room` holds them.
+    /// Store metric weights in the same form as `has-room`.
     pub(crate) terms: Coefficients,
-    /// Whether a term reads a load report. Such a load limit counts a worker
-    /// under a fresh report alone.
+    /// Report terms require a fresh report.
     pub(crate) loads: bool,
-    /// One worker's capacity less the headroom.
+    /// Numeric ceiling after headroom.
     pub(crate) bound: f64,
-    /// The share of the ceiling at which a crossed load limit clears.
-    pub(crate) reopen: f64,
-    /// The side's count of sends, where a term reads it.
+    /// Percentage remaining after headroom.
+    pub(crate) rest: u8,
+    /// The percent of a ceiling at which a crossed load limit clears.
+    pub(crate) reopen: u8,
     pub(crate) sent: Option<Arc<DispatchCredit>>,
-    /// The admission's own count of the side's sends that count does not
-    /// take: those of picks a sessions rule keeps from the profile
-    /// (a rule's `rule_placed: untold`). It stands under the same two
-    /// settings wherever a term reads the sends, whatever the document's
-    /// bindings say of such a rule. The load limit reads the two as one sum.
+    /// Picks hidden from the profile by `rule_placed: untold`. Keep the same time limit and
+    /// report delay as the side's count wherever sends are read, regardless of bindings.
     pub(crate) untold: Option<Arc<DispatchCredit>>,
-    /// The coefficient of the load limit's own term, the tokens of the side's
-    /// sends that are left to prefill (`sent.uncached_tokens`), and zero
-    /// where the load limit names none.
+    /// Weight of `sent.uncached_tokens`, zero if absent.
     pub(crate) uncached: f64,
-    /// The side's count of sends that credits a send's remainder, where
-    /// the load limit names its own term: a send stands there at the tokens
-    /// left to prefill, never under the count's floor. It is no profile's
-    /// count: a send of text stands there by its text's bytes over four
-    /// less the tokens held, and a profile's own count leaves such a send
-    /// whole. The admission's own count beside it counts whole
-    /// ([`Self::untold`]): no profile's stage named what such a send's
-    /// worker holds.
+    /// Remainder count for `sent.uncached_tokens`, separate from profile counts.
     pub(crate) left: Option<Arc<DispatchCredit>>,
-    /// The signals the sum names, each with its coefficient, as the rule
-    /// of `has-room` holds them. Such a load limit counts a worker under a
-    /// fresh value of each alone.
+    /// Every signal must be fresh. Sum in name order as in `has-room`.
     pub(crate) signals: Box<[SignalTerm]>,
-    /// The capacity's signal, where the load limit names one. `bound` is then
-    /// one less the headroom, and a worker's value scales it.
-    pub(crate) capacity: Option<SignalColumn>,
+    /// Apply [`Self::rest`] to the worker's own capacity at each read.
+    pub(crate) capacity: Option<OwnLimit>,
 }
 
 impl LoadLimitRule {
-    /// The pool a load limit of the side `side` reads ([`Self::pool`]): a
-    /// pair's decodes, the encoders of the plan `epd`, and for every other
-    /// side the plan's one pool or a pair's prefills.
+    const ENCODERS: usize = 2;
+
     pub(crate) fn pool_of(side: &str) -> usize {
         match side {
             "decode" => 1,
-            "encode" => LoadLimits::ENCODERS,
+            "encode" => Self::ENCODERS,
             _ => 0,
         }
     }
 
-    /// What the load limit holds of one worker and what that worker can hold,
-    /// or `None` where the load limit does not count it: its report is missing,
-    /// lacks a named value or is older than `max_age_micros` at
-    /// `now_micros`. `ranks` are the worker's, each a row of the count of
-    /// sends: every send to the worker is counted, whichever rank took it.
-    /// `cells` are the worker's named values, as its report states them:
-    /// a load limit that names a signal reads them ([`Self::by_signals`]).
+    /// Returns use, ceiling and the host's sends in that use for share accounting. Supply the
+    /// worker's rank range and signal row. Only a running-window limit consults `worker`.
+    /// `None` means a required fresh field or signal is missing or signal capacity is nonpositive.
+    /// See [`OwnLimit::RunningWindow`] for the window exception.
     ///
-    /// Each of the two counts, the side's and the admissions' own, is
-    /// read where it takes ends as each rank's sends less its ended
-    /// ones, the sends in flight ([`DispatchCreditPass::flying`]): the
-    /// count holds an ended send until the worker's next report. So is
-    /// the count that the load limit's own term reads ([`Self::left`]): an end
-    /// gives back there what its send put in, the remainder. A term
-    /// never reads under zero.
-    ///
-    /// The third value is the host's own sends in the first: what the
-    /// counts of sends added over the worker's ranks, as the use has
-    /// them. The share's rule keeps it on the host's side
-    /// ([`LoadLimits::book`]).
-    ///
-    /// [`DispatchCreditPass::flying`]: crate::tracking::dispatch_credit::DispatchCreditPass::flying
+    /// # Invariants
+    /// - Load inputs are nonnegative. Where ends are tracked, subtract ended sends per rank at
+    ///   the size credited, including remainders, down to zero.
+    /// - A report release resets ends once the sample reaches the oldest send plus the delay.
+    ///   Retained sends can count again past their ends until a later release or membership change.
+    /// - A sample between lease issue and dispatch can prevent the end from deducting the send.
+    ///   It can count until a later report or membership change.
+    /// - With ends tracked, sends lost at the row's far bound stay on the host's side until end.
+    ///   A partial release can count even ended ones until it reaches the newest lost send.
+    /// - Without a report, sends dropped by expiry or by a far bound without end tracking leave
+    ///   both sides of share accounting at the next restate.
     fn part(
         &self,
         id: WorkerId,
         ranks: (u16, u16),
-        report: Option<&(LoadRow, u64)>,
+        (worker, report): (&Arc<dyn Worker>, Option<&(LoadRow, u64)>),
         cells: &[SignalCell],
-        now_micros: u64,
-        max_age_micros: u64,
+        (now_micros, max_age_micros): (u64, u64),
+        before_end: Option<&put_out::Restated>,
     ) -> Option<(f64, f64, f64)> {
         let mut used = 0.0;
-        // The host's own sends in the use: the same products, summed
-        // apart. The use is not made of this sum, so no rounding of it
-        // moves the use.
-        let mut sends = 0.0;
         if self.loads {
             let (row, sampled_at_micros) = report?;
             if now_micros.saturating_sub(*sampled_at_micros) > max_age_micros {
@@ -566,17 +312,19 @@ impl LoadLimitRule {
             }
             used = self.terms.report_sum(row)?;
         }
-        // The side's count and the admission's own, one sum: a send is in
-        // one of the two, by whether its pick's stages heard of it, and
-        // its end is told to that one. The load limit's own term reads the
-        // side's count that credits a remainder, and the admission's own,
-        // which counts each send whole.
+        let reported = used;
+        let mut sends = 0.0;
+        let mut units = [0_i128; 3];
+        // Each send and its end go to the side's counts if the stages heard the pick,
+        // otherwise to the untold count. Both sources contribute to the sum.
         let own = self.uncached != 0.0;
         let counts = [
             (&self.sent, true, false),
             (&self.left, false, true),
             (&self.untold, true, own),
         ];
+        // A starting record, which no engine stated, ends no send.
+        let stated = report.filter(|(row, _)| row.source != SignalSource::None);
         for (sent, whole, left) in counts {
             let Some(sent) = sent else {
                 continue;
@@ -589,9 +337,8 @@ impl LoadLimitRule {
             let ends = sent.takes_ends();
             let mut row = Candidate {
                 id,
-                load: report.map(|(row, _)| *row),
-                load_sampled_at_micros: report
-                    .map_or(0, |(_, sampled_at_micros)| *sampled_at_micros),
+                load: stated.map(|(row, _)| *row),
+                load_sampled_at_micros: stated.map_or(0, |(_, at)| *at),
                 ..Candidate::default()
             };
             for rank in ranks.0..ranks.0.saturating_add(ranks.1) {
@@ -604,201 +351,167 @@ impl LoadLimitRule {
                 if whole {
                     self.terms.add_sent(&mut used, counted);
                     self.terms.add_sent(&mut sends, counted);
+                    units[0] += i128::from(counted.requests);
+                    units[1] += i128::from(counted.tokens);
                 }
                 if left {
+                    units[2] += i128::from(counted.tokens);
                     let remainder = counted.tokens as f64 * self.uncached;
                     used += remainder;
                     sends += remainder;
                 }
             }
         }
-        if !self.signals.is_empty() || self.capacity.is_some() {
-            return self.by_signals((used, sends), cells, now_micros);
+        let (used, bound, reported) = if !self.signals.is_empty() || self.capacity.is_some() {
+            let window = || running_window(&**worker, report, now_micros, max_age_micros);
+            self.by_own((used, reported), cells, now_micros, window)?
+        } else {
+            (used, self.bound, reported)
+        };
+        if let Some(before_end) = before_end {
+            before_end.state(reported, units);
         }
-        Some((used, self.bound, sends))
+        Some((used, bound, sends))
     }
 
-    /// [`Self::part`] of a load limit that names a signal, in its sum or as its
-    /// capacity: `used` closed by the signals' terms, the worker's bound,
-    /// and the host's own sends in `used`, which no signal moves. `None`
-    /// where a signal the load limit names holds no fresh value
-    /// among `cells`. Fresh is the signal's own maximum age, counted from
-    /// the value's own sample: the view's age reaches a report's fields
-    /// alone, as in `has-room`. Under a signal's capacity the bound is
-    /// worked a worker: one less the headroom, times the worker's
-    /// capacity. A capacity that reads zero or less states none, so that
-    /// worker is not counted either: `has-room` says of such a row that
-    /// it has no room, and its work is not what the pool's other workers
-    /// wait for.
-    fn by_signals(
+    fn by_own(
         &self,
-        (mut used, sends): (f64, f64),
+        (mut used, mut reported): (f64, f64),
         cells: &[SignalCell],
         now_micros: u64,
+        window: impl FnOnce() -> Option<u32>,
     ) -> Option<(f64, f64, f64)> {
         let facts = RequestFacts {
             now_micros,
             ..RequestFacts::default()
         };
         for (signal, coefficient) in &*self.signals {
-            used += signal.among(cells, signal.oldest(&facts))? * coefficient;
+            let value = signal.among(cells, signal.oldest(&facts))?;
+            let value = if value < 0.0 { 0.0 } else { value };
+            used += value * coefficient;
+            reported += value * coefficient;
         }
-        let Some(signal) = &self.capacity else {
-            return Some((used, self.bound, sends));
+        let capacity = match &self.capacity {
+            None => return Some((used, self.bound, reported)),
+            Some(OwnLimit::Signal(signal)) => signal.among(cells, signal.oldest(&facts))?,
+            Some(OwnLimit::RunningWindow) => {
+                let bound = |window| percent_of(f64::from(window), self.rest);
+                return Some((used, window().map_or(f64::INFINITY, bound), reported));
+            }
         };
-        let capacity = signal.among(cells, signal.oldest(&facts))?;
-        (capacity > 0.0).then_some((used, self.bound * capacity, sends))
+        let bound = percent_of(capacity.clamp(LOAD_LIMIT_MIN, LOAD_LIMIT_MAX), self.rest);
+        (capacity > 0.0).then_some((used, bound, reported))
     }
 
-    /// Whether the load limit counts a worker by its report alone
-    /// ([`Self::part`]): its sum names a field of a load report or a
-    /// signal, or its capacity is a signal's.
+    /// The running window alone needs no report because registration can supply it.
     fn reads_report(&self) -> bool {
-        self.loads || !self.signals.is_empty() || self.capacity.is_some()
+        let by_signal = matches!(self.capacity, Some(OwnLimit::Signal(_)));
+        self.loads || !self.signals.is_empty() || by_signal
     }
 
-    /// What `part` adds to the load limit's use.
-    fn asked(&self, part: Part) -> f64 {
-        self.terms.sent_requests + f64::from(part.tokens) * self.terms.sent_tokens
+    /// Restates and sends must use the same marks. Cross at the level's ceiling and test
+    /// at or below the reopen percentage along with [`LoadLimits::is_back`]'s ceiling check.
+    fn marks(&self, entries: &BandEntries, level: usize, cap: f64) -> (f64, f64) {
+        if cap.is_infinite() {
+            return (cap, cap);
+        }
+        let over = entries.ceiling_of(level, cap);
+        (over, percent_of(over, self.reopen))
+    }
+
+    /// Only limits with `sent.` terms can change with a request on the worker.
+    pub(super) fn reads_sends(&self) -> bool {
+        self.terms.sent_requests != 0.0
+            || self.terms.sent_tokens != 0.0
+            || self.terms.in_flight != 0.0
+            || self.uncached != 0.0
+    }
+
+    #[inline(always)]
+    fn added(&self, (requests, tokens, left): (i64, i64, i64)) -> f64 {
+        self.weighed_units([requests as f64, tokens as f64, left as f64, requests as f64])
+    }
+
+    /// Only `sent.in_flight` uses the live count in [`WorkerLoad::in_flight`].
+    #[inline(always)]
+    fn added_on(&self, load: &WorkerLoad) -> f64 {
+        let (requests, tokens, left) = load.on.read();
+        let in_flight = if self.terms.in_flight == 0.0 {
+            0.0
+        } else {
+            load.in_flight() as f64
+        };
+        self.weighed_units([requests as f64, tokens as f64, left as f64, in_flight])
+    }
+
+    /// Eviction lookahead weighs in-flight requests separately from sent requests.
+    #[inline(always)]
+    pub(super) fn weighed_units(&self, [requests, tokens, left, in_flight]: [f64; 4]) -> f64 {
+        requests * self.terms.sent_requests
+            + tokens * self.terms.sent_tokens
+            + left * self.uncached
+            + in_flight * self.terms.in_flight
+    }
+
+    /// Split `near` equally among positive weights. If each weighted contribution stays below
+    /// its share, their sum stays below `near`. Nonpositive weights cannot raise use because
+    /// counts are nonnegative. A `near` above the count range imposes no bound for this rule.
+    /// One below it requires checking every part.
+    fn nears(&self, near: f64, most: &mut (i64, i64, i64)) {
+        let weights = [
+            self.terms.sent_requests + self.terms.in_flight,
+            self.terms.sent_tokens,
+            self.uncached,
+        ];
+        let terms = weights.iter().filter(|weight| **weight > 0.0).count() as f64;
+        let lower = |most: &mut i64, weight: f64| {
+            if weight > 0.0 {
+                *most = (*most).min((near / (terms * weight)).ceil() as i64);
+            }
+        };
+        let [requests, tokens, left] = weights;
+        lower(&mut most.0, requests);
+        lower(&mut most.1, tokens);
+        lower(&mut most.2, left);
     }
 }
 
-/// What a load limit sums over its pool. The restates write the sums and
-/// `workers`, one restate at a time: one lock orders them.
+/// Each pool represents a role in the model's plan.
+#[derive(Debug, Default)]
+struct PoolRoom {
+    /// Workers with room per level. Signed because a mark may land before the preceding
+    /// clear, briefly giving -1 instead of wrapping to a large positive count.
+    free: [AtomicI32; BandEntries::LEVELS],
+    /// A waiting ticket reserves room from its turn until pick or cancellation. Arrivals
+    /// reserve none. Room requires more free workers at the band's level than turns out.
+    turns_out: AtomicU32,
+    /// Only sized ticket orders consult the members. Weak links let a pool
+    /// and its workers go together when their document leaves.
+    sizing: Option<Box<Sizing>>,
+}
+
+/// A pick or send can read words from different restates and mark a load neither stated.
+/// The next restate replaces the worker's whole verdict.
 #[derive(Debug)]
-struct LoadLimitSums {
-    /// What the counted workers hold, as each one's last restate left it,
-    /// what they can hold, and the host's own sends in what they hold
-    /// ([`LoadLimitRule::part`]): three `f64`s' bits, kept twice. The
-    /// lowest bit of `turn` names the three that stand. A restate writes
-    /// the other three whole and moves `turn` behind them.
-    words: [[AtomicU64; 3]; 2],
-    turn: AtomicUsize,
-    /// The workers the load limit counts.
-    workers: AtomicU32,
-    /// The levels the load limit is crossed for, one bit a level
-    /// ([`crossed_for`]): each while the load limit counts no worker, and
-    /// from the moment its use reaches the level's ceiling until it is at
-    /// or under that ceiling's reopen mark. An admission that reserves
-    /// nothing has one level, of the whole ceiling.
-    crossed: AtomicU32,
+struct Stated {
+    /// Excludes host additions since the restate.
+    load: AtomicU64,
+    /// Host sends included in `load` for share accounting.
+    sends: AtomicU64,
+    /// Highest mark. Infinity prevents sends crossing a mark while the worker is uncounted.
+    cap: AtomicU64,
+    before_end: Option<Box<put_out::Restated>>,
 }
 
-impl LoadLimitSums {
-    /// What the counted workers hold and what they can hold, as one
-    /// restate left the two. A removal lowers both: the lowered use under
-    /// the ceiling that stood would pass a request that the pool passes
-    /// neither ahead of the removal nor behind it. So a read that a
-    /// restate overtakes is taken again. It waits for no restate: while
-    /// one writes, the words that stood are whole.
-    fn whole(&self) -> (f64, f64) {
-        loop {
-            // The turn's read acquires the words written ahead of it. A
-            // word's read that finds a later write acquires the turn that
-            // moved ahead of that write, so the turn's second read finds
-            // it moved.
-            let turn = self.turn.load(Acquire);
-            let [held, ceiling, _] = &self.words[turn & 1];
-            let held = f64::from_bits(held.load(Acquire));
-            // A case's step runs here, between the reads of the first two
-            // words.
-            #[cfg(test)]
-            tests::run_the_set_step();
-            let ceiling = f64::from_bits(ceiling.load(Acquire));
-            if self.turn.load(Acquire) == turn {
-                return (held, ceiling);
-            }
-        }
-    }
-
-    /// [`Self::whole`] with the host's own sends in what the workers hold
-    /// ([`LoadLimitRule::part`]), as one restate left the three: the
-    /// share's rule reads them ([`LoadLimits::book`]). One pass of its
-    /// own, in the order [`Self::whole`] reads by: the turn, the three
-    /// words that stand, the turn again. A restate writes the three that
-    /// do not stand and moves the turn behind them, so a turn that the
-    /// second read finds unmoved names three words of one restate. Where
-    /// the turn moved, the read is made again.
-    fn whole_and_sent(&self) -> (f64, f64, f64) {
-        loop {
-            let turn = self.turn.load(Acquire);
-            let [held, ceiling, sent] = &self.words[turn & 1];
-            let held = f64::from_bits(held.load(Acquire));
-            // A case's step runs here, between the reads of the first two
-            // words.
-            #[cfg(test)]
-            tests::run_the_set_step();
-            let ceiling = f64::from_bits(ceiling.load(Acquire));
-            let sent = f64::from_bits(sent.load(Acquire));
-            if self.turn.load(Acquire) == turn {
-                return (held, ceiling, sent);
-            }
-        }
-    }
-
-    /// Puts `new` in the place of `old`: one worker's part, its capacity
-    /// and the host's own sends in that part.
-    fn restated(&self, old: &mut Option<(f64, f64, f64)>, new: Option<(f64, f64, f64)>) {
-        let workers = match (old.is_some(), new.is_some()) {
-            (false, true) => {
-                let workers = self.workers.fetch_add(1, Relaxed) + 1;
-                if workers == 1 {
-                    // The load limit counted nobody and was crossed by that
-                    // alone. Its first worker ends that crossing: the
-                    // pass's latch reads the load limit's use against its
-                    // ceiling ([`LoadLimits::latched`]). The reopen mark
-                    // clears a crossing by use.
-                    self.crossed.store(0, Relaxed);
-                }
-                workers
-            }
-            (true, false) => self.workers.fetch_sub(1, Relaxed) - 1,
-            _ => 1,
-        };
-        let (was, is) = (old.unwrap_or_default(), new.unwrap_or_default());
-        let turn = self.turn.load(Relaxed);
-        let (stands, next) = (&self.words[turn & 1], &self.words[!turn & 1]);
-        // A load limit that counts nobody holds nothing: no rounding is left.
-        let sum = |at: usize, change: f64| {
-            let sum = f64::from_bits(stands[at].load(Relaxed)) + change;
-            let sum = if workers == 0 { 0.0 } else { sum };
-            next[at].store(sum.to_bits(), Release);
-        };
-        sum(0, is.0 - was.0);
-        // A case's step runs here, between the writes of the first two
-        // words.
-        #[cfg(test)]
-        tests::run_the_set_step();
-        sum(1, is.1 - was.1);
-        sum(2, is.2 - was.2);
-        self.turn.store(turn.wrapping_add(1), Release);
-        *old = new;
-    }
-}
-
-/// How the engine judged a request of a held band.
+/// See [`AdmissionResult`] for the held-band outcomes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Judged {
-    /// It fits every load limit, and no load limit is crossed. In either mode a
-    /// request at a pool that holds no worker passes too.
     Passed,
-    /// A load limit is crossed, or the request does not fit one, and each of
-    /// its pools holds a worker. Under `count-only` it is counted and
-    /// placed.
     WouldHold,
-    /// Under `enforce`: it took a ticket.
     Held,
-    /// Under `enforce`: the admission held as many tickets as its scheduler's
-    /// cap, and the request was shed. A request of a host that holds none is
-    /// counted here too, where it would have been held.
     Full,
-    /// Under `enforce`: the step was closed, and the request was shed.
     Closed,
-    /// Under `enforce`: the queue of the request's band held its own
-    /// `size` of tickets while the admission's hold had room, and the
-    /// request was shed. Where both stand at their caps the request is
-    /// counted as [`Self::Full`]: a larger size of the queue's would not
-    /// have held it. The last, so that each earlier answer keeps its cell.
+    /// Keep last to preserve the earlier counter indices.
     BandFull,
 }
 
@@ -812,36 +525,27 @@ const RESULTS: [AdmissionResult; 6] = [
     AdmissionResult::BandFull,
 ];
 
-/// How a ticket ended: one end a ticket, in the order its counts are kept
-/// by.
+/// Exactly one end per ticket, in counter order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TicketEnd {
     /// The ask that followed its turn took the turn up.
     Turn,
     /// Its longest wait passed.
     Waited,
-    /// The close ended it.
     Closed,
-    /// Its host gave it up: its client left, or its host placed its
-    /// request no more.
+    /// The client left or the host stopped placing the request.
     Client,
     /// Its turn came, and no ask took it up within the turn's bound.
     Abandoned,
-    /// The ask that followed its turn took the turn up, and the turn came
-    /// to it starved: past the age its queue states
-    /// (`starvation_threshold_ms`), whether or not another ticket waited
-    /// ahead of it. It stands in the place of [`Self::Turn`] for such a
-    /// ticket.
+    /// Use instead of [`Self::Turn`] if the ticket took up a turn granted after the queue's
+    /// `starvation_threshold_ms`, even if no ticket was ahead.
     Aged,
 }
 
-/// How many ends a ticket has ([`TicketEnd`]).
 pub(crate) const ENDS: usize = 6;
 
-/// The upper bounds of the buckets a ticket's wait is counted by, in
-/// microseconds: 0.01, 0.05, 0.1, 0.5, 1, 5, 10, 30, 60, 300, 900 and 3600
-/// seconds. A longer wait is counted behind the last. The longest wait a
-/// spec may write is under an hour.
+/// Inclusive upper bounds in microseconds, followed by an overflow bucket.
+/// The longest configurable wait is under one hour.
 pub(crate) const WAIT_BOUNDS_MICROS: [u64; 12] = [
     10_000,
     50_000,
@@ -857,34 +561,22 @@ pub(crate) const WAIT_BOUNDS_MICROS: [u64; 12] = [
     3_600_000_000,
 ];
 
-/// The requests of an admission's held bands by band and by how they were
-/// judged, and its tickets by the same band and by their end. They are the
-/// admission's, by its name: a later document that keeps the name goes on
-/// from them ([`Admitted::succeed`]).
+/// Held-band counts follow the admission name across specs (see [`Admitted::succeed`]).
 #[derive(Debug, Default)]
 struct Counts {
     judged: [[AtomicU64; RESULTS.len()]; BANDS.len() + 1],
-    /// The tickets that ended, by their requests' bands and by end.
     ended: [[AtomicU64; ENDS]; BANDS.len() + 1],
-    /// Those tickets' waits: one cell a bound of [`WAIT_BOUNDS_MICROS`],
-    /// and one behind the last.
     waits: [AtomicU64; WAIT_BOUNDS_MICROS.len() + 1],
-    /// Those waits' sum, in microseconds.
     waited_micros: AtomicU64,
-    /// The requests that an arrival put out, by their own band and by the
-    /// band of that arrival.
+    /// Indexed by the evicted request's band, then the arrival's.
     put_out: [[AtomicU64; BANDS.len() + 1]; BANDS.len() + 1],
 }
 
 impl Counts {
-    /// One request of the band `priority` was put out by an arrival of the
-    /// band `by`.
     fn put_out(&self, priority: i32, by: i32) {
         self.put_out[Self::band(priority)][Self::band(by)].fetch_add(1, Relaxed);
     }
 
-    /// Where a count of the band `priority` is kept: the contract's four
-    /// in their order, and every other band behind them.
     fn band(priority: i32) -> usize {
         let band = BANDS.iter().position(|&band| band == priority);
         band.unwrap_or(BANDS.len())
@@ -895,8 +587,6 @@ impl Counts {
         cell.fetch_add(1, Relaxed);
     }
 
-    /// One ticket ended so after a wait of `waited`. Its request stated
-    /// `priority`.
     fn ended(&self, priority: i32, end: TicketEnd, waited: Duration) {
         self.ended[Self::band(priority)][end as usize].fetch_add(1, Relaxed);
         let micros = u64::try_from(waited.as_micros()).unwrap_or(u64::MAX);
@@ -906,10 +596,7 @@ impl Counts {
     }
 }
 
-/// Which bands an admission of the range `(least, most)` holds, as its
-/// counts are kept: the contract's four in their order, and the others as
-/// one. The range holds a band outside the four where it is wider than the
-/// ones it names.
+/// The last cell is held if the inclusive range contains any band outside [`BANDS`].
 fn held_bands((least, most): (i32, i32)) -> [bool; BANDS.len() + 1] {
     let mut held = [false; BANDS.len() + 1];
     let mut named = 0_i64;
@@ -921,411 +608,431 @@ fn held_bands((least, most): (i32, i32)) -> [bool; BANDS.len() + 1] {
     held
 }
 
-/// One admission's load limits over one model's pools: what a request of a held
-/// band reads. The engine keeps one for each model that was asked, and it
-/// outlives every list of the model.
+/// One admission's limits for a requested model outlive all its worker lists.
 #[derive(Debug)]
 pub(crate) struct LoadLimits {
-    /// Zero while every load limit is open: the one word a request of a held
-    /// band reads first. A bit a level says that a load limit is crossed
-    /// for it ([`crossed_for`]), and one over them that a ticket waits
-    /// ([`WAITS`]). Under entries that reserve room, or that may put a
-    /// request out, one more stands for good ([`BANDED`]): such an
-    /// admission is never open by this word, and its request reads the
-    /// bits of its own band.
-    latch: AtomicU32,
+    /// Level bits, the queue flags and the revision of the last publication.
+    latch: AtomicU64,
+    /// The gateway's one pass before its first count. Zero is free, a room number
+    /// reserves it for a turn, and u64::MAX says a request took it.
+    first: FirstPass,
     /// The bands the admission holds, both inclusive.
     bands: (i32, i32),
     rules: Arc<[LoadLimitRule]>,
-    sums: Box<[LoadLimitSums]>,
-    /// The sends counted to each pool's workers since each one's last
-    /// restate. The encoders' stay zero: no send is counted to one.
-    since: [Sums; POOLS],
-    /// The parts booked on each pool's load limits and not yet ended: a request
-    /// its admission passed, from its judgment until its send is counted
-    /// or it is given up ([`LoadLimits::book`]). An admission that keeps no
-    /// booking books none ([`Hold::keeps`]).
-    booked: [Sums; POOLS],
-    /// The parts that requests are trying to book on each pool's load limits:
-    /// each from its try until it stands booked or is taken back
-    /// ([`LoadLimits::book`]). No load limit's use counts one.
-    tried: [Sums; POOLS],
-    /// For each pool, one more than the workers of its lists that stand,
-    /// counted or not: 0 until a list of the pool is asked
-    /// ([`LoadLimits::unstaffed`]). Where no list of the pool stands, the
-    /// count is as the last list left it, under the bit [`UNLISTED`]
-    /// ([`LoadLimits::unlisted`]). Load limits none of whose pools was
-    /// asked bear the bit over their zero.
+    pools: [PoolRoom; POOLS],
+    /// One bit per pool. Only limits with sends can hold a queue.
+    filtered_pools: u8,
+    local_pools: u8,
+    queue_pools: u8,
+    /// Crossing and uncounted bits of the limits that count sends.
+    queue_rules: u64,
+    /// Per-rule worker counts for logs and metrics only.
+    counted: Box<[AtomicU32]>,
+    /// Shared across admissions. A turn ending or room returning while a ticket waits
+    /// can leave the host owing a wake (see [`Self::owe`]).
+    owes: Arc<AtomicBool>,
+    /// One plus all listed workers per pool, including uncounted ones. Zero before first use.
+    /// [`UNLISTED`] preserves the last count and can also cover an initial zero.
     members: [AtomicU32; POOLS],
-    /// The floor of the count that the load limits' own term reads
-    /// ([`LoadLimitRule::left`]): the least a send to a holder counts there,
-    /// and the least a request is sized at. Zero where no load limit names that
-    /// term ([`Self::sized`]).
+    /// Floor for sizing and for sends to holders, capped at prompt size. Zero without
+    /// `sent.uncached_tokens`.
     floor: u32,
-    /// The tokens left to prefill beside the first pool's three sums.
-    left: LeftSums,
-    /// What the admission's document says of the requests it holds.
     hold: Hold,
-    /// The part of each load limit's room this host may use, in force, as
-    /// a float's bits: the hold's own `share` where the document writes a
-    /// number. Where the hold follows the count of hosts
-    /// ([`Hold::FOLLOWS`]) the word is that count itself, as the engine
-    /// stated it last ([`Admitted::turn`]), and zero until it states one.
-    /// A judgment under a share reads it, and divides by a count
-    /// ([`Self::own_bound`]).
+    /// Float bits of a fixed share or, for [`Hold::FOLLOWS`], the last host count (zero until
+    /// the first count). See [`Self::sides`].
     share: AtomicU64,
     /// The admission's name in its document: a ticket stays with it.
     name: Box<str>,
-    /// The number of these load limits, which no other load limits of the
-    /// process have: a ticket's turn names the load limits it booked on by
-    /// it ([`LoadLimits::number`]).
+    /// Process-unique identifier for the limits a ticket booked on.
     number: u64,
     counts: Arc<Counts>,
-    /// Whether the host of these load limits hears no load report: it asks
-    /// a controller, which alone hears them ([`Admitted::hear_no_report`]).
-    /// A load limit that reads a report counts nothing there
-    /// ([`Self::counts_nothing`]).
+    /// Only the controller hears reports here. See [`Self::counts_nothing`].
     hears_no_report: AtomicBool,
-    /// The placed requests that an arrival may put out
-    /// ([`put_out::List`]): kept under entries that state the right
-    /// (`can_preempt`), and `None` under any other.
+    /// Eviction candidates only for entries with `can_preempt`.
     outs: Option<Box<put_out::List>>,
+    listing: Weak<Self>,
+    /// First-pool `sent.in_flight` members with no runtime observer. `BasicWorker` contributes
+    /// zero. For recovery after unwind see [`Self::needs_unobservable_recheck`].
+    unobservable_in_flight: AtomicU32,
+    /// Pending post-unbook refreshes block reopening on unobservable `sent.in_flight` rooms.
+    unbooking: AtomicU32,
+    /// If an unobservable refresh unwinds on turn release or booking rollback, keep room and
+    /// latch closed until a full recheck or whole restate succeeds and clears this generation.
+    unobservable_stale: AtomicU64,
 }
 
 impl LoadLimits {
-    /// The pool of the encoders of the plan `epd` ([`LoadLimitRule::pool`]).
-    pub(crate) const ENCODERS: usize = 2;
+    pub(crate) const ENCODERS: usize = LoadLimitRule::ENCODERS;
 
-    /// The load limits of `rules` over pools that hold nobody yet: every
-    /// load limit is crossed until a worker is counted. A load limit of the
-    /// encoders is the one that is not, from the load limits' first pass on
-    /// ([`Self::encoders_absent`]). `of` is the model they are made for,
-    /// and the value that will hold them: the list of the requests an
-    /// arrival may put out keeps both, where the entries state that right.
+    /// Levels start closed until a worker is counted. Encoder limits cannot close them because
+    /// they read no sends. `of` supplies the model and weak self-reference for eviction.
     fn new(
         name: &str,
         bands: (i32, i32),
         rules: &Arc<[LoadLimitRule]>,
         hold: Hold,
-        counts: &Arc<Counts>,
+        (counts, owes, first): (&Arc<Counts>, &Arc<AtomicBool>, &FirstPass),
         of: (&str, &Weak<Self>),
     ) -> Self {
-        // Crossed for every level the entries make: one where none reserves.
         let every = hold.entries.every_level();
-        // The latch's own word of the entries, which no pass takes down.
         let banded = if hold.entries.banded() { BANDED } else { 0 };
-        // Each word starts at zero: the bits of `0.0`.
-        let sums = rules.iter().map(|_| LoadLimitSums {
-            words: Default::default(),
-            turn: AtomicUsize::new(0),
-            workers: AtomicU32::new(0),
-            crossed: AtomicU32::new(every),
-        });
+        let waiting = if hold.follows() { BEFORE_COUNT } else { 0 };
+        let mut pools: [PoolRoom; POOLS] = Default::default();
+        let (mut filtered_pools, mut local_pools, mut queue_pools, mut queue_rules) = (0, 0, 0, 0);
+        for (at, rule) in rules.iter().enumerate() {
+            let pool = 1 << rule.pool;
+            filtered_pools |= pool;
+            if !rule.reads_sends() {
+                continue;
+            }
+            if !rule.reads_report() {
+                local_pools |= pool;
+            }
+            queue_pools |= pool;
+            queue_rules |= NOT_READY | uncounted_bit(at) | (every * over_bit(at, 0));
+            if hold.entries.sizes_tickets() {
+                pools[rule.pool].sizing.get_or_insert_with(Box::default);
+            }
+        }
+        let left = rules.iter().find_map(|rule| rule.left.as_ref());
+        let floor = left.map_or(0, |count| count.floor());
         Self {
-            latch: AtomicU32::new(every | banded),
+            latch: AtomicU64::new(every | banded | waiting),
+            first: first.clone(),
             bands,
             rules: Arc::clone(rules),
-            sums: sums.collect(),
-            since: Default::default(),
-            booked: Default::default(),
-            tried: Default::default(),
+            pools,
+            filtered_pools,
+            local_pools,
+            queue_pools,
+            queue_rules,
+            counted: rules.iter().map(|_| AtomicU32::new(0)).collect(),
+            owes: Arc::clone(owes),
             members: Default::default(),
-            floor: rules
-                .iter()
-                .find_map(|rule| rule.left.as_ref())
-                .map_or(0, |count| count.floor()),
-            left: LeftSums::default(),
+            floor,
             hold,
-            // A hold that follows the count of hosts starts at zero, the
-            // word its document's hold bears: its maker states the part in
-            // force behind the making ([`Admitted::load_limits`]).
             share: AtomicU64::new(hold.share.to_bits()),
             name: name.into(),
             number: MADE.fetch_add(1, Relaxed) + 1,
             counts: Arc::clone(counts),
             hears_no_report: AtomicBool::new(false),
-            outs: put_out::List::of(&hold.entries, of.0, of.1),
+            outs: put_out::List::of(&hold.entries, of.0),
+            listing: Weak::clone(of.1),
+            unobservable_in_flight: AtomicU32::new(0),
+            unbooking: AtomicU32::new(0),
+            unobservable_stale: AtomicU64::new(0),
         }
     }
 
-    /// A load limit's use, and its ceiling beside it. The use is what this host
-    /// added to the load limit ([`Self::added`]), and what its workers held at
-    /// their restates. The host's part is read first. A restate takes a
-    /// member's sends out of the pool's sum behind the part that states
-    /// them ([`Sums::less`]), so a read that finds them gone finds that
-    /// part too: a request reads a send once or twice, and never in
-    /// neither. What the workers held and the ceiling are read as one
-    /// restate left the two ([`LoadLimitSums::whole`]).
-    fn used(&self, rule: &LoadLimitRule, sums: &LoadLimitSums) -> (f64, f64) {
-        let added = self.added(rule) + self.added_left(rule);
-        let (held, ceiling) = sums.whole();
-        (held + added, ceiling)
-    }
-
-    /// What this host added to a load limit's own term since its workers'
-    /// restates, beside [`Self::added`]: the tokens left to prefill of
-    /// the parts booked, read first, and of the sends counted since.
-    /// Nothing on a load limit that names no such term.
-    fn added_left(&self, rule: &LoadLimitRule) -> f64 {
-        if rule.uncached == 0.0 {
-            return 0.0;
+    /// On `true`, pair with [`Self::end_unbook_hold`] after the post-unbook refresh.
+    /// The hold keeps both latch and room closed while unobservable load may be stale.
+    pub(crate) fn begin_unbook_hold(&self) -> bool {
+        if !self.needs_unobservable_recheck() {
+            return false;
         }
-        let left = self.left.booked.load(Acquire) + self.left.since.load(Acquire);
-        left as f64 * rule.uncached
+        self.unbooking.fetch_add(1, SeqCst);
+        self.latched();
+        true
     }
 
-    /// Whether a load limit of these reads the tokens left to prefill
-    /// ([`LoadLimitRule::uncached`]): a request of such load limits is
-    /// sized by its estimate of them, and each send to their first pool by
-    /// what its worker holds. Under any other load limits no part states
-    /// them.
+    /// Only the last concurrent release republishes the latch and checks for a wake.
+    pub(crate) fn end_unbook_hold(&self) {
+        if self.unbooking.fetch_sub(1, SeqCst) == 1 {
+            self.latched();
+            self.owe();
+        }
+    }
+
+    /// On unwind, prevent reopening on stale counts or marks (see [`Self::unobservable_stale`]).
+    pub(crate) fn mark_unobservable_stale(&self) {
+        let mut cur = self.unobservable_stale.load(SeqCst);
+        loop {
+            let next = cur.wrapping_add(1);
+            let next = if next == 0 { 1 } else { next };
+            match self
+                .unobservable_stale
+                .compare_exchange_weak(cur, next, SeqCst, SeqCst)
+            {
+                Ok(_) => break,
+                Err(now) => cur = now,
+            }
+        }
+        self.latched();
+    }
+
+    #[inline(always)]
+    pub(crate) fn unbooking_closed(&self) -> bool {
+        self.unbooking.load(SeqCst) != 0 || self.unobservable_stale.load(SeqCst) != 0
+    }
+
+    #[inline(always)]
+    fn unobservable_stale_gen(&self) -> u64 {
+        self.unobservable_stale.load(SeqCst)
+    }
+
+    /// After a successful full recheck or whole restate, clear only the generation checked.
+    fn clear_unobservable_stale(&self, expected: u64) -> bool {
+        if self
+            .unobservable_stale
+            .compare_exchange(expected, 0, SeqCst, SeqCst)
+            .is_ok()
+        {
+            self.latched();
+            self.owe();
+            return true;
+        }
+        false
+    }
+
+    /// An unwind can require recovery even after the last unobservable member leaves.
+    #[inline]
+    pub(crate) fn needs_unobservable_recheck(&self) -> bool {
+        self.unobservable_in_flight.load(Acquire) != 0 || self.unobservable_stale.load(Acquire) != 0
+    }
+
+    fn unobservable_joined(&self) {
+        self.unobservable_in_flight.fetch_add(1, Release);
+    }
+
+    fn unobservable_left(&self) {
+        self.unobservable_in_flight.fetch_sub(1, Release);
+    }
+
+    /// With `sent.uncached_tokens`, size bookings by the request's estimate and first-pool
+    /// sends by what the worker holds. Other bookings leave [`Part::uncached`] zero.
     pub(crate) const fn sized(&self) -> bool {
         self.floor != 0
     }
 
-    /// The tokens left to prefill of a prompt of `tokens` whose worker
-    /// holds `held` of them, as the load limits' own term counts them: by the
-    /// rule of the count that term reads, under that count's floor
-    /// ([`left`]).
+    /// Use the same floor as the count behind `sent.uncached_tokens`.
     pub(crate) fn left(&self, tokens: u32, held: u32) -> u32 {
         left(tokens, held, self.floor)
     }
 
-    /// What this host added to a load limit since its workers' restates: the
-    /// parts booked and not yet sent, and the sends counted since. The
-    /// booked parts are read first. A dispatch counts its send and then
-    /// ends its booking ([`Sums::end`]), so a read that finds the booking
-    /// gone finds the send: a request reads a part once or twice, and
-    /// never in neither. A send that a restate took out of here stands in
-    /// its worker's part from there, and the load limit keeps the sum of
-    /// such sends apart ([`LoadLimitSums::whole_and_sent`]).
-    fn added(&self, rule: &LoadLimitRule) -> f64 {
-        let (since, booked) = (&self.since[rule.pool], &self.booked[rule.pool]);
-        let ahead = (booked.requests.load(Acquire), booked.tokens.load(Acquire));
-        let requests = ahead.0 + since.requests.load(Acquire);
-        let tokens = ahead.1 + since.tokens.load(Acquire);
-        requests as f64 * rule.terms.sent_requests + tokens as f64 * rule.terms.sent_tokens
-    }
-
-    /// Whether the admission holds the band `priority`.
     pub(crate) const fn holds(&self, priority: i32) -> bool {
         self.bands.0 <= priority && priority <= self.bands.1
     }
 
-    /// Whether a load limit reads the encoders' pool ([`Self::ENCODERS`]).
     pub(crate) fn reads_encoders(&self) -> bool {
-        self.rules.iter().any(|rule| rule.pool == Self::ENCODERS)
+        self.filtered_pools & (1 << Self::ENCODERS) != 0
     }
 
-    /// Whether a load limit of these counts a worker by its report alone
-    /// ([`LoadLimitRule::reads_report`]). A host that hears no load report
-    /// counts no worker on such a load limit, which stands crossed there
-    /// for as long as its spec stands.
-    pub(crate) fn reads_reports(&self) -> bool {
-        self.rules.iter().any(LoadLimitRule::reads_report)
+    /// True when no pool can hold a ticket on host counts alone.
+    pub(crate) fn needs_reports_to_hold(&self) -> bool {
+        self.local_pools == 0
     }
 
-    /// Whether the host of these load limits hears no load report
-    /// ([`Admitted::hear_no_report`]): it asks a controller. A request
-    /// that states no ticket is then held under no load limit that reads a
-    /// report, whichever call brings it (`hold::step`).
+    /// Under a controller, check only locally counted pools if any exist. If none do,
+    /// queue pools stay closed here but the host holds no ticketless request.
+    fn enforced_queue_pools(&self) -> u8 {
+        if self.hears_no_report() && !self.needs_reports_to_hold() {
+            self.local_pools
+        } else {
+            self.queue_pools
+        }
+    }
+
+    /// See [`Admitted::hear_no_report`] for ticketless requests under a controller.
     pub(crate) fn hears_no_report(&self) -> bool {
         self.hears_no_report.load(Relaxed)
     }
 
-    /// Tells these load limits that their host hears no load report
-    /// ([`Self::hears_no_report`]): said once and for good, by the
-    /// admissions that made them ([`Admitted::hear_no_report`]).
+    /// [`Admitted::hear_no_report`] sets this permanently.
     fn hear_no_report(&self) {
         self.hears_no_report.store(true, Relaxed);
     }
 
-    /// Whether `rule` counts nothing in this host: it reads a report, and
-    /// the host hears none. Such a load limit is told nowhere. No turn of
-    /// it is said ([`Self::edges`]), and no series shows it
-    /// ([`Admitted::uses_told`]).
+    /// Skip edges and usage series for these rules (see [`Admitted::hear_no_report`]).
     fn counts_nothing(&self, rule: &LoadLimitRule) -> bool {
         rule.reads_report() && self.hears_no_report()
     }
 
-    /// Counts `judged` for a request of the band `priority`: the answer
-    /// its admission's step gave it.
     pub(crate) fn count(&self, priority: i32, judged: Judged) {
         self.counts.count(priority, judged);
     }
 
-    /// Counts the end of a ticket whose request stated `priority`, behind a
-    /// wait of `waited`: one end a ticket, where its waiting ended for good.
+    /// Record once when the ticket stops waiting for good.
     pub(crate) fn ended(&self, priority: i32, end: TicketEnd, waited: Duration) {
         self.counts.ended(priority, end, waited);
     }
 
-    /// The admission's name in its document.
     pub(crate) fn name(&self) -> &str {
         &self.name
     }
 
-    /// Whether the encoders' pool holds no list with a worker: none of
-    /// its lists was asked yet, none stands, or the one that stands holds
-    /// no worker. A load limit of the encoders closes nothing then. No pass
-    /// closes the latch by it ([`Self::latched`]), no judge reads it
-    /// ([`Self::book`], [`Self::fits`]), and no ticket takes its turn by
-    /// it ([`Self::unstaffed`], [`Self::unlisted`]). A host lends the
-    /// encoders' list with a request that states an item. So until one
-    /// comes, and between two lists, a request of the held bands is
-    /// judged by its pair's load limits alone.
-    ///
-    /// The state is the pool's count of members alone
-    /// ([`Self::members`]): zero, a list's count under the bit that says
-    /// no list stands, or the one of a list with no worker. Nobody takes
-    /// that bit of this pool at a read.
+    /// Metrics and edge logs treat unasked, dropped and empty encoder lists alike.
+    /// No queue consumes the encoder pool's [`UNLISTED`] bit.
     fn encoders_absent(&self) -> bool {
         let members = self.members[Self::ENCODERS].load(Relaxed);
         members < 2 || members & UNLISTED != 0
     }
 
-    /// Sets the latch by the load limits as they stand: a load limit is
-    /// crossed while it counts no worker, from the moment its use reaches
-    /// its ceiling, and until its use is at or under its reopen mark. A
-    /// load limit of the encoders is not crossed by the first of those
-    /// while its pool holds no list with a worker
-    /// ([`Self::encoders_absent`]). Its flag clears there, so it opens at
-    /// its next list while its use is under its limit. Every restate ends
-    /// here. A request may mark a load limit while this pass runs
-    /// ([`Self::book`]), and the pass writes neither word over a mark that
-    /// set its flag. It stores a load limit's flag only where its own word
-    /// differs from the flag it read: where the two agree it stores
-    /// nothing, so a mark laid behind that read stands. Behind its open it
-    /// reads the flags once more, and closes the latch where one is set.
-    ///
-    /// Under entries that reserve a share, each level is crossed and clears
-    /// by its own ceiling ([`BandEntries::ceiling_of`]): one bit a level in
-    /// a load limit's flag and in the latch ([`crossed_for`]). A load limit
-    /// that is crossed for a band is crossed for every band under it, whose
-    /// ceiling is the lower. An admission that reserves nothing has one
-    /// level, and the pass is the one of a single flag.
+    /// Read the latch before the counts. A concurrent close invalidates that read
+    /// before an arrival can see an obsolete open level.
     fn latched(&self) {
-        let entries = &self.hold.entries;
-        let every = entries.every_level();
-        let mut crossed = 0;
-        for (rule, sums) in self.rules.iter().zip(&self.sums) {
-            // The flag is read ahead of the load limit: where the pass's
-            // word is the flag it read, it stores nothing, and a mark laid
-            // behind this read stands.
-            let was = sums.crossed.load(Relaxed);
-            let (used, ceiling) = self.used(rule, sums);
-            let mut is = 0;
-            if sums.workers.load(Relaxed) == 0 {
-                // A load limit that counts no worker is crossed. A load
-                // limit of the encoders whose pool holds no list with a
-                // worker is not: it closes nothing, and its flag clears
-                // with its list.
-                if !(rule.pool == Self::ENCODERS && self.encoders_absent()) {
-                    is = every;
-                }
+        let mut before = self.latch.load(SeqCst);
+        while let Err(now) = self.publish_levels(before, self.closed()) {
+            before = now;
+        }
+    }
+
+    fn share_among(&self, among: u64) {
+        self.share.store(among, Relaxed);
+        if among != Hold::FOLLOWS.to_bits() {
+            self.latch.fetch_and(!BEFORE_COUNT, SeqCst);
+        }
+    }
+
+    fn publish_levels(&self, before: u64, closed: u64) -> Result<u64, u64> {
+        let next = (before & !self.hold.entries.every_level()) | closed;
+        self.latch
+            .compare_exchange(before, next.wrapping_add(REVISION), SeqCst, SeqCst)
+    }
+
+    fn closed(&self) -> u64 {
+        let mut closed = 0;
+        for (pool, room) in self.pools.iter().enumerate() {
+            if self.enforced_queue_pools() & (1 << pool) != 0 {
+                closed |= self.closed_by_pool(room, true);
+            }
+        }
+        closed
+    }
+
+    /// Returns the mask of pools lacking room and whether a hold or stale refresh was seen.
+    /// Read `turns_out`, `unbooking_closed`, then `free` in `SeqCst` order. Pairing fewer turns
+    /// with stale free space must also report the hold so [`Self::put_out_checked`] can
+    /// defer eviction until refresh finishes.
+    pub(super) fn lacking_checked(&self, level: usize) -> (u8, bool) {
+        let mut lacking = 0;
+        let mut saw_unbooking = false;
+        for (pool, room) in self.pools.iter().enumerate() {
+            if self.enforced_queue_pools() & (1 << pool) == 0 {
+                continue;
+            }
+            let (closed, unbooking) = self.closed_by_pool_checked(room);
+            saw_unbooking |= unbooking;
+            if closed & crossed_for(level) != 0 {
+                lacking |= 1 << pool;
+            }
+        }
+        (lacking, saw_unbooking)
+    }
+
+    fn closed_by(&self, room: &PoolRoom) -> u64 {
+        self.closed_by_pool(room, true)
+    }
+
+    fn closed_by_pool(&self, room: &PoolRoom, honor_unbook_hold: bool) -> u64 {
+        let out = i64::from(room.turns_out.load(SeqCst));
+        if honor_unbook_hold && self.unbooking_closed() {
+            return self.hold.entries.every_level();
+        }
+        let free = room.free.iter().take(self.hold.entries.levels());
+        let closed = |(level, free): (usize, &AtomicI32)| {
+            if i64::from(free.load(SeqCst)) <= out {
+                crossed_for(level)
             } else {
-                // From the highest level down: a level that is crossed
-                // closes every level under it.
-                let mut over = false;
-                for level in 0..entries.levels() {
-                    let ceiling = entries.ceiling_of(level, ceiling);
-                    over |= if was & crossed_for(level) == 0 {
-                        used >= ceiling
-                    } else {
-                        used > rule.reopen * ceiling
-                    };
-                    is |= if over { crossed_for(level) } else { 0 };
-                }
+                0
             }
-            // Beside this pass a request alone writes the flag, and it only
-            // sets bits: the exchange fails only where a mark set one
-            // behind the pass's read, and the pass then adds its own word
-            // to the flag. It is the guard against a later writer that
-            // clears a bit: the load limit counts as crossed for this pass
-            // at every level the flag held or the mark left.
-            if is != was
-                && sums
-                    .crossed
-                    .compare_exchange(was, is, Relaxed, Relaxed)
-                    .is_err()
-            {
-                is |= was | sums.crossed.fetch_or(is, Relaxed);
+        };
+        free.enumerate().map(closed).fold(0, |all, bit| all | bit)
+    }
+
+    fn closed_by_pool_checked(&self, room: &PoolRoom) -> (u64, bool) {
+        let out = i64::from(room.turns_out.load(SeqCst));
+        let unbooking = self.unbooking_closed();
+        let free = room.free.iter().take(self.hold.entries.levels());
+        let closed = |(level, free): (usize, &AtomicI32)| {
+            if i64::from(free.load(SeqCst)) <= out {
+                crossed_for(level)
+            } else {
+                0
             }
-            crossed |= is;
+        };
+        (
+            free.enumerate().map(closed).fold(0, |all, bit| all | bit),
+            unbooking,
+        )
+    }
+
+    /// Call after taking room or starting a turn. A turn's close can follow a pass that
+    /// reopened the level. Arrivals seeing that close get a count check under the ticket
+    /// lock until the next pass reopens it.
+    fn close(&self, pool: usize) {
+        if self.closed_by(&self.pools[pool]) != 0 {
+            self.latched();
         }
-        if crossed != 0 {
-            self.latch.fetch_or(crossed, Relaxed);
+    }
+
+    fn owe(&self) {
+        if self.latch.load(SeqCst) & WAITS != 0 {
+            self.owes.store(true, SeqCst);
         }
-        let open = every & !crossed;
-        if open != 0 {
-            // Every flag stood clear of these levels above. A bit that is
-            // set behind the open is a request's mark, and its close may
-            // stand under the open: the latch closes again. The open
-            // acquires what that close released, so it reads the mark it
-            // wrote over.
-            self.latch.fetch_and(!open, Acquire);
-            let marked = self.sums.iter().map(|sums| sums.crossed.load(Relaxed));
-            let marked = marked.fold(0, |all, flag| all | flag) & open;
-            if marked != 0 {
-                self.latch.fetch_or(marked, Relaxed);
+    }
+
+    fn limits(&self) -> impl Iterator<Item = (&LoadLimitRule, &AtomicU32)> {
+        self.rules.iter().zip(&self.counted)
+    }
+
+    fn readings<'a>(
+        &'a self,
+        load: &'a WorkerLoad,
+    ) -> impl Iterator<Item = (&'a LoadLimitRule, &'a Stated)> {
+        self.rules.iter().zip(&*load.stated)
+    }
+
+    fn size_on(&self, pool: usize, key: Key, load: Option<&Arc<WorkerLoad>>) {
+        let Some(sizing) = self.pools.get(pool).and_then(|room| room.sizing.as_deref()) else {
+            return;
+        };
+        let mut members = sizing.lock();
+        match load {
+            Some(load) => {
+                members.insert(key, Arc::downgrade(load));
+            }
+            None => {
+                members.remove(&key);
             }
         }
     }
 
-    /// Each load limit's rule beside its sums, in the document's order.
-    fn limits(&self) -> impl Iterator<Item = (&LoadLimitRule, &LoadLimitSums)> {
-        self.rules.iter().zip(&self.sums)
+    fn sized_pool(&self, pool: usize) -> bool {
+        self.pools
+            .get(pool)
+            .is_some_and(|room| room.sizing.is_some())
     }
 
-    /// What a member holds of each load limit ahead of its first restate:
-    /// nothing, one place a load limit.
+    fn resized(&self, pool: usize) -> bool {
+        if self.sized_pool(pool) && self.latch.load(SeqCst) & WAITS != 0 {
+            self.owes.store(true, SeqCst);
+            return true;
+        }
+        false
+    }
+
+    fn unstated(&self) -> Box<[Stated]> {
+        let unstated = |rule: &LoadLimitRule| Stated {
+            load: AtomicU64::new(0.0_f64.to_bits()),
+            sends: AtomicU64::new(0.0_f64.to_bits()),
+            cap: AtomicU64::new(f64::INFINITY.to_bits()),
+            before_end: (self.outs.is_some() && rule.reads_sends()).then(Box::default),
+        };
+        self.rules.iter().map(unstated).collect()
+    }
+
     fn no_parts(&self) -> Vec<Option<(f64, f64, f64)>> {
         vec![None; self.rules.len()]
     }
 
-    /// Counts the `part` of one send to a worker of `pool` since the
-    /// worker's last restate.
-    #[inline]
-    fn add_since(&self, pool: usize, part: Part) {
-        self.since[pool].add(part);
-    }
-
-    /// Counts the tokens `left` to prefill of one send beside its part
-    /// ([`Self::add_since`]), under load limits that read them
-    /// ([`Self::sized`]).
-    #[inline]
-    fn add_left_since(&self, left: i64) {
-        self.left.since.fetch_add(left, Release);
-    }
-
-    /// Takes a member's sends since its last restate out of the sum of
-    /// `pool`: `taken`, as the member's own sums held them
-    /// ([`Sums::take`]).
-    fn less_since(&self, pool: usize, taken: (i64, i64)) {
-        self.since[pool].less(taken);
-    }
-
-    /// Takes the tokens `left` to prefill of those sends out of the load
-    /// limits' sum of them ([`Self::add_left_since`]).
-    fn less_left_since(&self, left: i64) {
-        self.left.since.fetch_sub(left, Release);
-    }
-
-    /// Whether no pool of these load limits ever held a list: each count
-    /// is its zero, under the word that no list stands or not.
     fn never_listed(&self) -> bool {
         let mut counts = self.members.iter();
         counts.all(|count| count.load(Relaxed) & !UNLISTED == 0)
     }
 
-    /// States the workers of `pool` at a whole pass: `stand` of them, where
-    /// a list of the pool stands. A pool none of whose lists stands keeps
-    /// its count: one never asked its zero, and one between two lists of
-    /// its host the last list's, under the word that has the next list
-    /// asked ([`Self::unlisted`]). Load limits no request asked (`unasked`)
-    /// say that word too: a ticket of theirs has a list asked. A pool never
-    /// asked beside one that was says none: no request of its model asks
-    /// it.
+    /// Preserve [`Self::members`] between lists. Set [`UNLISTED`] even on zero if no pool
+    /// was asked, so a ticket requests a list. A never-asked pool beside one that was
+    /// asked needs no list for this model.
     fn staff(&self, pool: usize, stand: Option<usize>, unasked: bool) {
         let members = &self.members[pool];
         let Some(stand) = stand else {
@@ -1341,86 +1048,525 @@ impl LoadLimits {
     }
 }
 
-/// A member's sends since its last restate, beside the pool's sum that
-/// holds them too. The member holds these sums, and so does every table
-/// of senders that names it ([`Senders`]). A send writes them for as long
-/// as it holds such a table, and a member that leaves waits for no send.
-/// When the last holder lets go, the sums take what they still hold out
-/// of the pool's: no send stays in a pool's sum behind its member.
+/// A member, its sender tables and its bookings can all keep writing the same state.
+/// Departure waits for none of them.
 #[derive(Debug)]
-struct Since {
+pub(super) struct Since {
     load_limits: Arc<LoadLimits>,
     pool: usize,
-    sums: Sums,
-    /// The tokens left to prefill of those sends, under load limits that read
-    /// them ([`LoadLimits::sized`]): the member's part of [`LeftSums::since`].
-    left: AtomicI64,
+    worker: (WorkerId, u16, u16),
+    /// Updated before publishing the senders table. Zero retires this member permanently.
+    memberships: AtomicUsize,
+    load: Arc<WorkerLoad>,
+    /// Before admission, synchronously recheck first-pool `sent.in_flight` members with
+    /// no runtime observer.
+    unobservable: bool,
+    /// Last unobservable count under `Admitted::kept`. Sized rechecks can skip a wake
+    /// pass if load did not fall.
+    last_unobservable_in_flight: AtomicI64,
 }
 
-impl Since {
-    /// Takes the sends added so far out of the pool's sum.
-    fn settle(&self) {
-        self.load_limits.less_since(self.pool, self.sums.take());
-        self.settle_left();
-    }
+/// One membership's counters. A waiting ticket and a listing may observe
+/// them without keeping the worker or its admission alive.
+#[derive(Debug)]
+struct WorkerLoad {
+    /// Unsent picks plus sends since the last restate.
+    on: Tally,
+    /// Restating removes sends from both tallies. Unsent picks stay because reports
+    /// cannot include them.
+    sent: Tally,
+    /// Restates publish all marks and exclusions together. Picks and sends can set marks,
+    /// releases may clear them. Only published transitions move the signed free counts.
+    over: AtomicU64,
+    stated: Box<[Stated]>,
+    /// Below all thresholds, additions cannot reach the lowest mark (see [`LoadLimitRule::nears`]).
+    /// Thresholds start above all counts because the member is uncounted until first restate.
+    near: Tally,
+    /// Odd while the worker's restate holds its sends in neither [`Self::on`]
+    /// nor what it states: a look for a request to put out says no there.
+    restating: AtomicU32,
+    /// First-pool `sent.in_flight` only. A booking can outlive the worker without retaining it.
+    live_worker: Option<Weak<dyn Worker>>,
+    /// Picks add one until the primary guard takes over, the request sends or it ends.
+    unsent_in_flight: AtomicI64,
+    tx_active: AtomicU32,
+    tx_epoch: AtomicU64,
+    /// Set by a recheck that met a restate under way and left the worker
+    /// to it ([`Since::rejudged`]): the restate rechecks it at its end.
+    rejudge: AtomicBool,
+}
 
-    /// Takes the tokens left to prefill of the sends added so far out of
-    /// the load limits' sum of them, behind the sends themselves.
-    fn settle_left(&self) {
-        if self.load_limits.sized() {
-            let taken = self.left.swap(0, Acquire);
-            self.load_limits.less_left_since(taken);
+type DeferredObserverEvent = (Weak<Since>, Option<InFlightWake>, bool);
+
+thread_local! {
+    static OBSERVER_DEFER_DEPTH: Cell<u32> = const { Cell::new(0) };
+    /// Skip the queue borrow when no observer fired in the scope.
+    static OBSERVER_HAS_DEFERRED: Cell<bool> = const { Cell::new(false) };
+    static DEFERRED_IN_FLIGHT_OBSERVERS: RefCell<Vec<DeferredObserverEvent>> = const { RefCell::new(Vec::new()) };
+    static IN_FLIGHT_DECREMENT_SUPPRESSED: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+/// `GuardHold::release_with` suppresses its decrement callback so `GuardHold::drop`
+/// can handle eviction and restate once.
+pub(crate) struct DecrementObserverGuard(usize);
+
+impl Drop for DecrementObserverGuard {
+    fn drop(&mut self) {
+        let id = self.0;
+        IN_FLIGHT_DECREMENT_SUPPRESSED.with(|stack| {
+            let mut stack = stack.borrow_mut();
+            if let Some(pos) = stack.iter().rposition(|&entry| entry == id) {
+                stack.remove(pos);
+            }
+        });
+    }
+}
+
+/// Suppresses `WorkerRuntime` load-decrement observer wakeups for `wake_id` on
+/// the current thread until the returned guard drops.
+pub(crate) fn suppress_in_flight_decrement(wake_id: usize) -> DecrementObserverGuard {
+    IN_FLIGHT_DECREMENT_SUPPRESSED.with(|stack| stack.borrow_mut().push(wake_id));
+    DecrementObserverGuard(wake_id)
+}
+
+fn in_flight_decrement_suppressed(wake_id: usize) -> bool {
+    IN_FLIGHT_DECREMENT_SUPPRESSED.with(|stack| stack.borrow().contains(&wake_id))
+}
+
+pub(super) struct ObserverDeferGuard;
+
+impl Drop for ObserverDeferGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        let should_drain = OBSERVER_DEFER_DEPTH.with(|depth| {
+            let next = depth.get().saturating_sub(1);
+            depth.set(next);
+            next == 0 && OBSERVER_HAS_DEFERRED.with(|has| has.replace(false))
+        });
+        if should_drain {
+            drain_deferred_in_flight_observers();
         }
     }
 }
 
-impl Drop for Since {
-    fn drop(&mut self) {
-        self.settle();
+/// Defer this thread's load observers until the outermost guard drops. Open before locks
+/// and [`InFlightTx`] and drop after both. Draining mid-transfer can spin in `in_flight`.
+#[inline(always)]
+pub(super) fn defer_in_flight_observers() -> ObserverDeferGuard {
+    OBSERVER_DEFER_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
+    ObserverDeferGuard
+}
+
+#[inline(always)]
+fn observer_deferred() -> bool {
+    OBSERVER_DEFER_DEPTH.with(|depth| depth.get() != 0)
+}
+
+#[cold]
+#[inline(never)]
+fn defer_in_flight_observer(since: Weak<Since>, wake: Option<InFlightWake>, incremented: bool) {
+    OBSERVER_HAS_DEFERRED.with(|has| has.set(true));
+    DEFERRED_IN_FLIGHT_OBSERVERS.with(|queue| queue.borrow_mut().push((since, wake, incremented)));
+}
+
+#[cold]
+#[inline(never)]
+fn drain_deferred_in_flight_observers() {
+    loop {
+        OBSERVER_HAS_DEFERRED.with(|has| has.set(false));
+        let pending = DEFERRED_IN_FLIGHT_OBSERVERS.with(|queue| {
+            let mut queue = queue.borrow_mut();
+            if queue.is_empty() {
+                Vec::new()
+            } else {
+                std::mem::take(&mut *queue)
+            }
+        });
+        if pending.is_empty() {
+            return;
+        }
+        for (since, wake, incremented) in pending {
+            run_observer_event(&since, wake.as_ref(), incremented);
+        }
     }
 }
 
-/// One pool a worker stands in: the load limits that count it, its sends since
-/// its last restate, and what each load limit holds of it.
+fn run_observer_event(since: &Weak<Since>, wake: Option<&InFlightWake>, incremented: bool) {
+    let Some(since) = since.upgrade() else {
+        return;
+    };
+    if incremented {
+        if since.judged() {
+            let Some(w) = wake else {
+                return;
+            };
+            (w.wake)();
+        }
+        return;
+    }
+    if wake.is_some_and(|w| in_flight_decrement_suppressed(w.id)) {
+        return;
+    }
+    let _ = since.rejudged();
+    if let Some(w) = wake {
+        (w.wake)();
+    }
+}
+
+/// Drop ends the transfer even on unwind.
+pub(super) struct InFlightTx<'a>(&'a WorkerLoad);
+
+impl Drop for InFlightTx<'_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        self.0.tx_epoch.fetch_add(1, SeqCst);
+        self.0.tx_active.fetch_sub(1, SeqCst);
+    }
+}
+
+impl WorkerLoad {
+    /// Wrap each unsent change, alone or with one move of `worker.load()`. When moving live
+    /// load, surround the transfer with [`defer_in_flight_observers`].
+    #[inline(always)]
+    pub(super) fn begin_in_flight_tx(&self) -> InFlightTx<'_> {
+        self.tx_active.fetch_add(1, SeqCst);
+        // A reader seeing the relaxed load change must also see the open transfer.
+        fence(Release);
+        InFlightTx(self)
+    }
+
+    #[inline(always)]
+    pub(super) fn add_unsent(&self, by: i64) {
+        let _tx = self.begin_in_flight_tx();
+        self.unsent_in_flight.fetch_add(by, SeqCst);
+    }
+
+    /// With a live worker, read guards and unsent bookings as of the guard read. Retry overlapping
+    /// transfers to avoid missing or double-counting requests or combining incompatible counts.
+    #[inline(always)]
+    pub(super) fn in_flight(&self) -> i64 {
+        let Some(worker) = self.live_worker.as_ref().and_then(Weak::upgrade) else {
+            return self.unsent_in_flight.load(SeqCst);
+        };
+        let mut spins = 0_u32;
+        loop {
+            let epoch = self.tx_epoch.load(SeqCst);
+            if self.tx_active.load(SeqCst) == 0 {
+                let guards = i64::try_from(worker.load()).unwrap_or(i64::MAX);
+                #[cfg(test)]
+                run_the_in_flight_step();
+                let unsent = self.unsent_in_flight.load(SeqCst);
+                // Check active transfers before the epoch. Reversing them would miss a
+                // transfer that finished between checks.
+                fence(Acquire);
+                if self.tx_active.load(SeqCst) == 0 && self.tx_epoch.load(SeqCst) == epoch {
+                    return guards + unsent;
+                }
+            }
+            // Yield periodically in case the writer was descheduled.
+            spins = spins.wrapping_add(1);
+            if spins.is_multiple_of(64) {
+                thread::yield_now();
+            } else {
+                hint::spin_loop();
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn in_flight_past_near(&self) -> bool {
+        self.live_worker.is_some() && self.in_flight() >= self.near.requests.load(SeqCst)
+    }
+}
+
+#[cfg(test)]
+type AheadReleaseStep = Box<dyn FnOnce(&dyn Fn() -> bool)>;
+#[cfg(test)]
+type UnobservableRecheckStep = Box<dyn FnOnce(bool)>;
+
+#[cfg(test)]
+thread_local! {
+    static IN_FLIGHT_STEP: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    static AHEAD_JOIN_STEP: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    static AHEAD_RELEASE_STEP: RefCell<Option<AheadReleaseStep>> = const { RefCell::new(None) };
+    static UNOBSERVABLE_RECHECK_STEP: RefCell<Option<UnobservableRecheckStep>> = const { RefCell::new(None) };
+}
+
+/// Once on this thread, between the next live guard read and the unsent read.
+#[cfg(test)]
+pub(crate) fn at_the_in_flight_read(step: impl FnOnce() + 'static) {
+    IN_FLIGHT_STEP.with(|slot| *slot.borrow_mut() = Some(Box::new(step)));
+}
+
+#[cfg(test)]
+fn run_the_in_flight_step() {
+    if let Some(step) = IN_FLIGHT_STEP.with(|slot| slot.borrow_mut().take()) {
+        step();
+    }
+}
+
+/// Once after a later `ahead()` guard joins but before it raises `worker.load()`.
+#[cfg(test)]
+pub(crate) fn at_the_ahead_join(step: impl FnOnce() + 'static) {
+    AHEAD_JOIN_STEP.with(|slot| *slot.borrow_mut() = Some(Box::new(step)));
+}
+
+#[cfg(test)]
+pub(super) fn run_the_ahead_join_step() {
+    if let Some(step) = AHEAD_JOIN_STEP.with(|slot| slot.borrow_mut().take()) {
+        step();
+    }
+}
+
+/// Once between the last guard's decrement and restoration of the unsent unit. The
+/// probe detects an end or takeover racing the release.
+#[cfg(test)]
+pub(crate) fn at_the_ahead_release(step: impl FnOnce(&dyn Fn() -> bool) + 'static) {
+    AHEAD_RELEASE_STEP.with(|slot| *slot.borrow_mut() = Some(Box::new(step)));
+}
+
+#[cfg(test)]
+fn run_the_ahead_release_step(ended: &dyn Fn() -> bool) {
+    if let Some(step) = AHEAD_RELEASE_STEP.with(|slot| slot.borrow_mut().take()) {
+        step(ended);
+    }
+}
+
+/// Once before the recheck locks `kept`, passing whether the lock is already held.
+#[cfg(test)]
+pub(crate) fn at_the_unobservable_recheck(step: impl FnOnce(bool) + 'static) {
+    UNOBSERVABLE_RECHECK_STEP.with(|slot| *slot.borrow_mut() = Some(Box::new(step)));
+}
+
+#[cfg(test)]
+fn run_the_unobservable_recheck_step(contended: bool) {
+    if let Some(step) = UNOBSERVABLE_RECHECK_STEP.with(|slot| slot.borrow_mut().take()) {
+        step(contended);
+    }
+}
+
+/// Once at the next `holds` recheck in `LoadLimits::put_out_checked`.
+#[cfg(test)]
+pub(crate) fn at_the_put_out_look(step: impl FnOnce() + 'static) {
+    tests::look::at_the_look(step);
+}
+
+const AHEAD_ACTIVE: u8 = 0;
+const AHEAD_GUARD_RELEASING: u8 = 1;
+const AHEAD_GUARD_RELEASED: u8 = 2;
+const AHEAD_BOOKING_SENT: u8 = 3;
+const AHEAD_BOOKING_CANCELLED: u8 = 4;
+const AHEAD_BOOKING_ENDING_DURING_RELEASE: u8 = 5;
+
+/// What became of a single booking's unsent `sent.in_flight` unit.
+#[derive(Debug)]
+pub(super) enum UnsentInFlight {
+    /// A synchronous `Placed::guard` moved the unit into `worker.load()`.
+    Taken,
+    /// The booking's `Placed::ahead` guards carry the unit ahead of the send.
+    Ahead(AheadState),
+}
+
+/// The first [`Placed::ahead`](crate::tracking::Placed::ahead) guard moves one single
+/// booking's unsent unit into `worker.load()`. Later guards share it on the same member.
+/// Only the last guard can return the unit, and only while the booking remains unsent
+/// and active (see [`Self::release_guard`]).
+#[derive(Clone, Debug)]
+pub(crate) struct AheadState(Arc<AheadInner>);
+
+#[derive(Debug)]
+struct AheadInner {
+    member: Arc<Since>,
+    state: AtomicU8,
+    outstanding: AtomicU32,
+}
+
+impl AheadState {
+    pub(super) fn new(member: Arc<Since>) -> Self {
+        Self(Arc::new(AheadInner {
+            member,
+            state: AtomicU8::new(AHEAD_ACTIVE),
+            outstanding: AtomicU32::new(1),
+        }))
+    }
+
+    /// Join only while a guard still carries the booking's unit.
+    pub(super) fn join(&self) -> bool {
+        self.0
+            .outstanding
+            .try_update(SeqCst, SeqCst, |guards| (guards > 0).then_some(guards + 1))
+            .is_ok()
+    }
+
+    /// Pass `false` for send or guard takeover, `true` for unsent cancellation. Remove the
+    /// unsent unit only if this returns `true` because the last guard already restored it.
+    pub(super) fn finish_booking(&self, cancelled: bool) -> bool {
+        let target = if cancelled {
+            AHEAD_BOOKING_CANCELLED
+        } else {
+            AHEAD_BOOKING_SENT
+        };
+        loop {
+            let (from, to, takes_unit) = match self.0.state.load(SeqCst) {
+                AHEAD_ACTIVE => (AHEAD_ACTIVE, target, false),
+                AHEAD_GUARD_RELEASED => (AHEAD_GUARD_RELEASED, target, true),
+                AHEAD_GUARD_RELEASING => (
+                    AHEAD_GUARD_RELEASING,
+                    AHEAD_BOOKING_ENDING_DURING_RELEASE,
+                    false,
+                ),
+                _ => return false,
+            };
+            if self
+                .0
+                .state
+                .compare_exchange(from, to, SeqCst, SeqCst)
+                .is_ok()
+            {
+                return takes_unit;
+            }
+        }
+    }
+
+    /// Decrement before any completion sink. Restore the unit when due in the same transfer
+    /// so readers cannot miss it (see [`AheadState`]).
+    pub(crate) fn release_guard(&self, decrement: &mut dyn FnMut()) {
+        let load = &self.0.member.load;
+        let ended = {
+            let _defer = defer_in_flight_observers();
+            let _tx = load.begin_in_flight_tx();
+            let last = self.0.outstanding.fetch_sub(1, SeqCst) == 1;
+            if last
+                && self
+                    .0
+                    .state
+                    .compare_exchange(AHEAD_ACTIVE, AHEAD_GUARD_RELEASING, SeqCst, SeqCst)
+                    .is_ok()
+            {
+                decrement();
+                #[cfg(test)]
+                run_the_ahead_release_step(&|| {
+                    self.0.state.load(SeqCst) == AHEAD_BOOKING_ENDING_DURING_RELEASE
+                });
+                load.unsent_in_flight.fetch_add(1, SeqCst);
+                let ended = self.0.state.swap(AHEAD_GUARD_RELEASED, SeqCst)
+                    == AHEAD_BOOKING_ENDING_DURING_RELEASE;
+                if ended {
+                    // The booking ended inside the release: its unit leaves.
+                    load.unsent_in_flight.fetch_sub(1, SeqCst);
+                }
+                ended
+            } else {
+                decrement();
+                false
+            }
+        };
+        if ended {
+            self.0.member.rejudged();
+        }
+    }
+}
+
+/// Runtime decrements can wake tickets even for guards created before `sent.in_flight`
+/// was enabled, including `Placement::alone` and classic routes.
+#[derive(Clone)]
+struct InFlightWake {
+    id: usize,
+    wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl fmt::Debug for InFlightWake {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InFlightWake")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Observe live load while this worker is staffed for `sent.in_flight`. Increments can
+/// close the latch and decrements can wake waiters, subject to deferral and suppression.
+#[derive(Debug)]
+struct InFlightMemberObserver {
+    since: Weak<Since>,
+    wake: Option<InFlightWake>,
+}
+
+impl WorkerLoadObserver for InFlightMemberObserver {
+    fn on_load_incremented(&self) {
+        if observer_deferred() {
+            defer_in_flight_observer(self.since.clone(), self.wake.clone(), true);
+            return;
+        }
+        run_observer_event(&self.since, self.wake.as_ref(), true);
+    }
+
+    fn on_load_decremented(&self) {
+        if self
+            .wake
+            .as_ref()
+            .is_some_and(|w| in_flight_decrement_suppressed(w.id))
+        {
+            return;
+        }
+        if observer_deferred() {
+            defer_in_flight_observer(self.since.clone(), self.wake.clone(), false);
+            return;
+        }
+        run_observer_event(&self.since, self.wake.as_ref(), false);
+    }
+}
+
 #[derive(Debug)]
 struct Member {
     load_limits: Arc<LoadLimits>,
     pool: usize,
     since: Arc<Since>,
     parts: Vec<Option<(f64, f64, f64)>>,
+    /// Sized pools compare against the last restate to detect newly available room.
+    last_in_flight: i64,
+    /// A bit a load limit that warned of this worker's missing window, once.
+    warned: u8,
+    /// True while this member contributes to `load_limits.unobservable_in_flight`.
+    unobservable: bool,
+    /// Unregister on drop. Only first-pool `sent.in_flight` members with a runtime register.
+    _observer: Option<LoadObserverGuard>,
 }
 
-/// A worker object as a count of sends names its first row: its id and its
-/// first rank. Two objects of one address, a rank each, are two.
-type Key = (WorkerId, u16);
+impl Drop for Member {
+    fn drop(&mut self) {
+        if self.unobservable {
+            self.load_limits.unobservable_left();
+        }
+    }
+}
 
-/// A worker object by where it stands in memory: what tells the object a
-/// list names from another that registered under its address.
+/// Key by worker ID and first rank to distinguish rank objects at one address.
+type Key = (WorkerId, u16);
+type Sizing = Mutex<FxHashMap<Key, Weak<WorkerLoad>>>;
+
+/// Distinguish registrations that reuse an address.
 fn object(worker: &Arc<dyn Worker>) -> *const () {
     Arc::as_ptr(worker).cast()
 }
 
-/// One worker object some load limit counts, as the restates keep it.
 #[derive(Debug)]
 struct Held {
     worker: Arc<dyn Worker>,
     role: Role,
     /// How many ranks the object stands for, from its first.
     ranks: u16,
-    /// Its newest report as a list's record states it, with the sample's
-    /// instant on the engine's clock.
+    /// The summed row and its oldest rank's sample on the engine's clock.
     report: Option<(LoadRow, u64)>,
-    /// The instant of that report's sample, which tells a new report.
-    sampled_at: Option<Instant>,
-    /// That report's named values, one row of them, where a load limit of the
-    /// document names a signal: empty until a report is read.
+    publication: u64,
+    /// The report and rank samples at full precision for detecting repeats.
+    samples: Vec<ReportSample>,
+    /// One row if a limit names a signal, empty until a report is read.
     cells: SignalCells,
+    valid_through: u64,
     of: Vec<Member>,
 }
 
 impl Held {
-    /// The entry of `worker` as a list names it first: in no pool yet, with
-    /// no report read.
     fn of(worker: &Arc<dyn Worker>) -> Self {
         let spec = &worker.metadata().spec;
         Self {
@@ -1428,31 +1574,51 @@ impl Held {
             role: stated_role(spec),
             ranks: u16::try_from(stated_ranks(spec)).unwrap_or(u16::MAX),
             report: None,
-            sampled_at: None,
+            publication: 0,
+            samples: Vec::new(),
             cells: SignalCells::default(),
+            valid_through: u64::MAX,
             of: Vec::new(),
         }
     }
 
-    /// Takes the worker's report of `loads` where its sample is new, and
-    /// its named values under `columns`: the document's, where a load limit
-    /// names a signal, and none where no load limit does. The values are made
-    /// by the crate's one conversion of a report, so a load limit reads what a
-    /// decision reads of the same report.
+    fn forget_report(&mut self) {
+        self.report = None;
+        self.samples.clear();
+        self.cells = SignalCells::default();
+        self.valid_through = 0;
+    }
+
+    /// Only an explicit withdrawal clears the report. A gap leaves it to age.
     fn read(
         &mut self,
-        loads: &LoadSnapshot,
+        given: Option<&LoadSnapshot>,
+        published: Option<&LoadSnapshot>,
         clock: &DecisionClock,
         columns: &[SignalColumn],
     ) -> bool {
-        let Some((report, sampled_at)) = loads.report_or_kept(self.worker.url()) else {
+        let snapshots = [given, published].into_iter().flatten();
+        let updates = snapshots.filter_map(|loads| loads.update_for(&self.worker));
+        let newest = updates.max_by_key(|update| update.publication());
+        let Some(update) = newest.filter(|u| u.publication() > self.publication) else {
             return false;
         };
-        if self.sampled_at == Some(sampled_at) {
+        self.publication = update.publication();
+        let Some(sample) = update.sample() else {
+            self.forget_report();
+            return true;
+        };
+        let (report, sampled_at) = (sample.load, sample.sampled_at);
+        if !sample.starting && !report_samples(report, sampled_at, &mut self.samples) {
             return false;
         }
-        self.sampled_at = Some(sampled_at);
-        self.report = Some(stated_report(report, sampled_at, self.role, clock));
+        let (mut row, at) = stated_report(report, sampled_at, self.role, clock);
+        if sample.starting {
+            // A start supersedes previous rank samples and acknowledges no sends.
+            self.samples.clear();
+            row.source = SignalSource::None;
+        }
+        self.report = Some((row, at));
         if !columns.is_empty() {
             let (ranks, cells) = (usize::from(self.ranks), &mut self.cells);
             stated_signals(report, sampled_at, ranks, columns, clock, cells);
@@ -1460,121 +1626,299 @@ impl Held {
         true
     }
 
-    /// Restates the worker's part in every load limit that counts it: a worker
-    /// a decision would not take ahead of its overload veto is in no sum.
-    fn restate(&mut self, (id, first): Key, now_micros: u64, max_age_micros: u64) {
-        let ready = object_stated(&*self.worker).0.routable_ignoring_overload();
+    /// Read the old marks before removing sends from the tally. Then read and publish the
+    /// parts before rereading the tally and replacing the verdict. A send between removal
+    /// and the part read can count twice until the next restate, but cannot slip between them.
+    /// Workers unroutable before the overload veto have no room. For missing inputs see
+    /// [`LoadLimitRule::part`] and the controller exception in [`LoadLimits::counts_nothing`].
+    fn restate(
+        &mut self,
+        (id, first): Key,
+        now_micros: u64,
+        max_age_micros: u64,
+        wake_sized: bool,
+    ) -> bool {
+        let worker = &self.worker;
         let (ranks, report) = ((first, self.ranks), self.report);
         let cells = self.cells.row(0).unwrap_or_default();
+        let mut reopened_for_waiters = false;
         for member in &mut self.of {
-            // The member's sends so far are read by its new part. They
-            // leave its pool's sum behind that part, so a request judged
-            // between the two reads them twice, and never in neither.
-            let taken = member.since.sums.take();
-            let (load_limits, pool) = (&member.load_limits, member.pool);
-            // The tokens left to prefill of those sends go the same way.
-            let left = load_limits
-                .sized()
-                .then(|| member.since.left.swap(0, Acquire));
-            let rules = load_limits.limits().zip(&mut member.parts);
-            for ((rule, sums), part) in rules.filter(|((rule, _), _)| rule.pool == pool) {
-                let part_now = || {
-                    rule.part(
-                        id,
-                        ranks,
-                        report.as_ref(),
-                        cells,
-                        now_micros,
-                        max_age_micros,
-                    )
+            let (since, pool) = (&*member.since, member.pool);
+            let load_limits = &*member.load_limits;
+            let entries = &load_limits.hold.entries;
+            let load = &since.load;
+            let was = load.over.load(SeqCst);
+            let sized_pool = load_limits.sized_pool(pool);
+            load.restating.fetch_add(1, SeqCst);
+            let prev_on = load.on.read();
+            let prev_in_flight = if sized_pool && load.live_worker.is_some() {
+                member
+                    .last_in_flight
+                    .max(since.last_unobservable_in_flight.load(SeqCst))
+                    .max(load.in_flight())
+            } else {
+                0
+            };
+            load.on.less(load.sent.take());
+            #[cfg(test)]
+            tests::look::run_the_look_step();
+            // Read `sent.in_flight` live at judgment when required. It stays out of the part.
+            let (health, _) = object_stated(&**worker);
+            let ready = health.routable_ignoring_overload();
+            let mut is = if ready { 0 } else { NOT_READY };
+            let mut near = (i64::MAX, i64::MAX, i64::MAX);
+            let mut prev_parts = [None; put_out::RULES];
+            let rules = load_limits.readings(load);
+            for (at, ((rule, stated), part)) in rules.zip(&mut member.parts).enumerate() {
+                if rule.pool != pool {
+                    continue;
+                }
+                if at < prev_parts.len() {
+                    prev_parts[at] = part.map(|(u, c, _)| (u, c));
+                }
+                *part = rule.part(
+                    id,
+                    ranks,
+                    (worker, report.as_ref()),
+                    cells,
+                    (now_micros, max_age_micros),
+                    stated.before_end.as_deref(),
+                );
+                let Some((used, cap, sends)) = *part else {
+                    stated.cap.store(f64::INFINITY.to_bits(), SeqCst);
+                    if !load_limits.counts_nothing(rule) || load_limits.needs_reports_to_hold() {
+                        is |= uncounted_bit(at) | (was & (entries.every_level() * over_bit(at, 0)));
+                    }
+                    continue;
                 };
-                sums.restated(part, ready.then(part_now).flatten());
+                if ready && rule.unbound(cap) && member.warned & (1 << at) == 0 {
+                    member.warned |= 1 << at;
+                    worker::warn_of_no_window(load_limits.name(), rule, worker.url());
+                }
+                if rule.reads_sends() {
+                    let lowest = rule.marks(entries, entries.levels() - 1, cap).0;
+                    rule.nears(load_limits.near(lowest, (used, sends)), &mut near);
+                }
+                stated.load.store(used.to_bits(), SeqCst);
+                stated.sends.store(sends.to_bits(), SeqCst);
+                stated.cap.store(cap.to_bits(), SeqCst);
             }
-            load_limits.less_since(pool, taken);
-            if let Some(left) = left {
-                load_limits.less_left_since(left);
+            // Publish only the minimum over all rules, before rechecking the tally.
+            load.near.state(near);
+            let mut freed_sized_room = false;
+            for (at, ((rule, _), part)) in load_limits.readings(load).zip(&member.parts).enumerate()
+            {
+                let Some((used, cap, sends)) = *part else {
+                    continue;
+                };
+                #[cfg(test)]
+                tests::run_the_set_step();
+                // Read after publication to catch picks and sends that saw the old values.
+                let on = load.on.read();
+                let in_flight = if rule.terms.in_flight == 0.0 {
+                    0
+                } else {
+                    let live = load.in_flight();
+                    member.last_in_flight = live;
+                    if since.unobservable {
+                        since.last_unobservable_in_flight.store(live, SeqCst);
+                    }
+                    live
+                };
+                let added =
+                    rule.weighed_units([on.0 as f64, on.1 as f64, on.2 as f64, in_flight as f64]);
+                if ready && sized_pool && rule.reads_sends() && at < prev_parts.len() {
+                    let new_total = used + added;
+                    let more_room = match prev_parts[at] {
+                        None => true,
+                        Some((prev_used, prev_cap)) => {
+                            let prev_total = prev_used
+                                + rule.weighed_units([
+                                    prev_on.0 as f64,
+                                    prev_on.1 as f64,
+                                    prev_on.2 as f64,
+                                    prev_in_flight as f64,
+                                ]);
+                            cap - new_total > prev_cap - prev_total || new_total < prev_total
+                        }
+                    };
+                    if more_room {
+                        freed_sized_room = true;
+                    }
+                }
+                for level in 0..entries.levels() {
+                    let (over, back) = rule.marks(entries, level, cap);
+                    let bit = over_bit(at, level);
+                    let held = (used, sends);
+                    let overloaded = if was & bit != 0 {
+                        !load_limits.is_back((over, back), held, added, 0.0)
+                    } else {
+                        load_limits.reaches(over, held, added)
+                    };
+                    if overloaded {
+                        is |= bit;
+                    }
+                }
+            }
+            if !ready {
+                member.parts.fill(None);
+            }
+            let mut cleared = since.restated(was, is);
+            load.restating.fetch_add(1, SeqCst);
+            if load.rejudge.swap(false, SeqCst) {
+                cleared |= since.rejudged();
+            }
+            if (cleared || (sized_pool && (wake_sized || freed_sized_room)))
+                && load_limits.latch.load(SeqCst) & WAITS != 0
+            {
+                reopened_for_waiters = true;
             }
         }
+        reopened_for_waiters
     }
 
-    /// Whether the entry holds the object `worker`.
     fn holds(&self, worker: &Arc<dyn Worker>) -> bool {
         Arc::ptr_eq(&self.worker, worker)
     }
 
-    /// The object held, by its address ([`object`]).
     fn object(&self) -> *const () {
         object(&self.worker)
     }
 
-    /// Takes the object `worker` in the place of the one held, in the same
-    /// pools: its report is read anew.
-    fn stand_as(&mut self, worker: &Arc<dyn Worker>) {
-        let of = std::mem::take(&mut self.of);
-        *self = Self {
-            of,
-            ..Self::of(worker)
-        };
+    /// Keep pool memberships but discard the previous registration's report.
+    fn stand_as(&mut self, worker: &Arc<dyn Worker>, key: Key, wake: Option<&InFlightWake>) {
+        let old = std::mem::replace(self, Self::of(worker));
+        for member in old.of {
+            member.since.gone();
+            self.join(&member.load_limits, member.pool, key, wake);
+        }
     }
 
-    /// Joins `pool` of `load_limits` where the worker stands in it not
-    /// yet: with no send counted since and no part in a load limit.
-    fn join(&mut self, load_limits: &Arc<LoadLimits>, pool: usize) {
+    fn join(
+        &mut self,
+        load_limits: &Arc<LoadLimits>,
+        pool: usize,
+        (id, first): Key,
+        wake: Option<&InFlightWake>,
+    ) {
         let stands =
             |member: &Member| member.pool == pool && Arc::ptr_eq(&member.load_limits, load_limits);
         if !self.of.iter().any(stands) {
-            let since = Since {
+            let load = Arc::new(WorkerLoad {
+                on: Tally::default(),
+                sent: Tally::default(),
+                over: AtomicU64::new(UNCOUNTED),
+                stated: load_limits.unstated(),
+                near: Tally::default(),
+                restating: AtomicU32::new(0),
+                live_worker: (pool == 0 && load_limits.reads_in_flight())
+                    .then(|| Arc::downgrade(&self.worker)),
+                unsent_in_flight: AtomicI64::new(0),
+                tx_active: AtomicU32::new(0),
+                tx_epoch: AtomicU64::new(0),
+                rejudge: AtomicBool::new(false),
+            });
+            load.near.state((i64::MAX, i64::MAX, i64::MAX));
+            load_limits.size_on(pool, (id, first), Some(&load));
+            let reads_if = pool == 0 && load_limits.reads_in_flight();
+            let runtime = reads_if.then(|| self.worker.runtime_state()).flatten();
+            let unobservable = reads_if && runtime.is_none();
+            let since = Arc::new(Since {
                 load_limits: Arc::clone(load_limits),
                 pool,
-                sums: Sums::default(),
-                left: AtomicI64::new(0),
-            };
+                worker: (id, first, self.ranks),
+                memberships: AtomicUsize::new(1),
+                load,
+                unobservable,
+                last_unobservable_in_flight: AtomicI64::new(0),
+            });
+            let observer = runtime.map(|runtime| {
+                let obs: Arc<dyn WorkerLoadObserver> = Arc::new(InFlightMemberObserver {
+                    since: Arc::downgrade(&since),
+                    wake: wake.cloned(),
+                });
+                runtime.register_load_observer(obs)
+            });
+            if unobservable {
+                load_limits.unobservable_joined();
+            }
             self.of.push(Member {
                 load_limits: Arc::clone(load_limits),
                 pool,
-                since: Arc::new(since),
+                since,
                 parts: load_limits.no_parts(),
+                last_in_flight: 0,
+                warned: 0,
+                unobservable,
+                _observer: observer,
             });
         }
     }
 
-    /// Keeps the pools the worker still stands in by `stands`, and hands
-    /// out its members of the pools it leaves.
     fn leaving(&mut self, stands: impl FnMut(&Member) -> bool) -> Vec<Member> {
         let (stay, leave) = self.of.drain(..).partition(stands);
         self.of = stay;
         leave
     }
 
-    /// Whether the worker stands in a pool.
+    /// The previous thresholds may let through too much under the new share.
+    fn new_share(&self) {
+        for member in &self.of {
+            if member.load_limits.hold.follows() {
+                member.since.load.near.state((0, 0, 0));
+            }
+        }
+    }
+
+    fn add_usage(
+        &self,
+        limits: &Arc<LoadLimits>,
+        at: usize,
+        rule: &LoadLimitRule,
+        held: &mut (f64, f64, u32),
+    ) {
+        for member in self
+            .of
+            .iter()
+            .filter(|member| member.since.stands_in(limits, rule.pool))
+        {
+            if let Some(Some((used, cap, _))) = member.parts.get(at) {
+                if rule.unbound(*cap) {
+                    held.2 += 1;
+                } else {
+                    held.0 += used + rule.added_on(&member.since.load);
+                    held.1 += cap;
+                }
+            }
+        }
+    }
+
     fn in_a_pool(&self) -> bool {
         !self.of.is_empty()
     }
 
-    /// Each rank the object stands for, from `first`, beside the sums of
-    /// its sends in every pool it stands in: where a send to that rank is
-    /// counted.
     fn senders(
         &self,
         (id, first): Key,
     ) -> impl Iterator<Item = ((WorkerId, u16), Arc<[Arc<Since>]>)> {
-        let pools = self.of.iter().map(|member| Arc::clone(&member.since));
+        let pools = self.of.iter().map(|member| {
+            let memberships = &member.since.memberships;
+            if memberships.load(Relaxed) != self.of.len() {
+                memberships.store(self.of.len(), SeqCst);
+            }
+            Arc::clone(&member.since)
+        });
         let pools: Arc<[_]> = pools.collect();
         let ranks = first..first.saturating_add(self.ranks);
         ranks.map(move |rank| ((id, rank), Arc::clone(&pools)))
     }
 }
 
-/// A list's workers, as the list holds them.
 type Workers = Arc<[Arc<dyn Worker>]>;
 
-/// A list that stands for a pool: named, not held, with the key of each
-/// worker of it that stands in the pool, beside the worker's place in the
-/// list.
+/// Weak pool list with original positions and keys for the included workers.
 type Listed = (Weak<[Arc<dyn Worker>]>, Box<[(u32, Key)]>);
 
-/// The load limits of one admission and one model, with the lists that stand
-/// for each of its pools.
 #[derive(Debug)]
 struct Known {
     admission: usize,
@@ -1585,144 +1929,100 @@ struct Known {
     said: Box<[edges::Said]>,
 }
 
-/// What the restates keep, under one lock that no request waits for
-/// beyond a list's first ask.
+/// A list joins under the same lock that guards publication.
 #[derive(Debug, Default)]
 struct Kept {
+    latest: Option<Arc<LoadSnapshot>>,
     known: Vec<Known>,
     workers: FxHashMap<Key, Held>,
 }
 
-/// What a send adds to, by the worker and the rank it went to: that
-/// worker object's pools, each as the member's own sums beside its pool's
-/// ([`Since`]). A table holds the sums of each member it names: a member
-/// that left is written under it still, and settled when it falls.
+enum Update<'a> {
+    Join(Option<&'a LoadSnapshot>),
+    Publication,
+    /// A report or a named value aged out: restate those workers alone.
+    Refresh,
+    Sweep,
+}
+
+/// Each rank maps to all its object's pools. Writes through an old table can still reach
+/// a departed member, but its tallies no longer count.
 type Senders = FxHashMap<Key, Arc<[Arc<Since>]>>;
 
-/// One admission that is on and states a load limit, as its document writes it.
 #[derive(Debug)]
 struct Admission {
     name: Box<str>,
     bands: (i32, i32),
     rules: Arc<[LoadLimitRule]>,
     hold: Hold,
-    /// The count in force of a hold that follows the count of hosts, as
-    /// a float's bits ([`Admitted::turn`]): what the load limits made
-    /// later start at. Zero until a count is stated, and unread under a
-    /// hold that states a number.
+    /// Float bits of the host count for new automatic holds. Zero before the first count,
+    /// unused for fixed shares.
     part: AtomicU64,
     counts: ArcSwap<Counts>,
 }
 
-/// The limits of one admission that is on, in its list's order. A limit's
-/// place there names it, in its series and across a pushed document.
+/// Position identifies each rate limit within its admission for metrics and across specs.
+/// The flags summarize the list at activation.
 #[derive(Debug)]
 struct Limited {
     name: Box<str>,
     limits: Box<[Limit]>,
-    /// Whether a limit of the list enforces ([`Limit::enforces`]): said
-    /// once, where the list is turned on.
     enforces: bool,
-    /// Whether a limit of the list states an amount of tokens
-    /// ([`Limit::counts_tokens`]): said once, where the list is turned on.
+    /// At least one limit charges tokens and needs a true-up.
     trues: bool,
-    /// Whether a limit of the list states a kind's budget
-    /// ([`Limit::counts_by_kind`]): said once, as the word above is.
     by_kind: bool,
-    /// Whether a limit of the list states the budget of an input kind
-    /// ([`Limit::takes_estimate`]): said once, as the words above are.
     estimates: bool,
 }
 
-/// The admissions of a document that are on, and what the engine keeps of
-/// their load limits and of their rate limits. An engine whose document
-/// turns none on holds none of it.
+/// Active admissions only. Load and rate admissions have separate indices.
 #[derive(Debug)]
 pub(crate) struct Admitted {
-    /// The admissions that state a load limit.
     admissions: Vec<Admission>,
-    /// For each binding, in the document's order, the admission it names
-    /// where that one is on and states a load limit: its place in
-    /// [`Self::admissions`].
+    /// Binding to active load admission, in spec order.
     of_binding: Vec<Option<usize>>,
-    /// The admissions that state a limit.
     limited: Vec<Limited>,
-    /// For each binding, in the document's order, the admission it names
-    /// where that one is on and states a limit: its place in
-    /// [`Self::limited`].
+    /// Binding to active rate admission, in spec order.
     limited_of_binding: Vec<Option<usize>>,
-    /// Whether a limit states an amount of tokens ([`Self::trues_up`]).
     trues: bool,
     /// The age past which a report is stale (`view.max_report_age_ms`).
     max_age_micros: u64,
+    valid_through: AtomicU64,
     senders: ArcSwap<Senders>,
     kept: Mutex<Kept>,
-    /// What stands until a request's lease ends it, by the key of each
-    /// one's request: the part it booked ([`Admitted::record`]), and what
-    /// the limits charged it ([`Admitted::charged`]).
+    /// By request key until lease end, keep the booked part and the amount charged.
     bookings: booked::Bookings,
-    /// The document's signals, where a load limit names one
-    /// ([`Self::name_signals`]): none where no load limit does.
     columns: Box<[SignalColumn]>,
-    /// The admissions' own counts of sends, each with its pool
-    /// ([`Self::untold_count`]): one for a pool and a pair of settings.
     untold: Vec<(usize, Arc<DispatchCredit>)>,
-    /// Whether a load limit of an admission reads the tokens left to prefill
-    /// ([`LoadLimitRule::left`]): said once, where the admission is turned on.
     sized: bool,
-    /// The workers that a pool ever took of a list ([`Self::staffed`]), by
-    /// their ids: a list's workers, or its cut where the admission's
-    /// bindings hold their workers to labels. They are the ones a load limit
-    /// reads a count of sends over, now or when its pool's next list is
-    /// asked. A member whose list fell stays here: between two lists of
-    /// its host a pool is that pool still. An id leaves at its removal, at
-    /// its replacement and at a snapshot that names it no more
-    /// ([`Self::membership`]), and the set goes on across a pushed document
-    /// ([`Self::succeed`]).
-    ///
-    /// Under a document whose counts of sends serve load limits alone, a place
-    /// whose list names none of them owes no send
-    /// ([`Self::lists_one`]): no load limit reads it. A worker that enters a
-    /// pool for the first time is read without the sends such places put
-    /// on it, until a report of it states them.
+    /// Report-only limits need no dispatch tracking.
+    reads_sends: bool,
+    /// Only `sent.in_flight` needs notifications for extra guards on a single placement.
+    reads_in_flight: bool,
+    /// Worker IDs selected by pools after label filtering survive list drops and spec changes.
+    /// See [`Self::unlisted`] for removals and [`Self::lists_one`] for first entry.
     listed: ArcSwap<FxHashSet<WorkerId>>,
-    /// The number of the last time [`Self::listed`] took a worker. Such a
-    /// change stores the set first and adds one here behind it, both ahead
-    /// of the restate that reads its members' counts of sends: a call that
-    /// reads the new number reads the new set, and one that read the
-    /// number before placed its request ahead of the entry. A worker that
-    /// leaves the set moves no number.
+    /// Publish additions before advancing this generation and both before reading send counts.
+    /// A reader of the previous generation placed before entry. Removals leave it unchanged.
     listed_born: AtomicU64,
-    /// Whether an admission keeps a booking ([`Hold::keeps`]): said once,
-    /// where the admission is turned on ([`Self::holds`]).
     keeps: bool,
-    /// Whether the engine's host hears no load report: it asks a controller
-    /// ([`Self::hear_no_report`]). The load limits made behind the word
-    /// bear it from their making ([`Self::load_limits`]).
     hears_no_report: AtomicBool,
-    /// Whether an admission that is on has a `share` of `auto` in a host
-    /// that states no count of hosts ([`Self::stand_alone`]): such a host
-    /// is one host alone, and the admission is built at the whole.
     alone: bool,
-    /// Whether an admission's part follows the count of hosts that decide
-    /// alone (`share: auto`): a limit of it ([`Limit::follows`]), or its
-    /// hold ([`Hold::follows`]). Said once, where the admission is turned
-    /// on.
+    /// A rate limit or hold uses `share: auto` based on independently deciding hosts.
     follows: bool,
-    /// The count of hosts that the amounts of those admissions stand at
-    /// ([`Self::turn`]): zero from the build on, while no count was
-    /// stated. Stored behind a turn's other writes, and read by a host's
-    /// question whether the engine still awaits a count
-    /// ([`Self::awaits_hosts`]): a thread that reads the count reads
-    /// those writes too.
+    /// Zero until the first positive count. Publish last so [`Self::awaits_hosts`] sees the
+    /// turn's other writes when it observes the count.
     hosts: AtomicU32,
+    first: OnceLock<FirstPass>,
+    /// The clock's micros at the first turn that found no count, and how long the document
+    /// has waited for one since ([`Self::waited_micros`]).
+    waits: (AtomicU64, AtomicU64),
     /// The turns' own lock: one turn runs at a time ([`Self::turn`]).
     turning: Mutex<()>,
+    owes: Arc<AtomicBool>,
+    in_flight_wake: OnceLock<InFlightWake>,
 }
 
 impl Admitted {
-    /// No admission yet, under a document of `bindings` bindings whose
-    /// reports are stale past `max_age_micros`.
     pub(crate) fn new(bindings: usize, max_age_micros: u64) -> Self {
         Self {
             admissions: Vec::new(),
@@ -1731,12 +2031,15 @@ impl Admitted {
             limited_of_binding: vec![None; bindings],
             trues: false,
             max_age_micros,
+            valid_through: AtomicU64::new(u64::MAX),
             senders: ArcSwap::default(),
             kept: Mutex::default(),
             bookings: booked::Bookings::default(),
             columns: Box::default(),
             untold: Vec::new(),
             sized: false,
+            reads_sends: false,
+            reads_in_flight: false,
             listed: ArcSwap::default(),
             listed_born: AtomicU64::new(0),
             keeps: false,
@@ -1744,40 +2047,47 @@ impl Admitted {
             alone: false,
             follows: false,
             hosts: AtomicU32::new(0),
+            first: OnceLock::new(),
+            waits: (AtomicU64::new(u64::MAX), AtomicU64::new(0)),
             turning: Mutex::default(),
+            owes: Arc::default(),
+            in_flight_wake: OnceLock::new(),
         }
     }
 
-    /// Whether a load limit of an admission reads the tokens left to
-    /// prefill: the load limits then take a send by the holding its
-    /// decision states ([`Self::sent_left`]). Under any other document a
-    /// send reaches the load limits whole ([`Self::sent`]), and pays one
-    /// test for this word where a count of its profile credits a remainder.
+    pub(crate) fn share_in_flight_wake(&self, id: usize, wake: Arc<dyn Fn() + Send + Sync>) {
+        let _ = self.in_flight_wake.set(InFlightWake { id, wake });
+    }
+
+    /// If any load limit reads tokens left to prefill, use [`Self::sent_left`] with the decision's
+    /// holding. Otherwise load limits take whole sends even if a profile credits remainders.
     pub(crate) const fn sized(&self) -> bool {
         self.sized
     }
 
-    /// The number of the last worker a pool took among those it ever took
-    /// ([`Self::lists_one`]): a list's kept no holds while the number it
-    /// was read under stands, and a kept yes asks no number. Sequentially
-    /// consistent, as the add behind a change is.
+    pub(crate) const fn reads_sends(&self) -> bool {
+        self.reads_sends
+    }
+
+    pub(crate) const fn reads_in_flight(&self) -> bool {
+        self.reads_in_flight
+    }
+
+    /// A cached negative [`Self::lists_one`] needs the same generation. A cached positive
+    /// needs no check. Read and increment with sequential consistency.
     #[inline]
     pub(crate) fn listed_born(&self) -> u64 {
         self.listed_born.load(SeqCst)
     }
 
-    /// Whether a pool ever took one of `ids`, the workers of a list that
-    /// asks. A list that names none of them shares no worker with a pool a
-    /// load limit counts, and its sends move no load limit.
+    /// When only load limits use send counts, a placement owes no send if its list contains
+    /// no listed ID. At first pool entry a worker lacks those sends until a report includes them.
     pub(crate) fn lists_one(&self, ids: &[WorkerId]) -> bool {
         let listed = self.listed.load();
         ids.iter().any(|id| listed.contains(id))
     }
 
-    /// Takes `ids` among the workers a pool took: the members a list's
-    /// first ask enters. The set is stored first and its number moved
-    /// behind it, under the restates' lock, which its callers hold: a list
-    /// that enters no new worker writes neither.
+    /// Callers hold the restate lock. Only new IDs advance [`Self::listed_born`].
     fn list(&self, ids: impl Iterator<Item = WorkerId>) {
         let listed = self.listed.load_full();
         let new: Vec<WorkerId> = ids.filter(|id| !listed.contains(id)).collect();
@@ -1789,15 +2099,11 @@ impl Admitted {
         self.relist(next);
     }
 
-    /// Stores the workers a pool took, with a worker more, and moves their
-    /// number: the one write of the two, in that order.
     fn relist(&self, next: FxHashSet<WorkerId>) {
         self.listed.store(Arc::new(next));
         self.listed_born.fetch_add(1, SeqCst);
     }
 
-    /// Turns on the limits of the admission `name`, in its list's order,
-    /// for the bindings at `bindings`.
     pub(crate) fn limit(
         &mut self,
         name: &str,
@@ -1822,56 +2128,37 @@ impl Admitted {
         });
     }
 
-    /// Whether a limit of an admission that is on states the budget of an
-    /// input kind ([`Limit::takes_estimate`]). A request of such a list is
-    /// charged by the estimate of its cached part, where its decision
-    /// takes one ([`Self::estimates_at`]).
+    /// A budget for part of the input uses the cached-token estimate if the decision takes one.
     pub(crate) fn takes_estimates(&self) -> bool {
         self.limited.iter().any(|limited| limited.estimates)
     }
 
-    /// Whether a limit of the admission at `place`, among those that state
-    /// a limit ([`Self::limited_place_of`]), states the budget of an input
-    /// kind ([`Limit::takes_estimate`]): what the limits' step reads of a
-    /// list under a document that takes estimates, beside what it reads
-    /// of every list ([`Self::kept_of`]). A list with no such limit
-    /// charges a request's whole body as it did.
+    /// Use [`Self::limited_place_of`] for `place`. Without a budget for part of the input,
+    /// the list charges the whole body.
     pub(crate) fn estimates_at(&self, place: usize) -> bool {
         let limited = self.limited.get(place);
         limited.is_some_and(|limited| limited.estimates)
     }
 
-    /// The limits of the admission the binding at `at` names, where that
-    /// one is on and states a limit, whether one of them enforces
-    /// ([`Limit::enforces`]), and the admission's name. The judge is
-    /// handed that word ([`limits::judge`]): under a list where no limit
-    /// enforces it skips the walk of the limits that enforce. The limits'
-    /// step asks the file of tickets by the name, of a ticket that still
-    /// waits (`Tickets::own_for`).
+    /// Active rate limits for binding `at`, whether any enforce and the admission name for
+    /// looking up a waiting ticket. If none enforce, the judge can skip the enforcement pass.
     pub(crate) fn limited_of(&self, at: u32) -> Option<(&[Limit], bool, &str)> {
         let limited = self.limited_of_binding.get(at as usize).copied();
         let limited = limited.flatten().and_then(|at| self.limited.get(at))?;
         Some((&limited.limits, limited.enforces, &limited.name))
     }
 
-    /// The limits of the admission the binding at `at` names, where that
-    /// one is on: none where it states none.
     pub(crate) fn limits_of(&self, at: u32) -> &[Limit] {
         self.limited_of(at).map_or(&[], |(limits, ..)| limits)
     }
 
-    /// The place, among the admissions that state a limit, of the one the
-    /// binding at `at` names: what the word of a charge names its limits
-    /// by ([`Self::trued_at`]).
+    /// A charge identifies its limits by this index into the rate admissions.
     pub(crate) fn limited_place_of(&self, at: u32) -> Option<usize> {
         self.limited_of_binding.get(at as usize).copied().flatten()
     }
 
-    /// The limits of the admission at `place` among those that state a
-    /// limit ([`Self::limited_place_of`]), none past the last of them, and
-    /// whether one of them states a kind's budget: what a lease's end
-    /// trues a request up by ([`limits::true_up`]). A list with no such
-    /// limit reads the one number its limits count.
+    /// At lease end, true up by kind if the flag is set, otherwise use one total.
+    /// An out-of-range charge index has no limits.
     pub(crate) fn trued_at(&self, place: usize) -> (&[Limit], bool) {
         match self.limited.get(place) {
             Some(limited) => (&limited.limits, limited.by_kind),
@@ -1879,14 +2166,8 @@ impl Admitted {
         }
     }
 
-    /// What the limits' step that keeps the word of a charge reads of the
-    /// admission the binding at `at` names, where that one is on and states
-    /// a limit: its limits, whether one of them enforces
-    /// ([`Self::limited_of`]), and its place among the admissions that
-    /// state a limit ([`Self::limited_place_of`]) where it states a limit
-    /// of tokens ([`Self::trues_at`]). An admission that states none has no
-    /// place here: no limit charges its request a token, and the step
-    /// keeps no word of it.
+    /// Returns the binding's rate limits and enforcement flag as in [`Self::limited_of`].
+    /// Only token limits need a charge record, so only those lists return an index too.
     pub(crate) fn kept_of(&self, at: u32) -> Option<(&[Limit], bool, Option<usize>)> {
         let place = self.limited_place_of(at)?;
         let limited = self.limited.get(place)?;
@@ -1894,63 +2175,60 @@ impl Admitted {
         Some((&limited.limits, limited.enforces, kept))
     }
 
-    /// Whether a limit states an amount of tokens. Such a document trues a
-    /// request up at its lease's end ([`limits::true_up`]): it takes that
-    /// end and the lease's release, and keeps what each request was
-    /// charged until then ([`Self::charged`]).
+    /// Token limits need lease ends and releases. Keep the charge until true-up at lease end.
     pub(crate) const fn trues_up(&self) -> bool {
         self.trues
     }
 
-    /// Whether the admission that the binding at `at` names states a limit
-    /// of tokens: [`Self::trues_up`] of that one admission. A request of
-    /// any other binding is charged no token, so no end trues it up: it
-    /// keeps the road of a document that states no limit of tokens.
     pub(crate) fn trues_at(&self, at: u32) -> bool {
         let limited = self.limited_place_of(at);
         let limited = limited.and_then(|place| self.limited.get(place));
         limited.is_some_and(|limited| limited.trues)
     }
 
-    /// Whether a load limit of the admission that the binding at `at` names
-    /// reads the tokens left to prefill: [`Self::sized`] of that one
-    /// admission. The load limits of any other binding size no request by
-    /// its estimate ([`LoadLimits::sized`]).
+    /// Only load admissions with [`LoadLimits::sized`] use the estimate to size bookings.
     pub(crate) fn sized_at(&self, at: u32) -> bool {
         let named = self.of_binding(at);
         let of = named.and_then(|admission| self.admissions.get(admission));
         of.is_some_and(|of| of.rules.iter().any(|rule| rule.left.is_some()))
     }
 
-    /// Whether the binding at `at` names an admission that is on: one that
-    /// states a load limit, or one that states a rate limit.
     pub(crate) fn named_at(&self, at: u32) -> bool {
         self.of_binding(at).is_some() || !self.limits_of(at).is_empty()
     }
 
-    /// Whether an admission states a load limit: the load limits read each
-    /// send.
     pub(crate) fn has_load_limits(&self) -> bool {
         !self.admissions.is_empty()
     }
 
-    /// Whether a load limit of an admission reads `count`, a count of sends
-    /// that its document's build made, as its count of whole sends
-    /// ([`LoadLimitRule::sent`]). The count that a load limit's own term reads
-    /// ([`LoadLimitRule::left`]) is not asked: it credits a remainder, and
-    /// goes on across a push under its own settings alone.
+    /// Only whole counts can continue under a new report delay without a time limit
+    /// (`Engine::keep_from`). Remainders need matching settings. Timed counts take no ends
+    /// and retain the copied sizes, possibly whole even for a remainder count.
+    ///
+    /// For untimed counts, `DispatchCredit::ends_from` treats prior sends as ended when load
+    /// limits start or resume, or a copy gets no forwarded updates. Lifting a time limit or
+    /// adding a new limit at a new delay can reuse an unused untimed whole count instead.
+    /// Missed ends could otherwise block a sends-only queue until a silent worker leaves.
+    /// After a reset, earlier leases enter as ended even if dispatched later. Use can read low
+    /// until each ends or a report releases its credit. `enforce` may admit to its ceiling
+    /// beside earlier sends. See [`LoadLimitRule::part`] for partial releases.
     pub(crate) fn reads(&self, count: &Arc<DispatchCredit>) -> bool {
         let mut rules = self.admissions.iter().flat_map(|of| &*of.rules);
         let reads = |sent: &Arc<DispatchCredit>| Arc::ptr_eq(sent, count);
         rules.any(|rule| rule.sent.as_ref().is_some_and(reads))
     }
 
-    /// The count that `standing`'s load limit read in the place of a load
-    /// limit of this document that reads `count`: the load limit under the
-    /// admission of the same name, on the same pool. `None` where
-    /// `standing` states no such load limit that reads a count: the load
-    /// limit is new at this push, and read none before it. Both are counts
-    /// of whole sends, as [`Self::reads`] asks them.
+    /// Look for the previous whole count by admission name and pool. With load limits in
+    /// both specs and no time limit, changing only the delay preserves earlier sends and
+    /// ends under the new delay. A profile keeping the old settings without a load limit
+    /// gets a separate copy. A later load limit on that copy reads earlier sends as ended.
+    /// If two limits split one count across delays, the unchanged one or otherwise the first
+    /// keeps the rows. The other receives a copy with updates (`DispatchCredit::copy_told`).
+    /// For untold picks see [`Self::succeed_untold`].
+    ///
+    /// Raising the delay can undercount sends released between the new and old cutoffs, even
+    /// by a decision still using the old delay. Their ends deduct nothing. A sample later by
+    /// the delay difference covers the gap. Lowering the delay opens no such gap.
     pub(crate) fn read_before<'a>(
         &self,
         standing: &'a Self,
@@ -1968,40 +2246,26 @@ impl Admitted {
         })
     }
 
-    /// Whether an admission states a limit: a request is then charged
-    /// ahead of its judge and of its hold.
+    /// Charge before judgment and holding.
     pub(crate) fn has_limits(&self) -> bool {
         !self.limited.is_empty()
     }
 
-    /// Whether a load limit of an admission reads the encoders' pool
-    /// ([`LoadLimits::ENCODERS`]): a request that lends three lists then has
-    /// its encoders' list asked its word, where the load limits of its own
-    /// model read that pool ([`LoadLimits::reads_encoders`]).
+    /// For a three-list request, consult the encoder list only if the model's own limits
+    /// also read that pool.
     pub(crate) fn reads_encoders(&self) -> bool {
         let mut rules = self.admissions.iter().flat_map(|of| &*of.rules);
         rules.any(|rule| rule.pool == LoadLimits::ENCODERS)
     }
 
-    /// Whether a limit counts by tenant: the document then reads each
-    /// request's tenant.
     pub(crate) fn limits_by_tenant(&self) -> bool {
         let mut limits = self.limited.iter().flat_map(|limited| &*limited.limits);
         limits.any(|limit| limit.by() == RateLimitBy::Tenant)
     }
 
-    /// The admissions' own count of the sends of `pool` beside `sent`, that
-    /// side's count of sends, made at its first ask: the count a load limit of
-    /// the pool reads beside that one ([`LoadLimitRule::untold`]). It takes the
-    /// sends that count does not: those of picks a sessions rule keeps
-    /// from the profile ([`Self::dispatched_untold`]). It is a count of
-    /// that kind under the same two settings, and lets a send go as that
-    /// count does: at a report sampled at or after the send, at the time
-    /// limit, and with its row. It takes a send's end as that count
-    /// does too ([`Self::untold_ended`]): under no time limit a load limit
-    /// reads each of its sends until the send's request completes. It
-    /// counts every send whole, whatever `sent` credits: no profile's
-    /// stage named what such a send's worker holds.
+    /// Share one [`LoadLimitRule::untold`] count per pool, time limit and report delay.
+    /// Match the side's release rules for reports covering a send after its delay, expiry
+    /// and row removal. Without a time limit, track request ends too ([`Self::untold_ended`]).
     pub(crate) fn untold_count(
         &mut self,
         pool: usize,
@@ -2022,9 +2286,6 @@ impl Admitted {
         count
     }
 
-    /// Turns on the admission `name`, which holds the bands `bands` under
-    /// the load limits `rules` and by the words `hold`, for the bindings at
-    /// `bindings`.
     pub(crate) fn admit(
         &mut self,
         name: &str,
@@ -2039,6 +2300,8 @@ impl Admitted {
             }
         }
         self.sized |= rules.iter().any(|rule| rule.left.is_some());
+        self.reads_sends |= rules.iter().any(LoadLimitRule::reads_sends);
+        self.reads_in_flight |= rules.iter().any(|rule| rule.terms.in_flight != 0.0);
         self.keeps |= hold.keeps();
         self.follows |= hold.follows();
         self.admissions.push(Admission {
@@ -2051,52 +2314,34 @@ impl Admitted {
         });
     }
 
-    /// Keeps `columns`, the document's signals, for the load limits that name
-    /// one: each worker's named values are made under them, at its report
-    /// ([`Held::read`]). They are the document's whole list. A column's
-    /// number is its place in that list, and a row made under a shorter
-    /// one holds no cell for a later signal. A document none of whose
-    /// load limits names a signal keeps none, and no cell is made.
-    ///
-    /// The values come with the load reports, and no word here asks for
-    /// them ([`Self::needs`]). The validator holds every admission with
-    /// load limits to one load limit that counts the engine's own sends,
-    /// and that load limit asks the reports: a load limit that names
-    /// signals alone is fed beside it.
+    /// Supply the full spec list if any load limit names a signal, otherwise none. Column
+    /// indices refer to the full list, so truncation could lose a later signal. A scheduler
+    /// requires a limit counting sends. Signal-only rules share the reports requested by
+    /// [`Self::needs`].
     pub(crate) fn name_signals(&mut self, columns: &[SignalColumn]) {
         self.columns = columns.into();
     }
 
-    /// The admission the binding at `at` names, where it is on.
     pub(crate) fn of_binding(&self, at: u32) -> Option<usize> {
         *self.of_binding.get(at as usize)?
     }
 
-    /// What the load limits ask of the engine's host, as a stage states its
-    /// needs: the load reports, and each request's size. A report ends the
-    /// sends before it, so a load limit that counts sends needs the reports
-    /// though it may read none. A load limit that prices the sends by their
-    /// tokens needs each request's size counted, and so does a rate limit of
-    /// tokens, which charges that size. A load limit that reads the tokens left
-    /// to prefill counts sends and prices them by their tokens.
+    /// Returns whether reports and request sizes are needed. Reports retire sends even
+    /// when the rule reads no report field. Token pricing needs request sizes for both
+    /// load and rate limits, including tokens left to prefill.
     pub(crate) fn needs(&self) -> (bool, bool) {
-        let rules = || {
-            self.admissions
-                .iter()
-                .flat_map(|admission| admission.rules.iter())
-        };
-        let loads = rules().any(|rule| rule.loads || rule.sent.is_some() || rule.left.is_some());
+        let mut rules = self.admissions.iter().flat_map(|a| a.rules.iter());
+        let sizes = rules.any(|rule| rule.terms.sizes_sends() || rule.left.is_some());
         let mut limits = self.limited.iter().flat_map(|limited| &*limited.limits);
-        let sizes = rules().any(|rule| rule.terms.sizes_sends() || rule.left.is_some());
-        (loads, sizes || limits.any(Limit::counts_tokens))
+        (
+            self.has_load_limits(),
+            sizes || limits.any(Limit::counts_tokens),
+        )
     }
 
-    /// The longest wait of `admission` (a queue's `timeout_ms`), where it holds
-    /// requests of the band `priority` under `enforce`: the word of the
-    /// band's entry, or the hold's own for a band that no
-    /// entry names. `None` for any other band or mode, and for a place that
-    /// holds no admission. Read off the document's own table: no load limit
-    /// is made for it, and no lock taken ([`Self::load_limits`]).
+    /// In `enforce`, use the held band's `timeout_ms` or the hold's default without an entry.
+    /// Return `None` for other bands, modes or missing admissions. This reads the spec without
+    /// locking or creating load limits.
     #[cfg(feature = "follower")]
     pub(crate) fn held_wait(&self, admission: usize, priority: i32) -> Option<Duration> {
         let of = self.admissions.get(admission)?;
@@ -2106,23 +2351,16 @@ impl Admitted {
         holds.then(|| Duration::from_millis(wait.into()))
     }
 
-    /// What a host's file of tickets reads of `admission`: its name in
-    /// the document, and what the document says of the requests it holds.
-    /// `None` for a place that holds no admission. Read off the
-    /// document's own table, as [`Self::held_wait`] is: no load limit is
-    /// made for it, and no lock taken ([`Self::load_limits`]).
+    /// The ticket queue gets the admission name and hold with the same access guarantees
+    /// as [`Self::held_wait`]. Missing admissions return `None`.
     #[cfg(feature = "follower")]
     pub(crate) fn hold_of(&self, admission: usize) -> Option<(&str, Hold)> {
         let of = self.admissions.get(admission)?;
         Some((&*of.name, of.hold))
     }
 
-    /// Counts `judged` for a request of the band `priority` that
-    /// `admission` answered by that table alone: a ticket of a host's
-    /// own, or the shed that stands in its place at the cap and behind
-    /// the close. The count is the one the admission's load limits count
-    /// on ([`LoadLimits::count`]). A place that holds no admission counts
-    /// nothing.
+    /// Host tickets and refusals at capacity or closure share [`LoadLimits::count`]'s counters.
+    /// An absent admission contributes nothing.
     #[cfg(feature = "follower")]
     pub(crate) fn judged(&self, admission: usize, priority: i32, judged: Judged) {
         if let Some(of) = self.admissions.get(admission) {
@@ -2130,23 +2368,23 @@ impl Admitted {
         }
     }
 
-    /// The engine's host hears no load report: it asks a controller, and a
-    /// controller alone hears them. A load limit that reads a report then
-    /// counts no worker for as long as its spec stands, so it counts
-    /// nothing here. No series shows it ([`Self::uses_told`]), no turn of
-    /// it is said ([`LoadLimits::edges`]), and it holds no request that
-    /// states no ticket (`hold::step`). The load limits made so far are
-    /// told, and those made later bear the word ([`Self::load_limits`]). A
-    /// second call changes nothing.
+    /// Only the controller hears reports. For this spec, existing and future report-dependent
+    /// limits count no workers here, emit no edges or series and cannot hold ticketless
+    /// requests. Repeated calls have no effect.
     pub(crate) fn hear_no_report(&self) {
-        self.hears_no_report.store(true, Relaxed);
-        for known in &self.kept.lock().known {
+        let mut kept = self.kept.lock();
+        if self.hears_no_report.swap(true, Relaxed) {
+            return;
+        }
+        for known in &kept.known {
             known.load_limits.hear_no_report();
         }
+        for held in kept.workers.values_mut() {
+            held.forget_report();
+        }
+        self.valid_through.store(0, Release);
     }
 
-    /// The load limits of `admission` for `model`, made at the model's first
-    /// ask: an admission keeps its load limits' sums for each model.
     pub(crate) fn load_limits(&self, admission: usize, model: &str) -> Option<Arc<LoadLimits>> {
         let of = self.admissions.get(admission)?;
         let mut kept = self.kept.lock();
@@ -2161,22 +2399,22 @@ impl Admitted {
                 of.bands,
                 &of.rules,
                 of.hold,
-                &counts,
+                (
+                    &counts,
+                    &self.owes,
+                    self.first.get_or_init(FirstPass::default),
+                ),
                 (model, own),
             )
         };
         let load_limits = Arc::new_cyclic(made);
-        // Under a host that hears no load report they bear the word from
-        // their making: their first restate says no turn of a load limit
-        // that reads one.
+        // Set before the first restate so report-dependent limits emit no edges here.
         if self.hears_no_report.load(Relaxed) {
             load_limits.hear_no_report();
         }
-        // Under a hold that follows the count of hosts they start at the
-        // part in force: a turn holds the lock held here, so none is
-        // missed between the read and the entry below.
+        // Hold the same lock as `turn` from reading the share through insertion.
         if of.hold.follows() {
-            load_limits.share.store(of.part.load(Relaxed), Relaxed);
+            load_limits.share_among(of.part.load(Relaxed));
         }
         kept.known.push(Known {
             admission,
@@ -2188,17 +2426,10 @@ impl Admitted {
         Some(load_limits)
     }
 
-    /// A list of `load_limits`' pool `pool` was asked first: its workers, known
-    /// to decisions by the ids beside them, stand in the pool from here
-    /// on, beside those of every other list of the pool that still stands.
-    /// Each is read its report of `loads` and restated, so the request
-    /// that asked first is judged over the pool it reads.
-    ///
-    /// `cut` are the places of the list that stand in the pool, ascending,
-    /// where the admission's bindings hold their workers to labels: the
-    /// workers a decision of theirs can take. No other worker of the list
-    /// is a member, so no report and no send of one moves a load limit. `None`
-    /// is the whole list.
+    /// A list joins the pool's live lists on first use. When the host hears reports, use
+    /// the latest publication across request, admission task and pool for each worker.
+    /// Only label matches contribute reports and sends. Supply their positions in ascending
+    /// order as `cut`, or `None` for the whole list.
     pub(crate) fn staffed(
         &self,
         load_limits: &Arc<LoadLimits>,
@@ -2207,17 +2438,18 @@ impl Admitted {
         loads: Option<&LoadSnapshot>,
         clock: &DecisionClock,
         now: Instant,
-    ) {
+    ) -> bool {
         let mut kept = self.kept.lock();
         let Kept {
             known,
             workers: held,
+            ..
         } = &mut *kept;
         let Some(known) = known
             .iter_mut()
             .find(|known| Arc::ptr_eq(&known.load_limits, load_limits))
         else {
-            return;
+            return false;
         };
         let ranks = workers
             .iter()
@@ -2227,49 +2459,67 @@ impl Admitted {
         let listed = keys.zip(workers.iter());
         let members: Vec<_> = listed.filter(|((place, _), _)| of_the_cut(place)).collect();
         let keys: Box<[(u32, Key)]> = members.iter().map(|(key, _)| *key).collect();
+        let wake = self.in_flight_wake.get();
         for ((_, key), worker) in members {
             let held = held.entry(key).or_insert_with(|| Held::of(worker));
             if !held.holds(worker) {
-                // The address registered again: the list asked last holds
-                // the object that stands, and its report is read anew. A
-                // list asked behind its successor holds it only while it
-                // stands: a whole pass gives the entry of a list that fell
-                // the object a standing list names.
-                held.stand_as(worker);
+                // The last list asked wins, even an older registration. While unready it
+                // does not count. After its list drops, a whole pass can restore the current
+                // object. A sweep reads no report, so a later snapshot must supply it.
+                held.stand_as(worker, key, wake);
             }
-            held.join(load_limits, pool);
+            held.join(load_limits, pool, key, wake);
         }
-        // The pool's members are listed ahead of the pass that reads their
-        // counts of sends: a place over a list that names one of them
-        // owes its send from the next number on ([`Self::lists_one`]).
+        // From the new generation on, placements whose lists include these IDs owe sends.
         self.list(keys.iter().map(|(_, (id, _))| *id));
         known.lists[pool].push((Arc::downgrade(workers), keys));
-        self.restated(&mut kept, loads, clock, now, true);
+        self.restated(&mut kept, Update::Join(loads), clock, now)
     }
 
-    /// A load snapshot was published: each worker whose report is new in
-    /// `loads` is restated, and no other. A host calls it at each
-    /// publication of its load channel; a snapshot told twice restates
-    /// nothing the second time.
-    pub(crate) fn reported(&self, loads: &LoadSnapshot, clock: &DecisionClock, now: Instant) {
-        self.restated(&mut self.kept.lock(), Some(loads), clock, now, false);
+    /// Call when [`LoadLimits::needs_unobservable_recheck`] is true. Hold `kept` through count
+    /// and latch publication to serialize with restates. Recheck first-pool `sent.in_flight`
+    /// members without observers. After unwind, include observable members before clearing
+    /// the stale generation so rolled-back picks in mixed pools can reopen immediately.
+    /// Reports cleared marks, restored room, stale recovery or a load drop in a sized pool
+    /// with waiting tickets.
+    pub(crate) fn recheck_unobservable_in_flight(&self, load_limits: &LoadLimits) -> bool {
+        #[cfg(test)]
+        run_the_unobservable_recheck_step(self.kept.is_locked());
+        let _kept = self.kept.lock();
+        let stale_gen = load_limits.unobservable_stale_gen();
+        let mut reopened = false;
+        for members in self.senders.load().values() {
+            for since in &**members {
+                if !std::ptr::eq(&*since.load_limits, load_limits) {
+                    continue;
+                }
+                if since.unobservable {
+                    reopened |= since.recheck_unobservable();
+                } else if stale_gen != 0 {
+                    reopened |= since.rejudged();
+                }
+            }
+        }
+        if stale_gen != 0 && load_limits.clear_unobservable_stale(stale_gen) {
+            reopened = true;
+        }
+        reopened
     }
 
-    /// The upkeep's pass, once a second: every worker is restated, so a
-    /// stale report and a worker that turned not ready leave the sums. A
-    /// worker no standing list names leaves its pool here.
-    ///
-    /// The limits' pass follows, outside the restates' lock: each limit
-    /// drops the counters that have filled again, and says once why it
-    /// passed a request uncounted ([`Limit::sweep`], [`Limit::say`]).
-    ///
-    /// Each list of the requests that an arrival may put out drops its
-    /// ended entries behind the restates ([`put_out::List::sweep`]): a
-    /// list that no listing comes to holds none past this pass.
+    /// A new sample, a withdrawal or an expired measurement changes the count.
+    pub(crate) fn reported(&self, loads: &Arc<LoadSnapshot>, clock: &DecisionClock, now: Instant) {
+        let mut kept = self.kept.lock();
+        kept.latest = self.has_load_limits().then(|| Arc::clone(loads));
+        let _ = self.restated(&mut kept, Update::Publication, clock, now);
+    }
+
+    /// Once a second, refresh health, report age and list membership. Sweep ended eviction
+    /// entries after restating, even for lists nobody visits. Outside the restate lock,
+    /// drop refilled rate counters and report once why a request passed uncounted.
     pub(crate) fn swept(&self, clock: &DecisionClock, now: Instant) {
         {
             let mut kept = self.kept.lock();
-            self.restated(&mut kept, None, clock, now, true);
+            let _ = self.restated(&mut kept, Update::Sweep, clock, now);
             for known in &kept.known {
                 known.load_limits.sweep_put_out();
             }
@@ -2283,71 +2533,43 @@ impl Admitted {
         }
     }
 
-    /// Says that an admission of the document has a `share` of `auto` in
-    /// a host that states no count of hosts: the validator says it where
-    /// it builds such an admission at the whole ([`Self::alone`]).
+    /// Set during validation when an automatic share gets the whole amount because the
+    /// host supplies no host count.
     pub(crate) fn stand_alone(&mut self) {
         self.alone = true;
     }
 
-    /// Whether an admission that is on has a `share` of `auto` in a host
-    /// that states no count of hosts. Such a host is one host alone and
-    /// takes the whole of each amount, and the engine says so in one line
-    /// at the document's start.
+    /// Report the [`Self::stand_alone`] assumption once at spec startup.
     pub(crate) fn alone(&self) -> bool {
         self.alone
     }
 
-    /// Whether an admission's part follows the count of hosts that decide
-    /// alone (`share: auto`) and its amounts stand at no count yet: each
-    /// reads a share of 0 until the engine's first turn ([`Self::turn`]).
-    /// `false` from that turn on, and for a document none of whose
-    /// admissions follows.
+    /// Called before the document can answer its first request, including on a reload.
+    pub(crate) fn share_first(&self, first: &FirstPass) {
+        if self.follows {
+            self.first.get_or_init(|| first.clone());
+        }
+    }
+
+    /// Shares following a host count read zero until a turn publishes a positive count.
+    /// See [`Self::stand_alone`] for hosts that supply no count.
     pub(crate) fn awaits_hosts(&self) -> bool {
         self.follows && self.hosts.load(Acquire) == 0
     }
 
-    /// States the amounts of the admissions that follow the count of
-    /// hosts anew, for the hosts that decide alone as `stated` reads
-    /// them, this one among them: each such admission's part is 1 over
-    /// that count, and each amount is divided by the count itself
-    /// ([`Limit::turn`], [`LoadLimits::own_bound`]). A count the amounts
-    /// stand at already changes nothing,
-    /// and neither does a document none of whose admissions follows.
-    /// Zero says that no count is stated, and changes nothing either:
-    /// until a first count the part is zero, as the admission was built.
-    /// A rate limit then keeps each request out for one second
-    /// ([`Limit::following`]), and a load limit passes one request where
-    /// its room holds it and the host's own side is empty, as at any
-    /// part.
-    ///
-    /// A rate limit's budget turns as a pushed document's does: its
-    /// counters are settled at `now` by the amounts that stood, and keep
-    /// what was spent ([`Limit::turn`]). A hold's load limits read the new
-    /// part from their next judgment on, those of every model made so
-    /// far and those made later ([`Self::load_limits`]). Nothing placed is
-    /// taken back: a host that stands over a smaller part places nothing
-    /// more until its own side has fallen.
-    ///
-    /// The engine calls it where it puts a document in force, ahead of
-    /// the document's first request, and at its upkeep. No request does.
-    /// A lock of the turns' own is held for the call, so one turn runs at
-    /// a time. The limits turn outside the restates' lock, as the
-    /// upkeep's pass walks them ([`Self::swept`]): a settle walks a table
-    /// by tenant, and no report and no model's first request waits on it.
-    /// That lock is held for the holds' parts alone.
-    ///
-    /// The count is read again under the turns' lock: of two turns that
-    /// meet, the upkeep's and a new document's, the later one reads the
-    /// count stated last, so no earlier count is put in force behind it.
-    /// One order stays, since the count is tested ahead of the lock too: a
-    /// count that moves to a second value and back while one turn settles
-    /// its limits. The other turn then finds the first value standing
-    /// and returns, and the first puts the second in force: it stands
-    /// until the next upkeep, a second at the most.
+    /// A positive count divides worker room and rate budgets. Settle rate limits before
+    /// locking workers. Invalidate thresholds before publishing shares. The sweep rebuilds them.
     pub(crate) fn turn(&self, stated: impl Fn() -> u32, clock: &DecisionClock, now: Instant) {
         let stands = |hosts: u32| hosts == 0 || self.hosts.load(Relaxed) == hosts;
-        if !self.follows || stands(stated()) {
+        if !self.follows {
+            return;
+        }
+        if self.hosts.load(Relaxed) == 0 {
+            let at = clock.micros(now);
+            let from = self.waits.0.fetch_min(at, Relaxed).min(at);
+            self.waits.1.fetch_max(at - from, Relaxed);
+        }
+        if stands(stated()) {
             return;
         }
         let _turning = self.turning.lock();
@@ -2361,10 +2583,12 @@ impl Admitted {
                 limit.turn(hosts, now_micros);
             }
         }
-        // The count itself, as a hold's word of its part.
         let among = f64::from(hosts).to_bits();
         {
             let kept = self.kept.lock();
+            for worker in kept.workers.values() {
+                worker.new_share();
+            }
             for (at, of) in self.admissions.iter().enumerate() {
                 if !of.hold.follows() {
                     continue;
@@ -2372,26 +2596,25 @@ impl Admitted {
                 of.part.store(among, Relaxed);
                 let made = kept.known.iter().filter(|known| known.admission == at);
                 for known in made {
-                    known.load_limits.share.store(among, Relaxed);
+                    known.load_limits.share_among(among);
                 }
             }
         }
         self.hosts.store(hosts, Release);
     }
 
-    /// The count of hosts that the amounts of the admissions that follow
-    /// one stand at ([`Self::turn`]): zero until a turn.
+    /// Elapsed microseconds to the first count or so far, measured by turns. Zero if never delayed.
+    pub(crate) fn waited_micros(&self) -> u64 {
+        self.waits.1.load(Relaxed)
+    }
+
     #[cfg(test)]
     pub(crate) fn hosts(&self) -> u32 {
         self.hosts.load(Relaxed)
     }
 
-    /// Settles the counters of every limit at `now`, each by its limit's
-    /// own amounts ([`Limit::settle`]). The engine calls it on the
-    /// standing document's admissions where it applies the next document,
-    /// as its last step ahead of the swap: the next document's limits
-    /// take these counters over ([`Self::succeed`]), and their amounts
-    /// pay the time behind `now` alone.
+    /// Settle the outgoing spec just before the swap so only time after `now` accrues at the
+    /// new rates on inherited counters (see [`Self::succeed`]).
     pub(crate) fn settle(&self, clock: &DecisionClock, now: Instant) {
         let now_micros = clock.micros(now);
         for limited in &self.limited {
@@ -2401,26 +2624,29 @@ impl Admitted {
         }
     }
 
-    /// Restates the workers: each whose report is new in `loads`, and
-    /// every worker where `whole`. A whole pass settles membership first:
-    /// a pool is the workers of its lists that stand.
+    /// A whole pass settles membership first. Other passes apply updates and expiries.
+    /// Returns whether any worker reopened for waiting tickets (including deferred
+    /// guard-release rechecks drained during restate).
     fn restated(
         &self,
         kept: &mut Kept,
-        loads: Option<&LoadSnapshot>,
+        update: Update<'_>,
         clock: &DecisionClock,
         now: Instant,
-        whole: bool,
-    ) {
+    ) -> bool {
         let now_micros = clock.micros(now);
-        let Kept { known, workers } = kept;
+        let (known, workers) = (&mut kept.known, &mut kept.workers);
+        let latest = kept.latest.as_deref();
+        let (whole, given, published) = match update {
+            Update::Join(loads) => (true, loads, latest),
+            Update::Publication => (false, None, latest),
+            Update::Refresh => (false, None, None),
+            Update::Sweep => (true, None, None),
+        };
         if whole {
-            // Each pool's workers: those of its lists that still stand.
             let mut standing = FxHashSet::default();
             for (at, known) in known.iter_mut().enumerate() {
-                // Load limits no request asked yet: no list of theirs stands,
-                // and none ever did. A ticket that waits across a pushed
-                // document stands on such load limits.
+                // A ticket can survive a reload onto limits no request has used.
                 let mut every = known.lists.iter().flatten();
                 let listed = every.any(|(list, _)| list.strong_count() != 0);
                 let unasked = !listed && known.load_limits.never_listed();
@@ -2437,10 +2663,8 @@ impl Admitted {
                 let mut known = known.iter();
                 known.position(|known| Arc::ptr_eq(&known.load_limits, load_limits))
             };
-            // The lists that stand, and every object one of them names: the
-            // workers that stand in its pool, each at its place. An object
-            // that a list holds outside its cut is none of them, so such a
-            // list keeps no entry on it.
+            // Ignore objects outside the label cut. A list dropped since the membership
+            // check keeps its members for this pass only, pending the next whole pass.
             let lists = known.iter().flat_map(|known| known.lists.iter().flatten());
             let alive: Vec<_> = lists
                 .filter_map(|(list, keys)| Some((list.upgrade()?, keys)))
@@ -2457,58 +2681,71 @@ impl Admitted {
                 };
                 let leave = held.leaving(stands);
                 if !named.contains(&held.object()) {
-                    // The address registered again and the list of the
-                    // object held here fell: the entry takes the object a
-                    // list that stands names, and reads its report anew.
+                    // A surviving list may name another registration at this address.
                     let stands = alive.iter().find_map(|(list, keys)| {
                         let (at, _) = keys.iter().find(|(_, named)| named == key)?;
                         list.get(*at as usize)
                     });
                     if let Some(stands) = stands {
-                        held.stand_as(stands);
+                        held.stand_as(stands, *key, self.in_flight_wake.get());
                     }
                 }
-                // A member that leaves is in no sum from here on. Its part
-                // and its capacity leave first, and its sends since its last
-                // restate leave the pool's sum behind them: a request judged
-                // between the two reads those sends still, under the limit
-                // that counts the member no more. A send that holds a table
-                // from before this pass lands on the member's sums still:
-                // they settle it when the last such table falls.
-                for mut member in leave {
-                    let sums = member.load_limits.limits().zip(&mut member.parts);
-                    sums.for_each(|((_, sums), part)| sums.restated(part, None));
-                    member.since.settle();
+                for member in leave {
+                    member.since.gone();
                 }
             }
             workers.retain(|_, held| held.in_a_pool());
-            // A send names the rank it went to: each rank an object stands
-            // for leads to the object's pools.
             let mut senders = Senders::default();
             for (key, held) in workers.iter() {
                 senders.extend(held.senders(*key));
             }
-            // The hand-over of a send against a worker that joins: this
-            // store and each member's read of the count of sends, at its
-            // restate below, against a send's write of that count and its
-            // read of this table ([`Self::sent`]). The four are sequentially
-            // consistent: the swap's own two on this table, and the count's
-            // two on its held word. So a send that the member's first part
-            // misses reads the table that names the member.
+            // Publish before reading credit. A send writes credit before reading this table.
+            // Sequential consistency across all four operations ensures a send missed by the
+            // first restate sees the joining member.
             self.senders.store(Arc::new(senders));
         }
+        let (given, published) = if self.hears_no_report.load(Relaxed) {
+            (None, None)
+        } else {
+            (given, published)
+        };
+        let mut through = u64::MAX;
+        let mut reopened = false;
+        let stale_gens: Vec<u64> = if whole
+            && known
+                .iter()
+                .any(|k| k.load_limits.unobservable_stale_gen() != 0)
+        {
+            known
+                .iter()
+                .map(|k| k.load_limits.unobservable_stale_gen())
+                .collect()
+        } else {
+            Vec::new()
+        };
         for (key, held) in workers.iter_mut() {
-            let new = loads.is_some_and(|loads| held.read(loads, clock, &self.columns));
-            if new || whole {
-                held.restate(*key, now_micros, self.max_age_micros);
+            let new = held.read(given, published, clock, &self.columns);
+            let (until, woke) = held.refresh_until(
+                *key,
+                now_micros,
+                self.max_age_micros,
+                &self.columns,
+                new || whole,
+            );
+            through = through.min(until);
+            reopened |= woke;
+        }
+        for (known, stale_gen) in known.iter().zip(stale_gens) {
+            if stale_gen != 0 && known.load_limits.clear_unobservable_stale(stale_gen) {
+                reopened = true;
             }
         }
         self.latched(known);
+        self.valid_through.store(through, Release);
+        reopened | self.takes_owed()
     }
 
-    /// Where every restate ends: each load limits' latch is set by the
-    /// sums as they stand, and a load limit's turn is said. It is said
-    /// under the restates' lock, so its turns reach the log in order.
+    /// Keep the restate lock through logging to preserve transition order.
     fn latched(&self, known: &mut [Known]) {
         for known in known {
             known.load_limits.latched();
@@ -2519,112 +2756,131 @@ impl Admitted {
         }
     }
 
-    /// Restates the workers that `went` names and no other: the target of
-    /// a request that an arrival put out, at an end of its placement. A
-    /// single names one worker, and a pair its two.
-    ///
-    /// The end of a send moves no load limit's use: the send stands in its
-    /// worker's part until that worker is restated, by a report or by the
-    /// upkeep's pass. A request that was put out leaves its room to a
-    /// ticket in the call that ends it. So that call restates the
-    /// request's own workers first, and the ticket is judged by sums that
-    /// read the request no more.
-    ///
-    /// It takes the restates' lock and lets it go, as a report and the
-    /// upkeep's pass do, ahead of the lock of the file of tickets: none of
-    /// the three holds both. Out of line and cold: no other request runs
-    /// it.
-    #[cold]
+    /// Restate just the target worker or pair. After eviction, the waiting ticket must see
+    /// the vacancy before its turn. A listed `sent.in_flight` guard drop can reopen capacity
+    /// without waiting for a report or sweep. Dropped `Placed::ahead` guards and single ends
+    /// can instead rejudge live members directly ([`Self::rejudge_in_flight`]).
+    /// As with reports and upkeep, release `kept` before taking the tickets lock.
     #[inline(never)]
+    #[must_use]
     pub(crate) fn restated_of(
         &self,
         went: &crate::engine::Target,
         clock: &DecisionClock,
         now: Instant,
-    ) {
+    ) -> bool {
+        self.restated_of_with(went, clock, now, true)
+    }
+
+    /// For an extra `sent.in_flight` guard on an already sent single placement, reconcile
+    /// live load idempotently across reports. Added load alone warrants no sized wake.
+    /// Look for cleared marks or room gained as dispatch credit drains.
+    #[inline(never)]
+    #[must_use]
+    pub(crate) fn restated_of_added(
+        &self,
+        went: &crate::engine::Target,
+        clock: &DecisionClock,
+        now: Instant,
+    ) -> bool {
+        self.restated_of_with(went, clock, now, false)
+    }
+
+    fn restated_of_with(
+        &self,
+        went: &crate::engine::Target,
+        clock: &DecisionClock,
+        now: Instant,
+        wake_sized: bool,
+    ) -> bool {
         let now_micros = clock.micros(now);
         let decode = went.pair.map(|pair| (pair.decode_id, pair.decode_dp_rank));
         let mut kept = self.kept.lock();
-        let Kept { known, workers } = &mut *kept;
+        let Kept { known, workers, .. } = &mut *kept;
+        let mut reopened_for_waiters = false;
         for (id, rank) in [Some((went.id, went.dp_rank)), decode]
             .into_iter()
             .flatten()
         {
-            // An object stands for its ranks from its first, and a send
-            // names one of them: the worker's keys up to that rank are
-            // read, and no other worker's entry is.
+            // The rank can belong to an object keyed by an earlier first rank of this worker.
             for first in 0..=rank {
                 let key = (id, first);
                 let covers = |held: &&mut Held| rank - first < held.ranks;
                 if let Some(held) = workers.get_mut(&key).filter(covers) {
-                    held.restate(key, now_micros, self.max_age_micros);
+                    reopened_for_waiters |=
+                        held.restate(key, now_micros, self.max_age_micros, wake_sized);
                 }
             }
         }
         self.latched(known);
+        drop(kept);
+        reopened_for_waiters | self.takes_owed()
     }
 
-    /// Counts one send to the rank `rank` of `worker`: its part is added
-    /// to each pool that worker object stands in. A worker no load limit counts
-    /// adds nothing. The table read here is held until the adds are done:
-    /// a member it names may leave meanwhile, and its sums settle this
-    /// send when the last table that names them falls ([`Since`]).
+    /// Add to each member for this rank. Keep the [`Senders`] table through the additions.
+    /// Write dispatch credit first so a concurrent join cannot miss the send on both sides.
+    /// A send without a lease counts from dispatch under the counting spec's generation,
+    /// even if decided earlier. Its placement reports the end only while that spec stands
+    /// (`Engine::sent_ended`).
+    ///
+    /// A lease issued before its worker's row was removed but dispatched after the row returns
+    /// can add a part its end cannot remove until that worker's next report or membership change.
     pub(crate) fn sent(&self, worker: WorkerId, rank: u16, part: Part) {
-        self.sent_as(worker, rank, part, None);
+        self.sent_as(worker, rank, part, None, None);
     }
 
-    /// [`Self::sent`] for a send whose decision states that its worker
-    /// holds `held` tokens of the prompt: the engine counts a send so
-    /// where one of its counts credits a remainder. Load limits that read the
-    /// tokens left to prefill take the send at them too, by the rule and
-    /// the floor of the count they read ([`LoadLimits::left`]): what that count
-    /// states of the send at its worker's next restate. A send that
-    /// states no holding counts whole there, as in that count.
+    /// For a decision reporting `held` prompt tokens, sized first-pool limits must credit
+    /// the same remainder and floor as the next restate ([`LoadLimits::left`]). A reported
+    /// holding of zero leaves the send whole.
     pub(crate) fn sent_left(&self, worker: WorkerId, rank: u16, part: Part, held: u32) {
-        self.sent_as(worker, rank, part, Some(held));
+        self.sent_as(worker, rank, part, Some(held), None);
     }
 
-    /// The one body of [`Self::sent`] and [`Self::sent_left`], built once
-    /// for each: a send with no word of a holding moves the two sums of
-    /// each pool and nothing else, as before.
+    /// Skip `booked` because the part already stands there. Other members still need the send.
+    #[cold]
+    #[inline(never)]
+    fn sent_beside(
+        &self,
+        (worker, rank): (WorkerId, u16),
+        part: Part,
+        held: Option<u32>,
+        booked: &Arc<Since>,
+    ) {
+        self.sent_as(worker, rank, part, held, Some(booked));
+    }
+
+    /// Match [`SendSize`] so the next restate removes the same amount and eviction credit
+    /// agrees. Without a holding value only requests and tokens move.
     #[inline(always)]
-    fn sent_as(&self, worker: WorkerId, rank: u16, part: Part, held: Option<u32>) {
+    fn sent_as(
+        &self,
+        worker: WorkerId,
+        rank: u16,
+        part: Part,
+        held: Option<u32>,
+        but: Option<&Arc<Since>>,
+    ) {
         if let Some(pools) = self.senders.load().get(&(worker, rank)) {
-            // A case's step runs here, between the table's read and the adds.
+            let part = Part {
+                tokens: SendSize::stated(part.tokens).tokens(),
+                ..part
+            };
             #[cfg(test)]
             tests::run_the_set_step();
             for since in &**pools {
-                // The pool's sum first, the member's second: a restate
-                // lessens the pool by what the member's sum held, so it
-                // takes this part only once the pool has it.
-                since.load_limits.add_since(since.pool, part);
-                since.sums.add(part);
-                // The first pool's load limits alone name their own term.
-                let load_limits = &since.load_limits;
-                if let Some(held) = held.filter(|_| since.pool == 0 && load_limits.sized()) {
-                    let left = i64::from(load_limits.left(part.tokens, held));
-                    load_limits.add_left_since(left);
-                    since.left.fetch_add(left, Release);
+                if but.is_some_and(|but| Arc::ptr_eq(but, since)) {
+                    continue;
                 }
+                since.sent(part, since.left_of(part, held));
             }
         }
     }
 
-    /// Counts the dispatch of a side that no count of sends takes: one its
-    /// sessions rule keeps from the profile
-    /// ([`stages_hear`](crate::engine::lease_events::stages_hear)). Each of
-    /// the admissions' own counts of the side's pool takes it once, as each
-    /// count of sends takes a send its stages hear. Its caller adds the
-    /// send to the load limits' sums behind this ([`Self::sent`]): a
-    /// restate takes those sums first and reads the counts second, so it
-    /// finds the send in one of the two.
-    ///
-    /// A send under a lease of a generation the count takes no end of
-    /// is born ended there, as it is in a count of sends
-    /// ([`DispatchCredit::ahead`]): it was decided ahead of the push
-    /// that started the count's ends, and a load limit reads nothing of it.
-    /// No copy of an own count is told on, so its words name no
-    /// teller: none is handed to an heir.
+    /// For a side hidden from the profile by a sessions rule, update each of that pool's
+    /// own counts once before [`Self::sent`]. The restate takes the member's sends before
+    /// reading these counts, so it cannot miss both. Leases older than the count's end
+    /// cutoff enter as ended (see [`DispatchCredit::ahead`]). Untold sends and their ends
+    /// name no teller and are never forwarded to copies.
     pub(crate) fn dispatched_untold(
         &self,
         lease: &crate::tracking::Lease,
@@ -2644,13 +2900,8 @@ impl Admitted {
         }
     }
 
-    /// The end of a send that [`Self::dispatched_untold`] counted: the
-    /// send of the side `side` under `lease`, to the worker and the
-    /// rank `went`. Each of the admissions' own counts of the side's
-    /// pool takes the end as a count of sends takes one
-    /// ([`DispatchCredit::send_ended`]), by the size it took: the send
-    /// whole. The other pool's counts hear nothing of it, and no heir
-    /// does: the end names no teller, as the send named none.
+    /// Report the end at full size to the same pool's own counts as [`Self::dispatched_untold`].
+    /// Each count applies its own cutoff.
     pub(crate) fn untold_ended(
         &self,
         lease: &crate::tracking::Lease,
@@ -2663,8 +2914,7 @@ impl Admitted {
         }
     }
 
-    /// The admissions' own counts hear a change of membership, as the
-    /// counts of sends do: a row that leaves takes its sends with it.
+    /// A removed row takes its sends with it. See [`Self::sent`] for dispatch after reentry.
     pub(crate) fn membership(&self, change: &crate::tracking::Membership<'_>) {
         for (_, count) in &self.untold {
             count.membership(change);
@@ -2672,21 +2922,10 @@ impl Admitted {
         self.unlisted(change);
     }
 
-    /// The workers a pool took hear a change of membership: an id that is
-    /// removed or replaced leaves them, and a snapshot keeps its own ids
-    /// alone, as a count of sends forgets such a worker's ranks. A worker
-    /// that registers under an id that left is listed again where a pool
-    /// takes it of its next list. Each write of the set is under the
-    /// restates' lock. The set's number stands: a worker that leaves turns
-    /// no list's kept no into a yes.
-    ///
-    /// A change that can take no id from the set returns ahead of the
-    /// lock: every other kind of change, a removed or replaced id that no
-    /// pool took (one lookup in the set as it stands) and a snapshot over
-    /// an empty set. A pool that takes such an id behind the lookup lists
-    /// it as it would behind the whole change. A snapshot is tested
-    /// against a sorted copy of its ids: rare, so a sorted copy is cheaper
-    /// than a scan of the snapshot for each listed worker.
+    /// Serialize writes under `kept`. Removal, replacement and snapshot omission preserve
+    /// the generation because no cached negative becomes positive. A pool can list the ID
+    /// again after a lock-free miss, just as after the change. Sorting snapshot IDs avoids
+    /// scanning the snapshot for every listed worker.
     fn unlisted(&self, change: &crate::tracking::Membership<'_>) {
         use crate::tracking::Membership;
         match change {
@@ -2723,21 +2962,11 @@ impl Admitted {
         }
     }
 
-    /// Goes on from the counts of `standing`, the engine this one takes
-    /// the place of: an admission whose name stands there counts into that
-    /// one's cells. So a request judged under either engine is in the one
-    /// count, and no read of it goes down. Called ahead of this engine's
-    /// first decision: its load limits take the cells at their making.
-    ///
-    /// A limit goes on from the limit at its place in the list of the
-    /// admission of its name, where that one counts by the same key
-    /// ([`Limit::succeed`]): what a tenant spent under the standing
-    /// document is spent under this one, as the standing limits settled
-    /// it at the push ([`Self::settle`]).
-    ///
-    /// The admissions' own counts of sends go on apart, at the
-    /// engine's own call ([`Self::succeed_untold`]): they go on behind
-    /// an engine that holds no admission too.
+    /// Call before the first decision because load limits take counters at creation.
+    /// Matching admission names share cells so decisions under either engine contribute
+    /// to the same monotonic counts. A rate limit inherits settled spending only at the
+    /// same position under the same name and key (see [`Self::settle`]). Transfer untold
+    /// sends separately with [`Self::succeed_untold`], even after an engine without admissions.
     pub(crate) fn succeed(&self, standing: &Self) {
         for own in &self.admissions {
             let mut stood = standing.admissions.iter();
@@ -2755,12 +2984,8 @@ impl Admitted {
                 own.succeed(stood);
             }
         }
-        // The workers the standing pools took go on too, as the counts of
-        // sends do: a pushed document that names the same pools enters
-        // nobody anew, and a place owes its sends for them from this
-        // engine's first decision. A worker that a standing pool takes
-        // behind this read is entered by its pool's first request under
-        // this engine, as a worker that registers is.
+        // Placements over lists containing inherited IDs owe sends from the first decision.
+        // IDs added after this read enter on their pool's first request under the new engine.
         let stood = standing.listed.load_full();
         if !stood.is_empty() {
             let _kept = self.kept.lock();
@@ -2768,28 +2993,16 @@ impl Admitted {
         }
     }
 
-    /// The admissions' own counts of sends go on from those of
-    /// `standing`, each as a count of sends that an engine keeps does
-    /// (`Engine::keep_from`). One under the two settings of a standing
-    /// count of its pool reads and writes that count's entries from here
-    /// on ([`DispatchCredit::follow`]). So a kept pick told to either
-    /// engine lands in the one set of them, and a rank first heard
-    /// later stands once. The end of a send finds the row that counted
-    /// it. The count follows the count the standing one follows, where
-    /// that one follows ([`DispatchCredit::leader`]): no chain grows.
-    /// One that finds none takes a copy of the sends that pool's
-    /// standing counts hold. A push runs this twice, as it runs the
-    /// counts of sends' part: where the engine takes over, and once
-    /// more as its last step ([`Engine::succeed_again`]). The second
-    /// run finds a count that follows as it left it, and makes a copy
-    /// anew in the place of the first. A pick that the standing engine
-    /// was told ahead of either run is counted once.
+    /// Run at takeover and again just before publication (`Engine::succeed_again`). Pass `None`
+    /// after an engine without admissions. Match by pool, time limit and report delay.
+    /// Follow the leader directly to avoid chains. Both engines then share even new ranks,
+    /// and each end finds its send. Otherwise copy from that pool's standing counts afresh
+    /// on each pass so a pick reported before either pass counts once. Pass the matched count's
+    /// first generation for ends to `ends_behind`, or `None` for a copy.
     ///
-    /// `standing` is `None` behind an engine that holds no admission:
-    /// each count then stands as one that finds none. `ends_behind` is
-    /// the engine's rule for a count's ends behind a take-over, asked of
-    /// each count with the generation the standing count that handed it
-    /// rows took ends from (`Engine::ends_behind`).
+    /// Copies receive no forwarded updates. With changed settings, a pick hidden from its
+    /// profile and reported to the old engine after the final pass leaves use low until its
+    /// request ends. That end removes nothing from the new count.
     pub(crate) fn succeed_untold(
         &self,
         standing: Option<&Self>,
@@ -2802,12 +3015,9 @@ impl Admitted {
             let mut under = of_pool.clone();
             let handed = under.find(|stood| stood.settings == count.settings);
             match handed.map(DispatchCredit::leader) {
-                // A push's second run: the count follows it already.
                 Some(leader) if Arc::ptr_eq(count.leader(), leader) => {}
                 Some(leader) => count.follow(leader),
                 None => {
-                    // A copy is of counts that follow none: each standing
-                    // count by the count whose entries it reads.
                     let prior: Vec<_> = of_pool.map(|stood| Arc::clone(stood.leader())).collect();
                     count.copy_fullest(&prior);
                 }
@@ -2816,33 +3026,30 @@ impl Admitted {
         }
     }
 
-    /// Tells `each` every limit of each admission that states one: the
-    /// admission's name, the limit's place in its list, and what it has
-    /// counted ([`limits::Counts`]): its counts in the order of
-    /// [`limits::RESULTS`], a count of zero too, a refusal's two by the
-    /// first amount with no room, the counters it holds now, and under a
-    /// limit that states a kind the tokens its ends told, by kind.
+    /// Each active limit in policy order, with its admission and position.
+    pub(crate) fn rate_limits(&self) -> impl Iterator<Item = (&str, usize, &Limit)> {
+        self.limited.iter().flat_map(|list| {
+            let limits = list.limits.iter().enumerate();
+            limits.map(move |(at, limit)| (list.name.as_ref(), at, limit))
+        })
+    }
+
+    /// Report each admission's rate limits by name and position. Include zero counts in
+    /// [`limits::RESULTS`] order, both refusal counts by first exhausted amount, current
+    /// counters and, for kind budgets, tokens reported by kind at request end.
     pub(crate) fn limit_counts(&self, mut each: impl FnMut(&str, usize, &limits::Counts)) {
-        for limited in &self.limited {
-            for (place, limit) in limited.limits.iter().enumerate() {
-                each(&limited.name, place, &limit.read());
-            }
+        for (name, place, limit) in self.rate_limits() {
+            each(name, place, &limit.read());
         }
     }
 
-    /// Tells `each` every count of each admission: for every band its
-    /// range can hold, the contract's four by name and the others as one,
-    /// by each answer, a count of zero too.
+    /// Include zeros for held bands and outcomes applicable to the mode and queue entries.
     pub(crate) fn counts(&self, mut each: impl FnMut(AdmissionCount<'_>)) {
         for admission in &self.admissions {
             let holds = held_bands(admission.bands);
             let bands = BANDS.iter().map(|band| Some(*band)).chain([None]);
             let kept = admission.counts.load();
             for ((band, counts), held) in bands.zip(&kept.judged).zip(holds) {
-                // An admission under `count-only` gives two answers, and one
-                // that holds requests the others. The answer of an entry's
-                // own cap is told where the admission's hold keeps an entry: a
-                // document whose queues give none reads no row of it.
                 let hold = &admission.hold;
                 let told = |result: &AdmissionResult| match result {
                     AdmissionResult::Passed => true,
@@ -2865,14 +3072,9 @@ impl Admitted {
         }
     }
 
-    /// Tells `each` the tickets of each admission: those that ended, by
-    /// band and by end, and their waits by bucket, a count of zero too. A
-    /// band is told where the admission's range can hold it, and where a
-    /// ticket of it was counted: a band that a later document's range
-    /// leaves out keeps its counts, so the waits told are as many as the
-    /// ends told. An admission under `count-only` issues no ticket: it reads
-    /// zero, or what its name counted while an earlier document held
-    /// requests under it, with the tickets a push to `count-only` freed.
+    /// Include zeros for held bands and retain previously counted bands so waits and ends
+    /// cover the same tickets. `count-only` issues none but can inherit counts under the
+    /// same name, including tickets released by the switch.
     pub(crate) fn tickets(&self, mut each: impl FnMut(TicketCounts<'_>)) {
         for admission in &self.admissions {
             let counts = admission.counts.load();
@@ -2887,6 +3089,9 @@ impl Admitted {
                     *told = Some((band, cells));
                 }
             }
+            if ended.iter().all(Option::is_none) {
+                continue;
+            }
             each(TicketCounts {
                 admission: &admission.name,
                 ages: admission.hold.entries.ages(),
@@ -2897,15 +3102,9 @@ impl Admitted {
         }
     }
 
-    /// Tells `each` the requests of each admission that an arrival put out,
-    /// by the request's own band and by the band of that arrival. A pair
-    /// of bands is told, a count of zero too, where the admission's entries
-    /// let it stand: both are bands of the contract's four that the
-    /// admission holds, and the arrival's entry may put a request of the
-    /// other band out. Any other pair is told where it counted a request:
-    /// under an earlier document, or for a band outside the four. An
-    /// admission whose entries state no such right, and whose name counted
-    /// none, tells nothing.
+    /// Include zeros for pairs of held, named bands where the arrival may evict the other
+    /// band. Report other pairs only for actual evictions, including earlier specs and
+    /// bands outside [`BANDS`].
     pub(crate) fn put_outs(&self, mut each: impl FnMut(PutOutCount<'_>)) {
         let bands = || BANDS.iter().map(|band| Some(*band)).chain([None]);
         for admission in &self.admissions {
@@ -2933,12 +3132,8 @@ impl Admitted {
         }
     }
 
-    /// Counts the end of a ticket of the admission `name` and of the band
-    /// `priority`, behind a wait of `waited`: of a ticket the document
-    /// holds no more, whose load limits may be gone. An admission that is on
-    /// under the name counts it, in either mode: a name keeps its counts
-    /// ([`Self::succeed`]). Where none is on under the name nothing is
-    /// counted.
+    /// For a ticket whose limits may be gone, count by active admission name in either mode.
+    /// No matching load admission means no count.
     pub(crate) fn ticket_ended(&self, name: &str, priority: i32, end: TicketEnd, waited: Duration) {
         let mut on = self.admissions.iter();
         if let Some(admission) = on.find(|admission| *admission.name == *name) {
@@ -2946,68 +3141,100 @@ impl Admitted {
         }
     }
 
-    /// Tells `each` every load limit of each model that was asked: its use, its
-    /// ceiling and the workers it counts. A load limit that counts nothing
-    /// in this host is told to nobody ([`LoadLimits::counts_nothing`]).
+    /// Usage for requested models, excluding [`LoadLimits::counts_nothing`] rules.
     pub(crate) fn uses(&self, mut each: impl FnMut(AdmissionLoadLimitUse<'_>)) {
         self.uses_told(|load_limit, _| each(load_limit));
     }
 
-    /// [`Self::uses`], with the word of a load limit that closes nothing
-    /// beside each: a load limit of the encoders whose pool holds no list
-    /// with a worker ([`LoadLimits::encoders_absent`]). The series' page
-    /// reads that word: such a load limit's ratio reads 0, where every
-    /// other load limit that counts no worker reads 1.
+    /// Flag encoder limits with no counted workers and no list containing a worker. Their
+    /// ratio is zero. Other reported limits with no counted workers have ratio one.
     pub(crate) fn uses_told(&self, mut each: impl FnMut(AdmissionLoadLimitUse<'_>, bool)) {
-        for known in &self.kept.lock().known {
+        let kept = self.kept.lock();
+        for known in &kept.known {
             let Some(admission) = self.admissions.get(known.admission) else {
                 continue;
             };
             let load_limits = &known.load_limits;
-            for (load_limit, (rule, sums)) in load_limits.limits().enumerate() {
-                // A load limit that counts nothing in this host is told to
-                // nobody: the next one keeps its own place's number.
+            for (load_limit, (rule, counted)) in load_limits.limits().enumerate() {
                 if load_limits.counts_nothing(rule) {
                     continue;
                 }
-                let (used, ceiling) = load_limits.used(rule, sums);
-                let workers = sums.workers.load(Relaxed);
+                let (used, ceiling, without_window) = kept.held(load_limits, load_limit, rule);
+                let workers = counted.load(Relaxed);
                 let idle = workers == 0
                     && rule.pool == LoadLimits::ENCODERS
                     && load_limits.encoders_absent();
                 let told = AdmissionLoadLimitUse {
                     admission: &admission.name,
                     model: &known.model,
-                    load_limit,
+                    role: rule.role,
+                    load_limit: rule.index,
                     used,
                     ceiling,
                     workers,
+                    without_window,
                 };
                 each(told, idle);
             }
         }
     }
+
+    /// Check after each call that may end a turn or remove a part. On `true` the host must
+    /// wake its ticket orders.
+    #[inline(always)]
+    pub(crate) fn takes_owed(&self) -> bool {
+        self.owes.load(Relaxed) && self.owes.swap(false, SeqCst)
+    }
+
+    #[cfg(test)]
+    fn member_of(
+        &self,
+        load_limits: &Arc<LoadLimits>,
+        pool: usize,
+        picked: (WorkerId, u16),
+    ) -> Option<Arc<Since>> {
+        member_among(&self.senders.load(), load_limits, pool, picked).cloned()
+    }
+}
+
+/// A pick and a listing each read one senders table for both pools.
+#[inline(always)]
+fn member_among<'s>(
+    senders: &'s Senders,
+    load_limits: &Arc<LoadLimits>,
+    pool: usize,
+    picked: (WorkerId, u16),
+) -> Option<&'s Arc<Since>> {
+    senders
+        .get(&picked)?
+        .iter()
+        .find(|member| member.stands_in(load_limits, pool))
+}
+
+impl Kept {
+    /// Scrape totals include host additions since each restate for workers contributing
+    /// to [`AdmissionLoadLimitUse::used`].
+    fn held(
+        &self,
+        load_limits: &Arc<LoadLimits>,
+        at: usize,
+        rule: &LoadLimitRule,
+    ) -> (f64, f64, u32) {
+        let mut held = (0.0, 0.0, 0);
+        for worker in self.workers.values() {
+            worker.add_usage(load_limits, at, rule, &mut held);
+        }
+        held
+    }
 }
 
 impl Engine {
-    /// Turns on the document's admissions as `admitted` holds them: each
-    /// binding that names one takes its requests to their whole decision,
-    /// a pick is leased so its send is told by its dispatch, and each
-    /// dispatch is counted out of line, to the tallies and then to the
-    /// load limits. A send that no lease states is counted the same
-    /// ([`Self::sent`]): a placement made under the document before may
-    /// state its send under this one.
+    /// Bindings naming an active admission require the full decision. For load limits,
+    /// lease picks to observe dispatches. Update tallies before limits, including for sends
+    /// without a lease that may have been placed under the previous spec.
     ///
-    /// The lease and the count out of line are the load limits': a document
-    /// whose admissions state rate limits alone asks neither, and no band of a
-    /// host. Its bindings that name one still take their requests to
-    /// their whole decision, where each is charged
-    /// ([`Admitted::named_at`]). A limit of tokens asks the lease of each
-    /// request it charges, and no count out of line: that lease's end
-    /// trues the request up ([`Admitted::trues_at`]).
-    ///
-    /// Where a queue of an admission's scheduler may put a placed request
-    /// out, the generation's flags say so ([`PUTS_OUT`]).
+    /// Rate limits alone require neither dispatch accounting nor a host band. Token limits
+    /// still need a lease for each charged request to true up at its end.
     pub(crate) fn admit(&mut self, admitted: Admitted) {
         if admitted.has_load_limits() {
             self.seat_flags |= ADMISSIONS;
@@ -3019,55 +3246,40 @@ impl Engine {
         self.count_sends();
     }
 
-    /// Whether an admission of the document may put a placed request out
-    /// ([`Admitted::puts_out`]), as the generation's flags keep the word. A
-    /// controller stands in a host's place for such a request's wait: it
-    /// reads the word where it files a booked pick and tells a booked
-    /// lease's word.
+    /// The controller handles the wait in the host's place and checks for eviction rights
+    /// when filing booked picks and reporting booked lease events.
     #[cfg(feature = "controller")]
     #[inline]
     pub(crate) const fn puts_out(&self) -> bool {
         self.seat_flags & PUTS_OUT != 0
     }
 
-    /// Whether a controller decides a single request's frame out of line.
-    /// It does where a binding of the document matches by the estimate
-    /// ([`Self::matches_by_estimate`]), and where an admission may put a
-    /// placed request out ([`Self::puts_out`]). One test of the
-    /// generation's flags answers for both.
+    /// A controller decides a single-request frame separately for estimate matching or
+    /// possible eviction.
     #[cfg(feature = "controller")]
     #[inline]
     pub(crate) const fn decides_apart(&self) -> bool {
         self.seat_flags & (super::ESTIMATES | PUTS_OUT) != 0
     }
 
-    /// What the engine keeps of the admissions that are on: `None` under
-    /// a document that turns none on.
+    /// `None` when the spec enables no admissions.
     #[inline]
     pub(crate) fn admitted(&self) -> Option<&Arc<Admitted>> {
         self.admitted.as_ref()
     }
 
-    /// Takes the admissions `whole` keeps for its own. `whole` is the
-    /// engine of the document this one is held beside, for a profile a
-    /// request names: the two documents write the same admissions over
-    /// the same bindings. A request that names its profile is then judged
-    /// over the load limits every request of its binding reads. Its send is
-    /// counted there, a load report restates them, and the words of its
-    /// lease, which the engine in force hears, end the booking it keeps
-    /// there. An engine that turns no admission on takes none.
+    /// A named profile's engine and `whole` must agree on admissions and bindings. Share their
+    /// limits so reports and sends affect the same workers and the active engine's lease
+    /// events end the right bookings. An engine without active admissions takes none.
     pub(crate) fn share_admitted(&mut self, whole: &Self) {
         if self.admitted.is_some() {
             self.admitted.clone_from(&whole.admitted);
         }
     }
 
-    /// Whether a binding a request of `model` can take at `phase` names
-    /// an admission that is on, one that states a load limit or one that states
-    /// a rate limit ([`Admitted::named_at`]). Such a request is asked a word
-    /// ahead of its decision: it is charged there, and judged. Where no
-    /// binding of the model asks a fact of a request, its first binding
-    /// takes every request of it.
+    /// Check whether any eligible binding requires admission before the decision, including
+    /// rate limits alone. If no binding needs request facts, the first takes every request
+    /// for this model and phase.
     pub(crate) fn admits_for(&self, model: &str, phase: Phase) -> bool {
         let Some(admitted) = self.admitted.as_ref() else {
             return false;
@@ -3085,35 +3297,30 @@ impl Engine {
         takers.any(|(taker, _)| at_of(taker).is_some_and(named))
     }
 
-    /// Whether an admission that is on states a limit by tenant: the
-    /// limit counts a request by its tenant, so the document reads one
-    /// ([`Self::asks_of_callers`]).
+    pub(super) fn admissions_with_queues_above(&self, band: i32) -> impl Iterator<Item = &str> {
+        self.admitted
+            .iter()
+            .flat_map(|on| &on.admissions)
+            .filter(move |of| of.hold.entries.queues_from(band) > 1)
+            .map(|of| &*of.name)
+    }
+
+    /// Tenant limits require the request's tenant (see [`Self::asks_of_callers`]).
     pub(crate) fn limits_by_tenant(&self) -> bool {
         let admitted = self.admitted.as_ref();
         admitted.is_some_and(|admitted| admitted.limits_by_tenant())
     }
 
-    /// Whether an admission that is on orders a queue's tickets by tenant
-    /// (`order: tenant-fair`): the order files a ticket by its request's
-    /// tenant ([`BandEntries::by_tenant`]), so the document reads one
-    /// ([`Self::asks_of_callers`]).
+    /// `tenant-fair` queues file tickets by the request's tenant (see [`Self::asks_of_callers`]).
     pub(crate) fn orders_by_tenant(&self) -> bool {
         let mut admissions = self.admitted.iter().flat_map(|on| &on.admissions);
         admissions.any(|of| of.hold.entries.by_tenant())
     }
 
-    /// The admission that the bindings of `model` at `phase` name, where
-    /// it is on and states a load limit, and whether every binding a request
-    /// of the model can take there names it. A document's check holds
-    /// those bindings to one such admission among them: each names it, or
-    /// names none. One that names an admission with no load limit names none
-    /// here. Where one names none, a request is held by its own binding's
-    /// word ([`Self::binding_position_of`]).
-    ///
-    /// The third word is the mask of labels the bindings that name it hold
-    /// their workers to ([`Self::hold_to_labels`]), zero where they list
-    /// none. The same check holds those bindings to the same labels, so
-    /// the first of them answers for all.
+    /// Returns the active load admission, whether all eligible bindings name it and the
+    /// worker label mask of those naming it (zero without labels). Validation requires those
+    /// bindings to agree on admission and mask. Rate-only bindings count as unnamed here.
+    /// If some omit the admission, consult the request's own binding before holding it.
     pub(crate) fn admission_for(&self, model: &str, phase: Phase) -> Option<(usize, bool, u64)> {
         let admitted = self.admitted.as_ref()?;
         let named = |at: usize| admitted.of_binding(u32::try_from(at).ok()?);
@@ -3129,8 +3336,6 @@ impl Engine {
             (admission, every, any) = (admission.or(held), every && name.is_some(), true);
         }
         if !any {
-            // No binding of the model asks a fact of a request: its first
-            // binding takes every request of it.
             let at = self.binding_position(model, phase)?;
             admission = named(at as usize).map(|name| (name, self.labels_at(at)));
         }
@@ -3139,80 +3344,54 @@ impl Engine {
     }
 }
 
-/// The tickets of one admission, as a scrape reads them
-/// ([`Admitted::tickets`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TicketCounts<'a> {
-    /// The admission's name in its document.
     pub(crate) admission: &'a str,
-    /// Whether a queue of the admission's scheduler ages
-    /// ([`BandEntries::ages`]): its tickets may end as
-    /// [`TicketEnd::Aged`]. An admission whose document states no such
-    /// word shows that end only where its name counted one.
+    /// Without an aging queue, show [`TicketEnd::Aged`] only if this name counted one.
     pub(crate) ages: bool,
-    /// For each band that is told, the contract's four by number and the
-    /// others as `None`: its tickets that ended, by their end in
-    /// [`TicketEnd`]'s order. `None` in the place of a band that is not
-    /// told: the range cannot hold it, and no ticket of it was counted.
+    /// In [`TicketEnd`] order. Outer `None` omits an unheld band with no history. Inner `None`
+    /// groups bands outside [`BANDS`].
     pub(crate) ended: [Option<(Option<i32>, [u64; ENDS])>; BANDS.len() + 1],
-    /// Those tickets' waits: how many fell at or under each bound of
-    /// [`WAIT_BOUNDS_MICROS`] and over the bound before it, and how many
-    /// behind the last.
+    /// Noncumulative buckets ending at [`WAIT_BOUNDS_MICROS`], then overflow.
     pub(crate) waits: [u64; WAIT_BOUNDS_MICROS.len() + 1],
-    /// Those waits' sum, in microseconds.
     pub(crate) waited_micros: u64,
 }
 
-/// The requests of one admission that an arrival put out, for one pair of
-/// bands, as a scrape reads them ([`Admitted::put_outs`]).
+/// Evictions by band pair. Each `None` groups bands outside [`BANDS`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PutOutCount<'a> {
-    /// The admission's name in its document.
     pub(crate) admission: &'a str,
-    /// The band of the requests put out: one of the contract's four, or
-    /// `None` for every other band.
+    /// Band of the evicted requests.
     pub(crate) band: Option<i32>,
-    /// The band of the arrivals that put them out, told the same way.
+    /// Band of the arrivals that evicted them.
     pub(crate) by: Option<i32>,
-    /// How many were put out.
     pub(crate) count: u64,
 }
 
-/// How a request of a held band was judged, as a count names it
-/// ([`AdmissionCount`]). Further answers add their cases.
+/// Outcome for a held-band request. Under `enforce`, a later pass at the ticket's
+/// turn still counts only as [`Self::Held`]. Further outcomes may be added.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AdmissionResult {
-    /// It fit every load limit, and no load limit was crossed. In either mode a
-    /// request at a pool with no worker counts here too: it passes with
-    /// nothing booked and is shed with no endpoint. Under `enforce` this
-    /// is a request's first answer, one that passed at once with its
-    /// part booked: a request that passes at its ticket's turn was
-    /// counted once, as [`Self::Held`].
+    /// Every pool had room, or a pool had no workers. In either mode the latter passes
+    /// without taking a turn and is shed for lack of an endpoint.
     Passed,
-    /// A load limit was crossed, or the request did not fit one, and each of
-    /// its pools held a worker. Under `count-only` the request was placed
-    /// all the same.
+    /// Every pool had workers but some pool had no room. `count-only` still placed the request.
     WouldHold,
     /// Under `enforce`: the request took a ticket.
     Held,
-    /// Under `enforce`: the admission held as many tickets as its scheduler's
-    /// cap, and the request was shed under `admission`.
+    /// Under `enforce`, the scheduler cap caused an `admission` refusal even if both caps were
+    /// hit. Also counts requests that would have waited on a host that holds none.
     Full,
-    /// Under `enforce`: the step was closed, and the request was shed
-    /// under `admission-closed`.
+    /// Under `enforce`, the closed step shed the request under `admission-closed`.
     Closed,
-    /// Under `enforce`: the queue of the request's band held
-    /// its own `size` of tickets while the admission's hold had room,
-    /// and the request was shed under `admission`. A request that finds
-    /// both at their caps is counted as [`Self::Full`]. An admission whose
-    /// queues give no entry tells no count of it.
+    /// Under `enforce`, the band queue reached `size` while the admission had room, causing
+    /// an `admission` refusal. No count is shown without queue entries.
     BandFull,
 }
 
-/// One count of an admission's requests of a held band
-/// ([`InProcess::admission_counts`](crate::engine::InProcess::admission_counts)).
-/// The record gains fields: a pattern of it ends with `..`.
+/// A held-band count from [`admission_counts`](crate::engine::InProcess::admission_counts).
+/// End patterns with `..` to allow more fields.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct AdmissionCount<'a> {
@@ -3221,32 +3400,33 @@ pub struct AdmissionCount<'a> {
     /// The band, where it is one of the contract's four: 200, 100, 0 or
     /// -100. `None` counts every other band the admission holds.
     pub band: Option<i32>,
-    /// How the counted requests were judged.
     pub result: AdmissionResult,
     /// The requests judged so, since the admission's name first stood.
     pub count: u64,
 }
 
-/// One load limit of one model's pools as it stands
-/// ([`InProcess::admission_load_limits`](crate::engine::InProcess::admission_load_limits)).
-/// The record gains fields: a pattern of it ends with `..`.
+/// Per-model [load limit use](crate::engine::InProcess::admission_load_limits).
+/// End patterns with `..` to allow more fields.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct AdmissionLoadLimitUse<'a> {
     /// The admission's name in its document.
     pub admission: &'a str,
     pub model: &'a str,
-    /// The load limit's place in the admission's list, from zero.
+    /// The role the spec writes the load limit under.
+    pub role: &'a str,
+    /// The load limit's index in its role's list, from zero.
     pub load_limit: usize,
-    /// What the load limit's workers hold. At `ceiling` the load limit is
-    /// crossed. A load limit of the encoders whose pool holds no list with
-    /// a worker reads zero of zero, and closes nothing.
+    /// Aggregate use for metrics. Requests use individual worker loads. An encoder pool
+    /// without a list containing a worker reads zero of zero and closes nothing.
     pub used: f64,
-    /// What they can hold: each one's capacity less the headroom.
+    /// What they can hold together: each one's capacity less the headroom.
     pub ceiling: f64,
-    /// The workers the load limit counts. Zero says its reports are stale, or
-    /// that the encoders' pool holds no list with a worker.
+    /// Counted workers. Stale reports or an absent encoder pool can yield zero.
     pub workers: u32,
+    /// Those of them that state no running window under a load limit that reads it: each
+    /// always has capacity, and is in neither `used` nor `ceiling`.
+    pub without_window: u32,
 }
 
 #[cfg(test)]

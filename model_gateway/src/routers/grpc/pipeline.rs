@@ -77,7 +77,7 @@ use crate::{
         cache_trace,
         metrics::{bool_to_static_str, metrics_labels, Metrics},
     },
-    policies::PolicyRegistry,
+    policies::{selection_tag, PolicyRegistry},
     rate_limit::{RateLimitManager, UsageSettlement},
     routers::{
         common::{
@@ -412,6 +412,11 @@ impl RequestPipeline {
         self.grouped_dp_sticky
     }
 
+    fn stage_refusal(response: &Response) -> bool {
+        response.extensions().get::<ReportedRefusal>().is_some()
+            || error::is_admission_refusal(error::extract_error_code_from_response(response))
+    }
+
     /// Ingress phase: run the request-owning stages through request building.
     async fn run_ingress(&self, ctx: &mut RequestContext) -> Result<BuildOutput, Response> {
         macro_rules! step {
@@ -427,13 +432,7 @@ impl RequestPipeline {
                         &ctx.input.model_id,
                         response,
                     );
-                    if response.extensions().get::<ReportedRefusal>().is_some()
-                        || response.status().is_client_error()
-                    {
-                        // A refusal is the gateway's answer, not a failure of
-                        // its own: a reported one has its line from the stage
-                        // that refused, any other 4xx the access log's WARN
-                        // line.
+                    if Self::stage_refusal(&response) || response.status().is_client_error() {
                         debug!(
                             "Stage {} refused the request with status {}",
                             $stage,
@@ -528,7 +527,9 @@ impl RequestPipeline {
             // Fresh worker selection per attempt; the retained plan is
             // re-stamped (engine ids, sampling defaults, the forced tool
             // call's shape, PD rooms) for the new workers. Buffered decode
-            // state from the failed attempt is reset.
+            // state from the failed attempt is reset. The reselection's pick
+            // is the one the attempt's stream is filed under, never the
+            // failed attempt's (reselect forgets that one first).
             self.stages
                 .worker_selection
                 .reselect(dctx, plan.as_ref().ok_or_else(consumed)?)
@@ -615,18 +616,27 @@ impl RequestPipeline {
         retry_config: Option<&'a RetryConfig>,
     ) -> RunFuture<'a> {
         let requested = cache_trace::requested(ctx.input.headers.as_ref());
+        // Each run holds a slot for its cache-aware picks: an attempt's
+        // dispatch reads the class of the pick that chose its worker.
         if !cache_trace::enabled() && !requested {
-            return Box::pin(self.run_inner(ctx, metrics_endpoint, retry_config));
+            return Box::pin(selection_tag::scope(self.run_inner(
+                ctx,
+                metrics_endpoint,
+                retry_config,
+            )));
         }
         let root_id = helpers::middleware_request_id(ctx.input.tenant_request_meta.as_ref())
             .map(str::to_owned);
-        Box::pin(cache_trace::scope(requested, async move {
-            let result = self.run_inner(ctx, metrics_endpoint, retry_config).await;
-            if let Err(response) = &result {
-                cache_trace::failure(root_id.as_deref(), response.status().as_u16());
-            }
-            result
-        }))
+        Box::pin(selection_tag::scope(cache_trace::scope(
+            requested,
+            async move {
+                let result = self.run_inner(ctx, metrics_endpoint, retry_config).await;
+                if let Err(response) = &result {
+                    cache_trace::failure(root_id.as_deref(), response.status().as_u16());
+                }
+                result
+            },
+        )))
     }
 
     /// The run itself, as the future [`Self::run`] boxes: an `async move`
@@ -711,9 +721,7 @@ impl RequestPipeline {
                     Err(response) => response,
                 };
 
-                if failure.extensions().get::<ReportedRefusal>().is_some() {
-                    // The re-selection wrote this refusal's line (rate-limited,
-                    // with the pool's state), as for the first selection.
+                if Self::stage_refusal(&failure) {
                     debug!(
                         attempt,
                         status = %failure.status(),
@@ -1519,6 +1527,7 @@ impl RequestPipeline {
             ctx.input.rate_limit_cell = Some(rate_limit_cell.clone());
             self.run(ctx, None, None)
         };
+        let run = processor::SCORE_LAYOUT.scope(Default::default(), run);
         let result = match run.await {
             Ok(RunOutcome::Early(_)) => {
                 // Streaming not supported for responses sync mode

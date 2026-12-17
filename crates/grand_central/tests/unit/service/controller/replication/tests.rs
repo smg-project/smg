@@ -27,9 +27,16 @@ use crate::{
     worker_host::tests::stand,
 };
 
+mod rate_limits;
 mod restores;
 mod synced_waits;
 mod wakes;
+
+impl Feed {
+    pub(super) fn look(&mut self, now: Instant) -> Step {
+        self.look_with(|| now)
+    }
+}
 
 /// The same over one file of leases with the log's places starting after
 /// `first`: zero in the cases, whose tables read a log's places from one.
@@ -65,7 +72,7 @@ impl Hold {
     /// A hold of `cut` from `now`, with no room taken first: a case's own.
     fn of(cut: Arc<StoreCheckpoint>, now: Instant) -> Self {
         Self {
-            held: Mutex::new(Held::Cut(cut, now)),
+            held: Mutex::new(Held::Cut(cut, now, Pages::default())),
             freed: watch::Sender::default(),
         }
     }
@@ -87,7 +94,7 @@ impl Kept {
 impl Parts {
     /// The parts of `cut` from `now`, counted by no leader: a case's own.
     fn of(cut: Arc<StoreCheckpoint>, now: Instant) -> Self {
-        Self::held(Arc::new(Hold::of(cut, now)))
+        Self::held(Reservation(Arc::new(Hold::of(cut, now))))
     }
 }
 
@@ -108,10 +115,312 @@ pub(in crate::service::controller) fn parts(
     sent
 }
 
+pub(super) fn successor_snapshot() -> Vec<proto::ReplicationBatch> {
+    let mut leader = Leader::leading();
+    assert!(leader.elector.release().expect("the old term"));
+    let Ok(TickOutcome::Acquired { term }) = leader.elector.tick(leader.at) else {
+        panic!("the successor's term");
+    };
+    leader.store.set_term(term);
+    leader.writes(0);
+    let source = rate_limits::source(&leader);
+    let (mut parts, _) = source
+        .restore(term, || leader.at, true)
+        .expect("the successor leads")
+        .expect("room for its cut");
+    std::iter::from_fn(|| parts.next(leader.at).map(|(batch, _)| batch)).collect()
+}
+
+pub(super) fn standby_policies(
+    store: &Arc<MemoryStore>,
+    policy: Option<&proto::GenerationEvent>,
+) -> Arc<Generations> {
+    let door = rate_limits::policies(store);
+    if let Some(policy) = policy {
+        door.following(policy)
+            .expect("the leader's policy")
+            .land(None)
+            .expect("installed");
+    }
+    door
+}
+
+#[test]
+fn a_decision_before_its_lease_must_finish_before_the_first_copy_lands() {
+    use std::{sync::mpsc, thread};
+
+    use self::rate_limits::{passes, receive_baseline, source_with, POLICY};
+    use super::standby::{Follower, Halt};
+    use crate::engine::DecisionSlot;
+
+    let requests = "requests_per_minute";
+    let tokens = "tokens_per_minute";
+    for policy in [
+        POLICY.replace(tokens, requests),
+        POLICY.replace(requests, tokens),
+    ] {
+        for snapshot in [false, true] {
+            let mut old = Leader::over(journaled_at(&LeasePlace::File("shared".into()), 0, 2));
+            old.store.set_term(old.term);
+            let door = source_with(&old, &policy).documents.expect("the policy");
+            let store = &old.store;
+            let follower =
+                Follower::new(Arc::clone(store), Arc::clone(&old.log), old.objects()).through(door);
+            follower.expect_copies(true);
+            let mut next = Leader::leading();
+            let source = source_with(&next, &policy);
+            assert_eq!(next.log.head(), follower.place());
+            assert!(next.elector.release().expect("the first term"));
+            let Ok(TickOutcome::Acquired { term }) = next.elector.tick(next.at) else {
+                panic!("the next term");
+            };
+            next.term = term;
+            next.store.set_term(term);
+            assert!(passes(&next.store, 17, 1, next.at));
+            let receive = || receive_baseline(&source, &next, &follower, snapshot, next.at);
+
+            let blocked = thread::scope(|scope| {
+                let (started, ready) = mpsc::channel();
+                let (resume, paused) = mpsc::channel();
+                let at = old.at;
+                scope.spawn(move || {
+                    let _slot = DecisionSlot::new(1).enter();
+                    let _deciding = store.at_work();
+                    started.send(()).expect("past the first fence check");
+                    if paused.recv().is_ok() {
+                        assert!(passes(store, 7, 1, at));
+                    }
+                });
+                ready.recv().expect("a decision in progress");
+                assert!(old.elector.release().expect("the old term"));
+                assert!(!store.longest_on_file(0, None).1);
+                let result = receive();
+                resume.send(()).expect("finish the decision");
+                result
+            });
+            if snapshot {
+                assert_eq!(blocked, Ok(false));
+            } else {
+                let Err(Halt::Lost(at)) = blocked else {
+                    panic!("replay must stop before installing either copy, got {blocked:?}");
+                };
+                assert_eq!(at.seq, next.log.head().seq - 1);
+            }
+            assert_eq!(receive(), Ok(true));
+            assert!(election::taken(store, term + 1));
+            assert!(!passes(store, 17, 1, next.at), "the successor's spending");
+            assert!(
+                passes(store, 7, 1, next.at),
+                "the stale charge was replaced"
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_named_hand_off_waits_for_every_copy_of_a_policy_sent_on_an_open_stream() {
+    use self::rate_limits::{follows_from, passes, redial, source_with, standby, PLAIN, POLICY};
+    use crate::service::controller::policy::generations::Format;
+
+    #[derive(Debug)]
+    enum Later {
+        Nothing,
+        Spending,
+        Policy,
+        Removal,
+    }
+
+    let prior = POLICY.replace("tokens_per_minute: 10", "tokens_per_minute: 9");
+    for (initial, later, frames, met) in [
+        (PLAIN, Later::Nothing, 1, false),
+        (PLAIN, Later::Nothing, 2, false),
+        (PLAIN, Later::Nothing, 3, true),
+        (PLAIN, Later::Spending, 3, false),
+        (PLAIN, Later::Spending, 4, true),
+        (PLAIN, Later::Policy, 1, false),
+        (PLAIN, Later::Policy, 4, true),
+        (PLAIN, Later::Removal, 1, false),
+        (PLAIN, Later::Removal, 2, true),
+        (prior.as_str(), Later::Removal, 1, false),
+        (prior.as_str(), Later::Removal, 2, true),
+    ] {
+        let leader = Leader::leading();
+        let removing = matches!(later, Later::Removal);
+        let source = source_with(&leader, initial);
+        let (store, follower) = standby();
+        let mut feed = follows_from(&source, &leader, START, true);
+        let first = batch(feed.look(leader.at));
+        follower.apply(&first, leader.at).expect("original policy");
+        let before = follower.place().seq;
+        feed.ack(before);
+        feed.backlog = 1;
+        let door = source.documents.as_ref().expect("the door");
+        door.apply(POLICY.into(), Format::Yaml).expect("limits");
+        let target = leader.log.head();
+        assert_eq!(target.seq, before + 1);
+        let (result, ()) = tokio::join!(
+            biased;
+            source.synced_standby(leader.term, STANDBY, 2 * RECHECK),
+            async {
+                if matches!(later, Later::Policy) {
+                    let newer = POLICY.replace("round-robin", "random");
+                    door.apply(newer.into_bytes(), Format::Yaml).expect("a later policy");
+                }
+                assert!(passes(&leader.store, 7, 10, leader.at));
+                if removing {
+                    door.apply(PLAIN.into(), Format::Yaml).expect("limits removed");
+                    leader.writes(0);
+                }
+                for frame in 0..frames {
+                    if frame == 1 && matches!(later, Later::Spending) {
+                        assert!(passes(&leader.store, 8, 0, leader.at));
+                        drop(follows_from(&source, &leader, START, true));
+                    }
+                    let sent = batch(feed.look(leader.at));
+                    assert_eq!(sent.events.len(), 1);
+                    if frame == 0 {
+                        assert_eq!(cases(&sent), ["generation"]);
+                        assert_eq!(sent.first_seq, target.seq);
+                    }
+                    follower.apply(&sent, leader.at).expect("one event");
+                    feed.ack(follower.place().seq);
+                }
+            }
+        );
+        let expected = if met { Ok(()) } else { Err(Unsynced::Behind) };
+        assert_eq!(result, expected, "{later:?}, {frames} frames");
+        if removing {
+            let (policy, mark) = if met { (3, before + 2) } else { (1, before) };
+            assert_eq!(store.snapshot().spec().generation(), policy);
+            assert_eq!(feed.said.load(Ordering::Relaxed), mark);
+            assert_eq!(leader.log.head().seq - feed.place.seq, 3 - frames);
+            drop(feed);
+            let resumed = redial(&source, &leader, &follower);
+            assert_eq!(resumed.said.load(Ordering::Relaxed) >= target.seq, met);
+        } else if met {
+            assert!(election::taken(&store, leader.term + 1));
+            assert!(!passes(&store, 7, 0, leader.at));
+            assert!(!passes(&store, 9, 1, leader.at));
+        } else {
+            assert_eq!(feed.said.load(Ordering::Relaxed), before);
+        }
+    }
+}
+
+#[test]
+fn a_redial_needs_a_new_baseline_after_a_term_or_policy_change() {
+    use self::rate_limits::{receive_baseline, redial, source, standby, POLICY};
+    use crate::service::controller::policy::generations::Format;
+
+    for retake in [false, true] {
+        let mut leader = Leader::leading();
+        let source = source(&leader);
+        let (_, follower) = standby();
+        assert_eq!(
+            receive_baseline(&source, &leader, &follower, false, leader.at),
+            Ok(true)
+        );
+        if retake {
+            assert!(leader.elector.release().expect("the first term"));
+            let Ok(TickOutcome::Acquired { term }) = leader.elector.tick(leader.at) else {
+                panic!("the next term");
+            };
+            leader.term = term;
+            leader.store.set_term(term);
+        } else {
+            let changed = POLICY.replace("tokens_per_minute: 10", "tokens_per_minute: 9");
+            let documents = source.documents.as_ref().expect("the policy");
+            documents
+                .apply(changed.into_bytes(), Format::Yaml)
+                .expect("the next policy");
+        }
+        let before = leader.log.head();
+        let mut feed = redial(&source, &leader, &follower);
+        let head = leader.log.head();
+        assert_eq!(head.seq, before.seq + 2);
+        feed.backlog = 1;
+        for _ in follower.place().seq..head.seq {
+            assert_eq!(feed.said.load(Ordering::Relaxed), 0, "retake {retake}");
+            follower
+                .apply(&batch(feed.look(leader.at)), leader.at)
+                .expect("replay under the new term or policy");
+            feed.ack(follower.place().seq);
+        }
+        assert_eq!(feed.said.load(Ordering::Relaxed), head.seq);
+    }
+}
+
+#[test]
+fn a_reconnect_can_only_report_positions_between_each_baseline_and_its_hello() {
+    let leader = Leader::leading();
+    let source = rate_limits::source(&leader);
+    let generation = leader.store.snapshot().spec().generation();
+    let policy = leader.log.head();
+    let report = |at, words: &[u64], trailing| {
+        let mut bytes: Vec<_> = words.iter().copied().flat_map(u64::to_be_bytes).collect();
+        if trailing {
+            bytes.push(0);
+        }
+        let header = BinaryMetadataValue::from_bytes(&bytes);
+        let feed = feed_from(&source, &leader, at, true, Some(&header));
+        feed.said.load(Ordering::Relaxed)
+    };
+    assert_eq!(
+        report(policy, &[generation, policy.seq, policy.seq], false),
+        0
+    );
+    let head = leader.log.head();
+    let h = head.seq;
+    assert_eq!(h, policy.seq + 2);
+    assert!(rate_limits::passes(&leader.store, 7, 1, leader.at));
+    for (words, trailing, expected) in [
+        (vec![generation, h, h], false, h),
+        (vec![generation, h, h], true, 0),
+        (vec![generation, h], false, 0),
+        (vec![generation, h, h, h], false, 0),
+        (vec![generation + 1, h, h], false, 0),
+        (vec![generation, h, h + 1], false, 0),
+        (vec![generation, h, h - 1], false, 0),
+        (vec![generation, h - 1, h], false, h - 1),
+    ] {
+        assert_eq!(report(head, &words, trailing), expected, "{words:?}");
+    }
+}
+
 const IDENTITY: &str = "controller-0@10.0.0.7:30100";
 
 /// The standby the cases' feeds name.
 const STANDBY: &str = "controller-1";
+
+fn standby_identity() -> ReplicaIdentity {
+    ReplicaIdentity::Stated(STANDBY.to_owned())
+}
+
+fn feed_from(
+    source: &Replication,
+    leader: &Leader,
+    place: Position,
+    copies: bool,
+    reported: Option<&BinaryMetadataValue>,
+) -> Feed {
+    let hello = proto::ReplicaHello {
+        replica_id: STANDBY.to_owned(),
+        last_applied_seq: place.seq,
+        last_applied_term: place.term,
+        rate_limit_copies: copies,
+        ..proto::ReplicaHello::default()
+    };
+    source
+        .joins(
+            &Floors::default(),
+            leader.term,
+            &standby_identity(),
+            &hello,
+            reported,
+            || leader.at,
+        )
+        .expect("the leader accepts the hello")
+}
 
 /// A replica that took a free lease of its own at `at`, and a store
 /// that journals as a run's does under a shared lease.
@@ -188,19 +497,29 @@ impl Leader {
     fn feed(&self, place: Position, backlog: u64) -> Feed {
         Feed {
             term: self.term,
+            take: Take {
+                holder: "leader-0@10.0.0.1:50051".to_owned(),
+                stamp: 1,
+            },
             place,
             acked: place.seq,
             backlog,
             full: None,
             beat: self.at,
             next_look: self.at + BEAT,
+            sample_again_at: None,
             room: None,
             entries: Vec::new(),
+            rate_limit_copies: false,
+            copying: None,
             source: self.replication(),
             standby: STANDBY.to_owned(),
             restore: Restore::No,
             restored: None,
+            cuts: VecDeque::new(),
             said: Arc::default(),
+            owed: Vec::new(),
+            vouched: true,
         }
     }
 
@@ -242,6 +561,25 @@ impl Leader {
 const START: Position = Position { seq: 0, term: 0 };
 const RING: u64 = WATCHED_EVENTS as u64;
 
+/// `standby`'s feed as `joins` opens it: admitted under `term` at `now`.
+fn joined(
+    source: &Replication,
+    standby: &str,
+    term: u64,
+    place: Position,
+    max_backlog: u32,
+    now: Instant,
+) -> Feed {
+    let take = leads(&source.fence, term, now).expect("the replica leads the term");
+    let hello = proto::ReplicaHello {
+        last_applied_seq: place.seq,
+        last_applied_term: place.term,
+        max_backlog,
+        ..proto::ReplicaHello::default()
+    };
+    Feed::join(source, standby, term, take, &hello, now)
+}
+
 fn batch(step: Step) -> proto::ReplicationBatch {
     match step {
         Step::Batch(batch) => batch,
@@ -255,6 +593,9 @@ fn resync(feed: &mut Feed, at: Instant) -> Why {
     let word = proto::ReplicationBatch {
         resync_required: true,
         head_seq: feed.source.log.head().seq,
+        acquired_at_micros: feed.take.stamp,
+        acquired_by: feed.take.holder.clone(),
+        acquired_term: feed.term,
         ..proto::ReplicationBatch::default()
     };
     match (feed.look(at), &feed.restore) {
@@ -402,14 +743,21 @@ fn a_replica_deposed_while_it_awaited_the_hello_joins_no_feed() {
         replica_id: replica.to_owned(),
         last_applied_seq: place.seq,
         term_seen: seen,
-        max_backlog: 0,
         last_applied_term: place.term,
+        ..Default::default()
     };
     // No election listens here: a term above the leader's is said nowhere.
     let floors = Floors::default();
     let joins = |hello: &proto::ReplicaHello, now| {
         replication
-            .joins(&floors, leader.term, STANDBY, hello, now)
+            .joins(
+                &floors,
+                leader.term,
+                &standby_identity(),
+                hello,
+                None,
+                || now,
+            )
             .map(|feed| feed.restore)
             .map_err(|status| status.code())
     };
@@ -446,6 +794,62 @@ fn a_replica_deposed_while_it_awaited_the_hello_joins_no_feed() {
     }
 }
 
+#[test]
+fn a_tls_standby_must_prove_its_controller_id_before_the_leader_reads_its_term() {
+    let leader = Leader::leading();
+    let replication = leader.replication();
+    let floors = Floors::default();
+    let (door, said) = Said::door();
+    floors.open(door);
+    let names = ["", "::1", "NodeA", "*.replicas.test", STANDBY].map(str::to_owned);
+    let identity = rcgen::generate_simple_self_signed(names).expect("a replica certificate");
+    let peer = ReplicaIdentity::Certified(Arc::new(vec![identity.cert.into()]));
+    let above = leader.term + 1;
+    let join = |id: &str, term_seen| {
+        let hello = proto::ReplicaHello {
+            replica_id: id.to_owned(),
+            term_seen,
+            ..proto::ReplicaHello::default()
+        };
+        replication
+            .joins(&floors, leader.term, &peer, &hello, None, || leader.at)
+            .map(|_| ())
+            .map_err(|status| status.code())
+    };
+    for id in [
+        "",
+        "::1",
+        "controller-2",
+        "nodea",
+        "NodeA.",
+        "one.replicas.test",
+    ] {
+        assert_eq!(join(id, above), Err(Code::Unauthenticated), "{id}");
+    }
+    assert!(said.terms().is_empty());
+    assert_eq!(join("NodeA", leader.term), Ok(()));
+    assert_eq!(join(STANDBY, leader.term), Ok(()));
+    assert_eq!(join(STANDBY, above), Err(Code::FailedPrecondition));
+    assert_eq!(said.terms(), [above]);
+}
+
+#[test]
+fn a_tls_standby_can_use_a_literal_controller_id_that_is_not_a_hostname() {
+    let certificate = |names| {
+        rcgen::generate_simple_self_signed(names)
+            .expect("a certificate")
+            .cert
+            .into()
+    };
+    let leaf = certificate(["127.0.0.2", "replica.1"].map(str::to_owned));
+    let issuer = certificate(["127.0.0.3", "replica.2"].map(str::to_owned));
+    let peer = ReplicaIdentity::Certified(Arc::new(vec![leaf, issuer]));
+    assert!(peer.matches("replica.1"));
+    assert!(peer.matches("127.0.0.2"));
+    assert!(!peer.matches("replica.2"));
+    assert!(!peer.matches("127.0.0.3"));
+}
+
 /// A hello that states a term above the leader's is refused in the words
 /// it always was, and its term is said to the election through the floors'
 /// one door: once a rising term, as a gateway's floor is. A term at or
@@ -465,12 +869,14 @@ fn a_hello_above_the_leaders_term_says_its_term_to_the_election() {
         replica_id: STANDBY.to_owned(),
         last_applied_seq: place.seq,
         term_seen: seen,
-        max_backlog: 0,
         last_applied_term: place.term,
+        ..Default::default()
     };
     let joins = |hello: &proto::ReplicaHello| {
         replication
-            .joins(&floors, term, STANDBY, hello, leader.at)
+            .joins(&floors, term, &standby_identity(), hello, None, || {
+                leader.at
+            })
             .map(|_| ())
             .map_err(|status| (status.code(), status.message().to_owned()))
     };
@@ -526,11 +932,13 @@ fn a_hello_at_the_last_believed_term_says_its_term_to_the_election() {
         replica_id: STANDBY.to_owned(),
         last_applied_seq: held.seq,
         term_seen: last,
-        max_backlog: 0,
         last_applied_term: held.term,
+        ..Default::default()
     };
     let refused = replication
-        .joins(&floors, term, STANDBY, &hello, leader.at)
+        .joins(&floors, term, &standby_identity(), &hello, None, || {
+            leader.at
+        })
         .map(|_| ())
         .map_err(|status| (status.code(), status.message().to_owned()));
     assert_eq!(
@@ -571,11 +979,11 @@ fn a_leader_shown_a_hello_above_its_term_leaves_for_a_take_above_it() {
         replica_id: STANDBY.to_owned(),
         last_applied_seq: 0,
         term_seen: 4,
-        max_backlog: 0,
         last_applied_term: 0,
+        ..Default::default()
     };
     let refused = replication
-        .joins(&floors, 1, STANDBY, &hello, Instant::now())
+        .joins(&floors, 1, &standby_identity(), &hello, None, Instant::now)
         .map(|_| ())
         .map_err(|status| status.code());
     assert_eq!(refused, Err(Code::FailedPrecondition));
@@ -723,7 +1131,8 @@ fn a_batch_stops_at_its_bound_to_the_byte_and_holds_its_first_event_whatever_it_
     assert!(read.is_ok());
     let first = entries.first().expect("the take's event").at;
     let head = leader.log.head();
-    let (all, last) = fitting(first, head.seq, &entries, usize::MAX, None);
+    let (all, last) =
+        fitting(first, head.seq, &entries, usize::MAX, None, None).expect("no copies");
     assert_eq!((all.len(), last), (5, head));
     // What a batch of the first `count` events weighs on the wire.
     let weighs = |count: usize| {
@@ -734,18 +1143,24 @@ fn a_batch_stops_at_its_bound_to_the_byte_and_holds_its_first_event_whatever_it_
             resync_required: false,
             snapshot: None,
             head_seq: head.seq,
+            // The widest take a frame states.
+            acquired_at_micros: u64::MAX,
+            acquired_by: String::new(),
+            acquired_term: u64::MAX,
         }
         .encoded_len()
     };
     for count in 2..=5 {
-        let (fits, last) = fitting(first, head.seq, &entries, weighs(count), None);
+        let (fits, last) =
+            fitting(first, head.seq, &entries, weighs(count), None, None).expect("no copies");
         assert_eq!(fits.len(), count);
         assert_eq!(last.seq, first.seq + count as u64 - 1);
-        let (short, _) = fitting(first, head.seq, &entries, weighs(count) - 1, None);
+        let (short, _) =
+            fitting(first, head.seq, &entries, weighs(count) - 1, None, None).expect("no copies");
         assert_eq!(short.len(), count - 1, "one byte under {count} events");
     }
     // No bound is under the first event: a batch always moves the place.
-    let (alone, last) = fitting(first, head.seq, &entries, 0, None);
+    let (alone, last) = fitting(first, head.seq, &entries, 0, None, None).expect("no copies");
     assert_eq!((alone.len(), last), (1, first));
 }
 
@@ -759,7 +1174,7 @@ fn a_standby_that_joins_far_along_owes_nothing_it_applied() {
         seq: 900,
         term: leader.term,
     };
-    let mut feed = Feed::join(
+    let mut feed = joined(
         &leader.replication(),
         STANDBY,
         leader.term,
@@ -783,7 +1198,7 @@ fn a_hello_joins_where_the_log_holds_its_place_under_a_term() {
     leader.store.set_term(leader.term);
     let head = leader.log.head();
     let join = |place| {
-        Feed::join(
+        joined(
             &leader.replication(),
             STANDBY,
             leader.term,
@@ -833,7 +1248,7 @@ fn a_place_of_the_run_before_under_an_equal_term_is_told_to_start_again() {
     let head = after.log.head();
     assert_eq!(held.term, head.term, "one term, two runs");
     let join = |place| {
-        Feed::join(
+        joined(
             &after.replication(),
             STANDBY,
             after.term,
@@ -894,7 +1309,7 @@ fn a_place_of_the_run_before_under_an_equal_term_is_told_to_start_again() {
 fn a_bound_of_zero_is_the_logs_own_and_no_bound_is_above_it() {
     let leader = Leader::leading();
     let bound = |asked| {
-        Feed::join(
+        joined(
             &leader.replication(),
             STANDBY,
             leader.term,
@@ -960,21 +1375,6 @@ fn every_frame_states_the_logs_head_as_its_look_found_it() {
     let part = batch(lost.look(leader.at));
     assert!(part.snapshot.is_some());
     assert_eq!(part.head_seq, head.seq);
-}
-
-#[test]
-fn a_batch_puts_the_heartbeat_off_a_second() {
-    let leader = Leader::leading();
-    let mut feed = leader.feed(START, RING);
-    // The take's own event, sent 600 ms after the hello.
-    let sent = leader.at + Duration::from_millis(600);
-    assert!(!batch(feed.look(sent)).events.is_empty());
-    // A second after the hello, 600 ms after the batch: silent still.
-    assert!(matches!(
-        feed.look(leader.at + Duration::from_millis(1_200)),
-        Step::Idle
-    ));
-    assert!(batch(feed.look(sent + BEAT)).events.is_empty());
 }
 
 #[test]
@@ -1365,7 +1765,10 @@ fn a_status_entry_names_the_models_its_row_served_at_the_write() {
         .expect("the log holds its start");
     let statuses = entries.iter().filter_map(|entry| match &entry.event {
         Written::Status { to, models, .. } => Some((*to, models.to_vec())),
-        Written::Member { .. } | Written::Term | Written::Generation { .. } => None,
+        Written::Member { .. }
+        | Written::Term
+        | Written::Generation { .. }
+        | Written::RateLimits { .. } => None,
     });
     let (m, n) = ("m".to_owned(), "n".to_owned());
     let told = [
@@ -1388,14 +1791,7 @@ impl Stood {
         term: u64,
     ) -> Self {
         let head = replication.log.head();
-        Self(Feed::join(
-            replication,
-            standby,
-            term,
-            head,
-            0,
-            Instant::now(),
-        ))
+        Self(joined(replication, standby, term, head, 0, Instant::now()))
     }
 
     /// The stream of `standby` under `term`, joined before every write: it
@@ -1405,14 +1801,7 @@ impl Stood {
         standby: &str,
         term: u64,
     ) -> Self {
-        Self(Feed::join(
-            replication,
-            standby,
-            term,
-            START,
-            0,
-            Instant::now(),
-        ))
+        Self(joined(replication, standby, term, START, 0, Instant::now()))
     }
 
     /// One look now: the status the stream ends under, or `None` where the
@@ -1429,4 +1818,169 @@ fn end_of(feed: &mut Feed, at: Instant) -> Option<Status> {
         Step::Close(status) => Some(status),
         Step::Idle | Step::Batch(_) => None,
     }
+}
+
+/// Every frame of a feed states the take its leader led at the join, as
+/// the lease record states it. A take of the lease again comes under a
+/// new term: the feed of the last one is closed at its next look, before
+/// any frame, and a feed joined under the new term states the new take.
+#[test]
+fn every_frame_of_a_feed_states_the_take_it_joined_under() {
+    let mut leader = Leader::leading();
+    leader.writes(3);
+    let replication = leader.replication();
+    let take = leader
+        .elector
+        .observed()
+        .expect("the take")
+        .acquired_at_micros;
+    assert_ne!(take, 0);
+    let mut feed = joined(&replication, STANDBY, leader.term, START, 0, leader.at);
+    let events = batch(feed.look(leader.at));
+    assert!(!events.events.is_empty());
+    assert_eq!(events.acquired_at_micros, take, "a batch of events");
+    let beat = batch(feed.look(leader.at + BEAT));
+    assert!(beat.events.is_empty());
+    assert_eq!(beat.acquired_at_micros, take, "a heartbeat");
+    // The lease is left and taken again.
+    let again = leader.at + Duration::from_secs(1);
+    assert!(leader.elector.release().expect("the release"));
+    let took = leader.elector.tick(again).expect("the take again");
+    let TickOutcome::Acquired { term } = took else {
+        panic!("taken again, not {took:?}");
+    };
+    assert!(term > leader.term);
+    assert!(
+        matches!(feed.look(again), Step::Close(_)),
+        "the last take's feed"
+    );
+    let retaken = leader
+        .elector
+        .observed()
+        .expect("the take")
+        .acquired_at_micros;
+    assert_ne!(retaken, take);
+    let mut next = joined(&replication, STANDBY, term, START, 0, again);
+    assert_eq!(batch(next.look(again)).acquired_at_micros, retaken);
+}
+
+/// A hello admitted before a late renewal joins a feed that states the
+/// take the admission read: the renewal opens a new window after the
+/// hello's instant, and no second read of the fence finds none.
+#[test]
+fn a_feed_admitted_before_a_late_renewal_states_its_take() {
+    let mut leader = Leader::leading();
+    leader.writes(1);
+    let replication = leader.replication();
+    let take = leader
+        .elector
+        .observed()
+        .expect("the take")
+        .acquired_at_micros;
+    let deadline = ElectionSettings::default().renew_deadline;
+    let hello = leader.at + deadline - Duration::from_millis(100);
+    let admitted = leads(&replication.fence, leader.term, hello).expect("admitted");
+    // The renewal lands past the window the hello was admitted in.
+    let late = leader.at + deadline + Duration::from_millis(500);
+    let renewed = leader.elector.tick(late).expect("the renewal");
+    assert!(
+        matches!(renewed, TickOutcome::Renewed { .. }),
+        "{renewed:?}"
+    );
+    assert_eq!(replication.fence.leader_term(hello), None);
+    let mut feed = Feed::join(
+        &replication,
+        STANDBY,
+        leader.term,
+        admitted,
+        &proto::ReplicaHello::default(),
+        hello,
+    );
+    assert_eq!(batch(feed.look(late)).acquired_at_micros, take);
+}
+
+/// A take the log rejects leads nothing, so no feed is admitted under it
+/// and no frame states its stamp. After a hand-over and a take the log
+/// starts, a standby is synced with that take's frames alone.
+#[test]
+fn a_take_the_log_rejects_admits_no_feed_and_syncs_no_standby() {
+    use crate::service::{
+        controller::replication::standby::Lag,
+        elector::{MemoryLease, Take},
+    };
+    let lease = MemoryLease::new();
+    let mut a = Elector::new(
+        Box::new(lease.clone()),
+        IDENTITY,
+        ElectionSettings::default(),
+    )
+    .expect("valid settings");
+    let (store, log, _) = journaled_from(&LeasePlace::File("shared".into()), 0);
+    let replication = Replication::new(
+        Arc::clone(&store),
+        log,
+        a.fence(),
+        holder(&store),
+        Wakes::none(),
+    );
+    let (writer, lag) = Lag::new(Duration::from_secs(10));
+    writer.follow();
+    // z's release: the next take has no holder to wait for, so a lead
+    // would open at once.
+    let mut z = Elector::new(
+        Box::new(lease.clone()),
+        "z@host:9",
+        ElectionSettings::default(),
+    )
+    .expect("valid settings");
+    let at = Instant::now() + Duration::from_secs(3);
+    z.lead_at(at);
+    assert!(z.release().expect("z's release"));
+    let rejected = a.tick_taking(at, |_| false).expect("the take");
+    assert_eq!(rejected, TickOutcome::Acquired { term: 2 });
+    let refused = a.observed().expect("the take").acquired_at_micros;
+    for late in [0, 1, 3, 10] {
+        let look = at + Duration::from_secs(late);
+        assert!(leads(&replication.fence, 2, look).is_err(), "{late} s on");
+    }
+    // The hand-over, then a take the log starts: a take that never led
+    // hands its wait on, so the next take waits it out.
+    assert!(a.release().expect("the release"));
+    let (mut again, mut took) = (at, None);
+    for step in 1..=10 {
+        again = at + Duration::from_secs(step);
+        let tick = a.tick_taking(again, |term| {
+            store.set_term(term);
+            true
+        });
+        if let TickOutcome::Acquired { term } = tick.expect("a step") {
+            took = Some(term);
+            break;
+        }
+    }
+    assert_eq!(took, Some(3));
+    let real = a.observed().expect("the take").acquired_at_micros;
+    assert_ne!(real, refused);
+    let take = leads(&replication.fence, 3, again).expect("the take leads");
+    assert_eq!(take.stamp, real);
+    let mut feed = Feed::join(
+        &replication,
+        STANDBY,
+        3,
+        take,
+        &proto::ReplicaHello::default(),
+        again,
+    );
+    let frame = batch(feed.look(again + BEAT));
+    assert_eq!(frame.acquired_at_micros, real);
+    let of = |stamp| Take {
+        holder: IDENTITY.to_owned(),
+        stamp,
+    };
+    writer.follow_take(&of(frame.acquired_at_micros), frame.acquired_term);
+    writer.applied(again);
+    lag.tell(Some((&of(real), 3)));
+    assert!(!lag.unsynced_at(again));
+    lag.tell(Some((&of(refused), 2)));
+    assert!(lag.unsynced_at(again), "the rejected take");
 }

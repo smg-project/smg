@@ -1,6 +1,7 @@
 //! The wait of a `StepDown` for a synced standby, and a stream's end behind a leave that names one.
 
 use super::*;
+use crate::service::controller::service::nomination;
 
 /// A wait no case of these runs out by itself.
 const FIVE_SECONDS: Duration = Duration::from_secs(5);
@@ -22,7 +23,7 @@ async fn a_wait_for_a_synced_standby_is_met_by_a_standing_streams_own_word() {
 
     // A standby that joins at the start is sent the log, and has said
     // nothing of it yet.
-    let mut feed = Feed::join(&replication, STANDBY, leader.term, START, 0, leader.at);
+    let mut feed = joined(&replication, STANDBY, leader.term, START, 0, leader.at);
     let head = leader.log.head();
     assert_eq!(batch(feed.look(leader.at)).head_seq, head.seq);
     assert_eq!(feed.place, head);
@@ -37,14 +38,14 @@ async fn a_wait_for_a_synced_standby_is_met_by_a_standing_streams_own_word() {
     assert!(replication.synced_standby(term, "", wait).await.is_err());
 
     // A hello at the head, a place the log holds, is that standby's word.
-    let feed = Feed::join(&replication, STANDBY, leader.term, head, 0, leader.at);
+    let feed = joined(&replication, STANDBY, leader.term, head, 0, leader.at);
     assert!(replication.synced_standby(term, "", at_once).await.is_ok());
     drop(feed);
 
     // A standby the log does not continue is restored. The snapshot sent
     // is not its word: its acknowledgement of the snapshot's place is.
     let lost = past_the_head(&leader);
-    let mut feed = Feed::join(&replication, STANDBY, leader.term, lost, 0, leader.at);
+    let mut feed = joined(&replication, STANDBY, leader.term, lost, 0, leader.at);
     assert_eq!(resync(&mut feed, leader.at), Why::Place(lost));
     let rows = batch(feed.look(leader.at));
     assert!(rows.snapshot.is_some_and(|part| part.last));
@@ -61,7 +62,7 @@ async fn a_wait_for_a_synced_standby_reads_the_head_once() {
     let leader = Leader::leading();
     leader.writes(3);
     let replication = leader.replication();
-    let mut feed = Feed::join(&replication, STANDBY, leader.term, START, 0, leader.at);
+    let mut feed = joined(&replication, STANDBY, leader.term, START, 0, leader.at);
     let head = leader.log.head();
     assert_eq!(batch(feed.look(leader.at)).head_seq, head.seq);
     let mut waiting = JoinSet::new();
@@ -101,7 +102,7 @@ async fn a_wait_for_a_synced_standby_reads_no_stream_of_an_earlier_term() {
     let leader = Leader::leading();
     leader.writes(3);
     let replication = leader.replication();
-    let mut feed = Feed::join(&replication, STANDBY, leader.term, START, 0, leader.at);
+    let mut feed = joined(&replication, STANDBY, leader.term, START, 0, leader.at);
     let old = leader.log.head();
     assert_eq!(batch(feed.look(leader.at)).head_seq, old.seq);
     feed.ack(old.seq);
@@ -181,7 +182,7 @@ async fn a_wait_for_a_named_standby_is_met_by_that_standbys_word_alone() {
     let head = leader.log.head();
     // Another standby holds the head: a wait for any standby is met, and
     // the wait for the one named runs its whole length.
-    let other = Feed::join(&replication, "controller-2", term, head, 0, leader.at);
+    let other = joined(&replication, "controller-2", term, head, 0, leader.at);
     assert_eq!(replication.synced_standby(term, "", at_once).await, Ok(()));
     let begun = tokio::time::Instant::now();
     let unmet = replication.synced_standby(term, STANDBY, wait).await;
@@ -190,7 +191,7 @@ async fn a_wait_for_a_named_standby_is_met_by_that_standbys_word_alone() {
 
     // The standby named joins at the start: its stream stands, and it has
     // said nothing of the head.
-    let mut feed = Feed::join(&replication, STANDBY, term, START, 0, leader.at);
+    let mut feed = joined(&replication, STANDBY, term, START, 0, leader.at);
     assert_eq!(batch(feed.look(leader.at)).head_seq, head.seq);
     let unmet = replication.synced_standby(term, STANDBY, wait).await;
     assert_eq!(unmet, Err(Unsynced::Behind));
@@ -206,16 +207,18 @@ async fn a_wait_for_a_named_standby_is_met_by_that_standbys_word_alone() {
 }
 
 /// Behind a leave to a named successor a stream's end waits for the
-/// election's answer, and then names the successor: the release is written
-/// by then, or its write failed. Every stream of the term says the same
-/// name, under the code and the words of any stream's end at a leave.
+/// election's answer, and then names the successor with the take it left:
+/// the release is written by then, or its write failed. Every stream of
+/// the term says the same name, under the code and the words of any
+/// stream's end at a leave.
 #[test]
 fn a_stream_of_a_named_leave_ends_behind_the_elections_answer_and_names_the_successor() {
     let leader = Leader::leading();
     leader.writes(1);
+    let take = leader.elector.observed().expect("the take").take();
     let replication = leader.replication();
-    let mut named = Feed::join(&replication, STANDBY, leader.term, START, 0, leader.at);
-    let mut other = Feed::join(
+    let mut named = joined(&replication, STANDBY, leader.term, START, 0, leader.at);
+    let mut other = joined(
         &replication,
         "controller-2",
         leader.term,
@@ -239,7 +242,8 @@ fn a_stream_of_a_named_leave_ends_behind_the_elections_answer_and_names_the_succ
             status.message(),
             format!("this replica no longer leads term {}", leader.term)
         );
-        assert_eq!(successor(&status).as_deref(), Some(STANDBY));
+        let left = Some((take.clone(), leader.term));
+        assert_eq!(nomination(&status), Some((STANDBY.to_owned(), left)));
     }
 }
 
@@ -285,4 +289,70 @@ fn a_stream_ends_with_no_name_where_the_election_left_no_lease_at_the_word() {
         .expect("the cell holds the first answer's other end");
     let status = end_of(&mut feed, past).expect("the stream's end");
     assert_eq!(successor(&status).as_deref(), Some(STANDBY));
+}
+
+/// A late renewal ends a named leave's recheck before a failed sample's retry.
+#[test]
+fn a_look_after_a_late_renewal_waits_for_the_failed_samples_retry() {
+    let mut leader = Leader::leading();
+    let mut feed = restores::unsampled_from(&leader, leader.log.head());
+    let past = past_the_fence(&leader);
+    let failed = past - BEAT / 2;
+    feed.beat = failed;
+    assert!(matches!(feed.look(failed), Step::Idle));
+    let retry = failed + BEAT;
+    assert_eq!(feed.next_look, retry);
+    let _left = leave_named(&feed.source, leader.term, STANDBY).expect("the name's word is said");
+    assert!(matches!(feed.look(past), Step::Idle));
+    assert_eq!(feed.next_look, past + RECHECK);
+    let renewed = past + RECHECK;
+    let renewal = leader.elector.tick(renewed);
+    assert!(
+        matches!(renewal, Ok(TickOutcome::Renewed { .. })),
+        "{renewal:?}"
+    );
+    assert!(matches!(feed.look(renewed), Step::Idle));
+    assert_eq!(feed.next_look, retry, "not the recheck, which is spent");
+}
+
+/// The limits leave before any sample, and two return before the removal is sent.
+#[test]
+fn a_hand_off_behind_a_replaced_policy_waits_for_each_copy_that_replaces_it() {
+    use super::rate_limits::{follows_from, policies, PLAIN, POLICY};
+    use crate::service::controller::policy::generations::Format;
+
+    let leader = Leader::leading();
+    let documents = policies(&leader.store);
+    let source = leader.replication().telling(Arc::clone(&documents));
+    let mut feed = follows_from(&source, &leader, leader.log.head(), true);
+    feed.backlog = 1;
+    let apply = |policy: &str| {
+        documents
+            .apply(policy.into(), Format::Yaml)
+            .expect("a policy");
+        leader.log.head().seq
+    };
+    let send = |feed: &mut Feed| {
+        let sent = batch(feed.look(leader.at));
+        assert_eq!(sent.events.len(), 1);
+        feed.ack(sent.first_seq);
+        sent.first_seq
+    };
+    let limited = apply(POLICY);
+    let removed = apply(PLAIN);
+    assert_eq!(send(&mut feed), limited);
+    let again = apply(POLICY);
+    assert_eq!(send(&mut feed), removed);
+    assert_eq!(send(&mut feed), again);
+    let (first, second) = (again + 1, again + 2);
+    assert_eq!(leader.log.head().seq, second, "a copy for each limit");
+    assert_eq!(send(&mut feed), first);
+    let said = |seq| source.standing.said(leader.term, STANDBY, seq);
+    assert_eq!(
+        said(limited),
+        Some(false),
+        "the second limit's copy is owed"
+    );
+    assert_eq!(send(&mut feed), second);
+    assert_eq!(said(second), Some(true));
 }

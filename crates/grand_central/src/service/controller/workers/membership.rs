@@ -1,9 +1,8 @@
-//! The membership door: the control calls that write worker rows, and the replica's own
-//! writer ([`ReplicaMembershipWriter`]), which shares their turn and answers in the store's
-//! terms. A control call answers a wire event at the log's place read after its write, or a
-//! refusal. That place is the write's own or a later one: a probe's verdict and a term's start
-//! move statuses too. A caller that watches the rows holds the call's write once its stream has
-//! passed that place. A control call that wrote nothing answers the place the log stands at.
+//! Control calls and [`ReplicaMembershipWriter`] share one turn. Each write answers with its
+//! watch event. Waiting calls can refresh health. A ranked reply covers all its writes at
+//! one final position. A call that wrote nothing reports the current position. A watcher
+//! past the reported position has seen the call's own row or status entry; an overload
+//! clear the call's rebuild journals can land after it.
 //!
 //! A registered row is pending. One whose checks are off is sent the store's connect signal at
 //! once: the registrant says "do not check", never "healthy", and says it of its own registration
@@ -53,10 +52,10 @@ use crate::{
     engine::view::WorkerId,
     service::{
         proto::{self, register_worker_request::Mode, worker_event::Event},
-        replication::Log,
+        replication::{Entry, Event as Written, Log},
     },
     store::{
-        membership::{self, life, FactPastBound, WorkerFactsChange},
+        membership::{self, FactPastBound, Incarnations, WorkerFactsChange},
         LeadWord, MembershipChange, MemoryStore, Position, Registrant, WorkerFacts, WorkerPatch,
         WorkerRow, WorkerStatus,
     },
@@ -71,13 +70,17 @@ use crate::{
 /// call was admitted under.
 const LEADS_NO_TERM: &str =
     "this replica's store does not lead the term the call was admitted under";
+const INCARNATION_LIMIT: FactPastBound = FactPastBound {
+    fact: "incarnation",
+    why: "the worker incarnation count is exhausted",
+};
 
 /// The control calls that write worker membership, over one store.
 pub(crate) struct MembershipCalls {
     store: Arc<MemoryStore>,
-    /// Where this run's count of lives starts: below 2^39, drawn once. Two runs' counts under one
-    /// term meet with odds near a run's writes over 2^38.
+    /// Each run draws a base below `membership::HALF` in case a term recurs.
     base: u64,
+    lives: Incarnations,
     /// The log the store journals to: where an answer reads its place.
     log: Arc<Log>,
     /// One call at a time, from its read to its read back.
@@ -134,7 +137,7 @@ impl MembershipCalls {
     }
 
     /// The door over `store`, its log and `objects`, its count starting at
-    /// `base`, below 2^39: a run draws it, a case fixes it.
+    /// `base`, below `membership::HALF`. A run draws it, a case fixes it.
     pub(crate) fn based(
         store: Arc<MemoryStore>,
         log: Arc<Log>,
@@ -144,6 +147,7 @@ impl MembershipCalls {
         Self {
             store,
             base,
+            lives: Incarnations::after(0),
             log,
             turn: Mutex::new(()),
             objects,
@@ -217,16 +221,53 @@ impl MembershipCalls {
         }
     }
 
-    /// The door's read of the row under `id`, in its turn: the record read
-    /// back from the worker object that stands, with the status that
-    /// object states ([`Objects::read_row`]).
+    /// Read the object's local status. Replies use published health.
     fn row(&self, id: WorkerId) -> Option<WorkerRow> {
         self.objects.read_row(id)
     }
 
-    /// The door's read of the row under `url`, as [`Self::row`] reads one.
     fn row_under(&self, url: &str) -> Option<WorkerRow> {
         self.objects.read_row_under(url)
+    }
+
+    fn changed(
+        &self,
+        call: &'static str,
+        by: &Principal,
+        admitted: u64,
+        write: impl FnOnce() -> bool,
+    ) -> Result<proto::WorkerEvent, Status> {
+        let ((), entry) = self
+            .log
+            .recorded(|| write().then_some(()))
+            .ok_or_else(|| self.unwritten(admitted))?;
+        let (epoch, event) = worker_wire::member_at(&entry, None).ok_or_else(moved)?;
+        Ok(told(call, by, event, true, epoch, entry.at))
+    }
+
+    fn unchanged(
+        &self,
+        call: &'static str,
+        by: &Principal,
+        standing: WorkerRow,
+    ) -> Result<proto::WorkerEvent, Status> {
+        let (row, epoch, at) = self.published(standing)?;
+        Ok(told(
+            call,
+            by,
+            worker_wire::relabelled(&row),
+            false,
+            epoch,
+            at,
+        ))
+    }
+
+    fn published(&self, mut row: WorkerRow) -> Result<(WorkerRow, u64, Position), Status> {
+        let (epoch, at) = self
+            .store
+            .published_health([&mut row], |_| false)
+            .ok_or_else(moved)?;
+        Ok((row, epoch, at))
     }
 
     /// The door's read of the rows that name `engine`, as [`Self::row`]
@@ -267,14 +308,30 @@ impl MembershipCalls {
         audit_write(call, by, worker.0, made, epoch, at, asker);
     }
 
-    /// The number of the life a registration makes now, under `admitted`, the term its call was
-    /// admitted under. A life is minted only under a term its log leads: where the store follows
-    /// another history, or the term moved after the call's admission, a number under it could be
-    /// one another leader gave another worker, so the call is refused and no life is made. The
-    /// read of the log that admitted the call ([`Log::leads`]) is made again here, in the turn.
-    fn next_life(&self, admitted: u64) -> Result<u64, Status> {
-        self.check_term(admitted)?;
-        Ok(self.life(admitted))
+    fn check_writer(&self, term: u64) -> Result<(), MembershipWriteRefused> {
+        self.check_term(term)
+            .map_err(|status| MembershipWriteRefused::NotLeading(status.message().to_owned()))
+    }
+
+    // Count the changes write_row will use. A fresh lookup can see a different model list.
+    fn check_registration(&self, term: u64, ready: &[Ready]) -> Result<(), MembershipWriteRefused> {
+        self.check_writer(term)?;
+        let needed = ready
+            .iter()
+            .filter(|(_, change)| matches!(change, None | Some((_, WorkerFactsChange::Another))))
+            .count() as u64;
+        if !self.lives.fits(term, self.base, needed) {
+            return Err(MembershipWriteRefused::Past(INCARNATION_LIMIT));
+        }
+        Ok(())
+    }
+
+    // A follower could otherwise mint a number the leader has already used.
+    fn next_life(&self, term: u64) -> Result<u64, MembershipWriteRefused> {
+        self.check_writer(term)?;
+        self.lives
+            .next(term, self.base)
+            .ok_or(MembershipWriteRefused::Past(INCARNATION_LIMIT))
     }
 
     fn check_term(&self, admitted: u64) -> Result<(), Status> {
@@ -290,10 +347,6 @@ impl MembershipCalls {
     /// refused as one whose row another writer moved: the table did not hold what the holder read.
     fn unwritten(&self, admitted: u64) -> Status {
         self.check_term(admitted).err().unwrap_or_else(moved)
-    }
-
-    fn life(&self, term: u64) -> u64 {
-        life(term, self.base, self.store.epoch())
     }
 
     /// Run `call` in the door's turn: one call at a time, from its read to
@@ -438,15 +491,12 @@ impl MembershipCalls {
         if request.wait_ready && facts.health.probes {
             return Err(invalid(NO_HANDSHAKE));
         }
-        let old = match (mode, standing) {
+        let new_life = match (mode, standing) {
             // An add changes no standing row, so it asks no maker: its
             // refusal is the same whoever made the row.
             (Mode::Add, Some(row)) => return Err(stands(&row)),
             (Mode::Replace, None) => return Err(absent()),
-            (_, None) => {
-                facts.incarnation = self.next_life(admitted)?;
-                None
-            }
+            (_, None) => true,
             (mode, Some(row)) => {
                 // Ahead of the test of equal facts: a caller that did not
                 // make the row is told so, and never that it stands unmoved.
@@ -465,46 +515,42 @@ impl MembershipCalls {
                         // Equal facts write no row. A row that waits for its connect signal
                         // still is sent it again under this call's term; a call that waits
                         // answers the row read behind it, as a registration that wrote does.
-                        let (mut row, mut epoch, mut at) = (row, self.store.epoch(), self.place());
+                        let (mut row, mut epoch, mut at) = self.published(row)?;
                         if awaits_connect(&row) {
                             self.connect_row(row.id, row.revision, admitted);
                             if request.wait_ready {
-                                (row, epoch, at) =
-                                    (self.read(row.id)?, self.store.epoch(), self.place());
+                                (row, epoch, at) = self.published(self.read(row.id)?)?;
                             }
                         }
                         let unmoved = worker_wire::relabelled(&row);
                         return Ok(told(REGISTER, by, unmoved, false, epoch, at));
                     }
-                    WorkerFactsChange::InPlace => {}
-                    WorkerFactsChange::Another => facts.incarnation = self.next_life(admitted)?,
+                    WorkerFactsChange::InPlace => false,
+                    WorkerFactsChange::Another => true,
                 }
-                Some(row)
             }
         };
         // The row's bound holds with its maker: the facts' own was told
         // where they were read.
         worker_wire::room(&facts, &facts.labels, maker, "spec").map_err(invalid)?;
-        let wrote = self.lay_row(facts, maker.clone(), admitted);
-        let id = wrote.ok_or_else(|| self.unwritten(admitted))?.id();
-        // The row, the epoch and the place as the registration's write left
-        // them: the answer of a call that does not wait.
-        let (mut now, mut epoch, mut at) = (self.read(id)?, self.store.epoch(), self.place());
-        // A fresh row is pending: any other status the write left came over
-        // from the old incarnation. Read before the connect signal moves it.
-        let carried = now.status != WorkerStatus::Pending;
-        if !now.facts.health.probes {
-            self.connect_row(id, now.revision, admitted);
-            if request.wait_ready {
-                (now, epoch, at) = (self.read(id)?, self.store.epoch(), self.place());
-            }
+        if new_life {
+            facts.incarnation = self.next_life(admitted).map_err(|why| refused(&why))?;
         }
-        let event = match old {
-            None => worker_wire::registered(&now),
-            Some(old) if old.id == id => worker_wire::relabelled(&now),
-            Some(old) => worker_wire::replaced(&old, &now, carried),
-        };
-        Ok(told(REGISTER, by, event, true, epoch, at))
+        let (_, entry) = self
+            .log
+            .recorded(|| self.lay_row(facts, maker.clone(), admitted))
+            .ok_or_else(|| self.unwritten(admitted))?;
+        let row = registered_row(&entry)?;
+        if !row.facts.health.probes {
+            self.connect_row(row.id, row.revision, admitted);
+        }
+        if request.wait_ready {
+            let (now, epoch, at) = self.published(row.clone())?;
+            let (_, event) = worker_wire::member_at(&entry, Some(&now)).ok_or_else(moved)?;
+            return Ok(told(REGISTER, by, event, true, epoch, at));
+        }
+        let (epoch, event) = worker_wire::member_at(&entry, None).ok_or_else(moved)?;
+        Ok(told(REGISTER, by, event, true, epoch, entry.at))
     }
 
     /// `PatchWorker`, admitted from `by` under the term `leading` reads: the
@@ -531,27 +577,17 @@ impl MembershipCalls {
         request: &proto::PatchWorkerRequest,
     ) -> Result<proto::WorkerEvent, Status> {
         let standing = self.guarded(maker, request.worker_id, request.revision)?;
-        let (now, wrote) = match worker_wire::patch(request, &standing.facts).map_err(invalid)? {
-            None => (standing, false),
-            Some(patch) => {
-                if let Some(labels) = &patch.labels {
-                    worker_wire::room(&standing.facts, labels, &standing.maker, "labels")
-                        .map_err(invalid)?;
-                }
-                self.patch_row(standing.id, patch, standing.revision, admitted)
-                    .ok_or_else(|| self.unwritten(admitted))?;
-                (self.read(standing.id)?, true)
-            }
+        let Some(patch) = worker_wire::patch(request, &standing.facts).map_err(invalid)? else {
+            return self.unchanged(PATCH, by, standing);
         };
-        let epoch = self.store.epoch();
-        Ok(told(
-            PATCH,
-            by,
-            worker_wire::relabelled(&now),
-            wrote,
-            epoch,
-            self.place(),
-        ))
+        if let Some(labels) = &patch.labels {
+            worker_wire::room(&standing.facts, labels, &standing.maker, "labels")
+                .map_err(invalid)?;
+        }
+        self.changed(PATCH, by, admitted, || {
+            self.patch_row(standing.id, patch, standing.revision, admitted)
+                .is_some()
+        })
     }
 
     /// `DeregisterWorker`, admitted from `by` under the term `leading`
@@ -581,22 +617,17 @@ impl MembershipCalls {
         request: &proto::DeregisterWorkerRequest,
     ) -> Result<proto::WorkerEvent, Status> {
         let standing = self.guarded(maker, request.worker_id, request.revision)?;
-        let (event, wrote) = if !request.drain {
-            self.take_row(standing.id, standing.revision, admitted)
-                .ok_or_else(|| self.unwritten(admitted))?;
-            (worker_wire::removed(&standing), true)
-        } else if standing.status == WorkerStatus::Draining {
-            (worker_wire::relabelled(&standing), false)
-        } else {
-            if !self.drain_row(standing.id, standing.revision, admitted) {
-                return Err(self.unwritten(admitted));
+        if request.drain && standing.status == WorkerStatus::Draining {
+            return self.unchanged(DEREGISTER, by, standing);
+        }
+        self.changed(DEREGISTER, by, admitted, || {
+            if request.drain {
+                self.drain_row(standing.id, standing.revision, admitted)
+            } else {
+                self.take_row(standing.id, standing.revision, admitted)
+                    .is_some()
             }
-            let event =
-                worker_wire::status_changed(standing.id, standing.status, WorkerStatus::Draining);
-            (event, true)
-        };
-        let epoch = self.store.epoch();
-        Ok(told(DEREGISTER, by, event, wrote, epoch, self.place()))
+        })
     }
 
     /// The row under `id` when `maker` made it and `revision` is the one it
@@ -644,6 +675,9 @@ const AS_RANKS: &str =
 fn refused(refusal: &MembershipWriteRefused) -> Status {
     match refusal {
         MembershipWriteRefused::NotRegistrant(why) => Status::permission_denied(why.as_str()),
+        MembershipWriteRefused::Past(INCARNATION_LIMIT) => {
+            Status::resource_exhausted(INCARNATION_LIMIT.why)
+        }
         MembershipWriteRefused::Past(past) => {
             Status::invalid_argument(format!("{}: {}", past.fact, past.why))
         }
@@ -672,15 +706,30 @@ fn made(wrote: MembershipWriteOutcome) -> (&'static str, WorkerId) {
     }
 }
 
-/// The turn of a control call that states several ranks: the door's term
-/// and its lives, each row as its write left it, for the call's answer,
+/// A control call that states several ranks keeps the term of the call,
+/// each row as its write left it for the call's answer,
 /// and each write's audit line as it lands. A call refused behind its
 /// first write leaves the lines of the writes that stand.
 struct CallTurn<'a> {
     door: &'a MembershipCalls,
     by: &'a Principal,
     term: u64,
-    laid: RefCell<Vec<WorkerRow>>,
+    laid: RefCell<Vec<Entry>>,
+}
+
+fn registered_row(entry: &Entry) -> Result<&WorkerRow, Status> {
+    match &entry.event {
+        Written::Member { row: Some(row), .. } => Ok(row),
+        _ => Err(moved()),
+    }
+}
+
+impl CallTurn<'_> {
+    fn record(&self, write: impl FnOnce() -> Option<MembershipChange>) -> Option<MembershipChange> {
+        let (change, entry) = self.door.log.recorded(write)?;
+        self.laid.borrow_mut().push(entry);
+        Some(change)
+    }
 }
 
 impl Turn for CallTurn<'_> {
@@ -701,11 +750,11 @@ impl Turn for CallTurn<'_> {
     }
 
     fn upsert(&self, facts: WorkerFacts, maker: Registrant) -> Option<MembershipChange> {
-        self.door.lay_row(facts, maker, self.term)
+        self.record(|| self.door.lay_row(facts, maker, self.term))
     }
 
     fn remove(&self, id: WorkerId, revision: u64) -> Option<MembershipChange> {
-        self.door.take_row(id, revision, self.term)
+        self.record(|| self.door.take_row(id, revision, self.term))
     }
 
     fn connect(&self, id: WorkerId, revision: u64) {
@@ -717,24 +766,16 @@ impl Turn for CallTurn<'_> {
     }
 
     fn check_term(&self) -> Result<(), MembershipWriteRefused> {
-        self.door
-            .check_term(self.term)
-            .map_err(|status| MembershipWriteRefused::NotLeading(status.message().to_owned()))
+        self.door.check_writer(self.term)
     }
 
     fn life(&self) -> Result<u64, MembershipWriteRefused> {
-        self.door
-            .next_life(self.term)
-            .map_err(|status| MembershipWriteRefused::NotLeading(status.message().to_owned()))
+        self.door.next_life(self.term)
     }
 
     /// The call's own rules spoke where each rank's facts were read.
     fn room(&self, _: &WorkerFacts, _: &Registrant) -> Result<(), MembershipWriteRefused> {
         Ok(())
-    }
-
-    fn laid(&self, row: &WorkerRow) {
-        self.laid.borrow_mut().push(row.clone());
     }
 
     fn told(&self, wrote: MembershipWriteOutcome) {
@@ -801,16 +842,14 @@ impl MembershipCalls {
             ready.push((facts, laid));
             stood.push(standing);
         }
-        // The engine's rows as they stand, read before any leaves: the
-        // answer tells the last of each row that left.
-        let before = self.rows_of(&spec.url);
         let turn = CallTurn {
             door: self,
             by,
             term: admitted,
             laid: RefCell::new(Vec::new()),
         };
-        let wrote = lay_ready(&turn, maker, mode == Mode::Add, ready).map_err(|refusal| {
+        let fits = |ready: &[Ready]| self.check_registration(admitted, ready);
+        let wrote = lay_ready(&turn, maker, mode == Mode::Add, ready, fits).map_err(|refusal| {
             // An add refused where a rank it states stands names that row,
             // as a call of one row does.
             match (&refusal, stood.iter().flatten().next()) {
@@ -818,45 +857,37 @@ impl MembershipCalls {
                 _ => refused(&refusal),
             }
         })?;
-        let (epoch, at) = (self.store.epoch(), self.place());
-        let mut laid = turn.laid.into_inner().into_iter();
+        let laid = turn.laid.into_inner();
+        let mut entries = laid.iter();
+        // An unchanged rank has no write. Only a waiting call needs to
+        // refresh the health of a rank it wrote.
+        for (row, outcome) in stood.iter_mut().zip(&wrote) {
+            if !matches!(outcome, MembershipWriteOutcome::Unmoved(_)) {
+                let entry = entries.next().ok_or_else(moved)?;
+                *row = if request.wait_ready {
+                    Some(registered_row(entry)?.clone())
+                } else {
+                    None
+                };
+            }
+        }
+        let (epoch, at) = self
+            .store
+            .published_health(stood.iter_mut().flatten(), |row| {
+                !request.wait_ready && awaits_connect(row)
+            })
+            .ok_or_else(moved)?;
+        let mut entries = laid.iter();
         let mut rows = Vec::with_capacity(wrote.len());
         for (rank, wrote) in wrote.into_iter().enumerate() {
-            let old = stood.get(rank).and_then(Option::as_ref);
-            let event = match wrote {
-                MembershipWriteOutcome::Registered(_) => {
-                    let row = self.answered(laid.next(), request)?;
-                    worker_wire::registered(&row)
-                }
-                MembershipWriteOutcome::InPlace(_) => {
-                    let row = self.answered(laid.next(), request)?;
-                    worker_wire::relabelled(&row)
-                }
-                MembershipWriteOutcome::Another { .. } => {
-                    // A fresh row is pending: any other status came over
-                    // from the old life, read before a connect signal.
-                    let written = laid.next().ok_or_else(moved)?;
-                    let carried = written.status != WorkerStatus::Pending;
-                    let row = self.answered(Some(written), request)?;
-                    worker_wire::replaced(old.ok_or_else(moved)?, &row, carried)
-                }
-                MembershipWriteOutcome::Unmoved(_) => {
-                    // A rank that waited for its connect signal was sent
-                    // it again: a call that waits answers the row behind it.
-                    let old = old.ok_or_else(moved)?;
-                    if request.wait_ready && awaits_connect(old) {
-                        worker_wire::relabelled(&self.read(old.id)?)
-                    } else {
-                        worker_wire::relabelled(old)
-                    }
-                }
-                MembershipWriteOutcome::Removed(id) => {
-                    let last = before.iter().find(|row| row.id == id);
-                    worker_wire::removed(last.ok_or_else(moved)?)
-                }
-                MembershipWriteOutcome::Draining(_) => return Err(moved()),
+            let now = stood.get(rank).and_then(Option::as_ref);
+            let event = if matches!(wrote, MembershipWriteOutcome::Unmoved(_)) {
+                worker_wire::relabelled(now.ok_or_else(moved)?)
+            } else {
+                let entry = entries.next().ok_or_else(moved)?;
+                worker_wire::member_at(entry, now).ok_or_else(moved)?.1
             };
-            rows.extend(worker_wire::rank_row(event));
+            rows.push(worker_wire::rank_row(event).ok_or_else(moved)?);
         }
         Ok(worker_wire::event(
             Event::Ranks(proto::RankRows { rows }),
@@ -864,21 +895,6 @@ impl MembershipCalls {
             epoch,
             at.term,
         ))
-    }
-
-    /// A row as its write left it, or the row after its connect signal
-    /// where the call waits.
-    fn answered(
-        &self,
-        written: Option<WorkerRow>,
-        request: &proto::RegisterWorkerRequest,
-    ) -> Result<WorkerRow, Status> {
-        let written = written.ok_or_else(moved)?;
-        if request.wait_ready {
-            self.read(written.id)
-        } else {
-            Ok(written)
-        }
     }
 }
 
@@ -940,8 +956,10 @@ impl ReplicaMembershipWriter {
         built: &[Arc<dyn Worker>],
     ) -> Result<Vec<MembershipWriteOutcome>, MembershipWriteRefused> {
         self.call(Self::REGISTRATION, None, |term| {
-            let turn = ReplicaTurn { host: self, term };
-            let wrote = lay(&turn, maker, expect, rows)?;
+            let turn = self.turn(term);
+            let wrote = lay(&turn, maker, expect, rows, |ready| {
+                self.door.check_registration(term, ready)
+            })?;
             // The outcomes start with one a stated row, in the rows' order.
             for (worker, made) in built.iter().zip(&wrote) {
                 let id = match *made {
@@ -965,6 +983,10 @@ impl ReplicaMembershipWriter {
 
     fn audit(&self, call: &'static str, wrote: MembershipWriteOutcome, asker: Option<&str>) {
         self.door.audit(call, &self.by, wrote, asker);
+    }
+
+    fn turn(&self, term: u64) -> ReplicaTurn<'_> {
+        ReplicaTurn { host: self, term }
     }
 
     fn removal(
@@ -1028,17 +1050,11 @@ impl Turn for ReplicaTurn<'_> {
     }
 
     fn check_term(&self) -> Result<(), MembershipWriteRefused> {
-        self.host
-            .door
-            .check_term(self.term)
-            .map_err(|status| MembershipWriteRefused::NotLeading(status.message().to_owned()))
+        self.host.door.check_writer(self.term)
     }
 
     fn life(&self) -> Result<u64, MembershipWriteRefused> {
-        self.host
-            .door
-            .next_life(self.term)
-            .map_err(|status| MembershipWriteRefused::NotLeading(status.message().to_owned()))
+        self.host.door.next_life(self.term)
     }
 
     fn room(&self, facts: &WorkerFacts, maker: &Registrant) -> Result<(), MembershipWriteRefused> {
@@ -1068,7 +1084,7 @@ impl MembershipWriter for ReplicaMembershipWriter {
         state: &dyn Fn(Option<&WorkerFacts>) -> WorkerFacts,
     ) -> Result<MembershipWriteOutcome, MembershipWriteRefused> {
         self.call(Self::REGISTRATION, None, |term| {
-            lay_one(&ReplicaTurn { host: self, term }, maker, expect, url, state)
+            lay_one(&self.turn(term), maker, expect, url, state)
         })
     }
 
@@ -1093,7 +1109,7 @@ impl MembershipWriter for ReplicaMembershipWriter {
         seen: RowRevision,
     ) -> Result<MembershipWriteOutcome, MembershipWriteRefused> {
         self.removal("worker drain", by, |term| {
-            drain(&ReplicaTurn { host: self, term }, by, url, seen)
+            drain(&self.turn(term), by, url, seen)
         })
     }
 
@@ -1104,7 +1120,7 @@ impl MembershipWriter for ReplicaMembershipWriter {
         seen: RowRevision,
     ) -> Result<MembershipWriteOutcome, MembershipWriteRefused> {
         self.removal("worker removal", by, |term| {
-            take(&ReplicaTurn { host: self, term }, by, url, seen)
+            take(&self.turn(term), by, url, seen)
         })
     }
 }

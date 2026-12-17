@@ -154,10 +154,10 @@ impl WireState for TestState {
 }
 
 impl RankLoads for TestState {
-    fn rank_load(
+    fn rank_load_with_status(
         &self,
         _dp_rank: Option<i32>,
-    ) -> Option<smg_grpc_client::common_proto::EngineLoad> {
+    ) -> Option<(smg_grpc_client::common_proto::EngineLoad, bool)> {
         None
     }
 

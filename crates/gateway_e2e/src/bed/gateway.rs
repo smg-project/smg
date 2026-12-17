@@ -1,0 +1,378 @@
+//! The gateway of a bed: its command, the wait until it serves every
+//! worker, and what its worker list says of a worker's load.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    time::Instant,
+};
+
+use anyhow::{anyhow, bail, ensure, Result};
+use reqwest::Client;
+use serde_json::Value;
+use tokio::{
+    process::Command,
+    time::{sleep, timeout_at},
+};
+
+use super::{
+    rows, tokenizer::TOKENIZER, topology::GatewayPlace, Bed, Program, Worker, HOST, POLL,
+    START_TIMEOUT,
+};
+use crate::{
+    cell::{self, HarnessFlag, SPEC_FILE},
+    files, http,
+};
+
+/// The model-less ring key (`openai_protocol::UNKNOWN_MODEL_ID`), warmed
+/// beside every named model over all registered workers.
+const UNKNOWN_MODEL: &str = "unknown";
+
+/// Environment variables that override `--log-level debug` or inject ANSI
+/// escapes into the gateway's text log file.
+const LOG_OVERRIDES: [&str; 3] = ["RUST_LOG", "FORCE_COLOR", "CLICOLOR_FORCE"];
+
+/// How often the gateway, or the controller above it, reads the workers'
+/// load reports, in milliseconds: a cell waits for a report to be read, so
+/// the read is frequent.
+pub(super) const LOAD_READ_MS: &str = "100";
+
+/// One gateway of a bed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Gateway {
+    pub(super) name: String,
+    pub(super) url: String,
+    /// The address of the gateway's metrics page.
+    pub(super) metrics: String,
+}
+
+/// What a load report counts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Load {
+    /// The requests that run.
+    pub running: u64,
+    /// The requests that wait in the worker's own queue.
+    pub waiting: u64,
+}
+
+impl Bed {
+    /// Starts the gateways at `places` for `cell`, each with its output in
+    /// `<name>.log` of the run folder, and waits by `deadline` until every one
+    /// serves every worker that has started.
+    pub(super) async fn start_gateways(
+        &mut self,
+        places: &[GatewayPlace],
+        cell: &cell::Cell,
+        deadline: Instant,
+    ) -> Result<()> {
+        if places.is_empty() {
+            return Ok(());
+        }
+        // The list is this bed's own gateway's when it names this bed's
+        // workers: another process on the gateway's port would name others.
+        let urls: Vec<String> = self
+            .workers
+            .iter()
+            .map(|worker| worker.url.clone())
+            .collect();
+        ensure!(
+            !urls.is_empty(),
+            "the gateway starts with no worker: the bed tells its own gateway by the workers it lists"
+        );
+        let (dir, client) = (self.dir.clone(), self.client.clone());
+        let mut started = Vec::with_capacity(places.len());
+        for place in places {
+            let command = self.launch(&self.paths.gateway, cell, &dir, place.ports);
+            self.spawn(place.name.clone(), command, &dir).await?;
+            let (port, metrics_port) = place.ports;
+            let url = format!("http://{HOST}:{port}");
+            self.gateways.push(Gateway {
+                name: place.name.clone(),
+                url: url.clone(),
+                metrics: format!("http://{HOST}:{metrics_port}/metrics"),
+            });
+            started.push((place.name.clone(), url));
+        }
+        let tokenizes = cell.workers.iter().any(cell::Worker::speaks_grpc);
+        let wait_rings = self.controller.is_none() && debug_ring_logs(&cell.gateway.args);
+        for (name, url) in started {
+            let log = wait_rings.then(|| dir.join(format!("{name}.log")));
+            self.until_serves(&client, &url, &urls, tokenizes, log.as_deref(), deadline)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Waits by `deadline` until the gateway at `url` reads every one of
+    /// `urls` as healthy, answers ready where it `tokenizes` for gRPC workers,
+    /// and (when `ring_log` is given) records a filled hash ring for every
+    /// model's full worker count.
+    async fn until_serves(
+        &mut self,
+        client: &Client,
+        url: &str,
+        urls: &[String],
+        tokenizes: bool,
+        ring_log: Option<&Path>,
+        deadline: Instant,
+    ) -> Result<()> {
+        let workers = format!("{url}/workers");
+        let list = self
+            .until_ready_answer(client, &workers, deadline, |list| all_healthy(list, urls))
+            .await?;
+        if tokenizes {
+            let readiness = format!("{url}/readiness");
+            self.until_ready(client, &readiness, deadline, |_| true)
+                .await?;
+        }
+        if let Some(log) = ring_log {
+            self.until_rings_filled(log, &ring_targets(&list, urls), deadline)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Waits by `deadline` until `log` records `Filled the hash ring` for
+    /// every `(model_id, workers)` target.
+    async fn until_rings_filled(
+        &mut self,
+        log: &Path,
+        targets: &[(String, usize)],
+        deadline: Instant,
+    ) -> Result<()> {
+        ensure!(
+            !targets.is_empty(),
+            "no hash-ring target found in /workers response"
+        );
+        let wanted: Vec<String> = targets
+            .iter()
+            .map(|(model, count)| ring_filled_event(model, *count))
+            .collect();
+        let waited = timeout_at(deadline.into(), async {
+            loop {
+                if wanted.iter().all(|event| files::log_holds(log, event)) {
+                    return Ok(());
+                }
+                self.standing()?;
+                sleep(POLL).await;
+            }
+        })
+        .await;
+        waited.unwrap_or_else(|_| {
+            let missing: Vec<&str> = wanted
+                .iter()
+                .filter(|event| !files::log_holds(log, event))
+                .map(String::as_str)
+                .collect();
+            let logs: Vec<String> = self.programs.iter().map(Program::tail).collect();
+            bail!(
+                "the bed was not up within {} s: hash ring log missing {} in {}\n{}",
+                START_TIMEOUT.as_secs(),
+                missing.join(", "),
+                log.display(),
+                logs.join("\n")
+            )
+        })
+    }
+
+    /// The gateways' names, in the order they started.
+    pub fn gateway_names(&self) -> Vec<String> {
+        self.gateways
+            .iter()
+            .map(|gateway| gateway.name.clone())
+            .collect()
+    }
+
+    /// The leading controller replica's name, where the bed runs one.
+    pub fn controller_name(&self) -> Option<&str> {
+        self.controller
+            .as_ref()
+            .map(|controller| controller.name.as_str())
+    }
+
+    /// The address of the gateway `name`, or of the bed's first gateway
+    /// where none is named.
+    pub fn gateway(&self, name: Option<&str>) -> Result<&str> {
+        Ok(&self.gateway_named(name)?.url)
+    }
+
+    /// The address of the metrics page of the gateway or controller `name`,
+    /// or of the bed's first gateway where none is named.
+    pub fn metrics_page(&self, name: Option<&str>) -> Result<&str> {
+        if let Some(name) = name {
+            if let Some(controller) = self
+                .controller
+                .as_ref()
+                .filter(|controller| controller.name == name)
+            {
+                return Ok(&controller.metrics);
+            }
+        }
+        Ok(&self.gateway_named(name)?.metrics)
+    }
+
+    fn gateway_named(&self, name: Option<&str>) -> Result<&Gateway> {
+        let mut gateways = self.gateways.iter();
+        let found = gateways.find(|gateway| name.is_none_or(|name| gateway.name == name));
+        found.ok_or_else(|| match name {
+            Some(name) => anyhow!("the bed has no gateway `{name}`"),
+            None => anyhow!("the bed has no gateway"),
+        })
+    }
+
+    /// The command of the gateway `program` for a cell, on a port and a
+    /// metrics port: the harness's own words, then the cell's. Under the
+    /// bed's controller it follows the controller's workers, and else it
+    /// is given this bed's workers and reads their load itself. The flags
+    /// the harness sets for the cell stand among its own words, ahead of
+    /// the cell's: none of those can take one for a value.
+    fn launch(&self, program: &Path, cell: &cell::Cell, dir: &Path, ports: (u16, u16)) -> Command {
+        let harness = cell.harness_flags().flat_map(|flag| {
+            let value = match flag {
+                HarnessFlag::OneAttempt => "1",
+                HarnessFlag::Tokenizer => TOKENIZER,
+            };
+            [flag.word(), value]
+        });
+        let mut command = Command::new(program);
+        command
+            .arg("launch")
+            .args(["--host", HOST, "--port", &ports.0.to_string()])
+            .args(["--prometheus-host", HOST])
+            .args(["--prometheus-port", &ports.1.to_string()])
+            .args(["--grand-central", "on", "--policy-spec"])
+            .arg(dir.join(SPEC_FILE))
+            .arg("--debug-headers");
+        let Some(controller) = &self.controller else {
+            if debug_ring_logs(&cell.gateway.args) {
+                for name in LOG_OVERRIDES {
+                    command.env_remove(name);
+                }
+            }
+            command
+                .args(["--load-monitor-interval-ms", LOAD_READ_MS])
+                .args(harness)
+                .arg("--worker-urls")
+                .args(self.workers.iter().map(|worker| worker.url.as_str()))
+                .args(&cell.gateway.args);
+            return command;
+        };
+        command
+            .args(harness)
+            .args(["--grand-central-address", &controller.address])
+            .args(&cell.gateway.args);
+        command
+    }
+
+    /// What the gateway last read of a worker's load report, or `None`
+    /// where it has read none yet (of a gRPC worker, none pushed).
+    pub async fn load_read(&self, client: &Client, worker: &Worker) -> Result<Option<Load>> {
+        let list = http::get_json(client, &format!("{}/workers", self.gateway(None)?)).await?;
+        Ok(load_of(&list, &worker.url))
+    }
+}
+
+/// Whether the gateway's worker list names every one of `urls` as a healthy
+/// worker.
+fn all_healthy(list: &str, urls: &[String]) -> bool {
+    serde_json::from_str::<Value>(list).is_ok_and(|list| {
+        urls.iter().all(|url| {
+            rows(&list).any(|row| row["url"] == url.as_str() && row["is_healthy"] == true)
+        })
+    })
+}
+
+/// The load the gateway's worker list states for the worker at `url`: the
+/// sum over the ranks of its last report. A gRPC worker's load counts only
+/// from its push, since the gateway's fallback poll states the same load.
+fn load_of(list: &Value, url: &str) -> Option<Load> {
+    let row = rows(list).find(|row| row["url"] == url)?;
+    let report = &row["engine_load"];
+    // The worker crate's mark on a report published from pushed records.
+    if row["connection_mode"] == "grpc" && report["version"] != "pushed" {
+        return None;
+    }
+    let ranks = report["loads"].as_array()?;
+    let sum = |field: &str| {
+        ranks
+            .iter()
+            .filter_map(|rank| rank[field].as_u64())
+            .sum::<u64>()
+    };
+    Some(Load {
+        running: sum("num_running_reqs"),
+        waiting: sum("num_waiting_reqs"),
+    })
+}
+
+/// Whether `args` turns on text debug logging for the gateway, so its log
+/// records each hash-ring fill.
+fn debug_ring_logs(args: &[String]) -> bool {
+    let mut level = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--log-json" || arg.starts_with("--log-json=") {
+            return false;
+        }
+        if arg == "--log-level" {
+            level = iter.next().map(String::as_str);
+        } else if let Some(value) = arg.strip_prefix("--log-level=") {
+            level = Some(value);
+        }
+    }
+    level == Some("debug")
+}
+
+/// The `(model_id, worker_count)` pairs of `urls` as the gateway's `/workers`
+/// response `list` reports them, plus the model-less ring over every worker.
+fn ring_targets(list: &str, urls: &[String]) -> Vec<(String, usize)> {
+    let Ok(list) = serde_json::from_str::<Value>(list) else {
+        return Vec::new();
+    };
+    let mut counts = BTreeMap::<String, usize>::new();
+    let mut wildcards = 0usize;
+    for url in urls {
+        let Some(row) = rows(&list).find(|row| row["url"] == url.as_str()) else {
+            continue;
+        };
+        let mut models = BTreeSet::<&str>::new();
+        if let Some(cards) = row["models"].as_array() {
+            for card in cards {
+                if let Some(id) = card["id"].as_str().filter(|id| !id.is_empty()) {
+                    models.insert(id);
+                }
+            }
+        }
+        if models.is_empty() {
+            if let Some(id) = row["model_id"].as_str().filter(|id| !id.is_empty()) {
+                models.insert(id);
+            }
+        }
+        if models.is_empty() {
+            wildcards += 1;
+        } else {
+            for id in models {
+                *counts.entry(id.to_string()).or_default() += 1;
+            }
+        }
+    }
+    if wildcards > 0 {
+        for count in counts.values_mut() {
+            *count += wildcards;
+        }
+    }
+    if !urls.is_empty() {
+        counts.insert(UNKNOWN_MODEL.to_string(), urls.len());
+    }
+    counts.into_iter().collect()
+}
+
+/// The text log line `KeptRings::warm` writes once it fills a model's hash
+/// ring for `workers` workers (trailing space excludes longer worker counts).
+fn ring_filled_event(model_id: &str, workers: usize) -> String {
+    format!("Filled the hash ring model_id={model_id:?} workers={workers} ")
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/bed/gateway/tests.rs"]
+mod tests;

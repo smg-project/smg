@@ -205,6 +205,7 @@ fn the_amount_of_a_limits_refusal_costs_the_refusal_no_byte() {
         (LimitAmount::OutputTokens, "output_tokens"),
         (LimitAmount::UncachedTokens, "uncached_tokens"),
         (LimitAmount::CachedTokens, "cached_tokens"),
+        (LimitAmount::InputTokens, "input_tokens"),
     ];
     for pair in order.windows(2) {
         assert!(pair[0].0 < pair[1].0, "{pair:?}");
@@ -949,24 +950,11 @@ fn read_sources(src: &std::path::Path, dir: &std::path::Path, out: &mut Vec<(Str
     }
 }
 
-/// At the places the guard reads ([`own_names_spelled`]), the engine's own
-/// refusal names are spelled in one place, the list of the decision's
-/// module ([`KEPT`]): the validator refuses a document that names a host's
-/// stage under one. No other file under `src/engine` or `src/service`
-/// spells such a name there: a refusal reads a constant of the list or a
-/// stage's own name. A new word written at one of those places then enters
-/// by the list. No other file of the two folders declares a constant of
-/// one bare word but eleven, none a name the engine refuses under: the
-/// names of the stock filter `has-capacity`, of the stock pickers
-/// `round-robin`, `manual`, `best` and `passthrough` and of the stock
-/// scorers `consistent-hash`, `bucket` and `least-cost`, which the stock
-/// table holds, a header's name, the word of a room that no road wrote,
-/// which no decision leaves the engine with, and the label `other`, under
-/// which the series of the sheds counts each name past its sixty-fourth.
+/// At the sites `own_names_spelled` checks, only the constants in `KEPT` spell engine refusal names.
 #[test]
 fn the_engines_own_refusal_names_are_spelled_in_their_list_alone() {
-    // Each by its file and what the guard says of it behind the line.
-    const OTHER_WORDS: [(&str, &str); 11] = [
+    // Match unrelated constants by file, name and value.
+    const OTHER_WORDS: [(&str, &str); 13] = [
         (
             "src/engine/framework.rs:",
             ": the constant UNWRITTEN spells \"unwritten\"",
@@ -1006,6 +994,14 @@ fn the_engines_own_refusal_names_are_spelled_in_their_list_alone() {
         (
             "src/engine/in_process/sheds.rs:",
             ": the constant OTHER spells \"other\"",
+        ),
+        (
+            "src/service/controller/replication/mod.rs:",
+            ": the constant RATE_LIMIT_COPIES spells \"x-smg-rate-limit-copies\"",
+        ),
+        (
+            "src/service/controller/replication/mod.rs:",
+            ": the constant RATE_LIMIT_THROUGH spells \"x-smg-rate-limit-through-bin\"",
         ),
         (
             "src/service/protocol.rs:",

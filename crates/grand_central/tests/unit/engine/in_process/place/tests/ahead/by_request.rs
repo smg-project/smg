@@ -1,10 +1,6 @@
-//! The cases of a single request's place picked under the binding the
-//! request's own facts find ([`picked_by_request`]), in a document a
-//! binding of which matches by a fact of the request: which documents ask
-//! that pick, that a plain request is picked under the binding it finds
-//! with no request made, that the places are the ones its decisions answer,
-//! in their order, and which requests are asked their decision as under
-//! any document.
+//! When request matching is the only obstacle to one pick per single place,
+//! `picked_by_request` can select a plain request's binding without making the request.
+//! The caller still sees `InTheWay::RequestMatch`.
 
 use super::{
     super::bare::{of_tokens, stated},
@@ -12,11 +8,7 @@ use super::{
 };
 use crate::engine::{decision::BINDING, framework::InTheWay};
 
-/// The preset `short` with a second profile, `long`, under a binding ahead
-/// of the preset's own that asks a prompt of eight tokens or more. `long`
-/// is the profile of the preset `long`: where one pick decides each of the
-/// two presets, it decides every single place of the document but for that
-/// match.
+/// At eight tokens or more, `long` takes precedence over the preset's binding.
 fn by_size(short: &str, long: &str) -> PolicySpec {
     let mut document = PolicySpec::preset(short).expect("a built-in preset");
     document.generation = 1;
@@ -32,16 +24,11 @@ fn by_size(short: &str, long: &str) -> PolicySpec {
     document
 }
 
-/// [`by_size`] of `passthrough` where `long` picks by [`ByTurn`], which
-/// takes `hears` of a lease's words: the engine of it, and the budget each
-/// whole decision of `long` was given. A pick alone of that picker steps
-/// its list's word and notes nothing.
+/// Only `long` uses [`ByTurn`], so the budgets count its whole decisions alone.
 fn turning(hears: EventSet) -> (&'static InProcess, Budgets) {
     turning_at(hears, false)
 }
 
-/// [`turning`] with a picker whose pick alone panics where `panics`
-/// ([`ByTurn::panics`]).
 fn turning_at(hears: EventSet, panics: bool) -> (&'static InProcess, Budgets) {
     let budgets = Budgets::default();
     let told = Arc::clone(&budgets);
@@ -63,14 +50,11 @@ fn turning_at(hears: EventSet, panics: bool) -> (&'static InProcess, Budgets) {
     (hosted(engine), budgets)
 }
 
-/// What the document in force on `engine` has a single request over a list
-/// asked first, and whether its pick is under the binding a request finds.
 fn asked_first(engine: &InProcess) -> (SingleFirst, bool) {
     let in_force = engine.in_force();
     (in_force.single_first, in_force.first_ask.picked_by_request)
 }
 
-/// What a request is answered where no worker of its list is ready.
 fn unready() -> Unplaced {
     Unplaced::Shed {
         reason: ShedReason::NoEndpoints,
@@ -80,16 +64,6 @@ fn unready() -> Unplaced {
     }
 }
 
-/// A document a binding of which matches by a fact of the request asks a
-/// single request's place first too, where one pick decides every single
-/// place but for its match: one bit beside the document's word says the
-/// pick is under the binding a request's own facts find. A document that
-/// states no request field leaves the bit unset. Each test of the bit has
-/// a document it alone turns: a place one pick does not decide, under
-/// either binding, a place that is drawn, a header in the view, a sample
-/// kept, a stage that takes a word of a lease, a sessions rule on either
-/// binding and a source of a routing value. No answer a caller reads of
-/// the place turns: it is named the match, as before.
 #[test]
 fn a_document_picked_but_for_its_match_asks_the_place_under_a_requests_binding() {
     let asked_under = |document: &PolicySpec| asked_first(&engine_of(document));
@@ -117,12 +91,10 @@ fn a_document_picked_but_for_its_match_asks_the_place_under_a_requests_binding()
         own.pick = "best".into();
         assert_eq!(asked_under(&scored), decided, "{profile} scores");
     }
-    // A place that is drawn beside a place that is picked: neither word of
-    // the document holds.
+    // Mixing a draw and a pick rules out both shortcuts.
     let drawn = by_size("passthrough", "power_of_two");
     assert_eq!(asked_under(&drawn), decided, "a drawn place");
-    // A header the view shows: the facts that find a binding would take a
-    // list of headers made.
+    // A visible header requires building the header list for the match.
     let mut shown = by_size("passthrough", "round_robin");
     shown.view.headers = vec!["x-team".to_owned()];
     assert_eq!(asked_under(&shown), decided, "a header in the view");
@@ -134,12 +106,8 @@ fn a_document_picked_but_for_its_match_asks_the_place_under_a_requests_binding()
     let (silent, _) = turning(EventSet::NONE);
     assert_eq!(asked_first(silent), (SingleFirst::Place, true));
 
-    // A rule's place beside a matched place, and a rule on the matched
-    // place, over a catalog that says its host keys a request by the
-    // binding that takes it: the session table takes a word of a lease,
-    // and a request that states the rule's key is the rule's. The bit
-    // is unset and no place is asked first. What such a document asks
-    // first is its rule's word's to say: a decision, or the key.
+    // With binding-specific keys, a session rule on either binding needs lease events.
+    // A request stating its key belongs to that rule, so the first ask is a key or a decision.
     let by_binding = StageRegistry::builtin().keying_by_binding();
     let hosted_by_binding = |document: &PolicySpec| {
         let spec = AppliedSpec::validate_in(document, &by_binding, &[]);
@@ -155,8 +123,7 @@ fn a_document_picked_but_for_its_match_asks_the_place_under_a_requests_binding()
         assert!(!picked, "a rule on binding {at}");
         assert_ne!(first, SingleFirst::Place, "a rule on binding {at}");
     }
-    // A source of a routing value, the request's own id: a request made
-    // states its key and its placement names it, and a pick names none.
+    // A pick alone cannot return the routing value a made request would name.
     let mut keyed = by_size("passthrough", "round_robin");
     keyed.view.routing_key = Some(RoutingKeySpec {
         sources: vec![KeySourceSpec {
@@ -177,15 +144,7 @@ fn a_document_picked_but_for_its_match_asks_the_place_under_a_requests_binding()
     );
 }
 
-/// Under such a document the call picks a plain request under the binding
-/// its own facts find, with no request made: a prompt of eight tokens
-/// under `long`, a shorter one and none under the preset's own profile.
-/// What a placement shows parts the two bindings. Its profile's name is
-/// one. Its worker is another: `long` takes its list's turns, a worker
-/// each, and the preset's profile names its list's first worker each
-/// time. So a request picked under the other binding fails here. The
-/// placement owes nothing and names no routing value, no whole decision is
-/// made, and no lease takes an id.
+/// With multiple workers, the sequence distinguishes the bindings even without the label.
 #[test]
 fn a_plain_request_beside_a_request_field_is_picked_under_the_binding_it_finds() {
     let (engine, budgets) = turning(EventSet::NONE);
@@ -223,22 +182,8 @@ fn a_plain_request_beside_a_request_field_is_picked_under_the_binding_it_finds()
     assert_eq!(ids(), before, "no lease takes an id");
 }
 
-/// The places picked under a request's binding are the places the
-/// requests' decisions answer, in their order. Two engines of one document
-/// start their lists at the same turn. One is asked through the call,
-/// which picks under the binding a request finds, and one is asked a
-/// decision at once, which makes each request. Requests of the two
-/// bindings, interleaved, land on the same workers in the same order by
-/// either road: under each pairing of the rotation and the picker of a
-/// list's order, over lists of 1, 2, 3, 8 and 64 workers, each with every
-/// worker ready and with one that is not. Each road leaves a list's word
-/// one turn on for each request of a rotation.
-///
-/// Where every worker is ready the order is stated here too: a request of
-/// a rotation takes its list's next turn, and one of the list's order its
-/// first worker. A turn that lands on the worker that is not ready is left
-/// to the rotation of the workers that pass, by either road, and a list no
-/// worker of which passes sheds its request by either.
+/// Both paths must advance the list once per rotation request. An unready turn
+/// falls back to the passing workers' rotation, or sheds if none pass.
 #[test]
 fn the_places_picked_under_a_requests_binding_are_the_places_its_decisions_answer() {
     let (long, short) = ([7_u32; 8], [7_u32; 7]);
@@ -248,7 +193,6 @@ fn the_places_picked_under_a_requests_binding_are_the_places_its_decisions_answe
         .flat_map(|first| pickers.map(|second| (first, second)));
     for (under_short, under_long) in pairings {
         let document = by_size(under_short, under_long);
-        // Two requests of `long`, then one of the preset's own profile.
         let of_long = |asked: usize| asked % 3 != 2;
         let turns = |asked: usize| {
             let picker = if of_long(asked) {
@@ -324,12 +268,6 @@ fn the_places_picked_under_a_requests_binding_are_the_places_its_decisions_answe
     }
 }
 
-/// Under `random` a request picked under its binding is drawn among the
-/// workers that pass, as its decision draws it. Over lists of 2, 3, 8 and
-/// 64 workers one of which is not ready, the requests of each binding land
-/// on every worker that is ready and on no other, asked through the call
-/// and asked a decision at once. A pick draws by its thread and a decision
-/// by a seed of its own: the two roads keep one rule and no one order.
 #[test]
 fn a_draw_under_a_requests_binding_takes_every_worker_that_passes_and_no_other() {
     let (long, short) = ([7_u32; 8], [7_u32; 7]);
@@ -362,11 +300,8 @@ fn a_draw_under_a_requests_binding_takes_every_worker_that_passes_and_no_other()
     }
 }
 
-/// A request that states a route's rule, and a retry, are made under such
-/// a document as under any: the call asks neither a pick ahead of its
-/// maker. The rule takes one worker of eight and the retry has tried the
-/// seven others, so each lands on that worker, under the binding its
-/// facts find, and each is given a whole decision.
+/// A ruled request skips the pick ahead of its maker. A retry needs a list word
+/// to pick alone, which this model lacks because its binding depends on request facts.
 #[test]
 fn a_request_with_a_rule_or_a_retry_beside_a_request_field_is_made() {
     let (engine, budgets) = turning(EventSet::NONE);
@@ -381,7 +316,6 @@ fn a_request_with_a_rule_or_a_retry_beside_a_request_field_is_made() {
         .map(|worker| worker_id(worker.as_ref()))
         .filter(|&id| id != only)
         .collect();
-    // The whole decisions of `long` so far.
     let made = || budgets.lock().len();
     for _ in 0..16 {
         let before = made();
@@ -406,15 +340,8 @@ fn a_request_with_a_rule_or_a_retry_beside_a_request_field_is_made() {
     }
 }
 
-/// A plain request whose pick under its binding keeps nobody is asked its
-/// first decision behind that pick, as under any document. Over a list no
-/// worker of which is ready the request is answered its decision's shed,
-/// through the call and by a decision asked at once on a second engine of
-/// the document, and each road leaves the list's word one turn on a
-/// request: the pick hands its turn back, and the decision behind it
-/// draws the turn. The turn handed back is the next request's: once the
-/// workers are ready again, a request lands where the word then stands,
-/// by either road.
+/// On a miss round robin returns its turn for the decision to draw. Once workers are
+/// ready again, the next request must start at the resulting turn.
 #[test]
 fn a_pick_under_a_requests_binding_that_keeps_nobody_is_asked_its_decision() {
     let document = by_size("passthrough", "round_robin");
@@ -448,17 +375,11 @@ fn a_pick_under_a_requests_binding_that_keeps_nobody_is_asked_its_decision() {
         for worker in list.iter() {
             worker.set_status(WorkerStatus::Ready);
         }
-        // Three requests left the word at 23: the next turn of three.
         assert_eq!(asked_once(), Ok(2), "the turn the word stands at");
     }
     assert_eq!(said, vec![unready(); 6]);
 }
 
-/// The pick under a request's binding runs under the engine's catch, as
-/// the pick of a list's word does. A picker that panics there costs its
-/// request alone: the request is answered a fault, the fault is counted
-/// and no decision is made behind it. A request the other binding takes
-/// is picked all the same, between two faults too.
 #[test]
 fn a_pick_under_a_requests_binding_that_panics_costs_its_request_alone() {
     let faulted = Some(Unplaced::Refused(DecisionRefused::Faulted));
@@ -480,15 +401,10 @@ fn a_pick_under_a_requests_binding_that_panics_costs_its_request_alone() {
     assert_eq!(budgets.lock().len(), 0, "no decision behind a fault");
 }
 
-/// A model one binding takes whole keeps its list's word under such a
-/// document: its request is picked by that word, as under any document
-/// that asks a place first. Where that pick keeps nobody the request is
-/// asked its decision behind it, and no second pick by its facts: the
-/// list's word is left one turn on.
+/// If the list's word yields no worker, go straight to the decision without a second
+/// pick by request facts.
 #[test]
 fn a_model_one_binding_takes_whole_is_picked_by_its_lists_word() {
-    // The binding that asks a size names another model alone: this
-    // model's requests are the preset's own binding's, whole.
     let mut document = by_size("round_robin", "passthrough");
     "other-*".clone_into(&mut document.bindings[0].matcher.model);
     let engine = hosted(engine_of(&document));
@@ -514,17 +430,11 @@ fn a_model_one_binding_takes_whole_is_picked_by_its_lists_word() {
     assert_eq!(stepped, 17, "one turn, by the decision behind the pick");
 }
 
-/// A request no binding takes, and one of a model no binding names, are
-/// asked their decision under such a document as under any: the call
-/// declines each under the binding's name. A request the one binding that
-/// names its model takes is picked under it.
+/// If no binding matches the prompt or none covers the model, the decision declines.
 #[test]
 fn a_request_no_binding_takes_is_declined_as_under_any_document() {
-    // The preset's own binding names another model: a shorter prompt of
-    // this one finds no binding.
     let mut untaken = by_size("passthrough", "round_robin");
     "other-*".clone_into(&mut untaken.bindings[1].matcher.model);
-    // Both bindings name another model: no request of this one finds one.
     let mut unnamed = untaken.clone();
     "other-*".clone_into(&mut unnamed.bindings[0].matcher.model);
     let (long, short) = ([7_u32; 8], [7_u32; 7]);

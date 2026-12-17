@@ -1,10 +1,7 @@
-//! The cases of one request's hold in its host. A hold keeps the ticket of
-//! the ask it was lent to, and gives up a ticket it cannot take. Dropped
-//! while it keeps a ticket, it gives that one up too. Its wait
-//! answers the hold of the next ask, which states the ticket with the wait
-//! left, or the engine's word where no turn came. A request that is held
-//! again states no longer wait than its first ticket allowed. Dropped
-//! behind its turn, a hold gives the turned ticket up.
+//! Keep at most one held answer per attempt. Immediately release tickets no hold accepts.
+//! Dropping a hold releases its ticket, including an unused turn. Dropping an unfinished
+//! wait releases its ticket even before the first poll. A full queue sheds the next
+//! request needing a ticket.
 
 use std::{sync::Arc, time::Instant};
 
@@ -27,13 +24,10 @@ use crate::{
     tracking::{lease::DISPATCH_TTL, Placement},
 };
 
-/// An engine under a host that holds requests. Its admission `batch`
-/// holds every band under zero behind one load limit of one send a worker. It
-/// keeps `queue_size` tickets, each `wait_ms` at the longest, and hints
-/// three seconds.
+/// The queue covers all negative priorities. The load limit allows one send per worker.
 fn holding(queue_size: u16, wait_ms: u32) -> &'static InProcess {
     let written = json!({
-        "load_limits": [{ "used": { "sent.requests": 1 }, "capacity_per_worker": 1 }],
+        "load_limits": { "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] },
         "scheduler": {
             "mode": "enforce",
             "retry_after_s": { "min": 3, "max": 3 },
@@ -45,26 +39,19 @@ fn holding(queue_size: u16, wait_ms: u32) -> &'static InProcess {
     document.generation = 1;
     document.admissions.insert("batch".to_owned(), admission);
     document.bindings[0].admission = Some("batch".to_owned());
-    let catalog = StageRegistry::builtin()
-        .stating_priorities()
-        .holding_requests();
+    let catalog = StageRegistry::builtin().holding_requests();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     Box::leak(Box::new(InProcess::new(
         applied.expect("the document validates"),
     )))
 }
 
-/// The list of the model's one worker: the admission's load limit has room for
-/// one request.
 fn one_worker() -> PublishedList {
     let workers = [ready_worker(&url(0), MODEL)];
     PublishedList::new(Arc::from(workers))
 }
 
-/// One ask of `engine` for a request of the band -100, which the
-/// admission holds, as a host makes it that lends `hold`: the request
-/// states the hold's ticket, and the hold reads an answer that placed the
-/// request nowhere.
+/// As in the host, use the same hold to state a ticket and to keep an unplaced answer.
 fn ask<'a>(
     engine: &'static InProcess,
     members: &'a PublishedList,
@@ -82,7 +69,6 @@ fn ask<'a>(
     answer
 }
 
-/// The ticket of an ask that the admission held.
 fn held(answer: Result<Placement<'_>, Unplaced>) -> Ticket {
     match answer.map(|_| ()) {
         Err(Unplaced::Held(ticket)) => ticket,
@@ -90,12 +76,7 @@ fn held(answer: Result<Placement<'_>, Unplaced>) -> Ticket {
     }
 }
 
-/// An empty hold states no ticket and waits for none. A request that
-/// finds no room leaves its ticket in the hold lent to its ask, and the
-/// hold then waits. Room opens where the request ahead is given up, and
-/// the turn comes at the engine's upkeep. The wait answers the hold of the
-/// next ask, which states the ticket with no more wait than it was issued.
-/// The request is placed at its turn, and its hold then waits no more.
+/// After the earlier request releases its place, upkeep grants the turn.
 #[tokio::test]
 async fn a_hold_keeps_the_ticket_of_its_ask_and_states_it_at_the_turn() {
     let engine = holding(1, 60_000);
@@ -119,11 +100,7 @@ async fn a_hold_keeps_the_ticket_of_its_ask_and_states_it_at_the_turn() {
     assert!(hold.turn().is_none(), "a placed request waits no more");
 }
 
-/// A ticket that no hold takes is given up at once. The admission keeps
-/// two tickets, so a third ask is held only where an earlier ticket left
-/// the file. An ask that lent no hold leaves none there. A hold keeps one
-/// ticket an ask, and gives up a second it is handed. The ticket it kept
-/// stays on file: with one more, the admission's hold is full.
+/// With two slots, a third ticket requires that at least one of the first two was released.
 #[test]
 fn a_ticket_that_no_hold_takes_is_given_up_at_once() {
     let engine = holding(2, 60_000);
@@ -150,12 +127,7 @@ fn a_ticket_that_no_hold_takes_is_given_up_at_once() {
     assert_eq!(full, Err(refused), "two tickets stand on file");
 }
 
-/// A request that is held again states no longer wait. Its first turn
-/// lapses with no ask behind it, and another request takes the room. The
-/// ask that states the first ticket is then a new arrival: the engine
-/// cuts its second ticket's wait to the wait stated. At the second turn
-/// the hold states that ticket, with no more wait than the first one had
-/// left: the first ticket's end stands.
+/// If the turn lapses and another request takes the slot, the new ticket inherits the wait left.
 #[tokio::test]
 async fn a_request_that_is_held_again_states_no_longer_wait() {
     let engine = holding(1, 60_000);
@@ -169,9 +141,8 @@ async fn a_request_that_is_held_again_states_no_longer_wait() {
     let hold = wait.await.expect("the turn comes");
     let once = hold.stated().expect("the ticket is stated");
 
-    // The file's own pass, a lease's dispatch deadline later: the turn
-    // lapses. The upkeep then reads the load limits again, at this hour, so no
-    // worker's report grows stale.
+    // Advance only the ticket sweep to expire the turn. Read load limits at the current
+    // time so worker reports don't age past their limit.
     let later = Instant::now() + DISPATCH_TTL;
     engine.tickets.sweep(&*engine.in_force(), later);
     engine.sweep(Instant::now());
@@ -188,8 +159,6 @@ async fn a_request_that_is_held_again_states_no_longer_wait() {
     assert!(twice.max_wait_micros <= once.max_wait_micros, "{twice:?}");
 }
 
-/// A wait that ends with no turn answers the engine's word for that end,
-/// with its retry hint: the longest wait passed, or the step was closed.
 #[tokio::test(start_paused = true)]
 async fn a_wait_with_no_turn_answers_the_engines_word() {
     let engine = holding(2, 50);
@@ -213,9 +182,7 @@ async fn a_wait_with_no_turn_answers_the_engines_word() {
     assert_eq!(wait.await.err(), Some(closed), "the step was closed");
 }
 
-/// A wait dropped ahead of its end gives the ticket up, as a host's is
-/// whose client left: the admission's one ticket is free for the next
-/// request.
+/// The timeout simulates a client disconnect while the host waits.
 #[tokio::test(start_paused = true)]
 async fn a_wait_dropped_ahead_of_its_end_gives_the_ticket_up() {
     let engine = holding(1, 60_000);
@@ -229,11 +196,6 @@ async fn a_wait_dropped_ahead_of_its_end_gives_the_ticket_up() {
     held(ask(engine, &members, None));
 }
 
-/// A ticket that nobody waited to its turn is given up where its holder
-/// is dropped: a hold dropped behind its ask, and a wait that was built
-/// and never polled. The admission's one ticket is free for the next
-/// request each time: an ask that found the hold full would be shed, and
-/// not held.
 #[test]
 fn a_ticket_nobody_waited_on_is_given_up_where_its_holder_is_dropped() {
     let engine = holding(1, 60_000);
@@ -248,14 +210,6 @@ fn a_ticket_nobody_waited_on_is_given_up_where_its_holder_is_dropped() {
     held(ask(engine, &members, None));
 }
 
-/// A hold dropped behind its turn gives the turned ticket up, as a host's
-/// is whose client left between the turn and the next ask. The turn booked
-/// the load limit's one place, so a request that arrives then is held, and
-/// the load limit is crossed. Behind the drop the place is free where the
-/// load limit is read again, at the engine's next upkeep: a turn nobody
-/// gave up keeps its place across that upkeep, five seconds long. A hold
-/// dropped behind the ask that placed its request gives nothing up: the
-/// request keeps the place across an upkeep, and the next arrival is held.
 #[tokio::test]
 async fn a_hold_dropped_behind_its_turn_gives_the_turned_ticket_up() {
     let engine = holding(1, 60_000);
@@ -285,9 +239,7 @@ async fn a_hold_dropped_behind_its_turn_gives_the_turned_ticket_up() {
     drop(placed);
 }
 
-/// A hold costs its host two words, whatever it keeps: its parts stand in
-/// one box, made for a request the admission step held. A hold that kept
-/// nothing has no turn.
+/// Both parts share a box allocated only when the request is held.
 #[test]
 fn a_hold_is_two_words_in_its_host_whatever_it_keeps() {
     let words = 2 * size_of::<usize>();

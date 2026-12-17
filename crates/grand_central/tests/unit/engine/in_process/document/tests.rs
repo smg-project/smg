@@ -48,6 +48,7 @@ use crate::{
     },
 };
 
+mod said_two_specs_on;
 mod start_warning;
 
 impl InProcess {
@@ -72,14 +73,16 @@ impl InProcess {
     /// engine's own document instead. The caller holds the engine alone,
     /// and so the engine holds its document alone.
     pub(crate) fn with_no_number(self) -> Self {
-        let mut document = self.document.into_inner();
+        let mut document = Arc::into_inner(self.document)
+            .expect("an engine no thread shares holds its document alone")
+            .into_inner();
         let held = Arc::get_mut(&mut document);
         let held = held.expect("an engine no thread shares holds its document alone");
         for named in &mut held.named {
             named.number = None;
         }
         Self {
-            document: ArcSwap::new(document),
+            document: Arc::new(ArcSwap::new(document)),
             ..self
         }
     }
@@ -1483,7 +1486,6 @@ fn a_later_document_keeps_a_profile_its_build_listed_as_the_standing_one() {
             })
         });
         added.expect("a free name");
-        // The registration built one scorer, to ask its name.
         scored.lock().clear();
         let scoring = |document: &mut PolicySpec| {
             let profile = document.profiles.get_mut("random");
@@ -1829,6 +1831,27 @@ fn an_entry_between_an_applys_two_stores_reads_a_document_the_engine_held() {
 
     engine.applied.store(next, Ordering::Release);
     assert_eq!(engine.in_force().spec.generation(), 2, "the number stands");
+}
+
+/// The call that puts a document in force holds the digest a hello reads
+/// from ahead of its store to behind it, so a hello made between states the
+/// new document's digest and never the standing one's.
+#[cfg(feature = "follower")]
+#[test]
+fn a_hello_between_an_applys_store_and_its_digest_waits_for_the_digest() {
+    let engine = InProcess::new(stock("random", 1));
+    let digest = engine.digest_in_force();
+    let held = Arc::new(Mutex::new(None));
+    let (seen, read) = (Arc::clone(&held), Arc::clone(&digest));
+    behind_the_store(move || *seen.lock() = Some(read.0.try_lock().is_none()));
+    let applied = engine.apply(stock("least_load", 2));
+    applied.expect("a number above the standing one");
+    assert_eq!(
+        *held.lock(),
+        Some(true),
+        "the digest is held behind the store"
+    );
+    assert_eq!(digest.get(), engine.in_force().spec.digest());
 }
 
 /// An entry made while a thread's own storage is torn down answers, and

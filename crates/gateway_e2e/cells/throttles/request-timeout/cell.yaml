@@ -1,0 +1,21 @@
+shows: A worker slower than the request timeout is cut with 504 call_upstream_timeout at the timeout, once, though the worker received the request.
+
+gateway:
+  args: [--request-timeout-secs, "1"]
+
+workers:
+  # The answer would come 3 seconds after the request arrives.
+  - name: a
+    args: [--gen-ms, "3000"]
+
+script:
+  - send: { as: slow }
+
+expect:
+  # The 504 is the request's answer, not tried again.
+  - answers:
+      of: slow
+      status: 504
+      code: call_upstream_timeout
+      took_ms: { min: 1000, max: 2500 }
+  - received: { a: 1 }

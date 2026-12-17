@@ -17,7 +17,7 @@ use tracing::{error, info, warn};
 use super::port::{BatchFacts, BatchOutcome, KvEventSink, ResyncReason, SnapshotChunk};
 use crate::{
     common_proto::{kv_cache_event, EngineLoad, KvEventBatch, KvSnapshotChunk},
-    connection::engine::EngineConnection,
+    connection::engine::{EngineConnection, LoadRecordStream},
     health::liveness,
     identity::{basic::Worker, endpoint::Endpoint},
     load::monitor::WorkerMonitor,
@@ -190,13 +190,9 @@ enum Round {
 }
 
 /// How a subscribe call under its deadline came out.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "one outcome per connect; the stream is handed on at once, never kept in the enum"
-)]
 enum Subscribed {
     /// The server answered with a stream.
-    Stream(tonic::Streaming<KvEventBatch>),
+    Stream(LoadRecordStream),
     /// The server refused, or did not answer within the deadline.
     Refused(tonic::Status),
     /// The worker was heard from on another path while the call hung; a
@@ -327,14 +323,18 @@ async fn subscribe_with_deadline(
     backend_client: &dyn EngineConnection,
     start_seq: u64,
     kind: SubscriptionKind,
+    dp_rank: Option<usize>,
     wake: Option<&Arc<tokio::sync::Notify>>,
     shutdown_rx: &mut oneshot::Receiver<()>,
     deadline: Duration,
 ) -> Subscribed {
     let call = async {
         match kind {
-            SubscriptionKind::Events => backend_client.subscribe_kv_events(start_seq).await,
-            SubscriptionKind::Loads => backend_client.subscribe_load_records().await,
+            SubscriptionKind::Events => backend_client
+                .subscribe_kv_events(start_seq)
+                .await
+                .map(|stream| Box::pin(stream) as LoadRecordStream),
+            SubscriptionKind::Loads => backend_client.subscribe_load_records_for(dp_rank).await,
         }
     };
     tokio::select! {
@@ -518,6 +518,12 @@ impl Rounds {
         };
 
         let start_seq = sub.role.resume_sequence();
+        // Enable the load transition timeline before opening a load-carrying
+        // stream so even the first pushed record (backdated by the one-way
+        // latency margin) reconciles against retained history.
+        if sub.load_sink.and_then(Weak::upgrade).is_some() {
+            sub.worker.enable_load_timeline();
+        }
         // The streams are the connection's own calls: one whose wire carries
         // none refuses them as unimplemented, and is read as an engine that
         // serves none.
@@ -525,6 +531,7 @@ impl Rounds {
             backend_client.as_ref(),
             start_seq,
             sub.role.kind(),
+            sub.worker.dp_rank(),
             sub.wake,
             shutdown_rx,
             SUBSCRIBE_DEADLINE,
@@ -732,7 +739,7 @@ impl Rounds {
     /// The worker's removal ends the stream at once.
     async fn drain_stream<S: KvEventSink<Batch = KvEventBatch>>(
         sub: &WorkerSubscription<'_, S>,
-        stream: tonic::Streaming<KvEventBatch>,
+        stream: impl futures::Stream<Item = Result<KvEventBatch, tonic::Status>> + Unpin,
         snapshot: &mut Option<SnapshotProgress>,
         shutdown_rx: &mut oneshot::Receiver<()>,
     ) -> Drained {
@@ -768,7 +775,7 @@ impl Rounds {
     /// `not_indexed`. Nothing is admitted and no gap is looked for: the
     /// stream has no cursor.
     async fn process_records(
-        mut stream: tonic::Streaming<KvEventBatch>,
+        mut stream: impl futures::Stream<Item = Result<KvEventBatch, tonic::Status>> + Unpin,
         worker_url: &str,
         mut on_batch: impl FnMut(&KvEventBatch),
         mut on_load: impl FnMut(&KvEventBatch, &EngineLoad),
@@ -805,7 +812,7 @@ impl Rounds {
     /// is said to the operator. A batch the sink took is `on_batch`'s;
     /// a gap ends the stream, for a replay.
     async fn process_stream<S: KvEventSink<Batch = KvEventBatch>>(
-        mut stream: tonic::Streaming<KvEventBatch>,
+        mut stream: impl futures::Stream<Item = Result<KvEventBatch, tonic::Status>> + Unpin,
         worker_url: &str,
         sink: &S,
         id: S::Id,
@@ -1174,6 +1181,7 @@ mod tests {
             client.as_ref(),
             0,
             SubscriptionKind::Events,
+            None,
             wake.as_ref(),
             &mut shutdown_rx,
             Duration::from_millis(100),
@@ -1204,6 +1212,7 @@ mod tests {
                 client.as_ref(),
                 0,
                 SubscriptionKind::Events,
+                None,
                 wake.as_ref(),
                 &mut shutdown_rx,
                 Duration::from_secs(5)
@@ -1220,6 +1229,7 @@ mod tests {
                 client.as_ref(),
                 0,
                 SubscriptionKind::Events,
+                None,
                 wake.as_ref(),
                 &mut shutdown_rx,
                 Duration::from_secs(5)
@@ -1235,6 +1245,7 @@ mod tests {
             client.as_ref(),
             0,
             SubscriptionKind::Events,
+            None,
             None,
             &mut shutdown_rx,
             Duration::from_secs(5),
@@ -1282,6 +1293,7 @@ mod tests {
                 client.as_ref(),
                 0,
                 SubscriptionKind::Events,
+                None,
                 None,
                 &mut shutdown_rx,
                 Duration::from_secs(5),
@@ -1398,6 +1410,7 @@ mod tests {
             client.as_ref(),
             0,
             SubscriptionKind::Loads,
+            worker.dp_rank(),
             None,
             &mut shutdown_rx,
             Duration::from_secs(5),
@@ -1489,6 +1502,7 @@ mod tests {
                 client.as_ref(),
                 0,
                 SubscriptionKind::Events,
+                None,
                 None,
                 &mut shutdown_rx,
                 Duration::from_secs(5),
@@ -2137,12 +2151,13 @@ mod tests {
     }
 
     /// The event stream `client` answers a subscription with.
-    async fn event_stream(client: &ScriptedEngine) -> tonic::Streaming<KvEventBatch> {
+    async fn event_stream(client: &ScriptedEngine) -> LoadRecordStream {
         let (_leave, mut leaving) = oneshot::channel::<()>();
         let Subscribed::Stream(stream) = subscribe_with_deadline(
             client,
             0,
             SubscriptionKind::Events,
+            None,
             None,
             &mut leaving,
             Duration::from_secs(5),
@@ -2396,6 +2411,7 @@ mod tests {
                     client.as_ref(),
                     0,
                     kind,
+                    None,
                     None,
                     &mut leaving,
                     Duration::from_secs(5),

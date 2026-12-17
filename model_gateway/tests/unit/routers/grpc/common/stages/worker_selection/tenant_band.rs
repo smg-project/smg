@@ -1,35 +1,26 @@
-//! A tenant's highest band under a controller, over the gRPC stage. The
-//! controller's spec states `tenants`. A request states its band to the
-//! controller with its ask, and the controller cuts that band to the
-//! highest of the request's tenant where it decides the request. The
-//! binding of the cut band takes the request, and the controller counts
-//! the cut.
+//! Here the gateway sends band 100 for the `interactive` priority header. Both engines use
+//! the same spec and can cut that band to the tenant's maximum. A 501 alone cannot tell
+//! which engine decided the request, so check the controller's cut counter.
 
 use super::*;
 
-/// The tenant that the case's spec holds to the band zero.
 const BOUND: &str = "auth:acme";
 
-/// [`binding_the_bands_over_default`] for a single request, whose
-/// `tenants` holds [`BOUND`] to the band zero: no binding takes a request
-/// of that tenant, whatever band it states. The section is laid into the
-/// spec's text and the text is read back.
+/// Only bands above `default` match, so no priority header can give `BOUND` a binding.
 fn binding_the_bands_over_a_bound_tenant() -> PolicySpec {
-    let spec = binding_the_bands_over_default(false);
-    let mut text = serde_json::to_value(spec).expect("the spec's text");
-    text["tenants"] = serde_json::json!({ BOUND: { "max_priority": 0 } });
-    serde_json::from_value(text).expect("a spec with the section `tenants`")
+    let mut spec = binding_the_bands_over_default(false);
+    spec.tenants
+        .entry(BOUND.to_owned())
+        .or_default()
+        .max_priority = Some(0);
+    spec
 }
 
-/// The cuts that `page` tells, a read of a controller's admin page
-/// ([`Served::page`]): the requests whose band the controller's engine cut
-/// to the highest of their tenant.
 fn cuts_in(page: &str) -> u64 {
     counted_in(page, "smg_policy_tenant_priority_cut_total ", &[])
 }
 
-/// One turn of `stage` for a generate request of [`MODEL`] of the tenant
-/// `tenant`, under the priority header `class`. Its answer is [`turned`]'s.
+/// `Ok(true)` means the controller placed the request. A refusal leaves it without a worker.
 async fn turn_of(
     stage: &WorkerSelectionStage,
     app: &AppContext,
@@ -42,24 +33,6 @@ async fn turn_of(
     turned(stage, ctx).await
 }
 
-/// Under a controller a gRPC request is bound by the highest band of its
-/// tenant. The controller's spec binds the bands over `default` alone, and
-/// its `tenants` holds one tenant to the band zero
-/// ([`binding_the_bands_over_a_bound_tenant`]). The gateway takes that
-/// spec. Every tenant's highest class is `system` at this gateway, so a
-/// request under the priority header `interactive` states the band 100
-/// with its ask.
-///
-/// Another tenant's request of that class keeps its band. The case asks it
-/// until the controller's own answer places one, and the controller's page
-/// counts no cut.
-///
-/// The bound tenant's request of that class is cut to the band zero, which
-/// no binding takes. The stage answers it the 501 of a model with no plan
-/// bound, and the request takes no worker, whoever decides it: the
-/// gateway's own engine runs the same spec. The case asks it until the
-/// controller's page counts a cut, so the controller cut a frame that it
-/// decided. Another tenant's request is still placed behind it.
 #[tokio::test]
 async fn a_grpc_request_under_a_controller_is_bound_by_its_tenants_highest_band() {
     const OTHER: &str = "auth:other";
@@ -70,12 +43,8 @@ async fn a_grpc_request_under_a_controller_is_bound_by_its_tenants_highest_band(
     let (store, holder) = (&served.store, &served.holder);
     let url = "grpc://127.0.0.1:8446";
     tell_over(store, holder, url, Role::Single, MODEL, WireModes::GRPC);
-    let settings = RouterConfig {
-        priority_scheduler_default_max_class: "system".to_owned(),
-        ..RouterConfig::default()
-    };
     let mode = WorkerSelectionMode::Regular;
-    let (app, stage) = stage_under(&served, settings, pushed, 1, mode).await;
+    let (app, stage) = stage_under(&served, RouterConfig::default(), pushed, 1, mode).await;
 
     let mut last = None;
     let theirs = async {

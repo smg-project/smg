@@ -20,7 +20,9 @@
 # Usage:
 #   scripts/sim_ab.sh [--mode grpc|http] [--workers N] [--rps R] [--duration S]
 #                     [--policies "p1 p2 ..."] [--tokenizer ID|DIR]
-#                     [--output-tokens N] [--no-build]
+#                     [--output-tokens N] [--gw-port P] [--metrics-port P]
+#                     [--http-base-port P] [--grpc-base-port P]
+#                     [--max-error-share F] [--no-build]
 # Examples:
 #   scripts/sim_ab.sh --mode grpc --workers 8 --rps 120 --duration 30
 #   scripts/sim_ab.sh --mode http --workers 16 --policies "random least_load"
@@ -37,9 +39,12 @@ TOKENIZER=gpt2
 SHARED_PREFIX_WORDS=200
 SHARED_PREFIX_FRAC=0.7
 GW_PORT=30100
+METRICS_PORT=29000
 HTTP_BASE=9200
 GRPC_BASE=19200
 MODEL=mock-model
+# The largest share of a policy's requests that may fail, from 0 to 1.
+MAX_ERROR_SHARE=0.01
 BUILD=1
 # Realistic engine knobs (forwarded to mock-worker).
 PREFILL_TPS=8000
@@ -57,6 +62,31 @@ set_number() {
     exit 2
   fi
   printf -v "$1" '%d' "$((10#$3))"
+  # Bash arithmetic wraps above 2^63-1; a value that wrapped no longer reads as $3.
+  local digits="${3#"${3%%[!0]*}"}"
+  if [[ "${!1}" != "${digits:-0}" ]]; then
+    echo "$2 is too large: '$3'" >&2
+    exit 2
+  fi
+}
+
+# Exit unless every range "flag first count" given lies within 1-65535 and
+# shares no port with another; a shared port would leave one process unbound.
+refuse_bad_port_ranges() {
+  local flags=() firsts=() counts=() i j
+  while (($# > 0)); do
+    flags+=("$1"); firsts+=("$2"); counts+=("$3"); shift 3
+  done
+  for i in "${!flags[@]}"; do
+    if ((firsts[i] < 1 || firsts[i] > 65535 || counts[i] > 65536 - firsts[i])); then
+      echo "${flags[i]} ${firsts[i]} with ${counts[i]} port(s) is not within 1-65535" >&2; exit 2
+    fi
+    for ((j = 0; j < i; j++)); do
+      if ((firsts[i] < firsts[j] + counts[j] && firsts[j] < firsts[i] + counts[i])); then
+        echo "${flags[i]} and ${flags[j]} share a port; move one of them" >&2; exit 2
+      fi
+    done
+  done
 }
 
 while [[ $# -gt 0 ]]; do
@@ -73,22 +103,28 @@ while [[ $# -gt 0 ]]; do
     --max-running) set_number MAX_RUNNING "$1" "$2"; shift 2 ;;
     --decode-per-req-ms) DECODE_PER_REQ_MS="$2"; shift 2 ;;
     --gw-port) set_number GW_PORT "$1" "$2"; shift 2 ;;
+    --metrics-port) set_number METRICS_PORT "$1" "$2"; shift 2 ;;
+    --http-base-port) set_number HTTP_BASE "$1" "$2"; shift 2 ;;
+    --grpc-base-port) set_number GRPC_BASE "$1" "$2"; shift 2 ;;
+    --max-error-share) MAX_ERROR_SHARE="$2"; shift 2 ;;
     --no-build) BUILD=0; shift ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;
   esac
 done
 
 case "$MODE" in
-  grpc) MOCK_BASE=$GRPC_BASE ;;
-  http) MOCK_BASE=$HTTP_BASE ;;
+  grpc) MOCK_BASE=$GRPC_BASE; MOCK_BASE_FLAG=--grpc-base-port ;;
+  http) MOCK_BASE=$HTTP_BASE; MOCK_BASE_FLAG=--http-base-port ;;
   *) echo "--mode must be grpc|http" >&2; exit 2 ;;
 esac
 if ((WORKERS < 1 || DURATION < 1)); then
   echo "--workers and --duration must be at least 1" >&2; exit 2
 fi
-if ((GW_PORT < 1 || GW_PORT > 65535 || MOCK_BASE + WORKERS > 65536)); then
-  echo "--gw-port and --workers must keep every port within 1-65535" >&2; exit 2
+if [[ ! "$MAX_ERROR_SHARE" =~ ^(0|0?\.[0-9]+|0\.|1|1\.0*)$ ]]; then
+  echo "--max-error-share takes a number between 0 and 1, not '$MAX_ERROR_SHARE'" >&2; exit 2
 fi
+refuse_bad_port_ranges --gw-port "$GW_PORT" 1 --metrics-port "$METRICS_PORT" 1 \
+  "$MOCK_BASE_FLAG" "$MOCK_BASE" "$WORKERS"
 
 ulimit -n "$(ulimit -Hn)" 2>/dev/null || true
 
@@ -134,8 +170,10 @@ stop_pids() {
 
 # A listener already on one of these ports would answer in place of this run's.
 # Only a refused connection counts as free; a connection not made in 1 s is busy.
+# $1 is the flag that moves the ports, the rest are the ports.
 refuse_busy_ports() {
-  local busy
+  local flag="$1" busy
+  shift
   busy=$(python3 -I -c '
 import socket, sys
 for port in sys.argv[1:]:
@@ -149,9 +187,35 @@ for port in sys.argv[1:]:
     break
 ' "$@")
   if [[ -n "$busy" ]]; then
-    echo "port $busy is in use (another run?); stop it, or pass --gw-port for the gateway" >&2
+    echo "port $busy is in use (another run?); stop it, or pass another $flag" >&2
     exit 1
   fi
+}
+
+# Exit non-zero unless policy $1's load summary shows a request sent and at
+# most $MAX_ERROR_SHARE of the requests sent did not succeed. The generator's
+# exit status is not consulted: it is non-zero whenever nothing succeeded.
+policy_passed() {
+  python3 -I - "$1" "$RESULTS/$1.json" "$MAX_ERROR_SHARE" <<'PY'
+import json, sys
+from fractions import Fraction
+policy, path, share = sys.argv[1:]
+try:
+    with open(path) as f:
+        summary = json.load(f)
+except (OSError, ValueError):
+    sys.exit(f"{policy}: the load generator wrote no summary")
+sent = summary["sent"]
+failed = summary["err"]
+if sent == 0 or failed > sent * Fraction(share):
+    sys.exit(f"{policy}: {failed} of {sent} requests failed; --max-error-share is {share}")
+PY
+}
+
+refuse_busy_run_ports() {
+  refuse_busy_ports --gw-port "$GW_PORT"
+  refuse_busy_ports --metrics-port "$METRICS_PORT"
+  refuse_busy_ports "$MOCK_BASE_FLAG" $(seq "$MOCK_BASE" $((MOCK_BASE + WORKERS - 1)))
 }
 
 # Exit if a child this run started (the mock, the gateway) is no longer running.
@@ -190,7 +254,7 @@ trap 'exit 143' TERM
 trap 'exit 129' HUP
 
 # Each run writes to its own folder, so a run never touches another's files.
-refuse_busy_ports "$GW_PORT" $(seq "$MOCK_BASE" $((MOCK_BASE + WORKERS - 1)))
+refuse_busy_run_ports
 LOGDIR=$(mktemp -d "${TMPDIR:-/tmp}/smg-sim.XXXXXX")
 RESULTS="$LOGDIR/results"
 mkdir "$RESULTS"
@@ -203,7 +267,7 @@ start_fleet() {
     --prefill-tps "$PREFILL_TPS" --decode-base-ms "$DECODE_BASE_MS"
     --decode-per-req-ms "$DECODE_PER_REQ_MS" --max-running "$MAX_RUNNING"
     --kv-tokens "$KV_TOKENS" --block-size "$BLOCK_SIZE" --output-tokens "$OUTPUT_TOKENS")
-  refuse_busy_ports "$GW_PORT" $(seq "$MOCK_BASE" $((MOCK_BASE + WORKERS - 1)))
+  refuse_busy_run_ports
   if [[ "$MODE" == grpc ]]; then
     args+=(--grpc-base-port "$GRPC_BASE" --grpc-count "$WORKERS")
   else
@@ -236,7 +300,8 @@ run_policy() {
   echo "==> policy: $policy"
   start_fleet
 
-  local gw_args=(--host 127.0.0.1 --port "$GW_PORT" --enable-igw --policy "$policy")
+  local gw_args=(--host 127.0.0.1 --port "$GW_PORT" --prometheus-port "$METRICS_PORT"
+    --prometheus-host 127.0.0.1 --enable-igw --policy "$policy")
   # NOTE: tokenizer autoload stays ENABLED in grpc mode — the sim needs real
   # tokenization for token-aware routing. (scale_test.sh disables it because it
   # only measures registration/routing cost, not generation.)
@@ -261,11 +326,13 @@ run_policy() {
     echo "    response: ${warm:0:200}" >&2
   fi
 
+  rm -f "$RESULTS/$policy.json"
   python3 "$ROOT/scripts/sim_load.py" \
     --url "http://127.0.0.1:$GW_PORT/v1/completions" --endpoint completions --model "$MODEL" \
     --rps "$RPS" --duration "$DURATION" --output-tokens "$OUTPUT_TOKENS" \
     --shared-prefix-words "$SHARED_PREFIX_WORDS" --shared-prefix-frac "$SHARED_PREFIX_FRAC" \
-    --label "$policy" --json "$RESULTS/$policy.json" || FAILED="$FAILED $policy"
+    --label "$policy" --json "$RESULTS/$policy.json" || true
+  policy_passed "$policy" || FAILED="$FAILED $policy"
   require_children
 
   stop_pids "$MOCK_PID" "$GW_PID"; GW_PID=""; MOCK_PID=""
@@ -299,7 +366,7 @@ print("\n(ms unless noted; lower TTFT/ITL/E2E is better; cache_aware should win"
 print(" TTFT on shared-prefix workloads, least_load should tighten the tail.)")
 PY
 if [[ -n "$FAILED" ]]; then
-  echo "the load generator failed for:$FAILED" >&2
+  echo "policies that failed:$FAILED" >&2
   exit 1
 fi
 echo "==> done"

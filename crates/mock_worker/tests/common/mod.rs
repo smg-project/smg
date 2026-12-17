@@ -9,7 +9,7 @@ use std::{sync::Arc, time::Duration};
 
 use anyhow::Context as _;
 use futures::StreamExt;
-use mock_worker::{admin, config::Config, grpc::serve_with_listener, http};
+use mock_worker::{admin, admin_ops::AdminOps, config::Config, grpc::serve_with_listener, http};
 use serde_json::Value;
 use smg_grpc_client::{tokenspeed_proto as ts, TokenSpeedSchedulerClient};
 use tokio::net::TcpListener;
@@ -37,6 +37,32 @@ pub async fn get_json(client: &reqwest::Client, url: &str) -> anyhow::Result<Val
         .await?)
 }
 
+pub async fn wait_for_status(
+    http: &reqwest::Client,
+    url: &str,
+    ready: impl Fn(&Value) -> bool,
+) -> anyhow::Result<Value> {
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        poll_status(|| get_json(http, url), ready),
+    )
+    .await
+    .with_context(|| format!("waiting for the worker at {url}"))?
+}
+
+pub async fn poll_status(
+    mut read: impl AsyncFnMut() -> anyhow::Result<Value>,
+    ready: impl Fn(&Value) -> bool,
+) -> anyhow::Result<Value> {
+    loop {
+        let status = read().await?;
+        if ready(&status) {
+            return Ok(status);
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 /// A port nothing listens on right now (bound and released).
 pub fn free_port() -> anyhow::Result<u16> {
     let port = std::net::TcpListener::bind("127.0.0.1:0")
@@ -45,6 +71,24 @@ pub fn free_port() -> anyhow::Result<u16> {
         .context("listener address")?
         .port();
     Ok(port)
+}
+
+/// A listener on a free port no worker of this process was named for, on
+/// either wire: the registry keeps a name's cumulative counts, so a worker
+/// served there starts from zero.
+pub async fn unnamed_listener() -> anyhow::Result<TcpListener> {
+    loop {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .context("bind a free port")?;
+        let port = listener.local_addr().context("listener address")?.port();
+        let named = ["http", "grpc"]
+            .iter()
+            .any(|wire| AdminOps::find(&format!("{wire}:{port}")).is_some());
+        if !named {
+            return Ok(listener);
+        }
+    }
 }
 
 /// Serve `cfg` on a free port and connect the gateway's client to it.
@@ -64,9 +108,7 @@ pub async fn start_grpc(cfg: Config) -> anyhow::Result<(TokenSpeedSchedulerClien
 
 /// Serve the gRPC wire of `cfg` on a free port and return the port.
 pub async fn grpc_port(cfg: Config) -> anyhow::Result<u16> {
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .context("bind a free port")?;
+    let listener = unnamed_listener().await?;
     let port = listener.local_addr().context("listener address")?.port();
     #[expect(
         clippy::disallowed_methods,
@@ -78,9 +120,7 @@ pub async fn grpc_port(cfg: Config) -> anyhow::Result<u16> {
 
 /// Serve `cfg` as an HTTP worker on a free port and return its base URL and name.
 pub async fn start_http(cfg: Config) -> anyhow::Result<(String, String)> {
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .context("bind a free port")?;
+    let listener = unnamed_listener().await?;
     let port = listener.local_addr().context("listener address")?.port();
     #[expect(
         clippy::disallowed_methods,

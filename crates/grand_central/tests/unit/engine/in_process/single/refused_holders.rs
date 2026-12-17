@@ -1,20 +1,15 @@
-//! The cases of a naming that fills its cap with holders the pass refuses:
-//! a worker a retry tried, a holder over its thresholds, one that is not
-//! ready, and one behind a veto of the asking host. Such a holder takes no
-//! place of the naming: the holder behind it is named, and the pick states
-//! that worker's own blocks. The cases beside them hold what does not turn:
-//! a naming one of whose holders passes, a naming the pass refuses whole, a
-//! request a demand cuts, and a filter that reads the naming. Two more hold
-//! a list that its profile draws from: a first attempt's own draw asks the
-//! filters there, and the picks are those of a list written whole.
+//! If filters reject a full sample, a second read can find other holders within the request's
+//! allowed places. Report each picked holder's own blocks. Keep the original naming if any
+//! sampled holder passes or the second read finds none.
+//! The classic gateway chooses the deepest holders among eligible candidates. It excludes tried
+//! workers when possible and honors health, stall and any active overload vetoes.
 
 use kv_index::{ChainBlockMap, ChainIndex, ContentHash, StoredBlock};
 
 use super::*;
 use crate::document::spec::{BestParams, FilterSpec, PickStage};
 
-/// `holder`'s cache events store the prompt `tokens` whole in `index`, by
-/// the hashes `engine` reads a prompt under.
+/// The stored blocks must use the same hashes as the engine's prompt lookup.
 fn stores(engine: &InProcess, index: &ChainIndex, holder: &dyn Worker, tokens: &[u32]) {
     let number = index.intern_worker(holder.url()).expect("a worker number");
     let hashes = engine.prompt_hashes(MODEL, Some(tokens), None, HashSeeds::PLAIN);
@@ -29,8 +24,7 @@ fn stores(engine: &InProcess, index: &ChainIndex, holder: &dyn Worker, tokens: &
     stored.expect("the stored blocks");
 }
 
-/// A host that hands its index of cache events, with a block or none, and
-/// lends no tree.
+/// The host lends no tree. Its cache event index may be empty.
 struct Hands(Arc<ChainIndex>);
 
 impl overlap::CacheIndexes for Hands {
@@ -43,9 +37,7 @@ impl overlap::CacheIndexes for Hands {
     }
 }
 
-/// What a case's request states beyond its prompt: the workers it tried,
-/// the rows a veto of its host masks and those of them a hold stands on,
-/// and the runtime it demands.
+/// `held` identifies the stalled positions under a hold.
 #[derive(Clone, Copy, Default)]
 struct States<'a> {
     tried: &'a [WorkerId],
@@ -54,9 +46,6 @@ struct States<'a> {
     runtime: u32,
 }
 
-/// One list under the `cache_aware` preset with a picker whose sample is a
-/// case's cap, which caps a naming, over a host that hands its index of
-/// cache events. Each worker holds the first blocks of one prompt of four.
 struct Kept {
     engine: InProcess,
     list: Arc<[Arc<dyn Worker>]>,
@@ -65,15 +54,12 @@ struct Kept {
 }
 
 impl Kept {
-    /// The list whose workers hold the prompt as deep as `depths` says, a
-    /// worker a depth, under a sample of `cap`.
+    /// Depths count 16-token blocks of the same four-block prompt, in worker order.
     fn new(cap: u32, depths: &[usize]) -> Self {
         Self::under(cap, depths, &[], |_, _, _| {})
     }
 
-    /// [`Self::new`] where each worker states the runtime at its place in
-    /// `runtimes`. `change` is handed the document, the stages it is
-    /// validated in, and the list, before the engine is built.
+    /// `change` runs before validation. Missing runtimes default to zero.
     fn under(
         cap: u32,
         depths: &[usize],
@@ -119,14 +105,11 @@ impl Kept {
         }
     }
 
-    /// The id of the worker at `place` of the list.
     fn id(&self, place: usize) -> WorkerId {
         worker_id(self.list[place].as_ref())
     }
 
-    /// What sixteen decisions of the prompt pick first, each under a seed
-    /// of its own, for a request that states `states`: the worker's place
-    /// in the list and the blocks the pick states it holds.
+    /// Each pair gives the first target's list position and the overlap in blocks.
     fn picks(&self, states: States<'_>) -> BTreeSet<(u32, u16)> {
         let tokens = Some(self.tokens.as_slice());
         let hashes = self
@@ -149,16 +132,6 @@ impl Kept {
     }
 }
 
-/// A retry is named the holder behind the one it tried. Under a sample of
-/// one the deepest holder fills the cap, and it is the one worker the
-/// retry may not take: the next holder is named, and the pick states that
-/// worker's own blocks. A first attempt goes to the deepest holder.
-///
-/// The classic router hands its policy the workers a retry has not tried
-/// (`select_pass` in `model_gateway/src/routers/common/placement.rs`), and
-/// the policy takes its deepest holders among the workers it is handed
-/// (`holders_at` and `top_group` in
-/// `model_gateway/src/policies/cache_aware.rs`).
 #[test]
 fn a_retry_is_named_the_holder_behind_the_one_it_tried() {
     let kept = Kept::new(1, &[3, 2, 0, 0]);
@@ -171,15 +144,7 @@ fn a_retry_is_named_the_holder_behind_the_one_it_tried() {
     assert_eq!(kept.picks(retry), BTreeSet::from([(1, 2)]));
 }
 
-/// A hot prefix: the two workers that hold it deepest read over their
-/// thresholds and would fill a sample of two. Other workers stand under
-/// theirs, so no veto is lifted, and the holder under its thresholds is
-/// named and picked.
-///
-/// The classic policy counts a worker over its thresholds as no candidate
-/// (`SelectWorkerInfo::admits` in `model_gateway/src/policies/mod.rs`),
-/// and takes its deepest holders among its candidates (`holders_at` and
-/// `top_group` in `model_gateway/src/policies/cache_aware.rs`).
+/// Other workers are below threshold, so the overload veto stays in force.
 #[test]
 fn a_cap_full_of_holders_over_their_thresholds_names_the_one_under_them() {
     let kept = Kept::new(2, &[3, 3, 1, 0]);
@@ -189,13 +154,6 @@ fn a_cap_full_of_holders_over_their_thresholds_names_the_one_under_them() {
     assert_eq!(kept.picks(States::default()), BTreeSet::from([(2, 1)]));
 }
 
-/// A holder that is not ready is read past where it fills the cap: under a
-/// sample of one, the next holder is named and picked.
-///
-/// The classic policy counts a worker that is not healthy as no candidate
-/// (`SelectWorkerInfo::admits` in `model_gateway/src/policies/mod.rs`),
-/// ahead of its deepest holders (`holders_at` in
-/// `model_gateway/src/policies/cache_aware.rs`).
 #[test]
 fn a_holder_that_is_not_ready_is_read_past_where_it_fills_the_cap() {
     let kept = Kept::new(1, &[3, 2, 0, 0]);
@@ -203,12 +161,7 @@ fn a_holder_that_is_not_ready_is_read_past_where_it_fills_the_cap() {
     assert_eq!(kept.picks(States::default()), BTreeSet::from([(1, 2)]));
 }
 
-/// A cap full of holders behind a veto of the asking host is read past,
-/// under a doubt as under a hold: the holder the host vetoes nothing of
-/// is named and picked.
-///
-/// The classic policy counts a stalled worker as no candidate
-/// (`SelectWorkerInfo::admits` in `model_gateway/src/policies/mod.rs`).
+/// Both stalled positions are vetoed here, one by doubt and one by a hold.
 #[test]
 fn a_cap_full_of_holders_behind_the_hosts_veto_is_read_past() {
     let kept = Kept::new(2, &[3, 3, 1, 0]);
@@ -220,10 +173,6 @@ fn a_cap_full_of_holders_behind_the_hosts_veto_is_read_past() {
     assert_eq!(kept.picks(vetoed), BTreeSet::from([(2, 1)]));
 }
 
-/// A naming one of whose holders passes decides as it did before. The
-/// retry tried the deeper of the two holders a sample of two names, and
-/// the other passes: the naming stands, the pass drops the tried worker
-/// itself, and the other holder is picked with its own blocks.
 #[test]
 fn a_naming_one_holder_of_which_passes_decides_as_before() {
     let kept = Kept::new(2, &[3, 2, 1, 0]);
@@ -235,13 +184,7 @@ fn a_naming_one_holder_of_which_passes_decides_as_before() {
     assert_eq!(kept.picks(retry), BTreeSet::from([(1, 2)]));
 }
 
-/// Where the pass refuses every holder, the first naming decides. Every
-/// worker was tried, so the pass's soft filter steps aside and reads the
-/// holder the first naming named: the deepest one is picked.
-///
-/// The classic router uses its pool whole where a retry tried every
-/// worker (`select_pass` in
-/// `model_gateway/src/routers/common/placement.rs`).
+/// When every worker was tried, the soft filter yields, as in the classic gateway's full pool.
 #[test]
 fn where_the_pass_refuses_every_holder_the_first_naming_decides() {
     let kept = Kept::new(1, &[3, 2, 0]);
@@ -253,11 +196,7 @@ fn where_the_pass_refuses_every_holder_the_first_naming_decides() {
     assert_eq!(kept.picks(retry), BTreeSet::from([(0, 3)]));
 }
 
-/// Workers a demand took take no place of the second read: it is kept
-/// within the workers that meet the demand. Five deeper holders of another
-/// runtime stand ahead of the warm one, more than the read's four caps,
-/// and the retry tried the one deeper holder of its own runtime: it is
-/// named the warm one all the same.
+/// Five deeper holders on the wrong runtime would exceed the second read's limit of four caps.
 #[test]
 fn rows_a_demand_took_take_no_place_of_the_second_read() {
     let depths = [3, 2, 2, 2, 2, 2, 1, 0];
@@ -272,9 +211,6 @@ fn rows_a_demand_took_take_no_place_of_the_second_read() {
     assert_eq!(kept.picks(retry), BTreeSet::from([(6, 1)]));
 }
 
-/// A request a demand holds to a part of its list is named within that
-/// part, and its holders are held to the test alike. The demand takes the
-/// deepest holder and the retry tried the next: the third is named.
 #[test]
 fn a_request_a_demand_cuts_is_named_within_its_workers_and_asks_the_test() {
     let kept = Kept::under(1, &[3, 2, 1, 0], &[9, 7, 7, 7], |_, _, _| {});
@@ -287,16 +223,11 @@ fn a_request_a_demand_cuts_is_named_within_its_workers_and_asks_the_test() {
     assert_eq!(kept.picks(retry), BTreeSet::from([(2, 1)]));
 }
 
-/// A filter of the host's own that reads the naming is asked by its pass
-/// alone. Ahead of the naming no row is named: a test made there would
-/// refuse the deepest holder, which the filter keeps once it is named, and
-/// the second read would name the next holder in its place. Under a sample
-/// of one the deepest holder is named and picked.
+/// Before naming, `Warm` would see zero blocks and wrongly reject the deepest holder.
 #[test]
 fn a_filter_that_reads_the_naming_is_asked_by_its_pass_alone() {
     use crate::{document::Needs, engine::Filter};
 
-    /// Keeps one worker only where the naming says it holds a block.
     #[derive(Debug)]
     struct Warm(WorkerId);
 
@@ -332,19 +263,14 @@ fn a_filter_that_reads_the_naming_is_asked_by_its_pass_alone() {
     assert_eq!(kept.picks(States::default()), BTreeSet::from([(0, 3)]));
 }
 
-/// The depths of a list of sixteen workers, the least that the profile
-/// draws from, whose first workers hold the prompt as deep as `held` says.
+/// Sixteen is the smallest list this profile draws from.
 fn sixteen(held: &[usize]) -> [usize; 16] {
     let mut depths = [0; 16];
     depths[..held.len()].copy_from_slice(held);
     depths
 }
 
-/// Over a list that its profile draws from, a first attempt's own draw
-/// holds a full sample to the filters, and the engine reads past the
-/// holders it refuses: the picks are those of a list written whole. Sixteen
-/// workers under a sample of two, whose two deepest holders are refused in
-/// turn by their thresholds, by their readiness and by a veto of the host.
+/// When all holders in a full sample fail, the first attempt's picks must match a full pass.
 #[test]
 fn a_draw_that_refuses_a_full_sample_is_read_past() {
     let bed = || Kept::new(2, &sixteen(&[3, 3, 1]));
@@ -365,20 +291,12 @@ fn a_draw_that_refuses_a_full_sample_is_read_past() {
         ..States::default()
     };
     assert_eq!(bed().picks(vetoed), behind, "behind the host's veto");
-    // A full sample one of whose holders passes decides as it stands.
     let kept = bed();
     kept.list[0].set_overloaded(true);
     assert_eq!(kept.picks(States::default()), BTreeSet::from([(1, 3)]));
 }
 
-/// A decision made on the thread between an answer to ask again and the ask
-/// behind it leaves that ask no draw to take: it draws for itself, and the
-/// picks are those of a host that decides nothing in between. A filter of
-/// the host's own decides a request of another list each time it is asked.
-/// The lookup's test asks it between the two asks, where the thread's
-/// buffers are free: the decision made there writes them, and the rows it
-/// kept stand where the draw left its own. Sixteen workers under a sample
-/// of two, whose two deepest holders are over their thresholds.
+/// A nested decision between asks can overwrite the thread's buffers, forcing a fresh draw.
 #[test]
 fn a_decision_between_the_two_asks_leaves_no_draw_to_take() {
     use std::{
@@ -389,12 +307,9 @@ fn a_decision_between_the_two_asks_leaves_no_draw_to_take() {
     use crate::engine::Filter;
 
     thread_local! {
-        /// What the filter does at each ask: the case's nested decision.
         static NESTED: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
     }
 
-    /// Keeps every worker, and makes the thread's nested decision at each
-    /// ask.
     #[derive(Debug)]
     struct Deciding;
 
@@ -429,8 +344,6 @@ fn a_decision_between_the_two_asks_leaves_no_draw_to_take() {
     }
     let behind = BTreeSet::from([(2, 1)]);
     assert_eq!(kept.picks(States::default()), behind, "nothing in between");
-    // Another list's request, decided at each ask of the filter: a list of
-    // twenty-four workers that hold nothing, each request under its seed.
     let other = Rc::new(Kept::new(2, &[0; 24]));
     let seed = Cell::new(0);
     NESTED.set(Some(Box::new(move || {
@@ -445,19 +358,14 @@ fn a_decision_between_the_two_asks_leaves_no_draw_to_take() {
     assert_eq!(picks, behind, "a decision made between the two asks");
 }
 
-/// A full sample whose holder passes is put to the filters once over a list
-/// that its profile draws from: the decision's own draw asks them, and no
-/// test runs ahead of it. So for a first attempt and for a retry. Over a
-/// shorter list the decision draws nothing, the test is asked ahead of it,
-/// and the holder is asked twice. A filter of the host's own counts its
-/// asks about the deepest holder, which a sample of one names.
+/// For this passing sample of one, the draw checks the holder once on first attempts and retries.
+/// Without a draw the short list checks it twice, before and during the pass.
 #[test]
 fn a_full_sample_whose_holder_passes_is_put_to_the_filters_once() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use crate::engine::Filter;
 
-    /// Keeps every worker, and counts its asks about one.
     #[derive(Debug)]
     struct Counted(WorkerId, Arc<AtomicUsize>);
 
@@ -478,9 +386,6 @@ fn a_full_sample_whose_holder_passes_is_put_to_the_filters_once() {
         }
     }
 
-    // The asks about the deepest holder that sixteen decisions make, each
-    // of which picks it: first attempts, then retries that tried the last
-    // worker of the list.
     let asks_over = |depths: &[usize]| {
         let asks = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&asks);
@@ -509,15 +414,8 @@ fn a_full_sample_whose_holder_passes_is_put_to_the_filters_once() {
     assert_eq!(asks_over(&short), (32, 32), "the test, then the pass");
 }
 
-/// A retry is named another worker of a tree's match. The host lends its
-/// token tree under a sample of one, and the tree holds the prompt for two
-/// workers, so the match is a draw of one. The retry tried the first of
-/// the two: whichever the draw names, the second is named and picked, and
-/// the pick states the tree's match.
-///
-/// The classic policy takes every tenant of a match among the workers it
-/// is handed (`select_matched_candidate` in
-/// `model_gateway/src/policies/cache_aware.rs`).
+/// The classic policy considers all eligible tenants of a match. Here the tree samples one of two.
+/// Whichever it draws, the retry must pick the untried tenant.
 #[test]
 fn a_retry_is_named_another_worker_of_the_trees_match() {
     use crate::engine::decision::OverlapSource;
@@ -548,8 +446,6 @@ fn a_retry_is_named_another_worker_of_the_trees_match() {
         let first = pick.targets.first().expect("a target");
         (first.position, pick.overlap())
     };
-    // Sent to the first worker, then to the second: the tree holds the
-    // prompt for both.
     assert_eq!(sent(0, Some(&[0]), &[]).0, 0);
     assert_eq!(sent(0, Some(&[1]), &[]).0, 1);
     let tried = [worker_id(list[0].as_ref())];

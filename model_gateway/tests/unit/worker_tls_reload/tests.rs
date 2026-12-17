@@ -13,7 +13,6 @@ use rustls::{
     server::WebPkiClientVerifier,
     RootCertStore, ServerConfig,
 };
-use smg_test_harness::test_certs::TestCertificates;
 use smg_worker::{
     connection::http_client::{WorkerHttpClientCache, WorkerHttpClientSettings},
     identity::basic::{BasicWorker, Worker},
@@ -24,7 +23,7 @@ use tokio::time;
 use super::*;
 use crate::{
     config::RouterConfigBuilder, routers::grpc::backend_client::BasicWorkerBuilder,
-    server::install_crypto_provider,
+    server::install_crypto_provider, test_certs::TestCertificates,
 };
 
 /// Spawn a loopback HTTPS server requiring mTLS client certificates signed by

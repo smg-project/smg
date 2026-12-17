@@ -63,6 +63,8 @@ pub use link::{DecisionUnavailable, Link, SpecPushes};
 pub use pushes::apply_pushes;
 pub(crate) use pushes::PushReader;
 
+pub use crate::service::protocol::{ANSWER_WAIT, KEEPALIVE};
+
 /// Frames the client may queue toward the controller.
 const SESSION_QUEUE: usize = 16;
 
@@ -73,14 +75,6 @@ const HASH: usize = 8;
 /// The most block hashes one frame can hold. A frame's other fields take
 /// room too, so the fit may cut a few more.
 pub(crate) const MAX_HASHES: usize = MAX_FRAME / HASH;
-
-/// Bounds each wait for the peer: an answer a loaded leader can give, a wait a blocking caller can
-/// afford. It covers the dial and each whole call; endpoint time-outs end at response headers.
-pub const ANSWER_WAIT: Duration = Duration::from_secs(5);
-
-/// How often a channel [`Client::connect`] dials pings its peer. A peer that answers none within
-/// [`ANSWER_WAIT`] ends the channel's streams, a watch's wait among them.
-pub const KEEPALIVE: Duration = Duration::from_secs(5);
 
 /// The first protocol version whose frames state a request's hard demands
 /// (`DecideRequest.demands`).
@@ -261,21 +255,19 @@ struct Session {
     /// The status the stream ended with, once read. The stream tells it
     /// once; the session tells it at each ask.
     ended: Option<Status>,
-    welcome: Welcome,
 }
 
 impl Session {
     /// Opens the stream with the hello as its first frame and takes the
     /// welcome: the call's answer and its first frame must come within
-    /// `wait`. Returns the session and the term its welcome came under. The
-    /// first frame takes the floor's check before its kind is read
-    /// ([`read_under`]).
+    /// `wait`. Returns the session, the welcome and its term. The first
+    /// frame takes the floor's check before its kind is read ([`read_under`]).
     async fn open(
         stub: &mut Stub,
         gateway_id: &str,
         floor: u64,
         wait: Duration,
-    ) -> Result<(Self, u64), Error> {
+    ) -> Result<(Self, Welcome, u64), Error> {
         let (frames, queued) = mpsc::channel(SESSION_QUEUE);
         // This client takes no pushed document and says no veto: its hello
         // states no generation and lists none.
@@ -293,8 +285,8 @@ impl Session {
                 answers,
                 seq: 1,
                 ended: None,
-                welcome,
             },
+            welcome,
             term,
         ))
     }
@@ -349,7 +341,6 @@ impl Session {
             answers,
             seq,
             ended,
-            ..
         } = self;
         let queued = async {
             let mut waited = pin!(frames.reserve());
@@ -788,6 +779,7 @@ pub struct Client {
     /// The bound on each wait for the peer.
     wait: Duration,
     session: Session,
+    welcome: Welcome,
     /// The decide stream between asks: none before the first, during one, and after one that
     /// failed past the door (an id, size or credit refusal leaves it where it stood).
     decide: Option<Decide>,
@@ -838,12 +830,13 @@ impl Client {
         wait: Duration,
     ) -> Result<Self, Error> {
         let (mut stub, floor, _) = dial_leader(dial, gateway_id, wait).await?;
-        let (session, term) = Session::open(&mut stub, gateway_id, floor, wait).await?;
+        let (session, welcome, term) = Session::open(&mut stub, gateway_id, floor, wait).await?;
         Ok(Self {
             gateway_id: gateway_id.to_owned(),
             stub,
             wait,
             session,
+            welcome,
             decide: None,
             floor: floor.max(term),
             cut: 0,
@@ -923,7 +916,7 @@ impl Client {
         let mut stream = match self.decide.take() {
             Some(stream) => stream,
             None => {
-                let window = self.session.welcome.decide_window;
+                let window = self.welcome.decide_window;
                 Decide::open(&mut self.stub, window, wait).await?
             }
         };
@@ -966,7 +959,7 @@ impl Client {
 
     /// The welcome that answered the session's hello.
     pub fn welcome(&self) -> &Welcome {
-        &self.session.welcome
+        &self.welcome
     }
 
     /// The block hashes the client cut from the tails of the asks it sent,

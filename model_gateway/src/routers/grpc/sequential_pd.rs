@@ -29,7 +29,7 @@ use crate::{
                 mooncake_prefill_params, KvConnectorMode, NIXL_PREFILL_KV_PARAMS,
             },
             pd_failure::{PdSide, SidePhase},
-            placement::{self, Placed},
+            placement::{self, CountAtSend, Placed},
             prefill_admission::PrefillLoadGuard,
             retry::mark_non_retryable,
         },
@@ -797,12 +797,15 @@ impl SequentialPlan {
 }
 
 /// What the drained prefill side hands on: its completed stream, the connector
-/// params and the processed media identity its Complete frame carried, the
-/// input logprobs and the prefix-cache hit, and the side's start and end.
+/// params, the processed media identity and the prompt's length its Complete
+/// frame carried, the input logprobs and the prefix-cache hit, and the side's
+/// start and end.
 pub(crate) struct PrefillHarvest {
     stream: ProtoStream,
     kv_params: Option<String>,
     media_identity: Option<vllm::MediaIdentity>,
+    /// The longer of the frame's prompt count and its identity's prompt.
+    prompt_tokens: u32,
     input_logprobs: Option<ProtoInputLogProbs<'static>>,
     cached_tokens: PrefillCachedTokens,
     started: Instant,
@@ -854,7 +857,8 @@ pub(crate) struct DecodeBehindPrefill<'a> {
 ///
 /// `plan` is the pair's plan as the dispatch decided it
 /// ([`SequentialPlan::decide`]), and `prefill_guard` the prefill's load with
-/// its send said: the dispatch says it behind the plan's refusals.
+/// its send said: the dispatch says it behind the plan's refusals. `count`
+/// is made at the prefill's call.
 ///
 /// `behind` is what one request's dispatch holds for its decode
 /// ([`DecodeBehindPrefill`]): once the prefill has answered the decode is
@@ -869,7 +873,7 @@ pub(crate) async fn execute_sequential_pd(
     clients: &mut ClientSelection,
     workers: &WorkerSelection,
     model: &str,
-    prefill_guard: PrefillLoadGuard,
+    (prefill_guard, count): (PrefillLoadGuard, CountAtSend),
     ledger: &AttemptLedger,
     behind: Option<DecodeBehindPrefill<'_>>,
 ) -> Result<ExecutionResult, Response> {
@@ -890,7 +894,10 @@ pub(crate) async fn execute_sequential_pd(
         &sides,
         Box::pin({
             let mut client = prefill_client.clone();
-            async move { client.generate(prefill_request).await }
+            async move {
+                let sent = client.generate_with_cache_session(prefill_request, None, count);
+                sent.await
+            }
         }),
         prefill_guard,
     )
@@ -923,6 +930,7 @@ pub(crate) async fn execute_sequential_pd(
                 routing,
                 headers,
                 tokens: &[],
+                prefill_prompt_tokens: harvest.prompt_tokens,
                 wire,
                 tried,
                 ledger,
@@ -981,6 +989,7 @@ pub(crate) async fn execute_sequential_pd(
         stream: prefill_stream,
         kv_params,
         media_identity,
+        prompt_tokens: _,
         input_logprobs: prefill_input_logprobs,
         cached_tokens: prefill_cached_tokens,
         started: prefill_start,
@@ -1041,13 +1050,10 @@ pub(crate) async fn execute_sequential_pd(
     })
 }
 
-/// A pair's decode asked of the gateway's controller behind its prefill's
-/// answer: the call's first half, its one wait and its second half
-/// ([`WorkerSelectionStage::ask_decode`],
-/// [`WorkerSelectionStage::decode_placed`]). The wait is the controller's
-/// own, [`placement::CONTROLLER_WAIT`] at most, and nothing else is awaited
-/// between the two halves. `again` states the request but for its token
-/// ids, which are read here off `decode_request`.
+/// After prefill, the gateway gives the controller a fresh
+/// `--grand-central-answer-wait-ms` to pick the decode. Nothing else is
+/// awaited between `ask_decode` and `decode_placed`. The token ids come
+/// from `decode_request` and the rest of the request from `again`.
 ///
 /// Answers `decode_request` as it came, and the decode the request moved to
 /// where it moved, as the engine's own call answers it
@@ -1170,10 +1176,11 @@ pub(crate) async fn sequential_prefill_side(
     }
 
     // Drain prefill response, harvesting connector params, the processed
-    // media identity, input logprobs and the prefix-cache hit from the
-    // Complete frame
+    // media identity, the prompt's length, input logprobs and the
+    // prefix-cache hit from the Complete frame
     let mut kv_params: Option<String> = None;
     let mut media_identity: Option<vllm::MediaIdentity> = None;
+    let mut prompt_tokens = 0;
     let mut input_logprobs = None;
     let mut cached_tokens = PrefillCachedTokens::default();
     while let Some(result) = prefill_stream.next().await {
@@ -1181,10 +1188,13 @@ pub(crate) async fn sequential_prefill_side(
             Ok(response) => {
                 if let ProtoResponseVariant::Complete(mut complete) = response.into_response() {
                     cached_tokens.note(&complete);
+                    prompt_tokens = prompt_tokens.max(complete.prompt_tokens());
                     if let Some(json) = complete.take_kv_transfer_params_json() {
                         kv_params = Some(json);
                     }
                     if let Some(identity) = complete.take_media_identity() {
+                        let ids = u32::try_from(identity.prompt_token_ids.len());
+                        prompt_tokens = prompt_tokens.max(ids.unwrap_or(u32::MAX));
                         media_identity = Some(identity);
                     }
                     if let Some(logprobs) = complete.take_input_logprobs() {
@@ -1208,6 +1218,16 @@ pub(crate) async fn sequential_prefill_side(
                     &e,
                 );
                 account_pd_side_failure(metrics_labels::WORKER_PREFILL, &e);
+                // The worker refused the request's constraint: the request's
+                // 400, not the worker's failure, so a warning, as at the call.
+                if let Some(response) = e.constraint_refusal_response() {
+                    warn!(
+                        function = "execute_sequential_pd",
+                        error = %e,
+                        "Prefill stream: the worker refused the request's constraint"
+                    );
+                    return Err(response);
+                }
                 error!(function = "execute_sequential_pd", error = %e, "Prefill stream error");
                 let mut response =
                     PdSide::Prefill.answer(SidePhase::Stream, e.http_status(), e.message());
@@ -1234,6 +1254,7 @@ pub(crate) async fn sequential_prefill_side(
         stream: prefill_stream,
         kv_params,
         media_identity,
+        prompt_tokens,
         input_logprobs,
         cached_tokens,
         started: prefill_start,
@@ -1467,6 +1488,8 @@ async fn sequential_decode_side(
 
 #[cfg(test)]
 mod tests {
+    mod prefill_drain;
+
     use std::fmt::Write as _;
 
     use smg_worker::identity::basic::{

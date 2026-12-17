@@ -1,16 +1,27 @@
+use std::sync::Arc;
+
 use engine_zmq_client::{
-    mock_engine::EngineInbound,
-    protocol::vllm::{
-        logprobs::{Logprobs, PositionLogprobs, TokenLogprob},
-        output::{EngineCoreOutputs, RequestBatchOutputs},
+    mock_engine::{default_ready_response, sglang_ready_response, EngineInbound, MockEngine},
+    protocol::{
+        handshake::EngineCoreReadyResponse,
+        vllm::{
+            logprobs::{Logprobs, PositionLogprobs, TokenLogprob},
+            output::{EngineCoreOutputs, RequestBatchOutputs},
+            request::EngineCoreRequestType,
+        },
     },
 };
+use llm_tokenizer::{mock::MockTokenizer, traits::Tokenizer};
 use openai_protocol::worker::RuntimeType;
 
 use super::*;
 use crate::{
     eos::EosTokenIds,
-    test_support::{connected_pair, two_logprob_chunks_then_the_complete},
+    stops::take_vllm_string_stops,
+    test_support::{
+        connected_pair, connected_pair_declaring, connected_pair_declaring_in,
+        two_logprob_chunks_then_the_complete,
+    },
 };
 
 fn batch(
@@ -112,83 +123,48 @@ async fn generate_e2e_translates_and_streams_vllm_proto() {
     engine_task.await.unwrap();
 }
 
-/// The sampled token also ranks first — the common case under greedy or
-/// low-temperature decoding. The engine repeats it in the ranked columns,
-/// so the shaped list must carry it once and still return `k` candidates.
 #[test]
-fn shape_top_logprobs_dedups_sampled_token_at_rank_one() {
-    let entries = vec![
-        TokenLogprob {
-            token_id: 10,
-            logprob: -0.1,
-            rank: 1,
-        },
-        TokenLogprob {
-            token_id: 10,
-            logprob: -0.1,
-            rank: 1,
-        },
-        TokenLogprob {
-            token_id: 20,
-            logprob: -0.3,
-            rank: 2,
-        },
-    ];
-    assert_eq!(
-        shape_top_logprobs(&entries, 2),
-        vllm::TopLogProbs {
-            values: vec![-0.1, -0.3],
-            token_ids: vec![10, 20],
-        }
-    );
-    assert_eq!(
-        shape_top_logprobs(&entries, 1),
-        vllm::TopLogProbs {
-            values: vec![-0.1],
-            token_ids: vec![10],
-        }
-    );
+fn output_logprobs_keep_each_returned_rank_once() {
+    // (requested ranks, the sample's rank, ranks the engine filled)
+    for (count, sample_rank, filled) in [
+        (0, 1, 0),
+        (1, 1, 1),
+        (1, 5, 1),
+        (5, 3, 5),
+        (5, 5, 5),
+        (5, 6, 5),
+        (20, 21, 20),
+        (2, 1, 1),
+        (5, 2, 3),
+        (3, 4, 2),
+    ] {
+        let entries: Vec<_> = std::iter::once(sample_rank)
+            .chain(1..=filled)
+            .map(|rank| TokenLogprob {
+                token_id: rank * 10,
+                logprob: -(rank as f32),
+                rank,
+            })
+            .collect();
+        let row = shape_output_top_logprobs(&entries, count as usize);
+        let ranks: Vec<_> = (1..=filled).collect();
+        assert_eq!(
+            row.token_ids,
+            ranks.iter().map(|rank| rank * 10).collect::<Vec<_>>(),
+            "count={count}, sample={sample_rank}, filled={filled}"
+        );
+        assert_eq!(
+            row.values,
+            ranks.iter().map(|&rank| -(rank as f32)).collect::<Vec<_>>()
+        );
+    }
 }
 
-/// A sampled token outside the top-k leads the list and the ranked
-/// candidates follow in order, truncated to the requested count.
-#[test]
-fn shape_top_logprobs_keeps_sampled_token_outside_top_k() {
-    let entries = vec![
-        TokenLogprob {
-            token_id: 10,
-            logprob: -0.5,
-            rank: 5,
-        },
-        TokenLogprob {
-            token_id: 20,
-            logprob: -0.1,
-            rank: 1,
-        },
-        TokenLogprob {
-            token_id: 30,
-            logprob: -0.3,
-            rank: 2,
-        },
-    ];
-    assert_eq!(
-        shape_top_logprobs(&entries, 2),
-        vllm::TopLogProbs {
-            values: vec![-0.5, -0.1],
-            token_ids: vec![10, 20],
-        }
-    );
-}
-
-/// With `logprobs=k`, each position's ranked candidates are shaped into
-/// `top_logprobs`, taking the sampled entry plus the leading candidates up
-/// to the requested count (matching the gRPC servicer's `islice` behaviour).
 #[tokio::test]
-async fn generate_shapes_top_logprobs_to_requested_count() {
+async fn generate_keeps_all_requested_logprobs_beside_an_outside_sample() {
     let (client, engine, _dir) = connected_pair(RuntimeType::Vllm).await;
 
-    // One position with the sampled token (actual vocab rank) first, then
-    // the engine's ranked candidates. The wire carries `k + 1` entries.
+    // EngineCore sends the sample before the ranks. The response has separate columns.
     let position = PositionLogprobs {
         entries: vec![
             TokenLogprob {
@@ -258,11 +234,9 @@ async fn generate_shapes_top_logprobs_to_requested_count() {
     };
     let mut stream = client.generate_vllm(req).await.expect("generate");
 
-    // The requested count is 2, so `top_logprobs` keeps the sampled entry
-    // plus the leading candidate (the third entry is dropped).
     let expected_top = vec![vllm::TopLogProbs {
-        values: vec![-0.5, -0.1],
-        token_ids: vec![10, 20],
+        values: vec![-0.1, -0.3],
+        token_ids: vec![20, 30],
     }];
 
     // The finish tick carried a token, so the delta streams as a chunk.
@@ -2489,6 +2463,56 @@ async fn usage_prompt_count_is_the_requests_until_the_engine_reports_one() {
     }
 }
 
+/// vLLM's `sanitize_message`, case by case: addresses, a traceback and paths go.
+#[test]
+fn a_validation_error_is_cleaned_as_vllm_cleans_it() {
+    for (raw, cleaned) in [
+        ("bad <Grammar object at 0x7f3a2bC0>", "bad <Grammar object>"),
+        (
+            "bad\n  File \"/srv/app/x.py\", line 3, in compile\n    raise ValueError()",
+            "bad",
+        ),
+        (
+            "cannot open /usr/lib/x86_64/libxgrammar.so now",
+            "cannot open <path> now",
+        ),
+        (
+            "/build/cpp/json_schema_converter.cc:4944: Invalid range",
+            "<path>:4944: Invalid range",
+        ),
+        ("  plain words  ", "plain words"),
+    ] {
+        assert_eq!(sanitize_message(raw), cleaned, "{raw:?}");
+    }
+}
+
+/// A failed compile is refused naming the grammar even when its reason is empty.
+#[test]
+fn a_failed_compile_with_no_reason_is_still_a_refused_constraint() {
+    for raw in [
+        "Invalid structured outputs: ",
+        "Invalid structured outputs:   ",
+        "Invalid structured outputs:",
+    ] {
+        let status = validation_error_status(raw);
+        assert!(smg_grpc_client::is_constraint_refusal(&status), "{raw:?}");
+        assert_eq!(
+            status.message(),
+            "Invalid structured outputs: the grammar failed to compile:",
+            "{raw:?}"
+        );
+    }
+}
+
+/// Only a message that starts with the compile prefix is a refusal; one naming it mid-message is not.
+#[test]
+fn a_validation_error_naming_the_prefix_mid_message_is_no_refusal() {
+    let status = validation_error_status("x: Invalid structured outputs: y");
+    assert!(!smg_grpc_client::is_constraint_refusal(&status));
+    assert_eq!(status.code(), tonic::Code::InvalidArgument);
+    assert_eq!(status.message(), "x: Invalid structured outputs: y");
+}
+
 /// A structural tag that is a JSON answer's schema alone reaches an engine
 /// whose backend is pinned to another name than the tags are spelled for as
 /// that schema, its keys in the order written; a call's tag by its
@@ -2545,5 +2569,260 @@ async fn an_answer_tag_reaches_a_pinned_other_backend_as_its_schema() {
             (StructuredOutputConstraint::StructuralTag(sent), None) => assert_eq!(sent, tag),
             (other, _) => panic!("{id}: the engine got {other:?}"),
         }
+    }
+}
+
+/// The refusal of 129 distinct stop ids: vLLM's words, then what the count
+/// holds.
+const TOO_MANY_STOP_IDS: &str = "Too many stop_token_ids: 129. The max number is 128. \
+    The count includes the model's EOS token ids and single-token stop strings, which are \
+    sent as stop_token_ids.";
+
+/// vLLM's own count: 128 distinct stop ids pass, 129 are refused, and a
+/// duplicate counts once.
+#[test]
+fn at_most_128_distinct_stop_ids_pass() {
+    let ids = |n: u32| (0..n).collect::<Vec<u32>>();
+    assert_eq!(refuse_too_many_stop_token_ids(&ids(128), 128), Ok(()));
+    assert_eq!(
+        refuse_too_many_stop_token_ids(&[ids(128), ids(128)].concat(), 128),
+        Ok(())
+    );
+    assert_eq!(
+        refuse_too_many_stop_token_ids(&ids(129), 128),
+        Err(TOO_MANY_STOP_IDS.to_string())
+    );
+}
+
+/// The cap holds on a connection unless every engine names a release no
+/// later than 0.34.0.
+#[test]
+fn stop_ids_are_capped_unless_every_engine_predates_the_cap() {
+    for (versions, capped) in [
+        (&["0.31.0"][..], false),
+        (&["0.34.0"], false),
+        (&["0.34.0rc1"], false),
+        (&["0.34.0.post1+cu129"], false),
+        (&["0.34.1rc0"], true),
+        (&["0.34.1rc1.dev12+gabc"], true),
+        (&["0.34.2"], true),
+        (&["0.35.0"], true),
+        (&["0.35.0rc1"], true),
+        (&["1.0.0"], true),
+        (&["dev"], true),
+        (&["0.34"], true),
+        (&["0.34.0", "0.35.0"], true),
+        (&["0.34.0", "dev"], true),
+    ] {
+        let ranks = (0..).zip(versions.iter().copied());
+        let caps = StopIdCaps::declared(ranks.map(|(rank, version)| (Some(rank), version)));
+        assert_eq!(caps.some_rank_held(), capped, "{versions:?}");
+    }
+}
+
+/// A request is held to the cap of every rank it may be sent to: a pinned
+/// one to its rank's, the servicer's own on a rank it launched, at most the
+/// default on another; any other request to the strictest.
+#[test]
+fn a_request_is_held_to_the_cap_of_every_rank_it_may_be_sent_to() {
+    let mixed = [(Some(0), "0.34.0"), (Some(1), "0.35.0")];
+    let capped = [(Some(0), "0.35.0")];
+    let two = [(Some(0), "0.35.0"), (Some(1), "0.35.0")];
+    let remote_before_the_cap = [(Some(0), "0.35.0"), (Some(1), "0.34.0")];
+    // (the ranks and their releases, the cap the servicer set and the ranks
+    // it launched, the rank a request is pinned to, its cap)
+    for (engines, set, pin, cap) in [
+        (&mixed[..], None, None, Some(128)),
+        (&mixed, None, Some(1), Some(128)),
+        (&mixed, None, Some(0), None),
+        (&mixed, Some((64, None)), Some(0), None),
+        (
+            &[(None, "0.34.0"), (Some(1), "0.35.0")],
+            None,
+            None,
+            Some(128),
+        ),
+        (&[(Some(0), "0.34.0")], None, None, None),
+        (&capped, Some((64, None)), Some(0), Some(64)),
+        (&capped, Some((256, None)), None, Some(256)),
+        (&capped, Some((64, Some(0))), None, Some(64)),
+        (&capped, Some((256, Some(0))), Some(0), Some(128)),
+        (&two, Some((256, Some(1))), Some(0), Some(256)),
+        (&two, Some((256, Some(1))), Some(1), Some(128)),
+        (&two, Some((256, Some(1))), None, Some(128)),
+        (&two, Some((64, Some(1))), Some(1), Some(64)),
+        (&two, Some((256, Some(2))), None, Some(256)),
+        (
+            &remote_before_the_cap,
+            Some((256, Some(1))),
+            None,
+            Some(256),
+        ),
+        (
+            &[(Some(0), "0.35.0"), (None, "0.35.0")],
+            Some((256, Some(1))),
+            None,
+            Some(128),
+        ),
+    ] {
+        let caps = StopIdCaps::declared(engines.iter().copied());
+        if let Some((max, local_ranks)) = set {
+            caps.set_max(max, local_ranks);
+        }
+        assert_eq!(caps.cap_for(pin), cap, "{engines:?} {set:?} {pin:?}");
+    }
+}
+
+/// Only a vLLM connection is held to the cap: another engine's version names
+/// no vLLM release.
+#[tokio::test]
+async fn only_a_vllm_connection_is_held_to_the_stop_id_cap() {
+    for (runtime, ready, capped) in [
+        (RuntimeType::Vllm, ready_of("dev"), true),
+        (RuntimeType::Sglang, sglang_ready_response(), false),
+    ] {
+        let version = ready.vllm_version.clone();
+        let (client, _engine, _dir) = connected_pair_declaring(runtime, ready).await;
+        assert_eq!(client.stop_token_ids_capped(), capped, "{version}");
+    }
+}
+
+fn ready_of(vllm_version: &str) -> EngineCoreReadyResponse {
+    EngineCoreReadyResponse {
+        vllm_version: vllm_version.to_string(),
+        ..default_ready_response()
+    }
+}
+
+/// A request of the stop ids `ids` and the stop strings `stop`.
+fn stop_ids_req(request_id: &str, ids: Vec<u32>, stop: &[&str]) -> vllm::GenerateRequest {
+    vllm::GenerateRequest {
+        request_id: request_id.to_string(),
+        ..tokenized_req(vllm::SamplingParams {
+            max_tokens: Some(8),
+            stop_token_ids: ids,
+            stop: stop.iter().map(|stop| stop.to_string()).collect(),
+            ..Default::default()
+        })
+    }
+}
+
+/// The id of the next add-request the engine receives and how many distinct
+/// stop ids it carries, an abort of a dropped stream passed over. Read off
+/// the payload: from 0.34 on the prompt ids are an array the mock's typed
+/// decoder does not read.
+async fn received_stop_ids(engine: &mut MockEngine) -> (String, usize) {
+    loop {
+        let frames = engine.recv_request().await.unwrap();
+        if EngineCoreRequestType::from_frame(&frames[0]) != Some(EngineCoreRequestType::Add) {
+            continue;
+        }
+        let fields = decode_value(&frames[1]).unwrap();
+        let ids = fields[3]["stop_token_ids"].as_array().unwrap();
+        let distinct = ids.iter().map(|id| id.as_u64()).collect::<HashSet<_>>();
+        return (fields[0].as_str().unwrap().to_string(), distinct.len());
+    }
+}
+
+/// On a 0.35 engine the stop ids are counted as the engine counts them, on
+/// what it is sent: the extra EOS ids the client holds and a single-token stop
+/// string take a slot each. A request with 129 is the caller's error in
+/// vLLM's words and is never sent, nor any choice of it; one with 128 is the
+/// first the engine receives.
+#[tokio::test]
+async fn a_0_35_engine_is_sent_at_most_128_distinct_stop_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    // The extra EOS ids (500, 501) join every request.
+    let (client, mut engine) = connected_pair_declaring_in(
+        dir.path(),
+        RuntimeType::Vllm,
+        ready_of("0.35.0"),
+        EosTokenIds::new(Some(2), vec![500, 501]),
+    )
+    .await;
+    let tokenizer: Arc<dyn Tokenizer> = Arc::new(MockTokenizer::new());
+    let caller_ids = |n: u32| (2000..2000 + n).collect::<Vec<u32>>();
+    // (rid, the caller's ids, stop strings, choices, sent): the sent row
+    // last, so an add a refused row let through is the one read.
+    for (rid, ids, stop, n, sent) in [
+        ("ids-129", caller_ids(127), &[][..], 1, false),
+        ("string-129", caller_ids(126), &["."], 1, false),
+        ("n2-129", caller_ids(127), &[], 2, false),
+        ("ids-128", caller_ids(126), &[], 1, true),
+    ] {
+        // As a caller prepares a request for this client.
+        let mut req = stop_ids_req(rid, ids, stop);
+        req.sampling_params.as_mut().unwrap().n = n;
+        take_vllm_string_stops(req.sampling_params.as_mut().unwrap(), Some(&tokenizer));
+        let result = client.generate_vllm(req).await;
+        if sent {
+            let _stream = result.expect("sent");
+            assert_eq!(received_stop_ids(&mut engine).await, (rid.to_string(), 128));
+        } else {
+            let error = result.err().expect("refused");
+            assert_eq!(error.code(), tonic::Code::InvalidArgument, "{rid}");
+            assert_eq!(error.message(), TOO_MANY_STOP_IDS, "{rid}");
+        }
+    }
+}
+
+/// A 0.35 engine whose cap the servicer set is held to that cap: a lowered
+/// one refuses what vLLM's default would send, and a raised one sends what
+/// the default would refuse. Where a rank was launched elsewhere, only a
+/// lowered cap holds.
+#[tokio::test]
+async fn a_0_35_engine_is_held_to_the_cap_the_servicer_sets() {
+    // (the cap set, the ranks the servicer launched, the count sent, the cap
+    // that refuses it or `None` when it reaches the engine)
+    for (max, local_ranks, count, refused_over) in [
+        (64, None, 65, Some(64)),
+        (256, None, 129, None),
+        (64, Some(0), 65, Some(64)),
+        (256, Some(0), 129, Some(128)),
+    ] {
+        let (client, mut engine, _dir) =
+            connected_pair_declaring(RuntimeType::Vllm, ready_of("0.35.0")).await;
+        client.set_max_stop_token_ids(max, local_ranks);
+        let req = stop_ids_req("r", (2000..2000 + count).collect(), &[]);
+        let result = client.generate_vllm(req).await;
+        let row = format!("{max} {local_ranks:?}");
+        match refused_over {
+            None => {
+                let _stream = result.expect("sent");
+                assert_eq!(
+                    received_stop_ids(&mut engine).await,
+                    ("r".to_string(), count as usize),
+                    "{row}"
+                );
+            }
+            Some(held) => {
+                let error = result.err().expect(&row);
+                assert_eq!(error.code(), tonic::Code::InvalidArgument, "{row}");
+                let refusal =
+                    format!("Too many stop_token_ids: {count}. The max number is {held}.");
+                assert!(
+                    error.message().starts_with(&refusal),
+                    "{row}: {}",
+                    error.message()
+                );
+            }
+        }
+    }
+}
+
+/// On a release before the cap, a request of 129 distinct stop ids reaches
+/// the engine as it always has.
+#[tokio::test]
+async fn an_engine_before_the_cap_is_sent_129_stop_ids() {
+    for version in ["0.31.0", "0.34.0"] {
+        let (client, mut engine, _dir) =
+            connected_pair_declaring(RuntimeType::Vllm, ready_of(version)).await;
+        let req = stop_ids_req("r", (2000..2129).collect(), &[]);
+        let _stream = client.generate_vllm(req).await.expect("sent");
+        assert_eq!(
+            received_stop_ids(&mut engine).await,
+            ("r".to_string(), 129),
+            "{version}"
+        );
     }
 }

@@ -1,25 +1,11 @@
-//! Selection-policy stage cost: what one request pays inside `WorkerSelectionPolicy::select`
-//! for each policy, what the host pays to gather the inputs from a 128-worker overlap map
-//! before calling it, what one least-load decision pays over a fed pool (the expected-wait
-//! scorer that least_load, power_of_two and cache-aware share), what one request pays inside
-//! the two ring policies over a ready pool with its ring, what one pick of the simple
-//! policies (power_of_two, random, round_robin, passthrough) pays over the same pool, what
-//! a keyed request pays for a sticky hit, under the routing-key override and in the manual
-//! policy, what one regular placement pays through the routers' single-worker selection
-//! (`regular_placement`: round robin and cache-aware over an event index, 128 and 1,024
-//! workers), and what one prefill-decode pair placement pays through the routers' pair
-//! selection (`pair_placement`: round robin and cache-aware over an event index, 64 and 512
-//! workers a side, untraced and inside a cache-trace capture). Each placement group also
-//! runs its placement as the gRPC selection stage does, under a request's context demand
-//! (the `cache_aware_context` and `context` cells). `regular_placement_threads` runs the
-//! round robin placement from 1, 4 and 8 threads at once. The placement groups
-//! are skipped under a process trace switch (`SMG_CACHE_TRACE`, `SMG_CACHE_TRACE_HEADER`),
-//! which captures every placement, the cells labelled untraced too: each says so once on
-//! stderr and the other groups run. They start the gateway's own metrics recorder, so a
-//! placement counts its selection as a serving process does. The cells of the first two
-//! drain it between their timed stretches, as that process's upkeep does.
+//! Compare policy selection with and without gathering candidates, then time router placements.
+//! The `cache_aware_context` and pair `context` rows use the gRPC selection stage's first attempt
+//! with the request's context demand. The path and stage share a fleet and policies.
 //!
-//! Run with: cargo bench --bench policy_selection
+//! `SMG_CACHE_TRACE=1` or `SMG_CACHE_TRACE_HEADER=1` captures even placements labelled untraced.
+//! Each placement group reports the skip once on stderr. Other groups still run.
+//!
+//! `cargo bench -p smg --features test-util --bench policy_selection`
 #![expect(
     clippy::unwrap_used,
     clippy::print_stderr,
@@ -139,7 +125,6 @@ fn request(fleet: &Fleet) -> RequestInputs<'_> {
     }
 }
 
-/// The policy stage alone: inputs are prepared once, `select` runs per iteration.
 fn bench_select(c: &mut Criterion) {
     let mut group = c.benchmark_group("policy_selection/select");
     for workers in [8, 32, 128] {
@@ -157,8 +142,7 @@ fn bench_select(c: &mut Criterion) {
     group.finish();
 }
 
-/// Gather plus select: per iteration, build the candidate inputs from the 128-worker overlap
-/// map (what the cache-aware host does), then select.
+/// Include the cache-aware host's cost of gathering candidates from the overlap map.
 fn bench_gather_and_select(c: &mut Criterion) {
     let mut group = c.benchmark_group("policy_selection/gather_and_select");
     let fleet = fleet(128);
@@ -177,10 +161,9 @@ fn bench_gather_and_select(c: &mut Criterion) {
     group.finish();
 }
 
-/// A pool of `workers` ready regular workers (no health checker behind them), each with a
-/// published report (queued token-work, running requests, KV pressure, a live rate on three of
-/// four) and in-flight requests on the router, fed to `policy`, which has picked from the pool
-/// often enough to know every worker.
+/// Like `ready_pool`, use eligible workers without health checks. Each reports queued tokens,
+/// running requests and KV pressure, with a live rate on roughly three in four.
+/// The router tracks up to three in-flight requests per worker.
 fn fed_pool(
     policy: &dyn LoadBalancingPolicy,
     workers: usize,
@@ -203,8 +186,6 @@ fn fed_pool(
             ) as Arc<dyn Worker>
         })
         .collect();
-    // A registered worker carries a published state, which the routing reads
-    // answer from; the pool reads like one.
     for worker in &pool {
         worker.republish_state();
     }
@@ -230,8 +211,7 @@ fn fed_pool(
         })
         .collect();
     feed.publish(&reports);
-    // The tally knows every worker: the credit of the first decision on each
-    // is the one allocation a decision ever makes for it.
+    // Warm the tally because the first credit for each worker allocates its entry.
     let info = SelectWorkerInfo::default();
     for _ in 0..workers * 4 {
         black_box(policy.select_worker(&pool, &info));
@@ -239,10 +219,10 @@ fn fed_pool(
     (feed, pool, reports)
 }
 
-/// One least-load decision over a fed pool: the eligibility walk, the expected-wait score of
-/// every candidate from its report and its since-report credit, the argmin with its tie draw,
-/// and the winner's credit. The request carries 1,024 token ids. Four workers take the decision's
-/// held-guard shape, the larger pools its split shape.
+/// `least_load` shares its expected-wait scorer with `power_of_two` and `cache_aware`. It scores
+/// eligible workers from reports and subsequent dispatch credit, breaks ties by draw and credits
+/// the winner. Both least-load groups hold one write guard at four candidates and split reads
+/// from writes at the larger sizes tested.
 fn bench_least_load_decision(c: &mut Criterion) {
     let mut group = c.benchmark_group("least_load/decision");
     let tokens: Vec<u32> = (0..1_024).collect();
@@ -261,11 +241,8 @@ fn bench_least_load_decision(c: &mut Criterion) {
     group.finish();
 }
 
-/// The first least-load decision after a fresh report, the regime in which the tally releases:
-/// the previous decision's dispatch is at or before the new report's sample, so the winner's
-/// credit is read and released in the same decision. The report is republished before each
-/// timed decision, outside the timing. Four workers take the held-guard shape, eight the split
-/// one.
+/// Republish outside the timer so the sample covers the previous dispatch. The timed decision
+/// reads and releases that winner's credit.
 fn bench_least_load_after_report(c: &mut Criterion) {
     let mut group = c.benchmark_group("least_load/after_report");
     let tokens: Vec<u32> = (0..1_024).collect();
@@ -288,18 +265,14 @@ fn bench_least_load_after_report(c: &mut Criterion) {
     group.finish();
 }
 
-/// `workers` ready regular workers (no health checker behind them) and the ring built over their
-/// URLs, as the registry builds it.
 fn ring_pool(workers: usize) -> (Vec<Arc<dyn Worker>>, Arc<HashRing>) {
     let pool = ready_pool(workers);
     let ring = Arc::new(HashRing::new(pool.iter().map(|worker| worker.url())));
     (pool, ring)
 }
 
-/// One request of each ring policy over a ready pool with its ring: consistent_hashing placing a
-/// session key, prefix_hash placing a 1,024-token prompt over the boundaries 64 and 256 (the
-/// deeper level's owner is under its load margin, so one ring lookup places it). Every worker is
-/// eligible, so the ring's answer is the pick.
+/// The ring uses worker URLs as in the registry. All workers are eligible. For `prefix_hash`,
+/// the deeper boundary's owner is under its load margin, so one lookup suffices.
 fn bench_ring_policies(c: &mut Criterion) {
     let mut group = c.benchmark_group("ring_policies/select");
     let tokens: Vec<u32> = (0..1_024).collect();
@@ -339,12 +312,9 @@ fn bench_ring_policies(c: &mut Criterion) {
     group.finish();
 }
 
-/// One pick of each simple policy over the fed pool with every worker eligible: power_of_two
-/// (its pair drawn, the pair scored), random, round_robin (its rotation keyed by the eligible
-/// set) and passthrough (the first eligible worker). The request carries 1,024 token ids.
-/// `round_robin_named` is round_robin's pick over a list the caller names whole, as the
-/// single-worker placement hands a routing snapshot's pool: the list is rotated by row, so the
-/// cell reads the same at 128 and at 1,024 workers.
+/// Round robin normally keys rotation by eligible set. Like single-worker placement,
+/// `round_robin_named` names the whole list. Every worker here is eligible, so rotating
+/// by row checks just one worker at either pool size.
 fn bench_simple_policy_pick(c: &mut Criterion) {
     let mut group = c.benchmark_group("simple_policies/pick");
     let tokens: Vec<u32> = (0..1_024).collect();
@@ -391,7 +361,6 @@ fn bench_simple_policy_pick(c: &mut Criterion) {
     group.finish();
 }
 
-/// `workers` ready regular workers (no health checker behind them).
 fn ready_pool(workers: usize) -> Vec<Arc<dyn Worker>> {
     let pool: Vec<Arc<dyn Worker>> = (0..workers)
         .map(|i| {
@@ -406,17 +375,14 @@ fn ready_pool(workers: usize) -> Vec<Arc<dyn Worker>> {
             ) as Arc<dyn Worker>
         })
         .collect();
-    // A registered worker carries a published state, which the routing reads
-    // answer from; the pool reads like one.
+    // Both this pool and `fed_pool` publish the state routing reads from registered workers.
     for worker in &pool {
         worker.republish_state();
     }
     pool
 }
 
-/// A keyed hit over a ready pool: sixteen conversations pinned once, then one request per
-/// iteration under a key already pinned, through the routing-key override (delegating its
-/// assignments to a round-robin registry) and through the manual policy on its own.
+/// Pin the keys before timing so both the delegated override and the manual policy measure hits.
 fn bench_keyed_sticky_hit(c: &mut Criterion) {
     let mut group = c.benchmark_group("keyed_sticky/hit");
     let keys: Vec<String> = (0..16).map(|i| format!("conversation-{i:04}")).collect();
@@ -470,22 +436,13 @@ fn bench_keyed_sticky_hit(c: &mut Criterion) {
     group.finish();
 }
 
-/// The model of the regular fleet.
 const REGULAR_MODEL: &str = "regular-model";
-/// The model of the pair fleet.
 const PAIR_MODEL: &str = "pair-model";
-/// Blocks of a placement request's prompt.
 const PLACEMENT_PROMPT_BLOCKS: usize = 4;
-/// The context window every worker of a placement fleet names: it holds every request the
-/// stage's own cells place.
+/// Each worker's context window fits the stage's prompt plus its completion budget in tokens.
 const PLACEMENT_WINDOW: u32 = 32_768;
-/// The completion budget of the requests the stage's own cells place.
 const PLACEMENT_BUDGET: u32 = 256;
 
-/// Whether `group` is skipped. A placement group measures what its labels say only in a
-/// process with no trace switch: a switch captures every placement, the cells labelled
-/// untraced too. Under one the group says so once and the rest of the binary runs, so a
-/// run filtered to another group is not stopped by a group it never asked for.
 fn skipped_under_a_process_trace(group: &str) -> bool {
     let traced = process_trace_configured();
     if traced {
@@ -497,15 +454,9 @@ fn skipped_under_a_process_trace(group: &str) -> bool {
     traced
 }
 
-/// The gateway's own metrics recorder, started once for the placement groups, the last
-/// of this file's list: a placement counts its selection on a kept handle, as a serving
-/// process does. With no recorder the count builds its key on every placement, a form no
-/// serving process runs. The handle is the one a serving process's upkeep drains.
-///
-/// It is drained twice where it starts. The first two drains each replay what the start
-/// described into one of the two copies the recorder keeps of its descriptions, hashed
-/// under a random seed: paid in a cell's first two batches, a batch of two placements
-/// counted 170 thousand instructions more, and not the same number in two processes.
+/// A serving process reuses a metrics handle. Without a recorder each placement rebuilds the key.
+/// Run upkeep twice before timing to populate both copies of the metric descriptions.
+/// Randomized hashing can otherwise skew the first two batches by different amounts per process.
 fn count_as_a_serving_process() -> &'static PrometheusHandle {
     static RECORDER: OnceLock<PrometheusHandle> = OnceLock::new();
     RECORDER.get_or_init(|| {
@@ -516,14 +467,10 @@ fn count_as_a_serving_process() -> &'static PrometheusHandle {
     })
 }
 
-/// Placements timed between two drains of the recorder. The recorder holds every
-/// histogram sample until it is drained: 65,536 cache-aware placements hold about 2 MB.
+/// The recorder retains histogram samples until drained (~2 MB per 65,536 cache-aware placements).
 const PLACEMENTS_A_DRAIN: u64 = 1 << 16;
 
-/// Times `place` as `Bencher::iter` does, in stretches of `PLACEMENTS_A_DRAIN`, and
-/// drains the recorder between them, outside the timed stretches. A serving process's
-/// upkeep drains it every few minutes. Undrained, a cell kept every sample it recorded
-/// and grew for as long as it was timed: 16 MB a second under cache-aware.
+/// Drain outside the timed stretches to bound memory without charging placements for upkeep.
 fn time_between_drains<T>(
     b: &mut Bencher<'_>,
     recorder: &PrometheusHandle,
@@ -546,7 +493,6 @@ fn time_between_drains<T>(
     });
 }
 
-/// The stored event of one prompt, as an engine publishes a chain.
 fn stored(tokens: &[u32]) -> KvEventBatch {
     let contents: Vec<_> = tokens
         .chunks(BLOCK_SIZE)
@@ -574,7 +520,6 @@ fn stored(tokens: &[u32]) -> KvEventBatch {
     }
 }
 
-/// One prompt a worker of a placement fleet's pool.
 fn placement_prompts(count: usize) -> Vec<Vec<u32>> {
     (0..count)
         .map(|p| {
@@ -604,10 +549,7 @@ fn holders_monitor(
     monitor
 }
 
-/// A regular fleet of one model, `workers` workers over the gRPC wire, registered as the
-/// gateway registers them, under one default policy: round robin, or cache-aware (the pair
-/// fleet's configuration) over one event index in which prompt `p` is held by worker `p`.
-/// The prompts come with it, and the gRPC selection stage over the same fleet.
+/// Match `pair_fleet`'s cache-aware thresholds and disable periodic eviction in both fleets.
 fn regular_fleet(
     workers: usize,
     cache_aware: bool,
@@ -654,17 +596,10 @@ fn regular_fleet(
     )
 }
 
-/// One regular placement through the routers' own single-worker selection: the model's pool
-/// drawn from the registry and one policy pick over it, with no filter, no wire pin and no
-/// tried engine. Under round robin, and under cache-aware where each request's prompt has
-/// one holder (an index lookup and a hit), at 128 and 1,024 workers. The
-/// `cache_aware_filtered` cells run the cache-aware placement under a candidate filter that
-/// refuses nobody and costs nothing itself. The `cache_aware_first_attempt` cells run it as
-/// the HTTP router does on a request's first attempt, under what a new request's attempt
-/// ledger hands: the filter and the entry are that router's, the pool is this group's, the
-/// gRPC pipeline's regular one. The `cache_aware_context` cells run it as the gRPC selection
-/// stage does on a request's first attempt, under the request's context demand, which every
-/// window of the fleet holds.
+/// The base rows use no filter, wire pin or tried engine. Each cache-aware prompt has one holder.
+/// `cache_aware_filtered` accepts every candidate to isolate filter overhead.
+/// `cache_aware_first_attempt` uses the HTTP router's entry and fresh attempt ledger filter
+/// on the gRPC regular pool.
 fn bench_regular_placement(c: &mut Criterion) {
     if skipped_under_a_process_trace("regular_placement") {
         return;
@@ -727,10 +662,8 @@ fn bench_regular_placement(c: &mut Criterion) {
     group.finish();
 }
 
-/// One regular placement under round robin over 128 workers while several threads place
-/// through the one path at once, as the routers' request tasks do: a cell's figure is one
-/// thread's time a placement. The cells need a free core a thread: pinned to one core
-/// they time a queue. Round robin records no histogram, so no cell drains the recorder.
+/// Mean per-thread time per placement on a shared path. Give each thread a free core.
+/// Pinning all threads to one core measures queueing. Round robin records no histogram to drain.
 fn bench_regular_placement_from_threads(c: &mut Criterion) {
     if skipped_under_a_process_trace("regular_placement_threads") {
         return;
@@ -775,11 +708,8 @@ fn bench_regular_placement_from_threads(c: &mut Criterion) {
     group.finish();
 }
 
-/// A prefill-decode fleet of one model, `side` workers a role over the gRPC wire, every
-/// prefill paired with every decode, registered as the gateway registers them, with one
-/// policy object a role: round robin, or cache-aware over one event index in which prompt
-/// `p` is held by prefill `p` and by decode `p`. The prompts come with it, and the gRPC
-/// selection stage over the same fleet.
+/// Every prefill can pair with every decode. Each role has its own policy, with a shared
+/// event index for cache-aware placement.
 fn pair_fleet(side: usize, cache_aware: bool) -> (PairPath, SelectionBench, Vec<Vec<u32>>) {
     let registry = Arc::new(WorkerRegistry::new());
     let mut pools: Vec<Vec<Arc<dyn Worker>>> = Vec::new();
@@ -843,13 +773,8 @@ fn pair_fleet(side: usize, cache_aware: bool) -> (PairPath, SelectionBench, Vec<
     )
 }
 
-/// One pair placement through the routers' own pair selection, with no admission window: the
-/// open prefills and the picked prefill's open partners gathered for the request, one policy
-/// pick over each. Under round robin, and under cache-aware where each request's prompt has
-/// one holder a role (an index lookup and a hit on both sides), at 64 and 512 workers a side,
-/// untraced and inside a cache-trace capture. The `context` cells run the placement as the
-/// gRPC selection stage does on a request's first attempt, untraced, under the request's
-/// context demand, which every window of the fleet holds.
+/// Without an admission window, pick among open prefills, then among the winner's open partners.
+/// Cache-aware requests hit one holder per role. The `context` rows run without cache tracing.
 fn bench_pair_placement(c: &mut Criterion) {
     if skipped_under_a_process_trace("pair_placement") {
         return;

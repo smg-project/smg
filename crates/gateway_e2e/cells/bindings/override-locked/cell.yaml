@@ -1,0 +1,24 @@
+shows: Under a locked override, a request that names another profile is answered and decided by the binding's own profile.
+
+workers:
+  - name: a
+
+script:
+  # Counts of 3 and 4: a name taken would put 3 under other.
+  - send: { as: named, count: 3, headers: { x-smg-policy-profile: other } }
+  - send: { as: bare, count: 4 }
+
+expect:
+  # The gateway reads no name under a spec that lets none be named, so
+  # the request is neither refused nor moved.
+  - answers: { of: named, status: 200 }
+  - answers: { of: bare, status: 200 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: own }
+      is: 7
+  # Every pick of the gateway is own's: other made none, and writes no row.
+  - metric:
+      name: smg_worker_selection_total
+      is: 7
+  - received: { a: 7 }

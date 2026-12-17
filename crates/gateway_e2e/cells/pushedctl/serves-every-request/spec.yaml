@@ -1,0 +1,6 @@
+# One profile and no bindings: the controller's picker takes the two gRPC
+# workers in turn.
+apiVersion: smg.policy/v1
+profiles:
+  rr:
+    pick: round-robin

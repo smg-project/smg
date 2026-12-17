@@ -359,7 +359,7 @@ fn credit_released(
 struct ReportFacts {
     /// Waiting-queue token-work (see `LeastLoadPolicy::queued_tokens`).
     queued_tokens: f64,
-    /// Running requests priced at the mean prefill.
+    /// Running work for expected-wait scoring, zero for resident-work scoring.
     running_estimated_tokens: f64,
     /// Running plus waiting requests: what the report says the worker holds.
     reported_requests: u64,
@@ -502,16 +502,14 @@ impl LeastLoadPolicy {
     /// release)` for the worker's url and its report's sample instant: the
     /// dispatches made at or before the sample are the engine's by now and
     /// leave the credit, the later ones stay. The two guard shapes answer it
-    /// differently ([`credit_read`], [`credit_released`]). `pressure_scored`
-    /// says whether the decision's score reads a report's KV pressure
-    /// ([`Self::report_facts`]).
+    /// differently ([`credit_read`], [`credit_released`]).
     fn resolve(
         &self,
         idx: usize,
         worker: &Arc<dyn Worker>,
         snapshot: Option<&LoadSnapshot>,
         read_credit: &mut impl FnMut(&str, Option<Instant>) -> (u64, u64, bool),
-        pressure_scored: bool,
+        expected_wait: bool,
     ) -> Candidate {
         let url = worker.url();
         let report = snapshot.and_then(|snapshot| snapshot.report(url));
@@ -522,7 +520,9 @@ impl LeastLoadPolicy {
             // A report without a reading gives no facts and keeps its sample
             // instant: the dispatches made at or before it are the engine's
             // by then, whatever the report says of its pressure.
-            report: report.and_then(|(load, _)| self.report_facts(worker, load, pressure_scored)),
+            report: report.and_then(|(load, sampled_at)| {
+                self.report_facts(worker, load, expected_wait, sampled_at)
+            }),
             since_poll_tokens,
             since_poll_requests,
             sampled_at,
@@ -530,25 +530,13 @@ impl LeastLoadPolicy {
         }
     }
 
-    /// What the score reads of `worker`'s report. `None` when the score reads
-    /// the KV pressure (`pressure_scored`) and the report's is NaN: the
-    /// report has no reading, and its worker is scored as one without a
-    /// report. Scored, such a worker's wait is NaN too, no comparison holds
-    /// against it, and the argmin keeps it or skips it by its position alone.
-    ///
-    /// Nothing else is dropped. An infinite pressure is a number: the wait
-    /// clamps it into its range, a full cache or an empty one, as it does
-    /// any ratio outside it. The resident-work score does not read the
-    /// pressure, so under it every report keeps its facts.
+    /// Expected-wait scoring rejects NaN KV pressure or an invalid prefill
+    /// estimate. Resident-work scoring keeps the resident counts in either case.
     ///
     /// The pressure is the one ratio the score reads: a rank's active usage,
     /// or its usage where the rank states none. Beside a stated active usage
     /// a usage that is NaN is no input of the score, and the report reads
     /// on: the resident usage mean is a fact of the trace record alone.
-    ///
-    /// The test reads a figure the facts already hold, so a decision pays one
-    /// comparison a candidate for it and the credit read does not wait on the
-    /// report.
     ///
     /// Inlined into `Self::resolve` explicitly: left to the inliner it stays
     /// a call, and the facts it returns are copied into the candidate by
@@ -559,11 +547,23 @@ impl LeastLoadPolicy {
         &self,
         worker: &Arc<dyn Worker>,
         load: &WorkerLoadResponse,
-        pressure_scored: bool,
+        expected_wait: bool,
+        sampled_at: Instant,
     ) -> Option<ReportFacts> {
         let facts = ReportFacts {
             queued_tokens: self.queued_tokens(load),
-            running_estimated_tokens: self.running_estimated_tokens(load),
+            running_estimated_tokens: if !expected_wait {
+                0.0
+            } else if worker.worker_type() == &WorkerType::Prefill {
+                self.running_estimated_tokens(load, sampled_at, Instant::now())?
+            } else {
+                load.loads
+                    .iter()
+                    .map(|rank| {
+                        rank.num_running_reqs.max(0) as f64 * self.mean_prefill_tokens as f64
+                    })
+                    .sum()
+            },
             reported_requests: u64::try_from(load.total_running_reqs() + load.total_waiting_reqs())
                 .unwrap_or(0),
             kv_pressure: load.effective_kv_pressure(),
@@ -573,7 +573,7 @@ impl LeastLoadPolicy {
                 .map(|tokens| tokens.max(0) as f64),
             live_rate: Self::live_drain_rate(worker, load),
         };
-        (!(pressure_scored && facts.kv_pressure.is_nan())).then_some(facts)
+        (!(expected_wait && facts.kv_pressure.is_nan())).then_some(facts)
     }
 
     /// Test-only: the candidates of an expected-wait decision over `indices`,
@@ -672,14 +672,16 @@ impl LeastLoadPolicy {
     ///
     /// - Prefill workers consume input tokens and use complete, valid computed
     ///   input capacity across all DP ranks.
-    /// - Decode workers run requests concurrently in a batch, so their live
-    ///   `gen_throughput` scales roughly linearly with `num_running_reqs`:
-    ///   dividing queued, running, and since-poll work by `gen_throughput`
-    ///   cancels the running count and prices new prompts lower on busier
-    ///   workers, pulling traffic onto the busiest worker until KV saturation.
-    ///   Returning `None` drains every decode worker at `default_throughput`.
-    /// - Regular and encode workers use live generation throughput from ranks
-    ///   with requests running (see `live_throughput`).
+    /// - Decode and Regular (aggregated) workers run requests concurrently in a
+    ///   batch, so their live `gen_throughput` scales roughly linearly with
+    ///   `num_running_reqs` (and dips during prefill-heavy steps on aggregated
+    ///   servers): dividing queued, running, and since-poll work by
+    ///   `gen_throughput` cancels the running count and prices new prompts lower
+    ///   on busier workers, pulling traffic onto the busiest worker until KV
+    ///   saturation. Returning `None` drains every decode and regular worker at
+    ///   `default_throughput`.
+    /// - Encode workers use live generation throughput from ranks with requests
+    ///   running (see `live_throughput`).
     ///
     /// A rate that is not a finite number is no live rate: an infinite one
     /// would price the worker's whole queue at zero.
@@ -697,35 +699,37 @@ impl LeastLoadPolicy {
                 })?;
                 (rate.is_finite() && rate > 0.0).then_some(rate)
             }
-            WorkerType::Decode => None,
-            WorkerType::Regular | WorkerType::Encode => {
+            WorkerType::Decode | WorkerType::Regular => None,
+            WorkerType::Encode => {
                 let live = live_throughput(load);
                 (live.is_finite() && live > 0.0).then_some(live)
             }
         }
     }
 
-    /// The rate a worker's queued work drains at: its live rate when it has
-    /// one (`live_rate`, the worker's `Self::live_drain_rate`: measured input
-    /// capacity for prefill, the live output rate for regular workers, `None`
-    /// for decode), else `nominal_throughput`. No live rate (decode, none
-    /// reported, or only idle ranks) means the fleet's nominal rate, so an
-    /// idle worker beside busy peers reads as fast as they are, not slower;
-    /// with no live rate anywhere that is the configured default.
+    /// The rate a non-decode, non-regular worker's queued work drains at: its
+    /// live rate when it has one (`live_rate`, from `Self::live_drain_rate`:
+    /// measured input capacity for prefill, `live_throughput` for encode), else
+    /// `nominal_throughput`. Decode and regular workers never call this helper;
+    /// [`Self::drain_rate_for`] returns `self.default_throughput` for them
+    /// unconditionally.
     fn drain_rate(live_rate: Option<f64>, nominal_throughput: f64) -> f64 {
         live_rate.unwrap_or(nominal_throughput)
     }
 
-    /// Effective drain rate for `worker`: decode workers always use
-    /// `default_throughput` even in a mixed slice, while other roles use their
-    /// live rate or `nominal_throughput`.
+    /// Effective drain rate for `worker`: decode and regular (aggregated)
+    /// workers always use `default_throughput` even in a mixed slice, while
+    /// prefill/encode roles use their live rate or `nominal_throughput`.
     fn drain_rate_for(
         &self,
         worker: &Arc<dyn Worker>,
         live_rate: Option<f64>,
         nominal_throughput: f64,
     ) -> f64 {
-        if worker.worker_type() == &WorkerType::Decode {
+        if matches!(
+            worker.worker_type(),
+            WorkerType::Decode | WorkerType::Regular
+        ) {
             self.default_throughput
         } else {
             Self::drain_rate(live_rate, nominal_throughput)
@@ -870,14 +874,36 @@ impl LeastLoadPolicy {
         load.total_waiting_reqs().max(0) as f64 * self.mean_prefill_tokens as f64
     }
 
-    /// Load snapshots do not report remaining running token-work. Keep running
-    /// requests visible after the poll resets dispatch credit, including during
-    /// a mixed-version rollout: optional KV fields must not change this cost.
-    fn running_estimated_tokens(&self, load: &WorkerLoadResponse) -> f64 {
-        load.loads
-            .iter()
-            .map(|rank| rank.num_running_reqs.max(0) as f64 * self.mean_prefill_tokens as f64)
-            .sum()
+    /// Age explicit running work; older ranks keep the request-count estimate.
+    /// A partial or invalid estimate makes the report unreadable.
+    fn running_estimated_tokens(
+        &self,
+        load: &WorkerLoadResponse,
+        sampled_at: Instant,
+        now: Instant,
+    ) -> Option<f64> {
+        load.loads.iter().try_fold(0., |sum, rank| {
+            let work = match (
+                rank.estimated_running_prefill_tokens,
+                rank.estimated_prefill_token_rate,
+            ) {
+                (None, None) => {
+                    rank.num_running_reqs.max(0) as f64 * self.mean_prefill_tokens as f64
+                }
+                (Some(work), Some(rate))
+                    if work.is_finite()
+                        && work >= 0.
+                        && rate.is_finite()
+                        && rate >= 0.
+                        && (work == 0. || rate > 0.) =>
+                {
+                    let age = now.saturating_duration_since(rank.sampled_at.unwrap_or(sampled_at));
+                    (work - rate * age.as_secs_f64()).max(0.)
+                }
+                _ => return None,
+            };
+            (sum + work).is_finite().then_some(sum + work)
+        })
     }
 
     /// Requests the router holds on `worker` beyond what its report and the
@@ -1029,9 +1055,7 @@ impl LeastLoadPolicy {
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
         });
-        // The expected wait reads a report's KV pressure. The resident-work
-        // score does not, and keeps every report's facts.
-        let pressure_scored = matches!(objective, Objective::ExpectedWait);
+        let expected_wait = matches!(objective, Objective::ExpectedWait);
         resolved.clear();
         match held.as_deref_mut() {
             Some(tally) => {
@@ -1043,7 +1067,7 @@ impl LeastLoadPolicy {
                         &workers[idx],
                         snapshot,
                         &mut read_credit,
-                        pressure_scored,
+                        expected_wait,
                     )
                 }));
             }
@@ -1059,7 +1083,7 @@ impl LeastLoadPolicy {
                         &workers[idx],
                         snapshot,
                         &mut read_credit,
-                        pressure_scored,
+                        expected_wait,
                     )
                 }));
             }
@@ -1265,7 +1289,7 @@ impl Default for LeastLoadPolicy {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::{collections::HashMap, time::Duration};
 
     use openai_protocol::worker::SchedulerLoadSnapshot;
     use smg_worker::{
@@ -1281,6 +1305,128 @@ mod tests {
             common::snapshot::test_support::worker_of, grpc::backend_client::BasicWorkerBuilder,
         },
     };
+
+    #[test]
+    fn prefill_work_changes_prefill_selection_and_preserves_decode_selection() {
+        for role in [WorkerType::Prefill, WorkerType::Decode] {
+            let policy = LeastLoadPolicy::new();
+            let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
+            let workers: Vec<_> = ["http://a:8000", "http://b:8000"]
+                .into_iter()
+                .map(|url| worker_of(url, role))
+                .collect();
+            let loads = workers
+                .iter()
+                .enumerate()
+                .map(|(i, worker)| {
+                    (
+                        worker.url().to_string(),
+                        WorkerLoadResponse {
+                            dp_rank_count: 1,
+                            loads: vec![SchedulerLoadSnapshot {
+                                num_running_reqs: if i == 0 { 9 } else { 1 },
+                                estimated_running_prefill_tokens: Some(if i == 0 {
+                                    100.
+                                } else {
+                                    32000.
+                                }),
+                                estimated_prefill_token_rate: Some(8000.),
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect();
+            feed.publish(&loads);
+            let expected = if role == WorkerType::Prefill { 0 } else { 1 };
+            assert_eq!(
+                policy.select_worker(&workers, &SelectWorkerInfo::default()),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn running_prefill_work_ages_without_changing_waiting_work() {
+        let policy = LeastLoadPolicy::new();
+        let mut report = WorkerLoadResponse {
+            dp_rank_count: 1,
+            loads: vec![SchedulerLoadSnapshot {
+                num_running_reqs: 9,
+                num_waiting_uncached_tokens: 45000,
+                estimated_running_prefill_tokens: Some(32000.),
+                estimated_prefill_token_rate: Some(8000.),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let start = Instant::now();
+        let later = start + Duration::from_secs(1);
+        assert_eq!(
+            policy.running_estimated_tokens(&report, start, later),
+            Some(24000.)
+        );
+        assert_eq!(
+            policy.running_estimated_tokens(&report, start, start + Duration::from_secs(5)),
+            Some(0.)
+        );
+        assert_eq!(policy.queued_tokens(&report), 45000.);
+        report.loads[0].estimated_running_prefill_tokens = None;
+        report.loads[0].estimated_prefill_token_rate = None;
+        assert_eq!(
+            policy.running_estimated_tokens(&report, start, start),
+            Some(9216.)
+        );
+        report.loads[0].estimated_prefill_token_rate = Some(8000.);
+        assert_eq!(policy.running_estimated_tokens(&report, start, start), None);
+    }
+
+    #[test]
+    fn a_partial_prefill_estimate_preserves_resident_tokens() {
+        let policy = LeastLoadPolicy::new();
+        let worker = worker_of("http://a:8000", WorkerType::Prefill);
+        let mut report = one_rank_load(0, 0.5, 100.0);
+        report.loads[0].num_resident_tokens = Some(4000);
+        report.loads[0].estimated_running_prefill_tokens = Some(100.);
+        let now = Instant::now();
+        assert!(policy.report_facts(&worker, &report, true, now).is_none());
+        let facts = policy.report_facts(&worker, &report, false, now).unwrap();
+        assert_eq!(facts.resident_tokens, Some(4000.));
+    }
+
+    #[test]
+    fn each_rank_ages_from_its_own_sample() {
+        let first = Instant::now();
+        let last = first + Duration::from_millis(100);
+        let report = WorkerLoadResponse {
+            dp_rank_count: 2,
+            loads: vec![
+                SchedulerLoadSnapshot {
+                    sampled_at: Some(first),
+                    estimated_running_prefill_tokens: Some(32_000.),
+                    estimated_prefill_token_rate: Some(80_000.),
+                    ..Default::default()
+                },
+                SchedulerLoadSnapshot {
+                    dp_rank: 1,
+                    sampled_at: Some(last),
+                    estimated_running_prefill_tokens: Some(10_000.),
+                    estimated_prefill_token_rate: Some(40_000.),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let policy = LeastLoadPolicy::new();
+        // The report can be dated by the oldest poll row or the latest push.
+        for sampled_at in [first, last] {
+            assert_eq!(
+                policy.running_estimated_tokens(&report, sampled_at, last),
+                Some(34_000.)
+            );
+        }
+    }
 
     /// The selection's debug line names the worker it selected masked.
     #[test]
@@ -1571,14 +1717,61 @@ mod tests {
         }
     }
 
-    /// Regular workers retain live generation rates and zero-rate fallback.
+    /// A busy regular (aggregated) worker reporting higher aggregate
+    /// `gen_throughput` must not pull long-prompt or short-prompt bursts away
+    /// from a lighter peer.
     #[test]
-    fn generation_rate_still_prices_regular() {
+    fn busy_regular_worker_does_not_attract_traffic_through_higher_gen_throughput() {
+        let regular_load = |running: i32, waiting: i32, usage: f64, gen_tp: f64| {
+            let mut load = one_rank_load(0, usage, gen_tp);
+            load.loads[0].num_running_reqs = running;
+            load.loads[0].num_waiting_reqs = waiting;
+            load
+        };
+        let workers: Vec<Arc<dyn Worker>> = ["http://regular-busy:1", "http://regular-light:2"]
+            .into_iter()
+            .map(|url| worker_of(url, WorkerType::Regular))
+            .collect();
+        let snapshot = HashMap::from([
+            (
+                workers[0].url().to_string(),
+                regular_load(12, 2, 0.50, 2_000.0),
+            ),
+            (
+                workers[1].url().to_string(),
+                regular_load(2, 0, 0.10, 150.0),
+            ),
+        ]);
+        let policy = LeastLoadPolicy::new();
+        let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
+        feed.publish(&snapshot);
+        let long_prompt = vec![1u32; 128_000];
+        let long_info = SelectWorkerInfo {
+            tokens: Some(&long_prompt),
+            ..Default::default()
+        };
+        let long_picks: Vec<usize> = (0..4)
+            .map(|_| {
+                policy
+                    .select_worker(&workers, &long_info)
+                    .expect("a healthy regular worker")
+            })
+            .collect();
+        assert_eq!(
+            long_picks,
+            vec![1, 0, 1, 0],
+            "long-prompt burst must start on the light regular worker and water-fill evenly"
+        );
+    }
+
+    /// Encode workers retain live generation rates and zero-rate fallback.
+    #[test]
+    fn generation_rate_still_prices_encode() {
         let policy = LeastLoadPolicy::new();
         let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
         let workers: Vec<Arc<dyn Worker>> = vec![Arc::new(
             BasicWorkerBuilder::new("http://worker:1")
-                .worker_type(WorkerType::Regular)
+                .worker_type(WorkerType::Encode)
                 .build(),
         )];
         for generated in [0.0, 0.5, 10_000.0] {
@@ -1814,7 +2007,7 @@ mod tests {
         load.loads[0].num_running_reqs = 5;
         load.loads[0].num_waiting_reqs = 2;
         let reported = LeastLoadPolicy::new()
-            .report_facts(&w, &load, true)
+            .report_facts(&w, &load, true, Instant::now())
             .expect("a usage that is a number is a reading")
             .reported_requests;
         assert_eq!(reported, 7, "running plus waiting");
@@ -1959,9 +2152,9 @@ mod tests {
         // Two dispatches, then the engine is sampled, then one more.
         policy.select_min_expected_wait(&workers, &[0], &info, "test");
         policy.select_min_expected_wait(&workers, &[0], &info, "test");
-        std::thread::sleep(std::time::Duration::from_millis(2));
+        std::thread::sleep(Duration::from_millis(2));
         let sampled_at = Instant::now();
-        std::thread::sleep(std::time::Duration::from_millis(2));
+        std::thread::sleep(Duration::from_millis(2));
         policy.select_min_expected_wait(&workers, &[0], &info, "test");
         assert_eq!(policy.load_state_for_test("http://a:8000"), (true, 3072, 3));
 
@@ -1991,7 +2184,7 @@ mod tests {
     fn the_tally_keeps_a_bounded_history_for_a_worker_that_never_reports() {
         let mut dispatch = SincePollDispatch::default();
         let at = Instant::now();
-        let later = at + std::time::Duration::from_millis(1);
+        let later = at + Duration::from_millis(1);
         let kept = SINCE_POLL_DISPATCHES_KEPT as u64;
         for _ in 0..kept {
             dispatch.record(at, 7);
@@ -2021,7 +2214,7 @@ mod tests {
         for charged in [10_000, 18_191, 18_190, 18_190] {
             let mut sampled_at = now;
             for dispatched in 1..=10_000 {
-                now += std::time::Duration::from_nanos(1);
+                now += Duration::from_nanos(1);
                 steady.record(now, 1);
                 if dispatched == 1_000 {
                     sampled_at = now;
@@ -2207,8 +2400,13 @@ mod tests {
 
     #[test]
     fn throughput_normalization_prefers_faster_worker() {
-        // Same queued tokens; the faster worker (higher throughput) drains sooner.
-        let (policy, feed, workers) = fed_pair(LeastLoadPolicy::new());
+        // Same queued tokens; the faster encode worker (higher live throughput) drains sooner.
+        let policy = LeastLoadPolicy::new();
+        let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));
+        let workers: Vec<Arc<dyn Worker>> = ["http://a:8000", "http://b:8000"]
+            .into_iter()
+            .map(|url| worker_of(url, WorkerType::Encode))
+            .collect();
         let mut loads = HashMap::new();
         loads.insert("http://a:8000".to_string(), one_rank_load(5000, 0.2, 50.0));
         loads.insert("http://b:8000".to_string(), one_rank_load(5000, 0.2, 500.0));
@@ -2424,7 +2622,8 @@ mod tests {
     fn a_report_whose_pressure_is_nan_has_no_reading_for_the_expected_wait() {
         let policy = LeastLoadPolicy::new();
         let worker = make_worker("http://a:8000");
-        let facts = |load: &WorkerLoadResponse| policy.report_facts(&worker, load, true);
+        let facts =
+            |load: &WorkerLoadResponse| policy.report_facts(&worker, load, true, Instant::now());
         // A rank that states no active usage: its usage is its pressure.
         let usage = one_rank_load(0, f64::NAN, 100.0);
         assert!(facts(&usage).is_none(), "the usage");
@@ -2454,7 +2653,9 @@ mod tests {
         }
         // The resident-work score does not read the pressure.
         assert!(
-            policy.report_facts(&worker, &usage, false).is_some(),
+            policy
+                .report_facts(&worker, &usage, false, Instant::now())
+                .is_some(),
             "a NaN pressure under the resident-work score keeps its report"
         );
     }
@@ -2812,9 +3013,9 @@ mod tests {
     /// counts moving with the dispatches and with completions; token counts
     /// known and unknown; every third pick over every other worker with a
     /// holder's credit, as cache-aware picks; ties drawn from a seeded
-    /// generator. The sequence was recorded from the scorer that looked each
-    /// candidate up at every step of a decision; the scorer that resolves a
-    /// candidate once must pick the same.
+    /// generator. The sequence was recorded from this scorer once regular
+    /// workers drain at `default_throughput`, locking in deterministic replay
+    /// across candidate resolution.
     #[test]
     fn the_replayed_fleet_picks_the_recorded_sequence() {
         const WORKERS: usize = 12;
@@ -2823,10 +3024,10 @@ mod tests {
         const ROUNDS: u64 = 8;
         const PICKS_PER_ROUND: usize = 12;
         const RECORDED: [usize; 96] = [
-            11, 10, 10, 9, 11, 10, 9, 9, 10, 9, 9, 10, 1, 1, 8, 1, 11, 0, 1, 4, 0, 11, 0, 8, 5, 5,
-            2, 5, 2, 2, 5, 10, 2, 5, 2, 8, 0, 4, 8, 9, 7, 4, 5, 9, 2, 8, 5, 2, 4, 10, 4, 10, 4, 4,
-            10, 4, 10, 2, 10, 4, 7, 1, 2, 7, 1, 2, 1, 5, 8, 7, 1, 2, 7, 7, 10, 7, 7, 4, 7, 3, 10,
-            3, 7, 4, 0, 0, 0, 0, 8, 2, 6, 8, 2, 6, 0, 2,
+            11, 10, 10, 10, 11, 8, 10, 2, 8, 10, 9, 8, 1, 4, 4, 1, 11, 4, 1, 4, 8, 11, 5, 8, 5, 5,
+            2, 5, 2, 2, 5, 1, 2, 5, 7, 2, 4, 0, 8, 0, 7, 8, 2, 0, 4, 1, 7, 4, 4, 2, 2, 2, 4, 2, 10,
+            2, 4, 4, 10, 10, 10, 10, 4, 7, 10, 10, 5, 4, 4, 5, 7, 10, 7, 7, 2, 7, 7, 2, 7, 3, 2, 2,
+            5, 2, 0, 0, 8, 0, 8, 8, 1, 9, 8, 1, 0, 0,
         ];
         let policy = LeastLoadPolicy::with_params(0.15, 1024, 2_000.0).with_tie_break_seed(11);
         let feed = TestFeed::attached_to(|rx| policy.set_load_receiver(rx));

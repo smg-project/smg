@@ -3,7 +3,7 @@
 //! what its ticket tells the room where its request takes the turn up.
 
 use super::*;
-use crate::engine::framework::admission::BandTerms;
+use crate::{document::spec::QueuePreemptible, engine::framework::admission::BandTerms};
 
 /// A document whose one room has no free place and holds eight tickets at
 /// the most, under `entries`.
@@ -117,6 +117,47 @@ fn an_arrival_does_what_its_room_says_there_is_to_do() {
         assert!(matches!(passed, Admitted::Passed { .. }), "{passed:?}");
     }
     assert_eq!(turns(&spec), [-10], "the one request that may be listed");
+}
+
+/// A request asked again with its number after a take of the lead looks for nobody, yet is listed.
+#[test]
+fn a_request_asked_again_after_a_take_of_the_lead_tells_its_room_of_its_turn() {
+    let entry = BandTerms {
+        bands: (-100, -100),
+        queue_timeout_ms: 10_000,
+        starvation_threshold_ms: 500,
+        queue_size: 8,
+        queue_order: QueueOrder::Fifo,
+        reserved_share: 0.0,
+    };
+    let entries = BandEntries::of([entry]).putting_out([(true, QueuePreemptible::Never)]);
+    let spec = full(entries);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let term = |term: u64| term << LeaseId::MINTED_UNDER;
+    let first = Asked {
+        minted_under: term(1),
+        ..asked(-100, 1)
+    };
+    let id = held(tickets.admit(&first, spec.pool(), &spec, now));
+    let looked = seekers(&spec);
+    assert!(tickets.lead_taken(&spec, term(3), now));
+
+    let asked_again = Asked {
+        ticket: Some(id),
+        minted_under: term(3),
+        ..asked(-100, 1)
+    };
+    assert_eq!(
+        held(tickets.admit(&asked_again, spec.pool(), &spec, now)),
+        id
+    );
+    assert_eq!(seekers(&spec), looked, "it looks for nobody");
+
+    spec.pool().free.set(1);
+    wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
+    let passed = tickets.admit(&asked_again, spec.pool(), &spec, now);
+    assert!(matches!(passed, Admitted::Passed { .. }), "{passed:?}");
+    assert_eq!(turns(&spec), [-100], "listed, so it can be put out");
 }
 
 /// An arrival behind a starved ticket asks nobody, whatever its band: room
@@ -267,4 +308,569 @@ fn an_arrival_whose_document_is_not_the_files_asks_nobody() {
     let ahead = sought(&tickets, &asked(-10, 2), &last, now);
     assert!(seekers(&last).is_empty(), "its document is not in force");
     assert_eq!(stands(&tickets, ahead), None, "it waits all the same");
+}
+
+/// A deferred seek claimed by an earlier `File::left` inside `let_go` or
+/// `sweep` must be dropped before releasing the file lock if a later step of
+/// the same locked pass already granted that ticket its turn.
+#[test]
+fn a_deferred_seek_turned_later_in_the_same_locked_pass_does_not_evict() {
+    // 1) `let_go` (`leave_as_given_up`): first leaving ticket claims the
+    //    deferred head while `book` loses once; second leaving ticket grants
+    //    the head its turn in the same locked pass.
+    {
+        let spec = full(BandEntries::NONE);
+        let (tickets, now) = (Tickets::default(), Instant::now());
+        let gateway = GatewayId(7);
+        let gw_asked = |seed| Asked {
+            gateway,
+            ..asked(-100, seed)
+        };
+        let _w1 = held(tickets.admit(&gw_asked(1), spec.pool(), &spec, now));
+        let _w2 = held(tickets.admit(&gw_asked(2), spec.pool(), &spec, now));
+
+        spec.pool().unbooking.set(true);
+        let head = sought(&tickets, &asked(-10, 3), &spec, now);
+        assert!(seekers(&spec).is_empty(), "deferred while unbooking");
+        spec.pool().unbooking.set(false);
+
+        // Room has 1 free slot, but the first `wake` loses once (claiming
+        // `head` as deferred) before the second `left` turns `head`.
+        spec.pool().free.set(1);
+        spec.pool().loses.set(1);
+        assert!(tickets.let_go(gateway, &spec, now));
+        assert_eq!(
+            stands(&tickets, head),
+            Some(Wait::Now),
+            "later left() in let_go granted head its turn"
+        );
+        assert!(
+            seekers(&spec).is_empty(),
+            "turned head must not trigger an unnecessary eviction after let_go"
+        );
+    }
+
+    // 2) `sweep`: a stale waiting ticket's `left` claims the deferred head
+    //    while `book` loses once, then `wake_all` in the same locked pass
+    //    grants the head its turn.
+    {
+        let spec = full(BandEntries::NONE);
+        let (tickets, now) = (Tickets::default(), Instant::now());
+        let _stale = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+
+        // File the high-band head later so only `_stale` expires at `later`.
+        let later_issue = now + Duration::from_secs(60);
+        spec.pool().unbooking.set(true);
+        let head = sought(&tickets, &asked(-10, 2), &spec, later_issue);
+        assert!(seekers(&spec).is_empty(), "deferred while unbooking");
+        spec.pool().unbooking.set(false);
+
+        let sweep_at = now + TERMS.queue_timeout + DISPATCH_TTL;
+        spec.pool().free.set(1);
+        spec.pool().loses.set(1);
+        tickets.sweep(&spec, sweep_at);
+        assert_eq!(
+            stands(&tickets, head),
+            Some(Wait::Now),
+            "wake_all in sweep granted head its turn"
+        );
+        assert!(
+            seekers(&spec).is_empty(),
+            "turned head must not trigger an unnecessary eviction after sweep"
+        );
+    }
+}
+
+/// In a multi-order `seek_all` pass, each deferred candidate must be
+/// revalidated under the file lock right before claiming its eviction attempt:
+/// if an earlier eviction's synchronous callback cancels, turns, or advances
+/// the document past a later candidate, that later candidate must not evict.
+#[test]
+fn a_deferred_seek_canceled_or_turned_by_an_earlier_eviction_in_seek_all_does_not_evict() {
+    const MODEL_B: &str = "model-b";
+
+    struct HookRoom<'a, F: Fn(&'static str)> {
+        model: &'static str,
+        pool: &'a Pool,
+        on_put_out: &'a F,
+    }
+
+    impl<F: Fn(&'static str)> Room for HookRoom<'_, F> {
+        fn holds(&self, band: i32) -> bool {
+            self.pool.holds(band)
+        }
+        fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
+            self.pool.book(part, pools, band)
+        }
+        fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.pool.candidate(part, pools, band)
+        }
+        fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.pool.arrives(part, pools, band)
+        }
+        fn measure(&self, band: i32) -> Measure {
+            self.pool.measure(band)
+        }
+        fn unbook(&self, part: Part, pools: u8) {
+            self.pool.unbook(part, pools);
+        }
+        fn unbooking_closed(&self) -> bool {
+            self.pool.unbooking_closed()
+        }
+        fn unstaffed(&self) -> bool {
+            self.pool.unstaffed()
+        }
+        fn unlisted(&self) -> bool {
+            self.pool.unlisted()
+        }
+        fn number(&self) -> u64 {
+            self.pool.number()
+        }
+        fn waits(&self, any: bool) {
+            self.pool.waits(any);
+        }
+        fn terms(&self) -> Terms {
+            self.pool.terms()
+        }
+        fn entries(&self) -> &BandEntries {
+            self.pool.entries()
+        }
+        fn ended(&self, band: i32, end: TicketEnd, waited: Duration) {
+            self.pool.ended(band, end, waited);
+        }
+        fn put_out(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.pool.put_out(part, pools, band)
+        }
+        fn put_out_checked(&self, part: Part, pools: u8, band: i32) -> PutOut {
+            let res = self.pool.put_out_checked(part, pools, band);
+            if !matches!(res, PutOut::Deferred) {
+                (self.on_put_out)(self.model);
+            }
+            res
+        }
+        fn sought(&self, band: i32) -> (bool, bool) {
+            self.pool.sought(band)
+        }
+        fn took_turn(&self, part: Part, pools: u8, band: i32, carried: Carried) {
+            self.pool.took_turn(part, pools, band, carried);
+        }
+        fn owing(&self) -> Option<&LoadLimits> {
+            self.pool.owing()
+        }
+    }
+
+    struct HookRooms<'a, F: Fn(&'static str)> {
+        spec: &'a Spec,
+        on_put_out: F,
+    }
+
+    impl<F: Fn(&'static str)> Rooms for HookRooms<'_, F> {
+        type Room<'a>
+            = HookRoom<'a, F>
+        where
+            Self: 'a;
+
+        fn room<'a>(&'a self, admission: &str, model: &str, _: u8) -> Option<Self::Room<'a>> {
+            let ((_, m), pool) = self
+                .spec
+                .0
+                .iter()
+                .find(|((a, m), _)| *a == admission && *m == model)?;
+            Some(HookRoom {
+                model: m,
+                pool,
+                on_put_out: &self.on_put_out,
+            })
+        }
+
+        fn number(&self) -> u64 {
+            self.spec.number()
+        }
+
+        fn unheld(&self, admission: &str, band: i32, end: TicketEnd, waited: Duration) {
+            self.spec.unheld(admission, band, end, waited);
+        }
+    }
+
+    let two_orders = || {
+        let make_pool = || Pool {
+            terms: Terms {
+                queue_size: 8,
+                ..TERMS
+            },
+            ..Pool::with_room(0)
+        };
+        let spec = Spec::default().with(ADMISSION, MODEL, make_pool()).with(
+            ADMISSION,
+            MODEL_B,
+            make_pool(),
+        );
+        let (tickets, now) = (Tickets::default(), Instant::now());
+        spec.0[&(ADMISSION, MODEL)].unbooking.set(true);
+        spec.0[&(ADMISSION, MODEL_B)].unbooking.set(true);
+        let ask_a = asked(-10, 1);
+        let ask_b = Asked {
+            model: MODEL_B,
+            ..asked(-10, 2)
+        };
+        let head_a = held(tickets.admit(&ask_a, &spec.0[&(ADMISSION, MODEL)], &spec, now));
+        tickets.sought(head_a, &spec.0[&(ADMISSION, MODEL)], -10, now);
+        let head_b = held(tickets.admit(&ask_b, &spec.0[&(ADMISSION, MODEL_B)], &spec, now));
+        tickets.sought(head_b, &spec.0[&(ADMISSION, MODEL_B)], -10, now);
+        spec.0[&(ADMISSION, MODEL)].unbooking.set(false);
+        spec.0[&(ADMISSION, MODEL_B)].unbooking.set(false);
+        (spec, tickets, now, head_a, head_b)
+    };
+
+    // (a) First eviction synchronously cancels the second order's head.
+    {
+        let (spec, tickets, now, head_a, head_b) = two_orders();
+        let wrapped = HookRooms {
+            spec: &spec,
+            on_put_out: |first_model| {
+                let other = if first_model == MODEL { head_b } else { head_a };
+                tickets.give_up(other, &spec, now);
+            },
+        };
+        tickets.reported(&wrapped, now);
+        let total = spec.0[&(ADMISSION, MODEL)].seekers.borrow().len()
+            + spec.0[&(ADMISSION, MODEL_B)].seekers.borrow().len();
+        assert_eq!(
+            total, 1,
+            "canceled second deferred head must not execute an eviction"
+        );
+    }
+
+    // (b) First eviction synchronously grants the second order's head its turn.
+    {
+        let (spec, tickets, now, head_a, head_b) = two_orders();
+        let turned_other = Cell::new(0u64);
+        let wrapped = HookRooms {
+            spec: &spec,
+            on_put_out: |first_model| {
+                let (other_model, other_id) = if first_model == MODEL {
+                    (MODEL_B, head_b)
+                } else {
+                    (MODEL, head_a)
+                };
+                let other_pool = &spec.0[&(ADMISSION, other_model)];
+                other_pool.free.set(1);
+                wake(&tickets, ADMISSION, other_model, other_pool, now);
+                turned_other.set(other_id);
+            },
+        };
+        tickets.reported(&wrapped, now);
+        assert_eq!(
+            stands(&tickets, turned_other.get()),
+            Some(Wait::Now),
+            "second deferred head received its turn during first eviction"
+        );
+        let total = spec.0[&(ADMISSION, MODEL)].seekers.borrow().len()
+            + spec.0[&(ADMISSION, MODEL_B)].seekers.borrow().len();
+        assert_eq!(
+            total, 1,
+            "turned second deferred head must not execute an eviction"
+        );
+    }
+
+    // (c) First eviction synchronously advances the applied document.
+    {
+        let (spec, tickets, now, _head_a, _head_b) = two_orders();
+        let next = full(BandEntries::NONE).later();
+        let wrapped = HookRooms {
+            spec: &spec,
+            on_put_out: |_| {
+                tickets.pushing().applied(&next, now);
+            },
+        };
+        tickets.reported(&wrapped, now);
+        let total = spec.0[&(ADMISSION, MODEL)].seekers.borrow().len()
+            + spec.0[&(ADMISSION, MODEL_B)].seekers.borrow().len();
+        assert_eq!(
+            total, 1,
+            "stale-document second deferred head must not execute an eviction"
+        );
+    }
+}
+
+/// If a later order's `refresh_unobservable` panics inside `File::wake_all`,
+/// an earlier order's `Seek::Deferred` head must remain `Deferred` (not
+/// pre-claimed) so the next `sweep` still executes its preemption attempt.
+#[test]
+fn a_refresh_panic_in_wake_all_does_not_consume_another_orders_deferred_seek() {
+    const MODEL_B: &str = "model-b";
+
+    struct PanicOnSecondRefresh {
+        spec: Spec,
+        panic_on_call: Cell<u32>,
+        calls: Cell<u32>,
+    }
+
+    impl Rooms for PanicOnSecondRefresh {
+        type Room<'a>
+            = &'a Pool
+        where
+            Self: 'a;
+
+        fn room<'a>(&'a self, admission: &str, model: &str, pools: u8) -> Option<&'a Pool> {
+            self.spec.room(admission, model, pools)
+        }
+
+        fn refresh_unobservable(&self, _room: &Self::Room<'_>) {
+            let call = self.calls.get() + 1;
+            self.calls.set(call);
+            assert_ne!(
+                self.panic_on_call.get(),
+                call,
+                "simulated unobservable refresh panic on second order in wake_all"
+            );
+        }
+
+        fn number(&self) -> u64 {
+            self.spec.number()
+        }
+
+        fn unheld(&self, admission: &str, band: i32, end: TicketEnd, waited: Duration) {
+            self.spec.unheld(admission, band, end, waited);
+        }
+    }
+
+    let make_pool = || Pool {
+        terms: Terms {
+            queue_size: 8,
+            ..TERMS
+        },
+        ..Pool::with_room(0)
+    };
+    let spec =
+        Spec::default()
+            .with(ADMISSION, MODEL, make_pool())
+            .with(ADMISSION, MODEL_B, make_pool());
+    let (tickets, now) = (Tickets::default(), Instant::now());
+
+    spec.0[&(ADMISSION, MODEL)].unbooking.set(true);
+    spec.0[&(ADMISSION, MODEL_B)].unbooking.set(true);
+    let ask_a = asked(-10, 1);
+    let ask_b = Asked {
+        model: MODEL_B,
+        ..asked(-10, 2)
+    };
+    let head_a = held(tickets.admit(&ask_a, &spec.0[&(ADMISSION, MODEL)], &spec, now));
+    tickets.sought(head_a, &spec.0[&(ADMISSION, MODEL)], -10, now);
+    let head_b = held(tickets.admit(&ask_b, &spec.0[&(ADMISSION, MODEL_B)], &spec, now));
+    tickets.sought(head_b, &spec.0[&(ADMISSION, MODEL_B)], -10, now);
+    spec.0[&(ADMISSION, MODEL)].unbooking.set(false);
+    spec.0[&(ADMISSION, MODEL_B)].unbooking.set(false);
+
+    // Note: `sweep` calls `hand_owed` (2 refreshes) then `wake_all` (2 refreshes).
+    // Panic on the 4th refresh call, which is the 2nd order inside `wake_all`
+    // right after the 1st order's deferred head has been collected.
+    let wrapped = PanicOnSecondRefresh {
+        spec,
+        panic_on_call: Cell::new(4),
+        calls: Cell::new(0),
+    };
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        tickets.sweep(&wrapped, now);
+    }));
+    assert!(
+        unwound.is_err(),
+        "second order refresh in wake_all panicked"
+    );
+    assert!(wrapped.spec.0[&(ADMISSION, MODEL)]
+        .seekers
+        .borrow()
+        .is_empty());
+    assert!(wrapped.spec.0[&(ADMISSION, MODEL_B)]
+        .seekers
+        .borrow()
+        .is_empty());
+
+    // Subsequent sweep with panic disarmed must still execute BOTH deferred heads.
+    wrapped.panic_on_call.set(0);
+    tickets.sweep(&wrapped, now);
+    assert_eq!(
+        *wrapped.spec.0[&(ADMISSION, MODEL)].seekers.borrow(),
+        [-10],
+        "first order's deferred seek survived the wake_all refresh panic"
+    );
+    assert_eq!(
+        *wrapped.spec.0[&(ADMISSION, MODEL_B)].seekers.borrow(),
+        [-10],
+        "second order's deferred seek executed on subsequent sweep"
+    );
+}
+
+/// If a deferred candidate fails revalidation because a higher-priority
+/// non-preempting ticket temporarily jumped ahead of it, it must stay
+/// `Seek::Deferred` rather than being permanently marked `Seek::Claimed`, so
+/// canceling the newcomer restores its unattempted preemption.
+#[test]
+fn a_deferred_seek_displaced_by_a_higher_band_ticket_stays_deferred_until_head_again() {
+    const MODEL_B: &str = "model-b";
+
+    struct HookRoom<'a, F: Fn(&'static str)> {
+        model: &'static str,
+        pool: &'a Pool,
+        on_put_out: &'a F,
+    }
+
+    impl<F: Fn(&'static str)> Room for HookRoom<'_, F> {
+        fn holds(&self, band: i32) -> bool {
+            self.pool.holds(band)
+        }
+        fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
+            self.pool.book(part, pools, band)
+        }
+        fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.pool.candidate(part, pools, band)
+        }
+        fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.pool.arrives(part, pools, band)
+        }
+        fn measure(&self, band: i32) -> Measure {
+            self.pool.measure(band)
+        }
+        fn unbook(&self, part: Part, pools: u8) {
+            self.pool.unbook(part, pools);
+        }
+        fn unbooking_closed(&self) -> bool {
+            self.pool.unbooking_closed()
+        }
+        fn unstaffed(&self) -> bool {
+            self.pool.unstaffed()
+        }
+        fn unlisted(&self) -> bool {
+            self.pool.unlisted()
+        }
+        fn number(&self) -> u64 {
+            self.pool.number()
+        }
+        fn waits(&self, any: bool) {
+            self.pool.waits(any);
+        }
+        fn terms(&self) -> Terms {
+            self.pool.terms()
+        }
+        fn entries(&self) -> &BandEntries {
+            self.pool.entries()
+        }
+        fn ended(&self, band: i32, end: TicketEnd, waited: Duration) {
+            self.pool.ended(band, end, waited);
+        }
+        fn put_out(&self, part: Part, pools: u8, band: i32) -> bool {
+            self.pool.put_out(part, pools, band)
+        }
+        fn put_out_checked(&self, part: Part, pools: u8, band: i32) -> PutOut {
+            let res = self.pool.put_out_checked(part, pools, band);
+            if !matches!(res, PutOut::Deferred) {
+                (self.on_put_out)(self.model);
+            }
+            res
+        }
+        fn sought(&self, band: i32) -> (bool, bool) {
+            self.pool.sought(band)
+        }
+        fn took_turn(&self, part: Part, pools: u8, band: i32, carried: Carried) {
+            self.pool.took_turn(part, pools, band, carried);
+        }
+        fn owing(&self) -> Option<&LoadLimits> {
+            self.pool.owing()
+        }
+    }
+
+    struct HookRooms<'a, F: Fn(&'static str)> {
+        spec: &'a Spec,
+        on_put_out: F,
+    }
+
+    impl<F: Fn(&'static str)> Rooms for HookRooms<'_, F> {
+        type Room<'a>
+            = HookRoom<'a, F>
+        where
+            Self: 'a;
+
+        fn room<'a>(&'a self, admission: &str, model: &str, _: u8) -> Option<Self::Room<'a>> {
+            let ((_, m), pool) = self
+                .spec
+                .0
+                .iter()
+                .find(|((a, m), _)| *a == admission && *m == model)?;
+            Some(HookRoom {
+                model: m,
+                pool,
+                on_put_out: &self.on_put_out,
+            })
+        }
+
+        fn number(&self) -> u64 {
+            self.spec.number()
+        }
+
+        fn unheld(&self, admission: &str, band: i32, end: TicketEnd, waited: Duration) {
+            self.spec.unheld(admission, band, end, waited);
+        }
+    }
+
+    let make_pool = || Pool {
+        terms: Terms {
+            queue_size: 8,
+            ..TERMS
+        },
+        ..Pool::with_room(0)
+    };
+    let spec =
+        Spec::default()
+            .with(ADMISSION, MODEL, make_pool())
+            .with(ADMISSION, MODEL_B, make_pool());
+    let (tickets, now) = (Tickets::default(), Instant::now());
+
+    spec.0[&(ADMISSION, MODEL)].unbooking.set(true);
+    spec.0[&(ADMISSION, MODEL_B)].unbooking.set(true);
+    let ask_a = asked(-10, 1);
+    let ask_b = Asked {
+        model: MODEL_B,
+        ..asked(-10, 2)
+    };
+    let head_a = held(tickets.admit(&ask_a, &spec.0[&(ADMISSION, MODEL)], &spec, now));
+    tickets.sought(head_a, &spec.0[&(ADMISSION, MODEL)], -10, now);
+    let head_b = held(tickets.admit(&ask_b, &spec.0[&(ADMISSION, MODEL_B)], &spec, now));
+    tickets.sought(head_b, &spec.0[&(ADMISSION, MODEL_B)], -10, now);
+    spec.0[&(ADMISSION, MODEL)].unbooking.set(false);
+    spec.0[&(ADMISSION, MODEL_B)].unbooking.set(false);
+
+    // During the first order's eviction, file a higher-priority non-preempting
+    // ticket (`-5`) ahead of the second order's deferred `-10` head.
+    let newcomer = Cell::new(0u64);
+    let displaced_model = Cell::new("");
+    let wrapped = HookRooms {
+        spec: &spec,
+        on_put_out: |first_model| {
+            let other_model = if first_model == MODEL { MODEL_B } else { MODEL };
+            let other_pool = &spec.0[&(ADMISSION, other_model)];
+            let higher = Asked {
+                model: other_model,
+                ..asked(-5, 3)
+            };
+            let id = held(tickets.admit(&higher, other_pool, &spec, now));
+            newcomer.set(id);
+            displaced_model.set(other_model);
+        },
+    };
+    tickets.reported(&wrapped, now);
+    let displaced = displaced_model.get();
+    assert!(!displaced.is_empty());
+    assert!(
+        spec.0[&(ADMISSION, displaced)].seekers.borrow().is_empty(),
+        "displaced deferred head must not evict behind a higher-priority newcomer"
+    );
+
+    // Cancel the higher-priority newcomer: the original `-10` head must still
+    // be `Seek::Deferred` and execute its unattempted eviction now.
+    tickets.give_up(newcomer.get(), &spec, now);
+    assert_eq!(
+        *spec.0[&(ADMISSION, displaced)].seekers.borrow(),
+        [-10],
+        "canceling the higher-priority newcomer must restore the displaced head's deferred eviction"
+    );
 }

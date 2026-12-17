@@ -50,20 +50,20 @@ use crate::{
     encode_path::{self, EncodePath},
     encoders::{
         deepseek_v32, deepseek_v4, deepseek_v41, ends_with_generation_header, glm53, inkling2,
-        marks, PromptSegment, RendererProfile, TemplateAnswers,
+        marks, tool_results_in_call_order, PromptSegment, RendererProfile, TemplateAnswers,
     },
     eos::{load_eos_token_ids, with_tokenizer_eos},
     factory::{discover_chat_template_in_dir, processor_chat_template},
     native::{Added, AddedTokens, NativeEncoder},
     python_chat::PythonChatRenderer,
-    token_text::TokenTextTable,
+    token_text::{TokenTextStream, TokenTextTable},
     traits::{
         append_step_text, AppendedStep, ChatTemplateOutput, DecodeStep, Decoder, EncodeJob,
         Encoder, Encoding, IncrementalDecoder, MediaHandling, PromptEncoding, RendererCapabilities,
-        SpecialTokens, TokenIdType, Tokenizer as TokenizerTrait,
+        SpecialTokens, TokenIdType, Tokenizer as TokenizerTrait, ToolTurn,
     },
-    unigram::UnigramEncoder,
-    word_cache::{LateBoundModel, Listing, LoadingTokenizer, ModelView, TokenizerOf},
+    unigram::{UnigramEncoder, UnigramLoadError},
+    word_cache::{LateBoundModel, Listing, LoadingTokenizer, ModelView, ReadBpe, TokenizerOf},
     wordpiece::WordPieceEncoder,
 };
 
@@ -134,6 +134,10 @@ pub struct HuggingFaceTokenizer {
     /// read it instead of running the `tokenizers` decode. `None` for
     /// another decoder.
     token_texts: Option<Arc<TokenTextTable>>,
+    /// Constructor for [`Decoder::sequence_decoder`], chosen once at load time
+    /// so every family dispatches in one indirect tail call without branching
+    /// on unrelated tables.
+    sequence_stream: SequenceStreamFn,
     /// The opt-in v1 pipeline, when the choice took it (then the core's
     /// `native` is `None`).
     #[cfg(feature = "tokenizers-v1")]
@@ -142,6 +146,10 @@ pub struct HuggingFaceTokenizer {
     /// The byte each `<0xHH>` token stands for, indexed by id (see
     /// [`byte_fallback_values`]); empty unless the decoder has ByteFallback.
     byte_fallback_values: Vec<Option<u8>>,
+    /// Whether an unseeded stream's end reads its trailing byte run through
+    /// the decoder's stages ahead of ByteFallback (see
+    /// [`end_reads_through_stages`]).
+    end_reads_through_stages: bool,
     /// Whether the file marks a byte token special (see
     /// [`marks_byte_token_special`]): only then can a stream skip a byte
     /// token.
@@ -167,6 +175,45 @@ pub struct HuggingFaceTokenizer {
     /// the prompt: a renderer with an encoder of its own writes controls
     /// no template holds.
     kept: Option<Box<[u32]>>,
+}
+
+/// Load-time constructor for [`Decoder::sequence_decoder`].
+type SequenceStreamFn = fn(&HuggingFaceTokenizer, bool) -> Option<Box<dyn IncrementalDecoder>>;
+
+fn no_sequence_stream(_: &HuggingFaceTokenizer, _: bool) -> Option<Box<dyn IncrementalDecoder>> {
+    None
+}
+
+fn byte_level_sequence_stream(
+    tokenizer: &HuggingFaceTokenizer,
+    skip_special_tokens: bool,
+) -> Option<Box<dyn IncrementalDecoder>> {
+    tokenizer.incremental_decoder(skip_special_tokens)
+}
+
+#[cold]
+fn token_text_sequence_stream(
+    tokenizer: &HuggingFaceTokenizer,
+    skip_special_tokens: bool,
+) -> Option<Box<dyn IncrementalDecoder>> {
+    let table = tokenizer.token_texts.as_ref()?;
+    Some(Box::new(TokenTextStream::new(
+        Arc::clone(table),
+        skip_special_tokens,
+    )))
+}
+
+fn sequence_stream_for(
+    byte_level: Option<&Arc<ByteLevelTable>>,
+    token_texts: Option<&Arc<TokenTextTable>>,
+) -> SequenceStreamFn {
+    if byte_level.is_some() {
+        byte_level_sequence_stream
+    } else if token_texts.is_some() {
+        token_text_sequence_stream
+    } else {
+        no_sequence_stream
+    }
 }
 
 /// Logs, once per load, which path a tokenizer's full decode takes: the
@@ -248,10 +295,21 @@ const LOST_RUN_BYTES: usize = 4;
 /// decoder reads (`<0x`, two characters it parses as a byte, `>`) rather
 /// than by walking the vocabulary: the loader keeps no copy of it, and the
 /// table reaches the last byte token's id wherever the file put it (past a
-/// gap in the ids, or among the added tokens past the model's size).
+/// gap in the ids, or among the added tokens past the model's size). Where
+/// every token reaches `ByteFallback` as its decode spelling
+/// ([`spelling_reaches_byte_fallback`]), every added token's entry is then
+/// set from that spelling (`simple_id_to_token`), which is what the decode
+/// reads: the probe asks by content, and the spelling can differ from the
+/// content (a normalized token's normalized text, kept too for a token the
+/// load re-adds as not normalized). An added token whose spelling is a byte
+/// on an id past the probe's table and at or past [`id_table_limit`] of the
+/// vocabulary's `tokens` gets no entry, as the probe gave it none: the
+/// spelling never sizes the table by an id the file names. On any other
+/// chain the table is the probe by content alone.
 fn byte_fallback_values<M: Model>(
     tokenizer: &TokenizerOf<M>,
     has_byte_fallback: bool,
+    tokens: usize,
 ) -> Vec<Option<u8>> {
     if !has_byte_fallback {
         return Vec::new();
@@ -278,23 +336,118 @@ fn byte_fallback_values<M: Model>(
             values[index] = Some(byte);
         }
     }
+    if !tokenizer
+        .get_decoder()
+        .is_some_and(spelling_reaches_byte_fallback)
+    {
+        return values;
+    }
+    let added = tokenizer.get_added_vocabulary();
+    for &id in added.get_added_tokens_decoder().keys() {
+        let Ok(index) = usize::try_from(id) else {
+            continue;
+        };
+        let byte = added
+            .simple_id_to_token(id)
+            .and_then(|spelling| byte_token(&spelling));
+        if values.len() <= index {
+            if byte.is_none() {
+                continue;
+            }
+            if index >= id_table_limit(tokens) {
+                continue;
+            }
+            values.resize(index + 1, None);
+        }
+        values[index] = byte;
+    }
     values
 }
 
+/// The most ids the byte table may hold for an entry an added token's
+/// spelling adds past the probe's: four per token the vocabulary holds (the
+/// model's and the added ones), and 65,536 more: at 2 bytes an entry, some
+/// 8 bytes a token and 128 KiB.
+fn id_table_limit(tokens: usize) -> usize {
+    tokens.saturating_mul(4).saturating_add(1 << 16)
+}
+
+/// Whether every token reaches the decoder's `ByteFallback` as its decode
+/// spelling: the decoder is `ByteFallback`, or a sequence whose first
+/// `ByteFallback` stands at its top level behind nothing but the marker
+/// `Replace` (U+2581 to a space), the one stage the piece table also takes
+/// ahead of it. That `Replace` leaves a byte spelling as it is and makes
+/// none: a `<0xHH>` spelling holds neither U+2581 nor a space, and a
+/// spelling it changes holds a space after it. Any other stage ahead of
+/// `ByteFallback` can make or unmake a byte spelling.
+fn spelling_reaches_byte_fallback(decoder: &DecoderWrapper) -> bool {
+    let DecoderWrapper::Sequence(sequence) = decoder else {
+        return matches!(decoder, DecoderWrapper::ByteFallback(_));
+    };
+    let marker = serde_json::json!(
+        {"type": "Replace", "pattern": {"String": "\u{2581}"}, "content": " "}
+    );
+    for decoder in sequence.get_decoders() {
+        match decoder {
+            DecoderWrapper::ByteFallback(_) => return true,
+            DecoderWrapper::Replace(_)
+                if serde_json::to_value(decoder).is_ok_and(|value| value == marker) => {}
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Whether a stream's end reads its trailing byte run through the decoder's
+/// own stages ahead of `ByteFallback` (see
+/// [`HuggingFaceTokenizer::cut_tail_through_stages`]): the decoder is a
+/// sequence whose first top-level `ByteFallback` stands behind `Replace` and
+/// `Strip` stages only, not the marker alone (there the table already reads
+/// each id's spelling, see [`spelling_reaches_byte_fallback`]), and behind
+/// it are none, `Fuse`, or `Fuse` then `Strip(" ", 1, 0)`, which keep the
+/// text `ByteFallback` makes of a run.
+fn end_reads_through_stages(decoder: &DecoderWrapper) -> bool {
+    let DecoderWrapper::Sequence(sequence) = decoder else {
+        return false;
+    };
+    let decoders = sequence.get_decoders();
+    let Some(at) = decoders
+        .iter()
+        .position(|decoder| matches!(decoder, DecoderWrapper::ByteFallback(_)))
+    else {
+        return false;
+    };
+    let ahead_kept = decoders[..at]
+        .iter()
+        .all(|stage| matches!(stage, DecoderWrapper::Replace(_) | DecoderWrapper::Strip(_)));
+    let behind_kept = match &decoders[at + 1..] {
+        [] | [DecoderWrapper::Fuse(_)] => true,
+        [DecoderWrapper::Fuse(_), last] => is_leading_space_strip(last),
+        _ => false,
+    };
+    ahead_kept && behind_kept && !spelling_reaches_byte_fallback(decoder)
+}
+
+/// Whether `decoder` is `Strip(" ", 1, 0)`: one leading space of each token
+/// it reads goes.
+fn is_leading_space_strip(decoder: &DecoderWrapper) -> bool {
+    let strip = serde_json::json!({"type": "Strip", "content": " ", "start": 1, "stop": 0});
+    serde_json::to_value(decoder).is_ok_and(|value| value == strip)
+}
+
 /// Whether the file marks a byte token special: an id of `values` (see
-/// [`byte_fallback_values`]) that the added vocabulary holds as a special
-/// token. Only in such a file can a stream that skips special tokens skip a
+/// [`byte_fallback_values`]) whose decode spelling the added vocabulary
+/// calls special. Only in such a file can a stream that skips special tokens skip a
 /// byte token, so the streaming step asks its skip test of a byte only
 /// there. Read once at load: every byte behind a lost run would pay it.
 fn marks_byte_token_special<M: Model>(tokenizer: &TokenizerOf<M>, values: &[Option<u8>]) -> bool {
-    tokenizer
-        .get_added_vocabulary()
-        .get_added_tokens_decoder()
-        .iter()
-        .any(|(&id, token)| {
-            token.special
-                && usize::try_from(id).is_ok_and(|index| matches!(values.get(index), Some(Some(_))))
-        })
+    let added = tokenizer.get_added_vocabulary();
+    added.get_added_tokens_decoder().keys().any(|&id| {
+        usize::try_from(id).is_ok_and(|index| matches!(values.get(index), Some(Some(_))))
+            && added
+                .simple_id_to_token(id)
+                .is_some_and(|spelling| added.is_special_token(&spelling))
+    })
 }
 
 pub(crate) const QWEN2_PRETOKENIZE_REGEX: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
@@ -359,7 +512,7 @@ struct DirectEncoders {
     #[cfg(feature = "tokenizers-v1")]
     v1: Option<V1Encoder>,
     native: Option<NativeEncoder>,
-    wordpiece: Option<WordPieceEncoder>,
+    wordpiece: Option<Box<WordPieceEncoder>>,
     unigram: Option<UnigramEncoder>,
 }
 
@@ -367,10 +520,14 @@ impl DirectEncoders {
     /// The first path, in order of preference, that takes `tokenizer`: the
     /// opt-in v1 pipeline (behind its feature), the direct byte-level
     /// encoder, the direct WordPiece encoder, the direct Unigram encoder,
-    /// else none and `tokenizers` encodes. The choice is logged once, with
-    /// the reasons the paths before it declined, and counted per path
-    /// ([`encode_path::encode_path_loads`]).
-    fn choose<M: Model + ModelView + Serialize>(tokenizer: &TokenizerOf<M>) -> Self {
+    /// else none and `tokenizers` encodes. Returns an error when a Unigram
+    /// tokenizer's precompiled character map is corrupt on its header or on
+    /// an ASCII lookup ([`UnigramLoadError::CorruptCharsmap`]) rather than
+    /// falling back to `tokenizers`; a map corrupt only on a non-ASCII
+    /// candidate declines like an unsupported configuration. The choice is
+    /// logged once, with the reasons the paths before it declined, and
+    /// counted per path ([`encode_path::encode_path_loads`]).
+    fn choose<M: Model + ModelView + Serialize>(tokenizer: &TokenizerOf<M>) -> Result<Self> {
         #[cfg(feature = "tokenizers-v1")]
         let v1_declined = match V1Encoder::from_tokenizer(
             tokenizer,
@@ -379,12 +536,12 @@ impl DirectEncoders {
             Ok(v1) => {
                 encode_path::note_load(EncodePath::V1);
                 tracing::info!(path = %EncodePath::V1, "tokenizer encode path");
-                return Self {
+                return Ok(Self {
                     v1: Some(v1),
                     native: None,
                     wordpiece: None,
                     unigram: None,
-                };
+                });
             }
             Err(declined) => declined,
         };
@@ -395,10 +552,21 @@ impl DirectEncoders {
             match NativeEncoder::from_tokenizer(tokenizer) {
                 Ok(native) => (Some(native), None, None, EncodePath::Native, None),
                 Err(byte_level) => match WordPieceEncoder::from_tokenizer(tokenizer) {
-                    Ok(wordpiece) => (None, Some(wordpiece), None, EncodePath::Native, None),
+                    Ok(wordpiece) => (
+                        None,
+                        Some(Box::new(wordpiece)),
+                        None,
+                        EncodePath::Native,
+                        None,
+                    ),
                     Err(wordpiece) => match UnigramEncoder::from_tokenizer(tokenizer) {
                         Ok(unigram) => (None, None, Some(unigram), EncodePath::Native, None),
-                        Err(unigram) => {
+                        Err(UnigramLoadError::CorruptCharsmap(reason)) => {
+                            return Err(Error::msg(format!(
+                                "Failed to load tokenizer: invalid precompiled character map: {reason}"
+                            )));
+                        }
+                        Err(UnigramLoadError::Declined(unigram)) => {
                             let declined = match tokenizer.get_model().wrapper() {
                                 ModelWrapper::WordPiece(_) => wordpiece.to_string(),
                                 ModelWrapper::Unigram(_) => unigram.to_string(),
@@ -435,13 +603,13 @@ impl DirectEncoders {
             native_declined = native_declined.as_deref(),
             "tokenizer encode path"
         );
-        Self {
+        Ok(Self {
             #[cfg(feature = "tokenizers-v1")]
             v1: None,
             native,
             wordpiece,
             unigram,
-        }
+        })
     }
 
     /// Words the `tokenizers` model may cache per thread: none behind the
@@ -468,10 +636,23 @@ impl DirectEncoders {
     /// Reads the vocabulary into the direct encoder's seed: an entry's ids
     /// from the path's own tables, the model asked only where the path has
     /// none (see `NativeEncoder::seed_vocabulary`).
-    fn seed_native(&mut self, model: &ModelWrapper, listing: Option<&Listing>) {
+    fn seed_native(
+        &mut self,
+        model: &ModelWrapper,
+        listing: Option<&Listing>,
+        walk: Option<Box<[[u32; 3]]>>,
+    ) {
         if let Some(native) = &mut self.native {
-            native.seed_vocabulary(model, listing);
+            native.seed_vocabulary(model, listing, walk);
         }
+    }
+
+    /// Whether the direct encoder's seed walks the file's merges (see
+    /// `NativeEncoder::walks_merges`), asked while the read is at hand.
+    fn walks_merges(&self, read: Option<&ReadBpe>) -> bool {
+        self.native
+            .as_ref()
+            .is_some_and(|native| native.walks_merges(read))
     }
 }
 
@@ -487,7 +668,7 @@ struct EncoderCore {
     /// The crate's direct WordPiece encoder (see `wordpiece`), when
     /// [`DirectEncoders::choose`] took it for a tokenizer `native` does
     /// not serve.
-    wordpiece: Option<WordPieceEncoder>,
+    wordpiece: Option<Box<WordPieceEncoder>>,
     /// The crate's direct Unigram encoder (see `unigram`), when
     /// [`DirectEncoders::choose`] took it for a tokenizer neither encoder
     /// above serves.
@@ -553,7 +734,7 @@ impl EncoderCore {
     fn new(
         tokenizer: HfTokenizer,
         native: Option<NativeEncoder>,
-        wordpiece: Option<WordPieceEncoder>,
+        wordpiece: Option<Box<WordPieceEncoder>>,
         unigram: Option<UnigramEncoder>,
         vocabulary: Option<Vocabulary>,
         model_max_id: Option<TokenIdType>,
@@ -854,6 +1035,12 @@ enum MisplacedToken {
 }
 
 impl HuggingFaceTokenizer {
+    /// The direct encoder, for the crate's tests of what a load built.
+    #[cfg(all(test, not(feature = "tokenizers-v1")))]
+    pub(crate) fn native_encoder(&self) -> Option<&NativeEncoder> {
+        self.core.native.as_ref()
+    }
+
     /// The path this tokenizer's encodes take, chosen at load (see
     /// [`EncodePath`]).
     pub fn encode_path(&self) -> EncodePath {
@@ -1488,12 +1675,15 @@ impl HuggingFaceTokenizer {
             }
         }
 
-        let mut encoders = DirectEncoders::choose(&tokenizer);
+        let mut encoders = DirectEncoders::choose(&tokenizer)?;
         let model_max_id = tokenizer.get_model().read().and_then(|read| read.max_id);
         let listing = tokenizer
             .get_model()
             .read()
             .and_then(|read| read.tokens.clone());
+        // Asked while the read's merges are at hand: the read goes with the
+        // file's model.
+        let walk = encoders.walks_merges(tokenizer.get_model().read());
         // The ids by their text where the section read listed the vocabulary
         // and built no model (`word_cache`). A path other than the
         // sentencepiece one runs the model: it is built here, of the listing
@@ -1502,6 +1692,7 @@ impl HuggingFaceTokenizer {
             .get_model()
             .read()
             .and_then(|read| read.index.clone());
+        let mut walked = None;
         let sentencepiece = encoders
             .native
             .as_ref()
@@ -1511,7 +1702,11 @@ impl HuggingFaceTokenizer {
             let built = match (
                 model.wrapper(),
                 listing.as_deref(),
-                model.read().and_then(|read| read.pairs.as_deref()),
+                model
+                    .read()
+                    .map(|read| read.pairs.get())
+                    .as_deref()
+                    .and_then(Option::as_deref),
             ) {
                 (ModelWrapper::BPE(settings), Some(listing), Some(pairs)) => bpe_of(
                     settings,
@@ -1522,17 +1717,39 @@ impl HuggingFaceTokenizer {
                 _ => None,
             };
             let built = built.ok_or_else(|| anyhow::anyhow!("the model does not build"))?;
+            // The seed's walk reads the merges after the read is gone.
+            walked = walk
+                .then(|| model.read().and_then(|read| read.pairs.take()))
+                .flatten();
             tokenizer.with_model(LateBoundModel::from(ModelWrapper::BPE(built)));
             unbuilt = None;
         }
         let has_byte_fallback = tokenizer.get_decoder().is_some_and(has_byte_fallback);
-        let byte_fallback_values = byte_fallback_values(&tokenizer, has_byte_fallback);
+        let model_tokens = listing.as_deref().map_or_else(
+            || tokenizer.get_model().get_vocab_size(),
+            |listing| listing.len() as usize,
+        );
+        let byte_fallback_values = byte_fallback_values(
+            &tokenizer,
+            has_byte_fallback,
+            model_tokens + tokenizer.get_added_vocabulary().len(),
+        );
         let byte_token_marked_special = marks_byte_token_special(&tokenizer, &byte_fallback_values);
+        let end_reads_through_stages = has_byte_fallback
+            && tokenizer
+                .get_decoder()
+                .is_some_and(end_reads_through_stages);
         // The bound rides on the file's model into the built tokenizer: no
         // copy of the model (see `word_cache`).
         tokenizer.get_model().bound(encoders.bpe_words_cached());
+        if walk && walked.is_none() {
+            walked = tokenizer
+                .get_model()
+                .read()
+                .and_then(|read| read.pairs.take());
+        }
         let tokenizer = HfTokenizer::from(tokenizer);
-        encoders.seed_native(tokenizer.get_model(), listing.as_deref());
+        encoders.seed_native(tokenizer.get_model(), listing.as_deref(), walked);
         let glm = tokenizer_path.parent().and_then(glm::Checkpoint::load);
         let renderer = glm
             .as_ref()
@@ -1547,7 +1764,7 @@ impl HuggingFaceTokenizer {
             processor_template,
         )?;
         let media_handling = glm.as_ref().map_or_else(Default::default, |checkpoint| {
-            checkpoint.media_handling(&chat_template)
+            checkpoint.media_handling(&chat_template, &special_tokens)
         });
         let deepseek_v31 = tokenizer_path
             .parent()
@@ -1634,10 +1851,12 @@ impl HuggingFaceTokenizer {
         if let Some(native) = &core.native {
             native.rehearse(Some(core.tokenizer.get_model()));
         }
+        let sequence_stream = sequence_stream_for(byte_level.as_ref(), token_texts.as_ref());
         Ok(HuggingFaceTokenizer {
             byte_level,
             pieces,
             token_texts,
+            sequence_stream,
             #[cfg(feature = "tokenizers-v1")]
             v1: encoders.v1,
             core,
@@ -1653,6 +1872,7 @@ impl HuggingFaceTokenizer {
             renderer,
             has_byte_fallback,
             byte_fallback_values,
+            end_reads_through_stages,
             byte_token_marked_special,
             structural_controls,
             special_tokens_marked,
@@ -1722,9 +1942,9 @@ impl HuggingFaceTokenizer {
     }
 
     /// [`Self::skipped_in_window`] of a vocabulary no table reads. One read
-    /// of the added vocabulary answers for an id it holds (skipped where it
-    /// is special and the stream skips special tokens); only an id it does
-    /// not hold asks whether the model has a token for it.
+    /// of the added vocabulary answers for an id it holds (skipped where the
+    /// stream skips special tokens and its decode spelling is special); only
+    /// an id it does not hold asks whether the model has a token for it.
     #[cold]
     #[inline(never)]
     fn skipped_without_table(&self, id: TokenIdType, skip_special_tokens: bool) -> bool {
@@ -1733,7 +1953,7 @@ impl HuggingFaceTokenizer {
         }
         let added = self.core.tokenizer.get_added_vocabulary();
         match added.get_added_tokens_decoder().get(&id) {
-            Some(token) => skip_special_tokens && token.special,
+            Some(_) => skip_special_tokens && self.added_spelling_is_special(id),
             None => self.model_has_no_token(id),
         }
     }
@@ -1787,6 +2007,12 @@ impl HuggingFaceTokenizer {
         self.token_texts.as_ref()
     }
 
+    /// The byte table (see [`byte_fallback_values`]), for tests.
+    #[cfg(test)]
+    pub(crate) fn byte_table(&self) -> &[Option<u8>] {
+        &self.byte_fallback_values
+    }
+
     /// The byte a ByteFallback byte token (`<0xHH>`) stands for.
     fn byte_fallback_value(&self, token_id: TokenIdType) -> Option<u8> {
         usize::try_from(token_id)
@@ -1794,11 +2020,161 @@ impl HuggingFaceTokenizer {
             .and_then(|index| self.byte_fallback_values.get(index).copied().flatten())
     }
 
+    /// The end of a stream (`Decoder::finish_decode`); `unseeded` for one
+    /// whose window has held every id since it began (see
+    /// `Decoder::finish_unseeded_decode`), where a trailing run may be read
+    /// through the decoder's stages ahead of ByteFallback
+    /// ([`Self::cut_tail_through_stages`]).
+    fn finish_stream(
+        &self,
+        ids: &mut Vec<TokenIdType>,
+        prefix: &mut String,
+        prefix_index: &mut usize,
+        unseeded: bool,
+        skip_special_tokens: bool,
+    ) -> Result<DecodeStep> {
+        if !self.has_byte_fallback && ids.len() <= *prefix_index {
+            // Nothing held past the emitted text: a window without byte runs
+            // holds only while its decode ends in an incomplete character.
+            ids.clear();
+            prefix.clear();
+            *prefix_index = 0;
+            return Ok(DecodeStep::default());
+        }
+        if prefix.is_empty() && ids.len() == *prefix_index {
+            // A seeded sequence that generated nothing: the seed is prompt text.
+            ids.clear();
+            *prefix_index = 0;
+            return Ok(DecodeStep::default());
+        }
+        if self.has_byte_fallback {
+            // The byte tokens of a character the end cut short come off the
+            // window: the end releases the text before them and nothing for
+            // the character, as every stream end drops an incomplete
+            // trailing character (see `IncrementalDecoder::finish_into`);
+            // the window's decode would render the whole byte run around
+            // them as replacement characters, rewriting text already sent.
+            let held = (*prefix_index).min(ids.len());
+            let through_stages = (unseeded && self.end_reads_through_stages)
+                .then(|| {
+                    self.cut_tail_through_stages(&ids[held..], &ids[..held], skip_special_tokens)
+                })
+                .flatten();
+            let cut =
+                through_stages.unwrap_or_else(|| self.cut_tail(&ids[held..], skip_special_tokens));
+            ids.truncate(ids.len() - cut);
+        }
+        let decoded = self.finish_window_decode(ids, skip_special_tokens)?;
+        let (pending, prefix_mismatch) = match decoded.strip_prefix(prefix.as_str()) {
+            Some(pending) => (pending.to_string(), false),
+            None => {
+                let run_start =
+                    self.streamed_run_start(ids, *prefix_index, skip_special_tokens, prefix)?;
+                let (pending, byte_run) = remainder_after_rewrite(&decoded, prefix, run_start);
+                debug!(
+                    emitted = prefix.len(),
+                    decoded = decoded.len(),
+                    byte_run,
+                    "end-of-input decode no longer starts with the emitted text; streaming the remainder"
+                );
+                note_prefix_mismatch(byte_run);
+                (pending, true)
+            }
+        };
+        ids.clear();
+        prefix.clear();
+        *prefix_index = 0;
+        Ok(DecodeStep {
+            text: (!pending.is_empty()).then_some(pending),
+            prefix_mismatch,
+        })
+    }
+
+    /// The byte `ByteFallback` reads in each of `ids`, through the decoder's
+    /// own stages ahead of it (on a chain where
+    /// [`end_reads_through_stages`] holds: `Replace` and `Strip` stages, which
+    /// map each token to one): `None` for a special token the decode skips,
+    /// else the byte of what those stages make of the id's decode spelling,
+    /// if any. `None` in all where an id has no token or a stage fails.
+    #[cold]
+    #[inline(never)]
+    fn bytes_through_stages(
+        &self,
+        ids: &[TokenIdType],
+        skip_special_tokens: bool,
+    ) -> Option<Vec<Option<Option<u8>>>> {
+        let Some(DecoderWrapper::Sequence(sequence)) = self.core.tokenizer.get_decoder() else {
+            return None;
+        };
+        let decoders = sequence.get_decoders();
+        let at = decoders
+            .iter()
+            .position(|decoder| matches!(decoder, DecoderWrapper::ByteFallback(_)))?;
+        let mut kept = Vec::new();
+        let mut spellings = Vec::new();
+        for (index, &id) in ids.iter().enumerate() {
+            if skip_special_tokens && self.spelled_special(id) {
+                continue;
+            }
+            kept.push(index);
+            spellings.push(self.core.pipeline().id_to_token(id)?);
+        }
+        for stage in &decoders[..at] {
+            spellings = stage.decode_chain(spellings).ok()?;
+        }
+        let mut bytes = vec![None; ids.len()];
+        for (index, spelling) in kept.into_iter().zip(&spellings) {
+            bytes[index] = Some(byte_token(spelling));
+        }
+        Some(bytes)
+    }
+
+    /// How many ids at the end of `held` (the window's ids past the emitted
+    /// text, `emitted` the ids before them) are a character the end cut
+    /// short, by the bytes `ByteFallback` reads through the stages ahead of
+    /// it ([`Self::bytes_through_stages`]) rather than by the table, which
+    /// reads each id's content. `None`, and the table reads, where an id in
+    /// `held` has no token (the decode joins bytes across it), or where the
+    /// trailing run reaches the start of `held` and may go on before it (the
+    /// last emitted id is a byte, a skipped special token or an id with no
+    /// token, or nothing was emitted).
+    fn cut_tail_through_stages(
+        &self,
+        held: &[TokenIdType],
+        emitted: &[TokenIdType],
+        skip_special_tokens: bool,
+    ) -> Option<usize> {
+        let view = self.bytes_through_stages(held, skip_special_tokens)?;
+        let start = view
+            .iter()
+            .rposition(|entry| matches!(entry, Some(None)))
+            .map_or(0, |index| index + 1);
+        if start == 0 {
+            let &before = emitted.last()?;
+            let before_is_text = self
+                .bytes_through_stages(&[before], skip_special_tokens)
+                .is_some_and(|view| matches!(view[0], Some(None)));
+            if !before_is_text {
+                return None;
+            }
+        }
+        let run: Vec<(usize, u8)> = (start..view.len())
+            .filter_map(|index| Some((index, view[index]??)))
+            .collect();
+        let bytes: Vec<u8> = run.iter().map(|&(_, byte)| byte).collect();
+        let cut_bytes = bytes.len() - cut_start(&bytes);
+        if cut_bytes == 0 {
+            return Some(0);
+        }
+        Some(held.len() - run[run.len() - cut_bytes].0)
+    }
+
     /// How many ids at the end of `held` (the window's ids past the emitted
     /// text) are a character the stream's end cut short: the byte tokens of
     /// a trailing sequence that is the valid start of a character and nothing
     /// more (`cut_start`), with a skipped special token among or after them,
-    /// which renders nothing. Zero when the held run ends on a complete
+    /// which renders nothing (a skipped special byte token is no byte of the
+    /// sequence). Zero when the held run ends on a complete
     /// character or on an invalid sequence, which the full decode's
     /// replacement characters stand for.
     fn cut_tail(&self, held: &[TokenIdType], skip_special_tokens: bool) -> usize {
@@ -1807,17 +2183,25 @@ impl HuggingFaceTokenizer {
             .rposition(|&id| !self.byte_fallback_piece(id, skip_special_tokens))
             .map_or(0, |index| index + 1);
         let run = &held[run_start..];
-        let bytes: Vec<u8> = run
-            .iter()
-            .filter_map(|&id| self.byte_fallback_value(id))
-            .collect();
+        // The bytes the decode reads: a skipped special token is none, a
+        // special byte token among them too. Special as the render calls it,
+        // by the token's decode spelling: a normalized special `<0xBD>` that
+        // decodes as `<0xbd>` is a byte the render reads.
+        let byte = |id| {
+            if skip_special_tokens && self.spelled_special(id) {
+                None
+            } else {
+                self.byte_fallback_value(id)
+            }
+        };
+        let bytes: Vec<u8> = run.iter().filter_map(|&id| byte(id)).collect();
         let mut cut_bytes = bytes.len() - cut_start(&bytes);
         let mut cut = 0;
         for &id in run.iter().rev() {
             if cut_bytes == 0 {
                 break;
             }
-            if self.byte_fallback_value(id).is_some() {
+            if byte(id).is_some() {
                 cut_bytes -= 1;
             }
             cut += 1;
@@ -1844,21 +2228,41 @@ impl HuggingFaceTokenizer {
     }
 
     /// Whether an id is a byte token (`<0xHH>`, read from the id-indexed
-    /// table) or, when special tokens are skipped, an added token the file
-    /// marks special: the ids a byte run's window holds besides its text.
+    /// table) or, when special tokens are skipped, a special token: the ids a
+    /// byte run's window holds besides its text.
     fn byte_fallback_piece(&self, token_id: TokenIdType, skip_special_tokens: bool) -> bool {
         self.byte_fallback_value(token_id).is_some()
-            || (skip_special_tokens && self.special_added_token(token_id))
+            || (skip_special_tokens && self.spelled_special(token_id))
     }
 
-    /// Whether `id` is an added token the file marks special.
-    fn special_added_token(&self, id: TokenIdType) -> bool {
+    /// Whether `id` is a special token as every decode calls one, by its
+    /// decode spelling: the piece table's kind where it reads the
+    /// vocabulary, else the added vocabulary's special set asked of the
+    /// spelling. Never the file's raw flag: a normalized special token whose
+    /// normalized spelling is ordinary text, or an ordinary byte token, is
+    /// kept by the decode.
+    /// On every chain, one with a stage ahead of `ByteFallback` too: a
+    /// special token is dropped before the decoder chain runs.
+    fn spelled_special(&self, id: TokenIdType) -> bool {
+        if let Some(table) = &self.pieces {
+            return table.is_special(id);
+        }
         self.core
             .tokenizer
             .get_added_vocabulary()
             .get_added_tokens_decoder()
-            .get(&id)
-            .is_some_and(|token| token.special)
+            .contains_key(&id)
+            && self.added_spelling_is_special(id)
+    }
+
+    /// Whether the decode spelling of `id`, an added token, is special.
+    #[cold]
+    #[inline(never)]
+    fn added_spelling_is_special(&self, id: TokenIdType) -> bool {
+        let added = self.core.tokenizer.get_added_vocabulary();
+        added
+            .simple_id_to_token(id)
+            .is_some_and(|spelling| added.is_special_token(&spelling))
     }
 
     /// Whether the model has no token for `id`, an id the added vocabulary
@@ -2132,15 +2536,36 @@ impl HuggingFaceTokenizer {
         }
     }
 
-    /// Create from an existing HuggingFace tokenizer
+    /// Create from an existing HuggingFace tokenizer.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the tokenizer's precompiled character map cannot be read or
+    /// holds a corrupt entry on a single-byte ASCII (including `\r`) or
+    /// `"\r\n"` lookup (one `tokenizers` itself would panic on at the first
+    /// text holding it). Use a fallible loader such as [`Self::from_file`] or
+    /// [`crate::create_tokenizer_from_file`] to receive this as an error
+    /// instead.
     pub fn from_tokenizer(mut tokenizer: HfTokenizer) -> Self {
-        let mut encoders = DirectEncoders::choose(&tokenizer);
+        #[expect(
+            clippy::panic,
+            reason = "infallible constructor matches the library's load-time panic on a corrupt precompiled character map"
+        )]
+        let mut encoders = DirectEncoders::choose(&tokenizer).unwrap_or_else(|err| panic!("{err}"));
         Self::bound_bpe_cache(&mut tokenizer, encoders.bpe_words_cached());
-        encoders.seed_native(tokenizer.get_model(), None);
+        encoders.seed_native(tokenizer.get_model(), None, None);
         let special_tokens = Self::extract_special_tokens(&tokenizer, &ConfigTokens::default());
         let has_byte_fallback = tokenizer.get_decoder().is_some_and(has_byte_fallback);
-        let byte_fallback_values = byte_fallback_values(&tokenizer, has_byte_fallback);
+        let byte_fallback_values = byte_fallback_values(
+            &tokenizer,
+            has_byte_fallback,
+            tokenizer.get_vocab_size(false) + tokenizer.get_added_vocabulary().len(),
+        );
         let byte_token_marked_special = marks_byte_token_special(&tokenizer, &byte_fallback_values);
+        let end_reads_through_stages = has_byte_fallback
+            && tokenizer
+                .get_decoder()
+                .is_some_and(end_reads_through_stages);
         let byte_level = ByteLevelTable::build(&tokenizer);
         let pieces = PieceTable::build(&tokenizer);
         let token_texts = TokenTextTable::build(&tokenizer);
@@ -2161,10 +2586,12 @@ impl HuggingFaceTokenizer {
         if let Some(native) = &core.native {
             native.rehearse(Some(core.tokenizer.get_model()));
         }
+        let sequence_stream = sequence_stream_for(byte_level.as_ref(), token_texts.as_ref());
         HuggingFaceTokenizer {
             byte_level,
             pieces,
             token_texts,
+            sequence_stream,
             #[cfg(feature = "tokenizers-v1")]
             v1: encoders.v1,
             core: Arc::new(core),
@@ -2180,6 +2607,7 @@ impl HuggingFaceTokenizer {
             profile: None,
             has_byte_fallback,
             byte_fallback_values,
+            end_reads_through_stages,
             byte_token_marked_special,
             structural_controls: false,
             special_tokens_marked: None,
@@ -3591,6 +4019,10 @@ impl Decoder for HuggingFaceTokenizer {
         )))
     }
 
+    fn sequence_decoder(&self, skip_special_tokens: bool) -> Option<Box<dyn IncrementalDecoder>> {
+        (self.sequence_stream)(self, skip_special_tokens)
+    }
+
     fn finish_decode(
         &self,
         ids: &mut Vec<TokenIdType>,
@@ -3598,55 +4030,17 @@ impl Decoder for HuggingFaceTokenizer {
         prefix_index: &mut usize,
         skip_special_tokens: bool,
     ) -> Result<DecodeStep> {
-        if !self.has_byte_fallback && ids.len() <= *prefix_index {
-            // Nothing held past the emitted text: a window without byte runs
-            // holds only while its decode ends in an incomplete character.
-            ids.clear();
-            prefix.clear();
-            *prefix_index = 0;
-            return Ok(DecodeStep::default());
-        }
-        if prefix.is_empty() && ids.len() == *prefix_index {
-            // A seeded sequence that generated nothing: the seed is prompt text.
-            ids.clear();
-            *prefix_index = 0;
-            return Ok(DecodeStep::default());
-        }
-        if self.has_byte_fallback {
-            // The byte tokens of a character the end cut short come off the
-            // window: the end releases the text before them and nothing for
-            // the character, as every stream end drops an incomplete
-            // trailing character (see `IncrementalDecoder::finish_into`);
-            // the window's decode would render the whole byte run around
-            // them as replacement characters, rewriting text already sent.
-            let held = (*prefix_index).min(ids.len());
-            let cut = self.cut_tail(&ids[held..], skip_special_tokens);
-            ids.truncate(ids.len() - cut);
-        }
-        let decoded = self.finish_window_decode(ids, skip_special_tokens)?;
-        let (pending, prefix_mismatch) = match decoded.strip_prefix(prefix.as_str()) {
-            Some(pending) => (pending.to_string(), false),
-            None => {
-                let run_start =
-                    self.streamed_run_start(ids, *prefix_index, skip_special_tokens, prefix)?;
-                let (pending, byte_run) = remainder_after_rewrite(&decoded, prefix, run_start);
-                debug!(
-                    emitted = prefix.len(),
-                    decoded = decoded.len(),
-                    byte_run,
-                    "end-of-input decode no longer starts with the emitted text; streaming the remainder"
-                );
-                note_prefix_mismatch(byte_run);
-                (pending, true)
-            }
-        };
-        ids.clear();
-        prefix.clear();
-        *prefix_index = 0;
-        Ok(DecodeStep {
-            text: (!pending.is_empty()).then_some(pending),
-            prefix_mismatch,
-        })
+        self.finish_stream(ids, prefix, prefix_index, false, skip_special_tokens)
+    }
+
+    fn finish_unseeded_decode(
+        &self,
+        ids: &mut Vec<TokenIdType>,
+        prefix: &mut String,
+        prefix_index: &mut usize,
+        skip_special_tokens: bool,
+    ) -> Result<DecodeStep> {
+        self.finish_stream(ids, prefix, prefix_index, true, skip_special_tokens)
     }
 }
 
@@ -3965,6 +4359,13 @@ impl TokenizerTrait for HuggingFaceTokenizer {
         crate::chat_template::rendered_message_order(roles, rewrites, media_in_text)
     }
 
+    fn rendered_tool_result_order(&self, turns: &[ToolTurn<'_>]) -> Option<Vec<usize>> {
+        match self.renderer {
+            Renderer::DeepseekV4 | Renderer::DeepseekV41(_) => tool_results_in_call_order(turns),
+            _ => None,
+        }
+    }
+
     fn thinking_toggle(&self) -> ThinkingToggle {
         self.template_answers().thinking_toggle()
     }
@@ -3994,6 +4395,10 @@ impl TokenizerTrait for HuggingFaceTokenizer {
     fn renderer_capabilities(&self) -> RendererCapabilities {
         self.template_answers()
             .renderer_capabilities(self.media_handling)
+    }
+
+    fn messages_thinking_overrides_effort(&self) -> bool {
+        matches!(self.renderer, Renderer::DeepseekV41(_))
     }
 
     fn native_thinking_mode(
@@ -4047,7 +4452,7 @@ impl TokenizerTrait for HuggingFaceTokenizer {
             .glm
             .as_ref()
             .map_or_else(Default::default, |checkpoint| {
-                checkpoint.media_handling(&self.chat_template)
+                checkpoint.media_handling(&self.chat_template, &self.special_tokens)
             });
         self.tools_block = self.deepseek_v31.is_some()
             && deepseek_v31::Checkpoint::renders_tools_block(&self.chat_template);
@@ -4061,12 +4466,15 @@ impl TokenizerTrait for HuggingFaceTokenizer {
 /// Inspect the sibling `config.json` to decide which chat-template renderer to
 /// use. A missing or malformed file falls back to [`Renderer::Jinja`] without
 /// erroring (debug-logged), preserving backward compatibility for every model
-/// not in the architecture list. `has_chat_template` says whether the
-/// checkpoint (its configuration or a template file) or the operator gave a
-/// chat template: the DeepSeek V4 port stands in for the encoder module those
-/// checkpoints ship in place of one, so a checkpoint of that architecture
-/// with a template renders through the template, as the engine's own
-/// renderer does.
+/// not in the architecture list. The architecture alone decides, as it does
+/// in vLLM's and SGLang's servers: a checkpoint with the model's encoder
+/// renders with it whatever chat template it carries or is given. GLM-5.3
+/// is decided beside this, by its architecture and its active template.
+/// `has_chat_template` (the checkpoint's configuration, a template file
+/// beside it, or the operator's) only names the case worth a warning: the
+/// DeepSeek V4 checkpoints ship no template, so a V4-architecture checkpoint
+/// with one (`HuggingFaceTB/nanowhale-100m`, which writes DeepSeek-V3's turn
+/// format) may have been trained on it.
 fn detect_renderer_from_config(dir: &Path, has_chat_template: bool) -> Renderer {
     let path = dir.join("config.json");
     if !path.exists() {
@@ -4112,11 +4520,11 @@ fn detect_renderer_from_config(dir: &Path, has_chat_template: bool) -> Renderer 
     }
     if arch_strs.contains(&"DeepseekV4ForCausalLM") {
         if has_chat_template {
-            debug!(
+            warn!(
                 ?path,
-                "DeepseekV4 architecture with a chat template of its own; using Jinja renderer"
+                "DeepseekV4 architecture with a chat template: the V4 encoder renders its \
+                 prompts, not the template"
             );
-            return Renderer::Jinja;
         }
         debug!(?path, "selected DeepseekV4 chat-template renderer");
         return Renderer::DeepseekV4;
@@ -4240,25 +4648,29 @@ fn explicit_thinking_kwarg(params: &ChatTemplateParams) -> Option<bool> {
         })
 }
 
-/// DeepSeek V4 chat-template shim, rendering what the engine's own server
-/// renders (its `tokenizers/deepseek_v4.py`): thinking is on unless the
-/// request says otherwise, and a thinking prompt carries the `high` effort
-/// unless `reasoning_effort` names another level.
+/// DeepSeek V4 chat-template shim, rendering the prompt of the engine's own
+/// server (its `tokenizers/deepseek_v4.py`) with the effort read as DeepSeek's
+/// API reads it: thinking is on unless the request says otherwise, and a
+/// thinking prompt carries the `high` effort unless `reasoning_effort` names
+/// another level.
 ///
 /// The thinking mode mirrors the gateway's parser-arming precedence
 /// (`resolve_thinking_pref` in `model_gateway/src/routers/grpc/utils/parsers.rs`),
 /// so the rendered prompt and the arming decision agree on every request:
 /// 1. an explicit `thinking` / `enable_thinking` kwarg decides;
 /// 2. else the `reasoning_effort` kwarg: `"none"` switches thinking off (the
-///    renderer's off word), any other string keeps it on;
+///    renderer's off word), any level keeps it on (any other value is
+///    refused);
 /// 3. else `params.thinking` (the gateway's projection of the typed
 ///    `thinking.type` toggle, else `Some(false)` for a `none`/`minimal`
 ///    effective `reasoning_effort`);
 /// 4. else on ([`ThinkingToggle::DefaultOn`]).
 ///
-/// `reasoning_effort` maps as the engine maps it: `max` is the top level, `low`,
-/// `minimal` and `medium` the bottom one (which renders no prefix), every
-/// other string and an absent value `high`. Which text a level renders is
+/// `reasoning_effort` maps as DeepSeek's API maps it: `max` is the top level,
+/// `low` and its compatibility name `minimal` the bottom one (which renders
+/// no prefix), `high`, `medium`, `xhigh` and an absent value `high`, `ultra`
+/// `max`, and any other value is refused (the engine instead reads `medium`
+/// as the bottom level and any other string as `high`). Which text a level renders is
 /// the table the engine's copy of the encoder carries for every V4
 /// checkpoint, whatever the checkpoint's own `encoding/encoding_dsv4.py`
 /// says: the engine never reads it, so neither does this renderer.
@@ -4282,16 +4694,28 @@ fn apply_deepseek_v4(
     // the conversation, so the drop is the chat path's alone.)
     let owned = inject_tools_into_messages(messages, params.tools);
     let msgs: &[serde_json::Value] = owned.as_deref().unwrap_or(messages);
+    // DeepSeek's API's reading: `none` is non-thinking mode, the encoder's
+    // `low`, `high` and `max` are levels, and the names it accepts for
+    // compatibility read as `minimal` -> `low`, `medium` and `xhigh` -> `high`,
+    // `ultra` -> `max`. Any other value is refused, as the API refuses it.
     let effort_kwarg = params
         .template_kwargs
         .and_then(|k| k.get("reasoning_effort"))
-        .and_then(serde_json::Value::as_str);
-    let (effort_mode, requested_effort) = match effort_kwarg {
+        .filter(|value| !value.is_null());
+    let (effort_mode, requested_effort) = match effort_kwarg.map(|v| (v, v.as_str())) {
         None => (None, None),
-        Some("none") => (Some(false), None),
-        Some("max") => (Some(true), Some(deepseek_v4::ReasoningEffort::Max)),
-        Some("low" | "minimal" | "medium") => (Some(true), Some(deepseek_v4::ReasoningEffort::Low)),
-        Some(_) => (Some(true), Some(deepseek_v4::ReasoningEffort::High)),
+        Some((_, Some("none"))) => (Some(false), None),
+        Some((_, Some("minimal" | "low"))) => (Some(true), Some(deepseek_v4::ReasoningEffort::Low)),
+        Some((_, Some("medium" | "high" | "xhigh"))) => {
+            (Some(true), Some(deepseek_v4::ReasoningEffort::High))
+        }
+        Some((_, Some("max" | "ultra"))) => (Some(true), Some(deepseek_v4::ReasoningEffort::Max)),
+        Some((value, _)) => {
+            return Err(Error::msg(format!(
+                "DeepSeek V4 reasoning_effort invalid: {value}, should be one of none, \
+                 minimal, low, medium, high, xhigh, max or ultra"
+            )));
+        }
     };
     let thinking_on = explicit_thinking_kwarg(params)
         .or(effort_mode)
@@ -4351,21 +4775,6 @@ fn explicit_thinking_v41(params: &ChatTemplateParams) -> Result<Option<bool>> {
     }
 }
 
-/// The gateway deserialises a top-level JSON number (`"reasoning_effort": 42`)
-/// into the string `"42"` before forwarding it as a template kwarg. Restore
-/// the number so [`deepseek_v41::parse_reasoning_effort`] sees the integer
-/// budget the client sent. Only that exact form, a non-empty string of ASCII
-/// digits, is restored: a signed or padded `"+42"` / `" 42 "` passes through
-/// untouched and is rejected there as the string it is, and an out-of-range
-/// `"101"` is restored and rejected there with the message a JSON number gets.
-fn restore_integer_reasoning_effort(value: &serde_json::Value) -> Option<serde_json::Value> {
-    let digits = value.as_str()?;
-    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    digits.parse::<u64>().ok().map(serde_json::Value::from)
-}
-
 /// Whether the conversation ends on an assistant message: the one shape the
 /// native encoders write no generation header for (closed with EOS, or
 /// continued).
@@ -4414,22 +4823,24 @@ fn continues_final_assistant_message(
 /// so the rendered prompt and the arming decision agree on every request
 /// shape:
 /// 1. an explicit `template_kwargs["thinking"]` boolean decides;
-/// 2. else the `reasoning_effort` kwarg: `"none"`/`"minimal"` (the gateway's
-///    thinking switch, `thinking_from_reasoning_effort`) switch thinking off,
-///    a native effort name (`low`/`medium`/`high`/`xhigh`/`max`) switches it
-///    on, and an integer budget has no opinion;
+/// 2. else the `reasoning_effort` kwarg: `"none"` (DeepSeek's API's switch to
+///    non-thinking mode) switches thinking off, and every other value it
+///    takes switches it on: an effort name of
+///    [`deepseek_v41::NATIVE_EFFORT_VALUES`] (`minimal` included, which the
+///    API reads as `low`). An integer budget, which the checkpoint's encoder
+///    reads, is refused as the API refuses it, whichever field carries it;
 /// 3. else `params.thinking` (the gateway's projection of the typed
-///    `thinking.type` toggle, else `Some(false)` for a `none`/`minimal`
-///    effective `reasoning_effort`);
+///    `thinking.type` toggle, else the protocol's reading of the effective
+///    `reasoning_effort`);
 /// 4. else on ([`ThinkingToggle::DefaultOn`]).
 ///
 /// Deliberate divergence from the engine's Python renderer: there `reasoning_effort: "none"`
 /// forces chat mode even over an explicit `thinking: true`. Here the explicit
 /// toggle wins, because the gateway arms the reasoning parser from the
 /// explicit toggle first, and rendering chat mode for that contradictory input
-/// would have the armed parser swallow the whole answer as reasoning. Neither
-/// switch value reaches `parse_reasoning_effort` (which rejects both, as the
-/// reference does) and both leave the effort unset, so a thinking-mode prompt
+/// would have the armed parser swallow the whole answer as reasoning. The
+/// switch value never reaches `parse_reasoning_effort` (which rejects it, as
+/// the reference does) and leaves the effort unset, so a thinking-mode prompt
 /// carries the default budget.
 fn apply_deepseek_v41(
     messages: &[serde_json::Value],
@@ -4452,30 +4863,33 @@ fn apply_deepseek_v41(
         .template_kwargs
         .and_then(|k| k.get("reasoning_effort"));
     let effort_name = effort_kwarg.and_then(serde_json::Value::as_str);
-    // `"none"`/`"minimal"` are the gateway's thinking switch (both project to
-    // thinking off everywhere else in SMG), not effort levels.
-    let effort_is_none = matches!(effort_name, Some("none") | Some("minimal"));
-    let reasoning_effort = if effort_is_none {
-        None
-    } else {
-        let restored = effort_kwarg.and_then(restore_integer_reasoning_effort);
-        restored
-            .as_ref()
-            .or(effort_kwarg)
-            .map(deepseek_v41::parse_reasoning_effort)
-            .transpose()
-            .map_err(|e| Error::msg(format!("DeepSeek V4.1 reasoning_effort invalid: {e}")))?
-            .flatten()
+    // `"none"` is DeepSeek's API's switch to non-thinking mode, not a level.
+    let effort_is_none = effort_name == Some("none");
+    // DeepSeek's API takes an effort name alone: a JSON number, and the
+    // string the gateway makes of a top-level one, is refused as the API
+    // refuses it, though the checkpoint's encoder reads an integer as a budget.
+    let reasoning_effort = match effort_kwarg {
+        Some(value) if !effort_is_none && !value.is_null() => Some(
+            value
+                .as_str()
+                .and_then(|_| deepseek_v41::parse_reasoning_effort(value).ok().flatten())
+                .ok_or_else(|| {
+                    Error::msg(format!(
+                        "DeepSeek V4.1 reasoning_effort invalid: {value}, should be one of none, \
+                         minimal, low, medium, high, xhigh, max or ultra"
+                    ))
+                })?,
+        ),
+        _ => None,
     };
-    // The effort kwarg's opinion on the mode (step 2 above). Only the names
-    // advertised through `native_reasoning_effort_values()` switch thinking
-    // on: exactly the set the gateway treats as arming the parser.
+    // The effort kwarg's opinion on the mode (step 2 above): `none` switches
+    // thinking off and every name it takes switches it on. The gateway arms
+    // the parser by the same rule (`native_effort_thinking` for a renderer
+    // that declares its off word).
     let effort_mode = if effort_is_none {
         Some(false)
     } else {
-        effort_name
-            .is_some_and(|name| deepseek_v41::NATIVE_EFFORT_VALUES.contains(&name))
-            .then_some(true)
+        reasoning_effort.is_some().then_some(true)
     };
     let thinking_on = explicit_thinking_v41(params)?
         .or(effort_mode)

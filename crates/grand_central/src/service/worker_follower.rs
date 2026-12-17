@@ -39,7 +39,7 @@ use tonic::{
 };
 use tracing::warn;
 
-use super::client::PushReader;
+use super::{client::PushReader, with_sources};
 use crate::{
     document::spec::{AppliedSpec, PolicySpec},
     engine::{view::fingerprint, InProcess},
@@ -156,13 +156,14 @@ impl fmt::Display for RootFault {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct WorkerFollowerSettings {
-    /// The controller's address, as `host:port`.
+    /// Comma-separated `host:port` addresses of the controller's gateway listeners.
     pub address: String,
     /// TLS to the controller. Without it the dial is plain.
     pub tls: Option<Tls>,
     /// The name stated to the controller, which holds one session per name, the newest: two
     /// gateways with one name end each other's session in turn; the retry warning says so, by name.
     pub gateway_id: String,
+    engine: Option<&'static InProcess>,
 }
 
 /// [`WorkerFollowerSettings`] under its keeper's name. The older name stays
@@ -211,10 +212,8 @@ impl ClientIdentity {
     }
 }
 
-/// Why a dial of the controller failed, or why a keeper's session ended.
 #[derive(Debug, thiserror::Error)]
 enum DialError {
-    /// A TLS file could not be read.
     #[error("reading {setting} {path:?}")]
     File {
         setting: &'static str,
@@ -222,28 +221,13 @@ enum DialError {
         #[source]
         source: io::Error,
     },
-    /// The address or the TLS settings make no endpoint.
     #[error(transparent)]
     Endpoint(#[from] tonic::transport::Error),
-    /// The client's own error: the dial, the session or the watch.
     #[error(transparent)]
     Client(#[from] Error),
     /// Why a keeper's session ended, as its link kept it ([`Link::ended`]).
     #[error(transparent)]
     Session(Arc<Error>),
-}
-
-/// `error` and each of its sources on one line, a colon between them: the
-/// form the retry's warning shows.
-fn with_sources(error: &dyn std::error::Error) -> String {
-    let mut line = error.to_string();
-    let mut source = error.source();
-    while let Some(cause) = source {
-        line.push_str(": ");
-        line.push_str(&cause.to_string());
-        source = cause.source();
-    }
-    line
 }
 
 async fn read(file: &PemFile) -> Result<Vec<u8>, DialError> {
@@ -266,7 +250,15 @@ impl WorkerFollowerSettings {
             address,
             tls,
             gateway_id,
+            engine: None,
         }
+    }
+
+    /// Include the engine's settings from the first dial, even before `read_pushes` starts.
+    #[must_use]
+    pub fn with_engine(mut self, engine: &'static InProcess) -> Self {
+        self.engine = Some(engine);
+        self
     }
 
     /// The endpoint of `address`: under the settings' TLS, or a plain one
@@ -396,8 +388,8 @@ impl LinkKeeper {
     /// store: the object of a row stands when its event returns. The task calls `after_event`
     /// after each event the store takes at a place: the word the owner's readiness waits for.
     ///
-    /// The task dials as `settings` say and, after each session's end, again in place
-    /// ([`Link::redial`]): at once to a leader a replica names (twice in a row at most), else
+    /// The task tries the addresses in order, then starts over. It follows up to two redirects
+    /// in a row without waiting or skipping an address. Otherwise it tries the next address
     /// after a wait of a quarter second doubling up to five. For 30 seconds from its start, from
     /// the end of a session that stood five seconds, and from a watch the controller ended
     /// because it no longer leads, a wait is cut at one second, the first one cut longer by the
@@ -410,6 +402,10 @@ impl LinkKeeper {
         after_event: impl Fn() + Send + Sync + 'static,
     ) -> Self {
         let link = Link::idle();
+        link.state_breaker_settings(objects.breaker_settings());
+        if let Some(engine) = settings.engine {
+            link.read_spec_from(engine.digest_in_force());
+        }
         let (progress, first_snapshot) = watch::channel(false);
         let kept = link.clone();
         let (task, stop) = spawned(run(settings, kept, store, objects, after_event, progress));
@@ -446,6 +442,7 @@ impl LinkKeeper {
             warn!("The link's keeper reads its pushes already: a second reader is not started");
             return;
         }
+        self.link.read_spec_from(engine.digest_in_force());
         let reader = PushReader::start(self.link.clone(), engine, catalog, denied_headers, put);
         self.reader = Some(reader);
     }
@@ -718,11 +715,11 @@ async fn run<G: Generation>(
 ) {
     let mut watcher = Watcher::new(store, objects);
     let mut waits = Waits::of(&settings.gateway_id, Instant::now());
+    let mut addresses = settings.address.split(',').cycle();
     let mut redirect: Option<String> = None;
     // The leaders followed at once since the watch last held a place.
     let mut followed = 0;
-    loop {
-        let address = redirect.as_deref().unwrap_or(&settings.address);
+    while let Some(address) = redirect.as_deref().or_else(|| addresses.next()) {
         let error = match settings.redial(&link, address).await {
             Ok(()) => {
                 let welcomed = Instant::now();

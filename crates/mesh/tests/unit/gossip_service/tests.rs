@@ -265,9 +265,7 @@ fn overlapping_streams_of_one_dialer_add_up() {
     );
 }
 
-/// A relayed probe goes only to a member this node holds, at the address it
-/// holds that member at: a PingReq that names a member it does not hold, or a
-/// held member at another address, is refused, and nothing is dialed there.
+/// A relay refuses an unknown name or a socket it does not know for that name.
 #[tokio::test]
 async fn a_ping_req_for_an_address_no_member_holds_dials_nothing() {
     use std::{
@@ -484,3 +482,134 @@ fn a_leave_beats_a_suspicion_at_the_same_version_in_either_order() {
         "held Suspected, then took Leaving; held Leaving or Alive, kept it"
     );
 }
+
+/// A peer's watch of pods takes no member's word from a reader at the
+/// address the word holds, whatever version the watch has reached.
+#[test]
+fn a_peers_watch_takes_no_members_word_at_its_address() {
+    use std::{collections::BTreeMap, sync::Arc};
+
+    use super::{ClusterState, GossipService, NodeState, NodeStatus};
+    use crate::service::{write_member, Write};
+
+    let address: SocketAddr = "127.0.0.1:39534".parse().unwrap();
+    let word = NodeState {
+        name: "r1".to_string(),
+        address: "10.1.0.1:7100".to_string(),
+        status: NodeStatus::Alive as i32,
+        version: 1,
+        ..Default::default()
+    };
+    let mut watched = BTreeMap::new();
+    for _ in 0..2 {
+        let address = word.address.clone();
+        write_member(
+            &mut watched,
+            "w",
+            Write::Ready {
+                name: "r1",
+                address,
+            },
+        );
+    }
+    let reader: ClusterState = Arc::default();
+    reader.write().insert("r1".into(), word.clone());
+    let service = GossipService::new(Arc::clone(&reader), address, address, "m");
+    service.merge_state(watched.into_values().collect());
+    assert_eq!(reader.read()["r1"], word);
+}
+
+/// A gateway is one live member in a reader's table by its own word, and
+/// none once it is gone, whatever its name beside its pod's and whether a
+/// peer's watch of pods wrote its pod first: the member's own word replaces
+/// the watch's, and the watch never writes over its live word at its pod's
+/// address.
+#[test]
+fn a_gateway_is_one_member_by_its_own_word_whoever_wrote_it_first() {
+    use std::{collections::HashSet, sync::Arc};
+
+    use super::{ClusterState, GossipService, NodeState, NodeStatus};
+    use crate::{
+        is_discovered,
+        service::{write_member, Write},
+    };
+
+    let address: SocketAddr = "127.0.0.1:39533".parse().unwrap();
+    let entry = |name: &str, address: &str| NodeState {
+        name: name.to_string(),
+        address: address.to_string(),
+        status: NodeStatus::Alive as i32,
+        version: 1,
+        ..Default::default()
+    };
+    // The watch's word for the gateway's pod `r1`, as `apply_router_event`
+    // writes it for a ready pod.
+    let watch = |table: &ClusterState| {
+        let address = "10.1.0.1:7100".to_string();
+        write_member(
+            &mut table.write(),
+            "w",
+            Write::Ready {
+                name: "r1",
+                address,
+            },
+        );
+    };
+    let gone = |table: &ClusterState, name: &str| {
+        if let Some(held) = table.write().get_mut(name) {
+            held.status = NodeStatus::Down as i32;
+            held.version += 1;
+        }
+    };
+    for name in ["r1", "Mesh_ab"] {
+        for watch_first in [true, false] {
+            let case = format!("named {name}, the watch first: {watch_first}");
+            let own = entry(name, "10.1.0.1:7100");
+            let watcher: ClusterState = Arc::default();
+            watcher
+                .write()
+                .insert("w".into(), entry("w", "10.1.0.2:7100"));
+            let reader: ClusterState = Arc::default();
+            reader
+                .write()
+                .insert("m".into(), entry("m", "10.1.0.3:7100"));
+            let at_watcher = GossipService::new(Arc::clone(&watcher), address, address, "w");
+            let at_reader = GossipService::new(Arc::clone(&reader), address, address, "m");
+            let watchers_table = || watcher.read().values().cloned().collect::<Vec<_>>();
+            if watch_first {
+                watch(&watcher);
+                at_reader.merge_state(watchers_table());
+            }
+            at_watcher.merge_state(vec![own.clone()]);
+            at_reader.merge_state(vec![own.clone()]);
+            watch(&watcher);
+            at_reader.merge_state(watchers_table());
+
+            let live = |own_word: bool| {
+                let table = reader.read();
+                let others = table
+                    .values()
+                    .filter(|node| !["w", "m"].contains(&&*node.name));
+                let live = others.filter(|node| {
+                    let status = node.status;
+                    status == NodeStatus::Alive as i32 || status == NodeStatus::Suspected as i32
+                });
+                let by = live.filter(|node| is_discovered(node) != own_word);
+                by.map(|node| node.address.clone()).collect::<HashSet<_>>()
+            };
+            assert_eq!(live(true), HashSet::from([own.address.clone()]), "{case}");
+
+            gone(&watcher, "r1");
+            gone(&reader, name);
+            at_reader.merge_state(watchers_table());
+            assert!(
+                live(true).is_empty() && live(false).is_empty(),
+                "{case}: gone"
+            );
+        }
+    }
+}
+
+/// The rule of `Write`, row by row, each writer through its own entry point.
+#[path = "membership_rule.rs"]
+mod membership_rule;

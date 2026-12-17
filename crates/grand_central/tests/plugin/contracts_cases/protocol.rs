@@ -731,6 +731,20 @@ fn the_hellos_word_of_reading_counts_is_pinned() {
     assert_eq!(found, [pinned], "the word's field moved");
 }
 
+#[test]
+fn both_hellos_carry_one_settings_digest() {
+    let set = compile_protocol().expect("the protocol compiles");
+    let controller = file(&set, CONTROLLER_PROTO).expect("the controller contract");
+    for (name, tag) in [("Hello", 19), ("ReplicaHello", 6)] {
+        let found: Vec<_> = fields(message(controller, name).expect("a hello"))
+            .into_iter()
+            .filter(|(field, ..)| field == "settings_digest")
+            .collect();
+        let pinned = ("settings_digest".to_owned(), tag, Type::Bytes, false, false);
+        assert_eq!(found, [pinned], "{name}");
+    }
+}
+
 /// A request's hard demands on its frame, by name and number: the field of
 /// the request, the message whole, and the places a request's media by
 /// reference may be processed. The field and the places are named by their
@@ -764,6 +778,12 @@ fn the_demands_fields_are_pinned() {
         ("output_window", 5, Type::Uint32),
         ("decoding", 6, Type::Uint32),
         ("realtime", 7, Type::Bool),
+        ("cache_salt", 8, Type::Bool),
+        ("extra_key", 9, Type::Bool),
+        ("prefill_vision", 10, Type::Bool),
+        ("references_unless_stripped", 11, Type::Enum),
+        ("media_hints", 12, Type::Bool),
+        ("media_detail", 13, Type::Bool),
     ];
     let parts: Vec<(String, i32, Type)> = parts
         .iter()
@@ -1298,6 +1318,8 @@ const REPLICA_FIELDS: &[(&str, &[ReplicaField])] = &[
             ("term_seen", 3, Type::Uint64),
             ("max_backlog", 4, Type::Uint32),
             ("last_applied_term", 5, Type::Uint64),
+            ("settings_digest", 6, Type::Bytes),
+            ("rate_limit_copies", 7, Type::Bool),
         ],
     ),
     (
@@ -1307,6 +1329,11 @@ const REPLICA_FIELDS: &[(&str, &[ReplicaField])] = &[
             ("term", 2, Type::Uint64),
             ("events", 3, Type::Message),
             ("resync_required", 4, Type::Bool),
+            ("snapshot", 5, Type::Message),
+            ("head_seq", 6, Type::Uint64),
+            ("acquired_at_micros", 7, Type::Uint64),
+            ("acquired_by", 8, Type::String),
+            ("acquired_term", 9, Type::Uint64),
         ],
     ),
     (
@@ -1327,21 +1354,84 @@ fn the_replica_rejoin_fields_are_pinned() {
     for (message_name, expected) in REPLICA_FIELDS {
         let compiled = message(controller, message_name)
             .unwrap_or_else(|| panic!("{message_name} is missing from {CONTROLLER_PROTO}"));
-        let found: Vec<(String, i32, Type)> = fields(compiled)
+        let found: Vec<_> = fields(compiled)
             .into_iter()
             .filter(|(name, _, _, _, _)| {
                 expected
                     .iter()
                     .any(|(pinned, _, _)| *pinned == name.as_str())
             })
-            .map(|(name, number, kind, _, _)| (name, number, kind))
             .collect();
-        let expected: Vec<(String, i32, Type)> = expected
+        let expected: Vec<_> = expected
             .iter()
-            .map(|(name, number, kind)| ((*name).to_owned(), *number, *kind))
+            .map(|&(name, number, kind)| (name.to_owned(), number, kind, name == "events", false))
             .collect();
         assert_eq!(found, expected, "{message_name}: a rejoin field moved");
     }
+    for (owner, number) in [("ReplicationEvent", 10), ("ReplicationSnapshot", 7)] {
+        let field = message(controller, owner)
+            .and_then(|m| m.field.iter().find(|field| field.name() == "rate_limits"))
+            .unwrap_or_else(|| panic!("{owner}.rate_limits is missing"));
+        assert_eq!(field.number(), number, "{owner}.rate_limits");
+        assert_eq!(field.r#type(), Type::Message);
+        assert_eq!(field.type_name(), ".smg.policy.v1.RateLimitCopy");
+        assert_eq!(field.label(), Label::Optional);
+    }
+}
+
+#[test]
+fn a_rate_limit_copy_pins_each_amount_and_its_number() {
+    let set = compile_protocol().expect("protoc compiles the two protocol files");
+    let controller =
+        file(&set, CONTROLLER_PROTO).expect("the controller file is in the descriptor set");
+    assert_eq!(
+        enum_values(controller, "RateLimitCopy.By"),
+        Some(proto_enum("BY", &["Tenant", "Admission"]))
+    );
+    let copy = message(controller, "RateLimitCopy").expect("RateLimitCopy is a message");
+    let expected = [
+        ("generation", 1, Type::Uint64),
+        ("digest", 2, Type::String),
+        ("admission", 3, Type::String),
+        ("limit_index", 4, Type::Uint32),
+        ("by", 5, Type::Enum),
+        ("source_seq", 6, Type::Uint64),
+        ("age_micros", 7, Type::Uint64),
+        ("amount_mask", 8, Type::Uint32),
+        ("refund_mask", 9, Type::Uint32),
+        ("page", 10, Type::Uint32),
+        ("last_page", 11, Type::Bool),
+        ("replacement_seq", 12, Type::Uint64),
+        ("tenant_fingerprints", 13, Type::Fixed64),
+        ("spent", 14, Type::Double),
+    ]
+    .map(|(name, number, kind)| {
+        let repeated = matches!(name, "tenant_fingerprints" | "spent");
+        (name.to_owned(), number, kind, repeated, false)
+    });
+    assert_eq!(fields(copy), expected, "the rate limit copy layout moved");
+    for field in &copy.field {
+        if field.label() == Label::Repeated {
+            let packed = field.options.as_ref().and_then(|options| options.packed);
+            assert_eq!(packed, Some(true), "{} must be packed", field.name());
+        }
+        if field.name() == "by" {
+            assert_eq!(field.type_name(), ".smg.policy.v1.RateLimitCopy.By");
+        }
+    }
+    let plugin = file(&set, PLUGIN_PROTO).expect("the plugin file is in the descriptor set");
+    let amounts = [
+        "Requests",
+        "Tokens",
+        "OutputTokens",
+        "UncachedTokens",
+        "CachedTokens",
+        "InputTokens",
+    ];
+    assert_eq!(
+        enum_values(plugin, "LimitAmount"),
+        Some(proto_enum("LIMIT_AMOUNT", &amounts))
+    );
 }
 
 /// The session's value is stated once, beside `Identity` in the plugin

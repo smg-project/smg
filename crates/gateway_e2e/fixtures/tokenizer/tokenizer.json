@@ -1,0 +1,37 @@
+{
+  "version": "1.0",
+  "truncation": null,
+  "padding": null,
+  "added_tokens": [],
+  "normalizer": null,
+  "pre_tokenizer": {
+    "type": "Whitespace"
+  },
+  "post_processor": null,
+  "decoder": null,
+  "model": {
+    "type": "WordLevel",
+    "vocab": {
+      "<unk>": 0,
+      "hello": 1,
+      "tok": 2,
+      "w100": 100,
+      "w101": 101,
+      "w102": 102,
+      "w103": 103,
+      "w104": 104,
+      "w105": 105,
+      "w106": 106,
+      "w107": 107,
+      "w108": 108,
+      "w109": 109,
+      "w110": 110,
+      "w111": 111,
+      "w112": 112,
+      "w113": 113,
+      "w114": 114,
+      "w115": 115
+    },
+    "unk_token": "<unk>"
+  }
+}

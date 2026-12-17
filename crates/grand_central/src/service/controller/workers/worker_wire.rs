@@ -14,12 +14,9 @@ use std::{collections::BTreeMap, time::Instant};
 
 use prost::Message as _;
 
-// A file imports what it reads from its home, and the home of these names
-// is `service::protocol::told_rows`: the gateway's watcher reads them too.
-// This line names them here, where they stood. The controller's files and
-// the cases read them by this module, and changes in flight stand on many
-// of those files. One change turns every reader to the home, and this line
-// leaves with it.
+// These names live in `service::protocol::told_rows` (the gateway's watcher
+// reads them too); re-exported here because the controller's files and the
+// cases read them by this module.
 pub(crate) use crate::service::protocol::told_rows::{
     demand_facts, narrow, offer, refused, told_change, told_row, Refused,
 };
@@ -64,8 +61,7 @@ pub(crate) fn of_a_new_row(refusal: &Refused) -> bool {
 }
 
 /// The bounds of what a row states (contract: `WorkerSpec`). A replacement's
-/// answer carries two rows and a snapshot pages at 128 rows. Both fit a
-/// frame of 4 MiB.
+/// two-row answer and a 128-row snapshot page both fit a 4 MiB frame.
 const URL_BYTES: usize = WorkerFacts::URL_BYTES;
 const NAME_BYTES: usize = WorkerFacts::NAME_BYTES;
 const KEY_BYTES: usize = WorkerFacts::LABEL_KEY_BYTES;
@@ -89,11 +85,16 @@ pub(crate) const fn status(status: WorkerStatus) -> proto::WorkerStatus {
 
 /// The health bits a status sets, as a candidate row reads them: only a
 /// ready worker is healthy, and a draining one says so.
-pub(crate) const fn health_bits(status: WorkerStatus) -> u32 {
-    match status {
+pub(crate) const fn health_bits(status: WorkerStatus, overloaded: bool) -> u32 {
+    let bits = match status {
         WorkerStatus::Ready => proto::HealthFlag::Healthy as u32,
         WorkerStatus::Draining => proto::HealthFlag::Draining as u32,
         WorkerStatus::Pending | WorkerStatus::NotReady | WorkerStatus::Failed => 0,
+    };
+    if overloaded {
+        bits | proto::HealthFlag::Overloaded as u32
+    } else {
+        bits
     }
 }
 
@@ -143,7 +144,7 @@ fn reachable(from: Reachability) -> proto::Reachability {
 pub(crate) fn row(row: &WorkerRow) -> proto::WorkerRow {
     proto::WorkerRow {
         maker: maker(&row.maker),
-        ..told(row.id, &row.facts, row.status, row.revision)
+        ..told(row.id, &row.facts, row.status, row.overloaded, row.revision)
     }
 }
 
@@ -161,7 +162,13 @@ fn maker(by: &Registrant) -> Option<proto::Maker> {
 
 /// The wire's row of a row's parts: its numbers ([`numbers`]) with its text
 /// laid over them.
-fn told(id: WorkerId, facts: &WorkerFacts, state: WorkerStatus, revision: u64) -> proto::WorkerRow {
+fn told(
+    id: WorkerId,
+    facts: &WorkerFacts,
+    state: WorkerStatus,
+    overloaded: bool,
+    revision: u64,
+) -> proto::WorkerRow {
     let mut row = proto::WorkerRow {
         registration_key: facts.key.clone(),
         url: facts.key.clone(),
@@ -177,7 +184,7 @@ fn told(id: WorkerId, facts: &WorkerFacts, state: WorkerStatus, revision: u64) -
         policy: facts.labels.get("policy").cloned().unwrap_or_default(),
         engine: facts.engine.clone(),
         encode: stated_offer(&facts.encode),
-        ..numbers(id, facts, state, revision)
+        ..numbers(id, facts, state, overloaded, revision)
     };
     // A scrape reads the row's engine kind as its family.
     if let Some(signals) = row.signals.as_mut().filter(|signals| signals.scrape) {
@@ -192,6 +199,7 @@ fn numbers(
     id: WorkerId,
     facts: &WorkerFacts,
     state: WorkerStatus,
+    overloaded: bool,
     revision: u64,
 ) -> proto::WorkerRow {
     proto::WorkerRow {
@@ -204,7 +212,7 @@ fn numbers(
         dp_size: u32::from(facts.dp_size),
         status: status(state) as i32,
         revision,
-        health: health_bits(state),
+        health: health_bits(state, overloaded),
         pairing: facts.bootstrap_port.map(|port| proto::PairingDescriptor {
             bootstrap_port: u32::from(port),
             ..Default::default()
@@ -242,7 +250,7 @@ fn numbers(
 /// The contract's block of what a worker states for a request's hard
 /// demands. A worker that states none tells no block, so its row is the
 /// row a build before the block told, byte for byte.
-fn stated_demand_facts(facts: DemandFacts) -> Option<proto::DemandFacts> {
+fn stated_demand_facts(facts: DemandFacts<()>) -> Option<proto::DemandFacts> {
     // Every field by its name: one the store's type gains stops the build
     // here, so none stays behind unseen.
     let DemandFacts {
@@ -251,8 +259,9 @@ fn stated_demand_facts(facts: DemandFacts) -> Option<proto::DemandFacts> {
         host_pipeline,
         window,
         decoding,
-        // No field of the block states it: a row's labels do.
+        // The worker's labels supply these facts.
         realtime: _,
+        support: (),
     } = facts;
     let block = proto::DemandFacts {
         runtime,
@@ -264,12 +273,11 @@ fn stated_demand_facts(facts: DemandFacts) -> Option<proto::DemandFacts> {
     (block != proto::DemandFacts::default()).then_some(block)
 }
 
-/// The contract's block of a worker's end of the encode handoff: its
-/// numbers ([`offer_numbers`]) with its two texts laid over them, the
-/// connector and the contract. An offer that states nothing tells no block,
-/// so its row is the row a build before the block told, byte for byte. An
-/// offer that states a role, a text or references tells its block, also
-/// where it names no form.
+/// The contract's encode-offer block: [`offer_numbers`] with the connector
+/// and contract texts laid over them. An offer that states nothing tells no
+/// block, so its row is byte for byte the row a build before the block told;
+/// one that states a role, a text or references tells its block, also where
+/// it names no form.
 fn stated_offer(offer: &EncodeOffer) -> Option<proto::EncodeOffer> {
     (*offer != EncodeOffer::default()).then(|| proto::EncodeOffer {
         connector: offer.connector.clone().unwrap_or_default(),
@@ -339,12 +347,17 @@ pub(crate) fn removed(last: &WorkerRow) -> Event {
 }
 
 /// A status change.
-pub(crate) fn status_changed(id: WorkerId, from: WorkerStatus, to: WorkerStatus) -> Event {
+pub(crate) fn status_changed(
+    id: WorkerId,
+    from: WorkerStatus,
+    to: WorkerStatus,
+    overloaded: bool,
+) -> Event {
     Event::Status(proto::StatusChanged {
         worker_id: id.0,
         old: status(from) as i32,
         new: status(to) as i32,
-        health: health_bits(to),
+        health: health_bits(to, overloaded),
     })
 }
 
@@ -383,18 +396,11 @@ pub(crate) fn event(
     }
 }
 
-/// The bytes the wire's row of these facts takes, with the numbers the
-/// controller gives a row (its id, incarnation, revision and status) and
-/// the overload block a patch may state at their widest: a status change,
-/// a later revision or a patched block adds no byte. Summed with no row
-/// built and nothing allocated: the numbers as [`numbers`] tells them, then
-/// each text as the wire frames it, under the contract's field numbers.
-/// `labels` are the row's own, or the ones a patch would leave: nothing is
-/// copied to weigh the row it would make.
-///
-/// This sum and [`told`] tell one contract twice, and the pin over the
-/// cases' full row holds them together: a text the row gains later is
-/// stated in that row first.
+/// The wire bytes of these facts' row under `labels` (its own, or those a
+/// patch would leave), with its id, incarnation, revision, status and a
+/// patch's overload block at their widest: a status change, a later revision
+/// or a patched block adds no byte. Must agree with [`told`], held by the pin
+/// over the cases' full row: a text the row gains is stated in that row first.
 fn weight(facts: &WorkerFacts, labels: &BTreeMap<String, String>) -> usize {
     use prost::encoding::{btree_map, encoded_len_varint, key_len, string};
     // A length's own bytes, and a text under its tag: nothing when empty.
@@ -406,7 +412,13 @@ fn weight(facts: &WorkerFacts, labels: &BTreeMap<String, String>) -> usize {
             string::encoded_len(tag, text)
         }
     };
-    let mut row = numbers(WorkerId(u64::MAX), facts, WorkerStatus::Ready, u64::MAX);
+    let mut row = numbers(
+        WorkerId(u64::MAX),
+        facts,
+        WorkerStatus::Ready,
+        true,
+        u64::MAX,
+    );
     row.incarnation = u64::MAX;
     row.overload = Some(proto::OverloadThresholds {
         queue_limit: Some(u32::MAX),
@@ -496,7 +508,7 @@ fn maker_weight(maker: &Registrant) -> usize {
 )]
 pub(crate) fn carried(facts: &WorkerFacts) -> Result<(), Refused> {
     const WHY: &str = "the log's row does not carry this fact: not served by this build";
-    let sent = told(WorkerId(0), facts, WorkerStatus::Ready, 1);
+    let sent = told(WorkerId(0), facts, WorkerStatus::Ready, false, 1);
     let back = told_row(&sent, Instant::now())?.facts;
     let lost = [
         ("row.pairing", back.pairing != facts.pairing),
@@ -597,7 +609,14 @@ pub(crate) fn start_again(floor: Position) -> proto::WorkerEvent {
 /// the store never tells. An entry's kind says which it is: a status
 /// entry holds no row, and its event tells none.
 pub(crate) fn member(entry: &Entry) -> Option<proto::WorkerEvent> {
-    let (epoch, told) = match &entry.event {
+    let (epoch, told) = member_at(entry, None)?;
+    Some(event(told, entry.at.seq, epoch, entry.at.term))
+}
+
+// A waiting registration can report later health. Only the write says
+// whether the new worker inherited the old worker's state.
+pub(super) fn member_at(entry: &Entry, now: Option<&WorkerRow>) -> Option<(u64, Event)> {
+    Some(match &entry.event {
         Written::Member {
             epoch,
             change,
@@ -605,16 +624,16 @@ pub(crate) fn member(entry: &Entry) -> Option<proto::WorkerEvent> {
             left,
         } => {
             let told = match (*change, row.as_deref(), left.as_deref()) {
-                (MembershipChange::Registered { .. }, Some(new), _) => registered(new),
+                (MembershipChange::Registered { .. }, Some(new), _) => {
+                    registered(now.unwrap_or(new))
+                }
                 (
                     MembershipChange::Relabelled { .. } | MembershipChange::Resized { .. },
-                    Some(now),
+                    Some(new),
                     _,
-                ) => relabelled(now),
-                // A fresh row is pending: any other status the write left
-                // came over from the old incarnation.
+                ) => relabelled(now.unwrap_or(new)),
                 (MembershipChange::Replaced { .. }, Some(new), Some(old)) => {
-                    replaced(old, new, new.status != WorkerStatus::Pending)
+                    replaced(old, now.unwrap_or(new), new.status != WorkerStatus::Pending)
                 }
                 (MembershipChange::Removed { .. }, _, Some(last)) => removed(last),
                 _ => return None,
@@ -626,11 +645,11 @@ pub(crate) fn member(entry: &Entry) -> Option<proto::WorkerEvent> {
             id,
             from,
             to,
+            overloaded,
             ..
-        } => (*epoch, status_changed(*id, *from, *to)),
-        Written::Term | Written::Generation { .. } => return None,
-    };
-    Some(event(told, entry.at.seq, epoch, entry.at.term))
+        } => (*epoch, status_changed(*id, *from, *to, *overloaded)),
+        Written::Term | Written::Generation { .. } | Written::RateLimits { .. } => return None,
+    })
 }
 
 /// A log entry as a standby is sent it. An entry this build
@@ -641,7 +660,9 @@ pub(crate) fn replication(entry: &Entry) -> proto::ReplicationEvent {
     let event = match &entry.event {
         Written::Member { .. } | Written::Status { .. } => member(entry).map(Sent::Membership),
         Written::Term => Some(Sent::TermStart(proto::TermStart {})),
-        Written::Generation { generation } => Some(Sent::Generation(generation_told(*generation))),
+        Written::Generation { generation } | Written::RateLimits { generation, .. } => {
+            Some(Sent::Generation(generation_told(*generation)))
+        }
     };
     proto::ReplicationEvent { event }
 }
@@ -772,32 +793,13 @@ pub(crate) fn rank_registration(
     Ok((facts, standing))
 }
 
-/// The facts of the row a registration states, laid over `standing` (the
-/// facts of the key's standing row, which keep what the registration leaves
-/// unsaid) or over the store's defaults, where a new row names its wire and
-/// its role itself. Two facts are the registration's,
-/// whole, whatever stood: the labels, and the health policy, so nobody's
-/// "do not check" outlives the registration that said it. Two facts of a
-/// new row are read off the registration's own words where it states
-/// neither, as a found worker's row is read: whether the worker takes
-/// images, off those labels ([`takes_images`]), and its end of the encode
-/// handoff, off its runtime, its role and those labels ([`unstated_end`]).
-/// The incarnation is the caller's to number.
-///
-/// A name is taken as written, so one that holds a blank or a control
-/// character is refused, never mended: the URL, the runtime and each model
-/// id key the store's rows, its pools and its classes. One reading stands
-/// apart, the runtime as the worker crate reads a name it knows. A pair's
-/// classes and the encode classes key it, the controller's store counts
-/// the members outside a list of engine families by it, and a scrape's
-/// family is held to it below.
-///
-/// A registration of one rank makes the row under its URL. One that states
-/// more is laid a rank at a time ([`rank_registration`]): `rank` is that
-/// rank's URL, its place and the width. A width above one with no rank
-/// named is refused: the build lays no ranks.
-///
-/// The URL's own rules are [`key`]'s, held before this is called.
+/// The facts a registration states, laid over `standing` (the key's row, which
+/// keeps what the registration leaves unsaid) or over the store's defaults,
+/// where a new row names its wire and role itself. `rank` is one rank's URL,
+/// place and width ([`rank_registration`]); a width above one with no rank is
+/// refused. A URL, runtime or model id holding a blank or control character is
+/// refused, never mended: they key the store's rows, pools and classes. The
+/// caller numbers the incarnation and held the URL to [`key`].
 fn over(
     spec: &proto::WorkerSpec,
     standing: Option<&WorkerFacts>,
@@ -923,10 +925,9 @@ fn over(
     if let Some(block) = &spec.demand_facts {
         facts.demand_facts = demand_facts(block, "spec.demand_facts.decoding")?;
     }
-    // Whether the worker takes images is the registration's where it states
-    // it. One that states none keeps the row's, and a new row then takes
-    // them as a found worker's row does: by the registration's own
-    // `supports_vision` label, none where that label says `false`.
+    // Whether the worker takes images is the registration's where stated, else
+    // the row's; a new row reads it as a found worker's row does: by the
+    // registration's own `supports_vision` label, none where it says `false`.
     match spec.vision {
         Some(vision) => facts.vision = vision,
         None if standing.is_none() => {
@@ -934,13 +935,11 @@ fn over(
         }
         None => {}
     }
-    // The worker's end of the encode handoff is the block's, whole: an
-    // empty one states nothing. Its connector is read as the store holds
-    // it, past the blanks around it, so a registration that states the
-    // row's offer again finds it unmoved. A block left out keeps the row's,
-    // and a new row then takes its end as a found worker's row does: by the
-    // registration's own runtime, its role and its labels. A new row that
-    // names no role is refused below, and takes no end here.
+    // A stated encode block is the row's end whole, its connector trimmed as
+    // the store holds it so a restated offer is unmoved. Left out, the row's
+    // stays; a new row reads its end off its runtime, role and labels, as a
+    // found worker's row does. A new row naming no role takes none here and is
+    // refused below.
     match (&spec.encode, role) {
         (Some(block), _) => facts.encode = offer(block, "spec.encode.handoff")?.normalized(),
         (None, Some(role)) if standing.is_none() => {
@@ -957,8 +956,9 @@ fn over(
     if let Some(window) = spec.drain_settle_secs {
         facts.drain_settle_secs = Some(window);
     }
-    // The health policy of record is the registration's, whole: one that
-    // states none is checked under the defaults.
+    // The health policy of record is the registration's, whole, so no "do not
+    // check" outlives the registration that said it: one that states none is
+    // checked under the defaults.
     let default = HealthPolicy::default();
     facts.health = spec
         .health_policy
