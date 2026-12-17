@@ -262,11 +262,11 @@ impl<H: KvEventHost> KvEventCollector<H> {
         // An empty model id is keyed as `UNKNOWN_MODEL_ID`.
         let model_id = Self::normalize_model_id(worker.model_id());
 
-        // Only gRPC workers stream KV events. HTTP workers don't, and a ZMQ
-        // connection answers `unimplemented` to the subscribe call:
-        // subscribing there would be a wasted handshake and round trip per
-        // registration.
-        if *worker.connection_mode() != ConnectionMode::Grpc {
+        // Direct ZMQ supplies load records only.
+        if *worker.connection_mode() == ConnectionMode::Http
+            || (*worker.connection_mode() == ConnectionMode::Zmq
+                && kind == SubscriptionKind::Events)
+        {
             debug!(worker_url = %Endpoint::redacted_str(&url), mode = %worker.connection_mode(), "non-gRPC worker, skipping KV event subscription");
             return;
         }

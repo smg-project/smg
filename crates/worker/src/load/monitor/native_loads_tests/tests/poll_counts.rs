@@ -10,7 +10,7 @@ use super::*;
 use crate::{
     common_proto::KvEventBatch,
     connection::{
-        engine::{AdminAnswer, HealthAnswer},
+        engine::{AdminAnswer, HealthAnswer, LoadRecordStream},
         http_client::LazyHttpClient,
     },
     load::counts::{FailureTotals, PollTotals},
@@ -81,9 +81,7 @@ impl EngineConnection for Scripted {
         unscripted()
     }
 
-    async fn subscribe_load_records(
-        &self,
-    ) -> Result<tonic::Streaming<KvEventBatch>, tonic::Status> {
+    async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
         unscripted()
     }
 }

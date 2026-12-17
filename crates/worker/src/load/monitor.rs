@@ -1381,7 +1381,7 @@ impl<G: Generation> WorkerMonitor<G> {
     /// already updated this rank. Overload and liveness see it immediately. Only a mix of
     /// terms or policy generations needs a filtered report for overload. Routing
     /// sees one copy per publish window. Dispatch credit uses `sampled_at`, the
-    /// receipt less the record's age and the one-way margin.
+    /// receipt less the record's age and, for remote servicers, the one-way margin.
     ///
     /// Negative ranks and other virtual workers' ranks reach no reader and update
     /// no state. Other records mark the stream live, even if the rank exceeds
@@ -1405,10 +1405,15 @@ impl<G: Generation> WorkerMonitor<G> {
         }
         // The policy or term can change while this record waits for the reports lock.
         let version = self.classic.as_ref().and_then(|sink| sink.version());
-        // Use receipt time if adding the margin overflows or the sample predates the clock.
+        // Direct ZMQ measures age from receipt in this gateway.
+        let margin = if *worker.connection_mode() == ConnectionMode::Zmq {
+            Duration::ZERO
+        } else {
+            PUSHED_ONE_WAY_MARGIN
+        };
         let sampled_at = record
             .age()
-            .checked_add(PUSHED_ONE_WAY_MARGIN)
+            .checked_add(margin)
             .and_then(|age| received_at.checked_sub(age))
             .unwrap_or(received_at);
         let url = worker.url();
@@ -1778,13 +1783,13 @@ impl<G: Generation> WorkerMonitor<G> {
                 if let Some(i) = slot {
                     let polled_row = &load.loads[i];
                     row.clone_from(polled_row);
-                    row.sampled_at = Some(received);
+                    let at = *row.sampled_at.get_or_insert(received);
                     let pushed_width = if clear_pushed_width {
                         0
                     } else {
                         sample.pushed_width
                     };
-                    *sample = RankSample::polled(received, version, pushed_width);
+                    *sample = RankSample::polled(at, version, pushed_width);
                     return true;
                 }
                 // An omitted pre-poll row stays out of overload verdicts until
@@ -2128,7 +2133,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 // A gateway rollup repeats rank numbers across downstream workers.
                 let ranks = load.ranks_are_dp_ranks();
                 capacity.push(ranks && load.has_absolute_token_data());
-                load.sampled_at = Some(received);
+                let sampled_at = *load.sampled_at.get_or_insert(received);
                 if ranks {
                     let polled_rows = load.loads.len();
                     match file.as_deref_mut() {
@@ -2137,7 +2142,7 @@ impl<G: Generation> WorkerMonitor<G> {
                                 file,
                                 load,
                                 host.as_ref(),
-                                (asked, received),
+                                (asked, sampled_at),
                                 version,
                             );
                             if merged.pushed > 0 && merged.pushed == load.loads.len() {
@@ -3074,9 +3079,9 @@ impl<G: Generation> WorkerMonitor<G> {
             version: answer.version.clone(),
             dp_rank_count: 1,
             dp_rank_count_unverified: answer.dp_rank_count_unverified || !single_unique,
+            sampled_at: loads[0].sampled_at.or(answer.sampled_at),
             loads,
             aggregate: None,
-            sampled_at: answer.sampled_at,
         })
     }
 
@@ -5740,6 +5745,10 @@ mod native_loads_tests {
         twice.version = "engine-7".to_owned();
         twice.aggregate = Some(Default::default());
         twice.sampled_at = Some(Instant::now());
+        let newer = Instant::now() + Duration::from_millis(100);
+        twice.loads[1].sampled_at = Some(newer);
+        let pinned = WorkerMonitor::copy_for_dp_rank(&twice, Some(1)).unwrap();
+        assert_eq!(pinned.sampled_at, Some(newer));
         let mut rollup = host_answer(2);
         rollup.loads[1].worker = Some("http://engine-b".to_owned());
         for answer in [host_answer(3), twice, rollup, WorkerLoadResponse::default()] {
@@ -7742,6 +7751,30 @@ mod native_loads_tests {
             Arc::ptr_eq(&snapshot, &monitor.load_state.snapshot()),
             "no record since the publish: no rebuild"
         );
+    }
+
+    #[tokio::test]
+    async fn direct_zmq_uses_the_cached_receipt_without_a_servicer_margin() {
+        let (registry, monitor) = monitor_with_readers(LoadReaders::Blind);
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("tcp://localhost:31000")
+                .connection_mode(ConnectionMode::Zmq)
+                .runtime_type(RuntimeType::TokenSpeed)
+                .build(),
+        );
+        worker.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&worker)).unwrap();
+        let at = Instant::now();
+        let record = PushedRecord {
+            age: Duration::from_millis(5),
+            ..PushedRecord::requests(1, 0)
+        };
+        monitor.apply_pushed_load(&worker, 0, &record, at + record.age);
+        monitor.flush_pushed();
+        let snapshot = monitor.load_state.snapshot();
+        let (report, sampled_at) = snapshot.report(worker.url()).unwrap();
+        assert_eq!(sampled_at, at);
+        assert_eq!(report.loads[0].sampled_at, Some(at));
     }
 
     /// A record's age is the engine's word. One the one-way margin overflows,

@@ -25,7 +25,9 @@ use tonic_prost::ProstCodec;
 use super::{no_engine, no_health_check, BasicWorkerBuilder};
 use crate::{
     common_proto::{KvEventBatch, SubscribeKvEventsRequest},
-    connection::engine::{AdminAnswer, EngineConnection, EngineConnector, HealthAnswer, ZmqLink},
+    connection::engine::{
+        AdminAnswer, EngineConnection, EngineConnector, HealthAnswer, LoadRecordStream, ZmqLink,
+    },
     identity::basic::{ConnectionMode, Worker},
     worker::{ProfileOptions, RuntimeType, WorkerLoadResponse, WorkerType},
 };
@@ -210,12 +212,13 @@ impl EngineConnection for ScriptedEngine {
         .await
     }
 
-    async fn subscribe_load_records(&self) -> Result<Streaming<KvEventBatch>, Status> {
+    async fn subscribe_load_records(&self) -> Result<LoadRecordStream, Status> {
         self.subscribe(SubscribeKvEventsRequest {
             loads_only: true,
             ..Default::default()
         })
         .await
+        .map(|stream| Box::pin(stream) as _)
     }
 }
 
