@@ -335,7 +335,13 @@ impl StopSequenceDecoder {
     /// emitted prefix's tokens and the pending ones); a test of its bound.
     #[doc(hidden)]
     pub fn sequence_window_len(&self) -> usize {
-        self.sequence.token_ids().len()
+        self.sequence.window_len()
+    }
+
+    /// Whether the underlying `Sequence` installed a direct stream decoder.
+    #[cfg(test)]
+    pub(crate) fn has_direct_stream(&self) -> bool {
+        self.sequence.has_direct_stream()
     }
 
     fn with_sequence(sequence: Sequence, rules: StopRules) -> Self {
