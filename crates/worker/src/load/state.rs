@@ -76,6 +76,24 @@ pub(crate) enum Replaced {
     DroppedRanks(Arc<dyn Worker>, Vec<i32>),
 }
 
+/// Whether `LoadState::apply` admitted one outcome under the watch writer lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OutcomeStatus {
+    Rejected,
+    /// Admitted; `series_live` is true when the outcome installed a report
+    /// whose engine series stay live (`Live` or `KeptForScoring`).
+    Accepted {
+        series_live: bool,
+    },
+}
+
+/// Result of a `LoadState` publish or recovery: ended series plus the
+/// per-outcome admission status in input order.
+pub(super) struct PublishReport {
+    pub(super) replaced: Vec<Replaced>,
+    pub(super) statuses: Vec<OutcomeStatus>,
+}
+
 #[cfg_attr(test, derive(Clone, Debug))]
 pub(super) enum LoadOutcome {
     Start,
@@ -669,6 +687,8 @@ pub(crate) struct LoadState<G> {
     /// Snapshot publications, so tests can assert eviction batching stays
     /// bounded.
     publishes: AtomicU64,
+    #[cfg(test)]
+    before_apply: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl<G: Generation> LoadState<G> {
@@ -680,6 +700,8 @@ impl<G: Generation> LoadState<G> {
             pending_evictions: Mutex::new(Vec::new()),
             eviction_notify: Notify::new(),
             publishes: AtomicU64::new(0),
+            #[cfg(test)]
+            before_apply: Mutex::new(None),
         }
     }
 
@@ -696,15 +718,25 @@ impl<G: Generation> LoadState<G> {
     /// every outcome under the writer lock, including a poll with no row.
     /// Return displaced, withdrawn, and retired rows, plus ranks dropped when
     /// a live report shrinks, so the monitor can end their engine series.
+    #[cfg(test)]
     #[must_use = "a returned row's series end only where the caller ends them"]
-    pub(super) fn publish(
+    pub(super) fn publish(&self, outcomes: Vec<(Arc<dyn Worker>, LoadOutcome)>) -> Vec<Replaced> {
+        self.publish_with_status(outcomes).replaced
+    }
+
+    /// Publish outcomes under the writer lock, returning both ended series and
+    /// each outcome's admission status so callers commit pushed-file state and
+    /// gauge writes only for accepted publications.
+    #[must_use = "a returned row's series end only where the caller ends them"]
+    pub(super) fn publish_with_status(
         &self,
         mut outcomes: Vec<(Arc<dyn Worker>, LoadOutcome)>,
-    ) -> Vec<Replaced> {
+    ) -> PublishReport {
         Self::read_baselines(&mut outcomes);
         let mut replaced = Vec::new();
-        self.rebuild(|snapshot| self.apply(snapshot, outcomes, &mut replaced));
-        replaced
+        let mut statuses = Vec::with_capacity(outcomes.len());
+        self.rebuild(|snapshot| self.apply(snapshot, outcomes, &mut replaced, &mut statuses));
+        PublishReport { replaced, statuses }
     }
 
     /// Read each report's local in-flight baseline at its sample, outside
@@ -724,18 +756,25 @@ impl<G: Generation> LoadState<G> {
         snapshot: &mut LoadSnapshot,
         outcomes: Vec<(Arc<dyn Worker>, LoadOutcome)>,
         replaced: &mut Vec<Replaced>,
+        statuses: &mut Vec<OutcomeStatus>,
     ) -> bool {
+        #[cfg(test)]
+        if let Some(hook) = self.before_apply.lock().take() {
+            hook();
+        }
         let now = Instant::now();
         let publication = next_publication();
         let mut changed = false;
         for (worker, outcome) in outcomes {
             if !self.is_current_incarnation(&worker) {
+                statuses.push(OutcomeStatus::Rejected);
                 continue;
             }
             let url = worker.url();
             let mut sample = match outcome {
                 LoadOutcome::Start => {
                     if snapshot.update_for(&worker).is_some() {
+                        statuses.push(OutcomeStatus::Accepted { series_live: false });
                         continue;
                     }
                     let idle = Arc::new(idle_load(worker.as_ref()));
@@ -756,11 +795,13 @@ impl<G: Generation> LoadState<G> {
                 }
                 LoadOutcome::Empty => {
                     if matches!(snapshot.update_for(&worker), Some(LoadUpdate::Withdrawn(_))) {
+                        statuses.push(OutcomeStatus::Accepted { series_live: false });
                         continue;
                     }
                     None
                 }
                 LoadOutcome::Failed => {
+                    statuses.push(OutcomeStatus::Accepted { series_live: false });
                     let Some(old) = snapshot.entries.get_mut(url) else {
                         continue;
                     };
@@ -790,6 +831,8 @@ impl<G: Generation> LoadState<G> {
                     sample.series_live = false;
                 }
             }
+            let series_live = sample.as_ref().is_some_and(|s| s.series_live);
+            statuses.push(OutcomeStatus::Accepted { series_live });
             let entry = LoadEntry {
                 source: Arc::downgrade(&worker),
                 publication,
@@ -903,10 +946,22 @@ impl<G: Generation> LoadState<G> {
 
     /// The registry read can precede a replacement's first publication.
     /// Use that list only for starts. Check ownership again under the writer lock.
+    #[cfg(test)]
     #[must_use = "a displaced report can still have engine series"]
-    pub(super) fn recover(&self, mut starts: Vec<(Arc<dyn Worker>, LoadOutcome)>) -> Vec<Replaced> {
+    pub(super) fn recover(&self, starts: Vec<(Arc<dyn Worker>, LoadOutcome)>) -> Vec<Replaced> {
+        self.recover_with_status(starts).replaced
+    }
+
+    /// Rebuild entries from the registry and apply `starts`, returning both
+    /// ended series and per-start admission statuses.
+    #[must_use = "a displaced report can still have engine series"]
+    pub(super) fn recover_with_status(
+        &self,
+        mut starts: Vec<(Arc<dyn Worker>, LoadOutcome)>,
+    ) -> PublishReport {
         Self::read_baselines(&mut starts);
         let mut replaced = Vec::new();
+        let mut statuses = Vec::with_capacity(starts.len());
         self.rebuild(|snapshot| {
             let mut changed = false;
             snapshot.entries.retain(|_, entry| {
@@ -922,10 +977,10 @@ impl<G: Generation> LoadState<G> {
                 }
                 current
             });
-            changed |= self.apply(snapshot, starts, &mut replaced);
+            changed |= self.apply(snapshot, starts, &mut replaced, &mut statuses);
             changed
         });
-        replaced
+        PublishReport { replaced, statuses }
     }
 
     pub(super) fn clear(&self) {
@@ -956,6 +1011,13 @@ impl<G: Generation> LoadState<G> {
                 .sampled_at = sampled_at;
             true
         });
+    }
+
+    /// Run `hook` once right before `apply` checks incarnation ownership under
+    /// the watch writer lock, to exercise readiness flips in that window.
+    #[cfg(test)]
+    pub(crate) fn set_before_apply_for_test(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.before_apply.lock() = Some(Box::new(hook));
     }
 
     /// Let `mutate` edit the entries and publish only when something
