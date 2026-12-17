@@ -378,7 +378,7 @@ async fn a_superseded_grpc_probe_stops_registration_even_when_the_call_fails() {
         common_proto::KvEventBatch,
         connection::{
             backend_tls::{PoolBackendTlsRegistry, PoolTlsPolicyGuard},
-            engine::{AdminAnswer, EngineConnection, ZmqLink},
+            engine::{AdminAnswer, EngineConnection, LoadRecordStream, ZmqLink},
             http_client::STALE_POOL_TLS_POLICY,
         },
         inference_pool::InferencePoolKey,
@@ -475,9 +475,7 @@ async fn a_superseded_grpc_probe_stops_registration_even_when_the_call_fails() {
             Err(tonic::Status::unimplemented("unused"))
         }
 
-        async fn subscribe_load_records(
-            &self,
-        ) -> Result<tonic::Streaming<KvEventBatch>, tonic::Status> {
+        async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
             Err(tonic::Status::unimplemented("unused"))
         }
     }
