@@ -738,6 +738,11 @@ pub(super) fn exact_resample_kernel_bounds(
     src_sample_rate: usize,
     dst_sample_rate: usize,
 ) -> Result<(usize, usize, f64, usize, usize), TransformError> {
+    if src_sample_rate == 0 || dst_sample_rate == 0 {
+        return Err(TransformError::ShapeError(
+            "audio resampling rates must be positive".to_string(),
+        ));
+    }
     let gcd = greatest_common_divisor(src_sample_rate, dst_sample_rate);
     let orig_freq = src_sample_rate / gcd;
     let new_freq = dst_sample_rate / gcd;
@@ -1763,6 +1768,18 @@ mod tests {
                 out.capacity(),
                 out.len(),
                 "src={src_rate} dst={dst_rate} len={len}"
+            );
+        }
+    }
+
+    /// Pins zero-rate refusal in `exact_resample_kernel_bounds` without panic.
+    #[test]
+    fn exact_resample_kernel_bounds_rejects_zero_rates() {
+        for (src, dst) in [(0, 24_000), (24_000, 0), (0, 0)] {
+            let err = super::exact_resample_kernel_bounds(src, dst).unwrap_err();
+            assert!(
+                matches!(err, TransformError::ShapeError(ref msg) if msg.contains("positive")),
+                "({src}, {dst}): unexpected error {err}"
             );
         }
     }
