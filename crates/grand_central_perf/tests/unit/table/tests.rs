@@ -61,6 +61,8 @@ fn the_harness_own_table_names_its_cells_and_what_each_is_read_beside() {
             ("sessions", None),
             ("sessions-no-key", None),
             ("sessions-first", None),
+            ("consistent-hashing", None),
+            ("consistent-hashing-no-key", None),
             ("pick-random", None),
             ("pick-round-robin", Some("pick-random")),
             ("pick-passthrough", Some("pick-random")),
@@ -187,6 +189,44 @@ fn each_rebuild_adds_one_step_to_the_same_decision() {
         assert_eq!(cell.program, plain.program, "{name}");
         assert_eq!(cell.args, format!("{} --rebuild {mode}", plain.args));
         assert_eq!(cell.counts, Some([5_000, 15_000]), "{name}");
+    }
+}
+
+#[test]
+fn consistent_hashing_cells_cover_keyed_and_unkeyed_ring_decisions() {
+    let table = Table::current().expect("the current table");
+    assert_eq!(table.sizes, [8, 64, 512]);
+    let cases = [
+        ("consistent-hashing", "consistent_hashing", "decide_at"),
+        (
+            "consistent-hashing-no-key",
+            "consistent_hashing_no_key",
+            "place",
+        ),
+    ];
+    for (name, bench_cell, entry) in cases {
+        let cell = table.cell(name).expect("a consistent-hashing cell");
+        assert_eq!(cell.set, CellSet::PullRequest, "{name}");
+        assert_eq!(cell.control, None, "{name}");
+        assert_eq!(cell.program, "in_process", "{name}");
+        assert_eq!(
+            cell.line(64, 20_000),
+            [
+                "--cell",
+                bench_cell,
+                "--workers",
+                "64",
+                "--callers",
+                "1",
+                "--decisions",
+                "20000",
+                "--entry",
+                entry,
+                "--upkeep-thread",
+                "0",
+            ],
+            "{name}"
+        );
     }
 }
 
