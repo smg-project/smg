@@ -889,6 +889,7 @@ const MEMBERSHIP_FIELDS: &[(&str, &[ResumeField])] = &[
             ("encode", 17, Type::Message),
             ("priority", 18, Type::Sint32),
             ("drain_settle_secs", 19, Type::Uint32),
+            ("kv_events", 20, Type::Bool),
         ],
     ),
 ];
@@ -1006,6 +1007,29 @@ fn the_membership_fields_are_pinned() {
             &["Pending", "Ready", "NotReady", "Draining", "Failed"]
         ))
     );
+
+    // Optional presence for partial signal override and optimistic revision guard.
+    for (msg_name, field_name, number, kind) in [
+        ("WorkerSpec", "kv_events", 20, Type::Bool),
+        (
+            "RegisterWorkerRequest",
+            "expected_revision",
+            4,
+            Type::Uint64,
+        ),
+    ] {
+        let compiled = message(controller, msg_name)
+            .unwrap_or_else(|| panic!("{msg_name} is missing from {CONTROLLER_PROTO}"));
+        let found: Vec<_> = fields(compiled)
+            .into_iter()
+            .filter(|(name, _, _, _, _)| name == field_name)
+            .collect();
+        assert_eq!(
+            found,
+            [(field_name.to_owned(), number, kind, false, true)],
+            "{msg_name}.{field_name} moved or lost optional presence"
+        );
+    }
 }
 
 /// The ingestion scope left the principal's scopes with its two relay calls:

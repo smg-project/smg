@@ -708,3 +708,282 @@ fn a_registration_states_its_bootstrap_port_and_a_change_of_it_is_made_in_place(
         .expect("registered");
     assert_eq!(row_of(&told).pairing, None);
 }
+
+#[test]
+fn an_events_only_registration_keeps_other_signals_under_the_lock() {
+    let (store, door) = door();
+    let cred_url = "http://user:pw@10.0.0.5:8000";
+    let initial = proto::WorkerSpec {
+        signals: Some(proto::Signals {
+            events: true,
+            loads: true,
+            scrape: true,
+            scrape_interval_ms: 2_500,
+            ..Default::default()
+        }),
+        ..spec(cred_url)
+    };
+    let first = row_of(
+        &door
+            .register(&operator(), under(TERM), &ask(initial, Mode::Add))
+            .expect("registered"),
+    );
+    let off = proto::WorkerSpec {
+        url: cred_url.to_owned(),
+        kv_events: Some(false),
+        ..Default::default()
+    };
+    let toggled = door
+        .register(&operator(), under(TERM), &ask(off.clone(), Mode::Upsert))
+        .expect("events off");
+    assert!(matches!(toggled.event, Some(Event::Relabelled(_))));
+    let row = row_of(&toggled);
+    assert_eq!((row.id, row.revision), (first.id, 2));
+    let sig = row.signals.expect("signals");
+    assert_eq!(
+        (sig.events, sig.loads, sig.scrape_interval_ms),
+        (false, true, 2_500)
+    );
+
+    // Repeating equal kv_events writes nothing.
+    let epoch = store.epoch();
+    let unmoved = door
+        .register(&operator(), under(TERM), &ask(off, Mode::Upsert))
+        .expect("unmoved");
+    assert_eq!((row_of(&unmoved).revision, store.epoch()), (2, epoch));
+
+    // Switching wire off gRPC with kv_events=false clears events and keeps loads/scrape.
+    let to_http = proto::WorkerSpec {
+        url: cred_url.to_owned(),
+        wire: proto::WireMode::Http as i32,
+        kv_events: Some(false),
+        ..Default::default()
+    };
+    let switched = door
+        .register(&operator(), under(TERM), &ask(to_http, Mode::Upsert))
+        .expect("switched");
+    assert!(matches!(switched.event, Some(Event::Replaced(_))));
+    let row = row_of(&switched);
+    assert_ne!(row.id, first.id);
+    let sig = row.signals.expect("signals");
+    assert_eq!(
+        (sig.events, sig.loads, sig.scrape_interval_ms),
+        (false, true, 2_500)
+    );
+
+    // MODE_REPLACE with kv_events=true restores events and keeps loads/scrape.
+    let back = proto::WorkerSpec {
+        url: cred_url.to_owned(),
+        wire: proto::WireMode::Grpc as i32,
+        kv_events: Some(true),
+        ..Default::default()
+    };
+    let replaced = door
+        .register(&operator(), under(TERM), &ask(back, Mode::Replace))
+        .expect("replaced");
+    let sig = row_of(&replaced).signals.expect("signals");
+    assert_eq!(
+        (sig.events, sig.loads, sig.scrape_interval_ms),
+        (true, true, 2_500)
+    );
+
+    // Conflicting signals + kv_events is INVALID_ARGUMENT even on REPLACE of an absent URL.
+    let conflict = proto::WorkerSpec {
+        url: "grpc://10.0.0.99:8000".to_owned(),
+        signals: Some(proto::Signals::default()),
+        kv_events: Some(false),
+        ..Default::default()
+    };
+    let err = door
+        .register(&operator(), under(TERM), &ask(conflict, Mode::Replace))
+        .expect_err("conflict refused");
+    assert_eq!(err.code(), Code::InvalidArgument);
+    assert!(err.message().starts_with("spec.kv_events: "), "{err}");
+
+    // Multi-rank upsert with kv_events preserves each rank's other signals.
+    let ranked_url = "grpc://10.0.0.7:8000";
+    let ranked = proto::WorkerSpec {
+        signals: Some(proto::Signals {
+            events: true,
+            loads: true,
+            scrape: true,
+            scrape_interval_ms: 1_500,
+            ..Default::default()
+        }),
+        ..wide(ranked_url, 2)
+    };
+    door.register(&operator(), under(TERM), &ask(ranked, Mode::Add))
+        .expect("ranks added");
+    let ranks_off = proto::WorkerSpec {
+        kv_events: Some(false),
+        ..wide(ranked_url, 2)
+    };
+    door.register(&operator(), under(TERM), &ask(ranks_off, Mode::Upsert))
+        .expect("ranks events off");
+    for rank in 0..2 {
+        let stored = door
+            .objects
+            .read_row_under(&format!("{ranked_url}@{rank}"))
+            .expect("rank row");
+        assert_eq!(
+            stored.facts.signals,
+            store::Signals {
+                events: false,
+                loads: true,
+                scrape_interval_ms: 1_500,
+            }
+        );
+    }
+}
+
+#[test]
+fn a_registration_with_expected_revision_guards_standing_rows_under_the_lock() {
+    let (store, door) = door();
+    let added = row_of(
+        &door
+            .register(&operator(), under(TERM), &ask(spec(URL), Mode::Add))
+            .expect("registered"),
+    );
+    assert_eq!(added.revision, 1);
+
+    let moved_spec = proto::WorkerSpec {
+        labels: [("tier".to_owned(), "gpu".to_owned())].into(),
+        ..spec(URL)
+    };
+    let moved = row_of(
+        &door
+            .register(
+                &operator(),
+                under(TERM),
+                &ask(moved_spec.clone(), Mode::Upsert),
+            )
+            .expect("moved to rev 2"),
+    );
+    assert_eq!(moved.revision, 2);
+    let epoch = store.epoch();
+
+    // Stale revision on UPSERT (differing facts and equal facts) and REPLACE is refused.
+    for (mode, stated) in [
+        (Mode::Upsert, spec(URL)),
+        (Mode::Upsert, moved_spec.clone()),
+        (Mode::Replace, moved_spec.clone()),
+    ] {
+        let stale = proto::RegisterWorkerRequest {
+            expected_revision: Some(1),
+            ..ask(stated, mode)
+        };
+        let err = door
+            .register(&operator(), under(TERM), &stale)
+            .expect_err("stale revision refused");
+        assert_eq!(err.code(), Code::FailedPrecondition, "{mode:?}");
+        assert_eq!(err.message(), "the row is at revision 2", "{mode:?}");
+    }
+    assert_eq!(store.epoch(), epoch);
+
+    // Matching revision succeeds on UPSERT and REPLACE.
+    let guarded_upsert = proto::RegisterWorkerRequest {
+        expected_revision: Some(2),
+        ..ask(
+            proto::WorkerSpec {
+                labels: [("tier".to_owned(), "prod".to_owned())].into(),
+                ..spec(URL)
+            },
+            Mode::Upsert,
+        )
+    };
+    let rev3 = row_of(
+        &door
+            .register(&operator(), under(TERM), &guarded_upsert)
+            .expect("matching upsert"),
+    );
+    assert_eq!((rev3.id, rev3.revision), (added.id, 3));
+
+    let guarded_replace = proto::RegisterWorkerRequest {
+        expected_revision: Some(3),
+        ..ask(spec(URL), Mode::Replace)
+    };
+    let replaced = row_of(
+        &door
+            .register(&operator(), under(TERM), &guarded_replace)
+            .expect("matching replace"),
+    );
+    assert_ne!(replaced.id, added.id);
+    assert_eq!(replaced.revision, 1);
+
+    // Old client (expected_revision unset) still updates without a revision guard.
+    let unguarded = row_of(
+        &door
+            .register(&operator(), under(TERM), &ask(moved_spec, Mode::Upsert))
+            .expect("old client upsert"),
+    );
+    assert_eq!(unguarded.revision, 2);
+
+    // Absent URL with expected_revision is NOT_FOUND (even when wire/role are omitted).
+    let absent_url = "grpc://10.0.0.88:8000";
+    let epoch = store.epoch();
+    for stated in [
+        spec(absent_url),
+        proto::WorkerSpec {
+            url: absent_url.to_owned(),
+            ..Default::default()
+        },
+    ] {
+        let req = proto::RegisterWorkerRequest {
+            expected_revision: Some(1),
+            ..ask(stated, Mode::Upsert)
+        };
+        let err = door
+            .register(&operator(), under(TERM), &req)
+            .expect_err("absent URL refused");
+        assert_eq!(err.code(), Code::NotFound);
+    }
+    assert_eq!(store.epoch(), epoch);
+
+    // Another maker is told PERMISSION_DENIED ahead of a stale revision check.
+    let other_url = "grpc://10.0.0.77:8000";
+    let maker = found("pods/a");
+    door.upsert(
+        &operator(),
+        &maker,
+        TERM,
+        &ask(spec(other_url), Mode::Upsert),
+    )
+    .expect("provider row");
+    let wrong_maker = proto::RegisterWorkerRequest {
+        expected_revision: Some(99),
+        ..ask(spec(other_url), Mode::Upsert)
+    };
+    let err = door
+        .register(&operator(), under(TERM), &wrong_maker)
+        .expect_err("other maker refused");
+    assert_eq!(err.code(), Code::PermissionDenied);
+
+    // Invalid expected_revision uses are INVALID_ARGUMENT by expected_revision.
+    let invalid_cases = [
+        proto::RegisterWorkerRequest {
+            expected_revision: Some(0),
+            ..ask(spec(URL), Mode::Upsert)
+        },
+        proto::RegisterWorkerRequest {
+            expected_revision: Some(1),
+            ..ask(spec(absent_url), Mode::Add)
+        },
+        proto::RegisterWorkerRequest {
+            spec: Some(spec(absent_url)),
+            mode: Mode::Unspecified as i32,
+            wait_ready: false,
+            expected_revision: Some(1),
+        },
+        proto::RegisterWorkerRequest {
+            expected_revision: Some(1),
+            ..ask(wide(absent_url, 2), Mode::Upsert)
+        },
+    ];
+    for req in invalid_cases {
+        let err = door
+            .register(&operator(), under(TERM), &req)
+            .expect_err("invalid expected_revision");
+        assert_eq!(err.code(), Code::InvalidArgument);
+        assert!(err.message().starts_with("expected_revision: "), "{err}");
+    }
+}

@@ -290,6 +290,7 @@ async fn the_services_calls_write_the_worker_objects_its_decisions_read() {
             spec: Some(spec),
             mode: Mode::Add as i32,
             wait_ready: false,
+            ..Default::default()
         };
         let told = shared.door.register(&by, || Ok(TERM), &asked);
         match told.expect("the service's door takes the worker").event {

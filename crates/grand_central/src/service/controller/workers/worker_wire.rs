@@ -970,6 +970,12 @@ fn over(
             timeout_ms: or_default(policy.timeout_ms, default.timeout_ms),
             probes: !policy.disabled,
         });
+    if spec.signals.is_some() && spec.kv_events.is_some() {
+        return Err(refused(
+            "spec.kv_events",
+            "kv_events cannot be set alongside signals",
+        ));
+    }
     if let Some(signals) = &spec.signals {
         if signals.scrape && signals.scrape_interval_ms == 0 {
             return Err(refused(
@@ -997,6 +1003,8 @@ fn over(
             loads: signals.loads,
             scrape_interval_ms: signals.scrape_interval_ms,
         };
+    } else if let Some(events) = spec.kv_events {
+        facts.signals.events = events;
     }
     // Each field is within its own bound here. What a new row leaves
     // unnamed is told next, and the row whole last: only a row that can be

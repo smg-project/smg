@@ -1533,6 +1533,13 @@ message RegisterWorkerRequest {
   // field's name, where the controller runs no handshake that ends the
   // wait.
   bool wait_ready = 3;
+  // The standing row's revision the caller read; FAILED_PRECONDITION when the
+  // row moved, NOT_FOUND when no row stands under the URL, and
+  // PERMISSION_DENIED first when another maker owns the standing row
+  // (WorkerRow.maker). Unset skips the check. INVALID_ARGUMENT by this
+  // field's name with MODE_ADD (or MODE_UNSPECIFIED), with dp_size above 1,
+  // or when set to 0.
+  optional uint64 expected_revision = 4;
 }
 
 // A registration before the handshake fills the row. A name is taken as
@@ -1653,6 +1660,12 @@ message WorkerSpec {
   // row's, and a new row that states none waits the default window. Zero
   // is a window of no wait.
   optional uint32 drain_settle_secs = 19;
+  // Overrides `signals.events` alone without disturbing the row's other
+  // signals (`loads`, `scrape`, `scrape_interval_ms`, `scrape_family`).
+  // Unset keeps the row's `events` (or `false` on a new row) unless
+  // `signals` is present. INVALID_ARGUMENT by `spec.kv_events` when set
+  // alongside `signals`.
+  optional bool kv_events = 20;
 }
 
 message PatchWorkerRequest {

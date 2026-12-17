@@ -233,6 +233,12 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
 
 - A scrape needs an interval and uses the registered runtime's parser.
 
+- `WorkerSpec.kv_events` updates only `signals.events` while keeping the row's other signals.
+  Setting it alongside `signals` is refused with `INVALID_ARGUMENT`.
+
+- `RegisterWorkerRequest.expected_revision` guards a replace or upsert against a stale revision under the membership lock.
+  It refuses an absent URL with `NOT_FOUND`, a different maker with `PERMISSION_DENIED`, and a moved row with `FAILED_PRECONDITION`.
+
 - The stock controller's load monitor reads an HTTP worker by the controller's own load interval, whatever the row's scrape interval.
 
 - Probes default to three failures, two successes, a 60-second interval and a five-second timeout.
