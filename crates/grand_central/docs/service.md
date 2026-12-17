@@ -43,7 +43,7 @@ Then use the service:
 
 - A registration's `spec.health_policy` sets its probes, and one left unset takes the controller's defaults: see [Probes](worker-rows.md#probes).
 
-- Under the default policy a registered worker is probed at once and is ready as soon as that first check passes.
+- A registered worker whose checks are on is probed at once and is ready as soon as that first check passes, whatever its `success_threshold`.
   One whose checks are off (`disabled`) is ready at its registration.
 
 - Use `Session` and `Decide` on the gateway listener to ask for a worker.

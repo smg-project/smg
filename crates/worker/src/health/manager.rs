@@ -1096,12 +1096,13 @@ fn queue_due_probes<G: Generation>(
 
     let mut removals = Vec::new();
     for worker_id in due_ids {
-        let Some(worker) = registry.get(&worker_id) else {
+        let Some((worker, launched_status, expected_revision)) =
+            registry.snapshot_for_probe(&worker_id)
+        else {
             next_check.remove(&worker_id);
             continue;
         };
 
-        let launched_status = worker.status();
         let slot = ProbeSlot::of_worker(
             registry,
             &worker_id,
@@ -1120,13 +1121,12 @@ fn queue_due_probes<G: Generation>(
                 removals.push(RemovalCandidate {
                     worker_id: worker_id.clone(),
                     url: worker.base_url().to_string(),
-                    expected_revision: worker.revision(),
+                    expected_revision,
                 });
                 continue;
             }
         };
 
-        let expected_revision = worker.revision();
         next_check.insert(worker_id.clone(), deadline_after(now, interval));
         in_flight.insert(worker_id.clone());
         probes.push(Box::pin(async move {

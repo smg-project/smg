@@ -1408,7 +1408,7 @@ impl BasicWorker {
                     // Handshake landed: wake the manager to promote now
                     // rather than on the next poll. A dropped signal (no
                     // manager, or receiver gone) is harmless — polling
-                    // still promotes on the success threshold.
+                    // still promotes on the first passing probe.
                     if let Some(tx) = &signal_tx {
                         let _ = tx.send(WorkerConnected { url, revision }.into());
                     }

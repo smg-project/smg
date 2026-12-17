@@ -560,7 +560,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         // existing worker, to preserve its prior status). Otherwise:
         // - workers with health checks disabled start Ready (routable)
         // - workers with health checks enabled start Pending (not routable
-        //   until the health checker promotes them after success_threshold)
+        //   until their first passing health probe promotes them)
         let initial_status =
             self.initial_status
                 .unwrap_or(if metadata.health_config.disable_health_check {

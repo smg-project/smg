@@ -246,9 +246,9 @@ use crate::{
         engine::{EngineConnection, EngineConnector, HealthAnswer, ZmqLink},
         http_client::LazyHttpClient,
     },
-    health::circuit_breaker::CircuitState,
+    health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
     identity::{
-        basic::{ConnectionMode, RuntimeType, Worker, WorkerType},
+        basic::{BasicWorker, ConnectionMode, RuntimeType, Worker, WorkerMetadata, WorkerType},
         builder,
         error::WorkerError,
     },
@@ -3257,6 +3257,166 @@ async fn test_apply_probe_completion_discards_stale_probe_after_replace() {
     assert_eq!(
         registry.get(&worker_id).unwrap().status(),
         WorkerStatus::Ready
+    );
+}
+
+struct ReplacedDuringProbeQueue {
+    inner: BasicWorker,
+    on_metadata: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl std::fmt::Debug for ReplacedDuringProbeQueue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.inner, f)
+    }
+}
+
+#[async_trait]
+impl Worker for ReplacedDuringProbeQueue {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self.inner.as_any()
+    }
+    fn url(&self) -> &str {
+        self.inner.url()
+    }
+    fn api_key(&self) -> Option<&String> {
+        self.inner.api_key()
+    }
+    fn worker_type(&self) -> &WorkerType {
+        self.inner.worker_type()
+    }
+    fn connection_mode(&self) -> &ConnectionMode {
+        self.inner.connection_mode()
+    }
+    fn status(&self) -> WorkerStatus {
+        self.inner.status()
+    }
+    fn revision(&self) -> u64 {
+        self.inner.revision()
+    }
+    fn set_status(&self, status: WorkerStatus) {
+        self.inner.set_status(status);
+    }
+    fn runtime_state(&self) -> Option<Arc<WorkerRuntime>> {
+        self.inner.runtime_state()
+    }
+    fn load(&self) -> usize {
+        self.inner.load()
+    }
+    fn increment_load(&self) {
+        self.inner.increment_load();
+    }
+    fn decrement_load(&self) {
+        self.inner.decrement_load();
+    }
+    fn routing_key_load(&self) -> usize {
+        self.inner.routing_key_load()
+    }
+    fn routing_key_inflight(&self, routing_key: &str) -> usize {
+        self.inner.routing_key_inflight(routing_key)
+    }
+    fn increment_routing_key_load(&self, routing_key: &str) {
+        self.inner.increment_routing_key_load(routing_key);
+    }
+    fn decrement_routing_key_load(&self, routing_key: &str) {
+        self.inner.decrement_routing_key_load(routing_key);
+    }
+    fn processed_requests(&self) -> usize {
+        self.inner.processed_requests()
+    }
+    fn increment_processed(&self) {
+        self.inner.increment_processed();
+    }
+    fn metadata(&self) -> &WorkerMetadata {
+        let replace = self.on_metadata.lock().take();
+        if let Some(replace) = replace {
+            replace();
+        }
+        self.inner.metadata()
+    }
+    fn circuit_breaker_state(&self) -> CircuitState {
+        self.inner.circuit_breaker_state()
+    }
+    fn circuit_breaker_can_execute(&self) -> bool {
+        self.inner.circuit_breaker_can_execute()
+    }
+    fn record_circuit_breaker_outcome(&self, success: bool) {
+        self.inner.record_circuit_breaker_outcome(success);
+    }
+    fn resilience(&self) -> &ResolvedResilience {
+        self.inner.resilience()
+    }
+    fn http_client(&self) -> Arc<reqwest::Client> {
+        self.inner.http_client()
+    }
+    fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+        self.inner.http_client_handle_if_initialized()
+    }
+    async fn check_health_async(&self) -> WorkerResult<()> {
+        Ok(())
+    }
+    async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+        self.inner.engine_connection().await
+    }
+}
+
+/// A same-URL replacement landing while a probe is being queued must not inherit
+/// the replaced worker's passing probe as its own revision.
+#[tokio::test]
+async fn a_replacement_during_probe_queue_is_not_admitted_by_the_replaced_workers_probe() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let old = Arc::new(ReplacedDuringProbeQueue {
+        inner: BasicWorkerBuilder::new("http://w:1")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .health_config(cfg(2, 3))
+            .build(),
+        on_metadata: parking_lot::Mutex::new(None),
+    });
+    old.set_status(WorkerStatus::Ready);
+    let worker_id = registry.register(old.clone()).expect("register old worker");
+    let old_revision = old.revision();
+
+    let replacement: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://w:1")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(cfg(2, 3))
+            .build(),
+    );
+    let replace_registry = Arc::clone(&registry);
+    let replace_worker = Arc::clone(&replacement);
+    *old.on_metadata.lock() = Some(Box::new(move || {
+        replace_registry.register_or_replace_starting_anew(replace_worker, false);
+    }));
+
+    let now = tokio::time::Instant::now();
+    let mut next_check = HashMap::from([(worker_id.clone(), now)]);
+    let mut in_flight = HashSet::new();
+    let mut probes: ProbeFutures = FuturesUnordered::new();
+    let removals = queue_due_probes(
+        &registry,
+        &test_config(),
+        &mut next_check,
+        &mut in_flight,
+        &mut probes,
+        now,
+    );
+    assert!(removals.is_empty());
+
+    let completion = probes.next().await.expect("a queued probe");
+    let expected_revision = completion.expected_revision;
+    let answer = apply_probe_completion(&registry, &*registry, completion, None, None).await;
+    assert_eq!(
+        answer,
+        ProbeAnswer::Stale,
+        "a probe of the replaced worker must not apply to its replacement"
+    );
+    assert_eq!(expected_revision, old_revision);
+    assert_eq!(
+        replacement.status(),
+        WorkerStatus::Pending,
+        "a pending replacement must not become Ready on its predecessor's passing probe"
     );
 }
 

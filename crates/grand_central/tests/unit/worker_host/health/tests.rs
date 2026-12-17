@@ -170,7 +170,7 @@ fn a_probe_short_of_its_threshold_answers_the_status_that_stands() {
     );
     replica.assert_statuses(Some(RowStatus::NotReady), ObjectStatus::NotReady);
     assert_eq!(
-        adapter.probe_outcome(&replica.id, true, replica.revision, ObjectStatus::NotReady),
+        adapter.probe_outcome(&replica.id, true, replica.revision, ObjectStatus::Ready),
         ProbeAnswer::Stood(ObjectStatus::NotReady)
     );
     replica.assert_statuses(Some(RowStatus::NotReady), ObjectStatus::NotReady);

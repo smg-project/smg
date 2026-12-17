@@ -476,7 +476,7 @@ pub struct HealthCheckConfig {
     #[serde(default = "default_health_check_interval")]
     pub check_interval_secs: u64,
 
-    /// Number of successful health checks needed to mark worker as healthy (default: 2).
+    /// Consecutive passing health checks a NotReady or Failed worker needs to return to Ready (default: 2).
     #[serde(default = "default_health_success_threshold")]
     pub success_threshold: u32,
 
