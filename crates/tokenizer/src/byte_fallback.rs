@@ -806,11 +806,16 @@ impl ByteFallbackStream {
         self.step_slow_into(token_id, out)
     }
 
-    pub(crate) fn finish_into(&mut self, out: &mut String) -> Result<bool> {
-        let (was_window, seeded) = (self.state == STREAM_WINDOW, self.seeded);
+    #[inline]
+    pub(crate) fn finish(&mut self) -> Result<String> {
+        let was_window = self.state == STREAM_WINDOW;
+        let seeded = self.seeded;
         (self.state, self.fast_limit, self.seeded) = (STREAM_EMPTY, 0, false);
-        let Some(w) = self.window.as_mut().filter(|_| was_window) else {
-            return Ok(false);
+        if !was_window {
+            return Ok(String::new());
+        }
+        let Some(w) = self.window.as_mut() else {
+            return Ok(String::new());
         };
         let (ids, pfx, idx) = (&mut w.token_ids, &mut w.cached_prefix, &mut w.prefix_index);
         let skip = self.skip_special_tokens;
@@ -819,10 +824,10 @@ impl ByteFallbackStream {
         } else {
             self.tokenizer.finish_unseeded_decode(ids, pfx, idx, skip)?
         };
-        self.mismatches += u32::from(step.prefix_mismatch);
-        let text = step.into_text();
-        out.push_str(&text);
-        Ok(!text.is_empty())
+        if step.prefix_mismatch {
+            self.mismatches += 1;
+        }
+        Ok(step.into_text())
     }
 
     pub(crate) fn reset(&mut self) {
