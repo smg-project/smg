@@ -3695,46 +3695,86 @@ fn muse_spark_invalid_batches_refuse_without_large_allocations() {
         samples: vec![0.1_f32; 65_536],
         sample_rate: 24_000,
     };
-    let cases: [(&str, Vec<DecodedAudio>, &str); 4] = [
+    // 65,536 samples at 16 kHz must be resampled: its 256 KiB strip exceeds LARGE.
+    let prefix_16k = DecodedAudio {
+        samples: vec![0.1_f32; 65_536],
+        sample_rate: 16_000,
+    };
+    // 1,610 samples at 161 Hz resample to 240,000 f32s (960 KB >= LARGE = 256 KiB)
+    // while staying well below smaller runner caps such as 128 MiB.
+    let impractical_161 = DecodedAudio {
+        samples: vec![0.0_f32; 1_610],
+        sample_rate: 161,
+    };
+    let impractical_23999 = DecodedAudio {
+        samples: vec![0.0_f32; 16_000],
+        sample_rate: 23_999,
+    };
+    let over_cap = DecodedAudio {
+        samples: vec![0.0_f32; 16_000],
+        sample_rate: 1,
+    };
+    let nan_clip = DecodedAudio {
+        samples: vec![0.0_f32, f32::NAN, 0.25],
+        sample_rate: 16_000,
+    };
+    let zero_rate = DecodedAudio {
+        samples: vec![0.1_f32; 16],
+        sample_rate: 0,
+    };
+    let empty = DecodedAudio {
+        samples: Vec::new(),
+        sample_rate: 16_000,
+    };
+    let cases: [(&str, Vec<DecodedAudio>, &str); 10] = [
         (
-            "prefix + over_cap",
-            vec![
-                prefix.clone(),
-                DecodedAudio {
-                    samples: vec![0.0_f32; 16_000],
-                    sample_rate: 1,
-                },
-            ],
+            "prefix24k + over_cap",
+            vec![prefix.clone(), over_cap.clone()],
             "decoded",
         ),
         (
-            "prefix + nan",
-            vec![
-                prefix.clone(),
-                DecodedAudio {
-                    samples: vec![0.0_f32, f32::NAN, 0.25],
-                    sample_rate: 16_000,
-                },
-            ],
+            "prefix24k + nan",
+            vec![prefix.clone(), nan_clip.clone()],
             "non-finite",
         ),
         (
-            "prefix + impractical_161hz",
-            vec![
-                prefix,
-                DecodedAudio {
-                    samples: vec![0.0_f32; 402_500],
-                    sample_rate: 161,
-                },
-            ],
+            "prefix24k + impractical_161hz",
+            vec![prefix, impractical_161.clone()],
             "practical size",
         ),
         (
-            "solo impractical_161hz (240 MB if reserved)",
-            vec![DecodedAudio {
-                samples: vec![0.0_f32; 402_500],
-                sample_rate: 161,
-            }],
+            "solo impractical_161hz (960 KB if reserved)",
+            vec![impractical_161.clone()],
+            "practical size",
+        ),
+        (
+            "prefix16k + zero_rate",
+            vec![prefix_16k.clone(), zero_rate],
+            "no sample rate",
+        ),
+        (
+            "prefix16k + empty",
+            vec![prefix_16k.clone(), empty],
+            "no samples",
+        ),
+        (
+            "prefix16k + nan",
+            vec![prefix_16k.clone(), nan_clip],
+            "non-finite",
+        ),
+        (
+            "prefix16k + over_cap",
+            vec![prefix_16k.clone(), over_cap],
+            "decoded",
+        ),
+        (
+            "prefix16k + impractical_161hz",
+            vec![prefix_16k.clone(), impractical_161],
+            "practical size",
+        ),
+        (
+            "prefix16k + impractical_23999hz",
+            vec![prefix_16k, impractical_23999],
             "practical size",
         ),
     ];
