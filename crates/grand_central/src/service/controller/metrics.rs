@@ -41,7 +41,9 @@ use smg_worker::{
 use tokio::task::{self, JoinHandle};
 
 use super::{
-    decision_slots::{DecideCounter, DecideStats, ANSWER_TIME_BOUNDS, MATCH_RATIO_SCALE},
+    decision_slots::{
+        DecideCounter, DecideStats, ANSWER_TIME_BOUNDS, MATCH_RATIO_BUCKETS, MATCH_RATIO_SCALE,
+    },
     policy::generations::Generations,
     readiness::{Sample, State},
     settings::Mismatches,
@@ -1043,7 +1045,7 @@ fn write_decide_seconds(counts: &DecideStats, page: &mut String) {
     }
 }
 
-const MATCH_RATIO_BOUNDS: [&str; 11] = [
+const MATCH_RATIO_BOUNDS: [&str; MATCH_RATIO_BUCKETS - 1] = [
     "0", "0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "1",
 ];
 

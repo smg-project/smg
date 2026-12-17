@@ -268,13 +268,14 @@ fn match_ratio_bin(blocks: u16, of: u16) -> (usize, u64) {
         return (0, 0);
     }
     if blocks == of {
-        return (10, MATCH_RATIO_SCALE);
+        return (MATCH_RATIO_BUCKETS - 2, MATCH_RATIO_SCALE);
     }
     let of = u64::from(of);
     let scaled = (u64::from(blocks) * MATCH_RATIO_SCALE + of / 2) / of;
     // Rounding error (<= 0.5e-12) is six orders of magnitude below the smallest gap
     // between any u16 fraction and a decile boundary (>= 1 / 655_350).
-    let bucket = (scaled.saturating_add(MATCH_RATIO_STEP - 1) / MATCH_RATIO_STEP).min(11);
+    let bucket = (scaled.saturating_add(MATCH_RATIO_STEP - 1) / MATCH_RATIO_STEP)
+        .min((MATCH_RATIO_BUCKETS - 1) as u64);
     (bucket as usize, scaled)
 }
 

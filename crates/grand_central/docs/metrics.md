@@ -274,7 +274,7 @@ The table below sets the classic gateway's metrics beside those of a gateway tha
 | `smg_routing_key_source_total{source}` | Same | Kept. Under the engine a placed request counts once for each side whose sessions rule read its key as an override. Silent where a controller decides. |
 | `smg_cache_aware_policy_branch_total{selection,branch}`, `smg_selection_decisions_total{selection,outcome}`, `smg_selection_time_to_first_token_seconds{model,selection,outcome}`, `smg_manual_policy_branch_total{branch}`, `smg_consistent_hashing_policy_branch_total{branch}`, `smg_prefix_hash_policy_branch_total{branch}` | — | — |
 | `smg_policy_inflight_reconciled_total{policy}` | — | Planned rename to `smg_policy_lease_expired_total{kind}`. No code writes the new name yet. |
-| `smg_cache_aware_match_ratio{selection}` | Same | Kept on standalone gateways and on the controller for remote decisions, under `selection="engine"`. [The match ratio](#the-match-ratio) has the rules. |
+| `smg_cache_aware_match_ratio{selection}` | Same | Kept (`selection="engine"`). With a controller, the gateway observes its own placements and the controller observes its picks on its page. [The match ratio](#the-match-ratio) has the rules. |
 | `smg_kv_index_lookup_seconds` | — | Written by the classic `cache_aware` policy alone, at its index lookup. |
 | `smg_cache_placement_entries` | Same | Kept under a hash index: each sweep of the placement maps the gateway lends the engine writes it, as the classic policy's placement sweep does. |
 | `smg_cache_tree_tokens`, `smg_cache_tree_chars`, `smg_cache_tree_tenants` | Same | Kept for the trees the gateway lends the engine. See [The tree sizes](#the-tree-sizes). |
@@ -356,10 +356,13 @@ Under the engine `smg_cache_aware_match_ratio` is observed from the overlap a pi
 - The gateway observes it from the placement the one call answers (`Placement::overlap`): once at most for each placement, a single request's or a pair's.
   A placement that states none observes nothing.
 
-- Under a remote controller, the controller observes `Pick::overlap` once for each decision it accepts that states a share, and exports `smg_cache_aware_match_ratio` on its `/metrics`.
-  The gateway observes only decisions it makes locally.
+- The gateway does so where the placement's worker is the one its pick's first target names.
 
-- It does so where the placement's worker is the one its pick's first target names.
+- Under a remote controller, the controller observes `Pick::overlap` once for each pick it answers that states a share, and exports `smg_cache_aware_match_ratio` on its `/metrics`.
+  The gateway observes only the placements it makes itself.
+
+- The controller observes at the decider's answer, so a pick the gateway gives up still counts there: late, past its dispatch deadline, dropped (`stream_gone` or `queue_full`), or `no-target-held`.
+  Such a request, counted in `smg_policy_placed_without_controller_total`, can observe on both pages.
 
 - A pair's pick states what its prefill holds and nothing of its decode.
   So a pair's placement observes once at most, where a classic pair can observe each `cache_aware` side.
