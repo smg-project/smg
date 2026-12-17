@@ -1054,8 +1054,31 @@ pub(crate) fn write_floats(dst: &mut [u8], src: &[f32], dtype: EncoderDtype) {
             write_words(dst, src, |v| f32_to_bf16_bits(v).to_le_bytes());
         }
         EncoderDtype::BFloat16 => write_bf16_words(dst, src),
-        EncoderDtype::Float16 => write_words(dst, src, |v| f32_to_f16_bits(v).to_le_bytes()),
+        EncoderDtype::Float16 => write_f16_floats(dst, src),
         EncoderDtype::Uint8 => write_words(dst, src, |v| [v.round().clamp(0.0, 255.0) as u8]),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static F16_SCALAR_TAIL_VALUES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Out-of-line cold `float16` float writer: owns the threshold, AVX2+F16C chunk
+/// dispatch, and scalar tail so callers keep their hot `f32`/`bf16` layout.
+#[cold]
+#[inline(never)]
+fn write_f16_floats(dst: &mut [u8], src: &[f32]) {
+    let done = if src.len() >= F16_WORDS_OUT_OF_LINE {
+        write_f16_words(dst, src)
+    } else {
+        0
+    };
+    let tail = &src[done..];
+    #[cfg(test)]
+    F16_SCALAR_TAIL_VALUES.with(|c| c.set(c.get() + tail.len()));
+    for (d, &v) in dst[done * 2..].as_chunks_mut::<2>().0.iter_mut().zip(tail) {
+        *d = f32_to_f16_bits(v).to_le_bytes();
     }
 }
 
@@ -1064,6 +1087,9 @@ pub(crate) fn write_floats(dst: &mut [u8], src: &[f32], dtype: EncoderDtype) {
 /// pointer; from here on the out-of-line function costs no more than the
 /// inline loop, by count.
 const BF16_WORDS_OUT_OF_LINE: usize = 32;
+
+/// The shortest `float16` run [`write_floats`] sends to [`write_f16_words`].
+const F16_WORDS_OUT_OF_LINE: usize = 8;
 
 /// [`f32_to_bf16_bits`] of every float of `src`, in turn, as the two-byte
 /// words of `dst`. The rounding is integer steps on each value alone, which
@@ -1080,6 +1106,94 @@ fn write_bf16_words(dst: &mut [u8], src: &[f32]) {
     for (d, &v) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src) {
         *d = f32_to_bf16_bits(v).to_le_bytes();
     }
+}
+
+/// Writes whole 8-float chunks of `src` as `float16` bytes into `dst`, returning values written.
+/// Returns `0` when `avx2` and `f16c` are globally enabled so the caller's scalar loop runs safely.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "f16c"
+))]
+fn write_f16_words(_dst: &mut [u8], _src: &[f32]) -> usize {
+    0
+}
+
+/// Writes whole 8-float chunks of `src` as `float16` bytes into `dst`, returning values written.
+/// Uses F16C round-to-nearest-even (`_MM_FROUND_TO_NEAREST_INT`, ignoring MXCSR) and clears NaN
+/// payload bits so every `f32` bit pattern matches [`f32_to_f16_bits`]; returns `0` without F16C.
+#[cfg(all(
+    target_arch = "x86_64",
+    not(all(target_feature = "avx2", target_feature = "f16c"))
+))]
+#[multiversion::multiversion(targets("x86_64+avx2+f16c"))]
+fn write_f16_words(dst: &mut [u8], src: &[f32]) -> usize {
+    multiversion::target::match_target! {
+        "x86_64+avx2+f16c" => write_f16_words_f16c(dst, src),
+        _ => {
+            let _ = (dst, src);
+            0
+        }
+    }
+}
+
+/// Returns `0` off x86-64 so the caller's scalar loop converts `src` through [`f32_to_f16_bits`].
+#[cfg(not(target_arch = "x86_64"))]
+fn write_f16_words(_dst: &mut [u8], _src: &[f32]) -> usize {
+    0
+}
+
+#[cfg(all(
+    test,
+    target_arch = "x86_64",
+    not(all(target_feature = "avx2", target_feature = "f16c"))
+))]
+thread_local! {
+    static F16C_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Vectorized `f32` to `float16` chunk writer matching [`f32_to_f16_bits`] on every `f32`.
+/// Masks NaN payload bits `[8:0]` after `vcvtps2ph` so NaNs canonicalize to `sign | 0x7e00`.
+#[cfg(all(
+    target_arch = "x86_64",
+    not(all(target_feature = "avx2", target_feature = "f16c"))
+))]
+#[target_feature(enable = "avx2,f16c")]
+fn write_f16_words_f16c(dst: &mut [u8], src: &[f32]) -> usize {
+    #[cfg(test)]
+    F16C_CALLS.with(|c| c.set(c.get() + 1));
+    use core::arch::x86_64::{
+        __m256, _mm256_and_si256, _mm256_andnot_si256, _mm256_cmpgt_epi16, _mm256_cvtps_ph,
+        _mm256_set1_epi16, _mm256_set_m128i, _mm_and_si128, _mm_andnot_si128, _mm_cmpgt_epi16,
+        _mm_set1_epi16, _MM_FROUND_TO_NEAREST_INT,
+    };
+    let mask_abs_256 = _mm256_set1_epi16(0x7fff);
+    let inf_bits_256 = _mm256_set1_epi16(0x7c00);
+    let mask_payload_256 = _mm256_set1_epi16(0x01ff);
+    let (chunks16, rest16) = src.as_chunks::<16>();
+    let (out16, out_rest16) = dst.as_chunks_mut::<32>();
+    for (chunk, slot) in chunks16.iter().zip(out16.iter_mut()) {
+        let [v0, v1]: [__m256; 2] = bytemuck::must_cast(*chunk);
+        let h0 = _mm256_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(v0);
+        let h1 = _mm256_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(v1);
+        let h = _mm256_set_m128i(h1, h0);
+        let is_nan = _mm256_cmpgt_epi16(_mm256_and_si256(h, mask_abs_256), inf_bits_256);
+        let h = _mm256_andnot_si256(_mm256_and_si256(is_nan, mask_payload_256), h);
+        *slot = bytemuck::must_cast(h);
+    }
+    let (chunks8, _rest) = rest16.as_chunks::<8>();
+    let (out8, _out_rest) = out_rest16.as_chunks_mut::<16>();
+    let mask_abs = _mm_set1_epi16(0x7fff);
+    let inf_bits = _mm_set1_epi16(0x7c00);
+    let mask_payload = _mm_set1_epi16(0x01ff);
+    for (chunk, slot) in chunks8.iter().zip(out8.iter_mut()) {
+        let v: __m256 = bytemuck::must_cast(*chunk);
+        let h = _mm256_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(v);
+        let is_nan = _mm_cmpgt_epi16(_mm_and_si128(h, mask_abs), inf_bits);
+        let h = _mm_andnot_si128(_mm_and_si128(is_nan, mask_payload), h);
+        *slot = bytemuck::must_cast(h);
+    }
+    chunks16.len() * 16 + chunks8.len() * 8
 }
 
 /// `word` of every float of `src`, in turn, as the `N`-byte words of `dst`.
