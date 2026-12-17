@@ -34,7 +34,7 @@ pub(crate) fn pick_drawn(
     profile: AloneProfile,
     workers: &[Arc<dyn Worker>],
     live: &Live<'_>,
-    facts: &RequestFacts<'_>,
+    facts: &mut RequestFacts<'_>,
 ) -> Option<Target> {
     with_buffers(move |buffers: &mut Buffers| {
         let Buffers { rows, scratch, .. } = buffers;

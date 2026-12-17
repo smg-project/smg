@@ -630,3 +630,16 @@ async fn the_task_outlives_its_monitor_and_reads_the_next_one() {
     }
     task.abort();
 }
+
+#[tokio::test(start_paused = true)]
+async fn newest_if_returns_none_before_first_publication_and_when_unread() {
+    let engine = preset("power_of_two");
+    assert!(engine.loads.newest_if(true).is_none());
+    assert!(engine.loads.newest_if(false).is_none());
+    let (_feed, channel) = monitor(&reports(2, 0));
+    engine.set_loads(channel);
+    let task = running(&engine).await;
+    assert!(engine.loads.newest_if(false).is_none());
+    assert!(engine.loads.newest_if(true).is_some());
+    task.abort();
+}

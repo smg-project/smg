@@ -12,7 +12,10 @@ use std::{
     fmt,
     future::pending,
     panic::{catch_unwind, AssertUnwindSafe},
-    sync::{atomic::Ordering, Arc},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -43,6 +46,7 @@ pub(super) struct Loads {
     feed: Mutex<(u64, Option<LoadReceiver>)>,
     /// Only [`InProcess::run`] writes this, under every spec.
     newest: ArcSwapOption<LoadSnapshot>,
+    has_loads: AtomicBool,
 }
 
 impl fmt::Debug for Loads {
@@ -56,9 +60,15 @@ impl fmt::Debug for Loads {
 
 impl Loads {
     /// None until the task first reads a channel.
+    #[cfg(test)]
     #[inline]
     pub(super) fn newest(&self) -> Guard<Option<Arc<LoadSnapshot>>> {
         self.newest.load()
+    }
+
+    #[inline]
+    pub(super) fn newest_if(&self, reads: bool) -> Option<Guard<Option<Arc<LoadSnapshot>>>> {
+        (reads && self.has_loads.load(Ordering::Acquire)).then(|| self.newest.load())
     }
 
     /// A spec change requires a fresh handover even if the channel is unchanged.
@@ -79,6 +89,7 @@ impl Loads {
             let newest = Arc::clone(&feed.borrow_and_update());
             tell(&newest);
             self.newest.store(Some(newest));
+            self.has_loads.store(true, Ordering::Release);
         }
     }
 }
@@ -264,7 +275,7 @@ impl Loaded<'_, '_> {
     pub(super) fn loads_read<'a>(self, maker: &'a impl RequestMaker) -> LoadsRead<'a> {
         match maker.loads() {
             Some(given) => LoadsRead::Given(given),
-            None => LoadsRead::Kept(self.document.reads_loads.then(|| self.loads.newest())),
+            None => LoadsRead::Kept(self.loads.newest_if(self.document.reads_loads)),
         }
     }
 }

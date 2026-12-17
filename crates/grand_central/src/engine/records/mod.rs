@@ -2504,6 +2504,10 @@ impl<'a> Singly<'a> {
             }
             None => {
                 *row = *fixed;
+                if self.live.loads.is_none() {
+                    self.live.object_as::<REST>(state, worker.as_ref(), row);
+                    return;
+                }
                 self.looked_up.set(self.looked_up.get() + 1);
                 match state {
                     Some(state) => self.live.write_counted(state, worker.as_ref(), row),

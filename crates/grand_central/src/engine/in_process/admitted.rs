@@ -80,7 +80,7 @@ pub(super) fn encoders_asked(own: Loaded<'_, '_>, members: &PoolMembers, model: 
     if word.is_some_and(|word| word.get().is_some()) {
         return;
     }
-    let newest = own.document.reads_loads.then(|| own.loads.newest());
+    let newest = own.loads.newest_if(own.document.reads_loads);
     let read = super::task::LoadsRead::Kept(newest);
     let place = (model, Phase::Prefill);
     encoders_asked_over(own, members, place, read.snapshot(), Instant::now());
