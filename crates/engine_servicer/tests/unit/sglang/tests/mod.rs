@@ -20,7 +20,7 @@ use bytes::Bytes;
 use engine_zmq_client::{
     codec::{decode_msgpack, encode_msgpack, OpaqueValue},
     mock_engine::{
-        connect_to_frontend, default_ready_response, hello, MockEngine, MockEngineInput,
+        connect_to_frontend, hello, sglang_ready_response, MockEngine, MockEngineInput,
         MockEngineOutput, MOCK_DEADLINE,
     },
     protocol::{
@@ -31,7 +31,8 @@ use engine_zmq_client::{
             },
             request::{
                 RequestMeta, SglangRequestType, TokenizedEmbeddingReqInput,
-                TokenizedGenerateReqInput,
+                TokenizedGenerateReqInput, GENERATE_WIRE_FIELDS_BEFORE_0_5_21,
+                TOKENIZED_GENERATE_REQ_INPUT_TAG,
             },
         },
     },
@@ -146,6 +147,17 @@ async fn harness_with_media_reuse(
     configure: impl FnOnce(&mut SglangServicerConfig),
     reuse: bool,
 ) -> Harness {
+    harness_ready(model, configure, reuse, sglang_ready_response()).await
+}
+
+/// [`harness_with_media_reuse`] with every mock scheduler answering the
+/// handshake with `ready`.
+async fn harness_ready(
+    model: SglangModelInfo,
+    configure: impl FnOnce(&mut SglangServicerConfig),
+    reuse: bool,
+    ready: EngineCoreReadyResponse,
+) -> Harness {
     let dir = tempfile::tempdir().unwrap();
     let handshake = handshake_address(dir.path());
     let mut config = config(dir.path(), &handshake, model);
@@ -169,7 +181,7 @@ async fn harness_with_media_reuse(
             connect_to_frontend(
                 &handshake,
                 EngineId::from_engine_index(index),
-                default_ready_response(),
+                ready.clone(),
             )
             .await
             .expect("mock scheduler handshake"),
@@ -340,7 +352,7 @@ async fn a_slow_scheduler_stays_linked_while_the_launcher_reports_it_alive() {
     assert!(!server.engine_ready());
 
     let engine = loading
-        .ready(default_ready_response())
+        .ready(sglang_ready_response())
         .bounded()
         .await
         .expect("READY and registration accepted");
@@ -506,7 +518,7 @@ async fn health_follows_the_engine_link_and_the_drain_flag() {
     let mut engine = connect_to_frontend(
         &handshake,
         EngineId::from_engine_index(0),
-        default_ready_response(),
+        sglang_ready_response(),
     )
     .await
     .expect("mock scheduler handshake");
@@ -2385,12 +2397,56 @@ async fn media_references_a_worker_cannot_encode_are_refused_before_the_schedule
     }
 }
 
+/// A scheduler whose plugin declares its structs without the encode
+/// dispatch's failure notice (SGLang 0.5.19) could never learn that its
+/// encoders failed: a request whose media goes to them is refused before the
+/// dispatch, naming the release it needs, and a text request still runs.
+#[tokio::test]
+async fn media_for_the_encoders_is_refused_before_dispatch_without_the_failure_notice() {
+    let mut ready = sglang_ready_response();
+    ready.vllm_version = "sglang-0.5.19".to_string();
+    ready.positional_layouts = BTreeMap::from([(
+        TOKENIZED_GENERATE_REQ_INPUT_TAG.to_string(),
+        GENERATE_WIRE_FIELDS_BEFORE_0_5_21
+            .map(str::to_string)
+            .to_vec(),
+    )]);
+    let dispatcher = ScriptedDispatcher::new(DispatchAnswer::NoEncoder);
+    let mut h = harness_ready(vision_model(1), dispatcher.configure(1), false, ready).await;
+    let status = h
+        .client
+        .generate(media_reference_request("refs", 1))
+        .await
+        .expect_err("refused before the dispatch");
+    assert_eq!(
+        status.code(),
+        Code::FailedPrecondition,
+        "{}",
+        status.message()
+    );
+    assert!(
+        status.message().contains("SGLang 0.5.20 or later"),
+        "{}",
+        status.message()
+    );
+    assert!(dispatcher.calls().is_empty());
+    assert_scheduler_idle(&mut h.engine_in).await;
+    let _stream = h
+        .client
+        .generate(generate_request("text", true, Vec::new()))
+        .await
+        .expect("a text request runs")
+        .into_inner();
+    assert_eq!(recv_add(&mut h.engine_in).await.rid, "text");
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
 /// Model and server info come from the launcher's facts plus the handshake's
 /// capacity figures; loads are zero-filled until a batch carries a snapshot.
 #[tokio::test]
 async fn info_rpcs_report_launcher_facts_and_handshake_figures() {
     let mut h = harness(model_info()).await;
-    let ready = default_ready_response();
+    let ready = sglang_ready_response();
     let info = h
         .client
         .get_model_info(sg::GetModelInfoRequest {})
@@ -3433,7 +3489,7 @@ async fn a_scheduler_whose_request_layout_moved_fails_the_link_by_name() {
     let handshake = handshake_address(dir.path());
     let server = SglangServicerServer::start(config(dir.path(), &handshake, model_info()))
         .expect("servicer starts");
-    let mut moved = default_ready_response();
+    let mut moved = sglang_ready_response();
     moved.positional_layouts.insert(
         "SamplingParams".to_string(),
         ["max_new_tokens", "stop", "watermark", "stop_token_ids"]
@@ -3825,7 +3881,7 @@ async fn the_configured_silence_bound_and_prefill_allowance_reach_the_scheduler_
     let engine = connect_to_frontend(
         &handshake,
         EngineId::from_engine_index(0),
-        default_ready_response(),
+        sglang_ready_response(),
     )
     .await
     .expect("mock scheduler handshake");
@@ -4159,7 +4215,7 @@ async fn the_listener_binds_before_the_engine_connects_and_answers_starting() {
     let engine = connect_to_frontend(
         &handshake,
         EngineId::from_engine_index(0),
-        default_ready_response(),
+        sglang_ready_response(),
     )
     .await
     .expect("mock scheduler handshake");
@@ -4186,7 +4242,7 @@ async fn the_zero_filled_loads_count_the_connected_ranks() {
     model.data_parallel_size = 2;
     model.server_args_json = r#"{"dp_size":2,"enable_dp_attention":true}"#.into();
     let mut h = harness_with(model, |config| config.servicer.engine_count = 2).await;
-    assert_eq!(default_ready_response().data_parallel_size, 1);
+    assert_eq!(sglang_ready_response().data_parallel_size, 1);
 
     let loads = h
         .client
@@ -4195,6 +4251,7 @@ async fn the_zero_filled_loads_count_the_connected_ranks() {
         .unwrap()
         .into_inner();
     assert_eq!(loads.dp_rank_count, 2);
+    assert!(loads.loads.iter().all(|row| row.is_placeholder));
     assert_eq!(
         loads
             .loads
@@ -4218,6 +4275,7 @@ async fn the_zero_filled_loads_count_the_connected_ranks() {
         .into_inner();
     assert_eq!(one.loads.len(), 1);
     assert_eq!(one.loads[0].dp_rank, 1);
+    assert!(one.loads[0].is_placeholder);
     assert_eq!(one.loads[0].max_running_requests, 32);
     assert_eq!(one.loads[0].num_running_reqs, 0);
     let past = h
@@ -4262,6 +4320,7 @@ async fn the_zero_filled_loads_count_the_connected_ranks() {
             .collect::<Vec<_>>(),
         vec![(0, 1, 2), (1, 0, 0)]
     );
+    assert!(!loads.loads[0].is_placeholder && loads.loads[1].is_placeholder);
     assert_eq!(loads.loads[0].max_running_requests, 32);
     let idle = h
         .client
@@ -4857,7 +4916,7 @@ async fn managed_harness(role: &str) -> Harness {
         managed.metadata_endpoint =
             Some(format!("ipc://{}", dir.path().join("layout.ipc").display()));
     }
-    let mut ready = default_ready_response();
+    let mut ready = sglang_ready_response();
     ready.sglang_managed = Some(ManagedSglangHandshake {
         version: 1,
         role: managed.capabilities.role.clone(),
@@ -5962,7 +6021,7 @@ async fn tcp_multi_rank_servicer_routes_pins_and_discovers_per_rank_kv_events() 
                 data_parallel_size: 2,
                 data_parallel_rank: rank,
                 kv_events_config: Some(test_kv_events_config(ep, topic)),
-                ..default_ready_response()
+                ..sglang_ready_response()
             },
         )
     };
@@ -6129,7 +6188,7 @@ async fn tcp_multi_rank_servicer_refuses_wildcard_kv_events_without_installing_r
                 data_parallel_size: 2,
                 data_parallel_rank: rank,
                 kv_events_config: Some(test_kv_events_config(ep, "")),
-                ..default_ready_response()
+                ..sglang_ready_response()
             },
         )
     };
@@ -6196,7 +6255,7 @@ async fn same_host_ipc_servicer_keeps_boot_kv_relay_untouched() {
                 data_parallel_size: 2,
                 data_parallel_rank: rank,
                 kv_events_config: Some(test_kv_events_config("tcp://*:45557", "handshake-topic")),
-                ..default_ready_response()
+                ..sglang_ready_response()
             },
         )
     };
@@ -6268,7 +6327,7 @@ async fn managed_pd_admits_stand_in_bootstrap_warmup_while_holding_readiness() {
             managed.metadata_endpoint =
                 Some(format!("ipc://{}", dir.path().join("layout.ipc").display()));
         }
-        let mut ready = default_ready_response();
+        let mut ready = sglang_ready_response();
         ready.sglang_managed = Some(ManagedSglangHandshake {
             version: 1,
             role: managed.capabilities.role.clone(),

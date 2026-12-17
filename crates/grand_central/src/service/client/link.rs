@@ -21,8 +21,8 @@ use self::{
     session::{Pending, Shared},
 };
 use super::{
-    dial_leader, fit, kept_alive, reads_demands, Answer, Decide, Error, Session, Stub, VetoRefused,
-    Watch, ANSWER_WAIT,
+    dial_leader, fit, kept_alive, Answer, Decide, Error, Session, Stub, VetoRefused, Watch,
+    ANSWER_WAIT,
 };
 use crate::{
     engine::{
@@ -51,6 +51,10 @@ const FRAME_QUEUE: usize = 65_536;
 
 /// Most reports kept with no session open: half a queue, so the next takes all and has room left.
 const LINE: usize = FRAME_QUEUE / 2;
+
+/// A report in a session's queue. The end of a single carries the instant it was made: left
+/// unread, it goes back to the line.
+type Queued = (gateway_frame::Frame, Option<Instant>);
 
 const UNANSWERED: usize = 4_096;
 
@@ -160,12 +164,12 @@ impl Link {
     /// each later hello states. A hello states no digest until both these settings and the
     /// engine are known ([`apply_pushes`](super::apply_pushes) names the engine).
     pub fn state_breaker_settings(&self, settings: CircuitBreakerConfig) {
-        self.shared.state().breaker = Some(settings);
+        self.shared.state_breaker_settings(settings);
     }
 
     /// Reads the spec its engine runs, from the engine's digest handle, at each later hello.
     pub(crate) fn read_spec_from(&self, running: Arc<DigestInForce>) {
-        self.shared.state().running = Some(running);
+        self.shared.read_spec_from(running);
     }
 
     /// Opens the next session at `endpoint`, sending first the reports that waited, in order;
@@ -195,7 +199,7 @@ impl Link {
         let (controller, welcome, term, gateways) =
             Session::welcomed(&mut stub, frames, floor, ANSWER_WAIT)
                 .await
-                .inspect_err(|why| shared.state().refused(why))?;
+                .inspect_err(|why| shared.refused(why))?;
         // Kept now: a decide stream that fails to open starts no session.
         shared.welcomed(session, term, gateways);
         let requests = shared.decide_requests(session, requests);
@@ -208,7 +212,7 @@ impl Link {
 
     /// The welcome of the open or last session; every field zero on a link never welcomed.
     pub fn welcome(&self) -> Arc<Welcome> {
-        Arc::clone(&self.shared.state().welcome)
+        self.shared.welcome()
     }
 
     /// Whether a frame states its request's later decode (`later`): only where the welcome
@@ -216,7 +220,7 @@ impl Link {
     /// outside the lock the frame is queued under, unlike a demand: a controller that predates the
     /// word issues both sides, and the answer is read for either shape.
     pub(crate) fn states_later(&self, later: bool) -> bool {
-        later && reads_demands(self.shared.state().welcome.protocol)
+        later && self.shared.reads_demands()
     }
 
     /// Whether a session and its decide stream are open.
@@ -227,19 +231,18 @@ impl Link {
     /// Why the last session ended: the first cause, with its whole status (a clean end is an
     /// `OK` status naming the stream). `None` while one is open, and before the first.
     pub fn ended(&self) -> Option<Arc<Error>> {
-        self.shared.state().ended.clone()
+        self.shared.ended()
     }
 
     /// Waits for the end of the open session, or of one not yet welcomed; returns at once where
     /// there is neither.
     pub async fn closed(&self) {
-        let mut stopped = self.shared.state().stopped.clone();
-        let _ = stopped.changed().await;
+        self.shared.closed().await;
     }
 
     /// The reports the line dropped at its bound ([`Self::queue_frame`]).
     pub fn frames_dropped(&self) -> usize {
-        self.shared.state().dropped
+        self.shared.frames_dropped()
     }
 
     /// A reader of the specs the controller pushes, starting from the last push already read.
@@ -273,26 +276,18 @@ impl Link {
     ///
     /// [`Error::LinkEnded`] where no session is open; otherwise what the open answers.
     pub async fn watch_workers(&self, request: WatchWorkersRequest) -> Result<Watch, Error> {
-        let stub = self
-            .shared
-            .state()
-            .open
-            .as_ref()
-            .map(|open| open.stub.clone());
-        let Some(mut stub) = stub else {
-            return Err(Error::LinkEnded);
-        };
+        let mut stub = self.shared.watch_stub()?;
         Watch::open(&mut stub, request, ANSWER_WAIT).await
     }
 
     /// The highest term an answer carried.
     pub fn term_floor(&self) -> u64 {
-        self.shared.state().floor
+        self.shared.term_floor()
     }
 
     /// The block hashes cut from queued asks to fit a frame, which the contract has a sender count.
     pub fn hashes_cut(&self) -> usize {
-        self.shared.state().cut
+        self.shared.hashes_cut()
     }
 
     /// Sends one ask if the stream holds credit and waits up to `budget` (unbounded past the
@@ -385,7 +380,7 @@ impl Link {
     /// `EXPIRED` release). A full queue ends the session, losing its queue but not this report.
     /// A veto frame queued here is lifted by the next hello: use [`Self::veto`].
     pub fn queue_frame(&self, frame: gateway_frame::Frame) {
-        self.shared.report(frame);
+        self.shared.report(frame, false);
     }
 
     /// Sends the end of a request the host placed itself, best effort: only into the open
@@ -456,52 +451,35 @@ impl Link {
     }
 
     pub(crate) fn vetoed(&self, worker: WorkerId) -> bool {
-        self.shared.state().vetoed(worker, Instant::now())
+        self.shared.vetoed(worker)
     }
 
     /// The store key ([`gateway_id`]) of the subject the open or last welcome echoes; `None`
     /// where it echoes no subject. Read from the welcome at each call.
     pub(crate) fn gateway(&self) -> Option<GatewayId> {
-        self.shared.state().gateway()
+        self.shared.gateway()
     }
 
     /// The open session's number and the gateway's key ([`Self::gateway`]), under one lock.
     pub(crate) fn standing_session(&self) -> Option<(u64, Option<GatewayId>)> {
-        let state = self.shared.state();
-        let stands = state.open.is_some();
-        stands.then(|| (state.session, state.gateway()))
+        self.shared.standing_session()
     }
 
     pub(crate) fn breaker_vetoes(&self) -> Vec<WorkerId> {
-        let now = Instant::now();
-        let state = self.shared.state();
-        let in_force = |(&(worker, kind), end): (&(WorkerId, gateway_veto::Kind), &Instant)| {
-            (kind == gateway_veto::Kind::Breaker && *end > now).then_some(worker)
-        };
-        state.vetoes.iter().filter_map(in_force).collect()
+        self.shared.breaker_vetoes()
     }
 
     /// Files `waiter` for the ticket `id` of a controller's answer, to be notified at its turn
     /// and to ask again when a session starts; a notice that came first is given here.
     pub(crate) fn file_waiter(&self, id: u64, waiter: &Arc<Waiter>) {
-        let mut state = self.shared.state();
-        state.unfiled.retain(|(read, _)| *read != id);
-        state.files(id, waiter);
-        state.roomless.remove(&id);
+        self.shared.file_waiter(id, waiter);
     }
 
     /// [`Self::file_waiter`] for a ticket the host minted after its ask found no credit: the
     /// waiter is notified at the next grant of credit, or here where the stream holds credit
     /// already.
     pub(crate) fn file_waiter_for_credit(&self, id: u64, waiter: &Arc<Waiter>) {
-        let mut state = self.shared.state();
-        state.files(id, waiter);
-        if state.open.as_ref().is_some_and(|open| open.credit > 0) {
-            state.roomless.remove(&id);
-            waiter.turned();
-        } else {
-            state.roomless.insert(id);
-        }
+        self.shared.file_waiter_for_credit(id, waiter);
     }
 
     /// The ticket `id` ended at its host: its turns go, and the link remembers the last
@@ -512,9 +490,7 @@ impl Link {
 
     /// The ticket `id`, minted by no controller, ended at its host: nothing is remembered.
     pub(crate) fn forgets(&self, id: u64) {
-        let mut state = self.shared.state();
-        state.tickets.remove(&id);
-        state.roomless.remove(&id);
+        self.shared.forgets(id);
     }
 
     /// One event the keeper's watch applied: row `left` left, row `laid` entered with its key.
@@ -579,7 +555,8 @@ struct State {
     session: u64,
     welcome: Arc<Welcome>,
     stopped: watch::Receiver<()>,
-    line: VecDeque<(Instant, gateway_frame::Frame)>,
+    // Each report with the instant it was made and whether it is the end of a single.
+    line: VecDeque<(Instant, gateway_frame::Frame, bool)>,
     dropped: usize,
     generation: u64,
     // Whether the last push answered was refused: the host runs its own spec then.
@@ -720,7 +697,8 @@ impl State {
     /// Takes the open session's queues and waiters, for the caller to drop outside the lock,
     /// and keeps the ids of asks with no answer read.
     fn close(&mut self, why: Error) -> Option<Open> {
-        let open = self.open.take()?;
+        let mut open = self.open.take()?;
+        self.hand_back(open.unread.as_mut());
         self.refused(&why);
         self.ended = Some(Arc::new(why));
         for (id, waiting) in &open.pending {
@@ -733,20 +711,51 @@ impl State {
 
     /// A report joins the line; a dropped end takes its lease out of the table. An end that
     /// joins the line ends its lease's eviction wait.
-    fn wait(&mut self, frame: gateway_frame::Frame) {
-        if self.line.len() == LINE {
-            let dropped = self.line.pop_front();
-            self.left(dropped.as_ref().and_then(|(_, frame)| ended(frame)));
-            self.dropped += 1;
-        }
+    fn wait(&mut self, frame: gateway_frame::Frame, single: bool) {
+        self.make_room();
         if let Some(wait) = ended(&frame).and_then(|(lease, _)| self.wait_of(lease)) {
             wait.ended();
+        }
+        self.line.push_back((Instant::now(), frame, single));
+    }
+
+    /// Drops the line's oldest report where it is full; a dropped end takes its lease out of the
+    /// table.
+    fn make_room(&mut self) {
+        if self.line.len() == LINE {
+            let dropped = self.line.pop_front();
+            self.left(dropped.as_ref().and_then(|(_, frame, _)| ended(frame)));
+            self.dropped += 1;
         }
         debug_assert!(
             self.line.len() < LINE,
             "the report line holds at most LINE reports"
         );
-        self.line.push_back((Instant::now(), frame));
+    }
+
+    /// The ends of singles a session's queue holds unread join the line in their order, each
+    /// with the instant it was made; the rest is dropped. None of their leases stands in the
+    /// table. Every send to a queue holds the lock, so none is half made here. While a session
+    /// stands with its stream, its queue takes every report and the line is empty: these go
+    /// ahead of every report made after.
+    fn hand_back(&mut self, unread: Option<&mut mpsc::Receiver<Queued>>) {
+        let Some(unread) = unread else {
+            return;
+        };
+        while let Ok((frame, made)) = unread.try_recv() {
+            if let Some(made) = made {
+                self.make_room();
+                self.line.push_back((made, frame, true));
+            }
+        }
+    }
+
+    /// The seated or open session `session`, where it is the current one.
+    fn current(&mut self, session: u64) -> Option<&mut Open> {
+        if self.session != session {
+            return None;
+        }
+        self.open.as_mut().or(self.seated.as_mut())
     }
 
     /// Enters the sides a taken answer books under `lease`. A decode call's answer brings the
@@ -871,7 +880,11 @@ impl State {
 #[derive(Debug)]
 struct Open {
     stub: Stub,
-    reports: mpsc::Sender<gateway_frame::Frame>,
+    reports: mpsc::Sender<Queued>,
+    // The queue's reading end, polled by the session's stream: `None` until the stream is made
+    // and after it is dropped, when the queue refuses every report. Declared after `reports`:
+    // an `Open` dropped whole closes the queue first, which wakes the stream to end.
+    unread: Option<mpsc::Receiver<Queued>>,
     // Every queued request has spent credit, so the queue needs no bound of its own.
     requests: mpsc::UnboundedSender<DecideRequest>,
     credit: u32,

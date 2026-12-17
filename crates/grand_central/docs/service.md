@@ -333,21 +333,22 @@ The stock image holds neither command, so the provider cannot start there: run i
   A key flag with no provider is refused.
 
 - The controller sends the key on registration reads, health probes and load polls for discovered HTTP workers.
-  With a key, a bare address is probed over gRPC first, without the key, and refused if gRPC answers.
   Use an explicit `https://` URL to protect the key in transit.
 
-- The controller and gateway refuse gRPC workers with an API key because the worker channel lacks authenticated TLS.
-  Workers registered through `RegisterWorker` receive no key.
+- For gRPC, only explicit `grpc://` URLs carry keys, in clear text.
+  Registration rejects keys invalid in gRPC headers.
+  Following gateways lack the discovery key, so the controller refuses keyed gRPC registrations.
+  Register these workers on a standalone gateway.
+  Workers added by `RegisterWorker` receive no key.
 
 - The key stays in the process.
   No row, log, watch, snapshot or replication frame holds it.
 
 - Start every replica with the same key for discovered workers.
-  A new leader uses its own key for HTTP workers immediately, without registering them again.
-  A replica with a key cannot dial an existing gRPC worker from discovery.
+  A new leader uses its own key for existing discovered HTTP workers and gRPC workers originally discovered at explicit `grpc://` URLs.
 
 - A replica started with no key, or with another, calls found workers with what it holds, and an engine that asks for the key refuses those calls.
-  While such a replica leads, the load polls of those workers fail and no new one is registered.
+  Such a replica cannot register new workers that require the key.
 
 ### The client identity
 
@@ -534,10 +535,12 @@ The controller asks the connector for each read of a worker whose row states the
 
 | Read | What the controller calls |
 |---|---|
-| A registration by the discovery | `dial_grpc` once, then `connect_grpc` for a runtime. On the connection: `health_answer`, `model_labels` and `server_labels`. |
-| A health probe | `health_answer`, on the connection that `connect_grpc` gave the worker's object. |
+| A registration by the discovery | `dial_grpc` once, then `connect_grpc_with` for a runtime, with the worker key. On the connection: `health_answer`, `model_labels` and `server_labels`. |
+| A health probe | `health_answer`, on the connection that `connect_grpc_with` gave the worker's object. |
 | A load read | `get_loads` on that connection at each poll, or `subscribe_load_records` where the connection serves the stream. |
 | The cache feed | `subscribe_kv_events` on that connection, for a worker whose cache events an index reads. |
+
+A host's own connector that answers `connect_grpc` alone, as the `own_client` example does, sends no worker key: `connect_grpc_with` defaults to it.
 
 - A registration that is told no runtime asks for each runtime the worker crate knows.
   The row states the first one the connector answers for as its engine kind.
@@ -1558,7 +1561,7 @@ The standby leaves after 3 s without a frame.
 A request to restore, a rejected event, an unread value or a lease that names another take ends sync immediately.
 A stream that only breaks keeps the last frame until the sync bound lapses, and the next stream resumes from the standby's place.
 After a request to restore, the standby regains sync once it has restored the whole snapshot and applied the log through the leader's head.
-[Replication](guarantees.md#replication) gives the failover bounds.
+[Replication](guarantees.md#replication) explains which rate-limit counts cross a takeover and gives the failover bounds.
 
 ### A pushed policy spec
 

@@ -4,7 +4,7 @@ End-to-end cells for the policy spec.
 
 A cell starts the real gateway binary in front of mock workers, sends it scripted traffic, and holds every answer against what the cell expects.
 A cell is data: no cell is code.
-It is a folder of two files:
+It is a folder holding `spec.yaml`, `cell.yaml`, and any replacement spec files its `spec` steps name:
 
 | File | What it holds |
 |---|---|
@@ -18,10 +18,11 @@ These cells check what a policy spec makes the gateway do: which worker serves a
 
 ## Run the cells
 
-Build the three programs, then run every cell:
+Build the four programs, then run every cell:
 
 ```sh
 cargo build -p smg -p mock-worker -p gateway-e2e --bin smg --bin mock-worker --bin gateway-e2e
+cargo build -p smg-grand-central --features controller,discovery --bin smg-grand-central
 ./target/debug/gateway-e2e run
 ```
 
@@ -31,8 +32,10 @@ ok   plans/single-least-load (1.3 s)
 1 cell: 1 passed, 0 failed
 ```
 
-`gateway-e2e` finds `smg` and `mock-worker` beside itself.
-Name another binary with `--gateway-bin` or `--mock-worker-bin`.
+`gateway-e2e` finds `smg`, `mock-worker` and `smg-grand-central` beside itself.
+Name another binary with `--gateway-bin`, `--mock-worker-bin` or `--controller-bin`.
+The controller is built on a line of its own: its features stay out of the gateway's build.
+A run looks for the controller only when a cell it runs states `controller`.
 A name with no folder is read in the folder the run starts in, and never on the search path.
 
 | Command | What it does |
@@ -72,7 +75,7 @@ Any other folder there is refused before a file in it is touched, whatever path 
 No cell runs where a link stands on that path of a cell the run names: its files would land somewhere else.
 That holds whether the link leads to a folder or to none yet.
 Nor does a cell run where a cell's file, or a link on the way to it, stands in the run folder.
-Such a way holds a link: on the cell's folder, on its cell file or spec, or on what one of them leads to.
+Such a way holds a link: on the cell's folder, on its cell file or any of its spec files, or on what one of them leads to.
 A run removes its earlier files in the run folder, so it would remove that file, or that link.
 Every cell of the cells folder is read for this before the first one runs, whichever cells the run names.
 A folder is known there by what it is on the file system, not by the spelling of its path.
@@ -83,7 +86,7 @@ A run that is refused so ends with exit code 2, and so does a run with a name th
 
 ## A failed cell
 
-A cell that fails prints one line for each expectation that did not hold.
+A cell that fails prints one line for each expectation that did not hold, and one for each finding of the rules every cell keeps ([`docs/invariants.md`](docs/invariants.md)).
 This is a copy of the first cell that expects the wrong worker:
 
 ```text
@@ -141,10 +144,12 @@ The engine enters a worker in a load limit's pool at a request's first ask, from
 The load report the gateway shows can reach the engine later, so a wait on `report_read` does not tell that the limit counts the worker.
 After that request the cell waits for `smg_policy_admission_load_limit_workers` at 1, the workers the engine counts, and `smg_policy_admission_load_limit_use_ratio` at 0, its use.
 Once #11676 is fixed, the cells drop that first request.
+`admissions/queue-depth` starts without it: a worker that joins counts as idle until its first load report.
+Its first request still goes in that band: the idle record can reach the engine after the cell sees the worker healthy.
 
 ## What is not here yet
 
 - A worker speaks HTTP. The gRPC wires follow.
-- A cell runs one gateway alone. Gateways under a controller follow.
+- A controller runs one replica; a standby follows.
 - A cell uses one plan: a request that one worker answers alone. Pairs follow.
 - No check yet holds the cells against the spec's schema, word by word.

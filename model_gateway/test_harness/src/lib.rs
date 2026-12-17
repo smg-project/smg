@@ -613,7 +613,7 @@ async fn build_test_app_context(
 
     // Create empty OnceLock for worker job queue, workflow engines, and mcp orchestrator
     let worker_job_queue = Arc::new(OnceLock::new());
-    let workflow_engines = Arc::new(OnceLock::new());
+    let workflow_engines = Arc::default();
     let mcp_orchestrator_lock = Arc::new(OnceLock::new());
 
     let app_context = Arc::new(

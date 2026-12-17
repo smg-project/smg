@@ -20,10 +20,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, OnceLock,
-    },
+    sync::{Arc, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -44,7 +41,7 @@ use smg_worker::{
 use tokio::task::{self, JoinHandle};
 
 use super::{
-    decision_slots::{DecideStats, ANSWER_TIME_BOUNDS},
+    decision_slots::{DecideCounter, DecideStats, ANSWER_TIME_BOUNDS},
     policy::generations::Generations,
     readiness::{Sample, State},
     settings::Mismatches,
@@ -84,6 +81,10 @@ pub(crate) const REPLICATION_LAG_SECONDS: &str = "smg_grand_central_replication_
 /// so the count is the standby's.
 pub(crate) const REPLICATION_RESTORES_ASKED_TOTAL: &str =
     "smg_grand_central_replication_restores_asked_total";
+/// This replica's takes of a lease another replica wrote, by `synced`: its
+/// standby's sync as of first seeing that record or its loss, read at the take.
+/// A replica that runs no standby counts as not synced. A take of a lease nobody held, or of its own, is not counted.
+pub(crate) const LEASE_TAKEOVERS_TOTAL: &str = "smg_grand_central_lease_takeovers_total";
 /// Load polls by the arbitration's decision (`mode`: `poll`, `fallback`,
 /// `suppressed`; a suppressed one made no call): one for each worker on a
 /// connection, each time the arbitration decides for it. That can be more
@@ -246,6 +247,8 @@ pub(crate) struct Metrics {
     mismatch_gauge: Gauge,
     /// The restores this replica asked of its leader, from that sample too.
     restores: Counter,
+    /// The lease's takeovers, `synced="false"` first, from that sample too.
+    takeovers: [Counter; 2],
     loads: LoadCounters,
     /// The health probes by worker type and result, in the order of
     /// [`ProbeTotals`]. Each joins the recorder at its first count, so a
@@ -479,7 +482,7 @@ struct DecideCounters {
     hashes_cut: Counter,
     /// `queue_full`, `stream_gone`.
     dropped: [Counter; 2],
-    /// `none`, `ended`: in the order of [`DecideStats::again`].
+    /// `none`, `ended`.
     again: [Counter; 2],
     undialed: Counter,
     outlasted: Counter,
@@ -548,6 +551,11 @@ impl Metrics {
             KeyName::from_const_str(REPLICATION_RESTORES_ASKED_TOTAL),
             None,
             "Restores from a snapshot this replica asked of its leader after an event that did not land".into(),
+        );
+        recorder.describe_counter(
+            KeyName::from_const_str(LEASE_TAKEOVERS_TOTAL),
+            None,
+            "Takes of the lease from another replica by this replica, by its standby's sync as of first seeing that replica's record or its loss, read at the take; a replica that runs no standby counts as not synced; a take of a lease nobody held, or of its own, is not counted".into(),
         );
         recorder.describe_counter(
             KeyName::from_const_str(LOAD_POLLS_TOTAL),
@@ -658,6 +666,8 @@ impl Metrics {
                 &metadata,
             )
         };
+        let takeovers =
+            ["false", "true"].map(|synced| counter(LEASE_TAKEOVERS_TOTAL, "synced", synced));
         let loads = LoadCounters {
             polls: ["poll", "fallback", "suppressed"]
                 .map(|mode| counter(LOAD_POLLS_TOTAL, "mode", mode)),
@@ -718,6 +728,7 @@ impl Metrics {
             mismatches,
             mismatch_gauge,
             restores,
+            takeovers,
             loads,
             probes: Default::default(),
             decides,
@@ -832,6 +843,9 @@ impl Metrics {
         self.lag
             .set(sample.lag.map_or(0.0, |lag| lag.as_secs_f64()));
         self.restores.absolute(sample.restores);
+        for (counter, count) in self.takeovers.iter().zip(sample.takeovers) {
+            counter.absolute(count);
+        }
         self.observe_loads(loads);
         self.observe_probes(&loads.probes);
         if let Some(spec) = self.spec.get() {
@@ -856,32 +870,26 @@ impl Metrics {
 
     /// Sets the decide counters from the deciders' and the streams' atomics.
     fn observe_decides(&self, counts: &DecideStats) {
-        let read = |count: &AtomicU64| count.load(Ordering::Relaxed);
-        for (counter, count) in self.decides.busy.iter().zip(&counts.busy) {
-            counter.absolute(read(count));
-        }
-        let causes = [
-            &counts.faults,
-            &counts.pair_sides,
-            &counts.texts,
-            &counts.gone,
-            &counts.unleased,
-            &counts.awaited,
-            &counts.no_member,
-        ];
-        for (counter, count) in self.decides.no_decision.iter().zip(causes) {
-            counter.absolute(read(count));
-        }
-        self.decides.hashes_cut.absolute(counts.hashes_cut());
-        let dropped = [&counts.dropped_full, &counts.dropped_gone];
-        for (counter, count) in self.decides.dropped.iter().zip(dropped) {
-            counter.absolute(read(count));
-        }
-        for (counter, count) in self.decides.again.iter().zip(&counts.again) {
-            counter.absolute(read(count));
-        }
-        self.decides.undialed.absolute(counts.undialed());
-        self.decides.outlasted.absolute(read(&counts.outlasted));
+        let counters = &self.decides;
+        counts.observe(|key, value| {
+            let counter = match key {
+                DecideCounter::Busy(reason) => &counters.busy[reason],
+                DecideCounter::Fault => &counters.no_decision[0],
+                DecideCounter::PairSide => &counters.no_decision[1],
+                DecideCounter::PromptText => &counters.no_decision[2],
+                DecideCounter::DeciderGone => &counters.no_decision[3],
+                DecideCounter::LeaseIdsSpent => &counters.no_decision[4],
+                DecideCounter::DocumentAwaited => &counters.no_decision[5],
+                DecideCounter::NoMember => &counters.no_decision[6],
+                DecideCounter::HashesCut => &counters.hashes_cut,
+                DecideCounter::QueueFull => &counters.dropped[0],
+                DecideCounter::StreamGone => &counters.dropped[1],
+                DecideCounter::AskedAgain(lease) => &counters.again[lease],
+                DecideCounter::Undialed => &counters.undialed,
+                DecideCounter::BudgetOutlasted => &counters.outlasted,
+            };
+            counter.absolute(value);
+        });
     }
 
     /// Sets the store's series from one read of its counts, the lifecycle

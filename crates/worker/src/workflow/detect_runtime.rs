@@ -31,8 +31,10 @@ use crate::{
     },
     identity::{
         basic::{ConnectionMode, RuntimeType},
-        endpoint::{grpc_base_url, Endpoint},
+        endpoint::Endpoint,
+        metadata::http_route_url,
     },
+    worker::EngineDial,
 };
 
 fn ensure_policy_current(policy_guard: Option<&PoolTlsPolicyGuard>) -> Result<(), String> {
@@ -44,27 +46,33 @@ fn ensure_policy_current(policy_guard: Option<&PoolTlsPolicyGuard>) -> Result<()
 
 // ─── gRPC runtime detection ────────────────────────────────────────────────
 
-/// Detect a gRPC worker's runtime by asking each runtime's health service in
-/// turn, through `connector`, in the order of [`GRPC_DETECTION_ORDER`].
-///
-/// A runtime that answers its health RPC identifies itself whatever the
-/// answer says about the engine: an engine still loading, or draining, is
-/// that runtime all the same. Whether the engine is healthy enough to admit
-/// is the connection-mode detection's question, asked before this step.
+/// [`detect_grpc_runtime_with`] with no key.
+#[cfg(test)]
 async fn detect_grpc_runtime(
     connector: &dyn EngineConnector,
     url: &str,
     timeout_secs: u64,
     policy_guard: Option<&PoolTlsPolicyGuard>,
 ) -> Result<RuntimeType, String> {
-    let grpc_url = grpc_base_url(url);
+    let dial = EngineDial::default().with_policy_guard(policy_guard.cloned());
+    detect_grpc_runtime_with(connector, url, timeout_secs, &dial).await
+}
+
+/// Ask the health services in [`GRPC_DETECTION_ORDER`] with the worker's key.
+/// Even an engine still loading or draining identifies its runtime by answering.
+/// Connection detection already checked whether the engine was healthy.
+async fn detect_grpc_runtime_with(
+    connector: &dyn EngineConnector,
+    url: &str,
+    timeout_secs: u64,
+    dial: &EngineDial,
+) -> Result<RuntimeType, String> {
+    dial.check_grpc(url)?;
     let mut errors = Vec::new();
 
     for runtime in GRPC_DETECTION_ORDER {
-        ensure_policy_current(policy_guard)?;
-        match grpc_health_answer_guarded(connector, &grpc_url, timeout_secs, runtime, policy_guard)
-            .await
-        {
+        let answer = grpc_health_answer_guarded(connector, url, timeout_secs, runtime, dial);
+        match answer.await {
             Ok(_) => return Ok(runtime),
             Err(error) if error.contains(POOL_TLS_SUPERSEDED) => return Err(error),
             Err(error) => errors.push(format!("{runtime}: {error}")),
@@ -101,7 +109,7 @@ async fn probe_models_endpoint(
     client: &Client,
     api_key: Option<&str>,
 ) -> ModelsProbe {
-    let models_url = format!("{}/v1/models", http_base_url(url));
+    let models_url = http_route_url(&http_base_url(url), "/v1/models");
     // The address as the probe's failures name it: a userinfo in it masked
     // (they end in the step's failure message and its lines).
     let shown = Endpoint::redacted_str(&models_url);
@@ -153,7 +161,7 @@ async fn probe_path(
     client: &Client,
     api_key: Option<&str>,
 ) -> Result<(), String> {
-    let probe_url = format!("{}{path}", http_base_url(url));
+    let probe_url = http_route_url(&http_base_url(url), path);
 
     let mut req = client
         .get(&probe_url)
@@ -370,21 +378,18 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Detect
             ConnectionMode::Grpc => {
                 let policy_guard = context.data.check_pool_tls_guard(DETECT_RUNTIME_STEP)?;
                 let connector = host.engine_connector();
-                detect_grpc_runtime(
-                    connector.as_ref(),
-                    &config.url,
-                    timeout,
-                    policy_guard.as_ref(),
-                )
-                .await
-                .map_err(|e| WorkflowError::StepFailed {
-                    step_id: StepId::new(DETECT_RUNTIME_STEP),
-                    message: format!(
-                        "gRPC backend detection failed for {}: {}",
-                        Endpoint::redacted_str(&config.url),
-                        e
-                    ),
-                })?
+                let dial =
+                    EngineDial::for_key(config.api_key.as_deref()).with_policy_guard(policy_guard);
+                detect_grpc_runtime_with(connector.as_ref(), &config.url, timeout, &dial)
+                    .await
+                    .map_err(|e| WorkflowError::StepFailed {
+                        step_id: StepId::new(DETECT_RUNTIME_STEP),
+                        message: format!(
+                            "gRPC backend detection failed for {}: {}",
+                            Endpoint::redacted_str(&config.url),
+                            e
+                        ),
+                    })?
             }
             // The ZMQ handshake is shared across the runtimes, so the runtime
             // cannot be probed here. A declared `runtime_type` is honored by

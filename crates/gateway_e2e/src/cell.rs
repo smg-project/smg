@@ -23,14 +23,17 @@
 mod axes;
 mod bound;
 mod expectations;
+mod spec_change;
+mod spec_yaml;
 mod step;
 mod topology;
 mod worker;
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::ErrorKind,
+    iter,
     path::{Component, Path, PathBuf},
 };
 
@@ -39,24 +42,25 @@ use reqwest::header::HeaderName;
 use serde::Deserialize;
 use serde_json::Value;
 
-pub(crate) use self::worker::is_plain_name;
 pub use self::{
     axes::{AxisValues, Mode, NotUnder},
     bound::{Bound, Statuses},
     expectations::{
         Answers, EndOrder, Entry, Expectation, HeaderRule, LooseHeader, StreamRead, WorkerCounts,
     },
+    spec_change::SpecChange,
     step::{
         AtOnce, Cancel, Condition, Ending, Health, Kill, KillAtLease, LoadRate, LoadRead, LoadStep,
-        Renewal, ReportRead, Reports, SendStep, SpecChange, StateLoad, Step, TogetherSend, Until,
-        UntilCount, Wait,
+        Renewal, ReportRead, Reports, SendStep, StateLoad, Step, TogetherSend, Until, UntilCount,
+        Wait,
     },
     topology::{Controller, Gateway},
     worker::{Joins, Provider, Role, Wire, Worker},
 };
+pub(crate) use self::{spec_yaml::read_spec, worker::is_plain_name};
 use crate::{
     files,
-    metrics::COUNTED_AT_DECISION,
+    metrics::{COUNTED_AT_DECISION, EACH_GATEWAY},
     suite,
     written::{key_written, Written},
 };
@@ -67,10 +71,66 @@ pub const CELL_FILE: &str = "cell.yaml";
 pub const SPEC_FILE: &str = "spec.yaml";
 /// The placeholder that stands for a request's number in its send, from 0.
 pub const REQUEST_NUMBER: &str = "n";
-/// The gateway's word for how many attempts a request gets. For a cell that
-/// leaves requests to the gateway open the harness sets it to one itself,
-/// and the gateway refuses a command line that holds the word twice.
-pub const ATTEMPTS: &str = "--retry-max-retries";
+/// A gateway flag the harness sets itself for a cell. What it sets is the
+/// harness's alone: the cell's own words, to the gateway or to a worker,
+/// name nothing that sets it too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HarnessFlag {
+    /// One attempt a request, for a cell that leaves requests to the
+    /// gateway open: each then reaches one worker, once.
+    OneAttempt,
+    /// The harness's tokenizer, for a cell with a gRPC worker: the bed hands
+    /// it to every worker and to the gateway, which loads it for a worker
+    /// whose model info names no tokenizer.
+    Tokenizer,
+}
+
+impl HarnessFlag {
+    /// The flag's word on the gateway's command line.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::OneAttempt => "--retry-max-retries",
+            Self::Tokenizer => "--tokenizer-path",
+        }
+    }
+
+    /// What the flag sets, and for which cells.
+    fn sets(self) -> &'static str {
+        match self {
+            Self::OneAttempt => {
+                "one attempt a request for a cell with open requests to the gateway"
+            }
+            Self::Tokenizer => "the tokenizer for a cell with a gRPC worker",
+        }
+    }
+
+    /// The gateway's other words that set what the flag sets: the gateway
+    /// reads its model path as a tokenizer where no tokenizer path is named.
+    fn gateway_aliases(self) -> &'static [&'static str] {
+        match self {
+            Self::OneAttempt => &[],
+            Self::Tokenizer => &["--model-path", "--model"],
+        }
+    }
+
+    /// A worker's words that set what the flag sets.
+    fn worker_words(self) -> &'static [&'static str] {
+        match self {
+            Self::OneAttempt => &[],
+            Self::Tokenizer => &["--tokenizer"],
+        }
+    }
+}
+
+/// The first of `words` that `args` names, alone or as `word=value`.
+fn first_named<'a>(args: &[String], words: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    words.into_iter().find(|word| {
+        args.iter().any(|own| {
+            own.strip_prefix(word)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
+        })
+    })
+}
 
 /// One cell, as its file states it.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -96,6 +156,30 @@ pub struct Cell {
     pub script: Vec<Step>,
     /// The expected answers.
     pub expect: Vec<Entry>,
+}
+
+/// The gateway of a cell that names none.
+const DEFAULT_GATEWAY: &str = "gateway";
+
+/// The program of the worker named `name`, its log's name in the run folder.
+pub(crate) fn worker_program(name: &str) -> String {
+    format!("worker-{name}")
+}
+
+/// The first step a gateway under a controller cannot run, with its word: the
+/// controller, not the gateway, reads the workers' load and holds requests.
+fn unsupported_under_controller(script: &[Step]) -> Option<(usize, &'static str)> {
+    script.iter().enumerate().find_map(|(index, step)| {
+        let word = match step {
+            Step::Send(send) if send.held => "a held `send`",
+            Step::Until(until) if matches!(until.condition, Condition::ReportRead(_)) => {
+                "`until.report_read`"
+            }
+            Step::Spec(_) => "`spec`",
+            _ => return None,
+        };
+        Some((index, word))
+    })
 }
 
 /// The refusal of a word of the format that the harness does not run.
@@ -148,12 +232,47 @@ pub struct Loaded {
     pub cell: Cell,
     /// The policy spec's text, which the gateway runs.
     pub spec_text: Vec<u8>,
+    /// Policy specs named by `spec` steps, by file name.
+    pub specs: BTreeMap<String, Vec<u8>>,
 }
 
 impl Loaded {
     /// The cell's policy spec.
     pub fn spec(&self) -> PathBuf {
         self.dir.join(SPEC_FILE)
+    }
+
+    /// Every file read from the cell's folder: `cell.yaml`, `spec.yaml`, and
+    /// each other file named by a `spec` step.
+    pub fn files(&self) -> Vec<PathBuf> {
+        let mut paths = vec![self.dir.join(CELL_FILE), self.spec()];
+        for name in self.specs.keys() {
+            if name != SPEC_FILE {
+                paths.push(self.dir.join(name));
+            }
+        }
+        paths
+    }
+
+    /// The policy spec in force after the script ends: the last accepted `spec`
+    /// step's bytes, or `spec.yaml` when none ran. `None` when that step's file
+    /// is missing from [`Self::specs`].
+    pub fn final_spec(&self) -> Option<&[u8]> {
+        let last = self.cell.script.iter().rev().find_map(|step| match step {
+            Step::Spec(change) if !change.refused => Some(change.file.as_str()),
+            _ => None,
+        });
+        match last {
+            Some(file) => self.specs.get(file).map(Vec::as_slice),
+            None => Some(&self.spec_text),
+        }
+    }
+
+    /// Checks the cell and that every `spec` step names a loaded file that
+    /// differs from the spec in force.
+    pub fn check(&self) -> Result<()> {
+        self.cell.check()?;
+        spec_change::check_loaded(&self.cell, &self.spec_text, &self.specs)
     }
 }
 
@@ -167,11 +286,13 @@ pub fn load(root: &Path, dir: &Path) -> Result<Loaded> {
     let cell = parse(&text).with_context(|| format!("the cell file {}", file.display()))?;
     let spec_text = files::read_document(&dir.join(SPEC_FILE))
         .with_context(|| format!("the {SPEC_FILE} of the cell {name}"))?;
+    let specs = spec_change::read_specs(dir, &cell, &name, &spec_text)?;
     Ok(Loaded {
         name,
         dir: dir.to_path_buf(),
         cell,
         spec_text,
+        specs,
     })
 }
 
@@ -305,28 +426,130 @@ impl Cell {
             .any(|step| matches!(step, Step::Send(send) if send.open && send.to.is_none()))
     }
 
+    /// The gateway flags the harness sets for this cell, in the order it
+    /// sets them.
+    pub fn harness_flags(&self) -> impl Iterator<Item = HarnessFlag> {
+        let tokenizes = self.workers.iter().any(Worker::speaks_grpc);
+        [
+            (self.opens_to_gateway(), HarnessFlag::OneAttempt),
+            (tokenizes, HarnessFlag::Tokenizer),
+        ]
+        .into_iter()
+        .filter_map(|(sets, flag)| sets.then_some(flag))
+    }
+
+    /// Whether the cell writes `controller`.
+    pub fn states_controller(&self) -> bool {
+        self.controller.is_some()
+    }
+
+    /// The replica that leads at the start: the first the cell names.
+    pub(crate) fn leader(&self) -> Option<&str> {
+        let controller = self.controller.as_ref()?.as_ref()?;
+        controller.replicas.first().map(String::as_str)
+    }
+
+    /// The gateways' names, the default one first.
+    pub(crate) fn gateway_names(&self) -> Vec<String> {
+        let stated = self.gateways.clone().flatten();
+        stated.unwrap_or_else(|| vec![DEFAULT_GATEWAY.to_string()])
+    }
+
+    /// The name of each program of the cell, its log's in the run folder:
+    /// plain, and no other program's.
+    pub(crate) fn programs(&self) -> Result<Vec<String>> {
+        let gateways = self.gateway_names();
+        ensure!(!gateways.is_empty(), "`gateways` names no gateway");
+        let workers = self
+            .workers
+            .iter()
+            .map(|worker| worker_program(&worker.name));
+        let programs: Vec<String> = (self.leader().map(str::to_string).into_iter())
+            .chain(gateways)
+            .chain(workers)
+            .collect();
+        let mut named = BTreeSet::new();
+        for name in &programs {
+            ensure!(
+                is_plain_name(name),
+                "the program name `{name}` is not small letters, digits and dashes"
+            );
+            ensure!(
+                name != EACH_GATEWAY,
+                "the program name `{name}` is a word of the format"
+            );
+            let new = named.insert(name);
+            ensure!(new, "two programs of the cell are named `{name}`");
+        }
+        Ok(programs)
+    }
+
     /// The cell held against itself: every name it uses is one it defines.
     pub fn check(&self) -> Result<()> {
         ensure!(!self.shows.trim().is_empty(), "`shows` says nothing");
+        let controller = self.controller.clone().flatten();
+        let replicas = controller.as_ref().map_or(0, |c| c.replicas.len());
+        ensure!(
+            self.controller != Some(None),
+            "`controller` is null: name its replica, or leave the key out"
+        );
+        ensure!(
+            self.gateways != Some(None),
+            "`gateways` is null: name the gateways, or leave the key out"
+        );
         let unsupported = first_written([
-            (self.controller.is_some(), "`controller`"),
-            (self.gateways.is_some(), "`gateways`"),
+            (replicas > 1, "`controller.replicas` beyond one"),
+            (
+                controller.as_ref().is_some_and(|c| c.copies.is_some()),
+                "`controller.copies`",
+            ),
+            (
+                controller.as_ref().is_some_and(|c| c.dial.is_some()),
+                "`controller.dial`",
+            ),
             (self.not_under.is_some(), "`not_under`"),
         ]);
         if let Some(word) = unsupported {
             return Err(not_supported_yet(word));
         }
-        // The harness names that limit itself for such a cell, and the
-        // gateway refuses a command line that holds the word twice.
-        let limit = |word: &String| word.starts_with(ATTEMPTS);
         ensure!(
-            !(self.opens_to_gateway() && self.gateway.args.iter().any(limit)),
-            "`gateway.args` names `{ATTEMPTS}`, which the harness sets for a cell with open requests to the gateway"
+            controller.is_none() || replicas == 1,
+            "`controller.replicas` names no replica"
         );
+        let under_controller =
+            (controller.as_ref()).and_then(|_| unsupported_under_controller(&self.script));
+        if let Some((index, word)) = under_controller {
+            let at = format!("step {} of the script", index + 1);
+            return Err(not_supported_yet(&format!("{word} under `controller`"))).context(at);
+        }
+        for flag in self.harness_flags() {
+            let words = iter::once(flag.word()).chain(flag.gateway_aliases().iter().copied());
+            if let Some(word) = first_named(&self.gateway.args, words) {
+                bail!(
+                    "`gateway.args` names `{word}`: the harness sets {}",
+                    flag.sets()
+                );
+            }
+        }
         ensure!(!self.workers.is_empty(), "`workers` names no worker");
         let mut workers = BTreeSet::new();
         for worker in &self.workers {
-            worker.check(&mut workers)?;
+            worker.check(&mut workers, self.harness_flags())?;
+        }
+        self.programs()?;
+        let gateways = self.gateway_names();
+        let leader = self.leader();
+        let known_page = |of: &str| -> Result<()> {
+            if of == EACH_GATEWAY || gateways.iter().any(|name| name == of) || leader == Some(of) {
+                return Ok(());
+            }
+            match leader {
+                Some(_) => bail!("no gateway or controller replica is named `{of}`"),
+                None => bail!("no gateway is named `{of}`"),
+            }
+        };
+        if let Some(word) = worker::unsupported_over_grpc(&self.workers, &self.script) {
+            return Err(not_supported_yet(word));
         }
         let known = |worker: &str| -> Result<()> {
             ensure!(workers.contains(worker), "no worker is named `{worker}`");
@@ -353,6 +576,10 @@ impl Cell {
             let at = || format!("step {} of the script", index + 1);
             match step {
                 Step::Send(send) => {
+                    if let Some(via) = send.via.clone().flatten() {
+                        let named = gateways.contains(&via);
+                        ensure!(named, "{}: no gateway is named `{via}`", at());
+                    }
                     send.check(&known, &filled).with_context(at)?;
                     let name = send.name.as_str();
                     let counts = send.to.is_some() || (send.open && !send.held);
@@ -381,18 +608,45 @@ impl Cell {
                     }
                     // Nothing else waits for held requests: without such a
                     // step they could still be on their way.
-                    let next = self.script.get(index + 1);
-                    let waited = matches!(next, Some(Step::Until(until))
-                        if matches!(until.condition, Condition::Metric(_)));
-                    ensure!(
-                        !send.held || waited,
-                        "{}: the send `{name}` is held, and the next step is no `until` of a \
-                         metric that waits for its requests",
-                        at()
-                    );
+                    if send.held {
+                        let send_gateway = send
+                            .via
+                            .as_ref()
+                            .and_then(Option::as_deref)
+                            .unwrap_or(&gateways[0]);
+                        match self.script.get(index + 1) {
+                            Some(Step::Until(Until {
+                                condition: Condition::Metric(metric),
+                                ..
+                            })) => {
+                                let matches = match &metric.of {
+                                    None => send_gateway == gateways[0],
+                                    Some(None) => true,
+                                    Some(Some(of)) => of == send_gateway,
+                                };
+                                ensure!(
+                                    matches,
+                                    "{}: the send `{name}` is held, and the next step is no \
+                                     `until` of a metric on its gateway `{send_gateway}`",
+                                    at()
+                                );
+                            }
+                            _ => bail!(
+                                "{}: the send `{name}` is held, and the next step is no `until` \
+                                 of a metric that waits for its requests",
+                                at()
+                            ),
+                        }
+                    }
                 }
                 Step::Until(until) => match &until.condition {
                     Condition::ReportRead(ReportRead::Worker(reads)) => {
+                        if gateways.len() > 1 {
+                            return Err(not_supported_yet(
+                                "`until.report_read` with more than one gateway",
+                            ))
+                            .with_context(at);
+                        }
                         reads.check(&known).with_context(at)?;
                     }
                     Condition::ReportRead(ReportRead::Every) => {
@@ -402,7 +656,7 @@ impl Cell {
                         if let Some(word) = metric.unsupported() {
                             return Err(not_supported_yet(word)).with_context(at);
                         }
-                        metric.check(&filled).with_context(at)?;
+                        metric.check(&filled, &known_page).with_context(at)?;
                     }
                     unbuilt => {
                         let word = format!("`{}`", unbuilt.word());
@@ -410,6 +664,13 @@ impl Cell {
                     }
                 },
                 Step::StateLoad(state) => state.check(&known).with_context(at)?,
+                Step::Spec(spec) => {
+                    if gateways.len() > 1 {
+                        return Err(not_supported_yet("`spec` with more than one gateway"))
+                            .with_context(at);
+                    }
+                    spec.check().with_context(at)?;
+                }
                 Step::Wait(_) => {}
                 unbuilt => {
                     let word = format!("`{}`", unbuilt.word());
@@ -523,7 +784,7 @@ impl Cell {
                     }
                 }
                 Expectation::Metric(metric) => {
-                    metric.check(&filled).with_context(at)?;
+                    metric.check(&filled, &known_page).with_context(at)?;
                     let name = metric.name.as_str();
                     if let Some(held) = held_at.filter(|_| !COUNTED_AT_DECISION.contains(&name)) {
                         bail!(

@@ -28,11 +28,12 @@ use smg_worker::load::state::LoadSnapshot;
 
 use super::{
     admitted, binding_labels,
+    document::InForce,
     made::{first_ask, unjudged, Made},
     overlap, put_out,
     request::{would_refuse_into, Ticket},
     single,
-    tickets::{self, Asked},
+    tickets::{self, Asked, Tickets},
     with_shadow::Beside,
     Loaded, PoolMembers,
 };
@@ -46,11 +47,13 @@ use crate::{
         decision_engine::{DecideOutcome, Request, RequestMaker},
         framework::{
             admission::{
-                booked::Key, put_out::Carried, Judged, LoadLimits, Part, DECODES, ENCODERS, FIRST,
+                booked::Key, put_out::Carried, Admitted, Judged, LoadLimits, Part, DECODES,
+                ENCODERS, FIRST,
             },
             limits::Charged,
         },
         lease_events,
+        records::DecisionClock,
         view::{AffinityFacts, Constraints, Phase, RequestFacts},
     },
     store::GatewayId,
@@ -148,10 +151,83 @@ pub(super) struct Booking<'m> {
     turn: bool,
 }
 
+impl Booking<'_> {
+    fn release_turn(&mut self) {
+        if self.turn {
+            self.turn = false;
+            self.load_limits.unbook(self.pools);
+        }
+    }
+}
+
 impl Drop for Booking<'_> {
     fn drop(&mut self) {
         if self.turn {
+            self.turn = false;
+            let held = self.load_limits.begin_unbook_hold();
             self.load_limits.unbook(self.pools);
+            if held {
+                self.load_limits.mark_unobservable_stale();
+                self.load_limits.end_unbook_hold();
+            }
+        }
+    }
+}
+
+/// RAII guard paired with [`LoadLimits::begin_unbook_hold`] so an unwind
+/// during post-unbook refresh marks unobservable capacity stale before
+/// releasing the latch hold. Pre-unbook panics are handled by [`Booking::drop`],
+/// which acquires the hold around `unbook` and marks stale after decrementing
+/// `turns_out`.
+struct UnbookHoldGuard<'a> {
+    load_limits: &'a LoadLimits,
+    held: bool,
+}
+
+impl UnbookHoldGuard<'_> {
+    fn finish(mut self) {
+        if self.held {
+            self.held = false;
+            self.load_limits.end_unbook_hold();
+        }
+    }
+}
+
+impl Drop for UnbookHoldGuard<'_> {
+    fn drop(&mut self) {
+        if self.held {
+            self.load_limits.mark_unobservable_stale();
+            self.load_limits.end_unbook_hold();
+        }
+    }
+}
+
+/// Rolls back a newly recorded booking and/or token-limit charge if
+/// `Booking::keep`, `Booking::keep_charged`, or `Booking::end` unwinds before
+/// the decision is handed back to the caller.
+struct RollbackBooking<'a> {
+    admitted: &'a Admitted,
+    clock: &'a DecisionClock,
+    key: Key,
+    pools: u8,
+    charged_stored: bool,
+    charged_unrecorded: Option<Charged>,
+    armed: bool,
+}
+
+impl Drop for RollbackBooking<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            if self.pools != 0 {
+                self.admitted.rollback_unbook(self.key, self.pools);
+            }
+            if self.charged_stored {
+                self.admitted
+                    .give_up_key(self.key, || self.clock.micros(Instant::now()));
+            } else if let Some(charged) = self.charged_unrecorded.take() {
+                self.admitted
+                    .untrued(charged, || self.clock.micros(Instant::now()));
+            }
         }
     }
 }
@@ -159,10 +235,28 @@ impl Drop for Booking<'_> {
 impl Booking<'_> {
     /// Return the turn before waking the next ticket.
     #[inline(always)]
-    fn end(self, own: Loaded<'_, '_>) {
+    fn end(mut self, own: Loaded<'_, '_>) {
         let turn = self.turn;
-        drop(self);
-        if turn {
+        let load_limits = self.load_limits;
+        let reads_in_flight = load_limits.reads_in_flight();
+        let unobservable = turn && load_limits.needs_unobservable_recheck();
+        let admitted = unobservable
+            .then(|| own.document.spec.engine().admitted())
+            .flatten();
+        let mut hold = UnbookHoldGuard {
+            load_limits,
+            held: false,
+        };
+        if let Some(admitted) = admitted {
+            let _ = admitted.recheck_unobservable_in_flight(load_limits);
+        }
+        hold.held = unobservable && load_limits.begin_unbook_hold();
+        self.release_turn();
+        if let Some(admitted) = admitted {
+            let _ = admitted.recheck_unobservable_in_flight(load_limits);
+        }
+        hold.finish();
+        if turn || reads_in_flight {
             own.wake_owed(own.document);
         }
     }
@@ -196,23 +290,38 @@ impl Booking<'_> {
         // chosen (`later`) leaves with its prefill.
         let to_send = heard & DECODES & !later != 0;
         let admitted = own.document.spec.engine().admitted();
+        let mut rollback = None;
         if let (Decision::Pick(pick), Some(admitted)) = (decision, admitted) {
             let picked = pick.targets.first().filter(|_| heard != 0);
             let kept = picked
                 .is_some_and(|on| admitted.record(key, self.load_limits, self.part, heard, on));
             if kept {
-                if !pick.targets.book() {
+                if pick.targets.book() {
+                    if to_send {
+                        admitted.books_to_send(key);
+                    }
+                    rollback = Some(RollbackBooking {
+                        admitted,
+                        clock: &own.object.clock,
+                        key,
+                        pools: heard,
+                        charged_stored: false,
+                        charged_unrecorded: None,
+                        armed: true,
+                    });
+                } else {
                     // A pick that takes no word tells no end: its record
                     // goes, and its part comes off its workers with it.
                     admitted.unbook(key, heard);
-                } else if to_send {
-                    admitted.books_to_send(key);
                 }
             }
         }
         // A ticket's turn ends here on every pool, behind the part that
         // the pick's workers took: the request is placed, or goes nowhere.
         self.end(own);
+        if let Some(mut rollback) = rollback {
+            rollback.armed = false;
+        }
     }
 
     /// [`Self::keep`] that also keeps `charged`, what the limits charged the request, under `key`:
@@ -245,26 +354,61 @@ impl Booking<'_> {
         let heard = hears(side, FIRST) | hears(Side::Decode, DECODES);
         let to_send = heard & DECODES & !later != 0;
         let admitted = own.document.spec.engine().admitted();
+        let mut rollback = None;
         if let (Decision::Pick(pick), Some(admitted)) = (decision, admitted) {
+            rollback = Some(RollbackBooking {
+                admitted,
+                clock: &own.object.clock,
+                key,
+                pools: 0,
+                charged_stored: false,
+                charged_unrecorded: charged.any().then_some(charged),
+                armed: true,
+            });
             let picked = pick.targets.first().copied().filter(|_| heard != 0);
             let Some(on) = picked else {
                 // No pool books on: the word stands alone.
-                admitted.charged(key, charged);
-                return self.end(own);
+                if admitted.charged(key, charged) {
+                    if let Some(rollback) = rollback.as_mut() {
+                        rollback.charged_stored = true;
+                        rollback.charged_unrecorded = None;
+                    }
+                }
+                self.end(own);
+                if let Some(mut rollback) = rollback {
+                    rollback.armed = false;
+                }
+                return;
             };
-            if admitted.record_charged(key, (self.load_limits, self.part, heard, &on), charged) {
-                if !pick.targets.book() {
+            let (booked, stored) =
+                admitted.record_charged(key, (self.load_limits, self.part, heard, &on), charged);
+            if stored {
+                if let Some(rollback) = rollback.as_mut() {
+                    rollback.charged_stored = true;
+                    rollback.charged_unrecorded = None;
+                }
+            }
+            if booked {
+                if pick.targets.book() {
+                    if to_send {
+                        admitted.books_to_send(key);
+                    }
+                    if let Some(rollback) = rollback.as_mut() {
+                        rollback.pools = heard;
+                    }
+                } else {
                     // A pick that takes no word tells no end: its record
                     // goes, and its part comes off its workers with it.
                     admitted.unbook(key, heard);
-                } else if to_send {
-                    admitted.books_to_send(key);
                 }
             }
         }
         // A ticket's turn ends here on every pool, behind the part that
         // the pick's workers took: the request is placed, or goes nowhere.
         self.end(own);
+        if let Some(mut rollback) = rollback {
+            rollback.armed = false;
+        }
     }
 
     /// Behind a pair's first decision and its issue: the booking is kept
@@ -544,7 +688,9 @@ impl<'m> Unfiled<'m> {
 /// - Only a call's first ask is judged: a decision with an attempt above zero, or one that
 ///   [`first_ask`] says is no first ask, goes on with no ticket, booking or count.
 /// - Not counted again: a pass at a ticket's turn (it is the ticket's), a waiting ticket answered
-///   again, and under `enforce` any answer on a ticket its host minted itself ([`first_answer`]).
+///   again, an answer to a request this replica counted held before a take of the lead dropped
+///   its ticket while that ticket's end is owed, and under `enforce` any answer on a ticket its
+///   host minted itself ([`first_answer`]).
 /// - A host without reports skips holds that all depend on them.
 /// - Under `count-only` no ticket is issued or taken back: a request that does not pass is counted
 ///   `would-hold` and decided unbooked, but passes unbooked where a pool of its road holds no worker.
@@ -804,10 +950,12 @@ fn hosts_own(asked: &Asked<'_>, stated: u64) -> bool {
 /// which the hold counts. It is not where its host minted that ticket itself ([`hosts_own`]): the
 /// file judges and books such a request as a new arrival, and the hold counts none of its answers.
 /// A ticket is read under `enforce` alone, so where a later document turns the admission to
-/// `count-only` while such a ticket waits, the request is counted by that mode.
+/// `count-only` while such a ticket waits, the request is counted by that mode. Nor is it where the
+/// replica counted the request held before a take of the lead dropped its ticket, and no later
+/// spec has counted that ticket's end since (`returned`).
 #[inline(always)]
-fn first_answer(asked: &Asked<'_>, stated: Option<u64>) -> bool {
-    !stated.is_some_and(|stated| hosts_own(asked, stated))
+fn first_answer(asked: &Asked<'_>, stated: Option<u64>, returned: bool) -> bool {
+    !returned && !stated.is_some_and(|stated| hosts_own(asked, stated))
 }
 
 /// The file handles a returning ticket or an arrival that did not pass the latch.
@@ -851,8 +999,8 @@ fn filed<'m>(
         generation: own.document.spec.generation(),
         ..Trace::default()
     };
-    let refused = |judged, reason, emptied_by, retry_after_secs| {
-        if first_answer(&asked, asker.ticket) {
+    let refused = |judged, reason, emptied_by, retry_after_secs, returned| {
+        if first_answer(&asked, asker.ticket, returned) {
             load_limits.count(facts.priority, judged);
         }
         Step::Answer(Decision::Shed(Shed {
@@ -871,17 +1019,21 @@ fn filed<'m>(
     match own.tickets.admit(&asked, room, own.document, now) {
         // A new arrival's pass is counted, whatever ticket it stated but
         // one its host minted itself.
-        tickets::Admitted::Arrived { booked } => {
+        tickets::Admitted::Arrived {
+            booked,
+            returned,
+            listable,
+        } => {
             // Under entries that may put a placed request out, an arrival that passes here with its
             // part booked, having not fit at the step, is offered to the list as one that fits at the
             // step is ([`offered`]).
             if booked.is_some() && room.hold().entries.puts_out() {
-                offered(room, asker.ticket, (part, booked_on), facts);
+                offered(room, listable, (part, booked_on), facts);
             }
             passed(
                 load_limits,
                 facts,
-                first_answer(&asked, asker.ticket),
+                first_answer(&asked, asker.ticket, returned),
                 booked,
                 false,
             )
@@ -924,6 +1076,7 @@ fn filed<'m>(
         tickets::Admitted::Full {
             retry_after_secs,
             band_alone,
+            returned,
         } => {
             // One refusal to the client under either cap. The count says
             // which cap refused: the entry's own, or the admission's.
@@ -937,29 +1090,39 @@ fn filed<'m>(
             if let Some(made) = late {
                 made.held_by(own, load_limits.name());
             }
-            refused(judged, reason, ADMISSION, retry_after_secs)
+            refused(judged, reason, ADMISSION, retry_after_secs, returned)
         }
-        tickets::Admitted::Closed { retry_after_secs } => {
+        tickets::Admitted::Closed {
+            retry_after_secs,
+            returned,
+        } => {
             let reason = ShedReason::PolicyDeclined;
-            refused(Judged::Closed, reason, ADMISSION_CLOSED, retry_after_secs)
+            refused(
+                Judged::Closed,
+                reason,
+                ADMISSION_CLOSED,
+                retry_after_secs,
+                returned,
+            )
         }
     }
 }
 
 /// Offers to the list, under its own seed, an arrival that passed at the file with its part booked
 /// under entries that may put a placed request out (`can_preempt`), having not fit at the step, as
-/// [`under_right`] offers one that fits there. It offers only one that states no ticket and whose
-/// part weighs on a load limit ([`LoadLimits::prices_sends`]); a part that weighs on none is no
-/// booking ([`passed`]). Cold: only the arrived arm of [`filed`] calls it.
+/// [`under_right`] offers one that fits there. It offers only one the file calls `listable`
+/// ([`tickets::Admitted::Arrived`]) whose part weighs on a load limit
+/// ([`LoadLimits::prices_sends`]); a part that weighs on none is no booking ([`passed`]). Cold:
+/// only the arrived arm of [`filed`] calls it.
 #[cold]
 #[inline(never)]
 fn offered(
     load_limits: &LoadLimits,
-    stated: Option<u64>,
+    listable: bool,
     (part, pools): (Part, u8),
     facts: &RequestFacts<'_>,
 ) {
-    if stated.is_none() && load_limits.prices_sends() {
+    if listable && load_limits.prices_sends() {
         put_out::offer(load_limits, part, pools, facts.priority, unheld(facts));
     }
 }
@@ -1341,6 +1504,40 @@ pub(super) fn single_charged<'a>(
     said: &mut Option<Beside>,
     word: Charged,
 ) -> Decision {
+    struct UntrueOnUnwind<'e, 'd> {
+        tickets: &'e Tickets,
+        document: &'d InForce,
+        clock: &'e DecisionClock,
+        ticket: Option<u64>,
+        word: Option<Charged>,
+    }
+    impl Drop for UntrueOnUnwind<'_, '_> {
+        fn drop(&mut self) {
+            if let Some(word) = self.word.take() {
+                // If this charge came from a granted ticket that was not yet
+                // consumed by `admit` (e.g. a custom worker panic in
+                // `single_sized -> worker_verdicts`), clear the ticket's stored
+                // cached estimate before calling `untrued` so a resubmission of
+                // the same ticket cannot apply the same correction a second time.
+                let should_untrue = match self.ticket {
+                    Some(id) => self.tickets.take_charged_cached(id) != Some(0),
+                    None => true,
+                };
+                if should_untrue {
+                    if let Some(admitted) = self.document.spec.engine().admitted() {
+                        admitted.untrued(word, || self.clock.micros(Instant::now()));
+                    }
+                }
+            }
+        }
+    }
+    let mut untrue_guard = UntrueOnUnwind {
+        tickets: &own.object.tickets,
+        document: own.document,
+        clock: &own.object.clock,
+        ticket: late.and_then(Made::ticket).map(|ticket| ticket.id),
+        word: (word.cached() != 0).then_some(word),
+    };
     if load_limits.sized() {
         let load_limits = Some(load_limits);
         let decision = single_sized(
@@ -1357,6 +1554,7 @@ pub(super) fn single_charged<'a>(
             said,
         );
         charged(own, &decision, Key::Seed(decision.trace().seed), word);
+        untrue_guard.word = None;
         return decision;
     }
     let booking = match step(
@@ -1370,7 +1568,10 @@ pub(super) fn single_charged<'a>(
         true,
     ) {
         Step::Go => None,
-        Step::Answer(decision) => return decision,
+        Step::Answer(decision) => {
+            untrue_guard.word = None;
+            return decision;
+        }
         Step::Booked(booking) => Some(booking),
     };
     let unstepped = single::Unstepped;
@@ -1379,8 +1580,14 @@ pub(super) fn single_charged<'a>(
     );
     let key = Key::Seed(decision.trace().seed);
     match booking {
-        Some(booking) => booking.keep_charged(own, FIRST, key, &mut decision, word),
-        None => charged(own, &decision, key, word),
+        Some(booking) => {
+            untrue_guard.word = None;
+            booking.keep_charged(own, FIRST, key, &mut decision, word);
+        }
+        None => {
+            charged(own, &decision, key, word);
+            untrue_guard.word = None;
+        }
     }
     decision
 }

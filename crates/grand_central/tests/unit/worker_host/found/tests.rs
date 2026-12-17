@@ -67,8 +67,7 @@ fn the_table_read_up_and_down_gives_the_object_back() {
             dp_rank: 1,
             dp_size: 2,
             labels: [("tier".to_owned(), "gold".to_owned())].into(),
-            // The object carries no image bit: the reading states its
-            // label's word, and no label of this row says `false`.
+            // The object has no separate vision bit. `takes_images` reads the label.
             vision: true,
             bootstrap_port: Some(8_998),
             kv_block_size: Some(32),
@@ -141,11 +140,6 @@ fn a_fact_the_object_does_not_carry_is_the_standing_rows() {
         key: "http://old".to_owned(),
         role: Role::Decode,
         labels: [("old".to_owned(), "label".to_owned())].into(),
-        // The block's two words on media by reference are the worker's
-        // own, as its image bit is: this worker advertises no processor,
-        // so the words another hand laid on the row do not outlast the
-        // reading. The block's runtime and its way to decide a constraint
-        // are the row's.
         demand_facts: DemandFacts {
             references: true,
             host_pipeline: true,
@@ -154,7 +148,6 @@ fn a_fact_the_object_does_not_carry_is_the_standing_rows() {
         ..expected.clone()
     };
     let defaults = WorkerFacts::default();
-    // The image bit is the worker's own word: no label of it says `false`.
     assert_eq!(
         bare,
         WorkerFacts {
@@ -170,11 +163,7 @@ fn a_fact_the_object_does_not_carry_is_the_standing_rows() {
     assert_eq!(facts(&worker, Some(&old)), expected);
 }
 
-/// Whether a found worker takes images is its own label's word, as a
-/// gateway's own selection reads that label: no images where the label
-/// says `false` as written, and images for any other value and for no
-/// label. The standing row has no word in it: the reading states the same
-/// over no row and over a row of either bit, and so does every door's.
+/// As in the gateway, only a literal `false` on the worker's `supports_vision` disables vision.
 #[test]
 fn a_found_worker_takes_images_unless_its_label_says_false() {
     let labelled = |says: Option<&str>| {
@@ -220,41 +209,28 @@ fn a_found_worker_takes_images_unless_its_label_says_false() {
     }
 }
 
-/// The sheet of the classic media rows, as it was recorded of a gateway.
-/// Each of its workers states its runtime, its wire and the `mm_processor`
-/// label it registered, beside what the gateway's own selection read of
-/// the three.
+/// The gateway's recorded media decisions for each runtime, wire and `mm_processor` label.
 const MEDIA_SHEET: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/classic/sheets/media_refs.json"
 ));
 
-/// One worker of [`MEDIA_SHEET`] as its row records it: its runtime, its
-/// wire and its `mm_processor` label, where it registered one, and the two
-/// facts the gateway read of them. A case that needs a worker of one of
-/// those words takes it here, runtime and all, and names no runtime.
+/// Choose fixtures by their recorded decisions so cases need no runtime assumptions.
 #[derive(Debug, Deserialize)]
 pub(crate) struct Recorded {
     runtime: RuntimeType,
     transport: ConnectionMode,
     mm_processor: Option<String>,
-    /// Whether it processes media by reference.
     processes_references: bool,
-    /// Whether by the gateway's own pipeline.
     gateway_pipeline: bool,
 }
 
 impl Recorded {
-    /// The two facts its row records: whether it processes media by
-    /// reference, and whether by the gateway's own pipeline.
     pub(crate) fn words(&self) -> (bool, bool) {
         (self.processes_references, self.gateway_pipeline)
     }
 
-    /// A builder of the worker at `url`: of its runtime and on its wire,
-    /// with the value it registered as its `mm_processor` under the label
-    /// `label`. Under no label where `label` is none, and where it
-    /// registered none.
+    /// Apply the recorded `mm_processor` only when both the value and `label` are present.
     pub(crate) fn at(&self, url: &str, label: Option<&str>) -> BasicWorkerBuilder {
         let built = <BasicWorkerBuilder>::new(url)
             .runtime_type(self.runtime)
@@ -266,7 +242,6 @@ impl Recorded {
     }
 }
 
-/// The workers of [`MEDIA_SHEET`], in its order.
 fn recorded() -> Vec<Recorded> {
     #[derive(Deserialize)]
     struct Row {
@@ -280,33 +255,23 @@ fn recorded() -> Vec<Recorded> {
     sheet.rows.into_iter().flat_map(|row| row.workers).collect()
 }
 
-/// The sheet's first worker that processes media by reference, by the
-/// gateway's own pipeline: both of its words are set.
+/// The first recorded worker that processes references through the gateway pipeline.
 pub(crate) fn processing() -> Recorded {
     let mut workers = recorded().into_iter();
     let own = workers.find(|one| one.words() == (true, true));
     own.expect("the sheet records a worker that runs the gateway's pipeline")
 }
 
-/// Whether a found worker processes media by reference, and whether by
-/// its registering host's own pipeline, are the worker's own words: the
-/// worker crate's rule over its runtime, its wire and its `mm_processor`
-/// label, as a gateway's own selection reads them. Each worker of the
-/// classic media rows' sheet, built as its row records it, states the two
-/// words the gateway read of it, and under no such label it states
-/// neither. The standing row has no word in either: the reading states
-/// the same over no row and over a row of any block, and so does every
-/// door's. The block's runtime and its way to decide a constraint stay
-/// the standing row's. So does its window, but at a replacement by id:
-/// these workers hold no card, so each states no window of its own.
+/// `facts` and `stated` must match the gateway's media flags regardless of the standing row.
+/// Without `mm_processor`, both flags are false.
 #[test]
 fn a_found_worker_states_its_media_by_reference_by_its_own_word() {
     let workers = recorded();
     let words: BTreeSet<_> = workers.iter().map(Recorded::words).collect();
     let each = [(false, false), (true, false), (true, true)];
     assert_eq!(words, BTreeSet::from(each), "the words the sheet records");
-    // The blocks a standing row may state: each word of the two, and the
-    // pipeline's bit alone, beside the three other parts.
+    // These workers have no cards. Only replacement by id clears the row's window.
+    // All three write paths preserve the row's runtime and decoding numbers in `demand_facts`.
     let blocks = [(false, false), (true, false), (true, true), (false, true)].map(
         |(references, host_pipeline)| DemandFacts {
             runtime: 7,
@@ -330,7 +295,6 @@ fn a_found_worker_states_its_media_by_reference_by_its_own_word() {
             Some(Over::Replaced(&object)),
             Some(Over::Updated(&object)),
         ];
-        // The worker's own words, laid on a block.
         let (references, host_pipeline) = label.map_or((false, false), |_| one.words());
         let own = |block: DemandFacts<()>| DemandFacts {
             references,
@@ -366,12 +330,9 @@ fn a_found_worker_states_its_media_by_reference_by_its_own_word() {
     }
 }
 
-/// The label a worker states its prepared-input contract under, as the
-/// worker crate reads it. The cases of a holder's pair classes label their
-/// workers by it too.
+/// The holder's pair-class tests share this label with the worker crate's contract reader.
 pub(crate) const PREPARED: &str = "sglang_prepared_key";
 
-/// A worker of `runtime` with `labels`.
 fn offering(runtime: RuntimeType, labels: &[(&str, &str)]) -> impl Worker {
     let mut spec = WorkerSpec::new(URL.to_owned());
     spec.runtime_type = runtime;
@@ -382,14 +343,8 @@ fn offering(runtime: RuntimeType, labels: &[(&str, &str)]) -> impl Worker {
     <BasicWorkerBuilder>::from_spec(spec).build()
 }
 
-/// The descriptor is the one the worker derived at its build: each field
-/// in its place, a blank value dropped, and the four layout facts in the
-/// order the worker's own rule compares them. Each runtime's transport
-/// is its worker's. The prepared-input contract the worker states is the
-/// one fact not mapped: the worker crate's reader states it, past the
-/// blanks around it and in its letter case, and a worker that states
-/// nothing else offers no descriptor. The table of every door keeps the
-/// standing row's.
+/// The descriptor omits blanks and the worker's prepared-input contract. A contract alone
+/// yields no descriptor.
 #[test]
 fn a_worker_offers_the_pairing_facts_it_derived() {
     let worker = offering(
@@ -408,9 +363,7 @@ fn a_worker_offers_the_pairing_facts_it_derived() {
     let offered = worker.pd_pairing();
     let stated = pairing_descriptor(&worker).expect("a descriptor");
     assert_eq!(stated.protocol.as_deref(), Some("pd"));
-    // The contract is left to the worker: its reader states it past its
-    // blanks and in its letter case, where a transport's name is read in
-    // lower case.
+    // The worker trims the contract but preserves its case. It lowercases ASCII in transport names.
     assert_eq!(stated.prepared_input, None);
     assert_eq!(offered.prepared(), Some("Contract-1"));
     assert_eq!(stated.transport.as_deref(), Some("nixl"));
@@ -419,11 +372,11 @@ fn a_worker_offers_the_pairing_facts_it_derived() {
     assert_eq!(stated.transport.as_deref(), offered.transport());
     assert_eq!(stated.version.as_deref(), offered.version());
     let layout: Vec<_> = offered.kv_layout().map(|(_, value)| value).collect();
-    assert_eq!(layout, ["fp8", "16", "fa3", "bf16"]);
+    // `model_dtype` canonicalizes short aliases (`bf16` -> `bfloat16`).
+    assert_eq!(layout, ["fp8", "16", "fa3", "bfloat16"]);
     let slots = stated.kv_layout.iter().map(|value| value.as_deref());
     assert!(slots.eq(layout.into_iter().map(Some)));
 
-    // Each runtime that names a transport states its worker's.
     for (runtime, labels, transport) in [
         (
             RuntimeType::Vllm,
@@ -443,9 +396,7 @@ fn a_worker_offers_the_pairing_facts_it_derived() {
         assert_eq!(stated.transport.as_deref(), worker.pd_pairing().transport());
     }
 
-    // The row holds what the rule reads. A worker keeps a connector it
-    // does not know as it stands, blanks and all, and the row reads the
-    // name past them.
+    // For an unknown connector the worker keeps the padding, but the row trims it.
     let mut spec = WorkerSpec::new(URL.to_owned());
     spec.runtime_type = RuntimeType::Vllm;
     spec.kv_connector = Some(" Custom ".to_owned());
@@ -454,8 +405,6 @@ fn a_worker_offers_the_pairing_facts_it_derived() {
     let read = pairing_descriptor(&padded).expect("a descriptor");
     assert_eq!(read.transport.as_deref(), Some("custom"));
 
-    // A worker that reports nothing offers no descriptor, and neither does
-    // one whose one pairing fact is its contract.
     let silent = offering(RuntimeType::Sglang, &[("version", " ")]);
     assert_eq!(pairing_descriptor(&silent), None);
     let alone = offering(RuntimeType::Sglang, &[(PREPARED, "Contract-1")]);
@@ -464,17 +413,13 @@ fn a_worker_offers_the_pairing_facts_it_derived() {
         pairing: Some(stated),
         ..WorkerFacts::default()
     };
-    // The table states the standing row's descriptor, and none of its own.
+    // Like `facts`, all three writes keep the standing row's pairing descriptor, if any.
     assert_eq!(facts(&worker, None).pairing, None);
     assert_eq!(facts(&silent, Some(&standing)).pairing, standing.pairing);
 }
 
-/// The two pairing facts a worker's spec may hold reach the row among
-/// its labels, each under the label a worker's pairing facts read it
-/// from, the spec's value over a label of the name. So the object built
-/// of the row offers a partner what the worker offers. A blank protocol
-/// on the spec, which a worker reads as none, takes the label out, and
-/// an empty connector leaves the label's.
+/// Spec values override pairing labels so the rebuilt worker offers the same pairing facts.
+/// A blank protocol removes its label. An empty connector leaves its label intact.
 #[test]
 fn a_specs_pairing_facts_are_laid_among_the_rows_labels() {
     let found = |protocol: Option<&str>, connector: Option<&str>| {
@@ -516,14 +461,8 @@ fn a_specs_pairing_facts_are_laid_among_the_rows_labels() {
     }
 }
 
-/// What the pair rule reads of a worker object in place of what its row
-/// states. A row with no descriptor is read by what the worker offers, with
-/// the contract the worker states. A row's descriptor is read with the
-/// worker's contract in place of its own, a contract or none, and keeps
-/// every other fact it states. Nothing is made where the descriptor stands
-/// as it is: it states the contract the worker states, or neither states
-/// one. A worker whose label holds a blank contract states none, and a
-/// contract is read whole, past the bytes a key prints of it.
+/// `left_to_object` takes the worker's contract, even if absent, and keeps other row fields.
+/// Without a row descriptor it uses the worker's entire offer, including a lone contract.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_worker_objects_contract_is_read_over_its_rows_descriptor() {
@@ -532,16 +471,13 @@ fn a_worker_objects_contract_is_read_over_its_rows_descriptor() {
     let nixl = ("disaggregation_transfer_backend", "nixl");
     let labelled = offering(RuntimeType::Sglang, &[nixl, (PREPARED, "V1")]);
     let unlabelled = offering(RuntimeType::Sglang, &[nixl]);
-    // A blank contract on a label states none, as no label does.
+    // Blank and missing labels both mean no contract.
     let blank = offering(RuntimeType::Sglang, &[nixl, (PREPARED, " ")]);
-    // A worker whose one pairing fact is its contract, and one of none.
     let alone = offering(RuntimeType::Sglang, &[(PREPARED, "V1")]);
     let silent = offering(RuntimeType::Sglang, &[]);
-    // A contract longer than the twelve bytes a key prints of it.
+    // A key prints at most twelve bytes of the contract. Pairing reads it whole.
     let long = offering(RuntimeType::Sglang, &[nixl, (PREPARED, "abcdefghijkl-one")]);
 
-    // No descriptor: what the worker offers, which the mapping states
-    // with no contract, and the contract the worker states laid in it.
     let offer = |contract: Option<&str>, transport: Option<&str>| PairingDescriptor {
         prepared_input: contract.map(str::to_owned),
         transport: transport.map(str::to_owned),
@@ -560,8 +496,7 @@ fn a_worker_objects_contract_is_read_over_its_rows_descriptor() {
     }
     assert_eq!(left_to_object(None, &silent), None);
 
-    // A descriptor that states every fact a row states, none of them as
-    // the workers here report it, and the contract given or none.
+    // Make every other field differ from the worker's offer to catch unintended overrides.
     let stating = |contract: Option<&str>| PairingDescriptor {
         protocol: Some("blue".to_owned()),
         prepared_input: contract.map(str::to_owned),
@@ -569,43 +504,33 @@ fn a_worker_objects_contract_is_read_over_its_rows_descriptor() {
         version: Some("7".to_owned()),
         kv_layout: ["fp8", "16", "fa3", "bf16"].map(|fact| Some(fact.to_owned())),
     };
-    // A descriptor with no contract, or with another: the worker's
-    // contract in its letter case, beside every fact the descriptor states.
     for stated in [stating(None), stating(Some("v1")), stating(Some("other"))] {
         let read = left_to_object(Some(&stated), &labelled).expect("the worker's contract");
         assert_eq!(*read, stating(Some("V1")), "{stated:?}");
     }
-    // A long contract is read whole there too.
     let read = left_to_object(Some(&stating(None)), &long).expect("the worker's contract");
     assert_eq!(*read, stating(Some("abcdefghijkl-one")));
-    // A descriptor with a contract, over a worker that states none: no
-    // contract, beside every fact the descriptor states.
     let stated = stating(Some("stated"));
     for worker in [&unlabelled, &blank] {
         let read = left_to_object(Some(&stated), worker).expect("no contract");
         assert_eq!(*read, stating(None));
     }
 
-    // The descriptor stands as it is, and no copy is made of it: it states
-    // the worker's contract, or neither states one.
+    // `None` here means the contracts agree, including two absent contracts. No copy is needed.
     assert_eq!(left_to_object(Some(&stating(Some("V1"))), &labelled), None);
     for worker in [&unlabelled, &blank] {
         assert_eq!(left_to_object(Some(&stating(None)), worker), None);
     }
 }
 
-/// The store's layout facts are the worker crate's, name for name and in
-/// its order. The map leaves out a fact the store keeps no slot for, so
-/// a fact added there with no slot here fails this case.
+/// Layout names and order must agree. The map drops a fact if the store lacks a slot for it.
 #[test]
 fn the_stores_layout_facts_are_the_workers_own() {
     let slots = LAYOUT_FACTS.iter().map(|&(_, fact)| fact);
     assert!(layout_labels().eq(slots));
 }
 
-/// The store's rule over the rows of each two workers of `fleet` names the
-/// mismatch the workers' own rule names, in each mode. Each row states for
-/// its descriptor what `read` answers of its worker.
+/// For every pair and mode, the store must name the same mismatch as the workers.
 fn rows_pair_as_their_workers<W: Worker>(
     fleet: &[W],
     read: fn(&dyn Worker) -> Option<Arc<PairingDescriptor>>,
@@ -645,10 +570,7 @@ fn rows_pair_as_their_workers<W: Worker>(
     }
 }
 
-/// The store's rule over the rows of two workers names the mismatch the
-/// workers' own rule names, in each mode: a row that states its worker's
-/// descriptor states every fact the rule reads of a worker that states no
-/// prepared-input contract.
+/// Without a prepared-input contract, the worker's descriptor suffices alongside runtime and wire.
 #[test]
 fn two_rows_pair_as_their_workers_do() {
     let labelled = |labels: &[(&str, &str)]| offering(RuntimeType::Sglang, labels);
@@ -683,16 +605,10 @@ fn two_rows_pair_as_their_workers_do() {
     rows_pair_as_their_workers(&fleet, pairing_descriptor);
 }
 
-/// Workers that state prepared-input contracts pair as their own rule
-/// pairs them too, in each mode. Each row states what the pair classes
-/// read of a worker whose row states no descriptor: the worker's offer,
-/// with its contract.
 #[cfg(feature = "in-process")]
 #[test]
 fn two_rows_read_with_their_workers_contracts_pair_as_their_workers_do() {
     let labelled = |labels: &[(&str, &str)]| offering(RuntimeType::Sglang, labels);
-    // One contract, another, the first beside a protocol, beside a
-    // transport and on another runtime, and two workers that state none.
     let fleet = [
         labelled(&[(PREPARED, "one")]),
         labelled(&[(PREPARED, "two")]),
@@ -711,9 +627,7 @@ fn two_rows_read_with_their_workers_contracts_pair_as_their_workers_do() {
     rows_pair_as_their_workers(&fleet, |worker| super::left_to_object(None, worker));
 }
 
-/// A model list set after the object was built, and a threshold of its
-/// own registration: the row states both, and keeps the standing
-/// threshold the object leaves unset.
+/// `facts` inherits unset thresholds from the row. Replacement by id clears omitted thresholds.
 #[test]
 fn an_object_states_the_models_it_serves_now_and_its_own_thresholds() {
     let spec = WorkerSpec {
@@ -742,8 +656,6 @@ fn an_object_states_the_models_it_serves_now_and_its_own_thresholds() {
     assert_eq!(found.overload, stated);
 }
 
-/// A threshold of the object's own under half a permille is held as
-/// one.
 #[test]
 fn a_threshold_under_half_a_permille_is_held_as_one() {
     let spec = WorkerSpec {
@@ -791,9 +703,7 @@ fn a_wildcard_names_no_model_and_an_unset_width_is_one() {
     );
 }
 
-/// A window at the default is a fact of the row only where the standing
-/// row states the default's own number: the object built from that row
-/// waits the number, and the number reads back.
+/// `facts` preserves the default drain window only when the standing row explicitly sets it.
 #[test]
 fn a_window_at_the_default_reads_back_as_the_standing_row_states_it() {
     let default = HealthCheckConfig::default().drain_settle_secs;
@@ -811,15 +721,12 @@ fn a_window_at_the_default_reads_back_as_the_standing_row_states_it() {
         };
         facts(&worker, Some(&standing)).drain_settle_secs
     };
-    // At the default: the row's word where it states that number, else none.
     assert_eq!(read(default, Some(stated)), Some(stated));
     assert_eq!(read(default, None), None);
     assert_eq!(read(default, Some(stated + 40)), None);
-    // Away from the default the window is the object's own.
     assert_eq!(read(default + 40, Some(stated)), Some(stated + 40));
     assert_eq!(read(default + 40, None), Some(stated + 40));
-    // No wait is a window, and one past a row's width is the widest a row
-    // holds.
+    // Zero means no wait. The row caps the drain window at `u32::MAX` seconds.
     assert_eq!(read(0, None), Some(0));
     assert_eq!(read(u64::from(u32::MAX) + 1, None), Some(u32::MAX));
 }
@@ -861,8 +768,7 @@ fn seconds_are_told_in_milliseconds() {
     );
 }
 
-/// A worker on `mode` whose cards state `windows`, a card a window in
-/// their order: `None` is a card that states none.
+/// `None` represents a card with no window, distinct from an absent card.
 fn carded(mode: ConnectionMode, windows: &[Option<u32>]) -> impl Worker {
     let cards = windows.iter().zip(0_u32..).map(|(window, at)| {
         let card = ModelCard::new(format!("model-{at}"));
@@ -879,7 +785,6 @@ fn carded(mode: ConnectionMode, windows: &[Option<u32>]) -> impl Worker {
     <BasicWorkerBuilder>::from_spec(spec).build()
 }
 
-/// The demand facts of a row that states `window` and nothing else.
 fn windowed(window: u32) -> DemandFacts<()> {
     DemandFacts {
         window,
@@ -887,15 +792,8 @@ fn windowed(window: u32) -> DemandFacts<()> {
     }
 }
 
-/// A found worker on the gRPC wire states the widest context window its
-/// cards state, where every card states one above zero: of two cards and
-/// of three, wherever the walk meets the widest. One card that
-/// states none, or zero, leaves the worker held to no window, and so does
-/// a worker with no card. A worker on another wire states none. A prefill
-/// worker states its window as any other does, and cards set behind a
-/// worker's build are the ones read. No label is read: one that names a
-/// window moves nothing, beside a card that states one or that states
-/// none.
+/// Only gRPC workers with at least one current card and positive windows on all cards qualify,
+/// including prefill workers. Labels cannot supply or override a window.
 #[test]
 fn a_found_worker_states_the_widest_window_its_cards_state_on_the_grpc_wire() {
     let found = |mode, windows: &[Option<u32>]| facts(&carded(mode, windows), None).demand_facts;
@@ -954,15 +852,7 @@ fn a_found_worker_states_the_widest_window_its_cards_state_on_the_grpc_wire() {
     assert_eq!(facts(&late, None).demand_facts, windowed(0));
 }
 
-/// Over a standing row the context window goes the thresholds' way. A
-/// worker that states one states it over the row's, and one that states
-/// none leaves the row's: under a write that names no verb, as an upsert
-/// and an add are read, and under an update in place. A replacement by id
-/// states the worker's alone, none where it states none. The block's
-/// runtime and its way to decide a constraint are the row's under every
-/// verb. Its two words on media by reference are the worker's own: none
-/// here, where no worker bears the label, whatever the row says. With no
-/// standing row a worker states its own window or none.
+/// Retried adds, upserts and in-place updates inherit the row's window if the worker gives none.
 #[test]
 fn a_window_is_stated_over_a_standing_rows_and_alone_at_a_replacement_by_id() {
     let row = DemandFacts {
@@ -996,6 +886,7 @@ fn a_window_is_stated_over_a_standing_rows_and_alone_at_a_replacement_by_id() {
         assert_eq!(read(grpc, &[], verb), with(1_024));
         assert_eq!(read(http, &[Some(4_096)], verb), with(1_024));
     }
+    // Replacement by id uses only the worker's window, or zero when absent.
     let replaced = Some(Over::Replaced(&object));
     assert_eq!(read(grpc, &[Some(4_096)], replaced), with(4_096));
     assert_eq!(read(grpc, &[Some(512)], replaced), with(512));
@@ -1012,12 +903,7 @@ fn a_window_is_stated_over_a_standing_rows_and_alone_at_a_replacement_by_id() {
     }
 }
 
-/// The policy a worker's spec states for constrained decoding reaches the
-/// row among its labels, under the label a worker reads where its spec
-/// states none, the spec's value over a label of the name. So the object
-/// built of the row is read through a grammar when the worker is, and the
-/// reading of that object states the row's labels again. A spec that
-/// states none leaves the label as it stands.
+/// To preserve grammar use on rebuild, override the label only for an explicit policy.
 #[test]
 fn a_specs_constrained_decoding_is_laid_among_the_rows_labels() {
     let found = |policy: Option<ConstrainedDecoding>, label: Option<&str>| {
@@ -1057,14 +943,7 @@ fn a_specs_constrained_decoding_is_laid_among_the_rows_labels() {
     }
 }
 
-/// A registration's write states the HTTP version its worker answered, of
-/// the worker it built: a write that names no verb, and a replacement by
-/// id, whatever the standing row states. That is HTTP/2 where the worker
-/// was built on that word, and HTTP/1.1 where it was not, on a clear-text
-/// URL it speaks HTTP on. A worker on another wire states none, and
-/// neither does one under `https://`. An update in place dialed no worker:
-/// it keeps the standing row's version, as the reading every door shares
-/// does.
+/// In-place updates dial no worker, so they keep the row's HTTP version like `facts` does.
 #[test]
 fn a_registrations_write_states_the_http_version_and_an_update_keeps_the_rows() {
     let built = |url: &str, mode, http2| {
@@ -1081,6 +960,7 @@ fn a_registrations_write_states_the_http_version_and_an_update_keeps_the_rows() 
         ..WorkerFacts::default()
     };
     let cases = [
+        // Only clear-text HTTP registrations report a version, including replacements by id.
         (URL, http, true, HttpVersion::Http2),
         (URL, http, false, HttpVersion::Http11),
         (URL, grpc, true, HttpVersion::Unknown),
@@ -1102,8 +982,7 @@ fn a_registrations_write_states_the_http_version_and_an_update_keeps_the_rows() 
     }
 }
 
-/// The prepared-input capability of a worker on the side `role` names, as
-/// its label holds it: one the worker crate's pair rule takes.
+/// A prepared-input capability the worker's pair rule accepts for `role`.
 fn capability(role: &str) -> String {
     let held = serde_json::json!({
         "version": VERSION,
@@ -1119,8 +998,6 @@ fn capability(role: &str) -> String {
     held.to_string()
 }
 
-/// A worker of `runtime` and of the type `kind` on the gRPC wire, under
-/// `labels`.
 fn ending(runtime: RuntimeType, kind: WorkerType, labels: &[(&str, &str)]) -> impl Worker {
     let mut spec = WorkerSpec::new(URL.to_owned());
     spec.runtime_type = runtime;
@@ -1133,19 +1010,8 @@ fn ending(runtime: RuntimeType, kind: WorkerType, labels: &[(&str, &str)]) -> im
     <BasicWorkerBuilder>::from_spec(spec).build()
 }
 
-/// A found encoder's and a found prefill's end of the encode handoff is
-/// the worker's own word, as a gateway's own selection reads a worker: the
-/// form of its runtime, the role its three labels state on a connector,
-/// whether it takes an item's references, and under a prepared input its
-/// contract. A row a worker: its runtime, its type and its labels, then
-/// the end.
-///
-/// A connector is stated past the blanks around it, as the store holds
-/// one. A contract is stated under a prepared input alone, by a worker
-/// whose capability names its own side. The standing row has no word in
-/// the end: the reading states the same over no row and over a row of
-/// another end, and so does every door's. A worker of another role states
-/// no end of its own, and keeps the standing row's.
+/// For found workers, encoder and prefill offers must match the gateway across write paths.
+/// Other roles keep any standing offer. Connector names are trimmed to match the store.
 #[test]
 fn a_found_encoder_and_a_found_prefill_state_their_own_end_of_the_encode_handoff() {
     use EncodeHandoff::{PreparedInput, Push, Rendezvous};
@@ -1167,9 +1033,8 @@ fn a_found_encoder_and_a_found_prefill_state_their_own_end_of_the_encode_handoff
         (MM_PROCESSOR_LABEL, "smg"),
     ];
     let takes = [(CAPABILITY_LABEL, prefill.as_str())];
+    // A contract requires prepared input and a capability for the worker's side.
     let contract = Some("2:r1;2:p1;3:f16;2:b1;");
-    // An end: its form, its two roles, its connector, its word on
-    // references and its contract.
     let end = |handoff, roles: (bool, bool), connector: Option<&str>, references| EncodeOffer {
         handoff,
         producer: roles.0,
@@ -1182,7 +1047,6 @@ fn a_found_encoder_and_a_found_prefill_state_their_own_end_of_the_encode_handoff
         contract: contract.map(str::to_owned),
         ..offer
     };
-    // The roles a worker states: the producer's, the consumer's, both, none.
     let (maker, taker, each, none) = ((true, false), (false, true), (true, true), (false, false));
     let on_c = Some("c");
     let push = |roles, connector, references| end(Push, roles, connector, references);
@@ -1232,10 +1096,7 @@ fn a_found_encoder_and_a_found_prefill_state_their_own_end_of_the_encode_handoff
     }
 }
 
-/// The rule over a worker's parts takes the worker's word on references as
-/// its caller states it. An end takes an item's references under a push or
-/// a prepared input alone: one that meets at a rendezvous takes none, and
-/// neither does one of a runtime with no form, whatever that word says.
+/// Push and prepared input copy the caller's `references` flag. Other forms leave it false.
 #[test]
 fn an_end_takes_references_under_a_push_or_a_prepared_input_alone() {
     use RuntimeType::{Generic, Sglang, TokenSpeed, Vllm};
@@ -1254,3 +1115,5 @@ fn an_end_takes_references_under_a_push_or_a_prepared_input_alone() {
         }
     }
 }
+
+mod next_engine;

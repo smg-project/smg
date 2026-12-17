@@ -373,8 +373,12 @@ So set `share` to one over the number of gateways.
 A tenant's sustained rate is then at most two budgets a minute: the controller's and the gateways' together.
 That is a rate, not a cap on one minute's spend.
 Each budget's bucket starts full: `burst_s` seconds of its amount, a minute's by default, so one minute can spend up to twice its amount.
-So with no `burst_s` written one minute can take four budgets, and a change of leader a fifth: the new leader's counters start full.
+With no `burst_s` written, one minute can take four budgets.
 Requests over one gateway's part can raise it: each gateway passes one of up to the limit's amount.
+
+When both replicas support it, [replication](guarantees.md#replication) copies rate-limit spending about once a second.
+A promoted standby keeps the last spending it received, with the usual refill.
+A burst after the last copy can pass again, adding up to one more bucket.
 
 The controller and the gateway can both charge a request when the answer arrives after the gateway's wait expires.
 
@@ -409,7 +413,6 @@ It refuses a spec with an admission in `enforce`, at its start and when the cont
 
 | What | Today |
 |---|---|
-| Keep a rate limit's counts through a change of leader | A new leader does not have the old leader's counts. |
 | Keep the record of sent prefixes through a change of leader | A standby that takes the lead starts with an empty record. |
 | Send a prefill-decode pair or an encode request by its uncached tokens | A controller refuses `match.uncached_tokens` on a `pd-pair` or an `epd` binding, and beside `override: allowed`. It takes the field on a `single` binding whose `override` is `locked`. |
 | Prove a gateway's identity with a certificate | A gateway presents none, so the controller accepts the name it gives. |
@@ -424,7 +427,7 @@ It refuses a spec with an admission in `enforce`, at its start and when the cont
 | Speak HTTP/2 over clear text to a worker of the controller's list | The gateway dials it over HTTP/1.1, also under `--upstream-http2`, unless discovery found it at an `http://` address. |
 | Keep a worker's count of failed health probes through a change of leader | A new leader counts from nothing. |
 | Send the controller a gateway's liveness veto of a worker | Under a controller the gateway runs no liveness check. It sends its circuit breaker's veto alone. |
-| Read cache events from an engine that asks for an API key | A controller's connection to an engine carries no key, so that engine gives it no stream. A gateway alone sends none either. |
+| Route to a gRPC engine requiring an API key | Discovery cannot share the key with gateways. It refuses the registration. A worker registered through `RegisterWorker` gets no key, including for cache events. |
 | Run an audit as a dry run | Not built: a dry run checks a spec as one to put in force. |
 | Ask the controller with a prompt as raw text | The controller answers `Busy`, and an SMG gateway sends hashes of the prompt in its place. |
 

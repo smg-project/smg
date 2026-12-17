@@ -83,17 +83,20 @@ Over any other it refuses the field as not in this build.
 | `following_first_decisions` | It asks a pair's later decode with what its first decision held. The placing calls do so, and `PairLists::decide` with the pair's target. Over worker ids, `Engine::decide_decode_held` takes its seed. | `canary` on a `pd-pair` or an `epd` binding. |
 | `holding_requests` | It keeps a request that an admission holds, with its connection, until the request's turn. Then it asks the engine again with the ticket. | `mode: enforce` on an admission. The engine over worker lists then holds a request of a held band and answers its ticket (`Unplaced::Held`). |
 | `answering_refusal_blocks` | It lends each placing call an empty cell, `PlaceRequest::refusal_block_kept`, and answers a refused request by the block that `PlaceRequest::refusal_block` reads: its status, and its headers added. | `refusal` on a rate limit or a scheduler of an admission that a binding names. |
+| `counting_worker_load` | It keeps a `WorkerLoadGuard` on the worker from dispatch until completion (via `Placed::guard` / `Placed::ahead`, or `Placement::guard` / `Placement::guard_ahead`) for every route sharing the pool. | `sent.in_flight` in a `single` load limit of an admission that a binding names. |
 
 Each call takes the catalog by value, and a catalog can say more than one, as in `StageRegistry::builtin().stating_tenants().lending_rings()`.
-`naming_profiles`, `issuing_session_ids`, `holding_labels`, `holding_requests`, `answering_refusal_blocks` and `asking_by_placing_calls` are in a build with the `in-process` feature, as the engine over worker lists is.
+`naming_profiles`, `issuing_session_ids`, `holding_labels`, `holding_requests`, `answering_refusal_blocks`, `counting_worker_load` and `asking_by_placing_calls` are in a build with the `in-process` feature, as the engine over worker lists is.
 
 The SMG gateway says `lending_rings`, `asking_by_placing_calls`, `holding_labels`, `naming_profiles`, `issuing_session_ids` and `stating_tenants`, and `holding_requests` where its priority scheduler is off.
 It also declares `answering_refusal_blocks` and applies the block to rate limits, full queues and queue timeouts.
+When deciding in its own process, it also says `counting_worker_load`; under a controller address it clears it.
 
 The standalone service says `stating_tenants`, `holding_labels`, `keying_by_binding`, `naming_profiles`, `issuing_session_ids` and `holding_requests` of itself, over every catalog it is bound over.
 Its clients' frames state the tenant, requested priority and key, and it decides every frame through that engine.
 The standalone controller does not declare `answering_refusal_blocks`.
 It rejects a `refusal` block in any admission named by a binding and sends no block to the gateway.
+It holds no worker load guards and clears `counting_worker_load`, so it refuses `sent.in_flight` on a named admission.
 
 `stating_tenants` is said of every request the host places, under any plan.
 A pair's request and an encode request state their tenant too, and a `pd-pair` or an `epd` binding matches by it.

@@ -1277,7 +1277,7 @@ fn stripped_added_tokens_take_their_whitespace_as_tokenizers_does() {
 /// answers, the empty range leaving the matcher's clamp where it was, so a
 /// later token's widening reaches into no earlier range.
 #[test]
-fn a_whitespace_token_inside_a_neighbours_whitespace_emits_no_id() {
+fn a_whitespace_token_inside_a_neighbors_whitespace_emits_no_id() {
     let mut state = 0x57A1_57A1_0000_0002u64;
     let shape = shapes()
         .into_iter()
@@ -2435,7 +2435,7 @@ fn a_batch_takes_the_direct_path_input_by_input() {
         // Under a normalizer, one input not in its form sits in the middle
         // of the batch (a mark to compose under either form, a ligature to
         // spell out under NFKC): it is normalized and encoded on the direct
-        // path like its neighbours.
+        // path like its neighbors.
         if shape.normalizer != Normalizer::None {
             texts.insert(texts.len() / 2, "e\u{301}\u{FB01}".to_string());
         }
@@ -3930,7 +3930,7 @@ fn the_seed_with_the_proof_holds_what_the_seed_without_it_holds() {
         }
         proved += 1;
         let mut native = NativeEncoder::from_tokenizer(&tokenizer).expect("native path");
-        native.seed_vocabulary(tokenizer.get_model(), None, Some(&merges));
+        native.seed_vocabulary(tokenizer.get_model(), None, Some(merges.into_boxed_slice()));
         assert_eq!(native.seed.len(), plain.seed.len(), "{}", shape.name);
         assert_eq!(
             native.seed_covers_short_entries, plain.seed_covers_short_entries,
@@ -4079,14 +4079,16 @@ fn a_load_walks_merges_in_learned_order_and_no_others() {
 #[cfg(not(feature = "tokenizers-v1"))]
 #[test]
 fn an_alias_on_a_proven_id_encodes_as_the_merge_of_its_own_bytes() {
+    use std::collections::btree_map::Entry;
+
     let learned = learned_merges_for_files(300);
     let (mut vocab, _) = alphabet_vocab_for_files();
     let mut products = Vec::new();
     for (a, b) in &learned {
         let id = vocab.len();
         let joined = format!("{a}{b}");
-        if !vocab.contains_key(&joined) {
-            vocab.insert(joined, id);
+        if let Entry::Vacant(slot) = vocab.entry(joined) {
+            slot.insert(id);
             products.push(id);
         }
     }
@@ -4140,6 +4142,416 @@ fn an_alias_on_a_proven_id_encodes_as_the_merge_of_its_own_bytes() {
             0,
             "round {round}: walked"
         );
+    }
+}
+
+/// How a generated sentencepiece file departs from a trainer's.
+#[cfg(not(feature = "tokenizers-v1"))]
+#[derive(Clone, Copy, Debug)]
+enum SentencepieceFile {
+    /// Merges in learned order, the vocabulary in id order.
+    Learned,
+    /// The vocabulary written out of id order (the model is built as the
+    /// section is read rather than listed).
+    Unlisted,
+    /// The merges reversed.
+    Reversed,
+    /// The merges shuffled.
+    Shuffled,
+    /// Earlier pairs listed again at the end (the table keeps a pair at its
+    /// later rank).
+    Relisted,
+    /// A second merge for an entry an earlier merge forms (`x` + `yz` for
+    /// `xy` + `z`).
+    TwoMerges,
+    /// Entries no merge forms, among them spellings of merged halves.
+    Unreachable,
+    /// A second spelling on the id of a merge's product.
+    AliasOnProduct,
+    /// A second spelling on the id of a character's token.
+    AliasOnCharacter,
+    /// Ids with holes and one past the vocabulary's length.
+    Holes,
+}
+
+/// A sentencepiece-style file: byte tokens, the marker and the characters
+/// of a random marked text as tokens (but `BYTE_FALLBACK_CHARS`, which fall
+/// back to their bytes), merges learned over that text (each joins two
+/// neighbors of the text as merged so far), then `kind`'s departure. The
+/// Llama class's pipeline. Returns the file, its vocabulary and its merges.
+#[cfg(not(feature = "tokenizers-v1"))]
+fn sentencepiece_file(
+    state: &mut u64,
+    merges: usize,
+    kind: SentencepieceFile,
+) -> (
+    String,
+    std::collections::BTreeMap<String, u32>,
+    Vec<(String, String)>,
+) {
+    use std::collections::btree_map;
+
+    let mut vocab = std::collections::BTreeMap::new();
+    let mut next = 0u32;
+    let mut add = |vocab: &mut std::collections::BTreeMap<String, u32>, token: String| {
+        if let btree_map::Entry::Vacant(slot) = vocab.entry(token) {
+            slot.insert(next);
+            next += 1;
+        }
+    };
+    for token in ["<unk>", "<s>", "</s>"] {
+        add(&mut vocab, token.to_owned());
+    }
+    for byte in 0..=255u8 {
+        add(&mut vocab, format!("<0x{byte:02X}>"));
+    }
+    add(&mut vocab, WORD_MARKER.to_string());
+    let text = random_text(state, merges * 12, &[]).replace(' ', "\u{2581}");
+    for c in text.chars() {
+        if !BYTE_FALLBACK_CHARS.contains(&c) {
+            add(&mut vocab, c.to_string());
+        }
+    }
+    let mut symbols: Vec<String> = text.chars().map(String::from).collect();
+    let mut list: Vec<(String, String)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut tries = 0;
+    while list.len() < merges && symbols.len() > 1 && tries < merges * 50 {
+        tries += 1;
+        let at = pseudo_random(state) as usize % (symbols.len() - 1);
+        let (a, b) = (symbols[at].clone(), symbols[at + 1].clone());
+        if !vocab.contains_key(&a) || !vocab.contains_key(&b) {
+            continue;
+        }
+        let joined = format!("{a}{b}");
+        if seen.insert((a.clone(), b.clone())) && !vocab.contains_key(&joined) {
+            add(&mut vocab, joined.clone());
+            list.push((a, b));
+        }
+        if vocab.contains_key(&joined) {
+            symbols[at] = joined;
+            symbols.remove(at + 1);
+        }
+    }
+    let shuffle = |list: &mut Vec<(String, String)>, state: &mut u64| {
+        for at in (1..list.len()).rev() {
+            list.swap(at, pseudo_random(state) as usize % (at + 1));
+        }
+    };
+    match kind {
+        SentencepieceFile::Reversed => list.reverse(),
+        SentencepieceFile::Shuffled => shuffle(&mut list, state),
+        SentencepieceFile::Relisted => {
+            for _ in 0..list.len() / 10 {
+                let again = list[pseudo_random(state) as usize % list.len()].clone();
+                list.push(again);
+            }
+        }
+        SentencepieceFile::TwoMerges => {
+            let products: Vec<(String, String)> = list.clone();
+            for (a, b) in products {
+                let mut chars = a.chars();
+                let (Some(x), rest) = (chars.next(), chars.as_str()) else {
+                    continue;
+                };
+                let tail = format!("{rest}{b}");
+                if !rest.is_empty() && vocab.contains_key(&tail) {
+                    list.push((x.to_string(), tail));
+                }
+            }
+        }
+        SentencepieceFile::Unreachable => {
+            let products: Vec<String> = list.iter().map(|(a, b)| format!("{b}{a}")).collect();
+            for joined in products.into_iter().take(40) {
+                add(&mut vocab, joined);
+            }
+        }
+        SentencepieceFile::AliasOnProduct => {
+            for (k, (a, b)) in list.clone().iter().enumerate().take(30) {
+                let id = vocab[&format!("{a}{b}")];
+                vocab.insert(format!("QQ{k}"), id);
+            }
+        }
+        SentencepieceFile::AliasOnCharacter => {
+            let character = vocab
+                .iter()
+                .find(|(token, _)| token.chars().count() == 1 && !token.starts_with('<'))
+                .map(|(_, &id)| id)
+                .expect("a character's token");
+            vocab.insert("QQ".to_owned(), character);
+        }
+        SentencepieceFile::Holes => {
+            for id in vocab.values_mut() {
+                if *id > 300 {
+                    *id = *id * 2 + 1;
+                }
+            }
+            let past = vocab.len() as u32 * 4;
+            vocab.insert("QQ".to_owned(), past);
+        }
+        SentencepieceFile::Learned | SentencepieceFile::Unlisted => {}
+    }
+    let mut entries: Vec<(&String, &u32)> = vocab.iter().collect();
+    entries.sort_by_key(|&(_, id)| *id);
+    if matches!(kind, SentencepieceFile::Unlisted) {
+        entries.reverse();
+    }
+    let vocab_text = entries
+        .iter()
+        .map(|(token, id)| format!("{}:{id}", Value::from(token.as_str())))
+        .collect::<Vec<_>>()
+        .join(",");
+    let merges_text: Vec<String> = list.iter().map(|(a, b)| format!("{a} {b}")).collect();
+    let file = sentencepiece_json(&vocab_text, &merges_text);
+    (file, vocab, list)
+}
+
+/// A Llama-class sentencepiece `tokenizer.json` with the given vocabulary
+/// entries and merges.
+#[cfg(not(feature = "tokenizers-v1"))]
+fn sentencepiece_json(vocab_text: &str, merges_text: &[String]) -> String {
+    serde_json::json!({
+        "version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+        "normalizer": {"type": "Sequence", "normalizers": [
+            {"type": "Prepend", "prepend": "\u{2581}"},
+            {"type": "Replace", "pattern": {"String": " "}, "content": "\u{2581}"}]},
+        "pre_tokenizer": null,
+        "post_processor": null,
+        "decoder": {"type": "Sequence", "decoders": [
+            {"type": "Replace", "pattern": {"String": "\u{2581}"}, "content": " "},
+            {"type": "ByteFallback"}, {"type": "Fuse"},
+            {"type": "Strip", "content": " ", "start": 1, "stop": 0}]},
+        "model": {"type": "BPE", "dropout": null, "unk_token": "<unk>",
+            "continuing_subword_prefix": null, "end_of_word_suffix": null,
+            "fuse_unk": true, "byte_fallback": true, "vocab": "VOCAB"}
+    })
+    .to_string()
+    .replace(
+        "\"VOCAB\"",
+        &format!("{{{vocab_text}}},\"merges\":{}", Value::from(merges_text)),
+    )
+}
+
+/// A sentencepiece file's load walks the merges on a dense vocabulary with
+/// one spelling an id and every id below its length, and on no other (an
+/// alias on a product or on a character's token, or holes). For every dense
+/// kind, every entry is seeded with the ids main's road seeds it with (the
+/// merge of its characters over the table, read from the library's model of
+/// the same file), every proven entry is seeded as itself on main's road,
+/// and a list in learned order proves some. For alias and hole kinds, no
+/// walk runs and representative encoded ids match the library's model.
+/// `count` files a departure.
+#[cfg(not(feature = "tokenizers-v1"))]
+fn assert_sentencepiece_loads_seed_as_main(count: usize) {
+    use SentencepieceFile::*;
+    let mut state = 0x5EED_5E7D_0000_0001u64;
+    for kind in [
+        Learned,
+        Unlisted,
+        Reversed,
+        Shuffled,
+        Relisted,
+        TwoMerges,
+        Unreachable,
+        AliasOnProduct,
+        AliasOnCharacter,
+        Holes,
+    ] {
+        for round in 0..count {
+            let merges = [40, 300, 900][round % 3];
+            let (file, vocab, list) = sentencepiece_file(&mut state, merges, kind);
+            let dir = tempfile::TempDir::new().expect("a folder");
+            let path = dir.path().join("tokenizer.json");
+            std::fs::write(&path, file).expect("written");
+            let path = path.to_str().expect("a path");
+            let tokenizer = HuggingFaceTokenizer::from_file(path).expect("loads");
+            let native = tokenizer.native_encoder().expect("the direct path");
+            let chars = native.chars.as_deref().expect("the sentencepiece path");
+            let walked = chars.table().walks.load(Ordering::Relaxed);
+            let one_spelling_an_id = !matches!(kind, AliasOnProduct | AliasOnCharacter | Holes);
+            assert_eq!(
+                walked,
+                usize::from(one_spelling_an_id),
+                "{kind:?} {round}: walks"
+            );
+            let reference = tokenizers::Tokenizer::from_file(path).expect("the library loads it");
+            if !one_spelling_an_id {
+                // Not walked: the load runs main's seed. Compare encoded ids
+                // against the library rather than reverse-lookup seed entries
+                // (an aliased id has two spellings).
+                let aliases: Vec<String> = vocab
+                    .keys()
+                    .filter(|token| token.starts_with("QQ"))
+                    .cloned()
+                    .collect();
+                let products: Vec<String> = list
+                    .iter()
+                    .take(40)
+                    .map(|(a, b)| {
+                        let joined = format!("{a}{b}");
+                        joined
+                            .strip_prefix(WORD_MARKER)
+                            .unwrap_or(&joined)
+                            .replace(WORD_MARKER, " ")
+                    })
+                    .collect();
+                let joined_products = products
+                    .iter()
+                    .take(12)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let joined_aliases = aliases.join(" ");
+                for text in aliases
+                    .iter()
+                    .chain(products.iter())
+                    .chain([&joined_aliases, &joined_products])
+                {
+                    let ours =
+                        crate::traits::Encoder::encode(&tokenizer, text, false).expect("encodes");
+                    let theirs = reference.encode(text.as_str(), false).expect("encodes");
+                    assert_eq!(
+                        ours.token_ids(),
+                        theirs.get_ids(),
+                        "{kind:?} {round}: {text:?}"
+                    );
+                }
+                continue;
+            }
+            let main = seeded(&reference);
+            assert_eq!(native.seed.len(), main.seed.len(), "{kind:?} {round}");
+            // What the load's walk proves of the file's merges: each proven
+            // entry is seeded as itself on main's road too, and a list in
+            // learned order proves some.
+            let pairs: Vec<[u32; 3]> = list
+                .iter()
+                .map(|(a, b)| [vocab[a], vocab[b], vocab[&format!("{a}{b}")]])
+                .collect();
+            let proven =
+                NativeEncoder::proven_entries(chars.table(), Some(chars), &pairs, vocab.len());
+            let mut held = 0;
+            for (entry, &id) in &vocab {
+                if proven.holds(id) {
+                    held += 1;
+                    // A proven entry past the key's length is not seeded.
+                    let Some(key) = CharSymbols::entry_key(entry) else {
+                        continue;
+                    };
+                    let mut mains = Vec::new();
+                    assert!(main.seed.ids_into(key, &mut mains));
+                    assert_eq!(mains, [id], "{kind:?} {round}: {entry:?} proven");
+                }
+            }
+            if matches!(kind, Learned | Unlisted) {
+                assert!(held > 0, "{kind:?} {round}: nothing proven");
+            }
+            for entry in vocab.keys() {
+                let Some(key) = CharSymbols::entry_key(entry) else {
+                    continue;
+                };
+                let (mut ours, mut mains) = (Vec::new(), Vec::new());
+                assert_eq!(
+                    native.seed.ids_into(key, &mut ours),
+                    main.seed.ids_into(key, &mut mains),
+                    "{kind:?} {round}: {entry:?}"
+                );
+                assert_eq!(ours, mains, "{kind:?} {round}: {entry:?}");
+            }
+        }
+    }
+}
+
+#[cfg(not(feature = "tokenizers-v1"))]
+#[test]
+fn a_sentencepiece_load_seeds_every_entry_as_main_does() {
+    assert_sentencepiece_loads_seed_as_main(6);
+}
+
+/// The sentencepiece load walks the merges from exactly `WHOLE_SAMPLE` merges
+/// on and declines below it (`WHOLE_SAMPLE - 1`); at each boundary length the
+/// seeded table equals the unwalked seed.
+#[cfg(not(feature = "tokenizers-v1"))]
+#[test]
+fn a_sentencepiece_load_walks_from_whole_sample_merges_and_not_below() {
+    use super::merge::WHOLE_SAMPLE;
+
+    let mut base_vocab = std::collections::BTreeMap::new();
+    let mut next = 0u32;
+    let mut add = |vocab: &mut std::collections::BTreeMap<String, u32>, token: String| {
+        vocab.entry(token).or_insert_with(|| {
+            let id = next;
+            next += 1;
+            id
+        });
+    };
+    for token in ["<unk>", "<s>", "</s>"] {
+        add(&mut base_vocab, token.to_owned());
+    }
+    for byte in 0..=255u8 {
+        add(&mut base_vocab, format!("<0x{byte:02X}>"));
+    }
+    add(&mut base_vocab, WORD_MARKER.to_string());
+    let letters: Vec<char> = ('a'..='z').collect();
+    for &c in &letters {
+        add(&mut base_vocab, c.to_string());
+    }
+    let mut all_pairs: Vec<(String, String)> = Vec::new();
+    for &a in &letters {
+        for &b in &letters {
+            if all_pairs.len() == WHOLE_SAMPLE + 1 {
+                break;
+            }
+            all_pairs.push((a.to_string(), b.to_string()));
+        }
+    }
+    assert_eq!(all_pairs.len(), WHOLE_SAMPLE + 1);
+
+    for (count, expect_walk) in [
+        (WHOLE_SAMPLE - 1, 0usize),
+        (WHOLE_SAMPLE, 1),
+        (WHOLE_SAMPLE + 1, 1),
+    ] {
+        let mut vocab = base_vocab.clone();
+        let list = &all_pairs[..count];
+        for (id, (a, b)) in (vocab.len() as u32..).zip(list.iter()) {
+            vocab.insert(format!("{a}{b}"), id);
+        }
+        let mut entries: Vec<(&String, &u32)> = vocab.iter().collect();
+        entries.sort_by_key(|&(_, v)| *v);
+        let vocab_text = entries
+            .iter()
+            .map(|(t, v)| format!("{}:{v}", Value::from(t.as_str())))
+            .collect::<Vec<_>>()
+            .join(",");
+        let merges_text: Vec<String> = list.iter().map(|(a, b)| format!("{a} {b}")).collect();
+        let file = sentencepiece_json(&vocab_text, &merges_text);
+        let dir = tempfile::TempDir::new().expect("a folder");
+        let path = dir.path().join("tokenizer.json");
+        std::fs::write(&path, file).expect("written");
+        let path_str = path.to_str().expect("a path");
+        let tokenizer = HuggingFaceTokenizer::from_file(path_str).expect("loads");
+        let native = tokenizer.native_encoder().expect("the direct path");
+        let chars = native.chars.as_deref().expect("the sentencepiece path");
+        assert_eq!(
+            chars.table().walks.load(Ordering::Relaxed),
+            expect_walk,
+            "merges={count}"
+        );
+        let reference = tokenizers::Tokenizer::from_file(path_str).expect("the library loads it");
+        let main = seeded(&reference);
+        assert_eq!(native.seed.len(), main.seed.len(), "merges={count}");
+        for entry in vocab.keys() {
+            let Some(key) = CharSymbols::entry_key(entry) else {
+                continue;
+            };
+            let (mut ours, mut mains) = (Vec::new(), Vec::new());
+            assert_eq!(
+                native.seed.ids_into(key, &mut ours),
+                main.seed.ids_into(key, &mut mains),
+                "merges={count} {entry:?}"
+            );
+            assert_eq!(ours, mains, "merges={count} {entry:?}");
+        }
     }
 }
 
@@ -4726,8 +5138,8 @@ fn a_piece_that_waits_twice_takes_its_ids_at_both_holes() {
 }
 
 /// A piece the seed holds that is met twice while it waits is learned once:
-/// the later hole's answer takes the vacancy, the earlier hole's copy is
-/// refused on the taken slot, and its insert finds the piece stored.
+/// the later hole's answer takes the vacancy, and the earlier hole's copy
+/// reads it directly from that slot with no `keep` and no insert.
 #[test]
 fn a_seeded_piece_that_waits_twice_is_learned_once() {
     let (tokenizer, native) = waiting_fixture();
@@ -4746,6 +5158,331 @@ fn a_seeded_piece_that_waits_twice_is_learned_once() {
     native.answer_waiting(&mut ids, &mut cache);
     assert_eq!(ids, [7, id("xy"), id("q"), id("xy")]);
     assert_eq!(cache.packed.len(), 2);
+}
+
+/// Waiting duplicates (both seeded and merged) read directly from their
+/// vacancy slot without probing `seed` or `cache.packed` a second time, and
+/// non-seeded first misses whose vacancy slot is still empty skip re-probing
+/// `cache.packed` as well.
+#[test]
+fn waiting_duplicates_and_empty_vacancies_skip_reprobing() {
+    let (tokenizer, native) = waiting_fixture();
+    let model = tokenizer.get_model();
+    let id = |token: &str| model.token_to_id(token).expect("a token");
+
+    // 1. Seeded duplicate: ["xy", "q", "xy"] -> seed probed twice (not 3x),
+    //    packed probed 0x inside answer_waiting, 0 probing inserts.
+    {
+        let mut cache = native.thread_piece_cache().borrow_mut();
+        let mut ids = vec![7];
+        cache.last_miss = 0;
+        assert!(miss(&native, b"xy", &mut ids, &mut cache));
+        assert!(miss(&native, b"q", &mut ids, &mut cache));
+        assert!(miss(&native, b"xy", &mut ids, &mut cache));
+        let seed_before = native.seed.probe_count();
+        cache.packed.reset_probe_counts();
+        native.answer_waiting(&mut ids, &mut cache);
+        assert_eq!(ids, [7, id("xy"), id("q"), id("xy")]);
+        assert_eq!(cache.packed.len(), 2);
+        assert_eq!(
+            native.seed.probe_count() - seed_before,
+            2,
+            "seeded duplicate must not probe seed a second time"
+        );
+        assert_eq!(
+            cache.packed.probe_count(),
+            0,
+            "seeded batch without collisions must not re-probe packed"
+        );
+        assert_eq!(
+            cache.packed.probed_inserts, 0,
+            "seeded duplicate must not fall through to probing insert"
+        );
+    }
+
+    // 2. Non-seeded duplicate + first miss: ["xyq", "ab", "xyq"] ->
+    //    packed probed 0x inside answer_waiting; seed probed 2x (not 3x).
+    {
+        let mut cache = native.thread_piece_cache().borrow_mut();
+        let share = cache.share;
+        cache.packed.clear(share);
+        cache.answered_clears = cache.clears;
+        let mut ids = vec![7];
+        cache.last_miss = 0;
+        assert!(miss(&native, b"xyq", &mut ids, &mut cache));
+        assert!(miss(&native, b"ab", &mut ids, &mut cache));
+        assert!(miss(&native, b"xyq", &mut ids, &mut cache));
+        let seed_before = native.seed.probe_count();
+        cache.packed.reset_probe_counts();
+        native.answer_waiting(&mut ids, &mut cache);
+        assert_eq!(
+            ids,
+            [7, id("xy"), id("q"), id("a"), id("b"), id("xy"), id("q")]
+        );
+        assert_eq!(cache.packed.len(), 2);
+        assert_eq!(
+            native.seed.probe_count() - seed_before,
+            2,
+            "non-seeded duplicate must not probe seed a second time"
+        );
+        assert_eq!(
+            cache.packed.probe_count(),
+            0,
+            "empty-vacancy non-seeded miss and its duplicate must skip packed.probe"
+        );
+        assert_eq!(cache.packed.probed_inserts, 0);
+    }
+}
+
+/// A batch of one waiting piece answers a seeded piece, an unseeded piece,
+/// and a piece whose slot was already filled by an earlier batch without
+/// running a multi-piece prefetch or re-probing `cache.packed`.
+#[test]
+fn waiting_batch_of_one_answers_seeded_unseeded_and_earlier_cached_piece() {
+    let (tokenizer, native) = waiting_fixture();
+    let model = tokenizer.get_model();
+    let id = |token: &str| model.token_to_id(token).expect("a token");
+    let mut cache = native.thread_piece_cache().borrow_mut();
+
+    // 1. Batch of one seeded piece: answered and kept without packed.probe.
+    let mut ids = vec![7];
+    cache.last_miss = 0;
+    assert!(miss(&native, b"xy", &mut ids, &mut cache));
+    assert_eq!(cache.waiting.len(), 1);
+    cache.packed.reset_probe_counts();
+    native.answer_waiting(&mut ids, &mut cache);
+    assert_eq!(ids, [7, id("xy")]);
+    assert_eq!(cache.packed.probe_count(), 0);
+    assert_eq!(cache.packed.probed_inserts, 0);
+
+    // 2. Batch of one unseeded piece: merged and stored without packed.probe.
+    let mut ids = vec![8];
+    cache.last_miss = 0;
+    assert!(miss(&native, b"xyq", &mut ids, &mut cache));
+    assert_eq!(cache.waiting.len(), 1);
+    let saved_vacancy = cache.waiting[0].vacancy;
+    cache.packed.reset_probe_counts();
+    native.answer_waiting(&mut ids, &mut cache);
+    assert_eq!(ids, [8, id("xy"), id("q")]);
+    assert_eq!(cache.packed.probe_count(), 0);
+    assert_eq!(cache.packed.probed_inserts, 0);
+
+    // 3. Batch of one reusing the saved vacancy from step 2: answered from
+    //    VacancyState::Hit without seed or packed probe (proves step 2 stored it).
+    cache.waiting.push(Waiting {
+        vacancy: saved_vacancy,
+        at: 1,
+    });
+    let mut ids = vec![9, 0];
+    let seed_before = native.seed.probe_count();
+    cache.packed.reset_probe_counts();
+    native.answer_waiting(&mut ids, &mut cache);
+    assert_eq!(ids, [9, id("xy"), id("q")]);
+    assert_eq!(native.seed.probe_count() - seed_before, 0);
+    assert_eq!(cache.packed.probe_count(), 0);
+}
+
+/// A clear while a displaced vacancy waits forces re-probing in
+/// `answer_waiting`, so the entry lands on its key's probe path instead of
+/// at an off-path slot past an empty home slot.
+#[test]
+fn clear_while_waiting_forces_reprobe_of_displaced_vacancy() {
+    let (tokenizer, native) = waiting_fixture();
+    let model = tokenizer.get_model();
+    let id = |token: &str| model.token_to_id(token).expect("a token");
+    let mut cache = native.thread_piece_cache().borrow_mut();
+    let mask = cache.packed.slots() - 1;
+
+    // Find two distinct non-seeded pieces with the same home slot.
+    let mut by_slot = FxHashMap::<usize, Vec<u8>>::default();
+    let mut pair = None;
+    for i in 0u32..10_000 {
+        let piece = format!("c{i:04x}").into_bytes();
+        let key = ShortPieceKey::of(&piece).expect("short key");
+        let slot = ShortPieceTable::hash_of(key) as usize & mask;
+        if let Some(prev) = by_slot.get(&slot) {
+            if prev != &piece {
+                pair = Some((prev.clone(), piece));
+                break;
+            }
+        } else {
+            by_slot.insert(slot, piece);
+        }
+    }
+    let (a, b) = pair.expect("two pieces sharing a home slot");
+    let share = cache.share;
+    let a_key = ShortPieceKey::of(&a).expect("key a");
+    let b_key = ShortPieceKey::of(&b).expect("key b");
+    assert!(cache.packed.insert(a_key, &[id("a")], share));
+
+    // Queue `b` while `a` occupies their shared home slot: `b`'s vacancy is
+    // displaced past home, then clear the table while `b` is still waiting.
+    let mut ids = vec![7];
+    cache.last_miss = 0;
+    assert!(miss(&native, &b, &mut ids, &mut cache));
+    assert_eq!(cache.waiting.len(), 1);
+    cache.clear_short(share);
+    native.answer_waiting(&mut ids, &mut cache);
+
+    let expected: Vec<u32> = b
+        .iter()
+        .map(|&byte| id(std::str::from_utf8(&[byte]).expect("ascii")))
+        .collect();
+    assert_eq!(&ids[1..], expected.as_slice());
+    let mut kept = Vec::new();
+    assert!(
+        cache.packed.ids_into(b_key, &mut kept),
+        "re-probed piece must sit on its home probe path after clear"
+    );
+    assert_eq!(kept, expected);
+}
+
+/// Two distinct waiting pieces whose home slot (and, where found, 7-bit tag)
+/// collide in `cache.packed` take `VacancyState::Other` on the colliding
+/// entry and re-probe instead of returning the wrong cached entry.
+#[test]
+fn waiting_slot_collision_reprobes_instead_of_returning_wrong_entry() {
+    let (tokenizer, native) = waiting_fixture();
+    let model = tokenizer.get_model();
+    let id = |token: &str| model.token_to_id(token).expect("a token");
+    let mut cache = native.thread_piece_cache().borrow_mut();
+    let mask = cache.packed.slots() - 1;
+
+    // Find two distinct non-seeded pieces with the exact same home slot AND
+    // the exact same 7-bit tag in the 64-slot table (so even a tag-only check
+    // without key equality would return the wrong entry!).
+    let mut by_slot_tag = FxHashMap::<(usize, u8), Vec<u8>>::default();
+    let mut pair = None;
+    for i in 0u32..50_000 {
+        let piece = format!("p{i:04x}").into_bytes();
+        let key = ShortPieceKey::of(&piece).expect("short key");
+        let h = ShortPieceTable::hash_of(key);
+        let slot = h as usize & mask;
+        let tag = (h >> 57) as u8 | 0x80;
+        if let Some(prev) = by_slot_tag.get(&(slot, tag)) {
+            if prev != &piece {
+                pair = Some((prev.clone(), piece));
+                break;
+            }
+        } else {
+            by_slot_tag.insert((slot, tag), piece);
+        }
+    }
+    let (a, b) = pair.expect("two pieces sharing slot and tag in 64 slots");
+    let mut ids = vec![9];
+    cache.last_miss = 0;
+    assert!(miss(&native, &a, &mut ids, &mut cache));
+    assert!(miss(&native, &b, &mut ids, &mut cache));
+    assert!(miss(&native, &a, &mut ids, &mut cache));
+    assert!(miss(&native, &b, &mut ids, &mut cache));
+    cache.packed.reset_probe_counts();
+    native.answer_waiting(&mut ids, &mut cache);
+
+    let mut expected = vec![9];
+    for piece in [&a, &b, &a, &b] {
+        for &byte in piece {
+            let buf = [byte];
+            let s = std::str::from_utf8(&buf).expect("ascii");
+            expected.push(id(s));
+        }
+    }
+    assert_eq!(ids, expected, "colliding waiting pieces must keep own ids");
+    assert_eq!(cache.packed.len(), 2);
+    assert!(
+        cache.packed.probe_count() > 0,
+        "slot collision must fall back to packed.probe"
+    );
+}
+
+/// When `cache.packed` grows mid-batch (changing `mask`), earlier waiting
+/// pieces carry stale vacancies from the smaller table and must fall back
+/// through `VacancyState::Other` to re-probe the grown table accurately.
+#[test]
+fn waiting_batch_across_table_growth_reprobes_after_mask_change() {
+    let (tokenizer, native) = waiting_fixture();
+    let model = tokenizer.get_model();
+    let id = |token: &str| model.token_to_id(token).expect("a token");
+    let mut cache = native.thread_piece_cache().borrow_mut();
+    assert_eq!(cache.packed.slots(), 64);
+
+    // Fill 47 of 64 slots (one below 64 * 3 / 4 = 48 fill bound), so the first
+    // insert in the batch fits at 64 slots and the second triggers `grow()`.
+    let share = cache.share;
+    for i in 0u32..47 {
+        let p = format!("f{i:03x}").into_bytes();
+        let k = ShortPieceKey::of(&p).expect("key");
+        assert!(cache.packed.insert(k, &[id("a")], share));
+    }
+    assert_eq!(cache.packed.slots(), 64);
+    assert_eq!(cache.packed.len(), 47);
+
+    let batch: [&[u8]; 6] = [b"xy", b"g01", b"g02", b"xy", b"g03", b"g01"];
+    let mut ids = vec![5];
+    cache.last_miss = 0;
+    for p in batch {
+        assert!(miss(&native, p, &mut ids, &mut cache));
+    }
+    cache.packed.reset_probe_counts();
+    native.answer_waiting(&mut ids, &mut cache);
+
+    assert!(
+        cache.packed.slots() > 64,
+        "batch must have grown cache.packed mid-batch"
+    );
+    assert!(
+        cache.packed.probe_count() > 0,
+        "mask change mid-batch must force packed re-probe"
+    );
+    let mut expected = vec![5];
+    for p in batch {
+        if p == b"xy" {
+            expected.push(id("xy"));
+        } else {
+            for &byte in p {
+                let buf = [byte];
+                let s = std::str::from_utf8(&buf).expect("ascii");
+                expected.push(id(s));
+            }
+        }
+    }
+    assert_eq!(
+        ids, expected,
+        "every piece across mid-batch grow keeps exact ids"
+    );
+}
+
+/// [`run_fits`] must require an empty slot within eight slots on BOTH sides
+/// for its fast path: a run of [`PROBE_SLOTS`] - 1 taken slots on one side
+/// alone (with the opposite neighbor empty) must still be refused.
+#[test]
+fn run_fits_refuses_one_sided_full_run_when_other_side_is_empty() {
+    let slots = 4_096;
+    let mask = slots - 1;
+    let slot = 2_048;
+
+    // Right side has PROBE_SLOTS - 1 taken slots; left neighbor is empty.
+    let mut right_full = vec![0u8; slots];
+    for i in 1..PROBE_SLOTS {
+        right_full[slot + i] = 0x81;
+    }
+    assert!(
+        !run_fits(&right_full, mask, slot, PROBE_SLOTS),
+        "empty left neighbor must not accept a full run on the right"
+    );
+    right_full[slot + PROBE_SLOTS - 1] = 0;
+    assert!(run_fits(&right_full, mask, slot, PROBE_SLOTS));
+
+    // Left side has PROBE_SLOTS - 1 taken slots; right neighbor is empty.
+    let mut left_full = vec![0u8; slots];
+    for i in 1..PROBE_SLOTS {
+        left_full[slot - i] = 0x81;
+    }
+    assert!(
+        !run_fits(&left_full, mask, slot, PROBE_SLOTS),
+        "empty right neighbor must not accept a full run on the left"
+    );
+    left_full[slot - (PROBE_SLOTS - 1)] = 0;
+    assert!(run_fits(&left_full, mask, slot, PROBE_SLOTS));
 }
 
 /// The answers of one group that are not one id wait in the scratch list
@@ -5078,6 +5815,44 @@ fn a_thread_that_has_cleared_takes_what_the_threads_have_merged() {
     let mut kept = Vec::new();
     assert!(cache.packed.ids_into(key, &mut kept), "kept by the thread");
     assert_eq!(kept, [5, 6, 7]);
+    assert_eq!(cache.asked, 1);
+    assert_eq!(cache.of_use, 1);
+
+    // Next batch after the clear (`answered_clears == clears`): reaches the
+    // learned table through `VacancyState::Empty` -> seed miss -> `fresh_vacancy`
+    // without re-probing `cache.packed`.
+    let hit_key = ShortPieceKey::of(b"xqz").expect("hit key");
+    let miss_key = ShortPieceKey::of(b"ba").expect("miss key");
+    native.learned_pieces().learn(hit_key, &[8, 9]);
+    let mut ids = vec![7];
+    cache.last_miss = 0;
+    assert!(miss(&native, b"xqz", &mut ids, &mut cache));
+    assert!(miss(&native, b"ba", &mut ids, &mut cache));
+    cache.packed.reset_probe_counts();
+    native.answer_waiting(&mut ids, &mut cache);
+    assert_eq!(ids, [7, 8, 9, id("b"), id("a")]);
+    assert_eq!(
+        cache.packed.probe_count(),
+        0,
+        "post-clear learned batch takes Empty -> fresh_vacancy without re-probing packed"
+    );
+    assert_eq!(cache.packed.probed_inserts, 0);
+    assert_eq!(cache.asked, 3);
+    assert_eq!(cache.of_use, 2);
+    let mut hit_kept = Vec::new();
+    assert!(cache.packed.ids_into(hit_key, &mut hit_kept));
+    assert_eq!(hit_kept, [8, 9]);
+    let part = native
+        .learned_pieces()
+        .read(miss_key)
+        .expect("read lock released before learn");
+    let entry = part
+        .probe(miss_key)
+        .ok()
+        .expect("merged miss told to learned table");
+    let mut told = Vec::new();
+    part.append(entry, &mut told);
+    assert_eq!(told, [id("b"), id("a")]);
 }
 
 /// What a thread that has cleared has to merge it tells the learned table;
@@ -7706,6 +8481,161 @@ fn the_sentencepiece_pieces_end_at_every_cut_under_each_alignment_to_a_block() {
     assert!(cuts_between_blocks > 0);
 }
 
+/// Asserts that `chars` merges the raw `piece` to the ids `model` gives the
+/// piece in the vocabulary's form (each space the word marker), and that
+/// `CharSymbols::merge` gives that form the same ids.
+fn assert_the_raw_merge_is_the_models(model: &ModelWrapper, chars: &CharSymbols, piece: &str) {
+    let formed = piece.replace(' ', &WORD_MARKER.to_string());
+    let expected: Vec<u32> = if formed.is_empty() {
+        Vec::new()
+    } else {
+        let tokens = model.tokenize(&formed).expect("the model tokenizes it");
+        tokens.iter().map(|token| token.id).collect()
+    };
+    let (mut symbols, mut raw_ids, mut formed_ids) = (Vec::new(), Vec::new(), Vec::new());
+    chars.merge_raw(piece, &mut symbols, &mut raw_ids);
+    chars.merge(&formed, &mut symbols, &mut formed_ids);
+    assert_eq!(raw_ids, expected, "raw {piece:?}");
+    assert_eq!(formed_ids, expected, "formed {formed:?}");
+}
+
+/// A piece the sentencepiece path merges is read from its raw text, a space
+/// as the word marker: its ids are those the model gives its text in the
+/// vocabulary's form, and those `CharSymbols::merge` gives that text, over
+/// fixed pieces (an empty one, spaces alone, a marker of its own, a tab and
+/// a newline beside a space, and four spaces that are not U+0020, which stay
+/// themselves) and random pieces, every third led by a marker. The random
+/// pieces are checked to hold spaces, tabs, newlines and characters that
+/// fall back to their bytes.
+#[test]
+fn a_raw_piece_merges_to_the_ids_of_its_text_in_the_vocabularys_form() {
+    let mut state = 0x5EED_0FA5_FACE_0001u64;
+    let model = ModelWrapper::BPE(sentencepiece_model(&mut state));
+    let chars = CharSymbols::from_model(&model, Marker::Never, None).expect("the path takes it");
+    for piece in [
+        " the cat",
+        "x",
+        "",
+        "  ",
+        "\u{2581}y z",
+        "a\tb c",
+        " \n ",
+        "a\u{2009}b c",
+        "\u{1680}a b",
+        "a\u{2028} b",
+        "a\u{a0}b",
+    ] {
+        assert_the_raw_merge_is_the_models(&model, &chars, piece);
+    }
+    let (mut spaces, mut tabs, mut newlines, mut fallbacks) = (0, 0, 0, 0);
+    for len in 1..400 {
+        let mut piece = random_text(&mut state, len % 40 + 1, &[]);
+        if len % 3 == 0 {
+            piece.insert(0, WORD_MARKER);
+        }
+        spaces += piece.matches(' ').count();
+        tabs += piece.matches('\t').count();
+        newlines += piece.matches('\n').count();
+        fallbacks += piece
+            .chars()
+            .filter(|&c| c != ' ' && model.token_to_id(&c.to_string()).is_none())
+            .count();
+        assert_the_raw_merge_is_the_models(&model, &chars, &piece);
+    }
+    assert!(
+        spaces > 0 && tabs > 0 && newlines > 0 && fallbacks > 0,
+        "{spaces} spaces, {tabs} tabs, {newlines} newlines, {fallbacks} fallbacks"
+    );
+}
+
+/// The raw merge agrees with the model on byte-fallback vocabularies a file
+/// may hold though no trainer writes them, each built in memory: one with no
+/// token for the bare marker (the marker falls back to its bytes), one with
+/// a space token and tokens that hold a space (no space reaches the merge),
+/// one with holes in its ids and an id past its length, and one whose
+/// character `q` shares its id with `\u{e9}`. The alias is on a token no
+/// merge takes; an alias on a merge's token is not covered here.
+#[test]
+fn a_raw_piece_merges_as_the_model_does_over_hostile_vocabularies() {
+    let hostile = |marker: bool, spaced: bool, stride: u32, aliases: bool| {
+        let mut vocab = Vocab::default();
+        let mut merges = Merges::new();
+        let mut next = 0;
+        let mut add = |vocab: &mut Vocab, token: &str| {
+            vocab.insert(token.to_owned(), next * stride);
+            next += 1;
+        };
+        add(&mut vocab, "<unk>");
+        for byte in 0..=255u8 {
+            add(&mut vocab, &format!("<0x{byte:02X}>"));
+        }
+        for token in ["a", "b", "c", "\u{e9}"] {
+            add(&mut vocab, token);
+        }
+        let mut pairs = vec![("a", "b"), ("ab", "c")];
+        if marker {
+            add(&mut vocab, "\u{2581}");
+            pairs.extend([("\u{2581}", "ab"), ("\u{2581}ab", "c"), ("c", "\u{2581}")]);
+        }
+        if spaced {
+            add(&mut vocab, " ");
+            pairs.extend([("a", " "), ("a ", "b")]);
+        }
+        for (left, right) in pairs {
+            let product = format!("{left}{right}");
+            add(&mut vocab, &product);
+            merges.push((left.to_owned(), right.to_owned()));
+        }
+        if stride > 1 {
+            vocab.insert("abc".to_owned(), 1_000_000);
+        }
+        if aliases {
+            vocab.insert("q".to_owned(), vocab["\u{e9}"]);
+        }
+        let bpe = BPE::builder()
+            .vocab_and_merges(vocab, merges)
+            .byte_fallback(true)
+            .unk_token("<unk>".to_owned())
+            .fuse_unk(true)
+            .build()
+            .expect("a byte-fallback BPE");
+        ModelWrapper::BPE(bpe)
+    };
+    let alphabet = [
+        'a',
+        'b',
+        'c',
+        'd',
+        'q',
+        ' ',
+        WORD_MARKER,
+        '\u{e9}',
+        '\t',
+        '\u{4e2d}',
+    ];
+    let mut state = 0x5EED_0FA5_FACE_0002u64;
+    let pieces: Vec<String> = (0..300)
+        .map(|len| {
+            (0..len % 24)
+                .map(|_| alphabet[(pseudo_random(&mut state) % alphabet.len() as u64) as usize])
+                .collect()
+        })
+        .collect();
+    for (marker, spaced, stride, aliases) in [
+        (false, false, 1, false),
+        (true, true, 1, false),
+        (true, false, 3, false),
+        (true, true, 1, true),
+    ] {
+        let model = hostile(marker, spaced, stride, aliases);
+        let chars =
+            CharSymbols::from_model(&model, Marker::Never, None).expect("the path takes it");
+        for piece in &pieces {
+            assert_the_raw_merge_is_the_models(&model, &chars, piece);
+        }
+    }
+}
+
 #[test]
 fn a_tiktoken_vocabulary_outside_the_path_declines() {
     let mut state = 0x1234_5678_9ABC_DEF1u64;
@@ -8421,6 +9351,44 @@ fn sentencepiece_shapes_outside_the_path_are_declined() {
         "the token \"a<0x41>\" spells a byte token inside it"
     );
     assert!(NativeEncoder::from_tokenizer(&small(&["ab"], "")).is_ok());
+    // A spelling anywhere in a token declines: at its start, its end, after
+    // a `<` or a `<0` that starts none, in lower-case hex, cut short, and a
+    // `<0x` with no digits; a token that holds `<` and `<0` but no `<0x`
+    // stays, as does a byte token's spelling in the other case (`<0X41>`).
+    for token in [
+        "<0x41>b",
+        "ba<0x41>",
+        "<<0x41>",
+        "<0<0x41>",
+        "<0x4a>",
+        "<0x4",
+        "<0x",
+        "\u{2581}<0x41>",
+        "<0x41><0x42>",
+        "<0x123>",
+        "<0xG1>",
+    ] {
+        assert_eq!(
+            declined(&small(&[token], "")),
+            format!("the token {token:?} spells a byte token inside it"),
+            "{token:?}"
+        );
+    }
+    for token in ["<s>", "<", "<0", "x<0", "a<b", "<0X41>", "0x41>", "<<"] {
+        let tokenizer = small(&[token], "");
+        assert!(
+            NativeEncoder::from_tokenizer(&tokenizer).is_ok(),
+            "{token:?}"
+        );
+        // The walk that notes `<0` bridges every pair of the token, those
+        // after the note too: a kept token has no cut inside it.
+        let chars = CharSymbols::from_model(tokenizer.get_model(), Marker::Never, None)
+            .expect("the path takes it");
+        assert!(
+            (1..token.len()).all(|p| !chars.cuts_at(token.as_bytes(), p)),
+            "{token:?}"
+        );
+    }
 }
 
 /// A piece no vocabulary token cuts can be the whole text: the thread's
@@ -8486,6 +9454,125 @@ fn a_long_uncut_piece_leaves_the_thread_a_bounded_scratch() {
     assert!(
         scratch <= MERGE_SCRATCH_SYMBOLS,
         "the thread kept a scratch of {scratch} symbols"
+    );
+}
+
+/// Every SentencePiece raw-merge road that can grow the scratch vector past
+/// `MERGE_SCRATCH_SYMBOLS` shrinks it back when the vocabulary carries the
+/// word marker (`merge_raw_non_ascii`, `merge_raw_ascii_or_mixed_vec`,
+/// `merge_raw_bytes` on long ASCII, and `merge` / `merge_chars`).
+#[test]
+fn long_uncut_pieces_bound_scratch_on_every_raw_merge_road() {
+    let mut vocab = Vocab::default();
+    let add = |vocab: &mut Vocab, token: String| {
+        if !vocab.contains_key(&token) {
+            let id = vocab.len() as u32;
+            vocab.insert(token, id);
+        }
+    };
+    add(&mut vocab, "<unk>".to_owned());
+    for byte in 0..=255u8 {
+        add(&mut vocab, format!("<0x{byte:02X}>"));
+    }
+    for token in [
+        "\u{2581}",
+        "a",
+        "b",
+        "ab",
+        "ba",
+        "\u{4e2d}",
+        "\u{6587}",
+        "\u{4e2d}\u{6587}",
+        "\u{6587}\u{4e2d}",
+    ] {
+        add(&mut vocab, token.to_owned());
+    }
+    let merges: Merges = vec![
+        ("a".to_owned(), "b".to_owned()),
+        ("b".to_owned(), "a".to_owned()),
+        ("\u{4e2d}".to_owned(), "\u{6587}".to_owned()),
+        ("\u{6587}".to_owned(), "\u{4e2d}".to_owned()),
+    ];
+    let model = BPE::builder()
+        .vocab_and_merges(vocab, merges)
+        .byte_fallback(true)
+        .unk_token("<unk>".to_owned())
+        .build()
+        .expect("a byte-fallback BPE");
+    let mut tokenizer = HfTokenizer::new(model);
+    tokenizer
+        .with_normalizer(Some(
+            Replace::new(" ", "\u{2581}").expect("a Replace normalizer"),
+        ))
+        .expect("normalizer");
+    let native = seeded(&tokenizer);
+    let chars = native.chars.as_deref().expect("sentencepiece chars");
+
+    // 1. `merge_raw_non_ascii`: uncut CJK piece (> 2 * PARALLEL_CHUNK_BYTES) with marker in vocab.
+    let long_cjk = "\u{4e2d}\u{6587}".repeat(4 * MERGE_SCRATCH_SYMBOLS);
+    assert!(long_cjk.len() > 2 * PARALLEL_CHUNK_BYTES);
+    assert!(
+        (1..long_cjk.len()).all(|p| !chars.cuts_at(long_cjk.as_bytes(), p)),
+        "nothing cuts the CJK text"
+    );
+    assert_eq!(native.units(&long_cjk, true, true).as_slice().len(), 1);
+    let exp_cjk = tokenizer
+        .encode(long_cjk.as_str(), false)
+        .expect("hf cjk")
+        .get_ids()
+        .to_vec();
+    assert_eq!(
+        native.encode(Some(tokenizer.get_model()), &long_cjk, false),
+        Ok(exp_cjk)
+    );
+    let cap_non_ascii = native.thread_piece_cache().borrow().symbols.capacity();
+    assert!(
+        cap_non_ascii <= MERGE_SCRATCH_SYMBOLS,
+        "merge_raw_non_ascii kept {cap_non_ascii} symbols"
+    );
+
+    // 2. `merge_raw_ascii_or_mixed_vec`: uncut ASCII piece (> 2 * PARALLEL_CHUNK_BYTES)
+    //    with marker in vocab so `units` actually runs the cut search and every
+    //    interior byte pair is proven bridged.
+    let long_ascii = "ab".repeat(10 * MERGE_SCRATCH_SYMBOLS);
+    assert!(long_ascii.len() > 2 * PARALLEL_CHUNK_BYTES);
+    assert!(
+        (1..long_ascii.len()).all(|p| !chars.cuts_at(long_ascii.as_bytes(), p)),
+        "nothing cuts the ASCII text"
+    );
+    assert_eq!(native.units(&long_ascii, true, true).as_slice().len(), 1);
+    let exp_ascii = tokenizer
+        .encode(long_ascii.as_str(), false)
+        .expect("hf ascii")
+        .get_ids()
+        .to_vec();
+    assert_eq!(
+        native.encode(Some(tokenizer.get_model()), &long_ascii, false),
+        Ok(exp_ascii.clone())
+    );
+    let cap_ascii_vec = native.thread_piece_cache().borrow().symbols.capacity();
+    assert!(
+        cap_ascii_vec <= MERGE_SCRATCH_SYMBOLS,
+        "merge_raw_ascii_or_mixed_vec kept {cap_ascii_vec} symbols"
+    );
+
+    // 3. `merge_raw_bytes` long-ASCII road and `merge` (`merge_chars`) directly.
+    let mut scratch = Vec::new();
+    let mut out = Vec::new();
+    chars.merge_raw_bytes(long_ascii.as_bytes(), &mut scratch, &mut out);
+    assert_eq!(out, exp_ascii);
+    assert!(
+        scratch.capacity() <= MERGE_SCRATCH_SYMBOLS,
+        "merge_raw_bytes long-ASCII kept {} symbols",
+        scratch.capacity()
+    );
+
+    out.clear();
+    chars.merge(&long_cjk, &mut scratch, &mut out);
+    assert!(
+        scratch.capacity() <= MERGE_SCRATCH_SYMBOLS,
+        "merge (merge_chars) kept {} symbols",
+        scratch.capacity()
     );
 }
 
@@ -9060,18 +10147,21 @@ fn the_run_bound_refuses_the_stores_a_walk_slot_by_slot_refuses() {
     }
 }
 
-/// Which walks ask by the folded key read and compare, counted where they
-/// run (`ShortPieceKey::at_folded`, `Entry::holds`): over every shape, on
-/// an all-ASCII text and on one whose units go by blocks, each encoded
+/// Which byte-level walks in [`shapes()`] ask by the folded key read and
+/// compare, counted where they run (`ShortPieceKey::at_folded`,
+/// `ShortPieceKey::in_window`, `Entry::holds`): over every byte-level shape,
+/// on an all-ASCII text and on one whose units go by blocks, each encoded
 /// twice, with the thread's table as it grows and again past
-/// [`ASK_AHEAD_SLOTS`]. `encode_single_stage` and the uncased block walk
-/// read by the folded form and, on a text they have encoded before,
+/// [`ASK_AHEAD_SLOTS`]. `encode_single_stage`, the uncased block walk, and the
+/// chain walk read by the folded form and, on a text they have encoded before,
 /// compare by `Entry::holds`; the uncased walk that asks ahead reads by the
-/// folded form and compares by the masked compare; the cased block walk,
-/// the cased walk that asks ahead, the chain and every walk not tagged do
-/// neither. Every tagged walk is reached.
+/// folded form and compares by the masked compare; the cased block walk, the
+/// cased walk that asks ahead, and every untagged byte-level walk do neither
+/// (SentencePiece units are not in `shapes()`, and their untagged
+/// `tokenize_raw_piece` loop reads by `in_window` and compares by `lookup`).
+/// Every tagged walk is reached.
 #[test]
-fn only_the_single_stage_and_uncased_block_walks_ask_by_the_folded_forms() {
+fn which_walks_ask_by_the_folded_forms() {
     let mut state = 0x5C0F_E000_0000_0001u64;
     // Stretches of ASCII, so a unit is cut by blocks; not all ASCII, so
     // the lean scan does not take it.
@@ -9120,7 +10210,6 @@ fn only_the_single_stage_and_uncased_block_walks_ask_by_the_folded_forms() {
             (Walks::NONE, "a walk not tagged"),
             (Walks::CASED_BLOCKS, "the cased block walk"),
             (Walks::CASED_ASKED_AHEAD, "the cased walk that asks ahead"),
-            (Walks::CHAIN, "the chain"),
         ] {
             assert_eq!(
                 (counted.folded_reads[walk], counted.folded_compares[walk]),
@@ -9138,6 +10227,7 @@ fn only_the_single_stage_and_uncased_block_walks_ask_by_the_folded_forms() {
         for walk in 0..Walks::COUNT {
             total.units[walk] += counted.units[walk];
             total.folded_reads[walk] += counted.folded_reads[walk];
+            total.split_reads[walk] += counted.split_reads[walk];
             total.folded_compares[walk] += counted.folded_compares[walk];
         }
     }
@@ -9149,6 +10239,7 @@ fn only_the_single_stage_and_uncased_block_walks_ask_by_the_folded_forms() {
     for (walk, name) in [
         (Walks::SINGLE_STAGE, "encode_single_stage"),
         (Walks::UNCASED_BLOCKS, "the uncased block walk"),
+        (Walks::CHAIN, "the chain"),
     ] {
         assert!(
             total.folded_reads[walk] > 0 && again[walk] > 0,
@@ -9159,5 +10250,157 @@ fn only_the_single_stage_and_uncased_block_walks_ask_by_the_folded_forms() {
     assert!(
         total.folded_reads[Walks::UNCASED_ASKED_AHEAD] > 0,
         "the uncased walk that asks ahead reads by the folded form: {total:?}"
+    );
+    for walk in 0..Walks::COUNT {
+        if walk != Walks::CHAIN {
+            assert_eq!(
+                total.split_reads[walk], 0,
+                "only the chain walk takes in_window_split (walk {walk}): {total:?}"
+            );
+        }
+    }
+}
+
+/// Pins all four `chain::Scanner` loop entries (`pieces_by_blocks::<true>`,
+/// `pieces_by_blocks::<false>`, `pieces_as::<true>`, and `pieces_as::<false>`),
+/// their reader choice (`in_window` vs `in_window_split`), every `WindowKey`
+/// arm (`Hit`, `Long` `>= 16` bytes, `Edge`), and reference ID parity against
+/// `tokenizers`.
+#[test]
+fn chain_walk_splits_window_long_and_edge_keys() {
+    let mut state = 0x5C0F_E000_0000_1257u64;
+    let chain_shape = shapes()
+        .into_iter()
+        .find(|shape| shape.name == "three-splits")
+        .expect("three-splits chain shape");
+    let tokenizer = tokenizer_of(&chain_shape, &mut state);
+    let native = seeded(&tokenizer);
+
+    let encode_and_check = |text: &str| {
+        let expected = tokenizer
+            .encode(text, false)
+            .expect("reference encode")
+            .get_ids()
+            .to_vec();
+        Walks::reset();
+        for _ in 0..2 {
+            let got = native
+                .encode_with(Some(tokenizer.get_model()), text, false, false)
+                .expect("native encode");
+            assert_eq!(got, expected, "reference ID mismatch on len={}", text.len());
+        }
+        Walks::counted()
+    };
+
+    // 1. Non-ASCII template prose (`pieces_as::<false>`, once per encode) with
+    //    a >= 16-byte word (`Long`), short pieces (`Hit`), and tail (`Edge`).
+    let hebrew = format!(
+        "{} supercalifragilistic hi",
+        "שלום עולם בדיקה של טקסט בעברית ".repeat(8)
+    );
+    let he_counts = encode_and_check(&hebrew);
+    assert_eq!(
+        (
+            he_counts.chain_block_words,
+            he_counts.chain_block_non_words,
+            he_counts.chain_as_words,
+            he_counts.chain_as_non_words,
+        ),
+        (0, 0, 0, 2),
+        "non-ASCII template prose must run pieces_as::<false> only: {he_counts:?}"
+    );
+    assert!(
+        he_counts.split_hits[Walks::CHAIN] > 0
+            && he_counts.split_longs[Walks::CHAIN] > 0
+            && he_counts.split_edges[Walks::CHAIN] > 0
+            && he_counts.folded_compares[Walks::CHAIN] > 0,
+        "non-ASCII template prose must exercise Hit/Long/Edge + folded compare: {he_counts:?}"
+    );
+
+    // 2. Short ASCII word-scan units (`pieces_as::<true>`, once per encode):
+    //    `"hello"` (pure `Edge`) and a short unit with a >= 16-byte word
+    //    (`Hit`, `Long`, `Edge`).
+    let hello_counts = encode_and_check("hello");
+    assert_eq!(
+        (
+            hello_counts.chain_block_words,
+            hello_counts.chain_block_non_words,
+            hello_counts.chain_as_words,
+            hello_counts.chain_as_non_words,
+        ),
+        (0, 0, 2, 0),
+        "short 5-byte ASCII unit must run pieces_as::<true> only: {hello_counts:?}"
+    );
+    assert!(
+        hello_counts.split_edges[Walks::CHAIN] > 0 && hello_counts.split_hits[Walks::CHAIN] == 0,
+        "short 5-byte unit must take Edge via in_window_split: {hello_counts:?}"
+    );
+    let short_long_counts = encode_and_check("one two supercalifragilistic ok");
+    assert_eq!(
+        (
+            short_long_counts.chain_block_words,
+            short_long_counts.chain_block_non_words,
+            short_long_counts.chain_as_words,
+            short_long_counts.chain_as_non_words,
+        ),
+        (0, 0, 2, 0),
+        "short ASCII unit under block threshold must run pieces_as::<true> only: {short_long_counts:?}"
+    );
+    assert!(
+        short_long_counts.split_hits[Walks::CHAIN] > 0
+            && short_long_counts.split_longs[Walks::CHAIN] > 0
+            && short_long_counts.split_edges[Walks::CHAIN] > 0
+            && short_long_counts.folded_compares[Walks::CHAIN] > 0,
+        "short ASCII unit must exercise Hit/Long/Edge via in_window_split: {short_long_counts:?}"
+    );
+
+    // 3. Non-word block path (`pieces_by_blocks::<false>`, once per encode):
+    //    6,656-byte late-ASCII fixture (Cyrillic head -> `words == false`,
+    //    ASCII tail accepted by `by_blocks`, and the Cyrillic head plus first
+    //    `word` form a 4,100-byte `Long` run).
+    let late = format!(
+        "{}{}",
+        "я".repeat(block::SAMPLE / 2),
+        "word ".repeat(block::MIN_BYTES)
+    );
+    assert!(late.len() >= block::SAMPLE);
+    let late_counts = encode_and_check(&late);
+    assert_eq!(
+        (
+            late_counts.chain_block_words,
+            late_counts.chain_block_non_words,
+            late_counts.chain_as_words,
+            late_counts.chain_as_non_words,
+        ),
+        (0, 2, 0, 0),
+        "late-ASCII non-word unit must run pieces_by_blocks::<false> once per encode: {late_counts:?}"
+    );
+    assert!(
+        late_counts.split_hits[Walks::CHAIN] > 0
+            && late_counts.split_longs[Walks::CHAIN] > 0
+            && late_counts.split_edges[Walks::CHAIN] > 0
+            && late_counts.folded_compares[Walks::CHAIN] > 0,
+        "late-ASCII non-word block unit must exercise Hit/Long/Edge via in_window_split: {late_counts:?}"
+    );
+
+    // 4. Long ASCII block-words input (`pieces_by_blocks::<true>`, once per
+    //    encode) stays on `ShortPieceKey::in_window` (`split_reads == 0`).
+    let long_ascii = "Plain words and longer vocabulary runs for block scanning. ".repeat(16);
+    let block_counts = encode_and_check(&long_ascii);
+    assert_eq!(
+        (
+            block_counts.chain_block_words,
+            block_counts.chain_block_non_words,
+            block_counts.chain_as_words,
+            block_counts.chain_as_non_words,
+        ),
+        (2, 0, 0, 0),
+        "long ASCII unit over block threshold must run pieces_by_blocks::<true> only: {block_counts:?}"
+    );
+    assert!(
+        block_counts.folded_reads[Walks::CHAIN] > 0
+            && block_counts.split_reads[Walks::CHAIN] == 0
+            && block_counts.folded_compares[Walks::CHAIN] > 0,
+        "block-words chain walk must keep in_window (not in_window_split): {block_counts:?}"
     );
 }

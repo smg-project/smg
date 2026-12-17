@@ -1,14 +1,9 @@
-//! A draw that claims a session's key: a claim lost to another request, the
-//! claim's date, and the room a shed gives back.
+//! Under `Engine::new`'s contract, `drawn_for` offers a claiming draw only for stock round robin.
+//! Once the turn passes the filters, the rotation or the full pass names a worker.
 
 use super::*;
 
-/// A claim another request of the session took between a draw's read of
-/// the key and its own claim, as `decide_claimed` settles it: the
-/// claimed worker leads the draw's own turn, a worker of that turn at
-/// the rule's cap is dropped behind it, and with the claimed worker at
-/// the cap the draw answers nothing, so the whole decision hands the
-/// key on.
+/// Capped alternates drop out. A capped claim winner leaves reassignment to the full decision.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_draw_that_loses_its_claim_leads_with_the_claimed_worker_or_answers_nothing() {
@@ -18,8 +13,6 @@ fn a_draw_that_loses_its_claim_leads_with_the_claimed_worker_or_answers_nothing(
     };
     let fixed = pool_of(20, |_| false);
     let other = fixed[12].id;
-    // The key's requests in flight on the claimed worker, a worker of
-    // the turn at the cap, and the places the draw hands out.
     let cases = [
         (0, None, Some(vec![12, 3, 4, 5])),
         (0, Some(5), Some(vec![12, 3, 4])),
@@ -40,8 +33,7 @@ fn a_draw_that_loses_its_claim_leads_with_the_claimed_worker_or_answers_nothing(
         let drawn = engine.drawn_for(&facts, &pool, fixed.len());
         let mut rows = vec![Candidate::default(); fixed.len()];
         let mut asked = 0;
-        // The other request claims behind this one's read of the key:
-        // at the second row the draw asks about.
+        // Let another request claim the key between this draw's lookup and claim.
         let mut write = |head: &Candidate, row: &mut Candidate| {
             *row = *head;
             if head.id == other {
@@ -75,10 +67,7 @@ fn a_draw_that_loses_its_claim_leads_with_the_claimed_worker_or_answers_nothing(
     }
 }
 
-/// A draw that claims dates its claim by its decision's instant, as the
-/// whole decision does. The refusal of a lease issued at another instant
-/// leaves the claim, and the refusal of the decision's own lease takes it
-/// back.
+/// As in a whole decision, refusal must match the claim's timestamp to withdraw it.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_draw_that_claims_dates_its_claim_by_its_decisions_instant() {
@@ -122,16 +111,7 @@ fn a_draw_that_claims_dates_its_claim_by_its_decisions_instant() {
     assert_eq!(pins(), None, "its own lease");
 }
 
-/// The give-back behind a draw that claims and sheds: under a rule without
-/// a TTL the key keeps no row, as behind the whole decision that names no
-/// worker, and under a TTL the row stays to its end. The engine hands a
-/// host that keeps [`Engine::new`]'s word no draw that claims and sheds, so
-/// such a host reaches this give-back by none. For such a host a draw that
-/// claims is the stock rotation's ([`Engine::drawn_for`]), asked behind a
-/// turn's row that the filters kept: the rotation or the whole pass behind
-/// it names a worker. So the case makes the draw itself, for a picker that
-/// takes no turn and declines a pool whose first survivor is of the
-/// refused pair class.
+/// As on a full pass with no worker, a TTL retains the row until expiry. Without one it is freed.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_draw_that_claims_and_sheds_gives_its_keys_room_back_under_no_ttl() {
@@ -146,8 +126,7 @@ fn a_draw_that_claims_and_sheds_gives_its_keys_room_back_under_no_ttl() {
             ..round_robin_profile()
         };
         let engine = session_engine_of(profile, rule);
-        // Every row is ready, the turn's row among them. The pool's first
-        // row is of the class the picker declines.
+        // Force a shed with a picker that takes no turn and declines a first survivor of class 7.
         let mut fixed = pool_of(20, |_| false);
         fixed[0].pair_class = 7;
         let word = AtomicU64::new(3);
@@ -160,7 +139,6 @@ fn a_draw_that_claims_and_sheds_gives_its_keys_room_back_under_no_ttl() {
             now_micros: 500,
             ..request(0)
         };
-        // The engine answers no draw for this picker.
         let none = engine.drawn_for(&facts, &pool, fixed.len());
         assert!(none.is_none(), "{site}");
         let (entry, index, _) = engine

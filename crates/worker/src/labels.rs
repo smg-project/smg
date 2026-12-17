@@ -187,6 +187,35 @@ pub fn has_control_character(text: &str) -> bool {
     text.chars().any(char::is_control)
 }
 
+/// The routing data-parallel width an engine's normalized metadata labels
+/// report (`dp_size`, `attn_dp_size`, or their product when both appear):
+/// `Ok(None)` when neither label is present, or `Err` when a value is not a
+/// positive integer whose product fits `usize`.
+pub fn routing_dp_width_from_labels(
+    labels: &HashMap<String, String>,
+) -> Result<Option<usize>, String> {
+    let width = |name: &str| {
+        labels
+            .get(name)
+            .map(|value| {
+                value
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid {name} in discovered metadata: {value}"))
+            })
+            .transpose()
+    };
+    let (dp_size, attn_dp_size) = (width("dp_size")?, width("attn_dp_size")?);
+    if dp_size.is_none() && attn_dp_size.is_none() {
+        return Ok(None);
+    }
+    dp_size
+        .unwrap_or(1)
+        .checked_mul(attn_dp_size.unwrap_or(1))
+        .filter(|&total| total > 0)
+        .map(Some)
+        .ok_or_else(|| "DP sizes must be positive and their product must fit usize".to_string())
+}
+
 /// Serialize to flat label map, skipping nulls/zeros/empty.
 ///
 /// Booleans are emitted as `"true"` / `"false"` so downstream consumers

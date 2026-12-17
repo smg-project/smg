@@ -1,18 +1,13 @@
-//! The sides of a pair's lease a link holds and lists: its prefill and its
-//! decode under one id, each from the answer its asker took to the report
-//! of its own end. A decode its first decision named and no call issued is
-//! listed chosen, and leaves with its prefill while it stands so. A decode
-//! call's answer takes its place, and the call asked again takes that issue
-//! back. A hello counts the sides one by one, and a keyed side's dispatch
-//! pins that side's own key. The wait that a pair's host took ends with
-//! the pair's last side.
+//! A paged hello counts prefill and decode separately under one lease ID. The link
+//! tracks them once the asker takes the answer. Each issued side waits on its first
+//! target until its own dispatch names a target. A release without a side ends both.
+//! When prefill ends, an issued decode with no reported dispatch starts its own
+//! expiry period. A dispatched decode keeps its original date.
 
 use super::*;
 use crate::service::proto::Pair;
 
-/// A decision under the one lease `lease`, of the side `side`, that picks
-/// each prefill of `prefills` at rank 1 with the decode of `decodes` beside
-/// it at rank 2. Its lease states the session key 9.
+/// `picked_of` supplies rank 1 and session key 9. The paired decode has rank 2.
 fn paired(lease: u64, side: Side, prefills: &[u64], decodes: &[u64]) -> Decision {
     let mut decision = picked_of(lease, side, prefills);
     if let Some(decision::Outcome::Pick(pick)) = &mut decision.outcome {
@@ -26,9 +21,7 @@ fn paired(lease: u64, side: Side, prefills: &[u64], decodes: &[u64]) -> Decision
     decision
 }
 
-/// A pair's pick under the lease `lease`. Where `issued` it issues the
-/// decode side beside the prefill, under the session key 10. Otherwise it
-/// issues the prefill alone, and names the decodes.
+/// For a prefill-only pick the link lists the first decode as chosen with no session key.
 fn pair(lease: u64, prefills: &[u64], decodes: &[u64], issued: bool) -> Decision {
     let mut decision = paired(lease, Side::Prefill, prefills, decodes);
     if issued {
@@ -42,9 +35,6 @@ fn pair(lease: u64, prefills: &[u64], decodes: &[u64], issued: bool) -> Decision
     decision
 }
 
-/// A decode call's answer under the pair's lease `lease`: the decode side
-/// alone, under the session key 10, on each decode of `decodes` beside the
-/// lease's prefill.
 fn called(lease: u64, prefill: u64, decodes: &[u64]) -> decide_answer::Answer {
     let prefills = vec![prefill; decodes.len()];
     let mut decision = paired(lease, Side::Decode, &prefills, decodes);
@@ -52,14 +42,10 @@ fn called(lease: u64, prefill: u64, decodes: &[u64]) -> decide_answer::Answer {
     decide_answer::Answer::Decision(decision)
 }
 
-/// Asks under `id`, answers the pair's pick `decision` there, and returns
-/// when its asker took it.
 async fn took(peer: &mut Peer, id: u8, decision: Decision) {
     let _ = taken(peer, id, decide_answer::Answer::Decision(decision)).await;
 }
 
-/// The report of a dispatch of the side `side` of `lease`, on the target
-/// at `index` of that side's pick.
 fn sent_of(lease: u64, side: Side, index: u32) -> gateway_frame::Frame {
     gateway_frame::Frame::Dispatched(Dispatched {
         lease_id: lease,
@@ -69,7 +55,6 @@ fn sent_of(lease: u64, side: Side, index: u32) -> gateway_frame::Frame {
     })
 }
 
-/// The report of the end of the side `side` of `lease`.
 fn ended_of(lease: u64, side: Side) -> gateway_frame::Frame {
     gateway_frame::Frame::Completed(Completed {
         lease_id: lease,
@@ -78,9 +63,6 @@ fn ended_of(lease: u64, side: Side) -> gateway_frame::Frame {
     })
 }
 
-/// What a page says of a side of the pair `lease`, of the request `id`,
-/// that waits on `worker`: the side, and the session key its lease states.
-/// A prefill stands at rank 1 and a decode at rank 2.
 fn waits(lease: u64, id: u8, (side, key): (Side, u64), worker: u64) -> LeaseAssertion {
     LeaseAssertion {
         lease: Some(Lease {
@@ -96,7 +78,6 @@ fn waits(lease: u64, id: u8, (side, key): (Side, u64), worker: u64) -> LeaseAsse
     }
 }
 
-/// [`waits`], of a side whose dispatch was reported on `worker`.
 fn went(lease: u64, id: u8, side: (Side, u64), worker: u64) -> LeaseAssertion {
     LeaseAssertion {
         dispatched: true,
@@ -104,7 +85,6 @@ fn went(lease: u64, id: u8, side: (Side, u64), worker: u64) -> LeaseAssertion {
     }
 }
 
-/// [`waits`], of a decode that stands chosen on `worker`.
 fn chosen(lease: u64, id: u8, key: u64, worker: u64) -> LeaseAssertion {
     LeaseAssertion {
         chosen: true,
@@ -115,8 +95,6 @@ fn chosen(lease: u64, id: u8, key: u64, worker: u64) -> LeaseAssertion {
 const PREFILL: (Side, u64) = (Side::Prefill, 9);
 const DECODE: (Side, u64) = (Side::Decode, 10);
 
-/// The entries of `count` pairs laid in the link's table as their askers'
-/// answers lay them: each a prefill and a decode issued beside it.
 fn held_pairs(link: &Link, count: u64) {
     let mut state = link.shared.state();
     for lease in 1..=count {
@@ -127,13 +105,6 @@ fn held_pairs(link: &Link, count: u64) {
     }
 }
 
-/// A pair's lease is listed a side at a time from the answer its asker
-/// took: the prefill on the pick's targets, the decode on the decode
-/// beside each. Each side waits on its first target, and is dispatched on
-/// the one its own report names. The report of a side's end takes that
-/// side out and leaves the other: a decode behind its prefill's end is
-/// listed alone, and so is a prefill behind its decode's. A release that
-/// names no side takes both.
 #[tokio::test]
 async fn a_pairs_sides_are_listed_each_to_the_report_of_its_own_end() {
     let mut peer = Peer::speaking(4, PAGED);
@@ -141,8 +112,7 @@ async fn a_pairs_sides_are_listed_each_to_the_report_of_its_own_end() {
     took(&mut peer, 1, pair(7, &[70, 71], &[80, 81], true)).await;
     let both = vec![waits(7, 1, PREFILL, 70), waits(7, 1, DECODE, 80)];
     assert_eq!(said(&link, PAGED), (2, both.clone()));
-    // A decode's dispatch on a target its side does not hold marks nothing.
-    // Neither does a word of the lease's encode side: the table holds none.
+    // Neither decode target 2 nor an encode side exists for this pair.
     link.queue_frame(sent_of(7, Side::Decode, 2));
     link.queue_frame(sent_of(7, Side::Encode, 0));
     link.queue_frame(ended_of(7, Side::Encode));
@@ -167,13 +137,7 @@ async fn a_pairs_sides_are_listed_each_to_the_report_of_its_own_end() {
     assert_eq!(said(&link, PAGED), (1, vec![waits(8, 2, PREFILL, 70)]));
 }
 
-/// A pick that issues the prefill alone names its decodes: that side is
-/// listed chosen on the first of them, under the prefill's lease and no
-/// session key, and its own dispatch books it on the one it names. A
-/// decode call's answer issues the side: it waits on the call's first
-/// decode, under the call's lease. The call asked again takes that issue
-/// back as its frame is queued, and the side stands chosen on the first
-/// decision's decodes until the frame's pick issues it anew.
+/// Queuing a retry of a decode call restores the initial targets if dispatch is still unreported.
 #[tokio::test]
 async fn a_decode_no_call_issued_is_listed_chosen_and_a_calls_answer_takes_its_place() {
     let mut peer = Peer::speaking(8, PAGED);
@@ -205,7 +169,6 @@ async fn a_decode_no_call_issued_is_listed_chosen_and_a_calls_answer_takes_its_p
     let sent = [prefill, went(7, 1, DECODE, 84)];
     assert_eq!(said(&link, PAGED).1, sent);
 
-    // A chosen decode's own dispatch names a decode of the first decision.
     took(&mut peer, 2, pair(8, &[70, 70], &[80, 81], false)).await;
     link.queue_frame(sent_of(8, Side::Decode, 1));
     let listed = said(&link, PAGED).1;
@@ -213,18 +176,13 @@ async fn a_decode_no_call_issued_is_listed_chosen_and_a_calls_answer_takes_its_p
         listed[2..],
         [waits(8, 2, PREFILL, 70), went(8, 2, (Side::Decode, 0), 81)]
     );
-    // A dispatched side takes no call's answer, and neither does a lease
-    // the table holds no decode of.
+    // A call's answer can replace only a decode still listed as chosen.
     let _ = taken(&mut peer, 2, called(8, 70, &[85])).await;
     let _ = taken(&mut peer, 3, called(9, 70, &[85])).await;
     assert_eq!(said(&link, PAGED).1, listed);
 }
 
-/// With no session a report waits in the line. A side's end that waits
-/// there leaves that side listed, so the next session's controller holds
-/// it when the end comes behind its welcome: a prefill listed no more
-/// would read there as one that ended, and its end would find no side.
-/// The session's start hands the line over, and the decode is listed alone.
+/// The controller needs the side in the next hello to match the end report that follows.
 #[tokio::test]
 async fn a_sides_end_that_waits_in_the_line_leaves_the_side_listed_for_the_next_hello() {
     let mut peer = paged_session(&Link::idle());
@@ -251,12 +209,7 @@ async fn a_sides_end_that_waits_in_the_line_leaves_the_side_listed_for_the_next_
     assert_eq!(said(&link, PAGED), (1, vec![went(7, 1, DECODE, 80)]));
 }
 
-/// A pair's host takes one wait, and its mark stands while either side of
-/// the pair does: behind the end of one side a frame's reader still takes
-/// it. The mark ends with the pair's last side, whichever ends last, with
-/// a release that names no side, and with a prefill whose decode still
-/// stood chosen. The end of one side that waits in the line ends the
-/// pair's wait too.
+/// An end waiting in the line cancels the pair's wait even while both sides remain listed.
 #[tokio::test]
 async fn a_pairs_wait_ends_with_its_last_side() {
     let mut peer = Peer::speaking(8, PAGED);
@@ -285,9 +238,31 @@ async fn a_pairs_wait_ends_with_its_last_side() {
     assert!(!taken_behind(&link, 12, &one), "its end waits in the line");
 }
 
-/// A hello counts a pair's lease as its two sides, and the bound of a
-/// hello's leases is tested on that count: at the bound every side is
-/// listed, and one pair past it none.
+/// A decode's first byte behind its prefill's end in the line goes, so the
+/// decode's cancelled end keeps its time to a first token.
+#[test]
+fn a_decodes_byte_behind_its_prefills_end_in_the_line_keeps_its_first_token() {
+    let link = Link::idle();
+    held_pairs(&link, 1);
+    let wait = link.waits_put_out(1).expect("the pair stands");
+    link.queue_frame(ended_of(1, Side::Prefill));
+    assert!(wait.first_byte(), "the ended wait lets the byte go");
+    link.queue_frame(gateway_frame::Frame::Completed(Completed {
+        lease_id: 1,
+        side: Side::Decode.into(),
+        class: completed::Class::Cancelled.into(),
+        ttft_micros: 1500,
+        ..Completed::default()
+    }));
+    let state = link.shared.state();
+    let decode_end = state.line.back().map(|(_, frame, _)| frame);
+    let Some(gateway_frame::Frame::Completed(ended)) = decode_end else {
+        panic!("the decode's end waits in the line");
+    };
+    assert_eq!(ended.ttft_micros, 1500);
+}
+
+/// At the limit a paged hello lists every side. One extra pair leaves the list empty.
 #[test]
 fn a_hello_counts_a_pairs_lease_a_side_at_a_time_against_its_bound() {
     let link = Link::idle();
@@ -302,11 +277,7 @@ fn a_hello_counts_a_pairs_lease_a_side_at_a_time_against_its_bound() {
     assert_eq!(said(&link, PAGED), (0, Vec::new()));
 }
 
-/// A decode no dispatch was reported of stays in the table while its
-/// prefill is listed, whatever its age: its controller holds it while that
-/// prefill runs. Behind its prefill's end it counts its own span from that
-/// end, and leaves once no file remembers it. A pair neither side of which
-/// was dispatched leaves whole.
+/// The controller holds the unsent decode while prefill runs, regardless of the decode's age.
 #[test]
 fn a_decode_never_dispatched_stays_while_its_prefill_is_listed() {
     let link = Link::idle();
@@ -326,8 +297,6 @@ fn a_decode_never_dispatched_stays_while_its_prefill_is_listed() {
         for lease in 1..=3 {
             state.decodes.get_mut(&lease).expect("the decode").side.made = lapsed;
         }
-        // The first pair's prefill runs, the second's was never sent, and
-        // the report of the third's end leaves the link here.
         for lease in [1, 3] {
             state.leases.get_mut(&lease).expect("the prefill").sent = Some(0);
         }
@@ -342,19 +311,12 @@ fn a_decode_never_dispatched_stays_while_its_prefill_is_listed() {
     assert_eq!(sides(&link), stays);
 }
 
-/// A decode that still stands chosen leaves the table with its prefill,
-/// and no hello is made for it: its host says no word of its own for that
-/// side, and its controller's file lets the pair go at that end. So a pair
-/// dropped ahead of its decode call leaves nothing behind. Neither does
-/// one whose call's issue an ask took back, and that ask's answer enters
-/// nothing. A decode a lease was issued for stays to its own end, and so
-/// does a chosen one its own dispatch booked: the first is dated anew for
-/// the span it lapses by, and the sent one keeps its date.
+/// A still-chosen decode needs no separate end. The controller drops the pair when prefill ends.
 #[tokio::test]
 async fn a_decode_still_chosen_leaves_the_table_with_its_prefill() {
     let mut peer = Peer::speaking(8, PAGED);
     let link = peer.link.clone();
-    // The sides the table holds. No hello is made here: nothing is pruned.
+    // The side counts must be read without a hello, which could prune the table.
     let held = |link: &Link| {
         let state = link.shared.state();
         (state.leases.len(), state.decodes.len())
@@ -399,7 +361,6 @@ async fn a_decode_still_chosen_leaves_the_table_with_its_prefill() {
         link.queue_frame(ended_of(lease, Side::Prefill));
     }
     assert_eq!(held(&link), (0, 2), "an issued side and a sent one stay");
-    // The side that waits counts its span from here: the sent one's date stands.
     let made = |lease: u64| link.shared.state().decodes[&lease].side.made;
     assert_ne!(made(10), old);
     assert_eq!(made(11), old);
@@ -409,10 +370,7 @@ async fn a_decode_still_chosen_leaves_the_table_with_its_prefill() {
     assert_eq!(held(&link), (0, 0));
 }
 
-/// A keyed side's dispatch pins that side's own key where the side went:
-/// the prefill's key on the prefill's worker, and the decode's on the
-/// decode's. A decode no call issued states no key, and its dispatch pins
-/// none.
+/// A decode dispatched directly from the initial prefill-only pick has no key to pin.
 #[tokio::test]
 async fn a_keyed_sides_dispatch_pins_its_own_key_where_the_side_went() {
     let mut peer = Peer::speaking(4, PAGED);
@@ -425,4 +383,25 @@ async fn a_keyed_sides_dispatch_pins_its_own_key_where_the_side_went() {
     took(&mut peer, 2, pair(8, &[72], &[82], false)).await;
     link.queue_frame(sent_of(8, Side::Decode, 0));
     assert_eq!(pinned(&link, PAGED), (2, pins));
+}
+
+/// A pair's sides' ends left unread at its session's end are dropped with
+/// the queue: the single's end beside them alone rides the next session.
+#[tokio::test]
+async fn a_pairs_sides_ends_unread_at_its_sessions_end_are_not_handed_back() {
+    let mut peer = paged_session(&Link::idle());
+    let link = peer.link.clone();
+    took(&mut peer, 1, pair(7, &[70], &[80], true)).await;
+    let _ = taken(&mut peer, 2, picked(9, &[70])).await;
+    link.queue_frame(ended_of(7, Side::Prefill));
+    link.queue_frame(ended_of(7, Side::Decode));
+    link.queue_frame(completed(9));
+    peer.end_session().await;
+    drop(peer);
+
+    let mut next = paged_session(&link);
+    assert_eq!(opened_with(&mut next).await, (0, 0));
+    let said = within(next.reports.next()).await.expect("a report");
+    assert_eq!(said.frame, Some(completed(9)));
+    assert!(poll(pin!(next.reports.next())).is_pending());
 }

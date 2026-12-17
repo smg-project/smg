@@ -149,6 +149,56 @@ impl ListFollower {
     }
 }
 
+/// Private erasure trait behind [`WorkflowEnginesSlot`] so [`AppContext`] does
+/// not name `WorkflowEngines` directly in its fields.
+trait ErasedWorkflowEngines: Send + Sync {
+    fn engines(&self) -> &WorkflowEngines;
+    fn into_inner(self: Box<Self>) -> WorkflowEngines;
+}
+
+impl ErasedWorkflowEngines for WorkflowEngines {
+    fn engines(&self) -> &WorkflowEngines {
+        self
+    }
+
+    fn into_inner(self: Box<Self>) -> WorkflowEngines {
+        *self
+    }
+}
+
+/// Type-erased `OnceLock<WorkflowEngines>` that breaks the mutually recursive
+/// `AppContext -> WorkflowEngines -> 7x WorkflowData -> AppContext` auto-trait
+/// cycle (`Send`/`Sync`, while preserving `Unpin`). Keeping `WorkflowEngines`
+/// behind `Box<dyn ErasedWorkflowEngines>` reduces single-threaded `rustc`
+/// frontend, metadata, and monomorphization-collection work, with zero `unsafe`
+/// and identical single-init `OnceLock` semantics.
+#[derive(Default)]
+pub struct WorkflowEnginesSlot(OnceLock<Box<dyn ErasedWorkflowEngines>>);
+
+impl WorkflowEnginesSlot {
+    pub const fn new() -> Self {
+        Self(OnceLock::new())
+    }
+
+    pub fn get(&self) -> Option<&WorkflowEngines> {
+        self.0.get().map(|v| v.engines())
+    }
+
+    pub fn set(&self, engines: WorkflowEngines) -> Result<(), WorkflowEngines> {
+        self.0
+            .set(Box::new(engines))
+            .map_err(ErasedWorkflowEngines::into_inner)
+    }
+}
+
+impl std::fmt::Debug for WorkflowEnginesSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkflowEnginesSlot")
+            .field("initialized", &self.0.get().is_some())
+            .finish()
+    }
+}
+
 #[derive(Clone)]
 pub struct AppContext {
     pub client: Client,
@@ -213,7 +263,7 @@ pub struct AppContext {
     /// its workers' registration read, so no context reads what another recorded.
     pub(crate) by_alias: Arc<[ByAlias]>,
     pub worker_job_queue: Arc<OnceLock<Arc<JobQueue>>>,
-    pub workflow_engines: Arc<OnceLock<WorkflowEngines>>,
+    pub workflow_engines: Arc<WorkflowEnginesSlot>,
     pub mcp_orchestrator: Arc<OnceLock<Arc<McpOrchestrator>>>,
     pub mcp_format_registry: FormatRegistry,
     pub wasm_manager: Option<Arc<WasmModuleManager>>,
@@ -340,7 +390,7 @@ pub struct AppContextBuilder {
     conversation_item_storage: Option<Arc<dyn ConversationItemStorage>>,
     worker_monitor: Option<Arc<WorkerMonitor>>,
     worker_job_queue: Option<Arc<OnceLock<Arc<JobQueue>>>>,
-    workflow_engines: Option<Arc<OnceLock<WorkflowEngines>>>,
+    workflow_engines: Option<Arc<WorkflowEnginesSlot>>,
     mcp_orchestrator: Option<Arc<OnceLock<Arc<McpOrchestrator>>>>,
     mcp_format_registry: Option<FormatRegistry>,
     wasm_manager: Option<Arc<WasmModuleManager>>,
@@ -667,7 +717,7 @@ impl AppContextBuilder {
         self
     }
 
-    pub fn workflow_engines(mut self, workflow_engines: Arc<OnceLock<WorkflowEngines>>) -> Self {
+    pub fn workflow_engines(mut self, workflow_engines: Arc<WorkflowEnginesSlot>) -> Self {
         self.workflow_engines = Some(workflow_engines);
         self
     }
@@ -1769,9 +1819,9 @@ impl AppContextBuilder {
         self
     }
 
-    /// Create workflow engines OnceLock container
+    /// Create workflow engines slot container
     fn with_workflow_engines(mut self) -> Self {
-        self.workflow_engines = Some(Arc::new(OnceLock::new()));
+        self.workflow_engines = Some(Arc::new(WorkflowEnginesSlot::new()));
         self
     }
 
@@ -1816,7 +1866,8 @@ impl AppContextBuilder {
     /// routing prices a worker by a record at the engine's cadence rather
     /// than by the last poll (`start_kv_stream` picks the kind per worker,
     /// for a registration and for an update that rebuilt the worker alike;
-    /// HTTP and ZMQ workers are never subscribed). The monitor itself
+    /// direct ZMQ workers stream their cached load records, HTTP workers are
+    /// never subscribed). The monitor itself
     /// is cheap (empty maps) and stays dormant until workers are added; a
     /// model without an events subscription has no index and no index
     /// gauges.
@@ -3479,7 +3530,7 @@ pub(crate) mod testing {
 
     use smg_worker::connection::http_client::WorkerHttpClientCache;
 
-    use super::{AppContext, BackendConnector};
+    use super::{AppContext, BackendConnector, WorkflowEnginesSlot};
     use crate::{
         admin::worker_service::WorkerService,
         config::RouterConfig,
@@ -3536,7 +3587,7 @@ pub(crate) mod testing {
             configured_tool_parser: None,
             by_alias: Arc::new([]),
             worker_job_queue: Arc::clone(&job_queue),
-            workflow_engines: Arc::new(std::sync::OnceLock::new()),
+            workflow_engines: Arc::new(WorkflowEnginesSlot::new()),
             mcp_orchestrator: Arc::new(std::sync::OnceLock::new()),
             mcp_format_registry: openai_bridge::FormatRegistry::new(),
             tokenizer_registry: Arc::new(llm_tokenizer::registry::TokenizerRegistry::new()),
@@ -3619,7 +3670,7 @@ pub(crate) mod testing {
                 .conversation_storage(Arc::new(MemoryConversationStorage::new()))
                 .conversation_item_storage(Arc::new(MemoryConversationItemStorage::new()))
                 .worker_job_queue(Arc::new(OnceLock::new()))
-                .workflow_engines(Arc::new(OnceLock::new()))
+                .workflow_engines(Arc::new(WorkflowEnginesSlot::new()))
                 .mcp_orchestrator(Arc::new(OnceLock::new()))
                 .build()
                 .unwrap(),
@@ -3700,3 +3751,8 @@ mod scheduler_caps;
 #[cfg(test)]
 #[path = "../tests/unit/app_context/pool_backend_tls_tests.rs"]
 mod pool_backend_tls_tests;
+
+// The cases of WorkflowEnginesSlot single-init and auto-trait semantics.
+#[cfg(test)]
+#[path = "../tests/unit/app_context/workflow_engines_slot.rs"]
+mod workflow_engines_slot;

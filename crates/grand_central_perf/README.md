@@ -31,13 +31,30 @@ A build holds its folder alone until the side names it: named by its own path be
 A later build removes the builds that no run holds, and no other folder: a build's folder holds the harness's `held.lock`.
 Every file the harness keeps beside programs has a dot in its name, or is `commit`: a table gives no program such a name.
 
-A run writes `cells.json`, `results.json`, `summary.md`, `numbers.md`, `gate.md`, `bars.md` and `failures.md` under `target/grand-central-perf/<stamp>/`.
+A run writes `cells.json`, `results.json`, `results.txt`, `summary.md`, `numbers.md`, `scaling.md`, `gate.md`, `bars.md` and `failures.md` under `target/grand-central-perf/<stamp>/`.
 It holds the folder by `run.lock` while it runs: a second run that names the folder stops.
 `summary.md` is the table a reviewer reads first: the gated metrics of each cell at each pool size, the rows over a gate first.
 `numbers.md` holds the tables for a pull request's `## Numbers` section.
 `failures.md` names each id over a gate that fails the run, with its base, its head and its gate.
-`grand-central-perf report --out <folder>` prints the pages of a finished run again, and ends with the run's code.
-Give it the `--gates`, `--bars` and `--fail-on` the run was given.
+
+`scaling.md` gives each cell's instructions a candidate at 512 workers over the same at 64, the largest first.
+A ratio over 1 is work that grows faster than the pool, such as a sort or a second pass.
+A ratio is the middle of the head's repeats, and its spread is the largest repeat's less the smallest.
+A repeat whose count is zero or less at either size gives no ratio, and one repeat gives no spread.
+Where base and head name one folder, the spread takes the base's repeats too: the method's own noise.
+A cell the head did not count at both sizes has no ratio, and the page says why.
+
+`results.txt` holds one line a figure, which a search can find.
+Each of the head's ids gives `RESULT metric=gc_perf.<cell>.<workers>.<metric> value=<middle> unit=<unit> spread=<largest less smallest repeat>`.
+A figure rounds as its table rounds, and a figure of one repeat has no `spread`.
+Each cell with a ratio gives `RESULT metric=gc_perf.<cell>.instructions_a_candidate_512_over_64`.
+The last line is the largest ratio, `gc_perf.instructions_a_candidate_512_over_64_largest`, with `cell=<cell>`.
+The run prints these lines before its pages, so the print ends on what fails the run.
+`scaling.md` ends with the growth gate ([`growth.toml`](growth.toml)): flat cells stay at most `1.02` at 512/64 and full-pass cells stay at most `1.02` per candidate, outside issue-tagged allowances.
+
+
+`grand-central-perf report --out <folder>` prints the pages of a finished run again, writes its `results.txt` anew where the folder allows it, and ends with the run's code.
+Give it the `--gates`, `--bars`, `--growth` and `--fail-on` the run was given.
 
 Useful switches of `run`:
 
@@ -45,19 +62,21 @@ Useful switches of `run`:
 |---|---|
 | `--cells plain,turn-fifo` | Runs these cells with the cell each is read beside, and that cell's own: by the head's table, or the base's where the head's names none. |
 | `--set nightly` | Runs the cells of one set of the head's table in the place of `--cells`. `pull-request`, the default, is the whole run. |
-| `--sizes 8,512` | Runs these pool sizes. |
+| `--sizes 8,512` | Runs these pool sizes, or `--sizes full` for 8, 16, 64, 256 and 512. |
 | `--repeats 5` | Interleaved repeats a side. The default is the gate file's `repeats`, 3. |
 | `--counts 2000,6000` | Two run lengths in the place of the table's. A cell that states its own keeps them. |
 | `--counters off` | Counts no instructions. The default counts them where `perf stat` can. |
 | `--counters valgrind` | Counts instructions under valgrind's cachegrind, which needs no hardware counter. |
 | `--counted-counts 2000,6000` | Two run lengths for the counted runs alone. A cell that states its own keeps them. |
 | `--counted-repeats 1` | Counts instructions in the first repeat of each side alone. |
+| `--confirm-counted` | Re-counts cells that fail an instruction gate or growth bound in the next repeat to confirm. |
 | `--counted-jobs 3` | Runs that many counted runs at once, beside the plain runs. |
 | `--cores 2-5` | Pins every run to these cores. |
+| `--growth <file>` | A growth bounds file in the place of `growth.toml` (empty disables the growth gate). |
 | `--base`, `--head` | The two folders of programs. Name one folder twice to read the method's own noise. |
 | `--fail-on allocation_calls_per_decision` | Only these metrics' gates fail the run; the others are reported. The default is every gated metric. A metric no gate compares with a base is an error. |
 
-The exit code is 0, 1 where a gated id of a metric the run fails on regressed or is missing on the head or a bar is missed, or 2 where the run failed or a cell carries a warning.
+The exit code is 0, 1 where a gated id of a metric the run fails on regressed or is missing on the head, a growth bound failed, or a bar is missed, or 2 where the run failed or a cell carries a warning.
 A run has no deadline of its own: the job that calls it sets one.
 
 ## The cells
@@ -86,6 +105,7 @@ A cell is one line of one of Grand Central's own bench programs.
 | `eviction` | An arrival that puts a placed request out, takes a ticket and is placed in its turn. |
 | `sessions`, `sessions-first` | A session that comes back, and a session's first request. |
 | `sessions-no-key` | That document with a request that carries no session header. |
+| `consistent-hashing`, `consistent-hashing-no-key` | A keyed decision on the `consistent_hashing` preset's ring, and an unkeyed one through `place`. |
 
 The rest of the table measures individual stages, composed profiles and the work around a decision.
 Only `--cell composed` accepts `--profile`, `--keep-all`, `--constant` and `--plain-stages`.
@@ -216,19 +236,23 @@ Its figure has an id of its own, so no table reads it beside `perf stat`'s.
 
 [`benchmark-grand-central-perf.yml`](../../.github/workflows/benchmark-grand-central-perf.yml) runs every pull-request cell at every size on a pull request that touches Grand Central's code or its benches.
 It builds both sides on a hosted runner and counts instructions under valgrind.
-It posts `failures.md` and `summary.md` as a comment that each run updates, and writes every page to the job's summary.
-It fails where allocation calls per decision are over their gate on any cell at the head's table's pool sizes, or are a dropped cell's, and where the run fails.
-Instructions, memory and time are reported, and fail nothing.
-Valgrind's count of one build moved by up to 22 % between runs on some cells, so the job reports its gate and does not enforce it.
+It posts `failures.md` and `summary.md` as a comment that each run updates, and writes `failures.md`, `summary.md`, `scaling.md`, `numbers.md` and `gate.md` to the job's summary.
+It fails on allocation calls over their 1 % gate, steady valgrind instruction counts over their 1 % gate, dropped gated cells, 512/64 growth bounds in `growth.toml`, and run errors.
+Failing instruction or growth cells are re-counted in a second repeat (`--confirm-counted`) before failing.
+The nine unsteady clock and queue cells stay report-only under valgrind, along with memory and time.
 
 ## The thresholds
 
-The head is judged twice.
+The head is judged three ways.
 
 **The gate** ([`gates.toml`](gates.toml)) judges the head against the base, by the verdict rule of the `gateway_perf` library.
 An id regresses only where its change is worse than its threshold and every repeat of the head is worse than every repeat of the base.
 A change for the worse beyond the threshold whose repeats overlap is suspect, never a failure.
 A gated id that the base has and the head has not is missing, and fails.
+
+**The growth gate** ([`growth.toml`](growth.toml)) judges each cell's 512-worker instructions against 64 workers.
+Flat cells stay at most `1.02`, full-pass cells stay at most `1.02` per candidate, and known scaling offenders stand under issue-tagged allowances.
+A cell fails only where no repeat of the head is within its bound.
 
 **The speed bar** ([`bars.toml`](bars.toml)) judges the head against numbers.
 Its sentences stand under "Cost" on Grand Central's `docs/admission.md` and `docs/rate-limit.md`.

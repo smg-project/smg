@@ -1,0 +1,17 @@
+# A round-robin profile that leaves out an overloaded worker; the sessions
+# rule says which of a key's two pins leads once both are routable.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-session-id]
+profiles:
+  default:
+    filter: [healthy, not-overloaded]
+    pick: round-robin
+sessions:
+  sticky:
+    sticky_header: x-session-id
+    recovery: original
+bindings:
+  - match: { model: "*" }
+    profile: default
+    sessions: sticky

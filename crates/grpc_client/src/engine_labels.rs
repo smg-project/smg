@@ -192,6 +192,9 @@ const SGLANG_GRPC_KEYS: &[&str] = &[
     "kv_cache_dtype",
     "page_size",
     "attention_backend",
+    "dsv4_attn_backend",
+    "dtype",
+    "model_dtype",
     // The operator's explicit protocol, which the servicer reads from the
     // engine's SMG_PAIRING_PROTOCOL environment.
     "pairing_protocol",

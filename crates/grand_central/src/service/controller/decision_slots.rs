@@ -46,11 +46,18 @@ use std::{
 
 use parking_lot::Mutex;
 use smg_worker::load::state::{LoadReceiver, LoadSnapshot};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{
+    mpsc::{self, error::TrySendError as AnswerError},
+    watch,
+};
 use tracing::{error, info, warn};
 
 use super::{
-    frame_decision::{self, DecodeUnissued, FrameBuffers},
+    frame_decision::{
+        self,
+        filing::{self, DecodeUnissued},
+        FrameBuffers,
+    },
     frame_loads::FrameLoads,
     lifecycle,
     replication::election::Leadership,
@@ -253,46 +260,64 @@ pub(crate) fn decider_of(model: &str, deciders: usize) -> usize {
 /// also counts the time of every answer ([`DecideStats::answer_times`]).
 #[derive(Debug, Default)]
 pub(crate) struct DecideStats {
-    /// `Busy` answers, each at its reason's number on the wire.
-    pub(crate) busy: [AtomicU64; 9],
+    busy: [AtomicU64; 9],
     /// Decisions that panicked.
-    pub(crate) faults: AtomicU64,
+    faults: AtomicU64,
     /// Requests with no decision over worker lists: an encode-phase frame that states no
     /// `DecideRequest.encode`, and a decode frame naming no lease under a plan that pairs it.
-    pub(crate) pair_sides: AtomicU64,
+    pair_sides: AtomicU64,
     /// Requests that carried their prompt as text.
-    pub(crate) texts: AtomicU64,
+    texts: AtomicU64,
     /// Requests whose decider's thread had ended.
-    pub(crate) gone: AtomicU64,
+    gone: AtomicU64,
     /// Answers a stream's queue had no place for. A stream's window rules
     /// it out: its requests in flight are at most its queue's places.
-    pub(crate) dropped_full: AtomicU64,
+    dropped_full: AtomicU64,
     /// Answers whose stream had ended: at their decider's send, or with
     /// them still in its queue.
-    pub(crate) dropped_gone: AtomicU64,
+    dropped_gone: AtomicU64,
     /// [`Self::undialed`], [`Self::hashes_cut`] and [`Self::answer_times`] sum these parts.
     parts: [Part; PARTS],
     /// Only scrapes take these locks.
     totals: [Mutex<AnswerTotals>; 2],
     /// Decisions cut at their last read, with under 1 µs of budget or 1 ms of dispatch span
     /// left: `Busy` under the reason a late arrival is told, and this count is of them alone.
-    pub(crate) outlasted: AtomicU64,
+    outlasted: AtomicU64,
     /// Picks the store minted no lease for, its term's ids spent or the term past an id's
     /// width: `Busy` with no reason, since a pick with no lease is no answer.
-    pub(crate) unleased: AtomicU64,
+    unleased: AtomicU64,
     /// Picks of a worker the store's lookup does not list ([`LeaseRefused::NoMember`]): no lease,
     /// `Busy` with no reason. One that lost its term or budget by the last read is not counted.
-    pub(crate) no_member: AtomicU64,
+    no_member: AtomicU64,
     /// Requests with no pick under the unbound start (no document, or the start's document
     /// waits for the replica's first lead): `Busy` with no reason.
-    pub(crate) awaited: AtomicU64,
-    /// Requests their gateway said it asked again: at 0 those that found no lease of the
-    /// request waiting for a dispatch, at 1 those whose earlier lease was ended.
-    pub(crate) again: [AtomicU64; 2],
+    awaited: AtomicU64,
+    again: [AtomicU64; 2],
 }
 
 /// Decision counts and answer times have multiple writers when deciders outnumber parts.
 const PARTS: usize = 16;
+
+/// Identifies the metric series for a count reported by [`DecideStats::observe`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DecideCounter {
+    /// The reason's wire number indexes [`DecideStats::BUSY`].
+    Busy(usize),
+    Fault,
+    PairSide,
+    PromptText,
+    DeciderGone,
+    LeaseIdsSpent,
+    DocumentAwaited,
+    NoMember,
+    HashesCut,
+    QueueFull,
+    StreamGone,
+    /// A gateway retry ended no lease (0, `none`) or one awaiting dispatch (1, `ended`).
+    AskedAgain(usize),
+    Undialed,
+    BudgetOutlasted,
+}
 
 impl DecideStats {
     /// The reasons of a `Busy`, in the order of their numbers on the wire.
@@ -308,18 +333,68 @@ impl DecideStats {
         "decode_stands",
     ];
 
+    fn record_busy(&self, reason: Reason) {
+        if let Some(count) = self.busy.get(reason as usize) {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn record_fault(&self) {
+        self.faults.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_unsent(&self, refused: &AnswerError<wire::Decided>) {
+        match refused {
+            AnswerError::Full(_) => {
+                self.dropped_full.fetch_add(1, Ordering::Relaxed);
+            }
+            AnswerError::Closed(_) => self.record_stream_drops(1),
+        }
+    }
+
+    pub(super) fn record_decider_gone(&self) {
+        self.gone.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn record_stream_drops(&self, dropped: u64) {
+        self.dropped_gone.fetch_add(dropped, Ordering::Relaxed);
+    }
+
+    /// Reports each counter once. Writers can advance between reads.
+    pub(super) fn observe(&self, mut record: impl FnMut(DecideCounter, u64)) {
+        let read = |count: &AtomicU64| count.load(Ordering::Relaxed);
+        for (reason, count) in self.busy.iter().enumerate() {
+            record(DecideCounter::Busy(reason), read(count));
+        }
+        record(DecideCounter::Fault, read(&self.faults));
+        record(DecideCounter::PairSide, read(&self.pair_sides));
+        record(DecideCounter::PromptText, read(&self.texts));
+        record(DecideCounter::DeciderGone, read(&self.gone));
+        record(DecideCounter::LeaseIdsSpent, read(&self.unleased));
+        record(DecideCounter::DocumentAwaited, read(&self.awaited));
+        record(DecideCounter::NoMember, read(&self.no_member));
+        record(DecideCounter::HashesCut, self.hashes_cut());
+        record(DecideCounter::QueueFull, read(&self.dropped_full));
+        record(DecideCounter::StreamGone, read(&self.dropped_gone));
+        for (lease, count) in self.again.iter().enumerate() {
+            record(DecideCounter::AskedAgain(lease), read(count));
+        }
+        record(DecideCounter::Undialed, self.undialed());
+        record(DecideCounter::BudgetOutlasted, read(&self.outlasted));
+    }
+
     /// The part decider `index` counts in.
-    pub(crate) fn part(&self, index: usize) -> &Part {
+    fn part(&self, index: usize) -> &Part {
         &self.parts[index % PARTS]
     }
 
     /// Candidates the wires took, over every decider.
-    pub(crate) fn undialed(&self) -> u64 {
+    fn undialed(&self) -> u64 {
         self.whole(|part| &part.undialed)
     }
 
     /// Requests whose block hashes were cut, over every decider.
-    pub(crate) fn hashes_cut(&self) -> u64 {
+    fn hashes_cut(&self) -> u64 {
         self.whole(|part| &part.hashes_cut)
     }
 
@@ -456,9 +531,7 @@ impl Reads {
     /// The `Busy` that answers the request `id` for `reason`, under the
     /// highest term this replica knows, counted at its reason.
     pub(crate) fn busy(&self, id: Vec<u8>, reason: Reason) -> proto::DecideAnswer {
-        if let Some(count) = self.counts.busy.get(reason as usize) {
-            count.fetch_add(1, Ordering::Relaxed);
-        }
+        self.counts.record_busy(reason);
         wire::busy(id, self.lead.known_term(), reason)
     }
 }
@@ -715,16 +788,8 @@ impl Deciding {
             // it carries is given up: no gateway will name a dispatch for
             // it. The word of the answer's term's mark follows either way.
             if let Err(refused) = answers.try_send(answer) {
-                let (dropped, unsent) = match refused {
-                    mpsc::error::TrySendError::Full(unsent) => {
-                        (&self.reads.counts.dropped_full, unsent)
-                    }
-                    mpsc::error::TrySendError::Closed(unsent) => {
-                        (&self.reads.counts.dropped_gone, unsent)
-                    }
-                };
-                dropped.fetch_add(1, Ordering::Relaxed);
-                self.unsent(gateway, unsent);
+                self.reads.counts.record_unsent(&refused);
+                self.unsent(gateway, refused.into_inner());
             }
             if let Some(term) = self.marked.take() {
                 self.leave_at(term);
@@ -938,10 +1003,10 @@ impl Deciding {
     /// Counts a decision that panicked, the decider's own catch and the engine's alike, and
     /// writes one line for a streak of them. The frame's filing may not have run, so the word of
     /// a charge the decision left with this thread ends here, untrued
-    /// ([`frame_decision::faulted`]): no filing of a later frame finds it.
+    /// ([`filing::faulted`]): no filing of a later frame finds it.
     fn fault_said(&self) {
-        self.reads.counts.faults.fetch_add(1, Ordering::Relaxed);
-        frame_decision::faulted();
+        self.reads.counts.record_fault();
+        filing::faulted();
         if !self.faulted {
             error!(
                 decider = thread::current().name().unwrap_or_default(),
@@ -1079,8 +1144,7 @@ impl Deciding {
                     let decided =
                         frame_decision::decide(store, world, objects, &taken, frames, loads, own);
                     made(decided, caught).map(|(decision, booked)| {
-                        let filed =
-                            frame_decision::issue(store, world, &taken, term, &decision, booked);
+                        let filed = filing::issue(store, world, &taken, term, &decision, booked);
                         (decision, filed, FiledBeside::Alone)
                     })
                 }
@@ -1377,20 +1441,19 @@ fn prefill(
         frame_decision::decide_pair(store, world, objects, taken, frames, loads, own)
     };
     let (decision, booked) = made(decided, caught)?;
-    let (filed, beside) =
-        match frame_decision::issue_pair(store, world, taken, term, &decision, booked) {
-            Ok(Some((prefill, Some(decode)))) => (Ok(Some(prefill)), FiledBeside::Decode(decode)),
-            Ok(Some((prefill, None))) => (Ok(Some(prefill)), FiledBeside::Alone),
-            Ok(None) => (Ok(None), FiledBeside::Alone),
-            Err(refused) => (Err(refused), FiledBeside::Alone),
-        };
+    let (filed, beside) = match filing::issue_pair(store, world, taken, term, &decision, booked) {
+        Ok(Some((prefill, Some(decode)))) => (Ok(Some(prefill)), FiledBeside::Decode(decode)),
+        Ok(Some((prefill, None))) => (Ok(Some(prefill)), FiledBeside::Alone),
+        Ok(None) => (Ok(None), FiledBeside::Alone),
+        Err(refused) => (Err(refused), FiledBeside::Alone),
+    };
     Ok((decision, filed, beside))
 }
 
 /// The decision and lease of a frame that stands alone at a side's phase (a prefill frame, or a
 /// decode frame that names no lease, under a plan that pairs no side of its phase): decided by
 /// its own phase's binding over that phase's list ([`frame_decision::decide_alone`]) and filed
-/// one lease, as a single request is ([`frame_decision::issue`]).
+/// one lease, as a single request is ([`filing::issue`]).
 fn stands_alone(
     store: &MemoryStore,
     world: &StoreSnapshot,
@@ -1402,7 +1465,7 @@ fn stands_alone(
 ) -> Result<(Decision, Filed, FiledBeside), Reason> {
     let decided = frame_decision::decide_alone(store, world, objects, taken, frames, loads, own);
     let (decision, booked) = made(decided, caught)?;
-    let filed = frame_decision::issue(store, world, taken, term, &decision, booked);
+    let filed = filing::issue(store, world, taken, term, &decision, booked);
     Ok((decision, filed, FiledBeside::Alone))
 }
 
@@ -1467,7 +1530,7 @@ fn decode_call(
     let decided =
         frame_decision::decide_decode(store, world, objects, taken, held, frames, loads, own);
     let (decision, booked) = made(decided, caught)?;
-    let issued = frame_decision::issue_decode(store, world, taken, lease, &decision, booked);
+    let issued = filing::issue_decode(store, world, taken, lease, &decision, booked);
     Ok(match issued {
         Ok(Some((side, issue))) => (decision, Ok(Some(side)), FiledBeside::Issue(issue)),
         Ok(None) => (decision, Ok(None), FiledBeside::Alone),

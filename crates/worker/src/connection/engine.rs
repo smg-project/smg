@@ -14,6 +14,7 @@ use std::{
     any::Any,
     collections::HashMap,
     fmt,
+    pin::Pin,
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
@@ -24,10 +25,25 @@ use tokio::sync::OnceCell;
 
 use crate::{
     common_proto::KvEventBatch,
-    worker::{ProfileOptions, RuntimeType, WorkerLoadResponse, WorkerType},
+    connection::{backend_tls::PoolTlsPolicyGuard, http_client::STALE_POOL_TLS_POLICY},
+    worker::{
+        EngineDial, GrpcSendPolicy, ProfileOptions, RuntimeType, WorkerLoadResponse, WorkerType,
+    },
 };
 
+impl GrpcSendPolicy for PoolTlsPolicyGuard {
+    fn check(&self) -> Result<(), &'static str> {
+        (self.expected_digest().is_none() && self.is_current())
+            .then_some(())
+            .ok_or(STALE_POOL_TLS_POLICY)
+    }
+}
+
 type ConnectionCell = OnceCell<Arc<dyn EngineConnection>>;
+
+/// Load records from a remote RPC or a native engine's cached reports.
+pub type LoadRecordStream =
+    Pin<Box<dyn futures::Stream<Item = Result<KvEventBatch, tonic::Status>> + Send>>;
 
 /// A worker's connection generation. Compatible replacements adopt the slot
 /// itself so a probe from either worker can retire its observed generation.
@@ -194,8 +210,16 @@ pub trait EngineConnection: Any + Send + Sync {
     ) -> Result<tonic::Streaming<KvEventBatch>, tonic::Status>;
 
     /// Subscribe to the engine's load records alone, no events.
-    async fn subscribe_load_records(&self)
-        -> Result<tonic::Streaming<KvEventBatch>, tonic::Status>;
+    async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status>;
+
+    /// A rank-aware source can limit work to the subscribing worker's rank.
+    /// The collector also filters records from sources that stream all ranks.
+    async fn subscribe_load_records_for(
+        &self,
+        _dp_rank: Option<usize>,
+    ) -> Result<LoadRecordStream, tonic::Status> {
+        self.subscribe_load_records().await
+    }
 }
 
 impl dyn EngineConnection {
@@ -271,6 +295,23 @@ pub trait EngineConnector: fmt::Debug + Send + Sync {
         base_url: &str,
         runtime: RuntimeType,
     ) -> Result<Arc<dyn EngineConnection>, String>;
+
+    /// [`Self::connect_grpc`] with what the dial brings beside the address:
+    /// the worker's API key, which the connection sends on every call.
+    ///
+    /// The default connects as [`Self::connect_grpc`] does and sends no
+    /// key, so a host's own connector that does not answer this call dials
+    /// as before: an engine it reaches today, which asks for no key, is not
+    /// refused for a key the connector cannot send. A connector that wraps
+    /// another forwards this call by hand.
+    async fn connect_grpc_with(
+        &self,
+        base_url: &str,
+        runtime: RuntimeType,
+        _dial: &EngineDial,
+    ) -> Result<Arc<dyn EngineConnection>, String> {
+        self.connect_grpc(base_url, runtime).await
+    }
 
     /// Run the ZMQ handshake for `link` and check the role each engine
     /// declared against the worker's. An error is the reason as the worker

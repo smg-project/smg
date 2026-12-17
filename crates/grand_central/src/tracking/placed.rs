@@ -12,15 +12,22 @@
 
 #[cfg(feature = "follower")]
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::{ops::Deref, sync::Arc};
+use std::{any::Any, fmt, ops::Deref, sync::Arc, time::Instant};
 
 use parking_lot::{Mutex, MutexGuard};
-use smg_worker::identity::basic::{RuntimeType, Worker, WorkerLoadGuard};
+use smg_worker::identity::basic::{GuardKept, RuntimeType, Worker, WorkerLoadGuard};
 
-use super::{Outcome, Placement, PlacementSide, SideEnd, TransportClass};
+use super::{ahead_guard::AheadGuard, Outcome, Placement, PlacementSide, SideEnd, TransportClass};
 #[cfg(feature = "follower")]
 use crate::engine::WithoutController;
-use crate::{document::spec::routing_key::ISSUED_BYTES, engine::IssuedSession};
+use crate::{
+    document::spec::routing_key::ISSUED_BYTES,
+    engine::{
+        in_process::{GuardHold, InFlightDrop, InProcess},
+        view::WorkerId,
+        IssuedSession,
+    },
+};
 
 /// What a route states of its request for the engine alone: the
 /// facts no classic policy reads, which the host's own inputs do not hold.
@@ -330,6 +337,23 @@ impl RequestEnd {
         self.0.add_cached_tokens(tokens_cached);
     }
 
+    /// The answer this handle's holder read gave its first output token at
+    /// `read_at`, to a dispatch at `dispatched_at`: the time to a first token
+    /// of the outcome the engine hears ([`Outcome::ttft_micros`]). A host
+    /// that streams states it ahead of its end's report. `dispatched_at` is
+    /// no earlier than the side's send, which is where the outcome's span
+    /// runs from. The least time stated stands, at least one microsecond and
+    /// saturating at `u32::MAX`. A zero span states none; an end carrying a
+    /// stated time falls no earlier than `read_at`.
+    /// An end with no outcome reported, a client that left, is a cancel
+    /// that carries it and none of the stated tokens.
+    ///
+    /// An empty handle pays its one test, and nothing is stated for it.
+    #[inline]
+    pub fn state_ttft(&self, dispatched_at: Instant, read_at: Instant) {
+        self.0.state_ttft(dispatched_at, read_at);
+    }
+
     /// Whether the handle is empty. A reader that would hold something for
     /// its report alone asks first, and holds nothing for an empty handle.
     #[inline]
@@ -351,9 +375,15 @@ impl RequestEnd {
         if end.0.is_empty() {
             replica
         } else {
-            replica.keeping(Box::new(end))
+            replica.keeping_with_release(Box::new(end))
         }
     }
+}
+
+struct SharedState {
+    end: RequestEnd,
+    ttft: RequestEnd,
+    open: usize,
 }
 
 /// One request's end as several readers of its answers tell it: the streams
@@ -362,19 +392,23 @@ impl RequestEnd {
 /// meets behind it. A good end takes the handle for the last reader alone:
 /// the request ended well once every reader's stream did, and a stream
 /// dropped unread leaves the request untold, as a client that left does.
-pub struct SharedEnd(Mutex<(RequestEnd, usize)>);
+pub struct SharedEnd(Mutex<SharedState>);
 
 impl SharedEnd {
     /// `end` for the readers of one request's answers. Each reader takes
     /// its share by [`Self::reader`].
     pub fn among(end: RequestEnd) -> Arc<Self> {
-        Arc::new(Self(Mutex::new((end, 0))))
+        Arc::new(Self(Mutex::new(SharedState {
+            ttft: end.clone(),
+            end,
+            open: 0,
+        })))
     }
 
     /// One more reader's share of the end. The readers counted are the
     /// ones that tell: a good end waits on each of them and on no other.
     pub fn reader(self: &Arc<Self>) -> Arc<Self> {
-        self.0.lock().1 += 1;
+        self.0.lock().open += 1;
         Arc::clone(self)
     }
 
@@ -383,7 +417,7 @@ impl SharedEnd {
     /// readers still share. A part stated behind the handle's taking is
     /// dropped: a reader's failure took the request's end with it.
     pub fn add_tokens(&self, tokens_in: u32, tokens_out: u32) {
-        self.0.lock().0.add_tokens(tokens_in, tokens_out);
+        self.0.lock().end.add_tokens(tokens_in, tokens_out);
     }
 
     /// One reader's part of the request's cached tokens, stated ahead of
@@ -391,7 +425,16 @@ impl SharedEnd {
     /// two counts is ([`Self::add_tokens`]). A part stated behind the
     /// handle's taking is dropped.
     pub fn add_cached_tokens(&self, tokens_cached: u32) {
-        self.0.lock().0.add_cached_tokens(tokens_cached);
+        self.0.lock().end.add_cached_tokens(tokens_cached);
+    }
+
+    /// One reader's time to the request's first token, stated ahead of its
+    /// own end ([`RequestEnd::state_ttft`]): `dispatched_at` is no earlier
+    /// than the side's send, and the least time its readers state stands
+    /// while any reader stays open, even behind a sibling's failure taking
+    /// the handle. Once every reader has ended, a later time is dropped.
+    pub fn state_ttft(&self, dispatched_at: Instant, read_at: Instant) {
+        self.0.lock().ttft.state_ttft(dispatched_at, read_at);
     }
 
     /// The handle for a reader that met its end, `failed` or good: the
@@ -401,13 +444,44 @@ impl SharedEnd {
     /// behind it is not told either: the request failed, whichever failure
     /// its client is handed.
     pub fn take(&self, failed: bool) -> RequestEnd {
-        let (end, open) = &mut *self.0.lock();
-        *open = open.saturating_sub(1);
-        if failed || *open == 0 {
-            std::mem::take(end)
+        let mut state = self.0.lock();
+        state.open = state.open.saturating_sub(1);
+        if state.open == 0 {
+            state.ttft = RequestEnd::default();
+        }
+        if failed || state.open == 0 {
+            std::mem::take(&mut state.end)
         } else {
             RequestEnd::default()
         }
+    }
+}
+
+impl GuardKept for RequestEnd {
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+}
+
+/// Primary guard payload for a listed preemptible single request under
+/// `sent.in_flight`: notifies `GuardHold::before_release` before the worker's
+/// load decrements, then drops the placement side before the guard hold.
+struct GuardedSide {
+    side: Box<PlacementSide>,
+    hold: GuardHold,
+}
+
+impl GuardKept for GuardedSide {
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+
+    fn before_release(&mut self) {
+        self.hold.before_release();
+    }
+
+    fn release_with(&mut self, decrement: &mut dyn FnMut()) {
+        self.hold.release_with(decrement);
     }
 }
 
@@ -416,15 +490,16 @@ impl SharedEnd {
 /// value itself, so the caller's test loads nothing.
 #[inline(never)]
 fn kept_side_end(guard: &WorkerLoadGuard) -> SideEnd {
-    let Some(kept) = guard.kept() else {
-        return SideEnd::default();
-    };
-    if let Some(side) = kept.downcast_ref::<PlacementSide>() {
+    if let Some(side) = guard.kept_ref::<PlacementSide>() {
         return side.side_end();
+    }
+    if let Some(guarded) = guard.kept_ref::<GuardedSide>() {
+        return guarded.side.side_end();
     }
     // A replica keeps the handle of the guard it was made of
     // ([`RequestEnd::kept_by_replica_of`]): the same side.
-    kept.downcast_ref::<RequestEnd>()
+    guard
+        .kept_ref::<RequestEnd>()
         .map_or_else(SideEnd::default, |end| end.0.clone())
 }
 
@@ -539,10 +614,21 @@ impl Kept {
         key: Option<&str>,
         keeping_end: bool,
     ) -> WorkerLoadGuard {
-        self.send(
-            WorkerLoadGuard::with_key(worker, self.key(key)),
-            keeping_end,
-        )
+        match self {
+            Self::Engine(engine) => engine.guard(worker, key, keeping_end),
+            #[cfg(feature = "follower")]
+            Self::Count(_) => WorkerLoadGuard::with_key(worker, key),
+        }
+    }
+
+    /// A load guard created ahead of dispatch ([`Placed::ahead`]).
+    #[inline(never)]
+    fn ahead(&self, worker: Arc<dyn Worker>, key: Option<&str>) -> WorkerLoadGuard {
+        match self {
+            Self::Engine(engine) => engine.ahead(worker, key),
+            #[cfg(feature = "follower")]
+            Self::Count(_) => WorkerLoadGuard::with_key(worker, key),
+        }
     }
 
     /// The count the answer owes.
@@ -704,6 +790,89 @@ impl CountAtSend {
     }
 }
 
+/// Target retained after the first guard takes a single placement's side, so
+/// additional guards on the same [`Placed`] (such as sub-requests 2..N of a
+/// gRPC batch) notify `sent.in_flight` admission limits immediately.
+type InFlightTarget = (&'static InProcess, (WorkerId, u16), Option<u64>);
+
+/// The engine's side of a placement before its first guard sends it, then
+/// the in-process target retained for extra guards of the same placement.
+enum SideSlot {
+    Unsent(Box<PlacementSide>),
+    Sent(Option<InFlightTarget>),
+}
+
+impl fmt::Debug for SideSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unsent(side) => f.debug_tuple("Unsent").field(side).finish(),
+            Self::Sent(target) => f
+                .debug_tuple("Sent")
+                .field(&target.map(|(_, rank, _)| rank))
+                .finish(),
+        }
+    }
+}
+
+impl SideSlot {
+    fn of(side: Option<Box<PlacementSide>>) -> Self {
+        match side {
+            Some(side) => Self::Unsent(side),
+            None => Self::Sent(None),
+        }
+    }
+
+    fn is_unsent(&self) -> bool {
+        matches!(self, Self::Unsent(_))
+    }
+
+    fn as_unsent(&self) -> Option<&PlacementSide> {
+        match self {
+            Self::Unsent(side) => Some(side),
+            Self::Sent(_) => None,
+        }
+    }
+
+    #[cfg(feature = "follower")]
+    fn as_deref(&self) -> Option<&PlacementSide> {
+        self.as_unsent()
+    }
+
+    fn as_mut(&mut self) -> Option<&mut Box<PlacementSide>> {
+        match self {
+            Self::Unsent(side) => Some(side),
+            Self::Sent(_) => None,
+        }
+    }
+
+    fn take_unsent(&mut self) -> Option<Box<PlacementSide>> {
+        if self.is_unsent() {
+            match std::mem::replace(self, Self::Sent(None)) {
+                Self::Unsent(side) => Some(side),
+                Self::Sent(_) => None,
+            }
+        } else {
+            None
+        }
+    }
+
+    fn take_for_send(
+        &mut self,
+    ) -> Result<(Box<PlacementSide>, Option<InFlightTarget>), Option<InFlightTarget>> {
+        match std::mem::replace(self, Self::Sent(None)) {
+            Self::Unsent(side) => {
+                let target = side.in_flight_target();
+                *self = Self::Sent(target);
+                Ok((side, target))
+            }
+            Self::Sent(target) => {
+                *self = Self::Sent(target);
+                Err(target)
+            }
+        }
+    }
+}
+
 /// What a load guard takes from an answer of the engine.
 #[derive(Debug)]
 struct ByEngine {
@@ -711,7 +880,7 @@ struct ByEngine {
     /// request's events, until the request's load guard takes it. One that
     /// no guard took tells the engine a release where the answer is
     /// dropped.
-    side: Mutex<Option<Box<PlacementSide>>>,
+    side: Mutex<SideSlot>,
     /// A handle on that side's end, kept from the send where the route
     /// made its guard by [`Placed::guard_keeping_end`]: the answer reports
     /// the request's outcome through it ([`Placed::ended`]) and lets it go
@@ -860,7 +1029,7 @@ impl Placed {
         Self {
             worker,
             engine: Some(Box::new(Kept::Engine(ByEngine {
-                side: Mutex::new(side),
+                side: Mutex::new(SideSlot::of(side)),
                 end: Mutex::default(),
                 named: Named::of(routing_key),
                 // A single worker's answer is asked nothing again.
@@ -882,7 +1051,7 @@ impl Placed {
         Self {
             worker,
             engine: Some(Box::new(Kept::Engine(ByEngine {
-                side: Mutex::new(None),
+                side: Mutex::new(SideSlot::of(None)),
                 end: Mutex::default(),
                 named: Named::of(routing_key),
                 stated,
@@ -906,7 +1075,7 @@ impl Placed {
         Self {
             worker,
             engine: Some(Box::new(Kept::Engine(ByEngine {
-                side: Mutex::new(Some(side)),
+                side: Mutex::new(SideSlot::of(Some(side))),
                 end: Mutex::default(),
                 named: Named::of(routing_key),
                 stated,
@@ -1005,7 +1174,7 @@ impl Placed {
         let mut named = Named::of(None);
         named.issue(issued);
         self.engine = Some(Box::new(Kept::Engine(ByEngine {
-            side: Mutex::new(None),
+            side: Mutex::new(SideSlot::of(None)),
             end: Mutex::default(),
             named,
             stated: Stated::nothing(),
@@ -1041,7 +1210,9 @@ impl Placed {
     /// where the engine names none: the count a classic policy that names
     /// no key leaves on the worker. The first guard made from an engine's
     /// answer takes the engine's side of the request and tells the engine
-    /// the dispatch. A later one is a plain guard under the same value.
+    /// the dispatch. For a single request placed in process, later guards on
+    /// the same answer also notify `sent.in_flight` admission limits while
+    /// transferring the dispatch and booking once.
     #[inline]
     pub fn guard(&self, key: Option<&str>) -> WorkerLoadGuard {
         let worker = Arc::clone(&self.worker);
@@ -1098,7 +1269,7 @@ impl Placed {
         let worker = Arc::clone(&self.worker);
         match &self.engine {
             None => WorkerLoadGuard::with_key(worker, key),
-            Some(kept) => WorkerLoadGuard::with_key(worker, kept.key(key)),
+            Some(kept) => kept.ahead(worker, key),
         }
     }
 
@@ -1227,7 +1398,7 @@ impl Placed {
             self.engine
                 .as_deref()
                 .and_then(Kept::engine)
-                .is_none_or(|engine| engine.side.lock().is_none()),
+                .is_none_or(|engine| !engine.side.lock().is_unsent()),
             "a worker is handed on behind its guard"
         );
         self.worker
@@ -1267,20 +1438,163 @@ impl ByEngine {
         self.named.key().or(key)
     }
 
-    /// The first guard sent takes the engine's side of the request and tells
-    /// the engine the dispatch. With
-    /// `keeping_end` the answer keeps a handle on that side's end, for its
-    /// own report.
-    fn send(&self, guard: WorkerLoadGuard, keeping_end: bool) -> WorkerLoadGuard {
-        match self.side.lock().take() {
-            Some(mut side) => {
+    /// Acquires a load guard and immediately sends it: for the primary guard,
+    /// moves its unsent booking's `sent.in_flight` unit into `worker.load()` in
+    /// one transfer that no read sees half of, before `side.sent()` runs any
+    /// wakeups or eviction callbacks; `Booking::sent()` then moves nothing.
+    fn guard(
+        &self,
+        worker: Arc<dyn Worker>,
+        key: Option<&str>,
+        keeping_end: bool,
+    ) -> WorkerLoadGuard {
+        let key = self.key(key);
+        let taken = self.side.lock().take_for_send();
+        match taken {
+            Ok((mut side, target)) => {
+                let booking = side.in_flight_booking_key();
+                let (guard, _) = match booking
+                    .map(|(door, _)| door)
+                    .or_else(|| target.map(|(door, ..)| door))
+                {
+                    Some(door) => door.pair_primary_guard(
+                        booking.map(|(_, key)| key),
+                        target.map(|(_, wr, _)| wr),
+                        false,
+                        || WorkerLoadGuard::with_key(worker, key),
+                    ),
+                    None => (WorkerLoadGuard::with_key(worker, key), None),
+                };
+                let primary = target.and_then(|(door, (worker_id, rank), lease)| {
+                    InProcess::primary_guard_added(door, worker_id, rank, lease)
+                });
                 side.sent();
                 if keeping_end {
                     *self.end.lock() = side.side_end();
                 }
-                guard.keeping(side)
+                match primary {
+                    Some(hold) => guard.keeping_with_release(Box::new(GuardedSide { side, hold })),
+                    None => {
+                        if target.is_some() {
+                            side.recheck_in_flight_on_drop();
+                        }
+                        guard.keeping_with_release(side)
+                    }
+                }
             }
+            Err(Some((door, (worker_id, rank), lease))) => {
+                let guard = WorkerLoadGuard::with_key(worker, key);
+                if let Some(hold) = InProcess::in_flight_guard_added(door, worker_id, rank, lease) {
+                    guard.keeping_with_release(Box::new(hold))
+                } else {
+                    guard.keeping_with_release(Box::new(InFlightDrop::new(door, worker_id, rank)))
+                }
+            }
+            Err(None) => WorkerLoadGuard::with_key(worker, key),
+        }
+    }
+
+    /// Creates a load guard ahead of dispatch. For an unsent single placement
+    /// under `sent.in_flight`, moves its booking's unsent unit into the guard
+    /// in one transfer, so no `sent.in_flight` read counts both. An unbooked
+    /// placement's guard is judged on its worker's members at once, and its
+    /// later send adds no `sent.in_flight` twice.
+    fn ahead(&self, worker: Arc<dyn Worker>, key: Option<&str>) -> WorkerLoadGuard {
+        let key = self.key(key);
+        let paired = {
+            let slot = self.side.lock();
+            slot.as_unsent()
+                .map(|side| (side.in_flight_booking_key(), side.in_flight_target()))
+        };
+        let Some((booking, target)) = paired else {
+            return WorkerLoadGuard::with_key(worker, key);
+        };
+        let door = booking
+            .map(|(door, _)| door)
+            .or_else(|| target.map(|(door, ..)| door));
+        let (guard, paired) = match door {
+            Some(door) => door.pair_primary_guard(
+                booking.map(|(_, key)| key),
+                target.map(|(_, wr, _)| wr),
+                true,
+                || WorkerLoadGuard::with_key(worker, key),
+            ),
+            None => (WorkerLoadGuard::with_key(worker, key), None),
+        };
+        let hold = target.and_then(|(door, (worker_id, rank), lease)| {
+            InProcess::primary_guard_added(door, worker_id, rank, lease)
+        });
+        let has_hold = hold.is_some();
+        let guard = match paired {
+            Some(state) => {
+                guard.keeping_with_release(Box::new(AheadGuard::new(state, target, has_hold)))
+            }
+            None => match target {
+                Some((door, (worker_id, rank), _)) if !has_hold => {
+                    guard.keeping_with_release(Box::new(InFlightDrop::new(door, worker_id, rank)))
+                }
+                _ => guard,
+            },
+        };
+        match hold {
+            Some(hold) => guard.keeping_with_release(Box::new(hold)),
             None => guard,
+        }
+    }
+
+    /// The first guard sent takes the engine's side of the request and tells
+    /// the engine the dispatch. Later guards on an in-process single answer
+    /// notify `sent.in_flight` admission limits without repeating the dispatch
+    /// or booking transfer. With `keeping_end` the answer keeps a handle on
+    /// that side's end, for its own report.
+    fn send(&self, guard: WorkerLoadGuard, keeping_end: bool) -> WorkerLoadGuard {
+        let taken = self.side.lock().take_for_send();
+        match taken {
+            Ok((mut side, target)) => {
+                // Record the primary guard ahead of `side.sent()` so flipping
+                // `Listed::sent` never exposes `dispatched && live_guards == 0`.
+                // Skip if `Placed::ahead` already attached a `GuardHold` for
+                // this lease.
+                let primary = target.and_then(|(door, (worker, rank), lease)| {
+                    if lease.is_some_and(|id| guard.has_kept::<GuardHold>(|h| h.lease() == id)) {
+                        None
+                    } else {
+                        InProcess::primary_guard_added(door, worker, rank, lease)
+                    }
+                });
+                side.sent();
+                if keeping_end {
+                    *self.end.lock() = side.side_end();
+                }
+                match primary {
+                    Some(hold) => guard.keeping_with_release(Box::new(GuardedSide { side, hold })),
+                    None => {
+                        if let Some((door, (worker, rank), _)) = target {
+                            if !guard.has_kept::<InFlightDrop>(|d| d.matches(door, worker, rank))
+                                && !guard.has_kept::<AheadGuard<InProcess>>(|a| {
+                                    a.matches(door, worker, rank)
+                                })
+                            {
+                                side.recheck_in_flight_on_drop();
+                            }
+                        }
+                        guard.keeping_with_release(side)
+                    }
+                }
+            }
+            Err(Some((door, (worker, rank), lease))) => {
+                let lease = lease.filter(|&id| !guard.has_kept::<GuardHold>(|h| h.lease() == id));
+                if let Some(hold) = InProcess::in_flight_guard_added(door, worker, rank, lease) {
+                    guard.keeping_with_release(Box::new(hold))
+                } else if !guard.has_kept::<InFlightDrop>(|d| d.matches(door, worker, rank))
+                    && !guard.has_kept::<AheadGuard<InProcess>>(|a| a.matches(door, worker, rank))
+                {
+                    guard.keeping_with_release(Box::new(InFlightDrop::new(door, worker, rank)))
+                } else {
+                    guard
+                }
+            }
+            Err(None) => guard,
         }
     }
 
@@ -1363,7 +1677,7 @@ impl ByEngine {
     #[inline(always)]
     fn moved(
         &self,
-        mut held: MutexGuard<'_, Option<Box<PlacementSide>>>,
+        mut held: MutexGuard<'_, SideSlot>,
         taken: Option<Arc<dyn Worker>>,
         ahead: WorkerLoadGuard,
         key: Option<Box<str>>,
@@ -1371,7 +1685,7 @@ impl ByEngine {
         let Some(worker) = taken.filter(|worker| !ahead.counts(worker)) else {
             return (None, ahead);
         };
-        let Some(side) = held.take() else {
+        let Some(side) = held.take_unsent() else {
             return (None, ahead);
         };
         drop(held);
@@ -1549,7 +1863,7 @@ impl Placed {
         self.engine
             .as_deref()
             .and_then(Kept::engine)
-            .is_some_and(|engine| engine.side.lock().is_some())
+            .is_some_and(|engine| engine.side.lock().is_unsent())
     }
 }
 

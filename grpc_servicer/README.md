@@ -716,13 +716,13 @@ it over its in-process engine with its health service holding NOT_SERVING
 meanwhile. Under data parallelism every
 rank is a scheduler of its own: the plan runs the staircase once per rank and
 every prefill shape on every rank at once, each request pinned to its rank
-(`data_parallel_rank`), so the log's step count is per rank. The prefill side
-of a prefill/decode pair plans one request per rank (and the media step when
-the launcher asks for one) and nothing more (its decode steps run on its peer, and
-an engine release that gave no stand-in's slots back ran the side's pool dry
-under a ladder of them): the
-first forward and the transfer path are paid before SERVING, the length
-classes by the first request of each.
+(`data_parallel_rank`), so the log's step count is per rank. The SGLang prefill side skips the
+decode staircase. With `SMG_SGLANG_SERVICER_WARMUP_PREFILL_STEP=auto` (default),
+it runs the prefill ladder when the stand-in sender accepts an empty final
+chunk. This warms aligned and unaligned batches and input logprobs before
+SERVING. Other senders get one short text request per rank to limit held KV.
+Use `off` for that minimal plan or `on` to force the ladder only on engines that
+release stand-in KV. The optional media step follows either plan.
 
 Worker-side media processing uses the same `--mm-processor` /
 `SMG_VLLM_MM_PROCESSOR` setting as the Python servicer, with one more choice:
@@ -888,6 +888,14 @@ the request. Pin one backend across a model's workers where that matters. On
 `/v1/messages` the answer is the request's `invalid_request_error`, whose
 envelope carries no code (it rides in `X-SMG-Error-Code`). A router that
 predates the trailer answers a 400 under the code of whatever failed to start.
+A grammar vLLM's engine core fails to compile ends its request with the
+engine's `validation_error` (`Invalid structured outputs: ...`), which both
+vLLM servicers refuse the same way, in the engine's words naming the grammar
+(`Invalid structured outputs: the grammar failed to compile: ...`), cleaned as
+vLLM's own frontend cleans an error's words (no file paths, addresses or
+tracebacks). vLLM words every exception of the compile so, not only a schema
+it cannot compile: a compile that fails for a reason of that worker's own is
+refused as the request's too, and not replayed on another worker.
 
 A constraint the engine admitted and then could not continue the request under
 (a sampled token the grammar rejects, as speculative decoding can produce) is
@@ -1626,7 +1634,9 @@ encoder (`--encoder-only`) runs one minimal image through Rust preprocessing
 and the encoder forward before SERVING under the same knob; under
 data parallelism the Rust path (including managed EPD) pins each shape to every rank
 (dividing `--max-running-requests` by the attention-DP width), whereas the Python servicer
-routes a request by load, not by rank, so each prefill shape warms one rank and the log says so),
+routes a request by load, not by rank, so each prefill shape warms one rank and the log says so;
+on a prefill side, `SMG_SGLANG_SERVICER_WARMUP_PREFILL_STEP` selects the prefill
+ladder automatically by default, with explicit `on` and `off` overrides),
 `SMG_SGLANG_SERVICER_STARTUP_TIMEOUT_SECS` (default 1800) and
 `SMG_SGLANG_SERVICER_STARTUP_CEILING_SECS` (default 14400; the two startup
 bounds as for vLLM above: the launcher reports the scheduler process alive each

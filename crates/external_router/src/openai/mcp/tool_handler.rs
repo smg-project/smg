@@ -17,18 +17,13 @@ use crate::{
     openai_bridge,
 };
 
-/// True for item types whose upstream `output_item.done` must be suppressed
-/// — the tool loop emits its own umbrella AFTER `<type>.completed` to
-/// satisfy the spec invariant that the umbrella is the LAST event for a
-/// given item (see `.claude/_audit/openai-responses-api-spec.md`
-/// §streaming). `mcp_call` is excluded; that umbrella is synthesized
-/// here, not forwarded.
+/// True for item types whose upstream `output_item.done` must be suppressed: the loop emits
+/// its own after `<type>.completed`, so that `output_item.done` is the item's last event.
+/// `mcp_call` is excluded: the loop synthesizes that one.
 fn is_tool_call_item_type(item_type: &str) -> bool {
     is_function_call_type(item_type) || openai_bridge::is_hosted_tool_call_item_type(item_type)
 }
 
-/// The whole arguments on the closing item of a function call, where the
-/// item carries them.
 fn closing_item_arguments(parsed: &Value) -> Option<&str> {
     let item = parsed.get("item")?;
     if !is_function_call_type(item.get("type")?.as_str()?) {
@@ -37,49 +32,18 @@ fn closing_item_arguments(parsed: &Value) -> Option<&str> {
     item.get("arguments")?.as_str()
 }
 
-/// Action to take based on streaming event processing
 #[derive(Debug)]
 pub(crate) enum StreamAction {
     /// Pass this event to the client.
     Forward,
     /// Accumulate the event for tool execution, do not send downstream.
     Buffer,
-    /// Drop the upstream event from the wire without triggering tool
-    /// execution.
-    ///
-    /// Used for the R6.7c native-passthrough suppression: when the upstream
-    /// OpenAI cloud API emits a hosted tool-call item (e.g.
-    /// `image_generation_call`) directly and the accompanying umbrella
-    /// `output_item.done` arrives BEFORE `response.<type>.completed`,
-    /// forwarding the umbrella would violate the spec ordering invariant
-    /// (see `.claude/_audit/openai-responses-api-spec.md` §streaming). The
-    /// handler drops the duplicated/mis-ordered envelope; the subsequent
-    /// `<type>.completed` still reaches the client and upstream re-emits the
-    /// correctly-ordered umbrella later on the wire. Unlike
-    /// [`StreamAction::ExecuteTools`], this variant does NOT kick the tool
-    /// loop — native passthrough items are not tracked in the handler's
-    /// pending-call registry, so there is nothing to dispatch.
-    ///
-    /// Also used for the upstream's own `output_item.done` of a call the
-    /// tool loop took already (the relay reads a turn on after a
-    /// hand-over): the loop writes that call's umbrella itself.
+    /// Drop the event, no tool run: a hosted call's early `output_item.done`, the upstream's
+    /// `output_item.done` of a call the loop took, or a `function_call_arguments.done` that leaves
+    /// a pending call with no arguments (the call then waits for its closing item).
     Drop,
-    /// The upstream signalled tool-call completion — run the MCP tool now.
-    ///
-    /// `forward_triggering_event` distinguishes two upstream shapes:
-    ///
-    /// * When the upstream emits `function_call_arguments.done` we want to
-    ///   forward the event (it becomes `mcp_call_arguments.done`, a sub-event
-    ///   that belongs BEFORE `response.<type>.completed`).
-    /// * When the upstream skips the delta/done arguments events and signals
-    ///   tool completion with `output_item.done` for the `function_call`
-    ///   item, forwarding it would emit a duplicate umbrella
-    ///   `response.output_item.done` event that fires BEFORE the sub-event
-    ///   `response.<type>.completed` — violating the spec sub-event ordering
-    ///   (spec §streaming: the umbrella `output_item.done` is always the
-    ///   LAST event for a given item). The tool_loop's
-    ///   `send_tool_call_completion_events` emits the correct umbrella
-    ///   `output_item.done` in its proper position.
+    /// Run the MCP tool. A triggering `function_call_arguments.done` is forwarded (as
+    /// `mcp_call_arguments.done`) if the flag is set; a triggering `output_item.done` is not.
     ExecuteTools { forward_triggering_event: bool },
 }
 
@@ -87,7 +51,6 @@ pub(crate) enum StreamAction {
 #[derive(Debug, Default)]
 pub(crate) struct OutputIndexMapper {
     next_index: usize,
-    // Map upstream output_index -> remapped output_index
     assigned: HashMap<usize, usize>,
 }
 
@@ -122,7 +85,6 @@ impl OutputIndexMapper {
     }
 }
 
-/// Represents a function call being accumulated across delta events
 #[derive(Debug, Clone)]
 pub(crate) struct FunctionCallInProgress {
     pub call_id: String,
@@ -132,9 +94,8 @@ pub(crate) struct FunctionCallInProgress {
     pub output_index: usize,
     pub last_obfuscation: Option<String>,
     pub assigned_output_index: Option<usize>,
-    /// Whether the event that closes the call's arguments was read
-    /// (`function_call_arguments.done`, or the closing `output_item.done`
-    /// of its item). Until then its arguments may still stream.
+    /// Arguments may still stream until `function_call_arguments.done` or `output_item.done`.
+    /// See `end_waiting_calls` for empty arguments and `end_arguments` for unknown indices.
     pub arguments_ended: bool,
 }
 
@@ -156,15 +117,12 @@ impl FunctionCallInProgress {
         !self.name.is_empty()
     }
 
-    /// Whether the tool loop can run the call: it has its name and the
-    /// event that closes its arguments was read.
+    /// Dispatch requires both a name and closed arguments.
     pub fn is_closed(&self) -> bool {
         self.is_complete() && self.arguments_ended
     }
 
-    /// Lays the whole arguments a closing event carries into a buffer no
-    /// delta filled: an upstream may close a call without streaming its
-    /// arguments. What the deltas wrote is left as it stands.
+    /// Upstreams may send arguments only at close: fill the buffer only if no delta did.
     fn lay_closing_arguments(&mut self, arguments: Option<&str>) {
         if self.arguments_buffer.is_empty() {
             if let Some(arguments) = arguments {
@@ -178,64 +136,32 @@ impl FunctionCallInProgress {
     }
 }
 
-/// Handles streaming responses with MCP tool call interception
 pub(crate) struct StreamingToolHandler {
-    /// Accumulator for response persistence
     pub accumulator: StreamingResponseAccumulator,
-    /// Function calls being built from deltas
     pub pending_calls: Vec<FunctionCallInProgress>,
-    /// Manage output_index remapping so they increment per item
     output_index_mapper: OutputIndexMapper,
-    /// Original response id captured from the first response.created event
+    /// The id of the first `response.created` event; the accessor falls back to the accumulator's.
     pub original_response_id: Option<String>,
-    /// Output indices whose `output_item.added` carried a known tool-call
-    /// item type that the MCP-dispatch registry does NOT track (i.e. upstream
-    /// emitted a native hosted-tool item directly — `image_generation_call`,
-    /// `web_search_call`, `code_interpreter_call`, `file_search_call` — rather
-    /// than wrapping it as a `function_call` that [`Self::handle_output_item_added`]
-    /// would register in `pending_calls`). Recorded so the
-    /// `output_item.done` gate can recognise the R6.7c "native passthrough"
-    /// path and drop the duplicate/mis-ordered umbrella without kicking the
-    /// tool loop.
+    /// Upstream indices of native hosted calls announced outside `pending_calls`.
     native_passthrough_tool_call_indices: HashSet<usize>,
-    /// Upstream output indices of the calls [`Self::take_pending_calls`]
-    /// handed to the tool loop to run and of those
-    /// [`Self::take_half_open_calls`] handed it to close as not executed.
-    /// The loop writes each call's `output_item.done` itself, so the
-    /// upstream's own umbrella for such a call, read when the relay goes on
-    /// with the turn, is dropped.
+    /// Upstream indices taken by `take_pending_calls` or `take_half_open_calls`. The loop writes
+    /// their `output_item.done` (also for calls closed unexecuted), so the upstream's is dropped.
     dispatched_tool_call_indices: HashSet<usize>,
-    /// The items other than function calls that the upstream opened behind
-    /// a hand-over and whose closing event the client has not read, by
-    /// upstream output index: each as announced, the text streamed for it
-    /// since laid into its parts. A turn cut or stopped there closes them
-    /// (see [`Self::take_open_items`]).
+    /// Items not yet closed to the client, by upstream index: client calls from the whole turn and
+    /// non-function items opened after a handoff. A cut turn closes them (see
+    /// [`Self::take_open_items`]).
     open_items: OpenItems,
-    /// The upstream output indices of the items other than function calls
-    /// that the upstream closed in this turn, ahead of its first hand-over
-    /// or behind one. Where a call of the turn runs or is stopped, the loop
-    /// keeps those items for the final response, each at the output index
-    /// the client read for it (see [`Self::take_closed_items`]). A closed
-    /// call for a function the client runs is kept the same way, wherever in
-    /// the turn it closed: the loop does not render it.
+    /// Upstream indices of non-function items, and of client calls, closed this turn (see
+    /// [`Self::take_closed_items`]).
     closed_items: Vec<usize>,
-    /// The names of the functions the client runs, where the request
-    /// declares any (see [`Self::with_client_functions`]).
     client_functions: Option<Arc<HashSet<String>>>,
-    /// The upstream output indices of the calls this turn announced for
-    /// those functions.
+    /// Upstream indices announced this turn for client functions.
     client_call_indices: FxHashSet<usize>,
-    /// The upstream output indices of the pending calls that a
-    /// `function_call_arguments.done` event with no arguments named while
-    /// their buffer was empty: each waits for the arguments of its closing
-    /// item, and for the end of the turn where none comes (see
-    /// [`Self::end_waiting_calls`]).
+    /// Pending indices awaiting a closing item. See [`Self::end_waiting_calls`].
     waiting_call_indices: Vec<usize>,
 }
 
-/// The text deltas of an item other than a function call: the event, the
-/// item's list of parts, the event's key for the part's index, the part's
-/// type and the part's key for its text.
+/// Each row gives the event, parts list, part index key, part type and text key.
 const OPEN_ITEM_TEXT_DELTAS: [(&str, &str, &str, &str, &str); 4] = [
     (
         OutputTextEvent::DELTA,
@@ -267,21 +193,15 @@ const OPEN_ITEM_TEXT_DELTAS: [(&str, &str, &str, &str, &str); 4] = [
     ),
 ];
 
-/// The open items of a turn ([`StreamingToolHandler::take_open_items`]),
-/// kept in the order they opened and found by upstream output index in one
-/// hash probe: an event of an item reads it, its closing event closes it.
+/// Preserve opening order and find an item by upstream output index in one hash lookup.
 #[derive(Debug, Default)]
 struct OpenItems {
-    /// Each item as announced, in order; a closed item leaves its slot empty
-    /// until the list is compacted.
+    /// Closed slots stay empty until compaction or until all items close.
     slots: Vec<Option<(usize, Value)>>,
-    /// The slots of each open output index, in the order they opened: an
-    /// event of the index reads the first, its closing event empties all.
+    /// For a repeated index, read the first open slot and close all its slots together.
     slots_of: FxHashMap<usize, Vec<usize>>,
-    /// The number of slots that hold an item.
     live: usize,
-    /// The slots read, emptied or moved so far, and the capacity of each map
-    /// a compaction drops (see [`Self::count_steps`]).
+    /// Count slot reads, removals and moves plus the capacity of maps dropped on compaction.
     #[cfg(test)]
     steps: usize,
 }
@@ -319,8 +239,7 @@ impl OpenItems {
         if self.live == 0 {
             self.slots.clear();
         } else if self.slots.len() > 2 * self.live + 16 {
-            // Built anew at the size of the open indices: a map cleared in place
-            // keeps the capacity of its peak and would walk all of it each pass.
+            // Clearing in place would scan the map's peak capacity on each compaction.
             self.count_steps(self.slots.len() + self.slots_of.capacity());
             self.slots.retain(Option::is_some);
             self.slots_of =
@@ -331,8 +250,6 @@ impl OpenItems {
         }
     }
 
-    /// Adds the slots a step reads, empties or moves to the sum a test
-    /// reads to hold the cost of a turn; a build that is no test counts none.
     #[cfg_attr(
         not(test),
         expect(
@@ -370,31 +287,26 @@ impl StreamingToolHandler {
         }
     }
 
-    /// Hands the handler the names of the functions the client runs: those
-    /// the request declares itself that the session does not expose. A call
-    /// for one is no pending call: its events pass as the upstream wrote
-    /// them and nothing is handed to the tool loop for it.
+    /// Names of the functions the request declares itself that the session does not expose.
+    /// Their calls pass through to the client: not in `pending_calls`, none go to the tool loop.
     pub fn with_client_functions(mut self, names: Option<Arc<HashSet<String>>>) -> Self {
         self.client_functions = names;
         self
     }
 
-    /// Whether the upstream announced, in this turn, a call for a function
-    /// the client runs: the turn is then the loop's last.
+    /// Whether this turn announced a call for a function the client runs: the turn is then the
+    /// loop's last.
     pub fn holds_client_call(&self) -> bool {
         !self.client_call_indices.is_empty()
     }
 
-    /// Whether the upstream closed a call for a function the client runs in
-    /// this turn: that call waits for the client's answer, in a turn cut
-    /// behind it too.
+    /// A closed client call awaits the client's answer even if the turn is cut later.
     pub fn holds_closed_client_call(&self) -> bool {
         self.closed_items
             .iter()
             .any(|index| self.client_call_indices.contains(index))
     }
 
-    /// Whether `event` belongs to a call of this turn that the client runs.
     pub fn is_client_call_event(&self, event: &Value) -> bool {
         self.holds_client_call()
             && extract_output_index(event)
@@ -423,10 +335,8 @@ impl StreamingToolHandler {
             .or_else(|| self.accumulator.original_response_id())
     }
 
-    /// Process an SSE event given as its name and data payload: the payload
-    /// is parsed here, once, and handed to [`Self::process_parsed`]. An
-    /// unparsable payload reaches the accumulator (which logs it, as it
-    /// always did) and is forwarded.
+    /// Parse the payload once for [`Self::process_parsed`]. An unparsable payload reaches the
+    /// accumulator (which logs it) and is forwarded.
     pub fn process_event(&mut self, event_name: Option<&str>, data: &str) -> StreamAction {
         match serde_json::from_str::<Value>(data) {
             Ok(parsed) => self.process_parsed(event_name, &parsed),
@@ -437,13 +347,9 @@ impl StreamingToolHandler {
         }
     }
 
-    /// Process an SSE event the reader has parsed already and determine
-    /// what action to take. The accumulator records the same value, so the
-    /// stored record holds exactly what the reader relayed, a data payload
-    /// spanning lines included, and the reader's one parse serves its own
-    /// checks, this gate and the record.
+    /// Decide the action for an event the reader parsed already. The accumulator records the
+    /// same value, so storage and dispatch see the same payload, multiline SSE data included.
     pub fn process_parsed(&mut self, event_name: Option<&str>, parsed: &Value) -> StreamAction {
-        // Always feed to accumulator for storage
         self.accumulator.ingest_parsed(event_name, parsed);
 
         match get_event_type(event_name, parsed) {
@@ -470,71 +376,21 @@ impl StreamingToolHandler {
                         call.lay_closing_arguments(closing_item_arguments(parsed));
                     }
                 }
-                // Only suppress the umbrella `output_item.done` when it is
-                // closing a tool-call item that we are intercepting — an
-                // unrelated `output_item.done` for a message, reasoning
-                // item, or mcp_list_tools block must reach the client
-                // untouched even when a pending tool call is queued.
-                //
-                // The gate covers every tool-call item type that emits its
-                // own structured `<type>.completed` sub-event (function_call
-                // and the hosted builtins: image_generation_call,
-                // web_search_call, code_interpreter_call, file_search_call).
-                // When OpenAI cloud passthrough streams a native hosted tool
-                // directly (not wrapped as function_call), the upstream
-                // umbrella `output_item.done` fires BEFORE
-                // `<type>.completed`, and forwarding it breaks the spec
-                // ordering invariant.
+                // Even with pending calls, unrelated items such as messages, reasoning and
+                // `mcp_list_tools` must keep their closing events.
                 let is_tool_call_done = parsed
                     .get("item")
                     .and_then(|item| item.get("type"))
                     .and_then(|value| value.as_str())
                     .is_some_and(is_tool_call_item_type);
-                // R6.7b MCP-dispatch guard: require the done event's
-                // `output_index` to match one of our pending calls. Without
-                // this, a mixed stream that carries a function_call the
-                // handler intercepts plus a native hosted-tool item at a
-                // different output_index could have its hosted-tool
-                // `output_item.done` suppressed via the wrong branch — the
-                // tool loop only re-emits umbrellas for items it
-                // dispatched, so routing a passthrough item through the
-                // MCP-dispatch branch would drop it permanently. The
-                // output_index match ensures the MCP-dispatch branch only
-                // kicks in for items tracked by `pending_calls`.
+                // Match by index in mixed streams. The loop re-emits closing events
+                // for calls it takes, so a native call must not trigger dispatch.
                 let belongs_to_pending_call = done_output_index
                     .is_some_and(|idx| self.pending_calls.iter().any(|c| c.output_index == idx));
-                // R6.7c native-passthrough guard: an upstream
-                // `output_item.added` for a known hosted tool-call item
-                // type that the MCP-dispatch path does NOT track
-                // registered this output_index in
-                // `native_passthrough_tool_call_indices`. When the
-                // matching `output_item.done` arrives — mis-ordered BEFORE
-                // `response.<type>.completed` on the cloud path — we drop
-                // the upstream envelope rather than forwarding it, so the
-                // wire order the client sees satisfies the spec invariant
-                // that `output_item.done` is the LAST event for a given
-                // item. Unlike the MCP-dispatch branch, this path does NOT
-                // kick the tool loop (there is nothing to dispatch — the
-                // item was not intercepted).
-                //
-                // We `take()` the index out of the set (via `remove`) so
-                // that only the FIRST `output_item.done` for a
-                // passthrough item is dropped. Upstream re-emits a
-                // correctly-ordered umbrella after `<type>.completed`,
-                // and that second envelope must be forwarded so the
-                // client sees the terminal `output_item.done`. Without
-                // this one-shot behaviour both envelopes would be
-                // dropped and the client would never receive a final
-                // umbrella for the passthrough item.
                 if is_tool_call_done && belongs_to_pending_call {
-                    // The closing item ends the arguments of its own call.
                     self.end_arguments(done_output_index);
                 }
                 if is_tool_call_done && belongs_to_pending_call && self.has_closed_calls() {
-                    // MCP-dispatch path (R6.7b): suppress the upstream
-                    // umbrella event and kick the tool loop — it will emit
-                    // its own `output_item.done` at the correct position,
-                    // AFTER `response.<type>.completed`.
                     StreamAction::ExecuteTools {
                         forward_triggering_event: false,
                     }
@@ -542,37 +398,20 @@ impl StreamingToolHandler {
                     && done_output_index
                         .is_some_and(|idx| self.dispatched_tool_call_indices.contains(&idx))
                 {
-                    // The tool loop took this call and wrote its
-                    // `output_item.done` itself: the upstream's own
-                    // umbrella, read after the hand-over, is dropped and
-                    // does not kick the loop again.
                     StreamAction::Drop
                 } else if is_tool_call_done
                     && done_output_index
                         .is_some_and(|idx| self.native_passthrough_tool_call_indices.remove(&idx))
                 {
-                    // Native passthrough path (R6.7c): drop the upstream
-                    // umbrella without running the tool loop. The
-                    // downstream `<type>.completed` event still reaches
-                    // the client, and upstream's subsequent
-                    // correctly-ordered `output_item.done` is forwarded
-                    // (the index was removed above so this branch will
-                    // not match a second time for the same item).
+                    // OpenAI may send `output_item.done` before `<type>.completed`, then repeat
+                    // it after. Remove the index so only the first is dropped; the completion and
+                    // the repeat are forwarded as they arrive.
                     StreamAction::Drop
                 } else {
-                    // The client reads this closing event: a cut has
-                    // nothing to close for the item. A closing event
-                    // dropped above (a hosted tool call's first) leaves
-                    // its item open.
+                    // Dropping the first native closing event leaves a tracked item open.
                     if let Some(output_index) = done_output_index {
                         self.open_items.close(output_index);
                     }
-                    // An item that is no function call reaches the client
-                    // closed, ahead of the turn's first hand-over or behind
-                    // one: where a call of the turn runs or is stopped, the
-                    // loop keeps it for the final response, among its own
-                    // items. The accumulator holds the item; its index is
-                    // noted here.
                     if let (Some(upstream_index), Some(item)) =
                         (done_output_index, parsed.get("item"))
                     {
@@ -584,8 +423,6 @@ impl StreamingToolHandler {
                             self.closed_items.push(upstream_index);
                         }
                     }
-                    // The closed call of a function the client runs is kept
-                    // the same way, ahead of a hand-over too.
                     if let Some(upstream_index) = done_output_index {
                         if self.client_call_indices.contains(&upstream_index) {
                             self.closed_items.push(upstream_index);
@@ -603,9 +440,7 @@ impl StreamingToolHandler {
         }
     }
 
-    /// Lays one text delta into the open item it belongs to, in the part
-    /// the event names, so a turn cut there closes the item with what was
-    /// streamed. A part is opened by its first delta, in order.
+    /// Open parts in order on their first delta so a cut turn retains streamed text.
     fn record_open_item_text(&mut self, event_type: &str, parsed: &Value) {
         let Some(&(_, list, index_key, part_type, text_key)) =
             OPEN_ITEM_TEXT_DELTAS.iter().find(|row| row.0 == event_type)
@@ -625,8 +460,7 @@ impl StreamingToolHandler {
         else {
             return;
         };
-        // Look the list up by name first: `Map::entry` takes an owned key, so
-        // it would copy `list` on every delta.
+        // `Map::entry` would copy the list key on every delta.
         let parts = match item.get_mut(list) {
             Some(parts) => parts,
             None => item.entry(list).or_insert_with(|| Value::Array(Vec::new())),
@@ -656,11 +490,10 @@ impl StreamingToolHandler {
         }
     }
 
-    /// Takes the items other than function calls that the upstream closed
-    /// in this turn, each under the output index the client read for it
-    /// and as the upstream closed it. They move out of the accumulator: a
-    /// final response built from this handler (the stop at the tool-call
-    /// limit) lists each once, where the loop places it.
+    /// Take closed non-function items and client calls from anywhere in the turn, including
+    /// before the first handoff. Keep their upstream values at the client's output indices.
+    /// Moving them out of the accumulator avoids duplicates when the loop runs or stops
+    /// a call and assembles the final response, including at the tool-call limit.
     pub fn take_closed_items(&mut self) -> Vec<(usize, Value)> {
         let closed_items = std::mem::take(&mut self.closed_items);
         closed_items
@@ -675,14 +508,10 @@ impl StreamingToolHandler {
             .collect()
     }
 
-    /// Takes the items the upstream left open behind a hand-over, each
-    /// under the output index the client reads and closed the way a cut
-    /// turn closes it: the item as announced with the text streamed for
-    /// it, `incomplete` (a hosted tool call: `failed`, the status the skip
-    /// road gives a call of its type that did not run). An item the
-    /// upstream closed by an event the client did not read (a hosted tool
-    /// call's first `output_item.done`, dropped) is taken as the upstream
-    /// closed it and moves out of the accumulator.
+    /// On a cut or stop, close open client calls from the whole turn and non-function items
+    /// opened after a handoff, at their client indices. If the client missed a closing event,
+    /// take the closed item from the accumulator. Otherwise keep the announcement and streamed
+    /// text or arguments, marking hosted calls `failed` and other open items `incomplete`.
     pub fn take_open_items(&mut self) -> Vec<(usize, Value)> {
         let open_items = std::mem::take(&mut self.open_items);
         open_items
@@ -692,7 +521,6 @@ impl StreamingToolHandler {
                     item = closed;
                 } else {
                     let status = match item.get("type").and_then(Value::as_str) {
-                        // A call for a function the client runs.
                         Some(item_type) if is_function_call_type(item_type) => "incomplete",
                         Some(item_type) if is_tool_call_item_type(item_type) => "failed",
                         _ => "incomplete",
@@ -723,23 +551,12 @@ impl StreamingToolHandler {
         };
 
         if !is_function_call_type(item_type) {
-            // R6.7c: when upstream emits a hosted tool-call item directly
-            // (e.g. `image_generation_call` from OpenAI cloud native
-            // passthrough), record the output_index so the matching
-            // `output_item.done` gate can recognise the item as native
-            // passthrough rather than an MCP-dispatched call. This is the
-            // counterpart to the `belongs_to_pending_call` guard added in
-            // R6.7b — together they let the gate distinguish
-            // MCP-dispatch (tracked in `pending_calls`) from native
-            // passthrough (tracked here) without confusing the two.
             if is_tool_call_item_type(item_type) {
                 if let Some(output_index) = cached_output_index {
                     self.native_passthrough_tool_call_indices
                         .insert(output_index);
                 }
             }
-            // Behind a hand-over the turn can be cut: an item that opens
-            // there is kept as announced until the upstream closes it.
             if !self.dispatched_tool_call_indices.is_empty() {
                 if let Some(output_index) = cached_output_index {
                     self.open_items.open(output_index, item.clone());
@@ -765,9 +582,7 @@ impl StreamingToolHandler {
             .as_ref()
             .is_some_and(|names| names.contains(name))
         {
-            // The client runs this call: it is no pending call, so no event
-            // of it is held back or hands the turn to the tool loop. A turn
-            // cut behind a hand-over closes it if it is still open there.
+            // Track client calls even before a handoff in case the turn is cut.
             self.client_call_indices.insert(output_index);
             self.open_items.open(output_index, item.clone());
             return StreamAction::Forward;
@@ -810,10 +625,7 @@ impl StreamingToolHandler {
         StreamAction::Forward
     }
 
-    /// The arguments in the open item of a call the client runs: each event
-    /// that carries arguments of the call lays them there, so a turn cut
-    /// behind it closes the call with the arguments that were streamed for
-    /// it.
+    /// Keep streamed arguments on the open client call in case the turn is cut.
     fn client_call_arguments_mut(&mut self, output_index: usize) -> Option<&mut String> {
         let item = self
             .open_items
@@ -839,17 +651,13 @@ impl StreamingToolHandler {
                     call.assigned_output_index = Some(assigned_index);
                 }
                 if call.arguments_buffer.is_empty() {
-                    // Neither a delta nor this event wrote arguments: the
-                    // closing item may carry them. The call is handed over
-                    // there, or at the end of the turn where none comes;
-                    // the event says nothing and is not relayed.
+                    // The closing item may still supply arguments. Suppress this empty
+                    // event and defer dispatch until then or the end of the turn.
                     self.waiting_call_indices.push(output_index);
                     return StreamAction::Drop;
                 }
             } else if self.client_call_indices.contains(&output_index) {
-                // The call is the client's: the whole arguments this event
-                // carries are laid into its open item where no delta wrote
-                // any, as for a pending call.
+                // As in `lay_closing_arguments`, streamed arguments take precedence.
                 if let (Some(arguments), Some(written)) =
                     (arguments, self.client_call_arguments_mut(output_index))
                 {
@@ -862,10 +670,6 @@ impl StreamingToolHandler {
 
         self.end_arguments(output_index);
         if self.has_closed_calls() {
-            // Forward the triggering event — `function_call_arguments.done`
-            // becomes `mcp_call_arguments.done` which is a sub-event
-            // belonging BEFORE `response.<type>.completed` and therefore
-            // safe to forward inline here.
             StreamAction::ExecuteTools {
                 forward_triggering_event: true,
             }
@@ -880,7 +684,6 @@ impl StreamingToolHandler {
             .find(|c| c.output_index == output_index)
     }
 
-    /// Process output delta events to detect and accumulate function calls
     fn process_output_delta(&mut self, event: &Value) -> StreamAction {
         let output_index = extract_output_index(event).unwrap_or(0);
         let assigned_index = self.ensure_output_index(output_index);
@@ -894,8 +697,6 @@ impl StreamingToolHandler {
 
         if item_type.is_some_and(is_function_call_type) {
             if self.client_call_indices.contains(&output_index) {
-                // A call the client runs: this event is the client's too.
-                // The arguments it streams are laid into the open item.
                 if let (Some(arguments), Some(written)) = (
                     delta.get("arguments").and_then(Value::as_str),
                     self.client_call_arguments_mut(output_index),
@@ -904,7 +705,6 @@ impl StreamingToolHandler {
                 }
                 return StreamAction::Forward;
             }
-            // Get or create function call for this output index
             let call = self.get_or_create_call(output_index, delta);
             call.assigned_output_index = Some(assigned_index);
 
@@ -965,13 +765,9 @@ impl StreamingToolHandler {
             .expect("Just pushed to pending_calls, must have at least one element")
     }
 
-    /// Notes that a closing event ended the arguments of the pending call
-    /// at its upstream index. An event that names no call the handler has
-    /// seen cannot tell which call it closes: it ends every pending call,
-    /// the way each closing event did before one call was told from
-    /// another. A second closing event of a call the loop took already
-    /// closes no other call, and neither does the closing event of a call
-    /// the client runs.
+    /// End the matching pending call's arguments. With no match, a dispatched or client
+    /// index closes nothing. A missing or unknown index cannot identify one call, so
+    /// it ends the arguments of every pending call.
     fn end_arguments(&mut self, output_index: Option<usize>) {
         let named = output_index.and_then(|index| {
             self.pending_calls
@@ -993,18 +789,14 @@ impl StreamingToolHandler {
         }
     }
 
-    /// Whether a call waits for its closing item (see
-    /// [`Self::end_waiting_calls`]).
     pub fn has_waiting_calls(&self) -> bool {
         !self.waiting_call_indices.is_empty()
     }
 
-    /// Ends, where a turn ends (the end of its stream, an upstream terminal
-    /// other than `response.completed`, a stream error), the arguments of
-    /// every call an empty `function_call_arguments.done` event left
-    /// waiting for a closing item that never came, and says whether a call
-    /// can go to the tool loop: such a call runs with no arguments, as it
-    /// did when that event handed it over.
+    /// Call where a turn ends (end of stream, an upstream terminal other than
+    /// `response.completed`, a stream error): ends the arguments of every call left waiting by
+    /// an empty `function_call_arguments.done`, so a named one runs with no arguments. Returns
+    /// whether there were waiting calls and a pending call can now go to the tool loop.
     pub fn end_waiting_calls(&mut self) -> bool {
         if self.waiting_call_indices.is_empty() {
             return false;
@@ -1017,19 +809,16 @@ impl StreamingToolHandler {
         self.has_closed_calls()
     }
 
-    /// Whether a pending call can go to the tool loop.
     fn has_closed_calls(&self) -> bool {
         self.pending_calls
             .iter()
             .any(FunctionCallInProgress::is_closed)
     }
 
-    /// Takes the calls a hand-over gives the tool loop: those named whose
-    /// closing event was read. A call whose arguments still stream stays
-    /// pending until its own closing event.
+    /// Take calls ready for dispatch (see [`FunctionCallInProgress::is_closed`]).
+    /// Leave calls with arguments still streaming in `pending_calls`.
     pub fn take_pending_calls(&mut self) -> Vec<FunctionCallInProgress> {
-        // The usual turn closes each call before the next opens: every
-        // pending call goes, and the list is handed over as it stands.
+        // Usually each call closes before the next opens, so the whole list can move.
         let closed: Vec<_> = if self
             .pending_calls
             .iter()
@@ -1043,7 +832,6 @@ impl StreamingToolHandler {
         };
         self.dispatched_tool_call_indices
             .extend(closed.iter().map(|call| call.output_index));
-        // A call handed over waits for no closing item any more.
         if !self.waiting_call_indices.is_empty() {
             self.waiting_call_indices
                 .retain(|index| !closed.iter().any(|call| call.output_index == *index));
@@ -1051,9 +839,8 @@ impl StreamingToolHandler {
         closed
     }
 
-    /// Takes every pending call, a call whose arguments still stream too:
-    /// a turn cut or stopped behind a hand-over closes them as not
-    /// executed.
+    /// Take all pending calls, even those still streaming arguments. On a cut or stop after
+    /// a handoff, the loop closes them as unexecuted.
     pub fn take_half_open_calls(&mut self) -> Vec<FunctionCallInProgress> {
         self.dispatched_tool_call_indices
             .extend(self.pending_calls.iter().map(|call| call.output_index));
@@ -1061,8 +848,7 @@ impl StreamingToolHandler {
     }
 }
 
-/// Writes `text` as the last obfuscation text of a call into the buffer the
-/// former text left, so a run of deltas copies no new string for it.
+/// Reuse the last obfuscation buffer across deltas.
 fn keep_obfuscation(kept: &mut Option<String>, text: &str) {
     match kept.as_mut() {
         Some(buffer) => text.clone_into(buffer),

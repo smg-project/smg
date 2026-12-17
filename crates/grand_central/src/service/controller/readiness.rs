@@ -126,6 +126,8 @@ pub(crate) struct Sample {
     pub(crate) synced: bool,
     /// How many times this replica asked its leader to be restored.
     pub(crate) restores: u64,
+    /// This replica's takeovers of the lease, not synced first.
+    pub(crate) takeovers: [u64; 2],
 }
 
 impl From<State> for Sample {
@@ -135,6 +137,7 @@ impl From<State> for Sample {
             lag: None,
             synced: false,
             restores: 0,
+            takeovers: [0; 2],
         }
     }
 }
@@ -159,8 +162,7 @@ impl Readiness {
     /// first, into `out` (cleared first), as [`Log::read`] answers them.
     /// They are the membership and status writes the replica's store
     /// journaled, in the order written. The log's own marks stand among
-    /// them ([`Event::Term`](crate::service::replication::Event::Term),
-    /// [`Event::Generation`](crate::service::replication::Event::Generation)).
+    /// them for term starts, policy generations and rate-limit samples.
     ///
     /// A call reads at most `at_most` and never more than [`Log::BATCH`],
     /// all under one term. So a short batch is not the head. A host reads
@@ -249,11 +251,13 @@ impl Readiness {
             (lapse, fence_turn) => lapse.or(fence_turn),
         };
         let restores = self.lag.asks();
+        let takeovers = self.steps.borrow().takeovers;
         let sample = Sample {
             state,
             lag,
             synced,
             restores,
+            takeovers,
         };
         (sample, turn)
     }
