@@ -30,7 +30,7 @@ use bytes::Bytes;
 use futures::{Stream, StreamExt};
 use parking_lot::Mutex;
 use tokio::{
-    sync::{mpsc, oneshot, Notify},
+    sync::{mpsc, oneshot, watch, Notify},
     task::JoinHandle,
     time::Instant,
 };
@@ -1048,7 +1048,7 @@ struct RoutingState {
     /// Latest per-rank load, keyed by engine index. Reported values only —
     /// `select_engine` never mutates this map; its reservations live in
     /// `ranks`.
-    load: HashMap<u32, EngineLoad>,
+    load: HashMap<u32, ReceivedLoad>,
     /// The KV-transfer samples each rank's connector reported since the last
     /// [`Client::take_kv_transfer`], folded per engine index once a taker
     /// asked for them ([`Client::keep_kv_transfer`]): the engine reports
@@ -1092,6 +1092,12 @@ enum InputAck {
         request_id: String,
         recorded: AbortRecorded,
     },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ReceivedLoad {
+    load: EngineLoad,
+    received_at: std::time::Instant,
 }
 
 /// One frame queued for the engines' shared input socket.
@@ -1246,6 +1252,7 @@ struct ClientInner<P: EngineProtocol> {
     engine_layouts: Vec<P::Layout>,
     registry: Mutex<RequestRegistry<P::Output>>,
     routing: Mutex<RoutingState>,
+    load_changed: watch::Sender<()>,
     /// Rotates the selection scan start so all-zero ties (cold start, fresh
     /// stats) don't systematically favor the first engine.
     scan_start: AtomicUsize,
@@ -1360,7 +1367,7 @@ impl<P: EngineProtocol> ClientInner<P> {
                     let index = self.engines[position].engine_id.engine_index();
                     let reported = index
                         .and_then(|i| load.get(&i))
-                        .copied()
+                        .map(|report| report.load)
                         .unwrap_or_default();
                     let own = index
                         .and_then(|i| ranks.get(&i))
@@ -1418,21 +1425,18 @@ impl<P: EngineProtocol> ClientInner<P> {
         self.registry.lock().fail_all(error);
         self.routing.lock().ranks.clear();
         self.loads_moved();
+        self.load_changed.send_replace(());
     }
 
     /// Retire engine-finished request ids from a rank. Idempotent: an id
     /// already retired by a racing path is simply absent.
     ///
-    /// When retirement empties the rank, its stored queue counts are zeroed
-    /// too: engines only report load on output batches (there is no
-    /// heartbeat), and the last batch a rank ever sends is sampled before its
-    /// final request's finish is committed — so an idle rank's last snapshot
-    /// permanently shows that request still resident. `kv_cache_usage` is left
-    /// as reported (cache pages outlive requests), while `active_kv_usage`
-    /// reads `Some(0.0)` only once engine completion or an authoritative idle
-    /// snapshot (`raw_counts == Some((0, 0))`) proves no in-flight or aborted
-    /// requests remain active and no transfer-backed prefill still pins KV
-    /// blocks.
+    /// Engines without idle heartbeats may send their last report before
+    /// the final request retires. This client routes every request, so it
+    /// can clear the queue counts when the rank drains. Keep KV usage as
+    /// reported because cached pages can outlive requests.
+    /// Report zero active KV usage only after the engine confirms the rank
+    /// is idle and no pending abort or prefill transfer still pins blocks.
     fn release_finished<'a>(
         &self,
         batch: BatchAccounting,
@@ -1454,7 +1458,7 @@ impl<P: EngineProtocol> ClientInner<P> {
             && routing
                 .load
                 .get(&engine_index)
-                .is_some_and(|load| load.kv_cache_usage == 0.0);
+                .is_some_and(|report| report.load.kv_cache_usage == 0.0);
         let rank = routing.ranks.entry(engine_index).or_default();
         // Nonterminal outputs for a locally aborted id prove it is still
         // running on the engine; refresh its timestamp and block reconciliation.
@@ -1567,7 +1571,7 @@ impl<P: EngineProtocol> ClientInner<P> {
             rank.confirm_idle();
         }
         if inflight_empty && matched_finish {
-            if let Some(load) = routing.load.get_mut(&engine_index) {
+            if let Some(ReceivedLoad { load, .. }) = routing.load.get_mut(&engine_index) {
                 zero_queue_counts(load);
             }
         }
@@ -1598,7 +1602,7 @@ impl<P: EngineProtocol> ClientInner<P> {
             if progress.is_none() && rank.idle == Idle::AwaitingReservation {
                 rank.confirm_idle();
             }
-            if let Some(load) = routing.load.get_mut(&index) {
+            if let Some(ReceivedLoad { load, .. }) = routing.load.get_mut(&index) {
                 zero_queue_counts(load);
             }
         }
@@ -2368,6 +2372,7 @@ impl<P: EngineProtocol> Client<P> {
             engine_layouts,
             registry: Mutex::new(RequestRegistry::default()),
             routing: Mutex::new(RoutingState::default()),
+            load_changed: watch::channel(()).0,
             scan_start: AtomicUsize::new(0),
             wave: lockstep.then(|| Mutex::new(0)),
             abort_tx,
@@ -2582,8 +2587,26 @@ impl<P: EngineProtocol> Client<P> {
     /// any batch has been seen from it yet. Derives `active_kv_usage = Some(0.0)`
     /// while the rank is confirmed idle so rank resets clear it automatically.
     pub fn engine_load(&self, engine_index: u32) -> Option<EngineLoad> {
+        self.engine_load_observation(engine_index)
+            .map(|(load, _)| load)
+    }
+
+    /// Changes to cached engine reports, including connection shutdown.
+    pub fn load_updates(&self) -> watch::Receiver<()> {
+        self.inner.load_changed.subscribe()
+    }
+
+    /// The rank's latest load and when this client received it. Reading a
+    /// cached report does not move its observation time.
+    pub fn engine_load_observation(
+        &self,
+        engine_index: u32,
+    ) -> Option<(EngineLoad, std::time::Instant)> {
         let routing = self.inner.routing.lock();
-        let mut load = *routing.load.get(&engine_index)?;
+        let ReceivedLoad {
+            mut load,
+            received_at,
+        } = *routing.load.get(&engine_index)?;
         if routing
             .ranks
             .get(&engine_index)
@@ -2591,7 +2614,7 @@ impl<P: EngineProtocol> Client<P> {
         {
             load.active_kv_usage = Some(0.0);
         }
-        Some(load)
+        Some((load, received_at))
     }
 
     /// The KV-transfer samples every rank's connector reported since the last
@@ -3376,7 +3399,13 @@ impl<P: EngineProtocol> Dispatcher<P> {
                             rank.last_idle_report = None;
                         }
                     }
-                    routing.load.insert(batch.engine_index, load);
+                    routing.load.insert(
+                        batch.engine_index,
+                        ReceivedLoad {
+                            load,
+                            received_at: received_at.into_std(),
+                        },
+                    );
                 }
                 if let Some(transfers) = kv_transfer {
                     routing
@@ -3447,6 +3476,9 @@ impl<P: EngineProtocol> Dispatcher<P> {
         registry.work_resumes(now);
         let next = registry.next_tick(now);
         drop(registry);
+        if held && raw_counts.is_some() {
+            inner.load_changed.send_replace(());
+        }
         inner.loads_moved();
         next
     }
@@ -3531,6 +3563,7 @@ impl<P: EngineProtocol> Dispatcher<P> {
         registry.fail_all(Arc::new(Error::EngineCoreDead));
         drop(registry);
         self.inner.loads_moved();
+        self.inner.load_changed.send_replace(());
         Verdict::Dead
     }
 
