@@ -20,6 +20,7 @@ from .constants import (
     DEFAULT_HOST,
     DEFAULT_ROUTER_TIMEOUT,
     ENV_SHOW_ROUTER_LOGS,
+    get_grand_central,
     get_zmq_engine_count,
     host_port,
     trtllm_runs_engines_own_servicer,
@@ -555,6 +556,8 @@ class Gateway:
         ]
         if self.log_dir:
             cmd.extend(["--log-dir", self.log_dir])
+        if get_grand_central() == "on":
+            cmd.extend(["--grand-central", "on"])
         return cmd
 
     def _build_cloud_args(self, cloud_backend: str, history_backend: str) -> list[str]:
