@@ -766,7 +766,8 @@ struct Admitted {
 /// prefix only as far as each window group's tail and state group's boundary block remain.
 /// - Main-attention (or group-less) events go whole, with tokens, to the prefix index.
 /// - On a rank with a main group, other groups' stores and removals go on `Lane::Group`: hashes,
-///   parent and group fields, no tokens. Their removals never lower the full-attention count.
+///   parent and group fields, no tokens. The gateway keeps these memberships apart from its
+///   prefix index, so their removals never lower its full-attention count.
 /// - A window-only rank's window stores are its only signal: group identity kept, hashes
 ///   aligned to the tail of the tokens ([`Counts::window_only_stores`]).
 #[derive(Default)]
@@ -853,7 +854,7 @@ impl Normalizer {
         Self::default()
     }
 
-    /// A normalizer that also rehashes every verifiable store on the token-bearing lane with
+    /// A normalizer that also rehashes every verifiable store outside the group lane with
     /// `check` and counts mismatches; nothing is dropped for it. See [`crate::engine_hash`].
     pub fn with_hash_check(check: EngineHash) -> Self {
         Self {

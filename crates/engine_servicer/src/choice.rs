@@ -40,7 +40,8 @@ pub(crate) trait EngineChoice:
     FrontendFinish + Stream<Item = Result<vllm::GenerateResponse, Status>> + Unpin + Send
 {
     /// Take one sample of computed tokens and engine start and end times in seconds.
-    /// Without engine timing, return `None` and use the probe on the servicer's clock.
+    /// Without engine timing this returns `None`, and the choice times its prefill on the
+    /// servicer's clock with the `PrefillProbe` it was armed with.
     fn take_prefill_sample(&mut self) -> Option<(u32, f64, f64)> {
         None
     }
