@@ -34,6 +34,9 @@
 # a side (`--counted-repeats 1`), 51 ids, on a 128-core machine that other builds shared
 # (2026-12-11). The two sides differed by at most 0.19 % (`plain` at 8 workers).
 # `sessions-first`, whose sessions age by the clock, differed by at most 0.006 %.
+# Nine clock and queue cells (`eviction`, `ticket`, `scheduler-pass`,
+# `rate-limit-refused` and `turn-*`) moved up to 22 % under valgrind in CI runs, so the
+# valgrind pattern excludes them and leaves them report only.
 #
 # The anonymous set of a bench process is 1 to 16 MB, and up to 0.27 MB of it moves from
 # run to run with the allocator's caches. Unpinned on a shared machine, a set near 1 MB
@@ -51,9 +54,9 @@ threshold = 0.01
 note = "the project's bar: 1 percent of a cell; present where perf stat counts instructions"
 
 [[gate]]
-pattern = "/valgrind_instructions_per_decision$"
+pattern = "^(?!(?:eviction|ticket|scheduler-pass|rate-limit-refused|turn-fifo|turn-first-fit|turn-best-fit|turn-smallest-first|turn-tenant-fair)/)[^/]+/[^/]+/valgrind_instructions_per_decision$"
 threshold = 0.01
-note = "the project's bar: 1 percent of a cell; counted under valgrind where the machine has no counter"
+note = "the project's bar: 1 percent of a steady cell under valgrind; the 9 clock and queue cells stay report only"
 
 [[gate]]
 pattern = "/allocation_calls_per_decision$"
