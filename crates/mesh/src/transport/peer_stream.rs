@@ -95,6 +95,7 @@ pub(crate) fn send_round<S: StreamSink>(
                         peer = peer.unwrap_or_default(),
                         "stream batch dropped on backpressure"
                     );
+                    // TODO(metrics): bump stream_dropped_on_backpressure
                     break;
                 }
                 Err(SinkError::Closed) => return RoundOutcome::Closed,
