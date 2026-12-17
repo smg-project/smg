@@ -1202,19 +1202,44 @@ fn a_cached_lane_refuses_admission_as_soon_as_forget_retires_it() {
     assert!(called);
     assert!(cached.is_some());
 
-    // Simulate the window in `forget` after unlinking & retiring the slot under
-    // the table lock, before `held.take()` acquires the lane lock.
-    let entry = cached.as_ref().expect("cached lane");
-    entry.lane.retire();
+    // Hold the lane lock while real `forget` runs on another thread, and
+    // verify `forget` retires the slot as soon as it unlinks the row from
+    // `table` — before `forget` can acquire the lane lock.
+    let entry = cached.as_ref().expect("cached lane").clone();
+    let kv = store.kv();
+    let retired_while_locked = std::thread::scope(|scope| {
+        let guard = entry.lane.lock();
+        let forgetting = scope.spawn(|| kv.forget(row));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let unlinked = kv
+                .table
+                .try_lock()
+                .is_some_and(|table| !table.lanes.contains_key(&row));
+            if unlinked {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "forget never unlinked the row while lane lock was held"
+            );
+            std::thread::yield_now();
+        }
+        let retired = entry.lane.is_retired();
+        drop(guard);
+        forgetting.join().expect("forget completed");
+        retired
+    });
+    assert!(
+        retired_while_locked,
+        "forget must retire the slot under the table lock before waiting on the lane lock"
+    );
+
     let mut called_after_retire = false;
-    // Remove from table too so the slow-path fallback also sees the row gone.
-    store.kv().table.lock().lanes.remove(&row);
     assert_eq!(
-        store
-            .kv()
-            .admit_through_cached(row, 0, &mut cached, batch(2), &mut |_| {
-                called_after_retire = true;
-            }),
+        kv.admit_through_cached(row, 0, &mut cached, batch(2), &mut |_| {
+            called_after_retire = true;
+        }),
         BatchOutcome::Skipped
     );
     assert!(!called_after_retire);

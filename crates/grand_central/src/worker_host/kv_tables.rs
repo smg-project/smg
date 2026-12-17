@@ -222,9 +222,11 @@ fn admitted<B: Blocks>(
     }
 }
 
-/// One lane behind its retirement mark: `forget()` sets `retired` under the
-/// table lock before taking the lane lock, so a cached admission sees the
-/// retirement immediately instead of admitting into an unlinked lane.
+/// One lane behind its retirement mark. `forget()` sets `retired` as it
+/// unlinks the entry, under the table lock and ahead of the lane lock, so an
+/// admission that locks the lane after that is refused. One already in its
+/// body when the entry is unlinked runs on: `forget`'s take of `held` waits
+/// for it and removes what it stored.
 struct LaneSlot {
     retired: AtomicBool,
     lane: Mutex<Lane>,

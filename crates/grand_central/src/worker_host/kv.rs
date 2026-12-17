@@ -406,6 +406,21 @@ impl KvAdapter {
         self.written_view.store(Arc::new(snap));
     }
 
+    /// Hide `row` from the lock-free `written_view` while its ownership is in
+    /// transition (between releasing the previous owner's state and finishing
+    /// `tables.removed(row)`), so neither the old nor new owner can take the
+    /// fast path until [`Self::publish_written`] publishes the settled entry.
+    /// Caller must hold `self.rows`.
+    fn unpublish_row(&self, row: WorkerId) {
+        let current = self.written_view.load();
+        if !current.contains_key(&row) {
+            return;
+        }
+        let mut next = (**current).clone();
+        next.remove(&row);
+        self.written_view.store(Arc::new(next));
+    }
+
     /// The row a batch of `rank` on `id`'s stream is written to. Rank 0 is
     /// the stream's own row, which alone opens a feed. Another rank is the
     /// holder's answer: none while it has laid no row of that rank.
@@ -434,14 +449,14 @@ impl KvAdapter {
             .written
             .get(&id)
             .filter(|own| own.stream == id)
-            .map_or(0, |own| own.applied.blocks.load(Ordering::Relaxed));
+            .map_or(0, |own| own.applied.blocks.load(Ordering::Acquire));
         let fed: usize = rows
             .fed
             .get(&id)
             .into_iter()
             .flatten()
             .filter_map(|row| rows.written.get(row))
-            .map(|written| written.applied.blocks.load(Ordering::Relaxed))
+            .map(|written| written.applied.blocks.load(Ordering::Acquire))
             .sum();
         own + fed
     }
@@ -496,6 +511,10 @@ impl KvAdapter {
             return None;
         }
         let applied = rows.claim(stream, row)?;
+        // Hide `row` from the fast path while its lane is clearing so neither
+        // the displaced owner (whose state was just released) nor the new
+        // owner can take the fast path until the clear completes.
+        self.unpublish_row(row);
         if row != stream {
             if let Some(feed) = self.feeds.lock().get(&stream) {
                 feed.has_other_ranks.store(true, Ordering::Release);
@@ -649,20 +668,27 @@ impl KvAdapter {
                 // No mark stands on the row in this hold: the opening waited it out. Each call
                 // claims ahead of what it lists, since a take asks whether a row's writer holds its
                 // own row; the second claims anew where a removal or a take took the entry.
+                let mut claimed = false;
                 if !own && rows.claim(row, row).is_some() {
+                    claimed = true;
+                    self.unpublish_row(row);
                     // In the hold that wrote the entry, as a take's clear
                     // is, and on the caller's task: it ends before the feed
                     // is handed back.
                     self.tables.removed(row);
-                    self.publish_written(rows);
                 }
                 // The rows the stream reaches no longer leave first, in a call that counts
-                // nothing, by this one read of the holder's answer.
+                // nothing, by this one read of the holder's answer. When rows are leaving,
+                // `leave` marks them and publishes both the ownership change and the leaving
+                // marks together so departing ranks are never briefly writable.
                 if releases {
                     let released = Self::unreached(rows, row, &reached.unwrap_or_default());
                     if !released.is_empty() {
                         return (released, None);
                     }
+                }
+                if claimed {
+                    self.publish_written(rows);
                 }
                 // Counted in the hold that begins the row, which lists no row to leave. The row's
                 // entry is the stream's own here, claimed here or found standing.
