@@ -27,11 +27,10 @@ use crate::{
     },
 };
 
-/// Expected waits within this many seconds of the minimum are one tie: the
-/// least-load scorer's own band, mapped onto the normalized scale per
-/// decision. A wait is a 32-bit float, so past about 16 s it holds no
-/// microsecond of its own: two waits that round together are a tie whatever
-/// the band, and two that round apart are not.
+/// Expected waits within this many seconds of the minimum are one tie: the least-load
+/// scorer's own band, mapped onto the normalized scale per decision. A wait is an `f32`, so
+/// past about 16 s it holds no microsecond of its own: waits that round together tie whatever
+/// the band, and waits that round apart do not.
 pub(crate) const TIE_EPSILON_SECS: f32 = 1e-6;
 
 /// A scorer that can read reports through a decision's cutoff. The bare
@@ -178,9 +177,8 @@ impl<S: ReadsLoad> Scorer for WithLoadReportAgeLimit<S> {
         self.stage.owns()
     }
 
-    // The rows reach the stage as they stand, not through the cutoff: a
-    // stage that owns its pool by a row's load would read past the limit.
-    // No wrapped stage owns a pool today.
+    // The rows reach the stage as they stand, not through the cutoff: a stage that owns its
+    // pool by a row's load would read past the limit. No wrapped stage owns a pool today.
     fn own(
         &self,
         facts: &RequestFacts<'_>,
@@ -239,8 +237,7 @@ const FEW_COSTS: usize = 16;
 pub(crate) fn normalize_costs(out: &mut [f32]) -> f32 {
     let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
     if out.len() <= FEW_COSTS {
-        // A few rows, compared one by one: a cost that is no number moves
-        // neither end, as the fold below leaves them.
+        // A few rows, compared one by one: a NaN cost moves neither end, as in the fold below.
         for &c in out.iter() {
             if c < lo {
                 lo = c;
@@ -250,8 +247,7 @@ pub(crate) fn normalize_costs(out: &mut [f32]) -> f32 {
             }
         }
     } else {
-        // Many rows, folded: the minimum and the maximum take any order,
-        // so a step of the loop reads several rows.
+        // Many rows, folded: min and max take any order, so a step reads several rows.
         for &c in out.iter() {
             lo = lo.min(c);
             hi = hi.max(c);
@@ -286,15 +282,14 @@ impl Scorer for LeastRequests {
         false
     }
 
-    /// The rows a picker drew are costed among themselves: each row's
-    /// count is read off that row alone, and the scores are normalized
-    /// over the rows handed.
+    /// Rows a picker drew are costed among themselves: each count is read off its row alone,
+    /// and the scores are normalized over the rows handed.
     fn row_wise(&self) -> bool {
         true
     }
 
-    // It costs the rows it is handed by their counts in flight: no fact of
-    // the request ([`RequestFacts::in_flight`] reads a row).
+    // Costs rows by their counts in flight: no fact of the request (`RequestFacts::in_flight`
+    // reads a row).
     fn reads_request(&self) -> bool {
         false
     }
@@ -374,9 +369,8 @@ impl Scorer for FewestSessions {
         false
     }
 
-    /// The rows a picker drew are scored among themselves: each row's
-    /// count of session keys is read off that row alone, and the scores
-    /// are normalized over the rows handed.
+    /// Rows a picker drew are scored among themselves: each count of session keys is read off
+    /// its row alone, and the scores are normalized over the rows handed.
     fn row_wise(&self) -> bool {
         true
     }
@@ -419,18 +413,14 @@ pub const DEFAULT_THROUGHPUT: f32 = 2000.0;
 /// after the reporting peers' baseline is known. Costs are never negative.
 pub(crate) const PENDING: f32 = f32::NEG_INFINITY;
 
-/// The resident work, in context tokens, lower better: what a worker's
-/// report says its running requests hold, the prompts dispatched to it since
-/// that report (the credit the least-load scorer books too), and
-/// `request_tokens` for every request it holds: the reported ones, the
-/// credited ones, and the ones the host holds beyond both, those priced at
-/// the worker's mean context as well. Every row handed is scored: every
-/// survivor of a whole pass, or the rows a picker drew. A worker
-/// whose report does not count resident tokens (the row's
-/// `resident_counted`), or that has no report, scores as the best reporting
-/// peer among the rows handed plus its in-flight requests, each at the mean
-/// prefill and `request_tokens`; with no row handed counting them, the
-/// in-flight count decides.
+/// The resident work, in context tokens, lower better: what a worker's report says its running
+/// requests hold, the prompts dispatched to it since that report (the credit the least-load scorer
+/// books too), and `request_tokens` for every request it holds: the reported ones, the credited
+/// ones, and the ones the host holds beyond both, those priced at the worker's mean context as
+/// well. A worker whose report does not count resident tokens (the row's `resident_counted`), or
+/// that has no report, scores as the best reporting peer among the rows handed (every survivor of a
+/// whole pass, or the rows a picker drew) plus its in-flight requests, each at the mean prefill and
+/// `request_tokens`; with no row handed counting them, the in-flight count decides.
 #[derive(Debug)]
 pub struct ResidentWork {
     pub request_tokens: u32,
@@ -484,11 +474,10 @@ impl ResidentWork {
 }
 
 impl ResidentWork {
-    /// Costs the rows the first pass left pending, those with no report
-    /// that counts resident tokens: the best reporting peer among the rows
-    /// handed plus the row's requests in flight, or the requests alone
-    /// where no row reports. Out of line: a pool whose every row reports
-    /// pays for no second pass.
+    /// Costs the rows the first pass left pending, those with no report that counts resident
+    /// tokens: the best reporting peer among the rows handed plus the row's requests in
+    /// flight, or the requests alone where no row reports. Out of line: a pool whose every
+    /// row reports pays for no second pass.
     #[cold]
     #[inline(never)]
     fn cost_pending(
@@ -522,14 +511,11 @@ impl ResidentWork {
 }
 
 impl ResidentWork {
-    /// The cost of `row` by its report and its credit under one load of
-    /// the tally, or the mark of a row costed after the reporting peers'
-    /// baseline is known. A report releases the dispatches it reflects
-    /// whatever the score reads of them: a rank whose report counts no
-    /// resident tokens would hold its credit for good. The row's
-    /// requests in flight are asked for where the row is costed, and of no
-    /// row that is marked. Inlined into the row loop of the score: as a
-    /// call it read 19 instructions a row more.
+    /// The cost of `row` by its report and credit under one load of the tally, or `PENDING`
+    /// for a row costed after the reporting peers' baseline is known. A report releases the
+    /// dispatches it reflects whatever the score reads of them: a rank whose report counts no
+    /// resident tokens would hold its credit for good. `in_flight` is asked only where the
+    /// row is costed. Inlined: as a call it read 19 instructions a row more.
     #[inline(always)]
     fn cost_reported(
         &self,
@@ -559,10 +545,9 @@ impl ResidentWork {
         }
     }
 
-    /// Releases the dispatches `row`'s report reflects, and hands back the
-    /// held token-work and requests behind the release. Cold and out of
-    /// line: a decision reads a row far more often than a report releases
-    /// from it.
+    /// Releases the dispatches `row`'s report reflects, and hands back the held token-work
+    /// and requests behind the release. Cold: a decision reads a row far more often than a
+    /// report releases from it.
     #[cold]
     #[inline(never)]
     fn release(since: &RankCredit, row: &Candidate) -> HeldCredit {
@@ -571,10 +556,9 @@ impl ResidentWork {
 }
 
 impl ResidentWork {
-    /// The rows' costs, and how many of them report: every row by its
-    /// report and its credit, under one load of the tally. Out of line:
-    /// inlined into the score, the bench's cell `resident_work` ran 103
-    /// instructions a decision more at 64 workers and 10 fewer at 8.
+    /// The rows' costs, and how many of them report: every row by its report and credit,
+    /// under one load of the tally. Out of line: inlined into the score, the bench's cell
+    /// `resident_work` ran 103 instructions a decision more at 64 workers and 10 fewer at 8.
     #[inline(never)]
     fn cost_own(
         &self,
@@ -609,8 +593,7 @@ impl Lifecycle for ResidentWork {
             since_decision_micros,
             || true,
             |since, at_micros, size| {
-                // The stage's own tally holds a send of no stated size at
-                // the stage's mean.
+                // This stage's tally holds a send of no stated size at its mean.
                 let tokens = match size.tokens() {
                     0 => self.mean_prefill_tokens,
                     stated => stated,
@@ -640,16 +623,15 @@ impl Scorer for ResidentWork {
         false
     }
 
-    /// The rows a picker drew are costed among themselves, as the
-    /// least-load scorer costs them: a row with no report, or whose report
-    /// counts no resident tokens, is costed against the rows handed.
+    /// Rows a picker drew are costed among themselves, as the least-load scorer costs them: a
+    /// row with no report, or whose report counts no resident tokens, is costed against the
+    /// rows handed.
     fn row_wise(&self) -> bool {
         true
     }
 
-    /// Yes: a row with no report, or whose report counts no resident
-    /// tokens, costs the best row that counts them, and its own requests
-    /// in flight on top.
+    /// Yes: a row with no report, or whose report counts no resident tokens, costs the best
+    /// row that counts them, and its own requests in flight on top.
     fn orders_by_its_rows(&self) -> bool {
         true
     }
@@ -698,13 +680,12 @@ impl ReadsLoad for ResidentWork {
     }
 }
 
-/// The sum of a row's named fields times their coefficients. Rows within
-/// the cost margin of the least cost share the top score.
+/// The sum of a row's named fields times their coefficients. Rows within the cost margin of
+/// the least cost share the top score.
 ///
-/// It stands on the engine's list of the scorers that only score
-/// (`ONLY_SCORES`): its score writes nothing that is read later, it hears
-/// no lease, refuses no row by a report, states no scope and owns no
-/// request.
+/// It stands on the engine's list of the scorers that only score (`ONLY_SCORES`): its score
+/// writes nothing that is read later, it hears no lease, refuses no row by a report, states
+/// no scope and owns no request.
 #[derive(Debug)]
 pub struct LeastCost {
     terms: Coefficients,
@@ -734,27 +715,22 @@ impl LeastCost {
         }
     }
 
-    /// Whether a term prices the sends by their tokens: a stage that holds
-    /// such a term asks for each request's size
-    /// ([`Coefficients::sizes_sends`]).
+    /// Whether a term prices the sends by their tokens ([`Coefficients::sizes_sends`]).
     fn sizes_sends(&self) -> bool {
         self.terms.sizes_sends()
     }
 
-    /// Closes a row's sum by the profile's sends, in name order
-    /// ([`Coefficients::add_sent`]). A pass reads the count first, so it
-    /// holds no sum across that read.
+    /// Closes a row's sum by the profile's sends, in name order ([`Coefficients::add_sent`]).
     #[inline(always)]
     fn add_sent(&self, sum: &mut f64, sent: DispatchCounts) {
         self.terms.add_sent(sum, sent);
     }
 
-    /// The cost of a row that lacks a value a term names: its report, a
-    /// field of it, or a signal's fresh value. Under `over-least` the row
-    /// is left open: `sum` is dropped, and the row's requests in flight
-    /// price it over the least kept sum ([`Self::price_and_score`]). Under
-    /// `missing-as-zero` the term adds nothing and `sum` stands. The count
-    /// is read only where it prices the row.
+    /// The cost of a row that lacks a value a term names: its report, a field of it, or a
+    /// signal's fresh value. Under `over-least` the row is left open: `sum` is dropped, and
+    /// the row's requests in flight price it over the least kept sum
+    /// ([`Self::price_and_score`]). Under `missing-as-zero` the term adds nothing and `sum`
+    /// stands. The count is read only where it prices the row.
     #[inline(always)]
     fn incomplete(&self, sum: f64, in_flight: impl FnOnce() -> u32) -> RowCost {
         self.request_cost.map_or(RowCost::Sum(sum), |price| {
@@ -898,10 +874,10 @@ impl Scorer for LeastCost {
         true
     }
 
-    /// Yes where the stage prices a row left open over the least kept sum,
-    /// or ties the rows within a margin of the least cost: either sets a
-    /// row against the least cost of the rows handed. With no margin and
-    /// no such price each row's sum is its own, spread between the ends.
+    /// Yes where the stage prices a row left open over the least kept sum, or ties the rows
+    /// within a margin of the least cost: either sets a row against the least cost of the
+    /// rows handed. With no margin and no such price each row's sum is its own, spread
+    /// between the ends.
     fn orders_by_its_rows(&self) -> bool {
         self.request_cost.is_some() || self.margin.absolute > 0.0 || self.margin.relative > 0.0
     }
@@ -974,10 +950,9 @@ impl Scorer for LeastCostWithDispatches {
         self.cost.orders_by_its_rows()
     }
 
-    // A report ends the sends before it, so the sends need the reports
-    // though no term may read one. A term that prices the sends by their
-    // tokens needs each request's size stated: a send of text alone is
-    // counted by its text's bytes.
+    // A report ends the sends before it, so the sends need the reports though no term may
+    // read one. A term that prices the sends by their tokens needs each request's size
+    // ([`Coefficients::sizes_sends`]).
     fn needs(&self) -> Needs {
         Needs {
             loads: true,
@@ -1010,10 +985,9 @@ impl ReadsLoad for LeastCostWithDispatches {
             let (_, pending) = self
                 .cost
                 .collect_costs(facts, candidates, kept, costs, load);
-            // The sends close the sum: their names sort behind every field
-            // the walk adds. A row priced over the least kept no sum and
-            // takes none. The sends move the ends of the sums, so the ends
-            // are taken here and the walk's are dropped.
+            // The sends close the sum: their names sort behind every field the walk adds. A
+            // row priced over the least kept no sum and takes none. The sends move the ends
+            // of the sums, so the ends are taken here and the walk's are dropped.
             let sends = self.sent.pass(facts);
             let mut bounds = CostBounds::EMPTY;
             for (&row, cost) in kept.iter().zip(costs.iter_mut()) {
@@ -1077,10 +1051,9 @@ impl Scorer for LeastCostSignals {
         self.cost.orders_by_its_rows()
     }
 
-    // A report ends the sends before it, so the sends need the reports
-    // though no term may read one. A term that prices the sends by their
-    // tokens needs each request's size stated. The cells stand beside the
-    // rows of a profile whose stage says it reads a signal.
+    // Sends, where a term names them, need the reports and, priced by tokens, each request's
+    // size, as in `LeastCostWithDispatches`. The cells stand beside the rows of a profile whose
+    // stage says it reads a signal.
     fn needs(&self) -> Needs {
         Needs {
             loads: self.cost.needs().loads || self.sent.is_some(),
@@ -1114,11 +1087,10 @@ impl ReadsLoad for LeastCostSignals {
             let (_, mut pending) = self
                 .cost
                 .collect_costs(facts, candidates, kept, costs, load);
-            // The sends close the fields' sum and the signals close the
-            // sends': `signal.` sorts behind every other name. A row priced
-            // over the least kept no sum and takes none. Both move the ends
-            // of the sums, so the ends are taken here and the walk's are
-            // dropped.
+            // The sends close the fields' sum and the signals close the sends': `signal.`
+            // sorts behind every other name. A row priced over the least kept no sum and
+            // takes none. Both move the ends of the sums, so the ends are taken here and the
+            // walk's are dropped.
             let sends = self.sent.as_ref().map(|sent| sent.pass(facts));
             // Once a pass: the facts' cells and each signal's oldest
             // instant still read. Once a row: the row's cells.
