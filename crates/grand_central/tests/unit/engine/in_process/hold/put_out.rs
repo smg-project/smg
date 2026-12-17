@@ -2023,6 +2023,8 @@ fn a_victim_ends(
     };
     stood.at(round, 7);
     if exact {
+        // A restate beside the sends reads one twice until the next: settle before the sum.
+        engine.sweep(Instant::now());
         let used = held(engine).0;
         assert!(
             used.iter().all(|&read| read <= 2.0),
