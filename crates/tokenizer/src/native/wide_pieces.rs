@@ -453,7 +453,8 @@ mod tests {
         use super::super::PROBE_SLOTS;
         // At the fill bound of 4,096 slots: a run a slot short of the count from the
         // first slot, of pieces that share it in 8,192 slots too, and past it runs of two
-        // with an empty slot between them. A piece more of that slot grows the table.
+        // with an empty slot between them (one run of five). A piece more of that slot grows the
+        // table.
         let sharing = homed(8_192, &[(0, PROBE_SLOTS)]).remove(0);
         let (run, past) = sharing.split_at(PROBE_SLOTS - 1);
         let mut homes: Vec<(usize, usize)> = (0..1_024)

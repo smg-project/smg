@@ -83,7 +83,7 @@ const DIGIT_GROUPS: &str = r"\d{1,3}(?=(?:\d{3})*\b)";
 /// The digit stages of a 200k byte-level family between its `Digits` split and letter template:
 /// pieces of at most 510 digits cut from the run's end (a piece's first one or two digits split off
 /// when threes fill the rest), then threes from the piece's start. `\A`, `\z` and `\G` read the
-/// piece's bounds and where the search began.
+/// piece's bounds and where the search began. Then the family's runs of several scripts.
 const WIDE_DIGIT_GROUPS: &str = r"\p{Nd}{1,510}(?=(?>\p{Nd}{510})*(?:\P{Nd}|$))|\G\p{Nd}{510}";
 const DIGIT_GROUP_HEAD: &str = r"\A\p{Nd}{1,2}(?=\p{Nd}{3}+\z)";
 const DIGIT_GROUPS_FROM_THE_START: &str = r"\A\p{Nd}{3}|\G\p{Nd}{3}";
@@ -1062,9 +1062,9 @@ fn shapes_outside_the_path_are_declined() {
     );
 }
 
-/// Pins `unicode::DIGIT` (the engine's `\p{Nd}`) inside `unicode::STD_NUMERIC` (the toolchain's
-/// numeric set), `NativeEncoder::check_anchors` accepts an anchored digit stage after `Digits` on
-/// that inclusion, and the two tables regenerate on different triggers.
+/// `NativeEncoder::check_anchors` accepts an anchored digit stage after `Digits` because
+/// `unicode::DIGIT` (the engine's `\p{Nd}`) lies inside `unicode::STD_NUMERIC` (the toolchain's
+/// numeric set); the two tables regenerate on different triggers, so the inclusion is pinned here.
 #[test]
 fn every_engine_decimal_digit_is_numeric() {
     for &(lo, hi) in unicode::DIGIT {
@@ -1994,9 +1994,10 @@ fn a_whitespace_run_past_a_chunk_before_a_candidate_refuses_the_cut() {
 
 /// A stretch without a space longer than a chunk before or after a candidate (line breaks under a
 /// whitespace split, digits under a digit split: one piece per byte, one span each in the check)
-/// leaves it no window, however far the window would reach, so the search skips it; with no other
-/// candidate the text stays one unit. A stretch within a chunk keeps its cut, the window begun at
-/// the space before it. Pool ids are the serial encode's and the library's.
+/// leaves it no window (the window would begin at the stretch's start or end at its end, however
+/// far), so the search skips it; with no other candidate the text stays one unit. A stretch within
+/// a chunk keeps its cut, the window begun at the space before it. Pool ids are the serial
+/// encode's and the library's.
 #[test]
 fn a_space_free_stretch_past_a_chunk_around_a_candidate_refuses_the_cut() {
     let mut state = 0x5354_5245_5443_4821u64;
@@ -2511,7 +2512,7 @@ fn a_long_text_encodes_the_same_on_the_pool_as_in_one_piece() {
             .collect();
         let mut compared = 0;
         for round in 0..3 {
-            // The third text has a handful of units, fewer than the larger pool has threads, which
+            // The third text has a handful of units (fewer than the larger pool has threads), which
             // the threads take as their own; the others have thousands.
             let text = if round < 2 {
                 long_text(&mut state, &added, 3 * PARALLEL_MIN_BYTES)
@@ -3111,9 +3112,10 @@ fn native_pieces(native: &NativeEncoder, text: &str) -> Vec<String> {
     pieces
 }
 
-/// A letter and its combining `marks` are one piece under a split that admits marks, two under the
-/// letters-only split: the native path follows the file's pattern and gives `tokenizers`' ids on
-/// the cluster and on `sentence`.
+/// A letter and its combining `marks` are one piece under a split that admits marks, so one token
+/// when the vocabulary has it, and two pieces and two tokens under the letters-only split: the
+/// native path follows the file's pattern and gives `tokenizers`' ids on the cluster and on
+/// `sentence`.
 fn marks_stay_with_their_letter(letter: &str, marks: &str, sentence: &str) {
     let cluster = format!("{letter}{marks}");
     let model = || cluster_model(letter, marks);
@@ -3696,7 +3698,7 @@ fn an_input_the_direct_encoder_gives_up_is_counted_and_encoded_by_tokenizers() {
     reference.with_model(bpe);
     let ours = HuggingFaceTokenizer::from_tokenizer(reference.clone());
     // The count applies to the direct path: with the v1 feature on, the shape's split pattern is
-    // one the pipeline declines.
+    // one the pipeline declines today.
     assert_eq!(ours.encode_path(), EncodePath::Native);
     let declined = |stats: &[EncodeFallbacks; 1]| {
         stats
@@ -4255,7 +4257,8 @@ fn sentencepiece_json(vocab_text: &str, merges_text: &[String]) -> String {
 }
 
 /// A load walks the merges only on a dense vocabulary (one spelling an id, every id below its
-/// length); on alias and hole kinds no walk runs and encoded ids match the library's model. On a
+/// length); on alias and hole kinds no walk runs and representative encoded ids match the
+/// library's model. On a
 /// dense kind every entry is seeded with the ids main's road gives it (the merge of its
 /// characters over the table, read from the library's model of the same file) and every proven
 /// entry is seeded as itself there; a list in learned order proves some. `count` files a
@@ -6084,7 +6087,8 @@ fn a_thread_rests_where_the_learned_table_answers_under_one_ask_in_two() {
 }
 
 /// Pool threads encoding a caller's cuts are not counted toward `LEARNED_FROM_THREADS`: behind one
-/// caller any pool width leaves the encoder as it was; the eighth calling thread turns the rule on.
+/// caller any pool width leaves the encoder as it was, the whole share and nothing shared. The
+/// eighth calling thread turns the rule on, for the pool's threads too.
 #[test]
 fn the_threads_of_a_pool_do_not_count_as_callers() {
     let (tokenizer, native) = waiting_fixture();
@@ -6311,8 +6315,8 @@ fn a_threads_packed_table_grows_with_use_and_follows_a_fallen_share() {
     let (slots, len) = packed(&mut native);
     assert_eq!(slots, MIN_SLOTS, "a short prompt grows nothing");
     assert!(len <= 4, "{len}");
-    // More distinct pieces than 16,384, fewer than the share: the table grows to the slots they
-    // take and keeps every one of them.
+    // More distinct pieces than 16,384 (the cache's old bound, which a 32k-token text cleared on
+    // every pass), fewer than the share: the table grows to the slots they take and keeps them all.
     let text: String = (0..20_000).map(|i| format!(" {}", word(i))).collect();
     native
         .encode_with(Some(model), &text, false, false)
@@ -6338,8 +6342,9 @@ fn a_threads_packed_table_grows_with_use_and_follows_a_fallen_share() {
     assert_eq!(native.encode(Some(model), "a few words", false), Ok(short));
 }
 
-/// At the full share a thread counts its packed table by slots alone, keeping a share of packed
-/// pieces and one more; under a smaller share one count over the three tiers clears them.
+/// At the full share a thread counts its packed table by its slots, apart from its wide table and
+/// its map: it keeps a share of packed pieces and one more, at a call's start and when it learns
+/// the next. Under a smaller share one count over the three tiers clears them.
 #[test]
 fn a_thread_at_the_full_share_counts_its_packed_table_by_its_slots() {
     let mut state = 0xDEAD_BEEF_CAFE_F00Du64;
@@ -6871,9 +6876,10 @@ fn long_pieces_stay_within_their_byte_share() {
     assert!(!cache.long.is_empty());
 }
 
-/// A text of 2 to 8 MiB of long pieces (`LONG_PIECE_BYTES_CAPACITY`) is cached whole: one pass
-/// keeps every piece, a second finds each and adds nothing to `long_bytes` (a missed piece is added
-/// when kept). Sizes are written out here, not taken from the constants as in the other tier tests.
+/// A text of long pieces over 2 MiB (the tier's bound before `LONG_PIECE_BYTES_CAPACITY` grew) and
+/// under that capacity, 8 MiB, is cached whole: one pass keeps every piece, a second finds each and
+/// adds nothing to `long_bytes` (a missed piece is added when kept). Sizes are written out here,
+/// not taken from the constants as in the other tier tests.
 #[test]
 fn a_text_of_two_to_eight_mebibytes_of_long_pieces_is_cached_whole() {
     let mut state = 0x6B6B_8A8A_A9A9_C8C8u64;
@@ -7991,7 +7997,7 @@ fn sentencepiece_tokenizer(shape: &SentencepieceShape, state: &mut u64) -> HfTok
         .add_special_tokens([
             AddedToken::from("<s>", true),
             AddedToken::from("</s>", true),
-            // A raw sentinel that takes the whitespace on both sides (so it stays native on every
+            // A sentinel that takes the whitespace on both sides, raw (so it stays native on every
             // shape): the sweeps match it after and before a space, and place the marker after it.
             AddedToken::from("<|strip|>", true)
                 .lstrip(true)
@@ -8534,10 +8540,11 @@ fn a_tiktoken_vocabulary_outside_the_path_declines() {
     assert!(NativeEncoder::from_ranks(&ranks, KIMI_K2_PATTERN, &[]).is_ok());
 }
 
-/// The texts of the fixture tree that `BELLWETHER_FIXTURES` names, an unpacked one: the reference
+/// The texts of the fixture tree, when `BELLWETHER_FIXTURES` names an unpacked one: the reference
 /// text of every render and parse case (`<model>/render/*.jsonl`, `<model>/parse/*.jsonl`). Empty
 /// without the variable, so the scanners are held against the fuzz inputs alone; with it, a tree
-/// that cannot be read, a line that is not a JSON case or a tree without texts fails the test.
+/// that cannot be read, a line that is not a JSON case or a tree without texts fails the test
+/// instead of passing it on the fuzz inputs alone.
 fn fixture_texts() -> Vec<String> {
     let Ok(root) = std::env::var("BELLWETHER_FIXTURES") else {
         return Vec::new();
@@ -8795,9 +8802,9 @@ fn the_byte_level_scanner_cuts_the_fixture_and_fuzz_texts_as_its_program_does() 
 
 /// The walk cuts a pipeline that holds the byte-level split, which it matches by the scanner, as
 /// the same stages cut it by their programs: the same final pieces on every fixture text and fuzz
-/// input, and over the image where stages follow the map. Two pipelines hold a split of that form
-/// whose classes leave characters to no alternative, matches kept and removed: the walk owes the
-/// text between two matches and after the last.
+/// input, and over the image where stages follow the map. Two pipelines hold a split of the same
+/// form whose classes leave characters to no alternative, its matches kept and removed: there the
+/// walk owes the text between two matches and after the last.
 #[test]
 fn the_walk_with_the_byte_level_scanner_cuts_as_the_stage_programs_do() {
     const HOLES: &str = "ab|ac|[ab]?[bc]+|[cd]?[de]+|[ef]?[fg]+|[gh]+(?![hi])|[hi]+";
@@ -8921,7 +8928,7 @@ fn the_chain_scanner_cuts_the_fixture_and_fuzz_texts_as_its_stage_programs_do() 
 fn a_tab_without_its_byte_token_encodes_as_the_library_does() {
     // The byte-fallback shape whose vocabulary lacks the tab's byte token (the tab is a token of
     // its own): a tab anywhere, among words, spaces, characters that fall back to bytes and added
-    // tokens, encodes to the same ids serial and pooled, and a long text stays one unit.
+    // tokens, encodes to the reference's ids serial and pooled, a long text too.
     let mut state = 0x7AB0_09B1_0000_0007u64;
     let shape = sentencepiece_shapes()
         .into_iter()
